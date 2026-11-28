@@ -1,0 +1,19 @@
+[package]
+name = "fret-wgpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Bring-your-own-wgpu embedded UI renderer for Fret (desktop and WASM/WebGPU)."
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck = { workspace = true }
+fret-render = { workspace = true }
+rustc-hash = { workspace = true }
+thiserror = { workspace = true }
+wgpu = { workspace = true }

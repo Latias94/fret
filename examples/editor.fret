@@ -1,0 +1,18 @@
+// Sample zero-copy engine editor layout (e.g. nara) combining a 3D viewport and reflection inspector.
+
+style ".panel" {
+    padding 8
+    gap 6
+}
+
+template "EditorWorkspace" {
+    box class="editor-root" {
+        box class="panel" id="scene_panel" {
+            viewport texture="nara_scene_color" interactive=#true
+        }
+        box class="panel" id="inspector_panel" width=320 {
+            reflect_inspector source="{editor.selected_component}"
+            button label="Play" on-click="editor_toggle_play"
+        }
+    }
+}

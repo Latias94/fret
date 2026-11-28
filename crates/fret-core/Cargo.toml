@@ -1,0 +1,21 @@
+[package]
+name = "fret-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hostless SoA retained UI tree, incremental layout/text/IME, headless behaviors, and input engine for Fret."
+
+[lints]
+workspace = true
+
+[dependencies]
+bitflags = { workspace = true }
+fret-render = { workspace = true }
+rustc-hash = { workspace = true }
+slotmap = { workspace = true }
+smallvec = { workspace = true }
+smol_str = { workspace = true }
+thiserror = { workspace = true }

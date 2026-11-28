@@ -1,0 +1,20 @@
+[package]
+name = "fret-data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Declarative .fret KDL asset parser, PathId reactive DataStore, CompiledExpr, and UiSchema reflection bridge."
+
+[lints]
+workspace = true
+
+[dependencies]
+fret-core = { workspace = true }
+fret-render = { workspace = true }
+kdl = { workspace = true }
+rustc-hash = { workspace = true }
+smol_str = { workspace = true }
+thiserror = { workspace = true }

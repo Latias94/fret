@@ -1,0 +1,34 @@
+# ADR-0006: Headless Behavior Engines, ≤ 12 Widgets & `UiReflect`
+
+- **Status**: Accepted
+- **Date**: 2026-11-28
+- **References**: `repo-ref/vercel-ui/packages/core/src/foundation/`, `repo-ref/nsh/crates/nsh-core/src/core/list.rs`
+
+## Context
+
+Shipping massive hardcoded design-system crates inside a UI framework core destroys compile latency and locks users into web-centric aesthetics. Game UIs and GPU editors instead need rock-solid orthogonal interaction primitives (gamepad spatial focus, overlays/popups, range selection, drag-scrubbing numeric inputs, 100k-row virtual trees, reflection inspectors) styled externally via `.fret` theme assets.
+
+## Decision
+
+### 1. Composable Pure-Rust Behavior Engines (`fret-core::behaviors`)
+Borrowing `vercel-ui`'s `foundation/<job>/` decomposition (in pure Rust data structs, without closure graphs or DOM glue), factor reusable interaction logic into compact modules in `fret-core`:
+- **`RovingFocus` + `SpatialNav` + `FocusRecovery`**: 1D list/tab roving focus, 2D geometric projection navigation for Gamepad D-Pad/stick, and deterministic focus restoration when a focused item or modal closes.
+- **`SelectionModel`**: Single, multi, and Shift-range selection over external `RowKey`s (independent of pooled virtual row `NodeId`s).
+- **`LayerStack` + `compute_placement`**: Nested overlay stack (popovers, menus, modals, persistent toasts) with light-dismissal, modal input shielding, and flip/shift anchor positioning (supporting 2D rects and virtual points).
+- **`SpringSolver` & `TransitionTrack`**: Allocation-free analytic damped spring solver (`solve_spring`) and easing transitions over `NodeStyle` numeric/color channels.
+- **`KeepLifecycle`**: Explicit `Keep | Release | Destroy` states so hidden dock tabs and off-screen HUD panels suspend overlay/event listeners while retaining internal state.
+- **Zero-cost Observer / Snapshot Hook** (~200 LOC): Optional callback hook + `UiSnapshot` export for deterministic headless tests and AI/editor automation without a separate diagnostics crate.
+
+### 2. Strictly ≤ 12 Orthogonal Primitives (`fret-widgets`)
+`WidgetKind` is locked to 12 primitives:
+`Box`, `Text`, `Sprite` (with 9-slice), `Button`, `TextInput`, `ScrollView`, `DragNumber` (Unity-style drag-scrubbing numeric input), `Toggle`, `Dropdown`, `TreeView`, `Tabs`, `Viewport` (zero-copy `ExternalTexture` slot).
+- Visual themes and composite components (cards, badges, RPG health bars, editor chrome) are authored as **external `.fret` templates + style assets**, NOT hardcoded Rust design-system crates inside this repository.
+
+### 3. Virtualization & Reflection Inspector (`fret-widgets`)
+- **Virtualized Lists (`fret-widgets::virtual_list`)**: Integrates `virtualizer` (or Fenwick prefix sums for variable heights) with a fixed pool of `visible + 2*overscan` retained `NodeId` rows, supporting 100k+ editor hierarchy/console rows with constant memory and O(visible) frame cost.
+- **Reflection Inspector (`fret-widgets::inspector`)**: Consumes `fret_data::UiSchema` / `UiReflect` to generate collapsible property rows (`Bool` → `Toggle`, `Float`/`Vec3` → `DragNumber`, `Enum` → `Dropdown`, `String` → `TextInput`), emitting `UiAction::SetPath` with `EditPhase::{Begin, Live, Commit, Cancel}` for single-step Undo/Redo coalescing in host engines.
+
+## Consequences
+
+- `fret-widgets` stays ≤ 5,000 LOC permanently.
+- Vertical domain kits (Game UI Kit, Workbench/Node/Gizmo Kit) and styled themes live cleanly as external `.fret` asset packages or separate downstream crates.

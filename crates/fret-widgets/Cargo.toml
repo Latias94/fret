@@ -1,0 +1,17 @@
+[package]
+name = "fret-widgets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "12 orthogonal UI primitives, pooled VirtualList, and UiReflect Inspector builder for Fret."
+
+[lints]
+workspace = true
+
+[dependencies]
+fret-core = { workspace = true }
+fret-data = { workspace = true }
+smol_str = { workspace = true }

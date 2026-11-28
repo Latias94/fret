@@ -1,0 +1,14 @@
+//! Backend-neutral rendering contracts for Fret.
+//!
+//! `fret-render` carries zero `wgpu`, `winit`, or OS dependencies.
+//! All commands use surface-local logical coordinates (`+x` right, `+y` down).
+
+pub mod draw_list;
+pub mod surface;
+pub mod types;
+
+pub use draw_list::{DrawCmd, DrawList};
+pub use surface::UiSurface;
+pub use types::{
+    Color, Corners, GlyphKey, MaterialId, NineSliceInsets, PositionedGlyph, Rect, TextureId, UvRect,
+};

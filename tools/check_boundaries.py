@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Enforce Fret crate layering, LOC budgets, WGSL shader cap, and ADR cap."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
+    "fret-render": set(),
+    "fret-core": {"fret-render"},
+    "fret-data": {"fret-core", "fret-render"},
+    "fret-wgpu": {"fret-render"},
+    "fret-widgets": {"fret-core", "fret-data", "fret-render"},
+    "fret-host": {
+        "fret-core",
+        "fret-data",
+        "fret-render",
+        "fret-wgpu",
+        "fret-widgets",
+    },
+}
+
+FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
+    "fret-render": {"wgpu", "winit", "accesskit", "taffy", "parley", "kdl"},
+    "fret-core": {"wgpu", "winit", "accesskit", "kdl"},
+    "fret-data": {"wgpu", "winit", "accesskit"},
+    "fret-wgpu": {"winit", "accesskit", "taffy", "parley", "kdl"},
+    "fret-widgets": {"wgpu", "winit", "accesskit"},
+    "fret-host": set(),
+}
+
+LOC_BUDGETS: dict[str, int] = {
+    "fret-render": 2_000,
+    "fret-core": 6_000,
+    "fret-data": 5_000,
+    "fret-wgpu": 6_000,
+    "fret-widgets": 5_000,
+    "fret-host": 3_500,
+}
+
+MAX_WGSL_FILES = 5
+MAX_ADR_FILES = 12
+
+
+def count_rust_loc(crate_dir: Path) -> int:
+    total = 0
+    src_dir = crate_dir / "src"
+    if not src_dir.exists():
+        return 0
+    for root, _, files in os.walk(src_dir):
+        for name in files:
+            if name.endswith(".rs"):
+                with open(Path(root) / name, "rb") as fp:
+                    total += sum(1 for _ in fp)
+    return total
+
+
+def main() -> int:
+    meta_raw = subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        cwd=ROOT,
+        text=True,
+    )
+    meta = json.loads(meta_raw)
+    packages = {pkg["name"]: pkg for pkg in meta["packages"]}
+
+    errors: list[str] = []
+
+    unknown = sorted(set(packages) - set(ALLOWED_INTERNAL_DEPS))
+    if unknown:
+        errors.append(f"Unexpected workspace crates outside 6-crate topology: {unknown}")
+
+    missing = sorted(set(ALLOWED_INTERNAL_DEPS) - set(packages))
+    if missing:
+        errors.append(f"Missing core crates: {missing}")
+
+    total_loc = 0
+    print("Fret Boundary & Budget Report:")
+    for name in sorted(ALLOWED_INTERNAL_DEPS):
+        pkg = packages.get(name)
+        if not pkg:
+            continue
+
+        normal_deps = {
+            dep["name"]
+            for dep in pkg["dependencies"]
+            if dep.get("kind") in (None, "normal")
+        }
+        internal_deps = normal_deps & set(ALLOWED_INTERNAL_DEPS)
+        disallowed_internal = sorted(internal_deps - ALLOWED_INTERNAL_DEPS[name])
+        if disallowed_internal:
+            errors.append(
+                f"{name}: disallowed internal dependencies {disallowed_internal}"
+            )
+
+        disallowed_external = sorted(normal_deps & FORBIDDEN_EXTERNAL_DEPS[name])
+        if disallowed_external:
+            errors.append(
+                f"{name}: forbidden external dependencies {disallowed_external}"
+            )
+
+        crate_dir = Path(pkg["manifest_path"]).parent
+        loc = count_rust_loc(crate_dir)
+        total_loc += loc
+        budget = LOC_BUDGETS[name]
+        status = "OK" if loc <= budget else "OVER BUDGET"
+        print(f"  {name:14s}  {loc:5d} / {budget:5d} LOC  [{status}]")
+        if loc > budget:
+            errors.append(f"{name}: {loc} LOC exceeds budget of {budget}")
+
+    print(f"  {'TOTAL':14s}  {total_loc:5d} / {sum(LOC_BUDGETS.values()):5d} LOC")
+
+    # Enforce built-in WGSL file cap in fret-wgpu
+    wgsl_files = list((ROOT / "crates" / "fret-wgpu").rglob("*.wgsl"))
+    print(f"  {'WGSL shaders':14s}  {len(wgsl_files):5d} / {MAX_WGSL_FILES:5d} files")
+    if len(wgsl_files) > MAX_WGSL_FILES:
+        errors.append(
+            f"fret-wgpu has {len(wgsl_files)} .wgsl files (cap is {MAX_WGSL_FILES})"
+        )
+
+    # Enforce ADR count cap (excluding README.md)
+    adr_dir = ROOT / "docs" / "adr"
+    adr_files = (
+        [p for p in adr_dir.glob("*.md") if p.name.lower() != "readme.md"]
+        if adr_dir.exists()
+        else []
+    )
+    print(f"  {'ADRs':14s}  {len(adr_files):5d} / {MAX_ADR_FILES:5d} files")
+    if len(adr_files) > MAX_ADR_FILES:
+        errors.append(f"docs/adr has {len(adr_files)} ADRs (cap is {MAX_ADR_FILES})")
+
+    if errors:
+        print("\nBoundary checks FAILED:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    print("\nAll Fret layering and budget checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

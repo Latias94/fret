@@ -1,0 +1,36 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.92"
+authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Latias94/fret"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+accesskit = "0.25"
+bitflags = "2"
+bytemuck = { version = "1", features = ["derive"] }
+kdl = "6"
+rustc-hash = "2"
+slotmap = "1"
+smallvec = "1"
+smol_str = "0.3"
+thiserror = "2"
+wgpu = "30"
+winit = "0.30"
+
+fret-render = { path = "crates/fret-render" }
+fret-core = { path = "crates/fret-core" }
+fret-data = { path = "crates/fret-data" }
+fret-wgpu = { path = "crates/fret-wgpu" }

@@ -1,0 +1,8 @@
+/target/
+/target-*/
+/repo-ref/
+.DS_Store
+*.rej
+.idea/
+__pycache__/
+*.pyc

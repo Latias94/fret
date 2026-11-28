@@ -1,0 +1,173 @@
+//! Flat, capacity-reusing frame [`DrawList`] and [`DrawCmd`] definitions.
+
+use crate::types::{
+    Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph, Rect, TextureId, UvRect,
+};
+
+/// Single command inside a flat [`DrawList`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrawCmd {
+    /// Analytical SDF rounded rectangle with optional border and single-pass `erf7` shadow.
+    SdfQuad {
+        bounds: Rect,
+        fill: Color,
+        border_color: Color,
+        border_width: f32,
+        corners: Corners,
+        shadow_blur: f32,
+    },
+    /// Textured sprite or 9-slice panel referencing an atlas (`tex-packer` compatible).
+    Sprite {
+        bounds: Rect,
+        texture: TextureId,
+        uv: UvRect,
+        tint: Color,
+        nine_slice: Option<NineSliceInsets>,
+    },
+    /// Contiguous range into [`DrawList::glyphs`], batched in the shared glyph atlas pass.
+    GlyphRun {
+        glyph_start: u32,
+        glyph_count: u32,
+        color: Color,
+    },
+    /// Zero-copy external `wgpu::TextureView` slot (live 3D viewport or offscreen vector layer).
+    ExternalTexture {
+        bounds: Rect,
+        texture: TextureId,
+        uv: UvRect,
+        tint: Color,
+    },
+    /// Custom WGSL UI shader instance with compact inline uniform bytes.
+    CustomMaterial {
+        bounds: Rect,
+        material: MaterialId,
+        uniform_bytes: [u8; 64],
+        uniform_len: u8,
+    },
+    /// Push an explicit clip rectangle (updates shader `clip_rect` without unnecessary scissor splits).
+    PushClip(Rect),
+    /// Pop the most recent clip rectangle.
+    PopClip,
+    /// Push a column-major 4x4 local transform.
+    PushTransform([[f32; 4]; 4]),
+    /// Pop the most recent transform.
+    PopTransform,
+}
+
+/// Flat, reusable frame draw list. Calling [`DrawList::clear`] preserves heap capacity
+/// so steady-state frames incur zero heap allocations.
+#[derive(Debug, Default, Clone)]
+pub struct DrawList {
+    pub commands: Vec<DrawCmd>,
+    pub glyphs: Vec<PositionedGlyph>,
+}
+
+impl DrawList {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(commands: usize, glyphs: usize) -> Self {
+        Self {
+            commands: Vec::with_capacity(commands),
+            glyphs: Vec::with_capacity(glyphs),
+        }
+    }
+
+    /// Clears recorded frame data while retaining allocated capacities for zero-alloc reuse.
+    pub fn clear(&mut self) {
+        self.commands.clear();
+        self.glyphs.clear();
+    }
+
+    #[inline]
+    pub fn push(&mut self, cmd: DrawCmd) {
+        self.commands.push(cmd);
+    }
+
+    pub fn push_glyph_run(&mut self, glyphs: &[PositionedGlyph], color: Color) {
+        let start = self.glyphs.len() as u32;
+        self.glyphs.extend_from_slice(glyphs);
+        self.commands.push(DrawCmd::GlyphRun {
+            glyph_start: start,
+            glyph_count: glyphs.len() as u32,
+            color,
+        });
+    }
+
+    /// Returns whether `PushClip`/`PopClip` and `PushTransform`/`PopTransform` pairs are balanced.
+    pub fn is_balanced(&self) -> bool {
+        let mut clip_depth = 0isize;
+        let mut transform_depth = 0isize;
+        for cmd in &self.commands {
+            match cmd {
+                DrawCmd::PushClip(_) => clip_depth += 1,
+                DrawCmd::PopClip => {
+                    clip_depth -= 1;
+                    if clip_depth < 0 {
+                        return false;
+                    }
+                }
+                DrawCmd::PushTransform(_) => transform_depth += 1,
+                DrawCmd::PopTransform => {
+                    transform_depth -= 1;
+                    if transform_depth < 0 {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        clip_depth == 0 && transform_depth == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::GlyphKey;
+
+    #[test]
+    fn draw_list_clear_preserves_capacity() {
+        let mut list = DrawList::with_capacity(16, 32);
+        list.push(DrawCmd::PushClip(Rect::new(0.0, 0.0, 100.0, 50.0)));
+        list.push(DrawCmd::SdfQuad {
+            bounds: Rect::new(4.0, 4.0, 92.0, 42.0),
+            fill: Color::WHITE,
+            border_color: Color::BLACK,
+            border_width: 1.0,
+            corners: Corners::all(4.0),
+            shadow_blur: 0.0,
+        });
+        list.push_glyph_run(
+            &[PositionedGlyph {
+                key: GlyphKey {
+                    font_id: 1,
+                    glyph_id: 42,
+                    size_px_q4: 256,
+                },
+                x: 8.0,
+                y: 12.0,
+            }],
+            Color::BLACK,
+        );
+        list.push(DrawCmd::PopClip);
+
+        assert!(list.is_balanced());
+        let cmd_cap = list.commands.capacity();
+        let glyph_cap = list.glyphs.capacity();
+
+        list.clear();
+        assert!(list.commands.is_empty());
+        assert!(list.glyphs.is_empty());
+        assert_eq!(list.commands.capacity(), cmd_cap);
+        assert_eq!(list.glyphs.capacity(), glyph_cap);
+    }
+
+    #[test]
+    fn unbalanced_clip_is_detected() {
+        let mut list = DrawList::new();
+        list.push(DrawCmd::PopClip);
+        assert!(!list.is_balanced());
+    }
+}

@@ -1,0 +1,11 @@
+//! Orthogonal widget primitives, pooled virtual lists, and reflection-driven Inspector generation.
+//!
+//! `fret-widgets` stays capped at 12 canonical primitives (`ADR-0006`); visual theming and
+//! composite widgets live in external `.fret` templates and stylesheets.
+
+pub mod inspector;
+pub mod primitives;
+pub mod virtual_list;
+
+pub use inspector::{BuiltInspector, build_inspector};
+pub use primitives::WidgetKind;

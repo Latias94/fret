@@ -1,0 +1,21 @@
+[package]
+name = "fret-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Optional standalone multi-window winit host, AccessKit bridge, hot-reload watcher, and dockspace integration for Fret."
+
+[lints]
+workspace = true
+
+[dependencies]
+accesskit = { workspace = true }
+fret-core = { workspace = true }
+fret-data = { workspace = true }
+fret-render = { workspace = true }
+fret-wgpu = { workspace = true }
+thiserror = { workspace = true }
+winit = { workspace = true }
