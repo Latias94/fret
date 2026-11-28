@@ -39,7 +39,16 @@ fn blurred_rounded_rect(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, sigma: 
     let peak = (max(adjusted.x, adjusted.y) - 0.5 * radius) / (2.0 * s);
     let q = abs(p) - 0.5 * adjusted + r1;
     let positive = max(q, vec2<f32>(0.0));
-    let outer = pow(pow(positive.x, exponent) + pow(positive.y, exponent), 1.0 / exponent);
+    let major = max(positive.x, positive.y);
+    let minor = min(positive.x, positive.y);
+    var outer = major;
+    if minor > 0.0 {
+        let ratio = minor / major;
+        if ratio > 0.0 {
+            // Normalize the corner distance so both power bases stay positive.
+            outer = major * pow(1.0 + pow(ratio, exponent), 1.0 / exponent);
+        }
+    }
     let distance = outer + min(max(q.x, q.y), 0.0) - r1;
     return clamp(0.5 * erf7(peak) * (erf7((min_edge + distance) / s) - erf7(distance / s)), 0.0, 1.0);
 }

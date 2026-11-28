@@ -17,6 +17,7 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
         return texel * color.a;
     }
     let coverage = clamp(texel.r + globals.gamma.contrast * texel.r * (1.0 - texel.r), 0.0, 1.0);
+    if coverage == 0.0 { return vec4<f32>(0.0); }
     let alpha = color.a * pow(coverage, 1.0 / max(globals.gamma.gamma, 0.00001));
     return vec4<f32>(color.rgb * alpha, alpha);
 }
