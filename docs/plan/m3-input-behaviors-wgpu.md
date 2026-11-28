@@ -4,15 +4,20 @@
 - **Owning ADRs**: [ADR-0003](../adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
 - **Target Files**:
   - `crates/fret-render/src/{types.rs,draw_list.rs}`
-  - `crates/fret-core/src/{input.rs,behaviors.rs,observe.rs,tree.rs,paint.rs}`
+  - `crates/fret-core/src/{input.rs,behaviors.rs,observe.rs,tree.rs,paint.rs,text.rs}`
   - `crates/fret-data/src/{macros.rs,patch.rs}`
-  - `crates/fret-wgpu/src/{renderer.rs,batch.rs,atlas.rs}`
+  - `crates/fret-wgpu/src/{renderer.rs,batch.rs,atlas.rs,shaders/sdf_quad.wgsl}`
   - `crates/fret-host/src/hot_reload.rs`
   - `examples/hud.fret`
 
 ---
 
 ## Deliverables
+
+### 0. M2-Fix Tail Polish (~30 LOC across existing M3 target files)
+- **Smooth partial-opacity SDF shadows & `CustomMaterial` opacity**: Pass effective subtree `opacity` on `DrawCmd::SdfQuad` and `DrawCmd::CustomMaterial` into the already-unused `QuadInstance.params[4]` padding (`[shadow_blur, flags, opacity, 0.0]` and `[uniform_len, opacity, 0.0, 0.0]` — zero ABI growth, zero extra WGSL files), multiply shadow alpha by `opacity` in `sdf_quad.wgsl`, and guard `style.shadow_blur.is_finite() && style.shadow_blur != 0.0` in `paint.rs`.
+- **Avoid dead 0-dependency bindings for constant `for`/`use` props (`crates/fret-data/src/patch.rs:750-757`)**: Whenever `expr.constant()` is `Some(value)`, return `PropertyValue::Literal(...)` directly instead of registering dead `DataStore` bindings on every `for` row.
+- **Lexical isolation & minor guards**: Set `child.outer = None` on `use` template expansion (keeping `child.slots` intact), score pseudo specificity via `states.bits().count_ones()` (`patch.rs`), and sanitize `ResolvedTextStyle.font_size` via `effective_font_size` inside `TextShaper::prepare` / `TextLayoutCache::glyphs` (`text.rs`).
 
 ### 1. Unified Input Routing, 3D Depth Hit, `Keymap` & `UiCue` (`fret-core::{input, tree}`)
 - Complete `InputEvent` (`PointerId::{Mouse, Touch, Pen, Ray}`, `PointerButton`, `PointerMove` with `delta`, `Modifiers`, `KeyDown`/`KeyUp`, `ImePreedit`/`TextCommit`, `PointerCancel`, `WindowFocus`, `Navigate`) and `InputResponse { consumed, target, viewport_hit, cursor, pointer_lock }`.
