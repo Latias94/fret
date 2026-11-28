@@ -14,9 +14,13 @@ workspace = true
 [dependencies]
 bitflags = { workspace = true }
 fret-render = { workspace = true }
+parley = { workspace = true }
 rustc-hash = { workspace = true }
 slotmap = { workspace = true }
 smallvec = { workspace = true }
 smol_str = { workspace = true }
 taffy = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+font-test-data = "0.10"

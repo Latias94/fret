@@ -22,6 +22,7 @@ accesskit = "0.25"
 bitflags = "2"
 bytemuck = { version = "1", features = ["derive"] }
 kdl = "6"
+parley = { version = "0.13", default-features = false, features = ["std"] }
 rustc-hash = "2"
 slotmap = "1"
 smallvec = "1"
