@@ -26,13 +26,15 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     },
 }
 
+PROC_MACRO_DEPS = {"syn", "quote", "proc-macro2"}
+
 FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
-    "fret-render": {"wgpu", "winit", "accesskit", "taffy", "parley", "kdl"},
-    "fret-core": {"wgpu", "winit", "accesskit", "kdl"},
-    "fret-data": {"wgpu", "winit", "accesskit"},
-    "fret-wgpu": {"winit", "accesskit", "taffy", "parley", "kdl"},
-    "fret-widgets": {"wgpu", "winit", "accesskit"},
-    "fret-host": set(),
+    "fret-render": {"wgpu", "winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
+    "fret-core": {"wgpu", "winit", "accesskit", "kdl"} | PROC_MACRO_DEPS,
+    "fret-data": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
+    "fret-wgpu": {"winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
+    "fret-widgets": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
+    "fret-host": set(PROC_MACRO_DEPS),
 }
 
 LOC_BUDGETS: dict[str, int] = {

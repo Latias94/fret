@@ -97,27 +97,28 @@ Prompt template:
 ---
 
 ### `M3`: Unified Input/Keymaps/Behaviors, Multi-Window/MSAA `fret-wgpu` Upgrade, Custom WGSL Materials & Live Gamepad HUD
-- **Owning ADRs**: [ADR-0003](./adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0004](./adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0006](./adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0007](./adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0008](./adr/0008-theming-i18n-assets-and-sandbox.md)
-- **Target Files**: `crates/fret-render/src/types.rs`, `crates/fret-core/src/{behaviors.rs,input.rs,tree.rs,paint.rs}`, `crates/fret-wgpu/src/{renderer.rs,batch.rs,atlas.rs}`, `crates/fret-host/src/hot_reload.rs`, `examples/hud.fret`
+- **Owning ADRs**: [ADR-0003](./adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0004](./adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0006](./adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0007](./adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0008](./adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](./adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
+- **Target Files**: `crates/fret-render/src/{types.rs,draw_list.rs}`, `crates/fret-core/src/{behaviors.rs,input.rs,observe.rs,tree.rs,paint.rs}`, `crates/fret-data/src/{macros.rs,patch.rs}`, `crates/fret-wgpu/src/{renderer.rs,batch.rs,atlas.rs}`, `crates/fret-host/src/hot_reload.rs`, `examples/hud.fret`
 - **Deliverables**:
-  1. **Unified Input Routing, `Keymap` & `UiCue` (`fret-core::{input, tree}`)**:
-     - Complete `InputEvent` (`PointerId::{Mouse, Touch, Pen, Ray}`, `PointerMove` with `delta`, `Modifiers`, `KeyDown`/`KeyUp`, `Ime`, `PointerCancel`, `WindowFocus`, `Navigate`) and `InputResponse { consumed, target, viewport_hit, cursor, pointer_lock }`.
+  1. **Unified Input Routing, 3D Depth Hit, `Keymap` & `UiCue` (`fret-core::{input, tree}`)**:
+     - Complete `InputEvent` (`PointerId::{Mouse, Touch, Pen, Ray}`, `PointerMove` with `delta`, `Modifiers`, `KeyDown`/`KeyUp`, `Ime`, `PointerCancel`, `WindowFocus`, `Navigate`), `InputResponse { consumed, target, viewport_hit, cursor, pointer_lock }`, and upgrade `ray_plane_to_ui_point` to return `Option<WorldUiHit { x, y, distance, front_facing }>`.
      - Reverse-paint-order & `LayerStack` hit-testing with capture-before-release non-leakage, `SmallVec<[PointerCapture; 4]>`, `ActiveInputDevice` (4px deadzone mirrored to `"ui.input.device"`), pure-data context-scoped `Keymap`, and separate `UiTree::drain_cues()` (`UiCue` audio/haptic queue).
      - Sparse `Transform2d` + cached `world_inv_affine` emitted via `DrawCmd::PushTransform` (`DirtyFlags::PAINT | HIT` only).
-  2. **Composable Pure-Rust Behavior Engines (`fret-core::behaviors`)**:
+  2. **Composable Behaviors, Lightweight `observe` Spine & External Widget/Macro Seams (`fret-core`, `fret-data`)**:
      - `RovingFocus` + `FocusScope` (modal trap) + `FocusRecovery` + scoped `SpatialNav` (explicit `NavNeighbors` + ScrollView-first geometric projection).
      - `SelectionModel` (single, multi, Shift-range over external `RowKey`s).
      - `LayerStack` (persistent toasts, popovers, menus, modals with light-dismissal, `block_shortcuts`, modal shielding) + `compute_placement` (flip/shift anchor positioning).
      - Pure-data `Curve` (`Linear | CubicBezier | Spring | Steps`), analytic `SpringSolver`, `TransitionTrack`, `keyframes` runner, and `reduced_motion` enforcement.
-     - `KeepLifecycle` (`Keep | Release | Destroy`) and opt-in `UiObserver` + `UiSnapshot` hook (~200 LOC).
-  3. **Production `fret-wgpu` Upgrade & Batchable Custom WGSL Materials (`fret-wgpu`)**:
+     - `KeepLifecycle` (`Keep | Release | Destroy`) and `fret-core::observe` (~220 LOC: `InvalidationCause`, `CoreFrameStats` with `semantics_fingerprint`/`draw_list_fingerprint`, opt-in `UiObserver`, `UiSnapshot`).
+     - Zero-dep `macro_rules!` helpers (`fret_paths!`, `fret_actions!`, `fret_schema!`) and `MountedBlueprint::take_delta() -> MountDelta` + `CustomTagSpec` in `fret-data`.
+  3. **Production `fret-wgpu` Upgrade, Batchable/Vertex-Pulled Custom Materials & `BatchBreakReason` (`fret-wgpu`)**:
      - Split device-shared `WgpuUiRenderer` (`FxHashMap<PassTargetKey, PipelineSet>` supporting MSAA `sample_count`, mixed `Bgra8UnormSrgb`/`Rgba8Unorm`/`Rgba16Float` HDR, shared `GlyphAtlas`) from per-surface `UiPassState`.
-     - Upgrade color emoji atlas pages to `Rgba8UnormSrgb`, add `Globals::{target_encoding, hdr_white_scale}`, fix affine `PushTransform` clipping & quantized transform-scale glyph crispness.
+     - Upgrade color emoji atlas pages to `Rgba8UnormSrgb`, add `Globals::{target_encoding, hdr_white_scale}`, fix affine `PushTransform` clipping & quantized transform-scale glyph crispness, and add `FrameStats::batch_breaks: [u32; 6]` + `external_texture_count()`.
      - Replace global `premultiplied_alpha` with per-texture `ExternalTextureDesc { view, transfer, alpha, filter, owner }` + `update_external_texture` + `on_submitted_work_done` lease retention.
-     - Implement `MaterialDesc { shader_clipped, batchable, extra_layout }` (unblocking 1-draw-call batching for thousands of custom-material Bezier wires/bars + optional `@group(2)` bind group), demonstrated with a glowing/radial-cooldown custom WGSL shader.
+     - Implement string-interned `register_material("@pkg/name", MaterialDesc { shader_clipped, batchable, extra_layout })` + POD `DrawCmd::CustomMaterial::vertex_count: u32` (default `4` for instanced batching; `!= 4` for single-draw vertex-pulled UI particles or Spine2D meshes with arbitrary caller `BlendState` & `@group(2)`), demonstrated with a glowing/radial-cooldown custom WGSL shader.
   4. **`tex-packer` Atlas Loader + `notify` Live Watcher**: Parse `tex-packer` JSON into `ResourceMap` (`UvRect` + `NineSliceInsets`); `fret-host::hot_reload` implements `FsAssetProvider` watching `.fret` (and transitive `import`s), atlases, fonts, and `.wgsl` on disk.
 - **References**: `repo-ref/vercel-ui/packages/core/src/foundation/`, `repo-ref/RmlUi/Source/Core/`, `repo-ref/bevy/crates/{bevy_picking,bevy_input_focus}`, `repo-ref/zed/crates/gpui/src/keymap.rs`, `repo-ref/nara/docs/architecture/adr/ADR-003-shared-gpu-rendering-and-color.md`.
-- **Acceptance Gate**: Deterministic unit suite for input/capture/Keymap/UiCue/behaviors + GPU tests verifying shared 1-atlas multi-surface rendering, 4x MSAA pass compatibility, `ExternalTextureDesc` mixed alpha/lease retention, batchable `CustomMaterial` (100 instances = 1 draw call), and live demo editing `examples/hud.fret` / `.wgsl` on disk with **< 16 ms** reload and mouse-free Gamepad navigation.
+- **Acceptance Gate**: Deterministic unit suite for input/capture/Keymap/UiCue/behaviors/`observe`/`MountDelta`/`fret_paths!` + GPU tests verifying shared 1-atlas multi-surface rendering, 4x MSAA pass compatibility, `ExternalTextureDesc` mixed alpha/lease retention, batchable & vertex-pulled `CustomMaterial` (100 instances = 1 draw call; additive particle vertex pull in 1 draw call), `batch_breaks` attribution, and live demo editing `examples/hud.fret` / `.wgsl` on disk with **< 16 ms** reload and mouse-free Gamepad navigation.
 
 ---
 
@@ -133,7 +134,7 @@ Prompt template:
   2. **Host-Neutral Transfer Drag-and-Drop (`fret-core::input`)**:
      - `DragKindId`, `DragPayload { kind, handle, text }`, `DropZone::{Inside, Before, After}`, sparse `drag_sources`/`drop_targets`, top-layer `PointerEvents::None` drag preview, `UiAction::DragDrop`, and `take_drag_session` / `resume_drag_session` for M5 cross-window handoff.
   3. **All 12 Canonical Primitives (`fret-widgets::primitives`)**: Complete interaction + state wiring for `Box`, `Text`, `Sprite` (9-slice), `Button`, `TextInput`, `ScrollView`, `DragNumber` (Unity-style pointer-locked drag-scrubbing numeric control), `Toggle`, `Dropdown`, `TreeView`, `Tabs`, and `Viewport` (with explicit `uv` + letterbox/content sub-rect input mapping).
-  4. **100k+ Pooled `VirtualList` (`fret-widgets::virtual_list`)**: Integrates `virtualizer` (or Fenwick prefix sums for variable heights) maintaining a fixed `visible + 2*overscan` pool of retained `NodeId` rows, with selection/fold state stored externally in `SelectionModel`.
+  4. **Composable 100k+ Virtualization (`fret-widgets::virtual_list`)**: Expose pure-math `VirtualAxis` (`SizeModel::Uniform` `O(1)` + `SizeModel::Variable(FenwickTree<f64>)` `O(log N)`, `lanes`, `sticky_headers`, `pinned_indices`, `ScrollAnchor::End` + same-frame resize/prepend `scroll_delta` compensation) + keyed `NodePool<K>` maintaining a fixed `visible + 2*overscan*lanes + pinned` pool of retained `NodeId` rows, with selection/fold state stored externally in `SelectionModel` (ready for downstream 2D grids & multi-column TreeTables).
   5. **Full `UiReflect` Inspector (`fret-widgets::inspector`)**: Collapsible categories + typed editors (`Bool` → `Toggle`, `Int`/`Float`/`Vec3` → `DragNumber`, `Enum` → `Dropdown`, `String` → `TextInput`, `Color` → swatch/fields), emitting `UiAction::SetPath` with `EditPhase::{Begin, Live, Commit, Cancel}` for single-step Undo/Redo coalescing.
 - **Prohibitions**: Strictly ≤ 12 primitives; zero hardcoded shadcn/Material 3 styles.
 - **Acceptance Gate**: Unit tests for CJK IME preedit/commit/cancel, emoji/grapheme cursor motion, typed `DragSession` reparenting & cancel, 100k-row `VirtualList` constant pool count, `DragNumber` `Begin..Live..Commit` Undo coalescing, and `UiReflect` round-trip edits.

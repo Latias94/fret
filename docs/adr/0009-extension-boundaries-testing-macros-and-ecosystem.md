@@ -1,0 +1,65 @@
+# ADR-0009: Extension Boundaries, Observability Spine, Macros & Ecosystem Governance
+
+- **Status**: Accepted
+- **Date**: 2026-11-28
+- **References**: `repo-ref/fret-v0/`, `repo-ref/flutter/packages/flutter_test/`, `repo-ref/zed/crates/gpui/src/test.rs`, `repo-ref/RmlUi/`, `repo-ref/godot/scene/`, `repo-ref/bevy/crates/{bevy_ui,bevy_picking}`, `repo-ref/virtual/`, `repo-ref/nara/`, `repo-ref/dioxus/`, `repo-ref/slint/`, `repo-ref/egui/`, `repo-ref/gpui-component/`, `repo-ref/tailwindcss/`
+
+## Context
+
+Heavy-UI games and professional 3D engine editors demand extensible VFX (UI particles, Spine2D/Live2D, custom WGSL blend modes), RenderTextures and multiple 3D/XR coordinate spaces, rich virtualized data views (2D grids, TreeTables, sticky headers, reverse chat logs), third-party widgets, crystal-clear game-engine click arbitration, Flutter-grade automated testing, ergonomic Rust macros, and a healthy external ecosystem — without inflating Fret's 6 core crates or repeating monolithic diagnostics/component bloat.
+
+## Decision
+
+### 1. Visual & Spatial Extension Boundaries (Particles, Spine2D, RenderTexture, Multi-Space)
+- **Single-Pass Z-Interleaved VFX & Vertex-Pulled Meshes (`CustomMaterial`)**:
+  - `DrawCmd::CustomMaterial` adds one POD field: `vertex_count: u32` (default `4`).
+  - Callers supply `wgpu::RenderPipeline` per `PassTargetKey` with any `wgpu::BlendState` (**Additive**, **Multiply**, **Screen**, **Subtractive**) + optional `@group(2)` storage buffer/atlas via `MaterialDesc`.
+  - When `vertex_count == 4` and `batchable == true`, `BoundsTree` batches identical `MaterialId`s into 1 draw call (thousands of Bezier wires, radial cooldowns, chart bars).
+  - When `vertex_count != 4` (e.g., `6 * active_particles` or `spine_vertex_count`), `fret-wgpu` invokes `pass.draw(0..vertex_count, batch.start..batch.start + 1)` — letting caller vertex shaders pull GPU-simulated particles or Spine2D vertices from `@group(2)` while inheriting Fret's `@group(0)` transform and `@group(1)` `clip_rect` in exact UI Z-order (2D and `WorldSpace3D`).
+- **Bidirectional RenderTexture & Pre-Pass Extensions (`ExternalTexture` + `UiSurface::Offscreen`)**:
+  - **Engine/Third-Party → UI**: 3D character/weapon previews, multi-pass Bloom/blur/refraction, complex multi-slot Spine2D/Live2D/Rive, video frames, and `vello_gpu` vector layers render on `&mut CommandEncoder` before the UI pass and inject zero-copy via `update_external_texture(id, ExternalTextureDesc)`.
+  - **UI → Engine/Curved 3D Meshes**: `UiSurface::Offscreen` renders any `UiTree` onto a caller RenderTexture (mapped onto curved cockpit glass, CRT screens, or holographic materials); callers raycast their 3D mesh UV `(u, v) -> (u * width, v * height)` and feed standard `InputEvent` (`PointerId::Ray`) into Fret.
+- **All Spatial Modes Covered by 3 `UiSurface` Primitives** (zero enum bloat):
+  - `ScreenOverlay` (HUD & screen-anchored world markers/nameplates);
+  - `WorldSpace3D` (static/moving diegetic panels, camera-relative 2.5D tilted HUDs, caller-computed cylindrical/spherical Billboards, and multi-eye VR/XR stereo or split-screen via 1 `prepare` + multiple `render(pass, view_proj)` calls);
+  - `Offscreen` (arbitrary RenderTexture & curved 3D mesh projections).
+- **Explicit Prohibitions**: No `DrawCmd::CustomMesh` vertex-buffer cache and no closures inside `DrawList`.
+
+### 2. Composable Virtualization & Third-Party Widget Protocol
+- **Composable Virtualization Core (`fret-widgets::virtual_list`)**:
+  - Factor virtualization into pure-math `VirtualAxis` (`SizeModel::Uniform` `O(1)` + `SizeModel::Variable(FenwickTree<f64>)` `O(log N)` point-resize/prefix/lookup, `lanes`, `sticky_headers` push-off planner, `pinned_indices`, `ScrollAnchor::End` + same-frame resize/prepend `scroll_delta` compensation) + keyed `NodePool<K>` (preserving surviving `NodeId`s across scrolls).
+  - Unifies 100k `VirtualList`, 2D Virtual Grids (inventory/asset thumbnails), Multi-Column `TreeTable`s, Sticky Section Headers, and Reverse-Anchor Chat/Log Consoles without duplicating pooling logic.
+- **Third-Party Widget Extension Protocol (Zero `WidgetKind` Bloat)**:
+  - `MountedBlueprint` exposes `take_delta() -> MountDelta { spawned, props_changed, removed }`, `tag(id)`, `active_prop(id, prop)`, and optional `CustomTagSpec` validation (~60 LOC in `fret-data::patch`).
+  - **Hot-Reload & Virtualization State Rule**: External kits store durable state in `DataStore` (`PathOrigin::Local` + `MountId`) or `RowKey`-keyed models, and transient non-pooled state in external `SecondaryMap<NodeId, MyState>` (automatically preserved across 0ms `.fret` hot-reloads on stable `id`/`key`), honoring `KeepLifecycle`.
+
+### 3. Fret vs Game-Engine Click & Input Responsibility Contract
+- Upgrade `ray_plane_to_ui_point` to return `Option<WorldUiHit { x, y, distance, front_facing }>` so `WorldSpace3D` panels compete accurately by depth `t` against 3D scene walls and meshes.
+- **Canonical 4-Stage Engine Loop**: (1) `Route Input` (`LockOwner` → `EngineCapture` → `wants_keyboard()` / IME gate → Fret 2D HUD → 3D Gizmos → depth-sorted `min(t_world_ui, t_3d_mesh)`) → (2) `Drain` (`drain_actions()` into ECS events + `UndoCoalescer`; `drain_cues()` into audio/haptics) → (3) `Gameplay/ECS Step` → (4) `Sync & Render`.
+- **Conflict Guardrails**:
+  - Single engine-owned `LockOwner` (`None | EngineFpsLook | EngineCameraOrbit | FretWidget`) arbitrates OS pointer lock.
+  - Entering `wants_keyboard()` flushes held gameplay keys and still forwards raw `KeyUp` to the engine so movement keys never stick.
+  - Active `EngineCapture` (gizmo drag / camera orbit / held fire) sends one `InputEvent::PointerCancel` to Fret and owns the pointer until release; RMB on a 3D viewport uses a 4px motion deadzone to disambiguate orbit vs Fret context menu.
+
+### 4. Lightweight Observability Spine (~270 LOC Core) & External Flutter-Grade `fret-test`
+- **Core Hooks Only (Zero Telemetry Mega-Crate, Zero Release Overhead)**:
+  - `fret-core::observe` (~220 LOC): `InvalidationCause`, flat `Copy` `CoreFrameStats` (structural counters + `semantics_fingerprint` & `draw_list_fingerprint` stale-paint detector; zero `Instant::now()`), per-tree opt-in `UiObserver`, and `UiTree::snapshot(SnapshotMode)`.
+  - `fret-wgpu` (~50 LOC): `FrameStats::batch_breaks: [u32; 6]` (`PipelineKind | TextureOrAtlasPage | OverlapOrder | TransformChange | Barrier | HardwareScissor`), atlas/upload byte counters, optional `prepare_with_trace`, and `external_texture_count()`.
+- **External `[dev-dependencies]` `fret-test` Crate**:
+  - Deterministic virtual clock (`pump(dt)`, `pump_until_settled()`), composable semantic/key `Finder`, Flutter-style `warn_if_missed` hit-test verified clicks/drags, multi-device drivers (IME, gamepad, 3D ray, hot-reload), optional `ddmin` repro shrinker, and a **4-level assertion pyramid**: (L1) semantics/a11y/stale-paint invariants, (L2) actions/Undo/cue isolation, (L3) deterministic CI counter/allocation/batch-break budgets, (L4) headless `wgpu` offscreen golden PNG diffing.
+
+### 5. Macro Strategy & Ecosystem Governance
+- **Macros**:
+  - **Include** zero-dep `macro_rules!` (`fret_paths!`, `fret_actions!`, `fret_schema!`, ~150 LOC) in `fret-data`.
+  - **Forbid** `rsx!`/inline UI-tree proc-macros and forbid direct `syn`/`quote`/`proc-macro2` dependencies in all 6 core crates (mechanically enforced in `tools/check_boundaries.py`).
+  - **External opt-in crates**: `fret-derive` (`#[derive(UiReflect)]`) and manifest-only `fret-bindgen` (emits only `PathKey<T>`/`ActionId` handles from `UiBlueprint::extract_manifest()`, never UI trees — preserving 0ms hot-reload).
+- **Canonical 36-Token Semantic Contract** (in `PathOrigin::Token`):
+  - `surface.{base, raised, elevated, overlay, input}`, `text.{primary, secondary, muted, disabled, on-accent}`, `accent.{primary, hover, active, subtle}`, `border.{subtle, default, strong, focus}`, `status.{info, success, warning, danger}`, `space.{xs, sm, md, lg, xl}`, `radius.{sm, md, lg, pill}`, `font.{ui, mono, size-sm, size-md, size-lg}`.
+- **Package Namespacing**: `@<pkg>/<rel-path>` `AssetUri`s (preserving `:` rejection), `<pkg>.<action>` action names, and string-interned `WgpuUiRenderer::register_material("@pkg/name", desc) -> MaterialId`.
+- **Pragmatic Versioning Policy**:
+  - Follow mature Rust UI monorepo practice (`egui`, `iced`, `slint`, `bevy`): keep **lockstep workspace versioning throughout `0.x`** (`0.2`, `0.3`, ...) for frictionless user adoption and single-matrix testing.
+  - Because `tools/check_boundaries.py` already isolates `wgpu` inside `fret-wgpu` and `winit`/`accesskit` inside `fret-host`, downstream kits remain `wgpu`-free today, and decoupling `fret-wgpu`/`fret-host` semver from a `1.0` core anchor (`fret-render`/`fret-core`/`fret-data`) remains a clean, zero-rewrite option at `1.0`.
+
+## Consequences
+
+- Heavy game VFX (10k UI particles, Spine2D, RenderTextures, curved/VR spaces), complex virtualized tables/grids, third-party kits, and Flutter-grade CI testing all plug cleanly into Fret without adding core crates, breaking LOC/WGSL caps, or reviving diagnostic bloat.
