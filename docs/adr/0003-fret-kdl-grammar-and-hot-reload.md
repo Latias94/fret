@@ -2,7 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-11-28
-- **References**: `repo-ref/json-render/packages/core/src/`, `repo-ref/nsh/crates/nsh-core/src/element/flow.rs`
+- **References**: `repo-ref/RmlUi/`, `repo-ref/bevy_cobweb_ui/`, `repo-ref/json-render/packages/core/src/`, `repo-ref/nsh/crates/nsh-core/src/element/flow.rs`
 
 ## Context
 
@@ -10,30 +10,41 @@ Rust UI iteration is often bottlenecked by compile/link cycles, while runtime bi
 
 ## Decision
 
-### 1. Declarative `.fret` Assets Based on KDL v2 (`kdl` crate)
-- Use the `kdl` (v6 / KDL v2) parser directly — zero custom lexer/parser maintenance, with exact source spans for reload diagnostics.
-- Top-level declarations:
-  - `style "<selector>" { <prop> <val> ... }` (class `.foo`, pseudo-state `.foo:hover` / `:active` / `:focus` / `:disabled`, transitions `transition "width" 180ms ease-out`, custom material `material "id"`).
-  - `state "<path>" <initial_value>` (declares `PathOrigin::Local` defaults).
-  - `computed "<path>" "<expr>"` (declares static-DAG derived `PathId`).
-  - `template "<Name>" { ... }` (reusable subtree with optional `slot "<name>"` insertion points).
-- Structural flow directives inside templates:
+### 1. Declarative `.fret` Assets Based on KDL v2 (`kdl = "6"`)
+- Use the `kdl` v6 (KDL 2.0.0 specification) parser directly — zero custom lexer/parser maintenance, preserving exact `SourceSpan { file_id, start, len }` on blueprint nodes and style rules for reload diagnostics, Visual Inspector provenance, and LLM self-repair.
+- **Strict KDL v2 Lexical Rules** (all entries and `entry.ty()` type annotations are parsed, never truncated to `.first()`):
+  - Bare `$token` and `$ns::token` are legal KDL v2 bare identifiers used for design-token references.
+  - Hex colors MUST be quoted (`"#18181b"`, `"#fbbf24cc"`).
+  - Bare numbers (`16`, `1.5`) denote logical `px` or unitless scalars.
+  - Units and durations MUST use **quoted unit strings** (`"50%"`, `"100vw"`, `"1.5rem"`, `"180ms"`, `"safe-top+12"`) or **KDL v2 type annotations** (`(pct)50`, `(vw)100`, `(rem)1.5`, `(ms)180`, `(t)"hud.title"`). Bare `180ms` is illegal in KDL v2 and is never used.
+- **Reserved Top-Level Declarations (8 keywords + optional contract declarations)**:
+  - `import "<uri>" [as="<alias>"]` — multi-file composition resolved through hostless `AssetProvider` ([ADR-0008](./0008-theming-i18n-assets-and-sandbox.md)), cycle-checked, tracking `CompiledBlueprint::dependencies` for transitive hot-reload.
+  - `tokens { <name> <val> ... }` — base design tokens lowered into `PathOrigin::Token`.
+  - `theme "<name>" { ... }` — composable runtime theme overlay (tokens + style overrides).
+  - `style "<selector>" { <prop> <val> ... }` — classes, pseudo-states (`:hover`, `:active`, `:focus`, `:focus-visible`, `:disabled`, `:drag-over`), `transition "bg" "180ms" ease-out`, `animation "<keyframes>" ...`, `cue-hover`/`cue-focus`/`cue-click`/`cue-disabled` (with optional `haptic="..."`), `pointer-events`, and custom `material "<uri>"`.
+  - `state "<path>" <initial_value>` — declares `PathOrigin::Local` defaults.
+  - `computed "<path>" "<expr>"` — declares static-DAG derived `PathId`.
+  - `keyframes "<name>" { at 0.0 { ... } ... }` — timeline animation definitions.
+  - `template "<Name>" { ... }` — reusable subtree with optional `slot "<name>"` insertion points.
+  - Optional `extern "<path>" <kind> [read-only=#true]` & `action "<name>"` declarations for manifest/schema validation.
+- **Structural Flow & Binding Directives Inside Templates**:
   - `if "{cond}" { ... }` — conditional subtree mounting/unmounting.
   - `for item="row" in="{items}" key="id" { ... }` — keyed list reconciled via prefix fast-path + `FxHashMap<RowKey, NodeId>` (`nsh` `flow.rs` pattern).
   - `use "<TemplateName>" prop=... { ... }` — template instantiation with slot projection.
-- **Dual authoring parity**: Rust code can construct and mutate the exact same `UiTree` SoA arena directly (e.g., reflection inspectors, debug views) without being forced into `.fret` files.
+  - Localization: `(t)"hud.title"` or `"{t('inv.items', count=player.count)}"` with optional `fallback="..."`.
+  - **Dual authoring parity**: Rust code can construct and mutate the exact same `UiTree` SoA arena directly (e.g., reflection inspectors, debug views) without being forced into `.fret` files.
 
 ### 2. 0ms Stateful In-Place Hot-Reload (`fret-data::patch`)
-When a `.fret` file changes on disk (or an external live patch arrives):
-1. Parse into a new `UiBlueprint` (on syntax error, keep the current live tree intact and report exact KDL span error).
+When a `.fret` file or any transitive `import` changes on disk (or an external live patch arrives):
+1. Parse into a new `UiBlueprint` (on syntax/validation error, keep the current live tree intact and report exact KDL `SourceSpan` errors).
 2. Reconcile the new blueprint in-place against the existing mounted `UiTree` using stable match keys: `(parent, explicit id/key)` first, falling back to `(parent, tag, sibling_ordinal)`.
-3. **Preserve `NodeId` on match**: Surviving nodes keep their `NodeId` and all SoA transient state (focus, scroll offset, text draft/caret, fold state, active transitions). `DataStore` (`Host` + `Local`) is untouched.
+3. **Preserve `NodeId` on match**: Surviving nodes keep their `NodeId` and all SoA transient state (focus, scroll offset, text draft/caret, fold state, active transitions). `DataStore` (`Host` + `Local` + `Token`) is untouched.
 4. Recompute affected `StyleRule`s and re-register changed `BindingTarget`s in `O(changed_bindings)` via the reverse index, then execute one `DataStore::flush`.
 
-### 3. Single Patch Path for Visual Inspector & Plugins / AI
-Runtime property edits (visual UI inspector) and sandboxed external UI updates (WASM plugins, game mod scripts, AI streaming UI) apply through the exact same `UiBlueprint` / `PatchOp` API without any second codepath.
+### 3. Single Patch Path for Visual Inspector & Sandboxed Plugins / AI
+Runtime property edits (Visual UI Inspector) and sandboxed external UI updates (WASM plugins, game mod scripts, AI streaming UI) apply through the exact same `PatchOp` + `BlueprintDraft` shadow validation + `patch_blueprint` reconciler ([ADR-0008](./0008-theming-i18n-assets-and-sandbox.md)) without any second codepath.
 
 ## Consequences
 
-- Layout, style, template, and WGSL material tweaks reflect in **< 16ms** without recompiling Rust.
-- No binary hot-patching or JS VM complexity is required.
+- Layout, theme, style, template, localization, and WGSL material tweaks reflect in **< 16ms** without recompiling Rust.
+- No binary hot-patching, no AOT widget-tree codegen split, and no JS VM complexity are required.

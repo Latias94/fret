@@ -1,0 +1,56 @@
+# ADR-0008: Theming, Hostless i18n, Sans-IO Assets, Motion & Sandboxed `PatchOp`
+
+- **Status**: Accepted
+- **Date**: 2026-11-28
+- **References**: `repo-ref/RmlUi/`, `repo-ref/bevy_cobweb_ui/`, `repo-ref/fluent-rs/`, `repo-ref/floem/`, `repo-ref/slint/`, `repo-ref/json-render/`, `repo-ref/vercel-ui/`
+
+## Context
+
+Games and cross-platform GPU tools require runtime theme switching (Dark/Light/High-Contrast/faction HUDs), multi-language & RTL localization, unified asset loading across dev hot-reload / `.pak` VFS / WASM `fetch`, responsive juice/motion honoring reduced-motion accessibility, and safe hosting of untrusted UI from game mods, editor plugins, or AI streaming generators — all without bloating Fret's 6 core crates with IO runtimes, `fluent-rs`, or a JS VM.
+
+## Decision
+
+### 1. Composable Runtime Theme Stack (`PathOrigin::Token`)
+- `.fret` declares base `tokens { ... }` and named `theme "<name>" { ... }` layers.
+- Active themes are an ordered stack `SmallVec<[SmolStr; 4]>` (e.g., `["dark", "high-contrast", "faction-aether"]`).
+- All resolved tokens write into `DataStore` under `PathOrigin::Token` (excluded from host Undo drains). Switching themes merges active layers in order, suppressing no-ops via `PartialEq`, dirtying only subscribed nodes (`PAINT` for colors, `LAYOUT` for lengths), and triggering active `TransitionTrack` cross-fades automatically.
+- Subtree overrides (`theme="faction-crimson"`) bind descendants to a scoped theme token prefix without cloning the tree.
+
+### 2. Zero-Dependency Hostless `Localizer` (`fret-data::i18n`)
+- `fret-data` defines a ~40-LOC `Localizer` trait with zero external i18n crate dependencies:
+  - `revision(&self) -> u64`, `locale(&self) -> &str` (BCP-47), `direction(&self) -> Direction`,
+  - `format(&self, req: &L10nRequest<'_>, out: &mut String) -> bool` (writes into a reusable scratch `String`, directly compatible with `fluent-rs` `FluentBundle::write_pattern` or a 20-LOC `FxHashMap` table).
+- `CompiledExpr::Localize` subscribes statically to `$locale.rev` (`PathId::LOCALE_REV`) + argument `PathId`s. Swapping the active `Localizer` bumps `$locale.rev` and updates `UiTree::root_direction` / `root_locale`, causing standard `DataStore::flush` to relocalize ONLY subscribed text nodes in `O(localized_nodes)`.
+
+### 3. Paint-Only Motion, Pure-Data `Curve` & `reduced_motion`
+- `UiTree` stores visual-only `NodeStyle::opacity: f32` and sparse `SecondaryMap<NodeId, Transform2d>` (`translate`, `scale`, `rotation`, `origin`), marking only `DirtyFlags::PAINT` (+ `HIT` for transforms) — zero `taffy` relayout during animations.
+- Animations use a pure-data `Curve` enum (`Linear | CubicBezier(f32, f32, f32, f32) | Spring { response, damping } | Steps(u16, bool)`) shared across state `transition`s (with per-edge duration overrides) and timeline `keyframes`.
+- Active animations live in a sparse `SecondaryMap<NodeId, SmallVec<[ActiveTrack; 2]>>`; `tick_animations(dt) -> bool` returns `false` when idle so editor windows sleep at 0% CPU.
+- When `UiTree::reduced_motion` is true (mirrored to `$env.reduced-motion`), spatial/transform transitions snap immediately (`0ms`), opacity/color transitions clamp to `<= 100ms`, and looping `keyframes` hold at `t = 0.0` unless marked `essential=#true`.
+
+### 4. Sans-IO `AssetProvider` & Canonical `AssetUri` (`fret-data`)
+- Core crates NEVER call `std::fs`, `notify`, `tokio`, or `wasm-bindgen`.
+- All `.fret` asset references use normalized forward-slash logical `AssetUri`s (rejecting `..` traversal and OS drive/backslash paths), resolved through one host-supplied trait:
+  - `AssetBytes::{Static(&'static [u8]), Shared(Arc<[u8]>)}` (zero-alloc for `include_bytes!`, zero-copy for mmap/`.pak`/WASM/`parley::fontique::Blob`).
+  - `AssetStatus::{Ready { bytes, rev }, Pending, NotFound, Error(SmolStr)}`.
+  - `trait AssetProvider { fn fetch(&mut self, uri: &str) -> AssetStatus; fn revision(&self, uri: &str) -> Option<u64>; }`.
+- One synchronous polling contract unifies:
+  1. Dev-time `fret-host::hot_reload` (`notify` updates `rev` for `.fret`, transitive `import`s, `tex-packer` JSON, `.ttf`/`.otf`, and `.wgsl`);
+  2. Release single-binary `EmbeddedAssets` (`include_bytes!`, also powering the self-hosted Visual Inspector) and engine `.pak` VFS;
+  3. WASM/WebGPU async `fetch()` (returns `Pending` until Promise resolves and bumps `rev`, then mounts cleanly on the next frame).
+
+### 5. Sandboxed Extensibility (`MountId`, `SandboxPolicy`, Shadow `BlueprintDraft` Rollback)
+- Untrusted mounts (game mods, editor plugins, LLM streaming UI) bind under a `MountId` with a mandatory namespace prefix (`mod.<id>.*` / `ai.<id>.*`), enforced `SandboxLimits` (`max_nodes`, `max_depth`, `max_for_items`, `max_bindings`, `max_computed`, `max_expr_ops`, `max_string_bytes`, `max_patch_ops_per_batch`), and `SandboxPolicy`:
+  - `allowed_tags` bitmask (denies `Viewport` and `Custom { material }` by default);
+  - Explicit `readable_host_paths` / `writable_host_paths` allowlists (writes empty by default; `PathPrivacy::Secret` redacted and unreadable);
+  - Explicit `allowed_actions` set with optional confirmation gate metadata.
+- Streaming `PatchOp` batches (`UpsertNode`, `UpdateProps`, `RemoveNode`, `UpsertStyle`, `SetLocalState`, `SetComputed`) apply first onto a lightweight per-mount `BlueprintDraft` shadow AST and run `validate_draft(&draft, &policy)`. On failure, the draft rolls back atomically with zero `UiTree` mutation/cloning and returns structured `Vec<ValidationIssue>` (usable for LLM self-repair or mod error logs). On success, changes commit through the single `patch_blueprint` reconciler.
+
+### 6. Unified Observability Spine (`SemanticsNode` + `UiSnapshot` + `UiObserver`)
+- `UiTree` carries an opt-in `observer: Option<Box<dyn UiObserver>>` (zero overhead when `None`, safe under parallel tests) and `UiTree::snapshot(mode) -> UiSnapshot` (automatically redacting `SECRET` and filtering `DEBUG_OVERLAY` / `AGENT_HIDDEN`).
+- One spine powers three consumers with zero duplication: `fret-host::a11y` (AccessKit), self-hosted Visual UI Inspector (`DEBUG_OVERLAY` + 4 `SdfQuad` box-model overlay + `PatchOp` edits), and headless semantic test / AI agent drivers.
+
+## Consequences
+
+- Keeps `fret-core` and `fret-data` 100% hostless, synchronous, WASM-clean, and within LOC budgets while delivering production theming, i18n/RTL, cross-platform VFS loading, and safe mod/plugin/AI UI sandboxing.
+- Downstream ecosystem crates (`fret-bindgen`, `fret-derive`, `fret-fluent`, `fret-nodes`, `fret-curves`, `fret-mcp`) plug cleanly into these seams without expanding the 6 core crates.

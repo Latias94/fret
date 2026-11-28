@@ -1,25 +1,33 @@
-# ADR-0005: Incremental `taffy` Layout, Native `parley`, IME & A11y
+# ADR-0005: Incremental `taffy` Layout, Native `parley`, Responsive RTL, IME & A11y
 
 - **Status**: Accepted
 - **Date**: 2026-11-28
-- **References**: `repo-ref/parley/`, `repo-ref/xilem/`
+- **References**: `repo-ref/parley/`, `repo-ref/xilem/`, `repo-ref/accesskit/`, `repo-ref/godot/scene/gui/`
 
 ## Context
 
-UI frameworks frequently degrade in both latency and maintainability when they wrap upstream layout/shaping engines with custom fallback solvers or rebuild full accessibility trees on every frame. Fret delegates layout and typography directly to `taffy` and `parley` while keeping invalidation strictly incremental.
+UI frameworks frequently degrade in both latency and maintainability when they wrap upstream layout/shaping engines with custom fallback solvers, ignore RTL/safe-area units until after widgets ship, or rebuild full accessibility trees on every frame. Fret delegates layout and typography directly to `taffy` and `parley` while keeping invalidation strictly incremental and host-neutral.
 
 ## Decision
 
-### 1. Incremental `taffy` Layout Bridge (`fret-core::layout`)
+### 1. Incremental `taffy` Layout, Responsive Units & Logical RTL (`fret-core::layout`)
 - Maintain a persistent 1:1 `TaffyTree<NodeId>` mirrored to `UiTree`'s `SlotMap<NodeId, _>` via `SecondaryMap<NodeId, taffy::NodeId>`, paired with subtree dirty counters.
+- **Responsive `Length` & `ViewportMetrics`**:
+  - Replace raw pixel-only layout dimensions with a compact `Copy` `Length` enum: `Auto | Px(f32) | Percent(f32) | Vw(f32) | Vh(f32) | Vmin(f32) | Vmax(f32) | Rem(f32) | SafeInset(SafeEdge, f32)`.
+  - `layout_tree` takes `ViewportMetrics { size: (f32, f32), safe_area: Edges<f32>, root_font_size: f32 }` (supporting mobile notches, console TV 5–10% overscan, and 10-foot UI scaling).
+  - Track a 1-byte `UnitFlags` column on `UiTree` so viewport/safe-area/rem changes re-sync ONLY nodes using viewport-relative units.
+- **Native RTL Layout**:
+  - `NodeStyle::direction: LayoutDirection` (`Inherit | Ltr | Rtl`) resolves down from `UiTree::root_direction` and passes directly into `taffy::Style::direction` (`taffy 0.15` natively mirrors Flex Row, Grid alignment, and scroll gutters).
+  - Store logical-aware 4-sided `EdgeInsets` (`start`, `end`, `top`, `bottom` + optional physical overrides `left`, `right` for non-mirroring HUD elements like minimaps/compasses) and resolve to physical `taffy::Rect` inside `to_taffy(resolved_dir, viewport)`.
 - On `DirtyFlags::LAYOUT`, sync only dirty Taffy styles/children and re-solve from the nearest layout containment boundary (viewport or fixed-size scroll/clip container) rather than invalidating the whole window.
 - Cache leaf text measurements per solve keyed by `(NodeId, known_size_bits, avail_space_key)` invalidated by a node content+font-revision fingerprint.
 - **Explicit ban**: No custom fallback layout solver outside `taffy`.
 
-### 2. Native `parley` Shaping & Two-Tier Cache (`fret-core::text`)
+### 2. Native `parley` Shaping, Locale/BiDi & Two-Tier Cache (`fret-core::text`)
 - Retain one `parley::FontContext` and one reusable `parley::LayoutContext` scratch buffer (zero steady-frame allocations).
 - Delegate line breaking (UAX#14), bidi, font fallback, and alignment directly to `parley::Layout::break_all_lines(max_width)`. **Never implement a custom text line-wrapper.**
-- Store per-node `CachedTextLayout` keyed by `(text_hash, style_hash, font_db_rev, max_width_bits, scale_bits)` (omitting `max_width` when wrapping is disabled and start-aligned).
+- Extend `TextStyle` with `direction: TextDirection` (`Auto | Inherit | Ltr | Rtl`) and `locale: Option<SmolStr>` (BCP-47, e.g. `"zh-Hans"`, `"ja-JP"`, `"ar-SA"`), wired to `parley` `builder.set_base_direction(...)` and `StyleProperty::Locale(...)` and hashed into `TextKey`.
+- **RTL width-key invariant**: Omitting `max_width` on unwrapped `Alignment::Start` text is valid ONLY when `!layout.is_rtl()` (in RTL, `Start` right-aligns against the container width).
 - Separate lightweight intrinsic metric measurement (`min_content` / `max_content`) from glyph emission so Taffy probe passes never construct glyph run vectors.
 
 ### 3. UTF-16 IME & Grapheme Navigation (`fret-core::text`)
@@ -28,9 +36,13 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 - Reject conflicting accessibility text edits while IME preedit composition is active so CJK composition is never dropped or double-committed.
 
 ### 4. Host-Neutral Incremental Semantics & AccessKit (`fret-core::semantics` + `fret-host::a11y`)
-- `fret-core` NEVER depends on `accesskit`. It stores a sparse `SemanticsNode` column (role, label, value, focusable/checked/expanded/disabled flags, text-run offsets) and marks `DirtyFlags::A11Y` on mutation.
-- `fret-host::a11y` consumes ONLY `DirtyFlags::A11Y` dirty nodes to emit incremental `accesskit::TreeUpdate` patches and maps AccessKit actions back into standard `UiAction`s with `ChangeSource::Programmatic`.
+- `fret-core` NEVER depends on `accesskit`. It stores a sparse `SemanticsNode` column (`SemanticsRole`, `label`, `value`, `description`, `test_id`, `SemanticsFlags` including `FOCUSABLE | DISABLED | READ_ONLY | CHECKED | MIXED | EXPANDED | SELECTED | MODAL | HIDDEN | SECRET | AGENT_HIDDEN | CONFIRM_REQUIRED | DEBUG_OVERLAY`, `SemanticsActions`, `numeric`, `labelled_by`, `source_span`).
+- **Incremental A11y Invariants**:
+  - Structural mutations (`append_child`, `remove_subtree`) MUST mark `DirtyFlags::A11Y` on the modified `parent` so AccessKit always receives updated child lists.
+  - Track `a11y_dirty: FxHashSet<NodeId>` separately from per-frame paint `clear_dirty()` so lazy `accesskit` activation (`update_if_active`) never loses updates between frames and pays 0 cost when no screen reader is active.
+  - Map `NodeId` to `u64` via `slotmap::Key::data().as_ffi()` with bit-63 = `0` for real UI nodes and bit-63 = `1` reserved for synthetic `Role::TextRun` child nodes (chunked at 256 graphemes to satisfy `accesskit`'s `u8` `word_starts`).
+- `fret-host::a11y` consumes ONLY `a11y_dirty` nodes to emit incremental `accesskit::TreeUpdate` patches (supporting `TreeId` subtrees for `dockspace` tear-out windows) and maps `ActionRequest`s back into standard `UiAction`s with `ChangeSource::Programmatic`.
 
 ## Consequences
 
-- `fret-core` stays hostless and ≤ 6,000 LOC while delivering editor-grade CJK IME, crisp text caching, and incremental desktop accessibility.
+- `fret-core` stays hostless and ≤ 6,000 LOC while delivering responsive safe-area layout, native RTL/CJK locale typography, editor-grade IME, and incremental desktop accessibility aligned 1:1 with Visual Inspector and headless semantic tests.

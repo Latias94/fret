@@ -7,8 +7,10 @@ Every ADR is concise, contract-focused, and directly mapped to work units in
 | ID | Title | Owns | Status |
 | --- | --- | --- | --- |
 | [0001](./0001-hostless-topology-and-budgets.md) | Hostless 6-Crate Topology & Hard Budgets | Layering, LOC budgets, zero-bloat rules | Accepted |
-| [0002](./0002-three-tier-state-and-reactive-bindings.md) | Three-Tier State, Static-DAG `CompiledExpr` & `UiAction` | `DataStore`, `PathId`, O(1) fanout, two-way bindings | Accepted |
-| [0003](./0003-fret-kdl-grammar-and-hot-reload.md) | `.fret` KDL v2 Grammar & 0ms In-Place Hot-Reload | Declarative assets, template/slot, tree diff/patch | Accepted |
-| [0004](./0004-drawlist-and-lean-wgpu-pipeline.md) | Unified `DrawList`, Lean `fret-wgpu` & `vello_gpu` Seam | ≤ 5 WGSL pipelines, 3D WorldSpace, batching, atlas | Accepted |
-| [0005](./0005-incremental-layout-text-ime-and-a11y.md) | Incremental `taffy` Layout, Native `parley`, IME & A11y | Layout dirtying, shaping cache, UTF-16 IME, semantics | Accepted |
+| [0002](./0002-three-tier-state-and-reactive-bindings.md) | Three-Tier State, Static-DAG `CompiledExpr` & `UiAction` | `DataStore`, `PathKey<T>`, `ActionInterner`, O(1) fanout, two-way bindings | Accepted |
+| [0003](./0003-fret-kdl-grammar-and-hot-reload.md) | `.fret` KDL v2 Grammar & 0ms In-Place Hot-Reload | KDL v2 lexical rules, declarations, `SourceSpan`, tree diff/patch | Accepted |
+| [0004](./0004-drawlist-and-lean-wgpu-pipeline.md) | Unified `DrawList`, Lean `fret-wgpu` & `vello_gpu` Seam | Shared `WgpuUiRenderer`/`UiPassState`, color/MSAA/HDR, `ExternalTextureDesc`, `MaterialDesc`, ≤ 5 WGSL | Accepted |
+| [0005](./0005-incremental-layout-text-ime-and-a11y.md) | Incremental `taffy` Layout, Native `parley`, Responsive RTL, IME & A11y | `Length`/`ViewportMetrics`, RTL, `parley` locale, UTF-16 IME, incremental `a11y_dirty` | Accepted |
 | [0006](./0006-headless-behaviors-widgets-and-reflection.md) | Headless Behavior Engines, ≤ 12 Widgets & `UiReflect` | Composable jobs, `UiSchema` inspector, virtual lists | Accepted |
+| [0007](./0007-unified-input-focus-keymaps-and-dnd.md) | Unified Input Routing, Multi-Device Focus, Keymaps & Drag-and-Drop | `PointerEvents`, `InputResponse`, `PointerCapture`, `ActiveInputDevice`, `SpatialNav`, `Keymap`, `DragSession`, `UiCue` | Accepted |
+| [0008](./0008-theming-i18n-assets-and-sandbox.md) | Theming, Hostless i18n, Sans-IO Assets, Motion & Sandboxed `PatchOp` | `tokens`/`theme`, `Localizer`, `Curve`/`reduced_motion`, `AssetProvider`, `SandboxPolicy`, `UiSnapshot`/`UiObserver` | Accepted |

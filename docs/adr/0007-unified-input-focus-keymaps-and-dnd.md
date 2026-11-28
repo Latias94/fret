@@ -1,0 +1,62 @@
+# ADR-0007: Unified Input Routing, Multi-Device Focus, Keymaps & Drag-and-Drop
+
+- **Status**: Accepted
+- **Date**: 2026-11-28
+- **References**: `repo-ref/RmlUi/Source/Core/{Context.cpp,EventDispatcher.cpp,ElementDocument.cpp}`, `repo-ref/bevy/crates/{bevy_picking,bevy_input_focus}`, `repo-ref/godot/scene/gui/{control.cpp,control.h}`, `repo-ref/zed/crates/gpui/src/{keymap.rs,key_dispatch.rs,window.rs}`, `repo-ref/vercel-ui/packages/core/src/foundation/`, `repo-ref/dockspace/crates/dockspace/src/`
+
+## Context
+
+In-game HUDs, 3D diegetic panels, and multi-viewport GPU editors (`nara` + `dockspace`) all fail painfully when hit-testing, 3D click pass-through, pointer capture, gamepad spatial focus, keyboard shortcuts, and drag-and-drop are bolted on ad hoc. Fret needs one compact, closure-free, host-neutral input routing contract in `fret-core` that supports mouse, touch, keyboard, gamepad, and 3D rays seamlessly.
+
+## Decision
+
+### 1. Hit-Testing, `PointerEvents` & 3D Pass-Through (`InputResponse`)
+- **`NodeStyle::pointer_events: PointerEvents`** (3 variants):
+  - `Auto` (default): Node and descendants hit-test; hits consume pointer input (blocking lower siblings and 3D world). `Wheel` still bubbles to the nearest `ScrollView`.
+  - `BoxNone`: Node's own rect is transparent to hits, while children still hit-test (essential for full-screen HUD overlays passing empty-space clicks through to the 3D scene).
+  - `None`: O(1) subtree skip (essential for drag previews, VFX overlays, exiting animations).
+- **Single Visual/Hit Order + Unclipped Overflow + Transforms**:
+  - Hit-testing follows reverse paint order across `LayerStack`: **Persistent layers (toasts)** → **Active overlays/modals (top-to-bottom)** → **Main root tree**.
+  - A parent skips child descent ONLY if it clips (`clip_children || overflow != Overflow::Visible`) AND the point lies outside its rect; unclipped containers always test children first (supporting floating badges/popups).
+  - Nodes inside transformed subtrees use a sparse `world_inv_affine: SecondaryMap<NodeId, Affine2>` cache (testing surface-space clip first, then inverse-transformed local bounds).
+- **`UiTree::dispatch_input(&mut self, root: NodeId, event: InputEvent) -> InputResponse`**:
+  - `InputResponse { consumed: bool, target: Option<NodeId>, viewport_hit: Option<(NodeId, [f32; 2])>, cursor: CursorIcon, pointer_lock: Option<bool> }`.
+  - **Capture-release non-leakage**: On `PointerUp`, compute `consumed = was_captured || target.is_some()` BEFORE clearing capture so releasing a UI drag never leaks a stray click into the 3D scene.
+  - **Fail-closed occlusion**: When a modal/popover/menu is open, clicks outside its subtree return `consumed = true` (`Blocked` for `dockspace` `PointerClearance` and engine 3D gizmos).
+  - **Interactive `Viewport` handoff**: Hitting `NodeKind::Viewport { interactive: true, uv, .. }` focuses the pane and returns content-local `(x, y)` (excluding letterbox margins) so the host engine routes orbit/picking cleanly.
+
+### 2. Three-Phase Zero-Closure Dispatch & `PointerCapture`
+Using a reusable `ancestor_path: SmallVec<[NodeId; 16]>` (zero closures, zero heap allocs):
+1. **Framework Intercept**: `LayerStack` modal shield/light-dismiss → active `DragSession` → active `PointerCapture` (bypasses hit-test!) → `Keymap` / `FocusScope` (for keyboard/gamepad).
+2. **Target Phase**: Diff old/new hover chains to toggle `PseudoState::HOVERED` (`DirtyFlags::PAINT` only), then run built-in primitive interaction.
+3. **Bubble Phase**: Walk `parent` upward for focus acquisition (`PointerDown`), scroll (`Wheel`), actions, and `RovingFocus`/`FocusScope` behaviors until consumed or hitting a `LayerStack` boundary.
+- **Multi-Touch & `PointerCapture`**:
+  - `PointerId::{Mouse, Touch(u64), Pen(u64), Ray(u32)}` + `SmallVec<[PointerCapture; 4]>` and `pointer_hovers` stored directly on `UiTree`.
+  - `PointerMove` carries both `(x, y)` and relative `delta: [f32; 2]` (enabling pointer-locked infinite `DragNumber` scrubbing and 3D viewport orbit).
+  - Auto-release captures on `PointerUp`, `PointerCancel`, `WindowBlur`, `Escape` (emitting `EditPhase::Cancel` if `cancel_on_escape`), and `UiTree::remove_subtree`.
+
+### 3. Seamless Multi-Device Modality, `FocusScope` & `SpatialNav`
+- **`ActiveInputDevice::{Mouse, Touch, Keyboard, Gamepad, Ray3D}`** + `focus_visible: bool` + `FocusCause::{Pointer, Navigated, Programmatic, Restored}`:
+  - Switch to `Mouse` only on pointer press or pointer motion > `4.0 px` logical deadzone (prevents desk bumps from flickering console `[A]` prompts back to `[E]`); modifier-only keys never flip modality.
+  - Mirror active device into `DataStore` path `"ui.input.device"` (`PathOrigin::Token`) so `.fret` HUDs reactively swap button prompts.
+  - Switching to `Keyboard`/`Gamepad` sets `focus_visible = true` and suppresses stale `:hover`.
+- **`FocusScope` & `FocusRecovery`**:
+  - Sparse `focus_scopes: SecondaryMap<NodeId, FocusScope { trap, remember_last, tab_order, last_focused }>` integrated with `LayerStack` modal layers.
+  - Deterministic recovery on `remove_subtree` / `Display::None` / `DISABLED`: explicit recovery target → nearest live focusable node to `last_focus_rect` inside the active `FocusScope` → `focus_history` → `None`.
+- **Scoped `SpatialNav`**:
+  - Sparse `nav_links: SecondaryMap<NodeId, NavNeighbors { up, down, left, right }>` (`NavTarget::{Auto, Block, Node(NodeId), Key(SmolStr)}`).
+  - Resolution: explicit override first (`Block` halts fallback; chain up to depth 4 through disabled nodes) → strictly scoped to active `FocusScope` / trapping `LayerStack` (searching enclosing `ScrollView` first before widening) → geometric edge-distance + perpendicular band-overlap projection + auto-scroll into view.
+
+### 4. Pure-Data Context `Keymap`, Typed `DragSession` & Separate `UiCue` Queue
+- **`Keymap` (~250–350 LOC, zero `Box<dyn Action>`)**:
+  - Sparse `key_contexts: SecondaryMap<NodeId, ContextTag>` + serializable `KeyBinding { chord: SmallVec<[KeyStroke; 2]>, context, action, layer, allow_in_text_input, repeat }`.
+  - Automatically bypassed during active IME preedit (`marked_range.is_some()`), suppressed below modal `block_shortcuts` layers, and gated during `TextEditState::is_editing` for unmodified keys; scored by `(layer, context_depth, registration_index)`.
+- **Host-Neutral Transfer Drag-and-Drop (`DragSession`, M4/M5)**:
+  - Compact POD `DragPayload { kind: DragKindId, handle: u64, text: Option<SmolStr> }`, `DropZone::{Inside, Before, After}`, sparse `drag_sources` / `drop_targets`, top-layer `PointerEvents::None` drag preview.
+  - Detachable via `take_drag_session` / `resume_drag_session` so `fret-host` can hand an active drag seamlessly across `dockspace` tear-out OS windows.
+- **Hostless Audio & Haptic Cues (`UiCue`)**:
+  - Separate `UiTree::drain_cues() -> Vec<UiCue>` (`source`, `trigger: CueTrigger`, `cue: CueId`, `haptic: HapticKind`, `source_kind: ChangeSource`, `screen_pos: [f32; 2]`), populated from `.fret` `style` / element `cue-*` rules so host engines drive FMOD/Wwise/Kira/rumble without audio deps in Fret and without polluting `UiAction` / Undo stacks.
+
+## Consequences
+
+- One unified, zero-allocation input pipeline serves 2D HUD click-through, 3D diegetic rays, gamepad menus, `DragNumber` scrubbing, editor shortcuts, and cross-window `dockspace` drag-and-drop.
