@@ -42,11 +42,12 @@ Never introduce any of the following regressions:
 
 ## Agent / Codex Workflow
 
-1. Implement **one Work Unit at a time** from `docs/development-plan.md` (e.g., `P1-U1`).
-2. Read the owning ADR(s) and stay strictly within the unit's declared target files and LOC delta.
-3. Write focused unit/integration tests verifying every acceptance criterion in that unit.
-4. Do not add new workspace crates or weaken clippy/rust/boundary lints.
-5. Run all 4 required checks before finishing:
+1. **Trunk-based development**: Work directly on `main`. Do not create feature branches or worktrees unless explicitly requested.
+2. Implement **one Work Unit at a time** from `docs/development-plan.md` (e.g., `P1-U2`).
+3. Read the owning ADR(s) and stay strictly within the unit's declared target files and LOC delta.
+4. Write focused unit/integration tests verifying every acceptance criterion in that unit.
+5. Do not add new workspace crates or weaken clippy/rust/boundary lints.
+6. Run all 4 required checks before finishing:
 
 ```bash
 cargo fmt --all -- --check

@@ -7,9 +7,11 @@ Phase 4. Work is partitioned into **16 sequential, self-contained Work Units**.
 
 ## Codex Execution Protocol
 
-When handing any Work Unit (e.g., `P1-U1`) to Codex or an engineering agent, use this prompt:
+- **Trunk-based workflow**: Commit/implement directly on `main` (no feature branches or worktrees unless requested).
 
-> Implement **`<UNIT-ID>`** strictly according to `docs/development-plan.md`, the cited ADRs in
+When handing any Work Unit (e.g., `P1-U2`) to Codex or an engineering agent, use this prompt:
+
+> Implement **`<UNIT-ID>`** directly on `main` strictly according to `docs/development-plan.md`, the cited ADRs in
 > `docs/adr/`, and all rules in `AGENTS.md`. Stay within the unit's target files and LOC delta.
 > Do not add crates, do not weaken lints or boundary gates, and verify all 4 required checks pass
 > before finishing.
@@ -39,7 +41,7 @@ Before starting Phase 2, an actual `wgpu` executable demo and benchmark must pas
    - Steady-frame heap allocations **= 0**.
 3. `cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets` compiles cleanly.
 
-### `P1-U1`: Incremental `taffy` Layout Bridge
+### `P1-U1`: Incremental `taffy` Layout Bridge `[DONE]`
 - **Owning ADR**: [ADR-0005](./adr/0005-incremental-layout-text-ime-and-a11y.md)
 - **Target Files**: `Cargo.toml` (add `taffy`), `crates/fret-core/Cargo.toml`, `crates/fret-core/src/layout.rs`, `crates/fret-core/src/tree.rs`
 - **Scope**:
