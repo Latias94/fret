@@ -28,6 +28,7 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 - Delegate line breaking (UAX#14), bidi, font fallback, and alignment directly to `parley::Layout::break_all_lines(max_width)`. **Never implement a custom text line-wrapper.**
 - Extend `TextStyle` with `direction: TextDirection` (`Auto | Inherit | Ltr | Rtl`) and `locale: Option<SmolStr>` (BCP-47, e.g. `"zh-Hans"`, `"ja-JP"`, `"ar-SA"`), wired to `parley` `builder.set_base_direction(...)` and `StyleProperty::Locale(...)` and hashed into `TextKey`.
 - **RTL width-key invariant**: Omitting `max_width` on unwrapped `Alignment::Start` text is valid ONLY when `!layout.is_rtl()` (in RTL, `Start` right-aligns against the container width).
+- **Pure-Data Rich Text Boundary (M4)**: Expose a compact data-only `RichText` (`Vec<TextSpan>` for per-range color/weight/size/underline + `parley::InlineBox` slots for inline game button/currency icons) directly over `parley::RangedBuilder`. Markup parsers (Markdown, BBCode, game dialogue tags) and syntax highlighters (`tree-sitter`/`syntect`) stay strictly outside core and feed `Vec<TextSpan>` into Fret.
 - Separate lightweight intrinsic metric measurement (`min_content` / `max_content`) from glyph emission so Taffy probe passes never construct glyph run vectors.
 
 ### 3. UTF-16 IME & Grapheme Navigation (`fret-core::text`)
