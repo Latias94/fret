@@ -26,6 +26,7 @@ rustc-hash = "2"
 slotmap = "1"
 smallvec = "1"
 smol_str = "0.3"
+taffy = { version = "0.15.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid"] }
 thiserror = "2"
 wgpu = "30"
 winit = "0.30"
@@ -34,3 +35,6 @@ fret-render = { path = "crates/fret-render" }
 fret-core = { path = "crates/fret-core" }
 fret-data = { path = "crates/fret-data" }
 fret-wgpu = { path = "crates/fret-wgpu" }
+
+[profile.dev.package.taffy]
+opt-level = 3

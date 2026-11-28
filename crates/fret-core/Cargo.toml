@@ -18,4 +18,5 @@ rustc-hash = { workspace = true }
 slotmap = { workspace = true }
 smallvec = { workspace = true }
 smol_str = { workspace = true }
+taffy = { workspace = true }
 thiserror = { workspace = true }

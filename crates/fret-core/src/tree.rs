@@ -9,6 +9,10 @@ use smol_str::SmolStr;
 use thiserror::Error;
 
 use crate::input::{ActionId, ChangeSource, UiAction};
+use crate::layout::{
+    AlignItems, AlignSelf, Display, Edges, FlexDirection, FlexWrap, GridTrack, JustifyContent,
+    LayoutState, Overflow, Position,
+};
 
 new_key_type! {
     /// Stable generational identifier for a retained UI node.
@@ -51,13 +55,28 @@ pub enum NodeKind {
     },
 }
 
-/// Style payload stored in the SoA style column (expanded with flex/grid fields in `P1-U1`).
+/// Style payload stored in the SoA style column. Lengths are in logical pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeStyle {
     pub width: Option<f32>,
     pub height: Option<f32>,
+    pub display: Display,
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: FlexWrap,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub grid_template_rows: Vec<GridTrack>,
+    pub grid_template_columns: Vec<GridTrack>,
+    pub align_items: AlignItems,
+    pub align_self: Option<AlignSelf>,
+    pub justify_content: JustifyContent,
+    pub position: Position,
+    pub inset: Edges<Option<f32>>,
     pub padding: f32,
+    pub margin: Edges<f32>,
     pub gap: f32,
+    /// Clipped or scrollable nodes with both dimensions set have a fixed layout footprint.
+    pub overflow: Overflow,
     pub background: Color,
     pub border_color: Color,
     pub border_width: f32,
@@ -72,8 +91,22 @@ impl Default for NodeStyle {
         Self {
             width: None,
             height: None,
+            display: Display::default(),
+            flex_direction: FlexDirection::default(),
+            flex_wrap: FlexWrap::default(),
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            grid_template_rows: Vec::new(),
+            grid_template_columns: Vec::new(),
+            align_items: AlignItems::default(),
+            align_self: None,
+            justify_content: JustifyContent::default(),
+            position: Position::default(),
+            inset: Edges::default(),
             padding: 0.0,
+            margin: Edges::default(),
             gap: 0.0,
+            overflow: Overflow::Visible,
             background: Color::TRANSPARENT,
             border_color: Color::TRANSPARENT,
             border_width: 0.0,
@@ -106,9 +139,10 @@ pub enum TreeError {
 #[derive(Debug, Default)]
 pub struct UiTree {
     links: SlotMap<NodeId, NodeLinks>,
-    kinds: SecondaryMap<NodeId, NodeKind>,
-    styles: SecondaryMap<NodeId, NodeStyle>,
-    bounds: SecondaryMap<NodeId, Rect>,
+    pub(crate) kinds: SecondaryMap<NodeId, NodeKind>,
+    pub(crate) styles: SecondaryMap<NodeId, NodeStyle>,
+    pub(crate) bounds: SecondaryMap<NodeId, Rect>,
+    pub(crate) layout: LayoutState,
     dirty: SecondaryMap<NodeId, DirtyFlags>,
     click_actions: SecondaryMap<NodeId, ActionId>,
     dirty_queue: Vec<NodeId>,
@@ -135,8 +169,9 @@ impl UiTree {
         self.kinds.insert(id, kind);
         self.styles.insert(id, style);
         self.bounds.insert(id, Rect::default());
-        self.dirty.insert(id, DirtyFlags::ALL);
-        self.record_dirty(id);
+        self.layout.spawn(id);
+        self.dirty.insert(id, DirtyFlags::empty());
+        self.mark_dirty(id, DirtyFlags::ALL);
         id
     }
 
@@ -177,6 +212,7 @@ impl UiTree {
 
         self.links[child].parent = Some(parent);
         self.links[parent].children.push(child);
+        self.layout.append_child(parent, child);
         self.mark_dirty(
             parent,
             DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT,
@@ -204,6 +240,7 @@ impl UiTree {
             if let Some(links) = self.links.remove(curr) {
                 stack.extend(links.children);
             }
+            self.layout.remove(curr);
             self.kinds.remove(curr);
             self.styles.remove(curr);
             self.bounds.remove(curr);
@@ -282,6 +319,7 @@ impl UiTree {
     pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) {
         if let Some(entry) = self.dirty.get_mut(id) {
             entry.insert(flags);
+            self.layout.invalidate(id, flags);
             self.record_dirty(id);
         }
     }
@@ -295,6 +333,7 @@ impl UiTree {
     }
 
     /// Clears the pending dirty set after layout/paint synchronization without freeing capacity.
+    /// Queued layout invalidations are retained until the layout pass consumes them.
     pub fn clear_dirty(&mut self) {
         for &id in &self.dirty_queue {
             if let Some(flags) = self.dirty.get_mut(id) {
