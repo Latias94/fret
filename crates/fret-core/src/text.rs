@@ -1,12 +1,12 @@
 //! Native Parley text layout and per-node caches for measurement and drawing.
 
-use std::{fmt, hash::BuildHasher};
+use std::{borrow::Cow, fmt, hash::BuildHasher};
 
 use fret_render::{GlyphKey, PositionedGlyph};
 use parley::fontique::{Collection, Synthesis};
 use parley::{
-    ContentWidths, FontContext, FontFamily, Layout, LayoutContext, PositionedLayoutItem, Run,
-    StyleProperty, TextWrapMode,
+    BaseDirection, ContentWidths, FontContext, FontFamily, Layout, LayoutContext,
+    PositionedLayoutItem, Run, StyleProperty, TextWrapMode,
 };
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use smallvec::SmallVec;
@@ -15,7 +15,20 @@ use smol_str::SmolStr;
 pub use parley::fontique::Blob;
 pub use parley::{Alignment, FontData, FontWeight, GenericFamily};
 
-use crate::{NodeId, layout::AvailableSpace};
+use crate::{
+    NodeId, UiValue,
+    layout::{AvailableSpace, Direction},
+};
+
+/// Paragraph direction used for shaping and logical alignment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TextDirection {
+    #[default]
+    Auto,
+    Inherit,
+    Ltr,
+    Rtl,
+}
 
 /// Text properties that affect shaping or line layout.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +41,47 @@ pub struct TextStyle {
     /// Enables soft wrapping. Explicit line breaks are always preserved.
     pub wrap: bool,
     pub alignment: Alignment,
+    pub direction: TextDirection,
+    pub locale: Option<SmolStr>,
+}
+
+impl TextStyle {
+    /// Applies a shaping property from a retained binding.
+    pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool {
+        match (name, value) {
+            ("font-family", UiValue::Str(value)) => self.font_family = SmolStr::new(value),
+            ("locale", UiValue::Str(value)) => self.locale = Some(SmolStr::new(value)),
+            ("wrap", UiValue::Bool(value)) => self.wrap = *value,
+            ("font-size", value) if value.pixel_scalar().is_some() => {
+                self.font_size = value.pixel_scalar().unwrap_or_default()
+            }
+            ("font-weight", value) if value.pixel_scalar().is_some() => {
+                self.font_weight = FontWeight::new(value.pixel_scalar().unwrap_or_default())
+            }
+            ("text-align", _) => {
+                self.alignment = match value.as_str().unwrap_or_default() {
+                    "start" => Alignment::Start,
+                    "end" => Alignment::End,
+                    "left" => Alignment::Left,
+                    "right" => Alignment::Right,
+                    "center" => Alignment::Center,
+                    "justify" => Alignment::Justify,
+                    _ => return false,
+                }
+            }
+            ("text-direction", _) => {
+                self.direction = match value.as_str().unwrap_or_default() {
+                    "auto" => TextDirection::Auto,
+                    "inherit" => TextDirection::Inherit,
+                    "ltr" => TextDirection::Ltr,
+                    "rtl" => TextDirection::Rtl,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
 }
 
 impl Default for TextStyle {
@@ -38,8 +92,31 @@ impl Default for TextStyle {
             font_weight: FontWeight::NORMAL,
             wrap: true,
             alignment: Alignment::Start,
+            direction: TextDirection::Auto,
+            locale: None,
         }
     }
+}
+
+pub(crate) fn resolve_text_style<'a>(
+    style: &'a TextStyle,
+    direction: Direction,
+    locale: Option<&SmolStr>,
+) -> Cow<'a, TextStyle> {
+    if style.direction != TextDirection::Inherit && (style.locale.is_some() || locale.is_none()) {
+        return Cow::Borrowed(style);
+    }
+    let mut style = style.clone();
+    if style.direction == TextDirection::Inherit {
+        style.direction = match direction {
+            Direction::Ltr => TextDirection::Ltr,
+            Direction::Rtl => TextDirection::Rtl,
+        };
+    }
+    if style.locale.is_none() {
+        style.locale = locale.cloned();
+    }
+    Cow::Owned(style)
 }
 
 /// Font face and instance selected by Parley for a [`GlyphKey`].
@@ -115,7 +192,7 @@ struct CachedTextLayout {
 
 impl CachedTextLayout {
     fn width_key(&self, physical_width: Option<f32>) -> WidthKey {
-        if !self.style.wrap && self.style.alignment == Alignment::Start {
+        if !self.style.wrap && self.style.alignment == Alignment::Start && !self.layout.is_rtl() {
             return WidthKey(None);
         }
         WidthKey(
@@ -189,6 +266,8 @@ impl TextShaper {
                 style.font_weight.value().to_bits(),
                 style.wrap,
                 style.alignment as u8,
+                style.direction,
+                &style.locale,
             )),
             font_db_rev: self.font_db_rev,
             scale_bits: scale.to_bits(),
@@ -200,6 +279,8 @@ impl TextShaper {
             && entry.style.font_weight == style.font_weight
             && entry.style.wrap == style.wrap
             && entry.style.alignment == style.alignment
+            && entry.style.direction == style.direction
+            && entry.style.locale == style.locale
         {
             return;
         }
@@ -207,6 +288,17 @@ impl TextShaper {
         let mut builder = self
             .scratch
             .ranged_builder(&mut self.fonts, text, scale, true);
+        builder.set_base_direction(match style.direction {
+            TextDirection::Auto | TextDirection::Inherit => BaseDirection::Auto,
+            TextDirection::Ltr => BaseDirection::Ltr,
+            TextDirection::Rtl => BaseDirection::Rtl,
+        });
+        builder.push_default(StyleProperty::Locale(
+            style
+                .locale
+                .as_deref()
+                .and_then(|locale| locale.parse().ok()),
+        ));
         builder.push_default(StyleProperty::FontFamily(FontFamily::from(
             style.font_family.as_str(),
         )));
@@ -356,6 +448,8 @@ impl TextLayoutCache {
             || entry.style.font_weight != style.font_weight
             || entry.style.wrap != style.wrap
             || entry.style.alignment != style.alignment
+            || entry.style.direction != style.direction
+            || entry.style.locale != style.locale
         {
             return None;
         }
@@ -397,7 +491,7 @@ mod tests {
     use font_test_data::{AHEM, NOTOSERIFHEBREW_AUTOHINT_METRICS};
 
     use super::*;
-    use crate::layout::{Size, layout_tree};
+    use crate::layout::{Length, Size, ViewportMetrics, layout_tree};
     use crate::{NodeKind, NodeStyle, UiTree};
 
     fn register_ahem(cache: &mut TextLayoutCache) {
@@ -417,13 +511,28 @@ mod tests {
     }
 
     #[test]
+    fn rtl_nowrap_start_aligns_against_each_requested_width() {
+        let (mut cache, node, mut style) = setup();
+        style.wrap = false;
+        style.direction = TextDirection::Rtl;
+        style.locale = Some("ar-SA".into());
+        let narrow = cache.shape_glyph_runs(node, "A", &style, Some(40.0), 1.0)[0];
+        assert!(cache.glyphs(node, "A", &style, Some(80.0), 1.0).is_none());
+        let wide = cache.shape_glyph_runs(node, "A", &style, Some(80.0), 1.0)[0];
+        assert_eq!(wide.x - narrow.x, 40.0);
+        assert_eq!(wide.key, narrow.key);
+        style.locale = Some("he".into());
+        assert!(cache.glyphs(node, "A", &style, Some(80.0), 1.0).is_none());
+    }
+
+    #[test]
     fn intrinsic_measurement_wraps_without_allocating_positioned_glyphs() {
         let text = "AA AA AA";
         let mut tree = UiTree::new();
         let node = tree.spawn(
             NodeKind::Text(text.into()),
             NodeStyle {
-                width: Some(40.0),
+                width: Length::Px(40.0),
                 ..Default::default()
             },
         );
@@ -436,17 +545,21 @@ mod tests {
         assert_eq!(max.0, 128.0);
         assert!(min.1 > max.1 && max.1 > 0.0);
 
-        layout_tree(&mut tree, (100.0, 100.0), |id, kind, known, available| {
-            let NodeKind::Text(text) = kind else {
-                return Size::ZERO;
-            };
-            let probe = known
-                .width
-                .map(AvailableSpace::Definite)
-                .unwrap_or(available.width);
-            let (width, height) = cache.measure_intrinsic(id, text, &style, probe, 1.0);
-            Size { width, height }
-        });
+        layout_tree(
+            &mut tree,
+            ViewportMetrics::new((100.0, 100.0)),
+            |id, kind, _, known, available| {
+                let NodeKind::Text(text) = kind else {
+                    return Size::ZERO;
+                };
+                let probe = known
+                    .width
+                    .map(AvailableSpace::Definite)
+                    .unwrap_or(available.width);
+                let (width, height) = cache.measure_intrinsic(id, text, &style, probe, 1.0);
+                Size { width, height }
+            },
+        );
         let bounds = tree.bounds(node).unwrap();
         assert_eq!((bounds.width, bounds.height), (40.0, min.1));
         assert_eq!(cache.entries[&node].glyphs.capacity(), 0);

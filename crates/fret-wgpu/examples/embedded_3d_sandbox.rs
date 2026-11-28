@@ -5,11 +5,12 @@
 mod native {
     use std::{sync::Arc, time::Instant};
 
-    use fret_core::layout::{Edges, Position, Size, layout_tree};
+    use fret_core::layout::{EdgeInsets, Length, Position, Size, ViewportMetrics, layout_tree};
     use fret_core::paint::extract_draw_list;
     use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
     use fret_core::{
-        ActionId, NodeId, NodeKind, NodeStyle, Ray3, UiTree, WorldUiQuad, ray_plane_to_ui_point,
+        ActionId, NodeId, NodeKind, NodeStyle, Ray3, UiAction, UiTree, WorldUiQuad,
+        ray_plane_to_ui_point,
     };
     use fret_render::{Color, Corners, DrawList, TextureId, UiSurface};
     use fret_wgpu::atlas::FontSource;
@@ -27,10 +28,10 @@ mod native {
     const TOGGLE: ActionId = ActionId(1);
     const PANEL_SIZE: [f32; 2] = [250.0, 135.0];
     const PIXELS_PER_UNIT: f32 = 145.0;
-    const ACCENT: Color = Color::rgb(0.12, 0.80, 0.67);
-    const SURFACE: Color = Color::rgb(0.026, 0.044, 0.078);
-    const TITLE: Color = Color::rgb(0.92, 0.96, 1.0);
-    const LABEL: Color = Color::rgb(0.59, 0.72, 0.83);
+    const ACCENT: Color = Color::from_linear(0.12, 0.80, 0.67, 1.0);
+    const SURFACE: Color = Color::from_linear(0.026, 0.044, 0.078, 1.0);
+    const TITLE: Color = Color::from_linear(0.92, 0.96, 1.0, 1.0);
+    const LABEL: Color = Color::from_linear(0.59, 0.72, 0.83, 1.0);
     const BACKGROUND: wgpu::Color = wgpu::Color {
         r: 0.011,
         g: 0.018,
@@ -76,9 +77,11 @@ mod native {
             surface: UiSurface,
         ) -> FrameStats {
             // Every text box in the sandbox has explicit dimensions.
-            layout_tree(&mut self.tree, surface.logical_size(), |_, _, _, _| {
-                Size::ZERO
-            });
+            layout_tree(
+                &mut self.tree,
+                ViewportMetrics::new(surface.logical_size()),
+                |_, _, _, _, _| Size::ZERO,
+            );
             extract_draw_list(
                 &self.tree,
                 self.root,
@@ -103,12 +106,12 @@ mod native {
 
     fn fixed(width: f32, height: f32, left: f32, top: f32) -> NodeStyle {
         NodeStyle {
-            width: Some(width),
-            height: Some(height),
+            width: Length::Px(width),
+            height: Length::Px(height),
             position: Position::Absolute,
-            inset: Edges {
-                left: Some(left),
-                top: Some(top),
+            inset: EdgeInsets {
+                left: Some(Length::Px(left)),
+                top: Length::Px(top),
                 ..Default::default()
             },
             ..Default::default()
@@ -178,12 +181,12 @@ mod native {
             root,
             NodeKind::Box,
             NodeStyle {
-                width: Some(344.0),
-                height: Some(248.0),
+                width: Length::Px(344.0),
+                height: Length::Px(248.0),
                 position: Position::Absolute,
-                inset: Edges {
-                    right: Some(24.0),
-                    bottom: Some(24.0),
+                inset: EdgeInsets {
+                    right: Some(Length::Px(24.0)),
+                    bottom: Length::Px(24.0),
                     ..Default::default()
                 },
                 background: SURFACE,
@@ -239,7 +242,7 @@ mod native {
             NodeStyle {
                 background: ACCENT,
                 corners: Corners::all(6.0),
-                padding: 11.0,
+                padding: EdgeInsets::all(Length::Px(11.0)),
                 focusable: true,
                 ..fixed(214.0, 48.0, 18.0, 68.0)
             },
@@ -431,8 +434,8 @@ mod native {
             self.scale = scale;
             let [width, height] = self.logical_size();
             let style = self.overlay.tree.style_mut(self.overlay.root).unwrap();
-            style.width = Some(width);
-            style.height = Some(height);
+            style.width = Length::Px(width);
+            style.height = Length::Px(height);
         }
 
         fn logical_size(&self) -> [f32; 2] {
@@ -466,7 +469,7 @@ mod native {
                 .panel
                 .tree
                 .drain_actions()
-                .any(|action| action.action == TOGGLE);
+                .any(|action| matches!(action, UiAction::Trigger { action: TOGGLE, .. }));
             if triggered {
                 self.paused = !self.paused;
                 let text = if self.paused {
@@ -476,7 +479,7 @@ mod native {
                 };
                 self.panel.tree.set_text(self.button, text).unwrap();
                 let color = if self.paused {
-                    Color::rgb(0.95, 0.53, 0.24)
+                    Color::from_linear(0.95, 0.53, 0.24, 1.0)
                 } else {
                     ACCENT
                 };

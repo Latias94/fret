@@ -1,10 +1,11 @@
 //! Core geometry, color, atlas, glyph, and resource handle types.
 
 use bytemuck::{Pod, Zeroable};
+use serde::{Deserialize, Serialize};
 
 /// Linear RGBA color stored in `f32` channels (`0.0..=1.0`).
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable, Serialize, Deserialize)]
 pub struct Color {
     pub r: f32,
     pub g: f32,
@@ -13,18 +14,34 @@ pub struct Color {
 }
 
 impl Color {
-    pub const TRANSPARENT: Self = Self::rgba(0.0, 0.0, 0.0, 0.0);
-    pub const BLACK: Self = Self::rgba(0.0, 0.0, 0.0, 1.0);
-    pub const WHITE: Self = Self::rgba(1.0, 1.0, 1.0, 1.0);
+    pub const TRANSPARENT: Self = Self::from_linear(0.0, 0.0, 0.0, 0.0);
+    pub const BLACK: Self = Self::from_linear(0.0, 0.0, 0.0, 1.0);
+    pub const WHITE: Self = Self::from_linear(1.0, 1.0, 1.0, 1.0);
 
     #[inline]
-    pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
+    pub const fn from_linear(r: f32, g: f32, b: f32, a: f32) -> Self {
         Self { r, g, b, a }
     }
 
-    #[inline]
-    pub const fn rgb(r: f32, g: f32, b: f32) -> Self {
-        Self { r, g, b, a: 1.0 }
+    /// Decodes the sRGB color channels. Alpha is already linear.
+    pub fn from_srgb(r: f32, g: f32, b: f32, a: f32) -> Self {
+        fn decode(channel: f32) -> f32 {
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        Self::from_linear(decode(r), decode(g), decode(b), a)
+    }
+
+    pub fn from_srgb8(r: u8, g: u8, b: u8, a: u8) -> Self {
+        let [r, g, b, a] = [r, g, b, a].map(|value| f32::from(value) / 255.0);
+        Self::from_srgb(r, g, b, a)
+    }
+
+    pub const fn modulate_alpha(self, opacity: f32) -> Self {
+        Self::from_linear(self.r, self.g, self.b, self.a * opacity)
     }
 
     #[inline]
@@ -130,7 +147,7 @@ impl UvRect {
 }
 
 /// Opaque caller-managed texture or atlas handle (including zero-copy 3D viewport textures).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct TextureId(pub u32);
 
 /// Opaque caller-managed custom WGSL UI material handle.
@@ -151,4 +168,18 @@ pub struct PositionedGlyph {
     pub key: GlyphKey,
     pub x: f32,
     pub y: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Color;
+
+    #[test]
+    fn srgb_constructors_decode_channels_and_keep_alpha_linear() {
+        let color = Color::from_srgb8(128, 0, 255, 128);
+        assert!((color.r - 0.215_860_5).abs() < 1e-6);
+        assert_eq!(color.to_array()[1..], [0.0, 1.0, 128.0 / 255.0]);
+        assert_eq!(Color::from_srgb(0.04, 0.0, 0.0, 1.0).r, 0.04 / 12.92);
+        assert_eq!(Color::from_linear(2.0, 0.0, 0.0, 1.0).r, 2.0);
+    }
 }

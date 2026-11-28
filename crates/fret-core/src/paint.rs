@@ -4,7 +4,7 @@ use fret_render::{DrawCmd, DrawList, NineSliceInsets, Rect, UvRect};
 use slotmap::Key;
 
 use crate::layout::Display;
-use crate::text::{TextLayoutCache, TextStyle};
+use crate::text::{TextDirection, TextLayoutCache, TextStyle, resolve_text_style};
 use crate::{NodeId, NodeKind, NodeStyle, UiTree};
 
 #[derive(Debug)]
@@ -140,14 +140,18 @@ fn paint_node(
     (text_cache, default_text, scale_factor): (&mut TextLayoutCache, &TextStyle, f32),
     out: &mut DrawList,
 ) {
+    let opacity = style.opacity.clamp(0.0, 1.0);
+    if opacity == 0.0 {
+        return;
+    }
     let border_width = style
         .paint_border
         .unwrap_or(NineSliceInsets::all(style.border_width));
     if style.background.a > 0.0 || style.border_color.a > 0.0 || style.shadow_blur != 0.0 {
         out.push(DrawCmd::SdfQuad {
             bounds,
-            fill: style.background,
-            border_color: style.border_color,
+            fill: style.background.modulate_alpha(opacity),
+            border_color: style.border_color.modulate_alpha(opacity),
             border_width,
             corners: style.corners,
             shadow_blur: style.shadow_blur,
@@ -156,15 +160,21 @@ fn paint_node(
     match &tree.kinds[id] {
         NodeKind::Box => {}
         NodeKind::Text(text) if !text.is_empty() && style.text_color.a > 0.0 => {
-            let inset = style.padding + style.border_width;
-            let width = Some((bounds.width - 2.0 * inset).max(0.0));
+            let inset = tree.layout.text_insets(id);
+            let width = Some((bounds.width - inset.left - inset.right).max(0.0));
             let text_style = tree.text_style(id).unwrap_or(default_text);
-            let glyphs = text_cache.shape_glyph_runs(id, text, text_style, width, scale_factor);
+            let direction = if text_style.direction == TextDirection::Inherit {
+                tree.layout.direction(id)
+            } else {
+                tree.root_direction
+            };
+            let text_style = resolve_text_style(text_style, direction, tree.root_locale.as_ref());
+            let glyphs = text_cache.shape_glyph_runs(id, text, &text_style, width, scale_factor);
             if !glyphs.is_empty() {
                 out.push_glyph_run_at(
                     glyphs,
-                    style.text_color,
-                    (bounds.x + inset, bounds.y + inset),
+                    style.text_color.modulate_alpha(opacity),
+                    (bounds.x + inset.left, bounds.y + inset.top),
                 );
             }
         }
@@ -177,14 +187,14 @@ fn paint_node(
             bounds,
             texture: *texture,
             uv: *uv,
-            tint: style.tint,
+            tint: style.tint.modulate_alpha(opacity),
             nine_slice: *nine_slice,
         }),
         NodeKind::Viewport { texture, .. } => out.push(DrawCmd::ExternalTexture {
             bounds,
             texture: *texture,
             uv: UvRect::FULL,
-            tint: style.tint,
+            tint: style.tint.modulate_alpha(opacity),
         }),
         NodeKind::Custom { material } => {
             let parameters = tree.material_parameters.get(id);
@@ -227,6 +237,7 @@ mod tests {
             },
             NodeStyle {
                 z_index: 1,
+                opacity: 0.5,
                 ..Default::default()
             },
         );
@@ -272,9 +283,9 @@ mod tests {
             DrawCmd::PushClip(bounds),
             DrawCmd::ExternalTexture { texture: TextureId(2), .. },
             DrawCmd::CustomMaterial { material: MaterialId(3), uniform_len: 3, uniform_bytes, .. },
-            DrawCmd::Sprite { nine_slice: Some(slices), .. },
+            DrawCmd::Sprite { nine_slice: Some(slices), tint, .. },
             DrawCmd::PopClip
-        ] if *bounds == all && *slices == nine_slice && uniform_bytes[..3] == [1, 2, 3]));
+        ] if *bounds == all && *slices == nine_slice && tint.a == 0.5 && uniform_bytes[..3] == [1, 2, 3]));
         assert_eq!(tree.hit_test(root, 10.0, 10.0), Some(sprite));
 
         tree.style_mut(sprite).unwrap().z_index = -1;

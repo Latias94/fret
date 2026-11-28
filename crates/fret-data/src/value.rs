@@ -1,62 +1,75 @@
-//! Interned [`PathId`], [`PathOrigin`], [`UiValue`], and [`PathInterner`].
+//! Interned paths, typed handles, and value keys for reactive bindings.
 
-use std::sync::Arc;
+use std::marker::PhantomData;
 
-use fret_render::{Color, TextureId};
-use rustc_hash::FxHashMap;
-use smol_str::SmolStr;
+pub use fret_core::input::{PathId, PathInterner, UiValue, UiValueCodec, ValueKey, ValueKind};
+use smol_str::{SmolStr, format_smolstr};
 
-/// Interned data-binding path handle (zero string hashing on hot update paths).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct PathId(pub u32);
+pub(crate) fn value_at(values: &[UiValue], path: PathId) -> &UiValue {
+    values.get(path.0 as usize).unwrap_or(&UiValue::Null)
+}
 
-/// Distinguishes host/engine-owned paths from template-scoped UI-local state (`ADR-0002`).
+/// Ownership of a path in the shared value store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PathOrigin {
     #[default]
     Host,
     Local,
+    Token,
 }
 
-/// Compact value exchanged across bindings, reflection inspectors, and live patches.
-#[derive(Debug, Clone, PartialEq)]
-pub enum UiValue {
-    Null,
-    Bool(bool),
-    I64(i64),
-    F64(f64),
-    Vec2([f32; 2]),
-    Vec3([f32; 3]),
-    Vec4([f32; 4]),
-    Color(Color),
-    Str(Arc<str>),
-    Texture(TextureId),
+/// Namespace prefix for local paths in a mount, such as `mod.inventory`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MountId(pub SmolStr);
+
+impl MountId {
+    pub fn qualify(&self, path: &str) -> SmolStr {
+        format_smolstr!("{}.{path}", self.0)
+    }
 }
 
-/// Interner converting dotted paths (`"player.hp_ratio"`) into dense [`PathId`] indices.
-#[derive(Debug, Default)]
-pub struct PathInterner {
-    to_id: FxHashMap<SmolStr, PathId>,
-    to_str: Vec<SmolStr>,
+/// A typed path handle with the same representation as [`PathId`].
+#[derive(Debug)]
+#[repr(transparent)]
+pub struct PathKey<T>(PathId, PhantomData<fn() -> T>);
+
+impl<T> Copy for PathKey<T> {}
+
+impl<T> Clone for PathKey<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
-impl PathInterner {
-    pub fn new() -> Self {
-        Self::default()
+impl<T> PathKey<T> {
+    pub(crate) const fn new(id: PathId) -> Self {
+        Self(id, PhantomData)
     }
 
-    pub fn intern(&mut self, path: &str) -> PathId {
-        if let Some(&id) = self.to_id.get(path) {
-            return id;
-        }
-        let id = PathId(self.to_str.len() as u32);
-        let key = SmolStr::new(path);
-        self.to_str.push(key.clone());
-        self.to_id.insert(key, id);
-        id
+    pub const fn id(self) -> PathId {
+        self.0
     }
+}
 
-    pub fn resolve(&self, id: PathId) -> Option<&str> {
-        self.to_str.get(id.0 as usize).map(SmolStr::as_str)
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn path_keys_preserve_ids_and_mount_paths_stay_distinct() {
+        let mut paths = PathInterner::new();
+        assert_eq!(paths.intern("$locale.rev"), PathId::LOCALE_REV);
+        let local = paths.intern(&MountId("mod.hud".into()).qualify("tab"));
+        assert_ne!(local, paths.intern("tab"));
+        assert_eq!(paths.resolve(local), Some("mod.hud.tab"));
+        assert_eq!(paths.id("mod.hud.tab"), Some(local));
+        assert_eq!(paths.id("unregistered"), None);
+
+        let key = PathKey::<Arc<str>>::new(local);
+        let copy = key;
+        assert_eq!(key.id(), copy.id());
+        assert_eq!(size_of_val(&key), size_of::<PathId>());
     }
 }

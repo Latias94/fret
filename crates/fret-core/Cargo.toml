@@ -16,9 +16,10 @@ bitflags = { workspace = true }
 fret-render = { workspace = true }
 parley = { workspace = true }
 rustc-hash = { workspace = true }
-slotmap = { workspace = true }
+serde = { workspace = true }
+slotmap = { workspace = true, features = ["serde"] }
 smallvec = { workspace = true }
-smol_str = { workspace = true }
+smol_str = { workspace = true, features = ["serde"] }
 taffy = { workspace = true }
 thiserror = { workspace = true }
 

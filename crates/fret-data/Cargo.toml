@@ -16,5 +16,7 @@ fret-core = { workspace = true }
 fret-render = { workspace = true }
 kdl = { workspace = true }
 rustc-hash = { workspace = true }
+slotmap = { workspace = true }
+smallvec = { workspace = true }
 smol_str = { workspace = true }
 thiserror = { workspace = true }

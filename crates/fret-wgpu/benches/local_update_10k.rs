@@ -6,7 +6,9 @@
 mod native {
     use std::{sync::Arc, time::Instant};
 
-    use fret_core::layout::{AvailableSpace, Edges, Position, Size, layout_tree};
+    use fret_core::layout::{
+        AvailableSpace, EdgeInsets, Length, Position, Size, ViewportMetrics, layout_tree,
+    };
     use fret_core::paint::extract_draw_list;
     use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
     use fret_core::{NodeId, NodeKind, NodeStyle, UiTree};
@@ -31,8 +33,8 @@ mod native {
         let root = tree.spawn(
             NodeKind::Box,
             NodeStyle {
-                width: Some(side),
-                height: Some(side),
+                width: Length::Px(side),
+                height: Length::Px(side),
                 ..Default::default()
             },
         );
@@ -42,15 +44,15 @@ mod native {
             let tile = tree.spawn(
                 NodeKind::Box,
                 NodeStyle {
-                    width: Some(tile_size),
-                    height: Some(tile_size),
+                    width: Length::Px(tile_size),
+                    height: Length::Px(tile_size),
                     position: Position::Absolute,
-                    inset: Edges {
-                        left: Some((i % SIDE) as f32 * tile_size),
-                        top: Some((i / SIDE) as f32 * tile_size),
+                    inset: EdgeInsets {
+                        left: Some(Length::Px((i % SIDE) as f32 * tile_size)),
+                        top: Length::Px((i / SIDE) as f32 * tile_size),
                         ..Default::default()
                     },
-                    background: Color::rgb(0.1, 0.2, 0.3),
+                    background: Color::from_linear(0.1, 0.2, 0.3, 1.0),
                     ..Default::default()
                 },
             );
@@ -59,8 +61,8 @@ mod native {
                 let label = tree.spawn(
                     NodeKind::Text("A".into()),
                     NodeStyle {
-                        width: Some(tile_size),
-                        height: Some(tile_size),
+                        width: Length::Px(tile_size),
+                        height: Length::Px(tile_size),
                         text_color: Color::WHITE,
                         ..Default::default()
                     },
@@ -119,8 +121,8 @@ mod native {
             let parent = tree.parent(label).unwrap();
             tree.style_mut(parent).unwrap().clip_children = true;
             let style = tree.style_mut(label).unwrap();
-            style.width = None;
-            style.height = None;
+            style.width = Length::Auto;
+            style.height = Length::Auto;
             tree.set_text_style(label, text_style.clone()).unwrap();
             ("tile.label", label)
         } else {
@@ -172,14 +174,14 @@ mod native {
                         tree.set_text(node, text.as_ref()).unwrap();
                     } else {
                         let red = if alternate { 0.8 } else { 0.1 };
-                        tree.set_background(node, Color::rgb(red, 0.2, 0.3))
+                        tree.set_background(node, Color::from_linear(red, 0.2, 0.3, 1.0))
                             .unwrap();
                     }
                 }
                 layout_tree(
                     &mut tree,
-                    (logical, logical),
-                    |id, kind, known, available| {
+                    ViewportMetrics::new((logical, logical)),
+                    |id, kind, _, known, available| {
                         if edit_text
                             && id == edited
                             && let NodeKind::Text(text) = kind

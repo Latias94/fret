@@ -7,13 +7,13 @@ use fret_render::{Color, Corners, MaterialId, NineSliceInsets, Rect, TextureId, 
 use rustc_hash::FxHashSet;
 use slotmap::{SecondaryMap, SlotMap, new_key_type};
 use smallvec::SmallVec;
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 
-use crate::input::{ActionId, ChangeSource, UiAction};
+use crate::input::{ActionId, ChangeSource, EditPhase, UiAction, UiValue, ValueEdit, WriteBinding};
 use crate::layout::{
-    AlignItems, AlignSelf, Display, Edges, FlexDirection, FlexWrap, GridTrack, JustifyContent,
-    LayoutState, Overflow, Position,
+    AlignItems, AlignSelf, Direction, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack,
+    JustifyContent, LayoutDirection, LayoutState, Length, Overflow, Position,
 };
 use crate::{paint::PaintScratch, text::TextStyle};
 
@@ -39,6 +39,26 @@ bitflags! {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerEvents {
+    #[default]
+    Auto,
+    BoxNone,
+    None,
+}
+
+bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+    pub struct PseudoState: u8 {
+        const HOVERED       = 1 << 0;
+        const ACTIVE        = 1 << 1;
+        const FOCUSED       = 1 << 2;
+        const FOCUS_VISIBLE = 1 << 3;
+        const DISABLED      = 1 << 4;
+        const DRAG_OVER     = 1 << 5;
+    }
+}
+
 /// Compact node kind distinguishing rendering & interaction semantics.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NodeKind {
@@ -58,11 +78,64 @@ pub enum NodeKind {
     },
 }
 
+impl NodeKind {
+    /// Applies a property to a compatible primitive.
+    pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool {
+        match (name, &mut *self, value) {
+            ("value", NodeKind::Text(text), _) => {
+                *text = match value {
+                    UiValue::Str(value) => SmolStr::new(value),
+                    UiValue::I64(value) => format_smolstr!("{value}"),
+                    UiValue::F64(value) => format_smolstr!("{value}"),
+                    UiValue::Bool(value) => format_smolstr!("{value}"),
+                    _ => SmolStr::default(),
+                };
+            }
+            (
+                "texture",
+                NodeKind::Sprite { texture, .. } | NodeKind::Viewport { texture, .. },
+                UiValue::Texture(id),
+            ) => *texture = *id,
+            ("uv", NodeKind::Sprite { uv, .. }, UiValue::Vec4([u0, v0, u1, v1])) => {
+                *uv = UvRect {
+                    u0: *u0,
+                    v0: *v0,
+                    u1: *u1,
+                    v1: *v1,
+                }
+            }
+            (
+                "nine-slice",
+                NodeKind::Sprite { nine_slice, .. },
+                UiValue::Vec4([left, top, right, bottom]),
+            ) => {
+                *nine_slice = Some(NineSliceInsets {
+                    left: *left,
+                    top: *top,
+                    right: *right,
+                    bottom: *bottom,
+                })
+            }
+            ("interactive", NodeKind::Viewport { interactive, .. }, UiValue::Bool(value)) => {
+                *interactive = *value
+            }
+            ("material", _, UiValue::I64(material)) if u32::try_from(*material).is_ok() => {
+                *self = NodeKind::Custom {
+                    material: MaterialId(*material as u32),
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 /// Style payload stored in the SoA style column. Lengths are in logical pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeStyle {
-    pub width: Option<f32>,
-    pub height: Option<f32>,
+    pub width: Length,
+    pub height: Length,
+    pub direction: LayoutDirection,
     pub display: Display,
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
@@ -74,10 +147,10 @@ pub struct NodeStyle {
     pub align_self: Option<AlignSelf>,
     pub justify_content: JustifyContent,
     pub position: Position,
-    pub inset: Edges<Option<f32>>,
-    pub padding: f32,
-    pub margin: Edges<f32>,
-    pub gap: f32,
+    pub inset: EdgeInsets,
+    pub padding: EdgeInsets,
+    pub margin: EdgeInsets,
+    pub gap: Length,
     /// Clipped or scrollable nodes with both dimensions set have a fixed layout footprint.
     pub overflow: Overflow,
     pub background: Color,
@@ -92,14 +165,159 @@ pub struct NodeStyle {
     pub tint: Color,
     pub clip_children: bool,
     pub focusable: bool,
+    pub tab_index: Option<i32>,
+    pub pointer_events: PointerEvents,
+    pub opacity: f32,
     pub z_index: i32,
+}
+
+impl NodeStyle {
+    /// Applies a named style property shared by declarative and runtime updates.
+    pub fn apply_property(&mut self, name: &str, original: &UiValue) -> bool {
+        if let Some(value) = original.length() {
+            match name {
+                "width" => self.width = value,
+                "height" => self.height = value,
+                "gap" => self.gap = value,
+                name => {
+                    let (edges, side) = if let Some(side) = name.strip_prefix("padding") {
+                        (&mut self.padding, side)
+                    } else if let Some(side) = name.strip_prefix("margin") {
+                        (&mut self.margin, side)
+                    } else if let Some(side) = name.strip_prefix("inset") {
+                        (&mut self.inset, side)
+                    } else {
+                        return self.apply_non_length(name, original);
+                    };
+                    match side {
+                        "" => *edges = EdgeInsets::all(value),
+                        "-start" => edges.start = value,
+                        "-end" => edges.end = value,
+                        "-top" => edges.top = value,
+                        "-bottom" => edges.bottom = value,
+                        "-left" => edges.left = Some(value),
+                        "-right" => edges.right = Some(value),
+                        _ => return false,
+                    }
+                }
+            }
+            return true;
+        }
+        self.apply_non_length(name, original)
+    }
+
+    fn apply_non_length(&mut self, name: &str, value: &UiValue) -> bool {
+        match (name, value) {
+            ("background", UiValue::Color(color)) => self.background = *color,
+            ("border-color", UiValue::Color(color)) => self.border_color = *color,
+            ("color" | "text-color", UiValue::Color(color)) => self.text_color = *color,
+            ("tint", UiValue::Color(color)) => self.tint = *color,
+            ("clip-children", UiValue::Bool(clip)) => self.clip_children = *clip,
+            ("focusable", UiValue::Bool(focusable)) => self.focusable = *focusable,
+            ("pointer-events", _) => {
+                self.pointer_events = match value.as_str().unwrap_or_default() {
+                    "auto" => PointerEvents::Auto,
+                    "box-none" => PointerEvents::BoxNone,
+                    "none" => PointerEvents::None,
+                    _ => return false,
+                }
+            }
+            ("direction", _) => {
+                self.direction = match value.as_str().unwrap_or_default() {
+                    "ltr" => LayoutDirection::Ltr,
+                    "rtl" => LayoutDirection::Rtl,
+                    "inherit" => LayoutDirection::Inherit,
+                    _ => return false,
+                }
+            }
+            ("position", _) => {
+                self.position = match value.as_str().unwrap_or_default() {
+                    "relative" => Position::Relative,
+                    "absolute" => Position::Absolute,
+                    _ => return false,
+                }
+            }
+            ("display", _) => {
+                self.display = match value.as_str().unwrap_or_default() {
+                    "none" => Display::None,
+                    "flex" => Display::Flex,
+                    "grid" => Display::Grid,
+                    _ => return false,
+                }
+            }
+            ("overflow", _) => {
+                self.overflow = match value.as_str().unwrap_or_default() {
+                    "visible" => Overflow::Visible,
+                    "clip" => Overflow::Clip,
+                    "hidden" => Overflow::Hidden,
+                    "scroll" => Overflow::Scroll,
+                    _ => return false,
+                }
+            }
+            ("flex-direction", _) => {
+                self.flex_direction = match value.as_str().unwrap_or_default() {
+                    "row" => FlexDirection::Row,
+                    "column" => FlexDirection::Column,
+                    "row-reverse" => FlexDirection::RowReverse,
+                    "column-reverse" => FlexDirection::ColumnReverse,
+                    _ => return false,
+                }
+            }
+            ("flex-wrap", _) => {
+                self.flex_wrap = match value.as_str().unwrap_or_default() {
+                    "wrap" => FlexWrap::Wrap,
+                    "no-wrap" => FlexWrap::NoWrap,
+                    "wrap-reverse" => FlexWrap::WrapReverse,
+                    _ => return false,
+                }
+            }
+            ("align-items" | "align", _) => {
+                self.align_items = match value.as_str().unwrap_or_default() {
+                    "start" | "bottom-left" => AlignItems::START,
+                    "center" => AlignItems::CENTER,
+                    "end" => AlignItems::END,
+                    "stretch" => AlignItems::STRETCH,
+                    _ => return false,
+                }
+            }
+            ("justify-content", _) => {
+                self.justify_content = match value.as_str().unwrap_or_default() {
+                    "start" => JustifyContent::START,
+                    "center" => JustifyContent::CENTER,
+                    "end" => JustifyContent::END,
+                    "space-between" => JustifyContent::SPACE_BETWEEN,
+                    "space-around" => JustifyContent::SPACE_AROUND,
+                    "space-evenly" => JustifyContent::SPACE_EVENLY,
+                    _ => return false,
+                }
+            }
+            _ => {
+                let Some(scalar) = value.pixel_scalar() else {
+                    return false;
+                };
+                match name {
+                    "opacity" => self.opacity = scalar.clamp(0.0, 1.0),
+                    "border-width" => self.border_width = scalar.max(0.0),
+                    "radius" => self.corners = Corners::all(scalar.max(0.0)),
+                    "shadow-blur" => self.shadow_blur = scalar,
+                    "z-index" => self.z_index = scalar as i32,
+                    "tab-index" => self.tab_index = Some(scalar as i32),
+                    "flex-grow" => self.flex_grow = scalar,
+                    "flex-shrink" => self.flex_shrink = scalar,
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
 }
 
 impl Default for NodeStyle {
     fn default() -> Self {
         Self {
-            width: None,
-            height: None,
+            width: Length::Auto,
+            height: Length::Auto,
+            direction: LayoutDirection::Inherit,
             display: Display::default(),
             flex_direction: FlexDirection::default(),
             flex_wrap: FlexWrap::default(),
@@ -111,10 +329,10 @@ impl Default for NodeStyle {
             align_self: None,
             justify_content: JustifyContent::default(),
             position: Position::default(),
-            inset: Edges::default(),
-            padding: 0.0,
-            margin: Edges::default(),
-            gap: 0.0,
+            inset: EdgeInsets::default(),
+            padding: EdgeInsets::all(Length::Px(0.0)),
+            margin: EdgeInsets::all(Length::Px(0.0)),
+            gap: Length::Px(0.0),
             overflow: Overflow::Visible,
             background: Color::TRANSPARENT,
             border_color: Color::TRANSPARENT,
@@ -126,6 +344,9 @@ impl Default for NodeStyle {
             tint: Color::WHITE,
             clip_children: false,
             focusable: false,
+            tab_index: None,
+            pointer_events: PointerEvents::Auto,
+            opacity: 1.0,
             z_index: 0,
         }
     }
@@ -146,6 +367,8 @@ pub enum TreeError {
     MissingNode,
     #[error("cannot reparent a node beneath itself or its descendant")]
     CycleDetected,
+    #[error("children must be a permutation of the existing child list")]
+    InvalidChildOrder,
     #[error("material parameters exceed 64 bytes")]
     MaterialParametersTooLarge,
 }
@@ -168,7 +391,15 @@ pub struct UiTree {
     pub(crate) text_styles: SecondaryMap<NodeId, TextStyle>,
     pub(crate) material_parameters: SecondaryMap<NodeId, MaterialParameters>,
     dirty: SecondaryMap<NodeId, DirtyFlags>,
-    click_actions: SecondaryMap<NodeId, ActionId>,
+    a11y_dirty: FxHashSet<NodeId>,
+    event_actions: SecondaryMap<NodeId, SmallVec<[(SmolStr, ActionId); 2]>>,
+    write_bindings: SecondaryMap<NodeId, SmallVec<[(SmolStr, WriteBinding); 1]>>,
+    pseudo: SecondaryMap<NodeId, PseudoState>,
+    editing: FxHashSet<NodeId>,
+    finished_editing: SmallVec<[NodeId; 1]>,
+    inherited_locale: FxHashSet<NodeId>,
+    pub(crate) root_direction: Direction,
+    pub(crate) root_locale: Option<SmolStr>,
     dirty_queue: Vec<NodeId>,
     dirty_set: FxHashSet<NodeId>,
     focused: Option<NodeId>,
@@ -190,6 +421,9 @@ impl UiTree {
 
     pub fn spawn(&mut self, kind: NodeKind, style: NodeStyle) -> NodeId {
         let id = self.links.insert(NodeLinks::default());
+        if matches!(kind, NodeKind::Text(_)) {
+            self.inherited_locale.insert(id);
+        }
         self.kinds.insert(id, kind);
         self.styles.insert(id, style);
         self.bounds.insert(id, Rect::default());
@@ -230,7 +464,7 @@ impl UiTree {
             }
             self.mark_dirty(
                 old_parent,
-                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT,
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y,
             );
         }
 
@@ -240,7 +474,7 @@ impl UiTree {
         self.invalidate_paint_order();
         self.mark_dirty(
             parent,
-            DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT,
+            DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y,
         );
         self.mark_dirty(child, DirtyFlags::ALL);
         Ok(())
@@ -257,7 +491,7 @@ impl UiTree {
             }
             self.mark_dirty(
                 parent,
-                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT,
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y,
             );
         }
 
@@ -273,13 +507,47 @@ impl UiTree {
             self.text_styles.remove(curr);
             self.material_parameters.remove(curr);
             self.dirty.remove(curr);
-            self.click_actions.remove(curr);
+            self.event_actions.remove(curr);
+            self.write_bindings.remove(curr);
+            self.pseudo.remove(curr);
+            self.editing.remove(&curr);
+            self.inherited_locale.remove(&curr);
+            self.a11y_dirty.remove(&curr);
             self.dirty_set.remove(&curr);
             if self.focused == Some(curr) {
                 self.focused = None;
             }
         }
         true
+    }
+
+    /// Sets the sibling order while keeping all nodes attached to their current parent.
+    pub fn reorder_children(
+        &mut self,
+        parent: NodeId,
+        children: &[NodeId],
+    ) -> Result<(), TreeError> {
+        let links = self.links.get(parent).ok_or(TreeError::MissingNode)?;
+        if links.children.as_slice() == children {
+            return Ok(());
+        }
+        let ids: FxHashSet<_> = children.iter().copied().collect();
+        if ids.len() != children.len()
+            || ids.len() != links.children.len()
+            || !links.children.iter().all(|id| ids.contains(id))
+        {
+            return Err(TreeError::InvalidChildOrder);
+        }
+        let order = &mut self.links[parent].children;
+        order.clear();
+        order.extend_from_slice(children);
+        self.layout.reorder_children(parent, children);
+        self.invalidate_paint_order();
+        self.mark_dirty(
+            parent,
+            DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y,
+        );
+        Ok(())
     }
 
     pub fn children(&self, id: NodeId) -> &[NodeId] {
@@ -295,21 +563,85 @@ impl UiTree {
     }
 
     pub fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> {
-        let kind = self.kinds.get_mut(id).ok_or(TreeError::MissingNode)?;
-        let next = text.into();
-        if let NodeKind::Text(curr) = kind {
-            if *curr == next {
-                return Ok(());
-            }
-            *curr = next;
-        } else {
-            *kind = NodeKind::Text(next);
+        self.set_kind(id, NodeKind::Text(text.into()))
+    }
+
+    pub fn set_kind(&mut self, id: NodeId, kind: NodeKind) -> Result<(), TreeError> {
+        let current = self.kinds.get_mut(id).ok_or(TreeError::MissingNode)?;
+        if *current == kind {
+            return Ok(());
         }
-        self.mark_dirty(
-            id,
-            DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
-        );
+        let was_text = matches!(current, NodeKind::Text(_));
+        let is_text = matches!(kind, NodeKind::Text(_));
+        *current = kind;
+        if was_text != is_text {
+            self.track_inherited_locale(id);
+        }
+        let mut flags = DirtyFlags::PAINT | DirtyFlags::A11Y;
+        if was_text || is_text {
+            flags |= DirtyFlags::LAYOUT;
+        }
+        self.mark_dirty(id, flags);
         Ok(())
+    }
+
+    pub fn is_text_editing(&self, id: NodeId) -> bool {
+        self.editing.contains(&id)
+    }
+
+    pub fn set_text_editing(&mut self, id: NodeId, editing: bool) {
+        if editing && matches!(self.kind(id), Some(NodeKind::Text(_))) {
+            self.editing.insert(id);
+        } else if self.editing.remove(&id) && !self.finished_editing.contains(&id) {
+            self.finished_editing.push(id);
+        }
+    }
+
+    /// Drains nodes whose value bindings may resume after an edit.
+    pub fn drain_finished_text_edits(&mut self) -> impl Iterator<Item = NodeId> + '_ {
+        self.finished_editing.drain(..)
+    }
+
+    pub fn root_direction(&self) -> Direction {
+        self.root_direction
+    }
+
+    pub fn root_locale(&self) -> Option<&str> {
+        self.root_locale.as_deref()
+    }
+
+    pub fn set_root_language(&mut self, direction: Direction, locale: Option<SmolStr>) {
+        if self.root_direction != direction {
+            self.root_direction = direction;
+            let affected: SmallVec<[_; 4]> = self
+                .layout
+                .root_ids()
+                .filter(|&id| self.styles[id].direction == LayoutDirection::Inherit)
+                .collect();
+            for id in affected {
+                self.mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT);
+            }
+        }
+        if self.root_locale != locale {
+            self.root_locale = locale;
+            let inherited = std::mem::take(&mut self.inherited_locale);
+            for &id in &inherited {
+                self.mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+            }
+            self.inherited_locale = inherited;
+        }
+    }
+
+    fn track_inherited_locale(&mut self, id: NodeId) {
+        if matches!(self.kind(id), Some(NodeKind::Text(_)))
+            && self
+                .text_style(id)
+                .is_none_or(|style| style.locale.is_none())
+        {
+            self.inherited_locale.insert(id);
+        } else {
+            self.inherited_locale.remove(&id);
+        }
     }
 
     pub fn style(&self, id: NodeId) -> Option<&NodeStyle> {
@@ -323,6 +655,7 @@ impl UiTree {
         }
         if self.text_styles.get(id) != Some(&style) {
             self.text_styles.insert(id, style);
+            self.track_inherited_locale(id);
             self.mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
         }
         Ok(())
@@ -348,6 +681,65 @@ impl UiTree {
         self.material_parameters.insert(id, parameters);
         self.mark_dirty(id, DirtyFlags::PAINT);
         Ok(())
+    }
+
+    /// Compares the retained style to determine which subsystems need an update.
+    pub fn set_style(&mut self, id: NodeId, style: NodeStyle) -> Result<(), TreeError> {
+        let old = self.styles.get_mut(id).ok_or(TreeError::MissingNode)?;
+        if *old == style {
+            return Ok(());
+        }
+        let order_changed = old.display != style.display
+            || old.z_index != style.z_index
+            || old.clip_children != style.clip_children;
+        let mut flags = DirtyFlags::PAINT;
+        if old.layout_changed(&style) {
+            flags |= DirtyFlags::STYLE | DirtyFlags::LAYOUT | DirtyFlags::HIT;
+        }
+        if old.pointer_events != style.pointer_events || order_changed {
+            flags |= DirtyFlags::HIT;
+        }
+        if old.display != style.display
+            || old.focusable != style.focusable
+            || old.tab_index != style.tab_index
+        {
+            flags |= DirtyFlags::A11Y;
+        }
+        *old = style;
+        if order_changed {
+            self.invalidate_paint_order();
+        }
+        self.mark_dirty(id, flags);
+        Ok(())
+    }
+
+    /// Applies a declarative property with exact invalidation and respects active text edits.
+    pub fn apply_property(&mut self, id: NodeId, prop: &str, value: &UiValue) -> bool {
+        let Some(kind) = self.kind(id) else {
+            return false;
+        };
+        if prop == "value" && self.is_text_editing(id) {
+            return false;
+        }
+        let mut next_kind = kind.clone();
+        if next_kind.apply_property(prop, value) && *kind != next_kind {
+            return self.set_kind(id, next_kind).is_ok();
+        }
+        let Some(style) = self.style(id) else {
+            return false;
+        };
+        let mut next_style = style.clone();
+        if next_style.apply_property(prop, value) && *style != next_style {
+            return self.set_style(id, next_style).is_ok();
+        }
+        if matches!(kind, NodeKind::Text(_)) {
+            let style = self.text_style(id);
+            let mut next = style.cloned().unwrap_or_default();
+            if next.apply_property(prop, value) && style != Some(&next) {
+                return self.set_text_style(id, next).is_ok();
+            }
+        }
+        false
     }
 
     pub fn style_mut(&mut self, id: NodeId) -> Option<&mut NodeStyle> {
@@ -385,13 +777,112 @@ impl UiTree {
 
     pub fn set_click_action(&mut self, id: NodeId, action: ActionId) {
         if self.links.contains_key(id) {
-            self.click_actions.insert(id, action);
+            let actions = self
+                .event_actions
+                .entry(id)
+                .expect("live node")
+                .or_default();
+            if let Some((_, previous)) = actions.iter_mut().find(|(name, _)| name == "click") {
+                *previous = action;
+            } else {
+                actions.push(("click".into(), action));
+            }
+        }
+    }
+
+    pub fn set_event_actions(&mut self, id: NodeId, actions: &[(SmolStr, ActionId)]) {
+        if actions.is_empty() {
+            self.event_actions.remove(id);
+        } else if self.links.contains_key(id) {
+            self.event_actions
+                .insert(id, actions.iter().cloned().collect());
+        }
+    }
+
+    pub fn trigger(&mut self, source: NodeId, event: &str, source_kind: ChangeSource) -> bool {
+        let action = self.event_actions.get(source).and_then(|actions| {
+            actions
+                .iter()
+                .find(|(name, _)| name == event)
+                .map(|(_, action)| *action)
+        });
+        if let Some(action) = action {
+            self.emit_action(UiAction::Trigger {
+                source,
+                action,
+                source_kind,
+            });
+        }
+        action.is_some()
+    }
+
+    pub fn set_write_bindings(&mut self, id: NodeId, bindings: &[(SmolStr, WriteBinding)]) {
+        if bindings.is_empty() {
+            self.write_bindings.remove(id);
+        } else if self.links.contains_key(id) {
+            self.write_bindings
+                .insert(id, bindings.iter().cloned().collect());
+        }
+    }
+
+    /// Emits the tagged two-way update if the node has a writable binding for the property.
+    pub fn edit_bound_value(&mut self, source: NodeId, property: &str, edit: ValueEdit) -> bool {
+        let binding = self.write_bindings.get(source).and_then(|bindings| {
+            bindings
+                .iter()
+                .find(|(name, _)| name == property)
+                .map(|(_, binding)| *binding)
+        });
+        let Some(binding) = binding else { return false };
+        if edit.phase != EditPhase::Cancel && binding.commit != edit.trigger {
+            return false;
+        }
+        self.emit_action(UiAction::SetPath {
+            source,
+            path: binding.path,
+            value: edit.value,
+            phase: edit.phase,
+            source_kind: edit.source_kind,
+        });
+        true
+    }
+
+    pub fn pseudo_state(&self, id: NodeId) -> PseudoState {
+        self.pseudo.get(id).copied().unwrap_or_default()
+    }
+
+    pub fn set_pseudo_state(&mut self, id: NodeId, flag: PseudoState, enabled: bool) {
+        if !self.links.contains_key(id) {
+            return;
+        }
+        let mut state = self.pseudo_state(id);
+        let previous = state;
+        state.set(flag, enabled);
+        if state != previous {
+            if state.is_empty() {
+                self.pseudo.remove(id);
+            } else {
+                self.pseudo.insert(id, state);
+            }
+            let a11y = flag.intersects(PseudoState::DISABLED | PseudoState::FOCUSED);
+            self.mark_dirty(
+                id,
+                DirtyFlags::PAINT
+                    | if a11y {
+                        DirtyFlags::A11Y
+                    } else {
+                        DirtyFlags::empty()
+                    },
+            );
         }
     }
 
     pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) {
         if let Some(entry) = self.dirty.get_mut(id) {
             entry.insert(flags);
+            if flags.contains(DirtyFlags::A11Y) {
+                self.a11y_dirty.insert(id);
+            }
             self.layout.invalidate(id, flags);
             self.record_dirty(id);
         }
@@ -417,6 +908,14 @@ impl UiTree {
         self.dirty_set.clear();
     }
 
+    pub fn a11y_dirty(&self) -> &FxHashSet<NodeId> {
+        &self.a11y_dirty
+    }
+
+    pub fn clear_a11y_dirty(&mut self) {
+        self.a11y_dirty.clear();
+    }
+
     pub fn focused(&self) -> Option<NodeId> {
         self.focused
     }
@@ -427,7 +926,20 @@ impl UiTree {
         {
             return;
         }
+        if self.focused == id {
+            return;
+        }
+        if let Some(old) = self.focused {
+            self.set_pseudo_state(
+                old,
+                PseudoState::FOCUSED | PseudoState::FOCUS_VISIBLE,
+                false,
+            );
+        }
         self.focused = id;
+        if let Some(id) = id {
+            self.set_pseudo_state(id, PseudoState::FOCUSED, true);
+        }
     }
 
     pub fn emit_action(&mut self, action: UiAction) {
@@ -440,12 +952,12 @@ impl UiTree {
 
     /// Hit-tests computed bounds (deepest matching child wins).
     pub fn hit_test(&self, root: NodeId, x: f32, y: f32) -> Option<NodeId> {
-        if self.styles.get(root)?.display == Display::None {
+        let style = self.styles.get(root)?;
+        if style.display == Display::None || style.pointer_events == PointerEvents::None {
             return None;
         }
-        let rect = self.bounds.get(root)?;
-        // TODO: Include overflow children of unclipped containers in LayerStack hit testing.
-        if !rect.contains(x, y) {
+        let inside = self.bounds.get(root)?.contains(x, y);
+        if !inside && (style.clip_children || style.overflow != Overflow::Visible) {
             return None;
         }
         let mut top = None;
@@ -457,24 +969,29 @@ impl UiTree {
                 top = Some((z, hit));
             }
         }
-        Some(top.map_or(root, |(_, hit)| hit))
+        top.map(|(_, hit)| hit)
+            .or_else(|| (inside && style.pointer_events == PointerEvents::Auto).then_some(root))
     }
 
     /// Dispatches a click at `(x, y)` and enqueues the target node's bound [`ActionId`], if any.
     pub fn dispatch_click(&mut self, root: NodeId, x: f32, y: f32) -> Option<NodeId> {
         let target = self.hit_test(root, x, y)?;
-        if self.styles.get(target).is_some_and(|s| s.focusable) {
-            self.focused = Some(target);
+        if self.pseudo_state(target).contains(PseudoState::DISABLED) {
+            return Some(target);
         }
-        if let Some(&action) = self.click_actions.get(target) {
-            self.emit_action(UiAction {
-                source: target,
-                action,
-                source_kind: ChangeSource::Mouse,
-                phase: crate::input::EditPhase::Commit,
-                payload_f32: None,
-                payload_text: None,
-            });
+        let mut cursor = Some(target);
+        while let Some(source) = cursor {
+            if self.styles[source].focusable
+                || self.styles[source]
+                    .tab_index
+                    .is_some_and(|index| index >= 0)
+            {
+                self.set_focus(Some(source));
+            }
+            if self.trigger(source, "click", ChangeSource::Mouse) || source == root {
+                break;
+            }
+            cursor = self.parent(source);
         }
         Some(target)
     }
@@ -496,6 +1013,35 @@ impl UiTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_events_respect_unclipped_overflow_and_structure_dirties_a11y() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let child = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.set_bounds(root, Rect::new(0.0, 0.0, 10.0, 10.0));
+        tree.set_bounds(child, Rect::new(12.0, 0.0, 10.0, 10.0));
+        tree.clear_a11y_dirty();
+        tree.append_child(root, child).unwrap();
+        assert_eq!(tree.hit_test(root, 15.0, 5.0), Some(child));
+        tree.clear_dirty();
+        assert!(tree.a11y_dirty().contains(&root));
+        let mut style = tree.style(root).unwrap().clone();
+        style.pointer_events = PointerEvents::BoxNone;
+        tree.set_style(root, style.clone()).unwrap();
+        assert_eq!(tree.hit_test(root, 2.0, 5.0), None);
+        assert_eq!(tree.hit_test(root, 15.0, 5.0), Some(child));
+        style.pointer_events = PointerEvents::None;
+        tree.set_style(root, style.clone()).unwrap();
+        assert_eq!(tree.hit_test(root, 15.0, 5.0), None);
+        style.pointer_events = PointerEvents::Auto;
+        style.clip_children = true;
+        tree.set_style(root, style).unwrap();
+        assert_eq!(tree.hit_test(root, 15.0, 5.0), None);
+        tree.clear_a11y_dirty();
+        assert!(tree.remove_subtree(child));
+        assert!(tree.a11y_dirty().contains(&root));
+    }
 
     #[test]
     fn dirty_invalidation_stays_local_to_mutated_node() {
@@ -551,7 +1097,13 @@ mod tests {
         assert_eq!(tree.focused(), Some(btn));
         let actions: Vec<_> = tree.drain_actions().collect();
         assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].action, ActionId(7));
-        assert_eq!(actions[0].source_kind, ChangeSource::Mouse);
+        assert_eq!(
+            actions[0],
+            UiAction::Trigger {
+                source: btn,
+                action: ActionId(7),
+                source_kind: ChangeSource::Mouse,
+            }
+        );
     }
 }

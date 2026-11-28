@@ -1326,7 +1326,7 @@ mod pixel_tests {
         let full = Rect::new(0.0, 0.0, logical, logical);
         let mut list = DrawList::new();
         list.push(DrawCmd::PushClip(Rect::new(84.0, 84.0, 19.0, 19.0)));
-        list.push(solid_material(full, Color::rgb(0.0, 1.0, 0.0)));
+        list.push(solid_material(full, Color::from_linear(0.0, 1.0, 0.0, 1.0)));
         list.push(DrawCmd::PopClip);
         list.push(quad(Rect::new(8.0, 8.0, 16.0, 16.0), Color::WHITE));
         list.push(DrawCmd::PushClip(Rect::new(102.5, 0.0, 0.5, logical)));
@@ -1403,9 +1403,9 @@ mod pixel_tests {
             scale_factor: 1.0,
         };
         let projection = ortho_projection(SIDE as f32, SIDE as f32);
-        let red = Color::rgb(1.0, 0.0, 0.0);
-        let green = Color::rgb(0.0, 1.0, 0.0);
-        let blue = Color::rgb(0.0, 0.0, 1.0);
+        let red = Color::from_linear(1.0, 0.0, 0.0, 1.0);
+        let green = Color::from_linear(0.0, 1.0, 0.0, 1.0);
+        let blue = Color::from_linear(0.0, 0.0, 1.0, 1.0);
         let usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
         let sprite = texture(&device, 6, 6, FORMAT, usage);
         let sprite_bytes: [[u8; 4]; 36] = std::array::from_fn(|i| match (i % 6, i / 6) {
