@@ -21,12 +21,14 @@ all = { level = "warn", priority = -1 }
 accesskit = "0.25"
 bitflags = "2"
 bytemuck = { version = "1", features = ["derive"] }
+etagere = "0.3"
 kdl = "6"
 parley = { version = "0.13", default-features = false, features = ["std"] }
 rustc-hash = "2"
 slotmap = "1"
 smallvec = "1"
 smol_str = "0.3"
+swash = "0.2"
 taffy = { version = "0.15.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid"] }
 thiserror = "2"
 wgpu = "30"

@@ -13,7 +13,23 @@ workspace = true
 
 [dependencies]
 bytemuck = { workspace = true }
+etagere = { workspace = true }
 fret-render = { workspace = true }
 rustc-hash = { workspace = true }
+swash = { workspace = true }
 thiserror = { workspace = true }
 wgpu = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+allocation-counter = "0.8"
+font-test-data = "0.10"
+fret-core = { workspace = true }
+fret-data = { workspace = true }
+glam = "0.32"
+pollster = "0.4"
+ttf-noto-sans = "0.1"
+winit = { workspace = true }
+
+[[bench]]
+name = "local_update_10k"
+harness = false

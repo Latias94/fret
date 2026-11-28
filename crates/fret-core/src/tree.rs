@@ -1,5 +1,7 @@
 //! Structure-of-Arrays retained [`UiTree`] with `O(dirty)` invalidation tracking.
 
+use std::sync::Mutex;
+
 use bitflags::bitflags;
 use fret_render::{Color, Corners, MaterialId, NineSliceInsets, Rect, TextureId, UvRect};
 use rustc_hash::FxHashSet;
@@ -13,6 +15,7 @@ use crate::layout::{
     AlignItems, AlignSelf, Display, Edges, FlexDirection, FlexWrap, GridTrack, JustifyContent,
     LayoutState, Overflow, Position,
 };
+use crate::{paint::PaintScratch, text::TextStyle};
 
 new_key_type! {
     /// Stable generational identifier for a retained UI node.
@@ -81,6 +84,12 @@ pub struct NodeStyle {
     pub border_color: Color,
     pub border_width: f32,
     pub corners: Corners,
+    /// Optional visual border widths per side. Layout still uses `border_width`.
+    pub paint_border: Option<NineSliceInsets>,
+    /// Signed shadow sigma in logical pixels, positive for drop and negative for inset.
+    pub shadow_blur: f32,
+    pub text_color: Color,
+    pub tint: Color,
     pub clip_children: bool,
     pub focusable: bool,
     pub z_index: i32,
@@ -111,6 +120,10 @@ impl Default for NodeStyle {
             border_color: Color::TRANSPARENT,
             border_width: 0.0,
             corners: Corners::default(),
+            paint_border: None,
+            shadow_blur: 0.0,
+            text_color: Color::BLACK,
+            tint: Color::WHITE,
             clip_children: false,
             focusable: false,
             z_index: 0,
@@ -133,6 +146,14 @@ pub enum TreeError {
     MissingNode,
     #[error("cannot reparent a node beneath itself or its descendant")]
     CycleDetected,
+    #[error("material parameters exceed 64 bytes")]
+    MaterialParametersTooLarge,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MaterialParameters {
+    pub bytes: [u8; 64],
+    pub len: u8,
 }
 
 /// Structure-of-Arrays retained UI tree with `O(dirty)` invalidation tracking.
@@ -143,6 +164,9 @@ pub struct UiTree {
     pub(crate) styles: SecondaryMap<NodeId, NodeStyle>,
     pub(crate) bounds: SecondaryMap<NodeId, Rect>,
     pub(crate) layout: LayoutState,
+    pub(crate) paint_scratch: Mutex<PaintScratch>,
+    pub(crate) text_styles: SecondaryMap<NodeId, TextStyle>,
+    pub(crate) material_parameters: SecondaryMap<NodeId, MaterialParameters>,
     dirty: SecondaryMap<NodeId, DirtyFlags>,
     click_actions: SecondaryMap<NodeId, ActionId>,
     dirty_queue: Vec<NodeId>,
@@ -213,6 +237,7 @@ impl UiTree {
         self.links[child].parent = Some(parent);
         self.links[parent].children.push(child);
         self.layout.append_child(parent, child);
+        self.invalidate_paint_order();
         self.mark_dirty(
             parent,
             DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT,
@@ -225,6 +250,7 @@ impl UiTree {
         if !self.links.contains_key(id) {
             return false;
         }
+        self.invalidate_paint_order();
         if let Some(parent) = self.links[id].parent {
             if let Some(p_links) = self.links.get_mut(parent) {
                 p_links.children.retain(|c| *c != id);
@@ -244,6 +270,8 @@ impl UiTree {
             self.kinds.remove(curr);
             self.styles.remove(curr);
             self.bounds.remove(curr);
+            self.text_styles.remove(curr);
+            self.material_parameters.remove(curr);
             self.dirty.remove(curr);
             self.click_actions.remove(curr);
             self.dirty_set.remove(&curr);
@@ -288,8 +316,43 @@ impl UiTree {
         self.styles.get(id)
     }
 
+    /// Overrides the default shaping properties for a text node.
+    pub fn set_text_style(&mut self, id: NodeId, style: TextStyle) -> Result<(), TreeError> {
+        if !self.links.contains_key(id) {
+            return Err(TreeError::MissingNode);
+        }
+        if self.text_styles.get(id) != Some(&style) {
+            self.text_styles.insert(id, style);
+            self.mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+        }
+        Ok(())
+    }
+
+    pub fn text_style(&self, id: NodeId) -> Option<&TextStyle> {
+        self.text_styles.get(id)
+    }
+
+    /// Updates the inline payload used when extracting a custom material.
+    pub fn set_material_parameters(&mut self, id: NodeId, bytes: &[u8]) -> Result<(), TreeError> {
+        if !self.links.contains_key(id) {
+            return Err(TreeError::MissingNode);
+        }
+        if bytes.len() > 64 {
+            return Err(TreeError::MaterialParametersTooLarge);
+        }
+        let mut parameters = MaterialParameters {
+            bytes: [0; 64],
+            len: bytes.len() as u8,
+        };
+        parameters.bytes[..bytes.len()].copy_from_slice(bytes);
+        self.material_parameters.insert(id, parameters);
+        self.mark_dirty(id, DirtyFlags::PAINT);
+        Ok(())
+    }
+
     pub fn style_mut(&mut self, id: NodeId) -> Option<&mut NodeStyle> {
         if self.styles.contains_key(id) {
+            self.invalidate_paint_order();
             self.mark_dirty(
                 id,
                 DirtyFlags::STYLE | DirtyFlags::LAYOUT | DirtyFlags::PAINT,
@@ -298,6 +361,16 @@ impl UiTree {
         } else {
             None
         }
+    }
+
+    /// Updates the fill color with paint-only invalidation.
+    pub fn set_background(&mut self, id: NodeId, background: Color) -> Result<(), TreeError> {
+        let style = self.styles.get_mut(id).ok_or(TreeError::MissingNode)?;
+        if style.background != background {
+            style.background = background;
+            self.mark_dirty(id, DirtyFlags::PAINT);
+        }
+        Ok(())
     }
 
     pub fn set_bounds(&mut self, id: NodeId, rect: Rect) {
@@ -367,16 +440,23 @@ impl UiTree {
 
     /// Hit-tests computed bounds (deepest matching child wins).
     pub fn hit_test(&self, root: NodeId, x: f32, y: f32) -> Option<NodeId> {
+        if self.styles.get(root)?.display == Display::None {
+            return None;
+        }
         let rect = self.bounds.get(root)?;
         if !rect.contains(x, y) {
             return None;
         }
+        let mut top = None;
         for &child in self.children(root).iter().rev() {
-            if let Some(hit) = self.hit_test(child, x, y) {
-                return Some(hit);
+            let z = self.styles[child].z_index;
+            if top.is_none_or(|(best_z, _)| z > best_z)
+                && let Some(hit) = self.hit_test(child, x, y)
+            {
+                top = Some((z, hit));
             }
         }
-        Some(root)
+        Some(top.map_or(root, |(_, hit)| hit))
     }
 
     /// Dispatches a click at `(x, y)` and enqueues the target node's bound [`ActionId`], if any.
@@ -403,6 +483,13 @@ impl UiTree {
             self.dirty_queue.push(id);
         }
     }
+
+    fn invalidate_paint_order(&mut self) {
+        self.paint_scratch
+            .get_mut()
+            .expect("paint scratch lock poisoned")
+            .invalidate_order();
+    }
 }
 
 #[cfg(test)]
@@ -427,6 +514,18 @@ mod tests {
 
         tree.clear_dirty();
         tree.set_text(label_a, "A2").unwrap();
+        assert!(tree.dirty_nodes().is_empty());
+    }
+
+    #[test]
+    fn background_updates_only_invalidate_paint() {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.clear_dirty();
+        tree.set_background(node, Color::WHITE).unwrap();
+        assert_eq!(tree.dirty_flags(node), DirtyFlags::PAINT);
+        tree.clear_dirty();
+        tree.set_background(node, Color::WHITE).unwrap();
         assert!(tree.dirty_nodes().is_empty());
     }
 

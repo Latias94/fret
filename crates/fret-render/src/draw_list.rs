@@ -12,8 +12,9 @@ pub enum DrawCmd {
         bounds: Rect,
         fill: Color,
         border_color: Color,
-        border_width: f32,
+        border_width: NineSliceInsets,
         corners: Corners,
+        /// Positive sigma casts a drop shadow. Negative sigma casts an inset shadow.
         shadow_blur: f32,
     },
     /// Textured sprite or 9-slice panel referencing an atlas (`tex-packer` compatible).
@@ -22,6 +23,7 @@ pub enum DrawCmd {
         texture: TextureId,
         uv: UvRect,
         tint: Color,
+        /// Source texel insets, also used as the destination borders in logical pixels.
         nine_slice: Option<NineSliceInsets>,
     },
     /// Contiguous range into [`DrawList::glyphs`], batched in the shared glyph atlas pass.
@@ -48,7 +50,7 @@ pub enum DrawCmd {
     PushClip(Rect),
     /// Pop the most recent clip rectangle.
     PopClip,
-    /// Push a column-major 4x4 local transform.
+    /// Push a column-major 4x4 local transform. Clip rectangles stay in surface coordinates.
     PushTransform([[f32; 4]; 4]),
     /// Pop the most recent transform.
     PopTransform,
@@ -86,8 +88,24 @@ impl DrawList {
     }
 
     pub fn push_glyph_run(&mut self, glyphs: &[PositionedGlyph], color: Color) {
+        self.push_glyph_run_at(glyphs, color, (0.0, 0.0));
+    }
+
+    /// Appends a glyph run with its pen positions translated into surface coordinates.
+    #[inline]
+    pub fn push_glyph_run_at(
+        &mut self,
+        glyphs: &[PositionedGlyph],
+        color: Color,
+        (x, y): (f32, f32),
+    ) {
         let start = self.glyphs.len() as u32;
-        self.glyphs.extend_from_slice(glyphs);
+        self.glyphs
+            .extend(glyphs.iter().map(|glyph| PositionedGlyph {
+                x: glyph.x + x,
+                y: glyph.y + y,
+                ..*glyph
+            }));
         self.commands.push(DrawCmd::GlyphRun {
             glyph_start: start,
             glyph_count: glyphs.len() as u32,
@@ -135,7 +153,7 @@ mod tests {
             bounds: Rect::new(4.0, 4.0, 92.0, 42.0),
             fill: Color::WHITE,
             border_color: Color::BLACK,
-            border_width: 1.0,
+            border_width: NineSliceInsets::all(1.0),
             corners: Corners::all(4.0),
             shadow_blur: 0.0,
         });
