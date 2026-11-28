@@ -40,7 +40,7 @@ Prompt template:
 
 ## Milestone Roadmap (`M1` – `M7`)
 
-### `M1`: End-to-End GPU Pipeline, Embedded 3D Sandbox & 10k Performance Gate
+### `M1`: End-to-End GPU Pipeline, Embedded 3D Sandbox & 10k Performance Gate `[DONE]`
 - **Owning ADRs**: [ADR-0001](./adr/0001-hostless-topology-and-budgets.md), [ADR-0004](./adr/0004-drawlist-and-lean-wgpu-pipeline.md)
 - **Target Files**:
   - `Cargo.toml`, `crates/fret-core/src/{paint.rs,tree.rs}`, `crates/fret-render/src/draw_list.rs`
