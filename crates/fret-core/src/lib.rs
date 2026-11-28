@@ -10,11 +10,13 @@ pub mod paint;
 pub mod semantics;
 pub mod text;
 pub mod tree;
+pub mod value;
 
 pub use input::{
     ActionId, ActionInterner, ChangeSource, CommitPolicy, EditPhase, InputEvent, NavDirection,
-    PathId, Ray3, UiAction, UiValue, ValueEdit, WorldUiQuad, WriteBinding, ray_plane_to_ui_point,
+    Ray3, UiAction, ValueEdit, WorldUiQuad, WriteBinding, ray_plane_to_ui_point,
 };
 pub use tree::{
     DirtyFlags, NodeId, NodeKind, NodeStyle, PointerEvents, PseudoState, TreeError, UiTree,
 };
+pub use value::{PathId, UiValue};

@@ -1,17 +1,23 @@
 //! Extracts surface-local paint commands from retained nodes and cached text layout.
 
 use fret_render::{DrawCmd, DrawList, NineSliceInsets, Rect, UvRect};
-use slotmap::Key;
 
 use crate::layout::Display;
-use crate::text::{TextDirection, TextLayoutCache, TextStyle, resolve_text_style};
+use crate::text::{TextLayoutCache, TextStyle};
 use crate::{NodeId, NodeKind, NodeStyle, UiTree};
 
 #[derive(Debug)]
-struct Visit {
-    id: NodeId,
-    z: i32,
-    sibling: u32,
+enum Visit {
+    Node {
+        id: NodeId,
+        z: i32,
+        sibling: usize,
+    },
+    Exit {
+        id: NodeId,
+        start: usize,
+        clip: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -19,12 +25,19 @@ pub(crate) struct PaintScratch {
     root: Option<NodeId>,
     stack: Vec<Visit>,
     order: Vec<PaintStep>,
+    opacity_stack: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum PaintStep {
-    Node { id: NodeId, clip_children: bool },
-    PopClip,
+    Node {
+        id: NodeId,
+        after_subtree: usize,
+        clip: bool,
+    },
+    PopScope {
+        clip: bool,
+    },
 }
 
 impl PaintScratch {
@@ -32,37 +45,45 @@ impl PaintScratch {
         self.root = None;
     }
 
-    fn order(&mut self, tree: &UiTree, root: NodeId) -> &[PaintStep] {
+    fn build_order(&mut self, tree: &UiTree, root: NodeId) {
         if self.root == Some(root) {
-            return &self.order;
+            return;
         }
 
         self.stack.clear();
         self.order.clear();
-        self.stack.push(Visit {
+        self.stack.push(Visit::Node {
             id: root,
             z: 0,
             sibling: 0,
         });
-        while let Some(Visit { id, .. }) = self.stack.pop() {
-            // SlotMap never assigns the null key to a node.
-            if id.is_null() {
-                self.order.push(PaintStep::PopClip);
-                continue;
-            }
+        while let Some(visit) = self.stack.pop() {
+            let id = match visit {
+                Visit::Node { id, .. } => id,
+                Visit::Exit { id, start, clip } => {
+                    self.order.push(PaintStep::PopScope { clip });
+                    self.order[start] = PaintStep::Node {
+                        id,
+                        after_subtree: self.order.len(),
+                        clip,
+                    };
+                    continue;
+                }
+            };
             let style = &tree.styles[id];
             if style.display == Display::None {
                 continue;
             }
             let children = tree.children(id);
-            let clip_children = style.clip_children && !children.is_empty();
-            self.order.push(PaintStep::Node { id, clip_children });
-            if clip_children {
-                self.stack.push(Visit {
-                    id: NodeId::null(),
-                    z: 0,
-                    sibling: 0,
-                });
+            let start = self.order.len();
+            let clip = style.clips_children() && !children.is_empty();
+            self.order.push(PaintStep::Node {
+                id,
+                after_subtree: start + 1,
+                clip,
+            });
+            if !children.is_empty() {
+                self.stack.push(Visit::Exit { id, start, clip });
             }
             let start = self.stack.len();
             let mut previous_z = i32::MAX;
@@ -71,19 +92,16 @@ impl PaintScratch {
                 let z = tree.styles[id].z_index;
                 sorted &= z <= previous_z;
                 previous_z = z;
-                self.stack.push(Visit {
-                    id,
-                    z,
-                    sibling: sibling as u32,
-                });
+                self.stack.push(Visit::Node { id, z, sibling });
             }
             if !sorted {
-                self.stack[start..]
-                    .sort_unstable_by_key(|visit| std::cmp::Reverse((visit.z, visit.sibling)));
+                self.stack[start..].sort_unstable_by_key(|visit| match *visit {
+                    Visit::Node { z, sibling, .. } => std::cmp::Reverse((z, sibling)),
+                    Visit::Exit { .. } => unreachable!("sorting only siblings"),
+                });
             }
         }
         self.root = Some(root);
-        &self.order
     }
 }
 
@@ -107,23 +125,54 @@ pub fn extract_draw_list(
         .paint_scratch
         .lock()
         .expect("paint scratch lock poisoned");
+    scratch.build_order(tree, root);
+    let PaintScratch {
+        order,
+        opacity_stack,
+        ..
+    } = &mut *scratch;
+    opacity_stack.clear();
     let default_text = TextStyle::default();
-    for &step in scratch.order(tree, root) {
+    let mut parent_opacity = 1.0;
+    let mut index = 0;
+    while let Some(&step) = order.get(index) {
+        index += 1;
         match step {
-            PaintStep::PopClip => out.push(DrawCmd::PopClip),
-            PaintStep::Node { id, clip_children } => {
+            PaintStep::PopScope { clip } => {
+                parent_opacity = opacity_stack.pop().expect("balanced paint scope");
+                if clip {
+                    out.push(DrawCmd::PopClip);
+                }
+            }
+            PaintStep::Node {
+                id,
+                after_subtree,
+                clip,
+            } => {
+                let style = &tree.styles[id];
+                let opacity = parent_opacity * 0.0_f32.max(style.opacity).min(1.0);
                 let bounds = tree.bounds[id];
-                if bounds.width > 0.0 && bounds.height > 0.0 {
+                let drawable = bounds.width > 0.0 && bounds.height > 0.0;
+                if opacity == 0.0 || (clip && !drawable) {
+                    index = after_subtree;
+                    continue;
+                }
+                if drawable {
                     paint_node(
                         tree,
                         id,
-                        &tree.styles[id],
+                        style,
                         bounds,
+                        opacity,
                         (text_cache, &default_text, scale_factor),
                         out,
                     );
                 }
-                if clip_children {
+                if index < after_subtree {
+                    opacity_stack.push(parent_opacity);
+                    parent_opacity = opacity;
+                }
+                if clip {
                     out.push(DrawCmd::PushClip(bounds));
                 }
             }
@@ -137,13 +186,10 @@ fn paint_node(
     id: NodeId,
     style: &NodeStyle,
     bounds: Rect,
+    opacity: f32,
     (text_cache, default_text, scale_factor): (&mut TextLayoutCache, &TextStyle, f32),
     out: &mut DrawList,
 ) {
-    let opacity = style.opacity.clamp(0.0, 1.0);
-    if opacity == 0.0 {
-        return;
-    }
     let border_width = style
         .paint_border
         .unwrap_or(NineSliceInsets::all(style.border_width));
@@ -162,14 +208,12 @@ fn paint_node(
         NodeKind::Text(text) if !text.is_empty() && style.text_color.a > 0.0 => {
             let inset = tree.layout.text_insets(id);
             let width = Some((bounds.width - inset.left - inset.right).max(0.0));
-            let text_style = tree.text_style(id).unwrap_or(default_text);
-            let direction = if text_style.direction == TextDirection::Inherit {
-                tree.layout.direction(id)
-            } else {
-                tree.root_direction
-            };
-            let text_style = resolve_text_style(text_style, direction, tree.root_locale.as_ref());
-            let glyphs = text_cache.shape_glyph_runs(id, text, &text_style, width, scale_factor);
+            let text_style = tree.text_style(id).unwrap_or(default_text).resolve(
+                tree.layout.direction(id),
+                tree.root_locale.as_ref(),
+                tree.layout.root_font_size(),
+            );
+            let glyphs = text_cache.shape_glyph_runs(id, text, text_style, width, scale_factor);
             if !glyphs.is_empty() {
                 out.push_glyph_run_at(
                     glyphs,
@@ -205,139 +249,5 @@ fn paint_node(
                 uniform_len: parameters.map_or(0, |p| p.len),
             });
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::text::{Blob, GenericFamily};
-    use font_test_data::AHEM;
-    use fret_render::{Color, MaterialId, TextureId};
-    use std::sync::Arc;
-
-    #[test]
-    fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
-        let mut tree = UiTree::new();
-        let root = tree.spawn(
-            NodeKind::Box,
-            NodeStyle {
-                clip_children: true,
-                ..Default::default()
-            },
-        );
-        let all = Rect::new(0.0, 0.0, 80.0, 60.0);
-        tree.set_bounds(root, all);
-        let nine_slice = NineSliceInsets::all(3.0);
-        let sprite = tree.spawn(
-            NodeKind::Sprite {
-                texture: TextureId(1),
-                uv: UvRect::FULL,
-                nine_slice: Some(nine_slice),
-            },
-            NodeStyle {
-                z_index: 1,
-                opacity: 0.5,
-                ..Default::default()
-            },
-        );
-        let viewport = tree.spawn(
-            NodeKind::Viewport {
-                texture: TextureId(2),
-                interactive: true,
-            },
-            NodeStyle::default(),
-        );
-        let custom = tree.spawn(
-            NodeKind::Custom {
-                material: MaterialId(3),
-            },
-            NodeStyle::default(),
-        );
-        tree.set_material_parameters(custom, &[1, 2, 3]).unwrap();
-        let hidden = tree.spawn(
-            NodeKind::Box,
-            NodeStyle {
-                display: Display::None,
-                ..Default::default()
-            },
-        );
-        let hidden_child = tree.spawn(
-            NodeKind::Box,
-            NodeStyle {
-                background: Color::WHITE,
-                ..Default::default()
-            },
-        );
-        tree.append_child(hidden, hidden_child).unwrap();
-        tree.set_bounds(hidden_child, all);
-        for node in [sprite, viewport, hidden, custom] {
-            tree.append_child(root, node).unwrap();
-            tree.set_bounds(node, all);
-        }
-        let mut cache = TextLayoutCache::new();
-        let mut list = DrawList::new();
-        extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
-        assert!(list.is_balanced());
-        assert!(matches!(list.commands.as_slice(), [
-            DrawCmd::PushClip(bounds),
-            DrawCmd::ExternalTexture { texture: TextureId(2), .. },
-            DrawCmd::CustomMaterial { material: MaterialId(3), uniform_len: 3, uniform_bytes, .. },
-            DrawCmd::Sprite { nine_slice: Some(slices), tint, .. },
-            DrawCmd::PopClip
-        ] if *bounds == all && *slices == nine_slice && tint.a == 0.5 && uniform_bytes[..3] == [1, 2, 3]));
-        assert_eq!(tree.hit_test(root, 10.0, 10.0), Some(sprite));
-
-        tree.style_mut(sprite).unwrap().z_index = -1;
-        tree.style_mut(root).unwrap().clip_children = false;
-        assert!(tree.remove_subtree(viewport));
-        extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
-        assert!(matches!(
-            list.commands.as_slice(),
-            [DrawCmd::Sprite { .. }, DrawCmd::CustomMaterial { .. }]
-        ));
-        assert_eq!(tree.hit_test(root, 10.0, 10.0), Some(custom));
-    }
-
-    #[test]
-    fn translates_cached_glyph_origins_after_a_local_bounds_change() {
-        let mut tree = UiTree::new();
-        let text = tree.spawn(
-            NodeKind::Text("A".into()),
-            NodeStyle {
-                background: Color::WHITE,
-                ..Default::default()
-            },
-        );
-        tree.set_bounds(text, Rect::new(10.0, 15.0, 50.0, 24.0));
-        let mut cache = TextLayoutCache::new();
-        let fonts = cache.font_collection_mut();
-        let families = fonts.register_fonts(Blob::new(Arc::new(AHEM)), None);
-        fonts.set_generic_families(
-            GenericFamily::SansSerif,
-            families.into_iter().map(|(id, _)| id),
-        );
-        let mut list = DrawList::new();
-        extract_draw_list(&tree, text, &mut cache, 1.0, &mut list);
-        assert!(matches!(
-            list.commands.as_slice(),
-            [
-                DrawCmd::SdfQuad { .. },
-                DrawCmd::GlyphRun { glyph_count: 1, .. }
-            ]
-        ));
-        let glyph = list.glyphs[0];
-        assert_eq!(glyph.x, 10.0);
-        assert!(glyph.y > 15.0);
-        let capacities = (list.commands.capacity(), list.glyphs.capacity());
-        tree.set_bounds(text, Rect::new(25.0, 22.0, 50.0, 24.0));
-        extract_draw_list(&tree, text, &mut cache, 1.0, &mut list);
-        assert_eq!(list.glyphs[0].key, glyph.key);
-        assert_eq!(list.glyphs[0].x, glyph.x + 15.0);
-        assert_eq!(list.glyphs[0].y, glyph.y + 7.0);
-        assert_eq!(
-            (list.commands.capacity(), list.glyphs.capacity()),
-            capacities
-        );
     }
 }

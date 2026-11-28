@@ -1,6 +1,6 @@
 //! Structure-of-Arrays retained [`UiTree`] with `O(dirty)` invalidation tracking.
 
-use std::sync::Mutex;
+use std::{iter::successors, sync::Mutex};
 
 use bitflags::bitflags;
 use fret_render::{Color, Corners, MaterialId, NineSliceInsets, Rect, TextureId, UvRect};
@@ -10,12 +10,16 @@ use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 
-use crate::input::{ActionId, ChangeSource, EditPhase, UiAction, UiValue, ValueEdit, WriteBinding};
+use crate::input::{ActionId, ChangeSource, EditPhase, UiAction, ValueEdit, WriteBinding};
 use crate::layout::{
     AlignItems, AlignSelf, Direction, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack,
     JustifyContent, LayoutDirection, LayoutState, Length, Overflow, Position,
 };
-use crate::{paint::PaintScratch, text::TextStyle};
+use crate::{
+    paint::PaintScratch,
+    text::TextStyle,
+    value::{UiValue, update, update_str},
+};
 
 new_key_type! {
     /// Stable generational identifier for a retained UI node.
@@ -38,6 +42,13 @@ bitflags! {
                      | Self::A11Y.bits();
     }
 }
+
+const STYLE_LAYOUT: DirtyFlags = DirtyFlags::STYLE
+    .union(DirtyFlags::LAYOUT)
+    .union(DirtyFlags::PAINT)
+    .union(DirtyFlags::HIT);
+const PAINT_HIT: DirtyFlags = DirtyFlags::PAINT.union(DirtyFlags::HIT);
+const PAINT_A11Y: DirtyFlags = DirtyFlags::PAINT.union(DirtyFlags::A11Y);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PointerEvents {
@@ -81,52 +92,59 @@ pub enum NodeKind {
 impl NodeKind {
     /// Applies a property to a compatible primitive.
     pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool {
-        match (name, &mut *self, value) {
-            ("value", NodeKind::Text(text), _) => {
-                *text = match value {
-                    UiValue::Str(value) => SmolStr::new(value),
+        self.update_property(name, value).is_some()
+    }
+
+    fn update_property(&mut self, name: &str, value: &UiValue) -> Option<bool> {
+        Some(match (name, self, value) {
+            ("value", Self::Text(text), UiValue::Str(value)) => update_str(text, value),
+            ("value", Self::Text(text), value) => update(
+                text,
+                match value {
                     UiValue::I64(value) => format_smolstr!("{value}"),
                     UiValue::F64(value) => format_smolstr!("{value}"),
                     UiValue::Bool(value) => format_smolstr!("{value}"),
                     _ => SmolStr::default(),
-                };
-            }
+                },
+            ),
             (
                 "texture",
-                NodeKind::Sprite { texture, .. } | NodeKind::Viewport { texture, .. },
+                Self::Sprite { texture, .. } | Self::Viewport { texture, .. },
                 UiValue::Texture(id),
-            ) => *texture = *id,
-            ("uv", NodeKind::Sprite { uv, .. }, UiValue::Vec4([u0, v0, u1, v1])) => {
-                *uv = UvRect {
+            ) => update(texture, *id),
+            ("uv", Self::Sprite { uv, .. }, UiValue::Vec4([u0, v0, u1, v1])) => update(
+                uv,
+                UvRect {
                     u0: *u0,
                     v0: *v0,
                     u1: *u1,
                     v1: *v1,
-                }
-            }
+                },
+            ),
             (
                 "nine-slice",
-                NodeKind::Sprite { nine_slice, .. },
+                Self::Sprite { nine_slice, .. },
                 UiValue::Vec4([left, top, right, bottom]),
-            ) => {
-                *nine_slice = Some(NineSliceInsets {
+            ) => update(
+                nine_slice,
+                Some(NineSliceInsets {
                     left: *left,
                     top: *top,
                     right: *right,
                     bottom: *bottom,
-                })
+                }),
+            ),
+            ("interactive", Self::Viewport { interactive, .. }, UiValue::Bool(value)) => {
+                update(interactive, *value)
             }
-            ("interactive", NodeKind::Viewport { interactive, .. }, UiValue::Bool(value)) => {
-                *interactive = *value
-            }
-            ("material", _, UiValue::I64(material)) if u32::try_from(*material).is_ok() => {
-                *self = NodeKind::Custom {
-                    material: MaterialId(*material as u32),
-                }
-            }
-            _ => return false,
-        }
-        true
+            ("material", kind, UiValue::I64(material)) => update(
+                kind,
+                Self::Custom {
+                    material: MaterialId(u32::try_from(*material).ok()?),
+                },
+            ),
+            _ => return None,
+        })
     }
 }
 
@@ -172,143 +190,181 @@ pub struct NodeStyle {
 }
 
 impl NodeStyle {
-    /// Applies a named style property shared by declarative and runtime updates.
-    pub fn apply_property(&mut self, name: &str, original: &UiValue) -> bool {
-        if let Some(value) = original.length() {
-            match name {
-                "width" => self.width = value,
-                "height" => self.height = value,
-                "gap" => self.gap = value,
-                name => {
-                    let (edges, side) = if let Some(side) = name.strip_prefix("padding") {
-                        (&mut self.padding, side)
-                    } else if let Some(side) = name.strip_prefix("margin") {
-                        (&mut self.margin, side)
-                    } else if let Some(side) = name.strip_prefix("inset") {
-                        (&mut self.inset, side)
-                    } else {
-                        return self.apply_non_length(name, original);
-                    };
-                    match side {
-                        "" => *edges = EdgeInsets::all(value),
-                        "-start" => edges.start = value,
-                        "-end" => edges.end = value,
-                        "-top" => edges.top = value,
-                        "-bottom" => edges.bottom = value,
-                        "-left" => edges.left = Some(value),
-                        "-right" => edges.right = Some(value),
-                        _ => return false,
-                    }
-                }
-            }
-            return true;
-        }
-        self.apply_non_length(name, original)
+    pub fn clips_children(&self) -> bool {
+        self.clip_children || self.overflow != Overflow::Visible
     }
 
-    fn apply_non_length(&mut self, name: &str, value: &UiValue) -> bool {
-        match (name, value) {
-            ("background", UiValue::Color(color)) => self.background = *color,
-            ("border-color", UiValue::Color(color)) => self.border_color = *color,
-            ("color" | "text-color", UiValue::Color(color)) => self.text_color = *color,
-            ("tint", UiValue::Color(color)) => self.tint = *color,
-            ("clip-children", UiValue::Bool(clip)) => self.clip_children = *clip,
-            ("focusable", UiValue::Bool(focusable)) => self.focusable = *focusable,
-            ("pointer-events", _) => {
-                self.pointer_events = match value.as_str().unwrap_or_default() {
+    fn paint_order_key(&self) -> (Display, i32, bool) {
+        (self.display, self.z_index, self.clips_children())
+    }
+
+    /// Applies a named style property shared by declarative and runtime updates.
+    pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool {
+        self.update_property(name, value).is_some()
+    }
+
+    fn update_property(&mut self, name: &str, value: &UiValue) -> Option<DirtyFlags> {
+        macro_rules! field {
+            ($field:ident, $value:expr) => {
+                field!($field, $value, STYLE_LAYOUT)
+            };
+            ($field:ident, $value:expr, $flags:expr) => {
+                if update(&mut self.$field, $value) {
+                    $flags
+                } else {
+                    DirtyFlags::empty()
+                }
+            };
+        }
+        Some(match (name, value) {
+            ("width", _) => field!(width, value.length()?),
+            ("height", _) => field!(height, value.length()?),
+            ("gap", _) => field!(gap, value.length()?),
+            ("background", UiValue::Color(color)) => field!(background, *color, DirtyFlags::PAINT),
+            ("border-color", UiValue::Color(color)) => {
+                field!(border_color, *color, DirtyFlags::PAINT)
+            }
+            ("color" | "text-color", UiValue::Color(color)) => {
+                field!(text_color, *color, DirtyFlags::PAINT)
+            }
+            ("tint", UiValue::Color(color)) => field!(tint, *color, DirtyFlags::PAINT),
+            ("clip-children", UiValue::Bool(clip)) => field!(clip_children, *clip),
+            ("focusable", UiValue::Bool(focusable)) => field!(focusable, *focusable, PAINT_A11Y),
+            ("pointer-events", _) => field!(
+                pointer_events,
+                match value.as_str()? {
                     "auto" => PointerEvents::Auto,
                     "box-none" => PointerEvents::BoxNone,
                     "none" => PointerEvents::None,
-                    _ => return false,
-                }
-            }
-            ("direction", _) => {
-                self.direction = match value.as_str().unwrap_or_default() {
+                    _ => return None,
+                },
+                PAINT_HIT
+            ),
+            ("direction", _) => field!(
+                direction,
+                match value.as_str()? {
                     "ltr" => LayoutDirection::Ltr,
                     "rtl" => LayoutDirection::Rtl,
                     "inherit" => LayoutDirection::Inherit,
-                    _ => return false,
+                    _ => return None,
                 }
-            }
-            ("position", _) => {
-                self.position = match value.as_str().unwrap_or_default() {
+            ),
+            ("position", _) => field!(
+                position,
+                match value.as_str()? {
                     "relative" => Position::Relative,
                     "absolute" => Position::Absolute,
-                    _ => return false,
+                    _ => return None,
                 }
-            }
-            ("display", _) => {
-                self.display = match value.as_str().unwrap_or_default() {
+            ),
+            ("display", _) => field!(
+                display,
+                match value.as_str()? {
                     "none" => Display::None,
                     "flex" => Display::Flex,
                     "grid" => Display::Grid,
-                    _ => return false,
-                }
-            }
-            ("overflow", _) => {
-                self.overflow = match value.as_str().unwrap_or_default() {
+                    _ => return None,
+                },
+                DirtyFlags::ALL
+            ),
+            ("overflow", _) => field!(
+                overflow,
+                match value.as_str()? {
                     "visible" => Overflow::Visible,
                     "clip" => Overflow::Clip,
                     "hidden" => Overflow::Hidden,
                     "scroll" => Overflow::Scroll,
-                    _ => return false,
+                    _ => return None,
                 }
-            }
-            ("flex-direction", _) => {
-                self.flex_direction = match value.as_str().unwrap_or_default() {
+            ),
+            ("flex-direction", _) => field!(
+                flex_direction,
+                match value.as_str()? {
                     "row" => FlexDirection::Row,
                     "column" => FlexDirection::Column,
                     "row-reverse" => FlexDirection::RowReverse,
                     "column-reverse" => FlexDirection::ColumnReverse,
-                    _ => return false,
+                    _ => return None,
                 }
-            }
-            ("flex-wrap", _) => {
-                self.flex_wrap = match value.as_str().unwrap_or_default() {
+            ),
+            ("flex-wrap", _) => field!(
+                flex_wrap,
+                match value.as_str()? {
                     "wrap" => FlexWrap::Wrap,
                     "no-wrap" => FlexWrap::NoWrap,
                     "wrap-reverse" => FlexWrap::WrapReverse,
-                    _ => return false,
+                    _ => return None,
                 }
-            }
-            ("align-items" | "align", _) => {
-                self.align_items = match value.as_str().unwrap_or_default() {
+            ),
+            ("align-items" | "align", _) => field!(
+                align_items,
+                match value.as_str()? {
                     "start" | "bottom-left" => AlignItems::START,
                     "center" => AlignItems::CENTER,
                     "end" => AlignItems::END,
                     "stretch" => AlignItems::STRETCH,
-                    _ => return false,
+                    _ => return None,
                 }
-            }
-            ("justify-content", _) => {
-                self.justify_content = match value.as_str().unwrap_or_default() {
+            ),
+            ("justify-content", _) => field!(
+                justify_content,
+                match value.as_str()? {
                     "start" => JustifyContent::START,
                     "center" => JustifyContent::CENTER,
                     "end" => JustifyContent::END,
                     "space-between" => JustifyContent::SPACE_BETWEEN,
                     "space-around" => JustifyContent::SPACE_AROUND,
                     "space-evenly" => JustifyContent::SPACE_EVENLY,
-                    _ => return false,
+                    _ => return None,
                 }
-            }
+            ),
+            ("opacity", _) => field!(
+                opacity,
+                value.pixel_scalar()?.clamp(0.0, 1.0),
+                DirtyFlags::PAINT
+            ),
+            ("border-width", _) => field!(border_width, value.pixel_scalar()?.max(0.0)),
+            ("radius", _) => field!(
+                corners,
+                Corners::all(value.pixel_scalar()?.max(0.0)),
+                DirtyFlags::PAINT
+            ),
+            ("shadow-blur", _) => field!(shadow_blur, value.pixel_scalar()?, DirtyFlags::PAINT),
+            ("z-index", _) => field!(z_index, value.pixel_scalar()? as i32, PAINT_HIT),
+            ("tab-index", UiValue::Null) => field!(tab_index, None, PAINT_A11Y),
+            ("tab-index", _) => field!(tab_index, Some(value.pixel_scalar()? as i32), PAINT_A11Y),
+            ("flex-grow", _) => field!(flex_grow, value.pixel_scalar()?),
+            ("flex-shrink", _) => field!(flex_shrink, value.pixel_scalar()?),
             _ => {
-                let Some(scalar) = value.pixel_scalar() else {
-                    return false;
-                };
-                match name {
-                    "opacity" => self.opacity = scalar.clamp(0.0, 1.0),
-                    "border-width" => self.border_width = scalar.max(0.0),
-                    "radius" => self.corners = Corners::all(scalar.max(0.0)),
-                    "shadow-blur" => self.shadow_blur = scalar,
-                    "z-index" => self.z_index = scalar as i32,
-                    "tab-index" => self.tab_index = Some(scalar as i32),
-                    "flex-grow" => self.flex_grow = scalar,
-                    "flex-shrink" => self.flex_shrink = scalar,
-                    _ => return false,
+                if self.update_edges(name, value)? {
+                    STYLE_LAYOUT
+                } else {
+                    DirtyFlags::empty()
                 }
             }
-        }
-        true
+        })
+    }
+
+    fn update_edges(&mut self, name: &str, value: &UiValue) -> Option<bool> {
+        let (group, side) = name.split_at(name.find('-').unwrap_or(name.len()));
+        let edges = match group {
+            "padding" => &mut self.padding,
+            "margin" => &mut self.margin,
+            "inset" => &mut self.inset,
+            _ => return None,
+        };
+        let length = value.length()?;
+        let physical = (!matches!(value, UiValue::Null)).then_some(length);
+        Some(match side {
+            "" => update(edges, EdgeInsets::all(length)),
+            "-start" => update(&mut edges.start, length),
+            "-end" => update(&mut edges.end, length),
+            "-top" => update(&mut edges.top, length),
+            "-bottom" => update(&mut edges.bottom, length),
+            "-left" => update(&mut edges.left, physical),
+            "-right" => update(&mut edges.right, physical),
+            _ => return None,
+        })
     }
 }
 
@@ -330,8 +386,8 @@ impl Default for NodeStyle {
             justify_content: JustifyContent::default(),
             position: Position::default(),
             inset: EdgeInsets::default(),
-            padding: EdgeInsets::all(Length::Px(0.0)),
-            margin: EdgeInsets::all(Length::Px(0.0)),
+            padding: EdgeInsets::ZERO,
+            margin: EdgeInsets::ZERO,
             gap: Length::Px(0.0),
             overflow: Overflow::Visible,
             background: Color::TRANSPARENT,
@@ -379,7 +435,6 @@ pub(crate) struct MaterialParameters {
     pub len: u8,
 }
 
-/// Structure-of-Arrays retained UI tree with `O(dirty)` invalidation tracking.
 #[derive(Debug, Default)]
 pub struct UiTree {
     links: SlotMap<NodeId, NodeLinks>,
@@ -390,18 +445,18 @@ pub struct UiTree {
     pub(crate) paint_scratch: Mutex<PaintScratch>,
     pub(crate) text_styles: SecondaryMap<NodeId, TextStyle>,
     pub(crate) material_parameters: SecondaryMap<NodeId, MaterialParameters>,
-    dirty: SecondaryMap<NodeId, DirtyFlags>,
+    dirty: SecondaryMap<NodeId, (DirtyFlags, usize)>,
     a11y_dirty: FxHashSet<NodeId>,
     event_actions: SecondaryMap<NodeId, SmallVec<[(SmolStr, ActionId); 2]>>,
     write_bindings: SecondaryMap<NodeId, SmallVec<[(SmolStr, WriteBinding); 1]>>,
     pseudo: SecondaryMap<NodeId, PseudoState>,
+    pseudo_dirty: FxHashSet<NodeId>,
     editing: FxHashSet<NodeId>,
-    finished_editing: SmallVec<[NodeId; 1]>,
+    finished_editing: FxHashSet<NodeId>,
     inherited_locale: FxHashSet<NodeId>,
     pub(crate) root_direction: Direction,
     pub(crate) root_locale: Option<SmolStr>,
     dirty_queue: Vec<NodeId>,
-    dirty_set: FxHashSet<NodeId>,
     focused: Option<NodeId>,
     actions: Vec<UiAction>,
 }
@@ -428,7 +483,7 @@ impl UiTree {
         self.styles.insert(id, style);
         self.bounds.insert(id, Rect::default());
         self.layout.spawn(id);
-        self.dirty.insert(id, DirtyFlags::empty());
+        self.dirty.insert(id, (DirtyFlags::empty(), 0));
         self.mark_dirty(id, DirtyFlags::ALL);
         id
     }
@@ -495,7 +550,7 @@ impl UiTree {
             );
         }
 
-        let mut stack = vec![id];
+        let mut stack: SmallVec<[NodeId; 16]> = smallvec::smallvec![id];
         while let Some(curr) = stack.pop() {
             if let Some(links) = self.links.remove(curr) {
                 stack.extend(links.children);
@@ -506,14 +561,24 @@ impl UiTree {
             self.bounds.remove(curr);
             self.text_styles.remove(curr);
             self.material_parameters.remove(curr);
-            self.dirty.remove(curr);
+            if let Some((_, index)) = self
+                .dirty
+                .remove(curr)
+                .filter(|(flags, _)| !flags.is_empty())
+            {
+                self.dirty_queue.swap_remove(index);
+                if let Some(&moved) = self.dirty_queue.get(index) {
+                    self.dirty[moved].1 = index;
+                }
+            }
             self.event_actions.remove(curr);
             self.write_bindings.remove(curr);
             self.pseudo.remove(curr);
+            self.pseudo_dirty.remove(&curr);
             self.editing.remove(&curr);
+            self.finished_editing.remove(&curr);
             self.inherited_locale.remove(&curr);
             self.a11y_dirty.remove(&curr);
-            self.dirty_set.remove(&curr);
             if self.focused == Some(curr) {
                 self.focused = None;
             }
@@ -572,17 +637,24 @@ impl UiTree {
             return Ok(());
         }
         let was_text = matches!(current, NodeKind::Text(_));
-        let is_text = matches!(kind, NodeKind::Text(_));
         *current = kind;
+        self.kind_changed(id, was_text);
+        Ok(())
+    }
+
+    fn kind_changed(&mut self, id: NodeId, was_text: bool) {
+        let is_text = matches!(self.kinds[id], NodeKind::Text(_));
         if was_text != is_text {
             self.track_inherited_locale(id);
         }
-        let mut flags = DirtyFlags::PAINT | DirtyFlags::A11Y;
+        if was_text && !is_text {
+            self.set_text_editing(id, false);
+        }
+        let mut flags = PAINT_A11Y;
         if was_text || is_text {
             flags |= DirtyFlags::LAYOUT;
         }
         self.mark_dirty(id, flags);
-        Ok(())
     }
 
     pub fn is_text_editing(&self, id: NodeId) -> bool {
@@ -592,14 +664,14 @@ impl UiTree {
     pub fn set_text_editing(&mut self, id: NodeId, editing: bool) {
         if editing && matches!(self.kind(id), Some(NodeKind::Text(_))) {
             self.editing.insert(id);
-        } else if self.editing.remove(&id) && !self.finished_editing.contains(&id) {
-            self.finished_editing.push(id);
+        } else if self.editing.remove(&id) {
+            self.finished_editing.insert(id);
         }
     }
 
     /// Drains nodes whose value bindings may resume after an edit.
     pub fn drain_finished_text_edits(&mut self) -> impl Iterator<Item = NodeId> + '_ {
-        self.finished_editing.drain(..)
+        self.finished_editing.drain()
     }
 
     pub fn root_direction(&self) -> Direction {
@@ -655,10 +727,14 @@ impl UiTree {
         }
         if self.text_styles.get(id) != Some(&style) {
             self.text_styles.insert(id, style);
-            self.track_inherited_locale(id);
-            self.mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+            self.text_style_changed(id);
         }
         Ok(())
+    }
+
+    fn text_style_changed(&mut self, id: NodeId) {
+        self.track_inherited_locale(id);
+        self.mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
     }
 
     pub fn text_style(&self, id: NodeId) -> Option<&TextStyle> {
@@ -689,12 +765,10 @@ impl UiTree {
         if *old == style {
             return Ok(());
         }
-        let order_changed = old.display != style.display
-            || old.z_index != style.z_index
-            || old.clip_children != style.clip_children;
+        let order_changed = old.paint_order_key() != style.paint_order_key();
         let mut flags = DirtyFlags::PAINT;
         if old.layout_changed(&style) {
-            flags |= DirtyFlags::STYLE | DirtyFlags::LAYOUT | DirtyFlags::HIT;
+            flags |= STYLE_LAYOUT;
         }
         if old.pointer_events != style.pointer_events || order_changed {
             flags |= DirtyFlags::HIT;
@@ -715,40 +789,54 @@ impl UiTree {
 
     /// Applies a declarative property with exact invalidation and respects active text edits.
     pub fn apply_property(&mut self, id: NodeId, prop: &str, value: &UiValue) -> bool {
-        let Some(kind) = self.kind(id) else {
-            return false;
-        };
         if prop == "value" && self.is_text_editing(id) {
             return false;
         }
-        let mut next_kind = kind.clone();
-        if next_kind.apply_property(prop, value) && *kind != next_kind {
-            return self.set_kind(id, next_kind).is_ok();
-        }
-        let Some(style) = self.style(id) else {
+        let Some(kind) = self.kinds.get_mut(id) else {
             return false;
         };
-        let mut next_style = style.clone();
-        if next_style.apply_property(prop, value) && *style != next_style {
-            return self.set_style(id, next_style).is_ok();
-        }
-        if matches!(kind, NodeKind::Text(_)) {
-            let style = self.text_style(id);
-            let mut next = style.cloned().unwrap_or_default();
-            if next.apply_property(prop, value) && style != Some(&next) {
-                return self.set_text_style(id, next).is_ok();
+        let was_text = matches!(kind, NodeKind::Text(_));
+        if let Some(changed) = kind.update_property(prop, value) {
+            if changed {
+                self.kind_changed(id, was_text);
             }
+            return changed;
         }
-        false
+        let style = &mut self.styles[id];
+        let previous_order = style.paint_order_key();
+        if let Some(flags) = style.update_property(prop, value) {
+            if flags.is_empty() {
+                return false;
+            }
+            if previous_order != style.paint_order_key() {
+                self.invalidate_paint_order();
+            }
+            self.mark_dirty(id, flags);
+            return true;
+        }
+        if !was_text {
+            return false;
+        }
+        let changed = if let Some(style) = self.text_styles.get_mut(id) {
+            style.update_property(prop, value) == Some(true)
+        } else {
+            let mut style = TextStyle::default();
+            let changed = style.update_property(prop, value) == Some(true);
+            if changed {
+                self.text_styles.insert(id, style);
+            }
+            changed
+        };
+        if changed {
+            self.text_style_changed(id);
+        }
+        changed
     }
 
     pub fn style_mut(&mut self, id: NodeId) -> Option<&mut NodeStyle> {
         if self.styles.contains_key(id) {
             self.invalidate_paint_order();
-            self.mark_dirty(
-                id,
-                DirtyFlags::STYLE | DirtyFlags::LAYOUT | DirtyFlags::PAINT,
-            );
+            self.mark_dirty(id, DirtyFlags::ALL);
             self.styles.get_mut(id)
         } else {
             None
@@ -800,20 +888,22 @@ impl UiTree {
     }
 
     pub fn trigger(&mut self, source: NodeId, event: &str, source_kind: ChangeSource) -> bool {
-        let action = self.event_actions.get(source).and_then(|actions| {
-            actions
-                .iter()
-                .find(|(name, _)| name == event)
-                .map(|(_, action)| *action)
+        let Some(action) = self.event_action(source, event) else {
+            return false;
+        };
+        self.emit_action(UiAction::Trigger {
+            source,
+            action,
+            source_kind,
         });
-        if let Some(action) = action {
-            self.emit_action(UiAction::Trigger {
-                source,
-                action,
-                source_kind,
-            });
-        }
-        action.is_some()
+        true
+    }
+
+    fn event_action(&self, source: NodeId, event: &str) -> Option<ActionId> {
+        self.event_actions
+            .get(source)?
+            .iter()
+            .find_map(|(name, action)| (name == event).then_some(*action))
     }
 
     pub fn set_write_bindings(&mut self, id: NodeId, bindings: &[(SmolStr, WriteBinding)]) {
@@ -855,41 +945,50 @@ impl UiTree {
         if !self.links.contains_key(id) {
             return;
         }
-        let mut state = self.pseudo_state(id);
-        let previous = state;
+        let previous = self.pseudo_state(id);
+        let mut state = previous;
         state.set(flag, enabled);
-        if state != previous {
-            if state.is_empty() {
-                self.pseudo.remove(id);
-            } else {
-                self.pseudo.insert(id, state);
-            }
-            let a11y = flag.intersects(PseudoState::DISABLED | PseudoState::FOCUSED);
-            self.mark_dirty(
-                id,
-                DirtyFlags::PAINT
-                    | if a11y {
-                        DirtyFlags::A11Y
-                    } else {
-                        DirtyFlags::empty()
-                    },
-            );
+        let changed = state ^ previous;
+        if changed.is_empty() {
+            return;
         }
+        if state.is_empty() {
+            self.pseudo.remove(id);
+        } else {
+            self.pseudo.insert(id, state);
+        }
+        self.pseudo_dirty.insert(id);
+        let a11y = changed.intersects(PseudoState::DISABLED | PseudoState::FOCUSED);
+        self.mark_dirty(id, if a11y { PAINT_A11Y } else { DirtyFlags::PAINT });
+    }
+
+    pub fn drain_pseudo_dirty(
+        &mut self,
+        matches: impl FnMut(&NodeId) -> bool,
+    ) -> impl Iterator<Item = NodeId> {
+        self.pseudo_dirty.extract_if(matches)
     }
 
     pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) {
-        if let Some(entry) = self.dirty.get_mut(id) {
+        if !flags.is_empty()
+            && let Some((entry, index)) = self.dirty.get_mut(id)
+        {
+            if entry.is_empty() {
+                *index = self.dirty_queue.len();
+                self.dirty_queue.push(id);
+            }
             entry.insert(flags);
             if flags.contains(DirtyFlags::A11Y) {
                 self.a11y_dirty.insert(id);
             }
             self.layout.invalidate(id, flags);
-            self.record_dirty(id);
         }
     }
 
     pub fn dirty_flags(&self, id: NodeId) -> DirtyFlags {
-        self.dirty.get(id).copied().unwrap_or(DirtyFlags::empty())
+        self.dirty
+            .get(id)
+            .map_or(DirtyFlags::empty(), |entry| entry.0)
     }
 
     pub fn dirty_nodes(&self) -> &[NodeId] {
@@ -900,12 +999,9 @@ impl UiTree {
     /// Queued layout invalidations are retained until the layout pass consumes them.
     pub fn clear_dirty(&mut self) {
         for &id in &self.dirty_queue {
-            if let Some(flags) = self.dirty.get_mut(id) {
-                *flags = DirtyFlags::empty();
-            }
+            self.dirty[id].0 = DirtyFlags::empty();
         }
         self.dirty_queue.clear();
-        self.dirty_set.clear();
     }
 
     pub fn a11y_dirty(&self) -> &FxHashSet<NodeId> {
@@ -956,8 +1052,9 @@ impl UiTree {
         if style.display == Display::None || style.pointer_events == PointerEvents::None {
             return None;
         }
-        let inside = self.bounds.get(root)?.contains(x, y);
-        if !inside && (style.clip_children || style.overflow != Overflow::Visible) {
+        let bounds = self.bounds.get(root)?;
+        let inside = bounds.width > 0.0 && bounds.height > 0.0 && bounds.contains(x, y);
+        if !inside && style.clips_children() {
             return None;
         }
         let mut top = None;
@@ -973,33 +1070,43 @@ impl UiTree {
             .or_else(|| (inside && style.pointer_events == PointerEvents::Auto).then_some(root))
     }
 
-    /// Dispatches a click at `(x, y)` and enqueues the target node's bound [`ActionId`], if any.
     pub fn dispatch_click(&mut self, root: NodeId, x: f32, y: f32) -> Option<NodeId> {
         let target = self.hit_test(root, x, y)?;
-        if self.pseudo_state(target).contains(PseudoState::DISABLED) {
+        let ancestors = successors(Some(target), |&id| self.parent(id));
+        if ancestors
+            .clone()
+            .any(|id| self.pseudo_state(id).contains(PseudoState::DISABLED))
+        {
             return Some(target);
         }
-        let mut cursor = Some(target);
-        while let Some(source) = cursor {
-            if self.styles[source].focusable
-                || self.styles[source]
-                    .tab_index
-                    .is_some_and(|index| index >= 0)
+        let mut focus = None;
+        let mut click = None;
+        for source in ancestors {
+            let style = &self.styles[source];
+            if focus.is_none()
+                && (style.focusable || style.tab_index.is_some_and(|index| index >= 0))
             {
-                self.set_focus(Some(source));
+                focus = Some(source);
             }
-            if self.trigger(source, "click", ChangeSource::Mouse) || source == root {
+            click = click.or_else(|| {
+                self.event_action(source, "click")
+                    .map(|action| (source, action))
+            });
+            if source == root || (focus.is_some() && click.is_some()) {
                 break;
             }
-            cursor = self.parent(source);
+        }
+        if focus.is_some() {
+            self.set_focus(focus);
+        }
+        if let Some((source, action)) = click {
+            self.emit_action(UiAction::Trigger {
+                source,
+                action,
+                source_kind: ChangeSource::Mouse,
+            });
         }
         Some(target)
-    }
-
-    fn record_dirty(&mut self, id: NodeId) {
-        if self.dirty_set.insert(id) {
-            self.dirty_queue.push(id);
-        }
     }
 
     fn invalidate_paint_order(&mut self) {
@@ -1007,103 +1114,5 @@ impl UiTree {
             .get_mut()
             .expect("paint scratch lock poisoned")
             .invalidate_order();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pointer_events_respect_unclipped_overflow_and_structure_dirties_a11y() {
-        let mut tree = UiTree::new();
-        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-        let child = tree.spawn(NodeKind::Box, NodeStyle::default());
-        tree.set_bounds(root, Rect::new(0.0, 0.0, 10.0, 10.0));
-        tree.set_bounds(child, Rect::new(12.0, 0.0, 10.0, 10.0));
-        tree.clear_a11y_dirty();
-        tree.append_child(root, child).unwrap();
-        assert_eq!(tree.hit_test(root, 15.0, 5.0), Some(child));
-        tree.clear_dirty();
-        assert!(tree.a11y_dirty().contains(&root));
-        let mut style = tree.style(root).unwrap().clone();
-        style.pointer_events = PointerEvents::BoxNone;
-        tree.set_style(root, style.clone()).unwrap();
-        assert_eq!(tree.hit_test(root, 2.0, 5.0), None);
-        assert_eq!(tree.hit_test(root, 15.0, 5.0), Some(child));
-        style.pointer_events = PointerEvents::None;
-        tree.set_style(root, style.clone()).unwrap();
-        assert_eq!(tree.hit_test(root, 15.0, 5.0), None);
-        style.pointer_events = PointerEvents::Auto;
-        style.clip_children = true;
-        tree.set_style(root, style).unwrap();
-        assert_eq!(tree.hit_test(root, 15.0, 5.0), None);
-        tree.clear_a11y_dirty();
-        assert!(tree.remove_subtree(child));
-        assert!(tree.a11y_dirty().contains(&root));
-    }
-
-    #[test]
-    fn dirty_invalidation_stays_local_to_mutated_node() {
-        let mut tree = UiTree::new();
-        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-        let label_a = tree.spawn(NodeKind::Text("A".into()), NodeStyle::default());
-        let label_b = tree.spawn(NodeKind::Text("B".into()), NodeStyle::default());
-        tree.append_child(root, label_a).unwrap();
-        tree.append_child(root, label_b).unwrap();
-        tree.clear_dirty();
-
-        assert!(tree.dirty_nodes().is_empty());
-
-        tree.set_text(label_a, "A2").unwrap();
-        assert_eq!(tree.dirty_nodes(), &[label_a]);
-        assert!(tree.dirty_flags(label_b).is_empty());
-
-        tree.clear_dirty();
-        tree.set_text(label_a, "A2").unwrap();
-        assert!(tree.dirty_nodes().is_empty());
-    }
-
-    #[test]
-    fn background_updates_only_invalidate_paint() {
-        let mut tree = UiTree::new();
-        let node = tree.spawn(NodeKind::Box, NodeStyle::default());
-        tree.clear_dirty();
-        tree.set_background(node, Color::WHITE).unwrap();
-        assert_eq!(tree.dirty_flags(node), DirtyFlags::PAINT);
-        tree.clear_dirty();
-        tree.set_background(node, Color::WHITE).unwrap();
-        assert!(tree.dirty_nodes().is_empty());
-    }
-
-    #[test]
-    fn hit_test_and_action_dispatch_work_without_closures() {
-        let mut tree = UiTree::new();
-        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-        let btn = tree.spawn(
-            NodeKind::Box,
-            NodeStyle {
-                focusable: true,
-                ..Default::default()
-            },
-        );
-        tree.append_child(root, btn).unwrap();
-        tree.set_bounds(root, Rect::new(0.0, 0.0, 400.0, 300.0));
-        tree.set_bounds(btn, Rect::new(20.0, 20.0, 120.0, 40.0));
-        tree.set_click_action(btn, ActionId(7));
-
-        let hit = tree.dispatch_click(root, 40.0, 35.0);
-        assert_eq!(hit, Some(btn));
-        assert_eq!(tree.focused(), Some(btn));
-        let actions: Vec<_> = tree.drain_actions().collect();
-        assert_eq!(actions.len(), 1);
-        assert_eq!(
-            actions[0],
-            UiAction::Trigger {
-                source: btn,
-                action: ActionId(7),
-                source_kind: ChangeSource::Mouse,
-            }
-        );
     }
 }

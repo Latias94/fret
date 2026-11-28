@@ -1,0 +1,288 @@
+use fret_core::{
+    ChangeSource, CommitPolicy, EditPhase, UiAction, UiTree, ValueEdit,
+    layout::{Length, SafeEdge},
+};
+use fret_data::blueprint::{PropExpr, SourceSpan, parse_blueprint, parse_blueprint_with_file_id};
+use fret_data::{BlueprintNode, DataStore, UiBlueprint, UiValue, patch::mount_blueprint};
+use kdl::{KdlDocument, KdlIdentifier};
+
+fn declaration<'a>(ui: &'a UiBlueprint, tag: &str) -> &'a BlueprintNode {
+    ui.declarations(tag).next().unwrap()
+}
+
+#[test]
+fn parses_hud_and_editor_fret_kdl_blueprints() {
+    let hud = parse_blueprint(include_str!("../../../examples/hud.fret")).unwrap();
+    let editor = parse_blueprint(include_str!("../../../examples/editor.fret")).unwrap();
+    assert_eq!(hud.declarations("style").count(), 2);
+    let template = declaration(&hud, "template");
+    assert_eq!(template.arg(0).unwrap().as_str(), Some("PlayerHud"));
+    let editor = declaration(&editor, "template");
+    assert_eq!(editor.arg(0).unwrap().as_str(), Some("EditorWorkspace"));
+    let panel = &template.children[0].children[0];
+    let binding = &panel.children[0].prop("value").unwrap().value;
+    assert_eq!(*binding, PropExpr::Binding("{player.name}".into()));
+    let action = panel.children[2].prop("on-click").unwrap();
+    assert_eq!(action.as_str(), Some("cast_skill"));
+}
+
+#[test]
+fn retains_entry_order_annotations_and_spans() {
+    let source = r##"// café
+style "#main" {
+transition bg duration=(ms)180 (meta)ease-out duration="0.2s"
+width (pct)50 "100vw" "safe-top+12" $ui::width "#18181bcc"
+}
+"##;
+    let ui = parse_blueprint_with_file_id(source, 27).unwrap();
+    let raw = KdlDocument::parse_v2(source).unwrap();
+    let style = declaration(&ui, "style");
+    assert_eq!(style.span.start, source.find("style").unwrap());
+    assert_eq!(style.arg(0).unwrap().as_str(), Some("#main"));
+    let transition = &style.children[0];
+    let raw_entries = raw.nodes()[0].children().unwrap().nodes()[0].entries();
+    assert_eq!(transition.entries.len(), raw_entries.len());
+    for (entry, raw) in transition.entries.iter().zip(raw_entries) {
+        let span = raw.span();
+        assert_eq!(
+            entry.span,
+            SourceSpan {
+                file_id: 27,
+                start: span.offset(),
+                len: span.len()
+            }
+        );
+        assert_eq!(entry.name.as_deref(), raw.name().map(KdlIdentifier::value));
+        let annotation = raw.ty().map(KdlIdentifier::value);
+        assert_eq!(entry.annotation.as_deref(), annotation);
+    }
+    assert_eq!(transition.arg(1).unwrap().as_str(), Some("ease-out"));
+    let duration = &transition.prop("duration").unwrap().value;
+    assert_eq!(*duration, PropExpr::Literal(UiValue::F64(200.0)));
+    let token = &style.children[1].entries[3].value;
+    assert_eq!(*token, PropExpr::Token("$ui::width".into()));
+    for value in [r##""#wrong""##, "180ms"] {
+        let source = format!("style card {{ bg {value}; }}");
+        let error = parse_blueprint_with_file_id(&source, 9).unwrap_err();
+        assert_eq!(error.span.file_id, 9);
+        assert!(error.span.start > 0 && error.span.len > 0);
+    }
+}
+
+#[test]
+fn manifest_collects_external_paths_and_reference_sites() {
+    let source = r#"
+computed total "hp + bonus"
+template Card { text "{title}" caption=(t)"hud.title"; }
+template Hud {
+for item=row in="{rows}" key=id { use Card title="{row.name} ({hp})"; }
+input bind:value="{name}" on-edit=rename texture="100vw"
+}
+"#;
+    let ui = parse_blueprint(source).unwrap();
+    let manifest = ui.extract_manifest().unwrap();
+    let reads = &manifest.read_paths;
+    let paths: Vec<_> = reads.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(paths, ["hp", "bonus", "$locale.rev", "rows", "hp", "name"]);
+    let write = &manifest.write_paths[1];
+    let span = write.span;
+    assert_eq!(write.name, "name");
+    let text = source[span.start..span.start + span.len].trim();
+    assert_eq!(text, r#"bind:value="{name}""#);
+    assert_eq!(manifest.actions[0].name, "rename");
+    assert_eq!(manifest.assets[0].name, "100vw");
+}
+
+#[test]
+fn coerces_units_and_colors_in_value_contexts_only() {
+    let ui = parse_blueprint(
+        r##"
+style card { background "#ff0000"; locale "es"; }
+tokens { spanish "es"; suffix "ems"; dash "-s"; dot ".%"; }
+state delay "10s"
+template Main {
+    text "#1" value="50%" text="10s" font-family="100vw" locale="es"
+    button "safe-start" label="#ff0000"
+    text_input "180ms" haptic="1s"
+    box placeholder="#1" width="50%" padding-start="safe-start+12" padding-end="safe-end-2"
+}
+"##,
+    )
+    .unwrap();
+    let [text, button, input, container] = declaration(&ui, "template").children.as_slice() else {
+        panic!("expected four roots")
+    };
+    for (node, arg, props) in [
+        (
+            text,
+            "#1",
+            &[
+                ("value", "50%"),
+                ("text", "10s"),
+                ("font-family", "100vw"),
+                ("locale", "es"),
+            ][..],
+        ),
+        (button, "safe-start", &[("label", "#ff0000")]),
+        (input, "180ms", &[("haptic", "1s")]),
+    ] {
+        assert_eq!(node.arg(0).unwrap().as_str(), Some(arg));
+        for &(name, expected) in props {
+            assert_eq!(node.prop(name).unwrap().as_str(), Some(expected));
+        }
+    }
+    assert_eq!(container.prop("placeholder").unwrap().as_str(), Some("#1"));
+    for (name, length) in [
+        ("width", Length::Percent(0.5)),
+        (
+            "padding-start",
+            Length::SafeInset(SafeEdge::InlineStart, 12.0),
+        ),
+        ("padding-end", Length::SafeInset(SafeEdge::InlineEnd, -2.0)),
+    ] {
+        assert_eq!(
+            container.prop(name).unwrap().value,
+            PropExpr::Literal(UiValue::Length(length))
+        );
+    }
+    let [background, locale] = declaration(&ui, "style").children.as_slice() else {
+        panic!("expected background and locale")
+    };
+    assert!(matches!(
+        background.arg(0).unwrap().value,
+        PropExpr::Literal(UiValue::Color(_))
+    ));
+    assert_eq!(locale.arg(0).unwrap().as_str(), Some("es"));
+    for (token, value) in declaration(&ui, "tokens")
+        .children
+        .iter()
+        .zip(["es", "ems", "-s", ".%"])
+    {
+        assert_eq!(token.arg(0).unwrap().as_str(), Some(value));
+    }
+    assert_eq!(
+        declaration(&ui, "state").arg(1).unwrap().value,
+        PropExpr::Literal(UiValue::F64(10_000.0))
+    );
+}
+
+#[test]
+fn manifest_compiles_structural_entries_and_templates_in_their_own_modes() {
+    let ui = parse_blueprint(
+        r#"
+computed greeting "'Keep {verbatim}'"
+template Main {
+    if "visible" {
+        for item=row in="rows" key=id {
+            text value="'{row.name}' {host.name} "
+        }
+        text_input bind:value=" {host.edit} "
+    }
+}
+"#,
+    )
+    .unwrap();
+    let condition = &declaration(&ui, "template").children[0];
+    let rows = &condition.children[0];
+    let edit = &condition.children[1];
+    for (entry, code) in [
+        (declaration(&ui, "computed").arg(1), "'Keep {verbatim}'"),
+        (condition.arg(0), "visible"),
+        (rows.prop("in"), "rows"),
+        (edit.prop("bind:value"), " {host.edit} "),
+    ] {
+        assert_eq!(entry.unwrap().value, PropExpr::Expression(code.into()));
+    }
+    assert_eq!(
+        rows.children[0].prop("value").unwrap().value,
+        PropExpr::Binding("'{row.name}' {host.name} ".into())
+    );
+    let manifest = ui.extract_manifest().unwrap();
+    let paths: Vec<_> = manifest
+        .read_paths
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(paths, ["visible", "rows", "host.name", "host.edit"]);
+    assert_eq!(manifest.write_paths[1].name, "host.edit");
+}
+
+#[test]
+fn manifest_intersects_template_parameters_and_scopes_loop_reads() {
+    let ui = parse_blueprint(
+        r#"
+template Card { text "{title} {optional} {row.name}"; }
+template Page {
+    use Card title="{host.name}" optional=provided
+    for item=row in="rows" key=id { use Card title="{row.name}"; }
+    text "{row.name}"
+}
+"#,
+    )
+    .unwrap();
+    let manifest = ui.extract_manifest().unwrap();
+    let reads: Vec<_> = manifest
+        .read_paths
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(
+        reads,
+        ["optional", "row.name", "host.name", "rows", "row.name"]
+    );
+}
+
+#[test]
+fn manifest_traces_writable_parameters_to_the_calling_path() {
+    let source = r#"
+extern target string read-only=#true
+template Field { text_input bind:value="{target}"; }
+template Form { use Field target="{field}"; }
+template Main { use Form field="{player.name}"; }
+"#;
+    let blueprint = parse_blueprint(source).unwrap();
+    let manifest = blueprint.extract_manifest().unwrap();
+    let [write] = manifest.write_paths.as_slice() else {
+        panic!("expected one write: {:?}", manifest.write_paths);
+    };
+    assert_eq!(write.name, "player.name");
+    assert_eq!(
+        source[write.span.start..write.span.start + write.span.len].trim(),
+        r#"field="{player.name}""#
+    );
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+    let field = tree.children(mount.root())[0];
+    assert!(tree.edit_bound_value(
+        field,
+        "value",
+        ValueEdit {
+            value: UiValue::Str("updated".into()),
+            phase: EditPhase::Commit,
+            trigger: CommitPolicy::Change,
+            source_kind: ChangeSource::Keyboard,
+        },
+    ));
+    let path = store.find_path("player.name").unwrap();
+    assert!(matches!(
+        store.drain_actions(&mut tree).as_slice(),
+        [UiAction::SetPath { path: bound, .. }] if *bound == path
+    ));
+}
+
+#[test]
+fn rejects_valueless_tokens_at_the_token_span() {
+    for source in [
+        "tokens { accent; }",
+        "theme dark { accent; }",
+        "theme dark { tokens { accent fallback=#null; } }",
+    ] {
+        let error = parse_blueprint_with_file_id(source, 8).unwrap_err();
+        let span = error.span;
+        assert_eq!(span.file_id, 8);
+        assert_eq!(span.start, source.find("accent").unwrap());
+        assert!(error.message.contains("token value"));
+    }
+}

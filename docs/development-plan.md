@@ -37,8 +37,8 @@ Prompt template:
 | `P1-U1` | *(Foundation)* | `[DONE]` | Incremental 1:1 `taffy` layout bridge (`fret-core/src/{layout,tree}.rs`) |
 | `P1-U2` | *(Foundation)* | `[DONE]` | Native `parley` shaping & two-tier cache (`fret-core/src/text.rs`) |
 | `M1` | *(Foundation)* | `[DONE]` | Hostless `fret-wgpu` pipeline, balanced R-tree `BoundsTree`, 3D sandbox & 10k perf gate |
-| `M2` | *(Implemented at `fafab26`)* | `[REVIEWED -> M2-Fix]` | Reactive `DataStore`, KDL v2 grammar, themes, `Localizer`, `AssetProvider`, hot-reload |
-| **`M2-Fix`** | [`docs/plan/m2-fixes-and-compression.md`](./plan/m2-fixes-and-compression.md) | **`[NEXT]`** | **Fix 7 P0 + P1 review findings, fix layering, compress `fret-data` (`4,991 -> <=3,600`) & `fret-core`** |
+| `M2` | *(Implemented at `fafab26`)* | `[DONE]` | Reactive `DataStore`, KDL v2 grammar, themes, `Localizer`, `AssetProvider`, hot-reload |
+| `M2-Fix` | [`docs/plan/m2-fixes-and-compression.md`](./plan/m2-fixes-and-compression.md) | `[DONE]` | P0/P1 review fixes, value type layering, and production budgets (`fret-data` ≤ 3,600 LOC, `fret-core` ≤ 2,900 LOC) |
 | `M3` | [`docs/plan/m3-input-behaviors-wgpu.md`](./plan/m3-input-behaviors-wgpu.md) | `[PENDING]` | Unified input/Keymap/UiCue, behaviors, `observe`, `macro_rules!`/`MountDelta`, multi-window/MSAA/particle `fret-wgpu` |
 | `M4` | [`docs/plan/m4-text-widgets-virtual.md`](./plan/m4-text-widgets-virtual.md) | `[PENDING]` | Text editing, UTF-16 CJK IME, pure-data `RichText`, typed `DragSession`, 12 primitives, Fenwick `VirtualAxis`, `UiReflect` |
 | `M5` | [`docs/plan/m5-host-dockspace-a11y.md`](./plan/m5-host-dockspace-a11y.md) | `[PENDING]` | `SemanticsNode` + incremental `accesskit`, multi-window `winit` host, full `dockspace` tear-out, 3D editor slice |

@@ -1,0 +1,322 @@
+use std::{cell::Cell, rc::Rc, sync::Arc};
+
+use fret_core::{
+    ActionId, ChangeSource, DirtyFlags, EditPhase, NodeKind, NodeStyle, UiAction, UiTree,
+    layout::Direction,
+};
+use fret_data::{
+    DataStore, MountId, PathId, PathOrigin, UiValue,
+    expr::CompiledExpr,
+    i18n::{L10nRequest, Localizer},
+    store::{FlushStats, StoreError},
+};
+
+#[test]
+fn diamond_settles_once_before_structural_reads() {
+    let mut store = DataStore::new();
+    let [sum, left, right, intermediate, source] =
+        ["sum", "left", "right", "intermediate", "source"].map(|p| store.path(p));
+    let add = CompiledExpr::compile_expr("left + right", |path| store.path(path)).unwrap();
+    let direct = CompiledExpr::Direct(source);
+    store
+        .replace_computed([
+            (sum, Some(add)),
+            (left, Some(direct.clone())),
+            (right, Some(CompiledExpr::Direct(intermediate))),
+            (intermediate, Some(direct)),
+        ])
+        .unwrap();
+    let mut tree = UiTree::new();
+    store.set(source, UiValue::I64(1));
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 4);
+    store.set(source, UiValue::I64(2));
+    store.set(source, UiValue::I64(3));
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 4);
+    assert_eq!(store.get(sum), Some(&UiValue::I64(6)));
+    assert_eq!(store.revision(sum), Some(2));
+    assert_eq!(store.flush(&mut tree), FlushStats::default());
+}
+
+#[test]
+fn rejected_graph_changes_preserve_pending_work_and_equality_cutoff() {
+    use CompiledExpr::Direct;
+
+    let mut store = DataStore::new();
+    let [source, positive, sink, spare] =
+        ["source", "positive", "sink", "spare"].map(|p| store.path(p));
+    let filter = CompiledExpr::compile_expr("source > 0", |path| store.path(path)).unwrap();
+    store.set(source, UiValue::I64(1));
+    store
+        .replace_computed([(positive, Some(filter.clone()))])
+        .unwrap();
+    store
+        .replace_computed([(sink, Some(Direct(positive)))])
+        .unwrap();
+    let mut tree = UiTree::new();
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 2);
+
+    store.set(source, UiValue::I64(2));
+    assert_eq!(
+        store.replace_computed([(spare, Some(Direct(source))), (source, Some(Direct(sink)))]),
+        Err(StoreError::Cycle)
+    );
+    let invalid = PathId(u32::MAX);
+    assert_eq!(
+        store.replace_computed([(sink, Some(Direct(invalid)))]),
+        Err(StoreError::InvalidPath(invalid))
+    );
+    assert_eq!(
+        store.replace_computed([(invalid, Some(Direct(source)))]),
+        Err(StoreError::InvalidPath(invalid))
+    );
+    assert_eq!(store.get(spare), Some(&UiValue::Null));
+    store
+        .replace_computed([(positive, Some(filter.clone()))])
+        .unwrap();
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 1);
+    assert_eq!(store.get(sink), Some(&UiValue::Bool(true)));
+    assert_eq!(store.revision(sink), Some(1));
+    store.replace_computed([(positive, Some(filter))]).unwrap();
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 0);
+
+    store
+        .replace_computed([(source, Some(Direct(sink))), (positive, None)])
+        .unwrap();
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 2);
+    assert_eq!(store.get(source), Some(&UiValue::Null));
+}
+
+#[test]
+fn removing_bindings_repairs_pending_work_and_reverse_indices() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let path = store.path("label");
+    let nodes = [(); 3].map(|_| tree.spawn(NodeKind::Text("".into()), NodeStyle::default()));
+    let [first, kept, last] = nodes;
+    let selected = Arc::new(CompiledExpr::compile_expr("label == 'three'", |_| path).unwrap());
+    let binding = || {
+        vec![
+            ("value".into(), Arc::new(CompiledExpr::Direct(path)), None),
+            ("focusable".into(), selected.clone(), None),
+        ]
+    };
+    for node in nodes {
+        store.subscribe(path, node);
+        store.replace_bindings(node, binding());
+    }
+    assert_eq!(store.set(path, UiValue::Str("one".into())), &nodes);
+    assert!(store.set(path, UiValue::Str("one".into())).is_empty());
+    assert_eq!(store.flush(&mut tree).bindings_patched, 3);
+    tree.clear_dirty();
+    store.replace_bindings(kept, binding());
+    assert_eq!(store.flush(&mut tree), FlushStats::default());
+
+    store.set(path, UiValue::Str("two".into()));
+    store.replace_bindings(kept, binding());
+    store.replace_bindings(first, Vec::new());
+    assert_eq!(store.set(path, UiValue::Str("three".into())), &nodes);
+    store.unsubscribe_node(first);
+    store.unsubscribe_node(last);
+    let stats = store.flush(&mut tree);
+    assert_eq!(stats.bindings_evaluated, 2);
+    assert_eq!(stats.bindings_patched, 2);
+    assert_eq!(tree.dirty_nodes(), &[kept]);
+    assert_eq!(
+        tree.dirty_flags(kept),
+        DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y
+    );
+    assert_eq!(tree.kind(kept), Some(&NodeKind::Text("three".into())));
+    assert_eq!(store.set(path, UiValue::Null), &[kept]);
+    store.unsubscribe_node(kept);
+    assert_eq!(store.flush(&mut tree), FlushStats::default());
+    assert!(store.set(path, UiValue::Str("three".into())).is_empty());
+    assert_eq!(store.flush(&mut tree), FlushStats::default());
+}
+
+#[test]
+fn pre_applied_bindings_cancel_pending_work_for_their_property() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let path = store.path("label");
+    store.set(path, UiValue::Str("initial".into()));
+    let expr = Arc::new(CompiledExpr::Direct(path));
+    let binding = |seed| vec![("value".into(), Arc::clone(&expr), seed)];
+    let [seeded, waiting] = [(); 2].map(|_| {
+        let node = tree.spawn(NodeKind::Text("initial".into()), NodeStyle::default());
+        store.replace_bindings(node, binding(Some(UiValue::Str("initial".into()))));
+        node
+    });
+    assert_eq!(store.flush(&mut tree), FlushStats::default());
+
+    let value = UiValue::Str("updated".into());
+    store.set(path, value.clone());
+    assert!(tree.apply_property(seeded, "value", &value));
+    store.replace_bindings(seeded, binding(Some(value)));
+    store.replace_bindings(waiting, binding(None));
+    assert_eq!(
+        store.flush(&mut tree),
+        FlushStats {
+            bindings_evaluated: 1,
+            bindings_patched: 1,
+            ..FlushStats::default()
+        }
+    );
+    assert_eq!(tree.kind(waiting), Some(&NodeKind::Text("updated".into())));
+}
+
+#[test]
+fn pre_applied_selectors_compare_against_the_seeded_selection() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let path = store.path("selected");
+    let expr = Arc::new(CompiledExpr::compile_expr("selected == 2", |_| path).unwrap());
+    let binding = |seed| vec![("focusable".into(), Arc::clone(&expr), seed)];
+    store.set(path, UiValue::I64(1));
+    store.replace_bindings(node, binding(None));
+    store.flush(&mut tree);
+
+    store.set(path, UiValue::I64(2));
+    assert!(tree.apply_property(node, "focusable", &UiValue::Bool(true)));
+    store.replace_bindings(node, binding(Some(UiValue::Bool(true))));
+    assert_eq!(store.flush(&mut tree), FlushStats::default());
+
+    store.set(path, UiValue::I64(1));
+    assert!(tree.apply_property(node, "focusable", &UiValue::Bool(false)));
+    store.replace_bindings(node, binding(Some(UiValue::Bool(false))));
+    store.set(path, UiValue::I64(2));
+    assert_eq!(
+        store.flush(&mut tree),
+        FlushStats {
+            bindings_evaluated: 1,
+            bindings_patched: 1,
+            ..FlushStats::default()
+        }
+    );
+    assert!(tree.style(node).unwrap().focusable);
+}
+
+#[test]
+fn value_bindings_resume_with_the_latest_source_after_an_edit() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let node = tree.spawn(NodeKind::Text("original".into()), NodeStyle::default());
+    let path = store.path("label");
+    let original = UiValue::Str("original".into());
+    store.set(path, original.clone());
+    store.replace_bindings(
+        node,
+        vec![(
+            "value".into(),
+            Arc::new(CompiledExpr::Direct(path)),
+            Some(original),
+        )],
+    );
+
+    tree.set_text_editing(node, true);
+    store.set(path, UiValue::Str("latest".into()));
+    let stats = store.flush(&mut tree);
+    assert_eq!((stats.bindings_evaluated, stats.bindings_patched), (1, 0));
+    assert_eq!(tree.kind(node), Some(&NodeKind::Text("original".into())));
+
+    tree.set_text_editing(node, false);
+    tree.clear_dirty();
+    assert_eq!(store.flush(&mut tree).bindings_patched, 1);
+    assert_eq!(tree.kind(node), Some(&NodeKind::Text("latest".into())));
+}
+
+#[test]
+fn action_drain_applies_qualified_local_state_and_preserves_host_events() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let qualified = MountId("mod.hud".into()).qualify("tab");
+    let local = store.path_with_origin(&qualified, PathOrigin::Local);
+    store.set_default(local, UiValue::I64(1));
+    let host = store.key::<i32>("tab");
+    store.set_typed(host, 3);
+    let token = store.path("$env.reduced-motion");
+    assert_eq!(store.find_path(&qualified), Some(local));
+    assert_eq!(store.origin(token), Some(PathOrigin::Token));
+    let edit = |path, value| UiAction::SetPath {
+        source: node,
+        path,
+        value,
+        phase: EditPhase::Live,
+        source_kind: ChangeSource::Keyboard,
+    };
+    let host_edit = edit(host.id(), UiValue::I64(42));
+    let trigger = UiAction::Trigger {
+        source: node,
+        action: ActionId(0),
+        source_kind: ChangeSource::Keyboard,
+    };
+    for action in [
+        edit(local, UiValue::Null),
+        host_edit.clone(),
+        edit(token, UiValue::Bool(true)),
+        trigger.clone(),
+    ] {
+        tree.emit_action(action);
+    }
+    assert_eq!(store.drain_actions(&mut tree), [host_edit, trigger]);
+    assert!(store.drain_actions(&mut tree).is_empty());
+    store.set_default(local, UiValue::I64(9));
+    assert_eq!(store.get(local), Some(&UiValue::Null));
+    assert_eq!(store.revision(local), Some(2));
+    assert_eq!(store.get_typed(host), Some(3));
+    assert_eq!(store.get(token), Some(&UiValue::Null));
+}
+
+#[test]
+fn localizer_replacement_and_revision_both_invalidate() {
+    struct Locale(Rc<Cell<u64>>, &'static str, Direction);
+    impl Localizer for Locale {
+        fn revision(&self) -> u64 {
+            self.0.get()
+        }
+        fn locale(&self) -> &str {
+            self.1
+        }
+        fn direction(&self) -> Direction {
+            self.2
+        }
+        fn format(&self, _req: &L10nRequest<'_>, out: &mut String) -> bool {
+            out.push_str(self.locale());
+            true
+        }
+    }
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let title = store.path("title");
+    let expr = CompiledExpr::compile_expr("t('title')", |path| store.path(path)).unwrap();
+    store.replace_computed([(title, Some(expr))]).unwrap();
+    let revision = Rc::new(Cell::new(0));
+    store.set_localizer(Some(Box::new(Locale(
+        revision.clone(),
+        "en",
+        Direction::Ltr,
+    ))));
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 1);
+    store.set_localizer(Some(Box::new(Locale(
+        revision.clone(),
+        "ar",
+        Direction::Rtl,
+    ))));
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 1);
+    assert_eq!(tree.root_locale(), Some("ar"));
+    assert_eq!(tree.root_direction(), Direction::Rtl);
+    assert_eq!(store.get(title), Some(&UiValue::Str("ar".into())));
+
+    revision.set(9);
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 1);
+    assert_eq!(store.revision(PathId::LOCALE_REV), Some(3));
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 0);
+    store.set_localizer(None);
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 1);
+    assert_eq!(
+        (tree.root_locale(), tree.root_direction()),
+        (None, Direction::Ltr)
+    );
+}

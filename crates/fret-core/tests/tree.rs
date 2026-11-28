@@ -1,0 +1,338 @@
+use std::sync::Arc;
+
+use fret_core::layout::{Display, EdgeInsets, Length, fr, length};
+use fret_core::{
+    ActionId, ChangeSource, DirtyFlags, NodeKind, NodeStyle, PointerEvents, PseudoState, UiAction,
+    UiTree, UiValue,
+};
+use fret_render::{Color, Rect};
+
+#[test]
+fn pointer_events_respect_unclipped_overflow_and_structure_dirties_a11y() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let child = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 10.0, 10.0));
+    tree.set_bounds(child, Rect::new(12.0, 0.0, 10.0, 10.0));
+    tree.clear_a11y_dirty();
+    tree.append_child(root, child).unwrap();
+    assert_eq!(tree.hit_test(root, 15.0, 5.0), Some(child));
+    tree.clear_dirty();
+    assert!(tree.a11y_dirty().contains(&root));
+    let mut style = tree.style(root).unwrap().clone();
+    style.pointer_events = PointerEvents::BoxNone;
+    tree.set_style(root, style.clone()).unwrap();
+    assert_eq!(tree.hit_test(root, 2.0, 5.0), None);
+    assert_eq!(tree.hit_test(root, 15.0, 5.0), Some(child));
+    style.pointer_events = PointerEvents::None;
+    tree.set_style(root, style.clone()).unwrap();
+    assert_eq!(tree.hit_test(root, 15.0, 5.0), None);
+    style.pointer_events = PointerEvents::Auto;
+    style.clip_children = true;
+    tree.set_style(root, style).unwrap();
+    assert_eq!(tree.hit_test(root, 15.0, 5.0), None);
+    tree.clear_a11y_dirty();
+    assert!(tree.remove_subtree(child));
+    assert!(tree.a11y_dirty().contains(&root));
+}
+
+#[test]
+fn dirty_invalidation_stays_local_to_mutated_node() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let label_a = tree.spawn(NodeKind::Text("A".into()), NodeStyle::default());
+    let label_b = tree.spawn(NodeKind::Text("B".into()), NodeStyle::default());
+    tree.append_child(root, label_a).unwrap();
+    tree.append_child(root, label_b).unwrap();
+    tree.clear_dirty();
+
+    assert!(tree.dirty_nodes().is_empty());
+
+    tree.set_text(label_a, "A2").unwrap();
+    assert_eq!(tree.dirty_nodes(), &[label_a]);
+    assert!(tree.dirty_flags(label_b).is_empty());
+
+    tree.clear_dirty();
+    tree.set_text(label_a, "A2").unwrap();
+    assert!(tree.dirty_nodes().is_empty());
+}
+
+#[test]
+fn background_updates_only_invalidate_paint() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.clear_dirty();
+    tree.set_background(node, Color::WHITE).unwrap();
+    assert_eq!(tree.dirty_flags(node), DirtyFlags::PAINT);
+    tree.clear_dirty();
+    tree.set_background(node, Color::WHITE).unwrap();
+    assert!(tree.dirty_nodes().is_empty());
+}
+
+#[test]
+fn hit_test_and_action_dispatch_work_without_closures() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let btn = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.append_child(root, btn).unwrap();
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 400.0, 300.0));
+    tree.set_bounds(btn, Rect::new(20.0, 20.0, 120.0, 40.0));
+    tree.set_click_action(btn, ActionId(7));
+
+    let hit = tree.dispatch_click(root, 40.0, 35.0);
+    assert_eq!(hit, Some(btn));
+    assert_eq!(tree.focused(), Some(btn));
+    let actions: Vec<_> = tree.drain_actions().collect();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(
+        actions[0],
+        UiAction::Trigger {
+            source: btn,
+            action: ActionId(7),
+            source_kind: ChangeSource::Mouse,
+        }
+    );
+}
+
+#[test]
+fn disabled_ancestor_blocks_click_and_preserves_existing_focus() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let branch = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let leaf = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.append_child(root, branch).unwrap();
+    tree.append_child(branch, leaf).unwrap();
+    for node in [root, branch, leaf] {
+        tree.set_bounds(node, Rect::new(0.0, 0.0, 15.0, 15.0));
+        tree.set_click_action(node, ActionId(1));
+    }
+    tree.set_focus(Some(root));
+    tree.set_pseudo_state(branch, PseudoState::DISABLED, true);
+    assert_eq!(tree.dispatch_click(root, 5.0, 5.0), Some(leaf));
+    assert_eq!(tree.focused(), Some(root));
+    assert_eq!(tree.drain_actions().next(), None);
+}
+
+#[test]
+fn clicks_focus_the_nearest_candidate_independently_of_the_bubbled_action() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    let parent = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            tab_index: Some(0),
+            ..Default::default()
+        },
+    );
+    let leaf = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.append_child(root, parent).unwrap();
+    tree.append_child(parent, leaf).unwrap();
+    for node in [root, parent, leaf] {
+        tree.set_bounds(node, Rect::new(0.0, 0.0, 15.0, 15.0));
+    }
+    tree.set_click_action(root, ActionId(7));
+    assert_eq!(tree.dispatch_click(root, 5.0, 5.0), Some(leaf));
+    assert_eq!(tree.focused(), Some(parent));
+    assert_eq!(
+        tree.drain_pseudo_dirty(|_| true).collect::<Vec<_>>(),
+        [parent]
+    );
+    assert_eq!(
+        tree.drain_actions().collect::<Vec<_>>(),
+        [UiAction::Trigger {
+            source: root,
+            action: ActionId(7),
+            source_kind: ChangeSource::Mouse,
+        }]
+    );
+
+    tree.set_focus(None);
+    tree.set_click_action(leaf, ActionId(8));
+    assert_eq!(tree.dispatch_click(root, 5.0, 5.0), Some(leaf));
+    assert_eq!(tree.focused(), Some(parent));
+    assert_eq!(
+        tree.drain_actions().collect::<Vec<_>>(),
+        [UiAction::Trigger {
+            source: leaf,
+            action: ActionId(8),
+            source_kind: ChangeSource::Mouse,
+        }]
+    );
+}
+
+#[test]
+fn pseudo_drains_are_selective_and_dirty_a11y_only_when_semantic_bits_change() {
+    let mut tree = UiTree::new();
+    let first = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let second = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_pseudo_state(first, PseudoState::DISABLED, true);
+    tree.clear_dirty();
+    tree.clear_a11y_dirty();
+
+    tree.set_pseudo_state(first, PseudoState::DISABLED | PseudoState::HOVERED, true);
+    tree.set_pseudo_state(first, PseudoState::ACTIVE, true);
+    tree.set_focus(Some(second));
+    assert_eq!(tree.dirty_flags(first), DirtyFlags::PAINT);
+    assert!(!tree.a11y_dirty().contains(&first));
+    assert!(tree.a11y_dirty().contains(&second));
+    tree.clear_dirty();
+
+    assert_eq!(
+        tree.drain_pseudo_dirty(|id| *id == first)
+            .collect::<Vec<_>>(),
+        [first]
+    );
+    assert_eq!(
+        tree.drain_pseudo_dirty(|id| *id == second)
+            .collect::<Vec<_>>(),
+        [second]
+    );
+    tree.set_pseudo_state(first, PseudoState::ACTIVE, true);
+    assert!(tree.drain_pseudo_dirty(|_| true).next().is_none());
+    assert!(tree.dirty_nodes().is_empty());
+}
+
+#[test]
+fn removed_subtrees_leave_no_pending_edits_or_invalidations() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let branch = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let leaf = tree.spawn(NodeKind::Text("draft".into()), NodeStyle::default());
+    tree.append_child(root, branch).unwrap();
+    tree.append_child(branch, leaf).unwrap();
+    tree.set_text_editing(leaf, true);
+    tree.set_text_editing(leaf, false);
+    tree.set_pseudo_state(leaf, PseudoState::ACTIVE, true);
+    assert!(tree.remove_subtree(branch));
+    assert_eq!(tree.dirty_nodes(), &[root]);
+    assert!(tree.drain_finished_text_edits().next().is_none());
+    assert!(tree.drain_pseudo_dirty(|_| true).next().is_none());
+    assert_eq!(tree.a11y_dirty().len(), 1);
+}
+
+#[test]
+fn removing_dirty_siblings_repairs_the_remaining_queue_indexes() {
+    let mut tree = UiTree::new();
+    let [front, middle, tail] = [(); 3].map(|_| tree.spawn(NodeKind::Box, NodeStyle::default()));
+    assert!(tree.remove_subtree(front));
+    assert!(tree.remove_subtree(tail));
+    assert_eq!(tree.dirty_nodes(), &[middle]);
+    tree.clear_dirty();
+    tree.set_background(middle, Color::WHITE).unwrap();
+    assert_eq!(tree.dirty_nodes(), &[middle]);
+}
+
+#[test]
+fn leaving_text_ends_editing_and_reenables_value_updates() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Text("draft".into()), NodeStyle::default());
+    tree.set_text_editing(node, true);
+    let value = UiValue::Str("the current value of a long text binding".into());
+    assert!(!tree.apply_property(node, "value", &value));
+
+    tree.set_kind(node, NodeKind::Box).unwrap();
+    assert!(!tree.is_text_editing(node));
+    tree.set_text(node, "").unwrap();
+    assert!(tree.apply_property(node, "value", &value));
+    let (Some(NodeKind::Text(actual)), UiValue::Str(expected)) = (tree.kind(node), &value) else {
+        panic!("value binding must write a text value");
+    };
+    assert!(Arc::ptr_eq(&Arc::<str>::from(actual.clone()), expected));
+    tree.clear_dirty();
+    assert!(!tree.apply_property(node, "value", &value));
+    assert!(tree.dirty_nodes().is_empty());
+
+    tree.set_text_editing(node, true);
+    assert!(tree.apply_property(node, "material", &UiValue::I64(42)));
+    assert!(!tree.is_text_editing(node));
+}
+
+#[test]
+fn unrendered_nodes_do_not_hit_and_only_clipping_stops_their_children() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    assert_eq!(tree.hit_test(root, 0.0, 0.0), None);
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 0.0, 10.0));
+    assert_eq!(tree.hit_test(root, 0.0, 5.0), None);
+
+    let child = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.append_child(root, child).unwrap();
+    tree.set_bounds(child, Rect::new(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(tree.hit_test(root, 0.0, 5.0), Some(child));
+    assert!(tree.apply_property(root, "overflow", &UiValue::Str("scroll".into())));
+    assert_eq!(tree.hit_test(root, 0.0, 5.0), None);
+}
+
+#[test]
+fn grid_property_updates_reuse_tracks_and_mark_exact_dirty_flags() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            display: Display::Grid,
+            grid_template_rows: vec![length(30.0)],
+            grid_template_columns: vec![length(20.0), fr(1.0)],
+            ..Default::default()
+        },
+    );
+    let tracks = |tree: &UiTree| {
+        let style = tree.style(node).unwrap();
+        (
+            style.grid_template_rows.as_ptr(),
+            style.grid_template_columns.as_ptr(),
+        )
+    };
+    let original = tracks(&tree);
+    let layout = DirtyFlags::STYLE | DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT;
+    for (name, value, flags) in [
+        ("opacity", UiValue::F64(0.5), DirtyFlags::PAINT),
+        ("width", UiValue::I64(45), layout),
+        (
+            "pointer-events",
+            UiValue::Str("none".into()),
+            DirtyFlags::PAINT | DirtyFlags::HIT,
+        ),
+        (
+            "tab-index",
+            UiValue::I64(0),
+            DirtyFlags::PAINT | DirtyFlags::A11Y,
+        ),
+        (
+            "tab-index",
+            UiValue::Null,
+            DirtyFlags::PAINT | DirtyFlags::A11Y,
+        ),
+    ] {
+        tree.clear_dirty();
+        assert!(tree.apply_property(node, name, &value));
+        assert_eq!(tree.dirty_nodes(), &[node]);
+        assert_eq!(tree.dirty_flags(node), flags, "{name}");
+        assert_eq!(tracks(&tree), original);
+        tree.clear_dirty();
+        assert!(!tree.apply_property(node, name, &value));
+        assert!(tree.dirty_nodes().is_empty());
+    }
+    assert_eq!(tree.style(node).unwrap().width, Length::Px(45.0));
+    assert_eq!(tree.style(node).unwrap().tab_index, None);
+    assert!(!tree.apply_property(node, "padding-", &UiValue::I64(45)));
+    assert_eq!(tree.style_mut(node).unwrap().padding, EdgeInsets::ZERO);
+    assert_eq!(tree.dirty_flags(node), DirtyFlags::ALL);
+}

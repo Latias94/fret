@@ -7,11 +7,14 @@ mod native {
     use std::{sync::Arc, time::Instant};
 
     use fret_core::layout::{
-        AvailableSpace, EdgeInsets, Length, Position, Size, ViewportMetrics, layout_tree,
+        AvailableSpace, Display, EdgeInsets, Length, Position, Size, ViewportMetrics, fr,
+        layout_tree, length,
     };
     use fret_core::paint::extract_draw_list;
     use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
     use fret_core::{NodeId, NodeKind, NodeStyle, UiTree};
+    use fret_data::parse_blueprint;
+    use fret_data::patch::mount_blueprint;
     use fret_data::store::DataStore;
     use fret_data::value::{PathOrigin, UiValue};
     use fret_render::{Color, DrawList, UiSurface};
@@ -25,6 +28,31 @@ mod native {
     const LABELS: u32 = 2_000;
     const WARMUP: usize = 24;
     const SAMPLES: usize = 128;
+
+    fn check_grid_binding_allocations() {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let width = store.key::<i32>("width");
+        store.set_typed(width, 80);
+        let source =
+            parse_blueprint(r#"template Main { box display=grid width="{width}"; }"#).unwrap();
+        let mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+        let grid = tree.children(mount.root())[0];
+        let style = tree.style_mut(grid).unwrap();
+        assert_eq!(style.display, Display::Grid);
+        style.grid_template_columns = vec![length(25.0), fr(1.0)];
+        store.set_typed(width, 100);
+        assert_eq!(store.flush(&mut tree).bindings_patched, 1);
+        tree.clear_dirty();
+        let allocations = allocation_counter::measure(|| {
+            store.set_typed(width, 120);
+            assert_eq!(store.flush(&mut tree).bindings_patched, 1);
+        });
+        let style = tree.style(grid).unwrap();
+        assert_eq!(style.width, Length::Px(120.0));
+        assert_eq!(style.grid_template_columns, [length(25.0), fr(1.0)]);
+        assert_eq!(allocations.count_total, 0, "Grid binding update allocated");
+    }
 
     fn scene() -> (UiTree, NodeId, NodeId, NodeId) {
         let mut tree = UiTree::new();
@@ -78,6 +106,7 @@ mod native {
     }
 
     pub fn run() {
+        check_grid_binding_allocations();
         let edit_text = std::env::args_os().any(|arg| arg == "--text-edit");
         let instance = wgpu::Instance::default();
         let adapter =
@@ -113,7 +142,7 @@ mod native {
         let (mut tree, root, tile, label) = scene();
         let mut store = DataStore::new();
         let text_style = TextStyle {
-            font_size: 8.0,
+            font_size: Length::Px(8.0),
             ..Default::default()
         };
         let labels = ["A", "AA"].map(Arc::<str>::from);
@@ -181,7 +210,7 @@ mod native {
                 layout_tree(
                     &mut tree,
                     ViewportMetrics::new((logical, logical)),
-                    |id, kind, _, known, available| {
+                    |id, kind, style, known, available| {
                         if edit_text
                             && id == edited
                             && let NodeKind::Text(text) = kind
@@ -191,7 +220,7 @@ mod native {
                                 .map(AvailableSpace::Definite)
                                 .unwrap_or(available.width);
                             let (width, height) =
-                                text_cache.measure_intrinsic(id, text, &text_style, width, 1.0);
+                                text_cache.measure_intrinsic(id, text, style, width, 1.0);
                             Size { width, height }
                         } else {
                             Size::ZERO

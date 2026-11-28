@@ -1,6 +1,6 @@
 //! Native Parley text layout and per-node caches for measurement and drawing.
 
-use std::{borrow::Cow, fmt, hash::BuildHasher};
+use std::{fmt, hash::BuildHasher, sync::Arc};
 
 use fret_render::{GlyphKey, PositionedGlyph};
 use parley::fontique::{Collection, Synthesis};
@@ -16,8 +16,9 @@ pub use parley::fontique::Blob;
 pub use parley::{Alignment, FontData, FontWeight, GenericFamily};
 
 use crate::{
-    NodeId, UiValue,
-    layout::{AvailableSpace, Direction},
+    NodeId,
+    layout::{AvailableSpace, DEFAULT_ROOT_FONT_SIZE, Direction, Length},
+    value::{UiValue, update, update_str},
 };
 
 /// Paragraph direction used for shaping and logical alignment.
@@ -35,8 +36,8 @@ pub enum TextDirection {
 pub struct TextStyle {
     /// CSS font-family list, in fallback order.
     pub font_family: SmolStr,
-    /// Font size in logical pixels.
-    pub font_size: f32,
+    /// Font size in logical pixels (`Px`) or relative to the viewport root font (`Rem`).
+    pub font_size: Length,
     pub font_weight: FontWeight,
     /// Enables soft wrapping. Explicit line breaks are always preserved.
     pub wrap: bool,
@@ -48,39 +49,79 @@ pub struct TextStyle {
 impl TextStyle {
     /// Applies a shaping property from a retained binding.
     pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool {
-        match (name, value) {
-            ("font-family", UiValue::Str(value)) => self.font_family = SmolStr::new(value),
-            ("locale", UiValue::Str(value)) => self.locale = Some(SmolStr::new(value)),
-            ("wrap", UiValue::Bool(value)) => self.wrap = *value,
-            ("font-size", value) if value.pixel_scalar().is_some() => {
-                self.font_size = value.pixel_scalar().unwrap_or_default()
+        self.update_property(name, value).is_some()
+    }
+
+    pub(crate) fn update_property(&mut self, name: &str, value: &UiValue) -> Option<bool> {
+        Some(match (name, value) {
+            ("font-family", UiValue::Str(value)) => update_str(&mut self.font_family, value),
+            ("locale", UiValue::Null) => update(&mut self.locale, None),
+            ("locale", UiValue::Str(value)) => {
+                if self.locale.as_deref() == Some(value.as_ref()) {
+                    return Some(false);
+                }
+                self.locale = Some(SmolStr::from(Arc::clone(value)));
+                true
             }
-            ("font-weight", value) if value.pixel_scalar().is_some() => {
-                self.font_weight = FontWeight::new(value.pixel_scalar().unwrap_or_default())
+            ("wrap", UiValue::Bool(value)) => update(&mut self.wrap, *value),
+            ("font-size", UiValue::Length(Length::Rem(size))) if size.is_finite() => {
+                update(&mut self.font_size, Length::Rem(*size))
             }
-            ("text-align", _) => {
-                self.alignment = match value.as_str().unwrap_or_default() {
+            ("font-size", _) => update(&mut self.font_size, Length::Px(value.pixel_scalar()?)),
+            ("font-weight", _) => update(
+                &mut self.font_weight,
+                FontWeight::new(value.pixel_scalar()?),
+            ),
+            ("text-align", _) => update(
+                &mut self.alignment,
+                match value.as_str()? {
                     "start" => Alignment::Start,
                     "end" => Alignment::End,
                     "left" => Alignment::Left,
                     "right" => Alignment::Right,
                     "center" => Alignment::Center,
                     "justify" => Alignment::Justify,
-                    _ => return false,
-                }
-            }
-            ("text-direction", _) => {
-                self.direction = match value.as_str().unwrap_or_default() {
+                    _ => return None,
+                },
+            ),
+            ("text-direction", _) => update(
+                &mut self.direction,
+                match value.as_str()? {
                     "auto" => TextDirection::Auto,
                     "inherit" => TextDirection::Inherit,
                     "ltr" => TextDirection::Ltr,
                     "rtl" => TextDirection::Rtl,
-                    _ => return false,
-                }
-            }
-            _ => return false,
+                    _ => return None,
+                },
+            ),
+            _ => return None,
+        })
+    }
+
+    /// Resolves shaping inputs against the layout direction, root locale, and root font size.
+    pub fn resolve<'a>(
+        &'a self,
+        direction: Direction,
+        locale: Option<&'a SmolStr>,
+        root_font_size: f32,
+    ) -> ResolvedTextStyle<'a> {
+        ResolvedTextStyle {
+            font_family: &self.font_family,
+            font_size: effective_font_size(match self.font_size {
+                Length::Px(px) => px,
+                Length::Rem(rem) => rem * root_font_size,
+                _ => 0.0,
+            }),
+            font_weight: self.font_weight,
+            wrap: self.wrap,
+            alignment: self.alignment,
+            direction: match (self.direction, direction) {
+                (TextDirection::Inherit, Direction::Ltr) => TextDirection::Ltr,
+                (TextDirection::Inherit, Direction::Rtl) => TextDirection::Rtl,
+                (direction, _) => direction,
+            },
+            locale: self.locale.as_ref().or(locale),
         }
-        true
     }
 }
 
@@ -88,7 +129,7 @@ impl Default for TextStyle {
     fn default() -> Self {
         Self {
             font_family: "sans-serif".into(),
-            font_size: 16.0,
+            font_size: Length::Px(DEFAULT_ROOT_FONT_SIZE),
             font_weight: FontWeight::NORMAL,
             wrap: true,
             alignment: Alignment::Start,
@@ -98,25 +139,16 @@ impl Default for TextStyle {
     }
 }
 
-pub(crate) fn resolve_text_style<'a>(
-    style: &'a TextStyle,
-    direction: Direction,
-    locale: Option<&SmolStr>,
-) -> Cow<'a, TextStyle> {
-    if style.direction != TextDirection::Inherit && (style.locale.is_some() || locale.is_none()) {
-        return Cow::Borrowed(style);
-    }
-    let mut style = style.clone();
-    if style.direction == TextDirection::Inherit {
-        style.direction = match direction {
-            Direction::Ltr => TextDirection::Ltr,
-            Direction::Rtl => TextDirection::Rtl,
-        };
-    }
-    if style.locale.is_none() {
-        style.locale = locale.cloned();
-    }
-    Cow::Owned(style)
+/// Shaping inputs with borrowed strings, resolved direction, and logical pixel size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedTextStyle<'a> {
+    pub font_family: &'a SmolStr,
+    pub font_size: f32,
+    pub font_weight: FontWeight,
+    pub wrap: bool,
+    pub alignment: Alignment,
+    pub direction: TextDirection,
+    pub locale: Option<&'a SmolStr>,
 }
 
 /// Font face and instance selected by Parley for a [`GlyphKey`].
@@ -166,15 +198,33 @@ impl GlyphFonts {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WidthKey(Option<u32>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TextKey {
-    text_hash: u64,
-    style_hash: u64,
-    font_db_rev: u64,
+    content_hash: u64,
+    font_rev: u64,
     scale_bits: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WidthKey(Option<u32>);
+impl TextKey {
+    fn new(text: &str, style: ResolvedTextStyle<'_>, scale: f32, font_rev: u64) -> Self {
+        Self {
+            content_hash: FxBuildHasher.hash_one((
+                text,
+                style.font_family,
+                style.font_size.to_bits(),
+                style.font_weight.value().to_bits(),
+                style.wrap,
+                style.alignment as u8,
+                style.direction,
+                style.locale,
+            )),
+            font_rev,
+            scale_bits: scale.to_bits(),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct CachedTextLayout {
@@ -191,6 +241,18 @@ struct CachedTextLayout {
 }
 
 impl CachedTextLayout {
+    fn matches(&self, text: &str, style: ResolvedTextStyle<'_>, key: TextKey) -> bool {
+        self.key == Some(key)
+            && self.text == text
+            && self.style.font_family == *style.font_family
+            && self.style.font_size == Length::Px(style.font_size)
+            && self.style.font_weight == style.font_weight
+            && self.style.wrap == style.wrap
+            && self.style.alignment == style.alignment
+            && self.style.direction == style.direction
+            && self.style.locale.as_ref() == style.locale
+    }
+
     fn width_key(&self, physical_width: Option<f32>) -> WidthKey {
         if !self.style.wrap && self.style.alignment == Alignment::Start && !self.layout.is_rtl() {
             return WidthKey(None);
@@ -256,32 +318,15 @@ struct TextShaper {
 }
 
 impl TextShaper {
-    fn prepare(&mut self, entry: &mut CachedTextLayout, text: &str, style: &TextStyle, scale: f32) {
-        let font_size = effective_font_size(style.font_size);
-        let key = TextKey {
-            text_hash: FxBuildHasher.hash_one(text),
-            style_hash: FxBuildHasher.hash_one((
-                &style.font_family,
-                font_size.to_bits(),
-                style.font_weight.value().to_bits(),
-                style.wrap,
-                style.alignment as u8,
-                style.direction,
-                &style.locale,
-            )),
-            font_db_rev: self.font_db_rev,
-            scale_bits: scale.to_bits(),
-        };
-        if entry.key == Some(key)
-            && entry.text == text
-            && entry.style.font_family == style.font_family
-            && effective_font_size(entry.style.font_size).to_bits() == font_size.to_bits()
-            && entry.style.font_weight == style.font_weight
-            && entry.style.wrap == style.wrap
-            && entry.style.alignment == style.alignment
-            && entry.style.direction == style.direction
-            && entry.style.locale == style.locale
-        {
+    fn prepare(
+        &mut self,
+        entry: &mut CachedTextLayout,
+        text: &str,
+        style: ResolvedTextStyle<'_>,
+        scale: f32,
+    ) {
+        let key = TextKey::new(text, style, scale, self.font_db_rev);
+        if entry.matches(text, style, key) {
             return;
         }
 
@@ -294,15 +339,12 @@ impl TextShaper {
             TextDirection::Rtl => BaseDirection::Rtl,
         });
         builder.push_default(StyleProperty::Locale(
-            style
-                .locale
-                .as_deref()
-                .and_then(|locale| locale.parse().ok()),
+            style.locale.and_then(|locale| locale.parse().ok()),
         ));
         builder.push_default(StyleProperty::FontFamily(FontFamily::from(
             style.font_family.as_str(),
         )));
-        builder.push_default(StyleProperty::FontSize(font_size));
+        builder.push_default(StyleProperty::FontSize(style.font_size));
         builder.push_default(StyleProperty::FontWeight(style.font_weight));
         builder.push_default(StyleProperty::TextWrapMode(if style.wrap {
             TextWrapMode::Wrap
@@ -314,8 +356,15 @@ impl TextShaper {
         entry.key = Some(key);
         entry.text.clear();
         entry.text.push_str(text);
-        entry.style.clone_from(style);
-        entry.style.font_size = font_size;
+        entry.style = TextStyle {
+            font_family: style.font_family.clone(),
+            font_size: Length::Px(style.font_size),
+            font_weight: style.font_weight,
+            wrap: style.wrap,
+            alignment: style.alignment,
+            direction: style.direction,
+            locale: style.locale.cloned(),
+        };
         entry.content_widths = None;
         entry.min_content_size = None;
         entry.max_content_size = None;
@@ -369,7 +418,7 @@ impl TextLayoutCache {
         &mut self,
         node: NodeId,
         text: &str,
-        style: &TextStyle,
+        style: ResolvedTextStyle<'_>,
         available_width: AvailableSpace,
         scale: f32,
     ) -> (f32, f32) {
@@ -388,7 +437,7 @@ impl TextLayoutCache {
         &mut self,
         node: NodeId,
         text: &str,
-        style: &TextStyle,
+        style: ResolvedTextStyle<'_>,
         max_width: Option<f32>,
         scale: f32,
     ) -> &[PositionedGlyph] {
@@ -432,25 +481,17 @@ impl TextLayoutCache {
         &self,
         node: NodeId,
         text: &str,
-        style: &TextStyle,
+        style: ResolvedTextStyle<'_>,
         max_width: Option<f32>,
         scale: f32,
     ) -> Option<&[PositionedGlyph]> {
         let entry = self.entries.get(&node)?;
         let scale = effective_scale(scale);
-        let font_size = effective_font_size(style.font_size);
-        let key = entry.key?;
-        if key.font_db_rev != self.shaper.font_db_rev
-            || key.scale_bits != scale.to_bits()
-            || entry.text != text
-            || entry.style.font_family != style.font_family
-            || effective_font_size(entry.style.font_size).to_bits() != font_size.to_bits()
-            || entry.style.font_weight != style.font_weight
-            || entry.style.wrap != style.wrap
-            || entry.style.alignment != style.alignment
-            || entry.style.direction != style.direction
-            || entry.style.locale != style.locale
-        {
+        if !entry.matches(
+            text,
+            style,
+            TextKey::new(text, style, scale, self.shaper.font_db_rev),
+        ) {
             return None;
         }
         let width = entry.width_key(max_width.map(|w| w * scale));
@@ -481,209 +522,5 @@ fn effective_font_size(size: f32) -> f32 {
         size
     } else {
         0.0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use font_test_data::{AHEM, NOTOSERIFHEBREW_AUTOHINT_METRICS};
-
-    use super::*;
-    use crate::layout::{Length, Size, ViewportMetrics, layout_tree};
-    use crate::{NodeKind, NodeStyle, UiTree};
-
-    fn register_ahem(cache: &mut TextLayoutCache) {
-        let fonts = cache.font_collection_mut();
-        let families = fonts.register_fonts(Blob::new(Arc::new(AHEM)), None);
-        fonts.set_generic_families(
-            GenericFamily::SansSerif,
-            families.into_iter().map(|(id, _)| id),
-        );
-    }
-
-    fn setup() -> (TextLayoutCache, NodeId, TextStyle) {
-        let mut cache = TextLayoutCache::new();
-        register_ahem(&mut cache);
-        let node = UiTree::new().spawn(NodeKind::Text("".into()), NodeStyle::default());
-        (cache, node, TextStyle::default())
-    }
-
-    #[test]
-    fn rtl_nowrap_start_aligns_against_each_requested_width() {
-        let (mut cache, node, mut style) = setup();
-        style.wrap = false;
-        style.direction = TextDirection::Rtl;
-        style.locale = Some("ar-SA".into());
-        let narrow = cache.shape_glyph_runs(node, "A", &style, Some(40.0), 1.0)[0];
-        assert!(cache.glyphs(node, "A", &style, Some(80.0), 1.0).is_none());
-        let wide = cache.shape_glyph_runs(node, "A", &style, Some(80.0), 1.0)[0];
-        assert_eq!(wide.x - narrow.x, 40.0);
-        assert_eq!(wide.key, narrow.key);
-        style.locale = Some("he".into());
-        assert!(cache.glyphs(node, "A", &style, Some(80.0), 1.0).is_none());
-    }
-
-    #[test]
-    fn intrinsic_measurement_wraps_without_allocating_positioned_glyphs() {
-        let text = "AA AA AA";
-        let mut tree = UiTree::new();
-        let node = tree.spawn(
-            NodeKind::Text(text.into()),
-            NodeStyle {
-                width: Length::Px(40.0),
-                ..Default::default()
-            },
-        );
-        let mut cache = TextLayoutCache::new();
-        register_ahem(&mut cache);
-        let style = TextStyle::default();
-        let min = cache.measure_intrinsic(node, text, &style, AvailableSpace::MinContent, 1.0);
-        let max = cache.measure_intrinsic(node, text, &style, AvailableSpace::MaxContent, 1.0);
-        assert_eq!(min.0, 32.0);
-        assert_eq!(max.0, 128.0);
-        assert!(min.1 > max.1 && max.1 > 0.0);
-
-        layout_tree(
-            &mut tree,
-            ViewportMetrics::new((100.0, 100.0)),
-            |id, kind, _, known, available| {
-                let NodeKind::Text(text) = kind else {
-                    return Size::ZERO;
-                };
-                let probe = known
-                    .width
-                    .map(AvailableSpace::Definite)
-                    .unwrap_or(available.width);
-                let (width, height) = cache.measure_intrinsic(id, text, &style, probe, 1.0);
-                Size { width, height }
-            },
-        );
-        let bounds = tree.bounds(node).unwrap();
-        assert_eq!((bounds.width, bounds.height), (40.0, min.1));
-        assert_eq!(cache.entries[&node].glyphs.capacity(), 0);
-        assert!(cache.glyphs(node, text, &style, Some(40.0), 1.0).is_none());
-
-        let glyphs = cache.shape_glyph_runs(node, text, &style, Some(40.0), 1.0);
-        assert!(glyphs.iter().any(|glyph| glyph.y > glyphs[0].y));
-    }
-
-    #[test]
-    fn same_text_and_width_reuse_glyphs_after_a_different_measurement() {
-        let (mut cache, node, style) = setup();
-        let text = "AA AA";
-        let first = cache
-            .shape_glyph_runs(node, text, &style, Some(40.0), 1.0)
-            .to_vec();
-        cache.measure_intrinsic(node, text, &style, AvailableSpace::MaxContent, 1.0);
-        assert_eq!(cache.entries[&node].layout.len(), 1);
-        assert_eq!(
-            cache.shape_glyph_runs(node, text, &style, Some(40.0), 1.0),
-            first
-        );
-        assert_eq!(cache.entries[&node].layout.len(), 1);
-        assert_eq!(
-            cache.glyphs(node, text, &style, Some(40.0), 1.0),
-            Some(first.as_slice())
-        );
-    }
-
-    #[test]
-    fn nowrap_reuses_start_alignment_and_preserves_width_for_centering() {
-        let (mut cache, node, mut style) = setup();
-        style.wrap = false;
-        let text = "AA AA\nAA";
-        let start = cache
-            .shape_glyph_runs(node, text, &style, Some(40.0), 1.0)
-            .to_vec();
-        assert_eq!(cache.entries[&node].layout.len(), 2);
-        assert_eq!(
-            cache.shape_glyph_runs(node, text, &style, Some(160.0), 1.0),
-            start
-        );
-        assert_eq!(cache.entries[&node].glyph_width, Some(WidthKey(None)));
-
-        style.alignment = Alignment::Center;
-        let x = cache.shape_glyph_runs(node, text, &style, Some(100.0), 1.0)[0].x;
-        let wider_x = cache.shape_glyph_runs(node, text, &style, Some(140.0), 1.0)[0].x;
-        assert_eq!(wider_x - x, 20.0);
-        assert_eq!(cache.entries[&node].layout.len(), 2);
-    }
-
-    #[test]
-    fn text_style_scale_and_font_updates_invalidate_cached_glyphs() {
-        let (mut cache, node, mut style) = setup();
-        let old = cache.shape_glyph_runs(node, "A", &style, None, 1.0)[0];
-        assert_eq!(old.key.size_px_q4, 16 * 16);
-        assert!(cache.font(old.key.font_id).is_some());
-
-        let glyphs = cache.shape_glyph_runs(node, "AA", &style, None, 1.0);
-        assert_eq!(glyphs.len(), 2);
-        let logical_x = glyphs[1].x;
-        let glyphs = cache.shape_glyph_runs(node, "AA", &style, None, 2.0);
-        assert_eq!(glyphs[0].key.size_px_q4, 32 * 16);
-        assert_eq!(glyphs[1].x, logical_x);
-
-        style.font_size = 20.0;
-        assert_eq!(
-            cache
-                .measure_intrinsic(node, "AA", &style, AvailableSpace::MaxContent, 1.0)
-                .0,
-            40.0
-        );
-        assert!(cache.glyphs(node, "AA", &style, None, 1.0).is_none());
-        let prior_font = cache.shape_glyph_runs(node, "AA", &style, None, 1.0)[0]
-            .key
-            .font_id;
-        let rev_before = cache.font_db_rev();
-        cache.font_collection_mut().clear();
-        assert_ne!(cache.font_db_rev(), rev_before);
-        register_ahem(&mut cache);
-        assert!(cache.glyphs(node, "AA", &style, None, 1.0).is_none());
-        let new_font = cache.shape_glyph_runs(node, "AA", &style, None, 1.0)[0]
-            .key
-            .font_id;
-        assert_ne!(new_font, prior_font);
-        cache.remove(node);
-        assert!(cache.glyphs(node, "AA", &style, None, 1.0).is_none());
-    }
-
-    #[test]
-    fn fixed_size_text_edit_never_returns_stale_glyphs() {
-        let (mut cache, node, style) = setup();
-        let shaped = cache
-            .shape_glyph_runs(node, "HP: 100", &style, Some(120.0), 1.0)
-            .to_vec();
-        assert_eq!(
-            cache.glyphs(node, "HP: 100", &style, Some(120.0), 1.0),
-            Some(shaped.as_slice())
-        );
-        // Without running layout/measure again, a changed text string must not hit stale glyphs.
-        assert!(
-            cache
-                .glyphs(node, "HP: 95", &style, Some(120.0), 1.0)
-                .is_none()
-        );
-        let updated = cache.shape_glyph_runs(node, "HP: 95", &style, Some(120.0), 1.0);
-        assert_eq!(updated.len(), 6);
-    }
-
-    #[test]
-    fn mixed_direction_glyphs_use_the_selected_fallback_face_in_visual_order() {
-        let (mut cache, node, mut style) = setup();
-        let hebrew = Blob::new(Arc::new(NOTOSERIFHEBREW_AUTOHINT_METRICS));
-        let hebrew_id = hebrew.id();
-        let fonts = cache.font_collection_mut();
-        fonts.register_fonts(hebrew, None);
-        style.font_family = "sans-serif, 'Noto Serif Hebrew'".into();
-
-        let bet = cache.shape_glyph_runs(node, "ב", &style, None, 1.0)[0].key;
-        let dalet = cache.shape_glyph_runs(node, "ד", &style, None, 1.0)[0].key;
-        let glyphs = cache.shape_glyph_runs(node, "A בד", &style, None, 1.0);
-        assert_eq!(glyphs[glyphs.len() - 2].key, dalet);
-        assert_eq!(glyphs[glyphs.len() - 1].key, bet);
-        assert_ne!(glyphs[0].key.font_id, bet.font_id);
-        assert_eq!(cache.font(bet.font_id).unwrap().face.data.id(), hebrew_id);
     }
 }

@@ -137,7 +137,7 @@ mod native {
         tree.set_text_style(
             id,
             TextStyle {
-                font_size: size,
+                font_size: Length::Px(size),
                 wrap: false,
                 ..Default::default()
             },

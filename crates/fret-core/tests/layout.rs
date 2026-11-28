@@ -1,0 +1,331 @@
+use fret_core::layout::{
+    AlignItems, AvailableSpace, Direction, Display, EdgeInsets, FlexDirection, JustifyContent,
+    Length, Overflow, Position, SafeEdge, Size, ViewportMetrics, fr, layout_tree, length,
+};
+use fret_core::text::ResolvedTextStyle;
+use fret_core::{DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree, UiValue};
+use fret_render::Rect;
+
+#[test]
+fn responsive_units_and_logical_edges_use_viewport_metrics_and_taffy_rtl() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            width: Length::Vw(50.0),
+            height: Length::Rem(5.0),
+            padding: EdgeInsets {
+                start: Length::SafeInset(SafeEdge::Left, 2.0),
+                top: Length::SafeInset(SafeEdge::Top, 12.0),
+                ..EdgeInsets::default()
+            },
+            ..NodeStyle::default()
+        },
+    );
+    let first = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            width: Length::Percent(0.5),
+            height: Length::Px(10.0),
+            ..NodeStyle::default()
+        },
+    );
+    let second = fixed_box(&mut tree, 10.0, 10.0);
+    tree.append_child(root, first).unwrap();
+    tree.append_child(root, second).unwrap();
+    let mut view = ViewportMetrics::new((400.0, 100.0));
+    view.safe_area.left = 18.0;
+    view.safe_area.top = 8.0;
+    layout_tree(&mut tree, view, |_, _, _, _, _| Size::ZERO);
+    assert_eq!(tree.bounds(root), Some(Rect::new(0.0, 0.0, 200.0, 80.0)));
+    assert_eq!(tree.bounds(first), Some(Rect::new(20.0, 20.0, 90.0, 10.0)));
+    assert_eq!(tree.bounds(second).unwrap().x, 110.0);
+    tree.clear_dirty();
+    tree.set_root_language(Direction::Rtl, Some("ar".into()));
+    view.safe_area.top = 18.0;
+    view.root_font_size = 20.0;
+    layout_tree(&mut tree, view, |_, _, _, _, _| Size::ZERO);
+    assert_eq!(tree.bounds(root), Some(Rect::new(200.0, 0.0, 200.0, 100.0)));
+    assert_eq!(tree.bounds(first), Some(Rect::new(290.0, 30.0, 90.0, 10.0)));
+    assert_eq!(tree.bounds(second).unwrap().x, 280.0);
+}
+
+#[test]
+fn logical_safe_edges_mirror_and_resurface_after_clearing_physical_overrides() {
+    let mut tree = UiTree::new();
+    let root = fixed_box(&mut tree, 160.0, 40.0);
+    let label = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            width: Length::Percent(1.0),
+            height: Length::Px(10.0),
+            ..Default::default()
+        },
+    );
+    tree.append_child(root, label).unwrap();
+    let mut view = ViewportMetrics::new((200.0, 80.0));
+    view.safe_area.left = 8.0;
+    view.safe_area.right = 25.0;
+    let mut style = tree.style(root).unwrap().clone();
+    assert!(style.apply_property(
+        "padding-start",
+        &UiValue::Length(Length::SafeInset(SafeEdge::InlineStart, 2.0))
+    ));
+    assert!(style.apply_property(
+        "padding-end",
+        &UiValue::Length(Length::SafeInset(SafeEdge::InlineEnd, 3.0))
+    ));
+    tree.set_style(root, style).unwrap();
+
+    let fixed = |_, _: &NodeKind, _: ResolvedTextStyle<'_>, _, _| Size::ZERO;
+    layout_tree(&mut tree, view, fixed);
+    assert_eq!(tree.bounds(label), Some(Rect::new(10.0, 0.0, 122.0, 10.0)));
+
+    tree.set_root_language(Direction::Rtl, None);
+    layout_tree(&mut tree, view, fixed);
+    assert_eq!(tree.bounds(label), Some(Rect::new(51.0, 0.0, 122.0, 10.0)));
+    assert!(tree.apply_property(root, "padding-left", &UiValue::I64(5)));
+    layout_tree(&mut tree, view, fixed);
+    assert_eq!(tree.bounds(label), Some(Rect::new(45.0, 0.0, 128.0, 10.0)));
+    assert!(tree.apply_property(root, "padding-left", &UiValue::Null));
+    assert_eq!(tree.style(root).unwrap().padding.left, None);
+    layout_tree(&mut tree, view, fixed);
+    assert_eq!(tree.bounds(label), Some(Rect::new(51.0, 0.0, 122.0, 10.0)));
+
+    view.safe_area.right = 21.0;
+    layout_tree(&mut tree, view, fixed);
+    assert_eq!(tree.bounds(label), Some(Rect::new(51.0, 0.0, 126.0, 10.0)));
+}
+
+fn fixed_box(tree: &mut UiTree, width: f32, height: f32) -> NodeId {
+    tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            width: Length::Px(width),
+            height: Length::Px(height),
+            ..Default::default()
+        },
+    )
+}
+
+fn layout(tree: &mut UiTree) {
+    let mut probes = Vec::new();
+    layout_tree(
+        tree,
+        ViewportMetrics::new((200.0, 100.0)),
+        |node, _, _, known, available| {
+            let probe = (node, known, available);
+            assert!(!probes.contains(&probe), "repeated leaf probe");
+            probes.push(probe);
+            Size::ZERO
+        },
+    );
+}
+
+#[test]
+fn flex_row_and_column_write_nested_absolute_bounds() {
+    let mut tree = UiTree::new();
+    let root = fixed_box(&mut tree, 100.0, 100.0);
+    let first = fixed_box(&mut tree, 10.0, 10.0);
+    let column = fixed_box(&mut tree, 30.0, 40.0);
+    let top = fixed_box(&mut tree, 8.0, 6.0);
+    let bottom = fixed_box(&mut tree, 8.0, 6.0);
+    let style = tree.style_mut(root).unwrap();
+    style.padding = EdgeInsets::all(Length::Px(5.0));
+    style.gap = Length::Px(7.0);
+    let style = tree.style_mut(column).unwrap();
+    style.flex_direction = FlexDirection::Column;
+    style.padding = EdgeInsets::all(Length::Px(2.0));
+    style.gap = Length::Px(4.0);
+    tree.append_child(root, first).unwrap();
+    tree.append_child(root, column).unwrap();
+    tree.append_child(column, top).unwrap();
+    tree.append_child(column, bottom).unwrap();
+
+    layout(&mut tree);
+    assert_eq!(tree.bounds(column), Some(Rect::new(22.0, 5.0, 30.0, 40.0)));
+    assert_eq!(tree.bounds(top), Some(Rect::new(24.0, 7.0, 8.0, 6.0)));
+    assert_eq!(tree.bounds(bottom), Some(Rect::new(24.0, 17.0, 8.0, 6.0)));
+
+    tree.style_mut(root).unwrap().flex_direction = FlexDirection::Column;
+    layout(&mut tree);
+    assert_eq!(tree.bounds(column), Some(Rect::new(5.0, 22.0, 30.0, 40.0)));
+    assert_eq!(tree.bounds(bottom), Some(Rect::new(7.0, 34.0, 8.0, 6.0)));
+}
+
+#[test]
+fn insertion_removal_and_reparenting_update_the_mirror() {
+    let mut tree = UiTree::new();
+    let root = fixed_box(&mut tree, 100.0, 50.0);
+    tree.style_mut(root).unwrap().gap = Length::Px(3.0);
+    let first = fixed_box(&mut tree, 10.0, 10.0);
+    tree.append_child(root, first).unwrap();
+    layout(&mut tree);
+
+    let next = fixed_box(&mut tree, 20.0, 10.0);
+    tree.append_child(root, next).unwrap();
+    layout(&mut tree);
+    assert_eq!(tree.bounds(next), Some(Rect::new(13.0, 0.0, 20.0, 10.0)));
+
+    assert!(tree.remove_subtree(first));
+    layout(&mut tree);
+    assert_eq!(tree.bounds(first), None);
+    assert_eq!(tree.bounds(next), Some(Rect::new(0.0, 0.0, 20.0, 10.0)));
+
+    let other = fixed_box(&mut tree, 100.0, 50.0);
+    tree.style_mut(other).unwrap().padding = EdgeInsets::all(Length::Px(5.0));
+    tree.append_child(other, next).unwrap();
+    layout(&mut tree);
+    assert_eq!(tree.bounds(next), Some(Rect::new(5.0, 5.0, 20.0, 10.0)));
+    assert!(tree.remove_subtree(other));
+    layout(&mut tree);
+    assert_eq!(tree.len(), 1);
+    assert_eq!(tree.bounds(next), None);
+}
+
+#[test]
+fn contained_edit_remeasures_only_the_changed_branch() {
+    let mut tree = UiTree::new();
+    let root = fixed_box(&mut tree, 200.0, 100.0);
+    tree.style_mut(root).unwrap().padding = EdgeInsets::all(Length::Px(5.0));
+    let scroller = fixed_box(&mut tree, 150.0, 50.0);
+    let style = tree.style_mut(scroller).unwrap();
+    style.overflow = Overflow::Scroll;
+    style.padding = EdgeInsets::all(Length::Px(2.0));
+    let panel = fixed_box(&mut tree, 60.0, 30.0);
+    let style = tree.style_mut(panel).unwrap();
+    style.clip_children = true;
+    style.justify_content = JustifyContent::CENTER;
+    style.align_items = AlignItems::START;
+    let label = tree.spawn(NodeKind::Text("a".into()), NodeStyle::default());
+    let sibling = fixed_box(&mut tree, 50.0, 30.0);
+    let sibling_label = tree.spawn(NodeKind::Text("b".into()), NodeStyle::default());
+    tree.append_child(root, scroller).unwrap();
+    tree.append_child(scroller, panel).unwrap();
+    tree.append_child(scroller, sibling).unwrap();
+    tree.append_child(panel, label).unwrap();
+    tree.append_child(sibling, sibling_label).unwrap();
+    let measure_text = |_: NodeId, kind: &NodeKind, _: ResolvedTextStyle<'_>, _, _| match kind {
+        NodeKind::Text(text) => Size {
+            width: text.len() as f32 * 10.0,
+            height: 8.0,
+        },
+        _ => Size::ZERO,
+    };
+
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((200.0, 100.0)),
+        measure_text,
+    );
+    assert_eq!(tree.bounds(label), Some(Rect::new(32.0, 7.0, 10.0, 8.0)));
+    tree.clear_dirty();
+    tree.set_text(label, "abc").unwrap();
+    tree.clear_dirty();
+    let mut measured = false;
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((200.0, 100.0)),
+        |id, kind, style, known, available| {
+            assert_eq!(id, label);
+            measured = true;
+            measure_text(id, kind, style, known, available)
+        },
+    );
+
+    assert!(measured);
+    assert_eq!(tree.bounds(label), Some(Rect::new(22.0, 7.0, 30.0, 8.0)));
+    assert_eq!(tree.bounds(panel), Some(Rect::new(7.0, 7.0, 60.0, 30.0)));
+    tree.mark_dirty(sibling, DirtyFlags::PAINT);
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((200.0, 100.0)),
+        |_, _, _, _, _| panic!("clean layout must reuse the previous result"),
+    );
+
+    tree.style_mut(panel).unwrap().width = Length::Px(70.0);
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((200.0, 100.0)),
+        measure_text,
+    );
+    assert_eq!(tree.bounds(sibling).unwrap().x, 77.0);
+
+    tree.style_mut(root).unwrap().padding = EdgeInsets::all(Length::Px(8.0));
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((200.0, 100.0)),
+        measure_text,
+    );
+    assert_eq!(tree.bounds(label), Some(Rect::new(30.0, 10.0, 30.0, 8.0)));
+}
+
+#[test]
+fn grid_tracks_and_absolute_position_resolve_in_viewport_space() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            display: Display::Grid,
+            width: Length::Px(200.0),
+            height: Length::Px(40.0),
+            padding: EdgeInsets::all(Length::Px(3.0)),
+            gap: Length::Px(5.0),
+            grid_template_columns: vec![length(30.0), fr(1.0)],
+            ..Default::default()
+        },
+    );
+    let first = fixed_box(&mut tree, 10.0, 10.0);
+    tree.style_mut(first).unwrap().margin.left = Some(Length::Px(2.0));
+    let second = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let overlay = fixed_box(&mut tree, 8.0, 10.0);
+    let style = tree.style_mut(overlay).unwrap();
+    style.position = Position::Absolute;
+    style.inset.right = Some(Length::Px(2.0));
+    style.inset.top = Length::Px(4.0);
+    for child in [first, second, overlay] {
+        tree.append_child(root, child).unwrap();
+    }
+
+    layout(&mut tree);
+    assert_eq!(tree.bounds(first).unwrap().x, 5.0);
+    assert_eq!(tree.bounds(second), Some(Rect::new(38.0, 3.0, 159.0, 34.0)));
+    assert_eq!(tree.bounds(overlay), Some(Rect::new(190.0, 4.0, 8.0, 10.0)));
+
+    tree.style_mut(root).unwrap().width = Length::Px(120.0);
+    layout(&mut tree);
+    assert_eq!(tree.bounds(second).unwrap().width, 79.0);
+    assert_eq!(tree.bounds(overlay).unwrap().x, 110.0);
+}
+
+#[test]
+fn viewport_resize_and_external_measure_revision_update_a_clean_root() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Text("a".into()), NodeStyle::default());
+    let measure = |scale: f32| {
+        move |_, _: &NodeKind, _: ResolvedTextStyle<'_>, _, space: Size<AvailableSpace>| Size {
+            width: space.width.into_option().unwrap() * scale,
+            height: 8.0,
+        }
+    };
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((200.0, 100.0)),
+        measure(0.5),
+    );
+    assert_eq!(tree.bounds(root).unwrap().width, 100.0);
+    tree.clear_dirty();
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((120.0, 100.0)),
+        measure(0.5),
+    );
+    assert_eq!(tree.bounds(root).unwrap().width, 60.0);
+    tree.mark_dirty(root, DirtyFlags::LAYOUT);
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((120.0, 100.0)),
+        measure(0.25),
+    );
+    assert_eq!(tree.bounds(root).unwrap().width, 30.0);
+}

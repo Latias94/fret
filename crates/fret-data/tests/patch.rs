@@ -1,0 +1,687 @@
+use std::{cell::Cell, fmt::Write as _, rc::Rc, sync::Arc, time::Instant};
+
+use fret_core::{
+    ActionId, ChangeSource, CommitPolicy, DirtyFlags, EditPhase, NodeKind, PseudoState, UiTree,
+    ValueEdit,
+    layout::{Direction, Length, Overflow, SafeEdge},
+};
+use fret_data::{
+    DataStore, PathOrigin, UiValue,
+    blueprint::{BlueprintNode, PropExpr, SourceSpan, parse_blueprint},
+    i18n::{L10nRequest, Localizer},
+    patch::{mount_blueprint, patch_blueprint},
+    store::FlushStats,
+};
+use fret_render::Color;
+use smol_str::SmolStr;
+
+#[test]
+fn template_argument_updates_only_through_its_leaf_binding() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let count = store.key::<i32>("count");
+    store.set_typed(count, 1);
+    let source = r#"
+        template Card { text value="{caption * 3}"; }
+        template Main { use Card caption="{count + 2}"; }
+    "#;
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let label = tree.children(mount.root())[0];
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("9".into())));
+    // Reconciliation would replace the runtime action with the template's empty action list.
+    tree.set_click_action(label, ActionId(42));
+    let probe = store.path("before-update");
+    store.set_typed(count, 5);
+    let stats = mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!((stats.bindings_evaluated, stats.bindings_patched), (1, 1));
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("21".into())));
+    assert_eq!(store.path("after-update").0, probe.0 + 1);
+    assert!(tree.trigger(label, "click", ChangeSource::Programmatic));
+}
+
+fn row(id: i64, label: &str) -> UiValue {
+    UiValue::Object(
+        [
+            (SmolStr::new("id"), UiValue::I64(id)),
+            ("label".into(), UiValue::Str(label.into())),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into(),
+    )
+}
+
+#[test]
+fn keyed_flow_and_slot_projection_preserve_identity_after_reorder() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let rows = store.path("rows");
+    let flag = store.key::<bool>("visible");
+    store.set(rows, UiValue::List([row(1, "a"), row(2, "b")].into()));
+    store.set_typed(flag, true);
+    let source = r#"
+        template "Card" { box { slot "title"; } }
+        template "Main" {
+            if "{visible}" {
+                for item="row" in="{rows}" key="id" {
+                    use "Card" row="shadow" { slot "title" { text value="{row.label}"; } }
+                }
+            }
+        }
+    "#;
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let [a, b] = tree.children(mount.root()).try_into().unwrap();
+    let [a_label, b_label] = [a, b].map(|parent| tree.children(parent)[0]);
+    tree.set_focus(Some(b_label));
+    store.set(rows, UiValue::List([row(2, "changed"), row(1, "a")].into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(mount.root()), &[b, a]);
+    assert_eq!(tree.children(a), &[a_label]);
+    assert_eq!(tree.children(b), &[b_label]);
+    assert_eq!(tree.focused(), Some(b_label));
+    assert_eq!(tree.kind(b_label), Some(&NodeKind::Text("changed".into())));
+    store.set_typed(flag, false);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.children(mount.root()).is_empty());
+    assert_eq!(tree.focused(), None);
+}
+
+#[test]
+fn disjoint_branches_share_one_key_and_use_literals_follow_the_destination_type() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let show = store.key::<bool>("show");
+    store.set_typed(show, true);
+    let source = r#"
+        template Card { text id=label width="{width}" value="{width}"; }
+        template Main {
+            if "{show}" id=body { use Card width="50%"; }
+            if "{!show}" id=body { use Card width="25%"; }
+        }
+    "#;
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let label = tree.children(mount.root())[0];
+    assert_eq!(tree.style(label).unwrap().width, Length::Percent(0.5));
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("50%".into())));
+    store.set_typed(show, false);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(mount.root()), &[label]);
+    assert_eq!(tree.style(label).unwrap().width, Length::Percent(0.25));
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("25%".into())));
+}
+
+#[test]
+fn edited_text_restores_literal_and_constant_expression_values_after_reload() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let source = |value: &str| {
+        parse_blueprint(&format!(
+            "template Main {{ text_input id=field value={value}; }}"
+        ))
+        .unwrap()
+    };
+    let mut mount =
+        mount_blueprint(&mut tree, &mut store, source("initial"), "Main", None).unwrap();
+    let id = tree.children(mount.root())[0];
+    for (input, expected) in [(r#""{2 + 2}""#, "4"), ("final", "final")] {
+        tree.set_text_editing(id, true);
+        tree.set_text(id, "draft").unwrap();
+        patch_blueprint(&mut tree, &mut store, &mut mount, source(input)).unwrap();
+        assert_eq!(tree.kind(id), Some(&NodeKind::Text("draft".into())));
+        tree.set_text_editing(id, false);
+        let stats = mount.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(stats.bindings_evaluated, 0);
+        assert_eq!(tree.kind(id), Some(&NodeKind::Text(expected.into())));
+    }
+}
+
+#[test]
+fn selection_binding_refreshes_two_of_ten_thousand_rows() {
+    let source = r#"
+        template Main {
+            for item=row in="{rows}" key=self { box opacity="{selected == row ? 1 : $dim}"; }
+        }
+        tokens { dim 0.25; }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let rows = store.path("rows");
+    let selected = store.path("selected");
+    store.set(rows, UiValue::List((0..10_000).map(UiValue::I64).collect()));
+    store.set(selected, UiValue::I64(11));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let children = tree.children(mount.root());
+    let (previous, next) = (children[11], children[9_999]);
+    assert_eq!(tree.style(previous).unwrap().opacity, 1.0);
+    tree.clear_dirty();
+    store.set(selected, UiValue::I64(91));
+    store.set(selected, UiValue::F64(9_999.0));
+    let stats = mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!((stats.bindings_evaluated, stats.bindings_patched), (2, 2));
+    assert_eq!(tree.dirty_nodes(), &[previous, next]);
+    assert_eq!(tree.dirty_flags(next), DirtyFlags::PAINT);
+    assert_eq!(tree.style(previous).unwrap().opacity, 0.25);
+    assert_eq!(tree.style(next).unwrap().opacity, 1.0);
+    tree.clear_dirty();
+    store.set(selected, UiValue::I64(11));
+    store.set(selected, UiValue::I64(9_999));
+    assert_eq!(
+        mount.flush(&mut tree, &mut store).unwrap(),
+        FlushStats::default()
+    );
+    assert!(tree.dirty_nodes().is_empty());
+}
+
+#[test]
+fn rotating_row_keys_do_not_intern_paths_and_loop_variables_cannot_write() {
+    let mut store = DataStore::new();
+    let mut tree = UiTree::new();
+    let rows = store.path("rows");
+    let source = r#"
+        template Card { text value="{record.details.label}"; }
+        template Main {
+            for item=row in="{rows}" key=id {
+                text value="{row.label}"
+                use Card record="{row}"
+            }
+        }
+    "#;
+    let mut mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let probe = store.path("before-rows");
+    for id in 0..64 {
+        let UiValue::Object(mut fields) = row(id, "current") else {
+            unreachable!()
+        };
+        Arc::make_mut(&mut fields).insert("details".into(), row(0, "nested"));
+        store.set(rows, UiValue::List([UiValue::Object(fields)].into()));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        let nodes = tree.children(mounted.root());
+        assert_eq!(tree.kind(nodes[0]), Some(&NodeKind::Text("current".into())));
+        assert_eq!(tree.kind(nodes[1]), Some(&NodeKind::Text("nested".into())));
+    }
+    assert_eq!(store.path("after-rows").0, probe.0 + 1);
+
+    let invalid = r#"template Main {
+        for item=row in="{rows}" key=id { text_input bind:value="{row.label}"; }
+    }"#;
+    let error = patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(invalid).unwrap(),
+    )
+    .unwrap_err();
+    assert!(error.message.contains("loop variable"));
+}
+
+#[test]
+fn position_indexes_expressions_and_state_initializers_read_settled_computed_values() {
+    fn erase_locations(nodes: &mut [BlueprintNode]) {
+        for node in nodes {
+            node.span = SourceSpan::default();
+            for entry in Arc::make_mut(&mut node.entries) {
+                entry.span = SourceSpan::default();
+            }
+            erase_locations(&mut node.children);
+        }
+    }
+
+    let mut source = parse_blueprint(
+        r#"
+        state first "{computed_width}"
+        state base 9
+        computed computed_width "{base * 5}"
+        template Main { box width="{first}" height="{computed_width + 10}"; }
+        "#,
+    )
+    .unwrap();
+    erase_locations(&mut source.declarations);
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let style = tree.style(tree.children(mounted.root())[0]).unwrap();
+    assert_eq!(
+        (style.width, style.height),
+        (Length::Px(45.0), Length::Px(55.0))
+    );
+}
+
+#[test]
+fn rejects_invalid_selectors_themes_and_duplicate_state_paths() {
+    for (source, diagnostic) in [
+        (
+            r##"style "#" { width 5; }; template Main {}"##,
+            "invalid style selector",
+        ),
+        (
+            r#"style ".a .b" { width 5; }; template Main {}"#,
+            "invalid style selector",
+        ),
+        (r#"template Main { box theme=missing; }"#, "unknown theme"),
+        (
+            r#"state value 1; computed value "2"; template Main {}"#,
+            "duplicate",
+        ),
+    ] {
+        let blueprint = parse_blueprint(source).unwrap();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let error = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap_err();
+        assert!(error.message.contains(diagnostic), "{error}");
+    }
+}
+
+#[test]
+fn cascade_applies_after_dirty_clear_and_respects_edge_and_pseudo_specificity() {
+    let source = r#"
+        style ".btn:hover:active" { width 42; }
+        style ".btn:hover" { width 24; padding 8; }
+        style ".btn:focus" { height 16; }
+        style ".btn" { padding-top 2; padding-left 3; }
+        template Main { scroll_view class=btn margin-start="safe-start" inset-end="safe-end"; }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let mut second = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let id = tree.children(mount.root())[0];
+    let other = tree.children(second.root())[0];
+    let style = tree.style(id).unwrap();
+    assert_eq!(style.overflow, Overflow::Scroll);
+    assert_eq!(
+        style.margin.start,
+        Length::SafeInset(SafeEdge::InlineStart, 0.0)
+    );
+    assert_eq!(style.inset.end, Length::SafeInset(SafeEdge::InlineEnd, 0.0));
+    assert_eq!(style.padding.top, Length::Px(2.0));
+    for node in [id, other] {
+        tree.set_pseudo_state(node, PseudoState::HOVERED | PseudoState::ACTIVE, true);
+    }
+    tree.set_focus(Some(other));
+    tree.clear_dirty();
+    mount.flush(&mut tree, &mut store).unwrap();
+    second.flush(&mut tree, &mut store).unwrap();
+    for node in [id, other] {
+        let style = tree.style(node).unwrap();
+        assert_eq!(style.width, Length::Px(42.0));
+        assert_eq!(style.padding.top, Length::Px(8.0));
+        assert_eq!(style.padding.left, None);
+    }
+    assert_eq!(tree.style(other).unwrap().height, Length::Px(16.0));
+    tree.set_pseudo_state(id, PseudoState::HOVERED, false);
+    tree.clear_dirty();
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(id).unwrap().padding.left, Some(Length::Px(3.0)));
+}
+
+#[test]
+fn dynamic_shorthand_reveals_lower_edges_when_its_value_is_invalid() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let pad = store.path("pad");
+    store.set(pad, UiValue::Bool(false));
+    let source = r#"
+        style ".item" { padding-top 6; padding-left 3; }
+        style ".item:hover" { padding "{pad}"; }
+        template Main { box class=item; }
+    "#;
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let id = tree.children(mount.root())[0];
+    tree.set_pseudo_state(id, PseudoState::HOVERED, true);
+    mount.flush(&mut tree, &mut store).unwrap();
+    for (value, top, left, start) in [
+        (UiValue::Bool(false), 6.0, Some(Length::Px(3.0)), 0.0),
+        (UiValue::I64(8), 8.0, None, 8.0),
+        (UiValue::Bool(true), 6.0, Some(Length::Px(3.0)), 0.0),
+    ] {
+        store.set(pad, value);
+        store.flush(&mut tree);
+        let padding = tree.style(id).unwrap().padding;
+        assert_eq!(padding.top, Length::Px(top));
+        assert_eq!(padding.left, left);
+        assert_eq!(padding.start, Length::Px(start));
+    }
+}
+
+struct Formats(Rc<Cell<usize>>);
+
+impl Localizer for Formats {
+    fn revision(&self) -> u64 {
+        0
+    }
+    fn locale(&self) -> &str {
+        "en"
+    }
+    fn direction(&self) -> Direction {
+        Direction::Ltr
+    }
+    fn format(&self, request: &L10nRequest<'_>, text: &mut String) -> bool {
+        self.0.set(self.0.get() + 1);
+        text.push_str(request.key);
+        true
+    }
+}
+
+#[test]
+fn mount_reload_and_pseudo_refresh_evaluate_each_changed_binding_once() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let formats = Rc::new(Cell::new(0));
+    store.set_localizer(Some(Box::new(Formats(formats.clone()))));
+    let source = |key: &str| {
+        parse_blueprint(&format!(
+            "style \"text:hover\" {{ width 120; }}\n template Main {{ text value=\"[{{t('{key}')}}]\"; }}"
+        ))
+        .unwrap()
+    };
+    let mut mounted =
+        mount_blueprint(&mut tree, &mut store, source("first"), "Main", None).unwrap();
+    let id = tree.children(mounted.root())[0];
+    assert_eq!(tree.kind(id), Some(&NodeKind::Text("[first]".into())));
+    assert_eq!(formats.replace(0), 1);
+    tree.set_text_editing(id, true);
+    tree.set_text(id, "draft").unwrap();
+    tree.set_text_editing(id, false);
+    patch_blueprint(&mut tree, &mut store, &mut mounted, source("second")).unwrap();
+    assert_eq!(tree.kind(id), Some(&NodeKind::Text("[second]".into())));
+    assert_eq!(formats.replace(0), 1);
+    tree.set_pseudo_state(id, PseudoState::HOVERED, true);
+    tree.clear_dirty();
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(id).unwrap().width, Length::Px(120.0));
+    assert_eq!(formats.get(), 1);
+}
+
+struct Locale(&'static str, Direction);
+impl Localizer for Locale {
+    fn revision(&self) -> u64 {
+        0
+    }
+    fn locale(&self) -> &str {
+        self.0
+    }
+    fn direction(&self) -> Direction {
+        self.1
+    }
+    fn format(&self, request: &L10nRequest<'_>, out: &mut String) -> bool {
+        if request.key != "title" {
+            return false;
+        }
+        out.push_str(self.0);
+        true
+    }
+}
+
+#[test]
+fn themes_locale_and_transitions_update_only_their_cascade_targets() {
+    let source = r##"
+        tokens { accent "#ff0000"; }
+        theme "dark" { accent "#001122"; }
+        theme "contrast" { accent "#ffffff"; }
+        style ".accent" { background $accent; }
+        style ".active:hover" { background "#00ff00"; transition bg "180ms" ease-out; }
+        template "Main" {
+            box class="accent active"
+            box class="accent" theme="dark"
+            box class="accent active" bg="#0000ff"
+            text value=(t)"title" fallback="Fallback"
+        }
+    "##;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let [active, scoped, inline, title] = tree.children(mount.root()).try_into().unwrap();
+    assert_eq!(tree.kind(title), Some(&NodeKind::Text("Fallback".into())));
+    let scoped_color = Color::from_srgb8(0x00, 0x11, 0x22, 255);
+    assert_eq!(tree.style(scoped).unwrap().background, scoped_color);
+    tree.clear_dirty();
+    mount
+        .set_themes(&mut tree, &mut store, ["dark".into(), "contrast".into()])
+        .unwrap();
+    assert_eq!(tree.style(active).unwrap().background, Color::WHITE);
+    assert_eq!(tree.style(scoped).unwrap().background, scoped_color);
+    assert_eq!(tree.dirty_nodes(), &[active]);
+    assert_eq!(tree.dirty_flags(active), DirtyFlags::PAINT);
+    assert!(
+        mount
+            .style_declarations(active, "transition")
+            .next()
+            .is_none()
+    );
+    for id in [active, inline] {
+        tree.set_pseudo_state(id, PseudoState::HOVERED, true);
+    }
+    mount.flush(&mut tree, &mut store).unwrap();
+    let declaration = mount
+        .style_declarations(active, "transition")
+        .next()
+        .unwrap();
+    assert_eq!(declaration[1].value, PropExpr::Literal(UiValue::F64(180.0)));
+    assert_eq!(declaration[2].as_str(), Some("ease-out"));
+    assert_eq!(
+        tree.style(active).unwrap().background,
+        Color::from_srgb8(0, 255, 0, 255)
+    );
+    assert_eq!(
+        tree.style(inline).unwrap().background,
+        Color::from_srgb8(0, 0, 255, 255)
+    );
+    assert!(mount.set_transition_value(
+        &mut tree,
+        &mut store,
+        inline,
+        "background",
+        Some(UiValue::Color(Color::WHITE))
+    ));
+    assert_eq!(tree.style(inline).unwrap().background, Color::WHITE);
+    assert!(mount.set_transition_value(&mut tree, &mut store, inline, "background", None));
+    assert_eq!(
+        tree.style(inline).unwrap().background,
+        Color::from_srgb8(0, 0, 255, 255)
+    );
+    store.set_localizer(Some(Box::new(Locale("ar", Direction::Rtl))));
+    tree.clear_dirty();
+    assert_eq!(
+        mount
+            .flush(&mut tree, &mut store)
+            .unwrap()
+            .bindings_evaluated,
+        1
+    );
+    assert_eq!(tree.dirty_nodes(), &[mount.root(), title]);
+    assert_eq!(
+        (tree.root_direction(), tree.root_locale()),
+        (Direction::Rtl, Some("ar"))
+    );
+    assert_eq!(tree.kind(title), Some(&NodeKind::Text("ar".into())));
+}
+
+#[test]
+fn hot_reload_of_500_nodes_keeps_focus_and_state() {
+    let document = |width, reloaded| {
+        let initial = if reloaded { "replacement" } else { "initial" };
+        let mut source = format!(
+            "state tab {initial}\nextern score i32\ncomputed current tab\ntemplate Main {{\n box id=root width={width} {{\n"
+        );
+        if reloaded {
+            source.push_str("text id=inserted value=\"{score}\"\n");
+        }
+        for index in 0..500 {
+            let index = if reloaded { 499 - index } else { index };
+            writeln!(
+                source,
+                "text_input id=\"row{index}\" bind:value=\"{{tab}}\" commit=\"enter\""
+            )
+            .unwrap();
+        }
+        source.push_str(" }\n}\n");
+        source
+    };
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let score = store.key::<i32>("score");
+    store.set_typed(score, 72);
+    let mut mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(&document(240, false)).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let panel = tree.children(mounted.root())[0];
+    let children = tree.children(panel).to_vec();
+    let focused = children[250];
+    tree.set_focus(Some(focused));
+    tree.set_pseudo_state(focused, PseudoState::HOVERED | PseudoState::ACTIVE, true);
+    let edit = |trigger| ValueEdit {
+        value: UiValue::Str("saved".into()),
+        phase: EditPhase::Commit,
+        trigger,
+        source_kind: ChangeSource::Keyboard,
+    };
+    assert!(!tree.edit_bound_value(focused, "value", edit(CommitPolicy::Change)));
+    assert!(tree.edit_bound_value(focused, "value", edit(CommitPolicy::Enter)));
+    assert!(store.drain_actions(&mut tree).is_empty());
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.kind(focused), Some(&NodeKind::Text("saved".into())));
+    tree.set_text_editing(focused, true);
+    tree.set_text(focused, "draft").unwrap();
+    let tab = store.find_path("tab").unwrap();
+    let mut samples = Vec::new();
+    let steps = if cfg!(debug_assertions) { 1 } else { 20 };
+    for step in 0..steps {
+        let width = 300 + step % 2;
+        let source = document(width, true);
+        let start = Instant::now();
+        patch_blueprint(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            parse_blueprint(&source).unwrap(),
+        )
+        .unwrap();
+        samples.push(start.elapsed());
+        assert_eq!(tree.style(panel).unwrap().width, Length::Px(width as f32));
+    }
+    if !cfg!(debug_assertions) {
+        samples.sort_unstable();
+        let p95 = samples[18];
+        eprintln!(
+            "500-node reload, including KDL parsing: median {:?}, p95 {p95:?}",
+            (samples[9] + samples[10]) / 2
+        );
+        assert!(p95.as_secs_f64() < 0.016);
+    }
+    let reordered = tree.children(panel).to_vec();
+    assert!(reordered[1..].iter().eq(children.iter().rev()));
+    assert_eq!(tree.kind(reordered[0]), Some(&NodeKind::Text("72".into())));
+    assert_eq!(tree.focused(), Some(focused));
+    assert!(
+        tree.pseudo_state(focused)
+            .contains(PseudoState::HOVERED | PseudoState::ACTIVE | PseudoState::FOCUSED)
+    );
+    assert_eq!(tree.kind(focused), Some(&NodeKind::Text("draft".into())));
+    assert_eq!(store.get(tab), Some(&UiValue::Str("saved".into())));
+    assert_eq!(store.origin(tab), Some(PathOrigin::Local));
+    assert_eq!(store.get_typed(score), Some(72));
+    assert_eq!(store.origin(score.id()), Some(PathOrigin::Host));
+    assert_eq!(mounted.source_span(focused).unwrap().file_id, 0);
+    let error = parse_blueprint(r##"style ".invalid" { background "#wrong"; }"##).unwrap_err();
+    assert!(error.span.start > 0 && error.span.len > 0);
+    let invalid_reload = r#"
+        state discarded duplicate
+        computed current discarded
+        template Main { if "{current}" { box; } }
+    "#;
+    let error = patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(invalid_reload).unwrap(),
+    )
+    .unwrap_err();
+    let SourceSpan { start, len, .. } = error.span;
+    assert_eq!(invalid_reload[start..start + len].trim(), r#""{current}""#);
+    assert!(store.find_path("discarded").is_none());
+    assert_eq!(tree.children(panel), &reordered);
+    assert_eq!(tree.focused(), Some(focused));
+    let latest = UiValue::Str("latest".into());
+    store.set(tab, latest.clone());
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(
+        store.get(store.find_path("current").unwrap()),
+        Some(&latest)
+    );
+    assert_eq!(
+        tree.kind(children[0]),
+        Some(&NodeKind::Text("latest".into()))
+    );
+    assert_eq!(tree.kind(focused), Some(&NodeKind::Text("draft".into())));
+    tree.set_text_editing(focused, false);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.kind(focused), Some(&NodeKind::Text("latest".into())));
+}
