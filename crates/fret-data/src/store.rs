@@ -2,16 +2,25 @@
 
 use crate::expr::{CompiledExpr, EvalScratch};
 use crate::i18n::Localizer;
+use crate::patch::MountChanges;
 use crate::value::PathOrigin::{Host, Local, Token};
 use crate::value::{
-    PathId, PathInterner, PathKey, PathOrigin, UiValue, UiValueCodec, ValueKey, token_path,
+    INPUT_DEVICE_PATH, PathId, PathInterner, PathKey, PathOrigin, REDUCED_MOTION_PATH, UiValue,
+    UiValueCodec, ValueKey, is_system_token, token_path,
 };
-use fret_core::{ActionInterner, NodeId, UiAction, UiTree, layout::Direction};
+use fret_core::{ActionInterner, EditPhase, NodeId, UiAction, UiTree, layout::Direction};
 use rustc_hash::FxHashMap;
 use slotmap::{SecondaryMap, SlotMap, new_key_type};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use std::{cmp::Reverse, collections::BinaryHeap, fmt, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    cmp::Reverse,
+    collections::BinaryHeap,
+    fmt,
+    rc::{Rc, Weak},
+    sync::Arc,
+};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -47,6 +56,7 @@ struct StoreState {
     derived_work: BinaryHeap<Reverse<(u32, PathId)>>,
     localizer: Option<Rc<dyn Localizer>>,
     locale_revision: Option<Option<u64>>, // Outer None forces a refresh after replacement.
+    change_revision: u64,
 }
 impl Default for StoreState {
     fn default() -> Self {
@@ -62,6 +72,7 @@ impl Default for StoreState {
             derived_work: BinaryHeap::new(),
             localizer: None,
             locale_revision: Some(None),
+            change_revision: 0,
         }
     }
 }
@@ -111,6 +122,7 @@ impl PathReaders {
 struct NodeSubscriptions {
     bindings: SmallVec<[BindingId; 2]>,
     observed: PathLinks,
+    mount: Weak<RefCell<MountChanges>>,
 }
 struct Binding {
     node: NodeId,
@@ -120,6 +132,7 @@ struct Binding {
     previous: Option<UiValue>,
     readers: PathLinks,
     pending: Option<usize>,
+    animated: bool,
 }
 impl Binding {
     fn selector_key(&self, path: PathId) -> Option<&ValueKey> {
@@ -290,6 +303,9 @@ impl DataStore {
     pub fn revision(&self, path: PathId) -> Option<u64> {
         self.slot(path).map(|slot| slot.revision)
     }
+    pub(crate) fn change_revision(&self) -> u64 {
+        self.state.change_revision
+    }
     pub fn key<T: UiValueCodec>(&mut self, path: &str) -> PathKey<T> {
         PathKey::new(self.path(path))
     }
@@ -333,7 +349,9 @@ impl DataStore {
         for (path, replacement) in replacements {
             match self.slot(path) {
                 Some(slot) if slot.expr.as_deref() == replacement.as_ref() => changes.remove(&path),
-                Some(_) if path != PathId::LOCALE_REV => changes.insert(path, replacement),
+                Some(_) if !self.resolve_path(path).is_some_and(is_system_token) => {
+                    changes.insert(path, replacement)
+                }
                 _ => return Err(StoreError::InvalidPath(path)),
             };
         }
@@ -462,6 +480,7 @@ impl DataStore {
                 previous: None,
                 readers: SmallVec::new(),
                 pending: None,
+                animated: false,
             });
             let binding = &mut subs.bindings[id];
             for path in binding.expr.dependencies() {
@@ -482,6 +501,22 @@ impl DataStore {
             self.nodes.remove(node);
         }
     }
+    pub(crate) fn track_mount(
+        &mut self,
+        id: NodeId,
+        mount: &Rc<RefCell<MountChanges>>,
+        animated: impl Fn(&str) -> bool,
+    ) {
+        if let Some(links) = self.nodes.get_mut(id)
+            && !links.bindings.is_empty()
+        {
+            links.mount = Rc::downgrade(mount);
+            for &id in &links.bindings {
+                let binding = &mut self.subs.bindings[id];
+                binding.animated = animated(&binding.prop);
+            }
+        }
+    }
     pub fn set_localizer(&mut self, localizer: Option<Box<dyn Localizer>>) {
         if localizer.is_some() || self.state.localizer.is_some() {
             self.state.locale_revision = None;
@@ -492,8 +527,10 @@ impl DataStore {
     pub fn drain_actions(&mut self, tree: &mut UiTree) -> Vec<UiAction> {
         tree.drain_actions()
             .filter_map(|action| match action {
-                UiAction::SetPath { path, value, .. } if self.origin(path) != Some(Host) => {
-                    if self.origin(path) == Some(Local) {
+                UiAction::SetPath {
+                    path, value, phase, ..
+                } if self.origin(path) != Some(Host) => {
+                    if phase != EditPhase::Cancel && self.origin(path) == Some(Local) {
                         self.set(path, value);
                     }
                     None
@@ -506,6 +543,7 @@ impl DataStore {
         self.state.evaluate(expr, &mut self.scratch, None)
     }
     pub(crate) fn evaluate_derived(&mut self, tree: &mut UiTree) -> usize {
+        self.sync_tree_tokens(tree);
         if let Some((direction, locale)) = self.sync_localizer() {
             tree.set_root_language(direction, locale);
         }
@@ -555,8 +593,20 @@ impl DataStore {
             }
             stats.bindings_evaluated += 1;
             let value = state.evaluate(&binding.expr, &mut self.scratch, binding.previous.as_ref());
-            stats.bindings_patched +=
-                usize::from(tree.apply_property(binding.node, &binding.prop, &value));
+            if !binding.animated {
+                stats.bindings_patched +=
+                    usize::from(tree.apply_property(binding.node, &binding.prop, &value));
+            }
+            if binding.previous.as_ref() != Some(&value)
+                && let Some(mount) = self
+                    .nodes
+                    .get(binding.node)
+                    .and_then(|node| node.mount.upgrade())
+            {
+                mount
+                    .borrow_mut()
+                    .update_binding(binding.node, &binding.prop, &value);
+            }
             binding.previous = Some(value);
         }
         stats.derived_evaluated = derived_evaluated;
@@ -575,6 +625,15 @@ impl DataStore {
         self.write(path, UiValue::I64(stamp as i64));
         Some(language.unwrap_or((Direction::Ltr, None)))
     }
+    pub(crate) fn sync_tree_tokens(&mut self, tree: &UiTree) {
+        let path = self.path(INPUT_DEVICE_PATH);
+        let device = tree.active_input_device().as_str();
+        if self.get(path).and_then(UiValue::as_str) != Some(device) {
+            self.set(path, UiValue::Str(device.into()));
+        }
+        let path = self.path(REDUCED_MOTION_PATH);
+        self.set(path, UiValue::Bool(tree.reduced_motion()));
+    }
     fn write(&mut self, path: PathId, value: UiValue) -> &[NodeId] {
         let idx = path.0 as usize;
         let state = &mut self.state;
@@ -582,6 +641,7 @@ impl DataStore {
             return &[];
         }
         let subscribers = self.subs.changed(path, &state.values[idx]);
+        state.change_revision = state.change_revision.wrapping_add(1);
         state.values[idx] = value;
         let slot = &mut state.paths[idx];
         slot.revision = slot.revision.wrapping_add(1);

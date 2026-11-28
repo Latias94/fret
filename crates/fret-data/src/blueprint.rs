@@ -240,6 +240,9 @@ fn parse_node(raw: &KdlNode, file: u32, scope: Scope) -> Parsed<BlueprintNode> {
     };
     let is_loop = scope == Template && tag == "for";
     let mut positional = signature.iter().copied();
+    let motion = scope == Style && matches!(tag, "transition" | "animation");
+    let has_named_duration = motion && raw.get("duration").is_some();
+    let mut arg_index = 0;
     let mut entries = Vec::with_capacity(raw.entries().len());
     for entry in raw.entries() {
         let span = SourceSpan::new(file, entry.span().offset(), entry.span().len());
@@ -253,6 +256,15 @@ fn parse_node(raw: &KdlNode, file: u32, scope: Scope) -> Parsed<BlueprintNode> {
             _ => Value,
         };
         let field = name.unwrap_or(tag);
+        let duration =
+            name == Some("duration") || name.is_none() && !has_named_duration && arg_index == 1;
+        arg_index += usize::from(name.is_none());
+        if motion && duration && !duration_unit(entry) {
+            return Err(invalid(
+                span,
+                "motion durations require a quoted unit or (ms)/(s)",
+            ));
+        }
         let coerce = if scope == Template {
             tag != "use" && name.is_some_and(typed_property)
         } else {
@@ -304,6 +316,19 @@ fn parse_node(raw: &KdlNode, file: u32, scope: Scope) -> Parsed<BlueprintNode> {
     }
     Ok(node)
 }
+
+fn duration_unit(entry: &KdlEntry) -> bool {
+    entry
+        .ty()
+        .is_some_and(|unit| matches!(unit.value(), "ms" | "s"))
+        || entry.value().as_string().is_some_and(|text| {
+            text.ends_with('s')
+                && entry
+                    .format()
+                    .is_some_and(|format| format.value_repr != text)
+        })
+}
+
 fn parse_value(
     entry: &KdlEntry,
     field: &str,
@@ -381,7 +406,7 @@ fn parse_value(
 }
 const TEXT_FIELDS: &str =
     "value text label font-family locale haptic class id item key commit fallback";
-const TYPED_FIELDS: &str = "bg background color tint text-color border-color width height gap radius border-width shadow-blur font-size font-weight flex-grow flex-shrink opacity duration delay z-index tab-index";
+const TYPED_FIELDS: &str = "bg background color tint text-color border-color width height gap radius border-width shadow-blur font-size font-weight flex-grow flex-shrink opacity duration delay z-index tab-index translate-x translate-y scale-x scale-y rotation";
 fn text_property(name: &str) -> bool {
     let mut fields = TEXT_FIELDS.split_ascii_whitespace();
     name.starts_with("on-") || fields.any(|field| field == name)
@@ -650,28 +675,28 @@ impl Manifest<'_> {
                 continue;
             }
             let name = self.symbols.resolve(path).expect("compiled path");
-            let Some(calls) = self.calls.get(template) else {
-                let canonical = self.canonical_path(name, span);
-                record(&mut self.out.write_paths, &canonical, span);
-                continue;
-            };
             let name = SmolStr::new(name);
             let head = path_head(&name);
-            for call in calls {
-                let (path, span) = if let Some(arg) = call.argument(head) {
-                    let expr = arg.compile(|name| self.symbols.intern(name))?;
-                    let direct = expr.as_ref().and_then(CompiledExpr::direct_path);
-                    let Some(path) = direct.filter(|_| name == head) else {
-                        continue;
-                    };
-                    (path, arg.span)
-                } else {
-                    (path, span)
+            let calls = self.calls.get(template);
+            let mut free = calls.is_none();
+            for call in calls.into_iter().flatten() {
+                let Some(arg) = call.argument(head) else {
+                    free = true;
+                    continue;
+                };
+                let expr = arg.compile(|name| self.symbols.intern(name))?;
+                let direct = expr.as_ref().and_then(CompiledExpr::direct_path);
+                let Some(path) = direct.filter(|_| name == head) else {
+                    continue;
                 };
                 let source = self.symbols.resolve(path).expect("compiled path");
                 if !call.locals.contains(&path_head(source)) {
-                    pending.push((&call.caller, path, span));
+                    pending.push((&call.caller, path, arg.span));
                 }
+            }
+            if free {
+                let canonical = self.canonical_path(&name, span);
+                record(&mut self.out.write_paths, &canonical, span);
             }
         }
         Ok(())

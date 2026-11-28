@@ -238,28 +238,35 @@ fn action_drain_applies_qualified_local_state_and_preserves_host_events() {
     let token = store.path("$env.reduced-motion");
     assert_eq!(store.find_path(&qualified), Some(local));
     assert_eq!(store.origin(token), Some(PathOrigin::Token));
-    let edit = |path, value| UiAction::SetPath {
+    let edit = |path, value, phase| UiAction::SetPath {
         source: node,
         path,
         value,
-        phase: EditPhase::Live,
+        phase,
         source_kind: ChangeSource::Keyboard,
     };
-    let host_edit = edit(host.id(), UiValue::I64(42));
+    let host_edit = edit(host.id(), UiValue::I64(42), EditPhase::Live);
+    let host_cancel = edit(host.id(), UiValue::Null, EditPhase::Cancel);
     let trigger = UiAction::Trigger {
         source: node,
         action: ActionId(0),
         source_kind: ChangeSource::Keyboard,
     };
     for action in [
-        edit(local, UiValue::Null),
+        edit(local, UiValue::Null, EditPhase::Cancel),
+        host_cancel.clone(),
+        edit(local, UiValue::Null, EditPhase::Live),
+        edit(local, UiValue::I64(8), EditPhase::Cancel),
         host_edit.clone(),
-        edit(token, UiValue::Bool(true)),
+        edit(token, UiValue::Bool(true), EditPhase::Live),
         trigger.clone(),
     ] {
         tree.emit_action(action);
     }
-    assert_eq!(store.drain_actions(&mut tree), [host_edit, trigger]);
+    assert_eq!(
+        store.drain_actions(&mut tree),
+        [host_cancel, host_edit, trigger]
+    );
     assert!(store.drain_actions(&mut tree).is_empty());
     store.set_default(local, UiValue::I64(9));
     assert_eq!(store.get(local), Some(&UiValue::Null));

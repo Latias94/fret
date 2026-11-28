@@ -14,16 +14,17 @@ fn declaration<'a>(ui: &'a UiBlueprint, tag: &str) -> &'a BlueprintNode {
 fn parses_hud_and_editor_fret_kdl_blueprints() {
     let hud = parse_blueprint(include_str!("../../../examples/hud.fret")).unwrap();
     let editor = parse_blueprint(include_str!("../../../examples/editor.fret")).unwrap();
-    assert_eq!(hud.declarations("style").count(), 2);
-    let template = declaration(&hud, "template");
-    assert_eq!(template.arg(0).unwrap().as_str(), Some("PlayerHud"));
+    assert!(hud.declarations("style").next().is_some());
+    let template = hud
+        .declarations("template")
+        .find(|node| node.arg(0).and_then(|entry| entry.as_str()) == Some("PlayerHud"))
+        .unwrap();
     let editor = declaration(&editor, "template");
     assert_eq!(editor.arg(0).unwrap().as_str(), Some("EditorWorkspace"));
-    let panel = &template.children[0].children[0];
-    let binding = &panel.children[0].prop("value").unwrap().value;
-    assert_eq!(*binding, PropExpr::Binding("{player.name}".into()));
-    let action = panel.children[2].prop("on-click").unwrap();
-    assert_eq!(action.as_str(), Some("cast_skill"));
+    assert!(!template.children.is_empty());
+    let manifest = hud.extract_manifest().unwrap();
+    assert!(!manifest.actions.is_empty());
+    assert!(!manifest.read_paths.is_empty());
 }
 
 #[test]
@@ -270,6 +271,20 @@ template Main { use Form field="{player.name}"; }
         store.drain_actions(&mut tree).as_slice(),
         [UiAction::SetPath { path: bound, .. }] if *bound == path
     ));
+}
+
+#[test]
+fn manifest_does_not_resolve_a_free_write_against_a_caller_loop() {
+    let ui = parse_blueprint(
+        r#"
+        template Field { text_input bind:value="{row.label}"; }
+        template Main { for item=row in=items key=id { use Field; }; }
+    "#,
+    )
+    .unwrap();
+    let manifest = ui.extract_manifest().unwrap();
+    assert_eq!(manifest.write_paths.len(), 1);
+    assert_eq!(manifest.write_paths[0].name, "row.label");
 }
 
 #[test]

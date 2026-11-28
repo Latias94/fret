@@ -1,5 +1,7 @@
 //! Flat, capacity-reusing frame [`DrawList`] and [`DrawCmd`] definitions.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use crate::types::{
     Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph, Rect, TextureId, UvRect,
 };
@@ -16,6 +18,8 @@ pub enum DrawCmd {
         corners: Corners,
         /// Positive sigma casts a drop shadow. Negative sigma casts an inset shadow.
         shadow_blur: f32,
+        /// Effective subtree opacity for the shadow. Fill and border already include it.
+        opacity: f32,
     },
     /// Textured sprite or 9-slice panel referencing an atlas (`tex-packer` compatible).
     Sprite {
@@ -45,12 +49,16 @@ pub enum DrawCmd {
         material: MaterialId,
         uniform_bytes: [u8; 64],
         uniform_len: u8,
+        /// Effective subtree opacity for the material shader.
+        opacity: f32,
+        /// Use 4 for procedural quads or the vertex count for a vertex-pulled draw.
+        vertex_count: u32,
     },
     /// Push an explicit clip rectangle (updates shader `clip_rect` without unnecessary scissor splits).
     PushClip(Rect),
     /// Pop the most recent clip rectangle.
     PopClip,
-    /// Push a column-major 4x4 local transform. Clip rectangles stay in surface coordinates.
+    /// Push a column-major 4x4 local transform. Subsequent clips use its affine bounds.
     PushTransform([[f32; 4]; 4]),
     /// Pop the most recent transform.
     PopTransform,
@@ -80,6 +88,90 @@ impl DrawList {
     pub fn clear(&mut self) {
         self.commands.clear();
         self.glyphs.clear();
+    }
+
+    /// Hashes the recorded commands and glyphs in order, including exact float bits.
+    /// Intended for comparing frames within a build.
+    pub fn fingerprint(&self) -> u64 {
+        let mut hash = DefaultHasher::new();
+        self.commands.len().hash(&mut hash);
+        for command in &self.commands {
+            std::mem::discriminant(command).hash(&mut hash);
+            match command {
+                DrawCmd::SdfQuad {
+                    bounds,
+                    fill,
+                    border_color,
+                    border_width,
+                    corners,
+                    shadow_blur,
+                    opacity,
+                } => {
+                    hash.write(bytemuck::bytes_of(bounds));
+                    hash.write(bytemuck::bytes_of(fill));
+                    hash.write(bytemuck::bytes_of(border_color));
+                    hash.write(bytemuck::bytes_of(border_width));
+                    hash.write(bytemuck::bytes_of(corners));
+                    shadow_blur.to_bits().hash(&mut hash);
+                    opacity.to_bits().hash(&mut hash);
+                }
+                DrawCmd::Sprite {
+                    bounds,
+                    texture,
+                    uv,
+                    tint,
+                    nine_slice,
+                } => {
+                    hash_texture(&mut hash, bounds, *texture, uv, tint);
+                    nine_slice.is_some().hash(&mut hash);
+                    if let Some(insets) = nine_slice {
+                        hash.write(bytemuck::bytes_of(insets));
+                    }
+                }
+                DrawCmd::ExternalTexture {
+                    bounds,
+                    texture,
+                    uv,
+                    tint,
+                } => {
+                    hash_texture(&mut hash, bounds, *texture, uv, tint);
+                }
+                DrawCmd::GlyphRun {
+                    glyph_start,
+                    glyph_count,
+                    color,
+                } => {
+                    glyph_start.hash(&mut hash);
+                    glyph_count.hash(&mut hash);
+                    hash.write(bytemuck::bytes_of(color));
+                }
+                DrawCmd::CustomMaterial {
+                    bounds,
+                    material,
+                    uniform_bytes,
+                    uniform_len,
+                    opacity,
+                    vertex_count,
+                } => {
+                    hash.write(bytemuck::bytes_of(bounds));
+                    material.hash(&mut hash);
+                    uniform_len.hash(&mut hash);
+                    hash.write(&uniform_bytes[..usize::from((*uniform_len).min(64))]);
+                    opacity.to_bits().hash(&mut hash);
+                    vertex_count.hash(&mut hash);
+                }
+                DrawCmd::PushClip(bounds) => hash.write(bytemuck::bytes_of(bounds)),
+                DrawCmd::PushTransform(matrix) => hash.write(bytemuck::bytes_of(matrix)),
+                DrawCmd::PopClip | DrawCmd::PopTransform => {}
+            }
+        }
+        self.glyphs.len().hash(&mut hash);
+        for glyph in &self.glyphs {
+            glyph.key.hash(&mut hash);
+            glyph.x.to_bits().hash(&mut hash);
+            glyph.y.to_bits().hash(&mut hash);
+        }
+        hash.finish()
     }
 
     #[inline]
@@ -140,6 +232,19 @@ impl DrawList {
     }
 }
 
+fn hash_texture(
+    hash: &mut DefaultHasher,
+    bounds: &Rect,
+    texture: TextureId,
+    uv: &UvRect,
+    tint: &Color,
+) {
+    hash.write(bytemuck::bytes_of(bounds));
+    texture.hash(hash);
+    hash.write(bytemuck::bytes_of(uv));
+    hash.write(bytemuck::bytes_of(tint));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +261,7 @@ mod tests {
             border_width: NineSliceInsets::all(1.0),
             corners: Corners::all(4.0),
             shadow_blur: 0.0,
+            opacity: 1.0,
         });
         list.push_glyph_run(
             &[PositionedGlyph {
@@ -187,5 +293,57 @@ mod tests {
         let mut list = DrawList::new();
         list.push(DrawCmd::PopClip);
         assert!(!list.is_balanced());
+    }
+
+    #[test]
+    fn fingerprint_tracks_order_glyph_positions_and_material_abi() {
+        let mut list = DrawList::new();
+        list.push(DrawCmd::CustomMaterial {
+            bounds: Rect::new(1.0, 2.0, 3.0, 4.0),
+            material: MaterialId(3),
+            uniform_bytes: [7; 64],
+            uniform_len: 3,
+            opacity: 0.5,
+            vertex_count: 4,
+        });
+        list.push_glyph_run(
+            &[PositionedGlyph {
+                key: GlyphKey {
+                    font_id: 1,
+                    glyph_id: 2,
+                    size_px_q4: 128,
+                },
+                x: 0.0,
+                y: 16.0,
+            }],
+            Color::WHITE,
+        );
+        let original = list.clone();
+        let hash = original.fingerprint();
+        assert_eq!(list.fingerprint(), hash);
+
+        list.commands.swap(0, 1);
+        assert_ne!(list.fingerprint(), hash);
+        list.commands.swap(0, 1);
+        list.glyphs[0].x = -0.0;
+        assert_ne!(list.fingerprint(), hash);
+        list.glyphs[0] = original.glyphs[0];
+        list.glyphs[0].key.size_px_q4 += 1;
+        assert_ne!(list.fingerprint(), hash);
+        list.glyphs[0] = original.glyphs[0];
+
+        if let DrawCmd::CustomMaterial { uniform_bytes, .. } = &mut list.commands[0] {
+            uniform_bytes[3] = 9;
+        }
+        assert_eq!(list.fingerprint(), hash);
+        if let DrawCmd::CustomMaterial { opacity, .. } = &mut list.commands[0] {
+            *opacity = 0.25;
+        }
+        assert_ne!(list.fingerprint(), hash);
+        list.commands[0] = original.commands[0].clone();
+        if let DrawCmd::CustomMaterial { vertex_count, .. } = &mut list.commands[0] {
+            *vertex_count = 6;
+        }
+        assert_ne!(list.fingerprint(), hash);
     }
 }

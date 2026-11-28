@@ -1,10 +1,18 @@
 //! Compiles declarative UI and reconciles edits against the live tree.
+//!
+//! Style blocks accept `transition bg "180ms" ease-out` and
+//! `animation pulse "1s" linear loop=#true essential=#false`. Keyframes use literal paint
+//! values at normalized offsets, for example `keyframes pulse { at 0.0 { opacity 0; }; }`.
+//! Curves also accept `cubic-bezier 0.25 0.1 0.25 1`, `spring 0.5 0.8`, or `steps 4 end`.
+//! A cue can be declared as `cue-click "audio/click.ogg" haptic=light` in a style or as
+//! `cue-click="audio/click.ogg" haptic=light` on an element. `#null` clears a cue or animation.
 
 use crate::blueprint::{
     BlueprintEntry, BlueprintError, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, invalid,
     literal_string, namespace_segment, path_head, typed_property, use_argument, walk_nodes,
 };
 use crate::expr::CompiledExpr;
+use crate::motion::{self, Effect, Effects, Keyframes, TRANSFORM_PROPERTIES};
 use crate::store::{DataStore, FlushStats};
 use crate::value::{
     MountId, PathId, PathInterner, PathOrigin, UiValue, ValueKey, ValueKind, is_system_token,
@@ -20,7 +28,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::SecondaryMap;
 use smallvec::{SmallVec, smallvec};
 use smol_str::{SmolStr, format_smolstr};
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 type Result<T> = std::result::Result<T, BlueprintError>;
 type ThemeStack = SmallVec<[SmolStr; 4]>;
@@ -39,9 +47,8 @@ impl Selector {
         let malformed = || invalid(span, format!("invalid style selector `{selector}`"));
         let mut terms = selector.split(':');
         let base = terms.next().unwrap_or_default();
-        let (mut states, mut pseudos) = (PseudoState::empty(), 0);
+        let mut states = PseudoState::empty();
         for term in terms {
-            pseudos += 1;
             states |= match term {
                 "hover" => PseudoState::HOVERED,
                 "active" => PseudoState::ACTIVE,
@@ -69,7 +76,12 @@ impl Selector {
             parts.push((is_id, name.into()));
             suffix = tail;
         }
-        let specificity = (ids, parts.len() - ids, !tag.is_empty(), pseudos);
+        let specificity = (
+            ids,
+            parts.len() - ids,
+            !tag.is_empty(),
+            states.bits().count_ones(),
+        );
         Ok(Self {
             tag: tag.into(),
             parts,
@@ -110,7 +122,7 @@ fn compile_node(
 struct Rule {
     selector: Selector,
     file: u32,
-    properties: Vec<BlueprintNode>,
+    properties: Vec<(BlueprintNode, Option<Effect>)>,
 }
 #[derive(Debug, Default)]
 struct Theme {
@@ -118,12 +130,26 @@ struct Theme {
     tokens: Tokens,
 }
 impl Theme {
-    fn add(&mut self, source: &UiBlueprint, node: BlueprintNode) -> Result<()> {
+    fn add(
+        &mut self,
+        source: &UiBlueprint,
+        node: BlueprintNode,
+        keyframes: &Keyframes,
+    ) -> Result<()> {
         if node.tag == "style" {
+            let selector = Selector::parse(node.name()?, node.span)?;
+            let properties = node
+                .children
+                .into_iter()
+                .map(|node| {
+                    let effect = Effect::style(&node, source, keyframes)?;
+                    Ok((node, effect))
+                })
+                .collect::<Result<_>>()?;
             self.rules.push(Rule {
-                selector: Selector::parse(node.name()?, node.span)?,
+                selector,
                 file: node.span.file_id,
-                properties: node.children,
+                properties,
             });
             Ok(())
         } else {
@@ -144,8 +170,9 @@ struct Program {
     actions: FxHashSet<SmolStr>,
 }
 impl Program {
-    fn compile(mut source: UiBlueprint) -> Result<Self> {
+    fn compile(mut source: UiBlueprint, custom_tags: &[CustomTagSpec]) -> Result<Self> {
         let mut program = Self::default();
+        let keyframes = motion::keyframes(&source)?;
         for mut node in std::mem::take(&mut source.declarations) {
             compile_node(&source, &mut program.symbols, &mut node)?;
             let qualify = || source.qualified(&node).map(SmolStr::from);
@@ -156,11 +183,11 @@ impl Program {
                         return Err(invalid(node.span, "duplicate template"));
                     }
                 }
-                "style" | "tokens" => program.base.add(&source, node)?,
+                "style" | "tokens" => program.base.add(&source, node, &keyframes)?,
                 "theme" => {
                     let target = program.themes.entry(qualify()?).or_default();
                     for child in node.children {
-                        target.add(&source, child)?;
+                        target.add(&source, child, &keyframes)?;
                     }
                 }
                 "state" | "computed" => {
@@ -201,7 +228,7 @@ impl Program {
         program.source = source;
         let mut visited = FxHashMap::default();
         for template in program.templates.keys() {
-            program.check_template(template, SourceSpan::default(), &mut visited)?;
+            program.check_template(template, SourceSpan::default(), custom_tags, &mut visited)?;
         }
         Ok(program)
     }
@@ -215,6 +242,7 @@ impl Program {
         &self,
         name: &str,
         span: SourceSpan,
+        custom_tags: &[CustomTagSpec],
         visited: &mut FxHashMap<SmolStr, bool>,
     ) -> Result<()> {
         match visited.get(name) {
@@ -226,7 +254,10 @@ impl Program {
         walk_nodes(nodes, &mut SmallVec::new(), &mut |node, vars| {
             if node.tag == "use" {
                 let callee = self.source.qualified(node)?;
-                self.check_template(&callee, node.require_arg(0)?.span, visited)?;
+                self.check_template(&callee, node.require_arg(0)?.span, custom_tags, visited)?;
+            }
+            if let Some(spec) = custom_tags.iter().find(|spec| node.tag == spec.tag) {
+                spec.validate(node)?;
             }
             for entry in node.entries.iter() {
                 let property = entry.name.as_deref().unwrap_or_default();
@@ -254,6 +285,15 @@ impl Program {
                     if !known && !self.actions.is_empty() {
                         return Err(invalid(entry.span, "action is not declared"));
                     }
+                } else if !matches!(node.tag.as_str(), "use" | "slot" | "if" | "for") {
+                    if property.starts_with("cue-") {
+                        Effect::cue(property, entry, node.prop("haptic"))?;
+                    } else if matches!(property, "transition" | "animation") {
+                        return Err(invalid(
+                            entry.span,
+                            "motion declarations belong in style blocks",
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -274,7 +314,12 @@ impl Program {
         match &entry.value {
             PropExpr::Compiled(expr) => expr.substitute(&mut |id| {
                 let symbol = self.symbols.resolve(id).expect("compiled symbol");
-                scope.lookup(symbol).unwrap_or_else(|| path(symbol))
+                if !token_path(symbol)
+                    && let Some(local) = scope.lookup(symbol)
+                {
+                    return local;
+                }
+                path(symbol)
             }),
             PropExpr::Token(token) => path(token),
             _ => CompiledExpr::literal(literal(entry).expect("compiled literal")),
@@ -408,18 +453,16 @@ fn collect_tokens(blueprint: &UiBlueprint, node: &BlueprintNode, out: &mut Token
     let entry = node.require_arg(0)?;
     let tag = node.tag.strip_prefix('$').unwrap_or(&node.tag);
     let name = format_smolstr!("${tag}");
+    if is_system_token(&name) {
+        return Err(invalid(node.span, "system tokens are read-only"));
+    }
     let name = blueprint.canonical_token(node.span.file_id, &name);
     out.insert(name.into(), entry.clone());
     Ok(())
 }
 
-/// Publishes the host's responsive environment to declarative expressions.
-pub fn set_environment(
-    store: &mut DataStore,
-    view: ViewportMetrics,
-    breakpoint: &str,
-    reduced_motion: bool,
-) {
+/// Publishes the host's viewport and breakpoint. Reduced motion is mirrored from the tree.
+pub fn set_environment(store: &mut DataStore, view: ViewportMetrics, breakpoint: &str) {
     let number = |value: f32| UiValue::F64(value.into());
     for (name, value) in [
         ("$env.vw", number(view.size.0)),
@@ -429,7 +472,6 @@ pub fn set_environment(
         ("$env.safe-bottom", number(view.safe_area.bottom)),
         ("$env.safe-left", number(view.safe_area.left)),
         ("$env.bp", UiValue::Str(breakpoint.into())),
-        ("$env.reduced-motion", UiValue::Bool(reduced_motion)),
     ] {
         let path = store.path_with_origin(name, PathOrigin::Token);
         store.set(path, value);
@@ -478,7 +520,7 @@ impl<'a> Scope<'a> {
 enum PropertyValue {
     Literal(UiValue),
     Bound(Arc<CompiledExpr>),
-    Declaration(Arc<[BlueprintEntry]>),
+    Declaration(Arc<[BlueprintEntry]>, Effect),
 }
 impl PropertyValue {
     fn resolve(&self, store: &mut DataStore, deferred: bool) -> Option<ResolvedProperty> {
@@ -488,7 +530,7 @@ impl PropertyValue {
                 (value.clone(), expr)
             }
             Self::Bound(expr) => (store.evaluate(expr), Some(expr.clone())),
-            Self::Declaration(_) => return None,
+            Self::Declaration(..) => return None,
         })
     }
 }
@@ -509,6 +551,7 @@ struct MountedNode {
     props: Vec<Property>,
     state: PseudoState,
     active: Vec<Property>,
+    effects: Option<Box<Effects>>,
 }
 struct Desired {
     node: MountedNode,
@@ -588,6 +631,7 @@ impl Expansion<'_> {
                         .filter_map(|entry| Some((use_argument(entry)?, self.bind(scope, entry))))
                         .collect::<SmallVec<[_; 2]>>();
                     child.locals = &args;
+                    child.outer = None;
                     child.slots = Some((scope, &node.children));
                     self.program.template(&callee, node.span)?
                 }
@@ -669,10 +713,10 @@ impl Expansion<'_> {
             .collect();
         rules.sort_by_key(|rule| (!rule.selector.states.is_empty(), rule.selector.specificity));
         for rule in rules {
-            for property in &rule.properties {
+            for (property, effect) in &rule.properties {
                 let name = normalized(&node.tag, &property.tag);
-                let value = if is_declaration(name) {
-                    PropertyValue::Declaration(property.entries.clone())
+                let value = if let Some(effect) = effect {
+                    PropertyValue::Declaration(property.entries.clone(), effect.clone())
                 } else {
                     self.property(scope, name, property.require_arg(0)?)
                 };
@@ -703,7 +747,12 @@ impl Expansion<'_> {
             }
             let binding = name.strip_prefix("bind:");
             let prop = normalized(&node.tag, binding.unwrap_or(name));
-            let value = self.property(scope, prop, entry);
+            let value = if prop.starts_with("cue-") && binding.is_none() {
+                let effect = Effect::cue(prop, entry, node.prop("haptic"))?;
+                PropertyValue::Declaration(Arc::from([entry.clone()]), effect)
+            } else {
+                self.property(scope, prop, entry)
+            };
             if binding.is_some() {
                 let path = match &value {
                     PropertyValue::Bound(expr) => expr.direct_path(),
@@ -727,6 +776,7 @@ impl Expansion<'_> {
                 props,
                 state: PseudoState::empty(),
                 active: Vec::new(),
+                effects: None,
             },
             actions,
             writes,
@@ -734,9 +784,6 @@ impl Expansion<'_> {
         })
     }
     fn property(&mut self, scope: &Scope<'_>, name: &str, entry: &BlueprintEntry) -> PropertyValue {
-        if is_declaration(name) {
-            return PropertyValue::Declaration(Arc::from([entry.clone()]));
-        }
         if matches!(name, "texture" | "material")
             && let PropExpr::Asset(uri) = &entry.value
         {
@@ -748,17 +795,22 @@ impl Expansion<'_> {
             return PropertyValue::Literal(value);
         }
         let expr = self.bind(scope, entry);
-        let text = expr.constant().and_then(UiValue::as_str);
+        let value = expr.constant().cloned().or_else(|| {
+            expr.dependencies()
+                .next()
+                .is_none()
+                .then(|| self.store.evaluate(&expr))
+        });
+        let Some(value) = value else {
+            return PropertyValue::Bound(Arc::new(expr));
+        };
         if typed_property(name)
-            && let Some(value) = text.and_then(literal_string).flatten()
+            && let Some(value) = value.as_str().and_then(literal_string).flatten()
         {
             return PropertyValue::Literal(value);
         }
-        PropertyValue::Bound(Arc::new(expr))
+        PropertyValue::Literal(value)
     }
-}
-fn is_declaration(name: &str) -> bool {
-    matches!(name, "transition" | "animation") || name.starts_with("cue-")
 }
 #[derive(Debug, Default)]
 struct MountConfig {
@@ -768,6 +820,8 @@ struct MountConfig {
     tokens: FxHashSet<PathId>,
     computed: FxHashSet<PathId>,
     watched: Watches,
+    store_revision: u64,
+    custom_tags: Vec<CustomTagSpec>,
 }
 impl MountConfig {
     fn intern(&self, store: &mut DataStore, path: &str, origin: PathOrigin) -> PathId {
@@ -799,6 +853,7 @@ impl MountConfig {
         reload: bool,
     ) -> Result<Vec<Desired>> {
         let mut draft = store.draft();
+        draft.sync_tree_tokens(tree);
         let language = draft.sync_localizer();
         let themes = replacement.as_ref().unwrap_or(&self.themes);
         let tokens = (reload || replacement.is_some())
@@ -831,6 +886,7 @@ impl MountConfig {
             self.themes = themes;
         }
         store.publish(draft);
+        self.store_revision = store.change_revision();
         if let Some((direction, locale)) = language {
             tree.set_root_language(direction, locale);
         }
@@ -855,6 +911,107 @@ impl MountedNode {
             .filter(|Property(_, _, states)| self.state.contains(*states))
     }
 }
+
+/// Source-level contract for an opt-in third-party tag.
+#[derive(Debug, Clone, Copy)]
+pub struct CustomTagSpec {
+    pub tag: &'static str,
+    pub props: &'static [CustomPropSpec],
+}
+
+/// The expected kind of an authored property. Required props must be supplied on the element.
+/// Reactive values may change kind at runtime and should be checked by the consuming widget.
+#[derive(Debug, Clone, Copy)]
+pub struct CustomPropSpec {
+    pub name: &'static str,
+    pub kind: ValueKind,
+    pub required: bool,
+}
+
+impl CustomTagSpec {
+    fn validate(&self, node: &BlueprintNode) -> Result<()> {
+        for property in self.props {
+            let entry = node.entries.iter().rfind(|entry| {
+                let name = entry.name.as_deref().unwrap_or("value");
+                normalized(&node.tag, name.strip_prefix("bind:").unwrap_or(name)) == property.name
+            });
+            let Some(entry) = entry else {
+                if property.required {
+                    return Err(invalid(
+                        node.span,
+                        format!("`{}` requires `{}`", self.tag, property.name),
+                    ));
+                }
+                continue;
+            };
+            let value = match &entry.value {
+                PropExpr::Compiled(expr) => expr.constant().cloned(),
+                _ => literal(entry),
+            };
+            if value
+                .as_ref()
+                .is_some_and(|value| ValueKind::from(value) != property.kind)
+            {
+                return Err(invalid(
+                    entry.span,
+                    format!(
+                        "`{}` property `{}` requires {:?}",
+                        self.tag, property.name, property.kind
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Changes since the last [`MountedBlueprint::take_delta`], in node ID order.
+/// A new node's initial properties are part of its spawn. Spawning and removing a node
+/// between drains cancels out, and a removal supersedes pending property changes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MountDelta {
+    pub spawned: Vec<NodeId>,
+    pub props_changed: Vec<NodeId>,
+    pub removed: Vec<NodeId>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Change {
+    Spawned,
+    Properties,
+    Removed,
+}
+
+type ActiveProps = SmallVec<[(SmolStr, UiValue); 2]>;
+
+#[derive(Debug, Default)]
+pub(crate) struct MountChanges {
+    values: FxHashMap<NodeId, ActiveProps>,
+    pending: FxHashMap<NodeId, Change>,
+}
+impl MountChanges {
+    fn changed(&mut self, id: NodeId) {
+        self.pending.entry(id).or_insert(Change::Properties);
+    }
+    pub(crate) fn update_binding(&mut self, id: NodeId, prop: &str, value: &UiValue) {
+        if let Some((_, current)) = self
+            .values
+            .get_mut(&id)
+            .and_then(|props| props.iter_mut().find(|(name, _)| name == prop))
+            && current != value
+        {
+            current.clone_from(value);
+            self.changed(id);
+        }
+    }
+    fn remove(&mut self, id: NodeId) {
+        self.values.remove(&id);
+        if self.pending.remove(&id) != Some(Change::Spawned) {
+            self.pending.insert(id, Change::Removed);
+        }
+    }
+}
+
 /// The compiled source and retained node identities for one mounted template.
 #[derive(Debug)]
 pub struct MountedBlueprint {
@@ -862,6 +1019,7 @@ pub struct MountedBlueprint {
     program: Program,
     config: MountConfig,
     nodes: SecondaryMap<NodeId, MountedNode>,
+    changes: Rc<RefCell<MountChanges>>,
 }
 impl MountedBlueprint {
     pub fn root(&self) -> NodeId {
@@ -869,6 +1027,30 @@ impl MountedBlueprint {
     }
     pub fn source_span(&self, id: NodeId) -> Option<SourceSpan> {
         self.nodes.get(id).map(|node| node.span)
+    }
+    pub fn tag(&self, id: NodeId) -> Option<&str> {
+        self.nodes.get(id).map(|node| node.tag.as_str())
+    }
+    /// The latest resolved cascade value, including changes applied by [`DataStore::flush`].
+    /// Edge shorthands are exposed as their resolved longhands. Paint samples and text drafts
+    /// belong to the tree, while this accessor returns the authored value.
+    pub fn active_prop(&self, id: NodeId, prop: &str) -> Option<UiValue> {
+        let prop = normalized(self.tag(id)?, prop);
+        find_prop(self.changes.borrow().values.get(&id)?, prop).cloned()
+    }
+    pub fn take_delta(&mut self) -> MountDelta {
+        let mut delta = MountDelta::default();
+        for (id, change) in self.changes.borrow_mut().pending.drain() {
+            match change {
+                Change::Spawned => delta.spawned.push(id),
+                Change::Properties => delta.props_changed.push(id),
+                Change::Removed => delta.removed.push(id),
+            }
+        }
+        delta.spawned.sort_unstable();
+        delta.props_changed.sort_unstable();
+        delta.removed.sort_unstable();
+        delta
     }
     /// Returns applicable motion or cue declarations in ascending cascade order.
     pub fn style_declarations(
@@ -881,17 +1063,23 @@ impl MountedBlueprint {
             .into_iter()
             .flat_map(MountedNode::properties)
             .filter_map(move |Property(property, value, _)| match value {
-                PropertyValue::Declaration(entries) if property == name => Some(entries.as_ref()),
+                PropertyValue::Declaration(entries, _) if property == name => {
+                    Some(entries.as_ref())
+                }
                 _ => None,
             })
     }
     pub fn flush(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<FlushStats> {
         let derived = store.evaluate_derived(tree);
         let config = &mut self.config;
-        let dirty = |(&path, &rev)| store.revision(path) != Some(rev);
-        if config.watched.iter().any(dirty) {
-            let nodes = config.stage_transaction(tree, store, &self.program, None, false)?;
-            self.reconcile(tree, store, self.root, nodes);
+        if config.store_revision != store.change_revision() {
+            let dirty = |(&path, &rev)| store.revision(path) != Some(rev);
+            if config.watched.iter().any(dirty) {
+                let nodes = config.stage_transaction(tree, store, &self.program, None, false)?;
+                self.reconcile(tree, store, self.root, nodes);
+            } else {
+                config.store_revision = store.change_revision();
+            }
         }
         let changed: SmallVec<[_; 8]> = tree
             .drain_pseudo_dirty(|id| self.nodes.contains_key(*id))
@@ -901,7 +1089,7 @@ impl MountedBlueprint {
             let state = tree.pseudo_state(id);
             if state != node.state {
                 node.state = state;
-                refresh_node(tree, store, id, node);
+                refresh_node(tree, store, id, node, &self.changes, false);
             }
         }
         let mut stats = store.flush(tree);
@@ -960,12 +1148,14 @@ impl MountedBlueprint {
             (Some(i), None) => drop(node.active.remove(i)),
             _ => return false,
         }
-        refresh_node(tree, store, id, node);
+        refresh_node(tree, store, id, node, &self.changes, false);
         true
     }
-    pub fn unmount(mut self, tree: &mut UiTree, store: &mut DataStore) {
+    /// Removes the mount and returns its final delta for external state cleanup.
+    pub fn unmount(mut self, tree: &mut UiTree, store: &mut DataStore) -> MountDelta {
         self.remove(tree, store, self.root);
-        let _ = store.replace_computed(self.config.computed.into_iter().map(|id| (id, None)));
+        let _ = store.replace_computed(self.config.computed.drain().map(|id| (id, None)));
+        self.take_delta()
     }
     fn reconcile(
         &mut self,
@@ -1003,6 +1193,10 @@ impl MountedBlueprint {
                 std::mem::take(&mut old[index])
             } else {
                 let id = tree.spawn(kind(&node.tag), NodeStyle::default());
+                self.changes
+                    .borrow_mut()
+                    .pending
+                    .insert(id, Change::Spawned);
                 tree.append_child(parent, id).expect("mounted parent");
                 if node.identity.ordinal.is_none() {
                     tree.set_key(id, node.identity.key.clone())
@@ -1014,10 +1208,21 @@ impl MountedBlueprint {
             let mut changed = true;
             if let Some(old) = self.nodes.get_mut(id) {
                 node.active = std::mem::take(&mut old.active);
+                node.effects = old.effects.take();
+                if old.tag != node.tag {
+                    self.changes.borrow_mut().changed(id);
+                }
                 changed = old.tag != node.tag || old.props != node.props || old.state != node.state;
             }
             if changed {
-                refresh_node(tree, store, id, &node);
+                refresh_node(
+                    tree,
+                    store,
+                    id,
+                    &mut node,
+                    &self.changes,
+                    previous.is_none(),
+                );
             }
             self.nodes.insert(id, node);
             tree.set_event_actions(id, &desired.actions);
@@ -1035,7 +1240,9 @@ impl MountedBlueprint {
         let mut nodes: SmallVec<[NodeId; 16]> = smallvec![root];
         while let Some(id) = nodes.pop() {
             nodes.extend_from_slice(tree.children(id));
-            self.nodes.remove(id);
+            if self.nodes.remove(id).is_some() {
+                self.changes.borrow_mut().remove(id);
+            }
             store.unsubscribe_node(id);
         }
         tree.remove_subtree(root);
@@ -1050,10 +1257,23 @@ pub fn mount_blueprint(
     template: &str,
     namespace: Option<MountId>,
 ) -> Result<MountedBlueprint> {
-    let program = Program::compile(blueprint)?;
+    mount_blueprint_with_tags(tree, store, blueprint, template, namespace, &[])
+}
+
+/// Mounts a template and validates registered third-party tags on mount and source reload.
+pub fn mount_blueprint_with_tags(
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    blueprint: UiBlueprint,
+    template: &str,
+    namespace: Option<MountId>,
+    custom_tags: &[CustomTagSpec],
+) -> Result<MountedBlueprint> {
+    let program = Program::compile(blueprint, custom_tags)?;
     let mut config = MountConfig {
         template: template.into(),
         namespace,
+        custom_tags: custom_tags.to_vec(),
         ..MountConfig::default()
     };
     let desired = config.stage_transaction(tree, store, &program, None, true)?;
@@ -1063,6 +1283,7 @@ pub fn mount_blueprint(
         program,
         config,
         nodes: SecondaryMap::new(),
+        changes: Rc::default(),
     };
     mounted.reconcile(tree, store, root, desired);
     store.flush(tree);
@@ -1075,8 +1296,8 @@ pub fn patch_blueprint(
     mounted: &mut MountedBlueprint,
     blueprint: UiBlueprint,
 ) -> Result<()> {
-    let program = Program::compile(blueprint)?;
     let config = &mut mounted.config;
+    let program = Program::compile(blueprint, &config.custom_tags)?;
     let desired = config.stage_transaction(tree, store, &program, None, true)?;
     mounted.reconcile(tree, store, mounted.root, desired);
     mounted.program = program;
@@ -1126,7 +1347,29 @@ fn edges(group: &str) -> Option<&'static [&'static str]> {
     edges!("padding", "margin", "inset"; "start", "end", "top", "bottom", "left", "right")
 }
 
-fn refresh_node(tree: &mut UiTree, store: &mut DataStore, id: NodeId, node: &MountedNode) {
+fn refresh_node(
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    id: NodeId,
+    node: &mut MountedNode,
+    changes: &Rc<RefCell<MountChanges>>,
+    spawned: bool,
+) {
+    let effects = Effects::collect(node.properties().filter_map(
+        |Property(_, prop, _)| match prop {
+            PropertyValue::Declaration(_, effect) => Some(effect),
+            _ => None,
+        },
+    ));
+    let previous_effects = node.effects.take();
+    let empty = Effects::default();
+    let old_effects = previous_effects.as_deref().unwrap_or(&empty);
+    let animation_changed = old_effects.animation != effects.animation;
+    let effects_changed = *old_effects != effects;
+    effects.set_cues(tree, id, old_effects);
+    if !spawned {
+        effects.set_transitions(tree, id, old_effects);
+    }
     let tag = node.tag.as_str();
     let mut kind = kind(tag);
     let mut style = NodeStyle {
@@ -1144,6 +1387,7 @@ fn refresh_node(tree: &mut UiTree, store: &mut DataStore, id: NodeId, node: &Mou
     let mut claimed: SmallVec<[&str; 16]> = SmallVec::new();
     let mut bindings = SmallVec::<[_; 2]>::new();
     let mut edge_props = SmallVec::<[_; 6]>::new();
+    let mut values = ActiveProps::new();
     for Property(name, prop, _) in node.active.iter().rev().chain(node.properties().rev()) {
         let group = name.split('-').next().unwrap_or(name);
         if let Some(sides) = edges(group) {
@@ -1159,8 +1403,9 @@ fn refresh_node(tree: &mut UiTree, store: &mut DataStore, id: NodeId, node: &Mou
             style.apply_property(name, &value);
             text.apply_property(name, &value);
             if let Some(expr) = expr {
-                bindings.push((name.clone(), expr, Some(value)));
+                bindings.push((name.clone(), expr, Some(value.clone())));
             }
+            values.push((name.clone(), value));
         }
     }
     // Bind each edge to the highest applicable length, with its lower-priority value as fallback.
@@ -1197,8 +1442,14 @@ fn refresh_node(tree: &mut UiTree, store: &mut DataStore, id: NodeId, node: &Mou
     for (name, (value, expr)) in chosen {
         style.apply_property(name, &value);
         if let Some(expr) = expr {
-            bindings.push((name.into(), expr, Some(value)));
+            bindings.push((name.into(), expr, Some(value.clone())));
         }
+        values.push((name.into(), value));
+    }
+    drop(claimed);
+    values.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    if !animation_changed && let Some(current) = tree.style(id) {
+        effects.preserve_animation_style(&mut style, current);
     }
     if !matches!(kind, NodeKind::Text(_)) || !tree.is_text_editing(id) {
         tree.set_kind(id, kind).expect("mounted node");
@@ -1207,5 +1458,63 @@ fn refresh_node(tree: &mut UiTree, store: &mut DataStore, id: NodeId, node: &Mou
     if matches!(tree.kind(id), Some(NodeKind::Text(_))) {
         tree.set_text_style(id, text).expect("mounted node");
     }
+    let spatial = {
+        let active = changes.borrow();
+        let previous = active
+            .values
+            .get(&id)
+            .map_or(&[][..], |props| props.as_slice());
+        TRANSFORM_PROPERTIES
+            .iter()
+            .filter_map(|&(name, property)| {
+                if !animation_changed && effects.animates(property) {
+                    return None;
+                }
+                let old = find_prop(previous, name);
+                let value = find_prop(&values, name);
+                (old != value || (animation_changed && old_effects.animates(property)))
+                    .then(|| (name, value.unwrap_or(&UiValue::Null)))
+            })
+            .collect::<SmallVec<[_; 5]>>()
+    };
+    for (name, value) in spatial {
+        tree.apply_property(id, name, value);
+    }
+    if spawned {
+        // Initialize newly mounted nodes at their authored values before enabling transitions.
+        effects.set_transitions(tree, id, old_effects);
+    }
+    if animation_changed {
+        tree.set_animation(id, effects.animation.as_deref().cloned());
+    }
+    let mut active = changes.borrow_mut();
+    if active
+        .values
+        .get(&id)
+        .map_or(!values.is_empty(), |old| old != &values)
+    {
+        if values.is_empty() {
+            active.values.remove(&id);
+        } else {
+            active.values.insert(id, values);
+        }
+        active.changed(id);
+    }
+    if effects_changed {
+        active.changed(id);
+    }
+    drop(active);
     store.replace_bindings(id, bindings);
+    store.track_mount(id, changes, |name| effects.animates_prop(name));
+    node.effects = if effects_changed {
+        (effects != empty).then(|| Box::new(effects))
+    } else {
+        previous_effects
+    };
+}
+
+fn find_prop<'a>(props: &'a [(SmolStr, UiValue)], name: &str) -> Option<&'a UiValue> {
+    props
+        .iter()
+        .find_map(|(prop, value)| (prop == name).then_some(value))
 }

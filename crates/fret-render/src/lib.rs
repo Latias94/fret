@@ -10,5 +10,6 @@ pub mod types;
 pub use draw_list::{DrawCmd, DrawList};
 pub use surface::UiSurface;
 pub use types::{
-    Color, Corners, GlyphKey, MaterialId, NineSliceInsets, PositionedGlyph, Rect, TextureId, UvRect,
+    AlphaMode, Color, ColorTransfer, Corners, GlyphKey, MaterialId, NineSliceInsets,
+    PositionedGlyph, Rect, TextureId, UvRect,
 };

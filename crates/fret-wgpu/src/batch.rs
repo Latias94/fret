@@ -76,9 +76,33 @@ pub(crate) enum Pipeline {
 }
 
 impl Pipeline {
-    fn is_barrier(self) -> bool {
-        matches!(self, Self::External(_) | Self::Custom(_))
+    fn binding_change(self, next: Self) -> BatchBreakReason {
+        match (self, next) {
+            (Self::Sprite(_), Self::Sprite(_)) | (Self::Glyph(_), Self::Glyph(_)) => {
+                BatchBreakReason::TextureOrAtlasPage
+            }
+            _ => BatchBreakReason::PipelineKind,
+        }
     }
+}
+
+/// Index into [`crate::FrameStats::batch_breaks`] and reason for an emitted draw boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum BatchBreakReason {
+    PipelineKind,
+    TextureOrAtlasPage,
+    OverlapOrder,
+    TransformChange,
+    Barrier,
+    HardwareScissor,
+}
+
+/// A draw boundary and the first instance in the new batch, in GPU upload order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchBreak {
+    pub instance_start: u32,
+    pub reason: BatchBreakReason,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -316,17 +340,51 @@ impl BoundsTree {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Item {
-    pipeline: Pipeline,
+    key: BatchKey,
     bounds: Bounds,
-    transform: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatchKey {
+    pub pipeline: Pipeline,
+    pub transform: usize,
+    pub scissor: Option<[u32; 4]>,
+    pub vertex_count: u32,
+    pub barrier: bool,
+}
+
+impl BatchKey {
+    pub fn quad(pipeline: Pipeline, transform: usize) -> Self {
+        Self {
+            pipeline,
+            transform,
+            scissor: None,
+            vertex_count: 4,
+            barrier: matches!(pipeline, Pipeline::External(_)),
+        }
+    }
+
+    fn segment_break(self, next: Self) -> Option<BatchBreakReason> {
+        use BatchBreakReason::{Barrier, HardwareScissor, TransformChange};
+
+        if self.barrier || next.barrier {
+            Some(Barrier)
+        } else if self.transform != next.transform {
+            Some(TransformChange)
+        } else if self.scissor != next.scissor {
+            Some(HardwareScissor)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Batch {
-    pub pipeline: Pipeline,
-    pub transform: usize,
+    pub key: BatchKey,
     pub start: u32,
     pub end: u32,
+    reason: Option<BatchBreakReason>,
 }
 
 /// Reuses CPU ordering metadata when only paint parameters changed.
@@ -339,6 +397,7 @@ pub(crate) struct Batcher {
     keys: Vec<(Key, u32)>,
     pub permutation: Vec<u32>,
     pub batches: Vec<Batch>,
+    pub breaks: [u32; 6],
 }
 
 impl Batcher {
@@ -346,6 +405,7 @@ impl Batcher {
         self.items.clear();
         self.permutation.clear();
         self.batches.clear();
+        self.breaks = [0; 6];
     }
 
     pub fn begin(&mut self) {
@@ -354,12 +414,8 @@ impl Batcher {
     }
 
     #[inline]
-    pub fn push(&mut self, pipeline: Pipeline, bounds: Bounds, transform: usize) {
-        let item = Item {
-            pipeline,
-            bounds,
-            transform,
-        };
+    pub fn push(&mut self, key: BatchKey, bounds: Bounds) {
+        let item = Item { key, bounds };
         if let Some(prior) = self.items.get_mut(self.len) {
             if *prior != item {
                 self.changed = true;
@@ -379,34 +435,32 @@ impl Batcher {
         self.items.truncate(self.len);
         self.permutation.clear();
         self.batches.clear();
+        self.breaks = [0; 6];
         let mut start = 0;
+        let mut reason = None;
         while let Some(first) = self.items.get(start) {
             let mut end = start + 1;
-            if !first.pipeline.is_barrier() {
-                while self.items.get(end).is_some_and(|other| {
-                    !other.pipeline.is_barrier() && other.transform == first.transform
-                }) {
-                    end += 1;
+            let mut next_reason = None;
+            while let Some(next) = self.items.get(end) {
+                next_reason = first.key.segment_break(next.key);
+                if next_reason.is_some() {
+                    break;
                 }
+                end += 1;
             }
-            self.order_segment(start, end);
+            self.order_segment(start, end, reason);
             start = end;
+            reason = next_reason;
         }
     }
 
-    fn order_segment(&mut self, start: usize, end: usize) {
+    fn order_segment(&mut self, start: usize, end: usize, reason: Option<BatchBreakReason>) {
         let items = &self.items[start..end];
-        let pipeline = items[0].pipeline;
-        let transform = items[0].transform;
+        let first = items[0].key;
         let batch_start = self.permutation.len() as u32;
-        if items.iter().all(|item| item.pipeline == pipeline) {
+        if items.iter().all(|item| item.key.pipeline == first.pipeline) {
             self.permutation.extend(start as u32..end as u32);
-            self.batches.push(Batch {
-                pipeline,
-                transform,
-                start: batch_start,
-                end: self.permutation.len() as u32,
-            });
+            self.start_batch(first, batch_start, reason);
             return;
         }
 
@@ -415,29 +469,56 @@ impl Batcher {
         self.keys
             .extend(items.iter().enumerate().map(|(offset, item)| {
                 (
-                    self.tree.insert(item.bounds, item.pipeline),
+                    self.tree.insert(item.bounds, item.key.pipeline),
                     (start + offset) as u32,
                 )
             }));
         self.keys.sort_unstable();
-        for &(_, index) in &self.keys {
-            let pipeline = self.items[index as usize].pipeline;
+        for offset in 0..self.keys.len() {
+            let (order, index) = self.keys[offset];
+            let key = self.items[index as usize].key;
             let start = self.permutation.len() as u32;
             self.permutation.push(index);
             if let Some(last) = self.batches.last_mut()
-                && last.pipeline == pipeline
+                && last.key.pipeline == key.pipeline
                 && last.end > batch_start
             {
                 last.end += 1;
             } else {
-                self.batches.push(Batch {
-                    pipeline,
-                    transform,
-                    start,
-                    end: start + 1,
-                });
+                let reason = if offset == 0 {
+                    reason
+                } else {
+                    let previous = self.keys[offset - 1].0;
+                    Some(if previous.order != order.order {
+                        BatchBreakReason::OverlapOrder
+                    } else {
+                        previous.pipeline.binding_change(key.pipeline)
+                    })
+                };
+                self.start_batch(key, start, reason);
             }
         }
+    }
+
+    fn start_batch(&mut self, key: BatchKey, start: u32, reason: Option<BatchBreakReason>) {
+        if let Some(reason) = reason {
+            self.breaks[reason as usize] += 1;
+        }
+        self.batches.push(Batch {
+            key,
+            start,
+            end: self.permutation.len() as u32,
+            reason,
+        });
+    }
+
+    pub fn trace(&self) -> impl Iterator<Item = BatchBreak> + '_ {
+        self.batches.iter().filter_map(|batch| {
+            Some(BatchBreak {
+                instance_start: batch.start,
+                reason: batch.reason?,
+            })
+        })
     }
 }
 
@@ -463,7 +544,9 @@ mod tests {
             (Pipeline::Custom(1), 120.0),
             (Pipeline::Quad, 70.0),
         ] {
-            batcher.push(pipeline, bounds(x), 0);
+            let mut key = BatchKey::quad(pipeline, 0);
+            key.barrier |= matches!(pipeline, Pipeline::Custom(_));
+            batcher.push(key, bounds(x));
         }
         batcher.finish();
         assert_eq!(batcher.permutation, [0, 2, 1, 3, 4, 5, 6, 7]);
@@ -489,7 +572,7 @@ mod tests {
         for items in [&input[..], &input[..], &input[3..]] {
             batcher.begin();
             for &(bounds, pipeline) in items {
-                batcher.push(pipeline, bounds, 0);
+                batcher.push(BatchKey::quad(pipeline, 0), bounds);
             }
             batcher.finish();
             let mut ranks = vec![0; items.len()];
@@ -524,7 +607,7 @@ mod tests {
                     } else {
                         Pipeline::Quad
                     };
-                    batcher.push(pipeline, bounds, 0);
+                    batcher.push(BatchKey::quad(pipeline, 0), bounds);
                 }
             }
             batcher.finish();

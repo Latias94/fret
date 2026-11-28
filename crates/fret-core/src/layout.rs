@@ -436,6 +436,21 @@ impl LayoutState {
             .map_or(DEFAULT_ROOT_FONT_SIZE, |view| view.root_font_size)
     }
 
+    pub(crate) fn scroll_limit(&self, id: NodeId, bounds: Rect) -> Option<[f32; 2]> {
+        let layout = self.taffy.unrounded_layout(self.ids[id]);
+        if self.viewport.is_none()
+            || (layout.size.width, layout.size.height) != (bounds.width, bounds.height)
+        {
+            return None;
+        }
+        let direction = if self.direction(id) == Direction::Rtl {
+            -1.0
+        } else {
+            1.0
+        };
+        Some([direction * layout.scroll_width(), layout.scroll_height()])
+    }
+
     pub(crate) fn text_insets(&self, id: NodeId) -> Edges<f32> {
         let layout = self.taffy.unrounded_layout(self.ids[id]);
         Edges {
@@ -671,6 +686,9 @@ pub fn layout_tree(
     }
     layout.viewport = Some(metrics);
     layout.pending.clear();
+    tree.refresh_affines();
+    tree.recover_unavailable_focus();
+    tree.track_observation(|stats| stats.layout_passes += 1);
 }
 
 fn mirrored_id(taffy: &TaffyTree<NodeId>, node: taffy::NodeId) -> NodeId {

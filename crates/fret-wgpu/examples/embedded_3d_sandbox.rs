@@ -9,12 +9,15 @@ mod native {
     use fret_core::paint::extract_draw_list;
     use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
     use fret_core::{
-        ActionId, NodeId, NodeKind, NodeStyle, Ray3, UiAction, UiTree, WorldUiQuad,
-        ray_plane_to_ui_point,
+        ActionId, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, Ray3,
+        UiAction, UiTree, WorldUiQuad, ray_plane_to_ui_point,
     };
     use fret_render::{Color, Corners, DrawList, TextureId, UiSurface};
     use fret_wgpu::atlas::FontSource;
-    use fret_wgpu::{FrameStats, WgpuUiRenderer, ortho_projection};
+    use fret_wgpu::{
+        AlphaMode, ColorTransfer, ExternalTextureDesc, FrameStats, PassTargetKey, UiPassState,
+        WgpuUiRenderer, ortho_projection,
+    };
     use glam::{Mat4, Vec3, vec3};
     use winit::application::ApplicationHandler;
     use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -44,16 +47,12 @@ mod native {
         root: NodeId,
         text: TextLayoutCache,
         list: DrawList,
-        renderer: WgpuUiRenderer,
+        pass: UiPassState,
+        font_namespace: u32,
     }
 
     impl Layer {
-        fn new(
-            device: &wgpu::Device,
-            format: wgpu::TextureFormat,
-            tree: UiTree,
-            root: NodeId,
-        ) -> Self {
+        fn new(renderer: &WgpuUiRenderer, tree: UiTree, root: NodeId, font_namespace: u32) -> Self {
             let mut text = TextLayoutCache::new();
             let fonts = text.font_collection_mut();
             let families = fonts.register_fonts(Blob::new(Arc::new(ttf_noto_sans::REGULAR)), None);
@@ -66,14 +65,16 @@ mod native {
                 root,
                 text,
                 list: DrawList::new(),
-                renderer: WgpuUiRenderer::new(device, format),
+                pass: renderer.create_pass_state(),
+                font_namespace,
             }
         }
 
         fn prepare(
             &mut self,
-            device: &wgpu::Device,
+            renderer: &mut WgpuUiRenderer,
             queue: &wgpu::Queue,
+            target: PassTargetKey,
             surface: UiSurface,
         ) -> FrameStats {
             // Every text box in the sandbox has explicit dimensions.
@@ -90,9 +91,13 @@ mod native {
                 &mut self.list,
             );
             self.tree.clear_dirty();
-            self.renderer
-                .prepare_with_fonts(device, queue, &self.list, surface, |id| {
-                    self.text.font(id).map(|font| FontSource {
+            // Each layer has a separate text cache with its own local font IDs.
+            for glyph in &mut self.list.glyphs {
+                glyph.key.font_id = 2 * glyph.key.font_id + self.font_namespace;
+            }
+            renderer
+                .prepare_with_fonts(&mut self.pass, queue, &self.list, target, surface, |id| {
+                    self.text.font(id / 2).map(|font| FontSource {
                         data: font.face.data.data(),
                         index: font.face.index,
                         normalized_coords: &font.normalized_coords,
@@ -146,7 +151,7 @@ mod native {
         id
     }
 
-    fn overlay(device: &wgpu::Device, format: wgpu::TextureFormat) -> Layer {
+    fn overlay(renderer: &WgpuUiRenderer) -> Layer {
         let mut tree = UiTree::new();
         let root = tree.spawn(NodeKind::Box, fixed(960.0, 600.0, 0.0, 0.0));
         let card = child(
@@ -212,10 +217,10 @@ mod native {
             },
             fixed(320.0, 200.0, 12.0, 36.0),
         );
-        Layer::new(device, format, tree, root)
+        Layer::new(renderer, tree, root, 0)
     }
 
-    fn panel(device: &wgpu::Device, format: wgpu::TextureFormat) -> (Layer, NodeId) {
+    fn panel(renderer: &WgpuUiRenderer) -> (Layer, NodeId) {
         let mut tree = UiTree::new();
         let root = tree.spawn(
             NodeKind::Box,
@@ -250,7 +255,7 @@ mod native {
             SURFACE,
         );
         tree.set_click_action(button, TOGGLE);
-        (Layer::new(device, format, tree, root), button)
+        (Layer::new(renderer, tree, root, 1), button)
     }
 
     fn texture(
@@ -371,6 +376,8 @@ mod native {
     struct Sandbox {
         device: wgpu::Device,
         queue: wgpu::Queue,
+        renderer: WgpuUiRenderer,
+        format: wgpu::TextureFormat,
         overlay: Layer,
         panel: Layer,
         button: NodeId,
@@ -400,17 +407,27 @@ mod native {
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             )
             .create_view(&Default::default());
-            let mut overlay = overlay(&device, format);
-            overlay
-                .renderer
-                .register_external_texture(VIEWPORT, scene_view.clone());
-            let (panel, button) = panel(&device, format);
+            let mut renderer = WgpuUiRenderer::new(&device);
+            renderer.register_external_texture(
+                VIEWPORT,
+                ExternalTextureDesc {
+                    view: scene_view.clone(),
+                    transfer: ColorTransfer::Linear,
+                    alpha: AlphaMode::Straight,
+                    filter: wgpu::FilterMode::Linear,
+                    owner: None,
+                },
+            );
+            let overlay = overlay(&renderer);
+            let (panel, button) = panel(&renderer);
             let mut sandbox = Self {
                 scene_depth: depth_view(&device, SCENE_SIZE),
                 depth: depth_view(&device, size),
                 cube: Cube::new(&device, format),
                 device,
                 queue,
+                renderer,
+                format,
                 overlay,
                 panel,
                 button,
@@ -461,10 +478,29 @@ mod native {
                 height_px: PANEL_SIZE[1],
                 pixels_per_unit: PIXELS_PER_UNIT,
             };
-            let Some((x, y)) = ray_plane_to_ui_point(ray, quad) else {
+            let Some(hit) = ray_plane_to_ui_point(ray, quad).filter(|hit| hit.front_facing) else {
                 return false;
             };
-            self.panel.tree.dispatch_click(self.panel.root, x, y);
+            let id = PointerId::Ray(0);
+            let button = PointerButton::Primary;
+            self.panel.tree.dispatch_input(
+                self.panel.root,
+                InputEvent::PointerDown {
+                    id,
+                    x: hit.x,
+                    y: hit.y,
+                    button,
+                },
+            );
+            self.panel.tree.dispatch_input(
+                self.panel.root,
+                InputEvent::PointerUp {
+                    id,
+                    x: hit.x,
+                    y: hit.y,
+                    button,
+                },
+            );
             let triggered = self
                 .panel
                 .tree
@@ -505,8 +541,23 @@ mod native {
                 pixels_per_unit: PIXELS_PER_UNIT,
                 model_matrix: self.model.to_cols_array_2d(),
             };
-            let overlay = self.overlay.prepare(&self.device, &self.queue, screen);
-            let panel = self.panel.prepare(&self.device, &self.queue, world);
+            let target = PassTargetKey {
+                color_format: self.format,
+                depth_format: None,
+                sample_count: 1,
+            };
+            let overlay = self
+                .overlay
+                .prepare(&mut self.renderer, &self.queue, target, screen);
+            let panel = self.panel.prepare(
+                &mut self.renderer,
+                &self.queue,
+                PassTargetKey {
+                    depth_format: Some(DEPTH),
+                    ..target
+                },
+                world,
+            );
             self.cube.update(
                 &self.queue,
                 0,
@@ -540,15 +591,16 @@ mod native {
                     wgpu::LoadOp::Clear(BACKGROUND),
                 );
                 self.cube.render(&mut pass, 1);
-                self.panel
-                    .renderer
-                    .render(&mut pass, projection.to_cols_array_2d());
+                self.renderer
+                    .render(&self.panel.pass, &mut pass, projection.to_cols_array_2d());
             }
             {
                 let mut pass = render_pass(&mut encoder, output, None, wgpu::LoadOp::Load);
-                self.overlay
-                    .renderer
-                    .render(&mut pass, ortho_projection(width, height));
+                self.renderer.render(
+                    &self.overlay.pass,
+                    &mut pass,
+                    ortho_projection(width, height),
+                );
             }
             self.queue.submit([encoder.finish()]);
             [overlay, panel]

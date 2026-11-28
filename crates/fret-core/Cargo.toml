@@ -18,9 +18,9 @@ parley = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
 slotmap = { workspace = true, features = ["serde"] }
-smallvec = { workspace = true }
+smallvec = { workspace = true, features = ["serde"] }
 smol_str = { workspace = true, features = ["serde"] }
-taffy = { workspace = true }
+taffy = { workspace = true, features = ["content_size"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]

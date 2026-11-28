@@ -1,24 +1,97 @@
-// Sample in-game HUD demonstrating 9-slice atlas, custom WGSL material, and PathId bindings.
-
-style ".hud-root" {
-    padding 16
-    gap 8
+tokens {
+    text "#eff6fc"
+    muted "#9ab0c4"
+    accent "#77f5df"
+    focus "#19594f"
 }
 
-style ".bar-fill" {
-    height 14
-    radius 4
-    material "shaders/health_bar_glow.wgsl"
+style "text" {
+    color $text
+}
+style ".screen" {
+    width "100vw"
+    height "100vh"
+    align-items "center"
+    justify-content "center"
+}
+style ".panel" {
+    width 552
+    padding 28
+    gap 12
+    flex-direction "column"
+}
+style ".eyebrow" {
+    height 20
+    font-size 13
+    color $accent
+}
+style ".title" {
+    height 44
+    font-size 34
+    font-weight 700
+}
+style ".summary" {
+    height 128
+    gap 20
+    align-items "center"
+}
+style ".details" {
+    width 320
+    flex-direction "column"
+    gap 6
+}
+style ".subtle" {
+    height 24
+    font-size 14
+    color $muted
+}
+style ".status" {
+    height 30
+    color $accent
+    font-size 21
+}
+style ".row" {
+    gap 12
+}
+style ".skill" {
+    flex-grow 1
+    width 0
+    height 52
+    padding-top 14
+    border-width 2
+    border-color "#354f66"
+    radius 9
+    bg "#172c3c"
+    color $text
+    font-size 16
+    text-align "center"
+}
+style ".skill:focus-visible" {
+    border-color $accent
+    bg $focus
 }
 
 template "PlayerHud" {
-    box class="hud-root" align="bottom-left" {
-        nine_slice atlas="ui_pack" sprite="panel_frame" padding=12 {
-            text value="{player.name}" class="title"
-            box class="bar-bg" width=240 {
-                box class="bar-fill" width="{player.hp_ratio}"
+    box class="screen" {
+        nine_slice class="panel" texture="{hud.atlas}" uv="{hud.panel_uv}" nine-slice="{hud.panel_insets}" {
+            text class="eyebrow" value="ORBITAL STATION / 07"
+            text id="title" class="title" value="Field operations"
+            box class="summary" {
+                custom id="cooldown" material="hud_glow.wgsl" width=128 height=128
+                box class="details" {
+                    text class="subtle" value="SYSTEM COOLDOWN"
+                    text class="status" value="{hud.status}"
+                }
             }
-            button label="Skill" focus-nav="auto" on-click="cast_skill"
+            box id="upper" class="row" {
+                button id="shield" class="skill" label="Shield" on-click="hud.shield"
+                button id="pulse" class="skill" label="Pulse" on-click="hud.pulse"
+            }
+            box id="lower" class="row" {
+                button id="repair" class="skill" label="Repair" on-click="hud.repair"
+                button id="scan" class="skill" label="Scan" on-click="hud.scan"
+            }
+            text class="subtle" value="D-pad or arrows to move  /  A or Enter to activate"
         }
     }
 }

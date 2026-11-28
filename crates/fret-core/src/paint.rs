@@ -4,6 +4,7 @@ use fret_render::{DrawCmd, DrawList, NineSliceInsets, Rect, UvRect};
 
 use crate::layout::Display;
 use crate::text::{TextLayoutCache, TextStyle};
+use crate::tree::Affine2;
 use crate::{NodeId, NodeKind, NodeStyle, UiTree};
 
 #[derive(Debug)]
@@ -25,7 +26,7 @@ pub(crate) struct PaintScratch {
     root: Option<NodeId>,
     stack: Vec<Visit>,
     order: Vec<PaintStep>,
-    opacity_stack: Vec<f32>,
+    scopes: Vec<(f32, bool, bool)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -52,6 +53,18 @@ impl PaintScratch {
 
         self.stack.clear();
         self.order.clear();
+        for layer in tree
+            .layers()
+            .paint_order()
+            .rev()
+            .filter(|layer| layer.root != root)
+        {
+            self.stack.push(Visit::Node {
+                id: layer.root,
+                z: 0,
+                sibling: 0,
+            });
+        }
         self.stack.push(Visit::Node {
             id: root,
             z: 0,
@@ -89,6 +102,9 @@ impl PaintScratch {
             let mut previous_z = i32::MAX;
             let mut sorted = true;
             for (sibling, &id) in children.iter().enumerate().rev() {
+                if tree.layers().is_layer_root(id) {
+                    continue;
+                }
                 let z = tree.styles[id].z_index;
                 sorted &= z <= previous_z;
                 previous_z = z;
@@ -118,6 +134,7 @@ pub fn extract_draw_list(
 ) {
     out.clear();
     if tree.kind(root).is_none() {
+        tree.observe_frame(out);
         return;
     }
 
@@ -126,12 +143,9 @@ pub fn extract_draw_list(
         .lock()
         .expect("paint scratch lock poisoned");
     scratch.build_order(tree, root);
-    let PaintScratch {
-        order,
-        opacity_stack,
-        ..
-    } = &mut *scratch;
-    opacity_stack.clear();
+    let PaintScratch { order, scopes, .. } = &mut *scratch;
+    scopes.clear();
+    let transformed = tree.has_visual_transforms();
     let default_text = TextStyle::default();
     let mut parent_opacity = 1.0;
     let mut index = 0;
@@ -139,9 +153,16 @@ pub fn extract_draw_list(
         index += 1;
         match step {
             PaintStep::PopScope { clip } => {
-                parent_opacity = opacity_stack.pop().expect("balanced paint scope");
+                let (opacity, local, scroll) = scopes.pop().expect("balanced paint scope");
+                parent_opacity = opacity;
+                if scroll {
+                    out.push(DrawCmd::PopTransform);
+                }
                 if clip {
                     out.push(DrawCmd::PopClip);
+                }
+                if local {
+                    out.push(DrawCmd::PopTransform);
                 }
             }
             PaintStep::Node {
@@ -157,6 +178,10 @@ pub fn extract_draw_list(
                     index = after_subtree;
                     continue;
                 }
+                let local = transformed.then(|| tree.transform(id)).flatten();
+                if let Some(local) = local {
+                    out.push(DrawCmd::PushTransform(local.affine(bounds).matrix()));
+                }
                 if drawable {
                     paint_node(
                         tree,
@@ -169,15 +194,30 @@ pub fn extract_draw_list(
                     );
                 }
                 if index < after_subtree {
-                    opacity_stack.push(parent_opacity);
+                    if clip {
+                        out.push(DrawCmd::PushClip(bounds));
+                    }
+                    let offset = if transformed {
+                        tree.scroll_offset(id)
+                    } else {
+                        [0.0; 2]
+                    };
+                    let scroll = offset != [0.0; 2];
+                    if scroll {
+                        out.push(DrawCmd::PushTransform(
+                            Affine2::translation(offset.map(|v| -v)).matrix(),
+                        ));
+                    }
+                    scopes.push((parent_opacity, local.is_some(), scroll));
                     parent_opacity = opacity;
-                }
-                if clip {
-                    out.push(DrawCmd::PushClip(bounds));
+                } else if local.is_some() {
+                    out.push(DrawCmd::PopTransform);
                 }
             }
         }
     }
+    drop(scratch);
+    tree.observe_frame(out);
 }
 
 #[inline]
@@ -193,14 +233,16 @@ fn paint_node(
     let border_width = style
         .paint_border
         .unwrap_or(NineSliceInsets::all(style.border_width));
-    if style.background.a > 0.0 || style.border_color.a > 0.0 || style.shadow_blur != 0.0 {
+    let shadow = style.shadow_blur.is_finite() && style.shadow_blur != 0.0;
+    if style.background.a > 0.0 || style.border_color.a > 0.0 || shadow {
         out.push(DrawCmd::SdfQuad {
             bounds,
             fill: style.background.modulate_alpha(opacity),
             border_color: style.border_color.modulate_alpha(opacity),
             border_width,
             corners: style.corners,
-            shadow_blur: style.shadow_blur,
+            shadow_blur: if shadow { style.shadow_blur } else { 0.0 },
+            opacity,
         });
     }
     match &tree.kinds[id] {
@@ -235,7 +277,7 @@ fn paint_node(
             nine_slice: *nine_slice,
         }),
         NodeKind::Viewport { texture, .. } => out.push(DrawCmd::ExternalTexture {
-            bounds,
+            bounds: tree.viewport_content_rect(id),
             texture: *texture,
             uv: UvRect::FULL,
             tint: style.tint.modulate_alpha(opacity),
@@ -247,6 +289,8 @@ fn paint_node(
                 material: *material,
                 uniform_bytes: parameters.map_or([0; 64], |p| p.bytes),
                 uniform_len: parameters.map_or(0, |p| p.len),
+                opacity,
+                vertex_count: 4,
             });
         }
     }

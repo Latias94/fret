@@ -8,7 +8,8 @@ use smol_str::{SmolStr, format_smolstr};
 use std::{marker::PhantomData, sync::Arc};
 use thiserror::Error;
 const LOCALE_REV_NAME: &str = "$locale.rev";
-const INPUT_DEVICE_PATH: &str = "ui.input.device";
+pub(crate) const INPUT_DEVICE_PATH: &str = "ui.input.device";
+pub(crate) const REDUCED_MOTION_PATH: &str = "$env.reduced-motion";
 pub(crate) fn value_at(values: &[UiValue], path: PathId) -> &UiValue {
     values.get(path.0 as usize).unwrap_or(&UiValue::Null)
 }

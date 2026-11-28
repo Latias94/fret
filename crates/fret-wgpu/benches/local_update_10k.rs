@@ -20,7 +20,7 @@ mod native {
     use fret_render::{Color, DrawList, UiSurface};
     use fret_wgpu::atlas::FontSource;
     use fret_wgpu::renderer::InstanceUpload;
-    use fret_wgpu::{FrameStats, WgpuUiRenderer, ortho_projection};
+    use fret_wgpu::{FrameStats, PassTargetKey, WgpuUiRenderer, ortho_projection};
 
     const SIDE: u32 = 100;
     const TILE_SIZE: u32 = 20;
@@ -131,7 +131,13 @@ mod native {
             view_formats: &[],
         });
         let target = target.create_view(&Default::default());
-        let mut renderer = WgpuUiRenderer::new(&device, format);
+        let mut renderer = WgpuUiRenderer::new(&device);
+        let mut ui_pass = renderer.create_pass_state();
+        let target_key = PassTargetKey {
+            color_format: format,
+            depth_format: None,
+            sample_count: 1,
+        };
         let mut belt = wgpu::util::StagingBelt::new(device.clone(), 2 * 1024 * 1024);
         let logical = EXTENT as f32;
         let surface = UiSurface::Offscreen {
@@ -231,8 +237,9 @@ mod native {
                 tree.clear_dirty();
                 stats = renderer
                     .prepare_with_staging(
-                        &queue,
+                        &mut ui_pass,
                         &list,
+                        target_key,
                         surface,
                         |id| {
                             text_cache.font(id).map(|font| FontSource {
@@ -244,6 +251,7 @@ mod native {
                             })
                         },
                         InstanceUpload {
+                            queue: &queue,
                             encoder: &mut encoder,
                             belt: &mut belt,
                         },
@@ -262,7 +270,7 @@ mod native {
                     color_attachments: &[Some(color_attachment(wgpu::LoadOp::Load))],
                     ..Default::default()
                 });
-                renderer.render(&mut pass, ortho_projection(logical, logical));
+                renderer.render(&ui_pass, &mut pass, ortho_projection(logical, logical));
             }
             let submission = queue.submit([encoder.finish()]);
             belt.recall();

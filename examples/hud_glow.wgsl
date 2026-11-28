@@ -1,0 +1,33 @@
+// Fret supplies QUAD_SHADER_PRELUDE and the draw instance for this material.
+const HOT_GLOW: vec3<f32> = vec3<f32>(0.08, 0.90, 0.62);
+const TAU: f32 = 6.2831853;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
+    return quad_vertex(vertex, instance, 0.0);
+}
+
+@fragment
+fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
+    let item = instances[input.instance];
+    let point = input.unit * 2.0 - 1.0;
+    let radius = length(point);
+    let aa = max(fwidth(radius), 0.002);
+    if outside_clip(input, item.clip_rect) { discard; }
+
+    let ready = clamp(item.params[0].x, 0.0, 1.0);
+    let angle = fract(atan2(point.x, -point.y + 0.00001) / TAU + 1.0);
+    let charged = 1.0 - smoothstep(ready - 0.008, ready, angle);
+    let distance = abs(radius - 0.67);
+    let ring = 1.0 - smoothstep(0.065 - aa, 0.065 + aa, distance);
+    let bloom = exp(-11.0 * distance) * charged * 0.50;
+    let dial = 1.0 - smoothstep(0.56, 0.56 + aa, radius);
+    let tick = pow(max(cos(angle * TAU * 12.0), 0.0), 20.0)
+        * (1.0 - smoothstep(0.02, 0.04, abs(radius - 0.82)));
+
+    let color = mix(vec3<f32>(0.13, 0.22, 0.30), HOT_GLOW, charged);
+    let base = premultiply(vec4<f32>(vec3<f32>(0.02, 0.07, 0.10), dial * 0.95));
+    let glow = premultiply(vec4<f32>(HOT_GLOW, bloom));
+    let face = premultiply(vec4<f32>(color, max(ring, tick * 0.40)));
+    return (face + (glow + base * (1.0 - glow.a)) * (1.0 - face.a)) * item.params[4].y;
+}

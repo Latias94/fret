@@ -1,0 +1,13 @@
+{
+  "frames": {
+    "panel_frame": {
+      "frame": { "x": 4, "y": 4, "w": 48, "h": 48 },
+      "rotated": false,
+      "trimmed": false,
+      "page": 0,
+      "pageSize": { "w": 64, "h": 64 },
+      "nineSlice": { "left": 18, "top": 18, "right": 18, "bottom": 18 }
+    }
+  },
+  "meta": { "app": "tex-packer", "schema_version": "1" }
+}

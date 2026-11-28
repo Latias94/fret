@@ -150,6 +150,24 @@ impl UvRect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct TextureId(pub u32);
 
+/// RGB transfer of the values returned by sampling an external texture view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorTransfer {
+    /// Linear samples, including samples decoded by an sRGB texture view.
+    #[default]
+    Linear,
+    /// sRGB-encoded samples from a view that does not perform hardware decoding.
+    Srgb,
+}
+
+/// Whether the sampled RGB is associated with its alpha channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlphaMode {
+    #[default]
+    Straight,
+    Premultiplied,
+}
+
 /// Opaque caller-managed custom WGSL UI material handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct MaterialId(pub u32);
@@ -159,6 +177,7 @@ pub struct MaterialId(pub u32);
 pub struct GlyphKey {
     pub font_id: u32,
     pub glyph_id: u16,
+    /// Physical font size in sixteenths of a pixel, before local transforms.
     pub size_px_q4: u16,
 }
 

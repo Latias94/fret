@@ -3,14 +3,15 @@
 Enforced by `tools/check_boundaries.py` (`ADR-0004`).
 
 ## Bind Group ABI
-- `@group(0)`: Uniform globals (`view_proj: mat4x4<f32>`, `viewport_size: vec2<f32>`, `premultiplied_alpha`, `GammaParams`).
-- `@group(1)`: Single grow-only `STORAGE | COPY_DST` instance buffer (procedural `TriangleStrip` `0..4`, zero vertex buffers).
-- `@group(2)`: Texture + sampler (atlas page or zero-copy external `wgpu::TextureView`).
+- `@group(0)`: Projection, local transform, viewport size, scale factor, glyph gamma and contrast, target encoding (`0` linear, `1` hardware sRGB), and HDR white scale.
+- `@group(1)`: Per-surface grow-only `STORAGE | COPY_DST` instance buffer. Built-in shaders use a procedural `TriangleStrip` with four vertices and zero vertex buffers.
+- `@group(2)`: Built-in texture and sampler or an optional caller-supplied material bind group.
 
-## Planned Built-In Files (`P1-U4`)
+## Built-In Shaders
+
 1. `sdf_quad.wgsl` — analytical rounded rect, border, `SIMPLE_PRIMITIVE_FLAG` fast path, `erf7` single-pass shadow, shader `clip_rect`.
 2. `sprite.wgsl` — atlas sprite with fragment-shader 9-slice UV remapping (1 instance instead of 9 quads) and shader `clip_rect`.
-3. `glyph.wgsl` — `R8Unorm` gamma/contrast mask + `Rgba8Unorm` color emoji + shader `clip_rect`.
-4. `external_texture.wgsl` — zero-copy `wgpu::TextureView` viewport / offscreen vector layer quad.
+3. `glyph.wgsl` — `R8Unorm` gamma/contrast mask, `Rgba8UnormSrgb` color emoji, and shader `clip_rect`.
+4. `external_texture.wgsl` — zero-copy viewport or offscreen layer with per-texture sampling and alpha mode.
 
-Custom game UI shaders belong strictly to caller-registered `MaterialId` pipelines.
+Custom materials can use `QUAD_SHADER_PRELUDE`. The first four `params` vectors hold the 64-byte payload. `params[4].x` is its length and `params[4].y` is the effective subtree opacity. Use `outside_clip` with `shader_clipped` and apply `target_color` to linear premultiplied output when the material uses the target's HDR white scale. Pipelines define their own blend state and can pull arbitrary vertex counts from group 2.

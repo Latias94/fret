@@ -299,3 +299,108 @@ fn overflow_modes_update_cached_paint_clips_and_hit_testing() {
     ));
     assert_eq!(tree.hit_test(root, 24.0, 5.0), Some(child));
 }
+
+#[test]
+fn transformed_clips_layers_and_opacity_share_the_paint_order() {
+    use fret_core::Transform2d;
+    use fret_core::behaviors::{Layer, LayerKind};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            opacity: 0.5,
+            ..Default::default()
+        },
+    );
+    let panel = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            clip_children: true,
+            shadow_blur: 2.0,
+            ..Default::default()
+        },
+    );
+    let effect = tree.spawn(
+        NodeKind::Custom {
+            material: MaterialId(9),
+        },
+        NodeStyle {
+            opacity: 0.5,
+            ..Default::default()
+        },
+    );
+    let bad_shadow = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            shadow_blur: f32::INFINITY,
+            pointer_events: fret_core::PointerEvents::None,
+            ..Default::default()
+        },
+    );
+    let overlay = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            background: Color::WHITE,
+            ..Default::default()
+        },
+    );
+    for child in [panel, bad_shadow, overlay] {
+        tree.append_child(root, child).unwrap();
+    }
+    tree.append_child(panel, effect).unwrap();
+    for id in [root, bad_shadow, overlay] {
+        tree.set_bounds(id, Rect::new(0.0, 0.0, 200.0, 100.0));
+    }
+    tree.set_bounds(panel, Rect::new(0.0, 0.0, 20.0, 20.0));
+    tree.set_bounds(effect, Rect::new(10.0, 0.0, 20.0, 20.0));
+    tree.set_transform(
+        panel,
+        Transform2d {
+            translate: [100.0, 0.0],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tree.open_layer(Layer {
+        root: overlay,
+        kind: LayerKind::Persistent,
+        light_dismiss: false,
+        block_shortcuts: false,
+    })
+    .unwrap();
+    let mut cache = TextLayoutCache::new();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    assert!(list.is_balanced());
+    assert!(matches!(
+        list.commands.as_slice(),
+        [
+            DrawCmd::PushTransform(_),
+            DrawCmd::SdfQuad {
+                shadow_blur: 2.0,
+                opacity: 0.5,
+                ..
+            },
+            DrawCmd::PushClip(_),
+            DrawCmd::CustomMaterial {
+                vertex_count: 4,
+                opacity: 0.25,
+                ..
+            },
+            DrawCmd::PopClip,
+            DrawCmd::PopTransform,
+            DrawCmd::SdfQuad {
+                fill: Color::WHITE,
+                opacity: 1.0,
+                ..
+            },
+        ]
+    ));
+    assert_eq!(tree.hit_test(root, 115.0, 5.0), Some(overlay));
+    assert!(tree.close_layer(overlay));
+    assert_eq!(tree.hit_test(root, 115.0, 5.0), Some(effect));
+    assert_ne!(tree.hit_test(root, 125.0, 5.0), Some(effect));
+    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    assert_eq!(list.commands.len(), 6);
+}

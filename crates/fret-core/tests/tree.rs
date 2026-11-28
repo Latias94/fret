@@ -2,10 +2,18 @@ use std::sync::Arc;
 
 use fret_core::layout::{Display, EdgeInsets, Length, fr, length};
 use fret_core::{
-    ActionId, ChangeSource, DirtyFlags, NodeKind, NodeStyle, PointerEvents, PseudoState, UiAction,
-    UiTree, UiValue,
+    ActionId, ChangeSource, DirtyFlags, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton,
+    PointerEvents, PointerId, PseudoState, UiAction, UiTree, UiValue,
 };
 use fret_render::{Color, Rect};
+
+fn click(tree: &mut UiTree, root: NodeId, x: f32, y: f32) -> Option<NodeId> {
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    tree.dispatch_input(root, InputEvent::PointerDown { id, x, y, button });
+    tree.dispatch_input(root, InputEvent::PointerUp { id, x, y, button })
+        .target
+}
 
 #[test]
 fn pointer_events_respect_unclipped_overflow_and_structure_dirties_a11y() {
@@ -85,7 +93,7 @@ fn hit_test_and_action_dispatch_work_without_closures() {
     tree.set_bounds(btn, Rect::new(20.0, 20.0, 120.0, 40.0));
     tree.set_click_action(btn, ActionId(7));
 
-    let hit = tree.dispatch_click(root, 40.0, 35.0);
+    let hit = click(&mut tree, root, 40.0, 35.0);
     assert_eq!(hit, Some(btn));
     assert_eq!(tree.focused(), Some(btn));
     let actions: Vec<_> = tree.drain_actions().collect();
@@ -120,7 +128,7 @@ fn disabled_ancestor_blocks_click_and_preserves_existing_focus() {
     }
     tree.set_focus(Some(root));
     tree.set_pseudo_state(branch, PseudoState::DISABLED, true);
-    assert_eq!(tree.dispatch_click(root, 5.0, 5.0), Some(leaf));
+    assert_eq!(click(&mut tree, root, 5.0, 5.0), Some(leaf));
     assert_eq!(tree.focused(), Some(root));
     assert_eq!(tree.drain_actions().next(), None);
 }
@@ -149,12 +157,11 @@ fn clicks_focus_the_nearest_candidate_independently_of_the_bubbled_action() {
         tree.set_bounds(node, Rect::new(0.0, 0.0, 15.0, 15.0));
     }
     tree.set_click_action(root, ActionId(7));
-    assert_eq!(tree.dispatch_click(root, 5.0, 5.0), Some(leaf));
+    assert_eq!(click(&mut tree, root, 5.0, 5.0), Some(leaf));
     assert_eq!(tree.focused(), Some(parent));
-    assert_eq!(
-        tree.drain_pseudo_dirty(|_| true).collect::<Vec<_>>(),
-        [parent]
-    );
+    let changed = tree.drain_pseudo_dirty(|_| true).collect::<Vec<_>>();
+    assert!(changed.contains(&parent) && changed.contains(&leaf));
+    assert!(!tree.pseudo_state(leaf).contains(PseudoState::ACTIVE));
     assert_eq!(
         tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::Trigger {
@@ -166,7 +173,7 @@ fn clicks_focus_the_nearest_candidate_independently_of_the_bubbled_action() {
 
     tree.set_focus(None);
     tree.set_click_action(leaf, ActionId(8));
-    assert_eq!(tree.dispatch_click(root, 5.0, 5.0), Some(leaf));
+    assert_eq!(click(&mut tree, root, 5.0, 5.0), Some(leaf));
     assert_eq!(tree.focused(), Some(parent));
     assert_eq!(
         tree.drain_actions().collect::<Vec<_>>(),

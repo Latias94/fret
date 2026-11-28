@@ -1,0 +1,341 @@
+use fret_core::{
+    ActiveInputDevice, DirtyFlags, InputEvent, NodeKind, PointerButton, PointerId, PseudoState,
+    UiTree,
+    input::{CueTrigger, HapticKind},
+};
+use fret_data::{
+    DataStore, MountId, PathOrigin, UiValue, parse_blueprint,
+    patch::{MountedBlueprint, mount_blueprint, patch_blueprint},
+    store::FlushStats,
+};
+use fret_render::Rect;
+
+fn mount(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBlueprint {
+    mount_blueprint(tree, store, parse_blueprint(source).unwrap(), "Main", None).unwrap()
+}
+
+#[test]
+fn tree_tokens_are_mirrored_before_expansion_and_binding_flush() {
+    let source = r#"
+        computed pad "ui.input.device == 'gamepad'"
+        state saved "{$env.reduced-motion}"
+        template Main {
+            text id=prompt "{ui.input.device}"
+            if "{pad}" { text id=hint "Press A"; }
+            text id=motion "{$env.reduced-motion}"
+        }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let root = tree.spawn(NodeKind::Box, Default::default());
+    let confirm = |device| InputEvent::Confirm { device };
+    tree.dispatch_input(root, confirm(ActiveInputDevice::Gamepad));
+    tree.set_reduced_motion(true);
+    let mut mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        Some(MountId("hud".into())),
+    )
+    .unwrap();
+    let [prompt, hint, motion] = tree.children(mounted.root()).try_into().unwrap();
+    assert_eq!(tree.kind(prompt), Some(&NodeKind::Text("gamepad".into())));
+    assert_eq!(tree.kind(hint), Some(&NodeKind::Text("Press A".into())));
+    assert_eq!(tree.kind(motion), Some(&NodeKind::Text("true".into())));
+    assert_eq!(
+        store.get(store.find_path("hud.saved").unwrap()),
+        Some(&UiValue::Bool(true))
+    );
+    for path in ["ui.input.device", "$env.reduced-motion"] {
+        assert_eq!(
+            store.origin(store.find_path(path).unwrap()),
+            Some(PathOrigin::Token)
+        );
+    }
+
+    tree.dispatch_input(root, confirm(ActiveInputDevice::Keyboard));
+    tree.set_reduced_motion(false);
+    let rejected = source.replace("{pad}", "{ui.input.device}");
+    assert!(
+        patch_blueprint(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            parse_blueprint(&rejected).unwrap()
+        )
+        .is_err()
+    );
+    let device = store.find_path("ui.input.device").unwrap();
+    assert_eq!(store.get(device).and_then(UiValue::as_str), Some("gamepad"));
+    assert_eq!(tree.children(mounted.root()), &[prompt, hint, motion]);
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(source).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.children(mounted.root()), &[prompt, motion]);
+    assert_eq!(tree.kind(prompt), Some(&NodeKind::Text("keyboard".into())));
+    assert_eq!(tree.kind(motion), Some(&NodeKind::Text("false".into())));
+    assert_eq!(
+        store.get(store.find_path("hud.saved").unwrap()),
+        Some(&UiValue::Bool(true))
+    );
+
+    tree.dispatch_input(root, confirm(ActiveInputDevice::Gamepad));
+    assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
+    assert_eq!(
+        mounted.active_prop(prompt, "value"),
+        Some(UiValue::Str("gamepad".into()))
+    );
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(mounted.root()).len(), 3);
+    assert_eq!(
+        mounted.flush(&mut tree, &mut store).unwrap(),
+        FlushStats::default()
+    );
+}
+
+#[test]
+fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
+    let source = r#"
+        style button {
+            cue-hover "audio/hover.ogg"
+            cue-focus "audio/focus.ogg" haptic=medium
+            cue-click "audio/style.ogg"
+            cue-disabled "audio/disabled.ogg" haptic=heavy
+        }
+        template Main {
+            button id=target label="Target" cue-click="@kit/audio/click.ogg" haptic=light
+        }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let root = mounted.root();
+    let target = tree.children(root)[0];
+    tree.set_bounds(target, Rect::new(0.0, 0.0, 30.0, 30.0));
+    tree.dispatch_input(
+        root,
+        InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            x: 4.0,
+            y: 4.0,
+            delta: [8.0, 0.0],
+        },
+    );
+    tree.set_focus(Some(target));
+    let confirm = InputEvent::Confirm {
+        device: ActiveInputDevice::Gamepad,
+    };
+    tree.dispatch_input(root, confirm.clone());
+    tree.set_pseudo_state(target, PseudoState::DISABLED, true);
+    tree.dispatch_input(
+        root,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            x: 4.0,
+            y: 4.0,
+            button: PointerButton::Primary,
+        },
+    );
+    let cues = tree.drain_cues();
+    let contents: Vec<_> = cues
+        .iter()
+        .map(|cue| (cue.source, cue.trigger, cue.cue.0.as_str(), cue.haptic))
+        .collect();
+    assert_eq!(
+        contents,
+        [
+            (
+                target,
+                CueTrigger::Hover,
+                "audio/hover.ogg",
+                HapticKind::None
+            ),
+            (
+                target,
+                CueTrigger::Focus,
+                "audio/focus.ogg",
+                HapticKind::Medium
+            ),
+            (
+                target,
+                CueTrigger::Click,
+                "@kit/audio/click.ogg",
+                HapticKind::Light
+            ),
+            (
+                target,
+                CueTrigger::Disabled,
+                "audio/disabled.ogg",
+                HapticKind::Heavy
+            ),
+        ]
+    );
+    assert!(store.drain_actions(&mut tree).is_empty());
+
+    tree.set_pseudo_state(target, PseudoState::DISABLED, false);
+    let clear = source.replace(
+        r#"cue-click="@kit/audio/click.ogg" haptic=light"#,
+        "cue-click=#null",
+    );
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(&clear).unwrap(),
+    )
+    .unwrap();
+    tree.set_focus(Some(target));
+    tree.drain_cues();
+    tree.dispatch_input(root, confirm);
+    assert!(tree.drain_cues().is_empty());
+}
+
+#[test]
+fn transitions_retarget_both_axes_and_honor_reduced_motion() {
+    let source = r#"
+        style box {
+            transition translate-x (ms)200 linear
+            transition translate-y "0.2s" linear
+            transition opacity duration="200ms" curve=linear
+        }
+        style "box:hover" { translate-x 20; translate-y 40; opacity 0; }
+        template Main { box id=target; }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let target = tree.children(mounted.root())[0];
+    tree.set_pseudo_state(target, PseudoState::HOVERED, true);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.transform(target).is_none());
+    tree.clear_dirty();
+    assert!(tree.tick_animations(0.1));
+    assert_eq!(tree.transform(target).unwrap().translate, [10.0, 20.0]);
+    assert_eq!(tree.style(target).unwrap().opacity, 0.5);
+    assert_eq!(
+        tree.dirty_flags(target),
+        DirtyFlags::PAINT | DirtyFlags::HIT
+    );
+
+    tree.set_reduced_motion(true);
+    assert_eq!(tree.transform(target).unwrap().translate, [20.0, 40.0]);
+    assert_eq!(tree.style(target).unwrap().opacity, 0.0);
+    tree.set_pseudo_state(target, PseudoState::HOVERED, false);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.transform(target).is_none());
+    assert!(tree.tick_animations(0.05));
+    assert_eq!(tree.style(target).unwrap().opacity, 0.5);
+    tree.tick_animations(0.05);
+    assert_eq!(tree.style(target).unwrap().opacity, 1.0);
+}
+
+#[test]
+fn keyframes_stay_at_their_playhead_through_reload_and_can_be_removed() {
+    let source = r#"
+        style ".pulse" { animation pulse "1s" linear loop=#true; transition opacity "200ms" linear; }
+        style ".essential" { animation pulse "1s" linear loop=#true essential=#true; }
+        keyframes pulse { at 1.0 { opacity 1; translate-x "20px"; }; at 0.0 { opacity 0; translate-x 0; }; }
+        template Main { box id=regular class=pulse opacity="{underlying}"; box id=essential class=essential; }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let base = store.key::<f64>("underlying");
+    store.set_typed(base, 0.75);
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let [regular, essential] = tree.children(mounted.root()).try_into().unwrap();
+    tree.tick_animations(0.25);
+    assert_eq!(tree.style(regular).unwrap().opacity, 0.25);
+    assert_eq!(tree.transform(regular).unwrap().translate[0], 5.0);
+    store.set_typed(base, 0.625);
+    assert_eq!(store.flush(&mut tree).bindings_patched, 0);
+    assert_eq!(
+        mounted.active_prop(regular, "opacity"),
+        Some(UiValue::F64(0.625))
+    );
+    assert_eq!(tree.style(regular).unwrap().opacity, 0.25);
+    let modified = source.replace("class=pulse", "class=pulse width=120");
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(&modified).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.style(regular).unwrap().opacity, 0.25);
+    tree.tick_animations(0.25);
+    assert_eq!(tree.style(regular).unwrap().opacity, 0.5);
+
+    tree.set_reduced_motion(true);
+    assert_eq!(tree.style(regular).unwrap().opacity, 0.0);
+    assert!(tree.transform(regular).is_none());
+    tree.tick_animations(0.25);
+    assert_eq!(tree.style(regular).unwrap().opacity, 0.0);
+    assert_eq!(tree.style(essential).unwrap().opacity, 0.75);
+
+    let removed = source.replace(
+        "animation pulse \"1s\" linear loop=#true;",
+        "animation #null;",
+    );
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(&removed).unwrap(),
+    )
+    .unwrap();
+    tree.tick_animations(0.101);
+    assert_eq!(tree.style(regular).unwrap().opacity, 0.625);
+    assert!(tree.transform(regular).is_none());
+}
+
+#[test]
+fn invalid_motion_declarations_cannot_partially_patch_a_mount() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount("template Main { box id=stable; }", &mut tree, &mut store);
+    let id = tree.children(mounted.root())[0];
+    mounted.take_delta();
+    for (declaration, message) in [
+        (
+            r#"style box { transition width "180ms" linear; }"#,
+            "unsupported motion property",
+        ),
+        (
+            r#"style box { transition opacity "180ms" steps 0 end; }"#,
+            "invalid motion curve",
+        ),
+        (
+            r#"style box { animation missing (s)1; }"#,
+            "unknown keyframes",
+        ),
+        (
+            r#"keyframes pulse { at 1.1 { opacity 0; }; }"#,
+            "offset in 0..=1",
+        ),
+        (
+            r#"style box { cue-focus "audio/focus.ogg" haptic=strong; }"#,
+            "light, medium, or heavy",
+        ),
+    ] {
+        let source =
+            format!("{declaration}\nstate discarded 1\ntemplate Main {{ box id=replacement; }}");
+        let error = patch_blueprint(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            parse_blueprint(&source).unwrap(),
+        )
+        .unwrap_err();
+        assert!(error.message.contains(message), "{error}");
+        assert!(error.span.len > 0);
+        assert_eq!(tree.children(mounted.root()), &[id]);
+        assert!(store.find_path("discarded").is_none());
+        assert_eq!(mounted.take_delta(), Default::default());
+    }
+    assert!(parse_blueprint("style box { transition opacity 180; }").is_err());
+}

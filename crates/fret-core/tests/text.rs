@@ -347,3 +347,20 @@ fn text_measure_and_paint_resolve_layout_direction_and_inherited_locale() {
         DirtyFlags::LAYOUT | DirtyFlags::PAINT
     );
 }
+
+#[test]
+fn invalid_resolved_font_sizes_share_the_sanitized_glyph_cache_entry() {
+    let (mut cache, node, style) = setup();
+    let style = resolved(&style);
+    let malformed = ResolvedTextStyle {
+        font_size: f32::NAN,
+        ..style
+    };
+    cache.shape_glyph_runs(node, "A", malformed, None, 1.0);
+    let sanitized = ResolvedTextStyle {
+        font_size: 0.0,
+        ..style
+    };
+    assert!(cache.glyphs(node, "A", sanitized, None, 1.0).is_some());
+    assert!(cache.glyphs(node, "A", malformed, None, 1.0).is_some());
+}

@@ -60,7 +60,7 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     if outside_clip(input, item.clip_rect) { discard; }
     let fill = premultiply(item.params[0]);
     if (bitcast<u32>(item.params[4].y) & SIMPLE_PRIMITIVE_FLAG) != 0u {
-        return fill;
+        return target_color(fill);
     }
     let size = item.bounds.zw;
     let p = input.point - item.bounds.xy - size * 0.5;
@@ -87,12 +87,13 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     let blur = item.params[4].x;
     if blur != 0.0 {
         let blurred = blurred_rounded_rect(p, size, radii, abs(blur));
+        let shadow_alpha = 0.5 * item.params[4].z;
         if blur > 0.0 {
-            color.a += (1.0 - color.a) * blurred * 0.5;
+            color.a += (1.0 - color.a) * blurred * shadow_alpha;
         } else {
-            let shadow = (1.0 - blurred) * 0.5 * coverage;
+            let shadow = (1.0 - blurred) * shadow_alpha * coverage;
             color = vec4<f32>(color.rgb * (1.0 - shadow), color.a + (1.0 - color.a) * shadow);
         }
     }
-    return color;
+    return target_color(color);
 }

@@ -1,4 +1,15 @@
-use fret_core::{ActionId, ActionInterner, Ray3, WorldUiQuad, ray_plane_to_ui_point};
+use fret_core::behaviors::{Layer, LayerKind};
+use fret_core::input::{
+    ContextTag, CueId, CueSpec, CueTrigger, CursorIcon, HapticKind, KeyBinding, KeyCode, KeyStroke,
+    Modifiers, PointerCapture,
+};
+use fret_core::{
+    ActionId, ActionInterner, ActiveInputDevice, ChangeSource, CommitPolicy, EditPhase, InputEvent,
+    NavDirection, NodeId, NodeKind, NodeStyle, PathId, PointerButton, PointerEvents, PointerId,
+    PseudoState, Ray3, Transform2d, UiAction, UiTree, WorldUiHit, WorldUiQuad, WriteBinding,
+    ray_plane_to_ui_point,
+};
+use fret_render::{Rect, TextureId};
 
 #[test]
 fn ray_plane_projects_3d_ray_into_ui_pixels() {
@@ -17,7 +28,24 @@ fn ray_plane_projects_3d_ray_into_ui_pixels() {
         },
         quad,
     );
-    assert_eq!(hit, Some((200.0, 100.0)));
+    assert_eq!(
+        hit,
+        Some(WorldUiHit {
+            x: 200.0,
+            y: 100.0,
+            distance: 2.0,
+            front_facing: true
+        })
+    );
+    let back = ray_plane_to_ui_point(
+        Ray3 {
+            origin: [0.0, 0.0, -4.0],
+            dir: [0.0, 0.0, 2.0],
+        },
+        quad,
+    )
+    .unwrap();
+    assert_eq!((back.distance, back.front_facing), (1.0, false));
 
     let miss = ray_plane_to_ui_point(
         Ray3 {
@@ -37,4 +65,468 @@ fn action_names_have_stable_identifiers() {
     assert_eq!(actions.intern("menu.open"), open);
     assert_eq!(actions.resolve(open), Some("menu.open"));
     assert_eq!(actions.resolve(ActionId(u32::MAX)), None);
+}
+
+fn child(tree: &mut UiTree, parent: NodeId, bounds: Rect) -> NodeId {
+    let id = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.set_bounds(id, bounds);
+    tree.append_child(parent, id).unwrap();
+    id
+}
+
+fn down(id: PointerId, x: f32, y: f32) -> InputEvent {
+    InputEvent::PointerDown {
+        id,
+        x,
+        y,
+        button: PointerButton::Primary,
+    }
+}
+
+fn up(id: PointerId, x: f32, y: f32) -> InputEvent {
+    InputEvent::PointerUp {
+        id,
+        x,
+        y,
+        button: PointerButton::Primary,
+    }
+}
+
+#[test]
+fn capture_release_cancel_and_removal_never_leak_a_click() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            pointer_events: PointerEvents::BoxNone,
+            ..Default::default()
+        },
+    );
+    let a = child(&mut tree, root, Rect::new(0.0, 0.0, 20.0, 20.0));
+    let b = child(&mut tree, root, Rect::new(30.0, 0.0, 20.0, 20.0));
+    let mouse = PointerId::Mouse;
+    let touch = PointerId::Touch(7);
+    tree.set_click_action(a, ActionId(1));
+    tree.set_click_action(b, ActionId(2));
+    tree.set_write_bindings(
+        a,
+        &[(
+            "value".into(),
+            WriteBinding {
+                path: PathId(8),
+                commit: CommitPolicy::Change,
+            },
+        )],
+    );
+
+    assert_eq!(
+        tree.dispatch_input(root, down(mouse, 5.0, 5.0)).target,
+        Some(a)
+    );
+    assert_eq!(
+        tree.dispatch_input(root, down(touch, 35.0, 5.0)).target,
+        Some(b)
+    );
+    assert_eq!(tree.pointer_capture(mouse).unwrap().target, a);
+    let released = tree.dispatch_input(root, up(mouse, 500.0, 5.0));
+    assert!(released.consumed);
+    assert_eq!(released.target, Some(a));
+    assert!(tree.pointer_capture(mouse).is_none());
+    assert!(tree.drain_actions().next().is_none());
+    assert!(tree.pseudo_state(b).contains(PseudoState::ACTIVE));
+    tree.dispatch_input(root, InputEvent::PointerCancel { id: touch });
+    assert!(!tree.pseudo_state(b).contains(PseudoState::ACTIVE));
+
+    let capture = PointerCapture {
+        id: mouse,
+        target: a,
+        pointer_lock: true,
+        cancel_on_escape: true,
+    };
+    assert!(tree.capture_pointer(capture));
+    let moved = tree.dispatch_input(
+        root,
+        InputEvent::PointerMove {
+            id: mouse,
+            x: 500.0,
+            y: 5.0,
+            delta: [5.0, 0.0],
+        },
+    );
+    assert_eq!(
+        (moved.target, moved.pointer_lock, moved.cursor),
+        (Some(a), Some(true), CursorIcon::Grabbing)
+    );
+    let cancelled = tree.dispatch_input(root, key(KeyCode::Escape, Modifiers::default()));
+    assert_eq!(
+        (cancelled.consumed, cancelled.pointer_lock),
+        (true, Some(false))
+    );
+    assert!(
+        matches!(tree.drain_actions().next(), Some(UiAction::SetPath { source, phase: EditPhase::Cancel, .. }) if source == a)
+    );
+    assert!(!tree.pseudo_state(a).contains(PseudoState::HOVERED));
+
+    assert!(tree.capture_pointer(capture));
+    assert!(
+        tree.dispatch_input(root, InputEvent::WindowFocus(false))
+            .consumed
+    );
+    assert!(tree.pointer_capture(mouse).is_none());
+    assert!(tree.capture_pointer(capture));
+    tree.remove_subtree(a);
+    assert!(tree.pointer_capture(mouse).is_none());
+    let response = tree.dispatch_input(root, up(mouse, 500.0, 5.0));
+    assert_eq!(response.pointer_lock, Some(false));
+    assert!(response.consumed);
+}
+
+fn key(key: KeyCode, modifiers: Modifiers) -> InputEvent {
+    InputEvent::KeyDown {
+        stroke: KeyStroke { key, modifiers },
+        repeat: false,
+    }
+}
+
+fn character(key: &str) -> KeyStroke {
+    KeyStroke {
+        key: KeyCode::Character(key.into()),
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    }
+}
+
+#[test]
+fn keymap_uses_scope_priority_chords_and_ime_gate() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let outer = child(&mut tree, root, Rect::new(0.0, 0.0, 30.0, 30.0));
+    let editor = tree.spawn(
+        NodeKind::Text("edit".into()),
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.append_child(outer, editor).unwrap();
+    tree.set_focus(Some(editor));
+    tree.set_text_editing(editor, true);
+    for (id, context) in [(outer, "panel"), (editor, "editor")] {
+        tree.set_key_context(id, Some(ContextTag(context.into())));
+    }
+    for (context, action) in [
+        (None, 1),
+        (Some("editor"), 2),
+        (Some("panel"), 3),
+        (Some("editor"), 4),
+    ] {
+        assert!(tree.keymap_mut().bind(KeyBinding {
+            chord: smallvec::smallvec![character("k"), character("c")],
+            context: context.map(|s| ContextTag(s.into())),
+            action: ActionId(action),
+            layer: 0,
+            allow_in_text_input: false,
+            repeat: false,
+        }));
+    }
+    assert!(tree.keymap_mut().bind(KeyBinding {
+        chord: smallvec::smallvec![KeyStroke {
+            key: KeyCode::Character("x".into()),
+            modifiers: Modifiers::default()
+        }],
+        context: None,
+        action: ActionId(5),
+        layer: 0,
+        allow_in_text_input: false,
+        repeat: false,
+    }));
+    fn chord(tree: &mut UiTree, root: NodeId) {
+        for ch in ["k", "c"] {
+            tree.dispatch_input(
+                root,
+                InputEvent::KeyDown {
+                    stroke: character(ch),
+                    repeat: false,
+                },
+            );
+        }
+    }
+    assert!(
+        tree.dispatch_input(
+            root,
+            InputEvent::ImePreedit {
+                text: "你好".into(),
+                marked_range: Some(0..6)
+            }
+        )
+        .consumed
+    );
+    chord(&mut tree, root);
+    assert!(tree.drain_actions().next().is_none());
+    assert_eq!(tree.ime_preedit(), Some(("你好", 0..6)));
+    tree.dispatch_input(root, InputEvent::TextCommit("你好".into()));
+    tree.dispatch_input(
+        root,
+        key(KeyCode::Character("x".into()), Modifiers::default()),
+    );
+    assert!(tree.drain_actions().next().is_none());
+    chord(&mut tree, root);
+    assert_eq!(
+        tree.drain_actions().collect::<Vec<_>>(),
+        [UiAction::Trigger {
+            source: editor,
+            action: ActionId(4),
+            source_kind: ChangeSource::Keyboard
+        }]
+    );
+}
+
+#[test]
+fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let below = child(&mut tree, root, Rect::new(0.0, 0.0, 20.0, 20.0));
+    tree.set_focus(Some(below));
+    let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_bounds(modal, Rect::new(50.0, 0.0, 50.0, 30.0));
+    let a = child(&mut tree, modal, Rect::new(50.0, 0.0, 20.0, 20.0));
+    let b = child(&mut tree, modal, Rect::new(75.0, 0.0, 20.0, 20.0));
+    tree.open_layer(Layer {
+        root: modal,
+        kind: LayerKind::Modal,
+        light_dismiss: true,
+        block_shortcuts: true,
+    })
+    .unwrap();
+    assert_eq!(tree.focused(), Some(a));
+    tree.set_focus(Some(below));
+    assert_eq!(tree.focused(), Some(a));
+    tree.dispatch_input(
+        root,
+        InputEvent::Navigate {
+            direction: NavDirection::Right,
+            device: ActiveInputDevice::Gamepad,
+        },
+    );
+    assert_eq!(tree.focused(), Some(b));
+    assert!(tree.focus_visible());
+    tree.keymap_mut().bind(KeyBinding {
+        chord: smallvec::smallvec![character("k")],
+        context: None,
+        action: ActionId(6),
+        layer: 0,
+        allow_in_text_input: true,
+        repeat: false,
+    });
+    tree.dispatch_input(
+        root,
+        InputEvent::KeyDown {
+            stroke: character("k"),
+            repeat: false,
+        },
+    );
+    assert!(tree.drain_actions().next().is_none());
+    tree.dispatch_input(
+        root,
+        InputEvent::Navigate {
+            direction: NavDirection::Right,
+            device: ActiveInputDevice::Gamepad,
+        },
+    );
+    tree.dispatch_input(root, key(KeyCode::Modifier, Modifiers::default()));
+    for (x, dx) in [(80.0, 2.0), (82.0, 2.0)] {
+        tree.dispatch_input(
+            root,
+            InputEvent::PointerMove {
+                id: PointerId::Mouse,
+                x,
+                y: 5.0,
+                delta: [dx, 0.0],
+            },
+        );
+    }
+    assert_eq!(tree.active_input_device(), ActiveInputDevice::Gamepad);
+    assert!(!tree.pseudo_state(b).contains(PseudoState::HOVERED));
+    tree.dispatch_input(
+        root,
+        InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            x: 83.0,
+            y: 5.0,
+            delta: [1.0, 0.0],
+        },
+    );
+    assert_eq!(tree.active_input_device(), ActiveInputDevice::Mouse);
+    assert!(tree.pseudo_state(b).contains(PseudoState::HOVERED));
+    let dismissed = tree.dispatch_input(root, down(PointerId::Mouse, 5.0, 5.0));
+    assert!(dismissed.consumed && dismissed.target.is_none());
+    assert_eq!(tree.focused(), Some(below));
+    let release = tree.dispatch_input(root, up(PointerId::Mouse, 5.0, 5.0));
+    assert!(release.consumed && release.target.is_none());
+    assert!(tree.drain_actions().next().is_none());
+}
+
+#[test]
+fn transformed_viewport_hit_uses_fitted_content_and_cues_are_separate() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            pointer_events: PointerEvents::BoxNone,
+            ..Default::default()
+        },
+    );
+    let viewport = tree.spawn(
+        NodeKind::Viewport {
+            texture: TextureId(0),
+            interactive: true,
+        },
+        NodeStyle::default(),
+    );
+    tree.append_child(root, viewport).unwrap();
+    tree.set_bounds(viewport, Rect::new(0.0, 0.0, 100.0, 100.0));
+    tree.set_viewport_content_size(viewport, Some([16.0, 8.0]));
+    tree.clear_dirty();
+    tree.set_transform(
+        viewport,
+        Transform2d {
+            translate: [100.0, 50.0],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !tree
+            .dirty_flags(viewport)
+            .intersects(fret_core::DirtyFlags::LAYOUT)
+    );
+    assert_eq!(tree.hit_test(root, 10.0, 10.0), None);
+    assert_eq!(
+        tree.dispatch_input(root, down(PointerId::Mouse, 110.0, 60.0))
+            .viewport_hit,
+        None
+    );
+    assert_eq!(
+        tree.dispatch_input(root, down(PointerId::Mouse, 110.0, 95.0))
+            .viewport_hit,
+        Some((viewport, [10.0, 20.0]))
+    );
+    assert_eq!(tree.focused(), Some(viewport));
+
+    let button = child(&mut tree, root, Rect::new(0.0, 0.0, 20.0, 20.0));
+    for trigger in [
+        CueTrigger::Hover,
+        CueTrigger::Focus,
+        CueTrigger::Click,
+        CueTrigger::Disabled,
+    ] {
+        tree.set_cue(
+            button,
+            trigger,
+            Some(CueSpec {
+                cue: CueId("hud.feedback".into()),
+                haptic: HapticKind::Light,
+            }),
+        );
+    }
+    tree.dispatch_input(
+        root,
+        InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            x: 5.0,
+            y: 5.0,
+            delta: [1.0, 0.0],
+        },
+    );
+    tree.dispatch_input(root, down(PointerId::Mouse, 5.0, 5.0));
+    tree.dispatch_input(root, up(PointerId::Mouse, 5.0, 5.0));
+    tree.set_pseudo_state(button, PseudoState::DISABLED, true);
+    tree.dispatch_input(root, down(PointerId::Mouse, 5.0, 5.0));
+    assert!(tree.drain_actions().next().is_none());
+    let cues = tree.drain_cues();
+    assert_eq!(
+        cues.iter().map(|cue| cue.trigger).collect::<Vec<_>>(),
+        [
+            CueTrigger::Hover,
+            CueTrigger::Focus,
+            CueTrigger::Click,
+            CueTrigger::Disabled
+        ]
+    );
+    assert_eq!(cues[2].screen_pos, [5.0, 5.0]);
+}
+
+#[test]
+fn layer_changes_clear_old_hover_chains_and_suppress_closed_capture_releases() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let menu = child(&mut tree, root, Rect::new(0.0, 0.0, 30.0, 30.0));
+    let target = child(&mut tree, menu, Rect::new(0.0, 0.0, 20.0, 20.0));
+    tree.set_click_action(target, ActionId(8));
+    let id = PointerId::Mouse;
+    tree.dispatch_input(
+        root,
+        InputEvent::PointerMove {
+            id,
+            x: 5.0,
+            y: 5.0,
+            delta: [5.0, 0.0],
+        },
+    );
+    assert!(tree.pseudo_state(root).contains(PseudoState::HOVERED));
+    tree.open_layer(Layer {
+        root: menu,
+        kind: LayerKind::Menu,
+        light_dismiss: true,
+        block_shortcuts: false,
+    })
+    .unwrap();
+    assert!(!tree.pseudo_state(root).contains(PseudoState::HOVERED));
+    tree.dispatch_input(root, down(id, 5.0, 5.0));
+    assert_eq!(
+        tree.pointer_capture(id).map(|capture| capture.target),
+        Some(target)
+    );
+    tree.close_layer(menu);
+    let release = tree.dispatch_input(root, up(id, 5.0, 5.0));
+    assert!(release.consumed && release.target.is_none());
+    assert!(tree.pointer_capture(id).is_none());
+    assert!(tree.drain_actions().next().is_none());
+
+    let below = child(&mut tree, root, Rect::new(70.0, 0.0, 20.0, 20.0));
+    tree.dispatch_input(root, down(id, 75.0, 5.0));
+    assert_eq!(
+        tree.pointer_capture(id).map(|capture| capture.target),
+        Some(below)
+    );
+    tree.open_layer(Layer {
+        root: menu,
+        kind: LayerKind::Modal,
+        light_dismiss: false,
+        block_shortcuts: true,
+    })
+    .unwrap();
+    tree.dispatch_input(
+        root,
+        InputEvent::PointerMove {
+            id,
+            x: 75.0,
+            y: 5.0,
+            delta: [0.0; 2],
+        },
+    );
+    assert!(tree.pointer_capture(id).is_none());
+    tree.close_layer(menu);
+    let release = tree.dispatch_input(root, up(id, 105.0, 5.0));
+    assert!(release.consumed && release.target.is_none());
 }

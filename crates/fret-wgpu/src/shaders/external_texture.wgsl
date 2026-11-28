@@ -12,9 +12,5 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     let uv = item.params[1];
     let texel = textureSample(image, image_sampler, mix(uv.xy, uv.zw, input.unit));
     if outside_clip(input, item.clip_rect) { discard; }
-    let tint = item.params[0];
-    if globals.premultiplied_alpha != 0u {
-        return vec4<f32>(texel.rgb * tint.rgb * tint.a, texel.a * tint.a);
-    }
-    return premultiply(texel * tint);
+    return sampled_color(texel, item.params[0], u32(item.params[2].x));
 }

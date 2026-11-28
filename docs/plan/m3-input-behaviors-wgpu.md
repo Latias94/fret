@@ -1,6 +1,6 @@
 # Plan `M3`: Unified Input/Keymaps/Behaviors, `observe` Spine, Multi-Window/MSAA `fret-wgpu` Upgrade & Custom WGSL Materials
 
-- **Status**: `[PENDING]` (starts after `M2-Fix`)
+- **Status**: `[DONE]`
 - **Owning ADRs**: [ADR-0003](../adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
 - **Target Files**:
   - `crates/fret-render/src/{types.rs,draw_list.rs}`

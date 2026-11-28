@@ -1,6 +1,6 @@
 //! Glyph rasterization and page-local dirty uploads for the monochrome and color atlases.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use etagere::{AllocId, Allocation, BucketedAtlasAllocator, Rectangle, Size, point2, size2};
 use fret_render::{GlyphKey, PositionedGlyph, Rect};
@@ -42,9 +42,34 @@ pub(crate) struct Tile {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub(crate) struct GlyphRaster {
+    pub scale: f32,
+    pub zoom: f32,
+    pub offset: [f32; 2],
+}
+
+#[derive(Debug)]
+struct CachedTile {
+    tile: Tile,
+    allocation: AllocId,
+    pin: Arc<()>,
+}
+
+#[derive(Debug)]
 struct Entry {
-    tile: Option<(Tile, AllocId)>,
+    tile: Option<CachedTile>,
     used: u64,
+}
+
+impl Entry {
+    fn touch(&mut self, serial: u64, pins: &mut Vec<Arc<()>>) -> Option<Tile> {
+        let tile = self.tile.as_ref()?;
+        if self.used != serial {
+            self.used = serial;
+            pins.push(Arc::clone(&tile.pin));
+        }
+        Some(tile.tile)
+    }
 }
 
 struct Page {
@@ -76,7 +101,7 @@ impl Page {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: if color {
-                wgpu::TextureFormat::Rgba8Unorm
+                wgpu::TextureFormat::Rgba8UnormSrgb
             } else {
                 wgpu::TextureFormat::R8Unorm
             },
@@ -137,9 +162,9 @@ impl Page {
         ]
     }
 
-    fn flush(&mut self, queue: &wgpu::Queue) {
+    fn flush(&mut self, queue: &wgpu::Queue) -> u64 {
         let Some(dirty) = self.dirty.take() else {
-            return;
+            return 0;
         };
         let stride = self.extent * self.bytes_per_pixel();
         let x = dirty.min.x as u32;
@@ -163,6 +188,7 @@ impl Page {
                 depth_or_array_layers: 1,
             },
         );
+        u64::from(dirty.width() as u32 * dirty.height() as u32 * self.bytes_per_pixel())
     }
 }
 
@@ -208,10 +234,11 @@ impl GlyphAtlas {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.face_keys.clear();
-        for page in &mut self.pages {
-            page.allocator.clear();
-            page.dirty = None;
-        }
+        self.pages.clear();
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
     }
 
     pub fn binding(&self, page: u32) -> &wgpu::BindGroup {
@@ -222,25 +249,39 @@ impl GlyphAtlas {
         &mut self,
         device: &wgpu::Device,
         glyph: PositionedGlyph,
-        scale: f32,
+        raster: GlyphRaster,
         fonts: &impl Fn(u32) -> Option<FontSource<'a>>,
+        pins: &mut Vec<Arc<()>>,
     ) -> Result<Option<Tile>, RenderError> {
-        let (x, sub_x) = subpixel(glyph.x * scale);
-        let (y, sub_y) = subpixel(glyph.y * scale);
+        let mut key = glyph.key;
+        if key.size_px_q4 == 0 {
+            return Ok(None);
+        }
+        let mut scale = raster.scale;
+        if raster.zoom != 1.0 {
+            let base = f32::from(key.size_px_q4);
+            key.size_px_q4 = (base * raster.zoom).round().clamp(1.0, f32::from(u16::MAX)) as u16;
+            scale *= f32::from(key.size_px_q4) / base;
+        }
+        let [dx, dy] = raster.offset;
+        let (x, sub_x) = subpixel(glyph.x * scale + dx);
+        let (y, sub_y) = subpixel(glyph.y * scale + dy);
         let variant = Variant {
-            glyph: glyph.key,
+            glyph: key,
             subpixel: [sub_x, sub_y],
         };
-        let entry = if let Some(entry) = self.entries.get_mut(&variant) {
-            entry.used = self.serial;
-            *entry
+        let tile = if let Some(entry) = self.entries.get_mut(&variant) {
+            entry.touch(self.serial, pins)
         } else {
-            self.rasterize(device, variant, fonts)?
+            let mut entry = self.rasterize(device, variant, fonts)?;
+            let tile = entry.touch(self.serial, pins);
+            self.entries.insert(variant, entry);
+            tile
         };
-        Ok(entry.tile.map(|(mut tile, _)| {
+        Ok(tile.map(|mut tile| {
             let r = &mut tile.bounds;
-            r.x = (x + r.x) / scale;
-            r.y = (y + r.y) / scale;
+            r.x = (x + r.x - dx) / scale;
+            r.y = (y + r.y - dy) / scale;
             r.width /= scale;
             r.height /= scale;
             tile
@@ -289,12 +330,12 @@ impl GlyphAtlas {
         let p = self.scratch.placement;
         let mut entry = Entry {
             tile: None,
-            used: self.serial,
+            used: 0,
         };
         if rendered && p.width > 0 && p.height > 0 {
             let color = self.scratch.content == Content::Color;
             if color {
-                // Atlas filtering and blending both operate on premultiplied linear color.
+                // The sRGB view decodes to premultiplied linear color before filtering.
                 let premultiplied = matches!(self.scratch.source, Source::ColorOutline(_));
                 for rgba in self.scratch.data.as_chunks_mut::<4>().0 {
                     let alpha = f32::from(rgba[3]) / 255.0;
@@ -305,12 +346,8 @@ impl GlyphAtlas {
                         } else {
                             srgb
                         };
-                        let linear = if straight <= 0.04045 {
-                            straight / 12.92
-                        } else {
-                            ((straight + 0.055) / 1.055).powf(2.4)
-                        };
-                        *channel = (255.0 * alpha * linear.min(1.0)).round() as u8;
+                        let linear = fret_render::Color::from_srgb(straight, 0.0, 0.0, 1.0).r;
+                        *channel = (255.0 * encode_srgb(alpha * linear.min(1.0))).round() as u8;
                     }
                 }
             }
@@ -329,17 +366,17 @@ impl GlyphAtlas {
                 p.width as f32,
                 p.height as f32,
             );
-            entry.tile = Some((
-                Tile {
+            entry.tile = Some(CachedTile {
+                tile: Tile {
                     page: page as u32,
                     color,
                     uv,
                     bounds,
                 },
-                allocation.id,
-            ));
+                allocation: allocation.id,
+                pin: Arc::new(()),
+            });
         }
-        self.entries.insert(variant, entry);
         Ok(entry)
     }
 
@@ -378,19 +415,18 @@ impl GlyphAtlas {
             return Ok((index, allocation));
         }
 
-        // Reclaim the least-recently used allocation first. A tile already referenced by
-        // this frame stays pinned until the next prepare.
+        // Prepared surfaces and recorded passes pin their tiles independently.
         loop {
             let oldest = self
                 .entries
                 .iter()
                 .filter_map(|(&variant, entry)| {
-                    let (tile, id) = entry.tile?;
-                    let page = tile.page as usize;
-                    (entry.used != self.serial
-                        && tile.color == color
+                    let tile = entry.tile.as_ref()?;
+                    let page = tile.tile.page as usize;
+                    (Arc::strong_count(&tile.pin) == 1
+                        && tile.tile.color == color
                         && self.pages[page].extent >= required)
-                        .then_some((variant, entry.used, page, id))
+                        .then_some((variant, entry.used, page, tile.allocation))
                 })
                 .min_by_key(|&(_, used, _, _)| used);
             let Some((variant, _, page, id)) = oldest else {
@@ -404,10 +440,16 @@ impl GlyphAtlas {
         }
     }
 
-    pub fn flush(&mut self, queue: &wgpu::Queue) {
-        for page in &mut self.pages {
-            page.flush(queue);
-        }
+    pub fn flush(&mut self, queue: &wgpu::Queue) -> u64 {
+        self.pages.iter_mut().map(|page| page.flush(queue)).sum()
+    }
+}
+
+fn encode_srgb(linear: f32) -> f32 {
+    if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
     }
 }
 
@@ -463,7 +505,11 @@ mod tests {
             atlas.entries.insert(
                 key(index),
                 Entry {
-                    tile: Some((tile, allocation.id)),
+                    tile: Some(CachedTile {
+                        tile,
+                        allocation: allocation.id,
+                        pin: Arc::new(()),
+                    }),
                     used: atlas.serial,
                 },
             );
@@ -473,12 +519,18 @@ mod tests {
             atlas.begin_frame();
             assert_eq!(insert(&mut atlas, index), index as usize);
         }
-        assert_eq!(insert(&mut atlas, PAGES_PER_FORMAT as u16), 0);
-        assert!(!atlas.entries.contains_key(&key(0)));
-        assert!(atlas.entries.contains_key(&key(1)));
-        for entry in atlas.entries.values_mut() {
-            entry.used = atlas.serial;
-        }
+        let first_surface = Arc::clone(&atlas.entries[&key(0)].tile.as_ref().unwrap().pin);
+        assert_eq!(insert(&mut atlas, PAGES_PER_FORMAT as u16), 1);
+        assert!(atlas.entries.contains_key(&key(0)));
+        assert!(!atlas.entries.contains_key(&key(1)));
+        drop(first_surface);
+        assert_eq!(insert(&mut atlas, PAGES_PER_FORMAT as u16 + 1), 0);
+        let pins: Vec<_> = atlas
+            .entries
+            .values()
+            .map(|entry| Arc::clone(&entry.tile.as_ref().unwrap().pin))
+            .collect();
+        assert_eq!(pins.len(), PAGES_PER_FORMAT);
         assert!(matches!(
             atlas.allocate(&device, size, false),
             Err(RenderError::GlyphAtlasFull)

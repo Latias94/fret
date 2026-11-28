@@ -325,6 +325,10 @@ impl TextShaper {
         style: ResolvedTextStyle<'_>,
         scale: f32,
     ) {
+        let style = ResolvedTextStyle {
+            font_size: effective_font_size(style.font_size),
+            ..style
+        };
         let key = TextKey::new(text, style, scale, self.font_db_rev);
         if entry.matches(text, style, key) {
             return;
@@ -486,6 +490,10 @@ impl TextLayoutCache {
         scale: f32,
     ) -> Option<&[PositionedGlyph]> {
         let entry = self.entries.get(&node)?;
+        let style = ResolvedTextStyle {
+            font_size: effective_font_size(style.font_size),
+            ..style
+        };
         let scale = effective_scale(scale);
         if !entry.matches(
             text,

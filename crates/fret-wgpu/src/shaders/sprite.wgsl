@@ -36,5 +36,5 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     let coord = clamp(mix(uv.xy, uv.zw, t), min(uv.xy, uv.zw) + inset, max(uv.xy, uv.zw) - inset);
     let texel = textureSample(atlas, atlas_sampler, coord);
     if outside_clip(input, item.clip_rect) { discard; }
-    return premultiply(texel * item.params[0]);
+    return sampled_color(texel, item.params[0], u32(item.params[3].x));
 }

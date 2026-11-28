@@ -10,11 +10,15 @@ use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 
-use crate::input::{ActionId, ChangeSource, EditPhase, UiAction, ValueEdit, WriteBinding};
+use crate::behaviors::{FocusState, LayerStack, MotionProperty, MotionState};
+use crate::input::{
+    ActionId, ChangeSource, EditPhase, InputState, UiAction, ValueEdit, WriteBinding,
+};
 use crate::layout::{
     AlignItems, AlignSelf, Direction, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack,
     JustifyContent, LayoutDirection, LayoutState, Length, Overflow, Position,
 };
+use crate::observe::{InvalidationCause, Observation, Semantics};
 use crate::{
     paint::PaintScratch,
     text::TextStyle,
@@ -220,7 +224,9 @@ impl NodeStyle {
             ("width", _) => field!(width, value.length()?),
             ("height", _) => field!(height, value.length()?),
             ("gap", _) => field!(gap, value.length()?),
-            ("background", UiValue::Color(color)) => field!(background, *color, DirtyFlags::PAINT),
+            ("background" | "bg", UiValue::Color(color)) => {
+                field!(background, *color, DirtyFlags::PAINT)
+            }
             ("border-color", UiValue::Color(color)) => {
                 field!(border_color, *color, DirtyFlags::PAINT)
             }
@@ -457,7 +463,16 @@ pub struct UiTree {
     pub(crate) root_direction: Direction,
     pub(crate) root_locale: Option<SmolStr>,
     dirty_queue: Vec<NodeId>,
-    focused: Option<NodeId>,
+    pub(crate) focus: FocusState,
+    pub(crate) layers: LayerStack,
+    pub(crate) input: InputState,
+    pub(crate) motion: MotionState,
+    transforms: SecondaryMap<NodeId, Transform2d>,
+    world_inv_affine: SecondaryMap<NodeId, Option<Affine2>>,
+    scroll_offsets: SecondaryMap<NodeId, [f32; 2]>,
+    viewport_contents: SecondaryMap<NodeId, [f32; 2]>,
+    pub(crate) semantics: SecondaryMap<NodeId, Semantics>,
+    pub(crate) observation: Option<Mutex<Observation>>,
     actions: Vec<UiAction>,
 }
 
@@ -474,6 +489,12 @@ impl UiTree {
         self.links.is_empty()
     }
 
+    pub(crate) fn roots(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.links
+            .iter()
+            .filter_map(|(id, link)| link.parent.is_none().then_some(id))
+    }
+
     pub fn spawn(&mut self, kind: NodeKind, style: NodeStyle) -> NodeId {
         let id = self.links.insert(NodeLinks::default());
         if matches!(kind, NodeKind::Text(_)) {
@@ -484,7 +505,9 @@ impl UiTree {
         self.bounds.insert(id, Rect::default());
         self.layout.spawn(id);
         self.dirty.insert(id, (DirtyFlags::empty(), 0));
-        self.mark_dirty(id, DirtyFlags::ALL);
+        self.update_focus_candidate(id);
+        self.track_observation(|stats| stats.spawned += 1);
+        self.invalidate(id, DirtyFlags::ALL, InvalidationCause::Topology);
         id
     }
 
@@ -527,6 +550,7 @@ impl UiTree {
         self.links[parent].children.push(child);
         self.layout.append_child(parent, child);
         self.invalidate_paint_order();
+        self.refresh_affines();
         self.mark_dirty(
             parent,
             DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y,
@@ -540,6 +564,7 @@ impl UiTree {
             return false;
         }
         self.invalidate_paint_order();
+        self.recover_focus(id);
         if let Some(parent) = self.links[id].parent {
             if let Some(p_links) = self.links.get_mut(parent) {
                 p_links.children.retain(|c| *c != id);
@@ -552,6 +577,16 @@ impl UiTree {
 
         let mut stack: SmallVec<[NodeId; 16]> = smallvec::smallvec![id];
         while let Some(curr) = stack.pop() {
+            self.close_layer(curr);
+            self.remove_input_node(curr);
+            self.remove_focus_node(curr);
+            self.motion.remove(curr);
+            self.transforms.remove(curr);
+            self.world_inv_affine.remove(curr);
+            self.scroll_offsets.remove(curr);
+            self.viewport_contents.remove(curr);
+            self.semantics.remove(curr);
+            self.track_observation(|stats| stats.removed += 1);
             if let Some(links) = self.links.remove(curr) {
                 stack.extend(links.children);
             }
@@ -579,10 +614,11 @@ impl UiTree {
             self.finished_editing.remove(&curr);
             self.inherited_locale.remove(&curr);
             self.a11y_dirty.remove(&curr);
-            if self.focused == Some(curr) {
-                self.focused = None;
+            if self.focused() == Some(curr) {
+                self.focus.id = None;
             }
         }
+        self.refresh_affines();
         true
     }
 
@@ -666,6 +702,10 @@ impl UiTree {
             self.editing.insert(id);
         } else if self.editing.remove(&id) {
             self.finished_editing.insert(id);
+            if self.focused() == Some(id) {
+                self.clear_preedit();
+                self.reset_key_chord();
+            }
         }
     }
 
@@ -760,8 +800,9 @@ impl UiTree {
     }
 
     /// Compares the retained style to determine which subsystems need an update.
-    pub fn set_style(&mut self, id: NodeId, style: NodeStyle) -> Result<(), TreeError> {
+    pub fn set_style(&mut self, id: NodeId, mut style: NodeStyle) -> Result<(), TreeError> {
         let old = self.styles.get_mut(id).ok_or(TreeError::MissingNode)?;
+        self.motion.retarget_style(id, old, &mut style);
         if *old == style {
             return Ok(());
         }
@@ -780,6 +821,10 @@ impl UiTree {
             flags |= DirtyFlags::A11Y;
         }
         *old = style;
+        self.update_focus_candidate(id);
+        if self.styles[id].display == Display::None {
+            self.recover_focus(id);
+        }
         if order_changed {
             self.invalidate_paint_order();
         }
@@ -802,6 +847,14 @@ impl UiTree {
             }
             return changed;
         }
+        if let Some(property) = MotionProperty::from_name(prop) {
+            if property.spatial() {
+                return self.apply_spatial_property(id, property, value);
+            }
+            if self.animate_property(id, property, value) {
+                return true;
+            }
+        }
         let style = &mut self.styles[id];
         let previous_order = style.paint_order_key();
         if let Some(flags) = style.update_property(prop, value) {
@@ -811,7 +864,11 @@ impl UiTree {
             if previous_order != style.paint_order_key() {
                 self.invalidate_paint_order();
             }
-            self.mark_dirty(id, flags);
+            self.update_focus_candidate(id);
+            if self.styles[id].display == Display::None {
+                self.recover_focus(id);
+            }
+            self.invalidate(id, flags, InvalidationCause::Property);
             return true;
         }
         if !was_text {
@@ -837,6 +894,7 @@ impl UiTree {
         if self.styles.contains_key(id) {
             self.invalidate_paint_order();
             self.mark_dirty(id, DirtyFlags::ALL);
+            self.include_focus_candidate(id);
             self.styles.get_mut(id)
         } else {
             None
@@ -845,17 +903,19 @@ impl UiTree {
 
     /// Updates the fill color with paint-only invalidation.
     pub fn set_background(&mut self, id: NodeId, background: Color) -> Result<(), TreeError> {
-        let style = self.styles.get_mut(id).ok_or(TreeError::MissingNode)?;
-        if style.background != background {
-            style.background = background;
-            self.mark_dirty(id, DirtyFlags::PAINT);
+        if !self.styles.contains_key(id) {
+            return Err(TreeError::MissingNode);
         }
+        self.apply_property(id, "background", &UiValue::Color(background));
         Ok(())
     }
 
     pub fn set_bounds(&mut self, id: NodeId, rect: Rect) {
-        if let Some(slot) = self.bounds.get_mut(id) {
+        if let Some(slot) = self.bounds.get_mut(id).filter(|slot| **slot != rect) {
             *slot = rect;
+            if self.transforms.contains_key(id) {
+                self.refresh_affines();
+            }
         }
     }
 
@@ -899,7 +959,7 @@ impl UiTree {
         true
     }
 
-    fn event_action(&self, source: NodeId, event: &str) -> Option<ActionId> {
+    pub(crate) fn event_action(&self, source: NodeId, event: &str) -> Option<ActionId> {
         self.event_actions
             .get(source)?
             .iter()
@@ -937,6 +997,19 @@ impl UiTree {
         true
     }
 
+    pub(crate) fn cancel_bound_edits(&mut self, id: NodeId, source_kind: ChangeSource) {
+        if let Some(bindings) = self.write_bindings.get(id) {
+            self.actions
+                .extend(bindings.iter().map(|(_, binding)| UiAction::SetPath {
+                    source: id,
+                    path: binding.path,
+                    value: UiValue::Null,
+                    phase: EditPhase::Cancel,
+                    source_kind,
+                }));
+        }
+    }
+
     pub fn pseudo_state(&self, id: NodeId) -> PseudoState {
         self.pseudo.get(id).copied().unwrap_or_default()
     }
@@ -959,7 +1032,14 @@ impl UiTree {
         }
         self.pseudo_dirty.insert(id);
         let a11y = changed.intersects(PseudoState::DISABLED | PseudoState::FOCUSED);
-        self.mark_dirty(id, if a11y { PAINT_A11Y } else { DirtyFlags::PAINT });
+        self.invalidate(
+            id,
+            if a11y { PAINT_A11Y } else { DirtyFlags::PAINT },
+            InvalidationCause::Interaction,
+        );
+        if changed.contains(PseudoState::DISABLED) && state.contains(PseudoState::DISABLED) {
+            self.recover_focus(id);
+        }
     }
 
     pub fn drain_pseudo_dirty(
@@ -970,6 +1050,10 @@ impl UiTree {
     }
 
     pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) {
+        self.invalidate(id, flags, InvalidationCause::Mutation);
+    }
+
+    pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags, cause: InvalidationCause) {
         if !flags.is_empty()
             && let Some((entry, index)) = self.dirty.get_mut(id)
         {
@@ -982,6 +1066,7 @@ impl UiTree {
                 self.a11y_dirty.insert(id);
             }
             self.layout.invalidate(id, flags);
+            self.observe_invalidation(id, flags, cause);
         }
     }
 
@@ -1012,32 +1097,6 @@ impl UiTree {
         self.a11y_dirty.clear();
     }
 
-    pub fn focused(&self) -> Option<NodeId> {
-        self.focused
-    }
-
-    pub fn set_focus(&mut self, id: Option<NodeId>) {
-        if let Some(node) = id
-            && !self.links.contains_key(node)
-        {
-            return;
-        }
-        if self.focused == id {
-            return;
-        }
-        if let Some(old) = self.focused {
-            self.set_pseudo_state(
-                old,
-                PseudoState::FOCUSED | PseudoState::FOCUS_VISIBLE,
-                false,
-            );
-        }
-        self.focused = id;
-        if let Some(id) = id {
-            self.set_pseudo_state(id, PseudoState::FOCUSED, true);
-        }
-    }
-
     pub fn emit_action(&mut self, action: UiAction) {
         self.actions.push(action);
     }
@@ -1046,73 +1105,271 @@ impl UiTree {
         self.actions.drain(..)
     }
 
-    /// Hit-tests computed bounds (deepest matching child wins).
-    pub fn hit_test(&self, root: NodeId, x: f32, y: f32) -> Option<NodeId> {
-        let style = self.styles.get(root)?;
-        if style.display == Display::None || style.pointer_events == PointerEvents::None {
-            return None;
-        }
-        let bounds = self.bounds.get(root)?;
-        let inside = bounds.width > 0.0 && bounds.height > 0.0 && bounds.contains(x, y);
-        if !inside && style.clips_children() {
-            return None;
-        }
-        let mut top = None;
-        for &child in self.children(root).iter().rev() {
-            let z = self.styles[child].z_index;
-            if top.is_none_or(|(best_z, _)| z > best_z)
-                && let Some(hit) = self.hit_test(child, x, y)
-            {
-                top = Some((z, hit));
-            }
-        }
-        top.map(|(_, hit)| hit)
-            .or_else(|| (inside && style.pointer_events == PointerEvents::Auto).then_some(root))
-    }
-
-    pub fn dispatch_click(&mut self, root: NodeId, x: f32, y: f32) -> Option<NodeId> {
-        let target = self.hit_test(root, x, y)?;
-        let ancestors = successors(Some(target), |&id| self.parent(id));
-        if ancestors
-            .clone()
-            .any(|id| self.pseudo_state(id).contains(PseudoState::DISABLED))
-        {
-            return Some(target);
-        }
-        let mut focus = None;
-        let mut click = None;
-        for source in ancestors {
-            let style = &self.styles[source];
-            if focus.is_none()
-                && (style.focusable || style.tab_index.is_some_and(|index| index >= 0))
-            {
-                focus = Some(source);
-            }
-            click = click.or_else(|| {
-                self.event_action(source, "click")
-                    .map(|action| (source, action))
-            });
-            if source == root || (focus.is_some() && click.is_some()) {
-                break;
-            }
-        }
-        if focus.is_some() {
-            self.set_focus(focus);
-        }
-        if let Some((source, action)) = click {
-            self.emit_action(UiAction::Trigger {
-                source,
-                action,
-                source_kind: ChangeSource::Mouse,
-            });
-        }
-        Some(target)
-    }
-
-    fn invalidate_paint_order(&mut self) {
+    pub(crate) fn invalidate_paint_order(&mut self) {
         self.paint_scratch
             .get_mut()
             .expect("paint scratch lock poisoned")
             .invalidate_order();
+    }
+}
+
+/// A paint-only transform around a normalized origin within the node's layout rectangle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transform2d {
+    pub translate: [f32; 2],
+    pub scale: [f32; 2],
+    /// Clockwise radians in the logical Y-down plane.
+    pub rotation: f32,
+    pub origin: [f32; 2],
+}
+
+impl Default for Transform2d {
+    fn default() -> Self {
+        Self {
+            translate: [0.0; 2],
+            scale: [1.0; 2],
+            rotation: 0.0,
+            origin: [0.5; 2],
+        }
+    }
+}
+
+impl Transform2d {
+    pub(crate) fn affine(self, bounds: Rect) -> Affine2 {
+        let (s, c) = self.rotation.sin_cos();
+        let [sx, sy] = self.scale;
+        let [tx, ty] = self.translate;
+        let pivot = [
+            bounds.x + bounds.width * self.origin[0],
+            bounds.y + bounds.height * self.origin[1],
+        ];
+        let mut affine = Affine2([[c * sx, s * sx], [-s * sy, c * sy], [0.0; 2]]);
+        let [x, y] = affine.point(pivot);
+        affine.0[2] = [pivot[0] - x + tx, pivot[1] - y + ty];
+        affine
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Affine2([[f32; 2]; 3]);
+
+impl Affine2 {
+    pub const IDENTITY: Self = Self([[1.0, 0.0], [0.0, 1.0], [0.0; 2]]);
+
+    pub fn translation(offset: [f32; 2]) -> Self {
+        Self([Self::IDENTITY.0[0], Self::IDENTITY.0[1], offset])
+    }
+
+    pub fn point(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let [[a, b], [c, d], [e, f]] = self.0;
+        [a * x + c * y + e, b * x + d * y + f]
+    }
+
+    pub fn compose(self, rhs: Self) -> Self {
+        let [[a, b], [c, d], _] = self.0;
+        let [x, y, t] = rhs.0;
+        let vector = |[x, y]: [f32; 2]| [a * x + c * y, b * x + d * y];
+        Self([vector(x), vector(y), self.point(t)])
+    }
+
+    pub fn inverse(self) -> Option<Self> {
+        let [[a, b], [c, d], t] = self.0;
+        let det = (a * d - b * c).recip();
+        if !det.is_finite() {
+            return None;
+        }
+        let mut inverse = Self([[d * det, -b * det], [-c * det, a * det], [0.0; 2]]);
+        inverse.0[2] = inverse.point(t.map(|f| -f));
+        inverse
+            .0
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite())
+            .then_some(inverse)
+    }
+
+    pub fn bounds(self, r: Rect) -> Rect {
+        let points = [
+            [r.x, r.y],
+            [r.x + r.width, r.y],
+            [r.x, r.y + r.height],
+            [r.x + r.width, r.y + r.height],
+        ];
+        let points = points.map(|p| self.point(p));
+        let [lo_x, lo_y] = points
+            .into_iter()
+            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1])])
+            .unwrap_or_default();
+        let [hi_x, hi_y] = points
+            .into_iter()
+            .reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])])
+            .unwrap_or_default();
+        Rect::new(lo_x, lo_y, hi_x - lo_x, hi_y - lo_y)
+    }
+
+    pub fn matrix(self) -> [[f32; 4]; 4] {
+        let [[a, b], [c, d], [e, f]] = self.0;
+        [
+            [a, b, 0.0, 0.0],
+            [c, d, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [e, f, 0.0, 1.0],
+        ]
+    }
+}
+
+impl UiTree {
+    pub fn transform(&self, id: NodeId) -> Option<Transform2d> {
+        self.transforms.get(id).copied()
+    }
+
+    pub fn set_transform(
+        &mut self,
+        id: NodeId,
+        mut transform: Transform2d,
+    ) -> Result<bool, TreeError> {
+        if self.kind(id).is_none() {
+            return Err(TreeError::MissingNode);
+        }
+        let old = self.transform(id).unwrap_or_default();
+        self.motion.retarget_transform(id, old, &mut transform);
+        Ok(self.write_transform(id, transform))
+    }
+
+    pub(crate) fn write_transform(&mut self, id: NodeId, transform: Transform2d) -> bool {
+        if transform == self.transform(id).unwrap_or_default()
+            || ![
+                transform.translate,
+                transform.scale,
+                transform.origin,
+                [transform.rotation; 2],
+            ]
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite())
+        {
+            return false;
+        }
+        if transform == Transform2d::default() {
+            self.transforms.remove(id);
+            self.world_inv_affine.remove(id);
+        } else {
+            self.transforms.insert(id, transform);
+        }
+        self.refresh_affines();
+        self.invalidate(id, PAINT_HIT, InvalidationCause::Transform);
+        true
+    }
+
+    pub(crate) fn refresh_affines(&mut self) {
+        for (id, transform) in &self.transforms {
+            let mut affine = transform.affine(self.bounds[id]);
+            for parent in successors(self.route_parent(id), |&node| self.route_parent(node)) {
+                let offset = self.scroll_offset(parent).map(|v| -v);
+                affine = Affine2::translation(offset).compose(affine);
+                if let Some(transform) = self.transform(parent) {
+                    affine = transform.affine(self.bounds[parent]).compose(affine);
+                }
+            }
+            self.world_inv_affine.insert(id, affine.inverse());
+        }
+    }
+
+    pub(crate) fn world_inverse(&self, id: NodeId, parent: Affine2) -> Option<Affine2> {
+        self.world_inv_affine
+            .get(id)
+            .copied()
+            .unwrap_or(Some(parent))
+    }
+
+    pub(crate) fn node_inverse(&self, id: NodeId) -> Option<Affine2> {
+        let mut shift = [0.0; 2];
+        for node in successors(Some(id), |&node| self.route_parent(node)) {
+            if node != id {
+                let [dx, dy] = self.scroll_offset(node);
+                shift[0] += dx;
+                shift[1] += dy;
+            }
+            if let Some(&inverse) = self.world_inv_affine.get(node) {
+                return Some(Affine2::translation(shift).compose(inverse?));
+            }
+        }
+        Some(Affine2::translation(shift))
+    }
+
+    pub fn visual_bounds(&self, id: NodeId) -> Option<Rect> {
+        Some(self.node_inverse(id)?.inverse()?.bounds(self.bounds(id)?))
+    }
+
+    pub(crate) fn center(&self, id: NodeId) -> [f32; 2] {
+        let r = self.visual_bounds(id).unwrap_or_default();
+        [r.x + r.width * 0.5, r.y + r.height * 0.5]
+    }
+
+    pub(crate) fn has_visual_transforms(&self) -> bool {
+        !self.transforms.is_empty() || !self.scroll_offsets.is_empty()
+    }
+
+    pub fn scroll_offset(&self, id: NodeId) -> [f32; 2] {
+        self.scroll_offsets.get(id).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn scroll_by(&mut self, id: NodeId, delta: [f32; 2], reveal: bool) -> bool {
+        let Some(bounds) = self.bounds(id) else {
+            return false;
+        };
+        let [x, y] = self.scroll_offset(id);
+        let limit = self.layout.scroll_limit(id, bounds).unwrap_or_else(|| {
+            if reveal {
+                [x + delta[0], y + delta[1]]
+            } else {
+                [x, y]
+            }
+        });
+        let sum = [x + delta[0], y + delta[1]];
+        let offset = std::array::from_fn(|i| sum[i].max(limit[i].min(0.0)).min(limit[i].max(0.0)));
+        if [x, y] == offset {
+            return false;
+        }
+        if offset == [0.0; 2] {
+            self.scroll_offsets.remove(id);
+        } else {
+            self.scroll_offsets.insert(id, offset);
+        }
+        self.refresh_affines();
+        self.invalidate(id, PAINT_HIT, InvalidationCause::Transform);
+        true
+    }
+
+    /// Uses this aspect ratio to fit both the viewport image and its interactive region.
+    pub fn set_viewport_content_size(&mut self, id: NodeId, size: Option<[f32; 2]>) {
+        if !matches!(self.kind(id), Some(NodeKind::Viewport { .. })) {
+            return;
+        }
+        let size = size.filter(|v| v.iter().all(|v| v.is_finite() && *v > 0.0));
+        if self.viewport_contents.get(id).copied() == size {
+            return;
+        }
+        if let Some(size) = size {
+            self.viewport_contents.insert(id, size);
+        } else {
+            self.viewport_contents.remove(id);
+        }
+        self.mark_dirty(id, PAINT_HIT);
+    }
+
+    pub(crate) fn viewport_content_rect(&self, id: NodeId) -> Rect {
+        let bounds = self.bounds[id];
+        let Some(&[w, h]) = self.viewport_contents.get(id) else {
+            return bounds;
+        };
+        let scale = (bounds.width / w).min(bounds.height / h);
+        let [width, height] = [w * scale, h * scale];
+        Rect::new(
+            bounds.x + (bounds.width - width) * 0.5,
+            bounds.y + (bounds.height - height) * 0.5,
+            width,
+            height,
+        )
     }
 }

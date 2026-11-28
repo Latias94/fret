@@ -7,4 +7,9 @@ pub mod atlas;
 pub mod batch;
 pub mod renderer;
 
-pub use renderer::{FrameStats, QuadInstance, RenderError, WgpuUiRenderer, ortho_projection};
+pub use batch::{BatchBreak, BatchBreakReason};
+pub use fret_render::{AlphaMode, ColorTransfer};
+pub use renderer::{
+    ExternalTextureDesc, FrameStats, GammaParams, MaterialDesc, PassTargetKey, QuadInstance,
+    RenderError, UiPassState, WgpuUiRenderer, ortho_projection,
+};

@@ -6,10 +6,14 @@ use fret_core::{
     layout::{Direction, Length, Overflow, SafeEdge},
 };
 use fret_data::{
-    DataStore, PathOrigin, UiValue,
+    DataStore, PathOrigin, UiValue, ValueKind,
     blueprint::{BlueprintNode, PropExpr, SourceSpan, parse_blueprint},
+    expr::CompiledExpr,
     i18n::{L10nRequest, Localizer},
-    patch::{mount_blueprint, patch_blueprint},
+    patch::{
+        CustomPropSpec, CustomTagSpec, MountDelta, mount_blueprint, mount_blueprint_with_tags,
+        patch_blueprint,
+    },
     store::FlushStats,
 };
 use fret_render::Color;
@@ -44,6 +48,73 @@ fn template_argument_updates_only_through_its_leaf_binding() {
     assert_eq!(tree.kind(label), Some(&NodeKind::Text("21".into())));
     assert_eq!(store.path("after-update").0, probe.0 + 1);
     assert!(tree.trigger(label, "click", ChangeSource::Programmatic));
+}
+
+#[test]
+fn templates_resolve_free_names_in_their_own_scope_and_slots_keep_the_caller() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let rows = store.path("rows");
+    store.set(rows, UiValue::List([row(1, "caller")].into()));
+    let source = r#"
+        state "row.label" "free"
+        template Leaf { text "{row.label}"; text "{label}"; slot default; }
+        template Wrapper { use Leaf label="{record.label}" { slot default { slot default; }; }; }
+        template Main { for item=row in="{rows}" key=id {
+            use Wrapper record="{row}" { text "{row.label}"; }
+        }; }
+    "#;
+    let mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let nodes = tree.children(mounted.root());
+    assert_eq!(nodes.len(), 3);
+    for (&node, expected) in nodes.iter().zip(["free", "caller", "caller"]) {
+        assert_eq!(tree.kind(node), Some(&NodeKind::Text(expected.into())));
+    }
+}
+
+#[test]
+fn row_constants_do_not_register_dead_bindings() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let rows = store.path("rows");
+    let probe = store.path("probe");
+    store.set(rows, UiValue::List([row(3, "label")].into()));
+    store.set(probe, UiValue::Str("returned".into()));
+    let source = r#"
+        template Card { text_input value="{index * 2}: {label}"; }
+        template Main {
+            for item=row in="{rows}" key=id { use Card index="{row.id}" label="{row.label}"; }
+        }
+    "#;
+    let mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let id = tree.children(mounted.root())[0];
+    assert_eq!(tree.kind(id), Some(&NodeKind::Text("6: label".into())));
+    tree.set_text_editing(id, true);
+    tree.set_text(id, "draft").unwrap();
+    tree.set_text_editing(id, false);
+    store.flush(&mut tree);
+    assert_eq!(tree.kind(id), Some(&NodeKind::Text("draft".into())));
+    // Sanity-check the same edit-completion path with a real binding.
+    store.replace_bindings(
+        id,
+        [("value".into(), Arc::new(CompiledExpr::Direct(probe)), None)],
+    );
+    store.flush(&mut tree);
+    assert_eq!(tree.kind(id), Some(&NodeKind::Text("returned".into())));
 }
 
 fn row(id: i64, label: &str) -> UiValue {
@@ -310,6 +381,7 @@ fn rejects_invalid_selectors_themes_and_duplicate_state_paths() {
 fn cascade_applies_after_dirty_clear_and_respects_edge_and_pseudo_specificity() {
     let source = r#"
         style ".btn:hover:active" { width 42; }
+        style ".btn:active:active:active" { width 19; }
         style ".btn:hover" { width 24; padding 8; }
         style ".btn:focus" { height 16; }
         style ".btn" { padding-top 2; padding-left 3; }
@@ -361,6 +433,152 @@ fn cascade_applies_after_dirty_clear_and_respects_edge_and_pseudo_specificity() 
     tree.clear_dirty();
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.style(id).unwrap().padding.left, Some(Length::Px(3.0)));
+}
+
+#[test]
+fn mount_delta_tracks_effective_values_and_reconciled_lifetimes() {
+    let source = r#"
+        style ".custom:hover" { amount 9; }
+        template Main {
+            meter id=first class=custom amount="{amount}" probe="{amount * 0}"
+            if "{present}" { meter id=second amount=2; }
+        }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let present = store.key::<bool>("present");
+    let amount = store.key::<i64>("amount");
+    store.set_typed(amount, 1);
+    let mut mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let id = tree.children(mounted.root())[0];
+    assert_eq!(mounted.tag(id), Some("meter"));
+    assert_eq!(mounted.tag(mounted.root()), None);
+    assert_eq!(mounted.active_prop(id, "amount"), Some(UiValue::I64(1)));
+    assert_eq!(
+        mounted.take_delta(),
+        MountDelta {
+            spawned: vec![id],
+            ..Default::default()
+        }
+    );
+
+    store.set_typed(amount, 4);
+    assert_eq!(mounted.active_prop(id, "amount"), Some(UiValue::I64(1)));
+    assert_eq!(store.flush(&mut tree).bindings_evaluated, 2);
+    assert_eq!(mounted.active_prop(id, "amount"), Some(UiValue::I64(4)));
+    assert_eq!(
+        mounted.take_delta(),
+        MountDelta {
+            props_changed: vec![id],
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        mounted.flush(&mut tree, &mut store).unwrap(),
+        FlushStats::default()
+    );
+    assert_eq!(mounted.take_delta(), MountDelta::default());
+
+    store.set_typed(present, true);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    store.set_typed(present, false);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(mounted.take_delta(), MountDelta::default());
+
+    store.set_typed(present, true);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let second = tree.children(mounted.root())[1];
+    assert_eq!(mounted.take_delta().spawned, [second]);
+    let updated = source
+        .replace("meter id=first", "dial id=first")
+        .replace(" amount=2", "");
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(&updated).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.children(mounted.root()), &[id, second]);
+    assert_eq!(mounted.tag(id), Some("dial"));
+    assert_eq!(mounted.active_prop(second, "amount"), None);
+    assert_eq!(mounted.take_delta().props_changed, [id, second]);
+    store.set_typed(present, false);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(mounted.tag(second), None);
+    assert_eq!(mounted.active_prop(second, "amount"), None);
+    assert_eq!(mounted.take_delta().removed, [second]);
+    assert_eq!(mounted.unmount(&mut tree, &mut store).removed, [id]);
+}
+
+#[test]
+fn custom_tag_contract_rejects_invalid_mounts_and_patches_atomically() {
+    let tags = [CustomTagSpec {
+        tag: "meter",
+        props: &[
+            CustomPropSpec {
+                name: "level",
+                kind: ValueKind::I64,
+                required: true,
+            },
+            CustomPropSpec {
+                name: "unit",
+                kind: ValueKind::Str,
+                required: false,
+            },
+        ],
+    }];
+    let missing = "template Main { meter unit=kg; }";
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let error = mount_blueprint_with_tags(
+        &mut tree,
+        &mut store,
+        parse_blueprint(missing).unwrap(),
+        "Main",
+        None,
+        &tags,
+    )
+    .unwrap_err();
+    assert_eq!(error.span.start, missing.find("meter").unwrap());
+    assert!(error.message.contains("requires `level`"));
+    let valid = "state level 3; template Main { meter id=stable level=\"{level}\" unit=kg; }";
+    let mut mounted = mount_blueprint_with_tags(
+        &mut tree,
+        &mut store,
+        parse_blueprint(valid).unwrap(),
+        "Main",
+        None,
+        &tags,
+    )
+    .unwrap();
+    let id = tree.children(mounted.root())[0];
+    let local = store.find_path("level").unwrap();
+    assert_eq!(store.origin(local), Some(PathOrigin::Local));
+    assert_eq!(mounted.take_delta().spawned, [id]);
+    let invalid = "state discarded 1; template Main { meter id=stable level=#false unit=kg; }";
+    let error = patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(invalid).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        invalid[error.span.start..error.span.start + error.span.len].trim(),
+        "level=#false"
+    );
+    assert!(store.find_path("discarded").is_none());
+    assert_eq!(tree.children(mounted.root()), &[id]);
+    assert_eq!(mounted.active_prop(id, "level"), Some(UiValue::I64(3)));
+    assert_eq!(mounted.take_delta(), MountDelta::default());
 }
 
 #[test]
@@ -521,6 +739,8 @@ fn themes_locale_and_transitions_update_only_their_cascade_targets() {
         .unwrap();
     assert_eq!(declaration[1].value, PropExpr::Literal(UiValue::F64(180.0)));
     assert_eq!(declaration[2].as_str(), Some("ease-out"));
+    assert_eq!(tree.style(active).unwrap().background, Color::WHITE);
+    tree.tick_animations(0.181);
     assert_eq!(
         tree.style(active).unwrap().background,
         Color::from_srgb8(0, 255, 0, 255)
@@ -536,8 +756,10 @@ fn themes_locale_and_transitions_update_only_their_cascade_targets() {
         "background",
         Some(UiValue::Color(Color::WHITE))
     ));
+    tree.tick_animations(0.181);
     assert_eq!(tree.style(inline).unwrap().background, Color::WHITE);
     assert!(mount.set_transition_value(&mut tree, &mut store, inline, "background", None));
+    tree.tick_animations(0.181);
     assert_eq!(
         tree.style(inline).unwrap().background,
         Color::from_srgb8(0, 0, 255, 255)
