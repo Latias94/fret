@@ -339,3 +339,43 @@ fn invalid_motion_declarations_cannot_partially_patch_a_mount() {
     }
     assert!(parse_blueprint("style box { transition opacity 180; }").is_err());
 }
+
+#[test]
+fn authored_null_cue_clears_a_runtime_cue_on_a_retained_button() {
+    use fret_core::input::{CueId, CueSpec};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount(
+        r#"template Main { button id=field "Open"; }"#,
+        &mut tree,
+        &mut store,
+    );
+    let root = mounted.root();
+    let button = tree.children(root)[0];
+    tree.set_focus(Some(button));
+    tree.set_cue(
+        button,
+        CueTrigger::Click,
+        Some(CueSpec {
+            cue: CueId("runtime.open".into()),
+            haptic: HapticKind::None,
+        }),
+    );
+    let confirm = InputEvent::Confirm {
+        device: ActiveInputDevice::Keyboard,
+    };
+    tree.dispatch_input(root, confirm.clone());
+    assert_eq!(tree.drain_cues().len(), 1);
+    let replacement = r#"template Main { button id=field "Open" cue-click=#null; }"#;
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(replacement).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.children(root), &[button]);
+    tree.dispatch_input(root, confirm);
+    assert!(tree.drain_cues().is_empty());
+}

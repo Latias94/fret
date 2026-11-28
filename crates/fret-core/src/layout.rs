@@ -1,6 +1,6 @@
 //! Incremental layout with a persistent Taffy mirror and per-solve leaf measurements.
 
-use std::iter::successors;
+use std::{cell::Cell, iter::successors};
 
 use bitflags::bitflags;
 use fret_render::Rect;
@@ -10,7 +10,7 @@ use slotmap::SecondaryMap;
 use taffy::geometry::Point;
 use taffy::prelude::{Style, TaffyTree, TraversePartialTree, auto};
 use taffy::style::{Contain, Dimension, LengthPercentage, LengthPercentageAuto};
-use taffy::{CacheTree, compute_leaf_layout};
+use taffy::{CacheTree, NodeId as TaffyId, TaffyResult, compute_leaf_layout};
 
 pub use taffy::geometry::{Rect as Edges, Size};
 pub use taffy::prelude::{
@@ -20,91 +20,53 @@ pub use taffy::prelude::{
 pub use taffy::style::{Direction, Overflow};
 
 use crate::text::{ResolvedTextStyle, TextStyle};
-use crate::tree::{DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree};
+use crate::tree::{DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree, accessors, records};
 
 /// A grid track size or repeated track definition.
 pub type GridTrack = taffy::style::GridTemplateComponent<String>;
 
-/// Positions a node relative to its immediate parent (or the viewport for a root).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Position {
-    #[default]
-    Relative,
-    Absolute,
-}
-
-/// A length in the UI's logical coordinate system. `Percent` uses a ratio;
-/// viewport units use percentages of the indicated viewport dimension.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
-pub enum Length {
-    #[default]
-    Auto,
-    Px(f32),
-    Percent(f32),
-    Vw(f32),
-    Vh(f32),
-    Vmin(f32),
-    Vmax(f32),
-    Rem(f32),
-    SafeInset(SafeEdge, f32),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SafeEdge {
-    Top,
-    Right,
-    Bottom,
-    Left,
-    InlineStart,
-    InlineEnd,
+records! {
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    /// Positions a node relative to its parent or the viewport for a root.
+    pub enum Position { #[default] Relative, Absolute, }
+    #[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+    /// A logical length. `Percent` uses a ratio and viewport units use percentages.
+    pub enum Length {
+        #[default] Auto,
+        Px(f32), Percent(f32), Vw(f32), Vh(f32), Vmin(f32), Vmax(f32), Rem(f32), SafeInset(SafeEdge, f32),
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum SafeEdge { Top, Right, Bottom, Left, InlineStart, InlineEnd, }
+    #[derive(Clone, Copy, PartialEq)]
+    pub struct ViewportMetrics {
+        pub size: (f32, f32), pub safe_area: Edges<f32>, pub root_font_size: f32,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    pub enum LayoutDirection { #[default] Inherit, Ltr, Rtl, }
+    #[derive(Clone, Copy, PartialEq, Default)]
+    /// Logical horizontal edges with optional physical overrides.
+    pub struct EdgeInsets {
+        pub start: Length, pub end: Length, pub top: Length, pub bottom: Length,
+        pub left: Option<Length>, pub right: Option<Length>,
+    }
 }
 
 pub(crate) const DEFAULT_ROOT_FONT_SIZE: f32 = 16.0;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ViewportMetrics {
-    pub size: (f32, f32),
-    pub safe_area: Edges<f32>,
-    pub root_font_size: f32,
-}
-
 impl ViewportMetrics {
-    pub fn new(size: (f32, f32)) -> Self {
-        Self {
-            size,
-            safe_area: Edges::default(),
-            root_font_size: DEFAULT_ROOT_FONT_SIZE,
-        }
+    accessors! {
+        pub fn new(size: (f32, f32)) -> Self = Self { size, safe_area: Edges::default(), root_font_size: DEFAULT_ROOT_FONT_SIZE };
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LayoutDirection {
-    #[default]
-    Inherit,
-    Ltr,
-    Rtl,
-}
-
 impl LayoutDirection {
-    fn resolve(self, inherited: Direction) -> Direction {
+    pub(crate) fn resolve(self, inherited: Direction) -> Direction {
         match self {
             Self::Inherit => inherited,
             Self::Ltr => Direction::Ltr,
             Self::Rtl => Direction::Rtl,
         }
     }
-}
-
-/// Logical horizontal edges with optional physical overrides.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct EdgeInsets {
-    pub start: Length,
-    pub end: Length,
-    pub top: Length,
-    pub bottom: Length,
-    pub left: Option<Length>,
-    pub right: Option<Length>,
 }
 
 impl EdgeInsets {
@@ -133,14 +95,6 @@ impl EdgeInsets {
             bottom: self.bottom,
         }
     }
-
-    fn units(self) -> UnitFlags {
-        [self.start, self.end, self.top, self.bottom]
-            .into_iter()
-            .chain(self.left)
-            .chain(self.right)
-            .fold(UnitFlags::empty(), |units, value| units | value.units())
-    }
 }
 
 bitflags! {
@@ -154,121 +108,70 @@ bitflags! {
 }
 
 impl Length {
-    fn units(self) -> UnitFlags {
-        match self {
-            Self::Vw(_) | Self::Vh(_) | Self::Vmin(_) | Self::Vmax(_) => UnitFlags::VIEWPORT,
-            Self::Rem(_) => UnitFlags::ROOT_FONT,
-            Self::SafeInset(..) => UnitFlags::SAFE_AREA,
-            _ => UnitFlags::empty(),
-        }
+    accessors! {
+        fn absolute(self) -> bool = !matches!(self, Self::Auto | Self::Percent(_));
     }
 
-    fn absolute(self) -> bool {
-        !matches!(self, Self::Auto | Self::Percent(_))
-    }
-
-    fn length_percentage(self, view: ViewportMetrics, direction: Direction) -> LengthPercentage {
+    fn to_taffy<T: From<LengthPercentage>>(
+        self,
+        (view, direction, units): (ViewportMetrics, Direction, &Cell<UnitFlags>),
+        automatic: T,
+    ) -> T {
+        use Direction::{Ltr, Rtl};
+        use SafeEdge::*;
         let (width, height) = view.size;
-        let px = match self {
-            Self::Auto => 0.0,
-            Self::Px(px) => px,
-            Self::Percent(ratio) => return LengthPercentage::percent(ratio),
-            Self::Vw(part) => width * (part / 100.0),
-            Self::Vh(part) => height * (part / 100.0),
-            Self::Vmin(part) => width.min(height) * (part / 100.0),
-            Self::Vmax(part) => width.max(height) * (part / 100.0),
-            Self::Rem(part) => view.root_font_size * part,
+        let (px, flags) = match self {
+            Self::Auto => return automatic,
+            Self::Px(px) => return LengthPercentage::length(px).into(),
+            Self::Percent(ratio) => return LengthPercentage::percent(ratio).into(),
+            Self::Vw(part) => (width * (part / 100.0), UnitFlags::VIEWPORT),
+            Self::Vh(part) => (height * (part / 100.0), UnitFlags::VIEWPORT),
+            Self::Vmin(part) => (width.min(height) * (part / 100.0), UnitFlags::VIEWPORT),
+            Self::Vmax(part) => (width.max(height) * (part / 100.0), UnitFlags::VIEWPORT),
+            Self::Rem(part) => (view.root_font_size * part, UnitFlags::ROOT_FONT),
             Self::SafeInset(edge, offset) => {
-                offset
-                    + match (edge, direction) {
-                        (SafeEdge::Top, _) => view.safe_area.top,
-                        (SafeEdge::Bottom, _) => view.safe_area.bottom,
-                        (SafeEdge::Left, _)
-                        | (SafeEdge::InlineStart, Direction::Ltr)
-                        | (SafeEdge::InlineEnd, Direction::Rtl) => view.safe_area.left,
-                        (SafeEdge::Right, _)
-                        | (SafeEdge::InlineStart, Direction::Rtl)
-                        | (SafeEdge::InlineEnd, Direction::Ltr) => view.safe_area.right,
-                    }
+                let inset = match (edge, direction) {
+                    (Top, _) => view.safe_area.top,
+                    (Bottom, _) => view.safe_area.bottom,
+                    (Left, _) | (InlineStart, Ltr) | (InlineEnd, Rtl) => view.safe_area.left,
+                    (Right, _) | (InlineStart, Rtl) | (InlineEnd, Ltr) => view.safe_area.right,
+                };
+                (offset + inset, UnitFlags::SAFE_AREA)
             }
         };
-        LengthPercentage::length(px)
-    }
-
-    fn length_auto(self, view: ViewportMetrics, direction: Direction) -> LengthPercentageAuto {
-        match self {
-            Self::Auto => auto(),
-            value => value.length_percentage(view, direction).into(),
-        }
+        units.set(units.get() | flags);
+        LengthPercentage::length(px).into()
     }
 }
 
 impl NodeStyle {
-    pub(crate) fn layout_changed(&self, other: &Self) -> bool {
-        self.width != other.width
-            || self.height != other.height
-            || self.direction != other.direction
-            || self.display != other.display
-            || self.flex_direction != other.flex_direction
-            || self.flex_wrap != other.flex_wrap
-            || self.flex_grow != other.flex_grow
-            || self.flex_shrink != other.flex_shrink
-            || self.grid_template_rows != other.grid_template_rows
-            || self.grid_template_columns != other.grid_template_columns
-            || self.align_items != other.align_items
-            || self.align_self != other.align_self
-            || self.justify_content != other.justify_content
-            || self.position != other.position
-            || self.inset != other.inset
-            || self.padding != other.padding
-            || self.margin != other.margin
-            || self.border_width != other.border_width
-            || self.gap != other.gap
-            || self.overflow != other.overflow
-            || self.clip_children != other.clip_children
-    }
-
-    fn contains_layout(&self) -> bool {
-        self.clips_children() && self.width.absolute() && self.height.absolute()
-    }
-
-    fn units(&self) -> UnitFlags {
-        self.width.units()
-            | self.height.units()
-            | self.gap.units()
-            | self.padding.units()
-            | self.margin.units()
-            | self.inset.units()
-    }
-
-    fn to_taffy(&self, direction: Direction, viewport: ViewportMetrics) -> Style {
+    fn to_taffy(&self, direction: Direction, viewport: ViewportMetrics) -> (Style, UnitFlags) {
+        let units = Cell::default();
+        let context = (viewport, direction, &units);
+        let percentage = |value: Length| value.to_taffy(context, length(0.0));
+        let length_auto = |value: Length| value.to_taffy(context, LengthPercentageAuto::auto());
         let size = Size {
-            width: self.width,
-            height: self.height,
-        }
-        .map(|value| value.length_auto(viewport, direction));
-        let fixed = self.contains_layout();
-        let limits = if fixed { size } else { auto() };
-        let overflow = if self.clips_children() && self.overflow == Overflow::Visible {
-            Overflow::Hidden
-        } else {
-            self.overflow
+            width: length_auto(self.width),
+            height: length_auto(self.height),
         };
-        let gap = self.gap.length_percentage(viewport, direction);
-        Style {
+        let contained = self.clips_children() && self.width.absolute() && self.height.absolute();
+        let (limits, contain) = if contained {
+            (size, Contain::LAYOUT)
+        } else {
+            (auto(), Contain::NONE)
+        };
+        let overflow = match (self.overflow, self.clip_children) {
+            (Overflow::Visible, true) => Overflow::Hidden,
+            (overflow, _) => overflow,
+        };
+        let gap = percentage(self.gap);
+        let style = Style {
             size: size.map(Dimension::from),
             direction,
             min_size: limits,
             max_size: limits,
-            contain: if fixed {
-                Contain::LAYOUT
-            } else {
-                Contain::NONE
-            },
-            overflow: Point {
-                x: overflow,
-                y: overflow,
-            },
+            contain,
+            overflow: Point::ZERO.map(|_| overflow),
             display: self.display,
             flex_direction: self.flex_direction,
             flex_wrap: self.flex_wrap,
@@ -283,226 +186,124 @@ impl NodeStyle {
                 Position::Relative => taffy::Position::Relative,
                 Position::Absolute => taffy::Position::Absolute,
             },
-            inset: self
-                .inset
-                .physical(direction)
-                .map(|value| value.length_auto(viewport, direction)),
-            padding: self
-                .padding
-                .physical(direction)
-                .map(|value| value.length_percentage(viewport, direction)),
-            margin: self
-                .margin
-                .physical(direction)
-                .map(|value| value.length_auto(viewport, direction)),
+            inset: self.inset.physical(direction).map(length_auto),
+            padding: self.padding.physical(direction).map(percentage),
+            margin: self.margin.physical(direction).map(length_auto),
             border: length(self.border_width),
-            gap: Size {
-                width: gap,
-                height: gap,
-            },
+            gap: Size::ZERO.map(|_| gap),
             ..Style::DEFAULT
-        }
+        };
+        (style, units.get())
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-enum SpaceKey {
-    Definite(u32),
-    MinContent,
-    MaxContent,
-}
-
-impl From<AvailableSpace> for SpaceKey {
-    fn from(space: AvailableSpace) -> Self {
-        match space {
-            AvailableSpace::Definite(value) => Self::Definite(value.to_bits()),
-            AvailableSpace::MinContent => Self::MinContent,
-            AvailableSpace::MaxContent => Self::MaxContent,
-        }
+fn space_key(space: AvailableSpace) -> u64 {
+    // Intrinsic constraints sit outside the full range of f32 bit patterns.
+    match space {
+        AvailableSpace::Definite(value) => u64::from(value.to_bits()),
+        AvailableSpace::MinContent => 1 << 32,
+        AvailableSpace::MaxContent => 1 << 33,
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct MeasureKey {
-    node: NodeId,
-    known_bits: [Option<u32>; 2],
-    available: [SpaceKey; 2],
-    content_rev: u64,
-}
+type NodeContext = (NodeId, Option<Direction>);
+type Mirror = TaffyTree<NodeContext>;
+type MeasureKey = (NodeId, [Option<u32>; 2], [u64; 2]);
 
-impl MeasureKey {
-    fn new(
-        node: NodeId,
-        known: Size<Option<f32>>,
-        space: Size<AvailableSpace>,
-        content_rev: u64,
-    ) -> Self {
-        Self {
-            node,
-            known_bits: [known.width, known.height].map(|v| v.map(f32::to_bits)),
-            available: [space.width, space.height].map(SpaceKey::from),
-            content_rev,
+// Taffy's generic tree has no Default impl, while the remaining state starts empty.
+macro_rules! layout_state {
+    ($($(#[$doc:meta])* $field:ident: $ty:ty),+ $(,)?) => {
+        #[derive(Debug)]
+        pub(crate) struct LayoutState { taffy: Mirror, $($(#[$doc])* $field: $ty,)+ }
+        impl Default for LayoutState {
+            fn default() -> Self {
+                let mut taffy = TaffyTree::with_capacity(0);
+                // Preserve logical pixels and skip Taffy's separate rounding walk.
+                taffy.disable_rounding();
+                Self { taffy, $($field: Default::default(),)+ }
+            }
         }
-    }
+    };
 }
 
-#[derive(Debug)]
-pub(crate) struct LayoutState {
-    taffy: TaffyTree<NodeId>,
-    ids: SecondaryMap<NodeId, taffy::NodeId>,
-    roots: FxHashSet<taffy::NodeId>,
-    pending: FxHashMap<NodeId, DirtyFlags>,
-    revisions: SecondaryMap<NodeId, u64>,
-    subtree_dirty: FxHashMap<taffy::NodeId, usize>,
-    solve_roots: FxHashSet<taffy::NodeId>,
+layout_state! {
+    ids: SecondaryMap<NodeId, TaffyId>,
+    roots: FxHashSet<TaffyId>,
+    // True means the pending node also needs a style sync.
+    pending: FxHashMap<TaffyId, bool>,
     viewport: Option<ViewportMetrics>,
-    relative: FxHashMap<NodeId, UnitFlags>,
+    relative: FxHashMap<TaffyId, UnitFlags>,
     root_direction: Direction,
-    directions: SecondaryMap<NodeId, Direction>,
-    direction_stack: Vec<taffy::NodeId>,
+    stack: Vec<(TaffyId, Point<f32>)>,
+    solve_roots: FxHashSet<TaffyId>,
     measures: FxHashMap<MeasureKey, Size<f32>>,
-    bounds_stack: Vec<(taffy::NodeId, Point<f32>)>,
-}
-
-impl Default for LayoutState {
-    fn default() -> Self {
-        let mut taffy = TaffyTree::with_capacity(0);
-        // Keep logical pixels and avoid Taffy's separate subtree rounding walk.
-        taffy.disable_rounding();
-        Self {
-            taffy,
-            ids: SecondaryMap::new(),
-            roots: FxHashSet::default(),
-            pending: FxHashMap::default(),
-            revisions: SecondaryMap::new(),
-            subtree_dirty: FxHashMap::default(),
-            solve_roots: FxHashSet::default(),
-            viewport: None,
-            relative: FxHashMap::default(),
-            root_direction: Direction::Ltr,
-            directions: SecondaryMap::new(),
-            direction_stack: Vec::new(),
-            measures: FxHashMap::default(),
-            bounds_stack: Vec::new(),
-        }
-    }
 }
 
 impl LayoutState {
-    pub(crate) fn root_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.roots.iter().map(|&id| mirrored_id(&self.taffy, id))
+    accessors! {
+        pub(crate) fn root_ids(&self) -> impl Iterator<Item = NodeId> + '_ =
+            self.roots.iter().map(|&id| context(&self.taffy, id).0);
+        fn direction(&self, node: TaffyId) -> Direction =
+            context(&self.taffy, node).1.unwrap_or(self.root_direction);
     }
 
     pub(crate) fn spawn(&mut self, id: NodeId) {
-        let node = self
-            .taffy
-            .new_leaf_with_context(Style::DEFAULT, id)
-            .expect("allocate mirrored node");
+        let node = mirrored(self.taffy.new_leaf_with_context(Style::DEFAULT, (id, None)));
         self.ids.insert(id, node);
         self.roots.insert(node);
-        self.revisions.insert(id, 0);
     }
 
     pub(crate) fn append_child(&mut self, parent: NodeId, child: NodeId) {
+        let taffy = &mut self.taffy;
         let node = self.ids[child];
-        if let Some(old_parent) = self.taffy.parent(node) {
-            self.taffy
-                .remove_child(old_parent, node)
-                .expect("mirrored child");
+        if let Some(old_parent) = taffy.parent(node) {
+            mirrored(taffy.remove_child(old_parent, node));
         }
-        self.taffy
-            .add_child(self.ids[parent], node)
-            .expect("mirrored parent and child");
+        mirrored(taffy.add_child(self.ids[parent], node));
         self.roots.remove(&node);
     }
 
     pub(crate) fn reorder_children(&mut self, parent: NodeId, children: &[NodeId]) {
-        let children: smallvec::SmallVec<[taffy::NodeId; 16]> =
+        let children: smallvec::SmallVec<[TaffyId; 16]> =
             children.iter().map(|&id| self.ids[id]).collect();
-        self.taffy
-            .set_children(self.ids[parent], &children)
-            .expect("mirrored children");
-    }
-
-    pub(crate) fn direction(&self, id: NodeId) -> Direction {
-        self.directions
-            .get(id)
-            .copied()
-            .unwrap_or(self.root_direction)
-    }
-
-    pub(crate) fn root_font_size(&self) -> f32 {
-        self.viewport
-            .map_or(DEFAULT_ROOT_FONT_SIZE, |view| view.root_font_size)
+        mirrored(self.taffy.set_children(self.ids[parent], &children));
     }
 
     pub(crate) fn scroll_limit(&self, id: NodeId, bounds: Rect) -> Option<[f32; 2]> {
-        let layout = self.taffy.unrounded_layout(self.ids[id]);
-        if self.viewport.is_none()
-            || (layout.size.width, layout.size.height) != (bounds.width, bounds.height)
-        {
+        self.viewport?;
+        let node = self.ids[id];
+        let layout = self.taffy.unrounded_layout(node);
+        if (layout.size.width, layout.size.height) != (bounds.width, bounds.height) {
             return None;
         }
-        let direction = if self.direction(id) == Direction::Rtl {
-            -1.0
-        } else {
-            1.0
-        };
-        Some([direction * layout.scroll_width(), layout.scroll_height()])
+        let rtl = self.direction(node).is_rtl();
+        let sign = if rtl { -1.0 } else { 1.0 };
+        Some([sign * layout.scroll_width(), layout.scroll_height()])
     }
 
-    pub(crate) fn text_insets(&self, id: NodeId) -> Edges<f32> {
-        let layout = self.taffy.unrounded_layout(self.ids[id]);
-        Edges {
-            left: layout.padding.left + layout.border.left,
-            right: layout.padding.right + layout.border.right,
-            top: layout.padding.top + layout.border.top,
-            bottom: layout.padding.bottom + layout.border.bottom,
-        }
+    pub(crate) fn text_metrics(&self, id: NodeId) -> (Edges<f32>, Direction, f32) {
+        let node = self.ids[id];
+        let layout = self.taffy.unrounded_layout(node);
+        let insets = layout.padding + layout.border;
+        let font_size = self.viewport.map(|view| view.root_font_size);
+        (
+            insets,
+            self.direction(node),
+            font_size.unwrap_or(DEFAULT_ROOT_FONT_SIZE),
+        )
     }
 
     pub(crate) fn remove(&mut self, id: NodeId) {
         let node = self.ids.remove(id).expect("mirrored node");
-        self.taffy.remove(node).expect("mirrored node");
+        mirrored(self.taffy.remove(node));
         self.roots.remove(&node);
-        self.pending.remove(&id);
-        self.revisions.remove(id);
-        self.relative.remove(&id);
-        self.directions.remove(id);
+        self.pending.remove(&node);
+        self.relative.remove(&node);
     }
 
     pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags) {
         if flags.contains(DirtyFlags::LAYOUT) {
-            *self.pending.entry(id).or_default() |= flags;
-            self.revisions[id] = self.revisions[id].wrapping_add(1);
-        }
-    }
-
-    fn sync_directions(&mut self, styles: &SecondaryMap<NodeId, NodeStyle>, root: Direction) {
-        self.direction_stack.extend(
-            self.pending
-                .iter()
-                .filter(|(_, flags)| flags.contains(DirtyFlags::STYLE))
-                .map(|(&id, _)| self.ids[id]),
-        );
-        if self.root_direction != root {
-            self.root_direction = root;
-            self.direction_stack.extend(&self.roots);
-        }
-        while let Some(node) = self.direction_stack.pop() {
-            let id = mirrored_id(&self.taffy, node);
-            let parent = self
-                .taffy
-                .parent(node)
-                .map(|parent| mirrored_id(&self.taffy, parent));
-            let direction = styles[id]
-                .direction
-                .resolve(parent.map_or(root, |id| self.direction(id)));
-            if self.directions.get(id) != Some(&direction) {
-                self.directions.insert(id, direction);
-                self.invalidate(id, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
-                self.direction_stack.extend(self.taffy.child_ids(node));
-            }
+            *self.pending.entry(self.ids[id]).or_default() |= flags.contains(DirtyFlags::STYLE);
         }
     }
 
@@ -511,74 +312,83 @@ impl LayoutState {
         styles: &SecondaryMap<NodeId, NodeStyle>,
         text_styles: &SecondaryMap<NodeId, TextStyle>,
         viewport: ViewportMetrics,
-        resized: bool,
-        changed_units: UnitFlags,
-    ) {
+        root_direction: Direction,
+    ) -> bool {
+        let mut changed_units = UnitFlags::VIEWPORT;
+        if let Some(last) = self.viewport {
+            changed_units.set(UnitFlags::VIEWPORT, last.size != viewport.size);
+            changed_units.set(UnitFlags::SAFE_AREA, last.safe_area != viewport.safe_area);
+            let font_changed = last.root_font_size != viewport.root_font_size;
+            changed_units.set(UnitFlags::ROOT_FONT | UnitFlags::TEXT_REM, font_changed);
+        }
         if !changed_units.is_empty() {
-            for (&id, &units) in &self.relative {
+            for (&node, &units) in &self.relative {
                 let changed = units & changed_units;
                 if !changed.is_empty() {
-                    let flags = self.pending.entry(id).or_default();
-                    flags.insert(DirtyFlags::LAYOUT);
-                    flags.set(
-                        DirtyFlags::STYLE,
-                        flags.contains(DirtyFlags::STYLE) || changed != UnitFlags::TEXT_REM,
-                    );
+                    *self.pending.entry(node).or_default() |= changed != UnitFlags::TEXT_REM;
                 }
             }
         }
-        for (&id, &flags) in &self.pending {
-            let mut node = self.ids[id];
-            let mut units = if flags.contains(DirtyFlags::STYLE) {
-                self.taffy
-                    .set_style(node, styles[id].to_taffy(self.direction(id), viewport))
-                    .expect("mirrored node");
-                styles[id].units()
+        let taffy = &mut self.taffy;
+        let at_origin = |node| (node, Point::ZERO);
+        let stack = &mut self.stack;
+        stack.clear();
+        let pending = &mut self.pending;
+        let nodes = pending.iter();
+        stack.extend(nodes.filter_map(|(&node, &style)| style.then_some(at_origin(node))));
+        if std::mem::replace(&mut self.root_direction, root_direction) != root_direction {
+            stack.extend(self.roots.iter().copied().map(at_origin));
+        }
+        while let Some((node, _)) = stack.pop() {
+            let (id, previous) = context(taffy, node);
+            let inherited = taffy.parent(node).and_then(|p| context(taffy, p).1);
+            let direction = styles[id]
+                .direction
+                .resolve(inherited.unwrap_or(root_direction));
+            if previous != Some(direction) {
+                taffy.get_node_context_mut(node).expect("mirrored node").1 = Some(direction);
+                pending.insert(node, true);
+                stack.extend(taffy.child_ids(node).map(at_origin));
+            }
+        }
+        let solve_roots = &mut self.solve_roots;
+        solve_roots.clear();
+        let resize = changed_units.contains(UnitFlags::VIEWPORT);
+        for (&node, &style_dirty) in &*pending {
+            let (id, direction) = context(taffy, node);
+            let mut units = if style_dirty {
+                let (style, units) =
+                    styles[id].to_taffy(direction.unwrap_or(root_direction), viewport);
+                mirrored(taffy.set_style(node, style));
+                units
             } else {
-                self.relative.get(&id).copied().unwrap_or_default()
+                self.relative.get(&node).copied().unwrap_or_default()
             };
-            units.set(
-                UnitFlags::TEXT_REM,
-                text_styles
-                    .get(id)
-                    .is_some_and(|style| matches!(style.font_size, Length::Rem(_))),
-            );
+            let font = text_styles.get(id).map(|style| style.font_size);
+            units.set(UnitFlags::TEXT_REM, matches!(font, Some(Length::Rem(_))));
             if units.is_empty() {
-                self.relative.remove(&id);
+                self.relative.remove(&node);
             } else {
-                self.relative.insert(id, units);
+                self.relative.insert(node, units);
             }
-            let mut scheduled = resized;
-            loop {
-                let count = self.subtree_dirty.entry(node).or_default();
-                *count += 1;
-                if *count == 1 {
-                    // A later enclosing solve must restore the placement of any locally solved root.
-                    self.taffy.cache_clear(node);
+            let (mut next, mut schedule) = (Some(node), !resize);
+            while let Some(node) = next {
+                // A later enclosing solve must restore the placement of any locally solved root.
+                taffy.cache_clear(node);
+                next = taffy.parent(node);
+                // A changed boundary style needs its parent to place the new outer box.
+                let is_boundary = || {
+                    mirrored(taffy.style(node)).contain == Contain::LAYOUT
+                        && pending.get(&node) != Some(&true)
+                        && taffy.unrounded_layout(node).size != Size::ZERO
+                };
+                if schedule && (next.is_none() || is_boundary()) {
+                    solve_roots.insert(node);
+                    schedule = false;
                 }
-                let parent = self.taffy.parent(node);
-                if !scheduled && (parent.is_none() || self.can_contain(node, styles)) {
-                    self.solve_roots.insert(node);
-                    scheduled = true;
-                }
-                let Some(parent) = parent else { break };
-                node = parent;
             }
         }
-        if resized {
-            self.solve_roots.extend(&self.roots);
-        }
-    }
-
-    fn can_contain(&self, node: taffy::NodeId, styles: &SecondaryMap<NodeId, NodeStyle>) -> bool {
-        let id = mirrored_id(&self.taffy, node);
-        // A changed boundary style needs its parent to assign the new outer box.
-        styles[id].contains_layout()
-            && !self
-                .pending
-                .get(&id)
-                .is_some_and(|flags| flags.contains(DirtyFlags::STYLE))
-            && self.taffy.unrounded_layout(node).size != Size::ZERO
+        resize
     }
 }
 
@@ -599,121 +409,79 @@ pub fn layout_tree(
         Size<AvailableSpace>,
     ) -> Size<f32>,
 ) {
-    let UiTree {
-        layout,
-        styles,
-        kinds,
-        bounds,
-        text_styles,
-        root_direction,
-        root_locale,
-        ..
-    } = tree;
-    let resized = layout.viewport.is_none_or(|last| last.size != metrics.size);
-    let mut changed_units = UnitFlags::empty();
-    changed_units.set(UnitFlags::VIEWPORT, resized);
-    changed_units.set(
-        UnitFlags::SAFE_AREA,
-        layout
-            .viewport
-            .is_some_and(|last| last.safe_area != metrics.safe_area),
-    );
-    changed_units.set(
-        UnitFlags::ROOT_FONT | UnitFlags::TEXT_REM,
-        layout
-            .viewport
-            .is_some_and(|last| last.root_font_size != metrics.root_font_size),
-    );
-    if changed_units.is_empty()
+    let layout = &mut tree.layout;
+    if layout.viewport == Some(metrics)
         && layout.pending.is_empty()
-        && *root_direction == layout.root_direction
+        && tree.root_direction == layout.root_direction
     {
         return;
     }
-    layout.subtree_dirty.clear();
-    layout.solve_roots.clear();
-    layout.sync_directions(styles, *root_direction);
-    layout.sync(styles, text_styles, metrics, resized, changed_units);
-    let viewport = Size {
-        width: metrics.size.0,
-        height: metrics.size.1,
-    };
-    let default_text = TextStyle::default();
-    let directions = &layout.directions;
-    for &root in &layout.solve_roots {
-        let taffy = &mut layout.taffy;
+    let direction = tree.root_direction;
+    let resize = layout.sync(&tree.styles, &tree.text_styles, metrics, direction);
+    let (width, height) = metrics.size;
+    let viewport = Size { width, height };
+    let (locale, font_size) = (tree.root_locale.as_ref(), metrics.root_font_size);
+    let LayoutState {
+        taffy,
+        stack,
+        roots,
+        solve_roots,
+        measures,
+        ..
+    } = layout;
+    let candidates = if resize { &*roots } else { &*solve_roots };
+    for &root in candidates {
         let parent = taffy.parent(root);
-        if successors(parent, |&node| taffy.parent(node))
-            .any(|node| layout.solve_roots.contains(&node))
-        {
+        let mut ancestors = successors(parent, |&node| taffy.parent(node));
+        if ancestors.any(|node| candidates.contains(&node)) {
             continue;
         }
-        let isolated = parent.is_some();
-        let available = if isolated {
-            taffy.unrounded_layout(root).size
-        } else {
-            viewport
-        };
-        let measures = &mut layout.measures;
+        let available = parent.map_or_else(|| viewport, |_| taffy.unrounded_layout(root).size);
+        // Content and style stay fixed during this solve.
         measures.clear();
-        let revisions = &layout.revisions;
-        taffy
-            .compute_layout_with_measure(
-                root,
-                available.map(AvailableSpace::Definite),
-                |input, _, id, style| {
-                    let id = *id.expect("mirrored leaf");
-                    compute_leaf_layout(
-                        input,
-                        style,
-                        |_, _| 0.0,
-                        |known, space| {
-                            let key = MeasureKey::new(id, known, space, revisions[id]);
-                            *measures.entry(key).or_insert_with(|| {
-                                let style = text_styles.get(id).unwrap_or(&default_text).resolve(
-                                    directions[id],
-                                    root_locale.as_ref(),
-                                    metrics.root_font_size,
-                                );
-                                measure(id, &kinds[id], style, known, space)
-                            })
-                        },
-                    )
-                },
-            )
-            .expect("mirrored layout root");
-        write_bounds(taffy, root, isolated, bounds, &mut layout.bounds_stack);
+        let leaf = |input, _, node: Option<&mut NodeContext>, style: &Style| {
+            let (id, _) = *node.expect("mirrored leaf");
+            let intrinsic = |known: Size<Option<f32>>, space: Size<AvailableSpace>| {
+                let bits = [known.width, known.height].map(|value| value.map(f32::to_bits));
+                let key = (id, bits, [space.width, space.height].map(space_key));
+                *measures.entry(key).or_insert_with(|| {
+                    let authored = TextStyle::defaulted(tree.text_styles.get(id));
+                    let style = authored.resolve(style.direction, locale, font_size);
+                    measure(id, &tree.kinds[id], style, known, space)
+                })
+            };
+            compute_leaf_layout(input, style, |_, _| 0.0, intrinsic)
+        };
+        let available = available.map(AvailableSpace::Definite);
+        mirrored(taffy.compute_layout_with_measure(root, available, leaf));
+        if parent.is_some() {
+            // The enclosing layout still owns the boundary's outer rectangle.
+            let Rect { x, y, .. } = tree.bounds[context(taffy, root).0];
+            stack.extend(taffy.child_ids(root).map(|child| (child, Point { x, y })));
+        } else {
+            stack.push((root, Point::ZERO));
+        }
+        while let Some((node, origin)) = stack.pop() {
+            let layout = taffy.unrounded_layout(node);
+            let position = origin + layout.location;
+            let Size { width, height } = layout.size;
+            let (id, _) = context(taffy, node);
+            tree.bounds[id] = Rect::new(position.x, position.y, width, height);
+            stack.extend(taffy.child_ids(node).map(|child| (child, position)));
+        }
     }
     layout.viewport = Some(metrics);
     layout.pending.clear();
-    tree.refresh_affines();
+    tree.invalidate_affines();
     tree.recover_unavailable_focus();
     tree.track_observation(|stats| stats.layout_passes += 1);
 }
 
-fn mirrored_id(taffy: &TaffyTree<NodeId>, node: taffy::NodeId) -> NodeId {
+fn context(taffy: &Mirror, node: TaffyId) -> NodeContext {
     *taffy.get_node_context(node).expect("mirrored node context")
 }
 
-fn write_bounds(
-    taffy: &TaffyTree<NodeId>,
-    root: taffy::NodeId,
-    isolated: bool,
-    bounds: &mut SecondaryMap<NodeId, Rect>,
-    stack: &mut Vec<(taffy::NodeId, Point<f32>)>,
-) {
-    if isolated {
-        // The enclosing layout still owns the boundary's absolute position and size.
-        let Rect { x, y, .. } = bounds[mirrored_id(taffy, root)];
-        stack.extend(taffy.child_ids(root).map(|child| (child, Point { x, y })));
-    } else {
-        stack.push((root, Point::ZERO));
-    }
-    while let Some((node, origin)) = stack.pop() {
-        let layout = taffy.unrounded_layout(node);
-        let origin = origin + layout.location;
-        let rect = Rect::new(origin.x, origin.y, layout.size.width, layout.size.height);
-        bounds[mirrored_id(taffy, node)] = rect;
-        stack.extend(taffy.child_ids(node).map(|child| (child, origin)));
-    }
+#[track_caller]
+fn mirrored<T>(result: TaffyResult<T>) -> T {
+    result.expect("mirrored layout tree")
 }

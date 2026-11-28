@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri};
-use notify::event::{AccessKind, AccessMode, EventKind};
+use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use thiserror::Error;
 
@@ -28,35 +30,77 @@ pub struct AssetChanges {
 #[derive(Debug)]
 struct Snapshot {
     path: PathBuf,
-    resolved: Option<PathBuf>,
+    resolved: Option<ResolvedAsset>,
     rev: u64,
     status: AssetStatus,
 }
 
+#[derive(Debug)]
+struct ResolvedAsset {
+    path: PathBuf,
+    #[cfg(target_os = "macos")]
+    watched_inode: Option<(u64, u64)>,
+}
+
 impl Snapshot {
-    fn refresh(&mut self, root: &Path) -> bool {
-        let resolved = match self.path.canonicalize() {
-            Ok(resolved) => resolved,
-            Err(error) => return self.update(read_error(error)),
+    fn refresh(
+        &mut self,
+        root: &Path,
+        #[cfg(target_os = "macos")] ensure_watch: impl FnOnce(&Path, (u64, u64), bool) -> bool,
+    ) -> bool {
+        let status = match self.read(
+            root,
+            #[cfg(target_os = "macos")]
+            ensure_watch,
+        ) {
+            Ok((resolved, bytes)) => {
+                self.resolved = Some(resolved);
+                AssetStatus::Ready {
+                    bytes,
+                    rev: self.rev + 1,
+                }
+            }
+            Err(status) => {
+                self.resolved = None;
+                status
+            }
         };
-        if !resolved.starts_with(root) {
-            return self.update(AssetStatus::Error(
+        self.update(status)
+    }
+
+    fn read(
+        &self,
+        root: &Path,
+        #[cfg(target_os = "macos")] ensure_watch: impl FnOnce(&Path, (u64, u64), bool) -> bool,
+    ) -> Result<(ResolvedAsset, AssetBytes), AssetStatus> {
+        let path = self.path.canonicalize().map_err(read_error)?;
+        if !path.starts_with(root) {
+            return Err(AssetStatus::Error(
                 "asset resolves outside the watched directory".into(),
             ));
         }
-        let status = match fs::metadata(&resolved) {
-            Ok(meta) if meta.is_file() => match fs::read(&resolved) {
-                Ok(bytes) => AssetStatus::Ready {
-                    bytes: AssetBytes::Shared(bytes.into()),
-                    rev: self.rev + 1,
-                },
-                Err(error) => read_error(error),
-            },
-            Ok(_) => AssetStatus::Error("expected a regular file".into()),
-            Err(error) => read_error(error),
+        let meta = fs::metadata(&path).map_err(read_error)?;
+        if !meta.is_file() {
+            return Err(AssetStatus::Error("expected a regular file".into()));
+        }
+
+        #[cfg(target_os = "macos")]
+        let watched_inode = {
+            let inode = (meta.dev(), meta.ino());
+            let stale = self.resolved.as_ref().is_none_or(|previous| {
+                previous.path != path || previous.watched_inode != Some(inode)
+            });
+            ensure_watch(&path, inode, stale).then_some(inode)
         };
-        self.resolved = Some(resolved);
-        self.update(status)
+        let bytes = fs::read(&path).map_err(read_error)?;
+        Ok((
+            ResolvedAsset {
+                path,
+                #[cfg(target_os = "macos")]
+                watched_inode,
+            },
+            AssetBytes::Shared(bytes.into()),
+        ))
     }
 
     fn update(&mut self, next: AssetStatus) -> bool {
@@ -85,6 +129,22 @@ fn read_error(error: io::Error) -> AssetStatus {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn watch_file(
+    watcher: &mut RecommendedWatcher,
+    path: &Path,
+    errors: &mut Vec<notify::Error>,
+) -> bool {
+    // kqueue reopens a registered filename and replaces its old descriptor.
+    match watcher.watch(path, RecursiveMode::NonRecursive) {
+        Ok(()) => true,
+        Err(error) => {
+            errors.push(error.add_path(path.to_owned()));
+            false
+        }
+    }
+}
+
 /// Synchronously serves assets from a recursively watched directory.
 ///
 /// Package URIs map to directories named `@package` under `root`. `fetch` caches the
@@ -96,6 +156,8 @@ pub struct FsAssetProvider {
     root: PathBuf,
     events: Receiver<notify::Result<Event>>,
     assets: HashMap<AssetUri, Snapshot>,
+    #[cfg(target_os = "macos")]
+    watch_errors: Vec<notify::Error>,
 }
 
 impl FsAssetProvider {
@@ -136,27 +198,51 @@ impl FsAssetProvider {
             root,
             events,
             assets: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            watch_errors: Vec::new(),
         })
     }
 
     /// Coalesces pending events, publishing a revision only for changed contents or status.
     pub fn poll_changes(&mut self) -> AssetChanges {
         let mut changes = AssetChanges::default();
+        #[cfg(target_os = "macos")]
+        changes.errors.append(&mut self.watch_errors);
         let mut paths = Vec::new();
         let mut rescan = false;
+        let mut retry_unresolved = false;
         #[cfg(target_os = "macos")]
-        let mut rewatch = Vec::new();
+        let mut invalidated = Vec::new();
         for event in self.events.try_iter() {
             match event {
                 Ok(event) => {
                     rescan |= event.need_rescan() || event.paths.is_empty();
-                    #[cfg(target_os = "macos")]
-                    if matches!(
+                    let removed_or_renamed = matches!(
                         event.kind,
-                        EventKind::Remove(_)
-                            | EventKind::Modify(notify::event::ModifyKind::Name(_))
-                    ) {
-                        rewatch.extend(event.paths.iter().cloned());
+                        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+                    );
+                    let structural =
+                        removed_or_renamed || matches!(event.kind, EventKind::Create(_));
+                    // A dangling symlink may become valid when another directory changes.
+                    retry_unresolved |= structural
+                        || matches!(
+                            event.kind,
+                            EventKind::Modify(ModifyKind::Any | ModifyKind::Metadata(_))
+                        );
+                    #[cfg(target_os = "macos")]
+                    for path in &event.paths {
+                        // notify may report only one child from a coalesced directory write.
+                        if structural && let Some(parent) = path.parent() {
+                            paths.push(parent.to_owned());
+                        }
+                        if removed_or_renamed || event.kind == EventKind::Modify(ModifyKind::Any) {
+                            invalidated.push(path.clone());
+                        }
+                        if !retry_unresolved
+                            && matches!(event.kind, EventKind::Modify(ModifyKind::Data(_)))
+                        {
+                            retry_unresolved = path.is_dir();
+                        }
                     }
                     paths.extend(event.paths);
                 }
@@ -166,29 +252,40 @@ impl FsAssetProvider {
                 }
             }
         }
-        if rescan || !paths.is_empty() {
-            for (uri, asset) in &mut self.assets {
-                let affected = rescan
-                    || paths.iter().any(|path| {
-                        asset.path.starts_with(path)
-                            || asset.resolved.as_ref().is_some_and(|p| p.starts_with(path))
-                    });
-                if !affected {
-                    continue;
-                }
-                // An atomic save can replace the inode that kqueue was watching.
+        if !rescan && paths.is_empty() {
+            return changes;
+        }
+        #[cfg(target_os = "macos")]
+        let mut rewatched = HashMap::new();
+        for (uri, asset) in &mut self.assets {
+            let affected = rescan
+                || (retry_unresolved && asset.resolved.is_none())
+                || paths.iter().any(|path| {
+                    asset.path.starts_with(path)
+                        || asset
+                            .resolved
+                            .as_ref()
+                            .is_some_and(|resolved| resolved.path.starts_with(path))
+                });
+            if !affected {
+                continue;
+            }
+            if asset.refresh(
+                &self.root,
                 #[cfg(target_os = "macos")]
-                if rewatch.contains(&asset.path)
-                    && let Ok(path) = asset.path.canonicalize()
-                    && path.starts_with(&self.root)
-                    && path.is_file()
-                    && let Err(error) = self._watcher.watch(&path, RecursiveMode::NonRecursive)
-                {
-                    changes.errors.push(error);
-                }
-                if asset.refresh(&self.root) {
-                    changes.changed.push(uri.clone());
-                }
+                |path, inode, stale| {
+                    let refresh_watch =
+                        stale || rescan || invalidated.iter().any(|p| path.starts_with(p));
+                    if refresh_watch && rewatched.get(path) != Some(&inode) {
+                        if !watch_file(&mut self._watcher, path, &mut changes.errors) {
+                            return false;
+                        }
+                        rewatched.insert(path.to_owned(), inode);
+                    }
+                    true
+                },
+            ) {
+                changes.changed.push(uri.clone());
             }
         }
         changes
@@ -204,13 +301,20 @@ impl AssetProvider for FsAssetProvider {
         self.assets
             .entry(uri)
             .or_insert_with_key(|uri| {
+                // A Windows verbatim root needs native separators in every component.
+                let mut path = self.root.clone();
+                path.extend(uri.as_str().split('/'));
                 let mut asset = Snapshot {
-                    path: self.root.join(uri.as_str()),
+                    path,
                     resolved: None,
                     rev: 0,
                     status: AssetStatus::Pending,
                 };
-                asset.refresh(&self.root);
+                asset.refresh(
+                    &self.root,
+                    #[cfg(target_os = "macos")]
+                    |path, _, _| watch_file(&mut self._watcher, path, &mut self.watch_errors),
+                );
                 asset
             })
             .status
@@ -219,5 +323,100 @@ impl AssetProvider for FsAssetProvider {
 
     fn revision(&self, uri: &str) -> Option<u64> {
         self.assets.get(&AssetUri::new(uri).ok()?).map(|a| a.rev)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_child_create_event_also_refreshes_ready_siblings() {
+        use notify::event::CreateKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let descriptor = root.join("atlas.json");
+        fs::write(&descriptor, b"old descriptor").unwrap();
+        let mut assets = FsAssetProvider::new(&root).unwrap();
+        assert!(matches!(
+            assets.fetch("atlas.json"),
+            AssetStatus::Ready { .. }
+        ));
+        assert!(matches!(assets.fetch("atlas.png"), AssetStatus::NotFound));
+        let (send, events) = mpsc::channel();
+        assets.events = events;
+
+        fs::write(&descriptor, b"new descriptor").unwrap();
+        let image = root.join("atlas.png");
+        fs::write(&image, b"new image").unwrap();
+        send.send(Ok(
+            Event::new(EventKind::Create(CreateKind::File)).add_path(image)
+        ))
+        .unwrap();
+        let mut changes = assets.poll_changes();
+        assert!(changes.errors.is_empty());
+        changes.changed.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        assert_eq!(
+            changes
+                .changed
+                .iter()
+                .map(AssetUri::as_str)
+                .collect::<Vec<_>>(),
+            ["atlas.json", "atlas.png"]
+        );
+    }
+
+    #[test]
+    fn failed_snapshot_refresh_discards_the_resolved_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("assets");
+        fs::create_dir(&root).unwrap();
+        let target = root.join("asset.fret");
+        let outside = dir.path().join("outside.fret");
+        fs::write(&outside, b"outside").unwrap();
+        let mut snapshot = Snapshot {
+            path: target.clone(),
+            resolved: None,
+            rev: 0,
+            status: AssetStatus::Pending,
+        };
+        let refresh = |snapshot: &mut Snapshot| {
+            snapshot.refresh(
+                &root,
+                #[cfg(target_os = "macos")]
+                |_, _, _| true,
+            );
+        };
+
+        fs::write(&target, b"inside").unwrap();
+        refresh(&mut snapshot);
+        assert!(snapshot.resolved.is_some());
+        fs::remove_file(&target).unwrap();
+        refresh(&mut snapshot);
+        assert!(matches!(snapshot.status, AssetStatus::NotFound));
+        assert!(snapshot.resolved.is_none());
+
+        fs::write(&target, b"inside").unwrap();
+        refresh(&mut snapshot);
+        assert!(snapshot.resolved.is_some());
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+        refresh(&mut snapshot);
+        assert!(matches!(snapshot.status, AssetStatus::Error(_)));
+        assert!(snapshot.resolved.is_none());
+
+        fs::remove_dir(&target).unwrap();
+        fs::write(&target, b"inside").unwrap();
+        refresh(&mut snapshot);
+        assert!(snapshot.resolved.is_some());
+        fs::remove_file(&target).unwrap();
+        symlink(&outside, &target).unwrap();
+        refresh(&mut snapshot);
+        assert!(matches!(snapshot.status, AssetStatus::Error(_)));
+        assert!(snapshot.resolved.is_none());
     }
 }

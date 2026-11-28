@@ -1,13 +1,17 @@
 //! Fine-grained reactive [`DataStore`] (`ADR-0002`).
 
-use crate::expr::{CompiledExpr, EvalScratch};
-use crate::i18n::Localizer;
-use crate::patch::MountChanges;
-use crate::value::PathOrigin::{Host, Local, Token};
-use crate::value::{
-    INPUT_DEVICE_PATH, PathId, PathInterner, PathKey, PathOrigin, REDUCED_MOTION_PATH, UiValue,
-    UiValueCodec, ValueKey, is_system_token, token_path,
+use crate::{
+    expr::{CompiledExpr as Expr, EvalScratch},
+    i18n::Localizer,
+    macros::{accessors, data_records},
+    patch::MountChanges,
+    value::{
+        INPUT_DEVICE_PATH, PathId, PathInterner, PathKey, PathOrigin,
+        PathOrigin::{Host, Local, Token},
+        REDUCED_MOTION_PATH, UiValue, UiValueCodec, ValueKey, is_system_token, token_path,
+    },
 };
+use UiValue::{Bool, I64, Null, Str};
 use fret_core::{ActionInterner, EditPhase, NodeId, UiAction, UiTree, layout::Direction};
 use rustc_hash::FxHashMap;
 use slotmap::{SecondaryMap, SlotMap, new_key_type};
@@ -17,7 +21,7 @@ use std::{
     cell::RefCell,
     cmp::Reverse,
     collections::BinaryHeap,
-    fmt,
+    fmt, mem,
     rc::{Rc, Weak},
     sync::Arc,
 };
@@ -30,197 +34,159 @@ pub enum StoreError {
     #[error("computed paths contain a dependency cycle")]
     Cycle,
 }
-/// Work performed during one call to [`DataStore::flush`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct FlushStats {
-    pub derived_evaluated: usize,
-    pub bindings_evaluated: usize,
-    pub bindings_patched: usize,
+data_records! {
+    /// Work performed during one call to [`DataStore::flush`].
+    [Default, Clone, Copy, PartialEq, Eq] pub struct FlushStats {
+        pub derived_evaluated: usize, pub bindings_evaluated: usize, pub bindings_patched: usize,
+    }
+    // Selector work records match changes relative to the last evaluation or seed.
+    [Clone, Copy, PartialEq, Eq] enum Refresh { Forced, Toggle, Unchanged, }
+    [Default] struct NodeSubscriptions {
+        bindings: SmallVec<[BindingId; 2]>, mount: Weak<RefCell<MountChanges>>,
+    }
+    [Clone, Default] struct PathState {
+        expr: Option<Arc<Expr>>, revision: u64, rank: u32, origin: PathOrigin,
+        initialized: bool, queued: bool,
+    }
+    [] struct Binding {
+        node: NodeId, prop: SmolStr, expr: Arc<Expr>, selector: Option<(PathId, ValueKey)>,
+        // Reverse indices in the same order as the expression's static dependencies.
+        readers: SmallVec<[usize; 2]>,
+        previous: Option<UiValue>, pending: Option<Refresh>, animated: bool,
+    }
+    [Default] struct BindingReaders { direct: Readers, selectors: FxHashMap<ValueKey, Readers> }
+    [Default] struct Subscriptions {
+        paths: FxHashMap<PathId, BindingReaders>, bindings: SlotMap<BindingId, Binding>, work: Vec<BindingId>,
+        selected_before: FxHashMap<PathId, Option<ValueKey>>,
+    }
 }
+type Dependents = SmallVec<[PathId; 2]>;
 #[derive(Clone, Default)]
-struct PathState {
-    expr: Option<Arc<CompiledExpr>>,
-    dependents: SmallVec<[PathId; 2]>,
-    revision: u64,
-    rank: u32,
-    origin: PathOrigin,
-    initialized: bool,
-    queued: bool,
-}
-#[derive(Clone)]
 struct StoreState {
     interner: PathInterner,
     actions: ActionInterner,
     values: Vec<UiValue>,
     paths: Vec<PathState>,
+    dependents: Vec<Dependents>,
     derived_work: BinaryHeap<Reverse<(u32, PathId)>>,
     localizer: Option<Rc<dyn Localizer>>,
     locale_revision: Option<Option<u64>>, // Outer None forces a refresh after replacement.
     change_revision: u64,
 }
-impl Default for StoreState {
-    fn default() -> Self {
-        Self {
-            interner: PathInterner::default(),
-            actions: ActionInterner::default(),
-            values: vec![UiValue::I64(0)],
-            paths: vec![PathState {
-                origin: Token,
-                initialized: true,
-                ..PathState::default()
-            }],
-            derived_work: BinaryHeap::new(),
-            localizer: None,
-            locale_revision: Some(None),
-            change_revision: 0,
-        }
-    }
-}
-impl StoreState {
-    fn evaluate(
-        &self,
-        expr: &CompiledExpr,
-        scratch: &mut EvalScratch,
-        previous: Option<&UiValue>,
-    ) -> UiValue {
-        expr.evaluate(&self.values, self.localizer.as_deref(), scratch, previous)
-    }
-}
-
 new_key_type! { struct BindingId; }
-type PathLinks = SmallVec<[(PathId, usize); 2]>;
-type BindingWork = Vec<(BindingId, Option<bool>)>;
-#[derive(Default)]
-struct Readers<K> {
-    ids: SmallVec<[K; 2]>,
-    back: SmallVec<[usize; 2]>,
-}
-impl<K: Copy> Readers<K> {
-    fn link(&mut self, id: K, path: PathId, links: &mut PathLinks) {
-        self.back.push(links.len());
-        links.push((path, self.ids.len()));
-        self.ids.push(id);
+use Refresh::{Forced, Toggle, Unchanged};
+type BindingInput = (SmolStr, Arc<Expr>, Option<UiValue>);
+type BoundExpression = (Arc<Expr>, Option<UiValue>);
+type Readers = SmallVec<[(BindingId, usize); 2]>;
+impl BindingReaders {
+    accessors! {
+        fn bucket(&mut self, key: Option<ValueKey>) -> &mut Readers = match key {
+            Some(key) => self.selectors.entry(key).or_default(), None => &mut self.direct,
+        };
     }
-    fn unlink(&mut self, index: usize) -> Option<(K, usize)> {
-        self.ids.swap_remove(index);
-        self.back.swap_remove(index);
-        self.ids.get(index).map(|&moved| (moved, self.back[index]))
-    }
-}
-#[derive(Default)]
-struct PathReaders {
-    manual: Readers<NodeId>,
-    direct: Readers<BindingId>,
-    selectors: FxHashMap<ValueKey, Readers<BindingId>>,
-}
-impl PathReaders {
-    fn is_empty(&self) -> bool {
-        self.manual.ids.is_empty() && self.direct.ids.is_empty() && self.selectors.is_empty()
-    }
-}
-#[derive(Default)]
-struct NodeSubscriptions {
-    bindings: SmallVec<[BindingId; 2]>,
-    observed: PathLinks,
-    mount: Weak<RefCell<MountChanges>>,
-}
-struct Binding {
-    node: NodeId,
-    prop: SmolStr,
-    expr: Arc<CompiledExpr>,
-    selector: Option<(PathId, ValueKey)>,
-    previous: Option<UiValue>,
-    readers: PathLinks,
-    pending: Option<usize>,
-    animated: bool,
 }
 impl Binding {
-    fn selector_key(&self, path: PathId) -> Option<&ValueKey> {
-        let (selector, key) = self.selector.as_ref()?;
-        (*selector == path).then_some(key)
-    }
-    fn enqueue(&mut self, id: BindingId, work: &mut BindingWork, selected: Option<bool>) {
-        let index = *self.pending.get_or_insert_with(|| {
-            work.push((id, selected));
-            work.len() - 1
+    accessors! {
+        fn sources(&self) -> impl Iterator<Item = (PathId, Option<ValueKey>)> + '_ = self.expr.dependencies().map(|path| {
+            let key = self.selector.as_ref().filter(|(id, _)| *id == path);
+            (path, key.map(|(_, key)| key.clone()))
         });
-        // A forced refresh overrides selector-only work.
-        work[index].1 = selected.and(work[index].1);
     }
-}
-#[derive(Default)]
-struct Subscriptions {
-    paths: FxHashMap<PathId, PathReaders>,
-    bindings: SlotMap<BindingId, Binding>,
-    work: BindingWork,
-    selected_before: FxHashMap<PathId, Option<ValueKey>>,
+    fn enqueue(&mut self, id: BindingId, work: &mut Vec<BindingId>, refresh: Refresh) {
+        let pending = self.pending.get_or_insert_with(|| {
+            work.push(id);
+            Unchanged
+        });
+        *pending = match (*pending, refresh) {
+            (Forced, _) | (_, Forced) => Forced,
+            (Toggle, Toggle) | (Unchanged, Unchanged) => Unchanged,
+            _ => Toggle,
+        };
+    }
 }
 impl Subscriptions {
-    fn changed(&mut self, path: PathId, old: &UiValue) -> &[NodeId] {
-        let Some(readers) = self.paths.get(&path) else {
-            return &[];
-        };
-        for &id in &readers.direct.ids {
-            self.bindings[id].enqueue(id, &mut self.work, None);
-        }
-        if !readers.selectors.is_empty() {
-            let entry = self.selected_before.entry(path);
-            entry.or_insert_with(|| ValueKey::try_from(old).ok());
-        }
-        &readers.manual.ids
-    }
-    fn queue_selectors(&mut self, values: &[UiValue]) {
-        for (path, before) in self.selected_before.drain() {
-            let after = ValueKey::try_from(&values[path.0 as usize]).ok();
-            if before == after {
-                continue;
-            }
-            let groups = self.paths.get(&path);
-            for (key, matched) in [(before, true), (after, false)] {
-                let group = key.and_then(|key| groups?.selectors.get(&key));
-                for &id in group.into_iter().flat_map(|group| &group.ids) {
-                    self.bindings[id].enqueue(id, &mut self.work, Some(matched));
+    accessors! {
+        fn changed(&mut self, path: PathId, old: &UiValue) -> () = {
+            if let Some(readers) = self.paths.get(&path) {
+                for &(id, _) in &readers.direct { self.bindings[id].enqueue(id, &mut self.work, Forced); }
+                if !readers.selectors.is_empty() {
+                    self.selected_before.entry(path).or_insert_with(|| ValueKey::try_from(old).ok());
                 }
             }
-        }
-    }
-    fn seed(&mut self, id: BindingId, value: UiValue, values: &[UiValue]) {
-        self.cancel_pending(id);
-        let binding = &mut self.bindings[id];
-        binding.previous = Some(value);
-        if let Some((path, key)) = &binding.selector
-            && let Some(before) = self.selected_before.get(path)
-            && let matched = ValueKey::try_from(&values[path.0 as usize]).as_ref() == Ok(key)
-            && matched != (before.as_ref() == Some(key))
-        {
-            binding.enqueue(id, &mut self.work, Some(matched));
-        }
-    }
-    fn cancel_pending(&mut self, id: BindingId) {
-        if let Some(index) = self.bindings[id].pending.take() {
-            self.work.swap_remove(index);
-            if let Some(&(moved, _)) = self.work.get(index) {
-                self.bindings[moved].pending = Some(index);
+        };
+        fn select(&mut self, path: PathId, before: Option<ValueKey>, value: &UiValue) -> () = {
+            let after = ValueKey::try_from(value).ok();
+            if before != after && let Some(readers) = self.paths.get(&path) {
+                for key in [before, after].into_iter().flatten() {
+                    for &(id, _) in readers.selectors.get(&key).into_iter().flatten() {
+                        self.bindings[id].enqueue(id, &mut self.work, Toggle);
+                    }
+                }
             }
-        }
+        };
+        fn settle_selection(&mut self, values: &[UiValue]) -> () = {
+            let mut pending = mem::take(&mut self.selected_before);
+            for (path, before) in pending.drain() { self.select(path, before, &values[path.0 as usize]); }
+            self.selected_before = pending;
+        };
+        // Flush before replacing a seed so queued deltas describe changes after that seed.
+        fn settle_binding(&mut self, expr: &Expr, values: &[UiValue]) -> () = {
+            if !self.selected_before.is_empty() && let Some((path, _)) = expr.selector()
+                && let Some(before) = self.selected_before.remove(&path) {
+                self.select(path, before, &values[path.0 as usize]);
+            }
+        };
+    }
+    accessors! {
+        fn seed(&mut self, id: BindingId, seed: Option<UiValue>) -> () = {
+            let binding = &mut self.bindings[id];
+            if let Some(value) = seed {
+                if let Some(pending) = &mut binding.pending { *pending = Unchanged; }
+                binding.previous = Some(value);
+            } else if binding.previous.is_none() { binding.enqueue(id, &mut self.work, Forced); }
+        };
+    }
+    accessors! {
+        fn insert(&mut self, node: NodeId, (prop, (expr, seed)): (SmolStr, BoundExpression), path_count: usize) -> Option<BindingId> = {
+            expr.dependencies().all(|path| (path.0 as usize) < path_count).then_some(())?;
+            let id = self.bindings.insert(Binding {
+                node,
+                prop,
+                selector: expr.selector(),
+                expr,
+                readers: SmallVec::new(),
+                previous: None,
+                pending: None,
+                animated: false,
+            });
+            let binding = &mut self.bindings[id];
+            binding.readers = binding
+                .sources()
+                .enumerate()
+                .map(|(back, (path, key))| {
+                    let bucket = self.paths.entry(path).or_default().bucket(key);
+                    bucket.push((id, back));
+                    bucket.len() - 1
+                })
+                .collect();
+            self.seed(id, seed);
+            Some(id)
+        };
     }
     fn remove_binding(&mut self, id: BindingId) {
-        self.cancel_pending(id);
         let binding = self.bindings.remove(id).expect("registered binding");
-        for &(path, index) in &binding.readers {
+        for ((path, key), &index) in binding.sources().zip(&binding.readers) {
             let groups = self.paths.get_mut(&path).expect("indexed path");
-            let key = binding.selector_key(path);
-            let readers = match key {
-                Some(key) => groups.selectors.get_mut(key).expect("indexed selector"),
-                None => &mut groups.direct,
-            };
-            if let Some((moved, back)) = readers.unlink(index) {
-                self.bindings[moved].readers[back].1 = index;
+            let readers = groups.bucket(key.clone());
+            readers.swap_remove(index);
+            if let Some(&(moved, back)) = readers.get(index) {
+                self.bindings[moved].readers[back] = index;
+            } else if readers.is_empty()
+                && let Some(key) = key
+            {
+                groups.selectors.remove(&key);
             }
-            if let Some(key) = key.filter(|_| readers.ids.is_empty()) {
-                groups.selectors.remove(key);
-            }
-            if groups.is_empty() {
+            if groups.direct.is_empty() && groups.selectors.is_empty() {
                 self.paths.remove(&path);
             }
         }
@@ -228,12 +194,20 @@ impl Subscriptions {
 }
 
 /// Dense, interned values and their reactive graph.
-#[derive(Default)]
 pub struct DataStore {
     state: StoreState,
     nodes: SecondaryMap<NodeId, NodeSubscriptions>,
     subs: Subscriptions,
     scratch: EvalScratch,
+}
+impl Default for DataStore {
+    accessors! {
+        fn default() -> Self = Self::from_state(StoreState {
+            values: vec![I64(0)], locale_revision: Some(None),
+            paths: vec![PathState { origin: Token, initialized: true, ..PathState::default() }],
+            ..StoreState::default()
+        });
+    }
 }
 impl fmt::Debug for DataStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -244,310 +218,231 @@ impl fmt::Debug for DataStore {
     }
 }
 impl DataStore {
-    pub fn new() -> Self {
-        Self::default()
+    accessors! {
+        pub fn new() -> Self = Self::default();
+        pub fn action_interner(&self) -> &ActionInterner = &self.state.actions;
+        pub fn action_interner_mut(&mut self) -> &mut ActionInterner = &mut self.state.actions;
+        pub fn find_path(&self, path: &str) -> Option<PathId> = self.state.interner.id(path);
+        pub fn resolve_path(&self, id: PathId) -> Option<&str> = self.state.interner.resolve(id);
+        pub fn origin(&self, path: PathId) -> Option<PathOrigin> = Some(self.slot(path)?.origin);
+        /// Whether edits may write directly to an interned host path.
+        pub fn is_host_source(&self, path: PathId) -> bool = self.origin(path) == Some(Host) && self.is_writable(path);
+        pub fn get(&self, path: PathId) -> Option<&UiValue> = self.state.values.get(path.0 as usize);
+        pub fn revision(&self, path: PathId) -> Option<u64> = Some(self.slot(path)?.revision);
+        pub(crate) fn change_revision(&self) -> u64 = self.state.change_revision;
+        fn slot(&self, path: PathId) -> Option<&PathState> = self.state.paths.get(path.0 as usize);
+        pub(crate) fn is_initialized(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot| slot.initialized);
+        pub(crate) fn is_writable(&self, path: PathId) -> bool =
+            matches!(self.slot(path), Some(slot) if slot.origin != Token && slot.expr.is_none());
+        pub(crate) fn evaluate(&mut self, expr: &Expr) -> UiValue = self.state.eval(expr, &mut self.scratch, None);
+        pub fn path(&mut self, path: &str) -> PathId = self.find_path(path).unwrap_or_else(|| self.path_with_origin(path, Host));
+        pub fn key<T: UiValueCodec>(&mut self, path: &str) -> PathKey<T> = PathKey::new(self.path(path));
+        pub fn get_typed<T: UiValueCodec>(&self, key: PathKey<T>) -> Option<T> = self.get(key.id()).and_then(T::decode);
+        pub fn set_typed<T: UiValueCodec>(&mut self, key: PathKey<T>, value: T) -> bool = self.set(key.id(), value.encode());
+        pub fn set_default(&mut self, path: PathId, default: UiValue) -> () = {
+            if !self.is_initialized(path) { self.set(path, default); }
+        };
+        /// Stages authoring changes without touching subscriptions or retained nodes.
+        pub(crate) fn draft(&self) -> Self = Self::from_state(self.state.clone());
+        fn from_state(state: StoreState) -> Self = Self {
+            state, nodes: SecondaryMap::new(), subs: Subscriptions::default(), scratch: EvalScratch::default(),
+        };
     }
-    pub fn action_interner(&self) -> &ActionInterner {
-        &self.state.actions
-    }
-    pub fn action_interner_mut(&mut self) -> &mut ActionInterner {
-        &mut self.state.actions
-    }
-    /// Stages authoring changes without touching subscriptions or retained nodes.
-    pub(crate) fn draft(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-            nodes: SecondaryMap::new(),
-            subs: Subscriptions::default(),
-            scratch: EvalScratch::default(),
-        }
-    }
-    pub(crate) fn publish(&mut self, mut draft: Self) {
-        let values = self.state.values.iter_mut().zip(&mut draft.state.values);
-        for (index, (old, new)) in values.enumerate() {
-            if old == new {
-                std::mem::swap(old, new);
-            } else {
-                self.subs.changed(PathId(index as u32), old);
+    accessors! {
+        pub(crate) fn publish(&mut self, draft: Self) -> () = {
+            let old = mem::replace(&mut self.state, draft.state);
+            for (index, (old, new)) in old.values.into_iter().zip(&mut self.state.values).enumerate() {
+                if old == *new { *new = old; } else { self.subs.changed(PathId(index as u32), &old); }
             }
-        }
-        self.state = draft.state;
+        };
+        /// Interns a fully qualified path and declares its origin.
+        pub fn path_with_origin(&mut self, path: &str, origin: PathOrigin) -> PathId = {
+            let id = self.state.interner.intern(path);
+            let index = id.0 as usize;
+            if index == self.state.values.len() {
+                self.state.values.push(Null);
+                self.state.paths.push(PathState::default());
+            }
+            self.state.paths[index].origin = if token_path(path) { Token } else { origin };
+            id
+        };
     }
-    pub fn path(&mut self, path: &str) -> PathId {
-        self.find_path(path)
-            .unwrap_or_else(|| self.path_with_origin(path, Host))
-    }
-    /// Interns a fully qualified path and declares its origin.
-    pub fn path_with_origin(&mut self, path: &str, origin: PathOrigin) -> PathId {
-        let id = self.state.interner.intern(path);
-        let index = id.0 as usize;
-        if index == self.state.values.len() {
-            self.state.values.push(UiValue::Null);
-            self.state.paths.push(PathState::default());
-        }
-        self.state.paths[index].origin = if token_path(path) { Token } else { origin };
-        id
-    }
-    pub fn find_path(&self, path: &str) -> Option<PathId> {
-        self.state.interner.id(path)
-    }
-    pub fn resolve_path(&self, id: PathId) -> Option<&str> {
-        self.state.interner.resolve(id)
-    }
-    pub fn origin(&self, path: PathId) -> Option<PathOrigin> {
-        self.slot(path).map(|slot| slot.origin)
-    }
-    pub fn get(&self, path: PathId) -> Option<&UiValue> {
-        self.state.values.get(path.0 as usize)
-    }
-    pub fn revision(&self, path: PathId) -> Option<u64> {
-        self.slot(path).map(|slot| slot.revision)
-    }
-    pub(crate) fn change_revision(&self) -> u64 {
-        self.state.change_revision
-    }
-    pub fn key<T: UiValueCodec>(&mut self, path: &str) -> PathKey<T> {
-        PathKey::new(self.path(path))
-    }
-    pub fn get_typed<T: UiValueCodec>(&self, key: PathKey<T>) -> Option<T> {
-        self.get(key.id()).and_then(T::decode)
-    }
-    pub fn set_typed<T: UiValueCodec>(&mut self, key: PathKey<T>, value: T) -> &[NodeId] {
-        self.set(key.id(), value.encode())
-    }
-    fn slot(&self, path: PathId) -> Option<&PathState> {
-        self.state.paths.get(path.0 as usize)
-    }
-    pub(crate) fn is_initialized(&self, path: PathId) -> bool {
-        self.slot(path).is_some_and(|slot| slot.initialized)
-    }
-    pub(crate) fn is_writable(&self, path: PathId) -> bool {
-        matches!(self.slot(path), Some(slot) if slot.origin != Token && slot.expr.is_none())
-    }
-    pub fn set_default(&mut self, path: PathId, default: UiValue) {
-        if !self.is_initialized(path) {
-            self.set(path, default);
-        }
-    }
-    /// Updates a source and returns its manual subscribers. Bindings refresh on the next flush.
-    pub fn set(&mut self, path: PathId, value: UiValue) -> &[NodeId] {
+    /// Updates a source and reports whether its value changed. Bindings refresh on the next flush.
+    pub fn set(&mut self, path: PathId, value: UiValue) -> bool {
         match self.state.paths.get_mut(path.0 as usize) {
             Some(slot) if slot.expr.is_none() && path != PathId::LOCALE_REV => {
                 slot.initialized = true;
                 self.write(path, value)
             }
-            _ => &[],
+            _ => false,
         }
     }
     /// Validates the proposed graph before changing any values, edges, or queued work.
     /// The last replacement for a path wins. Removing an expression clears its value.
     pub fn replace_computed(
         &mut self,
-        replacements: impl IntoIterator<Item = (PathId, Option<CompiledExpr>)>,
+        replacements: impl IntoIterator<Item = (PathId, Option<Expr>)>,
     ) -> Result<(), StoreError> {
         let mut changes = FxHashMap::default();
         for (path, replacement) in replacements {
-            match self.slot(path) {
-                Some(slot) if slot.expr.as_deref() == replacement.as_ref() => changes.remove(&path),
-                Some(_) if !self.resolve_path(path).is_some_and(is_system_token) => {
-                    changes.insert(path, replacement)
-                }
-                _ => return Err(StoreError::InvalidPath(path)),
-            };
+            let slot = self.slot(path).ok_or(StoreError::InvalidPath(path))?;
+            if slot.expr.as_deref() == replacement.as_ref() {
+                changes.remove(&path);
+                continue;
+            }
+            if self.resolve_path(path).is_some_and(is_system_token) {
+                return Err(StoreError::InvalidPath(path));
+            }
+            changes.insert(path, replacement);
         }
         if changes.is_empty() {
             return Ok(());
         }
 
         let state = &mut self.state;
-        let mut graph = vec![(0_u32, 0_usize, SmallVec::<[PathId; 2]>::new()); state.paths.len()];
+        let mut dependents = vec![Dependents::new(); state.paths.len()];
+        let mut ranks = vec![(0, 0); state.paths.len()];
         let mut ready = Vec::new();
-        for (idx, slot) in state.paths.iter().enumerate() {
-            let path = PathId(idx as u32);
-            let current = slot.expr.as_deref();
-            let expr = changes.get(&path).map_or(current, Option::as_ref);
-            graph[idx].0 = u32::from(expr.is_some());
-            for dep in expr.into_iter().flat_map(CompiledExpr::dependencies) {
-                let target = graph.get_mut(dep.0 as usize);
-                let (_, _, edges) = target.ok_or(StoreError::InvalidPath(dep))?;
-                edges.push(path);
-                graph[idx].1 += 1;
+        for (index, slot) in state.paths.iter().enumerate() {
+            let id = PathId(index as u32);
+            let expr = changes
+                .get(&id)
+                .map_or(slot.expr.as_deref(), Option::as_ref);
+            ranks[index].0 = u32::from(expr.is_some());
+            for dep in expr.into_iter().flat_map(Expr::dependencies) {
+                let list = dependents
+                    .get_mut(dep.0 as usize)
+                    .ok_or(StoreError::InvalidPath(dep))?;
+                list.push(id);
+                ranks[index].1 += 1;
             }
-            ready.extend((graph[idx].1 == 0).then_some(idx));
+            ready.extend((ranks[index].1 == 0).then_some(index));
         }
-        while let Some(idx) = ready.pop() {
-            let next_rank = graph[idx].0 + 1;
-            for edge in 0..graph[idx].2.len() {
-                let next = graph[idx].2[edge].0 as usize;
-                let (rank, incoming, _) = &mut graph[next];
-                *rank = (*rank).max(next_rank);
-                *incoming -= 1;
-                ready.extend((*incoming == 0).then_some(next));
+        while let Some(index) = ready.pop() {
+            let rank = ranks[index].0 + 1;
+            for &next in &dependents[index] {
+                let (target_rank, remaining) = &mut ranks[next.0 as usize];
+                *target_rank = (*target_rank).max(rank);
+                *remaining -= 1;
+                ready.extend((*remaining == 0).then_some(next.0 as usize));
             }
         }
-        if graph.iter().any(|&(_, count, _)| count != 0) {
+        if ranks.iter().any(|&(_, remaining)| remaining != 0) {
             return Err(StoreError::Cycle);
         }
-
-        state.derived_work.clear();
+        state.dependents = dependents;
         let mut removed = SmallVec::<[PathId; 4]>::new();
-        let slots = state.paths.iter_mut().zip(graph).enumerate();
-        state
-            .derived_work
-            .extend(slots.filter_map(|(idx, (slot, (rank, _, dependents)))| {
-                let path = PathId(idx as u32);
-                slot.rank = rank;
-                slot.dependents = dependents;
-                if let Some(expr) = changes.remove(&path) {
-                    slot.queued = expr.is_some();
-                    slot.initialized &= slot.queued;
-                    slot.expr = expr.map(Arc::new);
-                    removed.extend((!slot.queued).then_some(path));
-                }
-                slot.queued.then_some(Reverse((rank, path)))
-            }));
+        state.derived_work.clear();
+        for (index, (slot, (rank, _))) in state.paths.iter_mut().zip(ranks).enumerate() {
+            let path = PathId(index as u32);
+            slot.rank = rank;
+            if let Some(expr) = changes.remove(&path) {
+                slot.expr = expr.map(Arc::new);
+                slot.queued = slot.expr.is_some();
+                slot.initialized &= slot.queued;
+                removed.extend((!slot.queued).then_some(path));
+            }
+            if slot.queued {
+                state.derived_work.push(Reverse((rank, path)));
+            }
+        }
         for path in removed {
-            self.write(path, UiValue::Null);
+            self.write(path, Null);
         }
         Ok(())
     }
-    /// Registers a manual consumer of the change list returned by [`Self::set`].
-    pub fn subscribe(&mut self, path: PathId, node: NodeId) {
-        if (path.0 as usize) < self.state.values.len()
-            && let Some(entry) = self.nodes.entry(node)
-            && let links = &mut entry.or_default().observed
-            && links.iter().all(|&(id, _)| id != path)
-        {
-            let readers = self.subs.paths.entry(path).or_default();
-            readers.manual.link(node, path, links);
-        }
-    }
-    /// Removes all reverse edges for the node in time proportional to its subscriptions.
-    pub fn unsubscribe_node(&mut self, node: NodeId) {
-        let links = self.nodes.remove(node).unwrap_or_default();
-        for id in links.bindings {
-            self.subs.remove_binding(id);
-        }
-        for (path, index) in links.observed {
-            let readers = self.subs.paths.get_mut(&path).expect("observed path");
-            if let Some((moved, back)) = readers.manual.unlink(index) {
-                self.nodes[moved].observed[back].1 = index;
+    accessors! {
+        /// Removes all reverse edges for the node in time proportional to its subscriptions.
+        pub fn unsubscribe_node(&mut self, node: NodeId) -> () = {
+            if let Some(links) = self.nodes.remove(node) {
+                for id in links.bindings { self.subs.remove_binding(id); }
             }
-            if readers.is_empty() {
-                self.subs.paths.remove(&path);
-            }
-        }
+        };
     }
     /// Replaces the node's bindings. A pre-applied value supersedes queued work for that property.
     pub fn replace_bindings(
         &mut self,
         node: NodeId,
-        bindings: impl IntoIterator<Item = (SmolStr, Arc<CompiledExpr>, Option<UiValue>)>,
+        bindings: impl IntoIterator<Item = BindingInput>,
     ) {
-        let subs = &mut self.subs;
-        let mut bindings = bindings.into_iter().peekable();
-        if bindings.peek().is_none() && !self.nodes.contains_key(node) {
+        let mut incoming: FxHashMap<_, _> = bindings
+            .into_iter()
+            .map(|(prop, expr, seed)| (prop, (expr, seed)))
+            .collect();
+        if incoming.is_empty() {
+            self.unsubscribe_node(node);
             return;
         }
         let Some(entry) = self.nodes.entry(node) else {
             return;
         };
         let links = entry.or_default();
-        let values = &self.state.values;
-        let pairs = bindings.map(|(prop, expr, seed)| (prop, (expr, seed)));
-        let mut incoming: FxHashMap<_, _> = pairs.collect();
+        let subs = &mut self.subs;
+        for (expr, _) in incoming.values() {
+            subs.settle_binding(expr, &self.state.values);
+        }
         links.bindings.retain(|&mut id| {
             let binding = &subs.bindings[id];
-            let replacement = incoming.get(&binding.prop);
-            let keep = replacement.is_some_and(|(expr, _)| expr == &binding.expr);
-            if !keep {
-                subs.remove_binding(id);
-            } else if let Some((_, Some(seed))) = incoming.remove(&binding.prop) {
-                subs.seed(id, seed, values);
+            if incoming
+                .get(&binding.prop)
+                .is_some_and(|(expr, _)| *expr == binding.expr)
+            {
+                let (_, seed) = incoming.remove(&binding.prop).expect("retained binding");
+                subs.seed(id, seed);
+                return true;
             }
-            keep
+            subs.remove_binding(id);
+            false
         });
-        let capacity = values.len();
-        for (prop, (expr, seed)) in incoming {
-            if expr.dependencies().any(|path| path.0 as usize >= capacity) {
-                continue;
-            }
-            let id = subs.bindings.insert(Binding {
-                node,
-                prop,
-                selector: expr.selector(),
-                expr,
-                previous: None,
-                readers: SmallVec::new(),
-                pending: None,
-                animated: false,
-            });
-            let binding = &mut subs.bindings[id];
-            for path in binding.expr.dependencies() {
-                let groups = subs.paths.entry(path).or_default();
-                let readers = match binding.selector_key(path) {
-                    Some(key) => groups.selectors.entry(key.clone()).or_default(),
-                    None => &mut groups.direct,
-                };
-                readers.link(id, path, &mut binding.readers);
-            }
-            match seed {
-                Some(seed) => subs.seed(id, seed, values),
-                None => binding.enqueue(id, &mut subs.work, None),
-            }
-            links.bindings.push(id);
-        }
-        if links.bindings.is_empty() && links.observed.is_empty() {
+        links.bindings.extend(
+            incoming
+                .into_iter()
+                .filter_map(|input| subs.insert(node, input, self.state.values.len())),
+        );
+        if links.bindings.is_empty() {
             self.nodes.remove(node);
         }
     }
-    pub(crate) fn track_mount(
-        &mut self,
-        id: NodeId,
-        mount: &Rc<RefCell<MountChanges>>,
-        animated: impl Fn(&str) -> bool,
-    ) {
-        if let Some(links) = self.nodes.get_mut(id)
-            && !links.bindings.is_empty()
-        {
-            links.mount = Rc::downgrade(mount);
-            for &id in &links.bindings {
-                let binding = &mut self.subs.bindings[id];
-                binding.animated = animated(&binding.prop);
-            }
-        }
-    }
-    pub fn set_localizer(&mut self, localizer: Option<Box<dyn Localizer>>) {
-        if localizer.is_some() || self.state.localizer.is_some() {
-            self.state.locale_revision = None;
-        }
-        self.state.localizer = localizer.map(Rc::from);
-    }
-    /// Applies UI-local edits and returns host edits and triggers in their original order.
-    pub fn drain_actions(&mut self, tree: &mut UiTree) -> Vec<UiAction> {
-        tree.drain_actions()
-            .filter_map(|action| match action {
-                UiAction::SetPath {
-                    path, value, phase, ..
-                } if self.origin(path) != Some(Host) => {
-                    if phase != EditPhase::Cancel && self.origin(path) == Some(Local) {
-                        self.set(path, value);
-                    }
-                    None
+    accessors! {
+        pub(crate) fn track_mount(&mut self, id: NodeId, mount: &Rc<RefCell<MountChanges>>, animated: impl Fn(&str) -> bool) -> () = {
+            if let Some(links) = self.nodes.get_mut(id) {
+                links.mount = Rc::downgrade(mount);
+                for &id in &links.bindings {
+                    let binding = &mut self.subs.bindings[id];
+                    binding.animated = animated(&binding.prop);
                 }
-                _ => Some(action),
-            })
-            .collect()
+            }
+        };
+        pub fn set_localizer(&mut self, localizer: Option<Box<dyn Localizer>>) -> () = {
+            if localizer.is_some() || self.state.localizer.is_some() { self.state.locale_revision = None; }
+            self.state.localizer = localizer.map(Rc::from);
+        };
+        /// Applies UI-local edits and returns host edits and triggers in their original order.
+        pub fn drain_actions(&mut self, tree: &mut UiTree) -> Vec<UiAction> =
+            tree.drain_actions().filter_map(|action| self.route_action(action)).collect();
+        /// Routes one action after any host-owned action consumers have inspected it.
+        pub fn route_action(&mut self, action: UiAction) -> Option<UiAction> = match action {
+            UiAction::SetPath { path, value, phase, .. } if self.origin(path) != Some(Host) => {
+                if self.origin(path) == Some(Local) && (phase != EditPhase::Cancel || value != Null) {
+                    self.set(path, value);
+                }
+                None
+            }
+            _ => Some(action),
+        };
     }
-    pub(crate) fn evaluate(&mut self, expr: &CompiledExpr) -> UiValue {
-        self.state.evaluate(expr, &mut self.scratch, None)
-    }
-    pub(crate) fn evaluate_derived(&mut self, tree: &mut UiTree) -> usize {
-        self.sync_tree_tokens(tree);
-        if let Some((direction, locale)) = self.sync_localizer() {
-            tree.set_root_language(direction, locale);
-        }
-        self.settle()
+
+    accessors! {
+        pub(crate) fn evaluate_derived(&mut self, tree: &mut UiTree) -> usize = {
+            self.sync_tree_tokens(tree);
+            if let Some((direction, locale)) = self.sync_localizer() { tree.set_root_language(direction, locale); }
+            self.settle()
+        };
+        /// Settles derived values and patches the bindings affected by their final values.
+        pub fn flush(&mut self, tree: &mut UiTree) -> FlushStats = {
+            let derived = self.evaluate_derived(tree);
+            self.flush_bindings(tree, derived)
+        };
     }
     pub(crate) fn settle(&mut self) -> usize {
         let mut count = 0;
@@ -556,102 +451,103 @@ impl DataStore {
             let state = &mut self.state;
             state.paths[idx].queued = false;
             let expr = state.paths[idx].expr.as_ref().expect("queued expression");
-            let value = state.evaluate(expr, &mut self.scratch, Some(&state.values[idx]));
+            let value = state.eval(expr, &mut self.scratch, Some(&state.values[idx]));
             self.write(path, value);
             count += 1;
         }
         count
     }
-    /// Settles derived values and patches the bindings affected by their final values.
-    pub fn flush(&mut self, tree: &mut UiTree) -> FlushStats {
-        let derived_evaluated = self.evaluate_derived(tree);
-        let mut stats = FlushStats::default();
-        let subs = &mut self.subs;
-        subs.queue_selectors(&self.state.values);
-        let finished: SmallVec<[_; 8]> = tree.drain_finished_text_edits().collect();
-        let links = finished.into_iter().filter_map(|node| self.nodes.get(node));
-        for &id in links.flat_map(|entry| &entry.bindings) {
-            let binding = &mut subs.bindings[id];
-            match (binding.prop.as_str(), binding.pending, &binding.previous) {
-                ("value", None, Some(value)) => {
-                    let patched = tree.apply_property(binding.node, "value", value);
-                    stats.bindings_patched += usize::from(patched);
+    accessors! {
+        pub(crate) fn flush_bindings(&mut self, tree: &mut UiTree, derived_evaluated: usize) -> FlushStats = {
+            let mut stats = FlushStats { derived_evaluated, ..FlushStats::default() };
+            let subs = &mut self.subs;
+            subs.settle_selection(&self.state.values);
+            let finished: SmallVec<[_; 8]> = tree.drain_finished_text_edits().collect();
+            for &id in finished
+                .into_iter()
+                .filter_map(|node| self.nodes.get(node))
+                .flat_map(|links| &links.bindings)
+            {
+                let binding = &mut subs.bindings[id];
+                match (binding.prop.as_str(), binding.pending, &binding.previous) {
+                    ("value", None | Some(Unchanged), Some(value)) => {
+                        let patched = tree.apply_property(binding.node, "value", value);
+                        stats.bindings_patched += usize::from(patched);
+                    }
+                    ("value", ..) => binding.enqueue(id, &mut subs.work, Forced),
+                    _ => {}
                 }
-                ("value", ..) => binding.enqueue(id, &mut subs.work, None),
-                _ => {}
             }
-        }
-        let state = &self.state;
-        for (id, selected) in subs.work.drain(..) {
-            let binding = &mut subs.bindings[id];
-            binding.pending = None;
-            if let (Some(selected), Some((path, key))) = (selected, &binding.selector)
-                && selected
-                    == (ValueKey::try_from(&state.values[path.0 as usize]).as_ref() == Ok(key))
-            {
-                continue;
+            for id in subs.work.drain(..) {
+                let Some(binding) = subs.bindings.get_mut(id) else { continue };
+                if binding.pending.take() == Some(Unchanged) {
+                    continue;
+                }
+                stats.bindings_evaluated += 1;
+                let value = self.state.eval(&binding.expr, &mut self.scratch, binding.previous.as_ref());
+                if !binding.animated {
+                    stats.bindings_patched +=
+                        usize::from(tree.apply_property(binding.node, &binding.prop, &value));
+                }
+                if binding.previous.as_ref() != Some(&value) {
+                    if let Some(mount) = self
+                        .nodes
+                        .get(binding.node)
+                        .and_then(|node| node.mount.upgrade())
+                    {
+                        mount
+                            .borrow_mut()
+                            .update_binding(binding.node, &binding.prop, &value);
+                    }
+                    binding.previous = Some(value);
+                }
             }
-            stats.bindings_evaluated += 1;
-            let value = state.evaluate(&binding.expr, &mut self.scratch, binding.previous.as_ref());
-            if !binding.animated {
-                stats.bindings_patched +=
-                    usize::from(tree.apply_property(binding.node, &binding.prop, &value));
-            }
-            if binding.previous.as_ref() != Some(&value)
-                && let Some(mount) = self
-                    .nodes
-                    .get(binding.node)
-                    .and_then(|node| node.mount.upgrade())
-            {
-                mount
-                    .borrow_mut()
-                    .update_binding(binding.node, &binding.prop, &value);
-            }
-            binding.previous = Some(value);
-        }
-        stats.derived_evaluated = derived_evaluated;
-        stats
+            stats
+        };
     }
     pub(crate) fn sync_localizer(&mut self) -> Option<(Direction, Option<SmolStr>)> {
         let state = &mut self.state;
         let localizer = state.localizer.as_deref();
         let revision = localizer.map(Localizer::revision);
-        if state.locale_revision.replace(revision) == Some(revision) {
-            return None;
-        }
-        let language = localizer.map(|host| (host.direction(), Some(host.locale().into())));
-        let path = PathId::LOCALE_REV;
-        let stamp = state.paths[path.0 as usize].revision.wrapping_add(1);
-        self.write(path, UiValue::I64(stamp as i64));
-        Some(language.unwrap_or((Direction::Ltr, None)))
+        (state.locale_revision.replace(revision) != Some(revision)).then_some(())?;
+        let language = localizer.map_or((Direction::Ltr, None), |host| {
+            (host.direction(), Some(host.locale().into()))
+        });
+        let stamp = state.paths[0].revision.wrapping_add(1);
+        self.write(PathId::LOCALE_REV, I64(stamp as i64));
+        Some(language)
     }
-    pub(crate) fn sync_tree_tokens(&mut self, tree: &UiTree) {
-        let path = self.path(INPUT_DEVICE_PATH);
-        let device = tree.active_input_device().as_str();
-        if self.get(path).and_then(UiValue::as_str) != Some(device) {
-            self.set(path, UiValue::Str(device.into()));
-        }
-        let path = self.path(REDUCED_MOTION_PATH);
-        self.set(path, UiValue::Bool(tree.reduced_motion()));
+    accessors! {
+        pub(crate) fn sync_tree_tokens(&mut self, tree: &UiTree) -> () = {
+            let device = tree.active_input_device().as_str();
+            let path = self.path(INPUT_DEVICE_PATH);
+            if self.get(path).and_then(UiValue::as_str) != Some(device) { self.set(path, Str(device.into())); }
+            let motion = self.path(REDUCED_MOTION_PATH);
+            self.set(motion, Bool(tree.reduced_motion()));
+        };
     }
-    fn write(&mut self, path: PathId, value: UiValue) -> &[NodeId] {
+    fn write(&mut self, path: PathId, value: UiValue) -> bool {
         let idx = path.0 as usize;
         let state = &mut self.state;
         if state.values[idx] == value {
-            return &[];
+            return false;
         }
-        let subscribers = self.subs.changed(path, &state.values[idx]);
+        self.subs.changed(path, &state.values[idx]);
         state.change_revision = state.change_revision.wrapping_add(1);
         state.values[idx] = value;
-        let slot = &mut state.paths[idx];
-        slot.revision = slot.revision.wrapping_add(1);
-        for edge in 0..slot.dependents.len() {
-            let next = state.paths[idx].dependents[edge];
+        state.paths[idx].revision = state.paths[idx].revision.wrapping_add(1);
+        for &next in state.dependents.get(idx).into_iter().flatten() {
             let slot = &mut state.paths[next.0 as usize];
-            if !std::mem::replace(&mut slot.queued, true) {
+            if !mem::replace(&mut slot.queued, true) {
                 state.derived_work.push(Reverse((slot.rank, next)));
             }
         }
-        subscribers
+        true
+    }
+}
+impl StoreState {
+    accessors! {
+        fn eval(&self, expr: &Expr, scratch: &mut EvalScratch, previous: Option<&UiValue>) -> UiValue =
+            expr.evaluate(&self.values, self.localizer.as_deref(), scratch, previous);
     }
 }

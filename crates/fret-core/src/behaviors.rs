@@ -1,278 +1,217 @@
 //! Composable behavior state and paint-only motion for retained trees.
 
-use std::{iter::successors, ops::RangeInclusive};
+use std::{collections::BTreeSet, iter::successors};
 
 use fret_render::{Color, Rect};
-use rustc_hash::FxHashSet;
-use slotmap::{Key, SecondaryMap};
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use crate::input::{ChangeSource, CueTrigger, NavDirection};
+use crate::input::{ChangeSource, CommitPolicy, CueTrigger, NavDirection};
 use crate::layout::{Display, Overflow};
 use crate::observe::InvalidationCause;
-use crate::{DirtyFlags, NodeId, NodeStyle, PseudoState, TreeError, UiTree, UiValue};
+use crate::tree::{accessors, records};
+use crate::value::update;
+use crate::{DirtyFlags, NodeId, NodeStyle, PseudoState, Transform2d, TreeError, UiTree, UiValue};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum KeepLifecycle {
-    #[default]
-    Keep,
-    Release,
-    Destroy,
+records! {
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    pub enum KeepLifecycle { #[default] Keep, Release, Destroy, }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum LayerKind { Persistent, Popover, Menu, Modal, }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Layer { pub root: NodeId, pub kind: LayerKind, pub light_dismiss: bool, pub block_shortcuts: bool, }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum PlacementSide { Above, Below, Left, Right, }
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    pub enum SelectionMode { #[default] Single, Multiple, }
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    pub enum FocusCause { Pointer, Navigated, #[default] Programmatic, Restored, }
+    #[derive(Default, Clone, Copy)]
+    pub struct FocusRecovery { pub target: Option<NodeId>, }
+    #[derive(Default, Clone, PartialEq, Eq)]
+    pub enum NavTarget { #[default] Auto, Block, Node(NodeId), Key(SmolStr), }
+    #[derive(Default)]
+    pub struct NavNeighbors { pub up: NavTarget, pub down: NavTarget, pub left: NavTarget, pub right: NavTarget, }
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum Curve { Linear, CubicBezier(f32, f32, f32, f32), Spring { response: f32, damping: f32 }, Steps(u16, bool), }
+    #[derive(Clone, Copy, PartialEq)]
+    pub struct TransitionSpec {
+        /// Duration in seconds.
+        pub duration: f32,
+        pub curve: Curve,
+    }
+    #[derive(Clone, PartialEq)]
+    pub struct KeyframeTrack {
+        pub property: MotionProperty,
+        /// Ordered offsets in `0..=1`, with paint-only values.
+        pub frames: Vec<(f32, UiValue)>,
+    }
+    #[derive(Clone, PartialEq)]
+    pub struct Animation {
+        pub duration: f32,
+        pub curve: Curve,
+        pub looping: bool,
+        pub essential: bool,
+        pub tracks: Vec<KeyframeTrack>,
+    }
+    #[derive(Default)]
+    pub struct FocusScope {
+        pub trap: bool,
+        pub remember_last: bool,
+        pub tab_order: Vec<NodeId>,
+        pub last_focused: Option<NodeId>,
+    }
+    #[derive(Default)]
+    struct FocusRules {
+        scope: Option<FocusScope>,
+        recovery: Option<NodeId>,
+        neighbors: Option<NavNeighbors>,
+    }
+    #[derive(Default)]
+    pub struct SelectionModel {
+        pub mode: SelectionMode,
+        selected: FxHashSet<RowKey>,
+        anchor: Option<RowKey>,
+    }
+    #[derive(Default)]
+    struct NodeMotion {
+        transitions: SmallVec<[TransitionTrack; 2]>,
+        player: Option<AnimationPlayer>,
+    }
+    #[derive(Default)]
+    pub(crate) struct MotionState {
+        reduced: bool,
+        nodes: FxHashMap<NodeId, NodeMotion>,
+        active: BTreeSet<NodeId>,
+    }
+    #[derive(Default)]
+    pub struct LayerStack {
+        // Persistent layers follow overlays in paint order.
+        open: Vec<(Layer, Option<NodeId>)>,
+        // Closed layers retain their routing boundary until removal.
+        roots: FxHashMap<NodeId, bool>,
+    }
+    #[derive(Default)]
+    pub(crate) struct FocusState {
+        pub id: Option<NodeId>, cause: FocusCause, candidates: FxHashSet<NodeId>,
+        rules: FxHashMap<NodeId, FocusRules>, history: SmallVec<[NodeId; 8]>,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LayerKind {
-    Persistent,
-    Popover,
-    Menu,
-    Modal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Layer {
-    pub root: NodeId,
-    pub kind: LayerKind,
-    pub light_dismiss: bool,
-    pub block_shortcuts: bool,
-}
-
-#[derive(Debug, Default)]
-pub struct LayerStack {
-    open: Vec<(Layer, Option<NodeId>)>,
-    closed: FxHashSet<NodeId>,
+impl LayerKind {
+    fn traps_focus(self) -> bool {
+        matches!(self, Self::Menu | Self::Modal)
+    }
 }
 
 impl LayerStack {
-    pub fn paint_order(&self) -> impl DoubleEndedIterator<Item = Layer> + '_ {
-        let layers = || self.open.iter().map(|&(layer, _)| layer);
-        layers()
-            .filter(|layer| layer.kind != LayerKind::Persistent)
-            .chain(layers().filter(|layer| layer.kind == LayerKind::Persistent))
+    accessors! {
+        pub fn paint_order(&self) -> impl DoubleEndedIterator<Item = Layer> + '_ = self.open.iter().map(|&(layer, _)| layer);
+        pub fn contains(&self, root: NodeId) -> bool = self.roots.get(&root).copied().unwrap_or_default();
+        pub(crate) fn is_layer_root(&self, root: NodeId) -> bool = self.roots.contains_key(&root);
+        pub fn top_overlay(&self) -> Option<Layer> = self.overlay(|_| true);
+        pub(crate) fn shortcut_scope(&self) -> Option<NodeId> = self.overlay(|l| l.block_shortcuts).map(|l| l.root);
+        fn trap(&self) -> Option<NodeId> = self.overlay(|l| l.kind.traps_focus()).map(|l| l.root);
     }
-
-    pub fn contains(&self, root: NodeId) -> bool {
-        self.open.iter().any(|(layer, _)| layer.root == root)
-    }
-
-    pub(crate) fn is_layer_root(&self, root: NodeId) -> bool {
-        self.contains(root) || self.closed.contains(&root)
-    }
-
-    pub fn top_overlay(&self) -> Option<Layer> {
-        self.open
-            .iter()
-            .rev()
-            .map(|&(layer, _)| layer)
-            .find(|layer| layer.kind != LayerKind::Persistent)
-    }
-
-    pub(crate) fn blocks_shortcuts(&self) -> bool {
-        self.open
-            .iter()
-            .any(|(layer, _)| layer.kind != LayerKind::Persistent && layer.block_shortcuts)
-    }
-
-    fn trap(&self) -> Option<NodeId> {
-        let modal = self
-            .open
-            .iter()
-            .rposition(|(layer, _)| layer.kind == LayerKind::Modal)?;
-        self.open[modal..]
-            .iter()
-            .rev()
-            .find_map(|(layer, _)| (layer.kind != LayerKind::Persistent).then_some(layer.root))
-    }
-
-    fn remove(&mut self, root: NodeId) -> Option<Option<NodeId>> {
-        let index = self.open.iter().position(|(layer, _)| layer.root == root)?;
-        let (_, return_focus) = self.open.remove(index);
-        self.closed.insert(root);
-        Some(return_focus)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlacementSide {
-    Above,
-    Below,
-    Left,
-    Right,
-}
-
-impl PlacementSide {
-    fn flip(self) -> Self {
-        match self {
-            Self::Above => Self::Below,
-            Self::Below => Self::Above,
-            Self::Left => Self::Right,
-            Self::Right => Self::Left,
-        }
+    fn overlay(&self, matches: impl Fn(Layer) -> bool) -> Option<Layer> {
+        self.paint_order()
+            .rfind(|l| l.kind != LayerKind::Persistent && matches(*l))
     }
 }
 
 /// Positions a popup on its preferred side, flips if that fits better, then shifts into the viewport.
 pub fn compute_placement(
     anchor: Rect,
-    [width, height]: [f32; 2],
+    size: [f32; 2],
     viewport: Rect,
     side: PlacementSide,
     gap: f32,
 ) -> (Rect, PlacementSide) {
-    let place = |side| {
-        let (x, y) = match side {
-            PlacementSide::Above => (anchor.x, anchor.y - height - gap),
-            PlacementSide::Below => (anchor.x, anchor.y + anchor.height + gap),
-            PlacementSide::Left => (anchor.x - width - gap, anchor.y),
-            PlacementSide::Right => (anchor.x + anchor.width + gap, anchor.y),
-        };
-        Rect::new(x, y, width, height)
+    use PlacementSide::*;
+    let (axis, before, opposite) = match side {
+        Above => (1, true, Below),
+        Below => (1, false, Above),
+        Left => (0, true, Right),
+        Right => (0, false, Left),
     };
-    let overflow = |r: Rect| match side {
-        PlacementSide::Above | PlacementSide::Below => {
-            outside(r.y, r.height, viewport.y, viewport.height)
-        }
-        PlacementSide::Left | PlacementSide::Right => {
-            outside(r.x, r.width, viewport.x, viewport.width)
-        }
+    let clean = |rect| rect_axes(rect).map(|[start, len]| [finite(start), finite(len).max(0.0)]);
+    let (anchor, viewport) = (clean(anchor), clean(viewport));
+    let size = size.map(|v| finite(v).max(0.0));
+    let [start, extent] = anchor[axis];
+    let [near, far] = [
+        start - size[axis] - finite(gap),
+        start + extent + finite(gap),
+    ];
+    let (mut at, other) = if before { (near, far) } else { (far, near) };
+    let overflow = |x| {
+        axis_overflow(viewport[axis], [x, size[axis]])
+            .into_iter()
+            .sum::<f32>()
     };
-    let mut rect = place(side);
-    let opposite = place(side.flip());
-    let side = if overflow(opposite) < overflow(rect) {
-        rect = opposite;
-        side.flip()
-    } else {
-        side
-    };
-    rect.x = rect
-        .x
-        .clamp(viewport.x, viewport.x + (viewport.width - width).max(0.0));
-    rect.y = rect
-        .y
-        .clamp(viewport.y, viewport.y + (viewport.height - height).max(0.0));
-    (rect, side)
+    let mut side = side;
+    if overflow(other) < overflow(at) {
+        (at, side) = (other, opposite);
+    }
+    let [x, y] = std::array::from_fn(|i| {
+        let [lo, span] = viewport[i];
+        let wanted = if i == axis { at } else { anchor[i][0] };
+        finite(wanted).max(lo).min(lo + (span - size[i]).max(0.0))
+    });
+    (Rect::new(x, y, size[0], size[1]), side)
 }
 
-fn outside(start: f32, len: f32, outer: f32, extent: f32) -> f32 {
-    (outer - start).max(0.0) + (start + len - outer - extent).max(0.0)
+fn rect_axes(rect: Rect) -> [[f32; 2]; 2] {
+    [[rect.x, rect.width], [rect.y, rect.height]]
+}
+
+fn axis_overflow([origin, extent]: [f32; 2], [start, len]: [f32; 2]) -> [f32; 2] {
+    [origin - start, start + len - origin - extent].map(|gap| gap.max(0.0))
+}
+
+fn finite(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
 }
 
 pub type RowKey = SmolStr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SelectionMode {
-    #[default]
-    Single,
-    Multiple,
-}
-
-#[derive(Debug, Default)]
-pub struct SelectionModel {
-    pub mode: SelectionMode,
-    selected: FxHashSet<RowKey>,
-    anchor: Option<RowKey>,
-}
-
 impl SelectionModel {
-    pub fn new(mode: SelectionMode) -> Self {
-        Self {
-            mode,
-            ..Self::default()
-        }
+    accessors! {
+        pub fn new(mode: SelectionMode) -> Self = Self { mode, ..Self::default() };
+        pub fn contains(&self, key: &str) -> bool = self.selected.contains(key);
+        pub fn iter(&self) -> impl Iterator<Item = &RowKey> = self.selected.iter();
+        pub fn len(&self) -> usize = self.selected.len();
+        pub fn is_empty(&self) -> bool = self.selected.is_empty();
+        pub fn anchor(&self) -> Option<&RowKey> = self.anchor.as_ref();
     }
-
-    pub fn contains(&self, key: &str) -> bool {
-        self.selected.contains(key)
-    }
-
     pub fn clear(&mut self) {
         self.selected.clear();
         self.anchor = None;
     }
-
     pub fn select(&mut self, key: RowKey, ordered: &[RowKey], extend: bool, toggle: bool) {
-        if self.mode == SelectionMode::Multiple {
-            let index = |key: &RowKey| ordered.iter().position(|k| k == key);
-            if extend
-                && let (Some(a), Some(b)) = (self.anchor.as_ref().and_then(index), index(&key))
-            {
-                if !toggle {
-                    self.selected.clear();
-                }
-                self.selected.extend(
-                    ordered[RangeInclusive::new(a.min(b), a.max(b))]
-                        .iter()
-                        .cloned(),
-                );
-                return;
-            }
-            if toggle {
-                self.anchor = Some(key.clone());
-                if !self.selected.remove(&key) {
-                    self.selected.insert(key);
-                }
-                return;
-            }
+        let multiple = self.mode == SelectionMode::Multiple;
+        let toggle = multiple && toggle;
+        if !toggle {
+            self.selected.clear();
         }
-        self.selected.clear();
+        let index = |key: &RowKey| ordered.iter().position(|k| k == key);
+        if multiple
+            && extend
+            && let (Some(a), Some(b)) = (self.anchor.as_ref().and_then(index), index(&key))
+        {
+            self.selected
+                .extend(ordered[a.min(b)..=a.max(b)].iter().cloned());
+            return;
+        }
         self.anchor = Some(key.clone());
-        self.selected.insert(key);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FocusCause {
-    Pointer,
-    Navigated,
-    #[default]
-    Programmatic,
-    Restored,
-}
-
-#[derive(Debug, Default)]
-pub struct FocusScope {
-    pub trap: bool,
-    pub remember_last: bool,
-    pub tab_order: Vec<NodeId>,
-    pub last_focused: Option<NodeId>,
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct FocusRecovery {
-    pub target: Option<NodeId>,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub enum NavTarget {
-    #[default]
-    Auto,
-    Block,
-    Node(NodeId),
-    Key(SmolStr),
-}
-
-#[derive(Debug, Default)]
-pub struct NavNeighbors {
-    pub up: NavTarget,
-    pub down: NavTarget,
-    pub left: NavTarget,
-    pub right: NavTarget,
-}
-
-impl NavNeighbors {
-    fn get(&self, direction: NavDirection) -> &NavTarget {
-        match direction {
-            NavDirection::Up => &self.up,
-            NavDirection::Down => &self.down,
-            NavDirection::Left => &self.left,
-            NavDirection::Right => &self.right,
+        if !toggle || !self.selected.remove(&key) {
+            self.selected.insert(key);
         }
     }
 }
 
 #[derive(Debug)]
 pub struct RovingFocus;
-
 impl RovingFocus {
     pub fn step<T: Copy + PartialEq>(
         order: &[T],
@@ -280,38 +219,28 @@ impl RovingFocus {
         backwards: bool,
         wrap: bool,
     ) -> Option<T> {
-        match current.and_then(|current| order.iter().position(|&id| id == current)) {
-            Some(index) => {
-                let next = if backwards {
-                    index.checked_sub(1)
-                } else {
-                    Some(index + 1)
-                };
-                next.and_then(|i| order.get(i)).copied().or_else(|| {
-                    wrap.then(|| {
-                        if backwards {
-                            order.last()
-                        } else {
-                            order.first()
-                        }
-                    })
-                    .flatten()
-                    .copied()
-                })
-            }
-            None => if backwards {
-                order.last()
-            } else {
-                order.first()
-            }
-            .copied(),
-        }
+        let current = current.and_then(|id| order.iter().position(|&item| item == id));
+        Self::step_index(order.len(), current, backwards, wrap).map(|i| order[i])
+    }
+    pub fn step_index(
+        len: usize,
+        index: Option<usize>,
+        backwards: bool,
+        wrap: bool,
+    ) -> Option<usize> {
+        let index = index.filter(|&index| index < len);
+        let delta = if backwards { -1 } else { 1 };
+        index
+            .and_then(|i| i.checked_add_signed(delta))
+            .filter(|&i| i < len)
+            .or_else(|| {
+                (len > 0 && (wrap || index.is_none())).then(|| if backwards { len - 1 } else { 0 })
+            })
     }
 }
 
 #[derive(Debug)]
 pub struct SpatialNav;
-
 impl SpatialNav {
     /// Scores candidates by perpendicular band overlap, then by forward and lateral distances.
     pub fn score(from: Rect, to: Rect, direction: NavDirection) -> Option<(bool, f32)> {
@@ -323,331 +252,316 @@ impl SpatialNav {
         };
         let (a, b, c, d) = project(from);
         let (p, q, r, s) = project(to);
-        if p.midpoint(q) <= a.midpoint(b) {
+        if ![a, b, c, d, p, q, r, s].into_iter().all(f32::is_finite)
+            || p.midpoint(q) <= a.midpoint(b)
+        {
             return None;
         }
         let forward = (p - b).max(0.0);
         let lateral = c.midpoint(d) - r.midpoint(s);
-        Some((r >= d || c >= s, forward * forward + lateral * lateral))
+        let score = forward * forward + lateral * lateral;
+        score.is_finite().then_some((r >= d || c >= s, score))
     }
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct FocusState {
-    pub id: Option<NodeId>,
-    cause: FocusCause,
-    candidates: FxHashSet<NodeId>,
-    scopes: SecondaryMap<NodeId, FocusScope>,
-    recovery: SecondaryMap<NodeId, FocusRecovery>,
-    nav_links: SecondaryMap<NodeId, NavNeighbors>,
-    history: SmallVec<[NodeId; 8]>,
 }
 
 impl UiTree {
-    pub fn layers(&self) -> &LayerStack {
-        &self.layers
-    }
-
+    accessors! { pub fn layers(&self) -> &LayerStack = &self.layers; }
     pub fn open_layer(&mut self, layer: Layer) -> Result<(), TreeError> {
-        if self.kind(layer.root).is_none() {
-            return Err(TreeError::MissingNode);
+        let id = layer.root;
+        self.kind(id).ok_or(TreeError::MissingNode)?;
+        if self.layers.contains(id) {
+            return Ok(());
         }
-        if !self.layers.contains(layer.root) {
-            self.clear_pointer_hovers();
-            self.layers.closed.remove(&layer.root);
-            self.layers.open.push((layer, self.focused()));
-            self.layers_changed(layer.root);
-            if matches!(layer.kind, LayerKind::Modal | LayerKind::Menu) {
-                self.focus_layer(layer.root);
-            }
+        self.clear_pointer_hovers();
+        self.layers.roots.insert(id, true);
+        let entry = (layer, self.focused());
+        let stack = &mut self.layers.open;
+        let index = if layer.kind == LayerKind::Persistent {
+            stack.len()
+        } else {
+            stack.partition_point(|(l, _)| l.kind != LayerKind::Persistent)
+        };
+        stack.insert(index, entry);
+        self.layers_changed(id);
+        if layer.kind.traps_focus() {
+            self.focus_layer(id);
         }
         Ok(())
     }
-
     pub fn close_layer(&mut self, root: NodeId) -> bool {
-        let restore = self.focused().is_some_and(|id| self.is_within(id, root))
-            || self.layers.trap() == Some(root);
-        let Some(target) = self.layers.remove(root) else {
-            return false;
-        };
-        let transfers: SmallVec<[_; 4]> = self
-            .layers
-            .open
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (_, return_to))| {
-                return_to
-                    .filter(|&id| self.is_within(id, root))
-                    .map(|_| index)
-            })
-            .collect();
-        for index in transfers {
-            self.layers.open[index].1 = target;
-        }
-        self.suppress_subtree_captures(root);
-        self.layers_changed(root);
-        if restore {
-            let target = target.filter(|&id| self.focus_allowed(id));
-            self.focus_with_cause(target, FocusCause::Restored);
-            if target.is_none()
-                && let Some(scope) = self.layers.trap()
+        let index = self.layers.paint_order().position(|l| l.root == root);
+        index.inspect(|&index| self.close_layer_at(index)).is_some()
+    }
+    fn close_layer_at(&mut self, index: usize) {
+        let root = self.layers.open[index].0.root;
+        let restore = self.focused_in(root).is_some() || self.layers.trap() == Some(root);
+        self.clear_pointer_hovers();
+        let (_, target) = self.layers.open.remove(index);
+        self.layers.roots.insert(root, false);
+        for index in 0..self.layers.open.len() {
+            if self.layers.open[index]
+                .1
+                .is_some_and(|id| self.is_within(id, root))
             {
-                self.focus_layer(scope);
+                self.layers.open[index].1 = target;
             }
         }
-        true
+        self.remove_subtree_input(root);
+        self.layers_changed(root);
+        if !restore {
+            return;
+        }
+        let target = target.filter(|&id| self.focus_allowed(id));
+        if target.is_none()
+            && let Some(scope) = self.layers.trap()
+        {
+            self.focus_layer(scope);
+        } else {
+            self.focus_with_cause(target, FocusCause::Restored);
+        }
     }
-
     fn layers_changed(&mut self, root: NodeId) {
         self.invalidate_paint_order();
-        self.invalidate(
-            root,
-            DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y,
-            InvalidationCause::Interaction,
-        );
-        self.refresh_affines();
-        self.clear_pointer_hovers();
+        self.invalidate_affines();
+        let dirty = DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y;
+        self.invalidate(root, dirty, InvalidationCause::Interaction);
         self.reset_key_chord();
     }
-
+    /// Closes attached overlays and cancels pointer interactions in a suspended subtree.
+    pub fn suspend_input(&mut self, root: NodeId) {
+        self.close_layers_in(root);
+        self.remove_subtree_input(root);
+    }
+    pub(crate) fn close_layers_in(&mut self, root: NodeId) {
+        for index in (0..self.layers.open.len()).rev() {
+            let layer = self.layers.open[index].0.root;
+            if successors(Some(layer), |&id| self.parent(id)).any(|id| id == root) {
+                self.close_layer_at(index);
+            }
+        }
+    }
     fn focus_layer(&mut self, root: NodeId) {
-        let remembered = self
-            .focus
-            .scopes
-            .get(root)
-            .and_then(|scope| scope.last_focused);
+        let remembered = self.focus_scope(root).and_then(|scope| scope.last_focused);
         let next = remembered
             .filter(|&id| self.is_focusable(id, root))
             .or_else(|| self.tab_candidate(root, None, false, true));
         self.focus_with_cause(next, FocusCause::Restored);
     }
 
-    pub(crate) fn is_within(&self, node: NodeId, root: NodeId) -> bool {
-        successors(Some(node), |&id| self.route_parent(id)).any(|id| id == root)
+    accessors! {
+        pub(crate) fn ancestors(&self, node: NodeId) -> impl Iterator<Item = NodeId> = successors(Some(node), |&id| self.route_parent(id));
+        pub(crate) fn is_within(&self, node: NodeId, root: NodeId) -> bool = self.ancestors(node).any(|id| id == root);
+        pub(crate) fn route_parent(&self, node: NodeId) -> Option<NodeId> = self.parent(node).filter(|_| !self.layers.is_layer_root(node));
+        pub fn focused(&self) -> Option<NodeId> = self.focus.id;
+        pub fn focus_cause(&self) -> FocusCause = self.focus.cause;
+        pub fn focus_visible(&self) -> bool = self.focused().is_some_and(|id| self.pseudo_state(id).contains(PseudoState::FOCUS_VISIBLE));
+        pub fn set_focus(&mut self, id: Option<NodeId>) -> () = self.focus_with_cause(id, FocusCause::Programmatic);
     }
-
-    pub(crate) fn route_parent(&self, node: NodeId) -> Option<NodeId> {
-        (!self.layers.is_layer_root(node))
-            .then(|| self.parent(node))
-            .flatten()
-    }
-
-    pub fn focused(&self) -> Option<NodeId> {
-        self.focus.id
-    }
-
-    pub fn focus_cause(&self) -> FocusCause {
-        self.focus.cause
-    }
-
-    pub fn focus_visible(&self) -> bool {
-        self.focused()
-            .is_some_and(|id| self.pseudo_state(id).contains(PseudoState::FOCUS_VISIBLE))
-    }
-
-    pub fn set_focus(&mut self, id: Option<NodeId>) {
-        self.focus_with_cause(id, FocusCause::Programmatic);
-    }
-
     pub fn set_focus_scope(&mut self, id: NodeId, mut scope: FocusScope) {
-        if self.kind(id).is_some() {
-            if scope.remember_last
-                && let Some(focused) = self
-                    .focused()
-                    .filter(|&focused| self.is_within(focused, id))
-            {
-                scope.last_focused = Some(focused);
-            }
-            self.focus.scopes.insert(id, scope);
+        if scope.remember_last {
+            scope.last_focused = self.focused_in(id).or(scope.last_focused);
+        }
+        if let Some(rules) = self.focus_rules_mut(id) {
+            rules.scope = Some(scope);
         }
     }
-
     pub fn set_focus_recovery(&mut self, id: NodeId, recovery: FocusRecovery) {
-        if self.kind(id).is_some() {
-            self.focus.recovery.insert(id, recovery);
+        if let Some(rules) = self.focus_rules_mut(id) {
+            rules.recovery = recovery.target;
         }
     }
-
     pub fn set_nav_neighbors(&mut self, id: NodeId, links: NavNeighbors) {
-        if self.kind(id).is_some() {
-            self.focus.nav_links.insert(id, links);
+        if let Some(rules) = self.focus_rules_mut(id) {
+            rules.neighbors = Some(links);
         }
     }
-
-    pub(crate) fn update_focus_candidate(&mut self, id: NodeId) {
-        if self.style(id).is_some_and(can_focus) {
+    accessors! {
+        fn focus_rules_mut(&mut self, id: NodeId) -> Option<&mut FocusRules> = {
+            self.kind(id)?;
+            Some(self.focus.rules.entry(id).or_default())
+        };
+        fn focus_scope(&self, id: NodeId) -> Option<&FocusScope> = self.focus.rules.get(&id)?.scope.as_ref();
+        fn scopes(&self, id: NodeId) -> impl Iterator<Item = (NodeId, &FocusScope)> = self.ancestors(id).filter_map(|id| Some((id, self.focus_scope(id)?)));
+    }
+    pub(crate) fn update_focus_candidate(&mut self, id: NodeId, style_may_change: bool) {
+        if style_may_change || can_focus(&self.styles[id]) {
             self.focus.candidates.insert(id);
         } else {
             self.focus.candidates.remove(&id);
         }
     }
-
-    pub(crate) fn include_focus_candidate(&mut self, id: NodeId) {
-        self.focus.candidates.insert(id);
-    }
-
     pub(crate) fn focus_with_cause(&mut self, id: Option<NodeId>, cause: FocusCause) {
         if id.is_some_and(|id| {
-            !self.node_available(id) || (cause != FocusCause::Restored && !self.focus_allowed(id))
+            let trap = (cause != FocusCause::Restored)
+                .then(|| self.focus_trap())
+                .flatten();
+            !self.available_in(id, trap, None)
         }) {
             return;
         }
-        let old = self.focus.id;
+        let old = std::mem::replace(&mut self.focus.id, id);
         self.focus.cause = cause;
-        let visible = cause != FocusCause::Pointer && self.active_input_device().focus_visible();
+        let device = self.active_input_device();
+        let visible = cause != FocusCause::Pointer && device.focus_visible();
+        let source = if matches!(cause, FocusCause::Pointer | FocusCause::Navigated) {
+            device.source()
+        } else {
+            ChangeSource::Programmatic
+        };
         if old != id {
-            self.focus.id = id;
             self.reset_key_chord();
             if let Some(old) = old {
-                self.set_pseudo_state(
-                    old,
-                    PseudoState::FOCUSED | PseudoState::FOCUS_VISIBLE,
-                    false,
-                );
-                self.set_text_editing(old, false);
-                self.clear_preedit();
-                self.focus.history.retain(|node| *node != old);
-                self.focus.history.push(old);
-                if self.focus.history.len() > 8 {
+                let focus = PseudoState::FOCUSED | PseudoState::FOCUS_VISIBLE;
+                self.set_pseudo_state(old, focus, false);
+                self.finish_text(old, Some(CommitPolicy::Blur), source);
+                self.focus.history.retain(|id| *id != old);
+                if self.focus.history.len() == 8 {
                     self.focus.history.remove(0);
                 }
+                self.focus.history.push(old);
             }
             if let Some(id) = id {
                 self.set_pseudo_state(id, PseudoState::FOCUSED, true);
-                let mut scope = Some(id);
-                while let Some(root) = scope {
-                    if let Some(scope) = self
-                        .focus
-                        .scopes
-                        .get_mut(root)
-                        .filter(|scope| scope.remember_last)
-                    {
-                        scope.last_focused = Some(id);
-                    }
-                    scope = self.route_parent(root);
-                }
-                let source = match cause {
-                    FocusCause::Pointer | FocusCause::Navigated => {
-                        self.active_input_device().source()
-                    }
-                    FocusCause::Programmatic | FocusCause::Restored => ChangeSource::Programmatic,
-                };
+                self.remember_focus(id);
                 self.emit_cue(id, CueTrigger::Focus, source, self.center(id));
             }
         }
         if let Some(id) = id {
+            if old != Some(id) || cause == FocusCause::Pointer {
+                self.focus_text(id);
+            }
             self.set_pseudo_state(id, PseudoState::FOCUS_VISIBLE, visible);
         }
     }
-
-    pub(crate) fn node_available(&self, id: NodeId) -> bool {
-        self.kind(id).is_some()
-            && successors(Some(id), |&id| self.route_parent(id)).all(|id| {
-                self.style(id)
-                    .is_some_and(|style| style.display != Display::None)
-                    && !self.layers.closed.contains(&id)
-                    && !self.pseudo_state(id).contains(PseudoState::DISABLED)
-            })
+    fn remember_focus(&mut self, id: NodeId) {
+        let mut next = Some(id);
+        while let Some(root) = next {
+            next = self.route_parent(root);
+            if let Some(scope) = self
+                .focus
+                .rules
+                .get_mut(&root)
+                .and_then(|r| r.scope.as_mut())
+                && scope.remember_last
+            {
+                scope.last_focused = Some(id);
+            }
+        }
     }
 
-    fn focus_allowed(&self, id: NodeId) -> bool {
-        let trap = self.layers.trap().or_else(|| {
-            self.focused()
-                .filter(|&focused| self.node_available(focused))
-                .and_then(|id| self.enclosing_scope(id, true))
+    accessors! {
+        pub(crate) fn node_available(&self, id: NodeId) -> bool = self.available_in(id, None, None);
+    }
+    fn available_in(&self, id: NodeId, root: Option<NodeId>, excluded: Option<NodeId>) -> bool {
+        let mut inside = root.is_none();
+        let available = self.ancestors(id).all(|id| {
+            inside |= root == Some(id);
+            excluded != Some(id) && self.available_style(id).is_some()
         });
-        self.node_available(id) && trap.is_none_or(|root| self.is_within(id, root))
+        inside && available
     }
-
-    fn is_focusable(&self, id: NodeId, root: NodeId) -> bool {
-        self.style(id).is_some_and(can_focus) && self.is_within(id, root) && self.node_available(id)
-    }
-
-    fn enclosing_scope(&self, id: NodeId, trap_only: bool) -> Option<NodeId> {
-        successors(Some(id), |&id| self.route_parent(id)).find(|&id| {
-            self.focus
-                .scopes
-                .get(id)
-                .is_some_and(|scope| !trap_only || scope.trap)
-                && self.node_available(id)
+    fn available_style(&self, id: NodeId) -> Option<&NodeStyle> {
+        self.style(id).filter(|style| {
+            style.display != Display::None
+                && self.layers.roots.get(&id) != Some(&false)
+                && !self.pseudo_state(id).contains(PseudoState::DISABLED)
         })
     }
-
-    pub(crate) fn recover_focus(&mut self, unavailable: NodeId) {
-        let Some(old) = self.focused().filter(|&id| self.is_within(id, unavailable)) else {
-            return;
-        };
-        let survives = |root| !self.is_within(root, unavailable);
-        let scope = self
-            .layers
-            .trap()
-            .filter(|&root| survives(root))
-            .or_else(|| {
-                successors(Some(old), |&id| self.route_parent(id))
-                    .find(|&id| survives(id) && self.focus.scopes.contains_key(id))
-            })
-            .or_else(|| successors(Some(old), |&id| self.route_parent(id)).last());
-        let allowed = |id| {
-            self.node_available(id)
-                && scope.is_some_and(|scope| self.is_within(id, scope))
-                && survives(id)
-        };
-        let explicit = self
-            .focus
-            .recovery
-            .get(old)
-            .and_then(|rule| rule.target)
-            .filter(|&id| allowed(id));
-        let [x, y] = self.center(old);
-        let nearest = self
-            .focus
+    fn focus_trap(&self) -> Option<NodeId> {
+        let layer = self.layers.trap();
+        let from = self
+            .focused()
+            .filter(|&id| self.available_in(id, layer, None));
+        from.and_then(|id| self.scopes(id).find(|(_, scope)| scope.trap))
+            .map(|(id, _)| id)
+            .or(layer)
+    }
+    accessors! {
+        fn focus_allowed(&self, id: NodeId) -> bool = self.available_in(id, self.focus_trap(), None);
+        fn is_focusable(&self, id: NodeId, root: NodeId) -> bool = self.style(id).is_some_and(can_focus) && self.available_in(id, Some(root), None);
+        fn focused_in(&self, root: NodeId) -> Option<NodeId> = self.focused().filter(|&id| self.is_within(id, root));
+    }
+    fn nearest_focus(
+        &self,
+        available: impl Fn(NodeId) -> bool,
+        score: impl Fn(NodeId) -> Option<(bool, f32)>,
+    ) -> Option<NodeId> {
+        self.focus
             .candidates
             .iter()
             .copied()
-            .filter(|&id| allowed(id) && self.style(id).is_some_and(can_focus))
-            .min_by(|&a, &b| {
-                let dist = |id| {
-                    let [cx, cy] = self.center(id);
-                    (cx - x).powi(2) + (cy - y).powi(2)
-                };
-                dist(a)
-                    .total_cmp(&dist(b))
-                    .then_with(|| a.data().as_ffi().cmp(&b.data().as_ffi()))
-            });
-        let target = explicit.or(nearest).or_else(|| {
-            self.focus
-                .history
-                .iter()
-                .rev()
-                .copied()
-                .find(|&id| allowed(id))
-        });
-        self.focus_with_cause(target, FocusCause::Restored);
+            .filter(|&id| available(id) && can_focus(&self.styles[id]))
+            .filter_map(|id| Some((score(id)?, id)))
+            .min_by(|(a, lhs), (b, rhs)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(lhs.cmp(rhs)))
+            .map(|(_, id)| id)
     }
-
+    pub(crate) fn recover_focus(&mut self, unavailable: NodeId) {
+        let Some(old) = self.focused_in(unavailable) else {
+            return;
+        };
+        let layer = self
+            .layers
+            .trap()
+            .filter(|&id| !self.is_within(id, unavailable));
+        let parent = self.route_parent(unavailable);
+        let scope = parent
+            .and_then(|id| self.scopes(id).next().map(|(id, _)| id))
+            .or(layer)
+            .or_else(|| self.ancestors(unavailable).last());
+        let allowed = |id| self.available_in(id, scope, Some(unavailable));
+        let explicit = self.focus.rules.get(&old).and_then(|r| r.recovery);
+        let [x, y] = self.center(old);
+        let distance = |id| {
+            let [cx, cy] = self.center(id);
+            Some((false, (cx - x).powi(2) + (cy - y).powi(2)))
+        };
+        let next = explicit
+            .filter(|&id| allowed(id))
+            .or_else(|| self.nearest_focus(allowed, distance))
+            .or_else(|| {
+                self.focus
+                    .history
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&id| allowed(id))
+            });
+        self.focus_with_cause(next, FocusCause::Restored);
+    }
     pub(crate) fn remove_focus_node(&mut self, id: NodeId) {
-        self.layers.closed.remove(&id);
+        self.layers.roots.remove(&id);
         self.focus.candidates.remove(&id);
-        self.focus.scopes.remove(id);
-        self.focus.recovery.remove(id);
-        self.focus.nav_links.remove(id);
+        self.focus.rules.remove(&id);
         self.focus.history.retain(|old| *old != id);
     }
-
     pub(crate) fn recover_unavailable_focus(&mut self) {
         if let Some(id) = self.focused().filter(|&id| !self.node_available(id)) {
             self.recover_focus(id);
         }
     }
-
-    fn navigation_scope(&self, root: NodeId) -> NodeId {
-        let boundary = self.layers.top_overlay().map_or(root, |layer| layer.root);
-        self.focused()
-            .and_then(|id| self.enclosing_scope(id, false))
-            .filter(|&scope| self.is_within(scope, boundary))
-            .unwrap_or(boundary)
+    fn walk_tab(&self, id: NodeId, visit: &mut impl FnMut(NodeId, i32, bool)) {
+        let Some(style) = self.available_style(id) else {
+            return;
+        };
+        let rank = tab_rank(style);
+        if let Some(scope) = self
+            .focus_scope(id)
+            .filter(|scope| !scope.tab_order.is_empty())
+        {
+            for &child in scope
+                .tab_order
+                .iter()
+                .filter(|&&child| self.is_focusable(child, id))
+            {
+                visit(child, rank, true);
+            }
+        } else {
+            visit(id, rank, can_focus(style));
+            for child in self.inline_children(id) {
+                self.walk_tab(child, visit);
+            }
+        }
     }
-
     fn tab_candidate(
         &self,
         scope: NodeId,
@@ -655,102 +569,60 @@ impl UiTree {
         backwards: bool,
         wrap: bool,
     ) -> Option<NodeId> {
-        if let Some(preferred) = self
-            .focus
-            .scopes
-            .get(scope)
-            .filter(|s| !s.tab_order.is_empty())
-        {
-            let order: SmallVec<[_; 16]> = preferred
-                .tab_order
-                .iter()
-                .copied()
-                .filter(|&id| self.is_focusable(id, scope))
-                .collect();
-            return RovingFocus::step(&order, current, backwards, wrap);
-        }
-        let cmp = |a: NodeId, b: NodeId| {
-            let index = |id| {
-                self.styles[id]
-                    .tab_index
-                    .filter(|&i| i > 0)
-                    .unwrap_or(i32::MAX)
-            };
-            let order = index(a).cmp(&index(b));
-            if a == b || !order.is_eq() {
-                return order;
+        let rank_of = |id| tab_rank(&self.styles[id]);
+        let current_rank = current.map(|id| {
+            let authored = self.scopes(id).find(|(_, s)| s.tab_order.contains(&id));
+            rank_of(authored.map_or(id, |(root, _)| root))
+        });
+        let mut best = None;
+        let mut passed_current = false;
+        self.walk_tab(scope, &mut |id, rank, focusable| {
+            let here = current == Some(id);
+            passed_current |= here;
+            let wraps = here
+                || current_rank
+                    .is_some_and(|old| (rank > old || rank == old && passed_current) == backwards);
+            let key = (wraps, if backwards { -rank } else { rank });
+            if focusable
+                && (wrap || !wraps)
+                && best.is_none_or(|(other, _)| key < other || backwards && key == other)
+            {
+                best = Some((key, id));
             }
-            let path = |id| {
-                successors(Some(id), |&id| self.route_parent(id)).collect::<SmallVec<[_; 16]>>()
-            };
-            let a_path = path(a);
-            let b_path = path(b);
-            let mut parent = None;
-            for (&left, &right) in a_path.iter().rev().zip(b_path.iter().rev()) {
-                if left != right {
-                    return parent.map_or_else(
-                        || left.data().as_ffi().cmp(&right.data().as_ffi()),
-                        |id| {
-                            self.children(id)
-                                .iter()
-                                .position(|&child| child == left || child == right)
-                                .map_or(std::cmp::Ordering::Equal, |index| {
-                                    if self.children(id)[index] == left {
-                                        std::cmp::Ordering::Less
-                                    } else {
-                                        std::cmp::Ordering::Greater
-                                    }
-                                })
-                        },
-                    );
-                }
-                parent = Some(left);
-            }
-            a_path.len().cmp(&b_path.len())
-        };
-        let order = |a, b| if backwards { cmp(b, a) } else { cmp(a, b) };
-        let candidates = || {
-            self.focus
-                .candidates
-                .iter()
-                .copied()
-                .filter(|&id| self.is_focusable(id, scope))
-        };
-        candidates()
-            .filter(|&id| current.is_none_or(|old| order(id, old).is_gt()))
-            .min_by(|&a, &b| order(a, b))
-            .or_else(|| {
-                wrap.then(|| candidates().min_by(|&a, &b| order(a, b)))
-                    .flatten()
-            })
+        });
+        best.map(|(_, id)| id)
     }
-
+    fn navigation(&self, root: NodeId) -> (NodeId, Option<NodeId>, bool) {
+        let trap = self.focus_trap();
+        let scope = trap.unwrap_or(root);
+        (scope, self.focused_in(scope), trap.is_some())
+    }
     pub(crate) fn tab_focus(&mut self, root: NodeId, backwards: bool) -> bool {
-        let scope = self.navigation_scope(root);
-        let wrap = self.layers.trap().is_some()
-            || self.focus.scopes.get(scope).is_some_and(|scope| scope.trap);
-        let current = self.focused().filter(|&id| self.is_within(id, scope));
-        let next = self.tab_candidate(scope, current, backwards, wrap);
-        self.navigate_to(next) || wrap
+        let (scope, current, trap) = self.navigation(root);
+        self.navigate_to(self.tab_candidate(scope, current, backwards, trap)) || trap
     }
-
     pub(crate) fn spatial_focus(&mut self, root: NodeId, direction: NavDirection) -> bool {
-        let scope = self.navigation_scope(root);
-        let Some(from) = self.focused().filter(|&id| self.is_within(id, scope)) else {
-            let next = self.tab_candidate(scope, None, false, true);
-            return self.navigate_to(next);
+        let (scope, current, trap) = self.navigation(root);
+        let Some(from) = current else {
+            return self.navigate_to(self.tab_candidate(scope, None, false, true)) || trap;
         };
-        let mut current = from;
+        let mut cursor = from;
         for _ in 0..4 {
-            let Some(link) = self
+            let Some(links) = self
                 .focus
-                .nav_links
-                .get(current)
-                .map(|links| links.get(direction))
+                .rules
+                .get(&cursor)
+                .and_then(|r| r.neighbors.as_ref())
             else {
                 break;
             };
-            let to = match link {
+            let link = match direction {
+                NavDirection::Up => &links.up,
+                NavDirection::Down => &links.down,
+                NavDirection::Left => &links.left,
+                NavDirection::Right => &links.right,
+            };
+            let target = match link {
                 NavTarget::Auto => break,
                 NavTarget::Block => return true,
                 NavTarget::Node(id) => Some(*id),
@@ -759,115 +631,87 @@ impl UiTree {
                     .candidates
                     .iter()
                     .copied()
-                    .filter(|&id| self.key(id) == Some(key.as_str()) && self.is_within(id, scope))
-                    .min_by_key(|id| id.data().as_ffi()),
+                    .filter(|&id| self.key(id) == Some(key) && self.is_within(id, scope))
+                    .min(),
             };
-            let Some(to) = to.filter(|&id| id != from && self.is_within(id, scope)) else {
+            let Some(target) = target.filter(|&id| id != from && self.is_within(id, scope)) else {
                 break;
             };
-            if self.is_focusable(to, scope) {
-                return self.navigate_to(Some(to));
+            if self.is_focusable(target, scope) {
+                return self.navigate_to(Some(target));
             }
-            current = to;
+            cursor = target;
         }
         let from_bounds = self.visual_bounds(from).unwrap_or_default();
         let search = |root| {
-            self.focus
-                .candidates
-                .iter()
-                .copied()
-                .filter_map(|id| {
-                    if id == from || !self.is_focusable(id, root) {
-                        return None;
-                    }
-                    let (outside, score) =
-                        SpatialNav::score(from_bounds, self.visual_bounds(id)?, direction)?;
-                    Some((id, outside, score))
-                })
-                .min_by(|(a, oa, sa), (b, ob, sb)| {
-                    oa.cmp(ob)
-                        .then_with(|| sa.total_cmp(sb))
-                        .then_with(|| a.data().as_ffi().cmp(&b.data().as_ffi()))
-                })
-                .map(|(id, _, _)| id)
+            self.nearest_focus(
+                |id| id != from && self.available_in(id, Some(root), None),
+                |id| SpatialNav::score(from_bounds, self.visual_bounds(id)?, direction),
+            )
         };
-        let local = successors(self.route_parent(from), |&id| self.route_parent(id))
-            .take_while(|&id| id != scope)
-            .find(|&id| self.styles[id].overflow == Overflow::Scroll);
-        let next = local.and_then(search).or_else(|| search(scope));
-        self.navigate_to(next) || self.layers.trap().is_some()
+        let next = self
+            .scroll_parent(from, Some(scope))
+            .and_then(search)
+            .or_else(|| search(scope));
+        self.navigate_to(next) || trap
     }
-
+    fn scroll_parent(&self, node: NodeId, scope: Option<NodeId>) -> Option<NodeId> {
+        self.ancestors(node)
+            .skip(1)
+            .take_while(|&id| Some(id) != scope)
+            .find(|&id| self.styles[id].overflow == Overflow::Scroll)
+    }
     fn navigate_to(&mut self, next: Option<NodeId>) -> bool {
         let Some(next) = next else { return false };
         self.focus_with_cause(Some(next), FocusCause::Navigated);
-        let mut cursor = next;
-        while let Some(parent) = self.route_parent(cursor) {
-            cursor = parent;
-            if self.styles[parent].overflow != Overflow::Scroll {
-                continue;
-            }
-            let (Some(parent_inverse), Some(item_world)) = (
-                self.node_inverse(parent),
-                self.node_inverse(next)
-                    .and_then(|inverse| inverse.inverse()),
-            ) else {
+        let mut node = next;
+        while let Some(id) = self.scroll_parent(node, None) {
+            node = id;
+            let Some(item_world) = self.node_inverse(next).and_then(|m| m.inverse(0.0)) else {
+                break;
+            };
+            let Some(view_inverse) = self.node_inverse(id) else {
                 continue;
             };
-            let view = self.bounds[parent];
-            let item = parent_inverse.compose(item_world).bounds(self.bounds[next]);
-            let axis = |start: f32, len: f32, inner: f32, extent: f32| {
-                if inner < start {
-                    inner - start
-                } else {
-                    (inner + extent - start - len).max(0.0)
-                }
-            };
-            self.scroll_by(
-                parent,
-                [
-                    axis(view.x, view.width, item.x, item.width),
-                    axis(view.y, view.height, item.y, item.height),
-                ],
-                true,
-            );
+            let view = rect_axes(self.bounds[id]);
+            let item = rect_axes(view_inverse.compose(item_world).bounds(self.bounds[next]));
+            let delta = std::array::from_fn(|i| {
+                let [before, after] = axis_overflow(view[i], item[i]);
+                if before > 0.0 { -before } else { after }
+            });
+            self.scroll_by(id, delta, true);
         }
         true
     }
+}
+
+fn tab_rank(style: &NodeStyle) -> i32 {
+    style.tab_index.filter(|&i| i > 0).unwrap_or(i32::MAX)
 }
 
 pub(crate) fn can_focus(style: &NodeStyle) -> bool {
     style.tab_index.map_or(style.focusable, |index| index >= 0)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Curve {
-    Linear,
-    CubicBezier(f32, f32, f32, f32),
-    Spring { response: f32, damping: f32 },
-    Steps(u16, bool),
-}
-
 impl Curve {
     pub fn sample(self, progress: f32) -> f32 {
-        let p = progress.clamp(0.0, 1.0);
-        if p == 1.0 {
+        let p = progress.max(0.0);
+        if p >= 1.0 {
             return 1.0;
         }
-        match self {
+        let sample = match self {
             Self::Linear => p,
+            Self::CubicBezier(..) if p == 0.0 => 0.0,
             Self::CubicBezier(x1, y1, x2, y2) => {
                 let bezier = |t: f32, a, b| {
                     let u = 1.0 - t;
                     3.0 * u * t * (u * a + t * b) + t * t * t
                 };
-                if p == 0.0 {
-                    return 0.0;
-                }
+                let [x1, x2] = [x1, x2].map(|x| x.clamp(0.0, 1.0));
                 let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
                 for _ in 0..16 {
                     let t = lo.midpoint(hi);
-                    if bezier(t, x1.clamp(0.0, 1.0), x2.clamp(0.0, 1.0)) < p {
+                    if bezier(t, x1, x2) < p {
                         lo = t;
                     } else {
                         hi = t;
@@ -880,13 +724,13 @@ impl Curve {
                 let steps = f32::from(count.max(1));
                 ((p * steps).floor() + if jump_start { 1.0 } else { 0.0 }) / steps
             }
-        }
+        };
+        if sample.is_finite() { sample } else { p }
     }
 }
 
 #[derive(Debug)]
 pub struct SpringSolver;
-
 impl SpringSolver {
     /// Unit step response with zero initial velocity. `response` is the undamped period.
     pub fn solve(time: f32, response: f32, damping: f32) -> f32 {
@@ -895,168 +739,147 @@ impl SpringSolver {
         if (z - 1.0).abs() <= 0.0001 {
             return 1.0 - (-t).exp() * (1.0 + t);
         }
+        let w = (1.0 - z * z).abs().sqrt();
         if z < 1.0 {
-            let w = (1.0 - z * z).sqrt();
             let (sin, cos) = (w * t).sin_cos();
             return 1.0 - (-z * t).exp() * (cos + z * sin / w);
         }
-        let w = (z * z - 1.0).sqrt();
-        let slow = 1.0 / (z + w);
         let fast = z + w;
+        let slow = fast.recip();
         1.0 - (fast * (-slow * t).exp() - slow * (-fast * t).exp()) / (2.0 * w)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MotionProperty {
-    Background,
-    BorderColor,
-    TextColor,
-    Tint,
-    Opacity,
-    TranslateX,
-    TranslateY,
-    ScaleX,
-    ScaleY,
-    Rotation,
+type Sample = [f32; 4];
+
+enum Channel<'a> {
+    Color(&'a mut Color),
+    Number(&'a mut f32),
+}
+
+impl Channel<'_> {
+    fn read(&self) -> Sample {
+        match self {
+            Self::Color(c) => [c.r, c.g, c.b, c.a],
+            Self::Number(n) => scalar(**n),
+        }
+    }
+    fn write(self, [r, g, b, a]: Sample) -> bool {
+        match self {
+            Self::Color(slot) => update(slot, Color::from_linear(r, g, b, a.clamp(0.0, 1.0))),
+            Self::Number(slot) => update(slot, r),
+        }
+    }
+}
+
+fn scalar(number: f32) -> Sample {
+    [number, 0.0, 0.0, 0.0]
+}
+
+fn mix(from: Sample, to: Sample, t: f32) -> Sample {
+    std::array::from_fn(|i| from[i] + (to[i] - from[i]) * t)
+}
+
+macro_rules! motion_properties {
+    (colors { $($color:ident : $rgb:ident => $names:pat,)* }
+     spatial { $($spatial:ident : $axis:ident $([$index:literal])? => $name:literal,)* }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum MotionProperty { $($color,)* Opacity, $($spatial,)* }
+
+        impl MotionProperty {
+            pub fn from_name(name: &str) -> Option<Self> {
+                Some(match name {
+                    $($names => Self::$color,)*
+                    "opacity" => Self::Opacity,
+                    $($name => Self::$spatial,)*
+                    _ => return None,
+                })
+            }
+            pub(crate) fn spatial(self) -> bool { matches!(self, $(Self::$spatial)|*) }
+            fn style(self, s: &mut NodeStyle) -> Option<Channel<'_>> {
+                match self {
+                    $(Self::$color => Some(Channel::Color(&mut s.$rgb)),)*
+                    Self::Opacity => Some(Channel::Number(&mut s.opacity)),
+                    _ => None,
+                }
+            }
+            fn transform(self, t: &mut Transform2d) -> Option<Channel<'_>> {
+                match self {
+                    $(Self::$spatial => Some(Channel::Number(&mut t.$axis $([$index])?)),)*
+                    _ => None,
+                }
+            }
+            fn value(self, value: &UiValue) -> Option<Sample> {
+                match (self, value) {
+                    ($(Self::$color)|*, UiValue::Color(c)) => Some([c.r, c.g, c.b, c.a]),
+                    ($(Self::$color)|*, _) => None,
+                    (_, UiValue::Null) if self.spatial() => Some(self.transform(&mut Transform2d::default())?.read()),
+                    _ => value.pixel_scalar().map(scalar),
+                }
+            }
+        }
+    };
+}
+
+motion_properties! {
+    colors {
+        Background: background => "background" | "bg",
+        BorderColor: border_color => "border-color",
+        TextColor: text_color => "color" | "text-color",
+        Tint: tint => "tint",
+    }
+    spatial {
+        TranslateX: translate[0] => "translate-x",
+        TranslateY: translate[1] => "translate-y",
+        ScaleX: scale[0] => "scale-x",
+        ScaleY: scale[1] => "scale-y",
+        Rotation: rotation => "rotation",
+    }
 }
 
 impl MotionProperty {
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "background" | "bg" => Self::Background,
-            "border-color" => Self::BorderColor,
-            "color" | "text-color" => Self::TextColor,
-            "tint" => Self::Tint,
-            "opacity" => Self::Opacity,
-            "translate-x" => Self::TranslateX,
-            "translate-y" => Self::TranslateY,
-            "scale-x" => Self::ScaleX,
-            "scale-y" => Self::ScaleY,
-            "rotation" => Self::Rotation,
-            _ => return None,
-        })
-    }
-
-    pub(crate) fn spatial(self) -> bool {
-        matches!(
-            self,
-            Self::TranslateX | Self::TranslateY | Self::ScaleX | Self::ScaleY | Self::Rotation
-        )
-    }
-
-    fn channel(self, style: &NodeStyle) -> Option<MotionValue> {
-        Some(match self {
-            Self::Background => style.background.into(),
-            Self::BorderColor => style.border_color.into(),
-            Self::TextColor => style.text_color.into(),
-            Self::Tint => style.tint.into(),
-            Self::Opacity => MotionValue::Number(style.opacity),
-            _ => return None,
-        })
-    }
-
-    fn write_style(self, style: &mut NodeStyle, value: MotionValue) {
-        match (self, value) {
-            (Self::Background, MotionValue::Color(v)) => style.background = v,
-            (Self::BorderColor, MotionValue::Color(v)) => style.border_color = v,
-            (Self::TextColor, MotionValue::Color(v)) => style.text_color = v,
-            (Self::Tint, MotionValue::Color(v)) => style.tint = v,
-            (Self::Opacity, MotionValue::Number(v)) => style.opacity = v.clamp(0.0, 1.0),
-            _ => {}
+    fn clamp(self, mut value: Sample) -> Sample {
+        if self == Self::Opacity {
+            value[0] = finite(value[0]).clamp(0.0, 1.0);
         }
+        value
     }
-
-    fn transform_channel(self, transform: &mut crate::Transform2d) -> Option<&mut f32> {
-        Some(match self {
-            Self::TranslateX => &mut transform.translate[0],
-            Self::TranslateY => &mut transform.translate[1],
-            Self::ScaleX => &mut transform.scale[0],
-            Self::ScaleY => &mut transform.scale[1],
-            Self::Rotation => &mut transform.rotation,
-            _ => return None,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum MotionValue {
-    Color(Color),
-    Number(f32),
-}
-
-impl From<Color> for MotionValue {
-    fn from(color: Color) -> Self {
-        Self::Color(color)
-    }
-}
-
-impl MotionValue {
-    fn read(value: &UiValue) -> Option<Self> {
-        match value {
-            UiValue::Color(color) => Some((*color).into()),
-            _ => value.pixel_scalar().map(Self::Number),
-        }
-    }
-
-    fn mix(self, end: Self, t: f32) -> Self {
-        let lerp = |a: f32, b: f32| a + (b - a) * t;
-        match (self, end) {
-            (Self::Number(a), Self::Number(b)) => Self::Number(lerp(a, b)),
-            (Self::Color(a), Self::Color(b)) => Color::from_linear(
-                lerp(a.r, b.r),
-                lerp(a.g, b.g),
-                lerp(a.b, b.b),
-                lerp(a.a, b.a).clamp(0.0, 1.0),
-            )
-            .into(),
-            _ => end,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TransitionSpec {
-    /// Duration in seconds.
-    pub duration: f32,
-    pub curve: Curve,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct KeyframeTrack {
-    pub property: MotionProperty,
-    /// Ordered offsets in `0..=1`, with paint-only values.
-    pub frames: Vec<(f32, UiValue)>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Animation {
-    pub duration: f32,
-    pub curve: Curve,
-    pub looping: bool,
-    pub essential: bool,
-    pub tracks: Vec<KeyframeTrack>,
 }
 
 #[derive(Debug)]
 pub struct TransitionTrack {
     property: MotionProperty,
-    from: MotionValue,
-    to: MotionValue,
     spec: TransitionSpec,
-    elapsed: f32,
+    running: Option<([Sample; 2], f32)>,
 }
 
 impl TransitionTrack {
     fn duration(&self, reduced: bool) -> f32 {
         if !reduced {
-            return self.spec.duration;
-        }
-        if self.property.spatial() {
+            self.spec.duration
+        } else if self.property.spatial() {
             0.0
         } else {
             self.spec.duration.min(0.1)
         }
+    }
+    fn retarget(&mut self, from: Sample, to: Sample, reduced: bool) -> bool {
+        let to = self.property.clamp(to);
+        if self.running.is_some_and(|(values, _)| values[1] == to) {
+            return true;
+        }
+        let enabled = from != to && self.duration(reduced) > 0.0;
+        self.running = enabled.then_some(([from, to], 0.0));
+        enabled
+    }
+    fn tick(&mut self, dt: f32, reduced: bool) -> Option<Sample> {
+        let ([from, to], elapsed) = self.running?;
+        let elapsed = elapsed + dt;
+        let duration = self.duration(reduced);
+        self.running = (elapsed < duration).then_some(([from, to], elapsed));
+        Some(self.running.map_or(to, |_| {
+            mix(from, to, self.spec.curve.sample(elapsed / duration))
+        }))
     }
 }
 
@@ -1064,302 +887,231 @@ impl TransitionTrack {
 struct AnimationPlayer {
     animation: Animation,
     elapsed: f32,
-    sampled: Option<f32>,
+    sampled: Option<(f32, bool)>,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct MotionState {
-    reduced: bool,
-    specs: SecondaryMap<NodeId, SmallVec<[(MotionProperty, TransitionSpec); 2]>>,
-    active: SecondaryMap<NodeId, SmallVec<[TransitionTrack; 2]>>,
-    timelines: SecondaryMap<NodeId, AnimationPlayer>,
+impl AnimationPlayer {
+    fn tick(&mut self, tree: &mut UiTree, id: NodeId, dt: f32) -> bool {
+        let a = &self.animation;
+        let reduced = tree.motion.reduced && !a.essential;
+        let held = reduced && a.looping;
+        self.elapsed = match (held, a.looping) {
+            (true, _) => self.elapsed,
+            (_, true) => (self.elapsed + dt.rem_euclid(a.duration)).rem_euclid(a.duration),
+            _ => (self.elapsed + dt).min(a.duration),
+        };
+        let at = if held { 0.0 } else { self.elapsed / a.duration };
+        let mut busy = !held && (a.looping || self.elapsed < a.duration);
+        if self.sampled.replace((at, reduced)) != Some((at, reduced)) {
+            for track in &a.tracks {
+                let t = if reduced && !a.looping && track.property.spatial() {
+                    1.0
+                } else {
+                    at
+                };
+                if let Some(value) = track.sample(t, a.curve) {
+                    busy |= tree.apply_motion(id, track.property, value, false);
+                }
+            }
+        }
+        busy
+    }
 }
 
 impl MotionState {
-    fn change(
+    fn retarget(&mut self, id: NodeId, prop: MotionProperty, from: Sample, to: Sample) -> bool {
+        let transition = self
+            .nodes
+            .get_mut(&id)
+            .and_then(|n| n.transitions.iter_mut().find(|t| t.property == prop));
+        let active = transition.is_some_and(|t| t.retarget(from, to, self.reduced));
+        if active {
+            self.active.insert(id);
+        }
+        active
+    }
+    fn retarget_all<T>(
         &mut self,
         id: NodeId,
-        prop: MotionProperty,
-        from: MotionValue,
-        to: MotionValue,
-    ) -> bool {
-        let Some(&(_, spec)) = self
-            .specs
-            .get(id)
-            .and_then(|specs| specs.iter().find(|(p, _)| *p == prop))
-        else {
-            return false;
-        };
-        let tracks = self.active.entry(id).expect("live node").or_default();
-        if let Some(index) = tracks.iter().position(|t| t.property == prop) {
-            if tracks[index].to == to {
-                return true;
-            }
-            tracks.swap_remove(index);
-        }
-        let track = TransitionTrack {
-            property: prop,
-            from,
-            to,
-            spec,
-            elapsed: 0.0,
-        };
-        if from == to || track.duration(self.reduced) <= 0.0 {
-            return false;
-        }
-        tracks.push(track);
-        true
-    }
-
-    pub(crate) fn retarget_style(&mut self, id: NodeId, old: &NodeStyle, new: &mut NodeStyle) {
-        let count = self.specs.get(id).map_or(0, SmallVec::len);
-        for index in 0..count {
-            let prop = self.specs[id][index].0;
-            if let (Some(from), Some(to)) = (prop.channel(old), prop.channel(new))
-                && self.change(id, prop, from, to)
+        old: &mut T,
+        new: &mut T,
+        get: for<'a> fn(MotionProperty, &'a mut T) -> Option<Channel<'a>>,
+    ) {
+        let transitions = self
+            .nodes
+            .get_mut(&id)
+            .into_iter()
+            .flat_map(|node| &mut node.transitions);
+        for transition in transitions {
+            let prop = transition.property;
+            if let (Some(old), Some(new)) = (get(prop, old), get(prop, new))
+                && transition.retarget(old.read(), new.read(), self.reduced)
             {
-                prop.write_style(new, from);
+                new.write(old.read());
+                self.active.insert(id);
             }
         }
     }
-
+    pub(crate) fn retarget_style(&mut self, id: NodeId, old: &mut NodeStyle, new: &mut NodeStyle) {
+        new.opacity = finite(new.opacity).clamp(0.0, 1.0);
+        self.retarget_all(id, old, new, MotionProperty::style);
+    }
     pub(crate) fn retarget_transform(
         &mut self,
         id: NodeId,
-        mut old: crate::Transform2d,
-        new: &mut crate::Transform2d,
+        mut old: Transform2d,
+        new: &mut Transform2d,
     ) {
-        let count = self.specs.get(id).map_or(0, SmallVec::len);
-        for index in 0..count {
-            let prop = self.specs[id][index].0;
-            if let (Some(from), Some(to)) = (
-                prop.transform_channel(&mut old),
-                prop.transform_channel(new),
-            ) && self.change(
-                id,
-                prop,
-                MotionValue::Number(*from),
-                MotionValue::Number(*to),
-            ) {
-                *to = *from;
-            }
-        }
+        self.retarget_all(id, &mut old, new, MotionProperty::transform);
     }
-
     pub(crate) fn remove(&mut self, id: NodeId) {
-        self.specs.remove(id);
-        self.active.remove(id);
-        self.timelines.remove(id);
+        self.nodes.remove(&id);
+        self.active.remove(&id);
     }
 }
 
 impl UiTree {
-    pub fn reduced_motion(&self) -> bool {
-        self.motion.reduced
+    accessors! {
+        pub fn reduced_motion(&self) -> bool = self.motion.reduced;
     }
-
     pub fn set_reduced_motion(&mut self, reduced: bool) {
-        if self.motion.reduced != reduced {
-            self.motion.reduced = reduced;
+        if update(&mut self.motion.reduced, reduced) {
             self.tick_animations(0.0);
         }
     }
-
     pub fn set_transitions(&mut self, id: NodeId, specs: &[(MotionProperty, TransitionSpec)]) {
-        if self.kind(id).is_none() {
+        if self.kind(id).is_none() || specs.is_empty() && !self.motion.nodes.contains_key(&id) {
             return;
         }
-        let specs: SmallVec<[_; 2]> = specs
-            .iter()
-            .copied()
-            .filter(|(_, spec)| spec.duration.is_finite() && spec.duration > 0.0)
-            .collect();
-        if let Some(mut tracks) = self.motion.active.remove(id) {
-            tracks.retain(|track| {
-                if specs
-                    .iter()
-                    .any(|(property, _)| *property == track.property)
-                {
-                    return true;
-                }
-                self.write_motion(id, track.property, track.to);
-                false
-            });
-            if !tracks.is_empty() {
-                self.motion.active.insert(id, tracks);
+        let node = self.motion.nodes.entry(id).or_default();
+        let mut old = std::mem::take(&mut node.transitions);
+        node.transitions.extend(
+            specs
+                .iter()
+                .filter(|(_, spec)| valid_duration(spec.duration))
+                .map(|&(property, spec)| {
+                    let index = old.iter().position(|t| t.property == property);
+                    let running = index.and_then(|i| old.swap_remove(i).running);
+                    TransitionTrack {
+                        property,
+                        spec,
+                        running,
+                    }
+                }),
+        );
+        for TransitionTrack {
+            property, running, ..
+        } in old
+        {
+            if let Some((values, _)) = running {
+                self.apply_motion(id, property, values[1], false);
             }
         }
-        if specs.is_empty() {
-            self.motion.specs.remove(id);
-        } else {
-            self.motion.specs.insert(id, specs);
+        if self
+            .motion
+            .nodes
+            .get(&id)
+            .is_some_and(|n| n.transitions.is_empty() && n.player.is_none())
+        {
+            self.motion.remove(id);
         }
     }
-
     pub fn set_animation(&mut self, id: NodeId, animation: Option<Animation>) {
         if self.kind(id).is_none() {
             return;
         }
-        if let Some(animation) = animation.filter(|a| a.duration.is_finite() && a.duration > 0.0) {
-            if self
-                .motion
-                .timelines
-                .get(id)
-                .is_none_or(|p| p.animation != animation)
-            {
-                self.motion.timelines.insert(
-                    id,
-                    AnimationPlayer {
-                        animation,
-                        elapsed: 0.0,
-                        sampled: None,
-                    },
-                );
-            }
-        } else {
-            self.motion.timelines.remove(id);
+        let animation = animation.filter(|a| valid_duration(a.duration));
+        let current = self.motion.nodes.get(&id).and_then(|n| n.player.as_ref());
+        if current.map(|p| &p.animation) == animation.as_ref() {
+            return;
         }
-    }
-
-    /// Advances active tracks. Returns true when paint changed or motion is still running.
-    pub fn tick_animations(&mut self, delta_seconds: f32) -> bool {
-        let dt = if delta_seconds.is_finite() {
-            delta_seconds.max(0.0)
-        } else {
-            0.0
-        };
-        let reduced = self.motion.reduced;
-        let mut active = std::mem::take(&mut self.motion.active);
-        let mut changed = false;
-        active.retain(|id, tracks| {
-            tracks.retain_mut(|track| {
-                let duration = track.duration(reduced);
-                track.elapsed += dt;
-                let done = track.elapsed >= duration;
-                let value = if done {
-                    track.to
-                } else {
-                    track
-                        .from
-                        .mix(track.to, track.spec.curve.sample(track.elapsed / duration))
-                };
-                changed |= self.write_motion(id, track.property, value);
-                !done
-            });
-            !tracks.is_empty()
-        });
-        let mut running = !active.is_empty();
-        self.motion.active = active;
-        let mut timelines = std::mem::take(&mut self.motion.timelines);
-        for (id, player) in &mut timelines {
-            let animation = &player.animation;
-            let hold = animation.looping && reduced && !animation.essential;
-            if !hold {
-                player.elapsed = if animation.looping {
-                    (player.elapsed + dt).rem_euclid(animation.duration)
-                } else {
-                    (player.elapsed + dt).min(animation.duration)
-                };
-            }
-            running |= !hold && (animation.looping || player.elapsed < animation.duration);
-            let at = if hold {
-                0.0
-            } else {
-                player.elapsed / animation.duration
+        let player = animation.map(|animation| {
+            let mut player = AnimationPlayer {
+                animation,
+                elapsed: 0.0,
+                sampled: None,
             };
-            if player.sampled == Some(at) {
-                continue;
-            }
-            player.sampled = Some(at);
-            for track in &animation.tracks {
-                if let Some(value) = sample_keyframes(&track.frames, at, animation.curve) {
-                    changed |= self.write_motion(id, track.property, value);
+            player.tick(self, id, 0.0);
+            self.motion.active.insert(id);
+            player
+        });
+        self.motion.nodes.entry(id).or_default().player = player;
+    }
+    /// Advances running motion and reports whether the frame changed or motion remains active.
+    pub fn tick_animations(&mut self, delta_seconds: f32) -> bool {
+        let mut nodes = std::mem::take(&mut self.motion.nodes);
+        let mut active = std::mem::take(&mut self.motion.active);
+        let (dt, reduced) = (finite(delta_seconds).max(0.0), self.reduced_motion());
+        let mut busy = false;
+        active.retain(|&id| {
+            let node = nodes.get_mut(&id).expect("active motion");
+            let mut running = false;
+            for transition in &mut node.transitions {
+                if let Some(value) = transition.tick(dt, reduced) {
+                    busy |= self.apply_motion(id, transition.property, value, false);
+                    running |= transition.running.is_some();
                 }
             }
-        }
-        self.motion.timelines = timelines;
-        changed || running
+            // Timelines win over transitions on the same node.
+            busy |= node.player.as_mut().is_some_and(|p| p.tick(self, id, dt));
+            busy |= running;
+            node.player.is_some() || running
+        });
+        self.motion.nodes = nodes;
+        self.motion.active = active;
+        busy
     }
-
-    fn write_motion(&mut self, id: NodeId, property: MotionProperty, value: MotionValue) -> bool {
-        if property.spatial() {
-            let mut transform = self.transform(id).unwrap_or_default();
-            if let (Some(channel), MotionValue::Number(value)) =
-                (property.transform_channel(&mut transform), value)
-                && *channel != value
-            {
-                *channel = value;
-                return self.write_transform(id, transform);
-            }
-        } else if let Some(style) = self.styles.get_mut(id) {
-            let old = property.channel(style);
-            property.write_style(style, value);
-            if property.channel(style) != old {
-                self.mark_dirty(id, DirtyFlags::PAINT);
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(crate) fn animate_property(
+    fn apply_motion(
         &mut self,
         id: NodeId,
-        property: MotionProperty,
-        value: &UiValue,
+        prop: MotionProperty,
+        value: Sample,
+        retarget: bool,
     ) -> bool {
-        let (Some(from), Some(to)) = (property.channel(&self.styles[id]), MotionValue::read(value))
-        else {
+        let mut transform = self.transform(id).unwrap_or_default();
+        let channel = prop
+            .transform(&mut transform)
+            .or_else(|| prop.style(self.styles.get_mut(id)?));
+        let Some(channel) = channel else { return false };
+        if retarget && self.motion.retarget(id, prop, channel.read(), value) {
+            return true;
+        }
+        if retarget && !prop.spatial() || !channel.write(prop.clamp(value)) {
             return false;
-        };
-        std::mem::discriminant(&from) == std::mem::discriminant(&to)
-            && self.motion.change(id, property, from, to)
+        }
+        if prop.spatial() {
+            return self.write_transform(id, transform);
+        }
+        self.mark_dirty(id, DirtyFlags::PAINT);
+        true
     }
-
-    pub(crate) fn apply_spatial_property(
+    pub(crate) fn animate_property(
         &mut self,
         id: NodeId,
         prop: MotionProperty,
         value: &UiValue,
     ) -> bool {
-        let mut transform = self.transform(id).unwrap_or_default();
-        let Some(channel) = prop.transform_channel(&mut transform) else {
-            return false;
-        };
-        let default = if matches!(prop, MotionProperty::ScaleX | MotionProperty::ScaleY) {
-            1.0
-        } else {
-            0.0
-        };
-        let Some(value) = value
-            .pixel_scalar()
-            .or_else(|| matches!(value, UiValue::Null).then_some(default))
-        else {
-            return false;
-        };
-        if self.motion.change(
-            id,
-            prop,
-            MotionValue::Number(*channel),
-            MotionValue::Number(value),
-        ) {
-            return true;
-        }
-        *channel = value;
-        self.write_transform(id, transform)
+        prop.value(value)
+            .is_some_and(|value| self.apply_motion(id, prop, value, true))
     }
 }
 
-fn sample_keyframes(frames: &[(f32, UiValue)], at: f32, curve: Curve) -> Option<MotionValue> {
-    let index = frames.partition_point(|(t, _)| *t <= at);
-    let (a, start) = frames.get(index.saturating_sub(1))?;
-    let start = MotionValue::read(start)?;
-    if let Some((b, end)) = frames.get(index)
-        && b > a
-        && at > *a
-    {
-        Some(start.mix(MotionValue::read(end)?, curve.sample((at - a) / (b - a))))
-    } else {
-        Some(start)
+fn valid_duration(duration: f32) -> bool {
+    duration.is_finite() && duration > 0.0
+}
+
+impl KeyframeTrack {
+    fn sample(&self, at: f32, curve: Curve) -> Option<Sample> {
+        let i = self.frames.partition_point(|(time, _)| *time <= at);
+        let (start, from) = self.frames.get(i.saturating_sub(1))?;
+        let from = self.property.value(from)?;
+        if let Some((end, to)) = self.frames.get(i)
+            && at > *start
+            && end > start
+        {
+            let t = curve.sample((at - start) / (end - start));
+            return Some(mix(from, self.property.value(to)?, t));
+        }
+        Some(from)
     }
 }

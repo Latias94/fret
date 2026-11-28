@@ -4,6 +4,7 @@ use fret_core::{
 };
 use fret_data::blueprint::{PropExpr, SourceSpan, parse_blueprint, parse_blueprint_with_file_id};
 use fret_data::{BlueprintNode, DataStore, UiBlueprint, UiValue, patch::mount_blueprint};
+use fret_render::Color;
 use kdl::{KdlDocument, KdlIdentifier};
 
 fn declaration<'a>(ui: &'a UiBlueprint, tag: &str) -> &'a BlueprintNode {
@@ -165,6 +166,42 @@ template Main {
         declaration(&ui, "state").arg(1).unwrap().value,
         PropExpr::Literal(UiValue::F64(10_000.0))
     );
+}
+
+#[test]
+fn parses_explicit_colors_without_coercing_custom_edge_prefixes() {
+    let source = r##"
+        style meter { padding-label "50%"; }
+        template Main {
+            meter fill=(color)"#80402080" padding-mode="safe-start" margin-note="#waiting" inset-note="1s"
+        }
+    "##;
+    let ui = parse_blueprint(source).unwrap();
+    let fill = declaration(&ui, "template").children[0]
+        .prop("fill")
+        .unwrap();
+    assert_eq!(fill.annotation.as_deref(), Some("color"));
+    assert_eq!(
+        fill.value,
+        PropExpr::Literal(UiValue::Color(Color::from_srgb8(128, 64, 32, 128)))
+    );
+    let style = &declaration(&ui, "style").children[0];
+    assert_eq!(style.arg(0).unwrap().as_str(), Some("50%"));
+    let node = &declaration(&ui, "template").children[0];
+    for (prop, value) in [
+        ("padding-mode", "safe-start"),
+        ("margin-note", "#waiting"),
+        ("inset-note", "1s"),
+    ] {
+        assert_eq!(node.prop(prop).unwrap().as_str(), Some(value));
+    }
+
+    let invalid = r##"template Main { meter fill=(color)"#1234"; }"##;
+    let error = parse_blueprint_with_file_id(invalid, 28).unwrap_err();
+    assert_eq!(error.span.file_id, 28);
+    let range = error.span.start..error.span.start + error.span.len;
+    assert_eq!(invalid[range].trim(), r##"fill=(color)"#1234""##);
+    assert!(error.message.contains("quoted hex color"));
 }
 
 #[test]

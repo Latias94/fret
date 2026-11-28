@@ -2,67 +2,53 @@
 
 use crate::{
     i18n::{L10nRequest, Localizer},
+    macros::{accessors, data_records},
     value::{PathId, UiValue, ValueKey, value_at},
 };
 use CompiledExpr::{Direct, Format, Localize, StackOps};
-use ExprOp::{Apply, Field, Literal, Nested, Path};
-use Operator::{ClearLengthOr, LengthOr};
+use ExprOp::*;
 use UiValue::{Bool, F64, I64, Null, Str};
 use smallvec::{SmallVec, smallvec};
 use smol_str::SmolStr;
-use std::cmp::Ordering::{Equal, Greater, Less};
-use std::{fmt::Write, slice, sync::Arc};
+use std::{borrow::Cow, fmt::Write, mem, slice, sync::Arc};
 use thiserror::Error;
-type Dependencies = SmallVec<[PathId; 4]>;
+type NamedSlots = SmallVec<[(SmolStr, PathId); 4]>;
 type Ops = SmallVec<[ExprOp; 8]>;
-const LOCALE: PathId = PathId::LOCALE_REV;
-#[derive(Debug, Clone, PartialEq)]
-pub enum CompiledExpr {
-    Direct(PathId),
-    Format(ExprCode),
-    StackOps(ExprCode),
-    Localize {
-        key: SmolStr,
-        attr: Option<SmolStr>,
-        args: Box<LocalizeArgs>,
-        fallback: Option<SmolStr>,
-    },
+data_records! {
+    [Clone, PartialEq] pub enum CompiledExpr {
+        Direct(PathId), Format(ExprCode), StackOps(ExprCode),
+        Localize { key: SmolStr, attr: Option<SmolStr>, args: Box<LocalizeArgs>, fallback: Option<SmolStr> },
+    }
+    /// Buffers retained across evaluations by the data store.
+    [Default] pub struct EvalScratch { text: String, localized: String, stack: SmallVec<[UiValue; 8]>, }
 }
-#[derive(Debug, Clone, PartialEq)]
-enum ExprOp {
-    Path(PathId),
-    Literal(UiValue),
-    Nested(Arc<CompiledExpr>),
-    Field(SmolStr),
-    Apply(Operator),
-}
+/// Named localization operands and their dense request slots.
+pub type LocalizeArgs = Program<NamedSlots>;
 /// Compiled operations and their static store dependencies.
+pub type ExprCode = Program<()>;
+#[doc(hidden)]
 #[derive(Debug, Default, Clone, PartialEq)]
-pub struct ExprCode {
+pub struct Program<A> {
     ops: Ops,
-    deps: Dependencies,
+    deps: SmallVec<[PathId; 4]>,
+    names: A,
 }
-impl ExprCode {
-    fn new(ops: Ops, locale: bool) -> Self {
-        let mut deps = Dependencies::from_iter((locale && !ops.is_empty()).then_some(LOCALE));
+impl<A> Program<A> {
+    fn pack(ops: Ops, names: A, locale: bool) -> Self {
+        let locale = (locale && !ops.is_empty()).then_some(PathId::LOCALE_REV);
+        let mut deps = SmallVec::from_iter(locale);
         for &path in ops.iter().flat_map(ExprOp::paths) {
             deps.extend((!deps.contains(&path)).then_some(path));
         }
-        Self { ops, deps }
+        Self { ops, deps, names }
     }
-}
-/// Named localization operands and their dense request slots.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct LocalizeArgs {
-    names: SmallVec<[(SmolStr, PathId); 4]>,
-    code: ExprCode,
-}
-/// Buffers retained across evaluations by the data store.
-#[derive(Debug, Default)]
-pub struct EvalScratch {
-    text: String,
-    localized: String,
-    stack: SmallVec<[UiValue; 8]>,
+    fn operands(&self, map: &mut impl FnMut(PathId) -> CompiledExpr) -> Ops {
+        Ops::from_iter(self.ops.iter().map(|op| match op {
+            Path(path) => map(*path).into_operand(),
+            Nested(expr) => expr.substitute(map).into_operand(),
+            op => op.clone(),
+        }))
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("expression at byte {offset}: {message}")]
@@ -72,25 +58,31 @@ pub struct ExprError {
 }
 
 type Parsed<T> = Result<T, ExprError>;
-fn error(offset: usize, message: &'static str) -> ExprError {
-    ExprError { offset, message }
-}
 impl CompiledExpr {
-    pub fn literal(value: UiValue) -> Self {
-        Self::stack(smallvec![Literal(value)])
-    }
-    pub(crate) fn constant(&self) -> Option<&UiValue> {
-        let StackOps(code) = self else { return None };
-        match &code.ops[..] {
-            [Literal(value)] => Some(value),
-            _ => None,
-        }
-    }
-    pub(crate) fn direct_path(&self) -> Option<PathId> {
-        match self {
+    accessors! {
+        pub fn literal(value: UiValue) -> Self = Self::stack(smallvec![Literal(value)]);
+        pub(crate) fn constant(&self) -> Option<&UiValue> = {
+            let StackOps(code) = self else { return None };
+            let [Literal(value)] = code.ops.as_slice() else { return None };
+            Some(value)
+        };
+        pub(crate) fn direct_path(&self) -> Option<PathId> = match self {
             Direct(path) => Some(*path),
             _ => None,
-        }
+        };
+        pub(crate) fn project(&self, fields: &str) -> Self =
+            Self::stack(smallvec![self.clone().into_operand(), Field(fields.into())]);
+        fn paths(&self) -> &[PathId] = match self {
+            Direct(path) => slice::from_ref(path),
+            Format(code) | StackOps(code) => &code.deps,
+            Localize { args, .. } if !args.deps.is_empty() => &args.deps,
+            Localize { .. } => &[PathId::LOCALE_REV],
+        };
+        fn into_operand(self) -> ExprOp = match self {
+            Direct(path) => Path(path),
+            StackOps(mut code) if code.ops.len() == 1 => code.ops.remove(0),
+            _ => Nested(Arc::new(self)),
+        };
     }
     pub(crate) fn length_or(
         primary: &Arc<Self>,
@@ -101,125 +93,72 @@ impl CompiledExpr {
         Arc::new(Self::stack(smallvec![
             Nested(primary.clone()),
             fallback.map_or_else(|| Literal(seed.clone()), Nested),
-            Apply(if clear { ClearLengthOr } else { LengthOr }),
+            LengthOr(clear),
         ]))
     }
     /// Compiles a single bare or brace-wrapped expression, ignoring outer whitespace.
-    pub fn compile_expr(source: &str, mut resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> {
-        let (expr, tail) = parse_expression(source, source.len(), &mut resolve)?;
-        let offset = source.len() - tail.trim_start().len();
-        let complete = (offset == source.len()).then_some(expr);
-        complete.ok_or(error(offset, "trailing expression input"))
+    pub fn compile_expr(source: &str, resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> {
+        Parser::compile(source, resolve, false)
     }
     /// Interpolates `{expr}` segments and preserves surrounding text verbatim.
-    pub fn compile_template(source: &str, mut resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> {
-        let mut segments = Ops::new();
-        let mut rest = source;
-        while let Some(open) = rest.find(['{', '}']) {
-            let (prefix, inner) = rest.split_at(open);
-            if inner.starts_with('}') {
-                return Err(error(source.len() - inner.len(), "unexpected `}`"));
-            }
-            let (expr, tail) = parse_expression(inner, source.len(), &mut resolve)?;
-            if segments.is_empty() && prefix.is_empty() && tail.is_empty() {
-                return Ok(expr);
-            }
-            segments.extend((!prefix.is_empty()).then(|| Literal(Str(prefix.into()))));
-            segments.push(expr.into_operand());
-            rest = tail;
-        }
-        if segments.is_empty() {
-            return Ok(Self::literal(Str(source.into())));
-        }
-        segments.extend((!rest.is_empty()).then(|| Literal(Str(rest.into()))));
-        Ok(Self::Format(ExprCode::new(segments, false)))
+    pub fn compile_template(source: &str, resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> {
+        Parser::compile(source, resolve, true)
     }
     /// Sets the fallback for translations in a template or a bare localization expression.
     pub fn set_fallback(&mut self, fallback: Option<&str>) {
-        match self {
-            Self::Localize { fallback: text, .. } => *text = fallback.map(SmolStr::new),
-            Self::Format(code) => {
-                for op in &mut code.ops {
-                    if let Nested(expr) = op {
-                        Arc::make_mut(expr).set_fallback(fallback);
-                    }
-                }
+        if let Localize { fallback: text, .. } = self {
+            *text = fallback.map(SmolStr::new);
+        } else if let Format(code) = self {
+            for op in &mut code.ops {
+                let Nested(expr) = op else { continue };
+                Arc::make_mut(expr).set_fallback(fallback);
             }
-            _ => {}
         }
     }
-    /// Lists each statically read path once, including the locale revision for translations.
+    /// Lists each static path once, including the locale revision for translations.
     pub fn dependencies(&self) -> impl Iterator<Item = PathId> + '_ {
         self.paths().iter().copied()
     }
-    fn paths(&self) -> &[PathId] {
-        match self {
-            Self::Direct(path) => slice::from_ref(path),
-            Self::Format(code) | Self::StackOps(code) => &code.deps,
-            Self::Localize { args, .. } if !args.code.deps.is_empty() => &args.code.deps,
-            Self::Localize { .. } => &[LOCALE],
-        }
-    }
     pub(crate) fn substitute(&self, map: &mut impl FnMut(PathId) -> CompiledExpr) -> CompiledExpr {
-        let mut result = self.clone();
-        let code = match &mut result {
-            Direct(path) => return map(*path),
-            Format(code) | StackOps(code) => code,
-            Localize { args, .. } => &mut args.code,
-        };
-        for op in &mut code.ops {
-            *op = match op {
-                Path(path) => map(*path).into_operand(),
-                Nested(expr) => expr.substitute(map).into_operand(),
-                _ => continue,
-            };
+        match self {
+            Direct(path) => map(*path),
+            Format(code) => Format(ExprCode::pack(code.operands(map), (), false)),
+            StackOps(code) => Self::stack(code.operands(map)),
+            Localize {
+                key,
+                attr,
+                args,
+                fallback,
+            } => Localize {
+                key: key.clone(),
+                attr: attr.clone(),
+                args: Box::new(Program::pack(args.operands(map), args.names.clone(), true)),
+                fallback: fallback.clone(),
+            },
         }
-        let ops = std::mem::take(&mut code.ops);
-        if matches!(self, StackOps(_)) {
-            return Self::stack(ops);
-        }
-        *code = ExprCode::new(ops, matches!(self, Localize { .. }));
-        result
-    }
-    /// Reads a dotted object field while retaining the object's dependencies.
-    pub(crate) fn project(&self, fields: &str) -> CompiledExpr {
-        Self::stack(smallvec![self.clone().into_operand(), Field(fields.into())])
     }
     pub(crate) fn selector(&self) -> Option<(PathId, ValueKey)> {
         let StackOps(code) = self else { return None };
-        use Operator::{Eq, Ne, Select};
-        let (lhs, rhs, rest) = match &code.ops[..] {
-            [Nested(expr), fallback, Apply(LengthOr | ClearLengthOr)] => {
+        match code.ops.as_slice() {
+            [Nested(expr), fallback, LengthOr(_)] => {
                 let (path, value) = expr.selector()?;
-                return (!fallback.paths().contains(&path)).then_some((path, value));
+                (!fallback.reads(path)).then_some((path, value))
             }
-            [lhs, rhs, Apply(Eq | Ne), rest @ ..] => (lhs, rhs, rest),
-            _ => return None,
-        };
-        let (id, value) = match (lhs, rhs) {
-            (Path(id), Literal(value)) | (Literal(value), Path(id)) => (*id, value),
-            _ => return None,
-        };
-        let independent = |op: &ExprOp| !op.paths().contains(&id);
-        match rest {
-            [] => {}
-            [yes, no, Apply(Select)] if independent(yes) && independent(no) => {}
-            _ => return None,
+            [Path(id), Literal(value), Eq | Ne, tail @ ..]
+            | [Literal(value), Path(id), Eq | Ne, tail @ ..]
+                if tail.is_empty()
+                    || matches!(tail, [a, b, Select] if !a.reads(*id) && !b.reads(*id)) =>
+            {
+                Some((*id, ValueKey::try_from(value).ok()?))
+            }
+            _ => None,
         }
-        Some((id, ValueKey::try_from(value).ok()?))
     }
     fn stack(ops: Ops) -> Self {
         match ops.as_slice() {
-            [Path(path)] => Self::Direct(*path),
-            [Literal(object), Field(fields)] => Self::literal(field(object, fields).clone()),
-            _ => Self::StackOps(ExprCode::new(ops, false)),
-        }
-    }
-    fn into_operand(self) -> ExprOp {
-        match self {
-            Direct(path) => Path(path),
-            StackOps(mut code) if code.ops.len() == 1 => code.ops.remove(0),
-            _ => Nested(Arc::new(self)),
+            [Path(path)] => Direct(*path),
+            [Literal(value), op @ Field(_)] => Self::literal(op.evaluate(slice::from_ref(value))),
+            _ => StackOps(ExprCode::pack(ops, (), false)),
         }
     }
     /// Evaluates against dense path slots. Missing paths and invalid operations yield `Null`.
@@ -230,76 +169,34 @@ impl CompiledExpr {
         scratch: &mut EvalScratch,
         previous: Option<&UiValue>,
     ) -> UiValue {
-        Eval {
+        let inputs = EvalInputs {
             values,
             localizer,
-            scratch,
             previous,
-        }
-        .value(self)
+        };
+        scratch.eval::<false>(self, &inputs)
     }
 }
-impl ExprOp {
-    fn paths(&self) -> &[PathId] {
-        match self {
-            Path(path) => slice::from_ref(path),
-            Nested(expr) => expr.paths(),
-            _ => &[],
-        }
-    }
-}
-fn field<'a>(object: &'a UiValue, fields: &str) -> &'a UiValue {
-    fields
-        .split('.')
-        .try_fold(object, |value, field| match value {
-            UiValue::Object(fields) => fields.get(field),
-            _ => None,
-        })
-        .unwrap_or(&Null)
-}
-
-struct Eval<'a> {
+struct EvalInputs<'a> {
     values: &'a [UiValue],
     localizer: Option<&'a dyn Localizer>,
-    scratch: &'a mut EvalScratch,
     previous: Option<&'a UiValue>,
 }
-impl Eval<'_> {
-    fn value(&mut self, expr: &CompiledExpr) -> UiValue {
-        let base = self.scratch.text.len();
-        if let Some(value) = self.append(expr) {
-            return value;
-        }
-        let text = &self.scratch.text[base..];
-        let value = match self.previous {
-            Some(Str(previous)) if previous.as_ref() == text => Arc::clone(previous),
-            _ => Arc::from(text),
-        };
-        self.scratch.text.truncate(base);
-        Str(value)
-    }
-    fn append(&mut self, expr: &CompiledExpr) -> Option<UiValue> {
+impl EvalScratch {
+    fn eval<const APPEND: bool>(
+        &mut self,
+        expr: &CompiledExpr,
+        inputs: &EvalInputs<'_>,
+    ) -> UiValue {
+        let text_base = self.text.len();
+        let stack_base = self.stack.len();
         match expr {
-            Direct(path) => return Some(value_at(self.values, *path).clone()),
+            Direct(path) => return value_at(inputs.values, *path).clone(),
             StackOps(code) => {
-                let base = self.run(&code.ops);
-                return Some(self.scratch.stack.drain(base..).next().unwrap_or(Null));
+                self.run::<false>(&code.ops, inputs);
+                return self.stack.drain(stack_base..).next().unwrap_or(Null);
             }
-            Format(code) => {
-                for op in &code.ops {
-                    let out = &mut self.scratch.text;
-                    match op {
-                        Path(path) => write_value(out, value_at(self.values, *path)),
-                        Literal(value) => write_value(out, value),
-                        Nested(expr) => {
-                            if let Some(value) = self.append(expr) {
-                                write_value(&mut self.scratch.text, &value);
-                            }
-                        }
-                        _ => unreachable!("formats contain operands"),
-                    }
-                }
-            }
+            Format(code) => self.run::<true>(&code.ops, inputs),
             Localize {
                 key,
                 attr,
@@ -307,154 +204,166 @@ impl Eval<'_> {
                 fallback,
             } => {
                 let mut text = fallback.as_deref().unwrap_or(key);
-                if let Some(host) = self.localizer {
-                    let base = self.run(&args.code.ops);
-                    let out = &mut self.scratch.localized;
+                if let Some(host) = inputs.localizer {
+                    self.run::<false>(&args.ops, inputs);
+                    let out = &mut self.localized;
                     out.clear();
                     let request = L10nRequest {
                         key,
                         attr: attr.as_deref(),
                         args: &args.names,
-                        values: &self.scratch.stack[base..],
+                        values: &self.stack[stack_base..],
                     };
                     if host.format(&request, out) {
                         text = out;
                     }
-                    self.scratch.stack.truncate(base);
+                    self.stack.truncate(stack_base);
                 }
-                self.scratch.text.push_str(text);
+                self.text.push_str(text);
             }
         }
-        None
+        // Nested text can flow straight into the caller's output.
+        if APPEND {
+            return Null;
+        }
+        let text = &self.text[text_base..];
+        let value = match inputs.previous {
+            Some(Str(previous)) if previous.as_ref() == text => Arc::clone(previous),
+            _ => Arc::from(text),
+        };
+        self.text.truncate(text_base);
+        Str(value)
     }
-    fn run(&mut self, ops: &[ExprOp]) -> usize {
+    fn run<const TEXT: bool>(&mut self, ops: &[ExprOp], inputs: &EvalInputs<'_>) {
         // The compiler balances each expression above the caller's stack frame.
-        let base = self.scratch.stack.len();
         for op in ops {
-            let stack = &mut self.scratch.stack;
+            let stack = &mut self.stack;
             let value = match op {
-                Path(path) => value_at(self.values, *path).clone(),
-                Literal(value) => value.clone(),
-                Nested(expr) => self.value(expr),
-                Field(fields) => field(&stack.pop().unwrap_or(Null), fields).clone(),
-                Apply(op) => {
+                Path(path) => Cow::Borrowed(value_at(inputs.values, *path)),
+                Literal(value) => Cow::Borrowed(value),
+                Nested(expr) => Cow::Owned(self.eval::<TEXT>(expr, inputs)),
+                op => {
                     let start = stack.len() - op.arity();
                     let value = op.evaluate(&stack[start..]);
                     stack.truncate(start);
-                    value
+                    Cow::Owned(value)
                 }
             };
-            self.scratch.stack.push(value);
+            if TEXT {
+                let out = &mut self.text;
+                let _ = match value.as_ref() {
+                    Str(value) => out.write_str(value),
+                    Bool(value) => write!(out, "{value}"),
+                    I64(value) => write!(out, "{value}"),
+                    F64(value) => write!(out, "{value}"),
+                    _ => Ok(()),
+                };
+            } else {
+                self.stack.push(value.into_owned());
+            }
         }
-        base
     }
 }
-fn write_value(out: &mut String, value: &UiValue) {
-    let _ = match value {
-        Str(value) => out.write_str(value),
-        Bool(value) => write!(out, "{value}"),
-        I64(value) => write!(out, "{value}"),
-        F64(value) => write!(out, "{value}"),
-        _ => Ok(()),
-    };
-}
 
-// Operator spelling and precedence are shared by the parser and the bytecode.
-macro_rules! operators {
-    ($([$($symbol:literal => $binary:ident),+]),+;
-     $($function:literal => $call:ident($args:literal)),+;
-     $($other:ident($arity:literal)),+) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        enum Operator { $($($binary,)+)+ $($call,)+ $($other,)+ }
-        const BINARY: &[&[(&str, Operator)]] = &[$(&[$(($symbol, Operator::$binary)),+]),+];
-        impl Operator {
-            fn named(name: &str) -> Option<Self> {
-                match name { $($function => Some(Self::$call),)+ _ => None }
-            }
-            fn arity(self) -> usize {
-                match self { $(Self::$call => $args,)+ $(Self::$other => $arity,)+ Self::Select => 3, _ => 2 }
-            }
-        }
-    };
-}
-operators!(
-    ["?" => Select], ["||" => Or], ["&&" => And], ["==" => Eq, "!=" => Ne],
-    ["<=" => Le, ">=" => Ge, "<" => Lt, ">" => Gt], ["+" => Add, "-" => Sub],
-    ["*" => Mul, "/" => Div, "%" => Rem];
-    "clamp" => Clamp(3), "min" => Min(2), "max" => Max(2), "round" => Round(1);
-    Neg(1), Not(1), LengthOr(2), ClearLengthOr(2)
-);
-impl Operator {
-    fn evaluate(self, args: &[UiValue]) -> UiValue {
-        use Operator::*;
-        match (self, args) {
-            (Not, [Bool(value)]) => Bool(!value),
-            (Neg, [I64(value)]) => value.checked_neg().map_or(Null, I64),
-            (Round, [I64(value)]) => I64(*value),
-            (Neg, [F64(value)]) => finite(-value),
-            (Round, [F64(value)]) => finite(value.round()),
-            (Select, [Bool(test), yes, no]) => (if *test { yes } else { no }).clone(),
-            (And | Or, [Bool(value), _]) if *value == (self == Or) => Bool(*value),
-            (And | Or, [Bool(_), Bool(rhs)]) => Bool(*rhs),
-            (Eq | Ne, [I64(integer), float @ F64(_)] | [float @ F64(_), I64(integer)]) => {
-                Bool((ValueKey::try_from(float) == Ok(ValueKey::I64(*integer))) == (self == Eq))
-            }
-            (Eq | Ne, [lhs, rhs]) => Bool((lhs == rhs) == (self == Eq)),
-            (Clamp, [I64(value), I64(low), I64(high)]) => {
-                let clamped = (low <= high).then(|| (*value).clamp(*low, *high));
-                clamped.map_or(Null, I64)
-            }
-            (Clamp, [value, low, high]) => match (number(value), number(low), number(high)) {
-                (v, a, b) if a <= b => finite(v.clamp(a, b)),
-                _ => Null,
-            },
-            (LengthOr | ClearLengthOr, [primary, fallback]) => match primary.length() {
-                Some(_) if self == ClearLengthOr => Null,
-                Some(_) => primary.clone(),
-                None => fallback.clone(),
-            },
-            (Add, [a, b]) => arithmetic(a, b, i64::checked_add, |a, b| a + b),
-            (Sub, [a, b]) => arithmetic(a, b, i64::checked_sub, |a, b| a - b),
-            (Mul, [a, b]) => arithmetic(a, b, i64::checked_mul, |a, b| a * b),
-            (Rem, [a, b]) => arithmetic(a, b, i64::checked_rem, |a, b| a % b),
-            (Min, [a, b]) => arithmetic(a, b, |a, b| Some(a.min(b)), f64::min),
-            (Max, [a, b]) => arithmetic(a, b, |a, b| Some(a.max(b)), f64::max),
-            (Div, [a, b]) => finite(number(a) / number(b)),
-            (Lt | Le | Gt | Ge, [a, b]) => {
-                let order = match (a, b) {
-                    (I64(a), I64(b)) => Some(a.cmp(b)),
-                    _ => number(a).partial_cmp(&number(b)),
-                };
-                match order {
-                    Some(Less) => Bool(matches!(self, Lt | Le)),
-                    Some(Greater) => Bool(matches!(self, Gt | Ge)),
-                    Some(Equal) => Bool(matches!(self, Le | Ge)),
-                    None => Null,
-                }
+// Numeric instructions share checked integer and finite float operand decoding.
+macro_rules! numeric {
+    ($args:expr, ([$($operand:ident),+] => $integer:expr, $float:expr)) => {
+        match $args {
+            [$(I64($operand)),+] => $integer,
+            [$($operand),+] => {
+                $(let Some($operand) = number($operand) else { return Null };)+
+                $float
             }
             _ => Null,
         }
-    }
+    };
 }
-fn arithmetic(
-    a: &UiValue,
-    b: &UiValue,
-    int: impl FnOnce(i64, i64) -> Option<i64>,
-    float: impl FnOnce(f64, f64) -> f64,
-) -> UiValue {
-    if let (I64(a), I64(b)) = (a, b) {
-        return int(*a, *b).map_or(Null, I64);
-    }
-    match (number(a), number(b)) {
-        (a, b) if a.is_finite() && b.is_finite() => finite(float(a, b)),
-        _ => Null,
-    }
+
+// The instruction table supplies the parser's spelling, precedence, and arity.
+macro_rules! instructions {
+    ($($power:literal [$($token:literal => $binary:ident $(= $binary_eval:tt)?),+]),+;
+     $($name:literal => $call:ident($args:literal) $(= $call_eval:tt)?),+;
+     $($prefix:literal => $unary:ident $(= $unary_eval:tt)?),+;
+     $($special:tt)+) => {
+        #[derive(Debug, Clone, PartialEq)]
+        enum ExprOp {
+            Path(PathId), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), LengthOr(bool),
+            $($($binary,)+)+ $($call,)+ $($unary,)+
+        }
+        static BINARY: &[(&str, ExprOp, usize)] = &[$($(($token, ExprOp::$binary, $power),)+)+];
+        static PREFIX: &[(&str, ExprOp)] = &[$(($prefix, ExprOp::$unary)),+];
+        impl ExprOp {
+            fn paths(&self) -> &[PathId] {
+                match self {
+                    Path(path) => slice::from_ref(path),
+                    Nested(expr) => expr.paths(),
+                    _ => &[],
+                }
+            }
+            fn reads(&self, path: PathId) -> bool { self.paths().contains(&path) }
+            fn named(name: &str) -> Syntax<Self> {
+                match name { $($name => Ok(Self::$call),)+ _ => Err("unknown function") }
+            }
+            fn arity(&self) -> usize {
+                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ Field(_) => 1, Select => 3, _ => 2 }
+            }
+            fn evaluate(&self, args: &[UiValue]) -> UiValue {
+                match (self, args) {
+                    $($($((Self::$binary, args) => numeric!(args, $binary_eval),)?)+)+
+                    $($((Self::$call, args) => numeric!(args, $call_eval),)?)+
+                    $($((Self::$unary, args) => numeric!(args, $unary_eval),)?)+
+                    $($special)+
+                    _ => Null,
+                }
+            }
+        }
+    };
 }
-fn number(value: &UiValue) -> f64 {
+instructions!(
+    0 ["?" => Select], 1 ["||" => Or], 2 ["&&" => And], 3 ["==" => Eq, "!=" => Ne],
+    4 ["<=" => Le = ([a, b] => Bool(a <= b), Bool(a <= b)),
+     ">=" => Ge = ([a, b] => Bool(a >= b), Bool(a >= b)),
+     "<" => Lt = ([a, b] => Bool(a < b), Bool(a < b)),
+     ">" => Gt = ([a, b] => Bool(a > b), Bool(a > b))],
+    5 ["+" => Add = ([a, b] => a.checked_add(*b).map_or(Null, I64), finite(a + b)),
+     "-" => Sub = ([a, b] => a.checked_sub(*b).map_or(Null, I64), finite(a - b))],
+    6 ["*" => Mul = ([a, b] => a.checked_mul(*b).map_or(Null, I64), finite(a * b)),
+     "/" => Div = ([a, b] => finite(*a as f64 / *b as f64), finite(a / b)),
+     "%" => Rem = ([a, b] => a.checked_rem(*b).map_or(Null, I64), finite(a % b))];
+    "clamp" => Clamp(3) = ([a, low, high] =>
+        if low <= high { I64((*a).clamp(*low, *high)) } else { Null },
+        if low <= high { finite(a.clamp(low, high)) } else { Null }),
+    "min" => Min(2) = ([a, b] => I64(*a.min(b)), finite(a.min(b))),
+    "max" => Max(2) = ([a, b] => I64(*a.max(b)), finite(a.max(b))),
+    "round" => Round(1) = ([a] => I64(*a), finite(a.round()));
+    "-" => Neg = ([a] => a.checked_neg().map_or(Null, I64), finite(-a)), "!" => Not;
+    (Field(path), [object]) => {
+        let mut value = object;
+        for key in path.split('.') {
+            let UiValue::Object(fields) = value else { return Null };
+            value = fields.get(key).unwrap_or(&Null);
+        }
+        value.clone()
+    },
+    (Not, [Bool(value)]) => Bool(!value),
+    (Select, [Bool(test), yes, no]) => (if *test { yes } else { no }).clone(),
+    (op @ (And | Or), [Bool(value), _]) if *value == matches!(op, Or) => Bool(*value),
+    (And | Or, [Bool(_), Bool(rhs)]) => Bool(*rhs),
+    (op @ (Eq | Ne), [I64(integer), float @ F64(_)] | [float @ F64(_), I64(integer)]) => Bool(
+        (ValueKey::try_from(float) == Ok(ValueKey::I64(*integer))) == matches!(op, Eq),
+    ),
+    (op @ (Eq | Ne), [lhs, rhs]) => Bool((lhs == rhs) == matches!(op, Eq)),
+    (LengthOr(clear), [primary, fallback]) => match primary.length() {
+        Some(_) if *clear => Null,
+        Some(_) => primary.clone(),
+        None => fallback.clone(),
+    },
+);
+fn number(value: &UiValue) -> Option<f64> {
     match value {
-        I64(value) => *value as f64,
-        F64(value) if value.is_finite() => *value,
-        _ => f64::NAN,
+        I64(value) => Some(*value as f64),
+        F64(value) if value.is_finite() => Some(*value),
+        _ => None,
     }
 }
 fn finite(value: f64) -> UiValue {
@@ -462,205 +371,213 @@ fn finite(value: f64) -> UiValue {
 }
 type Syntax<T> = Result<T, &'static str>;
 
-struct Parser<'a, 'r> {
+struct Parser<'a, R> {
     rest: &'a str,
-    resolve: &'r mut dyn FnMut(&str) -> PathId,
-    ops: Ops,
+    resolve: R,
 }
-fn parse_expression<'a>(
-    source: &'a str,
-    end: usize,
-    resolve: &mut dyn FnMut(&str) -> PathId,
-) -> Parsed<(CompiledExpr, &'a str)> {
-    let rest = source.trim_start();
-    let ops = Ops::new();
-    let mut parser = Parser { rest, resolve, ops };
-    let wrapped = parser.eat("{").is_some();
-    let translate = parser.rest.strip_prefix('t').map(str::trim_start);
-    let expr = if let Some(rest) = translate.and_then(|text| text.strip_prefix('(')) {
-        parser.advance(rest);
-        parser.localize()
-    } else {
-        parser
-            .expression(0, 0)
-            .map(|()| CompiledExpr::stack(parser.ops))
+impl<'a, R: FnMut(&str) -> PathId> Parser<'a, R> {
+    fn compile(rest: &'a str, resolve: R, template: bool) -> Parsed<CompiledExpr> {
+        let mut parser = Self { rest, resolve };
+        parser.source(template).map_err(|message| ExprError {
+            offset: rest.len() - parser.rest.len(),
+            message,
+        })
     }
-    .map_err(|message| error(end - parser.rest.len(), message))?;
-    let mut tail = parser.rest;
-    if wrapped {
-        tail = tail
-            .strip_prefix('}')
-            .ok_or(error(end - tail.len(), "expected `}`"))?;
+    fn source(&mut self, template: bool) -> Syntax<CompiledExpr> {
+        let mut segments = Ops::new();
+        let text_op = |text: &str| (!text.is_empty()).then(|| Literal(Str(text.into())));
+        let mut open = (!template)
+            .then_some(0)
+            .or_else(|| self.rest.find(['{', '}']));
+        while let Some(at) = open {
+            let text = self.advance(&self.rest[at..]);
+            if template && self.rest.starts_with('}') {
+                return Err("unexpected `}`");
+            }
+            segments.extend(text_op(text));
+            let wrapped = self.eat("{").is_some();
+            let call = self.rest.strip_prefix('t').map(str::trim_start);
+            let expr = if let Some(tail) = call.and_then(|rest| rest.strip_prefix('(')) {
+                self.advance(tail);
+                self.localize()?
+            } else {
+                let mut ops = Ops::new();
+                self.expression(&mut ops, 0, 0)?;
+                CompiledExpr::stack(ops)
+            };
+            if wrapped {
+                self.rest = self.rest.strip_prefix('}').ok_or("expected `}`")?;
+            }
+            if !template {
+                self.rest = self.rest.trim_start();
+                if !self.rest.is_empty() {
+                    return Err("trailing expression input");
+                }
+            }
+            if segments.is_empty() && self.rest.is_empty() {
+                return Ok(expr);
+            }
+            segments.push(expr.into_operand());
+            open = self.rest.find(['{', '}']);
+        }
+        if segments.is_empty() {
+            return Ok(CompiledExpr::literal(Str(self.rest.into())));
+        }
+        segments.extend(text_op(self.rest));
+        Ok(Format(ExprCode::pack(segments, (), false)))
     }
-    Ok((expr, tail))
-}
-impl<'a> Parser<'a, '_> {
     fn advance(&mut self, rest: &'a str) -> &'a str {
-        let source = std::mem::replace(&mut self.rest, rest.trim_start());
+        let source = mem::replace(&mut self.rest, rest.trim_start());
         &source[..source.len() - rest.len()]
     }
     fn eat(&mut self, text: &str) -> Option<()> {
         self.advance(self.rest.strip_prefix(text)?);
         Some(())
     }
-    fn expression(&mut self, min: usize, depth: u8) -> Syntax<()> {
-        use Operator::Select;
+    fn expression(&mut self, ops: &mut Ops, min: usize, depth: u8) -> Syntax<()> {
         if depth == 64 {
             return Err("expression nesting is too deep");
         }
         let depth = depth + 1;
-        self.prefix(depth)?;
-        while let Some((operator, precedence)) = self.infix(min) {
-            if operator == Select {
-                self.expression(0, depth)?;
+        let prefix = if let Some(value) = self.number()? {
+            Some(Literal(value))
+        } else if let Some((_, op)) = PREFIX.iter().find(|(text, _)| self.eat(text).is_some()) {
+            self.expression(ops, usize::MAX, depth)?;
+            Some(op.clone())
+        } else if self.rest.starts_with(['\'', '"']) {
+            Some(Literal(Str(self.quoted(false)?.into())))
+        } else {
+            self.group_or_path(ops, depth)?
+        };
+        ops.extend(prefix);
+        while let Some((_, operator, precedence)) = BINARY
+            .iter()
+            .find(|(text, _, power)| *power >= min && self.eat(text).is_some())
+        {
+            let right = if matches!(operator, Select) {
+                self.expression(ops, 0, depth)?;
                 self.eat(":").ok_or("expected `:`")?;
-            }
-            self.expression(precedence + usize::from(operator != Select), depth)?;
-            self.ops.push(Apply(operator));
+                *precedence
+            } else {
+                precedence + 1
+            };
+            self.expression(ops, right, depth)?;
+            ops.push(operator.clone());
         }
         Ok(())
     }
-    fn infix(&mut self, min: usize) -> Option<(Operator, usize)> {
-        for (precedence, group) in BINARY.iter().enumerate().skip(min) {
-            if let Some(&(_, op)) = group.iter().find(|(text, _)| self.eat(text).is_some()) {
-                return Some((op, precedence));
-            }
-        }
-        None
-    }
-    fn prefix(&mut self, depth: u8) -> Syntax<()> {
-        use Operator::{Neg, Not};
-        let op = if let Some(value) = self.number()? {
-            Literal(value)
-        } else if let Some(ch @ ('!' | '-')) = self.rest.chars().next() {
-            self.advance(&self.rest[1..]);
-            self.expression(BINARY.len(), depth)?;
-            Apply(if ch == '!' { Not } else { Neg })
-        } else if self.rest.starts_with(['\'', '"']) {
-            Literal(Str(self.quoted(None)?.into()))
-        } else {
-            let name = self.name();
-            if self.eat("(").is_some() {
-                let op = name.map(|name| Operator::named(name).ok_or("unknown function"));
-                return self.group(op.transpose()?, depth);
-            }
-            match name.ok_or("expected an expression")? {
+    fn group_or_path(&mut self, ops: &mut Ops, depth: u8) -> Syntax<Option<ExprOp>> {
+        let name = self.name();
+        if self.eat("(").is_none() {
+            return Ok(Some(match name.ok_or("expected an expression")? {
                 "true" => Literal(Bool(true)),
                 "false" => Literal(Bool(false)),
                 "null" => Literal(Null),
                 path => Path((self.resolve)(path)),
-            }
-        };
-        self.ops.push(op);
-        Ok(())
-    }
-    fn group(&mut self, op: Option<Operator>, depth: u8) -> Syntax<()> {
-        self.expression(0, depth)?;
-        for _ in 1..op.map_or(1, Operator::arity) {
+            }));
+        }
+        let op = name.map(ExprOp::named).transpose()?;
+        self.expression(ops, 0, depth)?;
+        for _ in 1..op.as_ref().map_or(1, ExprOp::arity) {
             self.eat(",").ok_or("expected `,`")?;
-            self.expression(0, depth)?;
+            self.expression(ops, 0, depth)?;
         }
         self.eat(")").ok_or("expected `)`")?;
-        self.ops.extend(op.map(Apply));
-        Ok(())
+        Ok(op)
     }
     fn localize(&mut self) -> Syntax<CompiledExpr> {
-        let key = self.quoted(Some("expected a nonempty localization key"))?;
+        let key = self.quoted(true)?;
         let mut attr = None;
-        let mut args = LocalizeArgs::default();
+        let mut names = NamedSlots::new();
+        let mut ops = Ops::new();
         while self.eat(",").is_some() {
             let name = self.name().ok_or("expected a localization argument name")?;
             self.eat("=").ok_or("expected `=`")?;
             if name == "attr" && attr.is_none() && self.rest.starts_with(['\'', '"']) {
-                attr = Some(self.quoted(None)?.into());
+                attr = Some(self.quoted(false)?.into());
                 continue;
             }
-            if args.names.iter().any(|(existing, _)| existing == name) {
+            if names.iter().any(|(existing, _)| existing == name) {
                 return Err("duplicate localization argument");
             }
             let path = self.name().ok_or("expected a named path or `attr='...'`")?;
-            args.names
-                .push((name.into(), PathId(args.names.len() as u32)));
-            args.code.ops.push(Path((self.resolve)(path)));
+            names.push((name.into(), PathId(names.len() as u32)));
+            ops.push(Path((self.resolve)(path)));
         }
         self.eat(")").ok_or("expected `)`")?;
-        args.code = ExprCode::new(args.code.ops, true);
         Ok(Localize {
             key: key.into(),
             attr,
-            args: Box::new(args),
+            args: Box::new(LocalizeArgs::pack(ops, names, true)),
             fallback: None,
         })
     }
-    fn quoted(&mut self, empty_error: Option<&'static str>) -> Syntax<String> {
+    fn quoted(&mut self, key: bool) -> Syntax<String> {
         let mut chars = self.rest.chars();
         let Some(quote @ ('\'' | '"')) = chars.next() else {
             return Err("expected a quoted string");
         };
         let mut text = String::new();
-        while let Some(ch) = chars.next() {
-            if ch == quote {
-                if let Some(error) = empty_error.filter(|_| text.trim().is_empty()) {
-                    return Err(error);
-                }
-                self.advance(chars.as_str());
-                return Ok(text);
-            }
-            text.push(match ch {
-                '\\' => match chars.next() {
+        loop {
+            match chars.next().ok_or("unterminated string")? {
+                ch if ch == quote => break,
+                '\\' => text.push(match chars.next() {
                     Some('n') => '\n',
                     Some('r') => '\r',
                     Some('t') => '\t',
                     Some(ch @ ('\\' | '\'' | '"')) => ch,
                     _ => return Err("unknown string escape"),
-                },
-                ch => ch,
-            });
+                }),
+                ch => text.push(ch),
+            }
         }
-        Err("unterminated string")
+        if key && text.trim().is_empty() {
+            return Err("expected a nonempty localization key");
+        }
+        self.advance(chars.as_str());
+        Ok(text)
     }
     fn name(&mut self) -> Option<&'a str> {
         let part = |ch: char| ch == '_' || ch.is_alphanumeric();
         let token = self.rest.starts_with('$');
         let start = |ch: char| ch == '_' || ch.is_alphabetic() || token && ch.is_ascii_digit();
         let name = &self.rest[usize::from(token)..];
-        let mut rest = name.strip_prefix(start)?.trim_start_matches(part);
-        let separator = if token { ['.', '-'].as_slice() } else { &['.'] };
-        while let Some(next) = rest
-            .strip_prefix("::")
-            .or_else(|| rest.strip_prefix(separator))
-            .and_then(|segment| segment.strip_prefix(start))
-        {
-            rest = next.trim_start_matches(part);
+        let segment = |text: &'a str| Some(text.strip_prefix(start)?.trim_start_matches(part));
+        let mut rest = segment(name)?;
+        let separators = if token { &['.', '-'][..] } else { &['.'] };
+        let after_sep = |tail: &'a str| {
+            tail.strip_prefix("::")
+                .or_else(|| tail.strip_prefix(separators))
+        };
+        while let Some(next) = after_sep(rest).and_then(segment) {
+            rest = next;
         }
         Some(self.advance(rest))
     }
     fn number(&mut self) -> Syntax<Option<UiValue>> {
-        let negative = self.rest.starts_with('-');
-        let input = self.rest[usize::from(negative)..].trim_start();
+        let negative = self.rest.strip_prefix('-');
+        let input = negative.map_or(self.rest, str::trim_start);
         let digit = |ch: char| ch.is_ascii_digit();
         if !input.strip_prefix('.').unwrap_or(input).starts_with(digit) {
             return Ok(None);
         }
-        let whole = input.trim_start_matches(digit);
-        let fraction = whole.strip_prefix('.').unwrap_or(whole);
-        let mut tail = fraction.trim_start_matches(digit);
+        let digits = |text: &'a str| text.trim_start_matches(digit);
+        let whole = digits(input);
+        let mut tail = digits(whole.strip_prefix('.').unwrap_or(whole));
         if let Some(exp) = tail.strip_prefix(['e', 'E']) {
-            let exp = exp.strip_prefix(['+', '-']).unwrap_or(exp);
-            tail = exp.trim_start_matches(digit);
+            tail = digits(exp.strip_prefix(['+', '-']).unwrap_or(exp));
         }
         let number = &input[..input.len() - tail.len()];
         let invalid = "invalid or out-of-range number";
+        let sign = if negative.is_some() { -1 } else { 1 };
         let value = if number.contains(['.', 'e', 'E']) {
-            let value: f64 = number.parse().map_err(|_| invalid)?;
-            finite(if negative { -value } else { value })
+            let value = number.parse::<f64>().map_err(|_| invalid)? * sign as f64;
+            value.is_finite().then_some(F64(value))
         } else {
-            let value: i128 = number.parse().map_err(|_| invalid)?;
-            i64::try_from(if negative { -value } else { value }).map_or(Null, I64)
-        };
-        if matches!(value, Null) {
-            return Err(invalid);
+            let value = number.parse::<i128>().map_err(|_| invalid)? * sign;
+            i64::try_from(value).ok().map(I64)
         }
+        .ok_or(invalid)?;
         self.advance(tail);
         Ok(Some(value))
     }

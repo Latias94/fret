@@ -1,74 +1,85 @@
+macro_rules! accessors {
+    ($($(#[$attr:meta])* $vis:vis fn $name:ident $(<$param:tt $(: $bound:path)?>)? ($($args:tt)*) -> $ty:ty = $value:expr;)*) => {
+        $($(#[$attr])* $vis fn $name $(<$param $(: $bound)?>)? ($($args)*) -> $ty { $value })*
+    };
+}
+pub(crate) use accessors;
+
+macro_rules! data_records {
+    ($($(#[$doc:meta])* [$($derive:ident),*] $vis:vis $kind:ident $name:ident $fields:tt)+) => {
+        $($(#[$doc])* #[derive(Debug $(, $derive)*)] $vis $kind $name $fields)+
+    };
+}
+pub(crate) use data_records;
+
 /// Declares a group of typed path handles interned into a [`DataStore`](crate::DataStore).
-///
-/// ```
-/// use fret_data::{DataStore, fret_paths};
-/// fret_paths! {
-///     pub struct HudPaths {
-///         pub health: i32 = "player.health",
-///         pub paused: bool = "game.paused",
-///     }
-/// }
-/// let mut store = DataStore::new();
-/// let paths = HudPaths::intern(&mut store);
-/// store.set_typed(paths.health, 100);
-/// ```
 #[macro_export]
 macro_rules! fret_paths {
-    ($vis:vis struct $name:ident {
-        $($field_vis:vis $field:ident : $ty:ty = $path:literal),+ $(,)?
-    }) => {
-        #[derive(Debug, Clone, Copy)]
-        $vis struct $name {
-            $($field_vis $field: $crate::PathKey<$ty>,)*
-        }
-
-        impl $name {
-            /// Interns the declared paths in the supplied store.
-            $vis fn intern(store: &mut $crate::DataStore) -> Self {
-                Self { $($field: store.key::<$ty>($path),)* }
-            }
-        }
+    ($($tokens:tt)*) => {
+        $crate::__fret_handles!(@attrs (path $crate::DataStore) [] $($tokens)*);
     };
 }
 
 /// Declares a group of action handles interned into an [`ActionInterner`](crate::ActionInterner).
-///
-/// ```
-/// use fret_data::{DataStore, fret_actions};
-/// fret_actions! { pub struct HudActions { pub use_item = "hud.use-item" } }
-/// let mut store = DataStore::new();
-/// let actions = HudActions::intern(store.action_interner_mut());
-/// assert_eq!(store.action_interner().resolve(actions.use_item), Some("hud.use-item"));
-/// ```
 #[macro_export]
 macro_rules! fret_actions {
-    ($vis:vis struct $name:ident {
-        $($field_vis:vis $field:ident = $action:literal),+ $(,)?
-    }) => {
-        #[derive(Debug, Clone, Copy)]
-        $vis struct $name {
-            $($field_vis $field: $crate::ActionId,)*
-        }
-
-        impl $name {
-            /// Interns the declared names in the supplied action interner.
-            $vis fn intern(actions: &mut $crate::ActionInterner) -> Self {
-                Self { $($field: actions.intern($action),)* }
-            }
-        }
+    ($($tokens:tt)*) => {
+        $crate::__fret_handles!(@attrs (action $crate::ActionInterner) [] $($tokens)*);
     };
 }
 
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __fret_handles {
+    // Gate both generated items while keeping ordinary attributes on the struct.
+    (@attrs $mode:tt $attrs:tt #[cfg($($predicate:tt)*)] $($rest:tt)*) => {
+        #[cfg($($predicate)*)]
+        $crate::__fret_handles!(@attrs $mode $attrs $($rest)*);
+    };
+    (@attrs $mode:tt [$($attrs:tt)*] #[cfg_attr($when:meta, $($inner:tt)*)] $($rest:tt)*) => {
+        $crate::__fret_handles!(@gate [$when,] [$($inner)*]
+            @attrs $mode [$($attrs)* #[cfg_attr($when, $($inner)*)]] $($rest)*);
+    };
+    (@attrs $mode:tt [$($attrs:tt)*] #[$meta:meta] $($rest:tt)*) => {
+        $crate::__fret_handles!(@attrs $mode [$($attrs)* #[$meta]] $($rest)*);
+    };
+    (@gate [$($when:meta,)*] [cfg($predicate:meta) $(, $($tail:tt)*)?] $($next:tt)*) => {
+        #[cfg(any($(not($when),)* $predicate))]
+        $crate::__fret_handles!(@gate [$($when,)*] [$($($tail)*)?] $($next)*);
+    };
+    (@gate [$($when:meta,)*] [cfg_attr($condition:meta, $($inner:tt)*) $(, $($tail:tt)*)?] $($next:tt)*) => {
+        $crate::__fret_handles!(@gate [$($when,)* $condition,] [$($inner)*]
+            @gate [$($when,)*] [$($($tail)*)?] $($next)*);
+    };
+    (@gate $when:tt [$other:meta $(, $($tail:tt)*)?] $($next:tt)*) => {
+        $crate::__fret_handles!(@gate $when [$($($tail)*)?] $($next)*);
+    };
+    (@gate $when:tt [] $($next:tt)*) => {
+        $crate::__fret_handles!($($next)*);
+    };
+    (@attrs ($mode:ident $context:ty) [$(#[$meta:meta])*] $vis:vis struct $name:ident {
+        $($field_vis:vis $field:ident $(: $ty:ty)? = $value:literal),+ $(,)?
+    }) => {
+        $(#[$meta])*
+        #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy)]
+        $vis struct $name {
+            $($field_vis $field: $crate::__fret_handles!(@type $mode $($ty)?),)*
+        }
+
+        impl $name {
+            /// Interns the declared names in the supplied context.
+            $vis fn intern(context: &mut $context) -> Self {
+                Self { $($field: $crate::__fret_handles!(@intern $mode context $value $($ty)?),)* }
+            }
+        }
+    };
+    (@type path $ty:ty) => { $crate::PathKey<$ty> };
+    (@type action) => { $crate::ActionId };
+    (@intern path $ctx:ident $name:literal $ty:ty) => { $ctx.key::<$ty>($name) };
+    (@intern action $ctx:ident $name:literal) => { $ctx.intern($name) };
+}
+
 /// Builds a reflection [`UiSchema`](crate::UiSchema).
-///
-/// ```
-/// use fret_data::{FieldKind, fret_schema};
-/// let schema = fret_schema!("HUD";
-///     "visible" => "Visible", FieldKind::Bool;
-///     "title" => "Title", FieldKind::String, category = "Display", read_only = true;
-/// );
-/// assert_eq!(schema.fields.len(), 2);
-/// ```
 #[macro_export]
 macro_rules! fret_schema {
     ($type_name:expr; $(
@@ -76,18 +87,17 @@ macro_rules! fret_schema {
         $(, category = $category:expr)? $(, read_only = $read_only:expr)? ;
     )*) => {
         $crate::UiSchema {
-            type_name: ($type_name).into(),
+            type_name: ::core::convert::Into::into($type_name),
             fields: ::std::vec![$($crate::FieldMeta {
-                path: $path.into(),
-                label: ($label).into(),
+                path: ::core::convert::Into::into($path),
+                label: ::core::convert::Into::into($label),
                 kind: $kind,
-                category: $crate::fret_schema!(@category $($category)?),
-                read_only: $crate::fret_schema!(@read_only $($read_only)?),
+                category: $crate::fret_schema!(@default ::core::option::Option::None
+                    $(, ::core::option::Option::Some(::core::convert::Into::into($category)))?),
+                read_only: $crate::fret_schema!(@default false $(, $read_only)?),
             },)*],
         }
     };
-    (@category) => { ::core::option::Option::None };
-    (@category $value:expr) => { ::core::option::Option::Some(($value).into()) };
-    (@read_only) => { false };
-    (@read_only $value:expr) => { $value };
+    (@default $default:expr) => { $default };
+    (@default $default:expr, $value:expr) => { $value };
 }

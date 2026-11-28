@@ -1,0 +1,275 @@
+use fret_core::behaviors::{Layer, LayerKind};
+use fret_core::input::{
+    CursorIcon, DragKindId, DragPayload, DropTarget, DropZone, KeyCode, KeyStroke,
+};
+use fret_core::{
+    ActionId, ChangeSource, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PointerButton,
+    PointerEvents, PointerId, PseudoState, UiAction, UiTree,
+};
+use fret_render::Rect;
+
+const KIND: DragKindId = DragKindId(7);
+const POINTER: PointerId = PointerId::Pen(3);
+
+fn payload() -> DragPayload {
+    DragPayload {
+        kind: KIND,
+        handle: 42,
+        text: Some("Row".into()),
+    }
+}
+
+fn surface() -> (UiTree, NodeId) {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            pointer_events: PointerEvents::BoxNone,
+            ..Default::default()
+        },
+    );
+    (tree, root)
+}
+
+fn child(tree: &mut UiTree, parent: NodeId, x: f32) -> NodeId {
+    let id = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_bounds(id, Rect::new(x, 0.0, 60.0, 90.0));
+    tree.append_child(parent, id).unwrap();
+    id
+}
+
+fn fixture() -> (UiTree, NodeId, NodeId, NodeId) {
+    let (mut tree, root) = surface();
+    let source = child(&mut tree, root, 0.0);
+    let target = child(&mut tree, root, 70.0);
+    tree.set_drag_source(source, Some(payload()));
+    tree.set_drop_target(
+        target,
+        Some(DropTarget {
+            kind: KIND,
+            vertical_zones: true,
+        }),
+    );
+    (tree, root, source, target)
+}
+
+fn down(tree: &mut UiTree, root: NodeId) {
+    assert!(
+        tree.dispatch_input(
+            root,
+            InputEvent::PointerDown {
+                id: POINTER,
+                x: 5.0,
+                y: 5.0,
+                button: PointerButton::Primary,
+            }
+        )
+        .consumed
+    );
+}
+
+fn motion(tree: &mut UiTree, root: NodeId, x: f32, y: f32) -> InputResponse {
+    tree.dispatch_input(
+        root,
+        InputEvent::PointerMove {
+            id: POINTER,
+            x,
+            y,
+            delta: [1.0, 0.0],
+        },
+    )
+}
+
+fn up(tree: &mut UiTree, root: NodeId, x: f32, y: f32, button: PointerButton) -> InputResponse {
+    tree.dispatch_input(
+        root,
+        InputEvent::PointerUp {
+            id: POINTER,
+            x,
+            y,
+            button,
+        },
+    )
+}
+
+fn preview(tree: &UiTree) -> NodeId {
+    let layer = tree.layers().paint_order().last().unwrap();
+    assert_eq!(layer.kind, LayerKind::Persistent);
+    assert_eq!(
+        tree.style(layer.root).unwrap().pointer_events,
+        PointerEvents::None
+    );
+    layer.root
+}
+
+#[test]
+fn pointer_drag_routes_through_the_preview_and_emits_a_reparent_command() {
+    let (mut tree, root, source, target) = fixture();
+    let label = child(&mut tree, target, 70.0);
+    tree.set_click_action(source, ActionId(1));
+    tree.set_click_action(label, ActionId(2));
+    down(&mut tree, root);
+    motion(&mut tree, root, 9.0, 5.0);
+    assert!(tree.drag_session().is_none());
+    up(&mut tree, root, 9.0, 5.0, PointerButton::Primary);
+    assert_eq!(
+        tree.drain_actions().collect::<Vec<_>>(),
+        [UiAction::Trigger {
+            source,
+            action: ActionId(1),
+            source_kind: ChangeSource::Pen,
+        }]
+    );
+
+    tree.set_drop_target(
+        label,
+        Some(DropTarget {
+            kind: DragKindId(99),
+            vertical_zones: false,
+        }),
+    );
+    down(&mut tree, root);
+    let moved = motion(&mut tree, root, 75.0, 5.0);
+    assert_eq!(
+        (moved.consumed, moved.cursor, moved.target),
+        (true, CursorIcon::Grabbing, Some(target))
+    );
+    let preview = preview(&tree);
+    assert_eq!(tree.kind(preview), Some(&NodeKind::Text("Row".into())));
+    assert_eq!(tree.hit_test(root, 85.0, 15.0), Some(label));
+    assert_eq!(tree.drag_over(), Some((target, DropZone::Before)));
+    assert!(tree.pseudo_state(target).contains(PseudoState::DRAG_OVER));
+    assert!(tree.pointer_capture(POINTER).is_none());
+    assert!(!tree.pseudo_state(source).contains(PseudoState::ACTIVE));
+
+    motion(&mut tree, root, 75.0, 45.0);
+    assert_eq!(tree.drag_over(), Some((target, DropZone::Inside)));
+    up(&mut tree, root, 75.0, 45.0, PointerButton::Secondary);
+    assert!(tree.drag_session().is_some());
+    let released = up(&mut tree, root, 75.0, 85.0, PointerButton::Primary);
+    assert_eq!((released.consumed, released.target), (true, Some(target)));
+    let actions: Vec<_> = tree.drain_actions().collect();
+    assert_eq!(
+        actions,
+        [UiAction::DragDrop {
+            source: Some(source),
+            target,
+            payload: payload(),
+            zone: DropZone::After,
+            source_kind: ChangeSource::Pen,
+        }]
+    );
+    tree.append_child(target, source).unwrap();
+    assert_eq!(tree.parent(source), Some(target));
+    assert!(tree.drag_session().is_none() && tree.kind(preview).is_none());
+    assert!(!tree.pseudo_state(target).contains(PseudoState::DRAG_OVER));
+}
+
+#[test]
+fn cancel_events_remove_drag_state_and_consume_the_release() {
+    for event in [
+        InputEvent::KeyDown {
+            stroke: KeyStroke {
+                key: KeyCode::Escape,
+                modifiers: Default::default(),
+            },
+            repeat: false,
+        },
+        InputEvent::PointerCancel { id: POINTER },
+        InputEvent::WindowFocus(false),
+    ] {
+        let (mut tree, root, _, target) = fixture();
+        down(&mut tree, root);
+        motion(&mut tree, root, 75.0, 5.0);
+        let preview = preview(&tree);
+        assert!(tree.dispatch_input(root, event).consumed);
+        assert!(tree.drag_session().is_none() && tree.kind(preview).is_none());
+        assert_eq!(tree.drag_over(), None);
+        assert!(!tree.pseudo_state(target).contains(PseudoState::DRAG_OVER));
+        let released = up(&mut tree, root, 500.0, 500.0, PointerButton::Primary);
+        assert!(released.consumed && released.target.is_none());
+        assert!(tree.drain_actions().next().is_none());
+    }
+}
+
+#[test]
+fn transferred_drag_accepts_a_target_with_the_same_node_id() {
+    let (mut origin, root, source, hovered) = fixture();
+    let (mut receiver, destination) = surface();
+    let target = child(&mut receiver, destination, 70.0);
+    assert_eq!(source, target);
+    let drop = DropTarget {
+        kind: KIND,
+        vertical_zones: false,
+    };
+    origin.set_drop_target(source, Some(drop));
+    receiver.set_drop_target(target, Some(drop));
+
+    down(&mut origin, root);
+    motion(&mut origin, root, 15.0, 5.0);
+    assert_eq!(origin.drag_over(), None);
+    motion(&mut origin, root, 75.0, 5.0);
+    assert_eq!(origin.drag_over(), Some((hovered, DropZone::Before)));
+    let old_preview = preview(&origin);
+    let session = origin.take_drag_session().unwrap();
+    assert_eq!(session.pointer(), POINTER);
+    assert_eq!(session.payload(), &payload());
+    assert!(origin.kind(old_preview).is_none());
+    assert!(origin.drag_session().is_none() && origin.drag_over().is_none());
+    assert!(
+        !origin
+            .pseudo_state(hovered)
+            .contains(PseudoState::DRAG_OVER)
+    );
+
+    receiver.resume_drag_session(session, [75.0, 5.0]).unwrap();
+    let new_preview = preview(&receiver);
+    let moved = motion(&mut receiver, destination, 75.0, 5.0);
+    assert_eq!(moved.target, Some(target));
+    assert_eq!(receiver.drag_over(), Some((target, DropZone::Inside)));
+    assert!(
+        up(
+            &mut receiver,
+            destination,
+            75.0,
+            5.0,
+            PointerButton::Primary
+        )
+        .consumed
+    );
+    assert!(receiver.kind(new_preview).is_none());
+    assert_eq!(
+        receiver.drain_actions().collect::<Vec<_>>(),
+        [UiAction::DragDrop {
+            source: None,
+            target,
+            payload: payload(),
+            zone: DropZone::Inside,
+            source_kind: ChangeSource::Pen,
+        }]
+    );
+    assert!(up(&mut origin, root, 500.0, 500.0, PointerButton::Primary).consumed);
+    assert!(origin.drain_actions().next().is_none());
+}
+
+#[test]
+fn removing_the_hovered_target_and_opening_a_modal_clears_drag_routing() {
+    let (mut tree, root, _, target) = fixture();
+    down(&mut tree, root);
+    motion(&mut tree, root, 75.0, 5.0);
+    let preview = preview(&tree);
+    assert!(tree.remove_subtree(target));
+    assert!(tree.drag_over().is_none() && tree.drag_session().is_some());
+    let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.open_layer(Layer {
+        root: modal,
+        kind: LayerKind::Modal,
+        light_dismiss: false,
+        block_shortcuts: true,
+    })
+    .unwrap();
+    let released = up(&mut tree, root, 75.0, 5.0, PointerButton::Primary);
+    assert!(released.consumed && released.target.is_none());
+    assert!(tree.kind(preview).is_none() && tree.drag_session().is_none());
+    assert!(tree.drain_actions().next().is_none());
+}

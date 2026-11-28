@@ -101,11 +101,10 @@ fn removing_bindings_repairs_pending_work_and_reverse_indices() {
         ]
     };
     for node in nodes {
-        store.subscribe(path, node);
         store.replace_bindings(node, binding());
     }
-    assert_eq!(store.set(path, UiValue::Str("one".into())), &nodes);
-    assert!(store.set(path, UiValue::Str("one".into())).is_empty());
+    assert!(store.set(path, UiValue::Str("one".into())));
+    assert!(!store.set(path, UiValue::Str("one".into())));
     assert_eq!(store.flush(&mut tree).bindings_patched, 3);
     tree.clear_dirty();
     store.replace_bindings(kept, binding());
@@ -114,7 +113,7 @@ fn removing_bindings_repairs_pending_work_and_reverse_indices() {
     store.set(path, UiValue::Str("two".into()));
     store.replace_bindings(kept, binding());
     store.replace_bindings(first, Vec::new());
-    assert_eq!(store.set(path, UiValue::Str("three".into())), &nodes);
+    assert!(store.set(path, UiValue::Str("three".into())));
     store.unsubscribe_node(first);
     store.unsubscribe_node(last);
     let stats = store.flush(&mut tree);
@@ -126,10 +125,10 @@ fn removing_bindings_repairs_pending_work_and_reverse_indices() {
         DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y
     );
     assert_eq!(tree.kind(kept), Some(&NodeKind::Text("three".into())));
-    assert_eq!(store.set(path, UiValue::Null), &[kept]);
+    assert!(store.set(path, UiValue::Null));
     store.unsubscribe_node(kept);
     assert_eq!(store.flush(&mut tree), FlushStats::default());
-    assert!(store.set(path, UiValue::Str("three".into())).is_empty());
+    assert!(store.set(path, UiValue::Str("three".into())));
     assert_eq!(store.flush(&mut tree), FlushStats::default());
 }
 
@@ -269,8 +268,8 @@ fn action_drain_applies_qualified_local_state_and_preserves_host_events() {
     );
     assert!(store.drain_actions(&mut tree).is_empty());
     store.set_default(local, UiValue::I64(9));
-    assert_eq!(store.get(local), Some(&UiValue::Null));
-    assert_eq!(store.revision(local), Some(2));
+    assert_eq!(store.get(local), Some(&UiValue::I64(8)));
+    assert_eq!(store.revision(local), Some(3));
     assert_eq!(store.get_typed(host), Some(3));
     assert_eq!(store.get(token), Some(&UiValue::Null));
 }

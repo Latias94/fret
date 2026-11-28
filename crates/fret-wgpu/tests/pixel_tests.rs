@@ -1,9 +1,20 @@
-use super::resources::{CACHED_UNIFORMS_PER_TRANSFORM, pipeline};
-use super::*;
-use crate::BatchBreakReason;
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::sync::Arc;
+
+use bytemuck::Pod;
 use fret_render::{
-    AlphaMode, Color, ColorTransfer, Corners, GlyphKey, NineSliceInsets, PositionedGlyph, UvRect,
+    Color, Corners, DrawCmd, DrawList, GlyphKey, MaterialId, NineSliceInsets, PositionedGlyph,
+    Rect, TextureId, UiSurface, UvRect,
 };
+use fret_wgpu::{
+    AlphaMode, BatchBreak, BatchBreakReason, ColorTransfer, ExternalTextureDesc, GammaParams,
+    MaterialDesc, PassTargetKey, RenderError, UiPassState, WgpuUiRenderer, atlas::FontSource,
+    ortho_projection, renderer::QUAD_SHADER_PRELUDE,
+};
+
+type Matrix = [[f32; 4]; 4];
+const IDENTITY: Matrix = glam::Mat4::IDENTITY.to_cols_array_2d();
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const TARGET: PassTargetKey = PassTargetKey {
@@ -78,11 +89,10 @@ fn render_pixels(
     renderer: &WgpuUiRenderer,
     state: &UiPassState,
     projections: impl IntoIterator<Item = Matrix>,
-    depth: Option<f32>,
+    (target, depth): (PassTargetKey, Option<f32>),
 ) -> Vec<[u8; 4]> {
-    let key = state.prepared.as_ref().unwrap().target;
     let mut encoder = device.create_command_encoder(&Default::default());
-    let readback = record_pixels(device, &mut encoder, key, depth, |pass| {
+    let readback = record_pixels(device, &mut encoder, target, depth, |pass| {
         for projection in projections {
             renderer.render(state, pass, projection);
         }
@@ -217,6 +227,53 @@ fn headless_gpu() -> (wgpu::Device, wgpu::Queue) {
     pollster::block_on(adapter.request_device(&Default::default())).expect("headless GPU device")
 }
 
+fn pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    target: PassTargetKey,
+    topology: wgpu::PrimitiveTopology,
+    blend: wgpu::BlendState,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology,
+            ..Default::default()
+        },
+        depth_stencil: target.depth_format.map(|format| wgpu::DepthStencilState {
+            format,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: target.sample_count,
+            ..Default::default()
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target.color_format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 fn register_solid_material(
     device: &wgpu::Device,
     renderer: &mut WgpuUiRenderer,
@@ -225,20 +282,12 @@ fn register_solid_material(
     shader_clipped: bool,
     batchable: bool,
 ) -> MaterialId {
-    let layouts = renderer.material_layouts().map(Some);
-    let material_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: None,
-        bind_group_layouts: &layouts,
-        immediate_size: 0,
-    });
     let clip = if shader_clipped {
         "if outside_clip(input, item.clip_rect) { discard; }"
     } else {
         ""
     };
-    let material_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: None,
-        source: wgpu::ShaderSource::Wgsl(format!("{QUAD_SHADER_PRELUDE}{}", r"
+    let source = r"
             @vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
                 return quad_vertex(vertex, instance, 0.0);
             }
@@ -247,8 +296,36 @@ fn register_solid_material(
                     CLIP
                     let color = item.params[0];
                     return target_color(premultiply(vec4<f32>(color.rgb, color.a * item.params[4].y)));
-                }".replace("CLIP", clip)
-        ).into()),
+                }".replace("CLIP", clip);
+    register_quad_material(
+        device,
+        renderer,
+        name,
+        target,
+        shader_clipped,
+        batchable,
+        &source,
+    )
+}
+
+fn register_quad_material(
+    device: &wgpu::Device,
+    renderer: &mut WgpuUiRenderer,
+    name: &str,
+    target: PassTargetKey,
+    shader_clipped: bool,
+    batchable: bool,
+    source: &str,
+) -> MaterialId {
+    let layouts = renderer.material_layouts().map(Some);
+    let material_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(name),
+        bind_group_layouts: &layouts,
+        immediate_size: 0,
+    });
+    let material_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(name),
+        source: wgpu::ShaderSource::Wgsl(format!("{QUAD_SHADER_PRELUDE}\n{source}").into()),
     });
     renderer.register_material(
         name,
@@ -258,7 +335,6 @@ fn register_solid_material(
                 device,
                 &material_layout,
                 &material_shader,
-                "test material",
                 target,
                 wgpu::PrimitiveTopology::TriangleStrip,
                 wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
@@ -387,7 +463,6 @@ fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission
         .prepare(&mut hdr, &queue, &list, hdr_target, SURFACE)
         .unwrap();
     assert_eq!(renderer.glyph_atlas_page_count(), 1);
-    assert_eq!(renderer.pipelines.len(), 3);
     assert_eq!(
         (first.draw_calls, second.draw_calls, third.draw_calls),
         (2, 2, 1)
@@ -433,44 +508,78 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
     let mut a = renderer.create_pass_state();
     let mut b = renderer.create_pass_state();
     let font = font_test_data::AHEM;
+    let glyph = positioned_glyph(font, 'A', 300, 8.0, 240.0);
+    let run = |font_id, x, color| {
+        let mut list = DrawList::new();
+        let key = GlyphKey {
+            font_id,
+            ..glyph.key
+        };
+        list.push_glyph_run(&[PositionedGlyph { key, x, ..glyph }], color);
+        list
+    };
+    let initial = run(0, 8.0, Color::WHITE);
     let resolve = |_| Some(regular_font(font));
-    let mut initial = DrawList::new();
-    initial.push_glyph_run(
-        &[positioned_glyph(font, 'A', 300, 8.0, 240.0)],
-        Color::WHITE,
-    );
     renderer
         .prepare_with_fonts(&mut a, &queue, &initial, TARGET, SURFACE, resolve)
         .unwrap();
 
-    let mut incoming = DrawList::new();
-    let mut prepare_other = |renderer: &mut WgpuUiRenderer, b: &mut UiPassState, size| {
-        incoming.clear();
-        incoming.push_glyph_run(&[positioned_glyph(font, 'A', size, 0.0, 240.0)], RED);
-        renderer
-            .prepare_with_fonts(b, &queue, &incoming, TARGET, SURFACE, resolve)
-            .unwrap();
+    // Each 256px Ahem mask plus its padding uses more than half a page in both dimensions.
+    let prepare_other = |renderer: &mut WgpuUiRenderer, state: &mut UiPassState, font_id| {
+        renderer.prepare_with_fonts(
+            state,
+            &queue,
+            &run(font_id, 0.0, RED),
+            TARGET,
+            SURFACE,
+            resolve,
+        )
     };
-    for size in 301..310 {
-        prepare_other(&mut renderer, &mut b, size);
-    }
+    let mut pinned: Vec<_> = (1..8)
+        .map(|font_id| {
+            let mut state = renderer.create_pass_state();
+            prepare_other(&mut renderer, &mut state, font_id).unwrap();
+            state
+        })
+        .collect();
     assert_eq!(renderer.glyph_atlas_page_count(), 8);
-    let pin = Arc::downgrade(&a.glyph_pins[0]);
-    assert_eq!(pin.strong_count(), 2);
+    assert!(matches!(
+        prepare_other(&mut renderer, &mut b, 8),
+        Err(RenderError::GlyphAtlasFull)
+    ));
+    drop(pinned.remove(0));
+    prepare_other(&mut renderer, &mut b, 8).unwrap();
+    assert!(matches!(
+        renderer.prepare(&mut b, &queue, &run(1, 0.0, RED), TARGET, SURFACE),
+        Err(RenderError::MissingFont(1))
+    ));
+    drop(pinned);
+    for font_id in 9..17 {
+        prepare_other(&mut renderer, &mut b, font_id).unwrap();
+    }
     let mut encoder = device.create_command_encoder(&Default::default());
     let pixels = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         renderer.render(&a, pass, projection())
     });
     drop(a);
-    for size in 310..319 {
-        prepare_other(&mut renderer, &mut b, size);
+    for font_id in 17..25 {
+        prepare_other(&mut renderer, &mut b, font_id).unwrap();
     }
-    assert_eq!(pin.strong_count(), 2);
+    let cached = renderer
+        .prepare(&mut b, &queue, &initial, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!((cached.glyph_instances, cached.atlas_upload_bytes), (1, 0));
     let submission = queue.submit([encoder.finish()]);
     let pixels = read_pixels(&device, submission, &pixels);
     assert_eq!(at(&pixels, 32, 32), [255; 4]);
     assert_eq!(at(&pixels, 4, 32), [0; 4]);
-    assert_eq!(pin.strong_count(), 1);
+    for font_id in 25..33 {
+        prepare_other(&mut renderer, &mut b, font_id).unwrap();
+    }
+    assert!(matches!(
+        renderer.prepare(&mut b, &queue, &initial, TARGET, SURFACE),
+        Err(RenderError::MissingFont(0))
+    ));
 }
 
 #[test]
@@ -503,7 +612,14 @@ fn affine_nested_clips_use_transformed_bounds_without_splitting_quads() {
     assert_eq!(stats.clip_changes, 6);
     assert_eq!(stats.draw_calls, 1);
     assert_eq!(stats.batch_breaks, [0; 6]);
-    let pixels = render_pixels(&device, &queue, &renderer, &state, [projection()], None);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
     assert_eq!(at(&pixels, 50, 30), [255, 0, 0, 255]);
     assert_eq!(at(&pixels, 38, 30), [0; 4]);
     assert_eq!(at(&pixels, 50, 24), [0; 4]);
@@ -546,7 +662,14 @@ fn zoomed_glyphs_use_the_explicit_high_resolution_tile_and_reuse_the_zoom_bin() 
         1
     );
     assert_eq!(misses.get(), 1);
-    let pixels = render_pixels(&device, &queue, &renderer, &state, [projection()], None);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
     let mut covered = 0;
     for y in 48..84 {
         for x in 0..64 {
@@ -561,12 +684,385 @@ fn zoomed_glyphs_use_the_explicit_high_resolution_tile_and_reuse_the_zoom_bin() 
     }
     assert!(covered > 100);
 
-    list.commands[0] = zoom(2.01);
+    list.commands[0] = zoom(2.12);
     let stats = renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
     assert_eq!(stats.glyph_instances, 2);
     assert_eq!(stats.atlas_upload_bytes, 0);
+
+    list.commands[0] = zoom(2.30);
+    let stats = renderer
+        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
+            Some(regular_font(font))
+        })
+        .unwrap();
+    assert_eq!(stats.glyph_instances, 2);
+    assert!(stats.atlas_upload_bytes > 0);
+}
+
+#[test]
+fn huge_glyphs_share_a_bounded_raster_without_shrinking_the_draw() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let font = font_test_data::AHEM;
+    let glyph = positioned_glyph(font, 'A', 16, 0.0, 0.0);
+    let mut zoom = IDENTITY;
+    zoom[0][0] = 1024.0;
+    zoom[1][1] = 1024.0;
+    zoom[3][0] = 16.0;
+    let mut list = DrawList::new();
+    list.push(DrawCmd::PushTransform(zoom));
+    list.push_glyph_run(&[glyph], Color::WHITE);
+    list.push(DrawCmd::PopTransform);
+    let stats = renderer
+        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
+            Some(regular_font(font))
+        })
+        .unwrap();
+    assert_eq!(stats.glyph_instances, 1);
+    assert!((1..=512 * 512).contains(&stats.atlas_upload_bytes));
+    assert_eq!(renderer.glyph_atlas_page_count(), 1);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 4, 64), [0; 4]);
+    assert!(at(&pixels, 32, 64)[3] > 150);
+    assert_eq!(at(&pixels, 120, 64), [255; 4]);
+
+    list.clear();
+    let mut large_font = glyph;
+    large_font.key.size_px_q4 = u16::MAX;
+    large_font.x = 16.0;
+    list.push_glyph_run(&[large_font], Color::WHITE);
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!((stats.glyph_instances, stats.atlas_upload_bytes), (1, 0));
+}
+
+#[test]
+fn glyph_culling_skips_uncached_work_and_keeps_ink_crossing_the_clip() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let font = font_test_data::AHEM;
+    let glyph = positioned_glyph(font, 'A', 16, 8.0, 30.0);
+    let mut list = DrawList::new();
+    let mut shift = IDENTITY;
+    shift[3][0] = 112.0;
+    list.push(DrawCmd::PushClip(Rect::new(0.0, 0.0, 32.0, 24.0)));
+    list.push(DrawCmd::PushTransform(shift));
+    list.push_glyph_run(&[glyph], Color::WHITE);
+    list.push(DrawCmd::PopTransform);
+    list.push(DrawCmd::PopClip);
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!((stats.glyph_instances, stats.atlas_upload_bytes), (0, 0));
+    assert_eq!(renderer.glyph_atlas_page_count(), 0);
+
+    list.glyphs[0] = positioned_glyph(font, ' ', 16, 8.0, 30.0);
+    renderer
+        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
+            Some(regular_font(font))
+        })
+        .unwrap();
+    list.commands[1] = DrawCmd::PushTransform(IDENTITY);
+    // A rasterized space would have populated the empty-variant cache.
+    assert!(matches!(
+        renderer.prepare(&mut state, &queue, &list, TARGET, SURFACE),
+        Err(RenderError::MissingFont(0))
+    ));
+    list.glyphs[0] = glyph;
+    let stats = renderer
+        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
+            Some(regular_font(font))
+        })
+        .unwrap();
+    assert_eq!(stats.glyph_instances, 1);
+    assert!(stats.atlas_upload_bytes > 0);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 16, 20), [255; 4]);
+    assert_eq!(at(&pixels, 16, 25), [0; 4]);
+}
+
+#[test]
+fn a_wide_skewed_glyph_overhangs_the_clip_after_raster_downscaling() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let font = font_test_data::AHEM;
+    let mut list = DrawList::new();
+    let zoom = glam::Mat4::from_scale(glam::vec3(4.0, 4.0, 1.0)).to_cols_array_2d();
+    list.push(DrawCmd::PushClip(Rect::new(0.0, 0.0, 32.0, 128.0)));
+    list.push(DrawCmd::PushTransform(zoom));
+    list.push_glyph_run(
+        &[positioned_glyph(font, 'A', 16, 130.0, 16.0)],
+        Color::WHITE,
+    );
+    list.push(DrawCmd::PopTransform);
+    list.push(DrawCmd::PopClip);
+    let stats = renderer
+        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
+            Some(FontSource {
+                skew_degrees: Some(-85.0),
+                ..regular_font(font)
+            })
+        })
+        .unwrap();
+    assert_eq!(stats.glyph_instances, 1);
+    assert!((1..=512 * 64).contains(&stats.atlas_upload_bytes));
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert!(at(&pixels, 16, 16)[3] > 200);
+    assert_eq!(at(&pixels, 34, 16), [0; 4]);
+    assert_eq!(at(&pixels, 16, 48), [0; 4]);
+}
+
+#[test]
+fn empty_glyph_variants_reuse_recent_misses_without_growing_the_atlas() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let font = font_test_data::AHEM;
+    let mut space = positioned_glyph(font, ' ', 16, 8.0, 24.0);
+    let mut list = DrawList::new();
+    list.push_glyph_run(&[space], Color::WHITE);
+    let resolve = |_| Some(regular_font(font));
+    renderer
+        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, resolve)
+        .unwrap();
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let mut batch = DrawList::new();
+    let spaces: Vec<_> = (257..=1280)
+        .map(|size_px_q4| {
+            space.key.size_px_q4 = size_px_q4;
+            space
+        })
+        .collect();
+    batch.push_glyph_run(&spaces, Color::WHITE);
+    let stats = renderer
+        .prepare_with_fonts(&mut state, &queue, &batch, TARGET, SURFACE, resolve)
+        .unwrap();
+    assert_eq!((stats.glyph_instances, stats.atlas_upload_bytes), (0, 0));
+    assert_eq!(renderer.glyph_atlas_page_count(), 0);
+    assert!(matches!(
+        renderer.prepare(&mut state, &queue, &list, TARGET, SURFACE),
+        Err(RenderError::MissingFont(0))
+    ));
+    list.clear();
+    list.push_glyph_run(&[space], Color::WHITE);
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+}
+
+#[test]
+fn target_encoding_is_per_state_and_preserves_premultiplied_alpha() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut linear = renderer.create_pass_state();
+    let mut software = renderer.create_pass_state();
+    let mut hardware = renderer.create_pass_state();
+    software.set_target_encoding(ColorTransfer::Srgb);
+    hardware.set_target_encoding(ColorTransfer::Srgb);
+    let target = PassTargetKey {
+        color_format: wgpu::TextureFormat::Bgra8Unorm,
+        ..TARGET
+    };
+    let srgb_target = PassTargetKey {
+        color_format: target.color_format.add_srgb_suffix(),
+        ..target
+    };
+
+    let color = Color::from_linear(0.25, 0.25, 0.25, 0.5);
+    let white = texture(
+        &device,
+        1,
+        1,
+        FORMAT,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    put(&queue, &white, &[255; 4]);
+    renderer.register_external_texture(TextureId(1), texture_desc(&white));
+    let font = font_test_data::AHEM;
+    let mut list = DrawList::new();
+    list.push(quad(Rect::new(0.0, 0.0, 16.0, 16.0), color));
+    list.push(external(1, Rect::new(20.0, 0.0, 16.0, 16.0), color));
+    list.push(sprite(1, Rect::new(40.0, 0.0, 16.0, 16.0), color));
+    list.push_glyph_run(&[positioned_glyph(font, 'A', 16, 60.0, 12.0)], color);
+    list.push(quad(
+        Rect::new(80.0, 0.0, 16.0, 16.0),
+        Color::from_linear(0.25, 0.001, 0.0, 1.0),
+    ));
+    renderer
+        .prepare_with_fonts(&mut linear, &queue, &list, target, SURFACE, |_| {
+            Some(regular_font(font))
+        })
+        .unwrap();
+    renderer
+        .prepare(&mut software, &queue, &list, target, SURFACE)
+        .unwrap();
+    renderer
+        .prepare(&mut hardware, &queue, &list, srgb_target, SURFACE)
+        .unwrap();
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let recorded = [
+        (&linear, target),
+        (&software, target),
+        (&hardware, srgb_target),
+    ]
+    .map(|(state, target)| {
+        record_pixels(&device, &mut encoder, target, None, |pass| {
+            renderer.render(state, pass, projection())
+        })
+    });
+    let submission = queue.submit([encoder.finish()]);
+    for (buffer, (gray, opaque)) in recorded.iter().zip([
+        (32, [0, 0, 64, 255]),
+        (68, [0, 3, 137, 255]),
+        (99, [0, 3, 137, 255]),
+    ]) {
+        let pixels = read_pixels(&device, submission.clone(), buffer);
+        for x in [8, 28, 48, 68] {
+            let [b, g, r, a] = at(&pixels, x, 8);
+            assert_eq!(a, 128);
+            assert!([b, g, r].into_iter().all(|c| c.abs_diff(gray) <= 1));
+        }
+        assert!(
+            at(&pixels, 88, 8)
+                .into_iter()
+                .zip(opaque)
+                .all(|(a, b)| a.abs_diff(b) <= 1)
+        );
+    }
+}
+
+#[test]
+fn hud_glow_encodes_color_and_keeps_the_dark_tick_regions_transparent() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let material = register_quad_material(
+        &device,
+        &mut renderer,
+        "@test/hud-glow",
+        TARGET,
+        true,
+        true,
+        include_str!("../../../examples/hud_glow.wgsl"),
+    );
+    let mut list = DrawList::new();
+    list.push(solid_material(
+        material,
+        Rect::new(16.0, 16.0, 64.0, 64.0),
+        Color::TRANSPARENT,
+        1.0,
+    ));
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let linear = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    state.set_target_encoding(ColorTransfer::Srgb);
+    let encoded = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&linear, 48, 48), [5, 17, 24, 242]);
+    let [r, g, b, a] = at(&encoded, 48, 48);
+    assert_eq!(a, 242);
+    assert!(r.abs_diff(37) <= 1 && g.abs_diff(71) <= 1 && b.abs_diff(85) <= 1);
+    assert!(at(&encoded, 74, 47)[3] > 40);
+    assert_eq!(at(&encoded, 73, 54), [0; 4]);
+}
+
+#[test]
+fn invalid_quad_bounds_and_shadow_parameters_do_not_corrupt_the_frame() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    for bounds in [
+        Rect::new(f32::NAN, 0.0, 127.0, 127.0),
+        Rect::new(0.0, f32::NAN, 127.0, 127.0),
+        Rect::new(0.0, 0.0, f32::NAN, 127.0),
+        Rect::new(0.0, 0.0, 127.0, f32::NAN),
+    ] {
+        list.push(quad(bounds, RED));
+    }
+    let shadow = |x, y, shadow_blur, opacity, fill| DrawCmd::SdfQuad {
+        bounds: Rect::new(x, y, 20.0, 20.0),
+        fill,
+        border_color: Color::TRANSPARENT,
+        border_width: NineSliceInsets::default(),
+        corners: Corners::all(2.0),
+        shadow_blur,
+        opacity,
+    };
+    for (x, blur) in [
+        (12.0, f32::NAN),
+        (44.0, f32::INFINITY),
+        (76.0, f32::NEG_INFINITY),
+    ] {
+        list.push(shadow(x, 12.0, blur, 1.0, BLUE));
+    }
+    for (x, opacity) in [(12.0, 1.0), (44.0, 4.0), (76.0, -1.0), (104.0, f32::NAN)] {
+        list.push(shadow(x, 68.0, 3.0, opacity, Color::TRANSPARENT));
+    }
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(stats.quad_instances, 7);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    for x in [12, 44, 76] {
+        assert_eq!(at(&pixels, x + 10, 22), [0, 0, 255, 255]);
+        assert_eq!(at(&pixels, x - 2, 22), [0; 4]);
+    }
+    assert!((110..=128).contains(&at(&pixels, 22, 78)[3]));
+    assert_eq!(at(&pixels, 54, 78), at(&pixels, 22, 78));
+    assert_eq!(at(&pixels, 86, 78), [0; 4]);
+    assert_eq!(at(&pixels, 114, 78), [0; 4]);
 }
 
 #[test]
@@ -596,7 +1092,7 @@ fn fractional_dpi_scissor_stays_within_the_attachment_and_skips_empty_draws() {
         .prepare(&mut state, &queue, &list, TARGET, surface)
         .unwrap();
     let matrices = [ortho_projection(logical, logical)];
-    let pixels = render_pixels(&device, &queue, &renderer, &state, matrices, None);
+    let pixels = render_pixels(&device, &queue, &renderer, &state, matrices, (TARGET, None));
     assert_eq!(at(&pixels, SIDE - 1, SIDE - 1), [0, 255, 0, 255]);
     assert_eq!(at(&pixels, SIDE - 1, 16), [0; 4]);
     assert_eq!(at(&pixels, 16, 16), [255; 4]);
@@ -609,7 +1105,7 @@ fn fractional_dpi_scissor_stays_within_the_attachment_and_skips_empty_draws() {
 }
 
 #[test]
-fn retained_frame_recycles_uniforms_and_keeps_each_projection_in_one_submit() {
+fn retained_frame_keeps_each_projection_in_one_submit() {
     let (device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device);
     let mut state = renderer.create_pass_state();
@@ -636,7 +1132,7 @@ fn retained_frame_recycles_uniforms_and_keeps_each_projection_in_one_submit() {
         &renderer,
         &state,
         [translated(0), translated(32)],
-        None,
+        (TARGET, None),
     );
     assert_eq!(at(&pixels, 12, 12), [255; 4]);
     assert_eq!(at(&pixels, 44, 12), [255; 4]);
@@ -647,12 +1143,11 @@ fn retained_frame_recycles_uniforms_and_keeps_each_projection_in_one_submit() {
             &renderer,
             &state,
             [translated(offset)],
-            None,
+            (TARGET, None),
         );
         assert_eq!(at(&pixels, 12 + offset, 12), [255; 4]);
         assert_eq!(at(&pixels, 44, 12), [0; 4]);
     }
-    assert_eq!(state.uniforms.lock().unwrap().slot_count(0), 2);
 
     let offsets = [0, 16, 32, 48, 64, 80];
     let pixels = render_pixels(
@@ -661,15 +1156,11 @@ fn retained_frame_recycles_uniforms_and_keeps_each_projection_in_one_submit() {
         &renderer,
         &state,
         offsets.map(translated),
-        None,
+        (TARGET, None),
     );
     for offset in offsets {
         assert_eq!(at(&pixels, 12 + offset, 12), [255; 4]);
     }
-    assert_eq!(
-        state.uniforms.lock().unwrap().slot_count(0),
-        CACHED_UNIFORMS_PER_TRANSFORM
-    );
 }
 
 #[test]
@@ -829,7 +1320,14 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         .unwrap();
     assert_eq!(stats.glyph_instances, 3);
     assert_eq!(stats.sprite_instances, 1);
-    let pixels = render_pixels(&device, &queue, &renderer, &state, [projection], None);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection],
+        (TARGET, None),
+    );
     assert_eq!(at(&pixels, 20, 20), [255, 0, 0, 255]);
     assert_eq!(at(&pixels, 9, 20), [0, 255, 0, 255]);
     assert_eq!(at(&pixels, 30, 20), [255, 0, 0, 255]);
@@ -876,7 +1374,14 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
     renderer
         .prepare(&mut state, &queue, &list, TARGET, surface)
         .unwrap();
-    let pixels = render_pixels(&device, &queue, &renderer, &state, [projection], None);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection],
+        (TARGET, None),
+    );
     assert_eq!(at(&pixels, 56, 53), [0, 255, 255, 255]);
 
     list.clear();
@@ -897,7 +1402,14 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         .unwrap();
     let perspective =
         glam::Mat4::perspective_rh(60_f32.to_radians(), 1.0, 0.1, 10.0).to_cols_array_2d();
-    let pixels = render_pixels(&device, &queue, &renderer, &state, [perspective], Some(1.0));
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [perspective],
+        (WORLD_TARGET, Some(1.0)),
+    );
     assert_eq!(
         at(&pixels, 64, 64),
         [0, 0, 255, 255],
@@ -909,7 +1421,14 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         "near quad is wider in perspective"
     );
     assert_eq!(at(&pixels, 5, 64), [0; 4]);
-    let pixels = render_pixels(&device, &queue, &renderer, &state, [perspective], Some(0.5));
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [perspective],
+        (WORLD_TARGET, Some(0.5)),
+    );
     assert_eq!(
         at(&pixels, 64, 64),
         [0; 4],
@@ -1008,7 +1527,14 @@ fn texture_descriptors_mix_alpha_transfer_and_filter_in_one_pass() {
         ),
         (7, 1, 8)
     );
-    let pixels = render_pixels(&device, &queue, &renderer, &state, [projection()], None);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
     for x in [8, 28, 108] {
         assert_eq!(at(&pixels, x, 8), [16, 16, 0, 64]);
     }
@@ -1021,6 +1547,48 @@ fn texture_descriptors_mix_alpha_transfer_and_filter_in_one_pass() {
     let [red, green, blue, alpha] = at(&pixels, 55, 40);
     assert!((130..=140).contains(&red) && (115..=125).contains(&green));
     assert_eq!((blue, alpha), (0, 255));
+}
+
+#[test]
+fn premultiplied_srgb_samples_clamp_overshoot_and_discard_zero_alpha_rgb() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
+    let mut list = DrawList::new();
+    for (id, x, bytes) in [(0, 0.0, [240, 32, 0, 64]), (1, 24.0, [255, 100, 20, 0])] {
+        let image = texture(&device, 1, 1, FORMAT, usage);
+        put(&queue, &image, &bytes);
+        renderer.register_external_texture(
+            TextureId(id),
+            ExternalTextureDesc {
+                transfer: ColorTransfer::Srgb,
+                alpha: AlphaMode::Premultiplied,
+                ..texture_desc(&image)
+            },
+        );
+        let bounds = Rect::new(x, 0.0, 16.0, 16.0);
+        list.push(external(id, bounds, Color::WHITE));
+        list.push(sprite(id, Rect::new(x, 24.0, 16.0, 16.0), Color::WHITE));
+    }
+    list.push(quad(Rect::new(48.0, 0.0, 16.0, 16.0), BLUE));
+    list.push(external(1, Rect::new(48.0, 0.0, 16.0, 16.0), Color::WHITE));
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    for y in [8, 32] {
+        assert_eq!(at(&pixels, 8, y), [64, 14, 0, 64]);
+        assert_eq!(at(&pixels, 32, y), [0; 4]);
+    }
+    assert_eq!(at(&pixels, 56, 8), [0, 0, 255, 255]);
 }
 
 #[test]
@@ -1179,7 +1747,14 @@ fn a_hundred_shader_clipped_material_quads_share_one_draw_and_apply_opacity() {
     assert_eq!(stats.draw_calls, 1);
     assert_eq!(stats.batch_breaks, [0; 6]);
     assert_eq!(stats.clip_changes, 2);
-    let pixels = render_pixels(&device, &queue, &renderer, &state, [projection()], None);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
     assert_eq!(at(&pixels, 6, 10), [128, 0, 0, 128]);
     assert_eq!(at(&pixels, 96, 13), [0; 4]);
     assert_eq!(at(&pixels, 6, 20), [0, 0, 128, 128]);
@@ -1193,7 +1768,7 @@ fn a_hundred_shader_clipped_material_quads_share_one_draw_and_apply_opacity() {
         &renderer,
         &state,
         [projection()],
-        Some(1.0),
+        (WORLD_TARGET, Some(1.0)),
     );
     assert_eq!(at(&pixels, 6, 10), [128, 0, 0, 128]);
 }
@@ -1248,7 +1823,6 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
                 &device,
                 &layout,
                 &module,
-                "test vertex pulling",
                 TARGET,
                 wgpu::PrimitiveTopology::TriangleList,
                 wgpu::BlendState {
@@ -1313,7 +1887,14 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
         .unwrap();
     assert_eq!((stats.custom_materials, stats.draw_calls), (1, 3));
     assert_eq!(stats.batch_breaks[BatchBreakReason::Barrier as usize], 2);
-    let pixels = render_pixels(&device, &queue, &renderer, &state, [projection()], None);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
     assert_eq!(at(&pixels, 12, 12), [0, 0, 255, 255]);
     assert_eq!(at(&pixels, 26, 24), [64, 128, 0, 255]);
     assert_eq!(at(&pixels, 26, 29), [64, 0, 0, 255]);
@@ -1392,7 +1973,14 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
     assert_eq!(reused, stats);
-    let pixels = render_pixels(&device, &queue, &renderer, &state, [projection()], None);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
     assert_eq!(at(&pixels, 28, 8), [0, 255, 0, 255]);
     assert_eq!(at(&pixels, 69, 8), [0, 0, 255, 255]);
     assert_eq!(at(&pixels, 104, 8), [0, 0, 255, 255]);

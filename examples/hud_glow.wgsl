@@ -22,12 +22,15 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     let ring = 1.0 - smoothstep(0.065 - aa, 0.065 + aa, distance);
     let bloom = exp(-11.0 * distance) * charged * 0.50;
     let dial = 1.0 - smoothstep(0.56, 0.56 + aa, radius);
-    let tick = pow(max(cos(angle * TAU * 12.0), 0.0), 20.0)
-        * (1.0 - smoothstep(0.02, 0.04, abs(radius - 0.82)));
+    let wave = cos(angle * TAU * 12.0);
+    var tick = 0.0;
+    if wave > 0.0 {
+        tick = pow(wave, 20.0) * (1.0 - smoothstep(0.02, 0.04, abs(radius - 0.82)));
+    }
 
     let color = mix(vec3<f32>(0.13, 0.22, 0.30), HOT_GLOW, charged);
     let base = premultiply(vec4<f32>(vec3<f32>(0.02, 0.07, 0.10), dial * 0.95));
     let glow = premultiply(vec4<f32>(HOT_GLOW, bloom));
     let face = premultiply(vec4<f32>(color, max(ring, tick * 0.40)));
-    return (face + (glow + base * (1.0 - glow.a)) * (1.0 - face.a)) * item.params[4].y;
+    return target_color((face + (glow + base * (1.0 - glow.a)) * (1.0 - face.a)) * item.params[4].y);
 }

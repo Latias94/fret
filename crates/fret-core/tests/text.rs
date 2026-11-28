@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use font_test_data::{AHEM, NOTOSERIFHEBREW_AUTOHINT_METRICS};
+use fret_core::input::{KeyCode, KeyStroke, Modifiers};
 use fret_core::layout::{
     AvailableSpace, Direction, LayoutDirection, Length, Size, ViewportMetrics, layout_tree,
 };
@@ -8,8 +9,13 @@ use fret_core::paint::extract_draw_list;
 use fret_core::text::{
     Alignment, Blob, GenericFamily, ResolvedTextStyle, TextDirection, TextLayoutCache, TextStyle,
 };
-use fret_core::{DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree, UiValue};
-use fret_render::DrawList;
+use fret_core::text::{FontWeight, InlineBox, InlineBoxKind, RichText, TextSpan, VerticalAlign};
+use fret_core::{
+    ChangeSource, CommitPolicy, DirtyFlags, EditPhase, InputEvent, NavDirection, NodeId, NodeKind,
+    NodeStyle, PathId, PointerButton, PointerId, Transform2d, TreeError, UiAction, UiTree, UiValue,
+    WriteBinding,
+};
+use fret_render::{Color, DrawCmd, DrawList, Rect};
 
 fn register_ahem(cache: &mut TextLayoutCache) {
     let fonts = cache.font_collection_mut();
@@ -97,7 +103,7 @@ fn intrinsic_measurement_wraps_without_allocating_positioned_glyphs() {
                 .width
                 .map(AvailableSpace::Definite)
                 .unwrap_or(available.width);
-            let (width, height) = cache.measure_intrinsic(id, text, style, probe, 1.0);
+            let (width, height) = cache.measure_intrinsic(id, text.as_str(), style, probe, 1.0);
             Size { width, height }
         },
     );
@@ -287,7 +293,8 @@ fn rem_font_tracks_the_viewport_root_font_in_layout_and_paint() {
                     9.0
                 }
             );
-            let (width, height) = cache.measure_intrinsic(node, text, style, available.width, 1.0);
+            let (width, height) =
+                cache.measure_intrinsic(node, text.as_str(), style, available.width, 1.0);
             Size { width, height }
         });
         assert_eq!(tree.bounds(rem).unwrap().width, 2.0 * f32::from(font_size));
@@ -332,7 +339,8 @@ fn text_measure_and_paint_resolve_layout_direction_and_inherited_locale() {
             let NodeKind::Text(text) = kind else {
                 return Size::ZERO;
             };
-            let (width, height) = cache.measure_intrinsic(id, text, style, space.width, 1.0);
+            let (width, height) =
+                cache.measure_intrinsic(id, text.as_str(), style, space.width, 1.0);
             Size { width, height }
         });
         extract_draw_list(&tree, node, &mut cache, 1.0, &mut list);
@@ -363,4 +371,248 @@ fn invalid_resolved_font_sizes_share_the_sanitized_glyph_cache_entry() {
     };
     assert!(cache.glyphs(node, "A", sanitized, None, 1.0).is_some());
     assert!(cache.glyphs(node, "A", malformed, None, 1.0).is_some());
+}
+
+fn text_input(tree: &mut UiTree, text: &str) -> NodeId {
+    let id = tree.spawn(
+        NodeKind::Text(text.into()),
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.set_text_input(id, true);
+    tree.set_focus(Some(id));
+    id
+}
+
+fn key(tree: &mut UiTree, id: NodeId, key: KeyCode, modifiers: Modifiers) {
+    assert!(
+        tree.dispatch_input(
+            id,
+            InputEvent::KeyDown {
+                stroke: KeyStroke { key, modifiers },
+                repeat: false
+            }
+        )
+        .consumed
+    );
+}
+
+#[test]
+fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
+    let mut tree = UiTree::new();
+    let id = text_input(&mut tree, "漢😀字");
+    let binding = WriteBinding {
+        path: PathId(7),
+        commit: CommitPolicy::Change,
+    };
+    tree.set_write_bindings(id, &[("value".into(), binding)]);
+    assert!(!tree.set_selected_range_utf16(id, 2..3));
+    assert!(tree.set_selected_range_utf16(id, 1..3));
+    assert_eq!(tree.text_for_range(id, 1..3), Some("😀"));
+    assert_eq!(tree.text_for_range(id, 2..3), None);
+
+    let preedit = |text: &str, selection_utf16| InputEvent::ImePreedit {
+        text: text.into(),
+        selection_utf16,
+    };
+    tree.dispatch_input(id, preedit("ni", Some(2..2)));
+    tree.dispatch_input(id, preedit("你好😀", Some(2..4)));
+    assert_eq!(tree.marked_range_utf16(id), Some(1..5));
+    assert_eq!(tree.selected_range_utf16(id), Some(3..5));
+    assert_eq!(tree.text_for_range(id, 0..6), Some("漢你好😀字"));
+    assert_eq!(tree.set_text(id, "external"), Err(TreeError::TextComposing));
+    assert!(!tree.replace_text_in_range_utf16(id, 1..5, "external", ChangeSource::Programmatic));
+    assert!(!tree.apply_property(id, "value", &UiValue::Str("update".into())));
+    assert!(tree.drain_actions().next().is_none());
+
+    key(&mut tree, id, KeyCode::Escape, Modifiers::default());
+    assert_eq!(tree.marked_range_utf16(id), None);
+    assert_eq!(tree.selected_range_utf16(id), Some(1..3));
+    assert_eq!(tree.text_edit(id).unwrap().draft(), "漢😀字");
+    assert!(tree.wants_keyboard());
+    assert!(tree.drain_actions().next().is_none());
+
+    tree.dispatch_input(id, preedit("北京", None));
+    tree.dispatch_input(id, InputEvent::TextCommit("北京".into()));
+    assert_eq!(tree.marked_range_utf16(id), None);
+    assert_eq!(tree.selected_range_utf16(id), Some(3..3));
+    assert_eq!(
+        tree.drain_actions().collect::<Vec<_>>(),
+        [UiAction::SetPath {
+            source: id,
+            path: binding.path,
+            value: UiValue::Str("漢北京字".into()),
+            phase: EditPhase::Commit,
+            source_kind: ChangeSource::Keyboard,
+        }]
+    );
+}
+
+#[test]
+fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
+    let mut tree = UiTree::new();
+    let id = text_input(&mut tree, "A 👩‍🚀 B\nCD");
+    tree.set_bounds(id, Rect::new(10.0, 15.0, 220.0, 80.0));
+    tree.set_transform(
+        id,
+        Transform2d {
+            translate: [5.0, 10.0],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut cache = TextLayoutCache::new();
+    register_ahem(&mut cache);
+    let mut out = DrawList::new();
+    extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
+
+    tree.set_selected_range_utf16(id, 7..7);
+    key(
+        &mut tree,
+        id,
+        KeyCode::Arrow(NavDirection::Left),
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(tree.selected_range_utf16(id), Some(2..7));
+    key(&mut tree, id, KeyCode::Backspace, Modifiers::default());
+    assert_eq!(tree.text_edit(id).unwrap().draft(), "A  B\nCD");
+    key(
+        &mut tree,
+        id,
+        KeyCode::Arrow(NavDirection::Right),
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(tree.selected_range_utf16(id), Some(4..4));
+
+    extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
+    key(
+        &mut tree,
+        id,
+        KeyCode::Arrow(NavDirection::Down),
+        Modifiers::default(),
+    );
+    assert!(tree.selected_range_utf16(id).unwrap().start >= 5);
+    key(&mut tree, id, KeyCode::Home, Modifiers::default());
+    assert_eq!(tree.selected_range_utf16(id), Some(5..5));
+    let rect = tree.bounds_for_range(id, 5..6).unwrap();
+    assert!((rect.x - 15.0).abs() < 0.01 && rect.y > 25.0 && rect.width > 0.0 && rect.height > 0.0);
+    assert_eq!(
+        tree.char_index_for_point(id, [rect.x + 1.0, rect.y + 1.0]),
+        Some(5)
+    );
+
+    let point = [rect.x + 1.0, rect.y + 1.0];
+    tree.dispatch_input(
+        id,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            x: point[0],
+            y: point[1],
+            button: PointerButton::Primary,
+        },
+    );
+    tree.dispatch_input(
+        id,
+        InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            x: point[0] + 30.0,
+            y: point[1],
+            delta: [30.0, 0.0],
+        },
+    );
+    assert_eq!(tree.selected_range_utf16(id), Some(5..7));
+    extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
+    assert!(
+        out.commands
+            .iter()
+            .any(|op| matches!(op, DrawCmd::SdfQuad { fill, .. } if fill.a == 0.25))
+    );
+}
+
+#[test]
+fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
+    let mut tree = UiTree::new();
+    let red = Color::from_srgb8(255, 0, 0, 255);
+    let blue = Color::from_srgb8(0, 0, 255, 255);
+    let id = tree.spawn(
+        NodeKind::RichText(Arc::new(RichText {
+            text: "A\u{fffc}B".into(),
+            spans: vec![
+                TextSpan {
+                    range: 0..1,
+                    color: Some(red),
+                    weight: Some(FontWeight::BOLD),
+                    size: Some(24.0),
+                    underline: true,
+                },
+                TextSpan {
+                    range: 4..5,
+                    color: Some(blue),
+                    weight: None,
+                    size: None,
+                    underline: false,
+                },
+            ],
+            inline_boxes: vec![InlineBox {
+                id: 42,
+                index: 1,
+                kind: InlineBoxKind::InFlow,
+                width: 30.0,
+                height: 12.0,
+                baseline: None,
+                vertical_align: VerticalAlign::default(),
+            }],
+        })),
+        NodeStyle::default(),
+    );
+    let mut cache = TextLayoutCache::new();
+    register_ahem(&mut cache);
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((140.0, 80.0)),
+        |id, kind, style, _, _| {
+            let (width, height) = cache.measure_intrinsic(
+                id,
+                kind.text_content().unwrap(),
+                style,
+                AvailableSpace::MaxContent,
+                2.0,
+            );
+            Size { width, height }
+        },
+    );
+    assert_eq!(tree.bounds(id).unwrap().width, 24.0 + 30.0 + 16.0);
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, id, &mut cache, 2.0, &mut list);
+    let mut inline = cache.inline_boxes(id);
+    let (slot, bounds) = inline.next().unwrap();
+    assert_eq!(
+        (slot, bounds.x, bounds.width, bounds.height),
+        (42, 24.0, 30.0, 12.0)
+    );
+    assert!(inline.next().is_none());
+    let runs: Vec<_> = list
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCmd::GlyphRun { color, .. } => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(runs, [red, blue]);
+    assert_eq!(list.glyphs[0].key.size_px_q4, 24 * 2 * 16);
+    assert_eq!(list.glyphs[1].x, 54.0);
+    assert!(
+        list.commands
+            .iter()
+            .any(|cmd| matches!(cmd, DrawCmd::SdfQuad { fill, .. } if *fill == red))
+    );
 }

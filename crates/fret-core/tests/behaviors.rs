@@ -123,11 +123,15 @@ fn spacing_selection_and_roving_focus_are_headless() {
     );
     let rows = ["a", "b", "c"].map(fret_core::behaviors::RowKey::new);
     let mut selection = SelectionModel::new(SelectionMode::Multiple);
+    assert!(selection.is_empty());
+    assert_eq!(selection.anchor(), None);
     selection.select(rows[2].clone(), &rows, false, false);
     selection.select(rows[0].clone(), &rows, true, false);
-    for key in ["a", "b", "c"] {
-        assert!(selection.contains(key));
-    }
+    let mut selected: Vec<_> = selection.iter().map(|key| key.as_str()).collect();
+    selected.sort_unstable();
+    assert_eq!(selected, ["a", "b", "c"]);
+    assert_eq!(selection.len(), 3);
+    assert_eq!(selection.anchor(), Some(&rows[2]));
     selection.select(rows[1].clone(), &rows, false, true);
     assert!(!selection.contains("b"));
     assert_eq!(RovingFocus::step(&[1, 2, 3], Some(1), true, true), Some(3));
@@ -278,6 +282,16 @@ fn a_scroll_view_reveals_unclipped_overflow_from_nested_layout_children() {
             id: PointerId::Mouse,
             x: 5.0,
             y: 95.0,
+            delta: [f32::NAN, f32::NEG_INFINITY],
+        },
+    );
+    assert_eq!(tree.scroll_offset(root), [0.0, 60.0]);
+    tree.dispatch_input(
+        root,
+        InputEvent::Wheel {
+            id: PointerId::Mouse,
+            x: 5.0,
+            y: 95.0,
             delta: [0.0, -100.0],
         },
     );
@@ -299,4 +313,218 @@ fn dropping_a_transition_keeps_the_authored_transform() {
     tree.set_transitions(node, &[]);
     assert_eq!(tree.transform(node).unwrap().translate[0], 20.0);
     assert!(!tree.tick_animations(0.25));
+}
+
+#[test]
+fn non_trapping_scopes_apply_local_tab_order_and_allow_exit() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let panel = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.append_child(root, panel).unwrap();
+    let a = child(&mut tree, panel, Rect::new(0.0, 0.0, 10.0, 10.0));
+    let b = child(&mut tree, panel, Rect::new(15.0, 0.0, 10.0, 10.0));
+    let next = child(&mut tree, root, Rect::new(30.0, 0.0, 10.0, 10.0));
+    tree.set_focus_scope(
+        panel,
+        FocusScope {
+            trap: false,
+            tab_order: vec![b, a],
+            ..Default::default()
+        },
+    );
+    tree.set_focus(Some(b));
+    let tab = InputEvent::KeyDown {
+        stroke: KeyStroke {
+            key: KeyCode::Tab,
+            modifiers: Modifiers::default(),
+        },
+        repeat: false,
+    };
+    tree.dispatch_input(root, tab.clone());
+    assert_eq!(tree.focused(), Some(a));
+    tree.dispatch_input(root, tab);
+    assert_eq!(tree.focused(), Some(next));
+    tree.set_focus(Some(b));
+    navigate(&mut tree, root, NavDirection::Right);
+    assert_eq!(tree.focused(), Some(next));
+}
+
+#[test]
+fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_trap() {
+    use fret_core::behaviors::{Layer, LayerKind};
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let opener = child(&mut tree, root, Rect::new(60.0, 0.0, 10.0, 10.0));
+    let owner = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.append_child(root, owner).unwrap();
+    let menu = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.append_child(owner, menu).unwrap();
+    child(&mut tree, menu, Rect::new(0.0, 0.0, 10.0, 10.0));
+    tree.set_focus(Some(opener));
+    tree.open_layer(Layer {
+        root: menu,
+        kind: LayerKind::Menu,
+        light_dismiss: true,
+        block_shortcuts: false,
+    })
+    .unwrap();
+    tree.remove_subtree(owner);
+    assert_eq!(tree.focused(), Some(opener));
+    let popover = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let option = child(&mut tree, popover, Rect::new(0.0, 0.0, 10.0, 10.0));
+    tree.open_layer(Layer {
+        root: popover,
+        kind: LayerKind::Popover,
+        light_dismiss: true,
+        block_shortcuts: false,
+    })
+    .unwrap();
+    tree.set_focus(Some(option));
+    tree.remove_subtree(popover);
+    assert_eq!(tree.focused(), Some(opener));
+    let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let inner = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.append_child(modal, inner).unwrap();
+    let a = child(&mut tree, inner, Rect::new(0.0, 0.0, 10.0, 10.0));
+    let b = child(&mut tree, modal, Rect::new(20.0, 0.0, 10.0, 10.0));
+    tree.set_focus_scope(
+        inner,
+        FocusScope {
+            trap: true,
+            ..Default::default()
+        },
+    );
+    tree.open_layer(Layer {
+        root: modal,
+        kind: LayerKind::Modal,
+        light_dismiss: false,
+        block_shortcuts: true,
+    })
+    .unwrap();
+    assert_eq!(tree.focused(), Some(a));
+    tree.set_focus(Some(b));
+    navigate(&mut tree, root, NavDirection::Right);
+    assert_eq!(tree.focused(), Some(a));
+}
+
+#[test]
+fn motion_clamps_retargets_applies_initial_frame_and_snaps_reduced_spatial_tracks() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            opacity: 0.0,
+            ..Default::default()
+        },
+    );
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 10.0, 10.0));
+    tree.set_transitions(
+        root,
+        &[(
+            MotionProperty::Opacity,
+            TransitionSpec {
+                duration: 1.0,
+                curve: Curve::Linear,
+            },
+        )],
+    );
+    tree.apply_property(root, "opacity", &UiValue::F64(4.0));
+    tree.tick_animations(0.25);
+    assert_eq!(tree.style(root).unwrap().opacity, 0.25);
+    tree.set_animation(
+        root,
+        Some(Animation {
+            duration: 2.0,
+            curve: Curve::Linear,
+            essential: false,
+            looping: false,
+            tracks: vec![KeyframeTrack {
+                property: MotionProperty::TranslateX,
+                frames: vec![(0.0, UiValue::F64(10.0)), (1.0, UiValue::F64(60.0))],
+            }],
+        }),
+    );
+    assert_eq!(tree.visual_bounds(root).unwrap().x, 10.0);
+    tree.tick_animations(1.0);
+    assert_eq!(tree.hit_test(root, 40.0, 5.0), Some(root));
+    tree.set_reduced_motion(true);
+    assert_eq!(tree.visual_bounds(root).unwrap().x, 60.0);
+}
+
+#[test]
+fn geometry_behaviors_have_finite_results_for_invalid_inputs() {
+    use fret_core::behaviors::SpatialNav;
+    let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let invalid = Rect::new(f32::NAN, 0.0, 10.0, 10.0);
+    assert!(SpatialNav::score(bounds, invalid, NavDirection::Right).is_none());
+    let (placed, _) = compute_placement(
+        bounds,
+        [1.0, f32::NAN],
+        invalid,
+        PlacementSide::Below,
+        f32::NAN,
+    );
+    assert!(
+        [placed.x, placed.y, placed.width, placed.height]
+            .into_iter()
+            .all(f32::is_finite)
+    );
+    for curve in [
+        Curve::Linear,
+        Curve::CubicBezier(0.2, f32::NAN, 0.7, 1.0),
+        Curve::Spring {
+            response: f32::NAN,
+            damping: f32::INFINITY,
+        },
+    ] {
+        assert!(curve.sample(f32::NAN).is_finite());
+        assert!(curve.sample(0.5).is_finite());
+    }
+}
+
+#[test]
+fn scroll_ignores_non_finite_axes_without_discarding_the_other_axis() {
+    use fret_core::PointerId;
+    use fret_core::layout::{Length, Size, ViewportMetrics, layout_tree};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            width: Length::Px(20.0),
+            height: Length::Px(20.0),
+            overflow: Overflow::Scroll,
+            ..Default::default()
+        },
+    );
+    let overflow = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            width: Length::Px(100.0),
+            height: Length::Px(100.0),
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+    );
+    tree.append_child(root, overflow).unwrap();
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((20.0, 20.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    for (delta, expected) in [
+        ([f32::NAN, 5.0], [0.0, 5.0]),
+        ([7.0, f32::INFINITY], [7.0, 5.0]),
+    ] {
+        tree.dispatch_input(
+            root,
+            InputEvent::Wheel {
+                id: PointerId::Mouse,
+                x: 5.0,
+                y: 5.0,
+                delta,
+            },
+        );
+        assert_eq!(tree.scroll_offset(root), expected);
+    }
 }

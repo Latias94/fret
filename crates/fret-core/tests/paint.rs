@@ -37,6 +37,7 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
     let viewport = tree.spawn(
         NodeKind::Viewport {
             texture: TextureId(2),
+            uv: fret_render::UvRect::FULL,
             interactive: true,
         },
         NodeStyle::default(),
@@ -174,6 +175,7 @@ fn opacity_compounds_through_cached_scopes_and_restores_siblings() {
     let viewport = tree.spawn(
         NodeKind::Viewport {
             texture: TextureId(2),
+            uv: fret_render::UvRect::FULL,
             interactive: false,
         },
         NodeStyle {

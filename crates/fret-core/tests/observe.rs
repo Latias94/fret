@@ -110,3 +110,57 @@ fn observing_an_empty_frame_reports_the_last_root_removal() {
         (1, 0, 0)
     );
 }
+
+#[test]
+fn motion_defers_one_affine_refresh_for_many_transformed_nodes_until_input() {
+    use fret_core::behaviors::{Animation, Curve, KeyframeTrack, MotionProperty};
+    use fret_core::{InputEvent, PointerId, UiValue};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    tree.set_observer(Some(Box::new(Observer(trace.clone()))));
+    let anim = Animation {
+        duration: 2.0,
+        curve: Curve::Linear,
+        looping: false,
+        essential: false,
+        tracks: vec![KeyframeTrack {
+            property: MotionProperty::TranslateX,
+            frames: vec![(0.0, UiValue::F64(0.0)), (1.0, UiValue::F64(32.0))],
+        }],
+    };
+    let ids: Vec<_> = (0..8)
+        .map(|i| {
+            let id = tree.spawn(NodeKind::Box, NodeStyle::default());
+            tree.set_bounds(id, Rect::new(0.0, 16.0 * i as f32, 10.0, 10.0));
+            tree.append_child(root, id).unwrap();
+            tree.set_animation(id, Some(anim.clone()));
+            id
+        })
+        .collect();
+    assert!(tree.tick_animations(1.0));
+    let list = DrawList::new();
+    tree.observe_frame(&list);
+    let event = InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        x: 20.0,
+        y: 5.0,
+        delta: [20.0, 0.0],
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            tree.dispatch_input(root, event.clone()).target,
+            Some(ids[0])
+        );
+    }
+    tree.observe_frame(&list);
+    let trace = trace.lock().unwrap();
+    assert_eq!(
+        (
+            trace.frames[0].affine_refreshes,
+            trace.frames[1].affine_refreshes
+        ),
+        (0, 1)
+    );
+}

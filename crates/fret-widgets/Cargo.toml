@@ -14,4 +14,6 @@ workspace = true
 [dependencies]
 fret-core = { workspace = true }
 fret-data = { workspace = true }
+fret-render = { workspace = true }
 smol_str = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,158 @@
+use fret_core::behaviors::{RowKey, SelectionMode, SelectionModel};
+use fret_core::{NodeKind, NodeStyle, UiTree};
+use fret_widgets::virtual_list::{
+    FenwickTree, NodePool, PoolChange, ScrollAnchor, SizeModel, VirtualAxis,
+};
+
+#[test]
+fn uniform_and_variable_bands_use_half_open_boundaries() {
+    let uniform = VirtualAxis::new(13, 3, SizeModel::Uniform(10.0)).unwrap();
+    let mut tree = FenwickTree::new(vec![10.0; 5]).unwrap();
+    for (offset, band) in [(-1.0, 0), (10.0, 1), (49.5, 4), (50.0, 5)] {
+        assert_eq!(uniform.lookup(offset), band);
+        assert_eq!(tree.lookup(offset), band);
+    }
+    assert_eq!(uniform.prefix(usize::MAX), 50.0);
+    assert_eq!(tree.resize(1, 3.5), Some(-6.5));
+    assert_eq!(tree.prefix(2), 13.5);
+    assert_eq!(tree.lookup(13.0), 1);
+    for band in 0..=5 {
+        assert_eq!(tree.lookup(tree.prefix(band)), band);
+    }
+    assert_eq!(tree.resize(1, 0.0), None);
+    assert_eq!(tree.prefix(5), 43.5);
+}
+
+#[test]
+fn lanes_sticky_push_off_and_pins_share_a_bounded_window() {
+    let mut axis = VirtualAxis::new(25, 3, SizeModel::Uniform(10.0)).unwrap();
+    let frame = axis.begin_frame(27.0, 12.0, ScrollAnchor::Start);
+    let headers = [0, 9, 24];
+    let plan = axis.plan(&frame, 1, &headers, &[24, 24, 8, 25]);
+    assert_eq!(plan.visible, 6..12);
+    assert_eq!(plan.window, 3..15);
+    assert_eq!(plan.pinned_indices, [24, 0]);
+    let sticky = plan.sticky.unwrap();
+    assert_eq!((sticky.index, sticky.offset), (0, -7.0));
+    assert_eq!(plan.indices().count(), 14);
+
+    let frame = axis.begin_frame(30.0, 10.0, ScrollAnchor::Start);
+    let plan = axis.plan(&frame, 0, &headers, &[9]);
+    assert_eq!(plan.visible, 9..12);
+    let sticky = plan.sticky.unwrap();
+    assert_eq!((sticky.index, sticky.offset), (9, 0.0));
+    assert!(plan.pinned_indices.is_empty());
+
+    let mut frame = axis.begin_frame(80.0, 10.0, ScrollAnchor::Start);
+    axis.prepend(2, &[], &mut frame).unwrap();
+    let plan = axis.plan(&frame, 1, &[], &[]);
+    assert_eq!(
+        (plan.visible, plan.window, plan.scroll_delta),
+        (30..31, 27..31, 20.0)
+    );
+}
+
+#[test]
+fn end_anchor_compensates_prepend_and_resize_in_the_same_frame() {
+    let sizes = SizeModel::Variable(FenwickTree::new(vec![10.0; 4]).unwrap());
+    let mut axis = VirtualAxis::new(4, 1, sizes).unwrap();
+    let mut frame = axis.begin_frame(20.0, 20.0, ScrollAnchor::End);
+    axis.prepend(2, &[5.0, 7.0], &mut frame).unwrap();
+    axis.resize(5, 15.0).unwrap();
+    axis.resize(0, 8.0).unwrap();
+    let plan = axis.plan(&frame, 0, &[], &[]);
+    assert_eq!((plan.scroll_offset, plan.scroll_delta), (40.0, 20.0));
+    assert_eq!(plan.visible, 4..6);
+
+    let mut frame = axis.begin_frame(37.0, 20.0, ScrollAnchor::End);
+    axis.resize(5, 1.0).unwrap();
+    axis.prepend(1, &[12.0], &mut frame).unwrap();
+    axis.resize(6, 15.0).unwrap();
+    axis.resize(1, 10.0).unwrap();
+    let plan = axis.plan(&frame, 0, &[], &[]);
+    assert_eq!((plan.scroll_offset, plan.scroll_delta), (51.0, 14.0));
+    assert_eq!(plan.visible, 5..7);
+}
+
+#[test]
+fn hundred_thousand_rows_keep_only_the_window_resident() {
+    let sizes = SizeModel::Variable(FenwickTree::new(vec![10.0; 100_000]).unwrap());
+    let mut axis = VirtualAxis::new(100_000, 1, sizes).unwrap();
+    axis.resize(42_000, 18.0).unwrap();
+    assert_eq!(axis.prefix(42_001), 420_018.0);
+    assert_eq!(axis.lookup(420_017.0), 42_000);
+    assert_eq!(axis.lookup(420_018.0), 42_001);
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut pool = NodePool::default();
+    let mut previous_window = 0..0;
+    for (first, expected) in [(100, 14), (101, 14), (50_000, 14), (99_890, 14), (0, 12)] {
+        let (leaving, surviving) = (pool.get(&98), pool.get(&100));
+        let frame = axis.begin_frame(axis.prefix(first), 100.0, ScrollAnchor::Start);
+        let window = axis.plan(&frame, 2, &[], &[]).window;
+        let keys = window.clone().rev();
+        let mut added = keys.clone().filter(|key| !previous_window.contains(key));
+        pool.reconcile(
+            &mut tree,
+            keys.flat_map(|key| [key, key]),
+            |tree, change| {
+                if let PoolChange::Bind {
+                    key,
+                    node,
+                    previous,
+                } = change
+                {
+                    assert_eq!(Some(*key), added.next());
+                    if let Some(previous) = previous {
+                        assert_eq!(tree.key(node), Some(previous.to_string().as_str()));
+                    }
+                    tree.append_child(root, node).unwrap();
+                    tree.set_key(node, key.to_string()).unwrap();
+                }
+            },
+        );
+        assert_eq!(added.next(), None);
+        previous_window = window;
+        assert_eq!(pool.len(), expected);
+        assert_eq!(tree.children(root).len(), expected);
+        if first == 101 {
+            assert_eq!(pool.get(&100).unwrap(), surviving.unwrap());
+            assert_eq!(pool.get(&112).unwrap(), leaving.unwrap());
+            assert_eq!(pool.get(&98), None);
+        }
+    }
+}
+
+#[test]
+fn pinned_focus_and_keyed_selection_survive_recycling() {
+    let rows = ["focused", "selected", "incoming"].map(RowKey::new);
+    let mut selection = SelectionModel::new(SelectionMode::Multiple);
+    selection.select(rows[1].clone(), &rows, false, false);
+    let mut tree = UiTree::new();
+    let mut pool = NodePool::default();
+    pool.reconcile(&mut tree, rows[..2].iter().cloned(), |_, _| {});
+    let focus_row = pool.get(&rows[0]).unwrap();
+    let recycled = pool.get(&rows[1]).unwrap();
+    let focused = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.append_child(focus_row, focused).unwrap();
+    tree.set_focus(Some(focused));
+
+    let axis = VirtualAxis::new(rows.len(), 1, SizeModel::Uniform(10.0)).unwrap();
+    let frame = axis.begin_frame(20.0, 10.0, ScrollAnchor::Start);
+    let plan = axis.plan(&frame, 0, &[], &[0]);
+    let keys = plan.indices().map(|i| rows[i].clone());
+    pool.reconcile(&mut tree, keys, |_, _| {});
+    assert_eq!(pool.get(&rows[0]), Some(focus_row));
+    assert_eq!(pool.get(&rows[2]), Some(recycled));
+    assert_eq!(tree.focused(), Some(focused));
+    assert_eq!(pool.get(&rows[1]), None);
+    assert!(selection.contains("selected"));
+    assert!(!selection.contains("incoming"));
+}

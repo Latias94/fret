@@ -28,7 +28,7 @@ impl Bounds {
     }
 
     pub fn is_empty(self) -> bool {
-        self.min[0] >= self.max[0] || self.min[1] >= self.max[1]
+        !(self.min[0] < self.max[0] && self.min[1] < self.max[1])
     }
 
     pub fn as_array(self) -> [f32; 4] {

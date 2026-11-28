@@ -9,19 +9,19 @@ use std::{
 };
 
 use bytemuck::{Pod, Zeroable};
-use fret_render::{DrawCmd, DrawList, MaterialId, Rect, TextureId, UiSurface};
+use fret_render::{ColorTransfer, DrawCmd, DrawList, MaterialId, Rect, TextureId, UiSurface};
 use rustc_hash::FxHashMap;
 use thiserror::Error;
 
-use crate::atlas::{FontSource, GlyphAtlas, GlyphRaster};
+use crate::atlas::{FontSource, GlyphAtlas, GlyphRaster, MAX_GLYPH_Q4};
 use crate::batch::{BatchBreak, BatchKey, Batcher, Bounds, Pipeline};
 
+pub(crate) use resources::texture_binding;
 use resources::{
     BuiltinShaders, Globals, PipelineSet, TextureBinding, TextureSlot, Uniforms, buffer_layout,
-    instance_buffer,
+    instance_buffer, texture_layout,
 };
 pub use resources::{ExternalTextureDesc, QUAD_SHADER_PRELUDE};
-pub(crate) use resources::{texture_binding, texture_layout};
 
 const SIMPLE_PRIMITIVE_FLAG: u32 = 1;
 const IDENTITY: Matrix = [
@@ -248,6 +248,7 @@ pub struct UiPassState {
     prepared: Option<PreparedPass>,
     last_stats: FrameStats,
     hdr_white_scale: f32,
+    target_encoding: ColorTransfer,
 }
 
 impl UiPassState {
@@ -260,6 +261,12 @@ impl UiPassState {
         if scale.is_finite() && scale > 0.0 {
             self.hdr_white_scale = scale;
         }
+    }
+
+    /// Sets the output transfer for attachments without hardware sRGB encoding.
+    /// Defaults to linear. With `Srgb`, the shader encodes before blending in sRGB space.
+    pub fn set_target_encoding(&mut self, encoding: ColorTransfer) {
+        self.target_encoding = encoding;
     }
 }
 
@@ -341,6 +348,7 @@ impl WgpuUiRenderer {
             prepared: None,
             last_stats: FrameStats::default(),
             hdr_white_scale: 1.0,
+            target_encoding: ColorTransfer::Linear,
         }
     }
 
@@ -665,6 +673,17 @@ impl WgpuUiRenderer {
                     shadow_blur,
                     opacity,
                 } => {
+                    // The vertex shader expands the quad by three sigma on each side.
+                    let shadow_blur = if (shadow_blur * 6.0).is_finite() {
+                        shadow_blur
+                    } else {
+                        0.0
+                    };
+                    let opacity = if opacity.is_nan() {
+                        0.0
+                    } else {
+                        opacity.clamp(0.0, 1.0)
+                    };
                     let widths = [
                         border_width.left,
                         border_width.right,
@@ -756,24 +775,34 @@ impl WgpuUiRenderer {
                     if clip.is_empty() {
                         continue;
                     }
+                    let color = color.to_array();
                     for &glyph in glyphs {
+                        let mut clipped = None;
+                        let visible = |bounds| {
+                            clipped =
+                                geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform);
+                            clipped.is_some()
+                        };
                         if let Some(tile) =
-                            self.atlas.tile(&self.device, glyph, raster, fonts, pins)?
+                            self.atlas
+                                .tile(&self.device, glyph, raster, fonts, pins, visible)?
+                            && let Some(clipped) = clipped
                         {
                             let params = [
-                                color.to_array(),
+                                color,
                                 tile.uv,
                                 [f32::from(u8::from(tile.color)), 0.0, 0.0, 0.0],
                                 [0.0; 4],
                                 [0.0; 4],
                             ];
-                            stats.glyph_instances += u32::from(geometry.push(
+                            geometry.push_visible(
                                 BatchKey::quad(Pipeline::Glyph(tile.page), transform),
                                 tile.bounds,
-                                0.0,
                                 params,
                                 clip,
-                            ));
+                                clipped,
+                            );
+                            stats.glyph_instances += 1;
                         }
                     }
                 }
@@ -825,9 +854,15 @@ impl WgpuUiRenderer {
                 DrawCmd::PushClip(rect) => {
                     geometry.clips.push(clip);
                     let local = Bounds::from_rect(rect);
-                    if let Some(mapped) = transformed_bounds(local, geometry.transforms[transform])
+                    if !clip.is_empty()
+                        && let Some(mapped) =
+                            transformed_bounds(local, geometry.transforms[transform])
                     {
-                        clip = clip.intersection(mapped);
+                        clip = if mapped.is_empty() {
+                            mapped
+                        } else {
+                            clip.intersection(mapped)
+                        };
                     }
                     stats.clip_changes += 1;
                 }
@@ -894,7 +929,13 @@ impl WgpuUiRenderer {
             view_proj,
             viewport_size: frame.viewport_size,
             scale_factor: frame.scale,
-            target_encoding: u32::from(frame.target.color_format.is_srgb()),
+            target_encoding: if frame.target.color_format.is_srgb() {
+                1
+            } else if state.target_encoding == ColorTransfer::Srgb {
+                2
+            } else {
+                0
+            },
             gamma: frame.gamma.gamma,
             contrast: frame.gamma.contrast,
             hdr_white_scale,
@@ -971,6 +1012,30 @@ impl WgpuUiRenderer {
 
 impl Geometry {
     #[inline]
+    fn clipped_bounds(&self, local: Bounds, clip: Bounds, transform: usize) -> Option<Bounds> {
+        if local.is_empty() {
+            return None;
+        }
+        let mapped = if transform == 0 {
+            if clip.min[0] <= local.min[0]
+                && clip.min[1] <= local.min[1]
+                && local.max[0] <= clip.max[0]
+                && local.max[1] <= clip.max[1]
+            {
+                return Some(local);
+            }
+            local
+        } else {
+            transformed_bounds(local, self.transforms[transform]).unwrap_or(clip)
+        };
+        if clip.is_empty() || mapped.is_empty() {
+            return None;
+        }
+        let visible = mapped.intersection(clip);
+        (!visible.is_empty()).then_some(visible)
+    }
+
+    #[inline]
     fn push(
         &mut self,
         key: BatchKey,
@@ -979,7 +1044,12 @@ impl Geometry {
         params: [[f32; 4]; 5],
         clip: Bounds,
     ) -> bool {
-        if bounds.width <= 0.0 || bounds.height <= 0.0 {
+        if bounds.width <= 0.0
+            || bounds.height <= 0.0
+            || ![bounds.x, bounds.y, bounds.width, bounds.height]
+                .into_iter()
+                .all(f32::is_finite)
+        {
             return false;
         }
         let visual = Bounds {
@@ -989,22 +1059,28 @@ impl Geometry {
                 bounds.y + bounds.height + pad,
             ],
         };
-        let visible = if key.transform == 0 {
-            visual.intersection(clip)
-        } else {
-            transformed_bounds(visual, self.transforms[key.transform])
-                .map_or(clip, |bounds| bounds.intersection(clip))
-        };
-        if visible.is_empty() {
+        let Some(visible) = self.clipped_bounds(visual, clip, key.transform) else {
             return false;
-        }
+        };
+        self.push_visible(key, bounds, params, clip, visible);
+        true
+    }
+
+    #[inline]
+    fn push_visible(
+        &mut self,
+        key: BatchKey,
+        bounds: Rect,
+        params: [[f32; 4]; 5],
+        clip: Bounds,
+        visible: Bounds,
+    ) {
         self.batcher.push(key, visible);
         self.instances.push(QuadInstance {
             bounds: bytemuck::cast(bounds),
             clip_rect: clip.as_array(),
             params,
         });
-        true
     }
 }
 
@@ -1044,8 +1120,9 @@ fn glyph_raster(scale: f32, transform: Matrix) -> GlyphRaster {
     if affine_xy(transform) {
         let [x, y, _, translate] = transform;
         let zoom = x[0].hypot(x[1]).max(y[0].hypot(y[1]));
-        if zoom.is_finite() {
-            raster.zoom = (zoom * 16.0).round().clamp(1.0, f32::from(u16::MAX)) / 16.0;
+        if zoom.is_finite() && zoom != 1.0 {
+            let octave = zoom.clamp(0.25, f32::from(MAX_GLYPH_Q4)).log2();
+            raster.zoom = ((octave * 4.0).round() * 0.25).exp2();
         }
         if x[0] > 0.0 && x[0] == y[1] && x[1] == 0.0 && y[0] == 0.0 {
             raster.offset = [translate[0] * scale, translate[1] * scale];
@@ -1115,6 +1192,3 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Globals, local_transform), 96);
     }
 }
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod pixel_tests;

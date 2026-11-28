@@ -213,6 +213,7 @@ mod native {
             viewport,
             NodeKind::Viewport {
                 texture: VIEWPORT,
+                uv: fret_render::UvRect::FULL,
                 interactive: false,
             },
             fixed(320.0, 200.0, 12.0, 36.0),

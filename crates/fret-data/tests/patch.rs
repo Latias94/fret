@@ -1,8 +1,9 @@
 use std::{cell::Cell, fmt::Write as _, rc::Rc, sync::Arc, time::Instant};
 
 use fret_core::{
-    ActionId, ChangeSource, CommitPolicy, DirtyFlags, EditPhase, NodeKind, PseudoState, UiTree,
-    ValueEdit,
+    ActionId, ChangeSource, CommitPolicy, DirtyFlags, EditPhase, InputEvent, NodeKind, PseudoState,
+    UiTree, ValueEdit,
+    input::{KeyCode, KeyStroke, Modifiers},
     layout::{Direction, Length, Overflow, SafeEdge},
 };
 use fret_data::{
@@ -582,6 +583,121 @@ fn custom_tag_contract_rejects_invalid_mounts_and_patches_atomically() {
 }
 
 #[test]
+fn custom_props_survive_edge_names_aliases_and_typed_reload() {
+    let tags = [CustomTagSpec {
+        tag: "meter",
+        props: &[
+            CustomPropSpec {
+                name: "bg",
+                kind: ValueKind::Color,
+                required: true,
+            },
+            CustomPropSpec {
+                name: "fill",
+                kind: ValueKind::Color,
+                required: true,
+            },
+            CustomPropSpec {
+                name: "padding-extra",
+                kind: ValueKind::Length,
+                required: true,
+            },
+            CustomPropSpec {
+                name: "inset-offset",
+                kind: ValueKind::Length,
+                required: true,
+            },
+            CustomPropSpec {
+                name: "margin-label",
+                kind: ValueKind::Str,
+                required: true,
+            },
+        ],
+    }];
+    let source = r##"
+        style meter { inset-area "25%"; }
+        template Main {
+            meter id=stable background="#224466" fill="#336699" padding-extra="50%" inset-offset=12 margin-label="safe-start" inset-hint="{hint}" padding=4 padding-top=9
+        }
+    "##;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let hint = store.path("hint");
+    store.set(hint, UiValue::Str("first".into()));
+    let mut mounted = mount_blueprint_with_tags(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+        &tags,
+    )
+    .unwrap();
+    let id = tree.children(mounted.root())[0];
+    let background = Some(UiValue::Color(Color::from_srgb8(0x22, 0x44, 0x66, 0xff)));
+    for name in ["bg", "background"] {
+        assert_eq!(mounted.active_prop(id, name), background);
+    }
+    for (name, kind) in [
+        (
+            "fill",
+            UiValue::Color(Color::from_srgb8(0x33, 0x66, 0x99, 0xff)),
+        ),
+        ("padding-extra", UiValue::Length(Length::Percent(0.5))),
+        ("inset-offset", UiValue::Length(Length::Px(12.0))),
+        ("inset-area", UiValue::Str("25%".into())),
+        ("margin-label", UiValue::Str("safe-start".into())),
+    ] {
+        assert_eq!(mounted.active_prop(id, name), Some(kind), "{name}");
+    }
+    let padding = tree.style(id).unwrap().padding;
+    assert_eq!(padding.start, Length::Px(4.0));
+    assert_eq!(padding.top, Length::Px(9.0));
+    assert_eq!(mounted.take_delta().spawned, [id]);
+
+    store.set(hint, UiValue::Str("updated".into()));
+    store.flush(&mut tree);
+    assert_eq!(
+        mounted.active_prop(id, "inset-hint"),
+        Some(UiValue::Str("updated".into()))
+    );
+    assert_eq!(mounted.take_delta().props_changed, [id]);
+
+    let valid = source.replace(r#"padding-extra="50%""#, "padding-extra=(pct)75");
+    let valid = valid.replace(r##"fill="#336699""##, r##"fill=(color)"#33669980""##);
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(&valid).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.children(mounted.root()), &[id]);
+    let length = Some(UiValue::Length(Length::Percent(0.75)));
+    assert_eq!(mounted.active_prop(id, "padding-extra"), length);
+    assert_eq!(
+        mounted.active_prop(id, "fill"),
+        Some(UiValue::Color(Color::from_srgb8(0x33, 0x66, 0x99, 0x80)))
+    );
+    assert_eq!(mounted.take_delta().props_changed, [id]);
+
+    let invalid = valid.replace("padding-extra=(pct)75", "padding-extra=#true");
+    let error = patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(&invalid).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        invalid[error.span.start..error.span.start + error.span.len].trim(),
+        "padding-extra=#true"
+    );
+    assert_eq!(mounted.active_prop(id, "padding-extra"), length);
+    assert_eq!(mounted.take_delta(), MountDelta::default());
+}
+
+#[test]
 fn dynamic_shorthand_reveals_lower_edges_when_its_value_is_invalid() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -826,12 +942,24 @@ fn hot_reload_of_500_nodes_keeps_focus_and_state() {
         source_kind: ChangeSource::Keyboard,
     };
     assert!(!tree.edit_bound_value(focused, "value", edit(CommitPolicy::Change)));
-    assert!(tree.edit_bound_value(focused, "value", edit(CommitPolicy::Enter)));
+    assert!(tree.set_selected_range_utf16(focused, 0..7));
+    tree.dispatch_input(mounted.root(), InputEvent::TextCommit("saved".into()));
+    tree.dispatch_input(
+        mounted.root(),
+        InputEvent::KeyDown {
+            stroke: KeyStroke {
+                key: KeyCode::Enter,
+                modifiers: Modifiers::default(),
+            },
+            repeat: false,
+        },
+    );
     assert!(store.drain_actions(&mut tree).is_empty());
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.kind(focused), Some(&NodeKind::Text("saved".into())));
     tree.set_text_editing(focused, true);
-    tree.set_text(focused, "draft").unwrap();
+    assert!(tree.set_selected_range_utf16(focused, 0..5));
+    tree.dispatch_input(mounted.root(), InputEvent::TextCommit("draft".into()));
     let tab = store.find_path("tab").unwrap();
     let mut samples = Vec::new();
     let steps = if cfg!(debug_assertions) { 1 } else { 20 };
@@ -906,4 +1034,131 @@ fn hot_reload_of_500_nodes_keeps_focus_and_state() {
     tree.set_text_editing(focused, false);
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.kind(focused), Some(&NodeKind::Text("latest".into())));
+}
+
+#[test]
+fn mounted_text_input_gates_reads_and_applies_each_commit_policy() {
+    use fret_core::UiAction;
+
+    for (name, after_edit, after_blur, after_enter) in [
+        ("change", true, false, false),
+        ("blur", false, true, false),
+        ("enter", false, false, true),
+    ] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let path = store.path("label");
+        store.set(path, UiValue::Str("初".into()));
+        let source = format!(
+            r#"template Main {{ text_input bind:value="{{label}}" commit="{name}"; button "OK"; }}"#
+        );
+        let mut mounted = mount_blueprint(
+            &mut tree,
+            &mut store,
+            parse_blueprint(&source).unwrap(),
+            "Main",
+            None,
+        )
+        .unwrap();
+        let root = mounted.root();
+        let input = tree.children(root)[0];
+        let next = tree.children(root)[1];
+        tree.set_focus(Some(input));
+        assert!(tree.wants_keyboard());
+        tree.dispatch_input(
+            root,
+            InputEvent::ImePreedit {
+                text: "中文".into(),
+                selection_utf16: Some(1..2),
+            },
+        );
+        store.set(path, UiValue::Str("外部".into()));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(tree.text_edit(input).unwrap().draft(), "初中文");
+        assert!(store.drain_actions(&mut tree).is_empty());
+        tree.dispatch_input(root, InputEvent::TextCommit("中".into()));
+        let edit = |store: &mut DataStore, tree: &mut UiTree, expected| {
+            let actions = store.drain_actions(tree);
+            if expected {
+                assert_eq!(
+                    actions,
+                    [UiAction::SetPath {
+                        source: input,
+                        path,
+                        value: UiValue::Str("初中".into()),
+                        phase: EditPhase::Commit,
+                        source_kind: ChangeSource::Keyboard
+                    }]
+                );
+                store.set(path, UiValue::Str("初中".into()));
+            } else {
+                assert!(actions.is_empty());
+            }
+        };
+        edit(&mut store, &mut tree, after_edit);
+        tree.dispatch_input(
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke {
+                    key: KeyCode::Enter,
+                    modifiers: Modifiers::default(),
+                },
+                repeat: false,
+            },
+        );
+        edit(&mut store, &mut tree, after_enter);
+        let moved = tree.dispatch_input(
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke {
+                    key: KeyCode::Tab,
+                    modifiers: Modifiers::default(),
+                },
+                repeat: false,
+            },
+        );
+        assert_eq!(moved.target, Some(next));
+        edit(&mut store, &mut tree, after_blur);
+        assert!(!tree.is_text_editing(input));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(tree.kind(input), Some(&NodeKind::Text("初中".into())));
+    }
+}
+
+#[test]
+fn retagging_a_composing_editor_keeps_its_key_and_discards_only_the_draft() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let old = r#"template Main { text_input id=field "起点"; }"#;
+    let mut mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(old).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mounted.root();
+    let field = tree.children(root)[0];
+    tree.set_focus(Some(field));
+    tree.dispatch_input(
+        root,
+        InputEvent::ImePreedit {
+            text: "終点".into(),
+            selection_utf16: Some(1..2),
+        },
+    );
+    assert_eq!(tree.marked_range_utf16(field), Some(2..4));
+    let revised = r#"template Main { box id=field; }"#;
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(revised).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.children(root), &[field]);
+    assert_eq!(tree.kind(field), Some(&NodeKind::Box));
+    assert!(tree.text_edit(field).is_none());
+    assert!(tree.drain_actions().next().is_none());
 }

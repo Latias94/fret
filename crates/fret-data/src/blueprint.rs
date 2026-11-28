@@ -2,11 +2,16 @@
 
 use crate::{
     asset::{AssetDependency, AssetUri},
-    expr::CompiledExpr,
-    value::{PathId, PathInterner, UiValue, is_system_token, token_path},
+    expr::CompiledExpr as Expr,
+    macros::{accessors, data_records},
+    value::{PathId, PathInterner, PathOrigin, UiValue, is_system_token, token_path},
 };
 use PropExpr::*;
-use fret_core::layout::{Length, SafeEdge};
+use UiValue as V;
+use fret_core::{
+    CommitPolicy,
+    layout::{Length, SafeEdge},
+};
 use fret_render::Color;
 use kdl::{KdlDocument, KdlEntry, KdlIdentifier, KdlNode, KdlValue};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -15,59 +20,64 @@ use smol_str::SmolStr;
 use std::{borrow::Cow, sync::Arc};
 use thiserror::Error;
 
-/// A byte range in one source document.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct SourceSpan {
-    pub file_id: u32,
-    pub start: usize,
-    pub len: usize,
+data_records! {
+    /// A byte range in one source document.
+    [Clone, PartialEq, Copy, Default, Eq, Hash] pub struct SourceSpan { pub file_id: u32, pub start: usize, pub len: usize }
+    [Clone, PartialEq] pub struct BlueprintEntry {
+        pub name: Option<SmolStr>, pub value: PropExpr, pub annotation: Option<SmolStr>, pub span: SourceSpan,
+    }
+    [Clone, PartialEq] pub struct BlueprintNode {
+        pub tag: SmolStr, pub entries: Arc<[BlueprintEntry]>, pub children: Vec<BlueprintNode>, pub span: SourceSpan,
+    }
+    [Clone, PartialEq, Default] pub struct UiBlueprint { pub declarations: Vec<BlueprintNode>, pub dependencies: Vec<AssetDependency> }
+    [Clone, PartialEq, Eq] pub struct ManifestEntry { pub name: SmolStr, pub span: SourceSpan }
+    [Clone, PartialEq, Eq, Default] pub struct BlueprintManifest {
+        pub read_paths: Vec<ManifestEntry>, pub write_paths: Vec<ManifestEntry>, pub actions: Vec<ManifestEntry>,
+        pub templates: Vec<ManifestEntry>, pub assets: Vec<ManifestEntry>,
+    }
+    [Clone, PartialEq] pub enum PropExpr {
+        Literal(UiValue), Expression(SmolStr), Binding(SmolStr), Token(SmolStr), Localize(SmolStr), Asset(AssetUri),
+        #[doc(hidden)] Compiled(Arc<Expr>),
+    }
 }
 impl SourceSpan {
-    pub(crate) fn new(file_id: u32, start: usize, len: usize) -> Self {
-        Self {
-            file_id,
-            start,
-            len,
-        }
+    accessors! {
+        pub(crate) fn new(file_id: u32, start: usize, len: usize) -> Self = Self { file_id, start, len };
+        pub(crate) fn ensure(self, condition: bool, message: &'static str) -> Parsed<()> =
+            need(condition.then_some(()), self, message);
     }
-}
-#[derive(Debug, Clone, PartialEq)]
-pub enum PropExpr {
-    Literal(UiValue),
-    Expression(SmolStr),
-    Binding(SmolStr),
-    Token(SmolStr),
-    Localize(SmolStr),
-    Asset(AssetUri),
-    #[doc(hidden)]
-    Compiled(Arc<CompiledExpr>),
-}
-#[derive(Debug, Clone, PartialEq)]
-pub struct BlueprintEntry {
-    pub name: Option<SmolStr>,
-    pub value: PropExpr,
-    pub annotation: Option<SmolStr>,
-    pub span: SourceSpan,
 }
 impl BlueprintEntry {
-    pub fn as_str(&self) -> Option<&str> {
-        match &self.value {
-            PropExpr::Literal(UiValue::Str(text)) => Some(text),
-            PropExpr::Asset(uri) => Some(uri.as_str()),
+    accessors! {
+        pub fn as_str(&self) -> Option<&str> = match &self.value {
+            Literal(V::Str(text)) => Some(text),
+            Asset(uri) => Some(uri.as_str()),
             _ => None,
-        }
+        };
+        pub(crate) fn literal(&self) -> Option<UiValue> = match &self.value {
+            Literal(value) => Some(value.clone()),
+            _ => self.as_str().map(|text| V::Str(text.into())),
+        };
+        pub(crate) fn constant(&self) -> Option<UiValue> = match &self.value {
+            Compiled(expr) => expr.constant().cloned(),
+            _ => self.literal(),
+        };
+        pub(crate) fn direct_path(&self) -> Option<PathId> = match &self.value {
+            Compiled(expr) => expr.direct_path(),
+            _ => None,
+        };
+        pub(crate) fn field(&self) -> &str = self.name.as_deref().unwrap_or("value");
+        pub(crate) fn require_text(&self, message: &'static str) -> Parsed<&str> = self.need(self.as_str(), message);
+        pub(crate) fn need<T>(&self, value: Option<T>, message: &'static str) -> Parsed<T> = need(value, self.span, message);
     }
-    pub(crate) fn compile(
-        &self,
-        mut resolve: impl FnMut(&str) -> PathId,
-    ) -> Result<Option<CompiledExpr>, BlueprintError> {
+    pub(crate) fn compile(&self, mut resolve: impl FnMut(&str) -> PathId) -> Parsed<Option<Expr>> {
         let expr = match &self.value {
             Literal(_) | Asset(_) => return Ok(None),
-            Expression(code) => CompiledExpr::compile_expr(code, resolve),
-            Binding(code) => CompiledExpr::compile_template(code, resolve),
-            Token(token) => Ok(CompiledExpr::Direct(resolve(token))),
-            Compiled(_) => return Err(invalid(self.span, "expected source expression")),
-            Localize(key) => Ok(CompiledExpr::Localize {
+            Expression(code) => Expr::compile_expr(code, resolve),
+            Binding(code) => Expr::compile_template(code, resolve),
+            Token(token) => Ok(Expr::Direct(resolve(token))),
+            Compiled(_) => return fail(self.span, "expected source expression"),
+            Localize(key) => Ok(Expr::Localize {
                 key: key.clone(),
                 attr: None,
                 args: Default::default(),
@@ -78,94 +88,62 @@ impl BlueprintEntry {
             .map_err(|error| invalid(self.span, error.to_string()))
     }
 }
-pub(crate) fn use_argument(entry: &BlueprintEntry) -> Option<&str> {
-    entry
-        .name
-        .as_deref()
-        .filter(|name| !matches!(*name, "id" | "key" | "theme" | "fallback"))
-}
-#[derive(Debug, Clone, PartialEq)]
-pub struct BlueprintNode {
-    pub tag: SmolStr,
-    pub entries: Arc<[BlueprintEntry]>,
-    pub children: Vec<BlueprintNode>,
-    pub span: SourceSpan,
+accessors! {
+    pub(crate) fn use_argument(entry: &BlueprintEntry) -> Option<&str> = entry.name.as_deref()
+        .filter(|name| !matches!(*name, "id" | "key" | "theme" | "fallback"));
 }
 impl BlueprintNode {
-    pub fn prop(&self, name: &str) -> Option<&BlueprintEntry> {
-        self.entries
-            .iter()
-            .rfind(|entry| entry.name.as_deref() == Some(name))
+    accessors! {
+        pub fn prop(&self, name: &str) -> Option<&BlueprintEntry> =
+            self.entries.iter().rfind(|entry| entry.name.as_deref() == Some(name));
+        pub fn arg(&self, index: usize) -> Option<&BlueprintEntry> = self.args().nth(index);
+        pub(crate) fn args(&self) -> impl Iterator<Item = &BlueprintEntry> =
+            self.entries.iter().filter(|entry| entry.name.is_none());
+        pub(crate) fn text(&self, name: &str) -> Option<&str> = self.prop(name)?.as_str();
+        fn use_parameter(&self, name: &str) -> Option<&BlueprintEntry> =
+            self.prop(name).filter(|entry| use_argument(entry).is_some());
+        fn named_arg(&self) -> Option<(&str, SourceSpan)> =
+            self.arg(0).and_then(|entry| Some((entry.as_str()?, entry.span)));
+        pub(crate) fn require_arg(&self, index: usize) -> Parsed<&BlueprintEntry> = self.arg(index)
+            .ok_or_else(|| invalid(self.span, format!("missing argument {}", index + 1)));
+        pub(crate) fn name(&self) -> Parsed<&str> = self.require_arg(0)?.require_text("expected a name");
+        pub(crate) fn import_uri(&self) -> Parsed<&AssetUri> = {
+            let entry = self.require_arg(0)?;
+            match &entry.value { Asset(uri) => Ok(uri), _ => fail(entry.span, "expected an import URI") }
+        };
+        pub(crate) fn loop_inputs(&self) -> Parsed<(&BlueprintEntry, &str, &str)> = {
+            let inputs = || Some((self.prop("in")?, self.text("item")?, self.text("key")?));
+            need(inputs(), self.span, LOOP_INPUTS)
+        };
     }
-    pub fn arg(&self, index: usize) -> Option<&BlueprintEntry> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.name.is_none())
-            .nth(index)
-    }
-    pub(crate) fn require_arg(&self, index: usize) -> Parsed<&BlueprintEntry> {
-        self.arg(index)
-            .ok_or_else(|| invalid(self.span, format!("missing argument {}", index + 1)))
-    }
-    pub(crate) fn name(&self) -> Parsed<&str> {
-        let entry = self.require_arg(0)?;
-        entry
-            .as_str()
-            .ok_or_else(|| invalid(entry.span, "expected a name"))
-    }
-    pub(crate) fn text(&self, name: &str) -> Option<&str> {
-        self.prop(name)?.as_str()
-    }
-    pub(crate) fn import_uri(&self) -> Parsed<&AssetUri> {
-        let entry = self.require_arg(0)?;
-        match &entry.value {
-            PropExpr::Asset(uri) => Ok(uri),
-            _ => Err(invalid(entry.span, "expected an import URI")),
-        }
-    }
-}
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct UiBlueprint {
-    pub declarations: Vec<BlueprintNode>,
-    pub dependencies: Vec<AssetDependency>,
 }
 impl UiBlueprint {
-    pub fn declarations(&self, tag: &str) -> impl Iterator<Item = &BlueprintNode> {
-        self.declarations.iter().filter(move |node| node.tag == tag)
-    }
-    fn source(&self, file: u32) -> Option<&AssetDependency> {
-        self.dependencies
-            .get(file as usize)
-            .filter(|dep| dep.file_id == file)
-    }
-    pub(crate) fn asset_uri(&self, file: u32, uri: &AssetUri) -> AssetUri {
-        self.source(file)
-            .map_or_else(|| uri.clone(), |source| source.uri.resolve(uri))
-    }
-    pub fn namespace(&self, file_id: u32) -> &str {
-        self.source(file_id)
-            .map_or("", |dep| dep.namespace.as_str())
-    }
-    pub(crate) fn qualified<'a>(&self, node: &'a BlueprintNode) -> Parsed<Cow<'a, str>> {
-        Ok(self.canonical_name(node.span.file_id, node.name()?))
-    }
-    /// Qualifies a declaration or a reference in its source namespace.
-    pub fn canonical_name<'a>(&self, file_id: u32, name: &'a str) -> Cow<'a, str> {
-        let namespace = self.namespace(file_id);
-        if namespace.is_empty() {
-            Cow::Borrowed(name)
-        } else {
-            Cow::Owned(format!("{namespace}::{name}"))
-        }
-    }
-    /// Resolves a source token reference to its canonical `DataStore` path.
-    pub fn canonical_token<'a>(&self, file_id: u32, token: &'a str) -> Cow<'a, str> {
-        let namespace = self.namespace(file_id);
-        let qualified = !namespace.is_empty() && !is_system_token(token);
-        if qualified && let Some(name) = token.strip_prefix('$') {
-            return Cow::Owned(format!("${namespace}::{name}"));
-        }
-        Cow::Borrowed(token)
+    accessors! {
+        pub fn declarations(&self, tag: &str) -> impl Iterator<Item = &BlueprintNode> =
+            self.declarations.iter().filter(move |node| node.tag == tag);
+        fn source(&self, file: u32) -> Option<&AssetDependency> =
+            self.dependencies.get(file as usize).filter(|dep| dep.file_id == file);
+        pub fn namespace(&self, file: u32) -> &str = self.source(file).map_or("", |dep| dep.namespace.as_str());
+        pub(crate) fn asset_uri(&self, file: u32, uri: &AssetUri) -> AssetUri = self.source(file)
+            .map_or_else(|| uri.clone(), |source| source.uri.resolve(uri));
+        pub(crate) fn qualified<'a>(&self, node: &'a BlueprintNode) -> Parsed<Cow<'a, str>> =
+            Ok(self.canonical_name(node.span.file_id, node.name()?));
+        /// Qualifies a declaration or a reference in its source namespace.
+        pub fn canonical_name<'a>(&self, file_id: u32, name: &'a str) -> Cow<'a, str> =
+            qualify(self.namespace(file_id), "", name, name);
+        /// Resolves a source token reference to its canonical `DataStore` path.
+        pub fn canonical_token<'a>(&self, file_id: u32, token: &'a str) -> Cow<'a, str> = token
+            .strip_prefix('$').filter(|_| !is_system_token(token))
+            .map_or(Cow::Borrowed(token), |name| qualify(self.namespace(file_id), "$", name, token));
+        pub(crate) fn path_name<'a>(
+            &self, file: u32, name: &'a str, is_local: impl FnOnce(&str) -> bool,
+        ) -> (Cow<'a, str>, PathOrigin) = {
+            if token_path(name) {
+                return (self.canonical_token(file, name), PathOrigin::Token);
+            }
+            let local = self.canonical_name(file, name);
+            if is_local(&local) { (local, PathOrigin::Local) } else { (Cow::Borrowed(name), PathOrigin::Host) }
+        };
     }
 }
 #[derive(Debug, Error)]
@@ -174,14 +152,20 @@ pub struct BlueprintError {
     pub span: SourceSpan,
     pub message: String,
 }
-pub(crate) fn invalid(span: SourceSpan, message: impl Into<String>) -> BlueprintError {
-    let message = message.into();
-    BlueprintError { span, message }
-}
-type Parsed<T> = Result<T, BlueprintError>;
-
-pub fn parse_blueprint(source: &str) -> Parsed<UiBlueprint> {
-    parse_blueprint_with_file_id(source, 0)
+pub(crate) type Parsed<T> = Result<T, BlueprintError>;
+accessors! {
+    fn qualify<'a>(namespace: &str, prefix: &str, name: &str, original: &'a str) -> Cow<'a, str> = match namespace {
+        "" => Cow::Borrowed(original),
+        _ => Cow::Owned(format!("{prefix}{namespace}::{name}")),
+    };
+    pub(crate) fn invalid(span: SourceSpan, message: impl Into<String>) -> BlueprintError =
+        BlueprintError { span, message: message.into() };
+    pub(crate) fn fail<T>(span: SourceSpan, message: impl Into<String>) -> Parsed<T> = Err(invalid(span, message));
+    pub(crate) fn need<T>(value: Option<T>, span: SourceSpan, message: &'static str) -> Parsed<T> =
+        value.ok_or_else(|| invalid(span, message));
+    pub fn parse_blueprint(source: &str) -> Parsed<UiBlueprint> = parse_blueprint_with_file_id(source, 0);
+    fn parse_nodes<'a>(nodes: impl IntoIterator<Item = &'a KdlNode>, file: u32, scope: Scope) -> Parsed<Vec<BlueprintNode>> =
+        nodes.into_iter().map(|node| parse_node(node, file, scope)).collect();
 }
 pub fn parse_blueprint_with_file_id(source: &str, file_id: u32) -> Parsed<UiBlueprint> {
     let doc = KdlDocument::parse_v2(source).map_err(|error| {
@@ -192,37 +176,24 @@ pub fn parse_blueprint_with_file_id(source: &str, file_id: u32) -> Parsed<UiBlue
         let span = SourceSpan::new(file_id, note.span.offset(), note.span.len());
         invalid(span, message.unwrap_or("invalid KDL v2 syntax"))
     })?;
-    let declarations = doc
-        .nodes()
-        .iter()
-        .map(|node| parse_node(node, file_id, Scope::File));
     Ok(UiBlueprint {
-        declarations: declarations.collect::<Parsed<_>>()?,
-        ..UiBlueprint::default()
+        declarations: parse_nodes(doc.nodes(), file_id, File)?,
+        ..Default::default()
     })
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Scope {
-    File,
-    Theme,
-    Template,
-    Tokens,
-    Style,
+macro_rules! grammar_options {
+    ($($name:ident { $($option:ident),+ }),+ $(,)?) => {
+        $(#[derive(Clone, Copy, PartialEq, Eq)] enum $name { $($option),+ } use $name::*;)+
+    };
 }
-#[derive(Clone, Copy, PartialEq)]
-enum Input {
-    Name,
-    Uri,
-    Expr,
-    Value,
+grammar_options! {
+    Scope { File, Theme, Template, Tokens, Style },
+    Input { Name, Uri, Code, Value },
 }
 
-fn parse_node(raw: &KdlNode, file: u32, scope: Scope) -> Parsed<BlueprintNode> {
-    use Input::*;
-    use Scope::*;
-    let tag = raw.name().value();
-    let span = SourceSpan::new(file, raw.span().offset(), raw.span().len());
-    let (signature, block): (&[Input], _) = match (scope, tag) {
+const LOOP_INPUTS: &str = "`for` requires `item`, `key` and `in`";
+fn syntax(scope: Scope, tag: &str) -> Option<(&'static [Input], Option<Scope>)> {
+    Some(match (scope, tag) {
         (File, "extern") => (&[Name, Name], None),
         (File, "import") => (&[Uri], None),
         (File, "theme") => (&[Name], Some(Theme)),
@@ -230,202 +201,207 @@ fn parse_node(raw: &KdlNode, file: u32, scope: Scope) -> Parsed<BlueprintNode> {
         (File | Theme, "style") | (File, "keyframes") => (&[Name], Some(Style)),
         (File | Theme, "tokens") => (&[], Some(Tokens)),
         (File, "state") => (&[Name, Value], None),
-        (File, "computed") => (&[Name, Expr], None),
-        (Template, "if") => (&[Expr], Some(Template)),
+        (File, "computed") => (&[Name, Code], None),
+        (Template, "if") => (&[Code], Some(Template)),
         (Template, "for") => (&[], Some(Template)),
         (File, "action") | (Template, "use" | "slot") => (&[Name], None),
-        (File, _) => return Err(invalid(span, format!("unknown declaration `{tag}`"))),
+        (File, _) => return None,
         (Tokens | Theme, _) => (&[Value], None),
         _ => (&[], None),
-    };
+    })
+}
+fn parse_node(raw: &KdlNode, file: u32, scope: Scope) -> Parsed<BlueprintNode> {
+    let tag = raw.name().value();
+    let location = raw.span();
+    let span = SourceSpan::new(file, location.offset(), location.len());
+    let (signature, block) =
+        syntax(scope, tag).ok_or_else(|| invalid(span, format!("unknown declaration `{tag}`")))?;
     let is_loop = scope == Template && tag == "for";
-    let mut positional = signature.iter().copied();
     let motion = scope == Style && matches!(tag, "transition" | "animation");
     let has_named_duration = motion && raw.get("duration").is_some();
-    let mut arg_index = 0;
-    let mut entries = Vec::with_capacity(raw.entries().len());
+    let mut position = 0;
+    let mut entries = Vec::with_capacity(raw.len());
     for entry in raw.entries() {
-        let span = SourceSpan::new(file, entry.span().offset(), entry.span().len());
+        let location = entry.span();
+        let span = SourceSpan::new(file, location.offset(), location.len());
         let name = entry.name().map(KdlIdentifier::value);
         let role = match name {
-            None => positional.next().unwrap_or(Value),
+            None => signature.get(position).copied().unwrap_or(Value),
             Some("as") if (scope, tag) == (File, "import") => Name,
             Some("item" | "key") if is_loop => Name,
-            Some("in") if is_loop => Expr,
-            Some(name) if name.starts_with("bind:") => Expr,
+            Some("in") if is_loop => Code,
+            Some(name) if name.starts_with("bind:") => Code,
             _ => Value,
         };
         let field = name.unwrap_or(tag);
         let duration =
-            name == Some("duration") || name.is_none() && !has_named_duration && arg_index == 1;
-        arg_index += usize::from(name.is_none());
-        if motion && duration && !duration_unit(entry) {
-            return Err(invalid(
-                span,
+            name == Some("duration") || name.is_none() && !has_named_duration && position == 1;
+        if motion && duration {
+            span.ensure(
+                duration_has_unit(entry),
                 "motion durations require a quoted unit or (ms)/(s)",
-            ));
+            )?;
         }
-        let coerce = if scope == Template {
-            tag != "use" && name.is_some_and(typed_property)
-        } else {
-            !text_property(field) || signature == [Value] && name.is_none()
+        position += usize::from(name.is_none());
+        let coerce_value = || !text_property(field) || signature == [Value] && name.is_none();
+        let coerce = match scope {
+            Template => tag != "use" && name.is_some_and(typed_property),
+            Style => edge_group(field).map_or_else(coerce_value, |(group, sides)| {
+                edge_matches(field, group, sides)
+            }),
+            _ => coerce_value(),
         };
         let value = parse_value(entry, field, role, coerce, span)?;
-        if tag == "extern"
-            && name == Some("read-only")
-            && !matches!(value, Literal(UiValue::Bool(_)))
-        {
-            return Err(invalid(span, "expected a boolean"));
+        if (tag, name) == ("extern", Some("read-only")) {
+            span.ensure(matches!(value, Literal(V::Bool(_))), "expected a boolean")?;
         }
-        let commit = matches!(&value, Literal(UiValue::Str(text)) if matches!(text.as_ref(), "change" | "blur" | "enter"));
-        if scope == Template && name == Some("commit") && !commit {
-            return Err(invalid(span, "expected change, blur, or enter"));
+        if scope == Template && name == Some("commit") {
+            let valid = matches!(&value, Literal(V::Str(text)) if commit_policy(text).is_some());
+            span.ensure(valid, "expected change, blur, or enter")?;
         }
         entries.push(BlueprintEntry {
             name: name.map(Into::into),
             value,
-            annotation: entry.ty().map(|value| value.value().into()),
+            annotation: entry.ty().map(|ty| ty.value().into()),
             span,
         });
     }
-    if let Some(missing) = positional.next() {
+    if let Some(missing) = signature.get(position) {
         let message = match missing {
             Value if tag == "state" => "requires an initial value",
             Value => "requires a token value",
-            Expr => "requires an expression",
+            Code => "requires an expression",
             _ => "requires a name",
         };
-        return Err(invalid(span, message));
+        return fail(span, message);
     }
-    if block.is_some() && raw.children().is_none() {
-        return Err(invalid(span, "requires a child block"));
-    }
-    let next = block.unwrap_or(if scope == Template { Template } else { Style });
-    let children = raw.children().into_iter().flat_map(KdlDocument::nodes);
+    let has_block = block.is_none() || raw.children().is_some();
+    span.ensure(has_block, "requires a child block")?;
+    let child_scope = block.unwrap_or(if scope == Template { Template } else { Style });
     let node = BlueprintNode {
         tag: tag.into(),
         entries: entries.into(),
-        children: children
-            .map(|node| parse_node(node, file, next))
-            .collect::<Parsed<_>>()?,
+        children: parse_nodes(raw.iter_children(), file, child_scope)?,
         span,
     };
-    let missing = |field| node.prop(field).is_none();
-    if is_loop && ["item", "key", "in"].into_iter().any(missing) {
-        return Err(invalid(span, "`for` requires `item`, `key` and `in`"));
+    if is_loop {
+        node.loop_inputs()?;
     }
     Ok(node)
 }
 
-fn duration_unit(entry: &KdlEntry) -> bool {
-    entry
-        .ty()
-        .is_some_and(|unit| matches!(unit.value(), "ms" | "s"))
-        || entry.value().as_string().is_some_and(|text| {
-            text.ends_with('s')
-                && entry
-                    .format()
-                    .is_some_and(|format| format.value_repr != text)
-        })
+accessors! {
+    pub(crate) fn commit_policy(text: &str) -> Option<CommitPolicy> = match text {
+        "change" => Some(CommitPolicy::Change),
+        "blur" => Some(CommitPolicy::Blur),
+        "enter" => Some(CommitPolicy::Enter),
+        _ => None,
+    };
+    fn quoted(entry: &KdlEntry, text: &str) -> bool = entry.format().is_some_and(|format| format.value_repr != text);
+    fn duration_has_unit(entry: &KdlEntry) -> bool = matches!(entry.ty().map(KdlIdentifier::value), Some("ms" | "s"))
+        || entry.value().as_string().is_some_and(|text| text.ends_with('s') && quoted(entry, text));
+    fn parse_asset(text: &str, span: SourceSpan) -> Parsed<PropExpr> =
+        AssetUri::new(text).map(Asset).map_err(|error| invalid(span, error.to_string()));
+    fn token_name(text: &str) -> bool = text.split("::").flat_map(|part| part.split('.')).all(namespace_segment);
 }
-
 fn parse_value(
     entry: &KdlEntry,
     field: &str,
     role: Input,
-    coerce: bool,
+    typed: bool,
     span: SourceSpan,
 ) -> Parsed<PropExpr> {
-    use KdlValue::*;
     let raw = entry.value();
-    let error = |message| invalid(span, message);
-    let annotation = entry.ty().map_or("", KdlIdentifier::value);
-    if annotation == "t" {
-        let key = raw
-            .as_string()
-            .filter(|key| matches!(role, Input::Expr | Input::Value) && !key.trim().is_empty());
-        return key
-            .map(|key| Localize(key.into()))
-            .ok_or_else(|| error("expected a translation key"));
-    }
-    let unit = if annotation == "pct" { "%" } else { annotation };
-    let number = raw
-        .as_float()
-        .or_else(|| raw.as_integer().map(|n| n as f64));
+    let string = raw.as_string();
+    let is_quoted = string.is_some_and(|text| quoted(entry, text));
+    let unit = match entry.ty().map_or("", KdlIdentifier::value) {
+        "t" => {
+            let key = string.filter(|key| matches!(role, Code | Value) && !key.trim().is_empty());
+            return need(key, span, "expected a translation key").map(|key| Localize(key.into()));
+        }
+        "color" => {
+            let color = string
+                .filter(|_| is_quoted && role == Value)
+                .and_then(hex_color);
+            return need(color.map(V::Color), span, "expected a quoted hex color").map(Literal);
+        }
+        "pct" => "%",
+        unit => unit,
+    };
+    let number = || {
+        raw.as_float()
+            .or_else(|| raw.as_integer().map(|int| int as f64))
+    };
     if let Some(value) = unit_value(unit, number) {
-        return value
-            .filter(|_| role == Input::Value)
-            .map(Literal)
-            .ok_or_else(|| error("invalid unit number"));
+        return need(value.filter(|_| role == Value), span, "invalid unit number").map(Literal);
     }
-    let asset = |text: &str| {
-        AssetUri::new(text)
-            .map(Asset)
-            .map_err(|e| invalid(span, e.to_string()))
-    };
-    let text = match (role, raw) {
-        (Input::Name, String(name)) if field == "as" && !namespace_segment(name) => {
-            return Err(error("invalid import alias"));
+    Ok(Literal(match (role, raw) {
+        (Name, KdlValue::String(name)) if field == "as" && !namespace_segment(name) => {
+            return fail(span, "invalid import alias");
         }
-        (Input::Name, String(name)) if !name.trim().is_empty() => {
-            return Ok(Literal(UiValue::Str(name.as_str().into())));
+        (Name, KdlValue::String(name)) if !name.trim().is_empty() => V::Str(name.as_str().into()),
+        (Name, _) => return fail(span, "expected a name"),
+        (Code, _) => {
+            return need(string, span, "expected an expression")
+                .map(|text| Expression(text.into()));
         }
-        (Input::Name, _) => return Err(error("expected a name")),
-        (Input::Expr, String(text)) => return Ok(Expression(text.as_str().into())),
-        (Input::Expr, _) => return Err(error("expected an expression")),
-        (Input::Uri, String(text)) => return asset(text),
-        (Input::Uri, _) => return Err(error("expected an asset URI")),
-        (Input::Value, Integer(n)) => {
-            let n = i64::try_from(*n).map_err(|_| error("integer outside i64 range"))?;
-            return Ok(Literal(UiValue::I64(n)));
+        (Uri, _) => return parse_asset(need(string, span, "expected an asset URI")?, span),
+        (Value, KdlValue::Integer(int)) => {
+            V::I64(i64::try_from(*int).map_err(|_| invalid(span, "integer outside i64 range"))?)
         }
-        (Input::Value, Float(n)) => return Ok(Literal(UiValue::F64(*n))),
-        (Input::Value, Bool(value)) => return Ok(Literal(UiValue::Bool(*value))),
-        (Input::Value, Null) => return Ok(Literal(UiValue::Null)),
-        (Input::Value, String(text)) => text.as_str(),
-    };
-    let bare = entry.format().is_some_and(|f| f.value_repr == text);
-    if bare && let Some(token) = text.strip_prefix('$') {
-        let mut parts = token.split("::").flat_map(|part| part.split('.'));
-        if !parts.all(namespace_segment) {
-            return Err(error("invalid token reference"));
+        (Value, KdlValue::Float(value)) => V::F64(*value),
+        (Value, KdlValue::Bool(value)) => V::Bool(*value),
+        (Value, KdlValue::Null) => V::Null,
+        (Value, KdlValue::String(text)) if !is_quoted && text.starts_with('$') => {
+            span.ensure(token_name(&text[1..]), "invalid token reference")?;
+            return Ok(Token(text.into()));
         }
-        return Ok(Token(text.into()));
-    }
-    if text.contains('{') {
-        return Ok(Binding(text.into()));
-    }
-    if is_asset(field) {
-        return asset(text);
-    }
-    match coerce.then(|| literal_string(text)).flatten() {
-        Some(Some(value)) if !bare => Ok(Literal(value)),
-        Some(_) => Err(error("expected a quoted hex color or unit")),
-        None => Ok(Literal(UiValue::Str(text.into()))),
-    }
+        (Value, KdlValue::String(text)) if text.contains('{') => return Ok(Binding(text.into())),
+        (Value, KdlValue::String(text)) if is_asset(field) => return parse_asset(text, span),
+        (Value, KdlValue::String(text)) => match typed.then(|| literal_string(text)).flatten() {
+            Some(Some(value)) if is_quoted => value,
+            Some(_) => return fail(span, "expected a quoted hex color or unit"),
+            None => V::Str(text.as_str().into()),
+        },
+    }))
 }
 const TEXT_FIELDS: &str =
     "value text label font-family locale haptic class id item key commit fallback";
 const TYPED_FIELDS: &str = "bg background color tint text-color border-color width height gap radius border-width shadow-blur font-size font-weight flex-grow flex-shrink opacity duration delay z-index tab-index translate-x translate-y scale-x scale-y rotation";
-fn text_property(name: &str) -> bool {
-    let mut fields = TEXT_FIELDS.split_ascii_whitespace();
-    name.starts_with("on-") || fields.any(|field| field == name)
+accessors! {
+    fn has_field(table: &str, name: &str) -> bool = table.split_ascii_whitespace().any(|field| field == name);
+    fn text_property(name: &str) -> bool = name.starts_with("on-") || has_field(TEXT_FIELDS, name);
+    pub(crate) fn typed_property(name: &str) -> bool = edges(name).is_some() || has_field(TYPED_FIELDS, name);
+    fn is_asset(field: &str) -> bool = field.starts_with("cue-")
+        || matches!(field, "material" | "texture" | "atlas" | "font" | "font-src" | "image" | "src");
 }
-pub(crate) fn typed_property(name: &str) -> bool {
-    let mut fields = TYPED_FIELDS.split_ascii_whitespace();
-    let edge = matches!(name.split('-').next(), Some("margin" | "padding" | "inset"));
-    edge || fields.any(|field| field == name)
+macro_rules! edge_groups {
+    ($group:expr; $($part:literal),+) => {
+        Some(match $group {
+            "padding" => &[$(concat!("padding-", $part)),+],
+            "margin" => &[$(concat!("margin-", $part)),+],
+            "inset" => &[$(concat!("inset-", $part)),+],
+            _ => return None,
+        })
+    };
 }
-pub(crate) fn namespace_segment(text: &str) -> bool {
-    let valid = |ch: char| ch.is_alphanumeric() || matches!(ch, '-' | '_');
-    !text.is_empty() && text.chars().all(valid)
+accessors! {
+    fn edge_group(name: &str) -> Option<(&str, &'static [&'static str; 6])> = {
+        let group = name.split_once('-').map_or(name, |(group, _)| group);
+        edge_groups!(group; "start", "end", "top", "bottom", "left", "right").map(|sides| (group, sides))
+    };
+    fn edge_matches(name: &str, group: &str, sides: &[&str]) -> bool = name == group || sides.contains(&name);
+    pub(crate) fn edges(name: &str) -> Option<(&str, &'static [&'static str; 6])> =
+        edge_group(name).filter(|(group, sides)| edge_matches(name, group, *sides));
+    pub(crate) fn namespace_segment(text: &str) -> bool =
+        !text.is_empty() && text.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'));
 }
 // The outer option marks a recognized unit, even if the number is invalid.
-fn unit_value(unit: &str, value: Option<f64>) -> Option<Option<UiValue>> {
+fn unit_value(unit: &str, value: impl FnOnce() -> Option<f64>) -> Option<Option<UiValue>> {
     if matches!(unit, "ms" | "s") {
         let scale = if unit == "s" { 1000.0 } else { 1.0 };
-        let ms = value.map(|v| v * scale).filter(|v| v.is_finite());
-        return Some(ms.map(UiValue::F64));
+        let ms = value().map(|v| v * scale).filter(|v| v.is_finite());
+        return Some(ms.map(V::F64));
     }
     let length = match unit {
         "px" => Length::Px,
@@ -438,12 +414,14 @@ fn unit_value(unit: &str, value: Option<f64>) -> Option<Option<UiValue>> {
         _ => return None,
     };
     let scale = if unit == "%" { 100.0 } else { 1.0 };
-    let value = value.map(|v| (v / scale) as f32).filter(|v| v.is_finite());
-    Some(value.map(|v| UiValue::Length(length(v))))
+    let value = value()
+        .map(|v| (v / scale) as f32)
+        .filter(|v| v.is_finite());
+    Some(value.map(|v| V::Length(length(v))))
 }
 pub(crate) fn literal_string(text: &str) -> Option<Option<UiValue>> {
-    if let Some(hex) = text.strip_prefix('#') {
-        return Some(hex_color(hex).map(UiValue::Color));
+    if text.starts_with('#') {
+        return Some(hex_color(text).map(V::Color));
     }
     if let Some(safe) = text.strip_prefix("safe-") {
         let split = safe.find(['+', '-']).unwrap_or(safe.len());
@@ -457,47 +435,33 @@ pub(crate) fn literal_string(text: &str) -> Option<Option<UiValue>> {
             "end" => SafeEdge::InlineEnd,
             _ => return None,
         };
-        let offset = if offset.is_empty() { "0" } else { offset };
-        let offset = offset.parse::<f32>().ok().filter(|n| n.is_finite());
-        return Some(offset.map(|n| UiValue::Length(Length::SafeInset(edge, n))));
+        let offset = if offset.is_empty() {
+            Some(0.0)
+        } else {
+            offset.parse::<f32>().ok()
+        };
+        let offset = offset.filter(|n| n.is_finite());
+        return Some(offset.map(|n| V::Length(Length::SafeInset(edge, n))));
     }
     let split = text.find(|ch: char| !matches!(ch, '0'..='9' | '+' | '-' | '.' | 'e' | 'E'))?;
     let (number, unit) = text.split_at(split);
     if !number.bytes().any(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    unit_value(unit, number.parse().ok())
+    unit_value(unit, || number.parse().ok())
 }
-fn hex_color(hex: &str) -> Option<Color> {
+fn hex_color(text: &str) -> Option<Color> {
+    let hex = text.strip_prefix('#')?;
+    (!hex.starts_with('+')).then_some(())?;
     let rgba = u32::from_str_radix(hex, 16).ok()?;
-    let rgba = match hex.len() {
-        6 if !hex.starts_with('+') => (rgba << 8) | 0xff,
-        8 if !hex.starts_with('+') => rgba,
+    let [r, g, b, a] = match hex.len() {
+        6 => (rgba << 8 | 0xff).to_be_bytes(),
+        8 => rgba.to_be_bytes(),
         _ => return None,
     };
-    let [r, g, b, a] = rgba.to_be_bytes();
     Some(Color::from_srgb8(r, g, b, a))
 }
-fn is_asset(field: &str) -> bool {
-    matches!(
-        field,
-        "material" | "texture" | "atlas" | "font" | "font-src" | "image" | "src"
-    ) || field.starts_with("cue-")
-}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManifestEntry {
-    pub name: SmolStr,
-    pub span: SourceSpan,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct BlueprintManifest {
-    pub read_paths: Vec<ManifestEntry>,
-    pub write_paths: Vec<ManifestEntry>,
-    pub actions: Vec<ManifestEntry>,
-    pub templates: Vec<ManifestEntry>,
-    pub assets: Vec<ManifestEntry>,
-}
 struct Manifest<'a> {
     source: &'a UiBlueprint,
     symbols: PathInterner,
@@ -505,81 +469,37 @@ struct Manifest<'a> {
     calls: FxHashMap<SmolStr, Vec<Call<'a>>>,
     out: BlueprintManifest,
 }
+type Locals<'a> = SmallVec<[&'a str; 4]>;
 struct Call<'a> {
     caller: SmolStr,
     node: &'a BlueprintNode,
-    locals: SmallVec<[&'a str; 4]>,
-}
-impl Call<'_> {
-    fn argument(&self, name: &str) -> Option<&BlueprintEntry> {
-        self.node
-            .prop(name)
-            .filter(|entry| use_argument(entry).is_some())
-    }
+    locals: Locals<'a>,
 }
 impl UiBlueprint {
     pub fn extract_manifest(&self) -> Parsed<BlueprintManifest> {
-        let local_paths = self
-            .declarations
-            .iter()
-            .filter(|node| matches!(node.tag.as_str(), "state" | "computed"))
-            .filter_map(|node| node.arg(0))
-            .filter_map(|entry| {
-                let name = entry.as_str()?;
-                Some(self.canonical_name(entry.span.file_id, name).into())
-            })
-            .collect();
         let mut scan = Manifest {
             source: self,
             symbols: PathInterner::default(),
-            local_paths,
+            local_paths: FxHashSet::default(),
             calls: FxHashMap::default(),
             out: BlueprintManifest::default(),
         };
-        let mut locals = SmallVec::new();
-        for node in self.declarations("template") {
-            let caller = SmolStr::new(self.qualified(node)?);
-            walk_nodes(&node.children, &mut locals, &mut |node, locals| {
-                if node.tag == "use" {
-                    let name = self.qualified(node)?;
-                    record(&mut scan.out.templates, &name, node.require_arg(0)?.span);
-                    scan.calls.entry(name.into()).or_default().push(Call {
-                        caller: caller.clone(),
-                        node,
-                        locals: SmallVec::from_slice(locals),
-                    });
-                }
-                Ok(())
-            })?;
-        }
-        for node in self.declarations("import") {
-            scan.asset(node.import_uri()?, node.span);
-        }
+        let mut locals = Locals::new();
         for node in &self.declarations {
-            let tag = node.tag.as_str();
-            if tag == "import" {
-                continue;
+            match node.tag.as_str() {
+                "template" => scan.index_calls(node, &mut locals)?,
+                "import" => scan.asset(node.import_uri()?, node.span),
+                "state" | "computed" => scan.local_paths.extend(
+                    node.named_arg()
+                        .map(|(name, span)| self.canonical_name(span.file_id, name).into()),
+                ),
+                _ => {}
             }
-            let mut template = Cow::Borrowed("");
-            if let Some(entry) = node.arg(0)
-                && let Some(name) = entry.as_str()
-            {
-                let canonical = self.canonical_name(entry.span.file_id, name);
-                match tag {
-                    "state" | "computed" => {
-                        record(&mut scan.out.write_paths, &canonical, entry.span)
-                    }
-                    "extern" => record(&mut scan.out.read_paths, name, entry.span),
-                    "action" => record(&mut scan.out.actions, name, entry.span),
-                    "template" => {
-                        record(&mut scan.out.templates, &canonical, node.span);
-                        template = canonical;
-                    }
-                    _ => {}
-                }
-            }
-            let body: &[BlueprintNode] = match tag {
-                "style" | "template" => &node.children,
+        }
+        for node in self.declarations.iter().filter(|node| node.tag != "import") {
+            let template = scan.declaration(node);
+            let body = match node.tag.as_str() {
+                "style" | "template" => node.children.as_slice(),
                 _ => std::slice::from_ref(node),
             };
             walk_nodes(body, &mut locals, &mut |node, locals| {
@@ -591,17 +511,17 @@ impl UiBlueprint {
         Ok(scan.out)
     }
 }
-fn record(entries: &mut Vec<ManifestEntry>, name: &str, span: SourceSpan) {
-    let name = name.into();
-    entries.push(ManifestEntry { name, span });
+accessors! {
+    fn record(entries: &mut Vec<ManifestEntry>, name: impl Into<SmolStr>, span: SourceSpan) -> () =
+        entries.push(ManifestEntry { name: name.into(), span });
+    pub(crate) fn path_head(path: &str) -> &str = path.split_once('.').map_or(path, |(head, _)| head);
+    fn supplied_by_all(calls: Option<&[Call<'_>]>, head: &str) -> bool = calls.is_some_and(|calls|
+        calls.iter().all(|call| call.node.use_parameter(head).is_some()));
 }
-pub(crate) fn path_head(path: &str) -> &str {
-    path.split_once('.').map_or(path, |(head, _)| head)
-}
-pub(crate) fn walk_nodes<'a>(
+fn walk_nodes<'a>(
     nodes: &'a [BlueprintNode],
-    locals: &mut SmallVec<[&'a str; 4]>,
-    visit: &mut impl FnMut(&'a BlueprintNode, &[&'a str]) -> Parsed<()>,
+    locals: &mut Locals<'a>,
+    visit: &mut impl FnMut(&'a BlueprintNode, &Locals<'a>) -> Parsed<()>,
 ) -> Parsed<()> {
     let depth = locals.len();
     for node in nodes {
@@ -614,15 +534,38 @@ pub(crate) fn walk_nodes<'a>(
     }
     Ok(())
 }
-impl Manifest<'_> {
-    fn asset(&mut self, uri: &AssetUri, span: SourceSpan) {
-        let uri = self.source.asset_uri(span.file_id, uri);
-        record(&mut self.out.assets, uri.as_str(), span);
+impl<'a> Manifest<'a> {
+    accessors! {
+        fn symbol(&self, id: PathId) -> &str = self.symbols.resolve(id).expect("compiled path");
+        fn asset(&mut self, uri: &AssetUri, span: SourceSpan) -> () =
+            record(&mut self.out.assets, self.source.asset_uri(span.file_id, uri).as_str(), span);
+        fn canonical_path(&self, path: &str, span: SourceSpan) -> SmolStr =
+            self.source.path_name(span.file_id, path, |name| self.local_paths.contains(name)).0.into();
+    }
+    fn declaration<'n>(&mut self, node: &'n BlueprintNode) -> Cow<'n, str> {
+        let Some((name, span)) = node.named_arg() else {
+            return "".into();
+        };
+        let out = &mut self.out;
+        let tag = node.tag.as_str();
+        let canonical = || self.source.canonical_name(span.file_id, name);
+        match tag {
+            "state" | "computed" => record(&mut out.write_paths, canonical(), span),
+            "extern" => record(&mut out.read_paths, name, span),
+            "action" => record(&mut out.actions, name, span),
+            "template" => {
+                let template = canonical();
+                record(&mut out.templates, template.as_ref(), node.span);
+                return template;
+            }
+            _ => {}
+        }
+        "".into()
     }
     fn entry(&mut self, template: &str, entry: &BlueprintEntry, locals: &[&str]) -> Parsed<()> {
         let span = entry.span;
-        let field = entry.name.as_deref().unwrap_or_default();
-        if let PropExpr::Asset(uri) = &entry.value {
+        let field = entry.field();
+        if let Asset(uri) = &entry.value {
             self.asset(uri, span);
         } else if field.starts_with("on-")
             && let Some(action) = entry.as_str()
@@ -631,41 +574,23 @@ impl Manifest<'_> {
         }
         let expr = entry.compile(|path| self.symbols.intern(path))?;
         if field.starts_with("bind:") {
-            let path = expr
-                .as_ref()
-                .and_then(CompiledExpr::direct_path)
-                .ok_or_else(|| invalid(span, "two-way binding requires a path"))?;
-            if !locals.contains(&path_head(
-                self.symbols.resolve(path).expect("compiled path"),
-            )) {
+            let direct = expr.as_ref().and_then(Expr::direct_path);
+            let path = entry.need(direct, "two-way binding requires a path")?;
+            if !locals.contains(&path_head(self.symbol(path))) {
                 self.write_paths(template, path, span)?;
             }
         }
-        if let Some(expr) = expr {
-            let calls = self.calls.get(template);
-            for id in expr.dependencies() {
-                let path = self.symbols.resolve(id).expect("compiled path");
-                let head = path_head(path);
-                let provided =
-                    calls.is_some_and(|all| all.iter().all(|call| call.argument(head).is_some()));
-                if token_path(path) || !provided && !locals.contains(&head) {
-                    let canonical = self.canonical_path(path, span);
-                    record(&mut self.out.read_paths, &canonical, span);
-                }
+        let calls = self.calls.get(template).map(Vec::as_slice);
+        for id in expr.iter().flat_map(Expr::dependencies) {
+            let path = self.symbol(id);
+            let head = path_head(path);
+            let local = || locals.contains(&head) || supplied_by_all(calls, head);
+            if token_path(path) || !local() {
+                let name = self.canonical_path(path, span);
+                record(&mut self.out.read_paths, name, span);
             }
         }
         Ok(())
-    }
-    fn canonical_path<'p>(&self, path: &'p str, span: SourceSpan) -> Cow<'p, str> {
-        if token_path(path) {
-            return self.source.canonical_token(span.file_id, path);
-        }
-        let local = self.source.canonical_name(span.file_id, path);
-        if self.local_paths.contains(local.as_ref()) {
-            local
-        } else {
-            Cow::Borrowed(path)
-        }
     }
     fn write_paths(&mut self, template: &str, path: PathId, span: SourceSpan) -> Parsed<()> {
         let mut pending = vec![(template, path, span)];
@@ -674,31 +599,45 @@ impl Manifest<'_> {
             if !seen.insert((template, path, span)) {
                 continue;
             }
-            let name = self.symbols.resolve(path).expect("compiled path");
-            let name = SmolStr::new(name);
+            let name = SmolStr::new(self.symbol(path));
             let head = path_head(&name);
-            let calls = self.calls.get(template);
-            let mut free = calls.is_none();
-            for call in calls.into_iter().flatten() {
-                let Some(arg) = call.argument(head) else {
+            let calls = self.calls.get(template).map_or(&[][..], Vec::as_slice);
+            let mut free = calls.is_empty();
+            for call in calls {
+                let Some(arg) = call.node.use_parameter(head) else {
                     free = true;
                     continue;
                 };
                 let expr = arg.compile(|name| self.symbols.intern(name))?;
-                let direct = expr.as_ref().and_then(CompiledExpr::direct_path);
-                let Some(path) = direct.filter(|_| name == head) else {
-                    continue;
-                };
-                let source = self.symbols.resolve(path).expect("compiled path");
-                if !call.locals.contains(&path_head(source)) {
+                if let Some(path) = expr.and_then(|expr| expr.direct_path())
+                    && name == head
+                    && !call.locals.contains(&path_head(self.symbol(path)))
+                {
                     pending.push((&call.caller, path, arg.span));
                 }
             }
             if free {
                 let canonical = self.canonical_path(&name, span);
-                record(&mut self.out.write_paths, &canonical, span);
+                record(&mut self.out.write_paths, canonical, span);
             }
         }
         Ok(())
+    }
+    fn index_calls(&mut self, caller: &'a BlueprintNode, locals: &mut Locals<'a>) -> Parsed<()> {
+        let caller_name = SmolStr::from(self.source.qualified(caller)?);
+        walk_nodes(&caller.children, locals, &mut |node, locals| {
+            if node.tag == "use" {
+                let arg = node.require_arg(0)?;
+                let name = arg.require_text("expected a name")?;
+                let callee = SmolStr::from(self.source.canonical_name(node.span.file_id, name));
+                record(&mut self.out.templates, callee.clone(), arg.span);
+                self.calls.entry(callee).or_default().push(Call {
+                    caller: caller_name.clone(),
+                    node,
+                    locals: locals.clone(),
+                });
+            }
+            Ok(())
+        })
     }
 }

@@ -575,6 +575,7 @@ dependencies = [
  "smol_str 0.3.7",
  "taffy",
  "thiserror 2.0.21",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -648,7 +649,9 @@ version = "0.2.0"
 dependencies = [
  "fret-core",
  "fret-data",
+ "fret-render",
  "smol_str 0.3.7",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

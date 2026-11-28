@@ -1,6 +1,8 @@
 use fret_data as data;
 
 data::fret_paths! {
+    #[doc = "Paths for HUD state."]
+    #[repr(C)]
     pub struct HudPaths {
         pub paused: bool = "hud.paused",
         pub health: i32 = "hud.health",
@@ -8,9 +10,69 @@ data::fret_paths! {
 }
 
 data::fret_actions! {
+    #[cfg_attr(test, repr(C))]
     pub struct HudActions {
         pub resume = "hud.resume",
         pub close = "hud.close",
+    }
+}
+
+#[allow(dead_code)]
+mod external {
+    #![no_implicit_prelude]
+
+    extern crate core;
+    extern crate fret_data as data;
+    extern crate std;
+
+    struct DataStore;
+    struct FieldMeta;
+    struct UiSchema;
+    struct ActionInterner;
+    struct PathKey;
+    struct ActionId;
+
+    data::fret_paths! {
+        #[doc = "Unavailable paths."]
+        #[cfg(any())]
+        pub struct HiddenPaths { pub missing: MissingType = "unavailable" }
+    }
+    data::fret_actions! {
+        #[cfg_attr(test, doc = "Unavailable actions.", cfg_attr(test, cfg(not(test))))]
+        pub struct HiddenActions { pub missing = 0 }
+    }
+    data::fret_paths! {
+        #[repr(C)]
+        struct ExternalPaths { visible: bool = "visible" }
+    }
+    data::fret_actions! {
+        #[doc = "Visible actions."]
+        pub struct ExternalActions { pub open = "kit.open" }
+    }
+
+    #[test]
+    fn expands_without_a_prelude_or_unqualified_fret_types() {
+        let mut store = data::DataStore::new();
+        let paths = ExternalPaths::intern(&mut store);
+        store.set_typed(paths.visible, true);
+        core::assert_eq!(
+            store.get_typed(paths.visible),
+            core::option::Option::Some(true)
+        );
+        let actions = ExternalActions::intern(store.action_interner_mut());
+        core::assert_eq!(
+            store.action_interner().resolve(actions.open),
+            core::option::Option::Some("kit.open")
+        );
+        let schema = data::fret_schema!("External";
+            "visible" => "Visible", data::FieldKind::Bool, category = "State";
+            "label" => "Label", data::FieldKind::String;
+        );
+        core::assert_eq!(
+            schema.fields[0].category.as_deref(),
+            core::option::Option::Some("State")
+        );
+        core::assert_eq!(schema.fields[1].category, core::option::Option::None);
     }
 }
 

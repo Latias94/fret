@@ -160,7 +160,7 @@ impl Hud {
             &mut self.tree,
             metrics,
             |id, kind, style, known, available| {
-                let NodeKind::Text(text) = kind else {
+                let Some(content) = kind.text_content() else {
                     return Size::ZERO;
                 };
                 let available = known
@@ -168,7 +168,7 @@ impl Hud {
                     .map_or(available.width, AvailableSpace::Definite);
                 let (width, height) = self
                     .text
-                    .measure_intrinsic(id, text, style, available, scale);
+                    .measure_intrinsic(id, content, style, available, scale);
                 Size { width, height }
             },
         );

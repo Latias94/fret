@@ -13,6 +13,7 @@ mod native {
     use fret_core::paint::extract_draw_list;
     use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
     use fret_core::{NodeId, NodeKind, NodeStyle, UiTree};
+    use fret_data::expr::CompiledExpr;
     use fret_data::parse_blueprint;
     use fret_data::patch::mount_blueprint;
     use fret_data::store::DataStore;
@@ -164,7 +165,11 @@ mod native {
             ("tile.highlight", tile)
         };
         let path = store.path_with_origin(path, PathOrigin::Local);
-        store.subscribe(path, edited);
+        let property = if edit_text { "value" } else { "background" };
+        store.replace_bindings(
+            edited,
+            [(property.into(), Arc::new(CompiledExpr::Direct(path)), None)],
+        );
         let mut text_cache = TextLayoutCache::new();
         let fonts = text_cache.font_collection_mut();
         let families = fonts.register_fonts(Blob::new(Arc::new(font_test_data::AHEM)), None);
@@ -202,31 +207,25 @@ mod native {
                 let value = if edit_text {
                     UiValue::Str(text.clone())
                 } else {
-                    UiValue::Bool(alternate)
+                    let red = if alternate { 0.8 } else { 0.1 };
+                    UiValue::Color(Color::from_linear(red, 0.2, 0.3, 1.0))
                 };
-                for &node in store.set(path, value) {
-                    if edit_text {
-                        tree.set_text(node, text.as_ref()).unwrap();
-                    } else {
-                        let red = if alternate { 0.8 } else { 0.1 };
-                        tree.set_background(node, Color::from_linear(red, 0.2, 0.3, 1.0))
-                            .unwrap();
-                    }
-                }
+                store.set(path, value);
+                store.flush(&mut tree);
                 layout_tree(
                     &mut tree,
                     ViewportMetrics::new((logical, logical)),
                     |id, kind, style, known, available| {
                         if edit_text
                             && id == edited
-                            && let NodeKind::Text(text) = kind
+                            && let Some(content) = kind.text_content()
                         {
                             let width = known
                                 .width
                                 .map(AvailableSpace::Definite)
                                 .unwrap_or(available.width);
                             let (width, height) =
-                                text_cache.measure_intrinsic(id, text, style, width, 1.0);
+                                text_cache.measure_intrinsic(id, content, style, width, 1.0);
                             Size { width, height }
                         } else {
                             Size::ZERO

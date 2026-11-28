@@ -1,4 +1,408 @@
-//! Pooled virtualized list widget (`P3-U2`, see `docs/adr/0006-headless-behaviors-widgets-and-reflection.md`).
-//!
-//! Integrates `virtualizer` (or Fenwick prefix sums) over a fixed `visible + 2*overscan`
-//! `NodeId` pool, keeping selection and expanded flags externally in `SelectionModel`.
+//! Axis geometry and keyed retained nodes for virtual lists, tables, and grids.
+
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+    ops::Range,
+};
+
+use fret_core::{NodeId, NodeKind, NodeStyle, UiTree};
+
+/// Positive band sizes and their prefix sums, in logical pixels.
+#[derive(Debug, Clone)]
+pub struct FenwickTree {
+    sizes: Vec<f64>,
+    sums: Vec<f64>,
+}
+
+impl FenwickTree {
+    /// Builds in O(n). Sizes must be positive and the total must be finite.
+    pub fn new(sizes: Vec<f64>) -> Option<Self> {
+        let mut sums = vec![0.0; sizes.len() + 1];
+        for (index, &size) in sizes.iter().enumerate() {
+            if !valid_size(size) {
+                return None;
+            }
+            let i = index + 1;
+            sums[i] += size;
+            let parent = i + low_bit(i);
+            if parent < sums.len() {
+                sums[parent] += sums[i];
+            }
+        }
+        let tree = Self { sizes, sums };
+        tree.prefix(tree.sizes.len()).is_finite().then_some(tree)
+    }
+
+    /// Sum of sizes before `end`, clamped to the length of the axis.
+    pub fn prefix(&self, end: usize) -> f64 {
+        // Accumulate blocks in lookup order so both methods agree at band boundaries.
+        let (mut index, mut sum) = (0, 0.0);
+        let mut remaining = end.min(self.sizes.len());
+        while remaining != 0 {
+            let step = 1 << remaining.ilog2();
+            index += step;
+            sum += self.sums[index];
+            remaining -= step;
+        }
+        sum
+    }
+
+    /// Band containing `offset`, or the length of the axis at or past the end.
+    pub fn lookup(&self, offset: f64) -> usize {
+        let offset = offset.max(0.0);
+        let len = self.sizes.len();
+        let (mut index, mut prefix) = (0, 0.0);
+        let mut step = len.next_power_of_two();
+        while step != 0 {
+            let next = index + step;
+            if next <= len && prefix + self.sums[next] <= offset {
+                index = next;
+                prefix += self.sums[next];
+            }
+            step >>= 1;
+        }
+        index
+    }
+
+    /// Replaces one size in O(log n), returning the change in total size.
+    pub fn resize(&mut self, band: usize, size: f64) -> Option<f64> {
+        let old = *self.sizes.get(band)?;
+        let delta = size - old;
+        if !valid_size(size) || !(self.prefix(self.sizes.len()) + delta).is_finite() {
+            return None;
+        }
+        self.sizes[band] = size;
+        let mut i = band + 1;
+        while i < self.sums.len() {
+            self.sums[i] = (self.sums[i] - old) + size;
+            i += low_bit(i);
+        }
+        Some(delta)
+    }
+}
+
+fn low_bit(i: usize) -> usize {
+    i & i.wrapping_neg()
+}
+
+fn valid_size(size: f64) -> bool {
+    size.is_finite() && size > 0.0
+}
+
+#[derive(Debug, Clone)]
+pub enum SizeModel {
+    Uniform(f64),
+    Variable(FenwickTree),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScrollAnchor {
+    #[default]
+    Start,
+    /// Follows the end when the viewport starts the frame at the scroll limit.
+    End,
+}
+
+/// Scroll input and compensation for a single frame on one axis.
+#[derive(Debug)]
+pub struct ScrollFrame {
+    original: f64,
+    viewport: f64,
+    band: Option<usize>,
+    within: f64,
+    follow_end: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StickyHeader {
+    pub index: usize,
+    /// Position relative to the viewport start. The next header can push it negative.
+    pub offset: f64,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct VirtualPlan {
+    pub visible: Range<usize>,
+    pub window: Range<usize>,
+    /// Unique items outside `window`, including the active sticky header if needed.
+    pub pinned_indices: Vec<usize>,
+    pub sticky: Option<StickyHeader>,
+    pub scroll_offset: f64,
+    /// Add to the original scroll offset before positioning the rows in this plan.
+    pub scroll_delta: f64,
+}
+
+impl VirtualPlan {
+    pub fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.window
+            .clone()
+            .chain(self.pinned_indices.iter().copied())
+    }
+}
+
+/// Items are packed in bands of `lanes` items along the cross axis. A band's measured
+/// size is shared by its items (typically the largest main-axis size in the band).
+#[derive(Debug, Clone)]
+pub struct VirtualAxis {
+    items: usize,
+    lanes: usize,
+    sizes: SizeModel,
+}
+
+impl VirtualAxis {
+    /// The final band can be partial. A variable model needs one size per band.
+    pub fn new(items: usize, lanes: usize, sizes: SizeModel) -> Option<Self> {
+        if lanes == 0 {
+            return None;
+        }
+        let bands = items.div_ceil(lanes);
+        let valid = match &sizes {
+            SizeModel::Uniform(size) => valid_size(*size) && (bands as f64 * size).is_finite(),
+            SizeModel::Variable(tree) => tree.sizes.len() == bands,
+        };
+        valid.then_some(Self {
+            items,
+            lanes,
+            sizes,
+        })
+    }
+
+    pub fn total_size(&self) -> f64 {
+        self.prefix(self.bands())
+    }
+
+    pub fn prefix(&self, band: usize) -> f64 {
+        match &self.sizes {
+            SizeModel::Uniform(size) => band.min(self.bands()) as f64 * size,
+            SizeModel::Variable(tree) => tree.prefix(band),
+        }
+    }
+
+    pub fn lookup(&self, offset: f64) -> usize {
+        match &self.sizes {
+            SizeModel::Variable(tree) => tree.lookup(offset),
+            SizeModel::Uniform(size) => {
+                let bands = self.bands();
+                let band = ((offset / size) as usize).min(bands);
+                if band < bands && self.prefix(band + 1) <= offset {
+                    band + 1
+                } else if self.prefix(band) > offset {
+                    band.saturating_sub(1)
+                } else {
+                    band
+                }
+            }
+        }
+    }
+
+    /// Capture the reading position before edits. Use the resulting frame with this axis.
+    pub fn begin_frame(&self, offset: f64, viewport: f64, anchor: ScrollAnchor) -> ScrollFrame {
+        let original = if offset.is_finite() { offset } else { 0.0 };
+        let viewport = viewport.max(0.0);
+        let limit = (self.total_size() - viewport).max(0.0);
+        let offset = original.clamp(0.0, limit);
+        let band = (self.items != 0).then(|| self.lookup(offset));
+        ScrollFrame {
+            original,
+            viewport,
+            band,
+            within: (offset - self.prefix(band.unwrap_or(0))).max(0.0),
+            follow_end: anchor == ScrollAnchor::End && offset == limit,
+        }
+    }
+
+    /// Changes one band of a variable axis and returns the change in its size.
+    pub fn resize(&mut self, band: usize, size: f64) -> Option<f64> {
+        let SizeModel::Variable(tree) = &mut self.sizes else {
+            return None;
+        };
+        tree.resize(band, size)
+    }
+
+    /// Prepends complete bands to preserve lane membership. Uniform axes take an empty `sizes`
+    /// slice in O(1). Variable axes rebuild in linear time using one size per new band.
+    pub fn prepend(&mut self, bands: usize, sizes: &[f64], frame: &mut ScrollFrame) -> Option<()> {
+        let items = bands.checked_mul(self.lanes)?.checked_add(self.items)?;
+        match &mut self.sizes {
+            SizeModel::Uniform(size)
+                if sizes.is_empty() && (items.div_ceil(self.lanes) as f64 * *size).is_finite() => {}
+            SizeModel::Variable(tree) if sizes.len() == bands => {
+                if bands != 0 {
+                    *tree = FenwickTree::new(sizes.iter().chain(&tree.sizes).copied().collect())?;
+                }
+            }
+            _ => return None,
+        }
+        frame.band = frame.band.map(|band| band.saturating_add(bands));
+        self.items = items;
+        Some(())
+    }
+
+    /// `overscan` counts bands. `sticky_headers` contains sorted item indices.
+    /// Include the focused item's index in `pinned_indices` to keep its node resident.
+    pub fn plan(
+        &self,
+        frame: &ScrollFrame,
+        overscan: usize,
+        sticky_headers: &[usize],
+        pinned_indices: &[usize],
+    ) -> VirtualPlan {
+        let total = self.total_size();
+        let limit = (total - frame.viewport).max(0.0);
+        // Resolve against the final geometry so a transient shrink never clamps the anchor.
+        let scroll = match frame.band {
+            _ if frame.follow_end => limit,
+            Some(band) => {
+                let start = self.prefix(band);
+                let size = self.prefix(band.saturating_add(1)) - start;
+                (start + frame.within.min(size)).min(limit)
+            }
+            None => 0.0,
+        };
+        let first = self.lookup(scroll);
+        let end = (scroll + frame.viewport).min(total);
+        let items = |band: usize| band.saturating_mul(self.lanes).min(self.items);
+        let (visible, window, sticky) = if end > scroll {
+            let last = self.lookup(end);
+            let past = last.saturating_add(usize::from(self.prefix(last) < end));
+            let window =
+                items(first.saturating_sub(overscan))..items(past.saturating_add(overscan));
+            let sticky = self.sticky(sticky_headers, items(first + 1), scroll);
+            (items(first)..items(past), window, sticky)
+        } else {
+            let first = items(first);
+            (first..first, first..first, None)
+        };
+        let mut seen = HashSet::new();
+        let pinned_indices = pinned_indices
+            .iter()
+            .copied()
+            .chain(sticky.map(|header| header.index))
+            .filter(|&i| i < self.items && !window.contains(&i) && seen.insert(i))
+            .collect();
+        VirtualPlan {
+            visible,
+            window,
+            pinned_indices,
+            sticky,
+            scroll_offset: scroll,
+            scroll_delta: scroll - frame.original,
+        }
+    }
+
+    fn sticky(&self, headers: &[usize], boundary: usize, scroll: f64) -> Option<StickyHeader> {
+        let next = headers.partition_point(|&index| index < boundary);
+        let index = *headers.get(next.checked_sub(1)?)?;
+        let mut offset = 0.0;
+        if let Some(&next) = headers.get(next).filter(|&&i| i < self.items) {
+            let band = index / self.lanes;
+            let size = self.prefix(band + 1) - self.prefix(band);
+            offset = (self.prefix(next / self.lanes) - scroll - size).min(0.0);
+        }
+        Some(StickyHeader { index, offset })
+    }
+
+    fn bands(&self) -> usize {
+        self.items.div_ceil(self.lanes)
+    }
+}
+
+/// Lifecycle of a retained row slot. Rebinding is where callers replace per-key content,
+/// subscriptions, and transient state. Selection and other durable state stay keyed externally.
+#[derive(Debug)]
+pub enum PoolChange<'a, K> {
+    Bind {
+        key: &'a K,
+        node: NodeId,
+        previous: Option<&'a K>,
+    },
+    Remove {
+        key: &'a K,
+        node: NodeId,
+    },
+}
+
+/// Owns the row slots for one tree. The caller attaches and lays out slots under its container.
+#[derive(Debug)]
+pub struct NodePool<K> {
+    live: HashMap<K, NodeId>,
+    incoming: HashMap<K, usize>,
+    ordered: Vec<Option<K>>,
+    spare: Vec<(K, NodeId)>,
+}
+
+impl<K> Default for NodePool<K> {
+    fn default() -> Self {
+        Self {
+            live: HashMap::new(),
+            incoming: HashMap::new(),
+            ordered: Vec::new(),
+            spare: Vec::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash> NodePool<K> {
+    pub fn len(&self) -> usize {
+        self.live.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.live.is_empty()
+    }
+
+    pub fn get(&self, key: &K) -> Option<NodeId> {
+        self.live.get(key).copied()
+    }
+
+    /// Keeps surviving keys, recycles leaving slots, then removes excess slots from the tree.
+    /// New keys bind in order of first occurrence.
+    pub fn reconcile(
+        &mut self,
+        tree: &mut UiTree,
+        keys: impl IntoIterator<Item = K>,
+        mut change: impl FnMut(&mut UiTree, PoolChange<'_, K>),
+    ) {
+        for key in keys {
+            self.incoming.entry(key).or_insert_with(|| {
+                let index = self.ordered.len();
+                self.ordered.push(None);
+                index
+            });
+        }
+        let leaving = self.live.extract_if(|key, node| {
+            tree.kind(*node).is_none() || self.incoming.remove(key).is_none()
+        });
+        self.spare.extend(leaving);
+        self.spare.retain(|(key, node)| {
+            let exists = tree.kind(*node).is_some();
+            if !exists {
+                change(tree, PoolChange::Remove { key, node: *node });
+            }
+            exists
+        });
+        for (key, index) in self.incoming.drain() {
+            self.ordered[index] = Some(key);
+        }
+        for key in self.ordered.drain(..).flatten() {
+            let (previous, node) = match self.spare.pop() {
+                Some((old, node)) => (Some(old), node),
+                None => (None, tree.spawn(NodeKind::Box, NodeStyle::default())),
+            };
+            change(
+                tree,
+                PoolChange::Bind {
+                    key: &key,
+                    node,
+                    previous: previous.as_ref(),
+                },
+            );
+            self.live.insert(key, node);
+        }
+        for (key, node) in self.spare.drain(..) {
+            change(tree, PoolChange::Remove { key: &key, node });
+            tree.remove_subtree(node);
+        }
+    }
+}

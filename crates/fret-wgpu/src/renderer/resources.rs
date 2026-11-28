@@ -12,7 +12,7 @@ use fret_render::{AlphaMode, ColorTransfer};
 
 use super::{Matrix, PassTargetKey};
 
-pub(super) const CACHED_UNIFORMS_PER_TRANSFORM: usize = 4;
+const CACHED_UNIFORMS_PER_TRANSFORM: usize = 4;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -44,11 +44,6 @@ pub(super) struct Uniforms {
 impl Uniforms {
     pub(super) fn truncate(&mut self, transforms: usize) {
         self.by_transform.truncate(transforms);
-    }
-
-    #[cfg(test)]
-    pub(super) fn slot_count(&self, transform: usize) -> usize {
-        self.by_transform[transform].len()
     }
 
     pub(super) fn bind(
@@ -162,7 +157,7 @@ pub(super) fn instance_buffer(
     (buffer, binding)
 }
 
-pub(crate) fn texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+pub(super) fn texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("Fret texture layout"),
         entries: &[
@@ -260,7 +255,7 @@ impl BuiltinShaders {
     }
 }
 
-pub(super) fn pipeline(
+fn pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
@@ -350,13 +345,14 @@ impl TextureSlot {
 
 /// Bindings and procedural quad helpers for custom WGSL materials.
 /// `params[0..4]` holds the payload bytes, `params[4].x` its length in bytes,
-/// and `params[4].y` the effective opacity. `target_color` applies HDR white scaling.
+/// and `params[4].y` the effective opacity. Pass linear premultiplied output to `target_color`
+/// for HDR white scaling and per-target encoding.
 pub const QUAD_SHADER_PRELUDE: &str = r"
 struct Globals {
     view_proj: mat4x4<f32>,
     viewport_size: vec2<f32>,
     scale_factor: f32,
-    // 0 is linear, 1 is an attachment with hardware sRGB encoding.
+    // 0 is linear, 1 is hardware sRGB, and 2 is software sRGB.
     target_encoding: u32,
     gamma: f32,
     contrast: f32,
@@ -397,7 +393,16 @@ fn premultiply(color: vec4<f32>) -> vec4<f32> {
 }
 
 fn target_color(color: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(color.rgb * globals.hdr_white_scale, color.a);
+    let rgb = color.rgb * globals.hdr_white_scale;
+    if globals.target_encoding == 2u {
+        if color.a <= 0.0 { return vec4<f32>(0.0); }
+        let straight = rgb / color.a;
+        let cutoff = vec3<f32>(0.0031308);
+        let srgb = select(1.055 * pow(max(straight, cutoff), vec3<f32>(1.0 / 2.4)) - 0.055,
+                          12.92 * straight, straight <= cutoff);
+        return vec4<f32>(srgb * color.a, color.a);
+    }
+    return vec4<f32>(rgb, color.a);
 }
 
 fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
@@ -410,7 +415,11 @@ fn sampled_color(texel: vec4<f32>, tint: vec4<f32>, flags: u32) -> vec4<f32> {
     var rgb = texel.rgb;
     if (flags & 2u) != 0u {
         if associated {
-            rgb = srgb_to_linear(rgb / max(texel.a, 0.0000001)) * texel.a;
+            if texel.a > 0.0 {
+                rgb = srgb_to_linear(min(rgb / texel.a, vec3<f32>(1.0))) * texel.a;
+            } else {
+                rgb = vec3<f32>(0.0);
+            }
         } else {
             rgb = srgb_to_linear(rgb);
         }

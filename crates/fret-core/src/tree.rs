@@ -1,19 +1,20 @@
 //! Structure-of-Arrays retained [`UiTree`] with `O(dirty)` invalidation tracking.
 
-use std::{iter::successors, sync::Mutex};
+use std::{
+    iter::successors,
+    sync::{Arc, Mutex},
+};
 
 use bitflags::bitflags;
 use fret_render::{Color, Corners, MaterialId, NineSliceInsets, Rect, TextureId, UvRect};
 use rustc_hash::FxHashSet;
-use slotmap::{SecondaryMap, SlotMap, new_key_type};
+use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap, new_key_type};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 
 use crate::behaviors::{FocusState, LayerStack, MotionProperty, MotionState};
-use crate::input::{
-    ActionId, ChangeSource, EditPhase, InputState, UiAction, ValueEdit, WriteBinding,
-};
+use crate::input::InputState;
 use crate::layout::{
     AlignItems, AlignSelf, Direction, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack,
     JustifyContent, LayoutDirection, LayoutState, Length, Overflow, Position,
@@ -21,7 +22,7 @@ use crate::layout::{
 use crate::observe::{InvalidationCause, Observation, Semantics};
 use crate::{
     paint::PaintScratch,
-    text::TextStyle,
+    text::{RichText, TextContent, TextEditState, TextStyle},
     value::{UiValue, update, update_str},
 };
 
@@ -47,12 +48,13 @@ bitflags! {
     }
 }
 
-const STYLE_LAYOUT: DirtyFlags = DirtyFlags::STYLE
-    .union(DirtyFlags::LAYOUT)
-    .union(DirtyFlags::PAINT)
-    .union(DirtyFlags::HIT);
-const PAINT_HIT: DirtyFlags = DirtyFlags::PAINT.union(DirtyFlags::HIT);
-const PAINT_A11Y: DirtyFlags = DirtyFlags::PAINT.union(DirtyFlags::A11Y);
+use DirtyFlags as Dirty;
+
+const STYLE_LAYOUT: Dirty = Dirty::ALL.difference(Dirty::A11Y);
+const TOPOLOGY_DIRTY: Dirty = Dirty::ALL.difference(Dirty::STYLE);
+const PAINT_HIT: Dirty = Dirty::PAINT.union(Dirty::HIT);
+const PAINT_A11Y: Dirty = Dirty::PAINT.union(Dirty::A11Y);
+const TEXT_LAYOUT: Dirty = Dirty::LAYOUT.union(Dirty::PAINT);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PointerEvents {
@@ -71,26 +73,36 @@ bitflags! {
         const FOCUS_VISIBLE = 1 << 3;
         const DISABLED      = 1 << 4;
         const DRAG_OVER     = 1 << 5;
+        const CHECKED       = 1 << 6;
+        const SELECTED      = 1 << 7;
     }
 }
 
-/// Compact node kind distinguishing rendering & interaction semantics.
-#[derive(Debug, Clone, PartialEq)]
-pub enum NodeKind {
-    Box,
-    Text(SmolStr),
-    Sprite {
-        texture: TextureId,
-        uv: UvRect,
-        nine_slice: Option<NineSliceInsets>,
-    },
-    Viewport {
-        texture: TextureId,
-        interactive: bool,
-    },
-    Custom {
-        material: MaterialId,
-    },
+const SEMANTIC_PSEUDO: PseudoState = PseudoState::DISABLED
+    .union(PseudoState::FOCUSED)
+    .union(PseudoState::CHECKED)
+    .union(PseudoState::SELECTED);
+
+records! {
+    #[derive(Clone, PartialEq)]
+    /// Compact node kind distinguishing rendering and interaction semantics.
+    pub enum NodeKind {
+        Box,
+        Text(SmolStr),
+        RichText(Arc<RichText>),
+        Sprite { texture: TextureId, uv: UvRect, nine_slice: Option<NineSliceInsets> },
+        Viewport { texture: TextureId, uv: UvRect, interactive: bool },
+        Custom { material: MaterialId },
+    }
+}
+
+macro_rules! typed_value {
+    ($value:expr, $kind:ident) => {
+        match $value {
+            UiValue::$kind(value) => Some(*value),
+            _ => None,
+        }
+    };
 }
 
 impl NodeKind {
@@ -98,259 +110,163 @@ impl NodeKind {
     pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool {
         self.update_property(name, value).is_some()
     }
-
     fn update_property(&mut self, name: &str, value: &UiValue) -> Option<bool> {
-        Some(match (name, self, value) {
-            ("value", Self::Text(text), UiValue::Str(value)) => update_str(text, value),
-            ("value", Self::Text(text), value) => update(
-                text,
-                match value {
-                    UiValue::I64(value) => format_smolstr!("{value}"),
-                    UiValue::F64(value) => format_smolstr!("{value}"),
-                    UiValue::Bool(value) => format_smolstr!("{value}"),
-                    _ => SmolStr::default(),
-                },
-            ),
-            (
-                "texture",
-                Self::Sprite { texture, .. } | Self::Viewport { texture, .. },
-                UiValue::Texture(id),
-            ) => update(texture, *id),
-            ("uv", Self::Sprite { uv, .. }, UiValue::Vec4([u0, v0, u1, v1])) => update(
-                uv,
-                UvRect {
-                    u0: *u0,
-                    v0: *v0,
-                    u1: *u1,
-                    v1: *v1,
-                },
-            ),
-            (
-                "nine-slice",
-                Self::Sprite { nine_slice, .. },
-                UiValue::Vec4([left, top, right, bottom]),
-            ) => update(
-                nine_slice,
-                Some(NineSliceInsets {
-                    left: *left,
-                    top: *top,
-                    right: *right,
-                    bottom: *bottom,
-                }),
-            ),
-            ("interactive", Self::Viewport { interactive, .. }, UiValue::Bool(value)) => {
-                update(interactive, *value)
+        use UiValue as V;
+        Some(match (name, self) {
+            ("value", Self::Text(text)) => match value {
+                V::Str(value) => update_str(text, value),
+                V::I64(value) => update(text, format_smolstr!("{value}")),
+                V::F64(value) => update(text, format_smolstr!("{value}")),
+                V::Bool(value) => update(text, format_smolstr!("{value}")),
+                _ => update(text, SmolStr::default()),
+            },
+            ("texture", Self::Sprite { texture, .. } | Self::Viewport { texture, .. }) => {
+                update(texture, typed_value!(value, Texture)?)
             }
-            ("material", kind, UiValue::I64(material)) => update(
-                kind,
-                Self::Custom {
-                    material: MaterialId(u32::try_from(*material).ok()?),
-                },
-            ),
+            ("uv", Self::Sprite { uv, .. } | Self::Viewport { uv, .. }) => {
+                let [u0, v0, u1, v1] = typed_value!(value, Vec4)?;
+                update(uv, UvRect { u0, v0, u1, v1 })
+            }
+            ("nine-slice", Self::Sprite { nine_slice, .. }) => {
+                let [left, top, right, bottom] = typed_value!(value, Vec4)?;
+                let insets = NineSliceInsets {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+                update(nine_slice, Some(insets))
+            }
+            ("interactive", Self::Viewport { interactive, .. }) => {
+                update(interactive, typed_value!(value, Bool)?)
+            }
+            ("material", kind) => {
+                let material = MaterialId(typed_value!(value, I64)?.try_into().ok()?);
+                update(kind, Self::Custom { material })
+            }
             _ => return None,
         })
     }
+    pub fn text_content(&self) -> Option<TextContent<'_>> {
+        match self {
+            Self::Text(text) => Some(TextContent::Plain(text)),
+            Self::RichText(text) => Some(TextContent::Rich(text)),
+            _ => None,
+        }
+    }
 }
 
-/// Style payload stored in the SoA style column. Lengths are in logical pixels.
-#[derive(Debug, Clone, PartialEq)]
-pub struct NodeStyle {
-    pub width: Length,
-    pub height: Length,
-    pub direction: LayoutDirection,
-    pub display: Display,
-    pub flex_direction: FlexDirection,
-    pub flex_wrap: FlexWrap,
-    pub flex_grow: f32,
-    pub flex_shrink: f32,
-    pub grid_template_rows: Vec<GridTrack>,
-    pub grid_template_columns: Vec<GridTrack>,
-    pub align_items: AlignItems,
-    pub align_self: Option<AlignSelf>,
-    pub justify_content: JustifyContent,
-    pub position: Position,
-    pub inset: EdgeInsets,
-    pub padding: EdgeInsets,
-    pub margin: EdgeInsets,
-    pub gap: Length,
-    /// Clipped or scrollable nodes with both dimensions set have a fixed layout footprint.
-    pub overflow: Overflow,
-    pub background: Color,
-    pub border_color: Color,
-    pub border_width: f32,
-    pub corners: Corners,
-    /// Optional visual border widths per side. Layout still uses `border_width`.
-    pub paint_border: Option<NineSliceInsets>,
-    /// Signed shadow sigma in logical pixels, positive for drop and negative for inset.
-    pub shadow_blur: f32,
-    pub text_color: Color,
-    pub tint: Color,
-    pub clip_children: bool,
-    pub focusable: bool,
-    pub tab_index: Option<i32>,
-    pub pointer_events: PointerEvents,
-    pub opacity: f32,
-    pub z_index: i32,
+macro_rules! fields_with_defaults {
+    ($(#[$meta:meta])* $name:ident { $($(#[$doc:meta])* $field:ident: $ty:ty = $default:expr,)+ }) => {
+        $(#[$meta])* pub struct $name { $($(#[$doc])* pub $field: $ty,)+ }
+        impl Default for $name {
+            fn default() -> Self { Self { $($field: $default,)+ } }
+        }
+    };
+}
+
+macro_rules! node_style {
+    ($value:ident; $($base:expr => {
+        $($(#[$doc:meta])* $field:ident: $ty:ty = $default:expr
+            $(=> $name:pat => $read:expr $(; $extra:expr)?)?,)+
+    })+) => {
+        fields_with_defaults! {
+            /// Style payload stored in the SoA style column.
+            #[derive(Debug, Clone, PartialEq)]
+            NodeStyle { $($($(#[$doc])* $field: $ty = $default,)+)+ }
+        }
+        impl NodeStyle {
+            fn changed_flags(&self, other: &Self) -> Dirty {
+                let mut flags = Dirty::empty();
+                $(
+                    if $(self.$field != other.$field)||+ { flags |= $base; }
+                    $($($(if self.$field != other.$field { flags |= $extra; })?)?)+
+                )+
+                flags
+            }
+            fn update_property(&mut self, name: &str, $value: &UiValue) -> Option<Dirty> {
+                let (changed, flags) = match name {
+                    $($($($name => (update(&mut self.$field, $read), ($base)$(.union($extra))?),)?)+)+
+                    _ => (self.update_edges(name, $value)?, STYLE_LAYOUT),
+                };
+                Some(if changed { flags } else { Dirty::empty() })
+            }
+        }
+    };
+}
+
+macro_rules! parse_enum {
+    ($value:ident, $ty:ident, $($name:pat => $variant:ident),+ $(,)?) => {
+        match $value.as_str()? { $($name => $ty::$variant,)+ _ => return None }
+    };
+}
+
+pub(crate) use parse_enum;
+
+node_style! {
+    v;
+    STYLE_LAYOUT => {
+        width: Length = Length::Auto => "width" => v.length()?,
+        height: Length = Length::Auto => "height" => v.length()?,
+        direction: LayoutDirection = LayoutDirection::Inherit => "direction" =>
+            parse_enum!(v, LayoutDirection, "ltr" => Ltr, "rtl" => Rtl, "inherit" => Inherit),
+        display: Display = Display::default() => "display" =>
+            parse_enum!(v, Display, "none" => None, "flex" => Flex, "grid" => Grid); Dirty::A11Y,
+        flex_direction: FlexDirection = FlexDirection::default() => "flex-direction" =>
+            parse_enum!(v, FlexDirection, "row" => Row, "column" => Column,
+                "row-reverse" => RowReverse, "column-reverse" => ColumnReverse),
+        flex_wrap: FlexWrap = FlexWrap::default() => "flex-wrap" =>
+            parse_enum!(v, FlexWrap, "wrap" => Wrap, "no-wrap" => NoWrap, "wrap-reverse" => WrapReverse),
+        flex_grow: f32 = 0.0 => "flex-grow" => v.pixel_scalar()?,
+        flex_shrink: f32 = 1.0 => "flex-shrink" => v.pixel_scalar()?,
+        grid_template_rows: Vec<GridTrack> = Vec::new(),
+        grid_template_columns: Vec<GridTrack> = Vec::new(),
+        align_items: AlignItems = AlignItems::default() => "align-items" | "align" =>
+            parse_enum!(v, AlignItems, "start" | "bottom-left" => START,
+                "center" => CENTER, "end" => END, "stretch" => STRETCH),
+        align_self: Option<AlignSelf> = None,
+        justify_content: JustifyContent = JustifyContent::default() => "justify-content" =>
+            parse_enum!(v, JustifyContent, "start" => START, "center" => CENTER, "end" => END,
+                "space-between" => SPACE_BETWEEN, "space-around" => SPACE_AROUND,
+                "space-evenly" => SPACE_EVENLY),
+        position: Position = Position::default() => "position" =>
+            parse_enum!(v, Position, "relative" => Relative, "absolute" => Absolute),
+        inset: EdgeInsets = EdgeInsets::default(),
+        padding: EdgeInsets = EdgeInsets::ZERO,
+        margin: EdgeInsets = EdgeInsets::ZERO,
+        gap: Length = Length::Px(0.0) => "gap" => v.length()?,
+        overflow: Overflow = Overflow::Visible => "overflow" =>
+            parse_enum!(v, Overflow, "visible" => Visible, "clip" => Clip, "hidden" => Hidden, "scroll" => Scroll),
+        border_width: f32 = 0.0 => "border-width" => v.pixel_scalar()?.max(0.0),
+        clip_children: bool = false => "clip-children" => typed_value!(v, Bool)?,
+    }
+    Dirty::PAINT => {
+        background: Color = Color::TRANSPARENT => "background" | "bg" => typed_value!(v, Color)?,
+        border_color: Color = Color::TRANSPARENT => "border-color" => typed_value!(v, Color)?,
+        corners: Corners = Corners::default() => "radius" => Corners::all(v.pixel_scalar()?.max(0.0)),
+        /// Per-side visual border widths. Layout uses `border_width`.
+        paint_border: Option<NineSliceInsets> = None,
+        /// Signed shadow sigma in logical pixels (positive for drop, negative for inset).
+        shadow_blur: f32 = 0.0 => "shadow-blur" => v.pixel_scalar()?,
+        text_color: Color = Color::BLACK => "color" | "text-color" => typed_value!(v, Color)?,
+        tint: Color = Color::WHITE => "tint" => typed_value!(v, Color)?,
+        focusable: bool = false => "focusable" => typed_value!(v, Bool)?; Dirty::A11Y,
+        tab_index: Option<i32> = None => "tab-index" =>
+            if *v == UiValue::Null { None } else { Some(v.pixel_scalar()? as i32) }; Dirty::A11Y,
+        pointer_events: PointerEvents = PointerEvents::Auto => "pointer-events" =>
+            parse_enum!(v, PointerEvents, "auto" => Auto, "box-none" => BoxNone, "none" => None); Dirty::HIT,
+        opacity: f32 = 1.0 => "opacity" => v.pixel_scalar()?.clamp(0.0, 1.0),
+        z_index: i32 = 0 => "z-index" => v.pixel_scalar()? as i32; Dirty::HIT,
+    }
 }
 
 impl NodeStyle {
-    pub fn clips_children(&self) -> bool {
-        self.clip_children || self.overflow != Overflow::Visible
+    accessors! {
+        pub fn clips_children(&self) -> bool = self.clip_children || self.overflow != Overflow::Visible;
+        fn paint_order_key(&self) -> (Display, i32, bool) = (self.display, self.z_index, self.clips_children());
+        /// Applies a named style property shared by declarative and runtime updates.
+        pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool = self.update_property(name, value).is_some();
     }
-
-    fn paint_order_key(&self) -> (Display, i32, bool) {
-        (self.display, self.z_index, self.clips_children())
-    }
-
-    /// Applies a named style property shared by declarative and runtime updates.
-    pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool {
-        self.update_property(name, value).is_some()
-    }
-
-    fn update_property(&mut self, name: &str, value: &UiValue) -> Option<DirtyFlags> {
-        macro_rules! field {
-            ($field:ident, $value:expr) => {
-                field!($field, $value, STYLE_LAYOUT)
-            };
-            ($field:ident, $value:expr, $flags:expr) => {
-                if update(&mut self.$field, $value) {
-                    $flags
-                } else {
-                    DirtyFlags::empty()
-                }
-            };
-        }
-        Some(match (name, value) {
-            ("width", _) => field!(width, value.length()?),
-            ("height", _) => field!(height, value.length()?),
-            ("gap", _) => field!(gap, value.length()?),
-            ("background" | "bg", UiValue::Color(color)) => {
-                field!(background, *color, DirtyFlags::PAINT)
-            }
-            ("border-color", UiValue::Color(color)) => {
-                field!(border_color, *color, DirtyFlags::PAINT)
-            }
-            ("color" | "text-color", UiValue::Color(color)) => {
-                field!(text_color, *color, DirtyFlags::PAINT)
-            }
-            ("tint", UiValue::Color(color)) => field!(tint, *color, DirtyFlags::PAINT),
-            ("clip-children", UiValue::Bool(clip)) => field!(clip_children, *clip),
-            ("focusable", UiValue::Bool(focusable)) => field!(focusable, *focusable, PAINT_A11Y),
-            ("pointer-events", _) => field!(
-                pointer_events,
-                match value.as_str()? {
-                    "auto" => PointerEvents::Auto,
-                    "box-none" => PointerEvents::BoxNone,
-                    "none" => PointerEvents::None,
-                    _ => return None,
-                },
-                PAINT_HIT
-            ),
-            ("direction", _) => field!(
-                direction,
-                match value.as_str()? {
-                    "ltr" => LayoutDirection::Ltr,
-                    "rtl" => LayoutDirection::Rtl,
-                    "inherit" => LayoutDirection::Inherit,
-                    _ => return None,
-                }
-            ),
-            ("position", _) => field!(
-                position,
-                match value.as_str()? {
-                    "relative" => Position::Relative,
-                    "absolute" => Position::Absolute,
-                    _ => return None,
-                }
-            ),
-            ("display", _) => field!(
-                display,
-                match value.as_str()? {
-                    "none" => Display::None,
-                    "flex" => Display::Flex,
-                    "grid" => Display::Grid,
-                    _ => return None,
-                },
-                DirtyFlags::ALL
-            ),
-            ("overflow", _) => field!(
-                overflow,
-                match value.as_str()? {
-                    "visible" => Overflow::Visible,
-                    "clip" => Overflow::Clip,
-                    "hidden" => Overflow::Hidden,
-                    "scroll" => Overflow::Scroll,
-                    _ => return None,
-                }
-            ),
-            ("flex-direction", _) => field!(
-                flex_direction,
-                match value.as_str()? {
-                    "row" => FlexDirection::Row,
-                    "column" => FlexDirection::Column,
-                    "row-reverse" => FlexDirection::RowReverse,
-                    "column-reverse" => FlexDirection::ColumnReverse,
-                    _ => return None,
-                }
-            ),
-            ("flex-wrap", _) => field!(
-                flex_wrap,
-                match value.as_str()? {
-                    "wrap" => FlexWrap::Wrap,
-                    "no-wrap" => FlexWrap::NoWrap,
-                    "wrap-reverse" => FlexWrap::WrapReverse,
-                    _ => return None,
-                }
-            ),
-            ("align-items" | "align", _) => field!(
-                align_items,
-                match value.as_str()? {
-                    "start" | "bottom-left" => AlignItems::START,
-                    "center" => AlignItems::CENTER,
-                    "end" => AlignItems::END,
-                    "stretch" => AlignItems::STRETCH,
-                    _ => return None,
-                }
-            ),
-            ("justify-content", _) => field!(
-                justify_content,
-                match value.as_str()? {
-                    "start" => JustifyContent::START,
-                    "center" => JustifyContent::CENTER,
-                    "end" => JustifyContent::END,
-                    "space-between" => JustifyContent::SPACE_BETWEEN,
-                    "space-around" => JustifyContent::SPACE_AROUND,
-                    "space-evenly" => JustifyContent::SPACE_EVENLY,
-                    _ => return None,
-                }
-            ),
-            ("opacity", _) => field!(
-                opacity,
-                value.pixel_scalar()?.clamp(0.0, 1.0),
-                DirtyFlags::PAINT
-            ),
-            ("border-width", _) => field!(border_width, value.pixel_scalar()?.max(0.0)),
-            ("radius", _) => field!(
-                corners,
-                Corners::all(value.pixel_scalar()?.max(0.0)),
-                DirtyFlags::PAINT
-            ),
-            ("shadow-blur", _) => field!(shadow_blur, value.pixel_scalar()?, DirtyFlags::PAINT),
-            ("z-index", _) => field!(z_index, value.pixel_scalar()? as i32, PAINT_HIT),
-            ("tab-index", UiValue::Null) => field!(tab_index, None, PAINT_A11Y),
-            ("tab-index", _) => field!(tab_index, Some(value.pixel_scalar()? as i32), PAINT_A11Y),
-            ("flex-grow", _) => field!(flex_grow, value.pixel_scalar()?),
-            ("flex-shrink", _) => field!(flex_shrink, value.pixel_scalar()?),
-            _ => {
-                if self.update_edges(name, value)? {
-                    STYLE_LAYOUT
-                } else {
-                    DirtyFlags::empty()
-                }
-            }
-        })
-    }
-
     fn update_edges(&mut self, name: &str, value: &UiValue) -> Option<bool> {
         let (group, side) = name.split_at(name.find('-').unwrap_or(name.len()));
         let edges = match group {
@@ -374,52 +290,11 @@ impl NodeStyle {
     }
 }
 
-impl Default for NodeStyle {
-    fn default() -> Self {
-        Self {
-            width: Length::Auto,
-            height: Length::Auto,
-            direction: LayoutDirection::Inherit,
-            display: Display::default(),
-            flex_direction: FlexDirection::default(),
-            flex_wrap: FlexWrap::default(),
-            flex_grow: 0.0,
-            flex_shrink: 1.0,
-            grid_template_rows: Vec::new(),
-            grid_template_columns: Vec::new(),
-            align_items: AlignItems::default(),
-            align_self: None,
-            justify_content: JustifyContent::default(),
-            position: Position::default(),
-            inset: EdgeInsets::default(),
-            padding: EdgeInsets::ZERO,
-            margin: EdgeInsets::ZERO,
-            gap: Length::Px(0.0),
-            overflow: Overflow::Visible,
-            background: Color::TRANSPARENT,
-            border_color: Color::TRANSPARENT,
-            border_width: 0.0,
-            corners: Corners::default(),
-            paint_border: None,
-            shadow_blur: 0.0,
-            text_color: Color::BLACK,
-            tint: Color::WHITE,
-            clip_children: false,
-            focusable: false,
-            tab_index: None,
-            pointer_events: PointerEvents::Auto,
-            opacity: 1.0,
-            z_index: 0,
-        }
-    }
-}
-
-/// Tree topology slot stored separately from style/layout/paint columns (SoA).
-#[derive(Debug, Clone, Default)]
-struct NodeLinks {
-    parent: Option<NodeId>,
-    children: SmallVec<[NodeId; 4]>,
-    key: Option<SmolStr>,
+records! {
+    #[derive(Clone, Default)]
+    struct NodeLinks { parent: Option<NodeId>, children: SmallVec<[NodeId; 4]>, key: Option<SmolStr> }
+    #[derive(Clone, Copy)]
+    pub(crate) struct MaterialParameters { pub bytes: [u8; 64], pub len: u8 }
 }
 
 /// Errors produced by tree topology mutations.
@@ -433,369 +308,311 @@ pub enum TreeError {
     InvalidChildOrder,
     #[error("material parameters exceed 64 bytes")]
     MaterialParametersTooLarge,
+    #[error("text is composing")]
+    TextComposing,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct MaterialParameters {
-    pub bytes: [u8; 64],
-    pub len: u8,
+type NodeMap<T> = SecondaryMap<NodeId, T>;
+
+macro_rules! accessors {
+    ($($(#[$doc:meta])* $vis:vis fn $name:ident$(<$generic:ident>)?($($args:tt)*) -> $out:ty = $body:expr;)*) => {
+        $($(#[$doc])* $vis fn $name$(<$generic>)?($($args)*) -> $out { $body })*
+    };
+}
+pub(crate) use accessors;
+
+macro_rules! records {
+    ($(#[derive($($derive:ident),*)] $(#[$doc:meta])* $vis:vis $kind:ident $name:ident $body:tt $(;)?)*) => {
+        $(records!(@item #[derive(Debug, $($derive),*)] $(#[$doc])* $vis $kind $name $body);)*
+    };
+    (@item $(#[$meta:meta])* $vis:vis struct $name:ident ($($field:tt)*)) => {
+        $(#[$meta])* $vis struct $name($($field)*);
+    };
+    (@item $(#[$meta:meta])* $vis:vis $kind:ident $name:ident {$($fields:tt)*}) => {
+        $(#[$meta])* $vis $kind $name { $($fields)* }
+    };
+}
+pub(crate) use records;
+
+// Declare node columns, their simple reads, and subtree cleanup together.
+macro_rules! tree_columns {
+    (
+        maps { $($map_vis:vis $map:ident: $value:ty
+            $(=> $get:ident -> $out:ty $([$($method:ident),+])?)?,)* }
+        sets { $($set:ident,)* }
+        fields { $($field:tt)* }
+        reads { $($vis:vis $read:ident($($arg:ident: $ty:ty)?) -> $ret:ty: |$tree:ident| $expr:expr;)* }
+        writes { $($(#[$doc:meta])* $write_vis:vis $write:ident($($param:ident: $input:ty),*) -> $outcome:ty:
+            |$target:ident| $store:expr;)* }
+    ) => {
+        #[derive(Debug, Default)]
+        pub struct UiTree {
+            $($map_vis $map: NodeMap<$value>,)*
+            $($set: FxHashSet<NodeId>,)*
+            $($field)*
+        }
+        impl UiTree {
+            $($(pub fn $get(&self, id: NodeId) -> $out { self.$map.get(id)$($(.$method())+)? })?)*
+            $($vis fn $read(&self $(, $arg: $ty)?) -> $ret { let $tree = self; $expr })*
+            $($(#[$doc])* $write_vis fn $write(&mut self $(, $param: $input)*) -> $outcome { let $target = self; $store })*
+            fn clear_columns(&mut self, id: NodeId) {
+                $(self.$map.remove(id);)*
+                $(self.$set.remove(&id);)*
+            }
+        }
+    };
 }
 
-#[derive(Debug, Default)]
-pub struct UiTree {
-    links: SlotMap<NodeId, NodeLinks>,
-    pub(crate) kinds: SecondaryMap<NodeId, NodeKind>,
-    pub(crate) styles: SecondaryMap<NodeId, NodeStyle>,
-    pub(crate) bounds: SecondaryMap<NodeId, Rect>,
-    pub(crate) layout: LayoutState,
-    pub(crate) paint_scratch: Mutex<PaintScratch>,
-    pub(crate) text_styles: SecondaryMap<NodeId, TextStyle>,
-    pub(crate) material_parameters: SecondaryMap<NodeId, MaterialParameters>,
-    dirty: SecondaryMap<NodeId, (DirtyFlags, usize)>,
-    a11y_dirty: FxHashSet<NodeId>,
-    event_actions: SecondaryMap<NodeId, SmallVec<[(SmolStr, ActionId); 2]>>,
-    write_bindings: SecondaryMap<NodeId, SmallVec<[(SmolStr, WriteBinding); 1]>>,
-    pseudo: SecondaryMap<NodeId, PseudoState>,
-    pseudo_dirty: FxHashSet<NodeId>,
-    editing: FxHashSet<NodeId>,
-    finished_editing: FxHashSet<NodeId>,
-    inherited_locale: FxHashSet<NodeId>,
-    pub(crate) root_direction: Direction,
-    pub(crate) root_locale: Option<SmolStr>,
-    dirty_queue: Vec<NodeId>,
-    pub(crate) focus: FocusState,
-    pub(crate) layers: LayerStack,
-    pub(crate) input: InputState,
-    pub(crate) motion: MotionState,
-    transforms: SecondaryMap<NodeId, Transform2d>,
-    world_inv_affine: SecondaryMap<NodeId, Option<Affine2>>,
-    scroll_offsets: SecondaryMap<NodeId, [f32; 2]>,
-    viewport_contents: SecondaryMap<NodeId, [f32; 2]>,
-    pub(crate) semantics: SecondaryMap<NodeId, Semantics>,
-    pub(crate) observation: Option<Mutex<Observation>>,
-    actions: Vec<UiAction>,
+tree_columns! {
+    maps {
+        pub(crate) kinds: NodeKind => kind -> Option<&NodeKind>,
+        pub(crate) styles: NodeStyle => style -> Option<&NodeStyle>,
+        pub(crate) bounds: Rect => bounds -> Option<Rect> [copied],
+        pub(crate) text_styles: TextStyle => text_style -> Option<&TextStyle>,
+        pub(crate) material_parameters: MaterialParameters,
+        pub(crate) semantics: Semantics,
+        pseudo: PseudoState => pseudo_state -> PseudoState [copied, unwrap_or_default],
+        transforms: Transform2d => transform -> Option<Transform2d> [copied],
+        world_inv_affine: Option<Affine2>,
+        scroll_offsets: [f32; 2] => scroll_offset -> [f32; 2] [copied, unwrap_or_default],
+        viewport_contents: [f32; 2],
+    }
+    sets { pseudo_dirty, a11y_dirty, }
+    fields {
+        links: SlotMap<NodeId, NodeLinks>,
+        dirty: NodeMap<(Dirty, usize)>,
+        dirty_queue: Vec<NodeId>,
+        pub(crate) layout: LayoutState,
+        pub(crate) paint_scratch: Mutex<PaintScratch>,
+        pub(crate) root_direction: Direction,
+        pub(crate) root_locale: Option<SmolStr>,
+        pub(crate) focus: FocusState,
+        pub(crate) layers: LayerStack,
+        pub(crate) input: InputState,
+        pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
+        pub(crate) motion: MotionState,
+        pub(crate) observation: Option<Mutex<Observation>>,
+        pub(crate) finished_editing: FxHashSet<NodeId>,
+        affines_dirty: bool,
+    }
+    reads {
+        pub len() -> usize: |tree| tree.links.len();
+        pub is_empty() -> bool: |tree| tree.links.is_empty();
+        pub children(id: NodeId) -> &[NodeId]: |tree| tree.links.get(id).map_or(&[], |l| l.children.as_slice());
+        pub parent(id: NodeId) -> Option<NodeId>: |tree| tree.links.get(id).and_then(|l| l.parent);
+        pub key(id: NodeId) -> Option<&str>: |tree| tree.links.get(id).and_then(|l| l.key.as_deref());
+        pub root_direction() -> Direction: |tree| tree.root_direction;
+        pub root_locale() -> Option<&str>: |tree| tree.root_locale.as_deref();
+        pub dirty_nodes() -> &[NodeId]: |tree| &tree.dirty_queue;
+        pub a11y_dirty() -> &FxHashSet<NodeId>: |tree| &tree.a11y_dirty;
+        pub dirty_flags(id: NodeId) -> DirtyFlags: |tree| tree.dirty.get(id).map_or(Dirty::empty(), |entry| entry.0);
+        pub text_edit(id: NodeId) -> Option<&TextEditState>: |tree| tree.text_edits.get(id);
+        pub is_text_editing(id: NodeId) -> bool: |tree| tree.text_edit(id).is_some_and(TextEditState::is_editing);
+        pub(crate) has_visual_transforms() -> bool: |tree|
+            !tree.transforms.is_empty() || !tree.scroll_offsets.is_empty();
+    }
+    writes {
+        pub clear_a11y_dirty() -> (): |tree| tree.a11y_dirty.clear();
+        pub drain_pseudo_dirty(matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = NodeId>:
+            |tree| tree.pseudo_dirty.extract_if(matches);
+        /// Drains nodes whose value bindings may resume after an edit.
+        pub drain_finished_text_edits() -> impl Iterator<Item = NodeId> + '_: |tree| tree.finished_editing.drain();
+        pub mark_dirty(id: NodeId, flags: DirtyFlags) -> (): |tree|
+            tree.invalidate(id, flags, InvalidationCause::Mutation);
+        pub set_text(id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError>: |tree|
+            tree.set_kind(id, NodeKind::Text(text.into()));
+        pub(crate) invalidate_affines() -> (): |tree| tree.affines_dirty = !tree.transforms.is_empty();
+    }
+}
+
+pub(crate) fn set_sparse<T: PartialEq>(
+    column: &mut NodeMap<T>,
+    id: NodeId,
+    value: Option<T>,
+) -> bool {
+    let Some(value) = value else {
+        return column.remove(id).is_some();
+    };
+    if let Some(slot) = column.get_mut(id) {
+        return update(slot, value);
+    }
+    column.insert(id, value);
+    true
 }
 
 impl UiTree {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn len(&self) -> usize {
-        self.links.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.links.is_empty()
-    }
-
-    pub(crate) fn roots(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.links
-            .iter()
-            .filter_map(|(id, link)| link.parent.is_none().then_some(id))
-    }
-
+    accessors! { pub fn new() -> Self = Self::default(); }
     pub fn spawn(&mut self, kind: NodeKind, style: NodeStyle) -> NodeId {
         let id = self.links.insert(NodeLinks::default());
-        if matches!(kind, NodeKind::Text(_)) {
-            self.inherited_locale.insert(id);
-        }
         self.kinds.insert(id, kind);
         self.styles.insert(id, style);
         self.bounds.insert(id, Rect::default());
         self.layout.spawn(id);
         self.dirty.insert(id, (DirtyFlags::empty(), 0));
-        self.update_focus_candidate(id);
+        self.update_focus_candidate(id, false);
         self.track_observation(|stats| stats.spawned += 1);
         self.invalidate(id, DirtyFlags::ALL, InvalidationCause::Topology);
         id
     }
-
     pub fn set_key(&mut self, id: NodeId, key: impl Into<SmolStr>) -> Result<(), TreeError> {
-        let links = self.links.get_mut(id).ok_or(TreeError::MissingNode)?;
-        links.key = Some(key.into());
+        self.links.get_mut(id).ok_or(TreeError::MissingNode)?.key = Some(key.into());
         Ok(())
     }
-
-    pub fn key(&self, id: NodeId) -> Option<&str> {
-        self.links.get(id).and_then(|l| l.key.as_deref())
-    }
-
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), TreeError> {
-        if !self.links.contains_key(parent) || !self.links.contains_key(child) {
-            return Err(TreeError::MissingNode);
+        self.links.get(parent).ok_or(TreeError::MissingNode)?;
+        let old = self.links.get(child).ok_or(TreeError::MissingNode)?.parent;
+        if successors(Some(parent), |&id| self.parent(id)).any(|id| id == child) {
+            return Err(TreeError::CycleDetected);
         }
-        let mut cursor = Some(parent);
-        while let Some(curr) = cursor {
-            if curr == child {
-                return Err(TreeError::CycleDetected);
-            }
-            cursor = self.links.get(curr).and_then(|l| l.parent);
+        if old == Some(parent) {
+            return Ok(());
         }
-
-        if let Some(old_parent) = self.links[child].parent {
-            if old_parent == parent {
-                return Ok(());
-            }
-            if let Some(old_links) = self.links.get_mut(old_parent) {
-                old_links.children.retain(|c| *c != child);
-            }
-            self.mark_dirty(
-                old_parent,
-                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y,
-            );
-        }
-
+        self.unlink(child, old);
         self.links[child].parent = Some(parent);
         self.links[parent].children.push(child);
         self.layout.append_child(parent, child);
-        self.invalidate_paint_order();
-        self.refresh_affines();
-        self.mark_dirty(
-            parent,
-            DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y,
-        );
-        self.mark_dirty(child, DirtyFlags::ALL);
+        self.invalidate_affines();
+        self.children_changed(old.into_iter().chain([parent]));
+        self.mark_dirty(child, Dirty::ALL);
         Ok(())
     }
-
     pub fn remove_subtree(&mut self, id: NodeId) -> bool {
         if !self.links.contains_key(id) {
             return false;
         }
-        self.invalidate_paint_order();
+        self.close_layers_in(id);
         self.recover_focus(id);
-        if let Some(parent) = self.links[id].parent {
-            if let Some(p_links) = self.links.get_mut(parent) {
-                p_links.children.retain(|c| *c != id);
-            }
-            self.mark_dirty(
-                parent,
-                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y,
-            );
-        }
+        self.remove_subtree_input(id);
+        let parent = self.parent(id);
+        self.unlink(id, parent);
+        self.children_changed(parent);
 
         let mut stack: SmallVec<[NodeId; 16]> = smallvec::smallvec![id];
         while let Some(curr) = stack.pop() {
-            self.close_layer(curr);
             self.remove_input_node(curr);
             self.remove_focus_node(curr);
+            self.finished_editing.remove(&curr);
+            self.text_edits.remove(curr);
             self.motion.remove(curr);
-            self.transforms.remove(curr);
-            self.world_inv_affine.remove(curr);
-            self.scroll_offsets.remove(curr);
-            self.viewport_contents.remove(curr);
-            self.semantics.remove(curr);
-            self.track_observation(|stats| stats.removed += 1);
-            if let Some(links) = self.links.remove(curr) {
-                stack.extend(links.children);
-            }
             self.layout.remove(curr);
-            self.kinds.remove(curr);
-            self.styles.remove(curr);
-            self.bounds.remove(curr);
-            self.text_styles.remove(curr);
-            self.material_parameters.remove(curr);
-            if let Some((_, index)) = self
-                .dirty
-                .remove(curr)
-                .filter(|(flags, _)| !flags.is_empty())
+            self.clear_columns(curr);
+            self.track_observation(|stats| stats.removed += 1);
+            stack.extend(self.links.remove(curr).expect("live child").children);
+            if let Some((flags, index)) = self.dirty.remove(curr)
+                && !flags.is_empty()
             {
                 self.dirty_queue.swap_remove(index);
                 if let Some(&moved) = self.dirty_queue.get(index) {
                     self.dirty[moved].1 = index;
                 }
             }
-            self.event_actions.remove(curr);
-            self.write_bindings.remove(curr);
-            self.pseudo.remove(curr);
-            self.pseudo_dirty.remove(&curr);
-            self.editing.remove(&curr);
-            self.finished_editing.remove(&curr);
-            self.inherited_locale.remove(&curr);
-            self.a11y_dirty.remove(&curr);
-            if self.focused() == Some(curr) {
-                self.focus.id = None;
-            }
         }
-        self.refresh_affines();
+        self.invalidate_affines();
         true
+    }
+    fn unlink(&mut self, child: NodeId, parent: Option<NodeId>) {
+        if let Some(parent) = parent {
+            self.links[parent].children.retain(|id| *id != child);
+        }
+    }
+    fn children_changed(&mut self, parents: impl IntoIterator<Item = NodeId>) {
+        self.invalidate_paint_order();
+        for parent in parents {
+            self.invalidate(parent, TOPOLOGY_DIRTY, InvalidationCause::Topology);
+        }
     }
 
     /// Sets the sibling order while keeping all nodes attached to their current parent.
-    pub fn reorder_children(
-        &mut self,
-        parent: NodeId,
-        children: &[NodeId],
-    ) -> Result<(), TreeError> {
-        let links = self.links.get(parent).ok_or(TreeError::MissingNode)?;
-        if links.children.as_slice() == children {
+    pub fn reorder_children(&mut self, parent: NodeId, order: &[NodeId]) -> Result<(), TreeError> {
+        let links = self.links.get_mut(parent).ok_or(TreeError::MissingNode)?;
+        let children = &mut links.children;
+        if children.as_slice() == order {
             return Ok(());
         }
-        let ids: FxHashSet<_> = children.iter().copied().collect();
-        if ids.len() != children.len()
-            || ids.len() != links.children.len()
-            || !links.children.iter().all(|id| ids.contains(id))
-        {
+        let mut ids: FxHashSet<_> = children.iter().copied().collect();
+        if children.len() != order.len() || !order.iter().all(|id| ids.remove(id)) {
             return Err(TreeError::InvalidChildOrder);
         }
-        let order = &mut self.links[parent].children;
-        order.clear();
-        order.extend_from_slice(children);
-        self.layout.reorder_children(parent, children);
-        self.invalidate_paint_order();
-        self.mark_dirty(
-            parent,
-            DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y,
-        );
+        children.copy_from_slice(order);
+        self.layout.reorder_children(parent, order);
+        self.children_changed([parent]);
         Ok(())
     }
-
-    pub fn children(&self, id: NodeId) -> &[NodeId] {
-        self.links.get(id).map_or(&[], |l| l.children.as_slice())
-    }
-
-    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
-        self.links.get(id).and_then(|l| l.parent)
-    }
-
-    pub fn kind(&self, id: NodeId) -> Option<&NodeKind> {
-        self.kinds.get(id)
-    }
-
-    pub fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> {
-        self.set_kind(id, NodeKind::Text(text.into()))
-    }
-
     pub fn set_kind(&mut self, id: NodeId, kind: NodeKind) -> Result<(), TreeError> {
-        let current = self.kinds.get_mut(id).ok_or(TreeError::MissingNode)?;
-        if *current == kind {
-            return Ok(());
+        if self.text_edit(id).is_some_and(TextEditState::composing) {
+            return Err(TreeError::TextComposing);
         }
-        let was_text = matches!(current, NodeKind::Text(_));
-        *current = kind;
-        self.kind_changed(id, was_text);
+        self.edit_kind(id, |current| Some(update(current, kind)))?;
         Ok(())
     }
-
-    fn kind_changed(&mut self, id: NodeId, was_text: bool) {
-        let is_text = matches!(self.kinds[id], NodeKind::Text(_));
-        if was_text != is_text {
-            self.track_inherited_locale(id);
-        }
-        if was_text && !is_text {
-            self.set_text_editing(id, false);
-        }
-        let mut flags = PAINT_A11Y;
-        if was_text || is_text {
-            flags |= DirtyFlags::LAYOUT;
-        }
-        self.mark_dirty(id, flags);
-    }
-
-    pub fn is_text_editing(&self, id: NodeId) -> bool {
-        self.editing.contains(&id)
-    }
-
-    pub fn set_text_editing(&mut self, id: NodeId, editing: bool) {
-        if editing && matches!(self.kind(id), Some(NodeKind::Text(_))) {
-            self.editing.insert(id);
-        } else if self.editing.remove(&id) {
-            self.finished_editing.insert(id);
-            if self.focused() == Some(id) {
-                self.clear_preedit();
-                self.reset_key_chord();
+    fn edit_kind(
+        &mut self,
+        id: NodeId,
+        edit: impl FnOnce(&mut NodeKind) -> Option<bool>,
+    ) -> Result<Option<bool>, TreeError> {
+        let kind = self.kinds.get_mut(id).ok_or(TreeError::MissingNode)?;
+        let was_text = kind.text_content().is_some();
+        let changed = edit(kind);
+        if changed == Some(true) {
+            let is_text = kind.text_content().is_some();
+            if let Some(state) = self.text_edits.get_mut(id) {
+                if let NodeKind::Text(text) = kind {
+                    state.sync(text.clone());
+                } else {
+                    self.text_edits.remove(id);
+                    self.finished_editing.insert(id);
+                }
             }
+            let mut flags = PAINT_A11Y;
+            flags.set(Dirty::LAYOUT, was_text || is_text);
+            self.mark_dirty(id, flags);
         }
+        Ok(changed)
     }
-
-    /// Drains nodes whose value bindings may resume after an edit.
-    pub fn drain_finished_text_edits(&mut self) -> impl Iterator<Item = NodeId> + '_ {
-        self.finished_editing.drain()
-    }
-
-    pub fn root_direction(&self) -> Direction {
-        self.root_direction
-    }
-
-    pub fn root_locale(&self) -> Option<&str> {
-        self.root_locale.as_deref()
-    }
-
     pub fn set_root_language(&mut self, direction: Direction, locale: Option<SmolStr>) {
-        if self.root_direction != direction {
-            self.root_direction = direction;
-            let affected: SmallVec<[_; 4]> = self
-                .layout
-                .root_ids()
-                .filter(|&id| self.styles[id].direction == LayoutDirection::Inherit)
-                .collect();
-            for id in affected {
-                self.mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT);
-            }
+        let direction_changed = update(&mut self.root_direction, direction);
+        let locale_changed = update(&mut self.root_locale, locale);
+        let mut dirty = SmallVec::<[_; 4]>::new();
+        if direction_changed {
+            dirty.extend(self.layout.root_ids().filter_map(|id| {
+                (self.styles[id].direction == LayoutDirection::Inherit)
+                    .then_some((id, TEXT_LAYOUT | Dirty::HIT))
+            }));
         }
-        if self.root_locale != locale {
-            self.root_locale = locale;
-            let inherited = std::mem::take(&mut self.inherited_locale);
-            for &id in &inherited {
-                self.mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
-            }
-            self.inherited_locale = inherited;
+        if locale_changed {
+            dirty.extend(self.kinds.iter().filter_map(|(id, kind)| {
+                let inherits = self
+                    .text_style(id)
+                    .is_none_or(|style| style.locale.is_none());
+                (kind.text_content().is_some() && inherits).then_some((id, TEXT_LAYOUT))
+            }));
         }
-    }
-
-    fn track_inherited_locale(&mut self, id: NodeId) {
-        if matches!(self.kind(id), Some(NodeKind::Text(_)))
-            && self
-                .text_style(id)
-                .is_none_or(|style| style.locale.is_none())
-        {
-            self.inherited_locale.insert(id);
-        } else {
-            self.inherited_locale.remove(&id);
+        for (id, flags) in dirty {
+            self.mark_dirty(id, flags);
         }
-    }
-
-    pub fn style(&self, id: NodeId) -> Option<&NodeStyle> {
-        self.styles.get(id)
     }
 
     /// Overrides the default shaping properties for a text node.
     pub fn set_text_style(&mut self, id: NodeId, style: TextStyle) -> Result<(), TreeError> {
-        if !self.links.contains_key(id) {
-            return Err(TreeError::MissingNode);
-        }
-        if self.text_styles.get(id) != Some(&style) {
-            self.text_styles.insert(id, style);
-            self.text_style_changed(id);
+        self.kind(id).ok_or(TreeError::MissingNode)?;
+        if set_sparse(&mut self.text_styles, id, Some(style)) {
+            self.mark_dirty(id, TEXT_LAYOUT);
         }
         Ok(())
     }
 
-    fn text_style_changed(&mut self, id: NodeId) {
-        self.track_inherited_locale(id);
-        self.mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
-    }
-
-    pub fn text_style(&self, id: NodeId) -> Option<&TextStyle> {
-        self.text_styles.get(id)
-    }
-
     /// Updates the inline payload used when extracting a custom material.
-    pub fn set_material_parameters(&mut self, id: NodeId, bytes: &[u8]) -> Result<(), TreeError> {
-        if !self.links.contains_key(id) {
-            return Err(TreeError::MissingNode);
-        }
-        if bytes.len() > 64 {
-            return Err(TreeError::MaterialParametersTooLarge);
-        }
-        let mut parameters = MaterialParameters {
-            bytes: [0; 64],
-            len: bytes.len() as u8,
-        };
-        parameters.bytes[..bytes.len()].copy_from_slice(bytes);
-        self.material_parameters.insert(id, parameters);
-        self.mark_dirty(id, DirtyFlags::PAINT);
+    pub fn set_material_parameters(&mut self, id: NodeId, payload: &[u8]) -> Result<(), TreeError> {
+        self.kind(id).ok_or(TreeError::MissingNode)?;
+        let mut bytes = [0; 64];
+        bytes
+            .get_mut(..payload.len())
+            .ok_or(TreeError::MaterialParametersTooLarge)?
+            .copy_from_slice(payload);
+        let len = payload.len() as u8;
+        self.material_parameters
+            .insert(id, MaterialParameters { bytes, len });
+        self.mark_dirty(id, Dirty::PAINT);
         Ok(())
     }
 
@@ -803,260 +620,110 @@ impl UiTree {
     pub fn set_style(&mut self, id: NodeId, mut style: NodeStyle) -> Result<(), TreeError> {
         let old = self.styles.get_mut(id).ok_or(TreeError::MissingNode)?;
         self.motion.retarget_style(id, old, &mut style);
-        if *old == style {
-            return Ok(());
+        let flags = old.changed_flags(&style);
+        if !flags.is_empty() {
+            let order_changed = old.paint_order_key() != style.paint_order_key();
+            *old = style;
+            self.style_changed(id, flags, order_changed);
         }
-        let order_changed = old.paint_order_key() != style.paint_order_key();
-        let mut flags = DirtyFlags::PAINT;
-        if old.layout_changed(&style) {
-            flags |= STYLE_LAYOUT;
-        }
-        if old.pointer_events != style.pointer_events || order_changed {
-            flags |= DirtyFlags::HIT;
-        }
-        if old.display != style.display
-            || old.focusable != style.focusable
-            || old.tab_index != style.tab_index
-        {
-            flags |= DirtyFlags::A11Y;
-        }
-        *old = style;
-        self.update_focus_candidate(id);
-        if self.styles[id].display == Display::None {
-            self.recover_focus(id);
-        }
-        if order_changed {
-            self.invalidate_paint_order();
-        }
-        self.mark_dirty(id, flags);
         Ok(())
     }
 
     /// Applies a declarative property with exact invalidation and respects active text edits.
     pub fn apply_property(&mut self, id: NodeId, prop: &str, value: &UiValue) -> bool {
-        if prop == "value" && self.is_text_editing(id) {
+        if prop == "value" && self.is_text_editing(id)
+            || prop == "material" && self.text_edit(id).is_some_and(TextEditState::composing)
+        {
             return false;
         }
-        let Some(kind) = self.kinds.get_mut(id) else {
-            return false;
-        };
-        let was_text = matches!(kind, NodeKind::Text(_));
-        if let Some(changed) = kind.update_property(prop, value) {
-            if changed {
-                self.kind_changed(id, was_text);
-            }
-            return changed;
+        match self.edit_kind(id, |kind| kind.update_property(prop, value)) {
+            Ok(Some(changed)) => return changed,
+            Ok(None) => {}
+            Err(_) => return false,
         }
         if let Some(property) = MotionProperty::from_name(prop) {
-            if property.spatial() {
-                return self.apply_spatial_property(id, property, value);
-            }
-            if self.animate_property(id, property, value) {
-                return true;
+            let changed = self.animate_property(id, property, value);
+            if property.spatial() || changed {
+                return changed;
             }
         }
         let style = &mut self.styles[id];
-        let previous_order = style.paint_order_key();
+        let order = style.paint_order_key();
         if let Some(flags) = style.update_property(prop, value) {
-            if flags.is_empty() {
-                return false;
-            }
-            if previous_order != style.paint_order_key() {
-                self.invalidate_paint_order();
-            }
-            self.update_focus_candidate(id);
+            let order_changed = order != style.paint_order_key();
+            return self.style_changed(id, flags, order_changed);
+        }
+        if self.kinds[id].text_content().is_none() {
+            return false;
+        }
+        let mut default = None;
+        let stored = self.text_styles.get_mut(id);
+        let style = stored.unwrap_or_else(|| default.insert(TextStyle::default()));
+        if style.update_property(prop, value) != Some(true) {
+            return false;
+        }
+        if let Some(style) = default {
+            self.text_styles.insert(id, style);
+        }
+        self.mark_dirty(id, TEXT_LAYOUT);
+        true
+    }
+    fn style_changed(&mut self, id: NodeId, flags: DirtyFlags, order_changed: bool) -> bool {
+        if order_changed {
+            self.invalidate_paint_order();
+        }
+        if flags.contains(DirtyFlags::A11Y) {
+            self.update_focus_candidate(id, false);
             if self.styles[id].display == Display::None {
                 self.recover_focus(id);
             }
-            self.invalidate(id, flags, InvalidationCause::Property);
-            return true;
         }
-        if !was_text {
-            return false;
-        }
-        let changed = if let Some(style) = self.text_styles.get_mut(id) {
-            style.update_property(prop, value) == Some(true)
-        } else {
-            let mut style = TextStyle::default();
-            let changed = style.update_property(prop, value) == Some(true);
-            if changed {
-                self.text_styles.insert(id, style);
-            }
-            changed
-        };
-        if changed {
-            self.text_style_changed(id);
-        }
-        changed
+        self.invalidate(id, flags, InvalidationCause::Property);
+        !flags.is_empty()
     }
-
     pub fn style_mut(&mut self, id: NodeId) -> Option<&mut NodeStyle> {
-        if self.styles.contains_key(id) {
-            self.invalidate_paint_order();
-            self.mark_dirty(id, DirtyFlags::ALL);
-            self.include_focus_candidate(id);
-            self.styles.get_mut(id)
-        } else {
-            None
-        }
+        self.styles.get(id)?;
+        self.invalidate_paint_order();
+        self.mark_dirty(id, DirtyFlags::ALL);
+        self.update_focus_candidate(id, true);
+        self.styles.get_mut(id)
     }
 
     /// Updates the fill color with paint-only invalidation.
     pub fn set_background(&mut self, id: NodeId, background: Color) -> Result<(), TreeError> {
-        if !self.styles.contains_key(id) {
-            return Err(TreeError::MissingNode);
-        }
+        self.style(id).ok_or(TreeError::MissingNode)?;
         self.apply_property(id, "background", &UiValue::Color(background));
         Ok(())
     }
-
     pub fn set_bounds(&mut self, id: NodeId, rect: Rect) {
-        if let Some(slot) = self.bounds.get_mut(id).filter(|slot| **slot != rect) {
-            *slot = rect;
-            if self.transforms.contains_key(id) {
-                self.refresh_affines();
-            }
+        if self
+            .bounds
+            .get_mut(id)
+            .is_some_and(|slot| update(slot, rect))
+            && self.transforms.contains_key(id)
+        {
+            self.invalidate_affines();
         }
     }
-
-    pub fn bounds(&self, id: NodeId) -> Option<Rect> {
-        self.bounds.get(id).copied()
-    }
-
-    pub fn set_click_action(&mut self, id: NodeId, action: ActionId) {
-        if self.links.contains_key(id) {
-            let actions = self
-                .event_actions
-                .entry(id)
-                .expect("live node")
-                .or_default();
-            if let Some((_, previous)) = actions.iter_mut().find(|(name, _)| name == "click") {
-                *previous = action;
-            } else {
-                actions.push(("click".into(), action));
-            }
-        }
-    }
-
-    pub fn set_event_actions(&mut self, id: NodeId, actions: &[(SmolStr, ActionId)]) {
-        if actions.is_empty() {
-            self.event_actions.remove(id);
-        } else if self.links.contains_key(id) {
-            self.event_actions
-                .insert(id, actions.iter().cloned().collect());
-        }
-    }
-
-    pub fn trigger(&mut self, source: NodeId, event: &str, source_kind: ChangeSource) -> bool {
-        let Some(action) = self.event_action(source, event) else {
-            return false;
-        };
-        self.emit_action(UiAction::Trigger {
-            source,
-            action,
-            source_kind,
-        });
-        true
-    }
-
-    pub(crate) fn event_action(&self, source: NodeId, event: &str) -> Option<ActionId> {
-        self.event_actions
-            .get(source)?
-            .iter()
-            .find_map(|(name, action)| (name == event).then_some(*action))
-    }
-
-    pub fn set_write_bindings(&mut self, id: NodeId, bindings: &[(SmolStr, WriteBinding)]) {
-        if bindings.is_empty() {
-            self.write_bindings.remove(id);
-        } else if self.links.contains_key(id) {
-            self.write_bindings
-                .insert(id, bindings.iter().cloned().collect());
-        }
-    }
-
-    /// Emits the tagged two-way update if the node has a writable binding for the property.
-    pub fn edit_bound_value(&mut self, source: NodeId, property: &str, edit: ValueEdit) -> bool {
-        let binding = self.write_bindings.get(source).and_then(|bindings| {
-            bindings
-                .iter()
-                .find(|(name, _)| name == property)
-                .map(|(_, binding)| *binding)
-        });
-        let Some(binding) = binding else { return false };
-        if edit.phase != EditPhase::Cancel && binding.commit != edit.trigger {
-            return false;
-        }
-        self.emit_action(UiAction::SetPath {
-            source,
-            path: binding.path,
-            value: edit.value,
-            phase: edit.phase,
-            source_kind: edit.source_kind,
-        });
-        true
-    }
-
-    pub(crate) fn cancel_bound_edits(&mut self, id: NodeId, source_kind: ChangeSource) {
-        if let Some(bindings) = self.write_bindings.get(id) {
-            self.actions
-                .extend(bindings.iter().map(|(_, binding)| UiAction::SetPath {
-                    source: id,
-                    path: binding.path,
-                    value: UiValue::Null,
-                    phase: EditPhase::Cancel,
-                    source_kind,
-                }));
-        }
-    }
-
-    pub fn pseudo_state(&self, id: NodeId) -> PseudoState {
-        self.pseudo.get(id).copied().unwrap_or_default()
-    }
-
     pub fn set_pseudo_state(&mut self, id: NodeId, flag: PseudoState, enabled: bool) {
-        if !self.links.contains_key(id) {
-            return;
-        }
         let previous = self.pseudo_state(id);
         let mut state = previous;
         state.set(flag, enabled);
         let changed = state ^ previous;
-        if changed.is_empty() {
+        if changed.is_empty() || !self.links.contains_key(id) {
             return;
         }
-        if state.is_empty() {
-            self.pseudo.remove(id);
-        } else {
-            self.pseudo.insert(id, state);
-        }
+        set_sparse(&mut self.pseudo, id, (!state.is_empty()).then_some(state));
         self.pseudo_dirty.insert(id);
-        let a11y = changed.intersects(PseudoState::DISABLED | PseudoState::FOCUSED);
-        self.invalidate(
-            id,
-            if a11y { PAINT_A11Y } else { DirtyFlags::PAINT },
-            InvalidationCause::Interaction,
-        );
-        if changed.contains(PseudoState::DISABLED) && state.contains(PseudoState::DISABLED) {
+        let mut flags = Dirty::PAINT;
+        flags.set(Dirty::A11Y, changed.intersects(SEMANTIC_PSEUDO));
+        self.invalidate(id, flags, InvalidationCause::Interaction);
+        if enabled && changed.contains(PseudoState::DISABLED) {
             self.recover_focus(id);
         }
     }
-
-    pub fn drain_pseudo_dirty(
-        &mut self,
-        matches: impl FnMut(&NodeId) -> bool,
-    ) -> impl Iterator<Item = NodeId> {
-        self.pseudo_dirty.extract_if(matches)
-    }
-
-    pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) {
-        self.invalidate(id, flags, InvalidationCause::Mutation);
-    }
-
     pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags, cause: InvalidationCause) {
-        if !flags.is_empty()
-            && let Some((entry, index)) = self.dirty.get_mut(id)
-        {
+        if let Some((entry, index)) = self.dirty.get_mut(id).filter(|_| !flags.is_empty()) {
             if entry.is_empty() {
                 *index = self.dirty_queue.len();
                 self.dirty_queue.push(id);
@@ -1070,41 +737,13 @@ impl UiTree {
         }
     }
 
-    pub fn dirty_flags(&self, id: NodeId) -> DirtyFlags {
-        self.dirty
-            .get(id)
-            .map_or(DirtyFlags::empty(), |entry| entry.0)
-    }
-
-    pub fn dirty_nodes(&self) -> &[NodeId] {
-        &self.dirty_queue
-    }
-
     /// Clears the pending dirty set after layout/paint synchronization without freeing capacity.
     /// Queued layout invalidations are retained until the layout pass consumes them.
     pub fn clear_dirty(&mut self) {
-        for &id in &self.dirty_queue {
-            self.dirty[id].0 = DirtyFlags::empty();
+        for id in self.dirty_queue.drain(..) {
+            self.dirty[id].0 = Dirty::empty();
         }
-        self.dirty_queue.clear();
     }
-
-    pub fn a11y_dirty(&self) -> &FxHashSet<NodeId> {
-        &self.a11y_dirty
-    }
-
-    pub fn clear_a11y_dirty(&mut self) {
-        self.a11y_dirty.clear();
-    }
-
-    pub fn emit_action(&mut self, action: UiAction) {
-        self.actions.push(action);
-    }
-
-    pub fn drain_actions(&mut self) -> std::vec::Drain<'_, UiAction> {
-        self.actions.drain(..)
-    }
-
     pub(crate) fn invalidate_paint_order(&mut self) {
         self.paint_scratch
             .get_mut()
@@ -1113,24 +752,15 @@ impl UiTree {
     }
 }
 
-/// A paint-only transform around a normalized origin within the node's layout rectangle.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Transform2d {
-    pub translate: [f32; 2],
-    pub scale: [f32; 2],
-    /// Clockwise radians in the logical Y-down plane.
-    pub rotation: f32,
-    pub origin: [f32; 2],
-}
-
-impl Default for Transform2d {
-    fn default() -> Self {
-        Self {
-            translate: [0.0; 2],
-            scale: [1.0; 2],
-            rotation: 0.0,
-            origin: [0.5; 2],
-        }
+fields_with_defaults! {
+    /// A paint-only transform around a normalized origin within the node's layout rectangle.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    Transform2d {
+        translate: [f32; 2] = [0.0; 2],
+        scale: [f32; 2] = [1.0; 2],
+        /// Clockwise radians in the logical Y-down plane.
+        rotation: f32 = 0.0,
+        origin: [f32; 2] = [0.5; 2],
     }
 }
 
@@ -1139,10 +769,8 @@ impl Transform2d {
         let (s, c) = self.rotation.sin_cos();
         let [sx, sy] = self.scale;
         let [tx, ty] = self.translate;
-        let pivot = [
-            bounds.x + bounds.width * self.origin[0],
-            bounds.y + bounds.height * self.origin[1],
-        ];
+        let [ox, oy] = self.origin;
+        let pivot = [bounds.x + bounds.width * ox, bounds.y + bounds.height * oy];
         let mut affine = Affine2([[c * sx, s * sx], [-s * sy, c * sy], [0.0; 2]]);
         let [x, y] = affine.point(pivot);
         affine.0[2] = [pivot[0] - x + tx, pivot[1] - y + ty];
@@ -1156,57 +784,38 @@ pub(crate) struct Affine2([[f32; 2]; 3]);
 impl Affine2 {
     pub const IDENTITY: Self = Self([[1.0, 0.0], [0.0, 1.0], [0.0; 2]]);
 
-    pub fn translation(offset: [f32; 2]) -> Self {
-        Self([Self::IDENTITY.0[0], Self::IDENTITY.0[1], offset])
+    accessors! {
+        pub fn translation(offset: [f32; 2]) -> Self = Self([[1.0, 0.0], [0.0, 1.0], offset]);
+        pub fn point(self, [x, y]: [f32; 2]) -> [f32; 2] = {
+            let [[a, b], [c, d], [e, f]] = self.0;
+            [a * x + c * y + e, b * x + d * y + f]
+        };
     }
-
-    pub fn point(self, [x, y]: [f32; 2]) -> [f32; 2] {
-        let [[a, b], [c, d], [e, f]] = self.0;
-        [a * x + c * y + e, b * x + d * y + f]
-    }
-
     pub fn compose(self, rhs: Self) -> Self {
         let [[a, b], [c, d], _] = self.0;
         let [x, y, t] = rhs.0;
         let vector = |[x, y]: [f32; 2]| [a * x + c * y, b * x + d * y];
         Self([vector(x), vector(y), self.point(t)])
     }
-
-    pub fn inverse(self) -> Option<Self> {
+    pub(crate) fn inverse(self, min_det: f32) -> Option<Self> {
         let [[a, b], [c, d], t] = self.0;
-        let det = (a * d - b * c).recip();
-        if !det.is_finite() {
+        let det = a * d - b * c;
+        if !det.is_finite() || det == 0.0 || det.abs() < min_det {
             return None;
         }
-        let mut inverse = Self([[d * det, -b * det], [-c * det, a * det], [0.0; 2]]);
+        let mut inverse = Self([[d / det, -b / det], [-c / det, a / det], [0.0; 2]]);
         inverse.0[2] = inverse.point(t.map(|f| -f));
-        inverse
-            .0
-            .iter()
-            .flatten()
-            .all(|v| v.is_finite())
-            .then_some(inverse)
+        let finite = inverse.0.into_iter().flatten().all(f32::is_finite);
+        finite.then_some(inverse)
     }
-
     pub fn bounds(self, r: Rect) -> Rect {
-        let points = [
-            [r.x, r.y],
-            [r.x + r.width, r.y],
-            [r.x, r.y + r.height],
-            [r.x + r.width, r.y + r.height],
-        ];
-        let points = points.map(|p| self.point(p));
-        let [lo_x, lo_y] = points
-            .into_iter()
-            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1])])
-            .unwrap_or_default();
-        let [hi_x, hi_y] = points
-            .into_iter()
-            .reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])])
-            .unwrap_or_default();
-        Rect::new(lo_x, lo_y, hi_x - lo_x, hi_y - lo_y)
+        let [[a, b], [c, d], _] = self.0;
+        let [x, y] = self.point([r.x, r.y]);
+        let axis = |origin, u: f32, v: f32| (origin + u.min(0.0) + v.min(0.0), u.abs() + v.abs());
+        let (left, width) = axis(x, a * r.width, c * r.height);
+        let (top, height) = axis(y, b * r.width, d * r.height);
+        Rect::new(left, top, width, height)
     }
-
     pub fn matrix(self) -> [[f32; 4]; 4] {
         let [[a, b], [c, d], [e, f]] = self.0;
         [
@@ -1219,126 +828,89 @@ impl Affine2 {
 }
 
 impl UiTree {
-    pub fn transform(&self, id: NodeId) -> Option<Transform2d> {
-        self.transforms.get(id).copied()
-    }
-
     pub fn set_transform(
         &mut self,
         id: NodeId,
         mut transform: Transform2d,
     ) -> Result<bool, TreeError> {
-        if self.kind(id).is_none() {
-            return Err(TreeError::MissingNode);
-        }
+        self.kind(id).ok_or(TreeError::MissingNode)?;
         let old = self.transform(id).unwrap_or_default();
         self.motion.retarget_transform(id, old, &mut transform);
         Ok(self.write_transform(id, transform))
     }
-
     pub(crate) fn write_transform(&mut self, id: NodeId, transform: Transform2d) -> bool {
-        if transform == self.transform(id).unwrap_or_default()
-            || ![
-                transform.translate,
-                transform.scale,
-                transform.origin,
-                [transform.rotation; 2],
-            ]
-            .iter()
-            .flatten()
-            .all(|v| v.is_finite())
-        {
+        let axes = [transform.translate, transform.scale, transform.origin];
+        if !transform.rotation.is_finite() || !axes.into_iter().flatten().all(f32::is_finite) {
             return false;
         }
-        if transform == Transform2d::default() {
-            self.transforms.remove(id);
+        let active = (transform != Transform2d::default()).then_some(transform);
+        let changed = set_sparse(&mut self.transforms, id, active);
+        if changed && active.is_none() {
             self.world_inv_affine.remove(id);
-        } else {
-            self.transforms.insert(id, transform);
         }
-        self.refresh_affines();
-        self.invalidate(id, PAINT_HIT, InvalidationCause::Transform);
-        true
+        self.spatial_changed(id, changed)
     }
-
     pub(crate) fn refresh_affines(&mut self) {
-        for (id, transform) in &self.transforms {
-            let mut affine = transform.affine(self.bounds[id]);
-            for parent in successors(self.route_parent(id), |&node| self.route_parent(node)) {
-                let offset = self.scroll_offset(parent).map(|v| -v);
-                affine = Affine2::translation(offset).compose(affine);
-                if let Some(transform) = self.transform(parent) {
-                    affine = transform.affine(self.bounds[parent]).compose(affine);
-                }
+        if self.affines_dirty {
+            for id in self.transforms.keys() {
+                let inverse = self.node_inverse(id);
+                self.world_inv_affine.insert(id, inverse);
             }
-            self.world_inv_affine.insert(id, affine.inverse());
+            self.affines_dirty = false;
+            self.track_observation(|stats| stats.affine_refreshes += 1);
         }
     }
-
-    pub(crate) fn world_inverse(&self, id: NodeId, parent: Affine2) -> Option<Affine2> {
-        self.world_inv_affine
-            .get(id)
-            .copied()
-            .unwrap_or(Some(parent))
+    accessors! {
+        fn local_inverse(&self, id: NodeId) -> Option<Affine2> = self.transform(id)
+            .map_or(Some(Affine2::IDENTITY), |t| t.affine(self.bounds[id]).inverse(1e-6));
+        fn cached_inverse(&self, id: NodeId) -> Option<Option<Affine2>> =
+            (!self.affines_dirty).then(|| self.world_inv_affine.get(id).copied()).flatten();
+        pub(crate) fn world_inverse(&self, id: NodeId, parent: Affine2) -> Option<Affine2> =
+            self.cached_inverse(id).unwrap_or_else(|| Some(self.local_inverse(id)?.compose(parent)));
+        pub fn visual_bounds(&self, id: NodeId) -> Option<Rect> =
+            Some(self.node_inverse(id)?.inverse(0.0)?.bounds(self.bounds(id)?));
+        pub(crate) fn center(&self, id: NodeId) -> [f32; 2] = {
+            let r = self.visual_bounds(id).unwrap_or_default();
+            [r.x + r.width * 0.5, r.y + r.height * 0.5]
+        };
     }
-
     pub(crate) fn node_inverse(&self, id: NodeId) -> Option<Affine2> {
-        let mut shift = [0.0; 2];
-        for node in successors(Some(id), |&node| self.route_parent(node)) {
-            if node != id {
-                let [dx, dy] = self.scroll_offset(node);
-                shift[0] += dx;
-                shift[1] += dy;
+        let mut inverse = Affine2::IDENTITY;
+        for node in self.ancestors(id) {
+            if let Some(&scroll) = self.scroll_offsets.get(node).filter(|_| node != id) {
+                inverse = inverse.compose(Affine2::translation(scroll));
             }
-            if let Some(&inverse) = self.world_inv_affine.get(node) {
-                return Some(Affine2::translation(shift).compose(inverse?));
+            if let Some(world) = self.cached_inverse(node) {
+                return Some(inverse.compose(world?));
             }
+            inverse = inverse.compose(self.local_inverse(node)?);
         }
-        Some(Affine2::translation(shift))
+        Some(inverse)
     }
-
-    pub fn visual_bounds(&self, id: NodeId) -> Option<Rect> {
-        Some(self.node_inverse(id)?.inverse()?.bounds(self.bounds(id)?))
-    }
-
-    pub(crate) fn center(&self, id: NodeId) -> [f32; 2] {
-        let r = self.visual_bounds(id).unwrap_or_default();
-        [r.x + r.width * 0.5, r.y + r.height * 0.5]
-    }
-
-    pub(crate) fn has_visual_transforms(&self) -> bool {
-        !self.transforms.is_empty() || !self.scroll_offsets.is_empty()
-    }
-
-    pub fn scroll_offset(&self, id: NodeId) -> [f32; 2] {
-        self.scroll_offsets.get(id).copied().unwrap_or_default()
-    }
-
     pub(crate) fn scroll_by(&mut self, id: NodeId, delta: [f32; 2], reveal: bool) -> bool {
         let Some(bounds) = self.bounds(id) else {
             return false;
         };
-        let [x, y] = self.scroll_offset(id);
-        let limit = self.layout.scroll_limit(id, bounds).unwrap_or_else(|| {
-            if reveal {
-                [x + delta[0], y + delta[1]]
-            } else {
-                [x, y]
-            }
+        let previous = self.scroll_offset(id);
+        let sum = std::array::from_fn(|i| {
+            let sum = previous[i] + delta[i];
+            if sum.is_finite() { sum } else { previous[i] }
         });
-        let sum = [x + delta[0], y + delta[1]];
-        let offset = std::array::from_fn(|i| sum[i].max(limit[i].min(0.0)).min(limit[i].max(0.0)));
-        if [x, y] == offset {
-            return false;
+        let limit =
+            self.layout
+                .scroll_limit(id, bounds)
+                .unwrap_or(if reveal { sum } else { previous });
+        let offset = std::array::from_fn(|i| sum[i].clamp(limit[i].min(0.0), limit[i].max(0.0)));
+        let stored = (offset != [0.0; 2]).then_some(offset);
+        let changed = set_sparse(&mut self.scroll_offsets, id, stored);
+        self.spatial_changed(id, changed)
+    }
+    fn spatial_changed(&mut self, id: NodeId, changed: bool) -> bool {
+        if changed {
+            self.invalidate_affines();
+            self.invalidate(id, PAINT_HIT, InvalidationCause::Transform);
         }
-        if offset == [0.0; 2] {
-            self.scroll_offsets.remove(id);
-        } else {
-            self.scroll_offsets.insert(id, offset);
-        }
-        self.refresh_affines();
-        self.invalidate(id, PAINT_HIT, InvalidationCause::Transform);
-        true
+        changed
     }
 
     /// Uses this aspect ratio to fit both the viewport image and its interactive region.
@@ -1347,29 +919,19 @@ impl UiTree {
             return;
         }
         let size = size.filter(|v| v.iter().all(|v| v.is_finite() && *v > 0.0));
-        if self.viewport_contents.get(id).copied() == size {
-            return;
+        if set_sparse(&mut self.viewport_contents, id, size) {
+            self.mark_dirty(id, PAINT_HIT);
         }
-        if let Some(size) = size {
-            self.viewport_contents.insert(id, size);
-        } else {
-            self.viewport_contents.remove(id);
-        }
-        self.mark_dirty(id, PAINT_HIT);
     }
-
-    pub(crate) fn viewport_content_rect(&self, id: NodeId) -> Rect {
+    pub fn viewport_content_rect(&self, id: NodeId) -> Rect {
         let bounds = self.bounds[id];
         let Some(&[w, h]) = self.viewport_contents.get(id) else {
             return bounds;
         };
         let scale = (bounds.width / w).min(bounds.height / h);
         let [width, height] = [w * scale, h * scale];
-        Rect::new(
-            bounds.x + (bounds.width - width) * 0.5,
-            bounds.y + (bounds.height - height) * 0.5,
-            width,
-            height,
-        )
+        let x = bounds.x + (bounds.width - width) * 0.5;
+        let y = bounds.y + (bounds.height - height) * 0.5;
+        Rect::new(x, y, width, height)
     }
 }

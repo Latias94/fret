@@ -1,362 +1,281 @@
 //! Lowering for literal cue and motion declarations.
 
 use crate::blueprint::{
-    BlueprintEntry, BlueprintError, BlueprintNode, PropExpr, UiBlueprint, invalid,
+    BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, PropExpr, SourceSpan,
+    UiBlueprint, fail, invalid, need,
 };
-use crate::value::UiValue;
-use fret_core::behaviors::{Animation, Curve, KeyframeTrack, MotionProperty, TransitionSpec};
-use fret_core::input::{CueId, CueSpec, CueTrigger, HapticKind};
-use fret_core::layout::Length;
+use crate::macros::{accessors, data_records};
+use crate::value::UiValue::{self, Bool, Color, F64, I64, Null};
+use MotionProperty::*;
+use PropExpr::{Asset, Literal};
+use fret_core::behaviors::{
+    Animation,
+    Curve::{self, *},
+    KeyframeTrack, MotionProperty, TransitionSpec,
+};
+use fret_core::input::{
+    CueId, CueSpec,
+    CueTrigger::{self, *},
+    HapticKind,
+};
+use fret_core::layout::Length::Px;
 use fret_core::{NodeId, NodeStyle, UiTree};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-type Result<T> = std::result::Result<T, BlueprintError>;
 pub(crate) type Keyframes = FxHashMap<SmolStr, Vec<KeyframeTrack>>;
-pub(crate) const TRANSFORM_PROPERTIES: [(&str, MotionProperty); 5] = [
-    ("translate-x", MotionProperty::TranslateX),
-    ("translate-y", MotionProperty::TranslateY),
-    ("scale-x", MotionProperty::ScaleX),
-    ("scale-y", MotionProperty::ScaleY),
-    ("rotation", MotionProperty::Rotation),
-];
+macro_rules! named_values {
+    ($($vis:vis const $table:ident: $ty:ty = $($name:literal => $variant:ident),+;)+) => {
+        $($vis const $table: &[(&str, $ty)] = &[$(($name, $variant)),+];)+
+    };
+}
+named_values! {
+    pub(crate) const TRANSFORM_PROPERTIES: MotionProperty = "translate-x" => TranslateX,
+        "translate-y" => TranslateY, "scale-x" => ScaleX, "scale-y" => ScaleY, "rotation" => Rotation;
+    const CUES: CueTrigger = "cue-hover" => Hover, "cue-focus" => Focus,
+        "cue-click" => Click, "cue-disabled" => Disabled;
+}
 
 pub(crate) fn keyframes(source: &UiBlueprint) -> Result<Keyframes> {
     let mut names = Keyframes::default();
     for node in source.declarations("keyframes") {
         let name = source.qualified(node)?;
-        let mut tracks: Vec<KeyframeTrack> = Vec::new();
-        let mut offsets = Vec::new();
+        let mut tracks = BTreeMap::<_, (MotionProperty, Vec<_>)>::new();
+        let mut offsets = FxHashSet::default();
         for frame in &node.children {
             let entry = frame.require_arg(0)?;
-            let offset = number(entry).filter(|offset| (0.0..=1.0).contains(offset));
-            let offset =
-                offset.ok_or_else(|| invalid(entry.span, "expected an offset in 0..=1"))?;
-            if frame.tag != "at" || frame.entries.len() != 1 || frame.children.is_empty() {
-                return Err(invalid(
-                    frame.span,
-                    "expected `at <offset>` with a property block",
-                ));
-            }
-            if offsets.contains(&offset) {
-                return Err(invalid(entry.span, "duplicate keyframe offset"));
-            }
-            offsets.push(offset);
-            for child in &frame.children {
-                let property = property(&child.tag, child)?;
-                let entry = child.require_arg(0)?;
-                if child.entries.len() != 1 || !child.children.is_empty() {
-                    return Err(invalid(child.span, "expected one keyframe property value"));
-                }
-                use MotionProperty::*;
-                let value = match (property, &entry.value) {
-                    (
-                        Background | BorderColor | TextColor | Tint,
-                        PropExpr::Literal(UiValue::Color(color)),
-                    ) => UiValue::Color(*color),
-                    (Background | BorderColor | TextColor | Tint, _) => {
-                        return Err(invalid(entry.span, "expected a keyframe color"));
-                    }
-                    (
-                        TranslateX | TranslateY,
-                        PropExpr::Literal(UiValue::Length(Length::Px(value))),
-                    ) if value.is_finite() => UiValue::F64((*value).into()),
-                    _ => number(entry)
-                        .map(|value| UiValue::F64(value.into()))
-                        .ok_or_else(|| invalid(entry.span, "expected a finite keyframe number"))?,
-                };
-                if let Some(track) = tracks.iter_mut().find(|track| track.property == property) {
-                    if track.frames.last().is_some_and(|&(at, _)| at == offset) {
-                        return Err(invalid(child.span, "duplicate keyframe property"));
-                    }
-                    track.frames.push((offset, value));
-                } else {
-                    tracks.push(KeyframeTrack {
-                        property,
-                        frames: vec![(offset, value)],
-                    });
-                }
+            let offset = entry.need(unit_interval(entry), "expected an offset in 0..=1")?;
+            let valid = frame.tag == "at" && frame.entries.len() == 1 && !frame.children.is_empty();
+            frame
+                .span
+                .ensure(valid, "expected `at <offset>` with a property block")?;
+            let unique = offsets.insert(offset.abs().to_bits());
+            entry.span.ensure(unique, "duplicate keyframe offset")?;
+            for node in &frame.children {
+                let prop = property(&node.tag, node.span)?;
+                let entry = node.require_arg(0)?;
+                let valid = node.entries.len() == 1 && node.children.is_empty();
+                node.span
+                    .ensure(valid, "expected one keyframe property value")?;
+                let (_, frames) = tracks.entry(prop as u8).or_insert((prop, Vec::new()));
+                let unique = frames.last().is_none_or(|&(at, _)| at != offset);
+                node.span.ensure(unique, "duplicate keyframe property")?;
+                frames.push((offset, keyframe_value(prop, entry)?));
             }
         }
-        if tracks.is_empty() {
-            return Err(invalid(
-                node.span,
-                "keyframes require at least one property",
-            ));
-        }
-        for track in &mut tracks {
-            track.frames.sort_by(|a, b| a.0.total_cmp(&b.0));
-        }
-        tracks.sort_unstable_by_key(|track| track.property as u8);
-        if names.insert(name.into(), tracks).is_some() {
-            return Err(invalid(node.span, "duplicate keyframes name"));
-        }
+        node.span.ensure(
+            !tracks.is_empty(),
+            "keyframes require at least one property",
+        )?;
+        let tracks = tracks.into_values().map(|(property, mut frames)| {
+            frames.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            KeyframeTrack { property, frames }
+        });
+        let unique = names.insert(name.into(), tracks.collect()).is_none();
+        node.span.ensure(unique, "duplicate keyframes name")?;
     }
     Ok(names)
 }
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Effect {
-    Cue(CueTrigger, Option<CueSpec>),
-    Transition(MotionProperty, TransitionSpec),
-    Animation(Option<Arc<Animation>>),
+data_records! {
+    [Clone, PartialEq] pub(crate) enum Effect {
+        Cue(CueTrigger, Option<CueSpec>), Transition(MotionProperty, TransitionSpec),
+        Animation(Option<Arc<Animation>>),
+    }
 }
 impl Effect {
     pub(crate) fn style(
-        node: &BlueprintNode,
+        node: &Node,
         source: &UiBlueprint,
         keyframes: &Keyframes,
     ) -> Result<Option<Self>> {
         let tag = node.tag.as_str();
-        let effect = match tag {
-            "transition" | "animation" => {
-                let first = node.require_arg(0)?;
-                if !node.children.is_empty()
-                    || node.entries.iter().any(|entry| {
-                        entry.name.as_deref().is_some_and(|name| {
-                            !matches!(name, "duration" | "curve")
-                                && !(tag == "animation" && matches!(name, "loop" | "essential"))
-                        })
-                    })
-                {
-                    return Err(invalid(node.span, "unexpected motion parameter"));
-                }
-                if tag == "transition" {
-                    let property = property(node.name()?, node)?;
-                    let (duration, curve) = timing(node)?;
-                    Self::Transition(property, TransitionSpec { duration, curve })
-                } else if first.value == PropExpr::Literal(UiValue::Null) && node.entries.len() == 1
-                {
-                    Self::Animation(None)
-                } else {
-                    let name = source.canonical_name(first.span.file_id, node.name()?);
-                    let tracks = keyframes.get(name.as_ref()).ok_or_else(|| {
-                        invalid(first.span, format!("unknown keyframes `{name}`"))
-                    })?;
-                    let (duration, curve) = timing(node)?;
-                    if duration == 0.0 {
-                        return Err(invalid(node.span, "animation duration must be positive"));
-                    }
-                    Self::Animation(Some(Arc::new(Animation {
-                        duration,
-                        curve,
-                        looping: flag(node.prop("loop"))?,
-                        essential: flag(node.prop("essential"))?,
-                        tracks: tracks.clone(),
-                    })))
-                }
-            }
-            cue if cue.starts_with("cue-") => {
-                let first = node.require_arg(0)?;
-                if node.arg(1).is_some()
-                    || node
-                        .entries
-                        .iter()
-                        .any(|entry| entry.name.as_deref().is_some_and(|name| name != "haptic"))
-                    || !node.children.is_empty()
-                {
-                    return Err(invalid(node.span, "expected a cue URI and optional haptic"));
-                }
-                Self::cue(cue, first, node.prop("haptic"))?
-            }
+        let params: &[&str] = match tag {
+            "transition" => &["duration", "curve"],
+            "animation" => &["duration", "curve", "loop", "essential"],
+            name if name.starts_with("cue-") => &["haptic"],
             _ => return Ok(None),
         };
-        Ok(Some(effect))
-    }
-
-    pub(crate) fn cue(
-        name: &str,
-        entry: &BlueprintEntry,
-        haptic: Option<&BlueprintEntry>,
-    ) -> Result<Self> {
-        let trigger = match name {
-            "cue-hover" => CueTrigger::Hover,
-            "cue-focus" => CueTrigger::Focus,
-            "cue-click" => CueTrigger::Click,
-            "cue-disabled" => CueTrigger::Disabled,
-            _ => return Err(invalid(entry.span, format!("unknown cue `{name}`"))),
+        let first = node.require_arg(0)?;
+        let mut names = node.entries.iter().filter_map(|e| e.name.as_deref());
+        let valid = node.children.is_empty() && names.all(|name| params.contains(&name));
+        if tag.starts_with("cue-") {
+            let valid = valid && node.arg(1).is_none();
+            node.span
+                .ensure(valid, "expected a cue URI and optional haptic")?;
+            return Self::cue(tag, first, node.prop("haptic")).map(Some);
+        }
+        node.span.ensure(valid, "unexpected motion parameter")?;
+        if tag == "transition" {
+            let property = property(first.require_text("expected a name")?, node.span)?;
+            return Ok(Some(Self::Transition(property, timing(node)?)));
+        }
+        if first.value == Literal(Null) && node.entries.len() == 1 {
+            return Ok(Some(Self::Animation(None)));
+        }
+        let name =
+            source.canonical_name(first.span.file_id, first.require_text("expected a name")?);
+        let tracks = keyframes
+            .get(name.as_ref())
+            .ok_or_else(|| invalid(first.span, format!("unknown keyframes `{name}`")))?;
+        let TransitionSpec { duration, curve } = timing(node)?;
+        node.span
+            .ensure(duration > 0.0, "animation duration must be positive")?;
+        let animation = Animation {
+            duration,
+            curve,
+            looping: flag(node.prop("loop"))?,
+            essential: flag(node.prop("essential"))?,
+            tracks: tracks.clone(),
         };
-        let haptic = if let Some(entry) = haptic {
-            match entry.as_str() {
-                Some("none") => HapticKind::None,
-                Some("light") => HapticKind::Light,
-                Some("medium") => HapticKind::Medium,
-                Some("heavy") => HapticKind::Heavy,
-                _ => {
-                    return Err(invalid(
-                        entry.span,
-                        "expected none, light, medium, or heavy",
-                    ));
-                }
+        Ok(Some(Self::Animation(Some(Arc::new(animation)))))
+    }
+    pub(crate) fn inline(node: &Node, name: &str, entry: &Entry) -> Result<Option<Self>> {
+        match name {
+            "transition" | "animation" => {
+                fail(entry.span, "motion declarations belong in style blocks")
             }
-        } else {
-            HapticKind::None
+            name if name.starts_with("cue-") => {
+                Self::cue(name, entry, node.prop("haptic")).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+    fn cue(name: &str, entry: &Entry, haptic: Option<&Entry>) -> Result<Self> {
+        let &(_, trigger) = CUES
+            .iter()
+            .find(|&&(key, _)| key == name)
+            .ok_or_else(|| invalid(entry.span, format!("unknown cue `{name}`")))?;
+        use HapticKind::{Heavy, Light, Medium};
+        let haptic = match haptic.map(|entry| (entry, entry.as_str())) {
+            None | Some((_, Some("none"))) => HapticKind::None,
+            Some((_, Some("light"))) => Light,
+            Some((_, Some("medium"))) => Medium,
+            Some((_, Some("heavy"))) => Heavy,
+            Some((entry, _)) => return fail(entry.span, "expected none, light, medium, or heavy"),
         };
         let cue = match &entry.value {
-            PropExpr::Asset(uri) => Some(CueSpec {
+            Asset(uri) => Some(CueSpec {
                 cue: CueId(uri.as_str().into()),
                 haptic,
             }),
-            PropExpr::Literal(UiValue::Null) => None,
-            _ => return Err(invalid(entry.span, "expected a literal cue URI or #null")),
+            Literal(Null) => None,
+            _ => return fail(entry.span, "expected a literal cue URI or #null"),
         };
         Ok(Self::Cue(trigger, cue))
     }
 }
-
-fn property(name: &str, node: &BlueprintNode) -> Result<MotionProperty> {
-    MotionProperty::from_name(name)
-        .ok_or_else(|| invalid(node.span, format!("unsupported motion property `{name}`")))
-}
-
-fn number(entry: &BlueprintEntry) -> Option<f32> {
-    match entry.value {
-        PropExpr::Literal(UiValue::I64(value)) => Some(value as f32),
-        PropExpr::Literal(UiValue::F64(value)) => Some(value as f32).filter(|v| v.is_finite()),
-        _ => None,
-    }
-}
-
-fn flag(entry: Option<&BlueprintEntry>) -> Result<bool> {
-    match entry {
-        None => Ok(false),
-        Some(BlueprintEntry {
-            value: PropExpr::Literal(UiValue::Bool(value)),
-            ..
-        }) => Ok(*value),
-        Some(entry) => Err(invalid(entry.span, "expected a boolean")),
-    }
-}
-
-fn timing(node: &BlueprintNode) -> Result<(f32, Curve)> {
-    let mut args = node
-        .entries
-        .iter()
-        .filter(|entry| entry.name.is_none())
-        .skip(1);
-    let duration = node
-        .prop("duration")
-        .or_else(|| args.next())
-        .ok_or_else(|| invalid(node.span, "expected a motion duration"))?;
-    let seconds = number(duration)
-        .filter(|ms| *ms >= 0.0)
-        .ok_or_else(|| invalid(duration.span, "expected a finite, non-negative duration"))?
-        / 1000.0;
-    let Some(curve) = node.prop("curve").or_else(|| args.next()) else {
-        return Ok((seconds, Curve::Linear));
-    };
-    let args: SmallVec<[_; 4]> = args.collect();
-    let easing = match (curve.as_str(), args.as_slice()) {
-        (Some("linear"), []) => Some(Curve::Linear),
-        (Some("ease"), []) => Some(Curve::CubicBezier(0.25, 0.1, 0.25, 1.0)),
-        (Some("ease-in"), []) => Some(Curve::CubicBezier(0.42, 0.0, 1.0, 1.0)),
-        (Some("ease-out"), []) => Some(Curve::CubicBezier(0.0, 0.0, 0.58, 1.0)),
-        (Some("ease-in-out"), []) => Some(Curve::CubicBezier(0.42, 0.0, 0.58, 1.0)),
-        (Some("cubic-bezier"), [x1, y1, x2, y2]) => {
-            let x = |entry| number(entry).filter(|n| (0.0..=1.0).contains(n));
-            x(x1)
-                .zip(number(y1))
-                .zip(x(x2).zip(number(y2)))
-                .map(|((x1, y1), (x2, y2))| Curve::CubicBezier(x1, y1, x2, y2))
+accessors! {
+    fn property(name: &str, span: SourceSpan) -> Result<MotionProperty> = MotionProperty::from_name(name)
+        .ok_or_else(|| invalid(span, format!("unsupported motion property `{name}`")));
+    fn number(entry: &Entry) -> Option<f32> = numeric(entry, false);
+    fn unit_interval(entry: &Entry) -> Option<f32> = number(entry).filter(|value| (0.0..=1.0).contains(value));
+    fn keyframe_value(property: MotionProperty, entry: &Entry) -> Result<UiValue> = {
+        if matches!(property, Background | BorderColor | TextColor | Tint) {
+            return entry.need(entry.literal().filter(|value| matches!(value, Color(_))), "expected a keyframe color");
         }
-        (Some("spring"), [response, damping]) => number(response)
-            .filter(|n| *n > 0.0)
-            .zip(number(damping).filter(|n| *n >= 0.0))
-            .map(|(response, damping)| Curve::Spring { response, damping }),
-        (Some("steps"), [count, edge]) => match (&count.value, edge.as_str()) {
-            (PropExpr::Literal(UiValue::I64(count)), Some(edge @ ("start" | "end"))) => {
-                u16::try_from(*count)
-                    .ok()
-                    .filter(|n| *n != 0)
-                    .map(|n| Curve::Steps(n, edge == "start"))
-            }
-            _ => None,
+        let value = numeric(entry, matches!(property, TranslateX | TranslateY));
+        entry.need(value, "expected a finite keyframe number").map(|value| F64(value.into()))
+    };
+}
+fn numeric(entry: &Entry, pixels: bool) -> Option<f32> {
+    let value = match entry.value {
+        Literal(I64(value)) => value as f32,
+        Literal(F64(value)) => value as f32,
+        Literal(UiValue::Length(Px(value))) if pixels => value,
+        _ => return None,
+    };
+    value.is_finite().then_some(value)
+}
+
+accessors! {
+    fn flag(entry: Option<&Entry>) -> Result<bool> = entry.map_or(Ok(false), |entry| match entry.value {
+        Literal(Bool(value)) => Ok(value), _ => fail(entry.span, "expected a boolean"),
+    });
+}
+fn timing(node: &Node) -> Result<TransitionSpec> {
+    let mut args = node.args().skip(1);
+    let duration = node.prop("duration").or_else(|| args.next());
+    let duration = need(duration, node.span, "expected a motion duration")?;
+    let ms = number(duration).filter(|ms| *ms >= 0.0);
+    let duration = duration.need(ms, "expected a finite, non-negative duration")? / 1000.0;
+    let curve = if let Some(entry) = node.prop("curve").or_else(|| args.next()) {
+        entry.need(easing(entry, args), "invalid motion curve or parameters")?
+    } else {
+        Linear
+    };
+    Ok(TransitionSpec { duration, curve })
+}
+fn easing<'a>(curve: &Entry, args: impl Iterator<Item = &'a Entry>) -> Option<Curve> {
+    let args: SmallVec<[_; 4]> = args.collect();
+    Some(match (curve.as_str()?, args.as_slice()) {
+        ("linear", []) => Linear,
+        ("ease", []) => CubicBezier(0.25, 0.1, 0.25, 1.0),
+        ("ease-in", []) => CubicBezier(0.42, 0.0, 1.0, 1.0),
+        ("ease-out", []) => CubicBezier(0.0, 0.0, 0.58, 1.0),
+        ("ease-in-out", []) => CubicBezier(0.42, 0.0, 0.58, 1.0),
+        ("cubic-bezier", [x1, y1, x2, y2]) => {
+            let x1 = unit_interval(x1)?;
+            let x2 = unit_interval(x2)?;
+            CubicBezier(x1, number(y1)?, x2, number(y2)?)
+        }
+        ("spring", [response, damping]) => Spring {
+            response: number(response).filter(|n| *n > 0.0)?,
+            damping: number(damping).filter(|n| *n >= 0.0)?,
         },
-        _ => None,
-    }
-    .ok_or_else(|| invalid(curve.span, "invalid motion curve or parameters"))?;
-    Ok((seconds, easing))
+        ("steps", [count, edge]) => {
+            let Literal(I64(count @ 1..=65535)) = count.value else {
+                return None;
+            };
+            let edge @ ("start" | "end") = edge.as_str()? else {
+                return None;
+            };
+            Steps(count as u16, edge == "start")
+        }
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Effects {
     transitions: SmallVec<[(MotionProperty, TransitionSpec); 2]>,
-    cues: SmallVec<[(CueTrigger, Option<CueSpec>); 1]>,
+    cues: [Option<Option<CueSpec>>; CUES.len()],
     pub(crate) animation: Option<Arc<Animation>>,
 }
 impl Effects {
-    pub(crate) fn collect<'a>(effects: impl Iterator<Item = &'a Effect>) -> Self {
-        let mut result = Self::default();
-        for effect in effects {
-            match effect {
-                Effect::Transition(property, spec) => {
-                    result.transitions.retain(|(p, _)| p != property);
-                    if spec.duration > 0.0 {
-                        result.transitions.push((*property, *spec));
-                    }
-                }
-                Effect::Cue(trigger, cue) => {
-                    result.cues.retain(|(t, _)| t != trigger);
-                    result.cues.push((*trigger, cue.clone()));
-                }
-                Effect::Animation(animation) => result.animation.clone_from(animation),
+    pub(crate) fn apply(&mut self, effect: &Effect) {
+        match effect {
+            Effect::Transition(property, spec) => {
+                self.transitions.retain(|(p, _)| p != property);
+                self.transitions.push((*property, *spec));
             }
+            Effect::Cue(trigger, cue) => self.cues[*trigger as usize] = Some(cue.clone()),
+            Effect::Animation(animation) => self.animation.clone_from(animation),
         }
-        if let Some(animation) = &result.animation {
-            result.transitions.retain(|(property, _)| {
-                !animation
-                    .tracks
-                    .iter()
-                    .any(|track| track.property == *property)
-            });
-        }
-        result
-            .transitions
-            .sort_unstable_by_key(|(property, _)| *property as u8);
-        result
-            .cues
-            .sort_unstable_by_key(|(trigger, _)| *trigger as u8);
-        result
     }
-
-    pub(crate) fn set_transitions(&self, tree: &mut UiTree, id: NodeId, old: &Self) {
-        if self.transitions != old.transitions {
-            tree.set_transitions(id, &self.transitions);
-        }
+    pub(crate) fn finish(&mut self) {
+        let animation = &self.animation;
+        self.transitions
+            .retain(|(prop, spec)| spec.duration > 0.0 && !animates(animation, *prop));
+        self.transitions.sort_unstable_by_key(|(p, _)| *p as u8);
+    }
+    accessors! {
+        pub(crate) fn set_transitions(&self, tree: &mut UiTree, id: NodeId, old: &Self) -> () = {
+            if self.transitions != old.transitions { tree.set_transitions(id, &self.transitions); }
+        };
+        pub(crate) fn animates(&self, property: MotionProperty) -> bool = animates(&self.animation, property);
     }
 
     pub(crate) fn set_cues(&self, tree: &mut UiTree, id: NodeId, old: &Self) {
-        for &(trigger, _) in &old.cues {
-            if !self.cues.iter().any(|(t, _)| *t == trigger) {
-                tree.set_cue(id, trigger, None);
-            }
-        }
-        for (trigger, cue) in &self.cues {
-            if !old
-                .cues
-                .iter()
-                .any(|(t, previous)| t == trigger && previous == cue)
-            {
-                tree.set_cue(id, *trigger, cue.clone());
+        for &(_, trigger) in CUES {
+            let index = trigger as usize;
+            if self.cues[index] != old.cues[index] {
+                tree.set_cue(id, trigger, self.cues[index].clone().flatten());
             }
         }
     }
-
-    pub(crate) fn animates(&self, property: MotionProperty) -> bool {
-        self.animation
-            .as_ref()
-            .is_some_and(|a| a.tracks.iter().any(|track| track.property == property))
-    }
-
-    pub(crate) fn animates_prop(&self, name: &str) -> bool {
-        self.animation.is_some()
-            && MotionProperty::from_name(name).is_some_and(|property| self.animates(property))
-    }
-
     pub(crate) fn preserve_animation_style(&self, style: &mut NodeStyle, current: &NodeStyle) {
-        use MotionProperty::*;
         for track in self.animation.iter().flat_map(|a| &a.tracks) {
             match track.property {
                 Background => style.background = current.background,
@@ -368,4 +287,8 @@ impl Effects {
             }
         }
     }
+}
+accessors! {
+    fn animates(animation: &Option<Arc<Animation>>, property: MotionProperty) -> bool =
+        animation.iter().flat_map(|a| &a.tracks).any(|track| track.property == property);
 }
