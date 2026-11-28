@@ -444,6 +444,7 @@ impl UiTree {
             return None;
         }
         let rect = self.bounds.get(root)?;
+        // TODO: Include overflow children of unclipped containers in LayerStack hit testing.
         if !rect.contains(x, y) {
             return None;
         }

@@ -1,12 +1,14 @@
-//! Release gate for a local binding update through CPU layout, extraction and GPU prepare.
+//! Release gate for a paint-only binding update through layout, extraction, and GPU prepare.
+//! The default case reuses batch order. Pass `--text-edit` to measure a contained text edit
+//! that reshapes a label and changes the instance count, including the cost of reordering.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::{sync::Arc, time::Instant};
 
-    use fret_core::layout::{Edges, Position, Size, layout_tree};
+    use fret_core::layout::{AvailableSpace, Edges, Position, Size, layout_tree};
     use fret_core::paint::extract_draw_list;
-    use fret_core::text::{Blob, GenericFamily, TextLayoutCache};
+    use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
     use fret_core::{NodeId, NodeKind, NodeStyle, UiTree};
     use fret_data::store::DataStore;
     use fret_data::value::{PathOrigin, UiValue};
@@ -22,7 +24,7 @@ mod native {
     const WARMUP: usize = 24;
     const SAMPLES: usize = 128;
 
-    fn scene() -> (UiTree, NodeId, NodeId) {
+    fn scene() -> (UiTree, NodeId, NodeId, NodeId) {
         let mut tree = UiTree::new();
         let side = EXTENT as f32;
         let tile_size = TILE_SIZE as f32;
@@ -34,9 +36,9 @@ mod native {
                 ..Default::default()
             },
         );
-        let mut edited = root;
+        let mut last_tile = root;
+        let mut first_label = root;
         for i in 0..SIDE * SIDE {
-            let local = i == SIDE * SIDE - 1;
             let tile = tree.spawn(
                 NodeKind::Box,
                 NodeStyle {
@@ -64,15 +66,17 @@ mod native {
                     },
                 );
                 tree.append_child(tile, label).unwrap();
+                if i == 0 {
+                    first_label = label;
+                }
             }
-            if local {
-                edited = tile;
-            }
+            last_tile = tile;
         }
-        (tree, root, edited)
+        (tree, root, last_tile, first_label)
     }
 
     pub fn run() {
+        let edit_text = std::env::args_os().any(|arg| arg == "--text-edit");
         let instance = wgpu::Instance::default();
         let adapter =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
@@ -104,9 +108,25 @@ mod native {
             height: logical,
             scale_factor: 1.0,
         };
-        let (mut tree, root, edited) = scene();
+        let (mut tree, root, tile, label) = scene();
         let mut store = DataStore::new();
-        let path = store.path_with_origin("tile.highlight", PathOrigin::Local);
+        let text_style = TextStyle {
+            font_size: 8.0,
+            ..Default::default()
+        };
+        let labels = ["A", "AA"].map(Arc::<str>::from);
+        let (path, edited) = if edit_text {
+            let parent = tree.parent(label).unwrap();
+            tree.style_mut(parent).unwrap().clip_children = true;
+            let style = tree.style_mut(label).unwrap();
+            style.width = None;
+            style.height = None;
+            tree.set_text_style(label, text_style.clone()).unwrap();
+            ("tile.label", label)
+        } else {
+            ("tile.highlight", tile)
+        };
+        let path = store.path_with_origin(path, PathOrigin::Local);
         store.subscribe(path, edited);
         let mut text_cache = TextLayoutCache::new();
         let fonts = text_cache.font_collection_mut();
@@ -119,6 +139,7 @@ mod native {
         let mut stats = FrameStats::default();
         let mut samples = Vec::with_capacity(SAMPLES);
         let mut allocated = 0;
+        let mut max_draw_calls = 0;
         for frame in 0..WARMUP + SAMPLES {
             let mut encoder = device.create_command_encoder(&Default::default());
             let color_attachment = |load| wgpu::RenderPassColorAttachment {
@@ -137,18 +158,44 @@ mod native {
                 )))],
                 ..Default::default()
             }));
+            let alternate = frame.is_multiple_of(2);
             let start = Instant::now();
             let allocation = allocation_counter::measure(|| {
-                let highlight = frame % 2 == 0;
-                for &node in store.set(path, UiValue::Bool(highlight)) {
-                    let color = if highlight {
-                        Color::rgb(0.8, 0.2, 0.3)
+                let text = &labels[usize::from(alternate)];
+                let value = if edit_text {
+                    UiValue::Str(text.clone())
+                } else {
+                    UiValue::Bool(alternate)
+                };
+                for &node in store.set(path, value) {
+                    if edit_text {
+                        tree.set_text(node, text.as_ref()).unwrap();
                     } else {
-                        Color::rgb(0.1, 0.2, 0.3)
-                    };
-                    tree.set_background(node, color).unwrap();
+                        let red = if alternate { 0.8 } else { 0.1 };
+                        tree.set_background(node, Color::rgb(red, 0.2, 0.3))
+                            .unwrap();
+                    }
                 }
-                layout_tree(&mut tree, (logical, logical), |_, _, _, _| Size::ZERO);
+                layout_tree(
+                    &mut tree,
+                    (logical, logical),
+                    |id, kind, known, available| {
+                        if edit_text
+                            && id == edited
+                            && let NodeKind::Text(text) = kind
+                        {
+                            let width = known
+                                .width
+                                .map(AvailableSpace::Definite)
+                                .unwrap_or(available.width);
+                            let (width, height) =
+                                text_cache.measure_intrinsic(id, text, &text_style, width, 1.0);
+                            Size { width, height }
+                        } else {
+                            Size::ZERO
+                        }
+                    },
+                );
                 extract_draw_list(&tree, root, &mut text_cache, 1.0, &mut list);
                 tree.clear_dirty();
                 stats = renderer
@@ -177,6 +224,7 @@ mod native {
             if frame >= WARMUP {
                 samples.push(elapsed);
                 allocated += allocation.count_total;
+                max_draw_calls = max_draw_calls.max(stats.draw_calls);
             }
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -194,14 +242,24 @@ mod native {
                 })
                 .unwrap();
             assert_eq!(stats.quad_instances, SIDE * SIDE);
-            assert_eq!(stats.glyph_instances, LABELS);
-            assert!(stats.draw_calls < 10, "{} GPU draw calls", stats.draw_calls);
+            assert_eq!(
+                stats.glyph_instances,
+                LABELS + u32::from(edit_text && alternate)
+            );
+            if !edit_text {
+                assert!(stats.draw_calls < 10, "{} GPU draw calls", stats.draw_calls);
+            }
         }
         samples.sort_unstable();
         let median = samples[SAMPLES / 2].as_secs_f64() * 1_000.0;
         let p95 = samples[(SAMPLES * 95).div_ceil(100) - 1].as_secs_f64() * 1_000.0;
+        let workload = if edit_text {
+            "contained text edit"
+        } else {
+            "paint-only edit"
+        };
         println!(
-            "{} ({:?}): {} boxes + {} text nodes, {} samples, median {:.3} ms CPU, p95 {:.3} ms CPU, {} GPU draw calls, {} Rust heap allocations",
+            "{} ({:?}): {} boxes + {} text nodes, {workload}, {} samples, median {:.3} ms CPU, p95 {:.3} ms CPU, {max_draw_calls} GPU draw calls (max), {allocated} Rust heap allocations",
             adapter.get_info().name,
             adapter.get_info().backend,
             SIDE * SIDE,
@@ -209,14 +267,14 @@ mod native {
             SAMPLES,
             median,
             p95,
-            stats.draw_calls,
-            allocated,
         );
-        assert_eq!(
-            allocated, 0,
-            "steady-state update through prepare allocated"
-        );
-        assert!(p95 < 0.5, "p95 CPU time exceeded the 0.5 ms gate");
+        if !edit_text {
+            assert_eq!(
+                allocated, 0,
+                "steady-state update through prepare allocated"
+            );
+            assert!(p95 < 0.5, "p95 CPU time exceeded the 0.5 ms gate");
+        }
     }
 }
 
