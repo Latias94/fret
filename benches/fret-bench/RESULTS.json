@@ -1,0 +1,382 @@
+{
+  "environment": {
+    "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+    "cpu": "Apple M4",
+    "samples": 128,
+    "warmup": 16,
+    "jobs": 4,
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
+  },
+  "versions": {
+    "egui": "0.37.0",
+    "gpui": "0.2.2",
+    "slint": "1.15.1",
+    "fret": "0.2.0"
+  },
+  "frameworks": {
+    "fret": {
+      "build": {
+        "cold_seconds": 47.722151167690754,
+        "edit_seconds": 0.7652777079492807,
+        "stripped_bytes": 9303392
+      },
+      "workloads": [
+        {
+          "gpu_max": {
+            "draw_calls": 2,
+            "uploaded_bytes": 1344000
+          },
+          "id": "B1",
+          "max_allocations": 0,
+          "median_allocations": 0,
+          "median_ms": 0.404333,
+          "p95_ms": 0.466083,
+          "p99_ms": 0.602125,
+          "rss_bytes": 90882048,
+          "samples": 128,
+          "scope": "Local fill binding, layout, extraction and wgpu prepare/staging. Synchronous offscreen encoding, submission and wait outside the sample"
+        },
+        {
+          "gpu_max": {
+            "draw_calls": 2,
+            "uploaded_bytes": 1344112
+          },
+          "id": "B2",
+          "max_allocations": 4,
+          "median_allocations": 4,
+          "median_ms": 4.244875,
+          "p95_ms": 4.90025,
+          "p99_ms": 5.035375,
+          "rss_bytes": 88768512,
+          "samples": 128,
+          "scope": "Contained A/AA binding, layout, extraction and wgpu prepare/staging. Synchronous offscreen encoding, submission and wait outside the sample"
+        },
+        {
+          "gpu_max": null,
+          "id": "B3",
+          "max_allocations": 0,
+          "median_allocations": 0,
+          "median_ms": 0.00033299999999999996,
+          "p95_ms": 0.000458,
+          "p99_ms": 0.000542,
+          "rss_bytes": 56164352,
+          "samples": 128,
+          "scope": "Selection write and selector flush over 10,000 retained rows"
+        },
+        {
+          "gpu_max": null,
+          "id": "B4",
+          "max_allocations": 48,
+          "median_allocations": 46,
+          "median_ms": 0.28358399999999995,
+          "p95_ms": 0.29916600000000004,
+          "p99_ms": 0.303,
+          "rss_bytes": 13074432,
+          "samples": 128,
+          "scope": "Window planning, NodePool, layout and draw extraction for both a 100,000-row variable list and a dual-axis grid"
+        },
+        {
+          "gpu_max": null,
+          "id": "B5",
+          "max_allocations": 1927,
+          "median_allocations": 1927,
+          "median_ms": 0.319792,
+          "p95_ms": 0.34400000000000003,
+          "p99_ms": 0.347958,
+          "rss_bytes": 12451840,
+          "samples": 128,
+          "scope": "Taffy layout and draw extraction with Parley text wraps across 500 nested Flex/Grid nodes"
+        },
+        {
+          "gpu_max": null,
+          "id": "B6",
+          "max_allocations": 0,
+          "median_allocations": 0,
+          "median_ms": 0.00025,
+          "p95_ms": 0.041916999999999996,
+          "p99_ms": 0.041999999999999996,
+          "rss_bytes": 9797632,
+          "samples": 128,
+          "scope": "Writes alternate full propagation and first-fork equality cutoff in a 1,000-path diamond DAG"
+        },
+        {
+          "gpu_max": null,
+          "id": "B7",
+          "max_allocations": 368951,
+          "median_allocations": 368951,
+          "median_ms": 14.138542000000001,
+          "p95_ms": 15.194208000000001,
+          "p99_ms": 15.926709,
+          "rss_bytes": 20021248,
+          "samples": 128,
+          "scope": "KDL parse and in-place blueprint patch of one color rule across 500 keyed authored nodes"
+        }
+      ]
+    },
+    "egui": {
+      "build": {
+        "cold_seconds": 27.534082707948983,
+        "edit_seconds": 0.4906359575688839,
+        "stripped_bytes": 4279840
+      },
+      "workloads": [
+        {
+          "gpu_max": null,
+          "id": "B1",
+          "max_allocations": 57,
+          "median_allocations": 57,
+          "median_ms": 1.0404170000000001,
+          "p95_ms": 1.061333,
+          "p99_ms": 1.07975,
+          "rss_bytes": 15663104,
+          "samples": 128,
+          "scope": "100 \u00d7 100 tile UI pass with one fill update, 2,000 labels and CPU tessellation"
+        },
+        {
+          "gpu_max": null,
+          "id": "B2",
+          "max_allocations": 78,
+          "median_allocations": 57,
+          "median_ms": 1.0423330000000002,
+          "p95_ms": 1.073125,
+          "p99_ms": 1.108,
+          "rss_bytes": 15761408,
+          "samples": 128,
+          "scope": "100 \u00d7 100 tile UI pass with one clipped A/AA edit, native text layout and CPU tessellation"
+        },
+        {
+          "gpu_max": null,
+          "id": "B3",
+          "max_allocations": 37,
+          "median_allocations": 37,
+          "median_ms": 0.798125,
+          "p95_ms": 0.830291,
+          "p99_ms": 0.852,
+          "rss_bytes": 12255232,
+          "samples": 128,
+          "scope": "10,000-row immediate layout and selection move with CPU tessellation of visible rows"
+        },
+        {
+          "gpu_max": null,
+          "id": "B4",
+          "max_allocations": 92,
+          "median_allocations": 92,
+          "median_ms": 0.0425,
+          "p95_ms": 0.0445,
+          "p99_ms": 0.04575,
+          "rss_bytes": 5046272,
+          "samples": 128,
+          "scope": "Two 960 \u00d7 768 scroll panes with 100,000 variable-height rows each. Visible list and 2D grid painting and CPU tessellation"
+        },
+        {
+          "gpu_max": null,
+          "id": "B5",
+          "max_allocations": 2318,
+          "median_allocations": 2315,
+          "median_ms": 0.201959,
+          "p95_ms": 0.214625,
+          "p99_ms": 0.21679199999999998,
+          "rss_bytes": 6864896,
+          "samples": 128,
+          "scope": "960/992 \u00d7 768 resize through 500 nested grid, column and label elements. Native text wrap and CPU tessellation"
+        },
+        {
+          "id": "B6",
+          "reason": "egui has no native reactive DAG API",
+          "scope": "skipped"
+        },
+        {
+          "gpu_max": null,
+          "id": "B7",
+          "max_allocations": 4180,
+          "median_allocations": 4180,
+          "median_ms": 0.359208,
+          "p95_ms": 0.384667,
+          "p99_ms": 0.386416,
+          "rss_bytes": 6815744,
+          "samples": 128,
+          "scope": "500 editable rows rebuilt by the native UI pass after one background change. CPU tessellation and no source parsing"
+        }
+      ]
+    },
+    "slint": {
+      "build": {
+        "cold_seconds": 65.76628195960075,
+        "edit_seconds": 0.7931564571335912,
+        "stripped_bytes": 12613376
+      },
+      "workloads": [
+        {
+          "gpu_max": null,
+          "id": "B1",
+          "max_allocations": 60020,
+          "median_allocations": 60020,
+          "median_ms": 5.622249999999999,
+          "p95_ms": 5.686625,
+          "p99_ms": 5.784375,
+          "rss_bytes": 92618752,
+          "samples": 128,
+          "scope": "10k tiles and 2k labels; interpreter fill binding update and partial software raster"
+        },
+        {
+          "gpu_max": null,
+          "id": "B2",
+          "max_allocations": 60056,
+          "median_allocations": 60056,
+          "median_ms": 5.698417,
+          "p95_ms": 5.773625,
+          "p99_ms": 5.834042,
+          "rss_bytes": 92143616,
+          "samples": 128,
+          "scope": "10k tiles and 2k labels; interpreter A/AA edit, clipped text shaping and partial software raster"
+        },
+        {
+          "gpu_max": null,
+          "id": "B3",
+          "max_allocations": 40056,
+          "median_allocations": 40056,
+          "median_ms": 4.167334,
+          "p95_ms": 4.271541999999999,
+          "p99_ms": 4.308417,
+          "rss_bytes": 43401216,
+          "samples": 128,
+          "scope": "10k retained interpreter rows; two visible VecModel row updates and partial software raster"
+        },
+        {
+          "gpu_max": null,
+          "id": "B4",
+          "max_allocations": 36159,
+          "median_allocations": 18361,
+          "median_ms": 2.534333,
+          "p95_ms": 2.9321249999999996,
+          "p99_ms": 3.192833,
+          "rss_bytes": 41058304,
+          "samples": 128,
+          "scope": "Two 960 x 768 ListViews with 100k variable-height rows each; list and 100-column grid scroll plus software raster; vertical virtualization only"
+        },
+        {
+          "gpu_max": null,
+          "id": "B5",
+          "max_allocations": 52081,
+          "median_allocations": 52081,
+          "median_ms": 6.213375,
+          "p95_ms": 6.295249999999999,
+          "p99_ms": 6.351375,
+          "rss_bytes": 33996800,
+          "samples": 128,
+          "scope": "960/992 x 768 resize; 500 interpreter box-layout, grid and system-font wrapped text nodes; software raster"
+        },
+        {
+          "gpu_max": null,
+          "id": "B6",
+          "max_allocations": 1332,
+          "median_allocations": 1332,
+          "median_ms": 0.187625,
+          "p95_ms": 0.190584,
+          "p99_ms": 0.191542,
+          "rss_bytes": 22233088,
+          "samples": 128,
+          "scope": "1,000 Slint property nodes in 333 diamonds; final fork values stay equal; interpreter input write and lazy terminal read"
+        },
+        {
+          "gpu_max": null,
+          "id": "B7",
+          "max_allocations": 102742,
+          "median_allocations": 102731,
+          "median_ms": 17.9725,
+          "p95_ms": 18.268292,
+          "p99_ms": 18.4185,
+          "rss_bytes": 43991040,
+          "samples": 128,
+          "scope": "500 authored Slint nodes (Flickable and 499 TextInputs); one color literal edit, runtime parse and compile, create and replace the instance with fresh UI state"
+        }
+      ]
+    },
+    "gpui": {
+      "build": {
+        "cold_seconds": 97.72780449967831,
+        "edit_seconds": 1.1913680834695697,
+        "stripped_bytes": 4329680
+      },
+      "workloads": [
+        {
+          "id": "B1",
+          "scope": "One tile fill change with GPUI row view caching, CPU layout and scene construction; mock text and no GPU submission.",
+          "samples": 128,
+          "median_ms": 23.010917,
+          "p95_ms": 23.594583,
+          "p99_ms": 23.773208,
+          "median_allocations": 489,
+          "max_allocations": 489,
+          "gpu_max": null,
+          "rss_bytes": 103530496
+        },
+        {
+          "id": "B2",
+          "scope": "One clipped A/AA edit with GPUI row view caching, CPU layout and scene construction; mock text metrics, zero glyph raster bounds, and no GPU submission.",
+          "samples": 128,
+          "median_ms": 23.627208,
+          "p95_ms": 26.891875,
+          "p99_ms": 30.669583,
+          "median_allocations": 489,
+          "max_allocations": 497,
+          "gpu_max": null,
+          "rss_bytes": 102400000
+        },
+        {
+          "id": "B3",
+          "scope": "Move selection between two visible rows of a non-virtualized 10,000-row view; rebuild elements, lay out and record the CPU scene.",
+          "samples": 128,
+          "median_ms": 11.407708000000001,
+          "p95_ms": 17.753042,
+          "p99_ms": 20.378500000000003,
+          "median_allocations": 10023,
+          "max_allocations": 10023,
+          "gpu_max": null,
+          "rss_bytes": 84148224
+        },
+        {
+          "id": "B4",
+          "scope": "Scroll a 100,000-row variable-height list and a 100,000 by 100 grid in 960 by 768 panes. GPUI ListState measures rows lazily and the grid culls columns explicitly. CPU layout and scene construction.",
+          "samples": 128,
+          "median_ms": 0.49129200000000006,
+          "p95_ms": 0.531625,
+          "p99_ms": 0.5433330000000001,
+          "median_allocations": 734,
+          "max_allocations": 757,
+          "gpu_max": null,
+          "rss_bytes": 53788672
+        },
+        {
+          "id": "B5",
+          "scope": "Simulated 960/992 by 768 resize through the GPUI window callback; 500 nested Flex/Grid nodes and mock-metric wrapped text. CPU layout and scene construction.",
+          "samples": 128,
+          "median_ms": 2.552375,
+          "p95_ms": 4.100083,
+          "p99_ms": 5.029959,
+          "median_allocations": 8579,
+          "max_allocations": 8579,
+          "gpu_max": null,
+          "rss_bytes": 16384000
+        },
+        {
+          "id": "B6",
+          "scope": "skipped",
+          "reason": "GPUI has no declarative reactive diamond DAG with an equality cutoff."
+        },
+        {
+          "id": "B7",
+          "scope": "One fill property edit and GPUI root replacement, rebuilding 500 children through CPU layout and scene construction. Runtime baseline with no source parser or view state reconciliation.",
+          "samples": 128,
+          "median_ms": 0.664125,
+          "p95_ms": 0.6717500000000001,
+          "p99_ms": 0.6776249999999999,
+          "median_allocations": 545,
+          "max_allocations": 547,
+          "gpu_max": null,
+          "rss_bytes": 13549568
+        }
+      ]
+    }
+  }
+}

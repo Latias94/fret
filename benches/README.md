@@ -10,6 +10,8 @@
 - **`hot_reload_of_500_nodes` (`crates/fret-data/tests/patch.rs`)**:
   - Parse + in-place diff/patch of a 500-node `.fret` blueprint. Gate: **< 16 ms** in release with preserved `NodeId`, focus, scroll offset, and input draft.
 
-## Planned Cross-Framework Benchmark Suite (`W4 / P1`)
+## Cross-framework workloads
 
-See [`../docs/plan/w4-ecosystem-kits.md`](../docs/plan/w4-ecosystem-kits.md) for the isolated `fret-bench` suite comparing Fret head-to-head against `egui`, `gpui`, `slint`, and peer frameworks across 7 standardized workloads (`B1`–`B7`).
+The independent [`fret-bench`](fret-bench/README.md) workspace runs Fret, egui, GPUI, and Slint
+against seven workloads. The [measured results](fret-bench/RESULTS.md) include runtime and build
+costs with the timed phases recorded for each backend.
