@@ -1248,3 +1248,50 @@ fn an_unmounted_blueprint_cannot_reclaim_its_namespace_or_recreate_its_tree() {
     assert_eq!(tree.children(fresh.root()), live);
     assert_eq!(mounted.take_delta(), MountDelta::default());
 }
+
+#[test]
+fn nested_strings_are_bounded_in_action_queue_and_direct_store_routing() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    policy.limits.max_string_bytes = 32;
+    policy.readable_host_paths.insert("host.edit".into());
+    policy.writable_host_paths.insert("host.edit".into());
+    let path = store.path("host.edit");
+    let mounted = mount(
+        r#"template Main { box id="sender"; }"#,
+        &mut tree,
+        &mut store,
+        &policy,
+    );
+    let source = tree.children(mounted.root())[0];
+    for (bytes, value_is_long) in [(32, false), (33, false), (33, true)] {
+        let long = "x".repeat(bytes);
+        let (key, value) = if value_is_long {
+            (
+                "entry".into(),
+                UiValue::List([UiValue::Str(long.into())].into()),
+            )
+        } else {
+            (long.into(), UiValue::Bool(true))
+        };
+        let action = UiAction::SetPath {
+            source,
+            path,
+            value: UiValue::List(
+                [UiValue::Object(
+                    std::collections::BTreeMap::from([(key, value)]).into(),
+                )]
+                .into(),
+            ),
+            phase: EditPhase::Commit,
+            source_kind: ChangeSource::Programmatic,
+        };
+        assert_eq!(
+            store.route_action(tree.id(), action.clone()).is_some(),
+            bytes == 32
+        );
+        tree.emit_action(action);
+        assert_eq!(tree.drain_actions().count(), usize::from(bytes == 32));
+    }
+}

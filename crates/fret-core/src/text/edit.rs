@@ -130,6 +130,14 @@ impl UiTree {
             }))
         };
         pub fn cancel_text_editing(&mut self, id: NodeId) -> bool = self.finish_text(id, None, ChangeSource::Programmatic);
+        pub(crate) fn cancel_text_edits_in(&mut self, root: NodeId) -> () = {
+            if self.text_edits.is_empty() { return; }
+            let mut pending: smallvec::SmallVec<[_; 16]> = smallvec::smallvec![root];
+            while let Some(id) = pending.pop() {
+                self.cancel_text_editing(id);
+                pending.extend(self.inline_children(id));
+            }
+        };
         pub(crate) fn is_text_input(&self, id: NodeId) -> bool = self.text_edit(id).is_some_and(|edit| edit.enabled);
         pub(crate) fn focus_text(&mut self, root: NodeId, id: NodeId) -> bool = self.is_text_input(id) && self.begin_text(root, id);
     }
@@ -293,7 +301,7 @@ impl UiTree {
         self.set_text_selection(id, [if extend { edit.selection[0] } else { caret }, caret]);
         true
     }
-    pub(crate) fn edit_text_key(&mut self, id: NodeId, stroke: &KeyStroke) -> bool {
+    pub(crate) fn edit_text_key(&mut self, root: NodeId, id: NodeId, stroke: &KeyStroke) -> bool {
         use KeyCode::{Arrow, Backspace, Character, Delete, End, Enter, Home};
         use NavDirection::{Left, Right, Up};
         let Some(edit) = self.selection_edit(id) else {
@@ -321,7 +329,7 @@ impl UiTree {
                     let other = step_text(text, caret, stroke.key == Backspace, word);
                     range = other.min(caret)..other.max(caret);
                 }
-                return self.replace_draft(self.interaction_root(id), id, range, "", source);
+                return self.replace_draft(root, id, range, "", source);
             }
             Arrow(dir @ (Left | Right)) if !mods.meta => {
                 let reversed = *dir == Left;

@@ -54,7 +54,12 @@ impl PaintScratch {
 
         self.stack.clear();
         self.order.clear();
-        let overlays = tree.layer_roots().rev().filter(|&id| id != root);
+        let overlays = tree
+            .layers()
+            .paint_order_in(root)
+            .rev()
+            .map(|layer| layer.root)
+            .filter(|&id| id != root);
         self.stack
             .extend(overlays.chain([root]).map(|id| Visit::Node(id, (0, 0))));
         while let Some(visit) = self.stack.pop() {
@@ -179,7 +184,7 @@ pub fn extract_draw_list_unobserved(
                 })
         {
             let text = (&mut *text_cache, scale_factor);
-            paint_node(tree, id, (style, bounds, opacity, visible), text, out);
+            paint_node(tree, root, id, (style, bounds, opacity, visible), text, out);
         } else {
             pruned_clip |= text;
         }
@@ -228,6 +233,7 @@ fn expanded_bounds(bounds: Rect, style: &NodeStyle) -> Rect {
 #[inline]
 fn paint_node(
     tree: &UiTree,
+    root: NodeId,
     id: NodeId,
     (style, bounds, opacity, visible): (&NodeStyle, Rect, f32, bool),
     (text_cache, scale): (&mut TextLayoutCache, f32),
@@ -249,7 +255,7 @@ fn paint_node(
     let tint = || style.tint.modulate_alpha(opacity);
     let kind = &tree.kinds[id];
     if let Some(content) = kind.text_content() {
-        text_cache.paint(tree, id, content, scale, opacity, out);
+        text_cache.paint(tree, root, id, (content, scale), opacity, out);
         return;
     }
     let command = match *kind {

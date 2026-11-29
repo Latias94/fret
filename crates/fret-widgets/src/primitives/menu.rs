@@ -132,14 +132,17 @@ impl Menu {
             }
         }
         if tree
-            .open_layer(Layer {
-                root: self.layer,
-                kind: LayerKind::Menu,
-                anchor: Some(id),
-                light_dismiss: true,
-                block_shortcuts: true,
-                hide_on_close: true,
-            })
+            .open_layer(
+                root,
+                Layer {
+                    root: self.layer,
+                    kind: LayerKind::Menu,
+                    anchor: Some(id),
+                    light_dismiss: true,
+                    block_shortcuts: true,
+                    hide_on_close: true,
+                },
+            )
             .is_err()
         {
             return false;

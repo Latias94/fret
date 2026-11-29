@@ -372,27 +372,33 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
     tree.append_child(owner, menu).unwrap();
     child(&mut tree, menu, Rect::new(0.0, 0.0, 10.0, 10.0));
     tree.set_focus(Some(opener));
-    tree.open_layer(Layer {
-        root: menu,
-        kind: LayerKind::Menu,
-        anchor: None,
-        light_dismiss: true,
-        block_shortcuts: false,
-        hide_on_close: false,
-    })
+    tree.open_layer(
+        root,
+        Layer {
+            root: menu,
+            kind: LayerKind::Menu,
+            anchor: None,
+            light_dismiss: true,
+            block_shortcuts: false,
+            hide_on_close: false,
+        },
+    )
     .unwrap();
     tree.remove_subtree(owner);
     assert_eq!(tree.focused(), Some(opener));
     let popover = tree.spawn(NodeKind::Box, NodeStyle::default());
     let option = child(&mut tree, popover, Rect::new(0.0, 0.0, 10.0, 10.0));
-    tree.open_layer(Layer {
-        root: popover,
-        kind: LayerKind::Popover,
-        anchor: None,
-        light_dismiss: true,
-        block_shortcuts: false,
-        hide_on_close: false,
-    })
+    tree.open_layer(
+        root,
+        Layer {
+            root: popover,
+            kind: LayerKind::Popover,
+            anchor: None,
+            light_dismiss: true,
+            block_shortcuts: false,
+            hide_on_close: false,
+        },
+    )
     .unwrap();
     tree.set_focus(Some(option));
     tree.remove_subtree(popover);
@@ -409,14 +415,17 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
             ..Default::default()
         },
     );
-    tree.open_layer(Layer {
-        root: modal,
-        kind: LayerKind::Modal,
-        anchor: None,
-        light_dismiss: false,
-        block_shortcuts: true,
-        hide_on_close: false,
-    })
+    tree.open_layer(
+        root,
+        Layer {
+            root: modal,
+            kind: LayerKind::Modal,
+            anchor: None,
+            light_dismiss: false,
+            block_shortcuts: true,
+            hide_on_close: false,
+        },
+    )
     .unwrap();
     assert_eq!(tree.focused(), Some(a));
     tree.set_focus(Some(b));
@@ -544,4 +553,44 @@ fn scroll_ignores_non_finite_axes_without_discarding_the_other_axis() {
         );
         assert_eq!(tree.scroll_offset(root), expected);
     }
+}
+
+#[test]
+fn resetting_anchors_restores_saved_focus_or_focuses_the_exposed_modal() {
+    use fret_core::behaviors::{Layer, LayerKind};
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let opener = child(&mut tree, root, Rect::new(0.0, 0.0, 20.0, 20.0));
+    let anchor = child(&mut tree, root, Rect::new(25.0, 0.0, 20.0, 20.0));
+    let layer = |id, kind, anchor| Layer {
+        root: id,
+        kind,
+        anchor,
+        light_dismiss: false,
+        block_shortcuts: false,
+        hide_on_close: false,
+    };
+    let popup = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let item = child(&mut tree, popup, Rect::new(0.0, 0.0, 20.0, 20.0));
+    tree.set_focus(Some(opener));
+    tree.open_layer(root, layer(popup, LayerKind::Popover, Some(anchor)))
+        .unwrap();
+    tree.set_focus(Some(item));
+    tree.reset_interactive_subtrees([anchor]);
+    assert!(!tree.layers().contains(popup));
+    assert_eq!(tree.focused(), Some(opener));
+
+    let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let first = child(&mut tree, modal, Rect::new(0.0, 0.0, 20.0, 20.0));
+    tree.open_layer(root, layer(modal, LayerKind::Modal, None))
+        .unwrap();
+    assert_eq!(tree.focused(), Some(first));
+    tree.set_focus(None);
+    let empty_modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.open_layer(root, layer(empty_modal, LayerKind::Modal, Some(anchor)))
+        .unwrap();
+    assert_eq!(tree.focused(), None);
+    tree.reset_interactive_subtrees([anchor]);
+    assert!(!tree.layers().contains(empty_modal));
+    assert_eq!(tree.focused(), Some(first));
 }

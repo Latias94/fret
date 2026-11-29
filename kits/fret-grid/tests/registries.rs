@@ -978,7 +978,7 @@ fn app_bindings_focus_dismissal_and_cues_keep_their_contracts() {
         block_shortcuts: true,
         hide_on_close: false,
     };
-    tester.tree.open_layer(layer).unwrap();
+    tester.tree.open_layer(tester.root(), layer).unwrap();
     assert_eq!(tester.tree.focused(), Some(duplicate));
     for expected in ["Export", "Duplicate", "Export"] {
         key(&mut tester, KeyCode::Tab);
@@ -999,7 +999,7 @@ fn app_bindings_focus_dismissal_and_cues_keep_their_contracts() {
     assert!(tester.tree.layers().contains(panel));
     assert!(tester.tree.close_layer(panel));
     layer.light_dismiss = true;
-    tester.tree.open_layer(layer).unwrap();
+    tester.tree.open_layer(tester.root(), layer).unwrap();
     tester.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, [1.0, 1.0]));
     let output = tester.take_output();
     assert_trigger(&tester, &output.actions, panel, "fret-ui-app.menu.dismiss");

@@ -2075,7 +2075,7 @@ fn reloading_the_source_of_a_transferred_drag_suppresses_the_foreign_drop() {
             vertical_zones: false,
         }),
     );
-    target.resume_drag_session(drag, [8.0, 8.0]).unwrap();
+    target.resume_drag_session(drop, drag, [8.0, 8.0]).unwrap();
     target.dispatch_input(drop, PointerPhase::Move([1.0, 0.0]).at(pointer, [9.0, 8.0]));
     assert!(target.drag_over().is_some());
     target.reset_interactive_state(drop);
@@ -2090,7 +2090,7 @@ fn reloading_the_source_of_a_transferred_drag_suppresses_the_foreign_drop() {
     let drag = target.take_drag_session().unwrap();
     patch_blueprint(&mut source, &mut store, &mut mount, document()).unwrap();
     assert_eq!(source.children(root), [node]);
-    assert!(target.resume_drag_session(drag, [9.0, 8.0]).is_err());
+    assert!(target.resume_drag_session(drop, drag, [9.0, 8.0]).is_err());
     assert!(target.drag_session().is_none() && target.drag_over().is_none());
     assert!(target.drain_actions().next().is_none());
 }

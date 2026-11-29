@@ -401,9 +401,9 @@ impl TextLayoutCache {
     pub(crate) fn paint(
         &mut self,
         tree: &UiTree,
+        root: NodeId,
         id: NodeId,
-        content: TextContent<'_>,
-        scale: f32,
+        (content, scale): (TextContent<'_>, f32),
         opacity: f32,
         out: &mut DrawList,
     ) {
@@ -412,10 +412,9 @@ impl TextLayoutCache {
         let color = tree.styles[id].text_color.modulate_alpha(opacity);
         let origin = (bounds.x, bounds.y);
         if let Some(edit) = tree.text_edit(id) {
-            let show_selection = edit.is_editing()
-                || tree.focused() == Some(id)
-                    && tree.selection_edit(id).is_some()
-                    && tree.can_interact_in(tree.interaction_root(id), id, Interaction::Read);
+            let show_selection = (edit.is_editing()
+                || tree.focused() == Some(id) && tree.selection_edit(id).is_some())
+                && tree.can_interact_in(root, id, Interaction::Read);
             edit.paint(entry, bounds, color, show_selection, out);
         }
         if entry.runs.is_empty() && !entry.glyphs.is_empty() && color.a > 0.0 {

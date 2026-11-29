@@ -249,7 +249,8 @@ impl Hud {
         if self.visual.is_some() {
             self.close_inspector();
         } else {
-            let panel = VisualInspector::mount(&mut self.tree, &mut self.store)?;
+            let panel =
+                VisualInspector::mount(&mut self.tree, self.mounted.root(), &mut self.store)?;
             let observation = FrameObservation::default();
             self.tree.set_observer(Some(Box::new(observation.clone())));
             self.visual = Some(Inspector {

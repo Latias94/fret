@@ -1,5 +1,7 @@
 //! Projects retained Fret semantics into AccessKit updates and routes semantic actions.
 
+pub use accesskit;
+
 use std::{
     collections::{HashMap, HashSet},
     iter::successors,
@@ -61,7 +63,7 @@ impl ProjectionWork {
 pub enum ActionResult {
     Ignored,
     Handled,
-    /// Dispatch a validated request to the host's widget controllers.
+    /// Dispatch a validated request to the application's widget controllers.
     Widget(SemanticActionRequest),
 }
 #[derive(Debug)]
@@ -113,6 +115,49 @@ impl Accessibility {
         self.active = active;
     }
 
+    /// Projects changes only when the native adapter calls the supplied update factory.
+    /// If the adapter stops accepting a batch, the next publication rebuilds the projection.
+    pub fn update_if_active(
+        &mut self,
+        tree: &mut UiTree,
+        root: NodeId,
+        text: &TextLayoutCache,
+        target: GraftTarget,
+        mut deliver: impl FnMut(&mut dyn FnMut() -> TreeUpdate),
+    ) {
+        if !self.needs_update(tree, root, target) {
+            return;
+        }
+        let mut updates = Vec::new().into_iter();
+        deliver(&mut || {
+            updates = self.update(tree, root, text, target).into_iter();
+            updates
+                .next()
+                .unwrap_or_else(|| update(target.tree_id, false, self.focus(tree), Vec::new()))
+        });
+        for update in updates {
+            let mut pending = Some(update);
+            deliver(&mut || {
+                pending
+                    .take()
+                    .expect("adapter calls the update factory once")
+            });
+            if pending.is_some() {
+                self.reset();
+                break;
+            }
+        }
+    }
+
+    fn needs_update(&self, tree: &UiTree, root: NodeId, target: GraftTarget) -> bool {
+        self.active
+            && (self.scope != Some((root, target.tree_id))
+                || self.scale != native_scale(target.scale)
+                || self.focus != Some(self.focus(tree))
+                || !tree.a11y_dirty().is_empty()
+                || self.roots.iter().any(|&root| tree.kind(root).is_none()))
+    }
+
     /// Builds updates for an active consumer. Submit them in order to the same adapter.
     /// The window graft precedes the first subtree update and its focus notification follows it.
     pub fn update(
@@ -122,24 +167,16 @@ impl Accessibility {
         text: &TextLayoutCache,
         target: GraftTarget,
     ) -> Vec<TreeUpdate> {
-        if !self.active {
+        if !self.needs_update(tree, root, target) {
             return Vec::new();
         }
         let GraftTarget { tree_id, scale } = target;
         let scale = native_scale(scale);
-        if self.scope == Some((root, tree_id))
-            && self.scale == scale
-            && self.focus == Some(self.focus(tree))
-            && tree.a11y_dirty().is_empty()
-            && self.roots.iter().all(|&root| tree.kind(root).is_some())
-        {
-            return Vec::new();
-        }
         let initial = self.scope != Some((root, tree_id));
         if initial {
             self.reset();
         }
-        let layers = tree.layers().paint_order().map(|layer| layer.root);
+        let layers = tree.layers().paint_order_in(root).map(|layer| layer.root);
         let roots: Vec<_> = std::iter::once(root)
             .chain(layers.filter(|&id| id != root))
             .filter(|&id| !tree.semantic_flags(id).intersects(EXCLUDED))

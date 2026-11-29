@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use accesskit::{
+use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+use fret_a11y::accesskit::{
     Action, ActionData, ActionRequest, Affine, Node, NodeId as AccessId, Role, TextPosition,
     TextSelection, TreeId, TreeUpdate, Uuid,
 };
-use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use fret_a11y::{Accessibility, ActionResult, GraftTarget};
 use fret_core::{
     ActionId, ChangeSource, CommitPolicy, EditPhase, InputEvent, NodeId, NodeKind, NodeStyle,
@@ -512,14 +512,17 @@ fn scroll_updates_preserve_child_topology_and_labels_in_the_same_frame() {
     }
 
     scroll_to(&mut tree, 3.0);
-    tree.open_layer(Layer {
-        root: child,
-        kind: LayerKind::Popover,
-        anchor: None,
-        light_dismiss: false,
-        block_shortcuts: false,
-        hide_on_close: false,
-    })
+    tree.open_layer(
+        root,
+        Layer {
+            root: child,
+            kind: LayerKind::Popover,
+            anchor: None,
+            light_dismiss: false,
+            block_shortcuts: false,
+            hide_on_close: false,
+        },
+    )
     .unwrap();
     publish(&mut bridge, &mut tree, &mut consumer);
     assert_eq!(parent(&consumer, access_id(child)), Some(window));
@@ -651,26 +654,32 @@ fn an_unblocking_popover_accepts_accesskit_actions_above_a_trapped_modal_or_menu
                 ..Default::default()
             },
         );
-        tree.open_layer(Layer {
-            root: modal,
-            kind,
-            anchor: None,
-            light_dismiss: false,
-            block_shortcuts: true,
-            hide_on_close: false,
-        })
+        tree.open_layer(
+            root,
+            Layer {
+                root: modal,
+                kind,
+                anchor: None,
+                light_dismiss: false,
+                block_shortcuts: true,
+                hide_on_close: false,
+            },
+        )
         .unwrap();
         assert_eq!(tree.focused(), Some(blocked));
         let popover = spawn_box(&mut tree);
         let editor = spawn_input(&mut tree, popover, "front");
-        tree.open_layer(Layer {
-            root: popover,
-            kind: LayerKind::Popover,
-            anchor: Some(blocked),
-            light_dismiss: false,
-            block_shortcuts: false,
-            hide_on_close: false,
-        })
+        tree.open_layer(
+            root,
+            Layer {
+                root: popover,
+                kind: LayerKind::Popover,
+                anchor: Some(blocked),
+                light_dismiss: false,
+                block_shortcuts: false,
+                hide_on_close: false,
+            },
+        )
         .unwrap();
         let mut bridge = Accessibility::default();
         bridge.set_active(true);
@@ -724,14 +733,17 @@ fn detached_modal_enters_and_leaves_the_native_root() {
     bridge.set_active(true);
     let first = update(&mut bridge, &mut tree, root, &text);
     assert!(!contains(&first, dialog));
-    tree.open_layer(Layer {
-        root: dialog,
-        kind: LayerKind::Modal,
-        anchor: None,
-        light_dismiss: false,
-        block_shortcuts: true,
-        hide_on_close: false,
-    })
+    tree.open_layer(
+        root,
+        Layer {
+            root: dialog,
+            kind: LayerKind::Modal,
+            anchor: None,
+            light_dismiss: false,
+            block_shortcuts: true,
+            hide_on_close: false,
+        },
+    )
     .unwrap();
     let opened = update(&mut bridge, &mut tree, root, &text);
     let window = window_id(&first);
@@ -1193,14 +1205,17 @@ fn external_controls_receive_validated_semantic_requests_without_write_bindings(
     );
 
     let modal = spawn_box(&mut tree);
-    tree.open_layer(Layer {
-        root: modal,
-        kind: LayerKind::Modal,
-        anchor: None,
-        light_dismiss: false,
-        block_shortcuts: true,
-        hide_on_close: false,
-    })
+    tree.open_layer(
+        number,
+        Layer {
+            root: modal,
+            kind: LayerKind::Modal,
+            anchor: None,
+            light_dismiss: false,
+            block_shortcuts: true,
+            hide_on_close: false,
+        },
+    )
     .unwrap();
     assert_eq!(
         bridge.action(&mut tree, request(number, Action::Increment, None)),
@@ -1315,4 +1330,47 @@ fn native_root_grafts_a_logical_surface_before_focusing_it() {
     let mut stale = request(input, Action::Focus, None);
     stale.target_tree = tree_id;
     assert_eq!(bridge.action(&mut tree, stale), ActionResult::Ignored);
+}
+
+#[test]
+fn deactivated_adapter_keeps_pending_semantics_and_rebuilds_interrupted_grafts() {
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let label = spawn_input(&mut tree, root, "initial");
+    let text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let target = GraftTarget {
+        tree_id: TreeId(Uuid::from_u128(2)),
+        scale: 1.0,
+    };
+    let mut calls = 0;
+    bridge.update_if_active(&mut tree, root, &text, target, |_| calls += 1);
+    assert_eq!(calls, 1);
+    assert!(tree.a11y_dirty().contains_key(label));
+
+    calls = 0;
+    bridge.update_if_active(&mut tree, root, &text, target, |produce| {
+        calls += 1;
+        if calls == 1 {
+            let first = produce();
+            assert_eq!(first.tree_id, TreeId::ROOT);
+            assert!(first.tree.is_some());
+        }
+    });
+    assert_eq!(calls, 2);
+    tree.set_text(label, "latest").unwrap();
+    let mut applied = Vec::new();
+    bridge.update_if_active(&mut tree, root, &text, target, |produce| {
+        applied.push(produce())
+    });
+    assert_eq!(
+        applied
+            .iter()
+            .map(|update| update.tree_id)
+            .collect::<Vec<_>>(),
+        [TreeId::ROOT, target.tree_id, TreeId::ROOT]
+    );
+    assert_eq!(node(&applied[1], access_id(label)).value(), Some("latest"));
+    assert!(tree.a11y_dirty().is_empty());
 }

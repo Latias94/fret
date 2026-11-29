@@ -87,7 +87,7 @@ impl UiTree {
         point: [f32; 2],
     ) -> (Option<NodeId>, bool) {
         let hit = |id| self.hit_branch::<INSPECT>(id, point, self.node_inverse(id)?);
-        for layer in self.layers().paint_order().rev() {
+        for layer in self.layers().paint_order_in(root).rev() {
             if INSPECT
                 && self
                     .semantic_flags(layer.root)

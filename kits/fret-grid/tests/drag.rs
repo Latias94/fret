@@ -156,12 +156,18 @@ fn adjacent_local_drop_that_keeps_order_is_not_offered() {
     assert!(grid.allows_drop_from(&grid, target, session.payload(), DropZone::After));
 }
 
-fn start_transfer(origin: &Grid, tree: &mut UiTree, root: NodeId, destination: &mut UiTree) {
+fn start_transfer(
+    origin: &Grid,
+    tree: &mut UiTree,
+    root: NodeId,
+    destination: &mut UiTree,
+    destination_root: NodeId,
+) {
     start_drag(tree, root, [5.0, 5.0]);
     let session = tree.take_drag_session().unwrap();
     assert_eq!(origin.drag_item(&session), Some(&item(1)));
     destination
-        .resume_drag_session(session, [5.0, 5.0])
+        .resume_drag_session(destination_root, session, [5.0, 5.0])
         .unwrap();
     tree.dispatch_input(root, PointerPhase::Up(PRIMARY).at(POINTER, [5.0, 5.0]));
 }
@@ -187,6 +193,7 @@ fn detached_drag_moves_the_original_item_only_to_a_legal_cell() {
         &mut origin_tree,
         origin_root,
         &mut destination_tree,
+        destination_root,
     );
     route(
         &mut destination_tree,
@@ -204,6 +211,7 @@ fn detached_drag_moves_the_original_item_only_to_a_legal_cell() {
         &mut origin_tree,
         origin_root,
         &mut destination_tree,
+        destination_root,
     );
     route(
         &mut destination_tree,
@@ -227,6 +235,7 @@ fn detached_drag_moves_the_original_item_only_to_a_legal_cell() {
         &mut origin_tree,
         origin_root,
         &mut destination_tree,
+        destination_root,
     );
     route(
         &mut destination_tree,
@@ -277,7 +286,13 @@ fn empty_responsive_target_accepts_a_detached_drag_on_its_root() {
     let (mut origin_tree, origin_root) = surface(&mut origin);
     let mut target = responsive(&[]);
     let (mut target_tree, target_root) = surface(&mut target);
-    start_transfer(&origin, &mut origin_tree, origin_root, &mut target_tree);
+    start_transfer(
+        &origin,
+        &mut origin_tree,
+        origin_root,
+        &mut target_tree,
+        target_root,
+    );
     route(
         &mut target_tree,
         target_root,

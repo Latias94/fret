@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <code>~21k LOC</code> | <code>0 unsafe</code> | <code>0 core proc-macros</code> | <code>4 built-in WGSL</code> | <code>Desktop + WASM/WebGPU</code>
+  <code>7 core crates</code> | <code>0 unsafe</code> | <code>0 core proc-macros</code> | <code>4 built-in WGSL</code> | <code>Desktop + WASM/WebGPU</code>
 </p>
 
 **Fret** brings the **Unity UI Toolkit / NoesisGUI / RmlUi** paradigm to pure Rust: a single persistent SoA scene graph (`UiTree`), declarative `.fret` (KDL v2) assets, static-DAG reactive bindings (`DataStore`), and a lean `wgpu` instanced renderer that plugs straight into your engine's existing `wgpu::RenderPass` — or runs standalone with multi-window `dockspace` via optional `fret-host`.
@@ -31,7 +31,7 @@ One core runtime powers both:
   - **`B4` 100k variable list + 100k×100 grid (completed offscreen GPU frame)**: **0.67 ms** median / **0.76 ms** p95, **2 draw calls**.
   - **Compiler-Free In-Place Hot-Reload**: Live HUD `.fret` / WGSL / theme / atlas saves reach GPU submit in **≤ 2.76 ms** (< 16 ms budget) with atomic rollback on errors; **`B7` 500-node `.fret` hot-reload**: **14.24 ms** p95.
 - **Three First-Class `UiSurface` Modes**: `ScreenOverlay`, `Offscreen` (bidirectional RenderTextures / curved 3D meshes), and `WorldSpace3D` (standard-Z `LessEqual` and Reverse-Z `GreaterEqual` depth occlusion, XR multi-eye stereo) — supporting 4× MSAA, HDR `Rgba16Float`, and zero-upload steady frames out of the box.
-- **Mechanically Enforced Core Discipline**: 6 core crates (27,500 LOC ceiling, currently ~21.1k LOC), ≤ 5 built-in WGSL shaders, `unsafe_code = "forbid"`, and zero direct `syn`/`quote`/`proc-macro2` in core. [Boundary check](https://github.com/Latias94/fret/blob/main/tools/check_boundaries.py)
+- **Mechanically Enforced Core Discipline**: seven core crates with advisory LOC targets, ≤ 5 built-in WGSL shaders, `unsafe_code = "forbid"`, and zero direct `syn`/`quote`/`proc-macro2` in core. [Boundary check](https://github.com/Latias94/fret/blob/main/tools/check_boundaries.py)
 
 ### Official `.fret` Registries (Zero Rust Design-System Code)
 
@@ -155,7 +155,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p fret-wgpu --all-targets --features vello -- -D warnings
 cargo clippy -p fret-host --all-targets --features vello -- -D warnings
 python3 tools/check_boundaries.py
-cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets
+cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets -p fret-a11y
 cargo check --target wasm32-unknown-unknown -p fret-wgpu --features vello
 cargo check --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps

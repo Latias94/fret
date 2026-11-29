@@ -6,7 +6,7 @@
 
 ## Context
 
-Heavy-UI games and professional 3D engine editors demand extensible VFX (UI particles, Spine2D/Live2D, custom WGSL blend modes), RenderTextures and multiple 3D/XR coordinate spaces, rich virtualized data views (2D grids, TreeTables, sticky headers, reverse chat logs), third-party widgets, crystal-clear game-engine click arbitration, Flutter-grade automated testing, ergonomic Rust macros, and a healthy external ecosystem — without inflating Fret's 6 core crates or repeating monolithic diagnostics/component bloat.
+Heavy-UI games and professional 3D engine editors demand extensible VFX (UI particles, Spine2D/Live2D, custom WGSL blend modes), RenderTextures and multiple 3D/XR coordinate spaces, rich virtualized data views (2D grids, TreeTables, sticky headers, reverse chat logs), third-party widgets, crystal-clear game-engine click arbitration, Flutter-grade automated testing, ergonomic Rust macros, and a healthy external ecosystem — without inflating Fret's seven core crates or repeating monolithic diagnostics/component bloat.
 
 ## Decision
 
@@ -53,7 +53,7 @@ Heavy-UI games and professional 3D engine editors demand extensible VFX (UI part
 ### 5. Macro Strategy & Ecosystem Governance
 - **Macros**:
   - **Include** zero-dep `macro_rules!` (`fret_paths!`, `fret_actions!`, `fret_schema!`, ~150 LOC) in `fret-data`.
-  - **Forbid** `rsx!`/inline UI-tree proc-macros and forbid direct `syn`/`quote`/`proc-macro2` dependencies in all 6 core crates (mechanically enforced in `tools/check_boundaries.py`).
+  - **Forbid** `rsx!`/inline UI-tree proc-macros and forbid direct `syn`/`quote`/`proc-macro2` dependencies in all seven core crates (mechanically enforced in `tools/check_boundaries.py`).
   - **External opt-in crates**: `fret-derive` (`#[derive(UiReflect)]`) and manifest-only `fret-bindgen` (emits `PathKey<T>`/`ActionId` handles from `UiBlueprint::extract_manifest()` and preserves compiler-free in-place hot-reload).
 - **Canonical 36-Token Semantic Contract** (in `PathOrigin::Token`):
   - `surface.{base, raised, elevated, overlay, input}`, `text.{primary, secondary, muted, disabled, on-accent}`, `accent.{primary, hover, active, subtle}`, `border.{subtle, default, strong, focus}`, `status.{info, success, warning, danger}`, `space.{xs, sm, md, lg, xl}`, `radius.{sm, md, lg, pill}`, `font.{ui, mono, size-sm, size-md, size-lg}`.

@@ -4,7 +4,7 @@ use fret_render::Rect;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use super::{FocusCause, Interaction, axis_overflow, finite, rect_axes};
+use super::{FocusCause, axis_overflow, finite, rect_axes};
 use crate::{
     DirtyFlags, NodeId, TreeError, UiTree,
     layout::Display,
@@ -19,12 +19,14 @@ records! {
     pub struct Layer { pub root: NodeId, pub kind: LayerKind, pub anchor: Option<NodeId>, pub light_dismiss: bool, pub block_shortcuts: bool, pub hide_on_close: bool, }
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum PlacementSide { Above, Below, Left, Right, }
+    #[derive(Clone, Copy)]
+    struct OpenLayer { layer: Layer, surface: NodeId, return_focus: Option<NodeId> }
     #[derive(Default)]
     pub struct LayerStack {
         // Persistent layers follow overlays in paint order.
-        open: Vec<(Layer, Option<NodeId>)>,
+        open: Vec<OpenLayer>,
         // Closed layers retain their routing boundary until removal.
-        pub(super) roots: FxHashMap<NodeId, bool>,
+        pub(super) roots: FxHashMap<NodeId, Option<NodeId>>,
     }
 }
 
@@ -34,14 +36,17 @@ impl LayerKind {
 
 impl LayerStack {
     accessors! {
-        pub fn paint_order(&self) -> impl DoubleEndedIterator<Item = Layer> + '_ = self.open.iter().map(|&(layer, _)| layer);
-        pub fn contains(&self, root: NodeId) -> bool = self.roots.get(&root).copied().unwrap_or_default();
+        pub fn paint_order(&self) -> impl DoubleEndedIterator<Item = Layer> + '_ = self.open.iter().map(|entry| entry.layer);
+        pub fn paint_order_in(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ =
+            self.open.iter().filter(move |entry| entry.surface == surface).map(|entry| entry.layer);
+        pub fn contains(&self, root: NodeId) -> bool = self.surface(root).is_some();
+        pub(crate) fn surface(&self, root: NodeId) -> Option<NodeId> = self.roots.get(&root).copied().flatten();
         pub fn is_layer_root(&self, root: NodeId) -> bool = self.roots.contains_key(&root);
-        pub(crate) fn is_closed(&self, root: NodeId) -> bool = self.roots.get(&root) == Some(&false);
-        pub fn top_overlay(&self) -> Option<Layer> = self.overlay(|_| true);
-        pub(crate) fn input_scope(&self) -> Option<NodeId> = self.overlay(|l| l.block_shortcuts || l.kind.traps_focus()).map(|l| l.root);
-        fn overlay(&self, matches: impl Fn(Layer) -> bool) -> Option<Layer> =
-            self.paint_order().rfind(|l| l.kind != LayerKind::Persistent && matches(*l));
+        pub(crate) fn is_closed(&self, root: NodeId) -> bool = self.roots.get(&root) == Some(&None);
+        pub fn top_overlay(&self, surface: NodeId) -> Option<Layer> = self.overlay(surface, |_| true);
+        pub(crate) fn input_scope(&self, surface: NodeId) -> Option<NodeId> = self.overlay(surface, |l| l.block_shortcuts || l.kind.traps_focus()).map(|l| l.root);
+        fn overlay(&self, surface: NodeId, matches: impl Fn(Layer) -> bool) -> Option<Layer> =
+            self.paint_order_in(surface).rfind(|l| l.kind != LayerKind::Persistent && matches(*l));
     }
 }
 
@@ -88,68 +93,100 @@ impl UiTree {
     accessors! {
         pub fn layers(&self) -> &LayerStack = &self.layers;
     }
-    pub fn open_layer(&mut self, layer: Layer) -> Result<(), TreeError> {
+    /// Opens a layer on the given surface and saves its return focus in that surface.
+    pub fn open_layer(&mut self, surface: NodeId, layer: Layer) -> Result<(), TreeError> {
         let id = layer.root;
         self.kind(id).ok_or(TreeError::MissingNode)?;
+        self.kind(surface).ok_or(TreeError::MissingNode)?;
         if self.layers.contains(id) {
             return Ok(());
         }
         self.clear_pointer_hovers();
-        self.layers.roots.insert(id, true);
-        let entry = (layer, self.focused());
+        self.layers.roots.insert(id, Some(surface));
+        let entry = OpenLayer {
+            layer,
+            surface,
+            return_focus: self.focused(),
+        };
         let stack = &mut self.layers.open;
         let index = if layer.kind == LayerKind::Persistent {
             stack.len()
         } else {
-            stack.partition_point(|(l, _)| l.kind != LayerKind::Persistent)
+            stack.partition_point(|entry| entry.layer.kind != LayerKind::Persistent)
         };
         stack.insert(index, entry);
         self.layers_changed(id);
         if layer.kind.traps_focus() {
-            self.focus_layer(id);
+            self.focus_layer(surface, id, |_| true);
         }
         self.cancel_occluded_input();
         Ok(())
     }
     pub fn close_layer(&mut self, root: NodeId) -> bool {
-        let index = self.layers.paint_order().position(|l| l.root == root);
-        index
-            .inspect(|&index| self.close_layer_at(index, true))
-            .is_some()
+        let Some(index) = self.layers.paint_order().position(|l| l.root == root) else {
+            return false;
+        };
+        let recovery = self.close_layer_at(index);
+        self.restore_layer_focus(recovery, |_| true);
+        true
     }
-    fn close_layer_at(&mut self, index: usize, recover: bool) {
-        let root = self.layers.open[index].0.root;
-        let restore = self.focused_in(root).is_some() || self.layers.input_scope() == Some(root);
+    fn close_layer_at(&mut self, index: usize) -> Option<OpenLayer> {
+        let entry = self.layers.open[index];
+        let OpenLayer {
+            layer,
+            surface,
+            return_focus,
+        } = entry;
+        let root = layer.root;
+        let focused = self.focused_in(root).is_some();
+        let restore =
+            focused || self.focused().is_none() && self.layers.input_scope(surface) == Some(root);
         self.clear_pointer_hovers();
-        let (layer, target) = self.layers.open.remove(index);
-        self.layers.roots.insert(root, false);
+        self.layers.open.remove(index);
+        self.layers.roots.insert(root, None);
         for index in 0..self.layers.open.len() {
-            if self.layers.open[index]
-                .1
-                .is_some_and(|id| self.is_within(id, root))
+            if self.layers.open[index].surface == surface
+                && self.layers.open[index]
+                    .return_focus
+                    .is_some_and(|id| self.is_within(id, root))
             {
-                self.layers.open[index].1 = target;
+                self.layers.open[index].return_focus = return_focus;
             }
+        }
+        self.cancel_text_edits_in(root);
+        if focused {
+            self.set_focus(None);
         }
         self.remove_subtree_input(root);
         self.layers_changed(root);
-        if recover && restore {
-            let target = target.filter(|&id| {
-                self.can_interact_in(self.interaction_root(id), id, Interaction::Restore)
-            });
-            if target.is_none()
-                && let Some(scope) = self.layers.input_scope()
-            {
-                self.focus_layer(scope);
-            } else {
-                self.focus_with_cause(target, FocusCause::Restored);
-            }
-        }
         if layer.hide_on_close
             && let Some(mut style) = self.style(root).cloned()
         {
             style.display = Display::None;
             let _ = self.set_style(root, style);
+        }
+        restore.then_some(entry)
+    }
+    fn restore_layer_focus(
+        &mut self,
+        recovery: Option<OpenLayer>,
+        allowed: impl Fn(NodeId) -> bool,
+    ) {
+        let Some(OpenLayer {
+            surface,
+            return_focus,
+            ..
+        }) = recovery
+        else {
+            return;
+        };
+        if let Some(id) = return_focus.filter(|&id| allowed(id))
+            && self.focus_in(surface, Some(id), FocusCause::Restored)
+        {
+            return;
+        }
+        if let Some(scope) = self.layers.input_scope(surface) {
+            self.focus_layer(surface, scope, allowed);
         }
     }
     fn layers_changed(&mut self, root: NodeId) {
@@ -160,20 +197,35 @@ impl UiTree {
         self.reset_key_chord();
     }
     pub(crate) fn close_layers_in(&mut self, root: NodeId) {
-        self.close_layers_where(
-            |tree, id| successors(Some(id), |&id| tree.parent(id)).any(|id| id == root),
-            true,
-        );
-    }
-    fn close_layers_where(&mut self, matches: impl Fn(&Self, NodeId) -> bool, recover: bool) {
-        while let Some(index) = self.layers.open.iter().rposition(|(layer, _)| {
-            [Some(layer.root), layer.anchor]
-                .into_iter()
-                .flatten()
-                .any(|id| matches(self, id))
-        }) {
-            self.close_layer_at(index, recover);
+        let inside =
+            |tree: &Self, id| successors(Some(id), |&id| tree.parent(id)).any(|id| id == root);
+        let recovery = self.close_layers_where(inside);
+        if let Some(entry) = recovery {
+            let target = entry.return_focus.filter(|&id| !inside(self, id));
+            self.restore_layer_focus(
+                Some(OpenLayer {
+                    return_focus: target,
+                    ..entry
+                }),
+                |_| true,
+            );
         }
+    }
+    fn close_layers_where(&mut self, matches: impl Fn(&Self, NodeId) -> bool) -> Option<OpenLayer> {
+        let mut recovery = None;
+        while let Some(index) = self.layers.open.iter().rposition(|entry| {
+            [
+                Some(entry.layer.root),
+                entry.layer.anchor,
+                Some(entry.surface),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|id| matches(self, id))
+        }) {
+            recovery = self.close_layer_at(index).or(recovery);
+        }
+        recovery
     }
 
     /// Cancels sessions in recycled subtrees and recovers focus once, outside the entire batch.
@@ -207,19 +259,23 @@ impl UiTree {
             self.cancel_text_editing(id);
             self.reset_scroll(id);
         }
-        if focused.is_some() {
+        let recovery = self.close_layers_where(|_, id| reset.contains(&id));
+        if self.focused().is_some_and(|id| reset.contains(&id)) {
             self.set_focus(None);
         }
-        self.close_layers_where(|_, id| reset.contains(&id), false);
         for root in roots {
             self.remove_subtree_input(root);
         }
-        if let Some(id) = focused {
+        if recovery.is_some() {
+            self.restore_layer_focus(recovery, |id| !reset.contains(&id));
+        }
+        if let Some(id) = focused.filter(|_| self.focused().is_none()) {
             let unavailable = successors(Some(id), |&id| self.parent(id))
                 .take_while(|id| reset.contains(id))
                 .last()
                 .unwrap_or(id);
-            self.restore_focus(id, unavailable, |id| reset.contains(&id));
+            let surface = recovery.map_or_else(|| self.interaction_root(id), |entry| entry.surface);
+            self.restore_focus(surface, id, unavailable, |id| reset.contains(&id));
         }
     }
 }

@@ -44,7 +44,7 @@ impl Scene {
         let blueprint = parse_blueprint_with_file_id(source, FILE).unwrap();
         let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "Scene", None).unwrap();
         let target = tree.children(tree.children(mounted.root())[0])[0];
-        let inspector = VisualInspector::mount(&mut tree, &mut store).unwrap();
+        let inspector = VisualInspector::mount(&mut tree, mounted.root(), &mut store).unwrap();
         Self {
             tree,
             store,
@@ -445,7 +445,8 @@ fn visual_inspector_reopen_restores_declared_panel_defaults() {
         &mut scene.mounted,
         &mut TextLayoutCache::new(),
     );
-    scene.inspector = VisualInspector::mount(&mut scene.tree, &mut scene.store).unwrap();
+    scene.inspector =
+        VisualInspector::mount(&mut scene.tree, scene.mounted.root(), &mut scene.store).unwrap();
     for (field, default) in defaults {
         assert_eq!(scene.value(field), default, "{field}");
     }
@@ -461,7 +462,8 @@ fn visual_inspector_reopen_restores_declared_panel_defaults() {
 fn simultaneous_inspectors_keep_independent_panel_state_and_ignore_removed_selection() {
     let mut scene = Scene::new();
     scene.pick_target();
-    let mut other = VisualInspector::mount(&mut scene.tree, &mut scene.store).unwrap();
+    let mut other =
+        VisualInspector::mount(&mut scene.tree, scene.mounted.root(), &mut scene.store).unwrap();
     assert_ne!(scene.inspector.namespace(), other.namespace());
     let stats = fret_core::observe::CoreFrameStats {
         live_nodes: 97,

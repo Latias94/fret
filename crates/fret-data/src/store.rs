@@ -593,7 +593,7 @@ impl DataStore {
         pub fn route_action(&mut self, tree: TreeId, action: UiAction) -> Option<UiAction> = {
             let UiAction::SetPath { source, path, ref value, phase, .. } = action else { return Some(action); };
             let limit = self.trees.get(&tree).and_then(|tree| tree.nodes.get(source)).and_then(|node| node.max_string_bytes);
-            let oversized = limit.zip(value.as_str()).is_some_and(|(max, text)| text.len() > max);
+            let oversized = limit.is_some_and(|max| !value.strings_fit(max));
             if !self.is_writable(path) || oversized { return None; }
             if phase == EditPhase::Cancel && *value == Null { return (self.origin(path) == Some(Host)).then_some(action); }
             if !self.accepts(path, ValueKind::from(value)) { return None; }

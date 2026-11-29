@@ -685,6 +685,7 @@ struct PropertyDiff {
 /// A `.fret` overlay for picking, inspecting, and editing the live tree.
 #[derive(Debug)]
 pub struct VisualInspector {
+    surface: NodeId,
     panel: MountedBlueprint,
     selected: Option<NodeId>,
     outline: [NodeId; 4],
@@ -697,7 +698,12 @@ pub struct VisualInspector {
 }
 
 impl VisualInspector {
-    pub fn mount(tree: &mut UiTree, store: &mut DataStore) -> Result<Self, VisualInspectorError> {
+    pub fn mount(
+        tree: &mut UiTree,
+        surface: NodeId,
+        store: &mut DataStore,
+    ) -> Result<Self, VisualInspectorError> {
+        tree.kind(surface).ok_or(TreeError::MissingNode)?;
         let uri = AssetUri::new(VISUAL_URI).expect("embedded inspector asset URI");
         let blueprint = load_blueprint(&mut VisualAssets, &uri)?.expect("embedded asset is ready");
         let sequence = VISUAL_MOUNT.fetch_add(1, Ordering::Relaxed);
@@ -736,12 +742,13 @@ impl VisualInspector {
                 },
             );
             tree.set_semantics(node, Some(debug_semantics()));
-            tree.open_layer(visual_layer(node))
+            tree.open_layer(surface, visual_layer(node))
                 .expect("fresh outline node");
             node
         });
-        tree.open_layer(visual_layer(root))?;
+        tree.open_layer(surface, visual_layer(root))?;
         Ok(Self {
+            surface,
             panel,
             selected: None,
             outline,
@@ -847,7 +854,7 @@ impl VisualInspector {
         tree.apply_property(self.root(), "display", &Value::Str(display.into()));
         self.sync_outline(tree);
         if !enabled && tree.kind(self.root()).is_some() {
-            tree.open_layer(visual_layer(self.root()))
+            tree.open_layer(self.surface, visual_layer(self.root()))
                 .expect("retained inspector");
         }
     }
@@ -901,7 +908,8 @@ impl VisualInspector {
             }
             let _ = tree.set_style(id, style);
             if rects.is_some() {
-                tree.open_layer(visual_layer(id)).expect("retained outline");
+                tree.open_layer(self.surface, visual_layer(id))
+                    .expect("retained outline");
             }
         }
         true

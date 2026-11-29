@@ -76,10 +76,14 @@ impl UiTree {
     /// Returns the session if its source expired or this tree already owns a drag.
     pub fn resume_drag_session(
         &mut self,
+        root: NodeId,
         drag: DragSession,
         point: [f32; 2],
     ) -> Result<(), DragSession> {
-        if self.input.drag.is_some() || drag.lifetime.strong_count() == 0 {
+        if self.kind(root).is_none()
+            || self.input.drag.is_some()
+            || drag.lifetime.strong_count() == 0
+        {
             return Err(drag);
         }
         self.set_capture(drag.pointer, None, None);
@@ -103,14 +107,17 @@ impl UiTree {
             }),
         );
         self.set_bounds(preview, Rect::new(0.0, 0.0, 96.0, 24.0));
-        self.open_layer(Layer {
-            root: preview,
-            kind: LayerKind::Persistent,
-            anchor: None,
-            light_dismiss: false,
-            block_shortcuts: false,
-            hide_on_close: false,
-        })
+        self.open_layer(
+            root,
+            Layer {
+                root: preview,
+                kind: LayerKind::Persistent,
+                anchor: None,
+                light_dismiss: false,
+                block_shortcuts: false,
+                hide_on_close: false,
+            },
+        )
         .expect("fresh drag preview");
         self.input.drag_preview = Some(preview);
         self.move_drag_preview(point);
@@ -167,7 +174,7 @@ impl UiTree {
             origin: self.id(),
             lifetime,
         };
-        self.resume_drag_session(drag, point).ok()
+        self.resume_drag_session(root, drag, point).ok()
     }
     fn drop_at(
         &self,

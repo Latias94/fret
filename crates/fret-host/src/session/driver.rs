@@ -380,9 +380,8 @@ impl<A: HostApp> Driver<A> {
             if let Some((window, _, ui)) = self.session.active_mut(id) {
                 window.update_ime(ui);
                 let target = GraftTarget { tree_id: ui.tree_id, scale: window.coordinates.scale() };
-                for update in window.a11y.update(&mut ui.tree, ui.root, &ui.text, target) {
-                    window.accesskit.update_if_active(|| update);
-                }
+                window.a11y.update_if_active(&mut ui.tree, ui.root, &ui.text, target,
+                    |update| window.accesskit.update_if_active(update));
             }
         }
 
@@ -475,7 +474,7 @@ impl<A: HostApp> Driver<A> {
             let point = window.point(cursor)?;
             let surface = window.active?;
             let (ui, _) = host.surfaces.get(&surface)?;
-            if ui.tree.layers().top_overlay().is_some() || window.lock != LockOwner::None { return None; }
+            if ui.tree.layers().top_overlay(ui.root).is_some() || window.lock != LockOwner::None { return None; }
             let clearance = self.app.pointer_clearance(surface, ui, point);
             let destination = match host.drag.active {
                 Some((source, Drag::Floating(_))) => host.dock.destination_through(source, surface, clearance),
@@ -513,7 +512,7 @@ impl<A: HostApp> Driver<A> {
                     if let Some(hit) = self.drag_destination(id, cursor) {
                         let Some((source, Drag::Transfer(drag))) = self.session.drag.active.take() else { unreachable!() };
                         let (_, _, ui) = self.session.active_mut(id).expect("admitted drag destination");
-                        match ui.tree.resume_drag_session(drag, hit) {
+                        match ui.tree.resume_drag_session(ui.root, drag, hit) {
                             Ok(()) => {
                                 self.session.drag.active = Some((id, Drag::Attached { transferable: true }));
                                 self.dispatch(event_loop, id, event.at(PointerId::Mouse, hit));

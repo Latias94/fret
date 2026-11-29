@@ -331,9 +331,9 @@ impl UiTree {
         pub fn drain_cues(&mut self) -> Vec<UiCue> = std::mem::take(&mut self.input.cues);
         pub fn emit_action(&mut self, action: UiAction) -> () = {
             // Check on admission so a queued write stays bounded after its source is removed.
-            if let UiAction::SetPath { source, value: UiValue::Str(text), .. } = &action
+            if let UiAction::SetPath { source, value, .. } = &action
                 && self.input.nodes.get(*source).and_then(|node| node.action_string_limit)
-                    .is_some_and(|max| text.len() > max) {
+                    .is_some_and(|max| !value.strings_fit(max)) {
                 return;
             }
             self.input.actions.push(action);
@@ -457,19 +457,26 @@ impl UiTree {
         fn blur_text_pointer(&mut self, root: NodeId) -> () = {
             if self.focused().is_some_and(|id| self.is_text_editing(id)
                 && self.can_interact_in(root, id, Interaction::Pointer)) {
-                self.focus_with_cause(None, FocusCause::Pointer);
+                self.focus_in(root, None, FocusCause::Pointer);
             }
         };
     }
-    fn activate(&mut self, path: &[NodeId], source: ChangeSource, point: [f32; 2]) -> bool {
+    fn activate(
+        &mut self,
+        root: NodeId,
+        path: &[NodeId],
+        source: ChangeSource,
+        point: [f32; 2],
+    ) -> bool {
         let owner = path
             .iter()
             .copied()
             .find(|&id| self.owns_activation(id) || self.event_action(id, "click").is_some());
         self.input.activation = owner.or(path.first().copied());
-        let editing = self.input.activation.is_some_and(|id| {
-            self.focused() == Some(id) && self.focus_text(self.interaction_root(id), id)
-        });
+        let editing = self
+            .input
+            .activation
+            .is_some_and(|id| self.focused() == Some(id) && self.focus_text(root, id));
         let cue = path
             .iter()
             .any(|&id| self.emit_cue(id, CueTrigger::Click, source, point));
@@ -477,8 +484,8 @@ impl UiTree {
             || cue
             || editing
     }
-    fn dismiss_layer(&mut self, source: ChangeSource) -> bool {
-        let Some(layer) = self.layers().top_overlay().filter(|l| l.light_dismiss) else {
+    fn dismiss_layer(&mut self, root: NodeId, source: ChangeSource) -> bool {
+        let Some(layer) = self.layers().top_overlay(root).filter(|l| l.light_dismiss) else {
             return false;
         };
         self.trigger(layer.root, "dismiss", source);

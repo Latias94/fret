@@ -63,9 +63,9 @@ impl Keymap {
 impl UiTree {
     accessors! {
         pub fn keymap_mut(&mut self) -> &mut Keymap = &mut self.input.keymap;
-        pub fn wants_keyboard(&self, root: NodeId) -> bool = self.layers().input_scope()
-            .or(self.focused().filter(|&id| self.is_text_editing(id)))
-            .is_some_and(|id| self.can_interact_in(root, id, Interaction::Restore));
+        pub fn wants_keyboard(&self, root: NodeId) -> bool = [self.layers().input_scope(root),
+            self.focused().filter(|&id| self.is_text_editing(id))]
+            .into_iter().flatten().any(|id| self.can_interact_in(root, id, Interaction::Restore));
         pub fn set_key_context(&mut self, id: NodeId, context: Option<ContextTag>) -> () = {
             if let Some(node) = self.input_node(id, context.is_some()) { node.context = context; }
             self.reset_key_chord();
@@ -91,7 +91,7 @@ impl UiTree {
             self.switch_device(device);
         }
         let source = self.input.device.source();
-        let scope = self.focus_trap();
+        let scope = self.focus_trap(root);
         let allowed = |id| self.can_interact_in(root, id, Interaction::Focus);
         let target = self.focused().filter(|&id| allowed(id));
         if let Some(id) = target.or(scope).or(Some(root)).filter(|&id| allowed(id)) {
@@ -99,7 +99,7 @@ impl UiTree {
         }
         let shortcuts = !self
             .layers()
-            .paint_order()
+            .paint_order_in(root)
             .any(|layer| layer.block_shortcuts);
         let editor = target.and_then(|id| self.selection_edit(id));
         let composing = editor.is_some_and(|edit| edit.composing());
@@ -107,8 +107,9 @@ impl UiTree {
         let cancel = matches!(event, Cancel { .. })
             || matches!(&event,
             KeyDown { stroke, repeat: false } if stroke.key == Escape && !stroke.modifiers.shortcut());
-        let activate =
-            |tree: &mut Self| target.is_some_and(|id| tree.activate(path, source, tree.center(id)));
+        let activate = |tree: &mut Self| {
+            target.is_some_and(|id| tree.activate(root, path, source, tree.center(id)))
+        };
         let mut accepts_text = false;
         let consumed = match event {
             WindowFocus(false) => {
@@ -123,22 +124,22 @@ impl UiTree {
                 text,
                 selection_utf16,
             } => editing.is_some_and(|id| {
-                let changed = self.preedit_text(id, &text, selection_utf16);
+                let changed = self.preedit_text(root, id, &text, selection_utf16);
                 if changed {
                     self.reset_key_chord();
                 }
                 changed
             }),
-            TextCommit(text) => editing.is_some_and(|id| self.commit_text(id, &text, source)),
+            TextCommit(text) => editing.is_some_and(|id| self.commit_text(root, id, &text, source)),
             _ if cancel => {
                 self.end_drag(true).is_some()
                     || self.input.keymap.pending.take().is_some()
                     || editing
                         .filter(|_| composing)
-                        .is_some_and(|id| self.preedit_text(id, "", None))
+                        .is_some_and(|id| self.preedit_text(root, id, "", None))
                     || self.clear_pointers(true)
                     || editing.is_some_and(|id| self.finish_text(id, None, source))
-                    || (!path.is_empty() && self.dismiss_layer(source))
+                    || (!path.is_empty() && self.dismiss_layer(root, source))
                     || self.bubble(path, "cancel", source)
             }
             KeyDown { .. } | KeyUp { .. } | Confirm { .. } | Navigate { .. } if composing => true,
@@ -173,7 +174,7 @@ impl UiTree {
                         (Enter | Space, true, None) if !repeat => activate(self),
                         _ => {
                             let handled = self.bubble(path, "key-down", source)
-                                | editing.is_some_and(|id| self.edit_text_key(id, &stroke));
+                                | editing.is_some_and(|id| self.edit_text_key(root, id, &stroke));
                             accepts_text =
                                 editing.is_some_and(|id| self.is_text_editing(id)) && !handled;
                             handled || editing.is_some() && plain

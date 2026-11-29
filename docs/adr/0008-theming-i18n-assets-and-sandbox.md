@@ -6,7 +6,7 @@
 
 ## Context
 
-Games and cross-platform GPU tools require runtime theme switching (Dark/Light/High-Contrast/faction HUDs), multi-language & RTL localization, unified asset loading across dev hot-reload / `.pak` VFS / WASM `fetch`, responsive juice/motion honoring reduced-motion accessibility, and safe hosting of untrusted UI from game mods, editor plugins, or AI streaming generators — all without bloating Fret's 6 core crates with IO runtimes, `fluent-rs`, or a JS VM.
+Games and cross-platform GPU tools require runtime theme switching (Dark/Light/High-Contrast/faction HUDs), multi-language & RTL localization, unified asset loading across dev hot-reload / `.pak` VFS / WASM `fetch`, responsive juice/motion honoring reduced-motion accessibility, and safe hosting of untrusted UI from game mods, editor plugins, or AI streaming generators — all without bloating Fret's seven core crates with IO runtimes, `fluent-rs`, or a JS VM.
 
 ## Decision
 
@@ -48,9 +48,9 @@ Games and cross-platform GPU tools require runtime theme switching (Dark/Light/H
 
 ### 6. Unified Observability Spine (`SemanticsNode` + `UiSnapshot` + `UiObserver`)
 - `UiTree` carries an opt-in `observer: Option<Box<dyn UiObserver>>` (zero overhead when `None`, safe under parallel tests) and `UiTree::snapshot(mode) -> UiSnapshot` (automatically redacting `SECRET` and filtering `DEBUG_OVERLAY` / `AGENT_HIDDEN`).
-- One spine powers three consumers with zero duplication: `fret-host::a11y` (AccessKit), self-hosted Visual UI Inspector (`DEBUG_OVERLAY` + 4 `SdfQuad` box-model overlay + `PatchOp` edits), and headless semantic test / AI agent drivers.
+- One spine powers three consumers with zero duplication: `fret-a11y` (AccessKit), self-hosted Visual UI Inspector (`DEBUG_OVERLAY` + 4 `SdfQuad` box-model overlay + `PatchOp` edits), and headless semantic test / AI agent drivers.
 
 ## Consequences
 
 - Keeps `fret-core` and `fret-data` 100% hostless, synchronous, WASM-clean, and within LOC budgets while delivering production theming, i18n/RTL, cross-platform VFS loading, and safe mod/plugin/AI UI sandboxing.
-- Downstream ecosystem crates (`fret-bindgen`, `fret-derive`, `fret-fluent`, `fret-nodes`, `fret-curves`, `fret-mcp`) plug cleanly into these seams without expanding the 6 core crates.
+- Downstream ecosystem crates (`fret-bindgen`, `fret-derive`, `fret-fluent`, `fret-nodes`, `fret-curves`, `fret-mcp`) plug cleanly into these seams without expanding the seven core crates.

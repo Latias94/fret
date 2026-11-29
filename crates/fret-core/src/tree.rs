@@ -562,13 +562,19 @@ impl UiTree {
             Ok(())
         };
         fn reparent(&mut self, child: NodeId, old: Option<NodeId>, parent: Option<NodeId>) -> () = {
-            if old.is_some() && parent.is_none() { self.close_layers_in(child); }
+            let previous = self.routed_root(child);
+            let next = parent.filter(|_| !self.layers.is_layer_root(child))
+                .map_or(child, |parent| self.routed_root(parent));
+            let leaves_branch = old.is_some() && previous != next;
+            if leaves_branch { self.close_layers_in(child); }
             let focused = self.focused().filter(|&id| old.is_some() && self.is_within(id, child));
-            let trap = focused.and_then(|_| self.focus_trap());
-            match (old, parent) {
-                (Some(_), None) => self.remove_subtree_input(child),
-                (Some(_), Some(_)) => self.clear_hovers(Some(child)),
-                _ => {}
+            let surface = self.interaction_root(child);
+            let trap = focused.and_then(|_| self.focus_trap(surface));
+            if leaves_branch {
+                self.cancel_text_edits_in(child);
+                self.remove_subtree_input(child);
+            } else if old.is_some() {
+                self.clear_hovers(Some(child));
             }
             self.unlink(child, old);
             self.links[child].parent = parent;
@@ -578,34 +584,20 @@ impl UiTree {
             self.children_changed(old.into_iter().chain(parent));
             self.mark_dirty(child, Dirty::ALL);
             if old.is_some() { self.cancel_occluded_input(); }
-            if parent.is_some() { self.cancel_edits_under_read_only_parent(child); }
+            let blocked = SemanticsFlags::READ_ONLY | SemanticsFlags::DISABLED | SemanticsFlags::HIDDEN;
+            if self.ancestors(child).skip(1).any(|id| self.availability_flags(id).intersects(blocked)) {
+                self.cancel_text_edits_in(child);
+            }
             if let Some(id) = focused {
-                let root = self.interaction_root(id);
-                let loses_focus = parent.is_none() || trap.is_some_and(|scope| !self.is_within(id, scope))
-                    || !self.can_interact_in(root, id, Interaction::Focus);
+                let loses_focus = leaves_branch || trap.is_some_and(|scope| !self.is_within(id, scope))
+                    || !self.can_interact_in(surface, id, Interaction::Focus);
                 if loses_focus {
                     self.cancel_text_editing(id);
                     self.set_focus(None);
-                    if let Some(scope) = trap { self.focus_layer(scope); }
+                    if let Some(scope) = trap { self.focus_layer(surface, scope, |_| true); }
                 }
             }
         };
-    }
-    fn cancel_edits_under_read_only_parent(&mut self, root: NodeId) {
-        if self.text_edits.is_empty()
-            || self.children(root).is_empty() && !self.is_text_editing(root)
-            || !self.ancestors(root).skip(1).any(|id| {
-                self.availability_flags(id)
-                    .contains(SemanticsFlags::READ_ONLY)
-            })
-        {
-            return;
-        }
-        let mut pending: SmallVec<[NodeId; 16]> = smallvec::smallvec![root];
-        while let Some(id) = pending.pop() {
-            self.cancel_text_editing(id);
-            pending.extend(self.inline_children(id));
-        }
     }
     pub fn remove_subtree(&mut self, id: NodeId) -> bool {
         if !self.links.contains_key(id) {

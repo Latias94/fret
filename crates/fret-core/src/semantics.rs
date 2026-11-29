@@ -121,7 +121,7 @@ impl UiTree {
             };
             self.invalidate(id, DirtyFlags::A11Y, InvalidationCause::Semantics);
             if next.intersects(changed & (F::HIDDEN | F::DISABLED)) { self.suspend_input(id); }
-            if next.intersects(changed & F::READ_ONLY) && let Some(focused) = self.focused().filter(|&focused| self.is_within(focused, id)) { self.cancel_text_editing(focused); }
+            if next.intersects(changed & F::READ_ONLY) { self.cancel_text_edits_in(id); }
             if changed.intersects(F::DEBUG_OVERLAY | F::HIDDEN) && let Some(parent) = self.parent(id) { self.mark_semantics(parent); }
         };
         pub fn semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
@@ -143,7 +143,8 @@ impl UiTree {
         fn own_semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
             let state = self.pseudo_state(id);
             let mut flags = self.availability_flags(id);
-            let modal = self.layers().top_overlay().is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
+            let modal = self.layers().surface(id).and_then(|root| self.layers().top_overlay(root))
+                .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
             for (enabled, flag) in [
                 (state.contains(PseudoState::CHECKED), F::CHECKED),
                 (state.contains(PseudoState::SELECTED), F::SELECTED),

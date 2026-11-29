@@ -9,6 +9,7 @@ use fret_wgpu::UiPassState;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::Modifiers as NativeModifiers;
 use winit::event_loop::ActiveEventLoop;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, ImePurpose as WinitIme, Window};
 

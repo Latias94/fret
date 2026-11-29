@@ -1,6 +1,6 @@
 use fret_core::behaviors::{Layer, LayerKind};
 use fret_core::input::{
-    CursorIcon, DragKindId, DragPayload, DropTarget, DropZone, KeyCode, KeyStroke,
+    CursorIcon, DragKindId, DragPayload, DropTarget, DropZone, KeyCode, KeyStroke, PointerPhase,
 };
 use fret_core::{
     ActionId, ChangeSource, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PointerButton,
@@ -222,7 +222,9 @@ fn transferred_drag_accepts_a_target_with_the_same_node_id() {
             .contains(PseudoState::DRAG_OVER)
     );
 
-    receiver.resume_drag_session(session, [75.0, 5.0]).unwrap();
+    receiver
+        .resume_drag_session(destination, session, [75.0, 5.0])
+        .unwrap();
     let new_preview = preview(&receiver);
     let moved = motion(&mut receiver, destination, 75.0, 5.0);
     assert_eq!(moved.target, Some(target));
@@ -260,14 +262,17 @@ fn closing_an_attached_persistent_layer_can_remove_an_earlier_drag_preview() {
     down(&mut tree, root);
     motion(&mut tree, root, 15.0, 5.0);
     let ghost = preview(&tree);
-    tree.open_layer(Layer {
-        root: source,
-        kind: LayerKind::Persistent,
-        anchor: None,
-        light_dismiss: false,
-        block_shortcuts: false,
-        hide_on_close: false,
-    })
+    tree.open_layer(
+        root,
+        Layer {
+            root: source,
+            kind: LayerKind::Persistent,
+            anchor: None,
+            light_dismiss: false,
+            block_shortcuts: false,
+            hide_on_close: false,
+        },
+    )
     .unwrap();
     tree.suspend_input(root);
     assert!(tree.drag_session().is_none());
@@ -292,8 +297,12 @@ fn suspending_or_detaching_a_drag_source_subtree_expires_its_transferred_session
             tree.suspend_input(branch);
         }
         assert!(tree.kind(source).is_some());
-        let (mut destination, _, _, _) = fixture();
-        assert!(destination.resume_drag_session(drag, [75.0, 5.0]).is_err());
+        let (mut destination, target_root, _, _) = fixture();
+        assert!(
+            destination
+                .resume_drag_session(target_root, drag, [75.0, 5.0])
+                .is_err()
+        );
         assert!(destination.drag_session().is_none());
     }
 }
@@ -363,17 +372,38 @@ fn removing_the_hovered_target_and_opening_a_modal_clears_drag_routing() {
     assert!(tree.remove_subtree(target));
     assert!(tree.drag_over().is_none() && tree.drag_session().is_some());
     let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
-    tree.open_layer(Layer {
-        root: modal,
-        kind: LayerKind::Modal,
-        anchor: None,
-        light_dismiss: false,
-        block_shortcuts: true,
-        hide_on_close: false,
-    })
+    tree.open_layer(
+        root,
+        Layer {
+            root: modal,
+            kind: LayerKind::Modal,
+            anchor: None,
+            light_dismiss: false,
+            block_shortcuts: true,
+            hide_on_close: false,
+        },
+    )
     .unwrap();
     let released = up(&mut tree, root, 75.0, 5.0, PointerButton::Primary);
     assert!(released.consumed && released.target.is_none());
     assert!(tree.kind(preview).is_none() && tree.drag_session().is_none());
+    assert!(tree.drain_actions().next().is_none());
+}
+
+#[test]
+fn moving_a_drag_source_into_an_off_surface_container_cancels_the_drop() {
+    let (mut tree, root, source, target) = fixture();
+    down(&mut tree, root);
+    motion(&mut tree, root, 75.0, 5.0);
+    assert_eq!(tree.drag_over().map(|(id, _)| id), Some(target));
+    let stash = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.append_child(stash, source).unwrap();
+    assert!(tree.drag_session().is_none());
+    assert!(tree.drag_over().is_none());
+    let released = tree.dispatch_input(
+        root,
+        PointerPhase::Up(PointerButton::Primary).at(POINTER, [75.0, 5.0]),
+    );
+    assert!(released.consumed);
     assert!(tree.drain_actions().next().is_none());
 }

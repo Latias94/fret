@@ -163,7 +163,7 @@ impl Workspace {
         let toggle = matches!(action, UiAction::Trigger { action, .. }
             if ui.store.action_interner().resolve(*action) == Some("editor.visual_inspector"));
         if toggle && self.visual.is_none() {
-            match VisualInspector::mount(&mut ui.tree, &mut ui.store) {
+            match VisualInspector::mount(&mut ui.tree, ui.root, &mut ui.store) {
                 Ok(panel) => {
                     let observation = VisualObservation::default();
                     ui.tree.set_observer(Some(Box::new(observation.clone())));

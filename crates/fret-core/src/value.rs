@@ -37,6 +37,25 @@ pub enum UiValue {
 }
 
 impl UiValue {
+    /// Checks the byte limit of every string, including object keys.
+    pub fn strings_fit(&self, max_bytes: usize) -> bool {
+        let mut pending: smallvec::SmallVec<[_; 8]> = smallvec::smallvec![self];
+        while let Some(value) = pending.pop() {
+            match value {
+                Self::Str(text) if text.len() > max_bytes => return false,
+                Self::List(values) => pending.extend(values.iter()),
+                Self::Object(fields) => {
+                    if fields.keys().any(|key| key.len() > max_bytes) {
+                        return false;
+                    }
+                    pending.extend(fields.values());
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(value) => Some(value),

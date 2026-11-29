@@ -146,6 +146,7 @@ impl UiTree {
     accessors! {
         /// Closes attached layers and retires input for a suspended subtree.
         pub fn suspend_input(&mut self, root: NodeId) -> () = {
+            self.cancel_text_edits_in(root);
             self.close_layers_in(root);
             self.recover_focus(root);
             self.remove_subtree_input(root);
@@ -291,7 +292,7 @@ impl UiTree {
         let Some(target) = target else {
             if shield
                 && let Down(button) = phase
-                && self.dismiss_layer(source)
+                && self.dismiss_layer(root, source)
             {
                 self.suppress(id, button);
             }
@@ -340,7 +341,7 @@ impl UiTree {
                     .find(|&id| accepts_focus(&self.styles[id]))
             });
             if let Some(focus) = focus {
-                self.focus_with_cause(Some(focus), FocusCause::Pointer);
+                self.focus_in(root, Some(focus), FocusCause::Pointer);
             } else if button == PointerButton::Primary {
                 self.blur_text_pointer(root);
             }
@@ -373,7 +374,7 @@ impl UiTree {
         let click = press
             .is_some_and(|c| c.press.is_some() && !c.spec.cancel_on_escape && !c.spec.pointer_lock);
         if click && hit.is_some_and(|h| self.is_within(h, target)) {
-            self.activate(path, source, point);
+            self.activate(root, path, source, point);
         }
         response
     }

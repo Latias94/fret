@@ -988,3 +988,43 @@ fn reparenting_under_read_only_cancels_the_edit_without_blur_commit() {
     assert!(tree.ime_query(root).is_none());
     assert!(tree.pending_actions().is_empty());
 }
+
+#[test]
+fn unfocused_programmatic_edits_cancel_when_ancestry_becomes_unavailable() {
+    use fret_core::semantics::{SemanticsFlags as F, SemanticsNode};
+    for flag in [F::READ_ONLY, F::DISABLED, F::HIDDEN] {
+        for reparent in [false, true] {
+            let mut tree = UiTree::new();
+            let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+            let blocked = tree.spawn(NodeKind::Box, NodeStyle::default());
+            let branch = tree.spawn(NodeKind::Box, NodeStyle::default());
+            let editor = tree.spawn(NodeKind::Text("original".into()), NodeStyle::default());
+            tree.append_child(root, blocked).unwrap();
+            tree.append_child(if reparent { root } else { blocked }, branch)
+                .unwrap();
+            tree.append_child(branch, editor).unwrap();
+            tree.set_text_editing(editor, true);
+            assert_eq!(tree.focused(), None);
+            assert!(tree.replace_text_in_range_utf16(
+                root,
+                editor,
+                0..8,
+                "draft",
+                ChangeSource::Programmatic
+            ));
+            tree.set_semantics(
+                blocked,
+                Some(SemanticsNode {
+                    flags: flag,
+                    ..Default::default()
+                }),
+            );
+            if reparent {
+                assert!(tree.is_text_editing(editor));
+                tree.append_child(blocked, branch).unwrap();
+            }
+            assert!(!tree.is_text_editing(editor));
+            assert_eq!(tree.kind(editor), Some(&NodeKind::Text("original".into())));
+        }
+    }
+}

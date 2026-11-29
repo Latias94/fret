@@ -618,14 +618,17 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
         },
     )
     .unwrap();
-    tree.open_layer(Layer {
-        root: overlay,
-        kind: LayerKind::Persistent,
-        anchor: None,
-        light_dismiss: false,
-        block_shortcuts: false,
-        hide_on_close: false,
-    })
+    tree.open_layer(
+        root,
+        Layer {
+            root: overlay,
+            kind: LayerKind::Persistent,
+            anchor: None,
+            light_dismiss: false,
+            block_shortcuts: false,
+            hide_on_close: false,
+        },
+    )
     .unwrap();
     let mut cache = TextLayoutCache::new();
     let mut list = DrawList::new();

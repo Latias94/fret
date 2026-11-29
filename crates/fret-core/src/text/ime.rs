@@ -26,11 +26,12 @@ impl UiTree {
     /// Sets or clears the composition. The cursor range is UTF-16 relative to `text`.
     pub(crate) fn preedit_text(
         &mut self,
+        root: NodeId,
         id: NodeId,
         text: &str,
         selected: Option<Range<usize>>,
     ) -> bool {
-        if !self.can_interact_in(self.interaction_root(id), id, Interaction::Edit) {
+        if !self.can_interact_in(root, id, Interaction::Edit) {
             return false;
         }
         let Some(edit) = self.text_edits.get_mut(id).filter(|edit| edit.is_editing()) else {
@@ -62,9 +63,9 @@ impl UiTree {
         true
     }
     accessors! {
-        pub(crate) fn commit_text(&mut self, id: NodeId, text: &str, source: ChangeSource) -> bool =
+        pub(crate) fn commit_text(&mut self, root: NodeId, id: NodeId, text: &str, source: ChangeSource) -> bool =
             self.active_text_edit(id).map(|edit| edit.marked_range().unwrap_or_else(|| edit.selection()))
-                .is_some_and(|range| self.replace_draft(self.interaction_root(id), id, range, text, source));
+                .is_some_and(|range| self.replace_draft(root, id, range, text, source));
         /// Returns IME state for the focused editor. Geometry uses the latest text extraction.
         pub fn ime_query(&self, root: NodeId) -> Option<ImeQuery> = {
             let node = self.focused()?;

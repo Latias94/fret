@@ -282,13 +282,13 @@ fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
     let click = |id| request(id, Action::Click, None);
     assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
     assert_eq!(
-        ui.tree.layers().top_overlay().unwrap().kind,
+        ui.tree.layers().top_overlay(ui.root).unwrap().kind,
         LayerKind::Menu
     );
     update(&mut bridge, &mut ui.tree, root, &ui.text);
     assert!(!ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(peer)));
     assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
-    assert!(ui.tree.layers().top_overlay().is_none());
+    assert!(ui.tree.layers().top_overlay(ui.root).is_none());
     assert!(ui.tree.pending_actions().is_empty());
     assert_eq!(
         app.requests.iter().map(|r| r.target).collect::<Vec<_>>(),
@@ -338,14 +338,17 @@ fn modal_and_focus_scope_block_every_background_semantic_request() {
     for modal in [false, true] {
         if modal {
             ui.tree
-                .open_layer(Layer {
-                    root: trap,
-                    kind: LayerKind::Modal,
-                    anchor: None,
-                    light_dismiss: false,
-                    block_shortcuts: true,
-                    hide_on_close: false,
-                })
+                .open_layer(
+                    ui.root,
+                    Layer {
+                        root: trap,
+                        kind: LayerKind::Modal,
+                        anchor: None,
+                        light_dismiss: false,
+                        block_shortcuts: true,
+                        hide_on_close: false,
+                    },
+                )
                 .unwrap();
         }
         for (action, data) in [

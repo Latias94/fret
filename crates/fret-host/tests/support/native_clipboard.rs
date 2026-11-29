@@ -119,14 +119,17 @@ fn a_shortcut_blocking_layer_prevents_native_clipboard_and_ime_on_background_foc
     tree.set_text_selection_utf16(root, [0, 7]);
     assert_eq!(tree.copy_selection(root), Some("private"));
     let layer = tree.spawn(NodeKind::Box, NodeStyle::default());
-    tree.open_layer(Layer {
-        root: layer,
-        kind: LayerKind::Popover,
-        anchor: None,
-        light_dismiss: false,
-        block_shortcuts: true,
-        hide_on_close: false,
-    })
+    tree.open_layer(
+        root,
+        Layer {
+            root: layer,
+            kind: LayerKind::Popover,
+            anchor: None,
+            light_dismiss: false,
+            block_shortcuts: true,
+            hide_on_close: false,
+        },
+    )
     .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
     assert!(ui.tree.ime_query(root).is_none());
@@ -223,14 +226,17 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
             ..Default::default()
         },
     );
-    tree.open_layer(Layer {
-        root: modal,
-        kind: LayerKind::Modal,
-        anchor: None,
-        light_dismiss: false,
-        block_shortcuts: true,
-        hide_on_close: false,
-    })
+    tree.open_layer(
+        root,
+        Layer {
+            root: modal,
+            kind: LayerKind::Modal,
+            anchor: None,
+            light_dismiss: false,
+            block_shortcuts: true,
+            hide_on_close: false,
+        },
+    )
     .unwrap();
     tree.set_focus_scope(
         modal,
@@ -248,14 +254,17 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
     );
     tree.set_bounds(editor, Rect::new(0.0, 0.0, 80.0, 24.0));
     tree.set_text_input(editor, true);
-    tree.open_layer(Layer {
-        root: editor,
-        kind: LayerKind::Popover,
-        anchor: Some(modal),
-        light_dismiss: false,
-        block_shortcuts: false,
-        hide_on_close: false,
-    })
+    tree.open_layer(
+        root,
+        Layer {
+            root: editor,
+            kind: LayerKind::Popover,
+            anchor: Some(modal),
+            light_dismiss: false,
+            block_shortcuts: false,
+            hide_on_close: false,
+        },
+    )
     .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
     let down = InputEvent::PointerDown {
