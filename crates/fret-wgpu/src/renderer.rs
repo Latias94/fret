@@ -12,7 +12,7 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 use fret_render::{ColorTransfer, DrawCmd, DrawList, MaterialId, Rect, TextureId, UiSurface};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
 use crate::atlas::{FontSource, GlyphAtlas, GlyphRaster, MAX_GLYPH_Q4};
@@ -218,11 +218,12 @@ pub fn ortho_projection(width: f32, height: f32) -> Matrix {
 
 #[derive(Debug)]
 struct Material {
+    revision: u64,
     pipeline: wgpu::RenderPipeline,
     shader_clipped: bool,
     batchable: bool,
     extra_layout: Option<wgpu::BindGroupLayout>,
-    extra_group: Option<wgpu::BindGroup>,
+    extra_group: Mutex<Option<wgpu::BindGroup>>,
 }
 
 #[derive(Debug)]
@@ -231,7 +232,13 @@ enum BatchResources {
     Sprite(Arc<TextureSlot>),
     Glyph(wgpu::BindGroup),
     External(Arc<TextureSlot>),
-    Custom(wgpu::RenderPipeline, Option<wgpu::BindGroup>),
+    Custom(Arc<Material>),
+}
+
+#[derive(Debug, Default)]
+struct ResourceRevisions {
+    textures: FxHashSet<(TextureId, u64)>,
+    materials: FxHashSet<(MaterialId, u64)>,
 }
 
 #[derive(Debug, Default)]
@@ -246,13 +253,10 @@ struct Geometry {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PrepareSignature {
     draw_list: (u64, u64, (u64, u64)),
-    surface: UiSurface,
+    logical_size: (f32, f32),
+    scale: f32,
+    world_space: bool,
     target: PassTargetKey,
-    atlas_revision: u64,
-    resource_revision: u64,
-    gamma: GammaParams,
-    hdr_white_scale: f32,
-    target_encoding: ColorTransfer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,54 +270,32 @@ enum PrepareReuse {
 struct PreparedPass {
     queue: wgpu::Queue,
     signature: PrepareSignature,
+    surface: UiSurface,
     reuse: PrepareReuse,
+    atlas_revision: u64,
     viewport_size: [f32; 2],
     pixel_extent: [u32; 2],
-    scale: f32,
-    world_from_pixels: Option<Matrix>,
 }
 
 impl PreparedPass {
-    fn new(queue: &wgpu::Queue, signature: PrepareSignature) -> Result<Self, RenderError> {
-        let surface = signature.surface;
-        let (width, height) = surface.logical_size();
-        let scale = surface.scale_factor();
-        let viewport_size = [width * scale, height * scale];
-        if ![width, height, scale, viewport_size[0], viewport_size[1]]
-            .into_iter()
-            .all(|value| value.is_finite() && value > 0.0)
-        {
-            return Err(RenderError::InvalidSurface);
-        }
-        let world_from_pixels = if let UiSurface::WorldSpace3D {
+    fn world_from_pixels(&self) -> Option<Matrix> {
+        let UiSurface::WorldSpace3D {
+            width,
+            height,
             pixels_per_unit,
             model_matrix,
-            ..
-        } = surface
-        {
-            if !pixels_per_unit.is_finite() || pixels_per_unit <= 0.0 {
-                return Err(RenderError::InvalidSurface);
-            }
-            let unit = pixels_per_unit.recip();
-            let pixels_to_model = [
-                [unit, 0.0, 0.0, 0.0],
-                [0.0, -unit, 0.0, 0.0],
-                [0.0, 0.0, unit, 0.0],
-                [-width * unit * 0.5, height * unit * 0.5, 0.0, 1.0],
-            ];
-            Some(mul(model_matrix, pixels_to_model))
-        } else {
-            None
+        } = self.surface
+        else {
+            return None;
         };
-        Ok(Self {
-            queue: queue.clone(),
-            signature,
-            reuse: PrepareReuse::Ready,
-            viewport_size,
-            pixel_extent: viewport_size.map(|size| size.floor() as u32),
-            scale,
-            world_from_pixels,
-        })
+        let unit = pixels_per_unit.recip();
+        let pixels_to_model = [
+            [unit, 0.0, 0.0, 0.0],
+            [0.0, -unit, 0.0, 0.0],
+            [0.0, 0.0, unit, 0.0],
+            [-width * unit * 0.5, height * unit * 0.5, 0.0, 1.0],
+        ];
+        Some(mul(model_matrix, pixels_to_model))
     }
 }
 
@@ -327,6 +309,7 @@ pub struct UiPassState {
     uniforms: Mutex<Uniforms>,
     geometry: Geometry,
     resources: Vec<BatchResources>,
+    revisions: ResourceRevisions,
     glyph_pins: Arc<Vec<Arc<()>>>,
     prepared: Option<PreparedPass>,
     last_stats: FrameStats,
@@ -377,9 +360,9 @@ pub struct WgpuUiRenderer {
     pipelines: FxHashMap<PassTargetKey, PipelineSet>,
     textures: FxHashMap<TextureId, Arc<TextureSlot>>,
     material_names: FxHashMap<Box<str>, MaterialId>,
-    materials: FxHashMap<(MaterialId, PassTargetKey), Material>,
+    materials: FxHashMap<(MaterialId, PassTargetKey), Arc<Material>>,
     atlas: GlyphAtlas,
-    resource_revision: u64,
+    registration_serial: u64,
 }
 
 impl WgpuUiRenderer {
@@ -422,7 +405,7 @@ impl WgpuUiRenderer {
             material_names: FxHashMap::default(),
             materials: FxHashMap::default(),
             atlas,
-            resource_revision: 0,
+            registration_serial: 0,
         }
     }
 
@@ -439,6 +422,7 @@ impl WgpuUiRenderer {
             uniforms: Mutex::default(),
             geometry: Geometry::default(),
             resources: Vec::new(),
+            revisions: ResourceRevisions::default(),
             glyph_pins: Arc::default(),
             prepared: None,
             last_stats: FrameStats::default(),
@@ -448,7 +432,9 @@ impl WgpuUiRenderer {
     }
 
     pub fn set_gamma(&mut self, gamma: GammaParams) {
-        self.gamma = gamma;
+        if gamma.gamma.is_finite() && gamma.contrast.is_finite() {
+            self.gamma = gamma;
+        }
     }
 
     /// Registers or replaces a filterable 2D view for a viewport or sprite atlas.
@@ -466,15 +452,16 @@ impl WgpuUiRenderer {
             };
             drop(old);
         } else {
+            let revision = self.next_registration();
             self.textures.insert(
                 id,
                 Arc::new(TextureSlot {
+                    revision,
                     flags,
                     binding: Mutex::new(binding),
                 }),
             );
         }
-        self.resource_revision += 1;
     }
 
     /// Replaces a registered view. A view or filter update reaches prepared states that share
@@ -490,9 +477,7 @@ impl WgpuUiRenderer {
 
     /// Removes the registry entry. Previously prepared states may still draw it.
     pub fn unregister_external_texture(&mut self, id: TextureId) -> bool {
-        let removed = self.textures.remove(&id).is_some();
-        self.resource_revision += u64::from(removed);
-        removed
+        self.textures.remove(&id).is_some()
     }
 
     pub fn external_texture_count(&self) -> usize {
@@ -521,18 +506,25 @@ impl WgpuUiRenderer {
             .materials
             .get(&key)
             .filter(|material| material.extra_layout == extra_layout)
-            .and_then(|material| material.extra_group.clone());
+            .and_then(|material| {
+                material
+                    .extra_group
+                    .lock()
+                    .expect("material binding lock poisoned")
+                    .clone()
+            });
+        let revision = self.next_registration();
         self.materials.insert(
             key,
-            Material {
+            Arc::new(Material {
+                revision,
                 pipeline: desc.pipeline,
                 shader_clipped: desc.shader_clipped,
                 batchable: desc.batchable,
                 extra_layout,
-                extra_group,
-            },
+                extra_group: Mutex::new(extra_group),
+            }),
         );
-        self.resource_revision += 1;
         id
     }
 
@@ -545,13 +537,15 @@ impl WgpuUiRenderer {
     ) -> bool {
         let Some(material) = self
             .materials
-            .get_mut(&(id, target))
+            .get(&(id, target))
             .filter(|m| m.extra_layout.is_some())
         else {
             return false;
         };
-        material.extra_group = Some(bind_group);
-        self.resource_revision += 1;
+        *material
+            .extra_group
+            .lock()
+            .expect("material binding lock poisoned") = Some(bind_group);
         true
     }
 
@@ -559,9 +553,15 @@ impl WgpuUiRenderer {
         let count = self.materials.len();
         self.materials
             .retain(|(registered, _), _| *registered != id);
-        let removed = self.materials.len() != count;
-        self.resource_revision += u64::from(removed);
-        removed
+        self.materials.len() != count
+    }
+
+    fn next_registration(&mut self) -> u64 {
+        self.registration_serial = self
+            .registration_serial
+            .checked_add(1)
+            .expect("resource revisions exhausted");
+        self.registration_serial
     }
 
     /// Clears cached glyphs and invalidates prepare signatures.
@@ -673,20 +673,39 @@ impl WgpuUiRenderer {
         }
         let signature = PrepareSignature {
             draw_list: list.cache_key(),
-            surface,
+            logical_size: surface.logical_size(),
+            scale: surface.scale_factor(),
+            world_space: matches!(surface, UiSurface::WorldSpace3D { .. }),
             target,
-            atlas_revision: self.atlas.revision(),
-            resource_revision: self.resource_revision,
-            gamma: self.gamma,
-            hdr_white_scale: state.hdr_white_scale,
-            target_encoding: state.target_encoding,
         };
-        self.atlas.begin_frame();
-        if state.prepared.as_ref().is_some_and(|frame| {
+        let (width, height) = signature.logical_size;
+        let viewport_size = [width * signature.scale, height * signature.scale];
+        let atlas_revision = self.atlas.revision();
+        let world_scale = match surface {
+            UiSurface::WorldSpace3D {
+                pixels_per_unit, ..
+            } => pixels_per_unit,
+            _ => 1.0,
+        };
+        if !viewport_size
+            .into_iter()
+            .chain([signature.scale, world_scale])
+            .all(|value| value.is_finite() && value > 0.0)
+        {
+            state.prepared = None;
+            state.last_stats = FrameStats::default();
+            state.resources.clear();
+            state.glyph_pins = Arc::default();
+            return Err(RenderError::InvalidSurface);
+        }
+        if let Some(frame) = state.prepared.as_mut().filter(|frame| {
             frame.reuse == PrepareReuse::Ready
                 && frame.queue == *queue
                 && frame.signature == signature
+                && (state.last_stats.glyph_instances == 0 || frame.atlas_revision == atlas_revision)
+                && self.resources_current(&state.revisions, target)
         }) {
+            frame.surface = surface;
             state.last_stats.instance_upload_bytes = 0;
             state.last_stats.atlas_upload_bytes = 0;
             return Ok(state.last_stats);
@@ -694,13 +713,24 @@ impl WgpuUiRenderer {
         state.prepared = None;
         state.last_stats = FrameStats::default();
         state.resources.clear();
+        state.revisions.textures.clear();
+        state.revisions.materials.clear();
+        self.atlas.begin_frame();
+        let mut pass = PreparedPass {
+            queue: queue.clone(),
+            signature,
+            surface,
+            atlas_revision,
+            reuse: PrepareReuse::Ready,
+            viewport_size,
+            pixel_extent: viewport_size.map(|size| size.floor() as u32),
+        };
         // Recorded passes keep the old pin set until their GPU work completes.
         if Arc::get_mut(&mut state.glyph_pins).is_none() {
             state.glyph_pins = Arc::default();
         }
         let pins = Arc::get_mut(&mut state.glyph_pins).expect("unique frame glyph pins");
         pins.clear();
-        let mut pass = PreparedPass::new(queue, signature)?;
         let unresolved_font = Cell::new(false);
         let resolve = |id| {
             let source = fonts(id);
@@ -711,7 +741,7 @@ impl WgpuUiRenderer {
         };
         let geometry = &mut state.geometry;
         let mut stats = self
-            .collect(geometry, list, surface, &pass, &resolve, pins)
+            .collect(geometry, list, &pass, &resolve, pins)
             .inspect_err(|_| {
                 geometry.batcher.invalidate();
                 pins.clear();
@@ -749,26 +779,32 @@ impl WgpuUiRenderer {
         }
         stats.instance_upload_bytes = size;
         stats.atlas_upload_bytes = self.atlas.flush(queue);
-        pass.signature.atlas_revision = self.atlas.revision();
         self.pipelines
             .entry(target)
             .or_insert_with(|| self.shaders.pipelines(&self.device, target));
-        state.resources.extend(geometry.batcher.batches.iter().map(
-            |batch| match batch.key.pipeline {
+        for batch in &geometry.batcher.batches {
+            let resources = match batch.key.pipeline {
                 Pipeline::Quad => BatchResources::Quad,
-                Pipeline::Sprite(id) => {
-                    BatchResources::Sprite(Arc::clone(&self.textures[&TextureId(id)]))
-                }
                 Pipeline::Glyph(page) => BatchResources::Glyph(self.atlas.binding(page).clone()),
-                Pipeline::External(id) => {
-                    BatchResources::External(Arc::clone(&self.textures[&TextureId(id)]))
+                Pipeline::Sprite(id) | Pipeline::External(id) => {
+                    let id = TextureId(id);
+                    let slot = Arc::clone(&self.textures[&id]);
+                    state.revisions.textures.insert((id, slot.revision));
+                    if matches!(batch.key.pipeline, Pipeline::Sprite(_)) {
+                        BatchResources::Sprite(slot)
+                    } else {
+                        BatchResources::External(slot)
+                    }
                 }
                 Pipeline::Custom(id) => {
-                    let material = &self.materials[&(MaterialId(id), target)];
-                    BatchResources::Custom(material.pipeline.clone(), material.extra_group.clone())
+                    let id = MaterialId(id);
+                    let material = Arc::clone(&self.materials[&(id, target)]);
+                    state.revisions.materials.insert((id, material.revision));
+                    BatchResources::Custom(material)
                 }
-            },
-        ));
+            };
+            state.resources.push(resources);
+        }
         state
             .uniforms
             .get_mut()
@@ -779,16 +815,28 @@ impl WgpuUiRenderer {
         Ok(stats)
     }
 
+    fn resources_current(&self, revisions: &ResourceRevisions, target: PassTargetKey) -> bool {
+        revisions.textures.iter().all(|(id, revision)| {
+            self.textures
+                .get(id)
+                .is_some_and(|slot| slot.revision == *revision)
+        }) && revisions.materials.iter().all(|(id, revision)| {
+            self.materials
+                .get(&(*id, target))
+                .is_some_and(|material| material.revision == *revision)
+        })
+    }
+
     fn collect<'a>(
         &mut self,
         geometry: &mut Geometry,
         list: &DrawList,
-        surface: UiSurface,
         pass: &PreparedPass,
         fonts: &impl Fn(u32) -> Option<FontSource<'a>>,
         pins: &mut Vec<Arc<()>>,
     ) -> Result<FrameStats, RenderError> {
-        let (width, height) = surface.logical_size();
+        let (width, height) = pass.signature.logical_size;
+        let scale = pass.signature.scale;
         let mut stats = FrameStats::default();
         geometry.batcher.begin();
         geometry.instances.clear();
@@ -799,7 +847,7 @@ impl WgpuUiRenderer {
         let font_scope = list.font_scope();
         let mut transform = 0;
         let mut clip = Bounds::from_rect(Rect::new(0.0, 0.0, width, height));
-        let mut raster = glyph_raster(pass.scale, IDENTITY);
+        let mut raster = glyph_raster(scale, IDENTITY);
         for cmd in list.commands() {
             match *cmd {
                 DrawCmd::SdfQuad {
@@ -960,7 +1008,13 @@ impl WgpuUiRenderer {
                         .materials
                         .get(&(material, pass.signature.target))
                         .ok_or(RenderError::MissingMaterial(material))?;
-                    if registered.extra_layout.is_some() && registered.extra_group.is_none() {
+                    if registered.extra_layout.is_some()
+                        && registered
+                            .extra_group
+                            .lock()
+                            .expect("material binding lock poisoned")
+                            .is_none()
+                    {
                         return Err(RenderError::MissingMaterialBindGroup(material));
                     }
                     if vertex_count == 0 {
@@ -969,11 +1023,10 @@ impl WgpuUiRenderer {
                     let scissor = if registered.shader_clipped {
                         None
                     } else {
-                        if pass.world_from_pixels.is_some() {
+                        if pass.signature.world_space {
                             return Err(RenderError::WorldMaterialRequiresShaderClip(material));
                         }
-                        let Some(scissor) = material_scissor(clip, pass.scale, pass.pixel_extent)
-                        else {
+                        let Some(scissor) = material_scissor(clip, scale, pass.pixel_extent) else {
                             continue;
                         };
                         Some(scissor)
@@ -1020,14 +1073,14 @@ impl WgpuUiRenderer {
                     geometry.transform_stack.push(transform);
                     transform = geometry.transforms.len();
                     geometry.transforms.push(world);
-                    raster = glyph_raster(pass.scale, world);
+                    raster = glyph_raster(scale, world);
                 }
                 DrawCmd::PopTransform => {
                     transform = geometry
                         .transform_stack
                         .pop()
                         .ok_or(RenderError::UnbalancedDrawList)?;
-                    raster = glyph_raster(pass.scale, geometry.transforms[transform]);
+                    raster = glyph_raster(scale, geometry.transforms[transform]);
                 }
             }
         }
@@ -1060,7 +1113,7 @@ impl WgpuUiRenderer {
             return;
         }
         let view_proj = frame
-            .world_from_pixels
+            .world_from_pixels()
             .map_or(projection, |world| mul(projection, world));
         let target = frame.signature.target;
         let hdr_white_scale = if target.color_format == wgpu::TextureFormat::Rgba16Float {
@@ -1071,7 +1124,7 @@ impl WgpuUiRenderer {
         let mut globals = Globals {
             view_proj,
             viewport_size: frame.viewport_size,
-            scale_factor: frame.scale,
+            scale_factor: frame.signature.scale,
             target_encoding: if target.color_format.is_srgb() {
                 1
             } else if state.target_encoding == ColorTransfer::Srgb {
@@ -1079,8 +1132,8 @@ impl WgpuUiRenderer {
             } else {
                 0
             },
-            gamma: frame.signature.gamma.gamma,
-            contrast: frame.signature.gamma.contrast,
+            gamma: self.gamma.gamma,
+            contrast: self.gamma.contrast,
             hdr_white_scale,
             padding: 0.0,
             local_transform: IDENTITY,
@@ -1136,9 +1189,13 @@ impl WgpuUiRenderer {
                         pass.set_pipeline(&pipelines[3]);
                         texture.bind(pass);
                     }
-                    BatchResources::Custom(pipeline, group) => {
-                        pass.set_pipeline(pipeline);
-                        if let Some(group) = group {
+                    BatchResources::Custom(material) => {
+                        pass.set_pipeline(&material.pipeline);
+                        let group = material
+                            .extra_group
+                            .lock()
+                            .expect("material binding lock poisoned");
+                        if let Some(group) = group.as_ref() {
                             pass.set_bind_group(2, group, &[]);
                         }
                     }

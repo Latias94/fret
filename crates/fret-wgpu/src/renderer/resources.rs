@@ -329,6 +329,7 @@ pub(super) struct TextureBinding {
 
 #[derive(Debug)]
 pub(super) struct TextureSlot {
+    pub revision: u64,
     pub flags: u32,
     pub binding: Mutex<TextureBinding>,
 }

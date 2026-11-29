@@ -11,7 +11,7 @@ use fret_core::{
 };
 use fret_render::{
     Color, Corners, DrawCmd, DrawList, GlyphKey, MaterialId, NineSliceInsets, PositionedGlyph,
-    Rect, TextureId, UiSurface, UvRect,
+    Rect, TextureId, UiSurface, UvRect, next_font_namespace,
 };
 use fret_wgpu::{
     AlphaMode, BatchBreak, BatchBreakReason, ColorTransfer, ExternalTextureDesc, FrameStats,
@@ -220,6 +220,23 @@ fn quad(bounds: Rect, fill: Color) -> DrawCmd {
         shadow_blur: 0.0,
         opacity: 1.0,
     }
+}
+
+fn static_panel(fill: Color) -> DrawList {
+    let mut list = DrawList::with_capacity(1_000, 0);
+    for i in 0..1_000 {
+        let x = (i % 40) as f32 * 2.0;
+        let y = (i / 40) as f32 * 2.0;
+        list.push(quad(Rect::new(x, y, 2.0, 2.0), fill));
+    }
+    list
+}
+
+fn assert_no_upload(stats: FrameStats) {
+    assert_eq!(
+        (stats.instance_upload_bytes, stats.atlas_upload_bytes),
+        (0, 0)
+    );
 }
 
 fn headless_gpu() -> (wgpu::Device, wgpu::Queue) {
@@ -459,7 +476,7 @@ fn reverse_z_world_panel_compares_against_scene_depth() {
 }
 
 #[test]
-fn prepare_reuses_pixels_and_uploads_again_after_list_or_texture_changes() {
+fn prepare_reuses_pixels_on_view_replacement_and_uploads_after_list_changes() {
     let (device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device);
     let mut state = renderer.create_pass_state();
@@ -472,9 +489,11 @@ fn prepare_reuses_pixels_and_uploads_again_after_list_or_texture_changes() {
     renderer.register_external_texture(id, texture_desc(&green));
 
     let font = font_test_data::AHEM;
+    let namespace = next_font_namespace();
     let bounds = Rect::new(4.0, 4.0, 16.0, 16.0);
     let draw = |color| {
         let mut list = DrawList::new();
+        list.set_font_scope(namespace, 0);
         list.push(quad(bounds, color));
         list.push(external(1, Rect::new(24.0, 4.0, 16.0, 16.0), Color::WHITE));
         list.push_glyph_run(&[positioned_glyph(font, 'A', 16, 44.0, 20.0)], Color::WHITE);
@@ -539,7 +558,7 @@ fn prepare_reuses_pixels_and_uploads_again_after_list_or_texture_changes() {
     let stats = renderer
         .prepare(&mut state, &queue, &unrelated, TARGET, SURFACE)
         .unwrap();
-    assert_eq!(stats.instance_upload_bytes, first.instance_upload_bytes);
+    assert_no_upload(stats);
     assert_eq!(at(&pixels(&renderer, &state), 28, 8), [0, 0, 255, 255]);
 
     assert!(renderer.unregister_external_texture(id));
@@ -553,39 +572,205 @@ fn prepare_reuses_pixels_and_uploads_again_after_list_or_texture_changes() {
 }
 
 #[test]
-fn prepare_rebuilds_when_surface_or_color_settings_change() {
+fn static_panel_ignores_other_surfaces_texture_updates_and_removal() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut panel = renderer.create_pass_state();
+    let mut viewport = renderer.create_pass_state();
+    let list = static_panel(RED);
+    let id = TextureId(17);
+    let usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
+    let green = texture(&device, 1, 1, FORMAT, usage);
+    let blue = texture(&device, 1, 1, FORMAT, usage);
+    put(&queue, &green, &[0, 255, 0, 255]);
+    put(&queue, &blue, &[0, 0, 255, 255]);
+    renderer.register_external_texture(id, texture_desc(&green));
+    let mut view = DrawList::new();
+    view.push(external(
+        id.0,
+        Rect::new(4.0, 4.0, 16.0, 16.0),
+        Color::WHITE,
+    ));
+    let first = renderer
+        .prepare(&mut panel, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(first.quad_instances, 1_000);
+    assert!(first.instance_upload_bytes > 0);
+    assert!(
+        renderer
+            .prepare(&mut viewport, &queue, &view, TARGET, SURFACE)
+            .unwrap()
+            .instance_upload_bytes
+            > 0
+    );
+    let pixels = |renderer: &WgpuUiRenderer, state: &UiPassState| {
+        render_pixels(
+            &device,
+            &queue,
+            renderer,
+            state,
+            [projection()],
+            (TARGET, None),
+        )
+    };
+    assert_eq!(at(&pixels(&renderer, &viewport), 8, 8), [0, 255, 0, 255]);
+    let initial = pixels(&renderer, &panel);
+    assert_eq!(at(&initial, 8, 8), [255, 0, 0, 255]);
+
+    assert!(renderer.update_external_texture(id, texture_desc(&blue)));
+    assert_no_upload(
+        renderer
+            .prepare(&mut panel, &queue, &list, TARGET, SURFACE)
+            .unwrap(),
+    );
+    assert_no_upload(
+        renderer
+            .prepare(&mut viewport, &queue, &view, TARGET, SURFACE)
+            .unwrap(),
+    );
+    assert_eq!(at(&pixels(&renderer, &viewport), 8, 8), [0, 0, 255, 255]);
+    assert!(renderer.update_external_texture(
+        id,
+        ExternalTextureDesc {
+            alpha: AlphaMode::Premultiplied,
+            ..texture_desc(&blue)
+        }
+    ));
+    assert_no_upload(
+        renderer
+            .prepare(&mut panel, &queue, &list, TARGET, SURFACE)
+            .unwrap(),
+    );
+    assert!(
+        renderer
+            .prepare(&mut viewport, &queue, &view, TARGET, SURFACE)
+            .unwrap()
+            .instance_upload_bytes
+            > 0
+    );
+    assert!(renderer.unregister_external_texture(id));
+    assert_no_upload(
+        renderer
+            .prepare(&mut panel, &queue, &list, TARGET, SURFACE)
+            .unwrap(),
+    );
+    assert!(
+        matches!(renderer.prepare(&mut viewport, &queue, &view, TARGET, SURFACE), Err(RenderError::MissingTexture(missing)) if missing == id)
+    );
+    assert_eq!(pixels(&renderer, &panel), initial);
+}
+
+#[test]
+fn world_panel_reuses_geometry_when_its_model_matrix_moves() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut panel = renderer.create_pass_state();
+    let list = static_panel(GREEN);
+    let surface = |matrix: glam::Mat4| UiSurface::WorldSpace3D {
+        width: SIDE as f32,
+        height: SIDE as f32,
+        pixels_per_unit: SIDE as f32 / 2.0,
+        model_matrix: matrix.to_cols_array_2d(),
+    };
+    let first = renderer
+        .prepare(
+            &mut panel,
+            &queue,
+            &list,
+            WORLD_TARGET,
+            surface(glam::Mat4::IDENTITY),
+        )
+        .unwrap();
+    assert_eq!(first.quad_instances, 1_000);
+    assert!(first.instance_upload_bytes > 0);
+    let pixels = |renderer: &WgpuUiRenderer, state: &UiPassState| {
+        render_pixels(
+            &device,
+            &queue,
+            renderer,
+            state,
+            [IDENTITY],
+            (WORLD_TARGET, None),
+        )
+    };
+    let initial = pixels(&renderer, &panel);
+    assert_eq!(at(&initial, 8, 8), [0, 255, 0, 255]);
+    assert_eq!(at(&initial, 100, 100), [0; 4]);
+    let transform = glam::Mat4::from_translation(glam::vec3(0.1, -0.1, 0.0))
+        * glam::Mat4::from_rotation_z(std::f32::consts::PI);
+    assert_no_upload(
+        renderer
+            .prepare(&mut panel, &queue, &list, WORLD_TARGET, surface(transform))
+            .unwrap(),
+    );
+    let moved = pixels(&renderer, &panel);
+    assert_eq!(at(&moved, 8, 8), [0; 4]);
+    assert_eq!(at(&moved, 100, 100), [0, 255, 0, 255]);
+}
+
+#[test]
+fn uniform_only_settings_reuse_geometry_and_change_rendered_pixels() {
     let (device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device);
     let mut state = renderer.create_pass_state();
     let target = PassTargetKey::new(wgpu::TextureFormat::Rgba16Float, None, 1);
-    let mut list = DrawList::new();
-    list.push(quad(Rect::new(4.0, 4.0, 16.0, 16.0), RED));
-    let prepare_bytes = |renderer: &mut WgpuUiRenderer, state: &mut UiPassState, surface| {
+    let mut list = static_panel(Color::from_linear(0.25, 0.25, 0.25, 1.0));
+    let font = ttf_noto_sans::REGULAR;
+    list.push_glyph_run(&[positioned_glyph(font, 'S', 22, 90.0, 42.0)], Color::WHITE);
+    let prepare = |renderer: &mut WgpuUiRenderer, state: &mut UiPassState, surface| {
         renderer
-            .prepare(state, &queue, &list, target, surface)
+            .prepare_with_fonts(state, &queue, &list, target, surface, |_| {
+                Some(regular_font(font))
+            })
             .unwrap()
-            .instance_upload_bytes
     };
-
-    let first = prepare_bytes(&mut renderer, &mut state, SURFACE);
-    assert!(first > 0);
-    assert_eq!(prepare_bytes(&mut renderer, &mut state, SURFACE), 0);
+    let capture = |renderer: &WgpuUiRenderer, state: &UiPassState| -> Vec<[u16; 4]> {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let recorded = record_pixels(&device, &mut encoder, target, None, |pass| {
+            renderer.render(state, pass, projection());
+        });
+        read_pixels(&device, queue.submit([encoder.finish()]), &recorded)
+    };
+    let first = prepare(&mut renderer, &mut state, SURFACE);
+    assert_eq!((first.quad_instances, first.glyph_instances), (1_000, 1));
+    assert!(first.instance_upload_bytes > 0 && first.atlas_upload_bytes > 0);
+    let original = capture(&renderer, &state);
     renderer.set_gamma(GammaParams {
         gamma: 1.8,
         contrast: 0.1,
     });
-    assert_eq!(prepare_bytes(&mut renderer, &mut state, SURFACE), first);
-    state.set_target_encoding(ColorTransfer::Srgb);
-    assert_eq!(prepare_bytes(&mut renderer, &mut state, SURFACE), first);
+    let gamma = capture(&renderer, &state);
+    assert!(
+        gamma
+            .iter()
+            .zip(&original)
+            .any(|(after, before)| after[3] > before[3])
+    );
+    assert_no_upload(prepare(&mut renderer, &mut state, SURFACE));
+    renderer.set_gamma(GammaParams {
+        gamma: f32::NAN,
+        contrast: 0.0,
+    });
+    assert_no_upload(prepare(&mut renderer, &mut state, SURFACE));
+    assert_eq!(capture(&renderer, &state), gamma);
     state.set_hdr_white_scale(2.0);
-    assert_eq!(prepare_bytes(&mut renderer, &mut state, SURFACE), first);
+    assert_no_upload(prepare(&mut renderer, &mut state, SURFACE));
+    let brighter = capture(&renderer, &state);
+    assert_eq!(brighter[0], [0x3800, 0x3800, 0x3800, 0x3c00]);
+    assert_eq!(original[0], [0x3400, 0x3400, 0x3400, 0x3c00]);
+    state.set_target_encoding(ColorTransfer::Srgb);
+    assert_no_upload(prepare(&mut renderer, &mut state, SURFACE));
+    assert!(capture(&renderer, &state)[0][0] > brighter[0][0]);
     let resized = UiSurface::Offscreen {
         width: 96.0,
         height: 96.0,
         scale_factor: 1.0,
     };
-    assert_eq!(prepare_bytes(&mut renderer, &mut state, resized), first);
-    assert_eq!(prepare_bytes(&mut renderer, &mut state, resized), 0);
+    assert_eq!(
+        prepare(&mut renderer, &mut state, resized).instance_upload_bytes,
+        first.instance_upload_bytes
+    );
+    assert_no_upload(prepare(&mut renderer, &mut state, resized));
 }
 
 #[test]
@@ -847,6 +1032,54 @@ fn shared_atlas_isolates_font_namespaces_and_revisions() {
 }
 
 #[test]
+fn manual_font_scope_revision_rebuilds_the_same_local_font_and_glyph() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let ahem = font_test_data::AHEM;
+    let noto = ttf_noto_sans::REGULAR;
+    let glyph = positioned_glyph(ahem, '!', 40, 8.0, 64.0);
+    assert_eq!(glyph, positioned_glyph(noto, '!', 40, 8.0, 64.0));
+    assert_eq!(glyph.key.font_id, 0);
+    let namespace = next_font_namespace();
+    let mut list = DrawList::new();
+    list.set_font_scope(namespace, 1);
+    assert_ne!(namespace, TextLayoutCache::new().font_namespace());
+    list.push_glyph_run(&[glyph], Color::WHITE);
+    let capture =
+        |renderer: &mut WgpuUiRenderer, state: &mut UiPassState, list: &DrawList, font: &[u8]| {
+            let stats = renderer
+                .prepare_with_fonts(state, &queue, list, TARGET, SURFACE, |_| {
+                    Some(regular_font(font))
+                })
+                .unwrap();
+            assert_eq!(stats.glyph_instances, 1);
+            assert!(stats.atlas_upload_bytes > 0);
+            render_pixels(
+                &device,
+                &queue,
+                renderer,
+                state,
+                [projection()],
+                (TARGET, None),
+            )
+        };
+    let before = capture(&mut renderer, &mut state, &list, ahem);
+    let fingerprint = list.fingerprint();
+    list.set_font_scope(namespace, 2);
+    assert_eq!(list.fingerprint(), fingerprint);
+    let after = capture(&mut renderer, &mut state, &list, noto);
+    assert_eq!(at(&before, 20, 40), [255; 4]);
+    assert_eq!(at(&after, 20, 40), [0; 4]);
+    assert!(after.iter().any(|pixel| pixel[3] > 200));
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap(),
+    );
+}
+
+#[test]
 fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
     let (device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device);
@@ -854,8 +1087,10 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
     let mut b = renderer.create_pass_state();
     let font = font_test_data::AHEM;
     let glyph = positioned_glyph(font, 'A', 300, 8.0, 240.0);
+    let namespace = next_font_namespace();
     let run = |font_id, x, color| {
         let mut list = DrawList::new();
+        list.set_font_scope(namespace, 0);
         let key = GlyphKey {
             font_id,
             ..glyph.key
@@ -865,6 +1100,16 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
     };
     let initial = run(0, 8.0, Color::WHITE);
     let resolve = |_| Some(regular_font(font));
+    let mut panel = renderer.create_pass_state();
+    let panel_list = static_panel(GREEN);
+    let panel_stats = |renderer: &mut WgpuUiRenderer, panel: &mut UiPassState| {
+        renderer
+            .prepare(panel, &queue, &panel_list, TARGET, SURFACE)
+            .unwrap()
+    };
+    let first = panel_stats(&mut renderer, &mut panel);
+    assert_eq!(first.quad_instances, 1_000);
+    assert!(first.instance_upload_bytes > 0);
     renderer
         .prepare_with_fonts(&mut a, &queue, &initial, TARGET, SURFACE, resolve)
         .unwrap();
@@ -905,19 +1150,64 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
     ));
     // Reclaim a whole bucket. The first one also holds the initial surface's pinned tile.
     pinned.drain(1..3);
-    prepare_other(&mut renderer, &mut b, 32).unwrap();
-    let rebuilt = renderer
+    assert!(
+        prepare_other(&mut renderer, &mut b, 32)
+            .unwrap()
+            .atlas_upload_bytes
+            > 0
+    );
+    assert_no_upload(panel_stats(&mut renderer, &mut panel));
+    let reused = renderer
         .prepare(&mut a, &queue, &initial, TARGET, SURFACE)
         .unwrap();
     assert_eq!(
-        (rebuilt.glyph_instances, rebuilt.atlas_upload_bytes),
-        (1, 0)
+        (
+            reused.glyph_instances,
+            reused.instance_upload_bytes,
+            reused.atlas_upload_bytes
+        ),
+        (1, 0, 0)
     );
-    assert!(rebuilt.instance_upload_bytes > 0);
     assert!(matches!(
         renderer.prepare(&mut b, &queue, &run(2, 0.0, RED), TARGET, SURFACE),
         Err(RenderError::MissingFont(2))
     ));
+
+    let space = positioned_glyph(font, ' ', 16, 8.0, 24.0);
+    let mut whitespace = DrawList::new();
+    whitespace.set_font_scope(namespace, 0);
+    whitespace.push_glyph_run(&[space], Color::WHITE);
+    renderer
+        .prepare_with_fonts(&mut b, &queue, &whitespace, TARGET, SURFACE, resolve)
+        .unwrap();
+    let unique: Vec<_> = (257..=513)
+        .map(|size_px_q4| PositionedGlyph {
+            key: GlyphKey {
+                size_px_q4,
+                ..space.key
+            },
+            ..space
+        })
+        .collect();
+    let mut batch = whitespace.clone();
+    batch.clear();
+    batch.push_glyph_run(&unique, Color::WHITE);
+    assert_no_upload(
+        renderer
+            .prepare_with_fonts(&mut b, &queue, &batch, TARGET, SURFACE, resolve)
+            .unwrap(),
+    );
+    assert!(matches!(
+        renderer.prepare(&mut b, &queue, &whitespace, TARGET, SURFACE),
+        Err(RenderError::MissingFont(0))
+    ));
+    assert_no_upload(panel_stats(&mut renderer, &mut panel));
+    assert_no_upload(
+        renderer
+            .prepare(&mut a, &queue, &initial, TARGET, SURFACE)
+            .unwrap(),
+    );
+
     drop(pinned);
     for font_id in 33..65 {
         prepare_other(&mut renderer, &mut b, font_id).unwrap();
@@ -945,6 +1235,17 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
         renderer.prepare(&mut b, &queue, &initial, TARGET, SURFACE),
         Err(RenderError::MissingFont(0))
     ));
+    renderer.clear_glyph_atlas();
+    assert_no_upload(panel_stats(&mut renderer, &mut panel));
+    let panel_pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &panel,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&panel_pixels, 8, 8), [0, 255, 0, 255]);
 }
 
 #[test]
@@ -1263,6 +1564,8 @@ fn empty_glyph_variants_reuse_recent_misses_without_growing_the_atlas() {
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
     let mut batch = DrawList::new();
+    // Both lists resolve local font ID zero to the same immutable database.
+    batch.set_font_scope(list.font_scope().0, 0);
     let spaces: Vec<_> = (257..=1280)
         .map(|size_px_q4| {
             space.key.size_px_q4 = size_px_q4;
@@ -1275,6 +1578,7 @@ fn empty_glyph_variants_reuse_recent_misses_without_growing_the_atlas() {
         .unwrap();
     assert_eq!((stats.glyph_instances, stats.atlas_upload_bytes), (0, 0));
     assert_eq!(renderer.glyph_atlas_page_count(), 0);
+    list.glyphs_mut()[0].key.size_px_q4 = 256;
     assert!(matches!(
         renderer.prepare(&mut state, &queue, &list, TARGET, SURFACE),
         Err(RenderError::MissingFont(0))
@@ -2250,30 +2554,44 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
             }
         ").into()),
     });
-    let material = renderer.register_material(
-        "@test/particles",
-        MaterialDesc {
-            target: TARGET,
-            pipeline: pipeline(
-                &device,
-                &layout,
-                &module,
-                TARGET,
-                wgpu::PrimitiveTopology::TriangleList,
-                wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
+    let register = |renderer: &mut WgpuUiRenderer, target| {
+        renderer.register_material(
+            "@test/particles",
+            MaterialDesc {
+                target,
+                pipeline: pipeline(
+                    &device,
+                    &layout,
+                    &module,
+                    target,
+                    wgpu::PrimitiveTopology::TriangleList,
+                    wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::OVER,
                     },
-                    alpha: wgpu::BlendComponent::OVER,
-                },
-            ),
-            shader_clipped: true,
-            batchable: true,
-            extra_layout: Some(&extra),
-        },
-    );
+                ),
+                shader_clipped: true,
+                batchable: true,
+                extra_layout: Some(&extra),
+            },
+        )
+    };
+    let mut panel = renderer.create_pass_state();
+    let panel_list = static_panel(RED);
+    let panel_stats = |renderer: &mut WgpuUiRenderer, panel: &mut UiPassState| {
+        renderer
+            .prepare(panel, &queue, &panel_list, TARGET, SURFACE)
+            .unwrap()
+    };
+    let first = panel_stats(&mut renderer, &mut panel);
+    assert_eq!(first.quad_instances, 1_000);
+    assert!(first.instance_upload_bytes > 0);
+    let material = register(&mut renderer, TARGET);
+    assert_no_upload(panel_stats(&mut renderer, &mut panel));
     let points: [[f32; 2]; 6] = [
         [0.0, 0.0],
         [24.0, 0.0],
@@ -2282,19 +2600,21 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
         [24.0, 0.0],
         [24.0, 24.0],
     ];
-    let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: None,
-        contents: bytemuck::cast_slice(&points),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &extra,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: vertices.as_entire_binding(),
-        }],
-    });
+    let group = |points: [[f32; 2]; 6]| {
+        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&points),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &extra,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: vertices.as_entire_binding(),
+            }],
+        })
+    };
     let bounds = Rect::new(8.0, 8.0, 24.0, 24.0);
     let mut particles = solid_material(material, bounds, GREEN, 0.5);
     if let DrawCmd::CustomMaterial { vertex_count, .. } = &mut particles {
@@ -2305,7 +2625,7 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
     assert!(
         matches!(renderer.prepare(&mut state, &queue, &list, TARGET, SURFACE), Err(RenderError::MissingMaterialBindGroup(id)) if id == material)
     );
-    assert!(renderer.set_material_bind_group(material, TARGET, group));
+    assert!(renderer.set_material_bind_group(material, TARGET, group(points)));
     let stats = renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
@@ -2334,6 +2654,63 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
     assert_eq!(at(&pixels, 26, 24), [64, 128, 0, 255]);
     assert_eq!(at(&pixels, 26, 29), [64, 0, 0, 255]);
     assert_eq!(at(&pixels, 34, 24), [0; 4]);
+
+    assert_eq!(register(&mut renderer, WORLD_TARGET), material);
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap(),
+    );
+    assert!(renderer.set_material_bind_group(
+        material,
+        TARGET,
+        group(points.map(|[x, y]| [x * 0.5, y]))
+    ));
+    assert_no_upload(panel_stats(&mut renderer, &mut panel));
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap(),
+    );
+    let narrowed = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&narrowed, 26, 24), [64, 0, 0, 255]);
+    assert_eq!(at(&narrowed, 16, 24), [64, 128, 0, 255]);
+    assert_eq!(register(&mut renderer, TARGET), material);
+    assert_no_upload(panel_stats(&mut renderer, &mut panel));
+    assert!(
+        renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap()
+            .instance_upload_bytes
+            > 0
+    );
+    assert!(renderer.unregister_material(material));
+    assert_no_upload(panel_stats(&mut renderer, &mut panel));
+    assert!(
+        matches!(renderer.prepare(&mut state, &queue, &list, TARGET, SURFACE), Err(RenderError::MissingMaterial(id)) if id == material)
+    );
+    assert_eq!(
+        at(
+            &render_pixels(
+                &device,
+                &queue,
+                &renderer,
+                &panel,
+                [projection()],
+                (TARGET, None)
+            ),
+            8,
+            8
+        ),
+        [255, 0, 0, 255]
+    );
 }
 
 #[test]

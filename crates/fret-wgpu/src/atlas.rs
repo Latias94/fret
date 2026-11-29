@@ -239,6 +239,8 @@ impl GlyphAtlas {
         self.entries.clear();
         self.empty.clear();
         self.scaler = ScaleContext::new();
+        self.scaler_scope = (0, 0);
+        self.scaler_epoch = 0;
         self.pages.clear();
     }
 
@@ -398,7 +400,6 @@ impl GlyphAtlas {
             if !rendered || p.width == 0 || p.height == 0 {
                 if self.empty.len() >= MAX_EMPTY_GLYPHS {
                     self.empty.clear();
-                    self.revision += 1;
                 }
                 self.empty.insert(variant);
                 return Ok(None);
@@ -510,7 +511,6 @@ impl GlyphAtlas {
             };
             let (page, id) = (entry.tile.page as usize, entry.allocation);
             self.entries.remove(&variant);
-            self.revision += 1;
             self.pages[page].allocator.deallocate(id);
             if let Some(allocation) = self.pages[page].allocator.allocate(size) {
                 return Ok((page, allocation));

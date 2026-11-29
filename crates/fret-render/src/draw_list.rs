@@ -10,16 +10,24 @@ use crate::types::{
 };
 
 static DRAW_LIST_IDS: AtomicU64 = AtomicU64::new(0);
+static FONT_NAMESPACES: AtomicU64 = AtomicU64::new(1);
 
-fn next_draw_list_id() -> u64 {
-    let mut id = DRAW_LIST_IDS.load(Ordering::Relaxed);
+fn next_id(counter: &AtomicU64) -> u64 {
+    let mut id = counter.load(Ordering::Relaxed);
     loop {
-        let next = id.checked_add(1).expect("DrawList identities exhausted");
-        match DRAW_LIST_IDS.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+        let next = id
+            .checked_add(1)
+            .expect("DrawList identity space exhausted");
+        match counter.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return id,
             Err(current) => id = current,
         }
     }
+}
+
+/// Allocates a process-unique namespace for the local IDs of one font database.
+pub fn next_font_namespace() -> u64 {
+    next_id(&FONT_NAMESPACES)
 }
 
 /// Single command inside a flat [`DrawList`].
@@ -103,7 +111,7 @@ impl Clone for DrawList {
         Self {
             commands: self.commands.clone(),
             glyphs: self.glyphs.clone(),
-            id: next_draw_list_id(),
+            id: next_id(&DRAW_LIST_IDS),
             revision_base: self.revision_base,
             font_namespace: self.font_namespace,
             font_db_rev: self.font_db_rev,
@@ -120,9 +128,9 @@ impl DrawList {
         Self {
             commands: Vec::with_capacity(commands),
             glyphs: Vec::with_capacity(glyphs),
-            id: next_draw_list_id(),
+            id: next_id(&DRAW_LIST_IDS),
             revision_base: 0,
-            font_namespace: 0,
+            font_namespace: next_font_namespace(),
             font_db_rev: 0,
         }
     }
@@ -172,8 +180,9 @@ impl DrawList {
     }
 
     /// Sets the font namespace and database revision used to resolve local font IDs.
-    /// Core extraction sets both automatically. Manually built lists default to `(0, 0)`
-    /// and can use their own namespace when sharing a renderer across font databases.
+    /// A new list gets its own namespace and revision zero. Use [`next_font_namespace`] once
+    /// for a font database shared by several manual lists, and stamp them with the same revision.
+    /// Core extraction sets both values from its text cache.
     pub fn set_font_scope(&mut self, namespace: u64, revision: u64) {
         if self.font_scope() != (namespace, revision) {
             self.bump_revision();
@@ -446,19 +455,22 @@ mod tests {
     #[test]
     fn font_scope_is_retained_and_part_of_the_cache_key() {
         let mut list = DrawList::new();
-        assert_eq!(list.font_scope(), (0, 0));
-        list.set_font_scope(7, 11);
+        assert_eq!(list.font_scope().1, 0);
+        assert_ne!(list.font_scope().0, DrawList::new().font_scope().0);
+        let namespace = next_font_namespace();
+        assert!(namespace > list.font_scope().0);
+        list.set_font_scope(namespace, 11);
         let key = list.cache_key();
-        assert_eq!(key.2, (7, 11));
-        list.set_font_scope(7, 11);
+        assert_eq!(key.2, (namespace, 11));
+        list.set_font_scope(namespace, 11);
         assert_eq!(list.cache_key(), key);
 
         let snapshot = list.clone();
-        list.set_font_scope(7, 12);
-        assert_eq!(list.cache_key().2, (7, 12));
-        assert_eq!(snapshot.font_scope(), (7, 11));
+        list.set_font_scope(namespace, 12);
+        assert_eq!(list.cache_key().2, (namespace, 12));
+        assert_eq!(snapshot.font_scope(), (namespace, 11));
         list.clear();
-        assert_eq!(list.font_scope(), (7, 12));
+        assert_eq!(list.font_scope(), (namespace, 12));
     }
 
     #[test]

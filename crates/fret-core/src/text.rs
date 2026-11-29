@@ -392,7 +392,7 @@ impl Default for TextLayoutCache {
         Self {
             shaper: TextShaper::default(),
             entries: FxHashMap::default(),
-            font_namespace: crate::tree::next_identity(),
+            font_namespace: fret_render::next_font_namespace(),
         }
     }
 }
