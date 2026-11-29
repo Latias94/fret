@@ -1,4 +1,4 @@
-# Plan `W4` (Post-`0.2.0` Roadmap): Performance Benchmarks, Headless `Table`/`Grid` & Official `.fret` Component Registries (`coss ui` + Studio Editor Paradigm)
+# Plan `W4` (Post-`0.2.0` Roadmap): Performance Benchmarks, Headless `Table`/`Grid` & Official `.fret` Component Registries (`fret-ui-app` + `fret-ui-studio`)
 
 - **Status**: `[ROADMAP]` (executes after `0.2.0` ships; external kits & cross-framework benches live **outside** the frozen 6-crate core workspace)
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
@@ -10,7 +10,7 @@
 Do **not** rush engine-specific adapters (`fret-nara`, `fret-bevy`, `fret-spine`) before the core infrastructure is battle-tested and performance-proven. Instead, prioritize three high-leverage foundations right after `0.2.0`:
 1. **Profile-driven performance polish & reproducible cross-framework benchmarks** against Rust UI peers;
 2. **Modern headless data engines (`fret-table` & `fret-grid`)** inspired by TanStack Table / TanStack Virtual;
-3. **Official declarative `.fret` component registries (`fret-ui-coss` & `fret-ui-studio`)** inspired by **`coss ui`** (Base UI + Particles + Copy/Import ownership) and high-density pro-editor systems (Linear / Zed / Figma / Blender / Rerun `re_ui`), built strictly on Fret's ≤ 12 core primitives and 36 Canonical Semantic Tokens.
+3. **Official declarative `.fret` component registries (`fret-ui-app` & `fret-ui-studio`)** inspired by **`coss ui`**'s 3-layer architecture (Base UI + Particles + Copy/Import ownership) and high-density pro-editor systems (Linear / Zed / Figma / Blender / Rerun `re_ui`), built strictly on Fret's ≤ 12 core primitives and 36 Canonical Semantic Tokens.
 
 ---
 
@@ -47,7 +47,7 @@ Measured identically (median/p95 CPU, Rust heap allocations, GPU draw calls, upl
 1. **`fret-table`** (inspired by **TanStack Table** "Brain vs Body" pipeline):
    - Pure headless functional row-model pipeline: `Raw Data -> Filter -> Sort -> Group / Tree Expand -> Pin -> Visible Window`.
    - Column defs (`size`, `min/max`, interactive divider resize via `PointerCapture`, visibility toggle, left/right column pinning), multi-column sorting, row/cell selection (backed by `SelectionModel`), and **dual-axis virtualization** (row `VirtualAxis` + column `VirtualAxis` + keyed `NodePool` over Fret's non-subtractive `SegmentTree`).
-   - Zero visual styling baked into Rust — renders into any `.fret` template (`fret-ui-studio` or `fret-ui-coss`).
+   - Zero visual styling baked into Rust — renders into any `.fret` template (`fret-ui-studio` or `fret-ui-app`).
 2. **`fret-grid`** (2D virtualized asset browser / game inventory grid):
    - Uniform lane grid (`lanes = viewport_w / tile_w`) and arbitrary `R × C` dual-axis grid with `DragSession` item transfer, marquee selection, and sticky category headers.
 3. **Foundational DX Companion Crates** (strictly outside core 6 crates):
@@ -57,7 +57,7 @@ Measured identically (median/p95 CPU, Rust heap allocations, GPU draw calls, upl
 
 ---
 
-## Milestone `P3`: Official Declarative `.fret` Component Registries (`coss ui` + Studio Editor Paradigm)
+## Milestone `P3`: Official Declarative `.fret` Component Registries (`fret-ui-app` + `fret-ui-studio`)
 
 Follow **`coss ui`**'s 3-layer separation cleanly mapped onto Fret:
 
@@ -68,7 +68,7 @@ Follow **`coss ui`**'s 3-layer separation cleanly mapped onto Fret:
 | **Layer 3: Compound Patterns** | Settings blocks, DataTables, Command menus | **Composable Templates** combining `fret-table`/`fret-grid` + `UiReflect` + `LayerStack` + `Keymap` |
 
 ### Two Official Styled Registries (Same 12 Primitives, Same 36 Semantic Tokens)
-1. **`fret-ui-coss`** (Modern Crisp Tool & App UI — inspired by **`coss ui`**):
+1. **`fret-ui-app`** (Modern Crisp Tool & App UI — 3-layer particle design inspired by `coss ui` / Base UI):
    - Refined surface elevation (`surface.base/raised/elevated/overlay`), crisp translucent borders + subtle bottom shadows, tactile `:focus-visible` rings, Light/Dark/High-Contrast themes.
    - Core particle set: `Button`, `Badge`, `Card`, `Field`/`Input`/`NumberField`, `Checkbox`/`Switch`, `Select`/`Combobox`, `Dialog`/`AlertDialog`/`Sheet`, `Popover`/`Tooltip`/`Menu`, `Tabs`/`Accordion`, `Toast`, `CommandPalette`, `DataTable`/`DataGrid` skins.
 2. **`fret-ui-studio`** (High-Density Pro-Editor / DCC / Engine UI — inspired by **Blender / Figma / Linear / Zed / Rerun `re_ui`**):
