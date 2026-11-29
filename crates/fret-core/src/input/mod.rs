@@ -1,13 +1,15 @@
 //! Host-agnostic input events, change provenance, `UiAction` queue, and 3D raycast projection.
 
+mod capture;
 mod drag;
 mod hit;
 mod hover;
 mod keyboard;
 mod pointer;
 
+pub use capture::{CaptureIntercept, CaptureRule};
 pub use drag::DragSession;
-pub use hit::{Ray3, WorldUiHit, WorldUiQuad, ray_plane_to_ui_point};
+pub use hit::{HitFilter, Ray3, WorldUiHit, WorldUiQuad, ray_plane_to_ui_point};
 pub use keyboard::Keymap;
 
 use std::{iter::successors, ops::Range, sync::Arc};
@@ -274,23 +276,30 @@ type DropHit = (NodeId, DropZone);
 pub type DropAllowed<'a> =
     dyn Fn(&UiTree, Option<NodeId>, NodeId, &DragPayload, DropZone) -> bool + 'a;
 
+#[derive(Clone, Copy)]
+struct InputFilters<'a> {
+    drop: &'a DropAllowed<'a>,
+    hit: Option<&'a HitFilter<'a>>,
+}
+
 records! {
     #[derive(Default)]
     struct NodeInput {
         context: Option<ContextTag>, cues: SmallVec<[(CueTrigger, CueSpec); 2]>, cursor: Option<CursorIcon>,
         actions: SmallVec<[(SmolStr, ActionId); 2]>, bindings: SmallVec<[(SmolStr, WriteBinding); 1]>,
+        capture: SmallVec<[CaptureRule; 1]>,
         owns_activation: bool, action_string_limit: Option<usize>,
     }
     #[derive(Clone, Copy)]
     struct Press { point: [f32; 2], owner: NodeId }
     #[derive(Clone, Copy)]
-    struct Capture { spec: PointerCapture, press: Option<Press> }
+    struct Capture { spec: PointerCapture, press: Option<Press>, touch_scroll: bool }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ButtonState { Held, Suppressed, AwaitRelease, }
     #[derive(Clone, Copy)]
     struct PointerInput { id: PointerId, point: [f32; 2], phase: PointerPhase }
     #[derive(Clone, Copy)]
-    struct PointerPosition { root: NodeId, id: PointerId, point: [f32; 2] }
+    struct PointerPosition { root: NodeId, id: PointerId, point: [f32; 2], filtered: bool }
     #[derive(Default)]
     pub(crate) struct InputState {
         captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(PointerId, InputPath); 4]>, hover_path: InputPath,
@@ -521,6 +530,39 @@ impl UiTree {
         event: InputEvent,
         drop_allowed: &DropAllowed<'_>,
     ) -> InputResponse {
+        self.dispatch(
+            root,
+            event,
+            InputFilters {
+                drop: drop_allowed,
+                hit: None,
+            },
+        )
+    }
+
+    /// Refines pointer hit-testing with a caller predicate for this dispatch.
+    pub fn dispatch_input_with_hit_filter(
+        &mut self,
+        root: NodeId,
+        event: InputEvent,
+        hit: Option<&HitFilter<'_>>,
+    ) -> InputResponse {
+        self.dispatch(
+            root,
+            event,
+            InputFilters {
+                drop: &|_, _, _, _, _| true,
+                hit,
+            },
+        )
+    }
+
+    fn dispatch(
+        &mut self,
+        root: NodeId,
+        event: InputEvent,
+        filters: InputFilters<'_>,
+    ) -> InputResponse {
         self.track_observation(|stats| stats.input_events += 1);
         self.input.root = self.kind(root).is_some().then_some(root);
         self.input.activation = None;
@@ -531,7 +573,7 @@ impl UiTree {
         path.clear();
         let pointer = event.pointer();
         let mut response = if let Some(pointer) = pointer {
-            self.pointer(root, pointer, &mut path, drop_allowed)
+            self.pointer(root, pointer, &mut path, filters)
         } else if let InputEvent::PointerCancel { id } = event {
             self.forget_pointer(id);
             let response = self.cancel_pointer(id, false);
@@ -547,7 +589,11 @@ impl UiTree {
             self.dispatch_keys(root, event, &mut path)
         };
         self.input.ancestor_path = path;
-        self.reconcile_active_pointer_hover();
+        if let Some(filter) = filters.hit {
+            self.reconcile_pointer_hover_with_hit_filter(root, Some(filter));
+        } else {
+            self.reconcile_active_pointer_hover();
+        }
         self.refresh_mouse_cursor(root);
         if pointer.is_some_and(|pointer| pointer.id == PointerId::Mouse) {
             response.cursor = self.cursor_icon();

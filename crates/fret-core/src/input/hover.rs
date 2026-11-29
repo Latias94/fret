@@ -1,4 +1,4 @@
-use super::{CueTrigger, CursorIcon, InputPath, PointerId, PointerPosition, take_by};
+use super::{CueTrigger, CursorIcon, HitFilter, InputPath, PointerId, PointerPosition, take_by};
 use crate::{NodeId, PseudoState, UiTree, behaviors::Interaction};
 
 impl UiTree {
@@ -29,13 +29,32 @@ impl UiTree {
 
     /// Re-hit-tests stationary pointers without dispatching movement or press events.
     pub fn reconcile_pointer_hover(&mut self, root: NodeId) {
+        self.reconcile_pointer_hover_with_hit_filter(root, None);
+    }
+
+    /// Reconciles custom-shaped targets using the caller's current predicate.
+    pub fn reconcile_pointer_hover_with_hit_filter(
+        &mut self,
+        root: NodeId,
+        filter: Option<&HitFilter<'_>>,
+    ) {
         self.input.hover_dirty = false;
         self.cancel_occluded_input();
         let positions = self.input.pointer_positions.clone();
         self.refresh_affines();
         for position in positions.into_iter().filter(|p| p.root == root) {
             let PointerPosition { id, point, .. } = position;
-            let hit = self.layer_hit::<false>(root, point).0;
+            if position.filtered && filter.is_none() {
+                let old = self
+                    .input
+                    .hovers
+                    .iter()
+                    .find(|(pointer, _)| *pointer == id)
+                    .and_then(|(_, path)| path.first().copied());
+                self.hover_at(root, id, point, old);
+                continue;
+            }
+            let hit = self.layer_hit::<false>(root, point, filter).0;
             if let Some(capture) = self.pointer_capture(id)
                 && self
                     .input
@@ -58,11 +77,22 @@ impl UiTree {
         self.refresh_mouse_cursor(root);
     }
 
-    pub(super) fn remember_pointer(&mut self, root: NodeId, id: PointerId, point: [f32; 2]) {
+    pub(super) fn remember_pointer(
+        &mut self,
+        root: NodeId,
+        id: PointerId,
+        point: [f32; 2],
+        filtered: bool,
+    ) {
         if matches!(id, PointerId::Touch(_)) || !point.into_iter().all(f32::is_finite) {
             return;
         }
-        let value = PointerPosition { root, id, point };
+        let value = PointerPosition {
+            root,
+            id,
+            point,
+            filtered,
+        };
         if let Some(previous) = self.input.pointer_positions.iter_mut().find(|p| p.id == id) {
             *previous = value;
         } else {

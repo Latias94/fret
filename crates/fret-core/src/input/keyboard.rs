@@ -1,6 +1,6 @@
 use super::{
-    ActionId, ActiveInputDevice, ChangeSource, CommitPolicy, ContextTag, InputEvent, InputPath,
-    InputResponse, KeyBinding, KeyCode, KeyStroke, NavDirection,
+    ActionId, ActiveInputDevice, CaptureIntercept, ChangeSource, CommitPolicy, ContextTag,
+    InputEvent, InputPath, InputResponse, KeyBinding, KeyCode, KeyStroke, NavDirection,
 };
 use crate::{
     NodeId, UiTree,
@@ -104,6 +104,12 @@ impl UiTree {
         let editor = target.and_then(|id| self.selection_edit(id));
         let composing = editor.is_some_and(|edit| edit.composing());
         let editing = target.filter(|_| editor.is_some());
+        if !composing
+            && matches!(event, KeyDown { .. } | KeyUp { .. })
+            && let Some(intercepted) = self.capture_route(path, CaptureIntercept::KEY, source)
+        {
+            return InputResponse::routed(Some(intercepted), true);
+        }
         let cancel = matches!(event, Cancel { .. })
             || matches!(&event,
             KeyDown { stroke, repeat: false } if stroke.key == Escape && !stroke.modifiers.shortcut());

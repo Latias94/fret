@@ -31,11 +31,14 @@ In-game HUDs, 3D diegetic panels, and multi-viewport GPU editors (`nara` + `dock
   - **Fail-closed occlusion**: When a modal/popover/menu is open, clicks outside its subtree return `consumed = true` (`Blocked` for `dockspace` `PointerClearance` and engine 3D gizmos).
   - **Interactive `Viewport` handoff**: Hitting `NodeKind::Viewport { interactive: true, uv, .. }` focuses the pane and returns content-local `(x, y)` (excluding letterbox margins) so the host engine routes orbit/picking cleanly.
 
-### 2. Three-Phase Zero-Closure Dispatch & `PointerCapture`
+### 2. Zero-Closure Dispatch & `PointerCapture`
 Using a reusable `ancestor_path: SmallVec<[NodeId; 16]>` (zero closures, zero heap allocs):
 1. **Framework Intercept**: `LayerStack` modal shield/light-dismiss → active `DragSession` → active `PointerCapture` (bypasses hit-test!) → `Keymap` / `FocusScope` (for keyboard/gamepad).
-2. **Target Phase**: Diff old/new hover chains to toggle `PseudoState::HOVERED` (`DirtyFlags::PAINT` only), then run built-in primitive interaction.
-3. **Bubble Phase**: Walk `parent` upward for focus acquisition (`PointerDown`), scroll (`Wheel`), actions, and `RovingFocus`/`FocusScope` behaviors until consumed or hitting a `LayerStack` boundary.
+2. **Capture phase.** `CaptureRule` walks the route from root to target and can emit actions or stop pointer, wheel, and key events. A touch scroll container can claim a pending press when travel exceeds touch slop and the scroller can move in that direction.
+3. **Target phase.** Run built-in primitive interaction. Hover reconciliation tracks the visual route independently.
+4. **Bubble phase.** Walk toward the root for focus acquisition, scroll, and actions until handled, stopped by `stop-propagation`, or reaching a layer boundary.
+
+Hit-testing respects each corner radius. `hit_test_with` and `dispatch_input_with_hit_filter` borrow a caller predicate that receives node-local coordinates. Hosts supplying custom shapes can refresh them with `reconcile_pointer_hover_with_hit_filter` after geometry changes.
 
 `UiTree::can_interact_in(root, id, intent)` is the shared eligibility check for dispatched input,
 capture, clipboard, IME, and semantic actions. It checks routed reachability, hidden and disabled

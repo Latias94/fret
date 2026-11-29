@@ -3,7 +3,7 @@ use std::sync::{Arc, Weak};
 use fret_render::{Color, Rect};
 
 use super::{
-    ButtonState, Capture, CursorIcon, DragPayload, DropAllowed, DropHit, DropTarget, DropZone,
+    ButtonState, Capture, CursorIcon, DragPayload, DropHit, DropTarget, DropZone, InputFilters,
     InputResponse, PointerButton, PointerId, PointerInput, PointerPhase, UiAction, take_by,
 };
 use crate::{
@@ -183,9 +183,9 @@ impl UiTree {
         point: [f32; 2],
         source: Option<NodeId>,
         payload: &DragPayload,
-        allowed: &DropAllowed<'_>,
+        filters: InputFilters<'_>,
     ) -> Option<DropHit> {
-        let hit = self.layer_hit::<false>(root, point).0?;
+        let hit = self.layer_hit::<false>(root, point, filters.hit).0?;
         if !self.can_interact_in(root, hit, Interaction::Pointer) {
             return None;
         }
@@ -207,7 +207,7 @@ impl UiTree {
             (rect.width > 0.0
                 && rect.height > 0.0
                 && rect.contains(x, y)
-                && allowed(self, source, id, payload, zone))
+                && (filters.drop)(self, source, id, payload, zone))
             .then_some((id, zone))
         })
     }
@@ -215,7 +215,7 @@ impl UiTree {
         &mut self,
         root: NodeId,
         event: PointerInput,
-        allowed: &DropAllowed<'_>,
+        filters: InputFilters<'_>,
     ) -> Option<InputResponse> {
         use PointerPhase::{Move, Up};
         let PointerInput { id, point, phase } = event;
@@ -223,7 +223,7 @@ impl UiTree {
         let over = match phase {
             Move(_) | Up(PointerButton::Primary) => {
                 let source = self.local_drag_source(drag);
-                let hit = self.drop_at(root, point, source, &drag.payload, allowed);
+                let hit = self.drop_at(root, point, source, &drag.payload, filters);
                 if matches!(phase, Up(_)) {
                     let payload = self.end_drag(false)?.payload;
                     if let Some((target, zone)) = hit {

@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use super::{
-    ButtonState, Capture, CueTrigger, DropAllowed, GestureSlop, InputPath, InputResponse,
-    PointerButton, PointerCapture, PointerId, PointerInput, PointerPhase, Press, take_by,
+    ButtonState, Capture, CaptureIntercept, CueTrigger, GestureSlop, InputFilters, InputPath,
+    InputResponse, PointerButton, PointerCapture, PointerId, PointerInput, PointerPhase, Press,
+    take_by,
 };
 use crate::{
     NodeId, PseudoState, UiTree,
@@ -63,7 +64,11 @@ impl UiTree {
     ) -> Option<Capture> {
         let captures = &mut self.input.captures;
         let old = take_by(captures, |c| c.spec.id == id);
-        captures.extend(spec.map(|spec| Capture { spec, press }));
+        captures.extend(spec.map(|spec| Capture {
+            spec,
+            press,
+            touch_scroll: false,
+        }));
         if spec.is_some_and(|c| c.pointer_lock) {
             self.input.pointer_lock = Some(true);
         } else if old.is_some_and(|c| c.spec.pointer_lock)
@@ -75,7 +80,14 @@ impl UiTree {
             self.set_press_state(old, false);
         }
         if let Some(spec) = spec {
-            self.set_press_state(Capture { spec, press }, true);
+            self.set_press_state(
+                Capture {
+                    spec,
+                    press,
+                    touch_scroll: false,
+                },
+                true,
+            );
         }
         old
     }
@@ -227,11 +239,11 @@ impl UiTree {
         root: NodeId,
         event: PointerInput,
         path: &mut InputPath,
-        drop_allowed: &DropAllowed<'_>,
+        filters: InputFilters<'_>,
     ) -> InputResponse {
         use PointerPhase::*;
         let PointerInput { id, point, phase } = event;
-        self.remember_pointer(root, id, point);
+        self.remember_pointer(root, id, point, filters.hit.is_some());
         if self
             .pointer_drag(id)
             .is_some_and(|drag| drag.lifetime.strong_count() == 0)
@@ -270,18 +282,13 @@ impl UiTree {
             }
             return InputResponse::routed(None, true);
         }
-        if matches!(phase, Move(_))
-            && self.input.drag.is_none()
-            && !self.input.drag_sources.is_empty()
-            && let Some(capture) = stored
+        if self.pointer_drag(id).is_some()
+            && let Some(response) = self.route_drag(root, event, filters)
         {
-            self.begin_drag(root, point, capture);
-        }
-        if let Some(response) = self.route_drag(root, event, drop_allowed) {
             return response;
         }
         let source = id.source();
-        let (hit, shield) = self.layer_hit::<false>(root, point);
+        let (hit, shield) = self.layer_hit::<false>(root, point, filters.hit);
         let target = capture.map(|c| c.target).or(hit);
         let mut response = InputResponse::routed(target, shield);
         if passthrough {
@@ -313,7 +320,6 @@ impl UiTree {
             return response;
         };
         self.route(root, target, path);
-        self.stop_pointer_bubble(path);
         if let Some(disabled) = self.disabled_in(path) {
             if matches!(phase, Down(PointerButton::Primary)) {
                 self.emit_cue(disabled, CueTrigger::Disabled, source, point);
@@ -324,6 +330,33 @@ impl UiTree {
         if !self.can_interact_in(root, target, Interaction::Pointer) {
             return InputResponse::routed(None, shield);
         }
+        if !stored.is_some_and(|capture| capture.press.is_none()) {
+            let event = if matches!(phase, Wheel(_)) {
+                CaptureIntercept::WHEEL
+            } else {
+                CaptureIntercept::POINTER
+            };
+            if let Some(intercepted) = self.capture_route(path, event, source) {
+                if let Down(button) = phase {
+                    self.suppress(id, button);
+                }
+                return InputResponse::routed(Some(intercepted), true);
+            }
+        }
+        if let Some(capture) = stored {
+            if let Some(response) = self.route_touch_scroll(root, event, capture) {
+                return response;
+            }
+            if matches!(phase, Move(_))
+                && self.input.drag.is_none()
+                && !self.input.drag_sources.is_empty()
+                && self.begin_drag(root, point, capture).is_some()
+                && let Some(response) = self.route_drag(root, event, filters)
+            {
+                return response;
+            }
+        }
+        self.stop_pointer_bubble(path);
         if viewport && let Some(inverse) = self.node_inverse(target) {
             let [x, y] = inverse.point(point);
             let rect = self.viewport_content_rect(target);

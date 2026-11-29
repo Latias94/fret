@@ -6,6 +6,9 @@ use crate::{
     tree::{Affine2, accessors, records},
 };
 
+/// Refines a node's shape in coordinates relative to its untransformed top-left corner.
+pub type HitFilter<'a> = dyn Fn(NodeId, [f32; 2]) -> bool + 'a;
+
 records! {
     #[derive(Clone, PartialEq, Copy)]
     /// 3D picking ray in world space.
@@ -77,16 +80,19 @@ accessors! {
 impl UiTree {
     accessors! {
         /// Hit-tests the tree and its layers in reverse paint order.
-        pub fn hit_test(&self, root: NodeId, x: f32, y: f32) -> Option<NodeId> = self.layer_hit::<false>(root, [x, y]).0;
+        pub fn hit_test(&self, root: NodeId, x: f32, y: f32) -> Option<NodeId> = self.hit_test_with(root, [x, y], None);
+        pub fn hit_test_with(&self, root: NodeId, point: [f32; 2], filter: Option<&HitFilter<'_>>) -> Option<NodeId> =
+            self.layer_hit::<false>(root, point, filter).0;
         /// Picks the frontmost visible node, including visual-only nodes.
-        pub fn inspect_hit_test(&self, root: NodeId, point: [f32; 2]) -> Option<NodeId> = self.layer_hit::<true>(root, point).0;
+        pub fn inspect_hit_test(&self, root: NodeId, point: [f32; 2]) -> Option<NodeId> = self.layer_hit::<true>(root, point, None).0;
     }
     pub(super) fn layer_hit<const INSPECT: bool>(
         &self,
         root: NodeId,
         point: [f32; 2],
+        filter: Option<&HitFilter<'_>>,
     ) -> (Option<NodeId>, bool) {
-        let hit = |id| self.hit_branch::<INSPECT>(id, point, self.node_inverse(id)?);
+        let hit = |id| self.hit_branch::<INSPECT>(id, point, self.node_inverse(id)?, filter);
         for layer in self.layers().paint_order_in(root).rev() {
             if INSPECT
                 && self
@@ -108,17 +114,16 @@ impl UiTree {
         root: NodeId,
         point: [f32; 2],
         inverse: Affine2,
+        filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
         let style = self.styles.get(root)?;
+        let flags = self
+            .authored_semantics(root)
+            .map_or(SemanticsFlags::empty(), |node| node.flags);
         if style.display == Display::None
-            || self
-                .authored_semantics(root)
-                .is_some_and(|node| node.flags.contains(SemanticsFlags::HIDDEN))
+            || flags.contains(SemanticsFlags::HIDDEN)
             || if INSPECT {
-                self.authored_semantics(root).is_some_and(|node| {
-                    node.flags
-                        .intersects(SemanticsFlags::DEBUG_OVERLAY | SemanticsFlags::HIDDEN)
-                })
+                flags.contains(SemanticsFlags::DEBUG_OVERLAY)
             } else {
                 style.pointer_events == PointerEvents::None
             }
@@ -139,13 +144,37 @@ impl UiTree {
             let z = self.styles[child].z_index;
             if best.is_none_or(|(top, _)| z > top)
                 && let Some(inv) = self.world_inverse(child, child_inverse)
-                && let Some(hit) = self.hit_branch::<INSPECT>(child, point, inv)
+                && let Some(hit) = self.hit_branch::<INSPECT>(child, point, inv, filter)
             {
                 best = Some((z, hit));
             }
         }
         best.map(|(_, hit)| hit).or_else(|| {
-            (inside && (INSPECT || style.pointer_events == PointerEvents::Auto)).then_some(root)
+            let local = [x - bounds.x, y - bounds.y];
+            (inside
+                && (INSPECT
+                    || style.pointer_events == PointerEvents::Auto
+                        && rounded_hit(style.corners, [bounds.width, bounds.height], local)
+                        && filter.is_none_or(|filter| filter(root, local))))
+            .then_some(root)
         })
     }
+}
+
+fn rounded_hit(corners: fret_render::Corners, [width, height]: [f32; 2], [x, y]: [f32; 2]) -> bool {
+    let (half_width, half_height) = (width * 0.5, height * 0.5);
+    let (x, y) = (x - half_width, y - half_height);
+    let radius = match (x >= 0.0, y >= 0.0) {
+        (false, false) => corners.top_left,
+        (true, false) => corners.top_right,
+        (true, true) => corners.bottom_right,
+        (false, true) => corners.bottom_left,
+    }
+    .clamp(0.0, half_width.min(half_height));
+    if radius <= 0.0 || !radius.is_finite() {
+        return true;
+    }
+    let dx = (x.abs() - half_width + radius).max(0.0) / radius;
+    let dy = (y.abs() - half_height + radius).max(0.0) / radius;
+    dx * dx + dy * dy <= 1.0
 }
