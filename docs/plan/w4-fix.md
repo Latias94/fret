@@ -1,6 +1,6 @@
 # Plan `W4-Fix`: Review Fixes + Final Pre-`v0.2.0` Fearless Refactors
 
-- **Status**: `[NEXT]` (final polish & API-freeze pass before tagging `v0.2.0` and publishing benchmarks/crates)
+- **Status**: `[DONE]`
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md)
 
 ---
@@ -86,3 +86,21 @@ Run and verify ALL pass cleanly with zero warnings:
    output path with `--replay RESULTS.json` and compare each report byte for byte. Fresh wall-clock
    and RSS measurements vary across runs.
 10. Mark `W4-Fix` `[DONE]` in `docs/development-plan.md`.
+
+### Verification record
+
+The ten gates completed on Apple M4 with Metal and Rust 1.100.0. Workspace and kit builds,
+Clippy, and Rustdoc produced zero diagnostics. The three LOC targets finished at 5,749 for
+`fret-core`, 4,559 for `fret-data`, and 3,171 for `fret-host`. The boundary check counted four
+built-in WGSL files and ten ADRs.
+
+The publish dry run used a fresh target directory and verified all six crates. Each `.crate`
+contained byte-identical copies of `LICENSE-MIT`, `LICENSE-APACHE`, and `README.md`. Cargo
+reported the expected dry-run upload cancellations. Linux host cross-compilation passed.
+
+The kits compared eight sRGB goldens, including four regenerated App fixtures with zero `.notdef`
+glyphs. The four-framework benchmark used 128 samples and 16 warmup frames. Fret B3 reported
+0.0575 ms median and 0.0650 ms p95 with zero Rust allocations. Replay reproduced the saved JSON
+and Markdown byte for byte. Slint used the runtime interpreter for B1–B7. GPUI 0.2.2's transitive
+`block` and `proc-macro-error2` dependencies produced Cargo future-incompatibility notices.
+[Benchmark results](../../benches/fret-bench/RESULTS.md)
