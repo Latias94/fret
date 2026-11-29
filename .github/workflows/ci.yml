@@ -88,6 +88,11 @@ jobs:
         run: |
           cargo test --manifest-path kits/Cargo.toml -p fret-table -p fret-grid -p fret-derive -p fret-bindgen -p fret-fluent
           cargo test --manifest-path kits/Cargo.toml --no-default-features -p fret-test
+          cargo test --manifest-path kits/Cargo.toml --no-default-features --features golden -p fret-test --no-run
+
+      - name: Run the widget-free CurveEditor GPU test
+        if: runner.os == 'macOS'
+        run: cargo test --manifest-path kits/Cargo.toml --no-default-features --features golden -p fret-test --test external_widget curve_shader_renders
 
   package:
     name: Package & License Archive Check

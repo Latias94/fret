@@ -74,3 +74,28 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
     press(&mut ui, "v", Modifiers::default());
     assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "hi你v");
 }
+
+#[test]
+fn action_drain_releases_pointer_lock_without_a_native_input_event() {
+    use super::{HostApp, SurfaceId, drain_actions};
+    use fret_core::{PointerButton, PointerId, input::PointerCapture};
+    struct App;
+    impl HostApp for App {}
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    assert!(tree.capture_pointer(PointerCapture {
+        id: PointerId::Mouse,
+        target: root,
+        button: PointerButton::Primary,
+        pointer_lock: true,
+        cancel_on_escape: true,
+    }));
+    assert_eq!(tree.take_pointer_lock_request(), Some(true));
+    tree.reset_interactive_state(root);
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let mut response = Default::default();
+    drain_actions(&mut App, SurfaceId(1), &mut ui, None, &mut response);
+    assert_eq!(response.pointer_lock, Some(false));
+    assert!(ui.tree.take_pointer_lock_request().is_none());
+}

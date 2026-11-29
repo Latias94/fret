@@ -375,6 +375,7 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
     tree.open_layer(Layer {
         root: menu,
         kind: LayerKind::Menu,
+        anchor: None,
         light_dismiss: true,
         block_shortcuts: false,
         hide_on_close: false,
@@ -387,6 +388,7 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
     tree.open_layer(Layer {
         root: popover,
         kind: LayerKind::Popover,
+        anchor: None,
         light_dismiss: true,
         block_shortcuts: false,
         hide_on_close: false,
@@ -410,6 +412,7 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
     tree.open_layer(Layer {
         root: modal,
         kind: LayerKind::Modal,
+        anchor: None,
         light_dismiss: false,
         block_shortcuts: true,
         hide_on_close: false,

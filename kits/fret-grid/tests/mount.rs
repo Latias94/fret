@@ -265,3 +265,53 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     runtime.unmount(&mut tree, &delta, |_, _| {});
     assert!(runtime.get(id).is_none());
 }
+
+#[test]
+fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let source = SOURCE.replace("id=assets tile-width=\"{tile}\"", "tile-width=30");
+    let document = || parse_blueprint(&source).unwrap();
+    let mut mount = mount_blueprint_with_tags(
+        &mut tree,
+        &mut store,
+        document(),
+        "AssetGrid",
+        None,
+        &[DATA_GRID_TAG],
+    )
+    .unwrap();
+    let id = tree.children(mount.root())[0];
+    let mut grids = GridMounts::default();
+    let delta = mount.take_delta();
+    assert!(
+        grids
+            .apply_delta(&mut tree, &mount, &delta, |_, _| {})
+            .is_empty()
+    );
+    let grid = grids.get_mut(id).unwrap();
+    grid.set_viewport([90.0, 60.0]).unwrap();
+    grid.set_sections(vec![GridSection {
+        items: vec![GridItem {
+            key: 1,
+            value: UiValue::I64(1),
+        }],
+        ..Default::default()
+    }])
+    .unwrap();
+    grid.sync_nodes(&mut tree, id, &[], |_, _| {}).unwrap();
+    let slot = grid.node(GridSlot::Item(1)).unwrap();
+    tree.style_mut(slot).unwrap().focusable = true;
+    tree.set_focus(Some(slot));
+    assert_eq!(tree.focused(), Some(slot));
+    patch_blueprint(&mut tree, &mut store, &mut mount, document()).unwrap();
+    let delta = mount.take_delta();
+    assert_eq!(delta.sessions_reset, [id]);
+    assert!(
+        grids
+            .apply_delta(&mut tree, &mount, &delta, |_, _| {})
+            .is_empty()
+    );
+    assert_eq!(grids.get(id).unwrap().node(GridSlot::Item(1)), Some(slot));
+    assert_ne!(tree.focused(), Some(slot));
+}

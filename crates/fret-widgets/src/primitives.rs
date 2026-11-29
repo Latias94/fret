@@ -701,16 +701,22 @@ impl Widgets {
         let source = ChangeSource::Programmatic;
         match action {
             SemanticAction::ACTIVATE => {
-                tree.activate_semantic(id) && {
-                    self.activate(tree, root, id, source);
-                    true
-                }
+                let triggered = tree.activate_semantic(id);
+                self.activate(tree, root, id, source) || triggered
             }
-            SemanticAction::EXPAND => self.toggle_row(tree, id, Some(true)),
-            SemanticAction::COLLAPSE => self.toggle_row(tree, id, Some(false)),
+            SemanticAction::EXPAND | SemanticAction::COLLAPSE => {
+                let expand = action == SemanticAction::EXPAND;
+                tree.trigger(id, if expand { "expand" } else { "collapse" }, source)
+                    || self.toggle_row(tree, id, Some(expand))
+            }
             SemanticAction::INCREMENT | SemanticAction::DECREMENT | SemanticAction::SET_VALUE => {
-                let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
+                if matches!(self.number, Some((node, NumberMode::Scrub { .. })) if node == id) {
                     return false;
+                }
+                let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
+                    return numeric.is_some_and(|value| {
+                        tree.edit_semantic_value(id, action, UiValue::F64(value))
+                    });
                 };
                 let next = match action {
                     SemanticAction::INCREMENT => number.scrub_value(&number.value, 1.0),
@@ -1436,6 +1442,7 @@ impl Menu {
             .open_layer(Layer {
                 root: self.layer,
                 kind: LayerKind::Menu,
+                anchor: Some(id),
                 light_dismiss: true,
                 block_shortcuts: true,
                 hide_on_close: true,

@@ -102,11 +102,11 @@ impl UiTree {
     accessors! {
         pub fn authored_semantics(&self, id: NodeId) -> Option<&SemanticsNode> = self.semantics.get(id);
         pub fn semantic_action_allowed(&self, id: NodeId, action: SemanticsActions) -> bool =
-            self.focus_allowed(id) && self.semantic_node(id).is_some_and(|node| node.actions.contains(action));
-        pub fn activate_semantic(&mut self, id: NodeId) -> bool = self.semantic_action_allowed(id, A::ACTIVATE) && {
-            self.trigger(id, "click", ChangeSource::Programmatic);
-            true
-        };
+            (self.focus_allowed(id) || action == A::ACTIVATE && self.layers().top_overlay()
+                .is_some_and(|layer| layer.kind == LayerKind::Menu && layer.anchor == Some(id)))
+                && self.semantic_node(id).is_some_and(|node| node.actions.contains(action));
+        pub fn activate_semantic(&mut self, id: NodeId) -> bool = self.semantic_action_allowed(id, A::ACTIVATE)
+            && self.trigger(id, "click", ChangeSource::Programmatic);
         pub fn set_semantics(&mut self, id: NodeId, semantics: Option<SemanticsNode>) -> () = {
             let current = self.authored_semantics(id);
             if self.kind(id).is_none() || current == semantics.as_ref() { return; }
@@ -125,8 +125,9 @@ impl UiTree {
                 flags | self.own_semantic_flags(parent).intersection(inherited)
             })
         };
-        pub fn edit_semantic_value(&mut self, id: NodeId, value: UiValue) -> bool = {
-            if !self.semantic_action_allowed(id, A::SET_VALUE) || self.text_edit(id).is_some_and(TextEditState::composing) {
+        pub fn edit_semantic_value(&mut self, id: NodeId, action: SemanticsActions, value: UiValue) -> bool = {
+            if !matches!(action, A::SET_VALUE | A::INCREMENT | A::DECREMENT)
+                || !self.semantic_action_allowed(id, action) || self.text_edit(id).is_some_and(TextEditState::composing) {
                 return false;
             }
             self.write_binding(id, "value").is_some_and(|binding| {

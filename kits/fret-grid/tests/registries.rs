@@ -657,7 +657,7 @@ import "{prefix}themes/{theme}.fret"{alias}
 import "{prefix}gallery.fret"{alias}
 template "Fixture" {{
     box id="viewport" width={width} height={height} bg=${namespace}surface.base padding=${namespace}space.lg {{
-        use "{namespace}Gallery"
+        use "{namespace}Gallery" id="gallery"
     }}
 }}
 "#
@@ -964,6 +964,7 @@ fn app_bindings_focus_dismissal_and_cues_keep_their_contracts() {
     let mut layer = Layer {
         root: panel,
         kind: LayerKind::Menu,
+        anchor: None,
         light_dismiss: false,
         block_shortcuts: true,
         hide_on_close: false,

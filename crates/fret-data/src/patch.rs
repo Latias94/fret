@@ -406,13 +406,14 @@ struct Scope<'a> {
     group: SmolStr,
     theme: Option<&'a str>,
     row_key: Option<&'a ValueKey>,
+    positional: bool,
     locals: &'a [(&'a str, Expr)],
     slots: Option<(&'a Self, &'a [Node])>,
 }
 impl<'a> Scope<'a> {
     accessors! {
         fn child(&'a self, group: SmolStr) -> Self = Self {
-            outer: Some(self), group, theme: self.theme, slots: self.slots, ..Self::default()
+            outer: Some(self), group, theme: self.theme, slots: self.slots, positional: self.positional, ..Self::default()
         };
         fn lookup<'p>(&self, path: &'p str) -> Option<(&Expr, &'p str)> = {
             if token_path(path) { return None; }
@@ -462,7 +463,7 @@ data_records! {
     [PartialEq, Eq, Hash, Clone] struct Identity { group: SmolStr, key: SmolStr, ordinal: Option<usize>, }
     [PartialEq, Eq] enum Change { Spawned, Properties, Removed, }
     [PartialEq, Eq] enum SessionCompatibility { Preserve, Reset, }
-    [Default] struct SessionResets { nodes: FxHashSet<NodeId>, focus: Option<NodeId> }
+    [Default] struct SessionResets { nodes: FxHashSet<NodeId>, focus: Option<NodeId>, reload: bool }
     /// Source-level contract for an opt-in third-party tag.
     [Clone, Copy] pub struct CustomTagSpec { pub tag: &'static str, pub props: &'static [CustomPropSpec], }
     /// Required properties are validated on the element. Reactive consumers still check the runtime kind.
@@ -477,7 +478,7 @@ data_records! {
     [Clone, Copy, PartialEq, Eq] pub struct MountOwnership { pub parent: NodeId, pub child: NodeId }
     [] struct Desired {
         node: MountedNode, actions: EventActions,
-        confirmation: Option<bool>, seeds: Vec<Option<UiValue>>, children: Vec<Self>,
+        confirmation: Option<bool>, seeds: Vec<Option<UiValue>>, children: Vec<Self>, positional: bool,
     }
     [] struct MountedNode {
         identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>,
@@ -678,6 +679,7 @@ impl Expansion<'_> {
                 continue;
             }
             child.row_key = row_key;
+            child.positional |= identity.ordinal.is_some() && tag != "slot";
             child.group =
                 format_smolstr!("{}/{:?}:{:?}", scope.group, identity.key, identity.ordinal);
             let args;
@@ -703,6 +705,7 @@ impl Expansion<'_> {
                         && let Some((path, key)) = source
                     {
                         child.group = format_smolstr!("{}/for:{path:?}:{key:?}", scope.group);
+                        child.positional = scope.positional;
                     }
                     self.rows(
                         &child,
@@ -913,6 +916,7 @@ impl Expansion<'_> {
             confirmation,
             seeds,
             children: self.children(scope, &node.children, depth + 1)?,
+            positional: scope.positional,
         })
     }
     accessors! {
@@ -952,9 +956,10 @@ impl Expansion<'_> {
 }
 impl MountedNode {
     accessors! {
-        fn session_compatibility(&self, next: &Self) -> SessionCompatibility = {
+        fn session_compatibility(&self, next: &Self, ancestor_reset: bool, positional: bool, reload: bool) -> SessionCompatibility = {
             use SessionCompatibility::*;
-            if next.identity.ordinal.is_none() && self.tag == next.tag && self.writes == next.writes { Preserve } else { Reset }
+            let same = if reload { !positional && next.identity.ordinal.is_none() } else { self.identity == next.identity && self.span == next.span };
+            if same && !ancestor_reset && self.tag == next.tag && self.writes == next.writes { Preserve } else { Reset }
         };
         fn properties(&self) -> impl Iterator<Item = (usize, &Property)> = self.props.iter()
             .chain(&self.active).enumerate().filter(|(_, Property(_, _, states, _))| self.state.contains(*states));
@@ -1128,14 +1133,24 @@ impl MountedBlueprint {
         let derived = store.evaluate_derived(tree);
         let dirty = |(&path, &rev)| store.revision(path) != Some(rev);
         if self.store_revision != store.change_revision() && self.watched.iter().any(dirty) {
-            self.apply(tree, store, None, None)?;
+            let mut stats = self.apply(tree, store, None, None)?;
+            stats.derived_evaluated += derived;
+            return Ok(stats);
         }
         self.store_revision = store.change_revision();
+        Ok(self.flush_changes(tree, store, derived))
+    }
+
+    fn flush_changes(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        derived: usize,
+    ) -> FlushStats {
         self.refresh_pseudo(tree, store);
         let stats = store.flush_bindings(tree, derived);
-        // A binding such as `disabled` can change the active selector in this flush.
         self.refresh_pseudo(tree, store);
-        Ok(stats)
+        stats
     }
 
     fn refresh_pseudo(&mut self, tree: &mut UiTree, store: &mut DataStore) {
@@ -1164,10 +1179,10 @@ impl MountedBlueprint {
         /// Applies theme layers in order. Subtree theme overrides retain precedence.
         pub fn set_themes(&mut self, tree: &mut UiTree, store: &mut DataStore,
             names: impl IntoIterator<Item = SmolStr>) -> Result<()> = {
+            self.check_tree(tree)?;
             let themes: ThemeStack = names.into_iter().collect();
             if self.themes != themes {
                 self.apply(tree, store, None, Some(themes))?;
-                self.flush(tree, store)?;
             }
             Ok(())
         };
@@ -1201,7 +1216,7 @@ impl MountedBlueprint {
             self.take_delta()
         };
         fn apply(&mut self, tree: &mut UiTree, store: &mut DataStore,
-            replacement: Option<(Program, &FxHashSet<SmolStr>)>, themes: Option<ThemeStack>) -> Checked<()> = {
+            replacement: Option<(Program, &FxHashSet<SmolStr>)>, themes: Option<ThemeStack>) -> Checked<FlushStats> = {
             self.check_tree(tree)?;
             let program = replacement.as_ref().map_or(&self.program, |(program, _)| program);
             let namespace = self.namespace.as_ref();
@@ -1222,7 +1237,8 @@ impl MountedBlueprint {
                 self.tokens = tokens.expect("theme-only update");
                 self.themes = themes.expect("theme-only update");
                 store.publish(draft);
-                return Ok(());
+                let derived = store.evaluate_derived(tree);
+                return Ok(self.flush_changes(tree, store, derived));
             }
             let mut expansion = Expansion {
                 program, store: &mut draft, namespace, themes: next_themes,
@@ -1232,7 +1248,7 @@ impl MountedBlueprint {
                 .as_ref()
                 .map(|(_, writes)| expansion.install(&self.computed, writes))
                 .transpose()?;
-            expansion.store.settle(computed.as_ref())?;
+            let derived = expansion.store.settle(computed.as_ref())?;
             let template = program.template(&self.template, Span::default())?;
             let desired = expansion.children(&Scope::default(), template, 1)?;
             self.watched = expansion.watched;
@@ -1241,14 +1257,21 @@ impl MountedBlueprint {
             store.publish(draft);
             self.store_revision = store.change_revision();
             store.sync_tree_language(tree);
-            if self.root == NodeId::default() {
+            self.nodes.retain(|id, node| {
+                if tree.kind(id).is_some() { return true; }
+                self.changes.borrow_mut().remove(id, node.host_container);
+                store.unsubscribe_node(tree.id(), id);
+                false
+            });
+            if tree.kind(self.root).is_none() {
                 self.root = tree.spawn(NodeKind::Box, NodeStyle::default());
             }
-            let mut resets = SessionResets::default();
-            self.reconcile(tree, store, self.root, desired, &mut resets);
+            let mut resets = SessionResets { reload: replacement.is_some(), ..Default::default() };
+            self.reconcile(tree, store, self.root, desired, false, &mut resets);
+            let stats = self.flush_changes(tree, store, derived);
             if let Some(id) = resets.focus {
                 tree.recover_reset_focus(id, |id| resets.nodes.contains(&id)
-                    || self.nodes.get(id).is_some_and(|node| node.identity.ordinal.is_some()));
+                    || resets.reload && self.nodes.get(id).is_some_and(|node| node.identity.ordinal.is_some()));
             }
             let mut changes = self.changes.borrow_mut();
             for id in resets.nodes {
@@ -1258,10 +1281,9 @@ impl MountedBlueprint {
             if let Some(themes) = themes { self.themes = themes; }
             if let Some((program, _)) = replacement {
                 self.program = program;
-                store.flush(tree);
             }
             self.refresh_pseudo(tree, store);
-            Ok(())
+            Ok(stats)
         };
     }
     fn reconcile(
@@ -1270,6 +1292,7 @@ impl MountedBlueprint {
         store: &mut DataStore,
         parent: NodeId,
         desired: Vec<Desired>,
+        ancestor_reset: bool,
         resets: &mut SessionResets,
     ) {
         let children = tree.children(parent);
@@ -1298,11 +1321,19 @@ impl MountedBlueprint {
             let mut node = item.node;
             let previous = (index < prefix)
                 .then_some(index)
-                .or_else(|| keys.remove(&node.identity));
+                .or_else(|| keys.remove(&node.identity))
+                .filter(|&i| self.nodes[old[i]].tag != "host_slot" || node.host_container);
             let spawned = previous.is_none();
+            let mut reset = false;
             let id = if let Some(index) = previous {
                 let id = std::mem::take(&mut old[index]);
-                if self.nodes[id].session_compatibility(&node) == SessionCompatibility::Reset {
+                reset = self.nodes[id].session_compatibility(
+                    &node,
+                    ancestor_reset,
+                    item.positional,
+                    resets.reload,
+                ) == SessionCompatibility::Reset;
+                if reset {
                     if tree.focused() == Some(id) {
                         tree.cancel_text_editing(id);
                         tree.set_focus(None);
@@ -1329,22 +1360,33 @@ impl MountedBlueprint {
             let old = self.nodes.insert(id, node);
             let node = &mut self.nodes[id];
             let changed = old.is_none_or(|old| {
-                node.active = old.active;
                 node.effects = old.effects;
-                node.forced = old.forced;
+                if !reset {
+                    node.active = old.active;
+                    node.forced = old.forced;
+                }
                 node.state = node.forced.unwrap_or(node.state);
                 let retagged = old.tag != node.tag;
                 if retagged {
                     self.changes.borrow_mut().changed(id);
                 }
-                retagged
+                reset
+                    || retagged
                     || old.props != node.props
                     || old.state != node.state
                     || old.max_string_bytes != node.max_string_bytes
             });
             if changed {
                 let seeds = &mut item.seeds;
-                refresh_node(tree, store, id, node, &self.changes, spawned, seeds);
+                refresh_node(
+                    tree,
+                    store,
+                    id,
+                    node,
+                    &self.changes,
+                    spawned || reset,
+                    seeds,
+                );
             }
             let flag = SemanticsFlags::CONFIRM_REQUIRED;
             let current = tree.authored_semantics(id);
@@ -1362,7 +1404,7 @@ impl MountedBlueprint {
             }
             tree.set_event_actions(id, &item.actions);
             tree.set_write_bindings(id, &node.writes);
-            self.reconcile(tree, store, id, item.children, resets);
+            self.reconcile(tree, store, id, item.children, reset, resets);
             next.push(id);
         }
         for id in old.into_iter().filter(|id| *id != NodeId::default()) {
@@ -1438,7 +1480,7 @@ accessors! {
         let sandbox = mounted.sandbox().cloned().or(sandbox);
         if let Some(sandbox) = &sandbox { sandbox.validate(&source, store)?; }
         let program = Program::compile(source, &mounted.program.custom_tags, sandbox)?;
-        mounted.apply(tree, store, Some((program, writes)), None)
+        mounted.apply(tree, store, Some((program, writes)), None).map(|_| ())
     };
     fn prop_name<'a>(tag: &str, name: &'a str) -> (&'a str, bool) =
         (canonical_property(tag, name), name.starts_with("bind:"));
@@ -1472,7 +1514,7 @@ fn refresh_node(
     id: NodeId,
     node: &mut MountedNode,
     changes: &Rc<RefCell<MountChanges>>,
-    spawned: bool,
+    initialize: bool,
     seeds: &mut [Option<UiValue>],
 ) {
     let tag = node.tag.as_str();
@@ -1530,10 +1572,16 @@ fn refresh_node(
     effects.finish();
     let empty = Effects::default();
     let old_effects = node.effects.as_deref().unwrap_or(&empty);
-    let animation_changed = old_effects.animation != effects.animation;
+    let animation_changed =
+        old_effects.animation != effects.animation || initialize && effects.animation.is_some();
     let effects_changed = *old_effects != effects;
     effects.set_cues(tree, id, old_effects);
-    if !spawned {
+    if initialize {
+        empty.set_transitions(tree, id, old_effects);
+        if old_effects.animation.is_some() {
+            tree.set_animation(id, None);
+        }
+    } else {
         effects.set_transitions(tree, id, old_effects);
     }
     let mut bindings = SmallVec::<[_; 2]>::new();
@@ -1584,9 +1632,9 @@ fn refresh_node(
         }
     }
     drop(active);
-    if spawned {
+    if initialize {
         // Initialize newly mounted nodes at their authored values before enabling transitions.
-        effects.set_transitions(tree, id, old_effects);
+        effects.set_transitions(tree, id, &empty);
     }
     if animation_changed {
         tree.set_animation(id, effects.animation.as_deref().cloned());

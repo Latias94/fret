@@ -660,7 +660,7 @@ fn source_span_edits_preserve_pseudo_preview_and_native_children() {
     let source = r#"
         style text { width 10; }
         style "text:hover" { width 20; }
-        template Main { box id=shell { text value=initial; }; }
+        template Main { box id=shell { text id=preview value=initial; }; }
     "#;
     let mut mounted = mount(source, &mut tree, &mut store, &policy);
     let shell = tree.children(mounted.root())[0];
@@ -810,7 +810,11 @@ fn prop_edits_replace_aliases_and_clear_replaced_write_bindings() {
     let id = tree.children(mounted.root())[0];
     let value = UiValue::Str("probe".into());
     let path = store.find_path("mod.editor.local").unwrap();
-    assert!(tree.edit_semantic_value(id, value.clone()));
+    assert!(tree.edit_semantic_value(
+        id,
+        fret_core::semantics::SemanticsActions::SET_VALUE,
+        value.clone()
+    ));
     assert_eq!(
         tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::SetPath {
@@ -840,7 +844,11 @@ fn prop_edits_replace_aliases_and_clear_replaced_write_bindings() {
         .unwrap();
     assert_eq!(canonical_property("text_input", "bind:label"), "value");
     assert_eq!(canonical_property("box", "label"), "label");
-    assert!(!tree.edit_semantic_value(id, value));
+    assert!(!tree.edit_semantic_value(
+        id,
+        fret_core::semantics::SemanticsActions::SET_VALUE,
+        value
+    ));
     assert!(tree.drain_actions().next().is_none());
     assert_eq!(tree.kind(id), Some(&NodeKind::Text("updated".into())));
     assert_eq!(

@@ -570,6 +570,7 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
     tree.open_layer(Layer {
         root: overlay,
         kind: LayerKind::Persistent,
+        anchor: None,
         light_dismiss: false,
         block_shortcuts: false,
         hide_on_close: false,

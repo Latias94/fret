@@ -19,7 +19,7 @@ use support::{DRAG_NUMBER_TAG, DragNumber, center, key, number_edits};
 
 const NUMBER_SOURCE: &str = r#"
 template Main {
-    box width=120 height=72 flex-direction=column {
+    box id=panel width=120 height=72 flex-direction=column {
         external_drag_number id="exposure" caption="Exposure" width=100 height=28
     }
 }
@@ -573,7 +573,7 @@ fn curve_shader_renders_the_bezier_and_its_control_handles() {
         "@external/curve-editor",
         include_str!("fixtures/curve_editor.wgsl"),
     );
-    let (ui, curve) = curve_fixture(material);
+    let (mut ui, mut curve) = curve_fixture(material);
     let capture = renderer.capture(&ui, [120, 96]).unwrap();
     assert_eq!(capture.stats.custom_materials, 1);
     let bounds = ui.tree.visual_bounds(curve.node).unwrap();
@@ -586,4 +586,23 @@ fn curve_shader_renders_the_bezier_and_its_control_handles() {
     assert!(pixel(48, 16)[3] > 240, "middle control handle");
     assert!(pixel(48, 28)[3] > 240, "quadratic midpoint");
     assert_eq!(pixel(48, 6), [0; 4]);
+
+    let local = |y| [bounds.x + 48.0, bounds.y + y];
+    curve_input(&mut ui, &mut curve, DOWN.at(MOUSE, local(16.0)));
+    curve_input(
+        &mut ui,
+        &mut curve,
+        PointerPhase::Move([0.0, 28.0]).at(MOUSE, local(44.0)),
+    );
+    curve_input(&mut ui, &mut curve, UP.at(MOUSE, local(44.0)));
+    ui.pump(Duration::ZERO).unwrap();
+    let capture = renderer.capture(&ui, [120, 96]).unwrap();
+    let pixel = |y| {
+        capture
+            .image
+            .pixel(bounds.x as u32 + 48, bounds.y as u32 + y)
+            .unwrap()
+    };
+    assert_eq!(pixel(16), [0; 4]);
+    assert!(pixel(44)[3] > 240, "moved control handle");
 }

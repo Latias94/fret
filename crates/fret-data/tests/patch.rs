@@ -1614,7 +1614,7 @@ fn recovering_focus_skips_every_positional_field_reused_by_a_patch() {
 }
 
 #[test]
-fn a_host_slot_queried_before_the_first_delta_still_reports_removal() {
+fn retagging_a_host_slot_before_the_first_delta_reports_its_removal() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mount = mount_blueprint(
@@ -1632,11 +1632,13 @@ fn a_host_slot_queried_before_the_first_delta_still_reports_removal() {
         &mut tree,
         &mut store,
         &mut mount,
-        parse_blueprint("template Main { }").unwrap(),
+        parse_blueprint("template Main { box id=tools; }").unwrap(),
     )
     .unwrap();
     assert_eq!(mount.take_delta().removed, [slot]);
     assert!(tree.kind(child).is_none());
+    assert!(tree.kind(slot).is_none());
+    assert!(mount.check_ownership(&tree).next().is_none());
 }
 
 #[test]
@@ -1807,6 +1809,11 @@ fn reusing_positional_slots_releases_capture_and_cancels_their_drag() {
         }));
     }
     assert_eq!(tree.take_pointer_lock_request(), Some(true));
+    tree.dispatch_input(
+        root,
+        PointerPhase::Move([5.0, 0.0]).at(PointerId::Mouse, [45.0, 4.0]),
+    );
+    assert!(tree.pseudo_state(captured).contains(PseudoState::HOVERED));
     mount.take_delta();
     patch_blueprint(
         &mut tree,
@@ -1819,6 +1826,7 @@ fn reusing_positional_slots_releases_capture_and_cancels_their_drag() {
     assert_eq!(tree.children(root)[1..], [draggable, captured, keyed]);
     assert!(tree.drag_session().is_none());
     assert!(tree.pointer_capture(PointerId::Mouse).is_none());
+    assert!(!tree.pseudo_state(captured).contains(PseudoState::HOVERED));
     assert_eq!(
         tree.pointer_capture(PointerId::Pen(7)).unwrap().target,
         keyed
@@ -1879,11 +1887,162 @@ fn reloading_the_source_of_a_transferred_drag_suppresses_the_foreign_drop() {
     target.resume_drag_session(drag, [8.0, 8.0]).unwrap();
     target.dispatch_input(drop, PointerPhase::Move([1.0, 0.0]).at(pointer, [9.0, 8.0]));
     assert!(target.drag_over().is_some());
+    target.reset_interactive_state(drop);
+    assert!(target.drag_over().is_none());
+    assert!(target.drag_session().is_some());
+    target.dispatch_input(
+        drop,
+        PointerPhase::Move([1.0, 0.0]).at(pointer, [10.0, 8.0]),
+    );
+    assert!(target.drag_over().is_some());
 
+    let drag = target.take_drag_session().unwrap();
     patch_blueprint(&mut source, &mut store, &mut mount, document()).unwrap();
     assert_eq!(source.children(root), [node]);
-    let release = target.dispatch_input(drop, PointerPhase::Up(button).at(pointer, [9.0, 8.0]));
-    assert!(release.consumed && release.target.is_none());
+    assert!(target.resume_drag_session(drag, [9.0, 8.0]).is_err());
     assert!(target.drag_session().is_none() && target.drag_over().is_none());
     assert!(target.drain_actions().next().is_none());
+}
+
+#[test]
+fn a_positional_ancestor_resets_even_keyed_descendant_sessions() {
+    let field = r#"text_input id=title value="original";"#;
+    for (declaration, wrappers) in [
+        (
+            "",
+            [format!("box {{ {field} }}"), format!("box {{ {field} }}")],
+        ),
+        (
+            "",
+            [
+                format!(r#"if "{{show}}" {{ {field} }}"#),
+                format!(r#"if "{{show}}" {{ {field} }}"#),
+            ],
+        ),
+        (
+            r#"template Field { text_input id=title value="original"; }"#,
+            ["use Field;".into(), "use Field;".into()],
+        ),
+    ] {
+        let document = |body: &str| {
+            parse_blueprint(&format!("{declaration}\ntemplate Main {{\n{body}\n}}")).unwrap()
+        };
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let show = store.key::<bool>("show");
+        store.set_typed(show, true);
+        let mut mount =
+            mount_blueprint(&mut tree, &mut store, document(&wrappers[0]), "Main", None).unwrap();
+        let root = mount.root();
+        let branch = tree.children(root)[0];
+        let input = tree.children(branch).first().copied().unwrap_or(branch);
+        mount.take_delta();
+        tree.set_focus(Some(input));
+        tree.dispatch_input(
+            root,
+            InputEvent::ImePreedit {
+                text: "入力".into(),
+                selection_utf16: None,
+            },
+        );
+        assert!(tree.marked_range_utf16(input).is_some());
+        patch_blueprint(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            document(&wrappers.join("\n")),
+        )
+        .unwrap();
+        assert_eq!(tree.children(root)[0], branch);
+        assert!(mount.take_delta().sessions_reset.contains(&input));
+        assert!(tree.marked_range_utf16(input).is_none());
+        assert_eq!(tree.kind(input), Some(&NodeKind::Text("original".into())));
+    }
+}
+
+#[test]
+fn runtime_flow_and_theme_refreshes_keep_unkeyed_sessions() {
+    use fret_core::layout::{Size, ViewportMetrics, layout_tree};
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let show = store.key::<bool>("show");
+    store.set_typed(show, false);
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(
+            r##"
+        theme dark { style "text_input" { background "#000000"; }; }
+        template Main {
+            text_input value="original";
+            box width=100 height=20 overflow=scroll { box width=10 height=120 flex-shrink=0; }
+            if "{show}" { box; }
+        }
+    "##,
+        )
+        .unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mount.root();
+    let [input, scroll]: [_; 2] = tree.children(root).try_into().unwrap();
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((120.0, 80.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    let bounds = tree.bounds(scroll).unwrap();
+    tree.dispatch_input(
+        root,
+        fret_core::input::PointerPhase::Wheel([0.0, 10.0]).at(
+            fret_core::PointerId::Mouse,
+            [bounds.x + 1.0, bounds.y + 1.0],
+        ),
+    );
+    assert_eq!(tree.scroll_offset(scroll), [0.0, 10.0]);
+    tree.set_focus(Some(input));
+    tree.dispatch_input(
+        root,
+        InputEvent::ImePreedit {
+            text: "草稿".into(),
+            selection_utf16: None,
+        },
+    );
+    let draft = tree.text_edit(input).unwrap().draft().to_owned();
+    assert!(draft.contains("草稿"));
+    mount.take_delta();
+    store.set_typed(show, true);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(root).len(), 3);
+    mount
+        .set_themes(&mut tree, &mut store, ["dark".into()])
+        .unwrap();
+    assert_eq!(tree.children(root)[..2], [input, scroll]);
+    assert_eq!(tree.focused(), Some(input));
+    assert_eq!(tree.text_edit(input).unwrap().draft(), draft);
+    assert!(tree.marked_range_utf16(input).is_some());
+    assert_eq!(tree.scroll_offset(scroll), [0.0, 10.0]);
+    assert!(mount.take_delta().sessions_reset.is_empty());
+}
+
+#[test]
+fn reset_focus_recovers_after_a_surviving_value_binding_is_flushed() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let value = store.key::<SmolStr>("value");
+    store.set_typed(value, "before".into());
+    let source = || {
+        parse_blueprint(
+            r#"template Main { text_input; text_input id=destination bind:value="{value}"; }"#,
+        )
+        .unwrap()
+    };
+    let mut mount = mount_blueprint(&mut tree, &mut store, source(), "Main", None).unwrap();
+    let [old, next]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
+    tree.set_focus(Some(old));
+    store.set_typed(value, "after".into());
+    patch_blueprint(&mut tree, &mut store, &mut mount, source()).unwrap();
+    assert_eq!(tree.focused(), Some(next));
+    assert_eq!(tree.text_edit(next).unwrap().draft(), "after");
 }

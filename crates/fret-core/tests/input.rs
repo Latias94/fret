@@ -241,6 +241,7 @@ fn focused_editor_accepts_native_text_after_unhandled_key_down() {
     tree.open_layer(Layer {
         root: editor,
         kind: LayerKind::Modal,
+        anchor: None,
         light_dismiss: false,
         block_shortcuts: true,
         hide_on_close: false,
@@ -364,6 +365,7 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
     tree.open_layer(Layer {
         root: modal,
         kind: LayerKind::Modal,
+        anchor: None,
         light_dismiss: true,
         block_shortcuts: true,
         hide_on_close: false,
@@ -552,6 +554,7 @@ fn layer_changes_clear_old_hover_chains_and_suppress_closed_capture_releases() {
     tree.open_layer(Layer {
         root: menu,
         kind: LayerKind::Menu,
+        anchor: None,
         light_dismiss: true,
         block_shortcuts: false,
         hide_on_close: false,
@@ -578,6 +581,7 @@ fn layer_changes_clear_old_hover_chains_and_suppress_closed_capture_releases() {
     tree.open_layer(Layer {
         root: menu,
         kind: LayerKind::Modal,
+        anchor: None,
         light_dismiss: false,
         block_shortcuts: true,
         hide_on_close: false,
@@ -666,6 +670,7 @@ fn modal_shield_cancels_capture_without_routing_to_overlay() {
     tree.open_layer(Layer {
         root: overlay,
         kind: LayerKind::Modal,
+        anchor: None,
         light_dismiss: false,
         block_shortcuts: true,
         hide_on_close: false,
@@ -748,6 +753,7 @@ fn empty_preedit_and_aborted_chord_allow_edit_keys_inside_modal() {
     tree.open_layer(Layer {
         root: modal,
         kind: LayerKind::Modal,
+        anchor: None,
         light_dismiss: false,
         block_shortcuts: true,
         hide_on_close: false,
@@ -774,6 +780,7 @@ fn empty_preedit_and_aborted_chord_allow_edit_keys_inside_modal() {
     tree.open_layer(Layer {
         root: popup,
         kind: LayerKind::Popover,
+        anchor: None,
         light_dismiss: true,
         block_shortcuts: false,
         hide_on_close: false,

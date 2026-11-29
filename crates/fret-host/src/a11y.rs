@@ -11,7 +11,7 @@ use accesskit::{
     TextSelection, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
 use fret_core::{
-    ChangeSource, NodeId, Transform2d, UiTree, UiValue,
+    NodeId, Transform2d, UiTree,
     semantics::{
         SemanticActionRequest, SemanticsActions as A, SemanticsFlags as F, SemanticsNode,
         SemanticsNumeric, SemanticsRole,
@@ -389,22 +389,9 @@ impl Accessibility {
                     _ => return None,
                 }
                 .clamp(n.min, n.max);
-                if !tree.edit_semantic_value(id, UiValue::F64(value)) {
-                    return widget((request.action == Action::SetValue).then_some(value));
-                }
-                true
+                return widget(Some(value));
             }
-            (action @ (Action::Expand | Action::Collapse), None) => {
-                let event = if action == Action::Expand {
-                    "expand"
-                } else {
-                    "collapse"
-                };
-                if !tree.trigger(id, event, ChangeSource::Programmatic) {
-                    return widget(None);
-                }
-                true
-            }
+            (Action::Expand | Action::Collapse, None) => return widget(None),
             _ => return None,
         };
         handled.then_some(ActionResult::Handled)

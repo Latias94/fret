@@ -37,7 +37,7 @@ style ".studio-tool-button:focus-visible" { border-color $border.focus; }
 
 template "ToolStrip" {
     box id="tool-strip" class="studio-tool-strip" {
-        box class="studio-tool-line" {
+        box id="tool-line" class="studio-tool-line" {
             scroll_view id="tools" width="0%" height=25 flex-grow=1 align-items="center" padding-start=$space.sm gap=$space.xs {
                 for id="tool-items" item="tool" in="{tools}" key="id" {
                     box id="tool" class="studio-tool-chip" bg="{tool.id == active_key ? $accent.subtle : $surface.elevated}" {

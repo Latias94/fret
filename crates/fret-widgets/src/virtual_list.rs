@@ -417,6 +417,10 @@ impl<K: Eq + Hash> NodePool<K> {
         self.live.get(key).copied()
     }
 
+    pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.live.values().copied()
+    }
+
     /// Keeps surviving keys, recycles leaving slots, then removes excess slots from the tree.
     /// New keys bind in order of first occurrence.
     pub fn reconcile(

@@ -46,6 +46,12 @@ struct ItemMove {
 }
 
 impl Grid {
+    pub(crate) fn reset_slot_sessions(&mut self, tree: &mut UiTree) {
+        for node in self.slots.pool.nodes() {
+            tree.reset_interactive_state(node);
+        }
+    }
+
     pub fn node(&self, slot: GridSlot) -> Option<NodeId> {
         self.slots.pool.get(&slot)
     }

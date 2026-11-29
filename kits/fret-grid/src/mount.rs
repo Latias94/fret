@@ -89,6 +89,11 @@ impl GridMounts {
         for &node in &delta.removed {
             self.remove(tree, node, &mut on_remove);
         }
+        for &node in &delta.sessions_reset {
+            if let Some(grid) = self.get_mut(node) {
+                grid.reset_slot_sessions(tree);
+            }
+        }
         let mut errors = Vec::new();
         for &node in delta.spawned.iter().chain(&delta.props_changed) {
             if mounted.tag(node) == Some(DATA_GRID_TAG.tag) {

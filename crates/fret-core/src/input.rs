@@ -595,13 +595,13 @@ impl UiTree {
         }
     }
     /// Attaches a detached drag at the receiver's surface-local position.
-    /// Returns the session to the caller if this tree already owns a drag.
+    /// Returns the session if its source expired or this tree already owns a drag.
     pub fn resume_drag_session(
         &mut self,
         drag: DragSession,
         point: [f32; 2],
     ) -> Result<(), DragSession> {
-        if self.input.drag.is_some() {
+        if self.input.drag.is_some() || drag.lifetime.strong_count() == 0 {
             return Err(drag);
         }
         self.set_capture(drag.pointer, None, None);
@@ -628,6 +628,7 @@ impl UiTree {
         self.open_layer(Layer {
             root: preview,
             kind: LayerKind::Persistent,
+            anchor: None,
             light_dismiss: false,
             block_shortcuts: false,
             hide_on_close: false,
@@ -740,8 +741,12 @@ impl UiTree {
             .captures
             .iter()
             .find(|c| matches(self, c.spec.target))
+            .copied()
         {
             self.cancel_pointer(c.spec.id, escape);
+            if c.press.is_none() && matches!(c.spec.id, PointerId::Touch(_)) {
+                self.release_buttons(Some(c.spec.id));
+            }
             released = true;
         }
         released
@@ -771,7 +776,6 @@ impl UiTree {
             self.input.drag_preview = None;
         }
         self.cancel_target_input(root, true);
-        self.clear_hovers(Some(root));
     }
     pub(crate) fn cancel_target_input(&mut self, root: NodeId, subtree: bool) {
         if !subtree && let Some((_, lifetime)) = self.input.drag_sources.get_mut(&root) {
@@ -782,12 +786,13 @@ impl UiTree {
             .drag_session()
             .and_then(|drag| self.local_drag_source(drag));
         let over = self.drag_over().is_some_and(|(id, _)| matches(self, id));
-        if source.is_some_and(|id| matches(self, id)) || over && !subtree {
+        if source.is_some_and(|id| matches(self, id)) {
             self.end_drag(true);
         } else if over {
             self.set_drag_over(None);
         }
         self.cancel_captures(matches, false);
+        self.clear_hovers(Some(root));
     }
     fn clear_hovers(&mut self, root: Option<NodeId>) {
         while let Some(&(id, _)) = self

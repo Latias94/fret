@@ -263,6 +263,7 @@ fn closing_an_attached_persistent_layer_can_remove_an_earlier_drag_preview() {
     tree.open_layer(Layer {
         root: source,
         kind: LayerKind::Persistent,
+        anchor: None,
         light_dismiss: false,
         block_shortcuts: false,
         hide_on_close: false,
@@ -342,6 +343,7 @@ fn removing_the_hovered_target_and_opening_a_modal_clears_drag_routing() {
     tree.open_layer(Layer {
         root: modal,
         kind: LayerKind::Modal,
+        anchor: None,
         light_dismiss: false,
         block_shortcuts: true,
         hide_on_close: false,

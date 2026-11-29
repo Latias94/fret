@@ -1198,6 +1198,7 @@ fn visual_layer(root: NodeId) -> Layer {
     Layer {
         root,
         kind: LayerKind::Persistent,
+        anchor: None,
         light_dismiss: false,
         block_shortcuts: false,
         hide_on_close: false,

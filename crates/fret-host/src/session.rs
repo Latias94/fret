@@ -182,6 +182,14 @@ impl HostedSurface {
             list: DrawList::with_capacity(256, 1024),
             focused: None, tree_id: TreeId(uuid::Uuid::new_v4()), layout_fonts: None,
         };
+        /// Routes a native request through the published tree, host, and built-in controls.
+        pub fn accessibility_action(&mut self, surface: SurfaceId, app: &mut impl HostApp,
+            bridge: &Accessibility, request: accesskit::ActionRequest) -> bool = match bridge.action(&mut self.tree, request) {
+            ActionResult::Ignored => false,
+            ActionResult::Handled => true,
+            ActionResult::Widget(request) => app.handle_semantic_action(surface, self, request)
+                || self.widgets.run_semantic_action(&mut self.tree, self.root, request),
+        };
     }
 
     /// Runs the same sizing path used by a native frame, also usable by headless callers.
@@ -621,15 +629,13 @@ fn drain_actions(
     response: &mut InputResponse,
 ) -> Vec<HostCommand> {
     let commands = app.on_actions(surface, ui, event, response);
-    if event.is_some() {
-        response.pointer_lock = ui
-            .tree
-            .take_pointer_lock_request()
-            .or(response.pointer_lock);
-    }
     for action in ui.store.drain_actions(&mut ui.tree) {
         app.unhandled_action(surface, action);
     }
+    response.pointer_lock = ui
+        .tree
+        .take_pointer_lock_request()
+        .or(response.pointer_lock);
     commands
 }
 
@@ -895,14 +901,15 @@ impl<A: HostApp> Driver<A> {
             window.window.pre_present_notify();
             gpu.queue.present(frame);
             let stats = ui.frame_stats;
-            if let Some(lock) = ui.tree.take_pointer_lock_request() {
-                window.pointer_lock(lock);
-            }
+            let pointer_lock = ui.tree.take_pointer_lock_request();
             if suboptimal {
                 window.resize(&gpu.device);
             }
             if continuous || ui.tree.has_active_animations() {
                 window.window.request_redraw();
+            }
+            if pointer_lock.is_some() {
+                self.actions(event_loop, id, None, InputResponse { pointer_lock, ..Default::default() });
             }
             self.settle_frame(event_loop, id, surface);
             self.refresh_native(id);
@@ -935,6 +942,7 @@ impl<A: HostApp> Driver<A> {
                 commands.extend(drain_actions(
                     &mut self.app, surface, ui, Some(&MOUSE_CANCEL), &mut response,
                 ));
+                if response.pointer_lock == Some(false) { window.pointer_lock(false); }
             }
             if matches!(event, Some(InputEvent::PointerMove { .. } | InputEvent::PointerDown { .. }
                 | InputEvent::PointerUp { .. } | InputEvent::PointerLeave { .. })) {
@@ -1164,18 +1172,8 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                         }) else {
                             return;
                         };
-                        let handled = match window.a11y.action(&mut ui.tree, request) {
-                            ActionResult::Ignored => false,
-                            ActionResult::Handled => true,
-                            ActionResult::Widget(request) => {
-                                self.app.handle_semantic_action(surface, ui, request)
-                                    || ui.widgets.run_semantic_action(
-                                        &mut ui.tree,
-                                        ui.root,
-                                        request,
-                                    )
-                            }
-                        };
+                        let handled =
+                            ui.accessibility_action(surface, &mut self.app, &window.a11y, request);
                         if handled {
                             self.actions(event_loop, id, None, InputResponse::default());
                         }

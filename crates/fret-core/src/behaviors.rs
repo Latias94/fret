@@ -20,7 +20,7 @@ records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum LayerKind { Persistent, Popover, Menu, Modal, }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub struct Layer { pub root: NodeId, pub kind: LayerKind, pub light_dismiss: bool, pub block_shortcuts: bool, pub hide_on_close: bool, }
+    pub struct Layer { pub root: NodeId, pub kind: LayerKind, pub anchor: Option<NodeId>, pub light_dismiss: bool, pub block_shortcuts: bool, pub hide_on_close: bool, }
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum PlacementSide { Above, Below, Left, Right, }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]

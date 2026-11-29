@@ -48,6 +48,9 @@ impl Tables {
         for &id in &delta.sessions_reset {
             if let Some(table) = self.tables.get_mut(&id) {
                 table.cancel_resize(tree);
+                for node in table.rows.nodes().chain(table.cells.nodes()) {
+                    tree.reset_interactive_state(node);
+                }
             }
         }
         let Some(mounted) = mounted else { return };
@@ -359,7 +362,7 @@ impl MountedTable {
         if let Some(resize) = self.resize.take()
             && resize.captured(tree)
         {
-            tree.dispatch_input(self.root, InputEvent::PointerCancel { id: resize.pointer });
+            tree.reset_interactive_state(resize.divider);
         }
     }
 

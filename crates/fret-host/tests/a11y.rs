@@ -17,7 +17,10 @@ use fret_core::{
     text::{Blob, GenericFamily, TextLayoutCache},
 };
 use fret_host::a11y::{Accessibility, ActionResult};
-use fret_host::session::HostedSurface;
+use fret_host::{
+    dock::SurfaceId,
+    session::{HostApp, HostedSurface},
+};
 use fret_render::{DrawList, Rect, UiSurface};
 use fret_widgets::primitives::Widgets;
 
@@ -241,6 +244,7 @@ fn detached_modal_enters_and_leaves_the_native_root() {
     tree.open_layer(Layer {
         root: dialog,
         kind: LayerKind::Modal,
+        anchor: None,
         light_dismiss: false,
         block_shortcuts: true,
         hide_on_close: false,
@@ -574,7 +578,7 @@ fn numeric_actions_validate_capabilities_and_publish_programmatic_binding_change
         number,
         Some(SemanticsNode {
             role: SemanticsRole::SpinButton,
-            actions: SemanticsActions::SET_VALUE | SemanticsActions::INCREMENT,
+            actions: SemanticsActions::INCREMENT,
             numeric: Some(SemanticsNumeric {
                 value: 9.0,
                 min: 0.0,
@@ -611,12 +615,17 @@ fn numeric_actions_validate_capabilities_and_publish_programmatic_binding_change
         Some(ActionData::NumericValue(f64::NAN)),
     );
     assert_eq!(bridge.action(&mut tree, invalid), ActionResult::Ignored);
+    let mut app = SemanticHost::default();
+    let mut surface = HostedSurface::new(tree, Default::default(), Widgets::default(), number);
+    assert!(surface.accessibility_action(
+        SurfaceId(1),
+        &mut app,
+        &bridge,
+        request(number, Action::Increment, None)
+    ));
+    assert_eq!(app.requests.len(), 1);
     assert_eq!(
-        bridge.action(&mut tree, request(number, Action::Increment, None)),
-        ActionResult::Handled
-    );
-    assert_eq!(
-        tree.pending_actions(),
+        surface.tree.pending_actions(),
         &[UiAction::SetPath {
             source: number,
             path: PathId(7),
@@ -654,8 +663,18 @@ fn external_controls_receive_validated_semantic_requests_without_write_bindings(
     update(&mut bridge, &mut tree, number, &text);
     for (native, data, action, numeric) in [
         (Action::Click, None, SemanticsActions::ACTIVATE, None),
-        (Action::Increment, None, SemanticsActions::INCREMENT, None),
-        (Action::Decrement, None, SemanticsActions::DECREMENT, None),
+        (
+            Action::Increment,
+            None,
+            SemanticsActions::INCREMENT,
+            Some(7.0),
+        ),
+        (
+            Action::Decrement,
+            None,
+            SemanticsActions::DECREMENT,
+            Some(5.0),
+        ),
         (
             Action::SetValue,
             Some(ActionData::NumericValue(12.0)),
@@ -689,6 +708,7 @@ fn external_controls_receive_validated_semantic_requests_without_write_bindings(
     tree.open_layer(Layer {
         root: modal,
         kind: LayerKind::Modal,
+        anchor: None,
         light_dismiss: false,
         block_shortcuts: true,
         hide_on_close: false,
@@ -795,4 +815,190 @@ fn native_root_grafts_a_logical_surface_before_focusing_it() {
     let mut stale = request(input, Action::Focus, None);
     stale.target_tree = tree_id;
     assert_eq!(bridge.action(&mut tree, stale), ActionResult::Ignored);
+}
+
+#[derive(Default)]
+struct SemanticHost {
+    requests: Vec<SemanticActionRequest>,
+    claim: bool,
+    finish_gesture: bool,
+}
+
+impl HostApp for SemanticHost {
+    fn handle_semantic_action(
+        &mut self,
+        _: SurfaceId,
+        ui: &mut HostedSurface,
+        action: SemanticActionRequest,
+    ) -> bool {
+        self.requests.push(action);
+        if self.finish_gesture {
+            ui.tree.reset_interactive_state(action.target);
+        }
+        self.claim
+    }
+}
+
+#[test]
+fn host_gets_first_claim_before_all_bound_widget_actions() {
+    use SemanticsActions as A;
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    tree.set_semantics(
+        root,
+        Some(SemanticsNode {
+            actions: A::all(),
+            numeric: Some(SemanticsNumeric {
+                value: 5.0,
+                min: 0.0,
+                max: 10.0,
+                step: 1.0,
+            }),
+            ..Default::default()
+        }),
+    );
+    tree.set_event_actions(
+        root,
+        &[
+            ("click".into(), ActionId(1)),
+            ("expand".into(), ActionId(2)),
+            ("collapse".into(), ActionId(3)),
+        ],
+    );
+    tree.set_write_bindings(
+        root,
+        &[(
+            "value".into(),
+            WriteBinding {
+                path: PathId(7),
+                commit: CommitPolicy::Change,
+            },
+        )],
+    );
+    let mut ui = HostedSurface::new(tree, Default::default(), Widgets::default(), root);
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    update(&mut bridge, &mut ui.tree, root, &ui.text);
+    let mut app = SemanticHost::default();
+    for (native, action, numeric, trigger) in [
+        (Action::Click, A::ACTIVATE, None, Some(ActionId(1))),
+        (Action::SetValue, A::SET_VALUE, Some(10.0), None),
+        (Action::Increment, A::INCREMENT, Some(6.0), None),
+        (Action::Decrement, A::DECREMENT, Some(4.0), None),
+        (Action::Expand, A::EXPAND, None, Some(ActionId(2))),
+        (Action::Collapse, A::COLLAPSE, None, Some(ActionId(3))),
+    ] {
+        for claim in [true, false] {
+            app.claim = claim;
+            let data = (native == Action::SetValue).then_some(ActionData::NumericValue(100.0));
+            assert!(ui.accessibility_action(
+                SurfaceId(1),
+                &mut app,
+                &bridge,
+                request(root, native, data)
+            ));
+            assert_eq!(
+                app.requests.pop(),
+                Some(SemanticActionRequest {
+                    target: root,
+                    action,
+                    numeric
+                })
+            );
+            let mut actions = ui.tree.drain_actions();
+            if !claim {
+                assert_eq!(
+                    actions.next(),
+                    Some(if let Some(action) = trigger {
+                        UiAction::Trigger {
+                            source: root,
+                            action,
+                            source_kind: ChangeSource::Programmatic,
+                        }
+                    } else {
+                        UiAction::SetPath {
+                            source: root,
+                            path: PathId(7),
+                            value: UiValue::F64(numeric.unwrap()),
+                            phase: EditPhase::Commit,
+                            source_kind: ChangeSource::Programmatic,
+                        }
+                    })
+                );
+            }
+            assert!(actions.next().is_none());
+        }
+    }
+    ui.tree.set_event_actions(root, &[]);
+    assert!(!ui.accessibility_action(
+        SurfaceId(1),
+        &mut app,
+        &bridge,
+        request(root, Action::Click, None)
+    ));
+
+    use fret_core::{PointerButton, PointerId, input::PointerCapture};
+    assert!(ui.tree.capture_pointer(PointerCapture {
+        id: PointerId::Mouse,
+        target: root,
+        button: PointerButton::Primary,
+        pointer_lock: true,
+        cancel_on_escape: true
+    }));
+    assert_eq!(ui.tree.take_pointer_lock_request(), Some(true));
+    app.claim = true;
+    app.finish_gesture = true;
+    assert!(ui.accessibility_action(
+        SurfaceId(1),
+        &mut app,
+        &bridge,
+        request(root, Action::Click, None)
+    ));
+    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+    assert_eq!(ui.tree.take_pointer_lock_request(), Some(false));
+}
+
+#[test]
+fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
+    use fret_widgets::primitives::{Dropdown, Primitive};
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let mut widgets = Widgets::default();
+    let menu = widgets
+        .spawn(
+            &mut tree,
+            Some(root),
+            Primitive::Dropdown(Dropdown {
+                options: vec!["One".into(), "Two".into()],
+                selected: Some(0),
+                path: None,
+            }),
+            Default::default(),
+        )
+        .unwrap();
+    let peer = spawn_box(&mut tree);
+    tree.append_child(root, peer).unwrap();
+    tree.set_click_action(peer, ActionId(8));
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 120.0, 100.0));
+    tree.set_bounds(menu, Rect::new(0.0, 0.0, 80.0, 24.0));
+    let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    update(&mut bridge, &mut ui.tree, root, &ui.text);
+    let mut app = SemanticHost::default();
+    let click = |id| request(id, Action::Click, None);
+    assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
+    assert_eq!(
+        ui.tree.layers().top_overlay().unwrap().kind,
+        LayerKind::Menu
+    );
+    update(&mut bridge, &mut ui.tree, root, &ui.text);
+    assert!(!ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(peer)));
+    assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
+    assert!(ui.tree.layers().top_overlay().is_none());
+    assert!(ui.tree.pending_actions().is_empty());
+    assert_eq!(
+        app.requests.iter().map(|r| r.target).collect::<Vec<_>>(),
+        [menu, menu]
+    );
 }

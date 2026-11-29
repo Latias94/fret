@@ -46,7 +46,7 @@ style ".studio-dock-button:focus-visible" { border-color $border.focus; }
 
 template "DockTabBar" {
     box id="dock-tab-bar" class="studio-dock-tab-bar" {
-        box class="studio-dock-line" {
+        box id="dock-line" class="studio-dock-line" {
             scroll_view id="tabs" width="0%" height=25 flex-grow=1 padding-start=$space.sm gap="{$space.xs / 2}" {
                 for id="tab-items" item="tab" in="{tabs}" key="id" {
                     box id="tab" class="studio-dock-tab" \
