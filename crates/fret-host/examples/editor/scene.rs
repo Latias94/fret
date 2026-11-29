@@ -1,4 +1,4 @@
-use std::{f32::consts::TAU, mem::size_of, sync::Arc};
+use std::{f32::consts::TAU, mem::size_of};
 
 use fret_core::input::{CursorIcon, PointerCapture};
 use fret_core::{InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiTree};
@@ -115,17 +115,14 @@ impl SceneGpu {
             COLOR_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
-        let view = color.create_view(&Default::default());
-        renderer.register_external_texture(
-            TEXTURE,
-            ExternalTextureDesc {
-                view: view.clone(),
-                transfer: ColorTransfer::Linear,
-                alpha: AlphaMode::Straight,
-                filter: wgpu::FilterMode::Linear,
-                owner: Some(Arc::new(color)),
-            },
+        let descriptor = ExternalTextureDesc::from_texture(
+            color,
+            ColorTransfer::Linear,
+            AlphaMode::Straight,
+            wgpu::FilterMode::Linear,
         );
+        let view = descriptor.view.clone();
+        renderer.register_external_texture(TEXTURE, descriptor);
         let depth = texture(
             device,
             "Editor scene depth",

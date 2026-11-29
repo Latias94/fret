@@ -3,7 +3,7 @@
 use std::{
     fmt,
     hash::{Hash, Hasher},
-    sync::Mutex,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use fret_render::{DrawList, Rect};
@@ -37,14 +37,14 @@ records! {
     pub struct UiSnapshot { pub nodes: Vec<SnapshotNode>, pub focused: Option<NodeId> }
 }
 
-pub trait UiObserver: Send {
-    fn on_frame(&mut self, stats: CoreFrameStats);
-    fn on_invalidation(&mut self, _node: NodeId, _flags: DirtyFlags, _cause: InvalidationCause) {}
+pub trait UiObserver: Send + Sync {
+    fn on_frame(&self, stats: CoreFrameStats);
+    fn on_invalidation(&self, _node: NodeId, _flags: DirtyFlags, _cause: InvalidationCause) {}
 }
 
 pub(crate) struct Observation {
-    observer: Box<dyn UiObserver>,
-    pending: CoreFrameStats,
+    observer: Arc<dyn UiObserver>,
+    pending: Mutex<CoreFrameStats>,
 }
 
 impl fmt::Debug for Observation {
@@ -75,14 +75,13 @@ impl UiTree {
             self.layers().paint_order().map(|layer| layer.root);
         pub(crate) fn inline_children(&self, id: NodeId) -> impl DoubleEndedIterator<Item = NodeId> + '_ =
             self.children(id).iter().copied().filter(|&child| !self.layers().is_layer_root(child));
-        fn observation_mut(&mut self) -> Option<&mut Observation> =
-            self.observation.as_mut().map(|observer| observer.get_mut().expect("observer lock poisoned"));
         pub(crate) fn track_observation(&mut self, update: impl FnOnce(&mut CoreFrameStats)) -> () = {
-            if let Some(observation) = self.observation_mut() { update(&mut observation.pending); }
+            if let Some(observation) = &mut self.observation {
+                update(observation.pending.get_mut().unwrap_or_else(PoisonError::into_inner));
+            }
         };
-        pub fn set_observer(&mut self, observer: Option<Box<dyn UiObserver>>) -> () = {
-            let pending = CoreFrameStats::default();
-            self.observation = observer.map(|observer| Mutex::new(Observation { observer, pending }));
+        pub fn set_observer(&mut self, observer: Option<Arc<dyn UiObserver>>) -> () = {
+            self.observation = observer.map(|observer| Observation { observer, pending: Mutex::default() });
         };
     }
 
@@ -140,8 +139,12 @@ impl UiTree {
         flags: DirtyFlags,
         cause: InvalidationCause,
     ) {
-        if let Some(observation) = self.observation_mut() {
-            observation.pending.invalidations += 1;
+        if let Some(observation) = &mut self.observation {
+            observation
+                .pending
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidations += 1;
             observation.observer.on_invalidation(id, flags, cause);
         }
     }
@@ -150,8 +153,12 @@ impl UiTree {
     /// Extraction calls this automatically. Call it with a reused list for a cached frame.
     pub fn observe_frame(&self, list: &DrawList) {
         if let Some(observation) = &self.observation {
-            let mut observation = observation.lock().expect("observer lock poisoned");
-            let mut stats = std::mem::take(&mut observation.pending);
+            let mut stats = std::mem::take(
+                &mut *observation
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
             stats.live_nodes = self.len();
             stats.draw_commands = list.commands().len();
             stats.glyphs = list.glyphs().len();

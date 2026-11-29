@@ -85,7 +85,7 @@ fn full_batch_rolls_back_derived_values_topology_focus_and_action_interning() {
     let count = store.find_path("mod.editor.count").unwrap();
     let revision = store.revision(count);
     tree.set_focus(Some(ids[0]));
-    mounted.take_delta();
+    mounted.take_delta(&mut store);
     let node = parse_blueprint("template Main { button id=added on-click=confirm; }")
         .unwrap()
         .declarations
@@ -122,7 +122,7 @@ fn full_batch_rolls_back_derived_values_topology_focus_and_action_interning() {
         assert_eq!(store.get(count), Some(&UiValue::I64(2)));
         assert!(store.find_path("mod.editor.new_local").is_none());
         assert!(store.action_interner().resolve(ActionId(0)).is_none());
-        assert_eq!(mounted.take_delta(), MountDelta::default());
+        assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
     }
     draft
         .apply(
@@ -413,12 +413,12 @@ fn host_updates_enforce_loop_size_expansion_and_binding_limits() {
             &policy,
         );
         let id = tree.children(mounted.root())[0];
-        mounted.take_delta();
+        mounted.take_delta(&mut store);
         store.set(path, rows(5));
         let error = mounted.flush(&mut tree, &mut store).unwrap_err();
         assert!(error.message.starts_with(&format!("{limit:?} limit")));
         assert_eq!(tree.children(mounted.root()), &[id]);
-        assert_eq!(mounted.take_delta(), MountDelta::default());
+        assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
         store.set(path, rows(2));
         mounted.flush(&mut tree, &mut store).unwrap();
         assert_eq!(tree.children(mounted.root()).len(), 2);
@@ -448,7 +448,7 @@ fn empty_loop_bodies_still_spend_the_expansion_budget() {
     let error = mounted.flush(&mut tree, &mut store).unwrap_err();
     assert!(error.message.starts_with("Nodes limit"));
     assert!(tree.children(mounted.root()).is_empty());
-    assert_eq!(mounted.take_delta(), MountDelta::default());
+    assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
 }
 
 #[test]
@@ -535,14 +535,14 @@ fn reactive_string_limits_preserve_values_and_reject_oversized_patch_outputs() {
     let [label, title] = tree.children(mounted.root()).try_into().unwrap();
     let path = store.find_path("mod.editor.title").unwrap();
     let revision = store.revision(path);
-    mounted.take_delta();
+    mounted.take_delta(&mut store);
     store.set(input, UiValue::Str("1234567890123456".into()));
     store.set_localizer(Some(Box::new(Message("12345678901234567"))));
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(store.revision(path), revision);
     assert_eq!(tree.kind(label), Some(&NodeKind::Text("[ok]".into())));
     assert_eq!(tree.kind(title), Some(&NodeKind::Text("short".into())));
-    assert_eq!(mounted.take_delta(), MountDelta::default());
+    assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
 
     let mut draft = BlueprintDraft::from_mounted(&mounted);
     let before = draft.source().clone();
@@ -611,7 +611,10 @@ fn textures_require_an_authorized_source_value() {
                 .kind,
             ValidationKind::Asset,
         );
-        assert_eq!(mounted.active_prop(id, "texture"), Some(texture.clone()));
+        assert_eq!(
+            mounted.active_prop(&store, id, "texture"),
+            Some(texture.clone())
+        );
         assert!(matches!(
             tree.kind(id),
             Some(NodeKind::Sprite {
@@ -775,9 +778,12 @@ fn successful_style_and_state_edits_stay_within_their_mount() {
             ],
         )
         .unwrap();
-    assert_eq!(left.active_prop(left_node, "width"), Some(UiValue::I64(24)));
     assert_eq!(
-        right.active_prop(right_node, "width"),
+        left.active_prop(&store, left_node, "width"),
+        Some(UiValue::I64(24))
+    );
+    assert_eq!(
+        right.active_prop(&store, right_node, "width"),
         Some(UiValue::I64(10))
     );
     assert_eq!(tree.kind(left_node), Some(&NodeKind::Text("16".into())));
@@ -918,7 +924,10 @@ fn deterministic_random_stream_matches_state_model_after_each_batch() {
             model = value;
         }
         assert_eq!(store.get(path), Some(&UiValue::I64(model)));
-        assert_eq!(mounted.active_prop(id, "width"), Some(UiValue::I64(model)));
+        assert_eq!(
+            mounted.active_prop(&store, id, "width"),
+            Some(UiValue::I64(model))
+        );
         assert_eq!(tree.children(mounted.root()), &[id]);
         assert_eq!(
             tree.kind(id),
@@ -1202,7 +1211,7 @@ fn an_unmounted_blueprint_cannot_reclaim_its_namespace_or_recreate_its_tree() {
     "#;
     let mut mounted = mount(source, &mut tree, &mut store, &policy);
     assert_eq!(tree.children(mounted.root()).len(), 3);
-    mounted.take_delta();
+    mounted.take_delta(&mut store);
     let mut draft = BlueprintDraft::from_mounted(&mounted);
     assert!(mounted.unmount(&mut tree, &mut store).removed.len() >= 3);
     assert!(tree.is_empty());
@@ -1246,7 +1255,7 @@ fn an_unmounted_blueprint_cannot_reclaim_its_namespace_or_recreate_its_tree() {
         FlushStats::default()
     );
     assert_eq!(tree.children(fresh.root()), live);
-    assert_eq!(mounted.take_delta(), MountDelta::default());
+    assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
 }
 
 #[test]

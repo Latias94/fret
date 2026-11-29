@@ -3,9 +3,8 @@
 use std::{
     iter::successors,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
-        mpsc,
     },
 };
 
@@ -24,6 +23,7 @@ use crate::layout::{
     JustifyContent, LayoutDirection, LayoutState, Length, Overflow, Position,
 };
 use crate::observe::{InvalidationCause, Observation};
+use crate::removals::Removals;
 use crate::semantics::{A11yChange, SemanticsFlags, SemanticsNode};
 use crate::{
     paint::PaintScratch,
@@ -414,8 +414,8 @@ tree_columns! {
         pub(crate) input: InputState,
         pub(crate) motion: MotionState,
         pub(crate) tooltips: crate::behaviors::tooltip::TooltipState,
-        pub(crate) observation: Option<Mutex<Observation>>,
-        removal_listeners: Mutex<SmallVec<[mpsc::Sender<NodeId>; 1]>>,
+        pub(crate) observation: Option<Observation>,
+        pub(crate) removals: Removals,
         affines_dirty: bool,
         pub(crate) dirty_visuals: bool,
     }
@@ -458,12 +458,6 @@ impl UiTree {
         /// Drains nodes whose value bindings may resume after an edit.
         pub fn drain_finished_text_edits(&mut self, matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = NodeId> =
             self.finished_editing.extract_if(matches);
-        /// Reports retired IDs to binding owners outside the core crate.
-        pub fn watch_removals(&self) -> mpsc::Receiver<NodeId> = {
-            let (sender, receiver) = mpsc::channel();
-            self.removal_listeners.lock().expect("removal listeners").push(sender);
-            receiver
-        };
         /// Cancels a reused node's interaction before its authored identity or binding changes.
         pub fn reset_interactive_state(&mut self, id: NodeId) -> () = {
             self.cancel_text_editing(id);
@@ -487,7 +481,7 @@ impl UiTree {
         pub(crate) fn invalidate_affines(&mut self) -> () = self.affines_dirty = !self.transforms.is_empty();
         pub(crate) fn invalidate_paint_order(&mut self) -> () = {
             self.dirty_visuals = true;
-            self.paint_scratch.get_mut().expect("paint scratch lock poisoned").invalidate_order();
+            self.paint_scratch.get_mut().unwrap_or_else(PoisonError::into_inner).invalidate_order();
         };
         /// Overrides the default shaping properties for a text node.
         pub fn set_text_style(&mut self, id: NodeId, style: TextStyle) -> Result<(), TreeError> = {
@@ -616,6 +610,7 @@ impl UiTree {
         self.unlink(id, parent);
         self.children_changed(parent);
 
+        let record_removals = self.removals.begin();
         let mut stack: SmallVec<[NodeId; 16]> = smallvec::smallvec![id];
         while let Some(curr) = stack.pop() {
             self.remove_input_node(curr);
@@ -623,10 +618,9 @@ impl UiTree {
             self.motion.remove(curr);
             self.layout.remove(curr);
             self.clear_columns(curr);
-            self.removal_listeners
-                .get_mut()
-                .expect("removal listeners")
-                .retain(|listener| listener.send(curr).is_ok());
+            if record_removals {
+                self.removals.push(curr);
+            }
             self.track_observation(|stats| stats.removed += 1);
             stack.extend(self.links.remove(curr).expect("live child").children);
             if let Some((flags, index)) = self.dirty.remove(curr)

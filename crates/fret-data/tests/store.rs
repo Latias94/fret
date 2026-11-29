@@ -1,4 +1,7 @@
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use fret_core::{
     ActionId, ChangeSource, DirtyFlags, EditPhase, NodeKind, NodeStyle, UiAction, UiTree,
@@ -130,6 +133,26 @@ fn removing_bindings_repairs_pending_work_and_reverse_indices() {
     assert_eq!(store.flush(&mut tree), FlushStats::default());
     assert!(store.set(path, UiValue::Str("three".into())));
     assert_eq!(store.flush(&mut tree), FlushStats::default());
+}
+
+#[test]
+fn reused_node_slots_drop_the_old_subscription_before_adding_a_new_one() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let old_path = store.path("old");
+    let next_path = store.path("next");
+    let binding = |path| [("value".into(), Arc::new(CompiledExpr::Direct(path)), None)];
+    let old = tree.spawn(NodeKind::Text("old".into()), NodeStyle::default());
+    store.replace_bindings(&tree, old, binding(old_path));
+    tree.remove_subtree(old);
+    let next = tree.spawn(NodeKind::Text("next".into()), NodeStyle::default());
+    store.replace_bindings(&tree, next, binding(next_path));
+
+    store.set(old_path, UiValue::Str("stale value".into()));
+    store.set(next_path, UiValue::Str("new value".into()));
+    let stats = store.flush(&mut tree);
+    assert_eq!(stats.bindings_evaluated, 1);
+    assert_eq!(tree.kind(next), Some(&NodeKind::Text("new value".into())));
 }
 
 #[test]
@@ -321,10 +344,10 @@ fn action_drain_applies_qualified_local_state_and_preserves_host_events() {
 
 #[test]
 fn localizer_replacement_and_revision_both_invalidate() {
-    struct Locale(Rc<Cell<u64>>, &'static str, Direction);
+    struct Locale(Arc<AtomicU64>, &'static str, Direction);
     impl Localizer for Locale {
         fn revision(&self) -> u64 {
-            self.0.get()
+            self.0.load(Ordering::Relaxed)
         }
         fn locale(&self) -> &str {
             self.1
@@ -344,7 +367,7 @@ fn localizer_replacement_and_revision_both_invalidate() {
     let title = store.path("title");
     let expr = CompiledExpr::compile_expr("t('title')", |path| store.path(path)).unwrap();
     store.replace_computed([(title, Some(expr))]).unwrap();
-    let revision = Rc::new(Cell::new(0));
+    let revision = Arc::new(AtomicU64::new(0));
     store.set_localizer(Some(Box::new(Locale(
         revision.clone(),
         "en",
@@ -366,7 +389,7 @@ fn localizer_replacement_and_revision_both_invalidate() {
     );
     assert_eq!(store.get(title), Some(&UiValue::Str("ar".into())));
 
-    revision.set(9);
+    revision.store(9, Ordering::Relaxed);
     assert_eq!(store.flush(&mut tree).derived_evaluated, 1);
     assert_eq!(store.revision(PathId::LOCALE_REV), Some(3));
     assert_eq!(store.flush(&mut tree).derived_evaluated, 0);

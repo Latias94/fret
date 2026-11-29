@@ -15,7 +15,7 @@ Most UI frameworks fall into one of three architectures:
 1. **Immediate Mode (`egui`, Dear ImGui, Blender `uiBlock`)**: User code walks and submits every visible widget every frame. Minimal setup, great for ad-hoc debug tools, but CPU traversal and geometry tessellation scale with `O(N)` widgets every frame, and styling/layout/IME/designer workflows hit hard ceilings at shipping-game or commercial-editor scale.
 2. **View-Retained / Element-Immediate Hybrid (`gpui`, React/VDOM-style)**: Persistent stateful Views re-execute Rust/JS `render()` functions to allocate transient element trees + boxed closures into a per-frame arena, then rely on intricate cross-frame replay caches (`reuse_prepaint`, `reuse_paint`, `PathHash` layout pools) to skip unchanged subtrees.
 3. **Single-Model Data-Driven Retained SoA (Fret)**:
-   - **Persistent SoA Scene Graph (`UiTree`)**: Every UI node owns a permanent `NodeId` (`slotmap`) storing styles, 1:1 mirrored `TaffyTree` layout handles, hit bounds, clip state, focus/IME/animation state, and sparse `SemanticsNode` in place — never reconstructed per frame.
+   - **Persistent SoA Scene Graph (`UiTree`)**: Every UI node owns a permanent `NodeId` (`slotmap`) storing styles, 1:1 Taffy layout caches, hit bounds, clip state, focus/IME/animation state, and sparse `SemanticsNode` in place — never reconstructed per frame.
    - **Zero Closures on the Tree (`DataStore` + `CompiledExpr` + `UiAction`)**: State lives in an interned `PathId(u32)` store; declarative bindings compile once to a static topological DAG; user interactions emit serializable `UiAction`s (and separate sensory `UiCue`s).
    - **Code / Data Separation (`.fret` KDL v2)**: Layout, styling, semantic tokens, animations, and bindings are pure data assets — not opaque compiled Rust closures.
 
@@ -35,14 +35,14 @@ Using a `wgpu` storage buffer is **only the final 15–20%** of Fret's performan
 
 ```mermaid
 flowchart LR
-  L1["1. Reactive O(changed)\nDataStore DAG + O(1) selects"] --> L2["2. Incremental Layout & Text\n1:1 TaffyTree + Contain + 2-tier Parley"]
+  L1["1. Reactive O(changed)\nDataStore DAG + O(1) selects"] --> L2["2. Incremental Layout & Text\n1:1 Taffy caches + Contain + 2-tier Parley"]
   L2 --> L3["3. Virtualization\nSegmentTree VirtualAxis + NodePool"]
   L3 --> L4["4. Zero-Alloc Extract & Batch\nFlat SoA + Shader Clip + R-tree BoundsTree"]
   L4 --> L5["5. Procedural GPU Submit\nSingle Storage Buffer + Strip 0..4 + SDF"]
 ```
 
 1. **Layer 1 — Scoped Reactive Fanout**: Value-indexed `selects` buckets locate old and new subscriber lists in `O(1)` and patch only those `k` affected targets (`O(k)`), while static-DAG expressions evaluate in topological `rank` order with equality cutoff.
-2. **Layer 2 — Incremental Layout (`taffy 0.16`) & Two-Tier Text (`parley 0.13`)**: Only `DirtyFlags::LAYOUT` nodes sync to the persistent `TaffyTree`; `Contain` prevents local text edits from reflowing the whole window; `parley` separates cheap intrinsic measurement from glyph shaping and caches shaped runs.
+2. **Layer 2 — Incremental Layout (`taffy 0.16`) & Two-Tier Text (`parley 0.13`)**: `DirtyFlags::LAYOUT` invalidates the affected retained layout caches; `Contain` prevents local text edits from reflowing the whole window; `parley` separates cheap intrinsic measurement from glyph shaping and caches shaped runs.
 3. **Layer 3 — Constant-Node Virtualization (`SegmentTree` + `NodePool`)**: A 100,000-row outliner, table, or chat log maintains `O(log N)` variable-height offsets while keeping only the ~40–60 visible `NodeId`s alive in `UiTree`.
 4. **Layer 4 — Zero-Alloc Flat Extraction + Clip Culling + Balanced `BoundsTree` + Shader Clipping**:
    - Capacity-retaining `DrawList` and `PaintScratch` avoid steady-frame Rust heap allocations, and axis-aligned clipped `ScrollView`s cull off-screen subtrees during extraction;

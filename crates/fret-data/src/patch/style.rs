@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use fret_core::behaviors::MotionProperty;
@@ -11,7 +9,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
-use super::reconcile::{ActiveProps, MountChanges};
+use super::reconcile::ActiveProps;
 use super::{CustomPropSpec, CustomTagSpec, MountedNode, Property, PropertyValue};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, SpanCheck, UiBlueprint,
@@ -21,6 +19,7 @@ use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
 use crate::motion::{Effect, Effects, Keyframes, TRANSFORM_PROPERTIES};
 use crate::store::DataStore;
+use crate::store::MountToken;
 use crate::value::{PathId, UiValue, ValueKind, is_system_token};
 use UiValue::{I64, Null};
 
@@ -238,7 +237,7 @@ pub(super) fn refresh_node(
     store: &mut DataStore,
     id: NodeId,
     node: &mut MountedNode,
-    changes: &Rc<RefCell<MountChanges>>,
+    mount: MountToken,
     initialize: bool,
     seeds: &mut [Option<UiValue>],
 ) {
@@ -340,7 +339,7 @@ pub(super) fn refresh_node(
         tree.set_text_style(id, text).expect("mounted node");
         tree.set_text_input(id, matches!(tag, "text_input" | "text-input"));
     }
-    let active = changes.borrow();
+    let active = store.mount_changes(mount).expect("active mount");
     let disabled = find_prop(&values, "disabled");
     if disabled.is_some() || find_prop(active.props(id), "disabled").is_some() {
         tree.apply_property(id, "disabled", disabled.unwrap_or(&Null));
@@ -354,7 +353,6 @@ pub(super) fn refresh_node(
             tree.apply_property(id, name, value.unwrap_or(&Null));
         }
     }
-    drop(active);
     if initialize {
         // Initialize newly mounted nodes at their authored values before enabling transitions.
         effects.set_transitions(tree, id, &empty);
@@ -362,13 +360,15 @@ pub(super) fn refresh_node(
     if animation_changed {
         tree.set_animation(id, effects.animation.as_deref().cloned());
     }
-    changes.borrow_mut().replace(id, values, effects_changed);
+    store
+        .mount_changes_mut(mount)
+        .replace(id, values, effects_changed);
     tree.set_action_string_limit(id, node.max_string_bytes);
     store.replace_owned_bindings(
         tree,
         id,
         bindings,
-        Some((changes, node.max_string_bytes)),
+        Some((mount, node.max_string_bytes)),
         |name| MotionProperty::from_name(name).is_some_and(|p| effects.animates(p)),
     );
     if effects_changed {

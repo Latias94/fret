@@ -36,8 +36,8 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     let id = tree.children(mounted.root())[0];
     assert_eq!(mounted.tag(id), Some(DATA_GRID_TAG.tag));
     let mut runtime = GridMounts::default();
-    let delta = mounted.take_delta();
-    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    let delta = mounted.take_delta(&mut store);
+    let errors = runtime.apply_delta(&mut tree, &store, &mounted, &delta, |_, _| {});
     assert!(errors.is_empty(), "{errors:?}");
 
     let grid = runtime.get_mut(id).unwrap();
@@ -79,12 +79,12 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
         )
         .is_err()
     );
-    assert!(mounted.take_delta().props_changed.is_empty());
+    assert!(mounted.take_delta(&mut store).props_changed.is_empty());
 
     store.set(tile, UiValue::Bool(false));
     mounted.flush(&mut tree, &mut store).unwrap();
-    let delta = mounted.take_delta();
-    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    let delta = mounted.take_delta(&mut store);
+    let errors = runtime.apply_delta(&mut tree, &store, &mounted, &delta, |_, _| {});
     assert!(
         matches!(errors.as_slice(), [(node, GridError::InvalidProp("tile-width"))] if *node == id)
     );
@@ -100,9 +100,9 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
         parse_blueprint(&changed).unwrap(),
     )
     .unwrap();
-    let delta = mounted.take_delta();
+    let delta = mounted.take_delta(&mut store);
     assert_eq!(delta.props_changed, [id]);
-    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    let errors = runtime.apply_delta(&mut tree, &store, &mounted, &delta, |_, _| {});
     assert!(errors.is_empty(), "{errors:?}");
     let grid = runtime.get_mut(id).unwrap();
     assert_eq!(tree.children(mounted.root()), &[id]);
@@ -131,10 +131,9 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
         parse_blueprint(retagged).unwrap(),
     )
     .unwrap();
-    let delta = mounted.take_delta();
-    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |tree, node| {
+    let delta = mounted.take_delta(&mut store);
+    let errors = runtime.apply_delta(&mut tree, &store, &mounted, &delta, |tree, node| {
         assert!(tree.kind(node).is_some());
-        store.unsubscribe_node(tree.id(), node);
     });
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(tree.children(mounted.root()), &[id]);
@@ -175,8 +174,8 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     .unwrap();
     let id = tree.children(mounted.root())[0];
     let mut runtime = GridMounts::default();
-    let delta = mounted.take_delta();
-    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    let delta = mounted.take_delta(&mut store);
+    let errors = runtime.apply_delta(&mut tree, &store, &mounted, &delta, |_, _| {});
     assert!(errors.is_empty(), "{errors:?}");
     let grid = runtime.get_mut(id).unwrap();
     let stored = Cell::new(1, 1);
@@ -206,9 +205,9 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
         parse_blueprint(&changed).unwrap(),
     )
     .unwrap();
-    let delta = mounted.take_delta();
+    let delta = mounted.take_delta(&mut store);
     assert_eq!(delta.props_changed, [id]);
-    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    let errors = runtime.apply_delta(&mut tree, &store, &mounted, &delta, |_, _| {});
     assert!(errors.is_empty(), "{errors:?}");
     let grid = runtime.get(id).unwrap();
     assert_eq!(grid.content_size(), [42.0, 19.0]);
@@ -220,8 +219,8 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     );
     store.set(overscan, UiValue::I64(7));
     mounted.flush(&mut tree, &mut store).unwrap();
-    let delta = mounted.take_delta();
-    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    let delta = mounted.take_delta(&mut store);
+    let errors = runtime.apply_delta(&mut tree, &store, &mounted, &delta, |_, _| {});
     assert!(errors.is_empty(), "{errors:?}");
     let grid = runtime.get(id).unwrap();
     assert_eq!(grid.content_size(), [42.0, 18.0]);
@@ -238,8 +237,8 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     );
     store.set(overscan, UiValue::I64(2));
     mounted.flush(&mut tree, &mut store).unwrap();
-    let delta = mounted.take_delta();
-    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    let delta = mounted.take_delta(&mut store);
+    let errors = runtime.apply_delta(&mut tree, &store, &mounted, &delta, |_, _| {});
     assert!(matches!(errors.as_slice(), [(node, GridError::OutOfBounds)] if *node == id));
     let grid = runtime.get(id).unwrap();
     assert_eq!(grid.content_size(), [42.0, 18.0]);
@@ -248,8 +247,8 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
 
     store.set(columns, authored_columns);
     mounted.flush(&mut tree, &mut store).unwrap();
-    let delta = mounted.take_delta();
-    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    let delta = mounted.take_delta(&mut store);
+    let errors = runtime.apply_delta(&mut tree, &store, &mounted, &delta, |_, _| {});
     assert!(errors.is_empty(), "{errors:?}");
     let grid = runtime.get(id).unwrap();
     assert_eq!(grid.content_size(), [42.0, 19.0]);
@@ -294,10 +293,10 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
     .unwrap();
     let [id, landing]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
     let mut grids = GridMounts::default();
-    let delta = mount.take_delta();
+    let delta = mount.take_delta(&mut store);
     assert!(
         grids
-            .apply_delta(&mut tree, &mount, &delta, |_, _| {})
+            .apply_delta(&mut tree, &store, &mount, &delta, |_, _| {})
             .is_empty()
     );
     let grid = grids.get_mut(id).unwrap();
@@ -357,11 +356,11 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
         Some(&NodeKind::Text("original draft".into()))
     );
     patch_blueprint(&mut tree, &mut store, &mut mount, document()).unwrap();
-    let delta = mount.take_delta();
+    let delta = mount.take_delta(&mut store);
     assert_eq!(delta.sessions_reset, [id]);
     assert!(
         grids
-            .apply_delta(&mut tree, &mount, &delta, |_, _| {})
+            .apply_delta(&mut tree, &store, &mount, &delta, |_, _| {})
             .is_empty()
     );
     assert_eq!(

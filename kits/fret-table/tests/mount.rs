@@ -44,7 +44,7 @@ impl Fixture {
         let mut store = DataStore::new();
         let height = store.key::<f64>("row_height");
         store.set_typed(height, 10.5);
-        let mut mounted = mount_blueprint_with_tags(
+        let mounted = mount_blueprint_with_tags(
             &mut tree,
             &mut store,
             parse_blueprint(source).unwrap(),
@@ -56,8 +56,8 @@ impl Fixture {
         let id = tree.children(mounted.root())[0];
         let divider = tree.children(id)[0];
         let mut tables = Tables::default();
-        let delta = mounted.take_delta();
-        tables.apply_delta(&mut tree, Some(&mounted), &delta, |_, _| {});
+        let delta = mounted.take_delta(&mut store);
+        tables.apply_delta(&mut tree, &store, Some(&mounted), &delta, |_, _| {});
         Self {
             tree,
             store,
@@ -69,12 +69,14 @@ impl Fixture {
     }
 
     fn deliver_delta(&mut self) {
-        let delta = self.mounted.take_delta();
-        let store = &mut self.store;
-        self.tables
-            .apply_delta(&mut self.tree, Some(&self.mounted), &delta, |tree, node| {
-                store.unsubscribe_node(tree.id(), node);
-            });
+        let delta = self.mounted.take_delta(&mut self.store);
+        self.tables.apply_delta(
+            &mut self.tree,
+            &self.store,
+            Some(&self.mounted),
+            &delta,
+            |_, _| {},
+        );
     }
 
     fn patch(&mut self, source: &str) {
@@ -353,9 +355,7 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     assert!(ui.tables.get(ui.id).is_some());
     let final_delta = ui.mounted.unmount(&mut ui.tree, &mut ui.store);
     ui.tables
-        .apply_delta(&mut ui.tree, None, &final_delta, |tree, node| {
-            ui.store.unsubscribe_node(tree.id(), node)
-        });
+        .apply_delta(&mut ui.tree, &ui.store, None, &final_delta, |_, _| {});
     assert!(ui.tables.get(ui.id).is_none());
     assert!(ui.tree.is_empty());
 }

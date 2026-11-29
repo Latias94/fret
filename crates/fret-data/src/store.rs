@@ -15,21 +15,20 @@ use crate::{
     },
 };
 use UiValue::{Bool, I64, Null, Str};
-use fret_core::{ActionInterner, EditPhase, NodeId, TreeId, UiAction, UiTree, layout::Direction};
+use fret_core::{
+    ActionInterner, EditPhase, NodeId, RemovalCursor, TreeId, UiAction, UiTree, layout::Direction,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{
-    cell::RefCell,
     cmp::Reverse,
     collections::BinaryHeap,
     fmt, mem,
-    rc::{Rc, Weak},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
-        mpsc,
     },
 };
 use thiserror::Error;
@@ -47,6 +46,14 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreId(u64);
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct MountToken(pub(crate) u64);
+
+struct MountRuntime {
+    changes: MountChanges,
+    watched: FxHashSet<PathId>,
+}
+
 data_records! {
     [Clone, Copy, PartialEq, Eq] pub(crate) struct Extern { pub kind: ValueKind, pub read_only: bool }
     /// Work performed during one call to [`DataStore::flush`].
@@ -56,7 +63,7 @@ data_records! {
     // Selector work records match changes relative to the last evaluation or seed.
     [Clone, Copy, PartialEq, Eq] enum Refresh { Forced, Toggle, Unchanged, }
     [Default] struct NodeSubscriptions {
-        bindings: SmallVec<[BindingId; 2]>, mount: Weak<RefCell<MountChanges>>, owner: u64, max_string_bytes: Option<usize>,
+        bindings: SmallVec<[BindingId; 2]>, owner: MountToken, max_string_bytes: Option<usize>,
     }
     [PartialEq] pub(crate) struct Computed { pub expr: Expr, pub max_string_bytes: usize, pub span: SourceSpan }
     [Clone, Default] struct PathState {
@@ -67,14 +74,14 @@ data_records! {
         node: NodeId, prop: SmolStr, expr: Arc<Expr>, selector: Option<(PathId, ValueKey)>,
         // Reverse indices in the same order as the expression's static dependencies.
         readers: SmallVec<[usize; 2]>,
-        previous: Option<UiValue>, pending: Option<Refresh>, animated: bool, owner: u64,
+        previous: Option<UiValue>, pending: Option<Refresh>, animated: bool, owner: MountToken,
     }
     [Default] struct BindingReaders { direct: Readers, selectors: FxHashMap<ValueKey, Readers> }
     [] struct TreeSubscriptions {
-        nodes: SparseSecondaryMap<NodeId, NodeSubscriptions>, subs: Subscriptions, removed: mpsc::Receiver<NodeId>,
+        nodes: SparseSecondaryMap<NodeId, NodeSubscriptions>, subs: Subscriptions, removed: RemovalCursor,
     }
     [Default] struct Subscriptions {
-        paths: FxHashMap<PathId, BindingReaders>, bindings: SlotMap<BindingId, Binding>, work: FxHashMap<u64, Vec<BindingId>>,
+        paths: FxHashMap<PathId, BindingReaders>, bindings: SlotMap<BindingId, Binding>, work: FxHashMap<MountToken, Vec<BindingId>>,
         selected_before: FxHashMap<PathId, Option<ValueKey>>,
     }
     [Clone, Default] struct Environment {
@@ -115,21 +122,14 @@ pub(crate) fn next_id() -> u64 {
 
 impl TreeSubscriptions {
     accessors! {
-        fn new(tree: &UiTree) -> Self = Self { nodes: SparseSecondaryMap::new(), subs: Subscriptions::default(), removed: tree.watch_removals() };
+        fn new(tree: &UiTree) -> Self = Self { nodes: SparseSecondaryMap::new(), subs: Subscriptions::default(), removed: tree.removal_cursor() };
         fn unsubscribe(&mut self, node: NodeId) -> () = {
-            if let Some(links) = self.nodes.remove(node) {
-                for id in links.bindings { self.subs.remove_binding(id); }
-            }
+            if let Some(links) = self.nodes.remove(node) { self.subs.remove_node_bindings(links); }
         };
-        fn prune(&mut self) -> bool = {
-            loop {
-                match self.removed.try_recv() {
-                    Ok(node) => self.unsubscribe(node),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => return false,
-                }
+        fn prune(&mut self, tree: &UiTree) -> () = {
+            for node in tree.drain_removals(&mut self.removed) {
+                if let Some(links) = self.nodes.remove(node) { self.subs.remove_node_bindings(links); }
             }
-            !self.nodes.is_empty()
         };
     }
 }
@@ -158,7 +158,7 @@ impl Binding {
     fn enqueue(
         &mut self,
         id: BindingId,
-        work: &mut FxHashMap<u64, Vec<BindingId>>,
+        work: &mut FxHashMap<MountToken, Vec<BindingId>>,
         refresh: Refresh,
     ) {
         let pending = self.pending.get_or_insert_with(|| {
@@ -210,7 +210,7 @@ impl Subscriptions {
                 binding.previous = Some(value);
             } else if binding.previous.is_none() { binding.enqueue(id, &mut self.work, Forced); }
         };
-        fn insert(&mut self, node: NodeId, owner: u64, (prop, (expr, seed)): (SmolStr, BoundExpression), path_count: usize) -> Option<BindingId> = {
+        fn insert(&mut self, node: NodeId, owner: MountToken, (prop, (expr, seed)): (SmolStr, BoundExpression), path_count: usize) -> Option<BindingId> = {
             expr.dependencies().all(|path| (path.0 as usize) < path_count).then_some(())?;
             let id = self.bindings.insert(Binding {
                 node,
@@ -235,6 +235,11 @@ impl Subscriptions {
             self.seed(id, seed);
             Some(id)
         };
+    }
+    fn remove_node_bindings(&mut self, links: NodeSubscriptions) {
+        for id in links.bindings {
+            self.remove_binding(id);
+        }
     }
     fn remove_binding(&mut self, id: BindingId) {
         let binding = self.bindings.remove(id).expect("registered binding");
@@ -263,13 +268,14 @@ pub struct DataStore {
     trees: FxHashMap<TreeId, TreeSubscriptions>,
     scratch: EvalScratch,
     journal: Option<Journal>,
-    watches: FxHashMap<PathId, FxHashMap<u64, Weak<RefCell<MountChanges>>>>,
+    mounts: FxHashMap<MountToken, MountRuntime>,
+    watches: FxHashMap<PathId, FxHashSet<MountToken>>,
 }
 impl Default for DataStore {
     accessors! {
         fn default() -> Self = Self {
             id: StoreId(next_id()), trees: FxHashMap::default(), scratch: EvalScratch::default(),
-            journal: None, watches: FxHashMap::default(),
+            journal: None, mounts: FxHashMap::default(), watches: FxHashMap::default(),
             state: StoreState {
                 values: vec![I64(0)], environment: Environment { locale_revision: Some(None), ..Environment::default() },
                 paths: vec![PathState { origin: Token, initialized: true, ..PathState::default() }],
@@ -487,9 +493,17 @@ impl DataStore {
                 if bindings.nodes.is_empty() { self.remove_tree(tree); }
             }
         };
-        pub(crate) fn clear_mount_work(&mut self, tree: TreeId, mount: u64) -> () = {
-            if let Some(t) = self.trees.get_mut(&tree) { t.subs.work.remove(&mount); }
+        pub(crate) fn register_mount(&mut self, token: MountToken) -> () = {
+            self.mounts.insert(token, MountRuntime { watched: FxHashSet::default(), changes: MountChanges::default() });
         };
+        pub(crate) fn remove_mount(&mut self, tree: TreeId, token: MountToken) -> Option<MountChanges> = {
+            self.watch(token, FxHashSet::default());
+            if let Some(t) = self.trees.get_mut(&tree) { t.subs.work.remove(&token); }
+            Some(self.mounts.remove(&token)?.changes)
+        };
+        pub(crate) fn mount_changes(&self, token: MountToken) -> Option<&MountChanges> = Some(&self.mounts.get(&token)?.changes);
+        pub(crate) fn mount_changes_mut(&mut self, token: MountToken) -> &mut MountChanges = &mut self.mounts.get_mut(&token).expect("active mount").changes;
+        pub(crate) fn has_structural_reads(&self, token: MountToken) -> bool = self.mounts.get(&token).is_some_and(|mount| !mount.watched.is_empty());
         fn touch(&mut self, path: PathId) -> () = {
             if let Some(journal) = &mut self.journal { journal.save(&self.state, path); }
         };
@@ -512,28 +526,27 @@ impl DataStore {
             }
             result
         };
-        pub(crate) fn watch(&mut self, mount: &Rc<RefCell<MountChanges>>, previous: &FxHashSet<PathId>, next: &FxHashSet<PathId>) -> () = {
-            let owner = mount.borrow().owner;
-            for path in previous.difference(next) {
+        pub(crate) fn watch(&mut self, token: MountToken, next: FxHashSet<PathId>) -> () = {
+            let Some(mount) = self.mounts.get_mut(&token) else { return; };
+            for path in mount.watched.difference(&next) {
                 if let Some(watches) = self.watches.get_mut(path) {
-                    watches.remove(&owner);
+                    watches.remove(&token);
                     if watches.is_empty() { self.watches.remove(path); }
                 }
             }
-            for &path in next.difference(previous) { self.watches.entry(path).or_default().insert(owner, Rc::downgrade(mount)); }
+            for &path in next.difference(&mount.watched) { self.watches.entry(path).or_default().insert(token); }
+            mount.watched = next;
         };
         fn notify(&mut self, path: PathId, old: &UiValue) -> () = {
             self.trees.retain(|_, tree| {
-                let live = tree.prune();
+                let live = tree.removed.is_live();
                 if live { tree.subs.changed(path, old); }
                 live
             });
-            if let Some(watches) = self.watches.get_mut(&path) {
-                watches.retain(|_, mount| mount.upgrade().is_some_and(|mount| {
-                    mount.borrow_mut().structural_dirty = true;
-                    true
-                }));
-                if watches.is_empty() { self.watches.remove(&path); }
+            if let Some(watches) = self.watches.get(&path) {
+                for token in watches {
+                    if let Some(mount) = self.mounts.get_mut(token) { mount.changes.structural_dirty = true; }
+                }
             }
         };
         /// Replaces the node's bindings. A pre-applied value supersedes queued work for that property.
@@ -541,7 +554,7 @@ impl DataStore {
             self.replace_owned_bindings(tree, node, bindings, None, |_| false);
         pub(crate) fn replace_owned_bindings(
             &mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput>,
-            owner: Option<(&Rc<RefCell<MountChanges>>, Option<usize>)>, animated: impl Fn(&str) -> bool,
+            owner: Option<(MountToken, Option<usize>)>, animated: impl Fn(&str) -> bool,
         ) -> () = {
             if tree.kind(node).is_none() { return; }
             let mut incoming: FxHashMap<_, _> = bindings.into_iter().map(|(prop, expr, seed)| (prop, (expr, seed))).collect();
@@ -551,12 +564,13 @@ impl DataStore {
                 self.unsubscribe_node(tree.id(), node);
                 return;
             }
-            let TreeSubscriptions { nodes, subs, .. } = self.trees.entry(tree.id()).or_insert_with(|| TreeSubscriptions::new(tree));
+            let subscriptions = self.trees.entry(tree.id()).or_insert_with(|| TreeSubscriptions::new(tree));
+            subscriptions.prune(tree);
+            let TreeSubscriptions { nodes, subs, .. } = subscriptions;
             let Some(entry) = nodes.entry(node) else { return; };
             let links = entry.or_default();
             if let Some((mount, limit)) = owner {
-                links.owner = mount.borrow().owner;
-                links.mount = Rc::downgrade(mount);
+                links.owner = mount;
                 links.max_string_bytes = limit;
             }
             let owner = links.owner;
@@ -636,10 +650,11 @@ impl DataStore {
             }
             Ok(count)
         };
-        pub(crate) fn flush_bindings(&mut self, tree: &mut UiTree, derived_evaluated: usize, owner: Option<u64>) -> FlushStats = {
+        pub(crate) fn flush_bindings(&mut self, tree: &mut UiTree, derived_evaluated: usize, owner: Option<MountToken>) -> FlushStats = {
             let mut stats = FlushStats { derived_evaluated, ..FlushStats::default() };
             let Some(bindings) = self.trees.get_mut(&tree.id()) else { return stats };
-            if !bindings.prune() { self.remove_tree(tree.id()); return stats; }
+            bindings.prune(tree);
+            if bindings.nodes.is_empty() { self.remove_tree(tree.id()); return stats; }
             let TreeSubscriptions { nodes, subs, .. } = bindings;
             let finished: SmallVec<[_; 8]> = tree.drain_finished_text_edits(|id| owner.is_none_or(|m| nodes.get(*id).is_some_and(|links| links.owner == m))).collect();
             subs.settle_selection(&self.state.values);
@@ -672,10 +687,8 @@ impl DataStore {
                         usize::from(tree.apply_property(binding.node, &binding.prop, &value));
                 }
                 if binding.previous.as_ref() != Some(&value) {
-                    if let Some(mount) = links.and_then(|node| node.mount.upgrade()) {
-                        mount
-                            .borrow_mut()
-                            .update_binding(binding.node, &binding.prop, &value);
+                    if let Some(mount) = self.mounts.get_mut(&binding.owner) {
+                        mount.changes.update_binding(binding.node, &binding.prop, &value);
                     }
                     binding.previous = Some(value);
                 }

@@ -37,7 +37,7 @@ pub(super) enum Pad {
 struct FrameObservation(Arc<Mutex<CoreFrameStats>>);
 
 impl UiObserver for FrameObservation {
-    fn on_frame(&mut self, stats: CoreFrameStats) {
+    fn on_frame(&self, stats: CoreFrameStats) {
         *self.0.lock().expect("HUD frame statistics") = stats;
     }
 }
@@ -252,7 +252,7 @@ impl Hud {
             let panel =
                 VisualInspector::mount(&mut self.tree, self.mounted.root(), &mut self.store)?;
             let observation = FrameObservation::default();
-            self.tree.set_observer(Some(Box::new(observation.clone())));
+            self.tree.set_observer(Some(Arc::new(observation.clone())));
             self.visual = Some(Inspector {
                 panel,
                 observation,

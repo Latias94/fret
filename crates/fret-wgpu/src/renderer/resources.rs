@@ -4,7 +4,7 @@ use std::{
     any::Any,
     mem::size_of,
     num::NonZeroU64,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -311,20 +311,43 @@ pub struct ExternalTextureDesc {
     pub alpha: AlphaMode,
     pub filter: wgpu::FilterMode,
     /// Optional lease on the caller's backing resource, for example a pooled render target.
-    pub owner: Option<Arc<dyn Any + Send + Sync>>,
+    pub owner: Option<TextureLease>,
 }
 
+/// A caller-owned resource retained until its recorded passes finish.
+#[cfg(not(target_arch = "wasm32"))]
+pub type TextureLease = Arc<dyn Any + Send + Sync>;
+/// A caller-owned resource retained on the WebGPU thread until its recorded passes finish.
+#[cfg(target_arch = "wasm32")]
+pub type TextureLease = Arc<dyn Any>;
+
 impl ExternalTextureDesc {
+    /// Samples the default view of an owned texture and retains its backing resource.
+    pub fn from_texture(
+        texture: wgpu::Texture,
+        transfer: ColorTransfer,
+        alpha: AlphaMode,
+        filter: wgpu::FilterMode,
+    ) -> Self {
+        Self {
+            view: texture.create_view(&Default::default()),
+            transfer,
+            alpha,
+            filter,
+            owner: Some(Arc::new(texture)),
+        }
+    }
+
     pub(super) fn sample_flags(&self) -> u32 {
         u32::from(self.alpha == AlphaMode::Premultiplied)
             | (u32::from(self.transfer == ColorTransfer::Srgb) << 1)
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct TextureBinding {
     pub group: wgpu::BindGroup,
-    pub owner: Option<Arc<dyn Any + Send + Sync>>,
+    pub owner: Option<TextureLease>,
 }
 
 #[derive(Debug)]
@@ -336,10 +359,52 @@ pub(super) struct TextureSlot {
 
 impl TextureSlot {
     pub(super) fn bind(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let binding = self.binding.lock().expect("texture binding lock poisoned");
+        let binding = self
+            .binding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         pass.set_bind_group(2, &binding.group, &[]);
-        if let Some(owner) = binding.owner.clone() {
+        if let Some(owner) = binding.owner {
+            #[cfg(target_arch = "wasm32")]
+            let owner = web_lease::PendingLease::new(owner);
             pass.on_submitted_work_done(move || drop(owner));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod web_lease {
+    use std::{
+        cell::RefCell,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use rustc_hash::FxHashMap;
+
+    use super::TextureLease;
+
+    thread_local! {
+        static LEASES: RefCell<FxHashMap<u64, TextureLease>> = RefCell::default();
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    // wgpu takes a Send completion closure even though WebGPU runs it on the owning thread.
+    // Capturing this ID also releases an unsubmitted lease when its command buffer is dropped.
+    pub(super) struct PendingLease(u64);
+
+    impl PendingLease {
+        pub(super) fn new(owner: TextureLease) -> Self {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            LEASES.with(|leases| leases.borrow_mut().insert(id, owner));
+            Self(id)
+        }
+    }
+
+    impl Drop for PendingLease {
+        fn drop(&mut self) {
+            // A user-owned lease may itself drop a submission. Release the borrow first.
+            let _ = LEASES.try_with(|leases| leases.borrow_mut().remove(&self.0));
         }
     }
 }

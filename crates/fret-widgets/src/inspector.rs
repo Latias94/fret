@@ -959,7 +959,7 @@ impl VisualInspector {
             tree.remove_subtree(node);
         }
         // Newly mounted nodes may already have been shaped before the first delta was read.
-        self.panel.take_delta();
+        self.panel.take_delta(store);
         for id in self.panel.unmount(tree, store).removed {
             text.remove(id);
         }

@@ -57,9 +57,9 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
         store,
     )
     .unwrap();
-    ui.sync_mount(|tree, mount, delta| {
-        number.sync_mount(tree, mount, &delta);
-        tables.apply_delta(tree, Some(mount), &delta, |_, _| {});
+    ui.sync_mount(|tree, store, mount, delta| {
+        number.sync_mount(tree, store, mount, &delta);
+        tables.apply_delta(tree, store, Some(mount), &delta, |_, _| {});
     })
     .unwrap();
     let [table_root] = Finder::Key("table")

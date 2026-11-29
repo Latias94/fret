@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use fret_core::layout::{Display, EdgeInsets, Length, Overflow, fr, length};
+use fret_core::layout::{Display, EdgeInsets, GridTrack, Length, Overflow};
 use fret_core::semantics::SemanticsRole;
 use fret_core::{
     ActionId, ChangeSource, DirtyFlags, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton,
@@ -332,8 +332,8 @@ fn grid_property_updates_reuse_tracks_and_mark_exact_dirty_flags() {
         NodeKind::Box,
         NodeStyle {
             display: Display::Grid,
-            grid_template_rows: vec![length(30.0)],
-            grid_template_columns: vec![length(20.0), fr(1.0)],
+            grid_template_rows: vec![GridTrack::length(Length::Px(30.0))],
+            grid_template_columns: vec![GridTrack::length(Length::Px(20.0)), GridTrack::fr(1.0)],
             ..Default::default()
         },
     );

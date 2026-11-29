@@ -1,7 +1,7 @@
 use std::{fmt, ops::Range, sync::Arc};
 
 use fret_render::{DrawList, GlyphKey, PositionedGlyph, Rect};
-use parley::fontique::{Collection, Synthesis};
+use parley::fontique::{Collection, CollectionOptions, Synthesis};
 use parley::style::BaselineShift;
 use parley::{
     BaseDirection, BoundingBox, ContentWidths, FontContext, LayoutContext, PositionedLayoutItem,
@@ -86,7 +86,6 @@ impl CachedTextLayout {
     }
 }
 
-#[derive(Default)]
 struct TextShaper {
     fonts: FontContext,
     scratch: LayoutContext<Brush>,
@@ -97,6 +96,22 @@ struct TextShaper {
 }
 
 impl TextShaper {
+    fn new(system_fonts: bool) -> Self {
+        Self {
+            fonts: FontContext {
+                collection: Collection::new(CollectionOptions {
+                    shared: false,
+                    system_fonts,
+                }),
+                source_cache: Default::default(),
+            },
+            scratch: LayoutContext::new(),
+            font_db_rev: 0,
+            by_face: FxHashMap::default(),
+            instances: Vec::new(),
+        }
+    }
+
     fn intern(&mut self, run: &Run<'_, Brush>) -> u32 {
         let face = run.font();
         let coords = run.normalized_coords().iter().map(|coord| coord.to_bits());
@@ -224,11 +239,7 @@ pub struct TextLayoutCache {
 
 impl Default for TextLayoutCache {
     fn default() -> Self {
-        Self {
-            shaper: TextShaper::default(),
-            entries: FxHashMap::default(),
-            font_namespace: fret_render::next_font_namespace(),
-        }
+        Self::with_fonts(false)
     }
 }
 
@@ -244,6 +255,20 @@ impl fmt::Debug for TextLayoutCache {
 }
 
 impl TextLayoutCache {
+    /// Loads native fonts when the `system-fonts` Cargo feature is enabled.
+    #[cfg(feature = "system-fonts")]
+    pub fn with_system_fonts() -> Self {
+        Self::with_fonts(true)
+    }
+
+    fn with_fonts(system_fonts: bool) -> Self {
+        Self {
+            shaper: TextShaper::new(system_fonts),
+            entries: FxHashMap::default(),
+            font_namespace: fret_render::next_font_namespace(),
+        }
+    }
+
     accessors! {
         /// Shaped line ranges and bounds relative to the layout box, after extraction.
         pub fn semantic_lines(&self, tree: &UiTree, id: NodeId) -> impl Iterator<Item = (Range<usize>, Rect)> = self.entries.get(&id).into_iter().flat_map(move |entry| {

@@ -40,7 +40,7 @@ flowchart LR
 - Domain kits such as node graphs and curve editors live outside the core workspace. They use `MaterialDesc`, `ExternalTextureDesc`, `Localizer`, `AssetProvider`, and `SandboxPolicy`. [Core Contracts (0.x — Pre-1.0)](contracts.md)
 
 ### 5. Architectural Positioning, Cache Discipline & Explicit Non-Goals ([ADR-0010](./adr/0010-performance-registries-and-non-goals.md))
-- **Retained SoA**. Fret keeps permanent `NodeId`s in compact SoA columns with a 1:1 `TaffyTree` mirror and static-DAG `DataStore` bindings. The same in-place reconciler serves native builds, WASM, game mods, and streamed patches. [ADR-0010](./adr/0010-performance-registries-and-non-goals.md)
+- **Retained SoA**. Fret keeps permanent `NodeId`s in compact SoA columns with keyed Taffy caches and static-DAG `DataStore` bindings. The same in-place reconciler serves native builds, WASM, game mods, and streamed patches. [ADR-0010](./adr/0010-performance-registries-and-non-goals.md)
 - **Official `.fret` component registries.** Styled UI packs (`fret-ui-app`, `fret-ui-studio`) and headless data engines (`fret-table`, `fret-grid`) compose the core's unstyled primitives and 36 semantic tokens. [Core Contracts (0.x — Pre-1.0)](contracts.md)
 - **Explicit Non-Goals**: Fret does not try to replace `egui` for 10-line ad-hoc debug windows, Tauri/WebView for Web-ecosystem SaaS apps, full Word/CSS document engines, or `Slint` MCU / LVGL for GPU-less microcontrollers.
 

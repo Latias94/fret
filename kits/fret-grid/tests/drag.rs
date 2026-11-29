@@ -323,7 +323,7 @@ fn sibling_mounted_grids_transfer_items_in_one_tree() {
             }
         }
     "#;
-    let mut mounted = mount_blueprint_with_tags(
+    let mounted = mount_blueprint_with_tags(
         &mut tree,
         &mut store,
         parse_blueprint(source).unwrap(),
@@ -337,8 +337,8 @@ fn sibling_mounted_grids_transfer_items_in_one_tree() {
     let origin = tree.children(container)[0];
     let destination = tree.children(container)[1];
     let mut grids = GridMounts::default();
-    let delta = mounted.take_delta();
-    let errors = grids.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    let delta = mounted.take_delta(&mut store);
+    let errors = grids.apply_delta(&mut tree, &store, &mounted, &delta, |_, _| {});
     assert!(errors.is_empty(), "{errors:?}");
 
     grids

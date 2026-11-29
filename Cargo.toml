@@ -43,7 +43,7 @@ slotmap = "1"
 smallvec = "1"
 smol_str = "0.3"
 swash = "0.2"
-taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid"] }
+taffy = { version = "0.16", default-features = false, features = ["std", "flexbox", "grid"] }
 thiserror = "2"
 ttf-noto-sans = "0.1"
 wgpu = "30.0.2"

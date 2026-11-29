@@ -5,7 +5,7 @@ use fret_core::{
     input::PointerCapture, layout::Length,
 };
 use fret_data::{
-    ValueKind,
+    DataStore, ValueKind,
     patch::{CustomPropSpec, CustomTagSpec, MountDelta, MountedBlueprint},
 };
 use fret_widgets::virtual_list::{NodePool, PoolChange};
@@ -32,12 +32,13 @@ pub struct Tables {
 }
 
 impl Tables {
-    /// Applies `MountedBlueprint::take_delta()` after a mount, flush, or hot reload.
+    /// Applies `MountedBlueprint::take_delta` after a mount, flush, or hot reload.
     /// Pass `None` for `mounted` with the final delta returned by `unmount`.
     /// `on_remove` receives each removed cell and row before deletion if it is still in the tree.
     pub fn apply_delta(
         &mut self,
         tree: &mut UiTree,
+        store: &DataStore,
         mounted: Option<&MountedBlueprint>,
         delta: &MountDelta,
         mut on_remove: impl FnMut(&UiTree, NodeId),
@@ -67,7 +68,7 @@ impl Tables {
                 .entry(id)
                 .or_insert_with(|| MountedTable::new(id));
             let height = mounted
-                .active_prop(id, ROW_HEIGHT_PROP)
+                .active_prop(store, id, ROW_HEIGHT_PROP)
                 .and_then(|value| value.length());
             let height = match height {
                 Some(Length::Px(px)) if px.is_finite() && px > 0.0 => px,

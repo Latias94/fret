@@ -6,9 +6,6 @@
 //! on first use and whenever the view changes. Record all dirty layers and then the UI pass in
 //! the same encoder. Call [`VelloPrepass::submitted`] after submitting that encoder to the queue.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Arc;
-
 use fret_render::{AlphaMode, ColorTransfer};
 use rustc_hash::FxHashMap;
 
@@ -210,15 +207,10 @@ fn layer_texture(device: &wgpu::Device, width: u32, height: u32) -> ExternalText
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
-    ExternalTextureDesc {
-        view: texture.create_view(&Default::default()),
-        transfer: ColorTransfer::Srgb,
-        alpha: AlphaMode::Premultiplied,
-        filter: wgpu::FilterMode::Linear,
-        #[cfg(not(target_arch = "wasm32"))]
-        owner: Some(Arc::new(texture)),
-        // On WebGPU the view itself owns the texture handle, which is local to the browser thread.
-        #[cfg(target_arch = "wasm32")]
-        owner: None,
-    }
+    ExternalTextureDesc::from_texture(
+        texture,
+        ColorTransfer::Srgb,
+        AlphaMode::Premultiplied,
+        wgpu::FilterMode::Linear,
+    )
 }

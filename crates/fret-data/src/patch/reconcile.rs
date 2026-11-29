@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use fret_core::semantics::SemanticsFlags;
@@ -21,7 +19,7 @@ use crate::blueprint::{
 };
 use crate::macros::{accessors, data_records};
 use crate::sandbox::{Checked, Sandbox, ValidationIssue, ValidationKind};
-use crate::store::{DataStore, FlushStats, StoreId, next_id};
+use crate::store::{DataStore, FlushStats, MountToken, StoreId, next_id};
 use crate::value::{MountId, PathId, UiValue};
 
 data_records! {
@@ -49,7 +47,7 @@ impl MountedNode {
 pub(super) type ActiveProps = SmallVec<[(SmolStr, UiValue); 2]>;
 
 data_records! { [Default] pub(crate) struct MountChanges {
-    pub(crate) owner: u64, pub(crate) structural_dirty: bool,
+    pub(crate) structural_dirty: bool,
     values: FxHashMap<NodeId, ActiveProps>, pending: FxHashMap<NodeId, Change>,
     sessions_reset: FxHashSet<NodeId>,
 } }
@@ -88,8 +86,8 @@ data_records! {
     /// The compiled source and retained node identities for one mounted template.
     [] pub struct MountedBlueprint {
         tree: TreeId, store: StoreId, root: NodeId, template: SmolStr, namespace: MountId, program: Program,
-        nodes: SparseSecondaryMap<NodeId, MountedNode>, changes: Rc<RefCell<MountChanges>>, themes: ThemeStack,
-        tokens: FxHashSet<PathId>, scoped_tokens: FxHashSet<PathId>, definitions: Definitions, watched: FxHashSet<PathId>,
+        nodes: SparseSecondaryMap<NodeId, MountedNode>, token: MountToken, themes: ThemeStack,
+        tokens: FxHashSet<PathId>, scoped_tokens: FxHashSet<PathId>, definitions: Definitions,
         unmounted: bool,
     }
 }
@@ -120,8 +118,10 @@ impl MountedBlueprint {
             self.check_store(store)
         };
         /// Returns the authored value after the latest binding flush. Edge shorthands expose their longhands.
-        pub fn active_prop(&self, id: NodeId, prop: &str) -> Option<UiValue> =
-            find_prop(self.changes.borrow().props(id), canonical_property(self.tag(id)?, prop)).cloned();
+        pub fn active_prop(&self, store: &DataStore, id: NodeId, prop: &str) -> Option<UiValue> = {
+            self.check_store(store).ok()?;
+            find_prop(store.mount_changes(self.token)?.props(id), canonical_property(self.tag(id)?, prop)).cloned()
+        };
         /// Returns applicable motion or cue declarations in ascending cascade order.
         pub fn style_declarations(&self, id: NodeId, name: &str) -> impl Iterator<Item = &[Entry]> =
             self.nodes.get(id).into_iter().flat_map(MountedNode::properties).filter_map(move |(_, Property(prop, value, _, _))| match value {
@@ -140,29 +140,38 @@ impl MountedBlueprint {
         /// Returns the host's confirmation prompt for a sandboxed action.
         pub fn action_confirmation(&self, store: &DataStore, action: ActionId) -> Option<&str> =
             { self.check_store(store).ok()?; self.sandbox()?.confirmation(store.action_interner().resolve(action)?) };
-        pub fn take_delta(&mut self) -> MountDelta = {
-            let mut delta = MountDelta::default();
-            let mut changes = self.changes.borrow_mut();
-            delta.sessions_reset.extend(changes.sessions_reset.drain());
-            for (id, change) in changes.pending.drain() {
-                match change {
-                    Change::Spawned => &mut delta.spawned,
-                    Change::Properties => &mut delta.props_changed,
-                    Change::Removed => &mut delta.removed,
-                }
-                .push(id);
-            }
-            for ids in [
-                &mut delta.spawned,
-                &mut delta.props_changed,
-                &mut delta.removed,
-                &mut delta.sessions_reset,
-            ] {
-                ids.sort_unstable();
-            }
-            delta
+        pub fn take_delta(&self, store: &mut DataStore) -> MountDelta = {
+            if self.unmounted || self.check_store(store).is_err() { return MountDelta::default(); }
+            store.mount_changes_mut(self.token).take_delta()
         };
     }
+}
+
+impl MountChanges {
+    fn take_delta(&mut self) -> MountDelta {
+        let mut delta = MountDelta::default();
+        delta.sessions_reset.extend(self.sessions_reset.drain());
+        for (id, change) in self.pending.drain() {
+            match change {
+                Change::Spawned => &mut delta.spawned,
+                Change::Properties => &mut delta.props_changed,
+                Change::Removed => &mut delta.removed,
+            }
+            .push(id);
+        }
+        for ids in [
+            &mut delta.spawned,
+            &mut delta.props_changed,
+            &mut delta.removed,
+            &mut delta.sessions_reset,
+        ] {
+            ids.sort_unstable();
+        }
+        delta
+    }
+}
+
+impl MountedBlueprint {
     pub(crate) fn ensure_mounted(&self) -> Checked<()> {
         if self.unmounted {
             return Err(ValidationIssue {
@@ -179,7 +188,10 @@ impl MountedBlueprint {
             return Ok(FlushStats::default());
         }
         let derived = store.evaluate_derived(tree);
-        if self.changes.borrow().structural_dirty {
+        if store
+            .mount_changes(self.token)
+            .is_some_and(|changes| changes.structural_dirty)
+        {
             let mut stats = self.apply(tree, store, None, None)?;
             stats.derived_evaluated += derived;
             return Ok(stats);
@@ -194,8 +206,7 @@ impl MountedBlueprint {
         derived: usize,
     ) -> FlushStats {
         self.refresh_pseudo(tree, store);
-        let owner = self.changes.borrow().owner;
-        let stats = store.flush_bindings(tree, derived, Some(owner));
+        let stats = store.flush_bindings(tree, derived, Some(self.token));
         self.refresh_pseudo(tree, store);
         stats
     }
@@ -207,7 +218,7 @@ impl MountedBlueprint {
         for id in changed {
             let node = &mut self.nodes[id];
             if node.sync_pseudo(tree.pseudo_state(id)) {
-                refresh_node(tree, store, id, node, &self.changes, false, &mut []);
+                refresh_node(tree, store, id, node, self.token, false, &mut []);
             }
         }
     }
@@ -219,7 +230,7 @@ impl MountedBlueprint {
             let Some(node) = self.nodes.get_mut(id) else { return false };
             node.forced = forced;
             if node.sync_pseudo(tree.pseudo_state(id)) {
-                refresh_node(tree, store, id, node, &self.changes, false, &mut []);
+                refresh_node(tree, store, id, node, self.token, false, &mut []);
             }
             true
         };
@@ -247,7 +258,7 @@ impl MountedBlueprint {
                 (Some(i), None) => { node.active.remove(i); }
                 _ => return false,
             }
-            refresh_node(tree, store, id, node, &self.changes, false, &mut []);
+            refresh_node(tree, store, id, node, self.token, false, &mut []);
             true
         };
         /// Removes the mount from its owning tree and returns its final delta.
@@ -255,8 +266,7 @@ impl MountedBlueprint {
         pub fn unmount(&mut self, tree: &mut UiTree, store: &mut DataStore) -> MountDelta = {
             if self.check_owner(tree, store).is_err() || self.unmounted { return MountDelta::default(); }
             self.unmounted = true;
-            store.watch(&self.changes, &std::mem::take(&mut self.watched), &self.watched);
-            self.changes.borrow_mut().structural_dirty = false;
+            store.watch(self.token, FxHashSet::default());
             let root = std::mem::take(&mut self.root);
             self.remove(tree, store, root);
             let Definitions { externs, state, computed } = std::mem::take(&mut self.definitions);
@@ -264,12 +274,11 @@ impl MountedBlueprint {
             for id in state.into_iter().chain(self.tokens.drain()).chain(self.scoped_tokens.drain()) { store.reset_source(id); }
             for path in externs { store.release_extern(path); }
             for (id, node) in self.nodes.drain() {
-                self.changes.borrow_mut().remove(id, node.host_container);
+                store.mount_changes_mut(self.token).remove(id, node.host_container);
                 store.unsubscribe_node(tree.id(), id);
             }
-            store.clear_mount_work(tree.id(), self.changes.borrow().owner);
             store.release_namespace(&self.namespace);
-            self.take_delta()
+            store.remove_mount(tree.id(), self.token).map_or_else(MountDelta::default, |mut changes| changes.take_delta())
         };
         fn apply(&mut self, tree: &mut UiTree, store: &mut DataStore,
             replacement: Option<(Program, &FxHashSet<SmolStr>)>, themes: Option<ThemeStack>) -> Checked<FlushStats> = {
@@ -280,7 +289,7 @@ impl MountedBlueprint {
             let rebuild = replacement.is_some()
                 || program.sandbox.is_some()
                 || themes.is_none()
-                || !self.watched.is_empty()
+                || store.has_structural_reads(self.token)
                 || !self.scoped_tokens.is_empty()
                 || program.rules(names).next().is_some();
             let mounting = self.root == NodeId::default();
@@ -313,13 +322,12 @@ impl MountedBlueprint {
             let Some((desired, watched, scoped_tokens)) = desired else {
                 return Ok(self.flush_changes(tree, store, derived));
             };
-            store.watch(&self.changes, &self.watched, &watched);
-            self.watched = watched;
+            store.watch(self.token, watched);
             self.scoped_tokens = scoped_tokens;
-            self.changes.borrow_mut().structural_dirty = false;
+            store.mount_changes_mut(self.token).structural_dirty = false;
             self.nodes.retain(|id, node| {
                 if tree.kind(id).is_some() { return true; }
-                self.changes.borrow_mut().remove(id, node.host_container);
+                store.mount_changes_mut(self.token).remove(id, node.host_container);
                 store.unsubscribe_node(tree.id(), id);
                 false
             });
@@ -335,11 +343,10 @@ impl MountedBlueprint {
                 tree.recover_reset_focus(id, |id| resets.nodes.contains(&id)
                     || resets.reload && self.nodes.get(id).is_some_and(|node| node.identity.ordinal.is_some()));
             }
-            let mut changes = self.changes.borrow_mut();
+            let changes = store.mount_changes_mut(self.token);
             for id in resets.nodes {
                 if changes.pending.get(&id) != Some(&Change::Spawned) { changes.sessions_reset.insert(id); }
             }
-            drop(changes);
             if let Some((program, _)) = replacement { self.program = program; }
             self.refresh_pseudo(tree, store);
             Ok(stats)
@@ -404,8 +411,8 @@ impl MountedBlueprint {
                 id
             } else {
                 let id = tree.spawn(kind(&node.tag), NodeStyle::default());
-                self.changes
-                    .borrow_mut()
+                store
+                    .mount_changes_mut(self.token)
                     .pending
                     .insert(id, Change::Spawned);
                 tree.append_child(parent, id).expect("mounted parent");
@@ -427,7 +434,7 @@ impl MountedBlueprint {
                 node.state = node.forced.unwrap_or(node.state);
                 let retagged = old.tag != node.tag;
                 if retagged {
-                    self.changes.borrow_mut().changed(id);
+                    store.mount_changes_mut(self.token).changed(id);
                 }
                 reset
                     || retagged
@@ -437,15 +444,7 @@ impl MountedBlueprint {
             });
             if changed {
                 let seeds = &mut item.seeds;
-                refresh_node(
-                    tree,
-                    store,
-                    id,
-                    node,
-                    &self.changes,
-                    spawned || reset,
-                    seeds,
-                );
+                refresh_node(tree, store, id, node, self.token, spawned || reset, seeds);
             }
             let mut semantics = tree.authored_semantics(id).cloned().unwrap_or_default();
             semantics.source_span = Some(node.span);
@@ -485,12 +484,13 @@ impl MountedBlueprint {
             .expect("mounted children");
     }
     fn remove(&mut self, tree: &mut UiTree, store: &mut DataStore, root: NodeId) {
-        let mut changes = self.changes.borrow_mut();
         let mut nodes: SmallVec<[NodeId; 16]> = smallvec![root];
         while let Some(id) = nodes.pop() {
             nodes.extend_from_slice(tree.children(id));
             if let Some(node) = self.nodes.remove(id) {
-                changes.remove(id, node.host_container);
+                store
+                    .mount_changes_mut(self.token)
+                    .remove(id, node.host_container);
             }
             store.unsubscribe_node(tree.id(), id);
         }
@@ -521,11 +521,15 @@ accessors! {
             tree: tree.id(), store: store.id(), root: NodeId::default(), template: template.into(),
             namespace: namespace.unwrap_or_else(|| MountId(format_smolstr!("fret.mount.{owner}"))),
             program: Program { custom_tags: custom_tags.to_vec(), ..Program::default() },
-            nodes: SparseSecondaryMap::new(), changes: Rc::new(RefCell::new(MountChanges { owner, ..Default::default() })), themes: ThemeStack::new(),
-            tokens: FxHashSet::default(), scoped_tokens: FxHashSet::default(), definitions: Definitions::default(), watched: FxHashSet::default(),
+            nodes: SparseSecondaryMap::new(), token: MountToken(owner), themes: ThemeStack::new(),
+            tokens: FxHashSet::default(), scoped_tokens: FxHashSet::default(), definitions: Definitions::default(),
             unmounted: false,
         };
-        patch_draft(tree, store, &mut mounted, source, sandbox, &FxHashSet::default())?;
+        store.register_mount(mounted.token);
+        if let Err(error) = patch_draft(tree, store, &mut mounted, source, sandbox, &FxHashSet::default()) {
+            store.remove_mount(tree.id(), mounted.token);
+            return Err(error);
+        }
         Ok(mounted)
     };
     pub(crate) fn patch_draft(tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,

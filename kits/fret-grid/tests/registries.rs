@@ -536,7 +536,7 @@ fn associate_text_fields(tester: &mut FretTester) {
         if let Some(UiValue::Str(label)) = tester
             .mounted()
             .unwrap()
-            .active_prop(node.id, "studio-label")
+            .active_prop(&tester.store, node.id, "studio-label")
             .filter(|value| value.as_str().is_some_and(|label| !label.is_empty()))
         {
             let mut metadata = tester
@@ -807,9 +807,13 @@ fn registries_preserve_live_nodes_and_focus_on_reload() {
         let mut tables = Tables::default();
         let mut grids = GridMounts::default();
         tester
-            .sync_mount(|tree, mount, delta| {
-                tables.apply_delta(tree, Some(mount), &delta, |_, _| {});
-                assert!(grids.apply_delta(tree, mount, &delta, |_, _| {}).is_empty());
+            .sync_mount(|tree, store, mount, delta| {
+                tables.apply_delta(tree, store, Some(mount), &delta, |_, _| {});
+                assert!(
+                    grids
+                        .apply_delta(tree, store, mount, &delta, |_, _| {})
+                        .is_empty()
+                );
             })
             .unwrap();
         if kind == "app" {
@@ -966,7 +970,10 @@ fn app_bindings_focus_dismissal_and_cues_keep_their_contracts() {
         MENU_CUE,
     );
     assert_eq!(
-        tester.mounted().unwrap().active_prop(duplicate, "app-key"),
+        tester
+            .mounted()
+            .unwrap()
+            .active_prop(&tester.store, duplicate, "app-key"),
         Some(text("duplicate"))
     );
 
@@ -1027,7 +1034,12 @@ fn studio_scrub_routes_the_pointer_and_marks_pointer_focus() {
     tester.click(&handle, true).unwrap();
     let output = tester.take_output();
     assert_trigger(&tester, &output.actions, node, "fret-ui-studio.scrub.begin");
-    let exposed_key = |id| tester.mounted().unwrap().active_prop(id, "studio-key");
+    let exposed_key = |id| {
+        tester
+            .mounted()
+            .unwrap()
+            .active_prop(&tester.store, id, "studio-key")
+    };
     assert_eq!(exposed_key(node), Some(text("exposure")));
     let field = tester
         .snapshot()
@@ -1100,8 +1112,12 @@ fn app_grid_keeps_its_viewport_when_switching_to_matrix_bands() {
     tester.pump(Duration::ZERO).unwrap();
     let mut grids = GridMounts::default();
     tester
-        .sync_mount(|tree, mount, delta| {
-            assert!(grids.apply_delta(tree, mount, &delta, |_, _| {}).is_empty());
+        .sync_mount(|tree, store, mount, delta| {
+            assert!(
+                grids
+                    .apply_delta(tree, store, mount, &delta, |_, _| {})
+                    .is_empty()
+            );
         })
         .unwrap();
     let viewport = keyed(&tester, "data-grid-viewport");
@@ -1110,9 +1126,13 @@ fn app_grid_keeps_its_viewport_when_switching_to_matrix_bands() {
     set_list(&mut tester.store, "columns", [24, 32, 40].map(UiValue::I64));
     tester.pump(Duration::ZERO).unwrap();
     tester
-        .sync_mount(|tree, mount, delta| {
+        .sync_mount(|tree, store, mount, delta| {
             assert!(delta.removed.is_empty() && delta.spawned.is_empty());
-            assert!(grids.apply_delta(tree, mount, &delta, |_, _| {}).is_empty());
+            assert!(
+                grids
+                    .apply_delta(tree, store, mount, &delta, |_, _| {})
+                    .is_empty()
+            );
         })
         .unwrap();
     assert_eq!(keyed(&tester, "data-grid-viewport"), viewport);

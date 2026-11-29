@@ -28,7 +28,7 @@ pub(super) struct Frame {
 struct FrameObserver(Arc<Mutex<Option<CoreFrameStats>>>);
 
 impl UiObserver for FrameObserver {
-    fn on_frame(&mut self, stats: CoreFrameStats) {
+    fn on_frame(&self, stats: CoreFrameStats) {
         *self.0.lock().unwrap() = Some(stats);
     }
 }
@@ -48,7 +48,7 @@ pub(super) struct Headless {
 impl Headless {
     pub(super) fn new(mut tree: UiTree, root: NodeId, size: (f32, f32)) -> Self {
         let observed = Arc::new(Mutex::new(None));
-        tree.set_observer(Some(Box::new(FrameObserver(Arc::clone(&observed)))));
+        tree.set_observer(Some(Arc::new(FrameObserver(Arc::clone(&observed)))));
         let mut text = TextLayoutCache::new();
         let fonts = text.font_collection_mut();
         for (family, bytes) in [

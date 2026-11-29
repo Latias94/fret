@@ -87,7 +87,7 @@ fn tree_tokens_are_mirrored_before_expansion_and_binding_flush() {
     tree.dispatch_input(root, confirm(ActiveInputDevice::Gamepad));
     assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
     assert_eq!(
-        mounted.active_prop(prompt, "value"),
+        mounted.active_prop(&store, prompt, "value"),
         Some(UiValue::Str("gamepad".into()))
     );
     mounted.flush(&mut tree, &mut store).unwrap();
@@ -280,7 +280,7 @@ fn keyframes_stay_at_their_playhead_through_reload_and_can_be_removed() {
     store.set_typed(base, 0.625);
     assert_eq!(store.flush(&mut tree).bindings_patched, 0);
     assert_eq!(
-        mounted.active_prop(regular, "opacity"),
+        mounted.active_prop(&store, regular, "opacity"),
         Some(UiValue::F64(0.625))
     );
     assert_eq!(tree.style(regular).unwrap().opacity, 0.25);
@@ -325,7 +325,7 @@ fn invalid_motion_declarations_cannot_partially_patch_a_mount() {
     let mut store = DataStore::new();
     let mut mounted = mount("template Main { box id=stable; }", &mut tree, &mut store);
     let id = tree.children(mounted.root())[0];
-    mounted.take_delta();
+    mounted.take_delta(&mut store);
     for (declaration, message) in [
         (
             r#"style box { transition width "180ms" linear; }"#,
@@ -361,7 +361,7 @@ fn invalid_motion_declarations_cannot_partially_patch_a_mount() {
         assert!(error.span.len > 0);
         assert_eq!(tree.children(mounted.root()), &[id]);
         assert!(store.find_path("discarded").is_none());
-        assert_eq!(mounted.take_delta(), Default::default());
+        assert_eq!(mounted.take_delta(&mut store), Default::default());
     }
     assert!(parse_blueprint("style box { transition opacity 180; }").is_err());
 }

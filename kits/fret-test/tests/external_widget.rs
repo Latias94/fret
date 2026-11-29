@@ -52,8 +52,8 @@ fn number_fixture(source: &str) -> (FretTester, DragNumber, PathKey<f64>) {
 }
 
 fn sync_number(ui: &mut FretTester, number: &mut DragNumber) -> MountDelta {
-    ui.sync_mount(|tree, mount, delta| {
-        number.sync_mount(tree, mount, &delta);
+    ui.sync_mount(|tree, store, mount, delta| {
+        number.sync_mount(tree, store, mount, &delta);
         delta
     })
     .unwrap()

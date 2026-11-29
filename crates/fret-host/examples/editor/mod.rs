@@ -73,7 +73,7 @@ struct Workspace {
 struct VisualObservation(Arc<Mutex<CoreFrameStats>>);
 
 impl UiObserver for VisualObservation {
-    fn on_frame(&mut self, stats: CoreFrameStats) {
+    fn on_frame(&self, stats: CoreFrameStats) {
         *self.0.lock().expect("editor frame stats") = stats;
     }
 }
@@ -170,7 +170,7 @@ impl Workspace {
             match VisualInspector::mount(&mut ui.tree, ui.root, &mut ui.store) {
                 Ok(panel) => {
                     let observation = VisualObservation::default();
-                    ui.tree.set_observer(Some(Box::new(observation.clone())));
+                    ui.tree.set_observer(Some(Arc::new(observation.clone())));
                     self.visual = Some((panel, observation));
                 }
                 Err(error) => eprintln!("Visual Inspector: {error}"),

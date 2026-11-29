@@ -14,10 +14,10 @@ As Fret approaches `0.2.0` and enters post-`0.2.0` cross-framework benchmarking 
 
 ### 1. Single-Model Retained SoA & Cache Discipline Law
 - **Theoretical Core**: Fret is strictly a **Single-Model Data-Driven Retained SoA Scene Graph (`UiTree`) + Static-DAG Reactive Dataflow (`DataStore` / `CompiledExpr`) + Pure-Data Action Queue (`UiAction`)** — NOT an immediate-mode UI (`egui`) and NOT a View-retained / Element-immediate closure tree (`gpui`).
-  - Every UI node owns a permanent `NodeId` (`slotmap`) storing styles, 1:1 `TaffyTree` layout handles, hit bounds, clip state, focus/IME/animation state, and sparse `SemanticsNode` in place.
+  - Every UI node owns a permanent `NodeId` (`slotmap`) storing styles, 1:1 Taffy layout caches, hit bounds, clip state, focus/IME/animation state, and sparse `SemanticsNode` in place.
   - `.fret` describes UI structure, expressions, and styles in serializable data. The same compiler-free reconciler updates live `UiTree` nodes in place across native builds, WASM/WebGPU, game mods, and streamed patches. [ADR-0003](./0003-fret-kdl-grammar-and-hot-reload.md)
 - **Permitted Essential Caches (Local & Orthogonal)**:
-  1. Persistent 1:1 `TaffyTree<NodeId>` mirror with `Contain` subtree isolation and per-solve leaf text measurement cache;
+  1. Persistent 1:1 Taffy layout caches with `Contain` subtree isolation and per-solve leaf text measurement cache;
   2. Two-tier `parley` `TextLayoutCache` + GPU `GlyphAtlas` (LRU) & `ImageAtlas`;
   3. Flat `PaintScratch` traversal + balanced R-tree `BoundsTree` batching;
   4. Non-subtractive monotonic `SegmentTree<f64>` `VirtualAxis` + keyed `NodePool`.

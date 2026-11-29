@@ -17,6 +17,7 @@ workspace = true
 
 [features]
 complex-scripts = ["parley/complex-scripts"]
+system-fonts = ["parley/system"]
 
 [dependencies]
 bitflags = { workspace = true }

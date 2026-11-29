@@ -1,4 +1,11 @@
-use std::{cell::Cell, fmt::Write as _, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    fmt::Write as _,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
 
 use fret_core::{
     ActionId, ChangeSource, CommitPolicy, DirtyFlags, EditPhase, InputEvent, NodeKind, PseudoState,
@@ -277,7 +284,7 @@ fn positional_slots_reset_keyed_descendants_on_reload() {
     };
     let mut mounted = mount_blueprint(&mut tree, &mut store, source(), "Main", None).unwrap();
     let field = tree.children(mounted.root())[0];
-    mounted.take_delta();
+    mounted.take_delta(&mut store);
     tree.set_focus(Some(field));
     tree.dispatch_input(mounted.root(), InputEvent::TextCommit(" draft".into()));
     assert_eq!(
@@ -286,7 +293,7 @@ fn positional_slots_reset_keyed_descendants_on_reload() {
     );
     patch_blueprint(&mut tree, &mut store, &mut mounted, source()).unwrap();
     assert_eq!(tree.children(mounted.root()), &[field]);
-    assert_eq!(mounted.take_delta().sessions_reset, [field]);
+    assert_eq!(mounted.take_delta(&mut store).sessions_reset, [field]);
     assert!(!tree.is_text_editing(field));
     assert_eq!(tree.kind(field), Some(&NodeKind::Text("original".into())));
 }
@@ -596,9 +603,12 @@ fn mount_delta_tracks_effective_values_and_reconciled_lifetimes() {
     let id = tree.children(mounted.root())[0];
     assert_eq!(mounted.tag(id), Some("meter"));
     assert_eq!(mounted.tag(mounted.root()), None);
-    assert_eq!(mounted.active_prop(id, "amount"), Some(UiValue::I64(1)));
     assert_eq!(
-        mounted.take_delta(),
+        mounted.active_prop(&store, id, "amount"),
+        Some(UiValue::I64(1))
+    );
+    assert_eq!(
+        mounted.take_delta(&mut store),
         MountDelta {
             spawned: vec![id],
             ..Default::default()
@@ -606,11 +616,17 @@ fn mount_delta_tracks_effective_values_and_reconciled_lifetimes() {
     );
 
     store.set_typed(amount, 4);
-    assert_eq!(mounted.active_prop(id, "amount"), Some(UiValue::I64(1)));
-    assert_eq!(store.flush(&mut tree).bindings_evaluated, 2);
-    assert_eq!(mounted.active_prop(id, "amount"), Some(UiValue::I64(4)));
     assert_eq!(
-        mounted.take_delta(),
+        mounted.active_prop(&store, id, "amount"),
+        Some(UiValue::I64(1))
+    );
+    assert_eq!(store.flush(&mut tree).bindings_evaluated, 2);
+    assert_eq!(
+        mounted.active_prop(&store, id, "amount"),
+        Some(UiValue::I64(4))
+    );
+    assert_eq!(
+        mounted.take_delta(&mut store),
         MountDelta {
             props_changed: vec![id],
             ..Default::default()
@@ -620,18 +636,18 @@ fn mount_delta_tracks_effective_values_and_reconciled_lifetimes() {
         mounted.flush(&mut tree, &mut store).unwrap(),
         FlushStats::default()
     );
-    assert_eq!(mounted.take_delta(), MountDelta::default());
+    assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
 
     store.set_typed(present, true);
     mounted.flush(&mut tree, &mut store).unwrap();
     store.set_typed(present, false);
     mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(mounted.take_delta(), MountDelta::default());
+    assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
 
     store.set_typed(present, true);
     mounted.flush(&mut tree, &mut store).unwrap();
     let second = tree.children(mounted.root())[1];
-    assert_eq!(mounted.take_delta().spawned, [second]);
+    assert_eq!(mounted.take_delta(&mut store).spawned, [second]);
     let updated = source
         .replace("meter id=first", "dial id=first")
         .replace(" amount=2", "");
@@ -644,13 +660,13 @@ fn mount_delta_tracks_effective_values_and_reconciled_lifetimes() {
     .unwrap();
     assert_eq!(tree.children(mounted.root()), &[id, second]);
     assert_eq!(mounted.tag(id), Some("dial"));
-    assert_eq!(mounted.active_prop(second, "amount"), None);
-    assert_eq!(mounted.take_delta().props_changed, [id, second]);
+    assert_eq!(mounted.active_prop(&store, second, "amount"), None);
+    assert_eq!(mounted.take_delta(&mut store).props_changed, [id, second]);
     store.set_typed(present, false);
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(mounted.tag(second), None);
-    assert_eq!(mounted.active_prop(second, "amount"), None);
-    assert_eq!(mounted.take_delta().removed, [second]);
+    assert_eq!(mounted.active_prop(&store, second, "amount"), None);
+    assert_eq!(mounted.take_delta(&mut store).removed, [second]);
     assert_eq!(mounted.unmount(&mut tree, &mut store).removed, [id]);
 }
 
@@ -700,7 +716,7 @@ fn custom_tag_contract_rejects_invalid_mounts_and_patches_atomically() {
         .find_path(&mounted.namespace().qualify("level"))
         .unwrap();
     assert_eq!(store.origin(local), Some(PathOrigin::Local));
-    assert_eq!(mounted.take_delta().spawned, [id]);
+    assert_eq!(mounted.take_delta(&mut store).spawned, [id]);
     let invalid = "state discarded 1; template Main { meter id=stable level=#false unit=kg; }";
     let error = patch_blueprint(
         &mut tree,
@@ -719,8 +735,11 @@ fn custom_tag_contract_rejects_invalid_mounts_and_patches_atomically() {
             .is_none()
     );
     assert_eq!(tree.children(mounted.root()), &[id]);
-    assert_eq!(mounted.active_prop(id, "level"), Some(UiValue::I64(3)));
-    assert_eq!(mounted.take_delta(), MountDelta::default());
+    assert_eq!(
+        mounted.active_prop(&store, id, "level"),
+        Some(UiValue::I64(3))
+    );
+    assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
 }
 
 #[test]
@@ -777,7 +796,7 @@ fn custom_props_survive_edge_names_aliases_and_typed_reload() {
     let id = tree.children(mounted.root())[0];
     let background = Some(UiValue::Color(Color::from_srgb8(0x22, 0x44, 0x66, 0xff)));
     for name in ["bg", "background"] {
-        assert_eq!(mounted.active_prop(id, name), background);
+        assert_eq!(mounted.active_prop(&store, id, name), background);
     }
     for (name, kind) in [
         (
@@ -789,20 +808,20 @@ fn custom_props_survive_edge_names_aliases_and_typed_reload() {
         ("inset-area", UiValue::Str("25%".into())),
         ("margin-label", UiValue::Str("safe-start".into())),
     ] {
-        assert_eq!(mounted.active_prop(id, name), Some(kind), "{name}");
+        assert_eq!(mounted.active_prop(&store, id, name), Some(kind), "{name}");
     }
     let padding = tree.style(id).unwrap().padding;
     assert_eq!(padding.start, Length::Px(4.0));
     assert_eq!(padding.top, Length::Px(9.0));
-    assert_eq!(mounted.take_delta().spawned, [id]);
+    assert_eq!(mounted.take_delta(&mut store).spawned, [id]);
 
     store.set(hint, UiValue::Str("updated".into()));
     store.flush(&mut tree);
     assert_eq!(
-        mounted.active_prop(id, "inset-hint"),
+        mounted.active_prop(&store, id, "inset-hint"),
         Some(UiValue::Str("updated".into()))
     );
-    assert_eq!(mounted.take_delta().props_changed, [id]);
+    assert_eq!(mounted.take_delta(&mut store).props_changed, [id]);
 
     let valid = source.replace(r#"padding-extra="50%""#, "padding-extra=(pct)75");
     let valid = valid.replace(r##"fill="#336699""##, r##"fill=(color)"#33669980""##);
@@ -815,12 +834,12 @@ fn custom_props_survive_edge_names_aliases_and_typed_reload() {
     .unwrap();
     assert_eq!(tree.children(mounted.root()), &[id]);
     let length = Some(UiValue::Length(Length::Percent(0.75)));
-    assert_eq!(mounted.active_prop(id, "padding-extra"), length);
+    assert_eq!(mounted.active_prop(&store, id, "padding-extra"), length);
     assert_eq!(
-        mounted.active_prop(id, "fill"),
+        mounted.active_prop(&store, id, "fill"),
         Some(UiValue::Color(Color::from_srgb8(0x33, 0x66, 0x99, 0x80)))
     );
-    assert_eq!(mounted.take_delta().props_changed, [id]);
+    assert_eq!(mounted.take_delta(&mut store).props_changed, [id]);
 
     let invalid = valid.replace("padding-extra=(pct)75", "padding-extra=#true");
     let error = patch_blueprint(
@@ -834,8 +853,8 @@ fn custom_props_survive_edge_names_aliases_and_typed_reload() {
         invalid[error.span.start..error.span.start + error.span.len].trim(),
         "padding-extra=#true"
     );
-    assert_eq!(mounted.active_prop(id, "padding-extra"), length);
-    assert_eq!(mounted.take_delta(), MountDelta::default());
+    assert_eq!(mounted.active_prop(&store, id, "padding-extra"), length);
+    assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
 }
 
 #[test]
@@ -874,7 +893,7 @@ fn dynamic_shorthand_reveals_lower_edges_when_its_value_is_invalid() {
     }
 }
 
-struct Formats(Rc<Cell<usize>>);
+struct Formats(Arc<AtomicUsize>);
 
 impl Localizer for Formats {
     fn revision(&self) -> u64 {
@@ -887,7 +906,7 @@ impl Localizer for Formats {
         Direction::Ltr
     }
     fn format(&self, request: &L10nRequest<'_>, text: &mut String) -> bool {
-        self.0.set(self.0.get() + 1);
+        self.0.fetch_add(1, Ordering::Relaxed);
         text.push_str(request.key);
         true
     }
@@ -902,7 +921,7 @@ fn sandbox_rejects_oversized_localization_args_before_formatting() {
     policy.limits.max_string_bytes = 32;
     policy.readable_host_paths.insert("host.label".into());
     let label = store.path("host.label");
-    let formats = Rc::new(Cell::new(0));
+    let formats = Arc::new(AtomicUsize::new(0));
     store.set_localizer(Some(Box::new(Formats(formats.clone()))));
     let source = r#"template Main { text value="[{t('title', label=host.label)}]"; }"#;
     let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
@@ -922,7 +941,7 @@ fn sandbox_rejects_oversized_localization_args_before_formatting() {
         errors[0].kind,
         ValidationKind::Limit(SandboxLimit::StringBytes)
     );
-    assert_eq!(formats.get(), 0);
+    assert_eq!(formats.load(Ordering::Relaxed), 0);
 
     store.set(label, UiValue::Str(at_limit.into()));
     let mounted = draft
@@ -930,14 +949,14 @@ fn sandbox_rejects_oversized_localization_args_before_formatting() {
         .unwrap();
     let id = tree.children(mounted.root())[0];
     assert_eq!(tree.kind(id), Some(&NodeKind::Text("[title]".into())));
-    assert_eq!(formats.get(), 1);
+    assert_eq!(formats.load(Ordering::Relaxed), 1);
 }
 
 #[test]
 fn mount_reload_and_pseudo_refresh_evaluate_each_changed_binding_once() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let formats = Rc::new(Cell::new(0));
+    let formats = Arc::new(AtomicUsize::new(0));
     store.set_localizer(Some(Box::new(Formats(formats.clone()))));
     let source = |key: &str| {
         parse_blueprint(&format!(
@@ -949,18 +968,18 @@ fn mount_reload_and_pseudo_refresh_evaluate_each_changed_binding_once() {
         mount_blueprint(&mut tree, &mut store, source("first"), "Main", None).unwrap();
     let id = tree.children(mounted.root())[0];
     assert_eq!(tree.kind(id), Some(&NodeKind::Text("[first]".into())));
-    assert_eq!(formats.replace(0), 1);
+    assert_eq!(formats.swap(0, Ordering::Relaxed), 1);
     tree.set_text_editing(id, true);
     tree.set_text(id, "draft").unwrap();
     tree.set_text_editing(id, false);
     patch_blueprint(&mut tree, &mut store, &mut mounted, source("second")).unwrap();
     assert_eq!(tree.kind(id), Some(&NodeKind::Text("[second]".into())));
-    assert_eq!(formats.replace(0), 1);
+    assert_eq!(formats.swap(0, Ordering::Relaxed), 1);
     tree.set_pseudo_state(id, PseudoState::HOVERED, true);
     tree.clear_dirty();
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.style(id).unwrap().width, Length::Px(120.0));
-    assert_eq!(formats.get(), 1);
+    assert_eq!(formats.load(Ordering::Relaxed), 1);
 }
 
 struct Locale(&'static str, Direction);
@@ -1629,7 +1648,7 @@ fn host_containers_keep_rust_children_in_place_through_patch_and_flow() {
     tree.append_child(curve, point).unwrap();
     assert!(mounted.check_ownership(&tree).next().is_none());
     tree.append_child(ordinary, stray).unwrap();
-    mounted.take_delta();
+    mounted.take_delta(&mut store);
     patch_blueprint(&mut tree, &mut store, &mut mounted, template(
         "curve_editor id=curve; host_slot id=viewport_tools { text id=after; text id=before; };",
     )).unwrap();
@@ -1649,7 +1668,7 @@ fn host_containers_keep_rust_children_in_place_through_patch_and_flow() {
             child: stray
         }]));
     }
-    mounted.take_delta();
+    mounted.take_delta(&mut store);
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -1657,7 +1676,7 @@ fn host_containers_keep_rust_children_in_place_through_patch_and_flow() {
         template("curve_editor id=curve;"),
     )
     .unwrap();
-    let delta = mounted.take_delta();
+    let delta = mounted.take_delta(&mut store);
     assert!(delta.removed.contains(&slot));
     assert!(mounted.host_slot("viewport_tools").is_none());
     assert!(tree.kind(slot).is_none());
@@ -1787,7 +1806,7 @@ fn retagging_a_host_slot_before_the_first_delta_reports_its_removal() {
         parse_blueprint("template Main { box id=tools; }").unwrap(),
     )
     .unwrap();
-    assert_eq!(mount.take_delta().removed, [slot]);
+    assert_eq!(mount.take_delta(&mut store).removed, [slot]);
     assert!(tree.kind(child).is_none());
     assert!(tree.kind(slot).is_none());
     assert!(mount.check_ownership(&tree).next().is_none());
@@ -1813,7 +1832,7 @@ fn retagging_a_host_slot_as_a_custom_container_removes_its_rust_subtree() {
     let slot = mount.host_slot("tools").unwrap();
     let child = tree.spawn(NodeKind::Box, Default::default());
     tree.append_child(slot, child).unwrap();
-    mount.take_delta();
+    mount.take_delta(&mut store);
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -1824,7 +1843,7 @@ fn retagging_a_host_slot_as_a_custom_container_removes_its_rust_subtree() {
     let replacement = tree.children(mount.root())[0];
     assert_eq!(mount.tag(replacement), Some("data_grid"));
     assert!(mount.is_host_container(replacement));
-    let delta = mount.take_delta();
+    let delta = mount.take_delta(&mut store);
     assert_eq!(delta.removed, [slot]);
     assert_eq!(delta.spawned, [replacement]);
     assert!(tree.kind(slot).is_none() && tree.kind(child).is_none());
@@ -2009,7 +2028,7 @@ fn reusing_positional_slots_releases_capture_and_cancels_their_drag() {
         PointerPhase::Move([5.0, 0.0]).at(PointerId::Mouse, [45.0, 4.0]),
     );
     assert!(tree.pseudo_state(captured).contains(PseudoState::HOVERED));
-    mount.take_delta();
+    mount.take_delta(&mut store);
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -2027,7 +2046,10 @@ fn reusing_positional_slots_releases_capture_and_cancels_their_drag() {
         keyed
     );
     assert_eq!(tree.take_pointer_lock_request(), Some(false));
-    assert_eq!(mount.take_delta().sessions_reset, [draggable, captured]);
+    assert_eq!(
+        mount.take_delta(&mut store).sessions_reset,
+        [draggable, captured]
+    );
     assert!(
         tree.dispatch_input(root, PointerPhase::Up(primary).at(touch, [300.0, 4.0]))
             .consumed
@@ -2131,7 +2153,7 @@ fn a_positional_ancestor_resets_even_keyed_descendant_sessions() {
         let root = mount.root();
         let branch = tree.children(root)[0];
         let input = tree.children(branch).first().copied().unwrap_or(branch);
-        mount.take_delta();
+        mount.take_delta(&mut store);
         tree.set_focus(Some(input));
         tree.dispatch_input(
             root,
@@ -2149,7 +2171,7 @@ fn a_positional_ancestor_resets_even_keyed_descendant_sessions() {
         )
         .unwrap();
         assert_eq!(tree.children(root)[0], branch);
-        assert!(mount.take_delta().sessions_reset.contains(&input));
+        assert!(mount.take_delta(&mut store).sessions_reset.contains(&input));
         assert!(tree.marked_range_utf16(input).is_none());
         assert_eq!(tree.kind(input), Some(&NodeKind::Text("original".into())));
     }
@@ -2206,7 +2228,7 @@ fn runtime_flow_and_theme_refreshes_keep_unkeyed_sessions() {
     );
     let draft = tree.text_edit(input).unwrap().draft().to_owned();
     assert!(draft.contains("草稿"));
-    mount.take_delta();
+    mount.take_delta(&mut store);
     store.set_typed(show, true);
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.children(root).len(), 3);
@@ -2218,7 +2240,7 @@ fn runtime_flow_and_theme_refreshes_keep_unkeyed_sessions() {
     assert_eq!(tree.text_edit(input).unwrap().draft(), draft);
     assert!(tree.marked_range_utf16(input).is_some());
     assert_eq!(tree.scroll_offset(scroll), [0.0, 10.0]);
-    assert!(mount.take_delta().sessions_reset.is_empty());
+    assert!(mount.take_delta(&mut store).sessions_reset.is_empty());
 }
 
 #[test]
@@ -2417,7 +2439,7 @@ fn local_if_toggles_and_computed_lifetimes_allocate_independently_of_other_paths
         .bytes_total;
         let mut mount = mount_blueprint(&mut tree, &mut store, document(), "Main", None).unwrap();
         assert_eq!(tree.children(mount.root()).len(), 1);
-        mount.take_delta();
+        mount.take_delta(&mut store);
         let toggle_bytes = allocation_counter::measure(|| {
             assert!(store.set_typed(visible, false));
             mount.flush(&mut tree, &mut store).unwrap();

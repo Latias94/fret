@@ -8,6 +8,7 @@ pub mod input;
 pub mod layout;
 pub mod observe;
 pub mod paint;
+mod removals;
 pub mod semantics;
 pub mod text;
 pub mod tree;
@@ -20,6 +21,7 @@ pub use input::{
     PhysicalKey, PointerButton, PointerId, Ray3, UiAction, UiCue, ValueEdit, WorldUiHit,
     WorldUiQuad, WriteBinding, ray_plane_to_ui_point,
 };
+pub use removals::RemovalCursor;
 pub use text::{ImePurpose, ImeQuery};
 pub use tree::{
     DirtyFlags, NodeId, NodeKind, NodeStyle, PointerEvents, PseudoState, Transform2d, TreeError,

@@ -77,7 +77,7 @@ pub struct Output {
 struct Observer(Arc<Mutex<CoreFrameStats>>);
 
 impl UiObserver for Observer {
-    fn on_frame(&mut self, stats: CoreFrameStats) {
+    fn on_frame(&self, stats: CoreFrameStats) {
         *self.0.lock().expect("test observer") = stats;
     }
 }
@@ -103,7 +103,7 @@ pub struct FretTester {
 impl FretTester {
     pub fn new(mut tree: UiTree, store: DataStore, root: NodeId, size: (f32, f32)) -> Self {
         let observed = Arc::new(Mutex::new(CoreFrameStats::default()));
-        tree.set_observer(Some(Box::new(Observer(Arc::clone(&observed)))));
+        tree.set_observer(Some(Arc::new(Observer(Arc::clone(&observed)))));
         let mut text = TextLayoutCache::new();
         let fonts = text.font_collection_mut();
         let registered = fonts.register_fonts(Blob::new(Arc::new(ttf_noto_sans::REGULAR)), None);
@@ -171,17 +171,19 @@ impl FretTester {
         self.mounted.as_ref()
     }
     pub fn take_delta(&mut self) -> Option<MountDelta> {
-        self.mounted.as_mut().map(MountedBlueprint::take_delta)
+        self.mounted
+            .as_ref()
+            .map(|mount| mount.take_delta(&mut self.store))
     }
 
     /// Passes current mount changes to an external widget without exposing the harness internals.
     pub fn sync_mount<R>(
         &mut self,
-        sync: impl FnOnce(&mut UiTree, &MountedBlueprint, MountDelta) -> R,
+        sync: impl FnOnce(&mut UiTree, &DataStore, &MountedBlueprint, MountDelta) -> R,
     ) -> Result<R, TestError> {
         let mounted = self.mounted.as_mut().ok_or(TestError::Unmounted)?;
-        let delta = mounted.take_delta();
-        Ok(sync(&mut self.tree, mounted, delta))
+        let delta = mounted.take_delta(&mut self.store);
+        Ok(sync(&mut self.tree, &self.store, mounted, delta))
     }
     pub fn text_cache(&mut self) -> &mut TextLayoutCache {
         self.needs_paint = true;

@@ -7,8 +7,8 @@ mod native {
     use std::{sync::Arc, time::Instant};
 
     use fret_core::layout::{
-        AvailableSpace, Display, EdgeInsets, Length, Position, Size, ViewportMetrics, fr,
-        layout_tree, length,
+        AvailableSpace, Display, EdgeInsets, GridTrack, Length, Position, Size, ViewportMetrics,
+        layout_tree,
     };
     use fret_core::paint::extract_draw_list;
     use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
@@ -41,7 +41,8 @@ mod native {
         let grid = tree.children(mount.root())[0];
         tree.style_mut(grid, |style| {
             assert_eq!(style.display, Display::Grid);
-            style.grid_template_columns = vec![length(25.0), fr(1.0)];
+            style.grid_template_columns =
+                vec![GridTrack::length(Length::Px(25.0)), GridTrack::fr(1.0)];
         })
         .unwrap();
         store.set_typed(width, 100);
@@ -53,7 +54,10 @@ mod native {
         });
         let style = tree.style(grid).unwrap();
         assert_eq!(style.width, Length::Px(120.0));
-        assert_eq!(style.grid_template_columns, [length(25.0), fr(1.0)]);
+        assert_eq!(
+            style.grid_template_columns,
+            [GridTrack::length(Length::Px(25.0)), GridTrack::fr(1.0)]
+        );
         assert_eq!(allocations.count_total, 0, "Grid binding update allocated");
     }
 

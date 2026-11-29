@@ -1025,3 +1025,8 @@ fn unfocused_programmatic_edits_cancel_when_ancestry_becomes_unavailable() {
         }
     }
 }
+#[test]
+fn new_text_cache_only_uses_registered_fonts_even_with_system_font_support() {
+    let mut cache = TextLayoutCache::new();
+    assert!(cache.font_collection_mut().family_names().next().is_none());
+}

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use fret_core::{NodeId, UiAction, UiTree, UiValue, layout::Length};
 use fret_data::{
+    DataStore,
     patch::{CustomPropSpec, CustomTagSpec, MountDelta, MountedBlueprint},
     value::ValueKind,
 };
@@ -82,6 +83,7 @@ impl GridMounts {
     pub fn apply_delta(
         &mut self,
         tree: &mut UiTree,
+        store: &DataStore,
         mounted: &MountedBlueprint,
         delta: &MountDelta,
         mut on_remove: impl FnMut(&UiTree, NodeId),
@@ -99,7 +101,7 @@ impl GridMounts {
         let mut errors = Vec::new();
         for &node in delta.spawned.iter().chain(&delta.props_changed) {
             if mounted.tag(node) == Some(DATA_GRID_TAG.tag) {
-                if let Err(error) = self.update(mounted, node) {
+                if let Err(error) = self.update(store, mounted, node) {
                     errors.push((node, error));
                 }
             } else {
@@ -122,8 +124,13 @@ impl GridMounts {
         }
     }
 
-    fn update(&mut self, mounted: &MountedBlueprint, node: NodeId) -> Result<(), GridError> {
-        let (layout, options) = read_props(mounted, node)?;
+    fn update(
+        &mut self,
+        store: &DataStore,
+        mounted: &MountedBlueprint,
+        node: NodeId,
+    ) -> Result<(), GridError> {
+        let (layout, options) = read_props(store, mounted, node)?;
         if let Some(entry) = self.entries.get_mut(&node) {
             let previous_options = entry.grid.options();
             let mut runtime_options = previous_options;
@@ -178,10 +185,11 @@ impl GridMounts {
 }
 
 fn read_props(
+    store: &DataStore,
     mounted: &MountedBlueprint,
     node: NodeId,
 ) -> Result<(GridLayout, GridOptions), GridError> {
-    let read = |name| mounted.active_prop(node, name);
+    let read = |name| mounted.active_prop(store, node, name);
     let tile_size = |name| {
         positive_size(&read(name).ok_or(GridError::InvalidProp(name))?)
             .ok_or(GridError::InvalidProp(name))

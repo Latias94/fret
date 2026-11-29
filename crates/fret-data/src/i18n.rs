@@ -24,7 +24,7 @@ impl<'a> L10nRequest<'a> {
 }
 
 /// Locale metadata and message formatting supplied by the host.
-pub trait Localizer {
+pub trait Localizer: Send + Sync {
     /// Changes when the active locale or its message data changes.
     fn revision(&self) -> u64;
 

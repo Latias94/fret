@@ -1,5 +1,50 @@
 use std::sync::{Arc, Mutex};
 
+#[test]
+fn observer_can_reenter_frame_reporting_and_does_not_poison_the_tree() {
+    use std::sync::{
+        OnceLock, Weak,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Default)]
+    struct Reentrant {
+        calls: AtomicUsize,
+        tree: OnceLock<Weak<UiTree>>,
+    }
+    impl UiObserver for Reentrant {
+        fn on_frame(&self, _stats: CoreFrameStats) {
+            match self.calls.fetch_add(1, Ordering::Relaxed) {
+                0 => self
+                    .tree
+                    .get()
+                    .unwrap()
+                    .upgrade()
+                    .unwrap()
+                    .observe_frame(&DrawList::new()),
+                2 => panic!("application observer failure"),
+                _ => {}
+            }
+        }
+    }
+
+    let mut tree = UiTree::new();
+    let observer = Arc::new(Reentrant::default());
+    tree.set_observer(Some(observer.clone()));
+    let tree = Arc::new(tree);
+    observer.tree.set(Arc::downgrade(&tree)).unwrap();
+    tree.observe_frame(&DrawList::new());
+    assert_eq!(observer.calls.load(Ordering::Relaxed), 2);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || tree.observe_frame(&DrawList::new())
+        ))
+        .is_err()
+    );
+    tree.observe_frame(&DrawList::new());
+    assert_eq!(observer.calls.load(Ordering::Relaxed), 4);
+}
+
 use fret_core::observe::{CoreFrameStats, InvalidationCause, SnapshotMode, UiObserver};
 use fret_core::paint::extract_draw_list;
 use fret_core::semantics::{SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsRole};
@@ -16,11 +61,11 @@ struct Trace {
 struct Observer(Arc<Mutex<Trace>>);
 
 impl UiObserver for Observer {
-    fn on_frame(&mut self, stats: CoreFrameStats) {
+    fn on_frame(&self, stats: CoreFrameStats) {
         self.0.lock().unwrap().frames.push(stats);
     }
 
-    fn on_invalidation(&mut self, _id: NodeId, _flags: DirtyFlags, cause: InvalidationCause) {
+    fn on_invalidation(&self, _id: NodeId, _flags: DirtyFlags, cause: InvalidationCause) {
         self.0.lock().unwrap().causes.push(cause);
     }
 }
@@ -29,7 +74,7 @@ impl UiObserver for Observer {
 fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
     let mut tree = UiTree::new();
     let trace = Arc::new(Mutex::new(Trace::default()));
-    tree.set_observer(Some(Box::new(Observer(trace.clone()))));
+    tree.set_observer(Some(Arc::new(Observer(trace.clone()))));
     let root = tree.spawn(
         NodeKind::Box,
         NodeStyle {
@@ -139,7 +184,7 @@ fn observing_an_empty_frame_reports_the_last_root_removal() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let trace = Arc::new(Mutex::new(Trace::default()));
-    tree.set_observer(Some(Box::new(Observer(trace.clone()))));
+    tree.set_observer(Some(Arc::new(Observer(trace.clone()))));
     let mut list = DrawList::new();
     let mut text = TextLayoutCache::new();
     tree.remove_subtree(root);
@@ -162,7 +207,7 @@ fn motion_defers_one_affine_refresh_for_many_transformed_nodes_until_input() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let trace = Arc::new(Mutex::new(Trace::default()));
-    tree.set_observer(Some(Box::new(Observer(trace.clone()))));
+    tree.set_observer(Some(Arc::new(Observer(trace.clone()))));
     let anim = Animation {
         duration: 2.0,
         curve: Curve::Linear,
@@ -215,7 +260,7 @@ fn a_layout_solve_with_unchanged_bounds_reuses_input_affines() {
 
     let mut tree = UiTree::new();
     let trace = Arc::new(Mutex::new(Trace::default()));
-    tree.set_observer(Some(Box::new(Observer(trace.clone()))));
+    tree.set_observer(Some(Arc::new(Observer(trace.clone()))));
     let root = tree.spawn(
         NodeKind::Box,
         NodeStyle {

@@ -24,7 +24,7 @@ One core runtime powers both:
 
 > Deep dive on design philosophy, the 5-layer performance stack, and honest comparisons with `egui`, `gpui`, `slint`, `iced`, `bevy_ui`, Godot, Unreal, and Blender: **[Read `docs/why-fret.md`](https://github.com/Latias94/fret/blob/main/docs/why-fret.md)**.
 
-- **True Single-Model Retained SoA**: Permanent `NodeId`s in compact `slotmap` SoA columns + 1:1 mirrored `TaffyTree` (`taffy 0.16`) + 2-tier `parley 0.13` text cache + `O(1)` selector-bucket lookup (`O(k)` target fanout). Zero closures on the UI tree and zero cross-frame replay machinery.
+- **True Single-Model Retained SoA**: Permanent `NodeId`s in compact `slotmap` SoA columns + 1:1 retained layout caches (`taffy 0.16`) + 2-tier `parley 0.13` text cache + `O(1)` selector-bucket lookup (`O(k)` target fanout). Zero closures on the UI tree and zero cross-frame replay machinery.
 - **Measured Performance** *(Apple M4 / Metal, full tables in [`benches/fret-bench/RESULTS.md`](https://github.com/Latias94/fret/blob/main/benches/fret-bench/RESULTS.md))*:
   - **`B1` 10k nodes + 2k text (local fill update)**: **0.48 ms** median / **0.54 ms** p95, **2 draw calls**, **0 Rust heap allocations** (and **0.32–0.47 ms** p95 in `local_update_10k`).
   - **`B3` 10k-row clipped `ScrollView` selection move (full frame)**: **0.058 ms** median / **0.065 ms** p95, **0 allocations** (vs `egui` 0.33 ms, `slint` 4.30 ms, `gpui` 9.83 ms).

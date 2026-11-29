@@ -1,6 +1,6 @@
 use fret_core::layout::{
-    AlignItems, AvailableSpace, Direction, Display, EdgeInsets, FlexDirection, JustifyContent,
-    Length, Overflow, Position, SafeEdge, Size, ViewportMetrics, fr, layout_tree, length,
+    AlignItems, AvailableSpace, Direction, Display, EdgeInsets, FlexDirection, GridTrack,
+    JustifyContent, Length, Overflow, Position, SafeEdge, Size, ViewportMetrics, layout_tree,
 };
 use fret_core::text::{ResolvedTextStyle, TextStyle};
 use fret_core::{DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree, UiValue};
@@ -291,7 +291,7 @@ fn grid_tracks_and_absolute_position_resolve_in_viewport_space() {
             height: Length::Px(40.0),
             padding: EdgeInsets::all(Length::Px(3.0)),
             gap: Length::Px(5.0),
-            grid_template_columns: vec![length(30.0), fr(1.0)],
+            grid_template_columns: vec![GridTrack::length(Length::Px(30.0)), GridTrack::fr(1.0)],
             ..Default::default()
         },
     );

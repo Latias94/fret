@@ -1,6 +1,6 @@
-use std::cell::RefCell;
+use std::sync::Mutex;
 
-use fluent_bundle::{FluentArgs, FluentBundle, FluentResource, FluentValue};
+use fluent_bundle::{FluentArgs, FluentResource, FluentValue, concurrent::FluentBundle};
 use fret_core::{UiTree, layout::Direction};
 use fret_data::{
     DataStore, PathId, UiValue,
@@ -59,7 +59,7 @@ struct Observe<F>(F);
 
 impl<F> Localizer for Observe<F>
 where
-    F: Fn(&L10nRequest<'_>, &mut String) -> bool,
+    F: Fn(&L10nRequest<'_>, &mut String) -> bool + Send + Sync,
 {
     fn revision(&self) -> u64 {
         0
@@ -82,7 +82,7 @@ where
 fn compiled_patterns_match_fluent_bundle() {
     for locale in ["en-GB", "ar", "pl-PL", "pt-PT", "pt-BR"] {
         let localizer = FluentLocalizer::new(catalog(locale, COMMON));
-        let mut reference = FluentBundle::new(vec![locale.parse().unwrap()]);
+        let mut reference = FluentBundle::new_concurrent(vec![locale.parse().unwrap()]);
         reference
             .add_resource(FluentResource::try_new(COMMON.into()).unwrap())
             .unwrap();
@@ -104,12 +104,12 @@ fn compiled_patterns_match_fluent_bundle() {
                 UiValue::F64(number),
                 UiValue::Bool(true),
             ];
-            let args = FluentArgs::from_iter([
-                ("name", FluentValue::from("أمل")),
-                ("on", FluentValue::from("true")),
-                ("number", FluentValue::from(number)),
-            ]);
             let probe = Observe(|request: &L10nRequest<'_>, out: &mut String| {
+                let args = FluentArgs::from_iter([
+                    ("name", FluentValue::from("أمل")),
+                    ("on", FluentValue::from("true")),
+                    ("number", FluentValue::from(number)),
+                ]);
                 let message = reference.get_message(request.key).unwrap();
                 let pattern = match request.attr {
                     Some(attr) => message.get_attribute(attr).unwrap().value(),
@@ -148,9 +148,9 @@ fn compiled_patterns_match_fluent_bundle() {
 #[test]
 fn changing_variables_and_plural_categories_allocate_zero_with_reserved_output() {
     let localizer = FluentLocalizer::new(catalog("pl-PL", COMMON));
-    let buffer = RefCell::new(String::with_capacity(128));
+    let buffer = Mutex::new(String::with_capacity(128));
     let probe = Observe(|request: &L10nRequest<'_>, out: &mut String| {
-        let mut buffer = buffer.borrow_mut();
+        let mut buffer = buffer.lock().unwrap();
         buffer.clear();
         let allocations = allocation_counter::measure(|| {
             assert!(localizer.format(request, &mut buffer));

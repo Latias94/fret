@@ -7,7 +7,7 @@ use std::{
     hash::{Hash, Hasher},
     mem::size_of,
     num::NonZeroU64,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -23,7 +23,7 @@ use resources::{
     BuiltinShaders, Globals, PipelineSet, TextureBinding, TextureSlot, Uniforms, buffer_layout,
     instance_buffer, texture_layout,
 };
-pub use resources::{ExternalTextureDesc, QUAD_SHADER_PRELUDE};
+pub use resources::{ExternalTextureDesc, QUAD_SHADER_PRELUDE, TextureLease};
 
 const SIMPLE_PRIMITIVE_FLAG: u32 = 1;
 const IDENTITY: Matrix = [
@@ -448,7 +448,7 @@ impl WgpuUiRenderer {
         };
         if let Some(slot) = self.textures.get(&id).filter(|slot| slot.flags == flags) {
             let old = {
-                let mut current = slot.binding.lock().expect("texture binding lock poisoned");
+                let mut current = slot.binding.lock().unwrap_or_else(PoisonError::into_inner);
                 std::mem::replace(&mut *current, binding)
             };
             drop(old);
@@ -511,7 +511,7 @@ impl WgpuUiRenderer {
                 material
                     .extra_group
                     .lock()
-                    .expect("material binding lock poisoned")
+                    .unwrap_or_else(PoisonError::into_inner)
                     .clone()
             });
         let revision = self.next_registration();
@@ -546,7 +546,7 @@ impl WgpuUiRenderer {
         *material
             .extra_group
             .lock()
-            .expect("material binding lock poisoned") = Some(bind_group);
+            .unwrap_or_else(PoisonError::into_inner) = Some(bind_group);
         true
     }
 
@@ -815,7 +815,7 @@ impl WgpuUiRenderer {
         state
             .uniforms
             .get_mut()
-            .expect("uniform lock poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .truncate(geometry.transforms.len());
         state.prepared = Some(pass);
         state.last_stats = stats;
@@ -1022,7 +1022,7 @@ impl WgpuUiRenderer {
                         && registered
                             .extra_group
                             .lock()
-                            .expect("material binding lock poisoned")
+                            .unwrap_or_else(PoisonError::into_inner)
                             .is_none()
                     {
                         return Err(RenderError::MissingMaterialBindGroup(material));
@@ -1155,7 +1155,10 @@ impl WgpuUiRenderer {
             local_transform: IDENTITY,
         };
         let [width, height] = frame.pixel_extent;
-        let mut uniforms = state.uniforms.lock().expect("uniform lock poisoned");
+        let mut uniforms = state
+            .uniforms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut active_transform = None;
         let mut active_pipeline = None;
         let mut active_scissor = None;
@@ -1210,7 +1213,7 @@ impl WgpuUiRenderer {
                         let group = material
                             .extra_group
                             .lock()
-                            .expect("material binding lock poisoned");
+                            .unwrap_or_else(PoisonError::into_inner);
                         if let Some(group) = group.as_ref() {
                             pass.set_bind_group(2, group, &[]);
                         }

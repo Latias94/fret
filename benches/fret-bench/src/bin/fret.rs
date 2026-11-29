@@ -6,8 +6,8 @@ use fret_bench::{
 use fret_core::{
     InputEvent, NodeId, NodeKind, NodeStyle, PointerId, UiTree,
     layout::{
-        AvailableSpace, Direction, Display, FlexDirection, Length, Overflow, Size, ViewportMetrics,
-        fr, layout_tree,
+        AvailableSpace, Direction, Display, FlexDirection, GridTrack, Length, Overflow, Size,
+        ViewportMetrics, layout_tree,
     },
     paint::extract_draw_list,
     text::{Blob, GenericFamily, ResolvedTextStyle, TextContent, TextLayoutCache, TextStyle},
@@ -193,7 +193,7 @@ fn resize() -> Report {
     );
     let grid_style = |columns| NodeStyle {
         display: Display::Grid,
-        grid_template_columns: vec![fr(1.0); columns],
+        grid_template_columns: vec![GridTrack::fr(1.0); columns],
         gap: Length::Px(2.0),
         ..NodeStyle::default()
     };
@@ -400,7 +400,7 @@ fn reload() -> Report {
     tree.set_text_editing(editor, true);
     assert!(tree.set_text_selection_utf16(editor, [0, 5]));
     tree.dispatch_input(root, InputEvent::TextCommit("draft".into()));
-    mount.take_delta();
+    mount.take_delta(&mut store);
     tree.clear_dirty();
 
     sample(
@@ -414,7 +414,7 @@ fn reload() -> Report {
                     .expect("patch live fixture");
                 None
             });
-            let delta = mount.take_delta();
+            let delta = mount.take_delta(&mut store);
             assert!(delta.spawned.is_empty() && delta.removed.is_empty());
             assert_eq!(delta.props_changed, [children[0]]);
             assert_eq!(

@@ -25,7 +25,7 @@ Game engines and 3D tools need a compact, predictable `wgpu` UI renderer support
 - **Target encoding & HDR**: `@group(0)` `Globals` carries `target_encoding` (`Linear` vs `SrgbEncoded`) and `hdr_white_scale: f32` (default `1.0`, allowing post-tonemap SDR white scaling on `Rgba16Float` HDR swapchains).
 - **Color emoji atlas**: `GlyphAtlas` allocates color pages as **`Rgba8UnormSrgb`** (avoiding lossy 8-bit linear quantization/dark-channel banding).
 - **Per-texture `ExternalTextureDesc` (replaces global `premultiplied_alpha: bool`)**:
-  - `ExternalTextureDesc { view: wgpu::TextureView, transfer: ColorTransfer, alpha: AlphaMode, filter: wgpu::FilterMode, owner: Option<Arc<dyn Any + Send + Sync>> }`.
+  - `ExternalTextureDesc { view: wgpu::TextureView, transfer: ColorTransfer, alpha: AlphaMode, filter: wgpu::FilterMode, owner: Option<TextureLease> }`. `from_texture` owns a texture and samples its default view. Leases may own thread-local resources on WebGPU.
   - `update_external_texture(id, desc)` replaces the shared binding when alpha and transfer match, so view, filter, and lease changes upload no instances. Mode changes and unregistering invalidate only dependent states on prepare. Each recorded pass retains its sampled view's lease through GPU completion.
 
 ### 3. Built-In Pipelines (Hard Cap: ≤ 5 WGSL Files) & Batchable `CustomMaterial`

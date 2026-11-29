@@ -133,7 +133,8 @@ pub fn extract_draw_list_unobserved(
     let mut scratch = tree
         .paint_scratch
         .lock()
-        .expect("paint scratch lock poisoned");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    scratch.scopes.clear();
     scratch.build_order(tree, root);
     let PaintScratch { order, scopes, .. } = &mut *scratch;
     let has_transforms = tree.has_visual_transforms();

@@ -24,7 +24,7 @@ impl TextEditState {
         pub(crate) fn sync(&mut self, text: SmolStr) -> () = {
             self.selection = [text.len(); 2];
             self.draft = text;
-            *self.geometry.get_mut().expect("text geometry") = None;
+            *self.geometry.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         };
         pub fn draft(&self) -> &str = self.draft.as_str();
         pub fn is_editing(&self) -> bool = self.original.is_some();
@@ -37,7 +37,7 @@ impl TextEditState {
         pub(super) fn utf16_offset(&self, byte: usize) -> usize = self.draft[..byte].encode_utf16().count();
         pub(super) fn to_utf16(&self, range: Range<usize>) -> Range<usize> = self.utf16_offset(range.start)..self.utf16_offset(range.end);
         fn geometry<T>(&self, f: impl FnOnce(&TextLayout, Rect, f32) -> T) -> Option<T> = {
-            let geometry = self.geometry.lock().ok()?;
+            let geometry = self.geometry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (layout, bounds, font_size) = geometry.as_ref()?;
             Some(f(layout, *bounds, *font_size))
         };
@@ -69,7 +69,10 @@ impl TextEditState {
         let Length::Px(font_size) = text.style.font_size else {
             unreachable!("cached font size is resolved")
         };
-        *self.geometry.lock().expect("text geometry") =
+        *self
+            .geometry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some((text.layout.clone(), bounds, font_size));
         font_size
     }

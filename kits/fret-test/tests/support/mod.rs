@@ -9,7 +9,7 @@ use fret_core::{
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsNumeric, SemanticsRole},
 };
 use fret_data::{
-    ValueKind,
+    DataStore, ValueKind,
     patch::{CustomPropSpec, CustomTagSpec, MountDelta, MountedBlueprint},
 };
 
@@ -179,6 +179,7 @@ impl DragNumber {
     pub(super) fn sync_mount(
         &mut self,
         tree: &mut UiTree,
+        store: &DataStore,
         mount: &MountedBlueprint,
         delta: &MountDelta,
     ) {
@@ -228,7 +229,7 @@ impl DragNumber {
             });
             assert_eq!(nodes.container, container, "one DragNumber in this fixture");
             let field = nodes.field;
-            let caption = mount.active_prop(container, "caption").unwrap();
+            let caption = mount.active_prop(store, container, "caption").unwrap();
             self.publish_semantics(tree, field, caption.as_str());
         }
     }

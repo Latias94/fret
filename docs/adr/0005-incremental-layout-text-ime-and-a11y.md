@@ -11,7 +11,7 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 ## Decision
 
 ### 1. Incremental `taffy` Layout, Responsive Units & Logical RTL (`fret-core::layout`)
-- Maintain a persistent 1:1 `TaffyTree<NodeId>` mirrored to `UiTree`'s `SlotMap<NodeId, _>` via `SecondaryMap<NodeId, taffy::NodeId>`, paired with subtree dirty counters.
+- Retain Taffy layout results and caches in a `SecondaryMap` keyed directly by `NodeId`. A temporary adapter supplies resolved styles and calls Taffy's flexbox, grid, leaf, and positioning algorithms. Keeping compact Taffy styles local to each solve lets `UiTree` move and be shared across threads.
 - **Responsive `Length` & `ViewportMetrics`**:
   - Replace raw pixel-only layout dimensions with a compact `Copy` `Length` enum: `Auto | Px(f32) | Percent(f32) | Vw(f32) | Vh(f32) | Vmin(f32) | Vmax(f32) | Rem(f32) | SafeInset(SafeEdge, f32)`.
   - `layout_tree` takes `ViewportMetrics { size: (f32, f32), safe_area: Edges<f32>, root_font_size: f32 }` (supporting mobile notches, console TV 5–10% overscan, and 10-foot UI scaling).

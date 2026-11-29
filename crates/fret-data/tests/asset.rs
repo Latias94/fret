@@ -323,11 +323,11 @@ fn draft_updates_canonical_names_in_aliased_files() {
     assert_eq!(tree.kind(root_text), Some(&NodeKind::Text("3".into())));
     assert_eq!(tree.kind(panel_text), Some(&NodeKind::Text("14".into())));
     assert_eq!(
-        mounted.active_prop(root_text, "width"),
+        mounted.active_prop(&store, root_text, "width"),
         Some(UiValue::I64(15))
     );
     assert_eq!(
-        mounted.active_prop(panel_text, "width"),
+        mounted.active_prop(&store, panel_text, "width"),
         Some(UiValue::I64(22))
     );
     assert_eq!(draft.source().declarations("state").count(), 2);
