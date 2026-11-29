@@ -1,6 +1,10 @@
 //! Host-agnostic input events, change provenance, `UiAction` queue, and 3D raycast projection.
 
-use std::{iter::successors, ops::Range, sync::Arc};
+use std::{
+    iter::successors,
+    ops::Range,
+    sync::{Arc, Weak},
+};
 
 use fret_render::{Color, Rect};
 use rustc_hash::FxHashMap;
@@ -15,7 +19,8 @@ use crate::semantics::{SemanticsFlags, SemanticsNode};
 use crate::tree::{Affine2, accessors, records};
 use crate::value::update;
 use crate::{
-    NodeId, NodeKind, NodeStyle, PathId, PointerEvents, PseudoState, Transform2d, UiTree, UiValue,
+    NodeId, NodeKind, NodeStyle, PathId, PointerEvents, PseudoState, Transform2d, TreeId, UiTree,
+    UiValue,
 };
 
 records! {
@@ -367,7 +372,7 @@ pub type DropAllowed<'a> =
 records! {
     #[derive()]
     /// An in-flight drag that can be moved to another tree by the host.
-    pub struct DragSession { origin: Arc<()>, source: NodeId, pointer: PointerId, payload: DragPayload }
+    pub struct DragSession { origin: TreeId, source: NodeId, pointer: PointerId, payload: DragPayload, lifetime: Weak<()> }
     #[derive(Default)]
     struct NodeInput {
         context: Option<ContextTag>, cues: SmallVec<[(CueTrigger, CueSpec); 2]>, cursor: Option<CursorIcon>,
@@ -385,8 +390,8 @@ records! {
         captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(PointerId, NodeId); 4]>,
         buttons: SmallVec<[((PointerId, PointerButton), ButtonState); 4]>, ancestor_path: InputPath,
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
-        drag_sources: FxHashMap<NodeId, DragPayload>, drop_targets: FxHashMap<NodeId, DropTarget>,
-        drag_origin: Option<Arc<()>>, drag: Option<DragSession>,
+        drag_sources: FxHashMap<NodeId, (DragPayload, Option<Arc<()>>)>, drop_targets: FxHashMap<NodeId, DropTarget>,
+        drag: Option<DragSession>,
         drag_preview: Option<NodeId>, drag_over: Option<DropHit>,
         cues: Vec<UiCue>, actions: Vec<UiAction>, keymap: Keymap,
         device: ActiveInputDevice, seat: u32, mouse_drift: [f32; 2],
@@ -416,13 +421,6 @@ fn take_by<A: smallvec::Array>(
     Some(values.swap_remove(index))
 }
 
-accessors! {
-    fn register<T>(map: &mut FxHashMap<NodeId, T>, id: NodeId, value: Option<T>) -> Option<T> = match value {
-        Some(value) => map.insert(id, value),
-        None => map.remove(&id),
-    };
-}
-
 impl UiTree {
     fn input_node(&mut self, id: NodeId, create: bool) -> Option<&mut NodeInput> {
         if create {
@@ -441,7 +439,8 @@ impl UiTree {
                 node.cues.extend(cue.map(|cue| (trigger, cue)));
             }
         };
-        pub(crate) fn emit_cue(&mut self, source: NodeId, trigger: CueTrigger, source_kind: ChangeSource, screen_pos: [f32; 2]) -> bool = {
+        /// Queues the node's configured cue for an interaction handled by a controller.
+        pub fn emit_cue(&mut self, source: NodeId, trigger: CueTrigger, source_kind: ChangeSource, screen_pos: [f32; 2]) -> bool = {
             let cue = self.input.nodes.get(source).and_then(|node| node.cues.iter().find(|(kind, _)| *kind == trigger));
             let Some((_, cue)) = cue else { return false };
             self.input.cues.push(UiCue { source, trigger, cue: cue.cue.clone(), haptic: cue.haptic, source_kind, seat: self.input.seat, screen_pos });
@@ -552,8 +551,8 @@ impl UiTree {
         pub fn drag_session(&self) -> Option<&DragSession> = self.input.drag.as_ref();
         pub fn drag_over(&self) -> Option<(NodeId, DropZone)> = self.input.drag_over;
         fn pointer_drag(&self, id: PointerId) -> Option<&DragSession> = self.drag_session().filter(|drag| drag.pointer == id);
-        fn local_drag_source(&self, drag: &DragSession) -> Option<NodeId> = self.input.drag_origin.as_ref()
-            .filter(|origin| Arc::ptr_eq(origin, &drag.origin) && self.kind(drag.source).is_some()).map(|_| drag.source);
+        fn local_drag_source(&self, drag: &DragSession) -> Option<NodeId> =
+            (self.id() == drag.origin && self.kind(drag.source).is_some()).then_some(drag.source);
         fn move_drag_preview(&mut self, [x, y]: [f32; 2]) -> () = {
             if let Some(preview) = self.input.drag_preview {
                 self.write_transform(preview, Transform2d { translate: [x + 8.0, y + 8.0], ..Default::default() });
@@ -571,15 +570,26 @@ impl UiTree {
         Some(drag)
     }
     pub fn set_drag_source(&mut self, id: NodeId, payload: Option<DragPayload>) {
-        let payload = payload.filter(|_| self.kind(id).is_some());
-        register(&mut self.input.drag_sources, id, payload);
+        if let Some(payload) = payload.filter(|_| self.kind(id).is_some()) {
+            let lifetime = self
+                .input
+                .drag_sources
+                .remove(&id)
+                .and_then(|(_, lifetime)| lifetime);
+            self.input.drag_sources.insert(id, (payload, lifetime));
+        } else {
+            self.input.drag_sources.remove(&id);
+        }
     }
     pub fn set_drop_target(&mut self, id: NodeId, target: Option<DropTarget>) {
         let target = target.filter(|_| self.kind(id).is_some());
         if self.input.drop_targets.get(&id) == target.as_ref() {
             return;
         }
-        register(&mut self.input.drop_targets, id, target);
+        match target {
+            Some(target) => self.input.drop_targets.insert(id, target),
+            None => self.input.drop_targets.remove(&id),
+        };
         if self.drag_over().is_some_and(|(over, _)| over == id) {
             self.set_drag_over(None);
         }
@@ -651,9 +661,10 @@ impl UiTree {
     }
     /// Claims the pointer for a gesture without inheriting an implicit click or drag.
     pub fn capture_pointer(&mut self, spec: PointerCapture) -> bool {
-        if self
-            .drag_session()
-            .is_some_and(|drag| drag.pointer == spec.id)
+        if self.pointer_drag(spec.id).is_some()
+            || self.capture(spec.id).is_some_and(|capture| {
+                capture.press.is_none() && capture.spec.target != spec.target
+            })
             || !self.node_available(spec.target)
         {
             return false;
@@ -722,13 +733,13 @@ impl UiTree {
         });
         InputResponse::routed(target, drag)
     }
-    fn cancel_captures(&mut self, root: Option<NodeId>, escape: bool) -> bool {
+    fn cancel_captures(&mut self, matches: impl Fn(&Self, NodeId) -> bool, escape: bool) -> bool {
         let mut released = false;
         while let Some(c) = self
             .input
             .captures
             .iter()
-            .find(|c| root.is_none_or(|id| self.is_within(c.spec.target, id)))
+            .find(|c| matches(self, c.spec.target))
         {
             self.cancel_pointer(c.spec.id, escape);
             released = true;
@@ -736,7 +747,7 @@ impl UiTree {
         released
     }
     fn clear_pointers(&mut self, escape: bool) -> bool {
-        let released = self.cancel_captures(None, escape);
+        let released = self.cancel_captures(|_, _| true, escape);
         if !escape {
             self.clear_pointer_hovers();
             self.release_buttons(None);
@@ -759,20 +770,24 @@ impl UiTree {
         if self.input.drag_preview == Some(root) {
             self.input.drag_preview = None;
         }
-        if self
+        self.cancel_target_input(root, true);
+        self.clear_hovers(Some(root));
+    }
+    pub(crate) fn cancel_target_input(&mut self, root: NodeId, subtree: bool) {
+        if !subtree && let Some((_, lifetime)) = self.input.drag_sources.get_mut(&root) {
+            *lifetime = None;
+        }
+        let matches = |tree: &Self, id| id == root || subtree && tree.is_within(id, root);
+        let source = self
             .drag_session()
-            .and_then(|drag| self.local_drag_source(drag))
-            .is_some_and(|id| self.is_within(id, root))
-        {
+            .and_then(|drag| self.local_drag_source(drag));
+        let over = self.drag_over().is_some_and(|(id, _)| matches(self, id));
+        if source.is_some_and(|id| matches(self, id)) || over && !subtree {
             self.end_drag(true);
-        } else if self
-            .drag_over()
-            .is_some_and(|(id, _)| self.is_within(id, root))
-        {
+        } else if over {
             self.set_drag_over(None);
         }
-        self.cancel_captures(Some(root), false);
-        self.clear_hovers(Some(root));
+        self.cancel_captures(matches, false);
     }
     fn clear_hovers(&mut self, root: Option<NodeId>) {
         while let Some(&(id, _)) = self
@@ -970,14 +985,15 @@ impl UiTree {
                     || self.owns_activation(*id)
                     || self.interactive_viewport(*id)
             })?;
-        let payload = self.input.drag_sources.get(&source)?.clone();
-        let origin = Arc::clone(self.input.drag_origin.get_or_insert_with(Arc::default));
+        let (payload, lifetime) = self.input.drag_sources.get_mut(&source)?;
+        let lifetime = Arc::downgrade(lifetime.get_or_insert_with(Arc::default));
         let pointer = capture.spec.id;
         let drag = DragSession {
             source,
             pointer,
-            payload,
-            origin,
+            payload: payload.clone(),
+            origin: self.id(),
+            lifetime,
         };
         self.resume_drag_session(drag, point).ok()
     }
@@ -1098,6 +1114,12 @@ impl UiTree {
     ) -> InputResponse {
         use PointerPhase::*;
         let PointerInput { id, point, phase } = event;
+        if self
+            .pointer_drag(id)
+            .is_some_and(|drag| drag.lifetime.strong_count() == 0)
+        {
+            self.end_drag(true);
+        }
         if self.track_button(id, phase) {
             return InputResponse::routed(None, true);
         }

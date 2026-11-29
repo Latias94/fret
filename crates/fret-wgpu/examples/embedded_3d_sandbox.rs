@@ -70,11 +70,10 @@ struct Layer {
     text: TextLayoutCache,
     list: DrawList,
     pass: UiPassState,
-    font_namespace: u32,
 }
 
 impl Layer {
-    fn new(renderer: &WgpuUiRenderer, tree: UiTree, root: NodeId, font_namespace: u32) -> Self {
+    fn new(renderer: &WgpuUiRenderer, tree: UiTree, root: NodeId) -> Self {
         let mut text = TextLayoutCache::new();
         let fonts = text.font_collection_mut();
         let families = fonts.register_fonts(Blob::new(Arc::new(ttf_noto_sans::REGULAR)), None);
@@ -88,7 +87,6 @@ impl Layer {
             text,
             list: DrawList::new(),
             pass: renderer.create_pass_state(),
-            font_namespace,
         }
     }
 
@@ -112,10 +110,6 @@ impl Layer {
         );
         extract_draw_list(&self.tree, self.root, &mut self.text, scale, &mut self.list);
         self.tree.clear_dirty();
-        // Each layer has a separate text cache with its own local font IDs.
-        for glyph in self.list.glyphs_mut() {
-            glyph.key.font_id = 2 * glyph.key.font_id + self.font_namespace;
-        }
     }
 
     fn prepare(
@@ -127,7 +121,7 @@ impl Layer {
     ) -> FrameStats {
         renderer
             .prepare_with_fonts(&mut self.pass, queue, &self.list, target, surface, |id| {
-                self.text.font(id / 2).map(|font| FontSource {
+                self.text.font(id).map(|font| FontSource {
                     data: font.face.data.data(),
                     index: font.face.index,
                     normalized_coords: &font.normalized_coords,
@@ -246,7 +240,7 @@ impl Hud {
         tree.style_mut(root)
             .expect("mounted HUD root")
             .pointer_events = PointerEvents::BoxNone;
-        let mut layer = Layer::new(renderer, tree, root, 0);
+        let mut layer = Layer::new(renderer, tree, root);
         let hebrew = Blob::new(Arc::new(assets.hebrew));
         if layer
             .text
@@ -416,7 +410,7 @@ fn panel(renderer: &WgpuUiRenderer) -> (Layer, NodeId) {
         SURFACE,
     );
     tree.set_click_action(button, TOGGLE);
-    (Layer::new(renderer, tree, root, 1), button)
+    (Layer::new(renderer, tree, root), button)
 }
 
 fn texture(
@@ -1567,15 +1561,13 @@ mod native {
         assert!(hud_bounds(sandbox, "pulse").x > hud_bounds(sandbox, "theme").x);
         assert!(
             rtl.glyph_instances > 20
-                && layer
-                    .list
-                    .glyphs()
-                    .iter()
-                    .any(|glyph| glyph.key.glyph_id != 0
+                && layer.list.glyphs().iter().any(|glyph| {
+                    glyph.key.glyph_id != 0
                         && layer
                             .text
-                            .font(glyph.key.font_id / 2)
-                            .is_some_and(|font| font.face.data.data() != ttf_noto_sans::REGULAR))
+                            .font(glyph.key.font_id)
+                            .is_some_and(|font| font.face.data.data() != ttf_noto_sans::REGULAR)
+                })
         );
 
         assert!(sandbox.pad(Pad::Move(NavDirection::Up), gamepad));

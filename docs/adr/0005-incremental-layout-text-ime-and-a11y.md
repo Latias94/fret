@@ -30,6 +30,7 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 - **RTL width-key invariant**: Omitting `max_width` on unwrapped `Alignment::Start` text is valid ONLY when `!layout.is_rtl()` (in RTL, `Start` right-aligns against the container width).
 - **Pure-Data Rich Text Boundary (M4)**: Expose a compact data-only `RichText` (`Vec<TextSpan>` for per-range color/weight/size/underline + `parley::InlineBox` slots for inline game button/currency icons) directly over `parley::RangedBuilder`. Markup parsers (Markdown, BBCode, game dialogue tags) and syntax highlighters (`tree-sitter`/`syntect`) stay strictly outside core and feed `Vec<TextSpan>` into Fret.
 - Separate lightweight intrinsic metric measurement (`min_content` / `max_content`) from glyph emission so Taffy probe passes never construct glyph run vectors.
+- After a font database change, invalidate text measurements before the next layout. Extraction stamps the text cache's namespace and font revision on the `DrawList`. [ADR-0004](./0004-drawlist-and-lean-wgpu-pipeline.md)
 - Forward `parley/complex-scripts` through an opt-in Cargo feature `complex-scripts` on `fret-core` (re-exported by `fret-data`/`fret-widgets`/`fret-host`, default OFF) so CJK/SEA hosts enable ICU4X dictionary segmentation through Fret's dependency surface without depending on `parley` directly.
 
 ### 3. UTF-16 IME, Host Query & Clipboard Helpers (`fret-core::text`)
@@ -45,7 +46,7 @@ UI frameworks frequently degrade in both latency and maintainability when they w
   - Structural mutations (`append_child`, `remove_subtree`) MUST mark `DirtyFlags::A11Y` on the modified `parent` so AccessKit always receives updated child lists.
   - Track `a11y_dirty: FxHashSet<NodeId>` separately from per-frame paint `clear_dirty()` so lazy `accesskit` activation (`update_if_active`) never loses updates between frames and pays 0 cost when no screen reader is active.
   - Map `NodeId` to `u64` via `slotmap::Key::data().as_ffi()` with bit-63 = `0` for real UI nodes and bit-63 = `1` reserved for synthetic `Role::TextRun` child nodes (chunked at **`255` graphemes (`u8::MAX`)**, never `256`, so `character_index` values in `accesskit`'s `u8` `word_starts` never wrap to `0`).
-- `fret-host::a11y` consumes ONLY `a11y_dirty` nodes to emit incremental `accesskit::TreeUpdate` patches (supporting `TreeId` subtrees for `dockspace` tear-out windows) and maps `ActionRequest`s back into standard `UiAction`s with `ChangeSource::Programmatic`.
+- `fret-host::a11y` consumes `a11y_dirty` nodes to emit incremental `accesskit::TreeUpdate` patches. It validates `ActionRequest`s against the current modal scope and node capabilities, then routes native edits or hands `SemanticActionRequest` to the host's controllers. [ADR-0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md)
 
 ## Consequences
 

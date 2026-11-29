@@ -117,6 +117,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     let label = store.path("asset_label");
     store.set(label, UiValue::Str("Bound asset".into()));
     store.replace_bindings(
+        tree.id(),
         slot,
         [("value".into(), Arc::new(CompiledExpr::Direct(label)), None)],
     );
@@ -133,7 +134,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     let delta = mounted.take_delta();
     let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |tree, node| {
         assert!(tree.kind(node).is_some());
-        store.unsubscribe_node(node);
+        store.unsubscribe_node(tree.id(), node);
     });
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(tree.children(mounted.root()), &[id]);

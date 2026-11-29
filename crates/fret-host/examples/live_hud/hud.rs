@@ -7,8 +7,7 @@ use fret_core::observe::{CoreFrameStats, UiObserver};
 use fret_core::paint::extract_draw_list;
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache};
 use fret_core::{
-    ActiveInputDevice, DirtyFlags, InputEvent, InputResponse, NavDirection, NodeId, NodeKind,
-    UiAction, UiTree,
+    ActiveInputDevice, InputEvent, InputResponse, NavDirection, NodeId, NodeKind, UiAction, UiTree,
 };
 use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, load_blueprint};
 use fret_data::patch::{MountedBlueprint, mount_blueprint, patch_blueprint};
@@ -124,15 +123,7 @@ impl Hud {
 
     pub fn set_fonts(&mut self, fonts: TextLayoutCache) {
         self.text = fonts;
-        let mut nodes = vec![self.mounted.root()];
-        nodes.extend(self.inspector().map(VisualInspector::root));
-        while let Some(id) = nodes.pop() {
-            if matches!(self.tree.kind(id), Some(NodeKind::Text(_))) {
-                self.tree
-                    .mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
-            }
-            nodes.extend_from_slice(self.tree.children(id));
-        }
+        self.tree.invalidate_text_measurements();
     }
 
     pub fn input(

@@ -13,7 +13,8 @@ use accesskit::{
 use fret_core::{
     ChangeSource, NodeId, Transform2d, UiTree, UiValue,
     semantics::{
-        SemanticsActions as A, SemanticsFlags as F, SemanticsNode, SemanticsNumeric, SemanticsRole,
+        SemanticActionRequest, SemanticsActions as A, SemanticsFlags as F, SemanticsNode,
+        SemanticsNumeric, SemanticsRole,
     },
     text::{TextContent, TextLayoutCache, semantic_text_runs},
 };
@@ -45,12 +46,8 @@ records! {
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub enum ActionResult {
         Ignored, Handled,
-        /// Dispatch through the host's widget semantics entry point.
-        Widget {
-            id: NodeId,
-            action: A,
-            numeric: Option<f64>,
-        },
+        /// Dispatch a validated request to the host's widget controllers.
+        Widget(SemanticActionRequest),
     }
     #[derive(Debug)]
     struct PublishedNode {
@@ -342,7 +339,7 @@ impl Accessibility {
         let (_, capability) = ACTIONS
             .into_iter()
             .find(|(action, _)| *action == request.action)?;
-        if !semantic.actions.contains(capability) || semantic.flags.contains(F::DISABLED) {
+        if !tree.semantic_action_allowed(id, capability) {
             return None;
         }
         if !capability.intersects(A::ACTIVATE | A::FOCUS) && tree.marked_range_utf16(id).is_some() {
@@ -350,11 +347,11 @@ impl Accessibility {
         }
         let action = capability;
         let widget = |numeric| {
-            Some(ActionResult::Widget {
-                id,
+            Some(ActionResult::Widget(SemanticActionRequest {
+                target: id,
                 action,
                 numeric,
-            })
+            }))
         };
         let handled = match (request.action, request.data) {
             (Action::Click, None) => return widget(None),

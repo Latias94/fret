@@ -116,6 +116,8 @@ impl BlueprintNode {
             let inputs = || Some((self.prop("in")?, self.text("item")?, self.text("key")?));
             need(inputs(), self.span, LOOP_INPUTS)
         };
+        pub(crate) fn validate_host_slot(&self) -> Parsed<()> = self.span.ensure(
+            self.tag != "host_slot" || self.text("id").is_some_and(|id| !id.is_empty()), "`host_slot` requires a literal `id`");
     }
 }
 impl UiBlueprint {
@@ -283,6 +285,9 @@ fn parse_node(raw: &KdlNode, file: u32, scope: Scope) -> Parsed<BlueprintNode> {
     };
     if is_loop {
         node.loop_inputs()?;
+    }
+    if scope == Template {
+        node.validate_host_slot()?;
     }
     Ok(node)
 }

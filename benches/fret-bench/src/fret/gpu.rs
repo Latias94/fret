@@ -196,6 +196,7 @@ fn local_update(
     };
     let path = store.path("tile.edit");
     store.replace_bindings(
+        tree.id(),
         node,
         [(property.into(), Arc::new(CompiledExpr::Direct(path)), None)],
     );

@@ -45,6 +45,11 @@ impl Tables {
         for &id in &delta.removed {
             self.remove(tree, id, &mut on_remove);
         }
+        for &id in &delta.sessions_reset {
+            if let Some(table) = self.tables.get_mut(&id) {
+                table.cancel_resize(tree);
+            }
+        }
         let Some(mounted) = mounted else { return };
         for &id in delta.spawned.iter().chain(&delta.props_changed) {
             if mounted.tag(id) != Some(DATA_TABLE_TAG.tag) || tree.kind(id).is_none() {
@@ -274,9 +279,7 @@ impl MountedTable {
                 .column(&resize.column)
                 .is_some_and(|col| col.visible);
             if !live_column || !within(tree, resize.divider, self.root) {
-                self.table
-                    .set_column_size(&resize.column, f64::from(resize.width));
-                self.release_resize(tree);
+                self.cancel_resize(tree);
             } else if resize.captured(tree) {
                 if let InputEvent::PointerMove { id, x, .. } = *event
                     && id == resize.pointer
@@ -287,19 +290,18 @@ impl MountedTable {
                 }
                 return false;
             } else {
+                let pointer = resize.pointer;
                 let commit = matches!(*event, InputEvent::PointerUp {
                     id, button: PointerButton::Primary, ..
-                } if id == resize.pointer && response.target == Some(resize.divider)
+                } if id == pointer && response.target == Some(resize.divider)
                     && tree.pointer_capture(id).is_none());
                 if commit && let InputEvent::PointerUp { x, .. } = *event {
                     resize.apply(&mut self.table, x);
+                    self.resize = None;
                 } else {
-                    self.table
-                        .set_column_size(&resize.column, f64::from(resize.width));
+                    self.cancel_resize(tree);
                 }
-                let cancelled =
-                    matches!(*event, InputEvent::PointerCancel { id } if id == resize.pointer);
-                self.resize = None;
+                let cancelled = matches!(*event, InputEvent::PointerCancel { id } if id == pointer);
                 if commit || cancelled {
                     response.consumed = true;
                     return true;
@@ -358,6 +360,14 @@ impl MountedTable {
             && resize.captured(tree)
         {
             tree.dispatch_input(self.root, InputEvent::PointerCancel { id: resize.pointer });
+        }
+    }
+
+    fn cancel_resize(&mut self, tree: &mut UiTree) {
+        if let Some(resize) = &self.resize {
+            self.table
+                .set_column_size(&resize.column, f64::from(resize.width));
+            self.release_resize(tree);
         }
     }
 

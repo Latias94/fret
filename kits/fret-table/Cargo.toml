@@ -15,3 +15,6 @@ fret-data = { workspace = true }
 fret-widgets = { workspace = true }
 thiserror = { workspace = true }
 virtualizer = { workspace = true }
+
+[dev-dependencies]
+fret-test = { path = "../fret-test", default-features = false, features = ["widgets"] }

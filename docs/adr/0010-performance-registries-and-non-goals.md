@@ -15,7 +15,7 @@ As Fret approaches `0.2.0` and enters post-`0.2.0` cross-framework benchmarking 
 ### 1. Single-Model Retained SoA & Cache Discipline Law
 - **Theoretical Core**: Fret is strictly a **Single-Model Data-Driven Retained SoA Scene Graph (`UiTree`) + Static-DAG Reactive Dataflow (`DataStore` / `CompiledExpr`) + Pure-Data Action Queue (`UiAction`)** — NOT an immediate-mode UI (`egui`) and NOT a View-retained / Element-immediate closure tree (`gpui`).
   - Every UI node owns a permanent `NodeId` (`slotmap`) storing styles, 1:1 `TaffyTree` layout handles, hit bounds, clip state, focus/IME/animation state, and sparse `SemanticsNode` in place.
-  - Because UI structure, expressions, and styles are pure serializable `.fret` data rather than compiled Rust closures, hot-reload reconciles live `UiTree` nodes in place in 2–15 ms without `rustc`, a linker, or binary hot-patching (`Subsecond`) — identically across Debug, Release, WASM/WebGPU, game mods, and AI streaming patches.
+  - `.fret` describes UI structure, expressions, and styles in serializable data. The same compiler-free reconciler updates live `UiTree` nodes in place across native builds, WASM/WebGPU, game mods, and streamed patches. [ADR-0003](./0003-fret-kdl-grammar-and-hot-reload.md)
 - **Permitted Essential Caches (Local & Orthogonal)**:
   1. Persistent 1:1 `TaffyTree<NodeId>` mirror with `Contain` subtree isolation and per-solve leaf text measurement cache;
   2. Two-tier `parley` `TextLayoutCache` + GPU `GlyphAtlas` (LRU) & `ImageAtlas`;
@@ -31,14 +31,14 @@ As Fret approaches `0.2.0` and enters post-`0.2.0` cross-framework benchmarking 
 ### 2. Three-Layer Official `.fret` Component Registries
 Official styled UI packs live **outside** the 6 frozen core crates and strictly follow a 3-layer separation:
 1. **Layer 1 — Frozen Unstyled Core**: `fret-core::behaviors` + `fret-core::semantics` + `≤ 12` orthogonal primitives in `fret-widgets`. Never hardcode visual design systems in Rust.
-2. **Layer 2 — Official Pure-`.fret` Component Registries**: Declarative `.fret` particle templates & theme tokens bound strictly to the **36 Canonical Semantic Tokens** ([ADR-0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md)). Zero Rust bloat, 0ms hot-reload, supporting dual adoption:
+2. **Layer 2 — Official Pure-`.fret` Component Registries**. Declarative `.fret` particle templates and theme tokens follow the 36 Canonical Semantic Tokens. Both adoption paths support compiler-free in-place hot-reload. [ADR-0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md)
    - **Package import** (`@fret-ui/...`) for fast upgrades; or
    - **Copy-into-project ownership** so design teams and AI tools can customize `.fret` templates directly without forking Rust crates.
 3. **Layer 3 — Headless Data Engines & Compound Patterns**: Pure-logic external crates (`fret-table`, `fret-grid` following the functional row/column pipeline model) that render into any Layer-2 `.fret` skin without owning visual styles.
 - **Scenario-Orthogonal Registry Naming**: Official registries are named strictly by product scenario — **`fret-ui-app`** (modern general desktop/web/tool UI), **`fret-ui-studio`** (high-density pro-editor / DCC / engine UI), and future **`fret-ui-hud`** (console/gamepad HUD) — never carrying third-party brand names.
 
 ### 3. Accepted Trade-Offs & Explicit Non-Goals
-- **Accepted Trade-Off**: `.fret` bindings validate at load/mount time rather than Rust compile time (mitigated by load diagnostics, `UiBlueprint::extract_manifest()`, and optional external `fret-bindgen` typed handle generation) and complex state mutations route through `UiAction -> DataStore` rather than inline widget closures. This trade-off is permanent because it unlocks compiler-free 2–15 ms hot-reload, designer autonomy, and zero-JS-VM sandboxing.
+- **Accepted trade-off**. `.fret` validates bindings at load and mount time. Authors can check referenced paths through `UiBlueprint::extract_manifest()` or generate typed Rust handles with `fret-bindgen`. Complex state mutations use `UiAction` and `DataStore` so templates can reload in place.
 - **Explicit Non-Goals (Out of Scope for Fret Core)**:
   1. **Zero-boilerplate 10-line immediate debug panels**: `egui` / Dear ImGui remain superior for ad-hoc throwaway debug windows.
   2. **Word/Notion-scale rich document editors & full Web HTML/CSS/SVG engines**: Fret targets UI controls, HUDs, inspectors, and bounded rich labels/code snippets; complex vector layers opt into `--features vello`.

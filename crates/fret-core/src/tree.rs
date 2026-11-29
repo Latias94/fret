@@ -2,7 +2,10 @@
 
 use std::{
     iter::successors,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use bitflags::bitflags;
@@ -30,6 +33,23 @@ use crate::{
 new_key_type! {
     /// Stable generational identifier for a retained UI node.
     pub struct NodeId;
+}
+
+/// Process-unique identity for the tree that owns a set of node IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TreeId(u64);
+
+static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_identity() -> u64 {
+    let mut id = NEXT_IDENTITY.load(Ordering::Relaxed);
+    loop {
+        let next = id.checked_add(1).expect("identity space exhausted");
+        match NEXT_IDENTITY.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return id,
+            Err(current) => id = current,
+        }
+    }
 }
 
 bitflags! {
@@ -329,13 +349,24 @@ macro_rules! tree_columns {
         maps { $($map_vis:vis $map:ident: $value:ty
             $(=> $get:ident -> $out:ty $([$($method:ident),+])?)?,)* }
         sets { $($set_vis:vis $set:ident,)* }
-        fields { $($field:tt)* }
+        fields { $($field_vis:vis $field:ident: $ty:ty,)* }
     ) => {
-        #[derive(Debug, Default)]
+        #[derive(Debug)]
         pub struct UiTree {
+            id: TreeId,
             $($map_vis $map: $value,)*
             $($set_vis $set: FxHashSet<NodeId>,)*
-            $($field)*
+            $($field_vis $field: $ty,)*
+        }
+        impl Default for UiTree {
+            fn default() -> Self {
+                Self {
+                    id: TreeId(next_identity()),
+                    $($map: Default::default(),)*
+                    $($set: Default::default(),)*
+                    $($field: Default::default(),)*
+                }
+            }
         }
         impl UiTree {
             $($(pub fn $get(&self, id: NodeId) -> $out { self.$map.get(id)$($(.$method())+)? })?)*
@@ -395,6 +426,7 @@ fn set_sparse<T: PartialEq>(column: &mut NodeMap<T>, id: NodeId, value: Option<T
 impl UiTree {
     accessors! {
         pub fn new() -> Self = Self::default();
+        pub fn id(&self) -> TreeId = self.id;
         pub fn len(&self) -> usize = self.links.len();
         pub fn is_empty(&self) -> bool = self.links.is_empty();
         pub fn children(&self, id: NodeId) -> &[NodeId] = self.links.get(id).map_or(&[], |l| l.children.as_slice());
@@ -414,6 +446,20 @@ impl UiTree {
             self.pseudo_dirty.extract_if(matches);
         /// Drains nodes whose value bindings may resume after an edit.
         pub fn drain_finished_text_edits(&mut self) -> impl Iterator<Item = NodeId> + '_ = self.finished_editing.drain();
+        /// Cancels a reused node's interaction before its authored identity or binding changes.
+        pub fn reset_interactive_state(&mut self, id: NodeId) -> () = {
+            self.cancel_text_editing(id);
+            if self.focused() == Some(id) { self.recover_focus(id); }
+            self.cancel_target_input(id, false);
+            let scrolled = self.scroll_offsets.remove(id).is_some();
+            self.spatial_changed(id, scrolled);
+        };
+        /// Invalidates text measurements when the caller changes the font database.
+        pub fn invalidate_text_measurements(&mut self) -> () = {
+            let nodes: SmallVec<[_; 16]> = self.kinds.iter()
+                .filter_map(|(id, kind)| kind.text_content().is_some().then_some(id)).collect();
+            for id in nodes { self.mark_dirty(id, TEXT_LAYOUT | Dirty::A11Y); }
+        };
         pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) -> () = self.invalidate(id, flags, InvalidationCause::Mutation);
         pub fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> = self.set_kind(id, NodeKind::Text(text.into()));
         pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty();

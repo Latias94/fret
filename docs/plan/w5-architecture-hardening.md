@@ -1,6 +1,6 @@
 # Plan `W5`: Deep Architecture Hardening — Hot-Reload Identity, Tree Ownership, Multi-Tree `DataStore`, Shared `GlyphAtlas` Namespaces & External Widget Protocol
 
-- **Status**: `[NEXT]`
+- **Status**: `[DONE]`
 - **Owning ADRs**: [ADR-0002](../adr/0002-three-tier-state-and-reactive-bindings.md), [ADR-0003](../adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
 - **Target Files**:
   - `crates/fret-render/src/draw_list.rs`
@@ -134,3 +134,18 @@ Update `docs/contracts.md`, `docs/adr/0002`, `docs/adr/0003`, `docs/adr/0004`, a
 7. `cargo test --manifest-path kits/Cargo.toml --workspace && cargo test --manifest-path kits/Cargo.toml --no-default-features -p fret-test && cargo clippy --manifest-path kits/Cargo.toml --workspace --all-targets -- -D warnings`
 8. `cargo publish --workspace --dry-run`
 9. Mark `W5` `[DONE]` in `docs/development-plan.md`.
+
+### Hot-reload measurement
+
+The release-mode 500-node regression on Apple M4 measured **7.31 ms P50** and **13.69 ms P95** over
+20 samples. Each sample includes KDL parsing and in-place patching, with layout and GPU submission
+outside the timed region. Run it with `cargo test --release -p fret-data --test patch
+hot_reload_of_500_nodes_keeps_focus_and_state -- --exact --nocapture`.
+
+### Verification record
+
+All nine gates passed on Apple M4 with Rust 1.100.0. Production counts were 5,842 LOC in
+`fret-core`, 4,731 in `fret-data`, and 3,151 in `fret-host`, with four built-in WGSL files
+and ten ADRs. The no-default-features kit tests ran without `fret-widgets`. The registry
+GPU goldens and headless embedded sandbox passed in additional runs. A fresh package target
+verified all six archives along with their MIT and Apache licenses and README files.

@@ -36,16 +36,16 @@ specs, route the mount delta after mount, flush, or reload, and populate the vis
 tiles from your model. Leave the preview row or tile slots empty when a kit supplies the nodes.
 The [app](fret-ui-app/gallery.fret) and [studio](fret-ui-studio/gallery.fret) galleries demonstrate
 arguments and slots. Their sample host paths are initialized in the
-[registry harness](../kits/fret-test/tests/registries.rs).
+[registry harness](../kits/fret-grid/tests/registries.rs).
 
 The registry suite parses all assets with Fret, validates tokens, exercises template reload and
 input, and compares offscreen sRGB fixtures. The fixtures embed Noto Sans and a Fira Mono subset
 for repeatable font selection. The subset is distributed under the SIL Open Font License in the
-[test fixtures](../kits/fret-test/tests/fixtures/FiraMono-LICENSE). Run the CPU checks with
-`--no-default-features`. The default suite uses a native `wgpu` adapter for the golden comparisons.
+[test fixtures](../kits/fret-test/tests/fixtures/FiraMono-LICENSE). The default suite runs the
+CPU checks. Enable `registry-goldens` for the comparisons on a native `wgpu` adapter.
 
 ```bash
-cargo test --manifest-path kits/Cargo.toml -p fret-test --test registries
-cargo test --manifest-path kits/Cargo.toml -p fret-test --no-default-features --test registries
-FRET_UPDATE_GOLDENS=1 cargo test --manifest-path kits/Cargo.toml -p fret-test --test registries app_goldens
+cargo test --manifest-path kits/Cargo.toml -p fret-grid --test registries
+cargo test --manifest-path kits/Cargo.toml -p fret-grid --features registry-goldens --test registries
+FRET_UPDATE_GOLDENS=1 cargo test --manifest-path kits/Cargo.toml -p fret-grid --features registry-goldens --test registries app_goldens
 ```

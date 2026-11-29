@@ -435,7 +435,7 @@ impl UiTree {
             style.display != Display::None && !self.layers.is_closed(id)
                 && !self.pseudo_state(id).contains(PseudoState::DISABLED)
         });
-        fn focus_allowed(&self, id: NodeId) -> bool = self.available_in(id, self.focus_trap(), None);
+        pub(crate) fn focus_allowed(&self, id: NodeId) -> bool = self.available_in(id, self.focus_trap(), None);
         fn is_focusable(&self, id: NodeId, root: NodeId) -> bool = self.style(id).is_some_and(can_focus) && self.available_in(id, Some(root), None);
         fn focused_in(&self, root: NodeId) -> Option<NodeId> = self.focused().filter(|&id| self.is_within(id, root));
         pub(crate) fn recover_unavailable_focus(&mut self) -> () = {
@@ -468,9 +468,17 @@ impl UiTree {
             .map(|(_, id)| id)
     }
     pub(crate) fn recover_focus(&mut self, unavailable: NodeId) {
-        let Some(old) = self.focused_in(unavailable) else {
-            return;
-        };
+        if let Some(old) = self.focused_in(unavailable) {
+            self.restore_focus(old, unavailable, |_| false);
+        }
+    }
+    /// Restores focus after a batch of interaction resets, skipping the reset targets.
+    pub fn recover_reset_focus(&mut self, old: NodeId, reset: impl Fn(NodeId) -> bool) {
+        if self.focused().is_none() {
+            self.restore_focus(old, old, reset);
+        }
+    }
+    fn restore_focus(&mut self, old: NodeId, unavailable: NodeId, reset: impl Fn(NodeId) -> bool) {
         let layer = self
             .layers
             .trap()
@@ -480,7 +488,7 @@ impl UiTree {
             .and_then(|id| self.scopes(id).next().map(|(id, _)| id))
             .or(layer)
             .or_else(|| self.ancestors(unavailable).last());
-        let allowed = |id| self.available_in(id, scope, Some(unavailable));
+        let allowed = |id| !reset(id) && self.available_in(id, scope, Some(unavailable));
         let explicit = self.focus.rules.get(&old).and_then(|r| r.recovery);
         let [x, y] = self.center(old);
         let distance = |id| {

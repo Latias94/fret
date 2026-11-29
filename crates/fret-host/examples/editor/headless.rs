@@ -108,11 +108,6 @@ impl Gpu {
         ui.layout(SURFACE);
         extract_draw_list(&ui.tree, ui.root, &mut ui.text, 1.0, &mut self.list);
         ui.tree.clear_dirty();
-        // Give the two local text caches distinct IDs in the one shared renderer.
-        let namespace = u32::from(id == CONSOLE);
-        for glyph in self.list.glyphs_mut() {
-            glyph.key.font_id = 2 * glyph.key.font_id + namespace;
-        }
         let stats = self.renderer.prepare_with_fonts(
             &mut self.pass,
             &self.queue,
@@ -120,7 +115,7 @@ impl Gpu {
             TARGET,
             SURFACE,
             |id| {
-                ui.text.font(id / 2).map(|font| FontSource {
+                ui.text.font(id).map(|font| FontSource {
                     data: font.face.data.data(),
                     index: font.face.index,
                     normalized_coords: &font.normalized_coords,

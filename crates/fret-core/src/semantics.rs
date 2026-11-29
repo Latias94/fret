@@ -31,6 +31,9 @@ records! {
     pub struct SourceSpan { pub file_id: u32, pub start: usize, pub len: usize }
     #[derive(Clone, Copy, PartialEq)]
     pub struct SemanticsNumeric { pub value: f64, pub min: f64, pub max: f64, pub step: f64 }
+    #[derive(Clone, Copy, PartialEq)]
+    /// A host-neutral request for an advertised action on a retained node.
+    pub struct SemanticActionRequest { pub target: NodeId, pub action: SemanticsActions, pub numeric: Option<f64> }
     #[derive(Clone, Default, PartialEq)]
     pub struct SemanticsNode {
         pub role: SemanticsRole, pub label: Option<SmolStr>, pub value: Option<SmolStr>,
@@ -98,8 +101,8 @@ impl UiTree {
 
     accessors! {
         pub fn authored_semantics(&self, id: NodeId) -> Option<&SemanticsNode> = self.semantics.get(id);
-        pub(crate) fn semantic_action_allowed(&self, id: NodeId, action: SemanticsActions) -> bool =
-            self.node_available(id) && self.semantic_node(id).is_some_and(|node| node.actions.contains(action));
+        pub fn semantic_action_allowed(&self, id: NodeId, action: SemanticsActions) -> bool =
+            self.focus_allowed(id) && self.semantic_node(id).is_some_and(|node| node.actions.contains(action));
         pub fn activate_semantic(&mut self, id: NodeId) -> bool = self.semantic_action_allowed(id, A::ACTIVATE) && {
             self.trigger(id, "click", ChangeSource::Programmatic);
             true

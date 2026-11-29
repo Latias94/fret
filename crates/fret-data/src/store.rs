@@ -15,7 +15,10 @@ use crate::{
     },
 };
 use UiValue::{Bool, I64, Null, Str};
-use fret_core::{ActionInterner, EditPhase, NodeId, UiAction, UiTree, layout::Direction};
+use fret_core::{
+    ActionInterner, ActiveInputDevice, EditPhase, NodeId, TreeId, UiAction, UiTree,
+    layout::Direction,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::{SecondaryMap, SlotMap, new_key_type};
 use smallvec::SmallVec;
@@ -49,7 +52,7 @@ data_records! {
     }
     [PartialEq] pub(crate) struct Computed { pub expr: Expr, pub max_string_bytes: usize, pub span: SourceSpan }
     [Clone, Default] struct PathState {
-        computed: Option<Arc<Computed>>, revision: u64, rank: u32, origin: PathOrigin,
+        computed: Option<Arc<Computed>>, revision: u64, rank: u32, mount_refs: u32, origin: PathOrigin,
         initialized: bool, queued: bool, secret: Option<UiValue>,
     }
     [] struct Binding {
@@ -59,6 +62,9 @@ data_records! {
         previous: Option<UiValue>, pending: Option<Refresh>, animated: bool,
     }
     [Default] struct BindingReaders { direct: Readers, selectors: FxHashMap<ValueKey, Readers> }
+    [Default] struct TreeSubscriptions {
+        nodes: SecondaryMap<NodeId, NodeSubscriptions>, subs: Subscriptions, locale_revision: u64,
+    }
     [Default] struct Subscriptions {
         paths: FxHashMap<PathId, BindingReaders>, bindings: SlotMap<BindingId, Binding>, work: Vec<BindingId>,
         selected_before: FxHashMap<PathId, Option<ValueKey>>,
@@ -75,6 +81,8 @@ struct StoreState {
     derived_work: BinaryHeap<Reverse<(u32, PathId)>>,
     localizer: Option<Rc<dyn Localizer>>,
     locale_revision: Option<Option<u64>>, // Outer None forces a refresh after replacement.
+    language: Option<(Direction, Option<SmolStr>)>,
+    tree_inputs: FxHashMap<TreeId, (ActiveInputDevice, bool)>,
     change_revision: u64,
 }
 new_key_type! { struct BindingId; }
@@ -204,8 +212,7 @@ impl Subscriptions {
 /// Dense, interned values and their reactive graph.
 pub struct DataStore {
     state: StoreState,
-    nodes: SecondaryMap<NodeId, NodeSubscriptions>,
-    subs: Subscriptions,
+    trees: FxHashMap<TreeId, TreeSubscriptions>,
     scratch: EvalScratch,
 }
 impl Default for DataStore {
@@ -291,13 +298,24 @@ impl DataStore {
         /// Stages authoring changes without touching subscriptions or retained nodes.
         pub(crate) fn draft(&self) -> Self = Self::from_state(self.state.clone());
         fn from_state(state: StoreState) -> Self = Self {
-            state, nodes: SecondaryMap::new(), subs: Subscriptions::default(), scratch: EvalScratch::default(),
+            state, trees: FxHashMap::default(), scratch: EvalScratch::default(),
         };
         pub(crate) fn publish(&mut self, draft: Self) -> () = {
             let old = mem::replace(&mut self.state, draft.state);
             for (index, (old, new)) in old.values.into_iter().zip(&mut self.state.values).enumerate() {
-                if old == *new { *new = old; } else { self.subs.changed(PathId(index as u32), &old); }
+                if old == *new { *new = old; } else {
+                    for tree in self.trees.values_mut() { tree.subs.changed(PathId(index as u32), &old); }
+                }
             }
+        };
+        // Shared declarations live until the last mount releases them.
+        pub(crate) fn replace_mount_paths(&mut self, old: &FxHashSet<PathId>, new: &FxHashSet<PathId>) -> SmallVec<[PathId; 4]> = {
+            for id in new.difference(old) { self.state.paths[id.0 as usize].mount_refs += 1; }
+            old.difference(new).copied().filter(|id| {
+                let refs = &mut self.state.paths[id.0 as usize].mount_refs;
+                *refs -= 1;
+                *refs == 0
+            }).collect()
         };
         /// Interns a fully qualified path and declares its origin.
         pub fn path_with_origin(&mut self, path: &str, origin: PathOrigin) -> PathId = {
@@ -405,16 +423,23 @@ impl DataStore {
         Ok(())
     }
     accessors! {
+        /// Releases a retired tree's subscriptions and pending binding work.
+        pub fn remove_tree(&mut self, tree: TreeId) -> () = {
+            self.trees.remove(&tree);
+            self.state.tree_inputs.remove(&tree);
+        };
         /// Removes all reverse edges for the node in time proportional to its subscriptions.
-        pub fn unsubscribe_node(&mut self, node: NodeId) -> () = {
-            if let Some(links) = self.nodes.remove(node) {
-                for id in links.bindings { self.subs.remove_binding(id); }
+        pub fn unsubscribe_node(&mut self, tree: TreeId, node: NodeId) -> () = {
+            if let Some(TreeSubscriptions { nodes, subs, .. }) = self.trees.get_mut(&tree)
+                && let Some(links) = nodes.remove(node) {
+                for id in links.bindings { subs.remove_binding(id); }
             }
         };
     }
     /// Replaces the node's bindings. A pre-applied value supersedes queued work for that property.
     pub fn replace_bindings(
         &mut self,
+        tree: TreeId,
         node: NodeId,
         bindings: impl IntoIterator<Item = BindingInput>,
     ) {
@@ -423,14 +448,14 @@ impl DataStore {
             .map(|(prop, expr, seed)| (prop, (expr, seed)))
             .collect();
         if incoming.is_empty() {
-            self.unsubscribe_node(node);
+            self.unsubscribe_node(tree, node);
             return;
         }
-        let Some(entry) = self.nodes.entry(node) else {
+        let TreeSubscriptions { nodes, subs, .. } = self.trees.entry(tree).or_default();
+        let Some(entry) = nodes.entry(node) else {
             return;
         };
         let links = entry.or_default();
-        let subs = &mut self.subs;
         incoming
             .values()
             .for_each(|(expr, _)| subs.settle_binding(expr, &self.state.values));
@@ -453,16 +478,17 @@ impl DataStore {
                 .filter_map(|input| subs.insert(node, input, self.state.values.len())),
         );
         if links.bindings.is_empty() {
-            self.nodes.remove(node);
+            nodes.remove(node);
         }
     }
     accessors! {
-        pub(crate) fn track_mount(&mut self, id: NodeId, mount: &Rc<RefCell<MountChanges>>, max_string_bytes: Option<usize>, animated: impl Fn(&str) -> bool) -> () = {
-            if let Some(links) = self.nodes.get_mut(id) {
+        pub(crate) fn track_mount(&mut self, tree: TreeId, id: NodeId, mount: &Rc<RefCell<MountChanges>>, max_string_bytes: Option<usize>, animated: impl Fn(&str) -> bool) -> () = {
+            if let Some(TreeSubscriptions { nodes, subs, .. }) = self.trees.get_mut(&tree)
+                && let Some(links) = nodes.get_mut(id) {
                 links.mount = Rc::downgrade(mount);
                 links.max_string_bytes = max_string_bytes;
                 for &id in &links.bindings {
-                    let binding = &mut self.subs.bindings[id];
+                    let binding = &mut subs.bindings[id];
                     binding.animated = animated(&binding.prop);
                 }
             }
@@ -487,10 +513,11 @@ impl DataStore {
         };
         pub(crate) fn evaluate_derived(&mut self, tree: &mut UiTree) -> usize = {
             self.sync_tree_tokens(tree);
-            if let Some((direction, locale)) = self.sync_localizer() { tree.set_root_language(direction, locale); }
+            self.sync_localizer();
+            self.sync_tree_language(tree);
             self.settle(None).expect("reactive settling retains bounded values")
         };
-        /// Settles derived values and patches the bindings affected by their final values.
+        /// Settles shared derived values and patches pending bindings for this tree.
         pub fn flush(&mut self, tree: &mut UiTree) -> FlushStats = {
             let derived = self.evaluate_derived(tree);
             self.flush_bindings(tree, derived)
@@ -520,12 +547,12 @@ impl DataStore {
         };
         pub(crate) fn flush_bindings(&mut self, tree: &mut UiTree, derived_evaluated: usize) -> FlushStats = {
             let mut stats = FlushStats { derived_evaluated, ..FlushStats::default() };
-            let subs = &mut self.subs;
-            subs.settle_selection(&self.state.values);
             let finished: SmallVec<[_; 8]> = tree.drain_finished_text_edits().collect();
+            let Some(TreeSubscriptions { nodes, subs, .. }) = self.trees.get_mut(&tree.id()) else { return stats };
+            subs.settle_selection(&self.state.values);
             for &id in finished
                 .into_iter()
-                .filter_map(|node| self.nodes.get(node))
+                .filter_map(|node| nodes.get(node))
                 .flat_map(|links| &links.bindings)
             {
                 let binding = &mut subs.bindings[id];
@@ -544,7 +571,7 @@ impl DataStore {
                     continue;
                 }
                 stats.bindings_evaluated += 1;
-                let links = self.nodes.get(binding.node);
+                let links = nodes.get(binding.node);
                 let max_bytes = links.and_then(|node| node.max_string_bytes).unwrap_or(usize::MAX);
                 let Ok(value) = self.state.eval(&binding.expr, &mut self.scratch, binding.previous.as_ref(), max_bytes) else { continue };
                 if !binding.animated {
@@ -562,24 +589,35 @@ impl DataStore {
             }
             stats
         };
-        pub(crate) fn sync_localizer(&mut self) -> Option<(Direction, Option<SmolStr>)> = {
+        pub(crate) fn sync_localizer(&mut self) -> () = {
             let state = &mut self.state;
             let localizer = state.localizer.as_deref();
             let revision = localizer.map(Localizer::revision);
-            (state.locale_revision.replace(revision) != Some(revision)).then_some(())?;
-            let language = localizer.map_or((Direction::Ltr, None), |host| {
+            if state.locale_revision.replace(revision) == Some(revision) { return; }
+            state.language = Some(localizer.map_or((Direction::Ltr, None), |host| {
                 (host.direction(), Some(host.locale().into()))
-            });
+            }));
             let stamp = state.paths[0].revision.wrapping_add(1);
             self.write(PathId::LOCALE_REV, I64(stamp as i64));
-            Some(language)
+        };
+        pub(crate) fn sync_tree_language(&mut self, tree: &mut UiTree) -> () = {
+            let Some((direction, locale)) = &self.state.language else { return; };
+            let revision = self.state.paths[0].revision;
+            let seen = &mut self.trees.entry(tree.id()).or_default().locale_revision;
+            if mem::replace(seen, revision) != revision { tree.set_root_language(*direction, locale.clone()); }
         };
         pub(crate) fn sync_tree_tokens(&mut self, tree: &UiTree) -> () = {
-            let device = tree.active_input_device().as_str();
-            let path = self.path(INPUT_DEVICE_PATH);
-            if self.get(path).and_then(UiValue::as_str) != Some(device) { self.set(path, Str(device.into())); }
-            let motion = self.path(REDUCED_MOTION_PATH);
-            self.set(motion, Bool(tree.reduced_motion()));
+            // A shared token reflects the latest input change, not the latest idle flush.
+            let (device, motion) = (tree.active_input_device(), tree.reduced_motion());
+            let old = self.state.tree_inputs.insert(tree.id(), (device, motion));
+            if old.is_none_or(|(last, _)| last != device) {
+                let path = self.path(INPUT_DEVICE_PATH);
+                self.set(path, Str(device.as_str().into()));
+            }
+            if old.is_none_or(|(_, last)| last != motion) {
+                let path = self.path(REDUCED_MOTION_PATH);
+                self.set(path, Bool(motion));
+            }
         };
     }
     fn write(&mut self, path: PathId, value: UiValue) -> bool {
@@ -595,7 +633,9 @@ impl DataStore {
         if *slot == value {
             return false;
         }
-        self.subs.changed(path, slot);
+        for tree in self.trees.values_mut() {
+            tree.subs.changed(path, slot);
+        }
         *slot = value;
         state.change_revision = state.change_revision.wrapping_add(1);
         state.paths[idx].revision = state.paths[idx].revision.wrapping_add(1);

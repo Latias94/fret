@@ -10,9 +10,10 @@ description = "Deterministic headless testing and sRGB goldens for Fret UIs."
 workspace = true
 
 [features]
-default = ["golden"]
+default = ["golden", "widgets"]
 allocations = ["dep:allocation-counter"]
 golden = ["dep:fret-wgpu", "dep:png", "dep:pollster", "dep:wgpu"]
+widgets = ["dep:fret-widgets"]
 
 [dependencies]
 allocation-counter = { workspace = true, optional = true }
@@ -20,14 +21,9 @@ fret-core.workspace = true
 fret-data.workspace = true
 fret-render.workspace = true
 fret-wgpu = { workspace = true, optional = true }
-fret-widgets.workspace = true
+fret-widgets = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 thiserror.workspace = true
 ttf-noto-sans.workspace = true
 wgpu = { workspace = true, optional = true }
-
-[dev-dependencies]
-fret-bindgen = { path = "../fret-bindgen" }
-fret-grid = { path = "../fret-grid" }
-fret-table = { path = "../fret-table" }

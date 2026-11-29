@@ -13,8 +13,8 @@ use fret_data::{
     expr::CompiledExpr,
     i18n::{L10nRequest, Localizer},
     patch::{
-        CustomPropSpec, CustomTagSpec, MountDelta, mount_blueprint, mount_blueprint_with_tags,
-        patch_blueprint,
+        CustomPropSpec, CustomTagSpec, MountDelta, MountOwnership, mount_blueprint,
+        mount_blueprint_with_tags, patch_blueprint,
     },
     store::FlushStats,
 };
@@ -112,6 +112,7 @@ fn row_constants_do_not_register_dead_bindings() {
     assert_eq!(tree.kind(id), Some(&NodeKind::Text("draft".into())));
     // Sanity-check the same edit-completion path with a real binding.
     store.replace_bindings(
+        tree.id(),
         id,
         [("value".into(), Arc::new(CompiledExpr::Direct(probe)), None)],
     );
@@ -144,7 +145,7 @@ fn keyed_flow_and_slot_projection_preserve_identity_after_reorder() {
         template "Main" {
             if "{visible}" {
                 for item="row" in="{rows}" key="id" {
-                    use "Card" row="shadow" { slot "title" { text value="{row.label}"; } }
+                    use "Card" row="shadow" { slot "title" { text id=title value="{row.label}"; } }
                 }
             }
         }
@@ -1286,4 +1287,603 @@ fn retagging_a_composing_editor_keeps_its_key_and_discards_only_the_draft() {
     assert_eq!(tree.kind(field), Some(&NodeKind::Box));
     assert!(tree.text_edit(field).is_none());
     assert!(tree.drain_actions().next().is_none());
+}
+
+#[test]
+fn reload_only_migrates_compatible_keyed_editor_sessions() {
+    use fret_core::{
+        PointerId,
+        input::PointerPhase,
+        layout::{Size, ViewportMetrics, layout_tree},
+    };
+
+    let field = |identity: &str, path: &str, policy: &str| {
+        format!(
+            r#"text_input {identity} bind:value="{{{path}}}" commit={policy} width=100 height=30 overflow=scroll {{
+            box width=10 height=120 flex-shrink=0;
+        }}"#
+        )
+    };
+    let document = |fields: &[String]| {
+        parse_blueprint(&format!("template Main {{\n{}\n}}", fields.join("\n"))).unwrap()
+    };
+    for (identity, target, policy, insert, preserves) in [
+        ("", "width", "blur", true, false),
+        ("id=field", "width", "blur", true, true),
+        ("id=field", "opacity", "blur", false, false),
+        ("id=field", "width", "enter", false, false),
+    ] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let width = store.key::<SmolStr>("width");
+        let opacity = store.key::<SmolStr>("opacity");
+        store.set_typed(width, "宽度".into());
+        store.set_typed(opacity, "透明度".into());
+        let mut mounted = mount_blueprint(
+            &mut tree,
+            &mut store,
+            document(&[field(identity, "width", "blur")]),
+            "Main",
+            None,
+        )
+        .unwrap();
+        let root = mounted.root();
+        let id = tree.children(root)[0];
+        layout_tree(
+            &mut tree,
+            ViewportMetrics::new((120.0, 100.0)),
+            |_, _, _, _, _| Size::ZERO,
+        );
+        let bounds = tree.bounds(id).unwrap();
+        tree.dispatch_input(
+            root,
+            PointerPhase::Wheel([0.0, 12.0]).at(PointerId::Mouse, [bounds.x + 1.0, bounds.y + 1.0]),
+        );
+        assert_eq!(tree.scroll_offset(id), [0.0, 12.0]);
+        tree.set_focus(Some(id));
+        tree.dispatch_input(root, InputEvent::TextCommit("草".into()));
+        tree.dispatch_input(
+            root,
+            InputEvent::ImePreedit {
+                text: "中文".into(),
+                selection_utf16: Some(1..2),
+            },
+        );
+        assert_eq!(tree.text_edit(id).unwrap().draft(), "宽度草中文");
+        let mut revised = vec![field(identity, target, policy)];
+        if insert {
+            revised.insert(0, field("", "opacity", "blur"));
+        }
+        patch_blueprint(&mut tree, &mut store, &mut mounted, document(&revised)).unwrap();
+        assert_eq!(tree.children(root)[usize::from(preserves)], id);
+        if preserves {
+            assert_eq!(tree.focused(), Some(id));
+            assert_eq!(tree.text_edit(id).unwrap().draft(), "宽度草中文");
+            assert_eq!(tree.marked_range_utf16(id), Some(3..5));
+            assert_eq!(tree.scroll_offset(id), [0.0, 12.0]);
+        } else {
+            assert_eq!(tree.focused(), None);
+            assert!(!tree.is_text_editing(id));
+            assert_eq!(tree.marked_range_utf16(id), None);
+            assert_eq!(tree.scroll_offset(id), [0.0; 2]);
+            let expected = if target == "opacity" || insert {
+                "透明度"
+            } else {
+                "宽度"
+            };
+            assert_eq!(tree.kind(id), Some(&NodeKind::Text(expected.into())));
+        }
+        assert!(tree.drain_actions().next().is_none());
+        assert_eq!(store.get_typed(width).unwrap(), "宽度");
+        assert_eq!(store.get_typed(opacity).unwrap(), "透明度");
+    }
+}
+
+#[test]
+fn two_mounted_trees_flush_shared_paths_without_aliasing_node_ids() {
+    let mut store = DataStore::new();
+    let hp = store.key::<i64>("player.hp");
+    store.set_typed(hp, 10);
+    let source = r#"
+        computed score "{player.hp * 2}"
+        template Hud { text "HUD {score}"; }
+        template World { text "World {score}"; }
+    "#;
+    let mut hud = UiTree::new();
+    let mut world = UiTree::new();
+    let mut mount = |tree: &mut UiTree, template| {
+        mount_blueprint(
+            tree,
+            &mut store,
+            parse_blueprint(source).unwrap(),
+            template,
+            None,
+        )
+        .unwrap()
+    };
+    let mut hud_mount = mount(&mut hud, "Hud");
+    let mut world_mount = mount(&mut world, "World");
+    let node = hud.children(hud_mount.root())[0];
+    assert_eq!(world.children(world_mount.root()), [node]);
+    store.set_typed(hp, 11);
+    assert_eq!(store.flush(&mut hud).derived_evaluated, 1);
+    assert_eq!(world.kind(node), Some(&NodeKind::Text("World 20".into())));
+    assert_eq!(store.flush(&mut world).derived_evaluated, 0);
+    assert_eq!(hud.kind(node), Some(&NodeKind::Text("HUD 22".into())));
+    assert_eq!(world.kind(node), Some(&NodeKind::Text("World 22".into())));
+    assert!(world_mount.flush(&mut hud, &mut store).is_err());
+    assert_eq!(
+        hud_mount.unmount(&mut world, &mut store),
+        MountDelta::default()
+    );
+    assert_eq!(world.kind(node), Some(&NodeKind::Text("World 22".into())));
+    hud_mount.unmount(&mut hud, &mut store);
+    store.set_typed(hp, 12);
+    assert_eq!(
+        world_mount
+            .flush(&mut world, &mut store)
+            .unwrap()
+            .derived_evaluated,
+        1
+    );
+    assert_eq!(world.kind(node), Some(&NodeKind::Text("World 24".into())));
+}
+
+#[test]
+fn host_containers_keep_rust_children_in_place_through_patch_and_flow() {
+    use fret_core::NodeStyle;
+
+    let tags = [CustomTagSpec {
+        tag: "curve_editor",
+        props: &[],
+    }];
+    let template = |children| {
+        parse_blueprint(&format!(
+            r#"
+            template Main {{
+                box id=panel {{
+                    {children}
+                    if "{{show}}" {{ box id=conditional; }}
+                    for item=row in="{{rows}}" key=id {{ box id=row_node; }}
+                    box id=ordinary;
+                }}
+            }}"#
+        ))
+        .unwrap()
+    };
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let show = store.key::<bool>("show");
+    let rows = store.path("rows");
+    store.set(rows, UiValue::List([row(1, "one"), row(2, "two")].into()));
+    let mut mounted = mount_blueprint_with_tags(
+        &mut tree, &mut store,
+        template("host_slot id=viewport_tools { text id=before; text id=after; }; curve_editor id=curve;"),
+        "Main", None, &tags,
+    ).unwrap();
+    let slot = mounted.host_slot("viewport_tools").unwrap();
+    let panel = tree.children(mounted.root())[0];
+    let curve = tree.children(panel)[1];
+    let ordinary = *tree.children(panel).last().unwrap();
+    for id in [slot, curve] {
+        assert!(mounted.is_host_container(id));
+    }
+    assert!(!mounted.is_host_container(ordinary));
+    let [before, after]: [_; 2] = tree.children(slot).try_into().unwrap();
+    let [a, b, point, stray] = [(); 4].map(|_| tree.spawn(NodeKind::Box, NodeStyle::default()));
+    tree.append_child(slot, a).unwrap();
+    tree.append_child(slot, b).unwrap();
+    tree.reorder_children(slot, &[before, a, after, b]).unwrap();
+    tree.append_child(curve, point).unwrap();
+    assert!(mounted.check_ownership(&tree).next().is_none());
+    tree.append_child(ordinary, stray).unwrap();
+    mounted.take_delta();
+    patch_blueprint(&mut tree, &mut store, &mut mounted, template(
+        "curve_editor id=curve; host_slot id=viewport_tools { text id=after; text id=before; };",
+    )).unwrap();
+    assert_eq!(tree.children(panel)[..2], [curve, slot]);
+    for (visible, items) in [
+        (true, vec![row(2, "two"), row(3, "three")]),
+        (false, vec![]),
+    ] {
+        store.set_typed(show, visible);
+        store.set(rows, UiValue::List(items.into()));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(tree.children(slot), [after, a, before, b]);
+        assert_eq!(tree.children(curve), [point]);
+        assert_eq!(tree.children(ordinary), [stray]);
+        assert!(mounted.check_ownership(&tree).eq([MountOwnership {
+            parent: ordinary,
+            child: stray
+        }]));
+    }
+    mounted.take_delta();
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        template("curve_editor id=curve;"),
+    )
+    .unwrap();
+    let delta = mounted.take_delta();
+    assert!(delta.removed.contains(&slot));
+    assert!(mounted.host_slot("viewport_tools").is_none());
+    assert!(tree.kind(slot).is_none());
+    assert!(tree.kind(a).is_none() && tree.kind(b).is_none());
+    assert_eq!(tree.children(curve), [point]);
+    assert!(parse_blueprint("template Main { host_slot; }").is_err());
+}
+
+#[test]
+fn keyed_for_rows_keep_their_editor_when_reordered() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let rows = store.path("rows");
+    store.set(rows, UiValue::List([row(1, "a"), row(2, "b")].into()));
+    let source =
+        r#"template Main { for item=row in="{rows}" key=id { text_input "{row.label}"; } }"#;
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let original = tree.children(mount.root())[0];
+    tree.set_focus(Some(original));
+    tree.dispatch_input(
+        mount.root(),
+        InputEvent::ImePreedit {
+            text: "中文".into(),
+            selection_utf16: None,
+        },
+    );
+    store.set(rows, UiValue::List([row(2, "b"), row(1, "a")].into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(mount.root())[1], original);
+    assert_eq!(tree.focused(), Some(original));
+    assert_eq!(tree.marked_range_utf16(original), Some(1..3));
+
+    let other = store.path("other");
+    store.set(other, UiValue::List([row(1, "different list")].into()));
+    let inserted = source.replace(
+        "template Main {",
+        r#"template Main {
+        for item=row in="{other}" key=id { text_input "{row.label}"; }
+    "#,
+    );
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&inserted).unwrap(),
+    )
+    .unwrap();
+    let children = tree.children(mount.root());
+    assert_eq!(children[2], original);
+    assert_ne!(children[0], original);
+    assert_eq!(tree.focused(), Some(original));
+    assert_eq!(tree.marked_range_utf16(original), Some(1..3));
+}
+
+#[test]
+fn recovering_focus_skips_every_positional_field_reused_by_a_patch() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    for name in ["width", "height", "opacity"] {
+        let key = store.key::<SmolStr>(name);
+        store.set_typed(key, name.into());
+    }
+    let source =
+        r#"template Main { text_input bind:value="{width}"; text_input bind:value="{height}"; }"#;
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mount.root();
+    let width = tree.children(root)[0];
+    tree.set_focus(Some(width));
+    tree.dispatch_input(
+        root,
+        InputEvent::ImePreedit {
+            text: "输入".into(),
+            selection_utf16: None,
+        },
+    );
+    let revised = source.replace(
+        "template Main {",
+        r#"template Main { text_input bind:value="{opacity}";"#,
+    );
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&revised).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.children(root)[0], width);
+    assert_eq!(tree.focused(), None);
+    tree.dispatch_input(root, InputEvent::TextCommit("输入".into()));
+    assert!(store.drain_actions(&mut tree).is_empty());
+    assert_eq!(tree.kind(width), Some(&NodeKind::Text("opacity".into())));
+}
+
+#[test]
+fn a_host_slot_queried_before_the_first_delta_still_reports_removal() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint("template Main { host_slot id=tools; }").unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let slot = mount.host_slot("tools").unwrap();
+    let child = tree.spawn(NodeKind::Box, Default::default());
+    tree.append_child(slot, child).unwrap();
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint("template Main { }").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mount.take_delta().removed, [slot]);
+    assert!(tree.kind(child).is_none());
+}
+
+#[test]
+fn idle_trees_with_different_input_devices_do_not_reconcile_each_other() {
+    use fret_core::ActiveInputDevice::{Gamepad, Keyboard};
+
+    let mut store = DataStore::new();
+    let source = r#"
+        template Main {
+            text_input "width";
+            if "{ui.input.device == 'gamepad'}" { text id=hint "Pad"; }
+        }
+    "#;
+    let mut mount = |device| {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, Default::default());
+        tree.dispatch_input(root, InputEvent::Confirm { device });
+        let mount = mount_blueprint(
+            &mut tree,
+            &mut store,
+            parse_blueprint(source).unwrap(),
+            "Main",
+            None,
+        )
+        .unwrap();
+        (tree, mount)
+    };
+    let (mut hud, mut hud_mount) = mount(Keyboard);
+    let (mut world, mut world_mount) = mount(Gamepad);
+    hud_mount.flush(&mut hud, &mut store).unwrap();
+    let root = hud_mount.root();
+    let input = hud.children(root)[0];
+    hud.set_focus(Some(input));
+    hud.dispatch_input(
+        root,
+        InputEvent::ImePreedit {
+            text: "中文".into(),
+            selection_utf16: None,
+        },
+    );
+    for _ in 0..3 {
+        world_mount.flush(&mut world, &mut store).unwrap();
+        hud_mount.flush(&mut hud, &mut store).unwrap();
+        assert_eq!(hud.focused(), Some(input));
+        assert_eq!(hud.marked_range_utf16(input), Some(5..7));
+        assert_eq!(hud.children(root).len(), 2);
+    }
+}
+
+#[test]
+fn cancelling_a_live_text_session_never_targets_the_replacement_binding() {
+    use fret_core::{NodeStyle, UiAction, WriteBinding};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let [width, opacity] = ["width", "opacity"].map(|name| store.key::<SmolStr>(name));
+    store.set_typed(width, "before".into());
+    store.set_typed(opacity, "other".into());
+    let source = r#"template Main { text_input id=field bind:value="{width}"; }"#;
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mount.root();
+    let field = tree.children(root)[0];
+    let fallback = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.append_child(root, fallback).unwrap();
+    tree.set_write_bindings(
+        field,
+        &[(
+            "value".into(),
+            WriteBinding {
+                path: width.id(),
+                commit: CommitPolicy::Session,
+            },
+        )],
+    );
+    tree.set_focus(Some(field));
+    tree.dispatch_input(root, InputEvent::TextCommit(" live".into()));
+    assert_eq!(store.drain_actions(&mut tree).len(), 2);
+    tree.dispatch_input(
+        root,
+        InputEvent::ImePreedit {
+            text: "中文".into(),
+            selection_utf16: None,
+        },
+    );
+    let revised = source.replace("{width}", "{opacity}");
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&revised).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.focused(), Some(fallback));
+    assert_eq!(tree.kind(field), Some(&NodeKind::Text("other".into())));
+    assert_eq!(
+        store.drain_actions(&mut tree),
+        [UiAction::SetPath {
+            source: field,
+            path: width.id(),
+            phase: EditPhase::Cancel,
+            value: UiValue::Str("before".into()),
+            source_kind: ChangeSource::Programmatic,
+        }]
+    );
+}
+
+#[test]
+fn reusing_positional_slots_releases_capture_and_cancels_their_drag() {
+    use fret_core::{
+        PointerButton, PointerId,
+        input::{DragKindId, DragPayload, PointerCapture, PointerPhase},
+    };
+    use fret_render::Rect;
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let source = r#"template Main { box; viewport; box id=compatible; }"#;
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mount.root();
+    let [draggable, captured, keyed]: [_; 3] = tree.children(root).try_into().unwrap();
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 120.0, 40.0));
+    for (i, node) in [draggable, captured, keyed].into_iter().enumerate() {
+        tree.set_bounds(node, Rect::new(i as f32 * 40.0, 0.0, 40.0, 40.0));
+    }
+    tree.set_drag_source(
+        draggable,
+        Some(DragPayload {
+            kind: DragKindId(1),
+            handle: 5,
+            text: None,
+        }),
+    );
+    let touch = PointerId::Touch(1);
+    let primary = PointerButton::Primary;
+    tree.dispatch_input(root, PointerPhase::Down(primary).at(touch, [4.0, 4.0]));
+    tree.dispatch_input(root, PointerPhase::Move([12.0, 0.0]).at(touch, [16.0, 4.0]));
+    assert_eq!(tree.drag_session().unwrap().pointer(), touch);
+    for (id, target, pointer_lock) in [
+        (PointerId::Mouse, captured, true),
+        (PointerId::Pen(7), keyed, false),
+    ] {
+        assert!(tree.capture_pointer(PointerCapture {
+            id,
+            target,
+            button: primary,
+            pointer_lock,
+            cancel_on_escape: true
+        }));
+    }
+    assert_eq!(tree.take_pointer_lock_request(), Some(true));
+    mount.take_delta();
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(r#"template Main { text id=inserted; box; viewport; box id=compatible; }"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.children(root)[1..], [draggable, captured, keyed]);
+    assert!(tree.drag_session().is_none());
+    assert!(tree.pointer_capture(PointerId::Mouse).is_none());
+    assert_eq!(
+        tree.pointer_capture(PointerId::Pen(7)).unwrap().target,
+        keyed
+    );
+    assert_eq!(tree.take_pointer_lock_request(), Some(false));
+    assert_eq!(mount.take_delta().sessions_reset, [draggable, captured]);
+    assert!(
+        tree.dispatch_input(root, PointerPhase::Up(primary).at(touch, [300.0, 4.0]))
+            .consumed
+    );
+}
+
+#[test]
+fn reloading_the_source_of_a_transferred_drag_suppresses_the_foreign_drop() {
+    use fret_core::{
+        PointerButton, PointerId,
+        input::{DragKindId, DragPayload, DropTarget, PointerPhase},
+    };
+    use fret_render::Rect;
+
+    let mut source = UiTree::new();
+    let mut target = UiTree::new();
+    let mut store = DataStore::new();
+    let document = || parse_blueprint("template Main { box; }").unwrap();
+    let mut mount = mount_blueprint(&mut source, &mut store, document(), "Main", None).unwrap();
+    let root = mount.root();
+    let node = source.children(root)[0];
+    let bounds = Rect::new(0.0, 0.0, 40.0, 40.0);
+    source.set_bounds(root, bounds);
+    source.set_bounds(node, bounds);
+    let kind = DragKindId(5);
+    source.set_drag_source(
+        node,
+        Some(DragPayload {
+            kind,
+            handle: 1,
+            text: None,
+        }),
+    );
+    let pointer = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    source.dispatch_input(root, PointerPhase::Down(button).at(pointer, [4.0, 4.0]));
+    source.dispatch_input(
+        root,
+        PointerPhase::Move([12.0, 0.0]).at(pointer, [16.0, 4.0]),
+    );
+    let drag = source.take_drag_session().unwrap();
+
+    let drop = target.spawn(NodeKind::Box, Default::default());
+    target.set_bounds(drop, bounds);
+    target.set_drop_target(
+        drop,
+        Some(DropTarget {
+            accepts: [kind].into_iter().collect(),
+            vertical_zones: false,
+        }),
+    );
+    target.resume_drag_session(drag, [8.0, 8.0]).unwrap();
+    target.dispatch_input(drop, PointerPhase::Move([1.0, 0.0]).at(pointer, [9.0, 8.0]));
+    assert!(target.drag_over().is_some());
+
+    patch_blueprint(&mut source, &mut store, &mut mount, document()).unwrap();
+    assert_eq!(source.children(root), [node]);
+    let release = target.dispatch_input(drop, PointerPhase::Up(button).at(pointer, [9.0, 8.0]));
+    assert!(release.consumed && release.target.is_none());
+    assert!(target.drag_session().is_none() && target.drag_over().is_none());
+    assert!(target.drain_actions().next().is_none());
 }

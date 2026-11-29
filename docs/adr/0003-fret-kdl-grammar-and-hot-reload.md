@@ -1,4 +1,4 @@
-# ADR-0003: `.fret` KDL v2 Grammar & 0ms In-Place Hot-Reload
+# ADR-0003: `.fret` KDL v2 Grammar & Compiler-Free In-Place Hot-Reload
 
 - **Status**: Accepted
 - **Date**: 2026-11-28
@@ -34,17 +34,23 @@ Rust UI iteration is often bottlenecked by compile/link cycles, while runtime bi
   - Localization: `(t)"hud.title"` or `"{t('inv.items', count=player.count)}"` with optional `fallback="..."`.
   - **Dual authoring parity**: Rust code can construct and mutate the exact same `UiTree` SoA arena directly (e.g., reflection inspectors, debug views) without being forced into `.fret` files.
 
-### 2. 0ms Stateful In-Place Hot-Reload (`fret-data::patch`)
+### 2. Compiler-Free In-Place Hot-Reload (`fret-data::patch`)
 When a `.fret` file or any transitive `import` changes on disk (or an external live patch arrives):
-1. Parse into a new `UiBlueprint` (on syntax/validation error, keep the current live tree intact and report exact KDL `SourceSpan` errors).
+1. Parse into a new `UiBlueprint` and validate a shadow draft. Errors roll back atomically and report the KDL `SourceSpan`.
 2. Reconcile the new blueprint in-place against the existing mounted `UiTree` using stable match keys: `(parent, explicit id/key)` first, falling back to `(parent, tag, sibling_ordinal)`.
-3. **Preserve `NodeId` on match**: Surviving nodes keep their `NodeId` and all SoA transient state (focus, scroll offset, text draft/caret, fold state, active transitions). `DataStore` (`Host` + `Local` + `Token`) is untouched.
-4. Recompute affected `StyleRule`s and re-register changed `BindingTarget`s in `O(changed_bindings)` via the reverse index, then execute one `DataStore::flush`.
+3. **Node reuse and session migration**. A match may keep its `NodeId`. Focus, scroll, drafts and IME preedit, pointer capture, and drag sessions survive only an explicit identity match with the same tag and write bindings, including their paths and commit policies. A row key identifies a single root along an unambiguous loop branch. Use a loop `id` for repeated or computed loop sources and give interactive descendants and multi-root row elements their own IDs. Incompatible matches cancel the old session before changing bindings. After reconciliation, focus recovery skips reset targets and the mount reports them to external controllers. Host and UI-local values survive the patch.
+4. Recompute affected `StyleRule`s and update binding reverse edges for changed expressions, then flush pending bindings for the patched tree.
 
-### 3. Single Patch Path for Visual Inspector & Sandboxed Plugins / AI
+### 3. Tree Ownership
+
+1. **Blueprint-owned nodes**. `.fret` owns its declared child structure, cascade styles, and bound properties. Rust changes bound values through `DataStore`.
+2. **Host-owned subtree containers**. Declare `host_slot id="viewport_tools"` or register a `CustomTagSpec`. Use `MountedBlueprint::host_slot` or `is_host_container` to find the insertion point. A surviving container retains its Rust children in place while authored children reconcile. When a container is removed, `MountDelta::removed` reports it and attached children follow its subtree lifetime. Detach children first if they must outlive the container. `MountedBlueprint::check_ownership` reports applications that attach Rust children outside these boundaries.
+3. **Pure Rust subtrees**. Rust controls nodes outside a `MountedBlueprint`, including their lifecycle, style, and layout.
+
+### 4. Single Patch Path for Visual Inspector & Sandboxed Plugins / AI
 Runtime property edits (Visual UI Inspector) and sandboxed external UI updates (WASM plugins, game mod scripts, AI streaming UI) apply through the exact same `PatchOp` + `BlueprintDraft` shadow validation + `patch_blueprint` reconciler ([ADR-0008](./0008-theming-i18n-assets-and-sandbox.md)) without any second codepath.
 
 ## Consequences
 
-- Layout, theme, style, template, localization, and WGSL material tweaks reflect in **< 16ms** without recompiling Rust.
+- Layout, theme, style, template, localization, and WGSL material tweaks apply without recompiling Rust. The 500-node B7 parse-and-patch benchmark records P50 and P95 separately. [Benchmark results](../../benches/fret-bench/RESULTS.md)
 - No binary hot-patching, no AOT widget-tree codegen split, and no JS VM complexity are required.

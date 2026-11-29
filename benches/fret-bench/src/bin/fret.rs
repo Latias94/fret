@@ -131,7 +131,7 @@ fn selection() -> Report {
                 },
             )
             .expect("row selector expression");
-            store.replace_bindings(node, [("bg".into(), Arc::new(expr), None)]);
+            store.replace_bindings(tree.id(), node, [("bg".into(), Arc::new(expr), None)]);
             node
         })
         .collect();

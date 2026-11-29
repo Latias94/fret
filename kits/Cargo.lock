@@ -381,9 +381,12 @@ dependencies = [
 name = "fret-grid"
 version = "0.2.0"
 dependencies = [
+ "fret-bindgen",
  "fret-core",
  "fret-data",
  "fret-render",
+ "fret-table",
+ "fret-test",
  "fret-widgets",
  "thiserror",
  "virtualizer",
@@ -404,6 +407,7 @@ version = "0.2.0"
 dependencies = [
  "fret-core",
  "fret-data",
+ "fret-test",
  "fret-widgets",
  "thiserror",
  "virtualizer",
@@ -414,12 +418,9 @@ name = "fret-test"
 version = "0.2.0"
 dependencies = [
  "allocation-counter",
- "fret-bindgen",
  "fret-core",
  "fret-data",
- "fret-grid",
  "fret-render",
- "fret-table",
  "fret-wgpu",
  "fret-widgets",
  "png",

@@ -35,6 +35,7 @@ Using a reusable `ancestor_path: SmallVec<[NodeId; 16]>` (zero closures, zero he
 - **Multi-Touch & `PointerCapture`**:
   - `PointerId::{Mouse, Touch(u64), Pen(u64), Ray(u32)}` + `SmallVec<[PointerCapture; 4]>` and `pointer_hovers` stored directly on `UiTree`.
   - `PointerMove` carries both `(x, y)` and relative `delta: [f32; 2]` (enabling pointer-locked infinite `DragNumber` scrubbing and 3D viewport orbit).
+  - After core dispatch, a controller can acquire explicit capture on the same `PointerDown`. The active explicit capture retains ownership against other node targets until release or cancellation. The host applies the final pointer lock request after controllers run.
   - Auto-release captures on `PointerUp`, `PointerCancel`, `WindowBlur`, `Escape` (emitting `EditPhase::Cancel` if `cancel_on_escape`), and `UiTree::remove_subtree`.
 
 ### 3. Seamless Multi-Device Modality, `FocusScope` & `SpatialNav`
@@ -56,6 +57,7 @@ Using a reusable `ancestor_path: SmallVec<[NodeId; 16]>` (zero closures, zero he
 - **Host-Neutral Transfer Drag-and-Drop (`DragSession`, M4/M5)**:
   - Compact POD `DragPayload { kind: DragKindId, handle: u64, text: Option<SmolStr> }`, `DropZone::{Inside, Before, After}`, sparse `drag_sources` / `drop_targets`, top-layer `PointerEvents::None` drag preview.
   - Detachable via `take_drag_session` / `resume_drag_session` so `fret-host` can hand an active drag seamlessly across `dockspace` tear-out OS windows.
+  - The source tree keeps the drag's lifetime. Removing its source or resetting an incompatible reused source invalidates the transferred session and suppresses its pending drop.
 - **Hostless Audio & Haptic Cues (`UiCue`)**:
   - Separate `UiTree::drain_cues() -> Vec<UiCue>` (`source`, `trigger: CueTrigger`, `cue: CueId`, `haptic: HapticKind`, `source_kind: ChangeSource`, `seat: u32`, `screen_pos: [f32; 2]`), populated from `.fret` `style` / element `cue-*` rules with caller-tagged `UiTree::set_input_seat(seat: u32)` (default `0`) so multi-controller games route rumble to the exact activating seat without audio deps in Fret or Undo pollution.
 

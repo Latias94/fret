@@ -15,7 +15,8 @@ use fret_core::{
     input::{DragKindId, DragPayload, DragSession, PointerPhase as Mouse},
     layout::{Size, ViewportMetrics, layout_tree},
     paint::extract_draw_list,
-    text::{GlyphFont, TextLayoutCache},
+    semantics::SemanticActionRequest,
+    text::TextLayoutCache,
 };
 use fret_data::DataStore;
 use fret_render::{DrawList, UiSurface};
@@ -88,7 +89,7 @@ records! {
     #[derive(Debug)]
     pub struct SharedGpuContext {
         pub device: wgpu::Device, pub queue: wgpu::Queue, pub renderer: WgpuUiRenderer,
-        pub errors: Arc<DeviceErrorState>, adapter: wgpu::Adapter, fonts: Vec<GlyphFont>,
+        pub errors: Arc<DeviceErrorState>, adapter: wgpu::Adapter,
     }
 }
 
@@ -120,34 +121,7 @@ impl SharedGpuContext {
             });
             Ok(Self {
                 renderer: WgpuUiRenderer::new(&device), device, queue, adapter, errors,
-                fonts: Vec::new(),
             })
-        }
-
-        fn remap_fonts(&mut self, ui: &mut HostedSurface) -> Result<(), HostError> {
-            for glyph in ui.list.glyphs_mut() {
-                let local = glyph.key.font_id;
-                let index = local as usize;
-                if index >= ui.font_ids.len() {
-                    ui.font_ids.resize(index + 1, None);
-                }
-                if ui.font_ids[index].is_none() {
-                    let font = ui.text.font(local).ok_or(fret_wgpu::RenderError::MissingFont(local))?;
-                    let font_index = self.fonts.iter().position(|known| {
-                            known.face.data.id() == font.face.data.id()
-                                && known.face.index == font.face.index
-                                && known.normalized_coords == font.normalized_coords
-                                && known.synthesis == font.synthesis
-                        })
-                        .unwrap_or_else(|| {
-                            self.fonts.push(font.clone());
-                            self.fonts.len() - 1
-                        });
-                    ui.font_ids[index] = Some(u32::try_from(font_index).map_err(gpu_error)?);
-                }
-                glyph.key.font_id = ui.font_ids[index].expect("registered font");
-            }
-            Ok(())
         }
 
         fn prepare(&mut self, ui: &mut HostedSurface, window: &mut NativeWindow, screen: UiSurface) -> Result<(), HostError> {
@@ -158,7 +132,7 @@ impl SharedGpuContext {
                 PassTargetKey::new(window.config.format, None, 1),
                 screen,
                 |id| {
-                    self.fonts.get(id as usize).map(|font| FontSource {
+                    ui.text.font(id).map(|font| FontSource {
                         data: font.face.data.data(), index: font.face.index,
                         normalized_coords: &font.normalized_coords, embolden: font.synthesis.embolden(),
                         skew_degrees: font.synthesis.skew(),
@@ -196,7 +170,7 @@ records! {
     pub struct HostedSurface {
         pub tree: UiTree, pub store: DataStore, pub widgets: Widgets, pub root: NodeId,
         pub text: TextLayoutCache, pub frame_stats: FrameStats, list: DrawList,
-        font_ids: Vec<Option<u32>>, font_revision: u64, focused: Option<NodeId>, tree_id: TreeId,
+        focused: Option<NodeId>, tree_id: TreeId, layout_fonts: Option<(u64, u64)>,
     }
 }
 
@@ -205,13 +179,21 @@ impl HostedSurface {
         pub fn new(tree: UiTree, store: DataStore, widgets: Widgets, root: NodeId) -> Self = Self {
             tree, store, widgets, root,
             text: TextLayoutCache::new(), frame_stats: FrameStats::default(),
-            list: DrawList::with_capacity(256, 1024), font_ids: Vec::new(),
-            font_revision: 0, focused: None, tree_id: TreeId(uuid::Uuid::new_v4()),
+            list: DrawList::with_capacity(256, 1024),
+            focused: None, tree_id: TreeId(uuid::Uuid::new_v4()), layout_fonts: None,
         };
     }
 
     /// Runs the same sizing path used by a native frame, also usable by headless callers.
     pub fn layout(&mut self, surface: UiSurface) {
+        let scope = (self.text.font_namespace(), self.text.font_db_rev());
+        if self
+            .layout_fonts
+            .replace(scope)
+            .is_some_and(|old| old != scope)
+        {
+            self.tree.invalidate_text_measurements();
+        }
         let scale = surface.scale_factor();
         layout_tree(
             &mut self.tree,
@@ -269,6 +251,8 @@ pub trait HostApp {
         fn ready(&mut self, _proxy: EventLoopProxy<HostEvent>) -> () = ();
         /// Returns true to consume an event before the surface handles it.
         fn intercept_input(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _event: &InputEvent) -> bool = false;
+        /// Claims a validated accessibility request before the built-in widget controller.
+        fn handle_semantic_action(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _request: SemanticActionRequest) -> bool = false;
         fn before_frame(
             &mut self, _id: SurfaceId, _ui: &mut HostedSurface, _gpu: &mut SharedGpuContext,
             _encoder: &mut wgpu::CommandEncoder, _screen: UiSurface, _dt: f32,
@@ -277,6 +261,7 @@ pub trait HostApp {
         /// Encode vector layers into the same submission as the UI pass.
         fn vector_frame(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _frame: VectorFrame<'_, '_>)
             -> Result<(), HostError> = Ok(());
+        /// Runs after input routing. Controllers can inspect the event and claim its target or capture.
         fn on_actions(
             &mut self, _id: SurfaceId, _ui: &mut HostedSurface,
             _event: Option<&InputEvent>, _response: &mut InputResponse,
@@ -636,6 +621,12 @@ fn drain_actions(
     response: &mut InputResponse,
 ) -> Vec<HostCommand> {
     let commands = app.on_actions(surface, ui, event, response);
+    if event.is_some() {
+        response.pointer_lock = ui
+            .tree
+            .take_pointer_lock_request()
+            .or(response.pointer_lock);
+    }
     for action in ui.store.drain_actions(&mut ui.tree) {
         app.unhandled_action(surface, action);
     }
@@ -872,16 +863,10 @@ impl<A: HostApp> Driver<A> {
             })?;
             ui.tree.tick_animations(dt);
             ui.store.flush(&mut ui.tree);
-            let font_revision = ui.text.font_db_rev();
-            if ui.font_revision != font_revision {
-                ui.font_ids.clear();
-                ui.font_revision = font_revision;
-                window.extracted = None;
-            }
-            if window.extracted != Some(surface) || ui.tree.has_dirty_visuals() {
+            let fonts_changed = ui.list.font_scope() != (ui.text.font_namespace(), ui.text.font_db_rev());
+            if window.extracted != Some(surface) || ui.tree.has_dirty_visuals() || fonts_changed {
                 ui.layout(screen);
                 extract_draw_list(&ui.tree, ui.root, &mut ui.text, screen.scale_factor(), &mut ui.list);
-                gpu.remap_fonts(ui)?;
                 window.extracted = Some(surface);
                 ui.tree.clear_dirty();
             }
@@ -910,6 +895,9 @@ impl<A: HostApp> Driver<A> {
             window.window.pre_present_notify();
             gpu.queue.present(frame);
             let stats = ui.frame_stats;
+            if let Some(lock) = ui.tree.take_pointer_lock_request() {
+                window.pointer_lock(lock);
+            }
             if suboptimal {
                 window.resize(&gpu.device);
             }
@@ -943,10 +931,9 @@ impl<A: HostApp> Driver<A> {
             if response
                 .pointer_lock.is_some_and(|lock| !window.pointer_lock(lock))
             {
-                let event = InputEvent::PointerCancel { id: PointerId::Mouse, };
-                response = ui.widgets.dispatch_input(&mut ui.tree, ui.root, event);
+                response = ui.widgets.dispatch_input(&mut ui.tree, ui.root, MOUSE_CANCEL);
                 commands.extend(drain_actions(
-                    &mut self.app, surface, ui, None, &mut response,
+                    &mut self.app, surface, ui, Some(&MOUSE_CANCEL), &mut response,
                 ));
             }
             if matches!(event, Some(InputEvent::PointerMove { .. } | InputEvent::PointerDown { .. }
@@ -1172,26 +1159,22 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     }
                     AccessEventKind::AccessibilityDeactivated => window.a11y.set_active(false),
                     AccessEventKind::ActionRequested(request) => {
-                        let Some((ui, _)) = window
-                            .active
-                            .and_then(|surface| self.session.surfaces.get_mut(&surface))
-                        else {
+                        let Some((surface, (ui, _))) = window.active.and_then(|surface| {
+                            Some((surface, self.session.surfaces.get_mut(&surface)?))
+                        }) else {
                             return;
                         };
                         let handled = match window.a11y.action(&mut ui.tree, request) {
                             ActionResult::Ignored => false,
                             ActionResult::Handled => true,
-                            ActionResult::Widget {
-                                id,
-                                action,
-                                numeric,
-                            } => ui.widgets.run_semantic_action(
-                                &mut ui.tree,
-                                ui.root,
-                                id,
-                                action,
-                                numeric,
-                            ),
+                            ActionResult::Widget(request) => {
+                                self.app.handle_semantic_action(surface, ui, request)
+                                    || ui.widgets.run_semantic_action(
+                                        &mut ui.tree,
+                                        ui.root,
+                                        request,
+                                    )
+                            }
                         };
                         if handled {
                             self.actions(event_loop, id, None, InputResponse::default());

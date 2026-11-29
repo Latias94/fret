@@ -121,6 +121,7 @@ pub fn extract_draw_list_unobserved(
     out: &mut DrawList,
 ) {
     out.clear();
+    out.set_font_scope(text_cache.font_namespace(), text_cache.font_db_rev());
     if tree.kind(root).is_none() {
         return;
     }

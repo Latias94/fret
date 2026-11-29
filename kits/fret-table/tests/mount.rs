@@ -36,6 +36,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::from_source(SOURCE)
+    }
+
+    fn from_source(source: &str) -> Self {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let height = store.key::<f64>("row_height");
@@ -43,7 +47,7 @@ impl Fixture {
         let mut mounted = mount_blueprint_with_tags(
             &mut tree,
             &mut store,
-            parse_blueprint(SOURCE).unwrap(),
+            parse_blueprint(source).unwrap(),
             "Main",
             None,
             &[DATA_TABLE_TAG],
@@ -68,8 +72,8 @@ impl Fixture {
         let delta = self.mounted.take_delta();
         let store = &mut self.store;
         self.tables
-            .apply_delta(&mut self.tree, Some(&self.mounted), &delta, |_, node| {
-                store.unsubscribe_node(node);
+            .apply_delta(&mut self.tree, Some(&self.mounted), &delta, |tree, node| {
+                store.unsubscribe_node(tree.id(), node);
             });
     }
 
@@ -91,6 +95,61 @@ impl Fixture {
         table.handle_resize_input(&mut self.tree, divider, &event, &mut response);
         response
     }
+}
+
+#[test]
+fn reusing_a_positional_table_cancels_its_rust_divider_resize() {
+    let source = SOURCE.replace("id=orders ", "");
+    let mut ui = Fixture::from_source(&source);
+    let style = ui.tree.style(ui.divider).unwrap().clone();
+    ui.divider = ui.tree.spawn(NodeKind::Box, style);
+    ui.tree.append_child(ui.id, ui.divider).unwrap();
+    ui.tables
+        .get_mut(ui.id)
+        .unwrap()
+        .table
+        .set_columns([ColumnDef::new("name", 40.0)].into())
+        .unwrap();
+    layout_tree(
+        &mut ui.tree,
+        ViewportMetrics::new((240.0, 120.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    let bounds = ui.tree.bounds(ui.divider).unwrap();
+    let point = [bounds.x + 2.0, bounds.y + 2.0];
+    let width = |ui: &Fixture| {
+        ui.tables
+            .get(ui.id)
+            .unwrap()
+            .table
+            .column("name")
+            .unwrap()
+            .size
+    };
+    let pointer = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    assert!(
+        ui.resize_input(PointerPhase::Down(button).at(pointer, point), true)
+            .consumed
+    );
+    let outside = [point[0] + 24.0, point[1]];
+    ui.resize_input(PointerPhase::Move([24.0, 0.0]).at(pointer, outside), false);
+    assert_eq!(width(&ui), 64.0);
+
+    let revised = source.replace(
+        "template Main {",
+        "template Main { data_table width=120 height=120;",
+    );
+    ui.patch(&revised);
+    assert_eq!(ui.tree.children(ui.mounted.root())[0], ui.id);
+    assert_eq!(ui.tree.parent(ui.divider), Some(ui.id));
+    assert!(ui.tree.pointer_capture(pointer).is_none());
+    assert_eq!(width(&ui), 40.0);
+    assert!(
+        ui.resize_input(PointerPhase::Up(button).at(pointer, outside), false)
+            .consumed
+    );
+    assert_eq!(width(&ui), 40.0);
 }
 
 fn row(key: &str) -> TableRowKey {
@@ -182,8 +241,11 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     ui.store.set(slot_width, UiValue::I64(40));
     let binding = Arc::new(CompiledExpr::Direct(slot_width));
     for node in [row, cell] {
-        ui.store
-            .replace_bindings(node, [("width".into(), Arc::clone(&binding), None)]);
+        ui.store.replace_bindings(
+            ui.tree.id(),
+            node,
+            [("width".into(), Arc::clone(&binding), None)],
+        );
     }
     assert_eq!(ui.store.flush(&mut ui.tree).bindings_evaluated, 2);
 
@@ -203,8 +265,8 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     assert!(ui.tables.get(ui.id).is_some());
     let final_delta = ui.mounted.unmount(&mut ui.tree, &mut ui.store);
     ui.tables
-        .apply_delta(&mut ui.tree, None, &final_delta, |_, node| {
-            ui.store.unsubscribe_node(node)
+        .apply_delta(&mut ui.tree, None, &final_delta, |tree, node| {
+            ui.store.unsubscribe_node(tree.id(), node)
         });
     assert!(ui.tables.get(ui.id).is_none());
     assert!(ui.tree.is_empty());

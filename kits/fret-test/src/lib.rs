@@ -21,6 +21,7 @@ use fret_data::{
     },
 };
 use fret_render::DrawList;
+#[cfg(feature = "widgets")]
 use fret_widgets::primitives::Widgets;
 use thiserror::Error;
 
@@ -81,11 +82,12 @@ impl UiObserver for Observer {
     }
 }
 
-/// Owns a retained tree and routes native-independent events through the ordinary widget path.
+/// Owns a retained tree and drives host-neutral input, layout, and paint.
 #[derive(Debug)]
 pub struct FretTester {
     pub tree: UiTree,
     pub store: DataStore,
+    #[cfg(feature = "widgets")]
     pub widgets: Widgets,
     root: NodeId,
     viewport: ViewportMetrics,
@@ -112,6 +114,7 @@ impl FretTester {
         Self {
             tree,
             store,
+            #[cfg(feature = "widgets")]
             widgets: Widgets::default(),
             root,
             viewport: ViewportMetrics::new(size),
@@ -159,6 +162,10 @@ impl FretTester {
 
     pub fn root(&self) -> NodeId {
         self.root
+    }
+    /// Time advanced by `pump`, suitable for timing gestures deterministically.
+    pub fn elapsed(&self) -> Duration {
+        self.elapsed
     }
     pub fn mounted(&self) -> Option<&MountedBlueprint> {
         self.mounted.as_ref()
@@ -208,10 +215,35 @@ impl FretTester {
 
     /// Feeds any core input including mouse, touch, gamepad, IME, or projected 3D ray coordinates.
     pub fn dispatch(&mut self, event: InputEvent) -> InputResponse {
+        let response = self.dispatch_tree(event);
+        self.collect_output();
+        response
+    }
+
+    /// Runs the normal input dispatch once, then lets external controllers handle the resolved event.
+    /// Controller actions, cues, and pointer lock requests are collected before returning.
+    pub fn dispatch_with(
+        &mut self,
+        event: InputEvent,
+        route: impl FnOnce(&mut UiTree, &InputEvent, &mut InputResponse),
+    ) -> InputResponse {
+        let mut response = self.dispatch_tree(event.clone());
+        route(&mut self.tree, &event, &mut response);
+        response.pointer_lock = self
+            .tree
+            .take_pointer_lock_request()
+            .or(response.pointer_lock);
+        self.collect_output();
+        response
+    }
+
+    fn dispatch_tree(&mut self, event: InputEvent) -> InputResponse {
+        #[cfg(feature = "widgets")]
         let response = self
             .widgets
             .dispatch_input(&mut self.tree, self.root, event);
-        self.collect_output();
+        #[cfg(not(feature = "widgets"))]
+        let response = self.tree.dispatch_input(self.root, event);
         response
     }
 

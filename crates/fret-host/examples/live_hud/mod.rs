@@ -114,7 +114,6 @@ impl Live {
         });
         if let Some(fonts) = fonts {
             self.hud.set_fonts(fonts);
-            self.gpu.clear_glyphs();
         }
         if let Some((sprite, view)) = atlas {
             self.gpu.install_page(sprite.texture, view);

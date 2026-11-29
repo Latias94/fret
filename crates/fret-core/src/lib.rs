@@ -22,6 +22,6 @@ pub use input::{
 pub use text::{ImePurpose, ImeQuery};
 pub use tree::{
     DirtyFlags, NodeId, NodeKind, NodeStyle, PointerEvents, PseudoState, Transform2d, TreeError,
-    UiTree,
+    TreeId, UiTree,
 };
 pub use value::{PathId, UiValue};

@@ -168,7 +168,7 @@ cargo publish --workspace --dry-run
 - **[Why Fret? Philosophy, Performance Stack & Framework Comparison](https://github.com/Latias94/fret/blob/main/docs/why-fret.md)**
 - **[`.fret` Language Reference (KDL v2)](https://github.com/Latias94/fret/blob/main/docs/fret-language-spec.md)** | **[AI Agent Skill (`fret-authoring`)](https://github.com/Latias94/fret/blob/main/skills/fret-authoring/SKILL.md)**
 - [Architecture Overview](https://github.com/Latias94/fret/blob/main/docs/architecture.md)
-- [Frozen Core Contracts](https://github.com/Latias94/fret/blob/main/docs/contracts.md)
+- [Core Contracts (0.x — Pre-1.0)](https://github.com/Latias94/fret/blob/main/docs/contracts.md)
 - [Engine Integration Guide](https://github.com/Latias94/fret/blob/main/docs/engine-integration.md)
 - [Architecture Decision Records (ADRs)](https://github.com/Latias94/fret/blob/main/docs/adr/README.md)
 - [Development Plan & Roadmap](https://github.com/Latias94/fret/blob/main/docs/development-plan.md)

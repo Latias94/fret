@@ -88,6 +88,8 @@ pub struct DrawList {
     glyphs: Vec<PositionedGlyph>,
     id: u64,
     revision_base: u64,
+    font_namespace: u64,
+    font_db_rev: u64,
 }
 
 impl Default for DrawList {
@@ -103,6 +105,8 @@ impl Clone for DrawList {
             glyphs: self.glyphs.clone(),
             id: next_draw_list_id(),
             revision_base: self.revision_base,
+            font_namespace: self.font_namespace,
+            font_db_rev: self.font_db_rev,
         }
     }
 }
@@ -118,6 +122,8 @@ impl DrawList {
             glyphs: Vec::with_capacity(glyphs),
             id: next_draw_list_id(),
             revision_base: 0,
+            font_namespace: 0,
+            font_db_rev: 0,
         }
     }
 
@@ -159,10 +165,27 @@ impl DrawList {
             .expect("DrawList revisions exhausted")
     }
 
-    /// Returns the list identity and revision for renderer caches.
+    /// Returns the font namespace and database revision for all glyphs in the list.
     #[inline]
-    pub fn cache_key(&self) -> (u64, u64) {
-        (self.id, self.revision())
+    pub fn font_scope(&self) -> (u64, u64) {
+        (self.font_namespace, self.font_db_rev)
+    }
+
+    /// Sets the font namespace and database revision used to resolve local font IDs.
+    /// Core extraction sets both automatically. Manually built lists default to `(0, 0)`
+    /// and can use their own namespace when sharing a renderer across font databases.
+    pub fn set_font_scope(&mut self, namespace: u64, revision: u64) {
+        if self.font_scope() != (namespace, revision) {
+            self.bump_revision();
+            self.font_namespace = namespace;
+            self.font_db_rev = revision;
+        }
+    }
+
+    /// Returns the list identity, revision, and font scope for renderer caches.
+    #[inline]
+    pub fn cache_key(&self) -> (u64, u64, (u64, u64)) {
+        (self.id, self.revision(), self.font_scope())
     }
 
     #[inline]
@@ -173,7 +196,7 @@ impl DrawList {
             .expect("DrawList revisions exhausted");
     }
 
-    /// Clears recorded frame data while retaining allocated capacities for zero-alloc reuse.
+    /// Clears commands and glyphs while retaining their capacities and the font scope.
     pub fn clear(&mut self) {
         self.revision_base = self.revision();
         self.bump_revision();
@@ -418,6 +441,24 @@ mod tests {
         assert_eq!(list.revision(), initial + 4);
         assert_eq!(snapshot.commands(), [DrawCmd::PopClip]);
         assert_eq!(other.revision(), initial);
+    }
+
+    #[test]
+    fn font_scope_is_retained_and_part_of_the_cache_key() {
+        let mut list = DrawList::new();
+        assert_eq!(list.font_scope(), (0, 0));
+        list.set_font_scope(7, 11);
+        let key = list.cache_key();
+        assert_eq!(key.2, (7, 11));
+        list.set_font_scope(7, 11);
+        assert_eq!(list.cache_key(), key);
+
+        let snapshot = list.clone();
+        list.set_font_scope(7, 12);
+        assert_eq!(list.cache_key().2, (7, 12));
+        assert_eq!(snapshot.font_scope(), (7, 11));
+        list.clear();
+        assert_eq!(list.font_scope(), (7, 12));
     }
 
     #[test]

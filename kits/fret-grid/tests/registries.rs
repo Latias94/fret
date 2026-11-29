@@ -25,12 +25,11 @@ use fret_data::{
 use fret_grid::{Cell, DATA_GRID_TAG, GridItem, GridMounts, GridSlot};
 use fret_render::Color;
 use fret_table::{DATA_TABLE_TAG, Tables};
-#[cfg(feature = "golden")]
 use fret_test::golden::{GoldenRenderer, GoldenTolerance, match_golden};
 use fret_test::{Finder, FretTester, check_a11y_invariants};
 
 const TAGS: [CustomTagSpec; 2] = [DATA_TABLE_TAG, DATA_GRID_TAG];
-const MONO: &[u8] = include_bytes!("fixtures/FiraMono-subset.ttf");
+const MONO: &[u8] = include_bytes!("../../fret-test/tests/fixtures/FiraMono-subset.ttf");
 const TOKENS: [&str; 36] = [
     "surface.base",
     "surface.raised",
@@ -1208,7 +1207,6 @@ fn studio_outliner_indentation_follows_the_theme_spacing() {
     assert_eq!(indent(&tester), 19.0);
 }
 
-#[cfg(feature = "golden")]
 fn compare_goldens(kind: &'static str, size: [u32; 2], cases: &[(&str, &str, bool)]) {
     let mut renderer = GoldenRenderer::new().unwrap();
     let mut pack = Pack::read(kind);
@@ -1225,7 +1223,7 @@ fn compare_goldens(kind: &'static str, size: [u32; 2], cases: &[(&str, &str, boo
         let capture = renderer.capture(&tester, size).unwrap();
         assert!(capture.stats.draw_calls > 0 && capture.stats.glyph_instances > 0);
         match_golden(
-            &path(&format!("tests/goldens/{kind}-{case}.png")),
+            &path(&format!("../fret-test/tests/goldens/{kind}-{case}.png")),
             &capture.image,
             GoldenTolerance {
                 max_channel_delta: 2,
@@ -1236,8 +1234,11 @@ fn compare_goldens(kind: &'static str, size: [u32; 2], cases: &[(&str, &str, boo
     }
 }
 
-#[cfg(feature = "golden")]
 #[test]
+#[cfg_attr(
+    not(feature = "registry-goldens"),
+    ignore = "requires a native GPU adapter"
+)]
 fn app_goldens_use_srgb_without_missing_glyphs() {
     compare_goldens(
         "app",
@@ -1251,8 +1252,11 @@ fn app_goldens_use_srgb_without_missing_glyphs() {
     );
 }
 
-#[cfg(feature = "golden")]
 #[test]
+#[cfg_attr(
+    not(feature = "registry-goldens"),
+    ignore = "requires a native GPU adapter"
+)]
 fn studio_goldens_use_srgb() {
     compare_goldens(
         "studio",

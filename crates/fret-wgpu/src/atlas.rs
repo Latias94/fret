@@ -31,6 +31,7 @@ pub struct FontSource<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Variant {
+    font_scope: (u64, u64),
     glyph: GlyphKey,
     subpixel: [u8; 2],
 }
@@ -195,6 +196,8 @@ pub(crate) struct GlyphAtlas {
     serial: u64,
     revision: u64,
     scaler: ScaleContext,
+    scaler_scope: (u64, u64),
+    scaler_epoch: u64,
     scratch: Image,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -219,6 +222,8 @@ impl GlyphAtlas {
             serial: 0,
             revision: 0,
             scaler: ScaleContext::new(),
+            scaler_scope: (0, 0),
+            scaler_epoch: 0,
             scratch: Image::new(),
             layout: layout.clone(),
             sampler: sampler.clone(),
@@ -252,7 +257,7 @@ impl GlyphAtlas {
     pub fn tile<'a>(
         &mut self,
         device: &wgpu::Device,
-        glyph: PositionedGlyph,
+        (font_scope, glyph): ((u64, u64), PositionedGlyph),
         raster: GlyphRaster,
         fonts: &impl Fn(u32) -> Option<FontSource<'a>>,
         pins: &mut Vec<Arc<()>>,
@@ -282,6 +287,7 @@ impl GlyphAtlas {
         let (x, sub_x) = position(glyph.x, dx);
         let (y, sub_y) = position(glyph.y, dy);
         let variant = Variant {
+            font_scope,
             glyph: key,
             subpixel: [sub_x, sub_y],
         };
@@ -338,6 +344,12 @@ impl GlyphAtlas {
         } = variant.glyph;
         let face = FontRef::from_index(source.data, source.index as usize)
             .ok_or(RenderError::InvalidFont(font_id))?;
+        // Each prepare has one font scope. Its serial gives Swash a distinct key on a scope switch.
+        if self.scaler_scope != variant.font_scope {
+            self.scaler_scope = variant.font_scope;
+            self.scaler_epoch = self.serial;
+        }
+        let scaler_id = [self.scaler_epoch, u64::from(font_id)];
         let mut render = Render::new(&[
             Source::ColorOutline(0),
             Source::ColorBitmap(StrikeWith::BestFit),
@@ -355,7 +367,7 @@ impl GlyphAtlas {
         let (p, dx, dy, restore_scale) = loop {
             let mut scaler = self
                 .scaler
-                .builder_with_id(face, [u64::from(font_id), 0])
+                .builder_with_id(face, scaler_id)
                 .size(size)
                 .hint(true)
                 .normalized_coords(source.normalized_coords.iter())

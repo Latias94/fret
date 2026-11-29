@@ -13,7 +13,7 @@ Closure-heavy reactive models (`Rc<dyn Fn>`, generic `Entity<V>` callback trees,
 ### 1. Three-Tier State Split (Zero Separate Signal Runtime)
 1. **Host / Domain State (`DataStore`, `PathOrigin::Host`)**: Dense `Vec<UiValue>` indexed by interned `PathId(u32)`. `DataStore::set` suppresses no-op writes via `PartialEq`.
 2. **UI-Local & Token State (`DataStore`, `PathOrigin::Local` & `PathOrigin::Token`)**:
-   - `.fret` templates declare `state "tab" "scene"` compiled into scoped `PathId`s (`PathOrigin::Local`, prefixed by `MountId` namespace when sandboxed). Local state survives 0ms `.fret` hot-reload with zero extra runtime.
+   - `.fret` templates declare `state "tab" "scene"` compiled into scoped `PathId`s (`PathOrigin::Local`, prefixed by `MountId` when supplied). Local state survives compiler-free in-place hot-reload. Use distinct mount namespaces for independent local, computed, and token declarations in a shared store.
    - Design tokens (`tokens` / `theme`), responsive environment variables (`$env.vw`, `$env.vh`, `$env.safe-*`, `$env.bp`, `$env.reduced-motion`), locale revision (`$locale.rev`), and active input device (`ui.input.device`) live in `PathOrigin::Token` (excluded from host Undo drains).
 3. **Transient Widget State (`UiTree` SoA `SecondaryMap` columns)**: Hover, press, focus, scroll offsets, `TextEditState` (draft text, caret, IME preedit, `is_editing`), `PseudoState`, sparse `Transform2d`, and fold flags live exclusively in `UiTree`, never in `DataStore`.
    - Style precedence stack (4 compact tiers): `BaseStyle < PseudoState (:hover/:active/:focus/:disabled/:drag-over) < Inline/BoundProp < ActiveTransition`.
@@ -32,11 +32,13 @@ Because `.fret` templates and `UiSchema` rows are declarative, binding dependenc
   - `StackOps { ops: SmallVec<[ExprOp; 8]>, deps: SmallVec<[PathId; 4]> }` (compact RPN ops: `+ - * / % == != < <= > >= && || ! ?: clamp min max round`),
   - `Localize { key, attr, args, fallback }` (subscribes to `$locale.rev` + arg `PathId`s, evaluates into a reusable scratch buffer via hostless `Localizer`; see [ADR-0008](./0008-theming-i18n-assets-and-sandbox.md)).
 - `computed` derived paths store static topological `rank = 1 + max(dep.rank)` (cycle-checked on registration).
-- Once per frame before layout, `DataStore::flush(&mut UiTree)`:
+- Before layout, `DataStore::flush(&mut UiTree)`:
   1. Evaluates dirty `Derived` paths in ascending `rank` order (strictly topological, zero diamond glitches) with equality cutoff (no downstream propagation when recomputed value equals old).
-  2. Patches subscribed `BindingTarget { node, prop, expr }` with exact `DirtyFlags`.
-- **O(1) Value-Indexed Selector Fanout** (`vercel-ui/selects.ts`): Selection/highlight bindings register in `FxHashMap<PathId, FxHashMap<ValueKey, SmallVec<[NodeId; 2]>>>`. When a value moves `prev -> next`, only the nodes matching `prev` and `next` are dirtied — never all `N` rows.
-- **O(k) Reverse Unsubscribe** (`nsh`): Maintain `node_bindings: SecondaryMap<NodeId, SmallVec<[(PathId, u32); 2]>>` with swap-remove back-indices so node removal and hot-reload never scan the full store.
+  2. Drains binding work and marks exact `DirtyFlags` for `tree.id()` only. The first flush settles shared derived writes and queues their changed readers in every subscribed tree. Each tree retains its own pending selector changes until it flushes.
+- **Tree partitioning**. `TreeId` is process-unique and identifies the owner of a `NodeId`. Each partition owns node reverse links, binding slots, readers, and work queues. Path values, both interners, the DAG, and the localizer are shared. Unmounting releases the mount's subscriptions and declarations. Shared computed and token declarations retain their values while another mount uses them. `remove_tree` releases a retired tree's subscription partition.
+- Shared `ui.input.device` and `$env.reduced-motion` values reflect each tree's first sync and later changes to its device or motion preference. Repeatedly flushing idle trees does not republish their settings.
+- **Selector costs**. A write checks the path index once per subscribed tree. Each affected tree looks up the previous and current `ValueKey` buckets in `O(1)` and visits their `k` readers in `O(k)`. Subsequent stages pay for the affected Taffy layout, clip-culled draw extraction, and GPU uploads independently.
+- **Reverse unsubscribe**. Per-node reverse indices support swap-removal in time proportional to the node's subscriptions and expression dependencies.
 
 ### 4. Unified Two-Way Bindings, `UiAction` Enum & Separate `UiCue` Queue
 - One-way `value="{x}"` vs two-way `bind:value="{transform.pos.x}"` with optional `commit="change|blur|enter"` (`Avalonia`).

@@ -10,11 +10,15 @@ use fret_core::{
     behaviors::{Layer, LayerKind},
     layout::Display,
     paint::extract_draw_list,
-    semantics::{SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsNumeric, SemanticsRole},
+    semantics::{
+        SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsNumeric,
+        SemanticsRole,
+    },
     text::{Blob, GenericFamily, TextLayoutCache},
 };
 use fret_host::a11y::{Accessibility, ActionResult};
-use fret_render::{DrawList, Rect};
+use fret_host::session::HostedSurface;
+use fret_render::{DrawList, Rect, UiSurface};
 use fret_widgets::primitives::Widgets;
 
 fn access_id(id: NodeId) -> AccessId {
@@ -484,16 +488,13 @@ fn dispatches_programmatic_actions_and_protects_ime_preedit() {
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let first = update(&mut bridge, &mut tree, root, &text);
-    let ActionResult::Widget {
-        id,
-        action,
-        numeric,
-    } = bridge.action(&mut tree, request(button, Action::Click, None))
+    let ActionResult::Widget(widget_request) =
+        bridge.action(&mut tree, request(button, Action::Click, None))
     else {
         panic!("expected widget activation");
     };
     assert!(tree.pending_actions().is_empty());
-    assert!(Widgets::default().run_semantic_action(&mut tree, root, id, action, numeric));
+    assert!(Widgets::default().run_semantic_action(&mut tree, root, widget_request));
     assert_eq!(
         tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::Trigger {
@@ -624,6 +625,119 @@ fn numeric_actions_validate_capabilities_and_publish_programmatic_binding_change
             source_kind: ChangeSource::Programmatic,
         }]
     );
+}
+
+#[test]
+fn external_controls_receive_validated_semantic_requests_without_write_bindings() {
+    let mut tree = UiTree::new();
+    let number = spawn_box(&mut tree);
+    tree.set_semantics(
+        number,
+        Some(SemanticsNode {
+            role: SemanticsRole::SpinButton,
+            actions: SemanticsActions::ACTIVATE
+                | SemanticsActions::SET_VALUE
+                | SemanticsActions::INCREMENT
+                | SemanticsActions::DECREMENT,
+            numeric: Some(SemanticsNumeric {
+                value: 6.0,
+                min: 0.0,
+                max: 10.0,
+                step: 1.0,
+            }),
+            ..Default::default()
+        }),
+    );
+    let text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    update(&mut bridge, &mut tree, number, &text);
+    for (native, data, action, numeric) in [
+        (Action::Click, None, SemanticsActions::ACTIVATE, None),
+        (Action::Increment, None, SemanticsActions::INCREMENT, None),
+        (Action::Decrement, None, SemanticsActions::DECREMENT, None),
+        (
+            Action::SetValue,
+            Some(ActionData::NumericValue(12.0)),
+            SemanticsActions::SET_VALUE,
+            Some(10.0),
+        ),
+    ] {
+        assert_eq!(
+            bridge.action(&mut tree, request(number, native, data)),
+            ActionResult::Widget(SemanticActionRequest {
+                target: number,
+                action,
+                numeric
+            },)
+        );
+    }
+    assert!(tree.pending_actions().is_empty());
+    assert_eq!(
+        bridge.action(
+            &mut tree,
+            request(
+                number,
+                Action::SetValue,
+                Some(ActionData::NumericValue(f64::NAN))
+            )
+        ),
+        ActionResult::Ignored
+    );
+
+    let modal = spawn_box(&mut tree);
+    tree.open_layer(Layer {
+        root: modal,
+        kind: LayerKind::Modal,
+        light_dismiss: false,
+        block_shortcuts: true,
+        hide_on_close: false,
+    })
+    .unwrap();
+    assert_eq!(
+        bridge.action(&mut tree, request(number, Action::Increment, None)),
+        ActionResult::Ignored
+    );
+    assert!(tree.pending_actions().is_empty());
+}
+
+#[test]
+fn the_host_remeasures_intrinsic_text_after_a_font_change() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Text("Hello world".into()), NodeStyle::default());
+    let mut ui = HostedSurface::new(tree, fret_data::DataStore::new(), Widgets::default(), root);
+    let surface = UiSurface::ScreenOverlay {
+        width: 400.0,
+        height: 80.0,
+        scale_factor: 1.0,
+    };
+    let register = |cache: &mut TextLayoutCache, bytes: &'static [u8]| {
+        let fonts = cache.font_collection_mut();
+        fonts.clear();
+        let family = fonts.register_fonts(Blob::new(Arc::new(bytes)), None);
+        fonts.set_generic_families(
+            GenericFamily::SansSerif,
+            family.into_iter().map(|(id, _)| id),
+        );
+    };
+    register(&mut ui.text, ttf_noto_sans::REGULAR);
+    ui.layout(surface);
+    let original = ui.tree.bounds(root).unwrap().width;
+    assert!(original > 0.0);
+    ui.tree.clear_dirty();
+    ui.tree.clear_a11y_dirty();
+    ui.text.font_collection_mut().clear();
+    ui.layout(surface);
+    assert!((ui.tree.bounds(root).unwrap().width - original).abs() > 0.5);
+    assert!(ui.tree.a11y_dirty().contains(&root));
+
+    let revision = ui.text.font_db_rev();
+    ui.text = TextLayoutCache::new();
+    ui.text.font_collection_mut().clear();
+    register(&mut ui.text, ttf_noto_sans::REGULAR);
+    assert_eq!(ui.text.font_db_rev(), revision);
+    ui.layout(surface);
+    assert_eq!(ui.tree.bounds(root).unwrap().width, original);
 }
 
 #[test]

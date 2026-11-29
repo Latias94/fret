@@ -18,7 +18,8 @@ Follow these exact rules whenever creating or editing `.fret` UI assets. Full no
 
 ## 2. Architecture & State Preservation Checklist
 
-- **Assign stable `id="..."` on stateful/interactive nodes** (`button`, `text_input`, `scroll_view`, `custom`, root panels) and **`key="..."` on every `for` loop** so 0ms hot-reload preserves focus, scroll offsets, IME text drafts, and active animations in place.
+- Assign explicit `id="..."` to interactive nodes and `key="..."` to every `for` loop. Reload carries focus, drafts, scroll, and gestures across compatible keyed matches. Keep the tag and write bindings stable when preserving a session.
+- Declare `host_slot id="..."` or register a custom tag at Rust attachment points. Use `DataStore` to update blueprint-bound properties. [Tree ownership](../../docs/adr/0003-fret-kdl-grammar-and-hot-reload.md#3-tree-ownership)
 - **Keep animations strictly in paint/transform**: Only animate `opacity`, `background`/`bg`, `border-color`, `color`/`text-color`, `tint`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, `rotation`. Never animate layout properties like `width`/`height`/`padding`.
 - **Declare `transition` and `animation` inside `style` blocks only** (never inline on template elements). `cue-hover`/`cue-focus`/`cue-click`/`cue-disabled` work in both `style` blocks and inline.
 - **Keep sensory feedback in `cue-*`**, never in `on-click` actions, so audio/haptics never pollute Undo stacks.
@@ -35,7 +36,7 @@ Follow these exact rules whenever creating or editing `.fret` UI assets. Full no
   - `space.{xs, sm, md, lg, xl}`
   - `radius.{sm, md, lg, pill}`
   - `font.{ui, mono, size-sm, size-md, size-lg}`
-- **Valid built-in tags**: `box`, `scroll_view` (`scroll-view`), `text`, `button`, `text_input` (`text-input`), `toggle`, `dropdown`, `drag_number`, `sprite`, `nine_slice`, `viewport`, `custom`.
+- **Valid built-in tags**: `box`, `host_slot`, `scroll_view` (`scroll-view`), `text`, `button`, `text_input` (`text-input`), `toggle`, `dropdown`, `drag_number`, `sprite`, `nine_slice`, `viewport`, `custom`.
 - **Flow directives**: `if "{cond}"`, `for item="row" in="{list}" key="id"`, `use "<Template>"`, `slot "<name>"`.
 - **Do NOT invent non-existent props**:
   - `nine_slice` / `sprite` use `texture="{...}"` (alias `atlas`), `uv="{...}"`, `nine-slice="{...}"` (NOT `sprite="..."`).

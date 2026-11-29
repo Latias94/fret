@@ -3,6 +3,12 @@
 use std::sync::Arc;
 
 use bytemuck::Pod;
+use fret_core::{
+    NodeKind, NodeStyle, UiTree,
+    layout::Length,
+    paint::extract_draw_list,
+    text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
+};
 use fret_render::{
     Color, Corners, DrawCmd, DrawList, GlyphKey, MaterialId, NineSliceInsets, PositionedGlyph,
     Rect, TextureId, UiSurface, UvRect,
@@ -717,6 +723,127 @@ fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission
         c[(100 + 20 * SIDE) as usize],
         [0x3a00, 0x3400, 0x3800, 0x3800]
     );
+}
+
+#[test]
+fn shared_atlas_isolates_font_namespaces_and_revisions() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut a = renderer.create_pass_state();
+    let mut b = renderer.create_pass_state();
+    let mut text_a = TextLayoutCache::new();
+    let mut text_b = TextLayoutCache::new();
+    let mut list_a = DrawList::new();
+    let mut list_b = DrawList::new();
+    let noto = Blob::new(Arc::new(ttf_noto_sans::REGULAR));
+    let register = |text: &mut TextLayoutCache, font| {
+        let fonts = text.font_collection_mut();
+        fonts.clear();
+        let families = fonts.register_fonts(font, None);
+        assert!(!families.is_empty());
+        fonts.set_generic_families(
+            GenericFamily::SansSerif,
+            families.into_iter().map(|(id, _)| id),
+        );
+    };
+    register(&mut text_a, Blob::new(Arc::new(font_test_data::AHEM)));
+    register(&mut text_b, noto.clone());
+    let style = TextStyle {
+        font_size: Length::Px(40.0),
+        ..Default::default()
+    };
+    let label = || {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(
+            NodeKind::Text("!".into()),
+            NodeStyle {
+                text_color: Color::WHITE,
+                ..Default::default()
+            },
+        );
+        tree.set_text_style(node, style.clone()).unwrap();
+        (tree, node)
+    };
+    let (mut tree_a, label_a) = label();
+    let (mut tree_b, label_b) = label();
+    let extract = |tree: &mut UiTree, node, text: &mut TextLayoutCache, list: &mut DrawList| {
+        let bounds = Rect::new(8.0, 16.0, 96.0, 96.0);
+        tree.set_bounds(node, bounds);
+        extract_draw_list(tree, node, text, 1.0, list);
+        // Align the pen so the two fonts also collide in the same subpixel bin.
+        let glyph = list.glyphs()[0];
+        tree.set_bounds(node, bounds.translated([8.0 - glyph.x, 64.0 - glyph.y]));
+        extract_draw_list(tree, node, text, 1.0, list);
+    };
+    extract(&mut tree_a, label_a, &mut text_a, &mut list_a);
+    extract(&mut tree_b, label_b, &mut text_b, &mut list_b);
+    assert_eq!(list_a.glyphs(), list_b.glyphs());
+    assert_eq!(list_a.glyphs().len(), 1);
+    let local_key = list_a.glyphs()[0].key;
+    assert_eq!(local_key.font_id, 0);
+
+    let prepare = |renderer: &mut WgpuUiRenderer,
+                   state: &mut UiPassState,
+                   list: &DrawList,
+                   text: &TextLayoutCache| {
+        renderer
+            .prepare_with_fonts(state, &queue, list, TARGET, SURFACE, |id| {
+                text.font(id).map(|font| FontSource {
+                    data: font.face.data.data(),
+                    index: font.face.index,
+                    normalized_coords: &font.normalized_coords,
+                    embolden: font.synthesis.embolden(),
+                    skew_degrees: font.synthesis.skew(),
+                })
+            })
+            .unwrap()
+    };
+    let render = |renderer: &WgpuUiRenderer, state: &UiPassState| {
+        render_pixels(
+            &device,
+            &queue,
+            renderer,
+            state,
+            [projection()],
+            (TARGET, None),
+        )
+    };
+    let first = prepare(&mut renderer, &mut a, &list_a, &text_a);
+    let second = prepare(&mut renderer, &mut b, &list_b, &text_b);
+    let ahem_pixels = render(&renderer, &a);
+    let noto_pixels = render(&renderer, &b);
+    assert_eq!((first.glyph_instances, second.glyph_instances), (1, 1));
+    assert_eq!(at(&ahem_pixels, 20, 40), [255; 4]);
+    assert_eq!(at(&noto_pixels, 20, 40), [0; 4]);
+    assert!(noto_pixels.iter().any(|pixel| pixel[3] > 200));
+    assert!(second.atlas_upload_bytes > 0);
+
+    let revision = text_a.font_db_rev();
+    register(&mut text_a, noto.clone());
+    assert!(text_a.font_db_rev() > revision);
+    extract(&mut tree_a, label_a, &mut text_a, &mut list_a);
+    let replacement = list_a.glyphs()[0];
+    assert_eq!(replacement.key.glyph_id, local_key.glyph_id);
+    assert!(prepare(&mut renderer, &mut a, &list_a, &text_a).atlas_upload_bytes > 0);
+    assert_eq!(render(&renderer, &a), noto_pixels);
+
+    // Re-registering the same blob keeps its local ID and requires a new atlas entry.
+    register(&mut text_a, noto);
+    extract(&mut tree_a, label_a, &mut text_a, &mut list_a);
+    assert_eq!(list_a.glyphs(), [replacement]);
+    assert!(prepare(&mut renderer, &mut a, &list_a, &text_a).atlas_upload_bytes > 0);
+    assert_eq!(render(&renderer, &a), noto_pixels);
+    let unchanged = renderer
+        .prepare(&mut b, &queue, &list_b, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(
+        (
+            unchanged.instance_upload_bytes,
+            unchanged.atlas_upload_bytes
+        ),
+        (0, 0)
+    );
+    assert_eq!(render(&renderer, &b), noto_pixels);
 }
 
 #[test]

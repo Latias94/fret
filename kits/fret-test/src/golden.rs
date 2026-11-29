@@ -14,13 +14,17 @@ use std::{
     time::Duration,
 };
 
-use fret_render::UiSurface;
-use fret_wgpu::{FrameStats, PassTargetKey, WgpuUiRenderer, atlas::FontSource, ortho_projection};
+use fret_render::{MaterialId, UiSurface};
+use fret_wgpu::{
+    FrameStats, MaterialDesc, PassTargetKey, WgpuUiRenderer, atlas::FontSource, ortho_projection,
+    renderer::QUAD_SHADER_PRELUDE,
+};
 use thiserror::Error;
 
 use crate::FretTester;
 
 static ARTIFACT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const TARGET: PassTargetKey = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb, None, 1);
 
 fn artifact_id() -> String {
     let sequence = ARTIFACT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -152,6 +156,65 @@ impl GoldenRenderer {
         })
     }
 
+    /// Registers a shader-clipped quad with premultiplied alpha for offscreen capture.
+    /// The shader defines `vs_main` and `fs_main` using Fret's quad prelude.
+    pub fn register_quad_material(&mut self, name: &str, shader: &str) -> MaterialId {
+        let [globals, instances] = self.renderer.material_layouts();
+        let layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(name),
+                bind_group_layouts: &[Some(globals), Some(instances)],
+                immediate_size: 0,
+            });
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(name),
+                source: wgpu::ShaderSource::Wgsl(format!("{QUAD_SHADER_PRELUDE}\n{shader}").into()),
+            });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(name),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: TARGET.color_format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        self.renderer.register_material(
+            name,
+            MaterialDesc {
+                target: TARGET,
+                pipeline,
+                shader_clipped: true,
+                batchable: true,
+                extra_layout: None,
+            },
+        )
+    }
+
     pub fn capture(&mut self, tester: &FretTester, size: [u32; 2]) -> Result<Capture, GoldenError> {
         let [width, height] = size;
         let limits = self.device.limits();
@@ -174,7 +237,6 @@ impl GoldenRenderer {
             height: height_px,
             scale_factor: 1.0,
         };
-        let key = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb, None, 1);
         let extent = wgpu::Extent3d {
             width,
             height,
@@ -186,7 +248,7 @@ impl GoldenRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: key.color_format,
+            format: TARGET.color_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
@@ -196,7 +258,7 @@ impl GoldenRenderer {
             &mut state,
             &self.queue,
             tester.draw_list(),
-            key,
+            TARGET,
             surface,
             |id| {
                 tester.text.font(id).map(|font| FontSource {

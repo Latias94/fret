@@ -1,9 +1,8 @@
 # `.fret` Language Reference (KDL v2)
 
 Fret UI files (`.fret`) are pure **KDL 2.0.0** documents parsed directly by `kdl = "6"` (`fret-data`).
-There is no custom lexer and no embedded scripting VM: layouts, styles, semantic tokens, motion,
-cues, localization, and bindings are declarative data reconciled in place at **< 16 ms** without
-recompiling Rust.
+Fret reconciles layouts, styles, semantic tokens, motion, cues, localization, and bindings in place
+without recompiling Rust. Invalid reloads leave the live UI intact.
 
 ---
 
@@ -42,7 +41,7 @@ recompiling Rust.
 ## 3. Built-In Tags, Flow Directives & Custom Tags
 
 ### Core Visual & Interactive Tags
-- **Containers**: `box`, `scroll_view` (or `scroll-view`, auto-sets `overflow="scroll"`)
+- **Containers** include `box`, `scroll_view` (or `scroll-view`, auto-sets `overflow="scroll"`), and `host_slot id="..."`.
 - **Text & Actions**: `text`, `button` (focusable), `text_input` (or `text-input`, editable + focusable)
 - **Focusable Controls**: `toggle`, `dropdown`, `drag_number` (plus external primitives mounted via `Widgets`)
 - **Media & Engine Seams**:
@@ -54,10 +53,14 @@ recompiling Rust.
 - `if "{cond}" { ... }` — conditional subtree mounting/unmounting
 - `for item="row" in="{items}" key="id" { ... }` — keyed list reconciliation (always provide a stable `key`!)
 - `use "TemplateName" prop=val { ... }` / `use "ui::Button" { ... }` — template instantiation with optional `slot "<name>"`
-- **Stable Identity**: Give interactive/stateful nodes explicit `id="..."` (or `key="..."` inside `for`) so `.fret` hot-reload preserves focus, scroll offsets, IME text drafts, and active animations in place.
+- Give interactive nodes an explicit `id="..."`. A row key also identifies a single root when its loop has an `id` or a distinct direct source path among siblings. Focus, scroll, IME drafts, and gestures migrate only when the explicit identity, tag, and write bindings match.
 
 ### Third-Party Extension Tags (`CustomTagSpec`)
-External crates (`fret-table`, `fret-grid`, `fret-nodes`, etc.) register `CustomTagSpec { tag, props }` at mount time so `.fret` templates can write custom tags with full `SourceSpan` load-time validation, `MountDelta` incremental updates, and 0ms hot-reload.
+External crates register `CustomTagSpec { tag, props }` at mount time to validate custom tags with `SourceSpan` diagnostics and receive incremental `MountDelta` updates.
+
+### Attaching Rust Subtrees
+
+Use `host_slot id="viewport_tools"` for a plain host container, or register a custom tag when the controller needs authored props. Rust children in either container retain their sibling order while the container survives a reload. `slot "name"` projects template content and remains blueprint-owned. `MountedBlueprint::check_ownership` reports Rust attachments to ordinary blueprint nodes. Write blueprint-bound values through `DataStore`. [Tree ownership](./adr/0003-fret-kdl-grammar-and-hot-reload.md#3-tree-ownership)
 
 ---
 

@@ -245,7 +245,7 @@ struct Geometry {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PrepareSignature {
-    draw_list: (u64, u64),
+    draw_list: (u64, u64, (u64, u64)),
     surface: UiSurface,
     target: PassTargetKey,
     atlas_revision: u64,
@@ -564,7 +564,7 @@ impl WgpuUiRenderer {
         removed
     }
 
-    /// Invalidates glyphs and prepare signatures before reusing font IDs for different sources.
+    /// Clears cached glyphs and invalidates prepare signatures.
     /// Previously prepared and recorded passes keep their pages.
     pub fn clear_glyph_atlas(&mut self) {
         self.atlas.clear();
@@ -587,8 +587,8 @@ impl WgpuUiRenderer {
     }
 
     /// Prepares a frame, querying the caller's font cache on glyph atlas misses.
-    /// A font ID must identify the same face, variations, and synthesis across all surfaces
-    /// until [`Self::clear_glyph_atlas`] is called.
+    /// Each local font ID identifies a face, variations, and synthesis within the draw list's
+    /// [`DrawList::font_scope`]. Re-extract the list after changing its font database.
     pub fn prepare_with_fonts<'a>(
         &mut self,
         state: &mut UiPassState,
@@ -796,6 +796,7 @@ impl WgpuUiRenderer {
         geometry.transforms.clear();
         geometry.transforms.push(IDENTITY);
         geometry.transform_stack.clear();
+        let font_scope = list.font_scope();
         let mut transform = 0;
         let mut clip = Bounds::from_rect(Rect::new(0.0, 0.0, width, height));
         let mut raster = glyph_raster(pass.scale, IDENTITY);
@@ -920,10 +921,14 @@ impl WgpuUiRenderer {
                                 geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform);
                             clipped.is_some()
                         };
-                        if let Some(tile) =
-                            self.atlas
-                                .tile(&self.device, glyph, raster, fonts, pins, visible)?
-                            && let Some(clipped) = clipped
+                        if let Some(tile) = self.atlas.tile(
+                            &self.device,
+                            (font_scope, glyph),
+                            raster,
+                            fonts,
+                            pins,
+                            visible,
+                        )? && let Some(clipped) = clipped
                         {
                             let params = [
                                 color,

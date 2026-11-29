@@ -261,10 +261,6 @@ impl Gpu {
         );
     }
 
-    pub fn clear_glyphs(&mut self) {
-        self.renderer.clear_glyph_atlas();
-    }
-
     pub fn draw(
         &mut self,
         hud: &mut Hud,

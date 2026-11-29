@@ -16,8 +16,8 @@ use fret_core::{
     },
     layout::{Display, EdgeInsets, FlexDirection, Length, Overflow, Position},
     semantics::{
-        SemanticsActions as SemanticAction, SemanticsFlags, SemanticsNode, SemanticsNumeric,
-        SemanticsRole,
+        SemanticActionRequest, SemanticsActions as SemanticAction, SemanticsFlags, SemanticsNode,
+        SemanticsNumeric, SemanticsRole,
     },
 };
 use fret_data::{DataStore, PathOrigin, expr::CompiledExpr};
@@ -477,7 +477,7 @@ impl Widgets {
                         (prop.into(), Arc::new(CompiledExpr::Direct(path)), None)
                     })
                     .collect();
-                store.replace_bindings(id, bindings);
+                store.replace_bindings(tree.id(), id, bindings);
             }
         }
     }
@@ -688,14 +688,14 @@ impl Widgets {
         &mut self,
         tree: &mut UiTree,
         root: NodeId,
-        id: NodeId,
-        action: SemanticAction,
-        value: Option<f64>,
+        request: SemanticActionRequest,
     ) -> bool {
-        if !tree
-            .semantic_node(id)
-            .is_some_and(|node| node.actions.contains(action))
-        {
+        let SemanticActionRequest {
+            target: id,
+            action,
+            numeric,
+        } = request;
+        if !tree.semantic_action_allowed(id, action) {
             return false;
         }
         let source = ChangeSource::Programmatic;
@@ -716,7 +716,7 @@ impl Widgets {
                     SemanticAction::INCREMENT => number.scrub_value(&number.value, 1.0),
                     SemanticAction::DECREMENT => number.scrub_value(&number.value, -1.0),
                     _ => {
-                        let Some(value) = value.filter(|v| v.is_finite()) else {
+                        let Some(value) = numeric.filter(|v| v.is_finite()) else {
                             return false;
                         };
                         match number.range {

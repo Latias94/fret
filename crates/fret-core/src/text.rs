@@ -256,7 +256,7 @@ struct TextShaper {
     scratch: LayoutContext<Brush>,
     font_db_rev: u64,
     by_face: FxHashMap<(u64, u32), SmallVec<[u32; 1]>>,
-    // Keep issued glyph IDs valid in downstream atlases across font reloads.
+    // Retain font instances for draw lists extracted before a font reload.
     instances: Vec<GlyphFont>,
 }
 
@@ -380,15 +380,26 @@ impl TextShaper {
 ///
 /// Measurements reuse the native layout. Positioned glyphs are materialized on demand
 /// and kept at the drawing width even when later measurements probe other widths.
-#[derive(Default)]
 pub struct TextLayoutCache {
     shaper: TextShaper,
     entries: FxHashMap<NodeId, CachedTextLayout>,
+    font_namespace: u64,
+}
+
+impl Default for TextLayoutCache {
+    fn default() -> Self {
+        Self {
+            shaper: TextShaper::default(),
+            entries: FxHashMap::default(),
+            font_namespace: crate::tree::next_identity(),
+        }
+    }
 }
 
 impl fmt::Debug for TextLayoutCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TextLayoutCache")
+            .field("font_namespace", &self.font_namespace)
             .field("font_db_rev", &self.shaper.font_db_rev)
             .field("entries", &self.entries.len())
             .field("glyph_fonts", &self.shaper.instances.len())
@@ -422,6 +433,8 @@ impl TextLayoutCache {
 
     accessors! {
         pub fn new() -> Self = Self::default();
+        /// Process-unique namespace for the local font IDs issued by this cache.
+        pub fn font_namespace(&self) -> u64 = self.font_namespace;
         /// Monotonic revision bumped whenever [`Self::font_collection_mut`] is accessed.
         pub fn font_db_rev(&self) -> u64 = self.shaper.font_db_rev;
         /// Resolves a font id issued by this cache for glyph rasterization.
@@ -431,7 +444,7 @@ impl TextLayoutCache {
         /// Accesses the font database for registration and fallback configuration.
         /// Existing layouts are invalidated on their next use.
         pub fn font_collection_mut(&mut self) -> &mut Collection = {
-            self.shaper.font_db_rev = self.shaper.font_db_rev.wrapping_add(1);
+            self.shaper.font_db_rev = self.shaper.font_db_rev.checked_add(1).expect("font revisions exhausted");
             &mut self.shaper.fonts.collection
         };
         /// Returns glyphs matching the current text, style, width, scale, and font revision.
