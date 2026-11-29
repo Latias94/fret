@@ -1,12 +1,38 @@
-# Plan `W7`: Production Input Physics, Stationary Hover Pass, International Keyboard & Full Overlay / Tooltip Stack
+# Plan `W7`: `W6-Fix` Closure + Production Input Physics, Stationary Hover Pass, International Keyboard & Full Overlay / Tooltip Stack
 
-- **Status**: `[PLANNED]`
+- **Status**: `[NEXT]`
 - **Prerequisite**: `W6-Fix` (`[DONE]`)
 - **Owning ADRs**: [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
 - **Reference Patterns**: `repo-ref/godot` (`viewport.cpp`, `control.cpp`, `popup_menu.cpp`), `repo-ref/RmlUi` (`Context.cpp`, `Element.cpp`), `repo-ref/xilem/masonry_core` (`passes/update.rs`), `repo-ref/Avalonia` (`EventRoute.cs`, `ManagedPopupPositioner.cs`), `repo-ref/zed/crates/gpui` (`keystroke.rs`, `anchored.rs`)
 
 > [!IMPORTANT]
-> Execute cleanly `Part 1 -> Part 5` on `main`, landing **one clean, independently verified commit per Part**.
+> Execute cleanly `Part 0 -> Part 5` on `main`, landing **one clean, independently verified commit per Part**.
+
+---
+
+## Part 0: `W6-Fix` Review Closure (2 `[P0]` + 7 `[P1]`)
+
+Close every defect found in the adversarial review of `W6-Fix` (`7f77672..06e2911`) before adding new `W7` input/overlay mechanics:
+
+1. **`[P0]` Linux CI `unused_imports` build failure (`crates/fret-host/src/session/window.rs:12`)**:
+   - Gate `use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};` with `#[cfg(any(target_os = "macos", target_os = "windows"))]` so `cargo clippy --workspace --all-targets -- -D warnings` passes on Linux CI (`ubuntu-latest`).
+2. **`[P0]` Fix `interaction_root(id)` making `self.input.root` inert (`crates/fret-core/src/behaviors/{focus.rs,layers.rs}`, `crates/fret-core/src/{tree.rs,paint.rs}`, `crates/fret-core/src/input/{mod.rs,pointer.rs,keyboard.rs}`, `crates/fret-core/src/text/{cache.rs,edit.rs,ime.rs}`)**:
+   - **Root bug**: `interaction_root(id)` falls back to `self.ancestors(id).last()` whenever `!is_within(id, self.input.root)`, making `reachable |= node == root` unconditionally `true` and regressing: (a) `close_layer_at` restoring focus/editing onto a detached node, (b) `reparent` into an off-tree detached container `stash` failing to clear focus/editing/captures/drags, and (c) open layers bypassing a `DISABLED`/`HIDDEN` surface `root`.
+   - **Fix**:
+     - Thread the explicit `root: NodeId` directly through `TextLayoutCache::paint`, `pointer` (`focus_in`), `activate`, `dispatch_keys`, `preedit_text`, `commit_text`, and `edit_text_key`;
+     - Record the originating surface root alongside `layers.open`'s saved focus target so `close_layer_at` validates the saved target against its real originating surface root (rejecting detached targets!) and checks surface-root availability for open layers;
+     - In `reparent`, when `old_root != new_root` (moving a branch out of the active surface root into a detached off-tree container), cancel focus, editing, captures, and drags on the moved branch.
+   - **Tests**: Detached `open_layer` return target is NOT restored on `close_layer`; reparenting a focused/editing/captured branch into an off-tree detached container clears focus/editing/captures; open layer over a `DISABLED`/`HIDDEN` surface root rejects `set_focus`/`capture_pointer`/`set_text_editing`/`TextLayoutCache::paint` consistently.
+3. **`[P1]` Fix `reset_interactive_subtrees` anchored-layer focus recovery & unfocused lower blocking layer (`crates/fret-core/src/behaviors/layers.rs:180-224`)**:
+   - Preserve saved return-focus targets when closing anchored/detached layers inside `reset_interactive_subtrees` instead of discarding them and falling back to an unsatisfiable `restore_focus(..., popup)` scope; also re-focus a newly exposed lower blocking layer (`Modal1`) even when the closing top layer (`Modal2`) had `focused == None`.
+4. **`[P1]` Fix `wants_keyboard`, trapped `Popover` over `Modal`, recursive `max_string_bytes`, and unfocused `READ_ONLY`/`DISABLED`/`HIDDEN` edits**:
+   - `wants_keyboard(root)` (`input/keyboard.rs:66-68`): check `[input_scope, focused_editor]` rather than short-circuiting on a `DISABLED`/`HIDDEN` blocking layer underneath an active `Popover { block_shortcuts: false }`.
+   - `focus_trap_in` (`behaviors/focus.rs:209-234`): honor a topmost `Popover { block_shortcuts: false }`'s own `FocusScope { trap: true }` even when a `Modal`/`Menu` sits beneath it.
+   - Sandbox `max_string_bytes` (`input/mod.rs:332-340`, `store.rs:593-597`): validate string lengths recursively inside `UiValue::List` and `UiValue::Object` keys/values (matching `sandbox.rs:270-280`), not just top-level `UiValue::Str`.
+   - Cancel unfocused programmatic text edits (`is_text_editing == true`) in `set_semantics(READ_ONLY)` (`semantics.rs:124`) AND when reparenting under `DISABLED`/`HIDDEN` ancestors (`tree.rs:581,594-609`), not only `READ_ONLY`.
+5. **`[P1]` `fret-host` eager `a11y.update` & stale 6-crate docs (`crates/fret-host/src/session/driver.rs:382-385`, `README.md`, `docs/adr/0008`, `docs/adr/0009`, `kits/README.md`)**:
+   - Guard `window.a11y.update(...)` inside `window.accesskit.update_if_active(|| ...)` (or ensure `ui.tree.a11y_dirty()` is NOT cleared / deltas dropped if the native adapter deactivated asynchronously);
+   - Update stale 6-crate references in `README.md:12,34,158` (add `-p fret-a11y` to the local WASM check command), `docs/adr/0008-theming-i18n-assets-and-sandbox.md:9,51,56`, `docs/adr/0009-extension-boundaries-testing-macros-and-ecosystem.md:9,56`, and `kits/README.md:3`, plus `crates/fret-a11y/src/lib.rs:64` wording and `pub use accesskit;`.
 
 ---
 
