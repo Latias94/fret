@@ -39,7 +39,7 @@ use winit::{
 };
 
 use crate::{
-    a11y::{Accessibility, ActionResult},
+    a11y::{Accessibility, ActionResult, GraftTarget},
     dock::{
         CloseDecision, CloseOutcome, ClosePlan, Dockspace, HostWindowId, PointerClearance,
         PointerPassthroughAck, PresentationOutcome, PresentationReceipt, PresentationTicket,
@@ -946,10 +946,10 @@ impl<A: HostApp> Driver<A> {
         fn refresh_native(&mut self, id: HostWindowId) {
             if let Some((window, _, ui)) = self.session.active_mut(id) {
                 window.update_ime(ui);
-                window.a11y.publish(
-                    &mut window.accesskit, &mut ui.tree, ui.root, &ui.text,
-                    window.coordinates.scale(), ui.tree_id,
-                );
+                let target = GraftTarget { tree_id: ui.tree_id, scale: window.coordinates.scale() };
+                for update in window.a11y.update(&mut ui.tree, ui.root, &ui.text, target) {
+                    window.accesskit.update_if_active(|| update);
+                }
             }
         }
 

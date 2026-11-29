@@ -97,14 +97,15 @@ Your game engine keeps full ownership of the window, event loop, fixed-timestep 
 
 ## Workspace Topology
 
-| Crate | Budget | Responsibility |
+| Crate | Advisory LOC Target | Responsibility |
 | --- | --- | --- |
-| [`fret-render`](https://github.com/Latias94/fret/tree/main/crates/fret-render) | ≤ 2,000 LOC | Backend-neutral `DrawList`, `UiSurface`, atlas/9-slice/material/viewport contracts |
-| [`fret-core`](https://github.com/Latias94/fret/tree/main/crates/fret-core) | ≤ 6,000 LOC | SoA `UiTree`, incremental `taffy 0.16` layout + RTL, `parley 0.13` text/IME/RichText, 2D & 3D-ray hit-test, headless behaviors, semantics & `observe` |
-| [`fret-data`](https://github.com/Latias94/fret/tree/main/crates/fret-data) | ≤ 5,000 LOC | `.fret` KDL v2 parser, mount-scoped `DataStore` declarations, static-DAG bindings, localization, assets, reflection, sandboxed patches and hot-reload |
-| [`fret-wgpu`](https://github.com/Latias94/fret/tree/main/crates/fret-wgpu) | ≤ 6,000 LOC | Hostless `wgpu` backend with per-surface instance reuse, four built-in shaders, overlap-aware batching, shared glyph atlas, MSAA/HDR, and optional `vello` |
-| [`fret-widgets`](https://github.com/Latias94/fret/tree/main/crates/fret-widgets) | ≤ 5,000 LOC | ≤ 12 orthogonal unstyled primitives, `SegmentTree` `VirtualAxis` + `NodePool`, reflection Inspector & self-hosted Visual UI Inspector |
-| [`fret-host`](https://github.com/Latias94/fret/tree/main/crates/fret-host) | ≤ 3,500 LOC | Optional standalone `winit` multi-window shell, `dockspace` atomic tear-out docking, incremental `accesskit`, live file/atlas hot-reload watcher |
+| [`fret-render`](https://github.com/Latias94/fret/tree/main/crates/fret-render) | ~2,000 LOC | Backend-neutral `DrawList`, `UiSurface`, atlas/9-slice/material/viewport contracts |
+| [`fret-core`](https://github.com/Latias94/fret/tree/main/crates/fret-core) | ~6,000 LOC | SoA `UiTree`, incremental `taffy 0.16` layout + RTL, `parley 0.13` text/IME/RichText, 2D & 3D-ray hit-test, headless behaviors, semantics & `observe` |
+| [`fret-data`](https://github.com/Latias94/fret/tree/main/crates/fret-data) | ~5,000 LOC | `.fret` KDL v2 parser, mount-scoped `DataStore` declarations, static-DAG bindings, localization, assets, reflection, sandboxed patches and hot-reload |
+| [`fret-wgpu`](https://github.com/Latias94/fret/tree/main/crates/fret-wgpu) | ~6,000 LOC | Hostless `wgpu` backend with per-surface instance reuse, four built-in shaders, overlap-aware batching, shared glyph atlas, MSAA/HDR, and optional `vello` |
+| [`fret-widgets`](https://github.com/Latias94/fret/tree/main/crates/fret-widgets) | ~5,000 LOC | ~12 orthogonal unstyled primitives, `SegmentTree` `VirtualAxis` + `NodePool`, reflection Inspector & self-hosted Visual UI Inspector |
+| [`fret-a11y`](https://github.com/Latias94/fret/tree/main/crates/fret-a11y) | ~2,000 LOC | Hostless incremental AccessKit projection, logical surface grafts, and semantic action routing |
+| [`fret-host`](https://github.com/Latias94/fret/tree/main/crates/fret-host) | ~3,500 LOC | Optional `winit` multi-window shell, atomic tear-out docking, native accessibility adapter, and hot-reload watcher |
 
 Use the `.fret` app and studio packs for themed components and the companion kits for headless
 tables, asset grids, testing, reflection derives, binding generation, and Fluent localization:

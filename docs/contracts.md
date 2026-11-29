@@ -43,7 +43,7 @@ See [ADR-0002](./adr/0002-three-tier-state-and-reactive-bindings.md), [ADR-0003]
 
 ---
 
-## Contract 3: Unified Input, Cues, Semantics & Dock Host (`fret-core` + `fret-host`)
+## Contract 3: Unified Input, Cues, Semantics & Dock Host (`fret-core`, `fret-a11y`, `fret-host`)
 
 See [ADR-0005](./adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0006](./adr/0006-headless-behaviors-widgets-and-reflection.md), and [ADR-0007](./adr/0007-unified-input-focus-keymaps-and-dnd.md).
 

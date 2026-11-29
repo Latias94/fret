@@ -21,7 +21,9 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "fret-data": {"fret-core", "fret-render"},
     "fret-wgpu": {"fret-render"},
     "fret-widgets": {"fret-core", "fret-data", "fret-render"},
+    "fret-a11y": {"fret-core", "fret-render"},
     "fret-host": {
+        "fret-a11y",
         "fret-core",
         "fret-data",
         "fret-render",
@@ -38,8 +40,11 @@ FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
     "fret-data": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
     "fret-wgpu": {"winit", "accesskit", "taffy", "parley", "kdl"} | PROC_MACRO_DEPS,
     "fret-widgets": {"wgpu", "winit", "accesskit"} | PROC_MACRO_DEPS,
+    "fret-a11y": {"wgpu", "winit", "notify", "dockspace", "kdl", "taffy", "parley"} | PROC_MACRO_DEPS,
     "fret-host": set(PROC_MACRO_DEPS),
 }
+
+ALLOWED_EXTERNAL_DEPS = {"fret-a11y": {"accesskit"}}
 
 LOC_BUDGETS: dict[str, int] = {
     "fret-render": 2_000,
@@ -47,6 +52,7 @@ LOC_BUDGETS: dict[str, int] = {
     "fret-data": 5_000,
     "fret-wgpu": 6_000,
     "fret-widgets": 5_000,
+    "fret-a11y": 2_000,
     "fret-host": 3_500,
 }
 
@@ -80,7 +86,7 @@ def main() -> int:
 
     unknown = sorted(set(packages) - set(ALLOWED_INTERNAL_DEPS))
     if unknown:
-        errors.append(f"Unexpected workspace crates outside 6-crate topology: {unknown}")
+        errors.append(f"Unexpected workspace crates outside 7-crate topology: {unknown}")
 
     missing = sorted(set(ALLOWED_INTERNAL_DEPS) - set(packages))
     if missing:
@@ -105,10 +111,12 @@ def main() -> int:
                 f"{name}: disallowed internal dependencies {disallowed_internal}"
             )
 
-        disallowed_external = sorted(normal_deps & FORBIDDEN_EXTERNAL_DEPS[name])
+        disallowed_external = normal_deps & FORBIDDEN_EXTERNAL_DEPS[name]
+        if name in ALLOWED_EXTERNAL_DEPS:
+            disallowed_external |= normal_deps - internal_deps - ALLOWED_EXTERNAL_DEPS[name]
         if disallowed_external:
             errors.append(
-                f"{name}: forbidden external dependencies {disallowed_external}"
+                f"{name}: forbidden external dependencies {sorted(disallowed_external)}"
             )
 
         crate_dir = Path(pkg["manifest_path"]).parent

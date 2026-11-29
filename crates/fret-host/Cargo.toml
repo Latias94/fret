@@ -10,7 +10,7 @@ readme.workspace = true
 documentation = "https://docs.rs/fret-host"
 keywords = ["ui", "winit", "accessibility", "dockspace"]
 categories = ["gui", "game-development"]
-description = "Optional standalone multi-window winit host, AccessKit bridge, hot-reload watcher, and dockspace integration for Fret."
+description = "Optional standalone multi-window winit host, native accessibility, hot reload, and dockspace integration for Fret."
 
 [lints]
 workspace = true
@@ -21,6 +21,7 @@ complex-scripts = ["fret-widgets/complex-scripts"]
 
 [dependencies]
 accesskit = { workspace = true }
+fret-a11y = { workspace = true }
 fret-core = { workspace = true }
 fret-data = { workspace = true }
 fret-render = { workspace = true }
@@ -48,7 +49,6 @@ objc2-foundation = { version = "0.3.2", default-features = false }
 winsafe = { version = "0.0.29", default-features = false, features = ["user"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-accesskit_consumer = "0.39.2"
 png = { workspace = true }
 tempfile = "3"
 ttf-noto-sans = { workspace = true }

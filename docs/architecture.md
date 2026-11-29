@@ -20,7 +20,7 @@ flowchart LR
 ## Core Pillars
 
 ### 1. Hostless `wgpu` Embedding & Multi-Window Sharing ([ADR-0001](./adr/0001-hostless-topology-and-budgets.md), [ADR-0004](./adr/0004-drawlist-and-lean-wgpu-pipeline.md))
-- **Embedded mode**: Callers feed `InputEvent`s and `dt` into `fret-core`, call `DataStore::flush`, extract into a capacity-retaining `DrawList`, prepare a per-surface `UiPassState`, and record UI directly into an existing `wgpu::RenderPass` (including MSAA and HDR targets). No `fret-host` dependency required.
+- **Embedded mode**. Callers feed `InputEvent`s and `dt` into `fret-core`, call `DataStore::flush`, extract into a capacity-retaining `DrawList`, prepare a per-surface `UiPassState`, and record UI directly into an existing `wgpu::RenderPass` (including MSAA and HDR targets). Applications can use `fret-a11y` with their own platform adapter.
 - **Standalone / editor mode**: Optional `fret-host` layers `winit` multi-window hosting, `dockspace` atomic tear-out docking, incremental `accesskit`, and `.fret` file watching on top of the exact same core and shared `WgpuUiRenderer`.
 
 ### 2. Three First-Class `UiSurface` Modes ([ADR-0004](./adr/0004-drawlist-and-lean-wgpu-pipeline.md))
@@ -37,7 +37,7 @@ flowchart LR
 ### 4. Unified Input, Semantics & Extensible Ecosystem ([ADR-0005](./adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0006](./adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0007](./adr/0007-unified-input-focus-keymaps-and-dnd.md))
 - One zero-closure input pipeline handles `PointerEvents` 3D click pass-through, `PointerCapture`, multi-touch, `ActiveInputDevice` modality switching, scoped `SpatialNav`, context `Keymap`s, and cross-window `DragSession`s.
 - One sparse `SemanticsNode` + `UiSnapshot` + opt-in `UiObserver` spine powers incremental `accesskit`, the self-hosted Visual UI Inspector, and headless semantic testing/AI automation with zero duplication.
-- Domain kits such as node graphs and curve editors live outside the six core crates. They use `MaterialDesc`, `ExternalTextureDesc`, `Localizer`, `AssetProvider`, and `SandboxPolicy`. [Core Contracts (0.x — Pre-1.0)](contracts.md)
+- Domain kits such as node graphs and curve editors live outside the core workspace. They use `MaterialDesc`, `ExternalTextureDesc`, `Localizer`, `AssetProvider`, and `SandboxPolicy`. [Core Contracts (0.x — Pre-1.0)](contracts.md)
 
 ### 5. Architectural Positioning, Cache Discipline & Explicit Non-Goals ([ADR-0010](./adr/0010-performance-registries-and-non-goals.md))
 - **Retained SoA**. Fret keeps permanent `NodeId`s in compact SoA columns with a 1:1 `TaffyTree` mirror and static-DAG `DataStore` bindings. The same in-place reconciler serves native builds, WASM, game mods, and streamed patches. [ADR-0010](./adr/0010-performance-registries-and-non-goals.md)

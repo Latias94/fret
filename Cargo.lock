@@ -1087,6 +1087,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
+name = "fret-a11y"
+version = "0.2.0"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "fret-core",
+ "fret-render",
+ "ttf-noto-sans",
+]
+
+[[package]]
 name = "fret-core"
 version = "0.2.0"
 dependencies = [
@@ -1124,9 +1135,9 @@ name = "fret-host"
 version = "0.2.0"
 dependencies = [
  "accesskit",
- "accesskit_consumer",
  "accesskit_winit",
  "arboard",
+ "fret-a11y",
  "fret-core",
  "fret-data",
  "fret-render",

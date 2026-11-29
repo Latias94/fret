@@ -18,6 +18,7 @@ Start here before editing code:
 3. **Data-first, zero generic explosion**: Keep retained UI state in compact SoA arenas (`slotmap`) + interned `PathId(u32)` bindings + static-DAG `CompiledExpr` + serializable `UiAction` queues. Never introduce closure-heavy generic builder trees, `Entity<V>` dual models, `unsafe` code (`unsafe_code = "forbid"`), or binary hot-patching (`Subsecond`).
 4. **No component-library bloat**: Do not hardcode `shadcn`, `Material 3`, or web marketing component suites in Rust. `fret-widgets` stays restricted to ≤ 12 orthogonal primitives plus virtualization and reflection-driven editor helpers; styled themes live in external `.fret` assets.
 5. **Strict crate layering & shader caps (advisory LOC targets)**: Obey all dependency, zero-proc-macro, and WGSL caps enforced mechanically by `tools/check_boundaries.py`. Per-crate LOC numbers are advisory complexity targets — keep code clean and avoid bloat, but never sacrifice correctness, edge-case handling, or readability just to stay under a line count.
+6. **Hostless accessibility**: `fret-a11y` depends only on `fret-core`, `fret-render`, and `accesskit`. The application owns the native adapter and chooses which surface to project.
 
 ## Hard Anti-Pattern Prohibitions
 
@@ -38,7 +39,8 @@ Never introduce any of the following regressions:
 | `fret-data` | ~5,000 | `fret-core`, `fret-render` |
 | `fret-wgpu` | ~6,000 (hard cap ≤ 5 `.wgsl`) | `fret-render` |
 | `fret-widgets` | ~5,000 | `fret-core`, `fret-data`, `fret-render` |
-| `fret-host` | ~3,500 | `fret-core`, `fret-data`, `fret-render`, `fret-wgpu`, `fret-widgets` |
+| `fret-a11y` | ~2,000 | `fret-core`, `fret-render` |
+| `fret-host` | ~3,500 | `fret-a11y`, `fret-core`, `fret-data`, `fret-render`, `fret-wgpu`, `fret-widgets` |
 
 ## Agent / Codex Workflow
 
@@ -46,7 +48,7 @@ Never introduce any of the following regressions:
 2. Implement **one Milestone Unit at a time** from `docs/development-plan.md` (e.g., `M1`, `M2`).
 3. Read the owning ADR(s) and stay strictly within the unit's declared target files and LOC delta.
 4. Write focused unit/integration tests verifying every acceptance criterion in that unit.
-5. Do not add new workspace crates or weaken clippy/rust/boundary lints.
+5. Keep the seven-crate topology in ADR-0001 and enforce the clippy, Rust, and boundary lints.
 6. Run all 4 required checks before finishing:
 
 ```bash

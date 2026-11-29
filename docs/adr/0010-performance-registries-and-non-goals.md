@@ -29,7 +29,7 @@ As Fret approaches `0.2.0` and enters post-`0.2.0` cross-framework benchmarking 
   - Every workload reports identical metrics: median/p95 CPU frame time, Rust heap allocations, GPU draw calls, uploaded bytes, resident RSS, plus cold/incremental compile time and binary size.
 
 ### 2. Three-Layer Official `.fret` Component Registries
-Official styled UI packs live outside the six core crates and follow a three-layer structure.
+Official styled UI packs live outside the core workspace and follow a three-layer structure.
 
 1. **Layer 1 — Unstyled Core.** `fret-core::behaviors`, `fret-core::semantics`, and up to 12 primitives in `fret-widgets` provide the building blocks. [Core Contracts (0.x — Pre-1.0)](../contracts.md)
 2. **Layer 2 — Official Pure-`.fret` Component Registries**. Declarative `.fret` particle templates and theme tokens follow the 36 Canonical Semantic Tokens. Both adoption paths support compiler-free in-place hot-reload. [ADR-0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md)

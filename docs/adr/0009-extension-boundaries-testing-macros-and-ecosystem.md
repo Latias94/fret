@@ -60,7 +60,7 @@ Heavy-UI games and professional 3D engine editors demand extensible VFX (UI part
 - **Package Namespacing**: `@<pkg>/<rel-path>` `AssetUri`s (preserving `:` rejection), `<pkg>.<action>` action names, and string-interned `WgpuUiRenderer::register_material("@pkg/name", desc) -> MaterialId`.
 - **Pragmatic Versioning Policy**:
   - Follow mature Rust UI monorepo practice (`egui`, `iced`, `slint`, `bevy`): keep **lockstep workspace versioning throughout `0.x`** (`0.2`, `0.3`, ...) for frictionless user adoption and single-matrix testing.
-  - Because `tools/check_boundaries.py` already isolates `wgpu` inside `fret-wgpu` and `winit`/`accesskit` inside `fret-host`, downstream kits remain `wgpu`-free today, and decoupling `fret-wgpu`/`fret-host` semver from a `1.0` core anchor (`fret-render`/`fret-core`/`fret-data`) remains a clean, zero-rewrite option at `1.0`.
+  - The boundary checks keep the GPU backend, hostless AccessKit projection, and native windowing in `fret-wgpu`, `fret-a11y`, and `fret-host`, respectively. Their releases can be decoupled from a `1.0` core anchor (`fret-render`, `fret-core`, and `fret-data`).
 
 ## Consequences
 

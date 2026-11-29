@@ -1,5 +1,13 @@
 [workspace]
-members = ["crates/*"]
+members = [
+    "crates/fret-a11y",
+    "crates/fret-core",
+    "crates/fret-data",
+    "crates/fret-host",
+    "crates/fret-render",
+    "crates/fret-wgpu",
+    "crates/fret-widgets",
+]
 exclude = ["benches/fret-bench", "kits"]
 resolver = "2"
 
@@ -46,6 +54,7 @@ fret-core = { version = "0.2.0", path = "crates/fret-core" }
 fret-data = { version = "0.2.0", path = "crates/fret-data" }
 fret-wgpu = { version = "0.2.0", path = "crates/fret-wgpu" }
 fret-widgets = { version = "0.2.0", path = "crates/fret-widgets" }
+fret-a11y = { version = "0.2.0", path = "crates/fret-a11y" }
 
 [profile.dev.package.taffy]
 opt-level = 3

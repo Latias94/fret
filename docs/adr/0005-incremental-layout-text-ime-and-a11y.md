@@ -41,15 +41,15 @@ UI frameworks frequently degrade in both latency and maintainability when they w
   - `copy_selection`, `cut_selection`, and `paste_text` take the surface root and enforce the current interaction scope, editing eligibility, and active preedit rules. Secret fields suppress clipboard export.
 - Reject conflicting accessibility text edits while IME preedit composition is active so CJK composition is never dropped or double-committed.
 
-### 4. Host-Neutral Incremental Semantics & AccessKit (`fret-core::semantics` + `fret-host::a11y`)
+### 4. Host-Neutral Incremental Semantics & AccessKit (`fret-core::semantics` + `fret-a11y`)
 - `fret-core` NEVER depends on `accesskit`. It stores a sparse `SemanticsNode` column (`SemanticsRole`, `label`, `value`, `description`, `test_id`, `SemanticsFlags` including `FOCUSABLE | DISABLED | READ_ONLY | CHECKED | MIXED | EXPANDED | SELECTED | MODAL | HIDDEN | SECRET | AGENT_HIDDEN | CONFIRM_REQUIRED | DEBUG_OVERLAY`, `SemanticsActions`, `numeric`, `labelled_by`, `source_span`).
 - **Incremental A11y Invariants**:
   - Structural mutations (`append_child`, `remove_subtree`) MUST mark `DirtyFlags::A11Y` on the modified `parent` so AccessKit always receives updated child lists.
 - Track `a11y_dirty` separately from per-frame paint. `A11yChange::Transform` records scroll and transform changes. Full updates include topology, bounds, and semantic properties. The adapter projects only while active.
 - Publish parent-local bounds and compose each scroll or local transform through AccessKit. A scroll viewport keeps its clipping bounds and owns a fixed-size transform node above its child list. Scrolling updates that transform without rebuilding descendant nodes or text runs.
 - Use bit 63 for synthetic projection nodes and `Role::TextRun` IDs. Chunk text runs at 255 graphemes so AccessKit's `u8` word starts remain valid.
-- `fret-host::a11y` consumes `a11y_dirty` nodes to emit incremental `accesskit::TreeUpdate` patches. It validates `ActionRequest`s against the current modal scope and node capabilities, then routes native edits or hands `SemanticActionRequest` to the host's controllers. [ADR-0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md)
+- `fret-a11y` consumes `a11y_dirty` nodes to emit incremental `accesskit::TreeUpdate` patches. It validates `ActionRequest`s against the presented input scope and node capabilities, then routes native edits or hands `SemanticActionRequest` to the application's controllers. `GraftTarget` supplies the logical tree ID and scale. Window hosts deliver the updates in order to their platform adapter. [ADR-0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md)
 
 ## Consequences
 
-- `fret-core` stays hostless and ≤ 6,000 LOC while delivering responsive safe-area layout, native RTL/CJK locale typography, editor-grade IME, and incremental desktop accessibility aligned 1:1 with Visual Inspector and headless semantic tests.
+- `fret-core` stays hostless while delivering responsive safe-area layout, native RTL/CJK locale typography, and editor-grade IME. The same semantics feed AccessKit, the Visual Inspector, and headless semantic tests.

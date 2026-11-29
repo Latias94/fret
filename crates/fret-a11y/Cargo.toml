@@ -1,0 +1,25 @@
+[package]
+name = "fret-a11y"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/fret-a11y"
+keywords = ["ui", "accessibility", "accesskit", "retained-mode"]
+categories = ["accessibility", "gui"]
+description = "Hostless AccessKit projection and semantic action routing for Fret."
+
+[lints]
+workspace = true
+
+[dependencies]
+accesskit = { workspace = true }
+fret-core = { workspace = true }
+fret-render = { workspace = true }
+
+[dev-dependencies]
+accesskit_consumer = "0.39.2"
+ttf-noto-sans = { workspace = true }

@@ -4,6 +4,8 @@ use accesskit::{
     Action, ActionData, ActionRequest, Affine, Node, NodeId as AccessId, Role, TextPosition,
     TextSelection, TreeId, TreeUpdate, Uuid,
 };
+use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+use fret_a11y::{Accessibility, ActionResult, GraftTarget};
 use fret_core::{
     ActionId, ChangeSource, CommitPolicy, EditPhase, InputEvent, NodeId, NodeKind, NodeStyle,
     PathId, UiAction, UiTree, UiValue, WriteBinding,
@@ -16,13 +18,16 @@ use fret_core::{
     },
     text::{Blob, GenericFamily, TextLayoutCache},
 };
-use fret_host::a11y::{Accessibility, ActionResult};
-use fret_host::{
-    dock::SurfaceId,
-    session::{HostApp, HostedSurface},
-};
-use fret_render::{DrawList, Rect, UiSurface};
-use fret_widgets::primitives::Widgets;
+use fret_render::{DrawList, Rect};
+
+struct IgnoreChanges;
+
+impl TreeChangeHandler for IgnoreChanges {
+    fn node_added(&mut self, _: &NodeRef) {}
+    fn node_removed(&mut self, _: &NodeRef) {}
+    fn node_updated(&mut self, _: &NodeRef, _: &NodeRef) {}
+    fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
+}
 
 fn access_id(id: NodeId) -> AccessId {
     AccessId(id.semantics_id())
@@ -59,7 +64,15 @@ fn update(
     root: NodeId,
     text: &TextLayoutCache,
 ) -> TreeUpdate {
-    let updates = bridge.update(tree, root, text, 1.0, TreeId::ROOT);
+    let updates = bridge.update(
+        tree,
+        root,
+        text,
+        GraftTarget {
+            tree_id: TreeId::ROOT,
+            scale: 1.0,
+        },
+    );
     let [update]: [TreeUpdate; 1] = updates.try_into().unwrap();
     update
 }
@@ -87,7 +100,15 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
     tree.clear_dirty();
     assert!(
         bridge
-            .update(&mut tree, root, &text, 1.0, TreeId::ROOT)
+            .update(
+                &mut tree,
+                root,
+                &text,
+                GraftTarget {
+                    tree_id: TreeId::ROOT,
+                    scale: 1.0
+                }
+            )
             .is_empty()
     );
     assert!(tree.a11y_dirty().contains_key(button));
@@ -120,7 +141,15 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
     );
     assert!(
         bridge
-            .update(&mut tree, root, &text, 1.0, TreeId::ROOT)
+            .update(
+                &mut tree,
+                root,
+                &text,
+                GraftTarget {
+                    tree_id: TreeId::ROOT,
+                    scale: 1.0
+                }
+            )
             .is_empty()
     );
 
@@ -128,7 +157,15 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
     tree.set_bounds(sibling, Rect::new(0.0, 4.0, 6.0, 8.0));
     assert!(
         bridge
-            .update(&mut tree, root, &text, 1.0, TreeId::ROOT)
+            .update(
+                &mut tree,
+                root,
+                &text,
+                GraftTarget {
+                    tree_id: TreeId::ROOT,
+                    scale: 1.0
+                }
+            )
             .is_empty()
     );
     assert!(tree.a11y_dirty().contains_key(sibling));
@@ -138,7 +175,6 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
 
 #[test]
 fn scroll_and_transform_project_incrementally_across_ten_thousand_text_rows() {
-    use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
     use fret_core::layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree};
     use fret_core::{PointerId, Transform2d};
 
@@ -364,19 +400,10 @@ fn window_id(update: &TreeUpdate) -> AccessId {
 
 #[test]
 fn scroll_updates_preserve_child_topology_and_labels_in_the_same_frame() {
-    use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
     use fret_core::{
         PointerId,
         layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree},
     };
-
-    struct IgnoreChanges;
-    impl TreeChangeHandler for IgnoreChanges {
-        fn node_added(&mut self, _: &NodeRef) {}
-        fn node_removed(&mut self, _: &NodeRef) {}
-        fn node_updated(&mut self, _: &NodeRef, _: &NodeRef) {}
-        fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
-    }
 
     let mut tree = UiTree::new();
     let root = spawn_box(&mut tree);
@@ -954,7 +981,9 @@ fn dispatches_programmatic_actions_and_protects_ime_preedit() {
         panic!("expected widget activation");
     };
     assert!(tree.pending_actions().is_empty());
-    assert!(Widgets::default().run_semantic_action(&mut tree, root, widget_request));
+    assert_eq!(widget_request.target, button);
+    assert_eq!(widget_request.action, SemanticsActions::ACTIVATE);
+    assert!(tree.activate_semantic(root, widget_request.target));
     assert_eq!(
         tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::Trigger {
@@ -1071,17 +1100,20 @@ fn numeric_actions_validate_capabilities_and_publish_programmatic_binding_change
         Some(ActionData::NumericValue(f64::NAN)),
     );
     assert_eq!(bridge.action(&mut tree, invalid), ActionResult::Ignored);
-    let mut app = SemanticHost::default();
-    let mut surface = HostedSurface::new(tree, Default::default(), Widgets::default(), number);
-    assert!(surface.accessibility_action(
-        SurfaceId(1),
-        &mut app,
-        &bridge,
-        request(number, Action::Increment, None)
+    let ActionResult::Widget(request) =
+        bridge.action(&mut tree, request(number, Action::Increment, None))
+    else {
+        panic!("expected numeric action");
+    };
+    assert_eq!(request.target, number);
+    assert!(tree.edit_semantic_value(
+        number,
+        request.target,
+        request.action,
+        UiValue::F64(request.numeric.unwrap())
     ));
-    assert_eq!(app.requests.len(), 1);
     assert_eq!(
-        surface.tree.pending_actions(),
+        tree.pending_actions(),
         &[UiAction::SetPath {
             source: number,
             path: PathId(7),
@@ -1178,45 +1210,6 @@ fn external_controls_receive_validated_semantic_requests_without_write_bindings(
 }
 
 #[test]
-fn the_host_remeasures_intrinsic_text_after_a_font_change() {
-    let mut tree = UiTree::new();
-    let root = tree.spawn(NodeKind::Text("Hello world".into()), NodeStyle::default());
-    let mut ui = HostedSurface::new(tree, fret_data::DataStore::new(), Widgets::default(), root);
-    let surface = UiSurface::ScreenOverlay {
-        width: 400.0,
-        height: 80.0,
-        scale_factor: 1.0,
-    };
-    let register = |cache: &mut TextLayoutCache, bytes: &'static [u8]| {
-        let fonts = cache.font_collection_mut();
-        fonts.clear();
-        let family = fonts.register_fonts(Blob::new(Arc::new(bytes)), None);
-        fonts.set_generic_families(
-            GenericFamily::SansSerif,
-            family.into_iter().map(|(id, _)| id),
-        );
-    };
-    register(&mut ui.text, ttf_noto_sans::REGULAR);
-    ui.layout(surface);
-    let original = ui.tree.bounds(root).unwrap().width;
-    assert!(original > 0.0);
-    ui.tree.clear_dirty();
-    ui.tree.clear_a11y_dirty();
-    ui.text.font_collection_mut().clear();
-    ui.layout(surface);
-    assert!((ui.tree.bounds(root).unwrap().width - original).abs() > 0.5);
-    assert!(ui.tree.a11y_dirty().contains_key(root));
-
-    let revision = ui.text.font_db_rev();
-    ui.text = TextLayoutCache::new();
-    ui.text.font_collection_mut().clear();
-    register(&mut ui.text, ttf_noto_sans::REGULAR);
-    assert_eq!(ui.text.font_db_rev(), revision);
-    ui.layout(surface);
-    assert_eq!(ui.tree.bounds(root).unwrap().width, original);
-}
-
-#[test]
 fn native_root_grafts_a_logical_surface_before_focusing_it() {
     let mut tree = UiTree::new();
     let root = spawn_box(&mut tree);
@@ -1226,8 +1219,12 @@ fn native_root_grafts_a_logical_surface_before_focusing_it() {
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let tree_id = TreeId(Uuid::from_u128(1));
+    let target = GraftTarget {
+        tree_id,
+        scale: 2.0,
+    };
     let [native, subtree, focus]: [TreeUpdate; 3] = bridge
-        .update(&mut tree, root, &text, 2.0, tree_id)
+        .update(&mut tree, root, &text, target)
         .try_into()
         .unwrap();
     let native_root = window_id(&native);
@@ -1250,298 +1247,72 @@ fn native_root_grafts_a_logical_surface_before_focusing_it() {
     );
     assert_eq!((focus.tree_id, focus.focus), (TreeId::ROOT, graft));
     assert!(focus.tree.is_none() && focus.nodes.is_empty());
+    let mut consumer = Tree::new(native, true);
+    consumer.update_and_process_changes(subtree, &mut IgnoreChanges);
+    assert_eq!(
+        consumer.state().focus().unwrap().locate(),
+        (native_root, TreeId::ROOT)
+    );
+    consumer.update_and_process_changes(focus, &mut IgnoreChanges);
+    assert_eq!(
+        consumer.state().focus().unwrap().locate(),
+        (access_id(input), tree_id)
+    );
 
     tree.set_bounds(input, Rect::new(4.0, 6.0, 80.0, 20.0));
     let [delta]: [TreeUpdate; 1] = bridge
-        .update(&mut tree, root, &text, 2.0, tree_id)
+        .update(&mut tree, root, &text, target)
         .try_into()
         .unwrap();
     assert_eq!(delta.tree_id, tree_id);
     assert!(delta.tree.is_none());
     assert!(contains(&delta, input));
+    consumer.update_and_process_changes(delta, &mut IgnoreChanges);
+    let [scaled]: [TreeUpdate; 1] = bridge
+        .update(
+            &mut tree,
+            root,
+            &text,
+            GraftTarget {
+                scale: 3.0,
+                ..target
+            },
+        )
+        .try_into()
+        .unwrap();
+    assert_eq!(scaled.tree_id, TreeId::ROOT);
+    consumer.update_and_process_changes(scaled, &mut IgnoreChanges);
+    let focused = consumer.state().focus().unwrap();
+    assert_eq!(focused.locate(), (access_id(input), tree_id));
+    assert_eq!(
+        focused.bounding_box(),
+        Some(accesskit::Rect::new(12.0, 18.0, 252.0, 78.0))
+    );
 
     let replacement_id = TreeId(Uuid::from_u128(2));
-    let [new_native, new_subtree, _]: [TreeUpdate; 3] = bridge
-        .update(&mut tree, root, &text, 2.0, replacement_id)
+    let [new_native, new_subtree, new_focus]: [TreeUpdate; 3] = bridge
+        .update(
+            &mut tree,
+            root,
+            &text,
+            GraftTarget {
+                tree_id: replacement_id,
+                scale: 2.0,
+            },
+        )
         .try_into()
         .unwrap();
     assert_eq!(new_native.focus, native_root);
     assert_eq!(node(&new_native, graft).tree_id(), Some(replacement_id));
     assert_eq!(new_subtree.tree_id, replacement_id);
+    for update in [new_native, new_subtree, new_focus] {
+        consumer.update_and_process_changes(update, &mut IgnoreChanges);
+    }
+    assert_eq!(
+        consumer.state().focus().unwrap().locate(),
+        (access_id(input), replacement_id)
+    );
     let mut stale = request(input, Action::Focus, None);
     stale.target_tree = tree_id;
     assert_eq!(bridge.action(&mut tree, stale), ActionResult::Ignored);
-}
-
-#[derive(Default)]
-struct SemanticHost {
-    requests: Vec<SemanticActionRequest>,
-    claim: bool,
-    finish_gesture: bool,
-}
-
-impl HostApp for SemanticHost {
-    fn handle_semantic_action(
-        &mut self,
-        _: SurfaceId,
-        ui: &mut HostedSurface,
-        action: SemanticActionRequest,
-    ) -> bool {
-        self.requests.push(action);
-        if self.finish_gesture {
-            ui.tree.reset_interactive_state(action.target);
-        }
-        self.claim
-    }
-}
-
-#[test]
-fn host_gets_first_claim_before_all_bound_widget_actions() {
-    use SemanticsActions as A;
-    let mut tree = UiTree::new();
-    let root = spawn_box(&mut tree);
-    tree.set_semantics(
-        root,
-        Some(SemanticsNode {
-            actions: A::all(),
-            numeric: Some(SemanticsNumeric {
-                value: 5.0,
-                min: 0.0,
-                max: 10.0,
-                step: 1.0,
-            }),
-            ..Default::default()
-        }),
-    );
-    tree.set_event_actions(
-        root,
-        &[
-            ("click".into(), ActionId(1)),
-            ("expand".into(), ActionId(2)),
-            ("collapse".into(), ActionId(3)),
-        ],
-    );
-    tree.set_write_bindings(
-        root,
-        &[(
-            "value".into(),
-            WriteBinding {
-                path: PathId(7),
-                commit: CommitPolicy::Change,
-            },
-        )],
-    );
-    let mut ui = HostedSurface::new(tree, Default::default(), Widgets::default(), root);
-    let mut bridge = Accessibility::default();
-    bridge.set_active(true);
-    update(&mut bridge, &mut ui.tree, root, &ui.text);
-    let mut app = SemanticHost::default();
-    for (native, action, numeric, trigger) in [
-        (Action::Click, A::ACTIVATE, None, Some(ActionId(1))),
-        (Action::SetValue, A::SET_VALUE, Some(10.0), None),
-        (Action::Increment, A::INCREMENT, Some(6.0), None),
-        (Action::Decrement, A::DECREMENT, Some(4.0), None),
-        (Action::Expand, A::EXPAND, None, Some(ActionId(2))),
-        (Action::Collapse, A::COLLAPSE, None, Some(ActionId(3))),
-    ] {
-        for claim in [true, false] {
-            app.claim = claim;
-            let data = (native == Action::SetValue).then_some(ActionData::NumericValue(100.0));
-            assert!(ui.accessibility_action(
-                SurfaceId(1),
-                &mut app,
-                &bridge,
-                request(root, native, data)
-            ));
-            assert_eq!(
-                app.requests.pop(),
-                Some(SemanticActionRequest {
-                    target: root,
-                    action,
-                    numeric
-                })
-            );
-            let mut actions = ui.tree.drain_actions();
-            if !claim {
-                assert_eq!(
-                    actions.next(),
-                    Some(if let Some(action) = trigger {
-                        UiAction::Trigger {
-                            source: root,
-                            action,
-                            source_kind: ChangeSource::Programmatic,
-                        }
-                    } else {
-                        UiAction::SetPath {
-                            source: root,
-                            path: PathId(7),
-                            value: UiValue::F64(numeric.unwrap()),
-                            phase: EditPhase::Commit,
-                            source_kind: ChangeSource::Programmatic,
-                        }
-                    })
-                );
-            }
-            assert!(actions.next().is_none());
-        }
-    }
-    ui.tree.set_event_actions(root, &[]);
-    assert!(!ui.accessibility_action(
-        SurfaceId(1),
-        &mut app,
-        &bridge,
-        request(root, Action::Click, None)
-    ));
-
-    use fret_core::{PointerButton, PointerId, input::PointerCapture};
-    assert!(ui.tree.capture_pointer(PointerCapture {
-        id: PointerId::Mouse,
-        target: root,
-        button: PointerButton::Primary,
-        pointer_lock: true,
-        cancel_on_escape: true
-    }));
-    assert_eq!(ui.tree.take_pointer_lock_request(), Some(true));
-    app.claim = true;
-    app.finish_gesture = true;
-    assert!(ui.accessibility_action(
-        SurfaceId(1),
-        &mut app,
-        &bridge,
-        request(root, Action::Click, None)
-    ));
-    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
-    assert_eq!(ui.tree.take_pointer_lock_request(), Some(false));
-}
-
-#[test]
-fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
-    use fret_widgets::primitives::{Dropdown, Primitive};
-    let mut tree = UiTree::new();
-    let root = spawn_box(&mut tree);
-    let mut widgets = Widgets::default();
-    let menu = widgets
-        .spawn(
-            &mut tree,
-            Some(root),
-            Primitive::Dropdown(Dropdown {
-                options: vec!["One".into(), "Two".into()],
-                selected: Some(0),
-                path: None,
-            }),
-            Default::default(),
-        )
-        .unwrap();
-    let peer = spawn_box(&mut tree);
-    tree.append_child(root, peer).unwrap();
-    tree.set_click_action(peer, ActionId(8));
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 120.0, 100.0));
-    tree.set_bounds(menu, Rect::new(0.0, 0.0, 80.0, 24.0));
-    let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
-    let mut bridge = Accessibility::default();
-    bridge.set_active(true);
-    update(&mut bridge, &mut ui.tree, root, &ui.text);
-    let mut app = SemanticHost::default();
-    let click = |id| request(id, Action::Click, None);
-    assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
-    assert_eq!(
-        ui.tree.layers().top_overlay().unwrap().kind,
-        LayerKind::Menu
-    );
-    update(&mut bridge, &mut ui.tree, root, &ui.text);
-    assert!(!ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(peer)));
-    assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
-    assert!(ui.tree.layers().top_overlay().is_none());
-    assert!(ui.tree.pending_actions().is_empty());
-    assert_eq!(
-        app.requests.iter().map(|r| r.target).collect::<Vec<_>>(),
-        [menu, menu]
-    );
-}
-
-#[test]
-fn modal_and_focus_scope_block_every_background_semantic_request() {
-    use fret_core::behaviors::FocusScope;
-    let mut tree = UiTree::new();
-    let root = spawn_box(&mut tree);
-    let field = spawn_input(&mut tree, root, "before");
-    tree.set_semantics(
-        field,
-        Some(SemanticsNode {
-            actions: SemanticsActions::all(),
-            numeric: Some(SemanticsNumeric {
-                value: 4.0,
-                min: 0.0,
-                max: 10.0,
-                step: 1.0,
-            }),
-            ..Default::default()
-        }),
-    );
-    let trap = spawn_box(&mut tree);
-    let inside = spawn_input(&mut tree, trap, "inside");
-    tree.append_child(root, trap).unwrap();
-    let mut ui = HostedSurface::new(tree, Default::default(), Widgets::default(), root);
-    let mut bridge = Accessibility::default();
-    bridge.set_active(true);
-    let first = update(&mut bridge, &mut ui.tree, root, &ui.text);
-    let selection = *node(&first, access_id(field)).text_selection().unwrap();
-    let mut app = SemanticHost {
-        claim: true,
-        ..Default::default()
-    };
-    ui.tree.set_focus(Some(inside));
-    ui.tree.set_focus_scope(
-        trap,
-        FocusScope {
-            trap: true,
-            ..Default::default()
-        },
-    );
-    for modal in [false, true] {
-        if modal {
-            ui.tree
-                .open_layer(Layer {
-                    root: trap,
-                    kind: LayerKind::Modal,
-                    anchor: None,
-                    light_dismiss: false,
-                    block_shortcuts: true,
-                    hide_on_close: false,
-                })
-                .unwrap();
-        }
-        for (action, data) in [
-            (Action::Click, None),
-            (Action::Focus, None),
-            (Action::SetValue, Some(ActionData::Value("blocked".into()))),
-            (Action::SetValue, Some(ActionData::NumericValue(9.0))),
-            (
-                Action::SetTextSelection,
-                Some(ActionData::SetTextSelection(selection)),
-            ),
-            (
-                Action::ReplaceSelectedText,
-                Some(ActionData::Value("blocked".into())),
-            ),
-            (Action::Increment, None),
-            (Action::Decrement, None),
-            (Action::Expand, None),
-            (Action::Collapse, None),
-        ] {
-            assert!(
-                !ui.accessibility_action(
-                    SurfaceId(1),
-                    &mut app,
-                    &bridge,
-                    request(field, action, data)
-                ),
-                "{action:?}"
-            );
-        }
-        assert_eq!(ui.tree.focused(), Some(inside));
-        assert_eq!(ui.tree.kind(field), Some(&NodeKind::Text("before".into())));
-        assert!(ui.tree.pending_actions().is_empty());
-        assert!(app.requests.is_empty());
-    }
 }

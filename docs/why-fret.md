@@ -96,4 +96,4 @@ See [ADR-0010](./adr/0010-performance-registries-and-non-goals.md) for the bindi
    - Not a Word/Notion rich-document layout engine or full Web HTML/CSS/SVG browser engine;
    - Not a replacement for Tauri/WebView when building Web-ecosystem SaaS CRUD apps;
    - Not a GPU-less software-rasterized microcontroller HMI (`Slint` MCU / LVGL);
-   - `fret-ui-app` and `fret-ui-studio` live outside the six core crates as hot-reloadable `.fret` registries built over the unstyled primitives and 36 semantic tokens. [Core Contracts (0.x — Pre-1.0)](contracts.md)
+   - `fret-ui-app` and `fret-ui-studio` live outside the core workspace as hot-reloadable `.fret` registries built over the unstyled primitives and 36 semantic tokens. [Core Contracts (0.x — Pre-1.0)](contracts.md)

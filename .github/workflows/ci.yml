@@ -48,7 +48,7 @@ jobs:
 
       - name: Check WASM / WebGPU targets
         run: |
-          cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets
+          cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets -p fret-a11y
           cargo check --target wasm32-unknown-unknown -p fret-wgpu --features vello
           cargo check --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
           cargo check --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-table -p fret-grid -p fret-fluent
@@ -76,7 +76,7 @@ jobs:
 
       - name: Run core CPU tests (default + complex-scripts)
         run: |
-          cargo test -p fret-render -p fret-core -p fret-data -p fret-widgets -p fret-host
+          cargo test -p fret-render -p fret-core -p fret-data -p fret-widgets -p fret-a11y -p fret-host
           cargo test -p fret-core --features complex-scripts
 
       - name: Run fret-wgpu lib tests & compile GPU integration tests
@@ -102,15 +102,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Package all 6 core crates and verify LICENSE + README files
+      - name: Package all 7 core crates and verify LICENSE + README files
         shell: bash
         run: |
           set -euo pipefail
           cargo package --workspace --no-verify --target-dir target/ci-package
-          for crate in fret-render fret-core fret-data fret-wgpu fret-widgets fret-host; do
+          for crate in fret-render fret-core fret-data fret-wgpu fret-widgets fret-a11y fret-host; do
             archive="target/ci-package/package/${crate}-0.2.0.crate"
             test -f "$archive"
-            tar -tzf "$archive" | grep -q "^${crate}-0.2.0/LICENSE-APACHE$"
-            tar -tzf "$archive" | grep -q "^${crate}-0.2.0/LICENSE-MIT$"
-            tar -tzf "$archive" | grep -q "^${crate}-0.2.0/README.md$"
+            entries=$(tar -tzf "$archive")
+            grep -Fxq "${crate}-0.2.0/LICENSE-APACHE" <<< "$entries"
+            grep -Fxq "${crate}-0.2.0/LICENSE-MIT" <<< "$entries"
+            grep -Fxq "${crate}-0.2.0/README.md" <<< "$entries"
           done

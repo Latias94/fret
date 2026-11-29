@@ -1,12 +1,12 @@
 # Fret Architecture Decision Records (ADRs)
 
-Fret enforces a **hard cap of ≤ 12 ADRs** (checked by `tools/check_boundaries.py`).
+`tools/check_boundaries.py` reports the ADR count against an advisory target of twelve.
 Every ADR is concise, contract-focused, and directly mapped to work units in
 [`../development-plan.md`](../development-plan.md).
 
 | ID | Title | Owns | Status |
 | --- | --- | --- | --- |
-| [0001](./0001-hostless-topology-and-budgets.md) | Hostless 6-Crate Topology & Hard Budgets | Layering, LOC budgets, zero-bloat rules | Accepted |
+| [0001](./0001-hostless-topology-and-budgets.md) | Hostless Seven-Crate Topology & Boundary Checks | Layering, dependency boundaries, shader cap, LOC targets | Accepted |
 | [0002](./0002-three-tier-state-and-reactive-bindings.md) | Three-Tier State, Static-DAG `CompiledExpr` & `UiAction` | `DataStore`, `TreeId`, typed handles, selector buckets, two-way bindings | Accepted |
 | [0003](./0003-fret-kdl-grammar-and-hot-reload.md) | `.fret` KDL v2 Grammar & Compiler-Free In-Place Hot-Reload | KDL v2, `SourceSpan`, session migration, tree ownership | Accepted |
 | [0004](./0004-drawlist-and-lean-wgpu-pipeline.md) | Unified `DrawList`, Lean `fret-wgpu` & `vello_gpu` Seam | Shared `WgpuUiRenderer`/`UiPassState`, color/MSAA/HDR, `ExternalTextureDesc`, `MaterialDesc`, ≤ 5 WGSL | Accepted |
