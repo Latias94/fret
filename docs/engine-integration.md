@@ -46,7 +46,7 @@ and pass the same surface root to `copy_selection`, `cut_selection`, and `paste_
 helpers enforce active modal and focus scopes, read-only edits, secret redaction, and preedit
 guards. For CJK/SEA dictionary
 segmentation, enable the opt-in `complex-scripts` feature on `fret-core` (or `fret-host`).
-[Host adapter](../crates/fret-host/src/session.rs)
+[Host adapter](../crates/fret-host/src/session/mod.rs)
 
 Send `InputEvent::PointerLeave { id }` when a cursor leaves a window or a 3D ray leaves a
 `WorldSpace3D` panel so `:hover` clears without fake off-screen coordinates. For multi-controller

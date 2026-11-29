@@ -1,0 +1,102 @@
+//! Compiles declarative UI and reconciles edits against the live tree.
+//!
+//! Style blocks accept `transition bg "180ms" ease-out` and `animation pulse "1s" linear`.
+//! Timeline blocks use `keyframes pulse { at 0.0 { opacity 0; }; }`. Cues can be declared in
+//! styles or inline with `cue-click="audio/click.ogg" haptic=light`. `#null` clears a cue or animation.
+
+mod expand;
+mod reconcile;
+mod style;
+
+pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
+pub use reconcile::{
+    MountedBlueprint, mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
+};
+pub use style::canonical_property;
+
+use std::sync::Arc;
+
+use fret_core::layout::ViewportMetrics;
+use fret_core::{ActionId, NodeId, PseudoState, WriteBinding};
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
+use smol_str::SmolStr;
+
+use self::style::Theme;
+use crate::blueprint::{
+    BlueprintEntry as Entry, BlueprintNode as Node, SourceSpan as Span, UiBlueprint,
+};
+use crate::expr::CompiledExpr as Expr;
+use crate::macros::{accessors, data_records};
+use crate::motion::{Effect, Effects};
+use crate::sandbox::Sandbox;
+use crate::store::{DataStore, Extern};
+use crate::value::{PathId, PathInterner, PathOrigin, UiValue, ValueKind};
+use UiValue::{F64, Str};
+
+type ThemeStack = SmallVec<[SmolStr; 4]>;
+
+data_records! {
+    [Default] struct Program {
+        source: Arc<UiBlueprint>, sandbox: Option<Sandbox>, symbols: PathInterner,
+        templates: FxHashMap<SmolStr, Template>, base: Theme, themes: FxHashMap<SmolStr, Theme>,
+        local: FxHashSet<SmolStr>, definitions: Vec<(SmolStr, Entry, bool)>,
+        externs: FxHashMap<SmolStr, (Extern, Span)>, actions: FxHashSet<SmolStr>, custom_tags: Vec<CustomTagSpec>,
+    }
+    [] enum Template { Source(Vec<Node>), Checking, Compiled(Vec<Node>) }
+}
+
+data_records! {
+    [PartialEq] enum PropertyValue { Literal(UiValue), Bound(Arc<Expr>), Declaration(Arc<[Entry]>, Effect), }
+    [PartialEq, Eq, Hash, Clone] struct Identity { group: SmolStr, key: SmolStr, ordinal: Option<usize>, }
+    /// Source-level contract for an opt-in third-party tag.
+    [Clone, Copy] pub struct CustomTagSpec { pub tag: &'static str, pub props: &'static [CustomPropSpec], }
+    /// Required properties are validated on the element. Reactive consumers still check the runtime kind.
+    [Clone, Copy] pub struct CustomPropSpec { pub name: &'static str, pub kind: ValueKind, pub required: bool, }
+    /// Coalesced changes since the last delta drain, in node ID order.
+    [Default, PartialEq, Eq] pub struct MountDelta {
+        pub spawned: Vec<NodeId>, pub props_changed: Vec<NodeId>, pub removed: Vec<NodeId>,
+        /// Reused nodes whose controller-owned interaction should be cancelled.
+        pub sessions_reset: Vec<NodeId>,
+    }
+    /// A Rust child attached directly to a blueprint container without a host slot.
+    [Clone, Copy, PartialEq, Eq] pub struct MountOwnership { pub parent: NodeId, pub child: NodeId }
+    [] struct Desired {
+        node: MountedNode, actions: EventActions,
+        confirmation: Option<bool>, seeds: Vec<Option<UiValue>>, children: Vec<Self>, positional: bool,
+    }
+    [] struct MountedNode {
+        identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>,
+        state: PseudoState, forced: Option<PseudoState>, active: Vec<Property>, effects: Option<Box<Effects>>,
+        max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
+    }
+}
+#[derive(Debug, PartialEq)]
+struct Property(SmolStr, PropertyValue, PseudoState, Option<Span>);
+type EventActions = SmallVec<[(SmolStr, ActionId); 2]>;
+type WriteBindings = SmallVec<[(SmolStr, WriteBinding); 1]>;
+
+data_records! {
+    [Default] struct Definitions { externs: Vec<PathId>, state: FxHashSet<PathId>, computed: FxHashSet<PathId> }
+}
+
+/// Publishes the host's viewport and breakpoint. Reduced motion is mirrored from the tree.
+pub fn set_environment(store: &mut DataStore, view: ViewportMetrics, breakpoint: &str) {
+    let number = |value: f32| F64(value.into());
+    for (name, value) in [
+        ("$env.vw", number(view.size.0)),
+        ("$env.vh", number(view.size.1)),
+        ("$env.safe-top", number(view.safe_area.top)),
+        ("$env.safe-right", number(view.safe_area.right)),
+        ("$env.safe-bottom", number(view.safe_area.bottom)),
+        ("$env.safe-left", number(view.safe_area.left)),
+        ("$env.bp", Str(breakpoint.into())),
+    ] {
+        let path = store.path_with_origin(name, PathOrigin::Token);
+        store.set(path, value);
+    }
+}
+
+accessors! {
+    pub(crate) fn is_flow(tag: &str) -> bool = matches!(tag, "if" | "for" | "slot" | "use");
+}

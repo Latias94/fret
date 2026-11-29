@@ -1,0 +1,148 @@
+use crate::{
+    NodeId, PointerEvents, UiTree,
+    behaviors::LayerKind,
+    layout::Display,
+    semantics::SemanticsFlags,
+    tree::{Affine2, accessors, records},
+};
+
+records! {
+    #[derive(Clone, PartialEq, Copy)]
+    /// 3D picking ray in world space.
+    pub struct Ray3 { pub origin: [f32; 3], pub dir: [f32; 3] }
+
+    #[derive(Clone, PartialEq, Copy)]
+    /// Finite 3D world-space UI quad used for diegetic raycast hit-testing.
+    pub struct WorldUiQuad {
+        pub origin: [f32; 3], pub right: [f32; 3], pub down: [f32; 3],
+        pub width_px: f32, pub height_px: f32, pub pixels_per_unit: f32,
+    }
+    #[derive(Clone, PartialEq, Copy)]
+    pub struct WorldUiHit {
+        pub x: f32, pub y: f32,
+        /// Ray parameter `t`. With a unit ray direction this is a world-space distance.
+        pub distance: f32,
+        pub front_facing: bool,
+    }
+}
+
+/// Projects a ray onto the centered UI plane using the quad's right/down basis.
+pub fn ray_plane_to_ui_point(ray: Ray3, quad: WorldUiQuad) -> Option<WorldUiHit> {
+    let WorldUiQuad {
+        origin,
+        right,
+        down,
+        width_px,
+        height_px,
+        pixels_per_unit,
+    } = quad;
+    if ![width_px, height_px, pixels_per_unit]
+        .into_iter()
+        .all(|x| x.is_finite() && x > 0.0)
+    {
+        return None;
+    }
+    let normal = cross(right, down);
+    let normal_sq = dot(normal, normal);
+    let denom = dot(ray.dir, normal);
+    let epsilon = 1e-6 * normal_sq.sqrt() * dot(ray.dir, ray.dir).sqrt();
+    if !denom.is_finite() || denom.abs() <= epsilon {
+        return None;
+    }
+    let offset = std::array::from_fn(|i| ray.origin[i] - origin[i]);
+    let distance = -dot(offset, normal) / denom;
+    if !distance.is_finite() || distance < 0.0 {
+        return None;
+    }
+    let local = std::array::from_fn(|i| offset[i] + ray.dir[i] * distance);
+    let project = |axis, extent| dot(axis, normal) * (pixels_per_unit / normal_sq) + extent * 0.5;
+    let x = project(cross(local, down), width_px);
+    let y = project(cross(right, local), height_px);
+    ((0.0..=width_px).contains(&x) && (0.0..=height_px).contains(&y)).then_some(WorldUiHit {
+        x,
+        y,
+        distance,
+        front_facing: denom > 0.0,
+    })
+}
+
+accessors! {
+    fn dot(a: [f32; 3], b: [f32; 3]) -> f32 = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] = std::array::from_fn(|i| {
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        a[j] * b[k] - a[k] * b[j]
+    });
+}
+
+impl UiTree {
+    accessors! {
+        /// Hit-tests the tree and its layers in reverse paint order.
+        pub fn hit_test(&self, root: NodeId, x: f32, y: f32) -> Option<NodeId> = self.layer_hit::<false>(root, [x, y]).0;
+        /// Picks the frontmost visible node, including visual-only nodes.
+        pub fn inspect_hit_test(&self, root: NodeId, point: [f32; 2]) -> Option<NodeId> = self.layer_hit::<true>(root, point).0;
+    }
+    pub(super) fn layer_hit<const INSPECT: bool>(
+        &self,
+        root: NodeId,
+        point: [f32; 2],
+    ) -> (Option<NodeId>, bool) {
+        let hit = |id| self.hit_branch::<INSPECT>(id, point, self.node_inverse(id)?);
+        for layer in self.layers().paint_order().rev() {
+            if INSPECT
+                && self
+                    .semantic_flags(layer.root)
+                    .intersects(SemanticsFlags::DEBUG_OVERLAY | SemanticsFlags::HIDDEN)
+            {
+                continue;
+            }
+            let target = hit(layer.root);
+            let blocked = !INSPECT && layer.kind != LayerKind::Persistent;
+            if target.is_some() || blocked {
+                return (target, target.is_none());
+            }
+        }
+        (hit(root), false)
+    }
+    fn hit_branch<const INSPECT: bool>(
+        &self,
+        root: NodeId,
+        point: [f32; 2],
+        inverse: Affine2,
+    ) -> Option<NodeId> {
+        let style = self.styles.get(root)?;
+        if style.display == Display::None
+            || if INSPECT {
+                self.authored_semantics(root).is_some_and(|node| {
+                    node.flags
+                        .intersects(SemanticsFlags::DEBUG_OVERLAY | SemanticsFlags::HIDDEN)
+                })
+            } else {
+                style.pointer_events == PointerEvents::None
+            }
+        {
+            return None;
+        }
+        let bounds = self.bounds[root];
+        let drawable = bounds.width > 0.0 && bounds.height > 0.0;
+        let [x, y] = inverse.point(point);
+        let inside = drawable && bounds.contains(x, y);
+        if style.clips_children() && !inside {
+            return None;
+        }
+        let scroll = self.scroll_offset(root);
+        let child_inverse = Affine2::translation(scroll).compose(inverse);
+        let mut best = None;
+        for child in self.inline_children(root).rev() {
+            let z = self.styles[child].z_index;
+            if best.is_none_or(|(top, _)| z > top)
+                && let Some(inv) = self.world_inverse(child, child_inverse)
+                && let Some(hit) = self.hit_branch::<INSPECT>(child, point, inv)
+            {
+                best = Some((z, hit));
+            }
+        }
+        best.map(|(_, hit)| hit).or_else(|| {
+            (inside && (INSPECT || style.pointer_events == PointerEvents::Auto)).then_some(root)
+        })
+    }
+}

@@ -1,0 +1,524 @@
+//! Host-agnostic input events, change provenance, `UiAction` queue, and 3D raycast projection.
+
+mod drag;
+mod hit;
+mod keyboard;
+mod pointer;
+
+pub use drag::DragSession;
+pub use hit::{Ray3, WorldUiHit, WorldUiQuad, ray_plane_to_ui_point};
+pub use keyboard::Keymap;
+
+use std::{iter::successors, ops::Range, sync::Arc};
+
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+use slotmap::SparseSecondaryMap;
+use smallvec::SmallVec;
+use smol_str::SmolStr;
+
+use crate::{
+    NodeId, NodeKind, PathId, PseudoState, UiTree, UiValue,
+    behaviors::{FocusCause, Interaction},
+    tree::{accessors, records},
+    value::update,
+};
+
+records! {
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
+    /// Interned action identifier emitted by interactive UI nodes.
+    pub struct ActionId(pub u32);
+
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
+    /// Gamepad/keyboard directional navigation inputs.
+    pub enum NavDirection { Up, Down, Left, Right, }
+
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
+    /// Causality source tagging UI actions and mutations (supports Undo/telemetry/modality).
+    pub enum ChangeSource { Mouse, Touch, Pen, Ray3D, Gamepad, Keyboard, #[default] Programmatic, Agent, }
+
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
+    /// Edit lifecycle enabling Undo/Redo coalescing across continuous drags (`ADR-0002`).
+    pub enum EditPhase { Begin, Live, #[default] Commit, Cancel, }
+
+    #[derive(Clone, PartialEq, Copy, Eq, Default)]
+    /// When a two-way property sends its committed value to the store.
+    pub enum CommitPolicy {
+        #[default] Change, Blur, Enter,
+        /// Publishes live updates as one undoable edit until blur, Enter, or cancel.
+        Session,
+    }
+    #[derive(Clone, PartialEq, Copy, Eq)]
+    pub struct WriteBinding { pub path: PathId, pub commit: CommitPolicy, }
+    #[derive(Clone, PartialEq)]
+    pub struct ValueEdit {
+        pub value: UiValue, pub phase: EditPhase, pub trigger: CommitPolicy, pub source_kind: ChangeSource,
+    }
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
+    pub struct Modifiers { pub shift: bool, pub ctrl: bool, pub alt: bool, pub meta: bool, }
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
+    pub enum KeyCode {
+        Character(SmolStr), Arrow(NavDirection), Tab, Enter, Escape, Space, Backspace, Delete,
+        Home, End, PageUp, PageDown, Function(u8), Modifier,
+    }
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
+    pub struct KeyStroke { pub key: KeyCode, pub modifiers: Modifiers }
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
+    pub struct ContextTag(pub SmolStr);
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Eq)]
+    pub struct KeyBinding {
+        pub chord: SmallVec<[KeyStroke; 2]>, pub context: Option<ContextTag>, pub action: ActionId,
+        pub layer: i32, pub allow_in_text_input: bool, pub repeat: bool,
+    }
+
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
+    pub struct DragKindId(pub u32);
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Eq)]
+    pub struct DragPayload { pub kind: DragKindId, pub handle: u64, pub text: Option<SmolStr>, }
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
+    pub enum DropZone { Inside, Before, After, }
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct DropTarget {
+        pub accepts: SmallVec<[DragKindId; 2]>,
+        /// Divide the local height into Before, Inside, and After thirds.
+        pub vertical_zones: bool,
+    }
+
+    #[derive(Clone, PartialEq, Serialize, Deserialize)]
+    /// Action emitted by UI interaction for the host engine to consume at a deterministic frame point.
+    pub enum UiAction {
+        Trigger { source: NodeId, action: ActionId, source_kind: ChangeSource },
+        SetPath { source: NodeId, path: PathId, value: UiValue, phase: EditPhase, source_kind: ChangeSource },
+        /// A foreign source has no local node ID. Its identity travels in the payload.
+        DragDrop { source: Option<NodeId>, target: NodeId, payload: DragPayload, zone: DropZone, source_kind: ChangeSource },
+    }
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
+    pub enum PointerId { Mouse, Touch(u64), Pen(u64), Ray(u32), }
+    #[derive(Clone, PartialEq, Copy, Eq, Hash)]
+    pub enum PointerButton { Primary, Secondary, Middle, Other(u16), }
+    #[derive(Clone, PartialEq, Copy, Eq, Default)]
+    pub enum CursorIcon { #[default] Default, Pointer, Text, Crosshair, Grab, Grabbing,
+        EwResize, NsResize, NeswResize, NwseResize, ColResize, RowResize, Move,
+        NotAllowed, Wait, Progress, Help, Copy, ZoomIn, ZoomOut, }
+    #[derive(Clone, PartialEq, Copy, Default)]
+    pub struct InputResponse {
+        pub consumed: bool,
+        /// A focused editor received the key and can accept its native text as a follow-up event.
+        pub accepts_text: bool,
+        pub target: Option<NodeId>, pub viewport_hit: Option<(NodeId, [f32; 2])>,
+        pub cursor: CursorIcon, pub pointer_lock: Option<bool>,
+    }
+    #[derive(Clone, PartialEq, Copy, Eq)]
+    pub struct PointerCapture {
+        pub id: PointerId, pub button: PointerButton, pub target: NodeId,
+        pub pointer_lock: bool, pub cancel_on_escape: bool,
+    }
+    #[derive(Clone, PartialEq, Copy, Eq)]
+    pub enum CueTrigger { Hover, Focus, Click, Disabled, }
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    pub struct CueId(pub SmolStr);
+    #[derive(Clone, PartialEq, Copy, Eq, Default)]
+    pub enum HapticKind { #[default] None, Light, Medium, Heavy, }
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct CueSpec { pub cue: CueId, pub haptic: HapticKind }
+
+    #[derive(Clone, PartialEq)]
+    pub struct UiCue {
+        pub source: NodeId, pub trigger: CueTrigger, pub cue: CueId, pub haptic: HapticKind,
+        pub source_kind: ChangeSource, pub seat: u32, pub screen_pos: [f32; 2],
+    }
+
+    #[derive(Clone, Default)]
+    /// Interns action names into stable identifiers.
+    pub struct ActionInterner { ids: FxHashMap<SmolStr, ActionId>, names: Vec<SmolStr> }
+}
+
+impl ActionInterner {
+    pub fn intern(&mut self, name: &str) -> ActionId {
+        self.ids.get(name).copied().unwrap_or_else(|| {
+            let id = ActionId(self.names.len() as u32);
+            let name = SmolStr::new(name);
+            self.ids.insert(name.clone(), id);
+            self.names.push(name);
+            id
+        })
+    }
+    accessors! {
+        pub fn resolve(&self, id: ActionId) -> Option<&str> = self.names.get(id.0 as usize).map(SmolStr::as_str);
+        pub fn checkpoint(&self) -> usize = self.names.len();
+        pub fn rollback(&mut self, checkpoint: usize) -> () = {
+            for name in self.names.drain(checkpoint.min(self.names.len())..) { self.ids.remove(&name); }
+        };
+    }
+}
+
+impl PointerId {
+    accessors! {
+        fn device(self) -> ActiveInputDevice = match self {
+            Self::Mouse => ActiveInputDevice::Mouse,
+            Self::Touch(_) | Self::Pen(_) => ActiveInputDevice::Touch,
+            Self::Ray(_) => ActiveInputDevice::Ray3D,
+        };
+        pub fn source(self) -> ChangeSource = match self {
+            Self::Pen(_) => ChangeSource::Pen,
+            _ => self.device().source(),
+        };
+    }
+}
+
+impl Modifiers {
+    accessors! { pub fn shortcut(self) -> bool = self.ctrl || self.alt || self.meta; }
+}
+
+impl WriteBinding {
+    accessors! {
+        pub(crate) fn action(self, source: NodeId, value: UiValue, phase: EditPhase, source_kind: ChangeSource) -> UiAction =
+            UiAction::SetPath { source, path: self.path, value, phase, source_kind };
+    }
+}
+
+macro_rules! devices {
+    ($($(#[$attr:meta])* $variant:ident: $name:literal,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+        pub enum ActiveInputDevice { $($(#[$attr])* $variant,)* }
+
+        impl ActiveInputDevice {
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $name,)* }
+            }
+            pub fn source(self) -> ChangeSource {
+                match self { $(Self::$variant => ChangeSource::$variant,)* }
+            }
+            pub(crate) fn focus_visible(self) -> bool {
+                matches!(self, Self::Keyboard | Self::Gamepad)
+            }
+        }
+    };
+}
+
+devices! {
+    #[default] Mouse: "mouse",
+    Touch: "touch",
+    Keyboard: "keyboard",
+    Gamepad: "gamepad",
+    Ray3D: "ray3d",
+}
+
+macro_rules! input_events {
+    (pointer { $($event:ident => $phase:ident($arg:ident: $ty:ty) = $bubble:literal,)* }
+     other { $($other:tt)* }) => {
+        /// Surface-local input. Hosts map platform events before dispatch.
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum InputEvent {
+            $($event { id: PointerId, x: f32, y: f32, $arg: $ty },)*
+            $($other)*
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        pub enum PointerPhase { $($phase($ty),)* }
+        impl PointerPhase {
+            fn event(self) -> &'static str { match self { $(Self::$phase(_) => $bubble,)* } }
+            pub fn at(self, id: PointerId, [x, y]: [f32; 2]) -> InputEvent {
+                match self { $(Self::$phase($arg) => InputEvent::$event { id, x, y, $arg },)* }
+            }
+        }
+        impl InputEvent {
+            fn pointer(&self) -> Option<PointerInput> {
+                match *self {
+                    $(Self::$event { id, x, y, $arg } => Some(PointerInput { id, point: [x, y], phase: PointerPhase::$phase($arg) }),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+input_events! {
+    pointer {
+        PointerMove => Move(delta: [f32; 2]) = "pointer-move",
+        PointerDown => Down(button: PointerButton) = "pointer-down",
+        PointerUp => Up(button: PointerButton) = "pointer-up",
+        Wheel => Wheel(delta: [f32; 2]) = "wheel",
+    }
+    other {
+        PointerLeave { id: PointerId },
+        PointerCancel { id: PointerId },
+        WindowFocus(bool),
+        KeyDown { stroke: KeyStroke, repeat: bool },
+        KeyUp { stroke: KeyStroke },
+        /// The optional selection is relative to `text`, in UTF-16 code units.
+        ImePreedit { text: SmolStr, selection_utf16: Option<Range<usize>> },
+        TextCommit(SmolStr),
+        Navigate { direction: NavDirection, device: ActiveInputDevice },
+        Confirm { device: ActiveInputDevice },
+        Cancel { device: ActiveInputDevice },
+    }
+}
+
+type InputPath = SmallVec<[NodeId; 16]>;
+type DropHit = (NodeId, DropZone);
+pub type DropAllowed<'a> =
+    dyn Fn(&UiTree, Option<NodeId>, NodeId, &DragPayload, DropZone) -> bool + 'a;
+
+records! {
+    #[derive(Default)]
+    struct NodeInput {
+        context: Option<ContextTag>, cues: SmallVec<[(CueTrigger, CueSpec); 2]>, cursor: Option<CursorIcon>,
+        actions: SmallVec<[(SmolStr, ActionId); 2]>, bindings: SmallVec<[(SmolStr, WriteBinding); 1]>,
+        owns_activation: bool, action_string_limit: Option<usize>,
+    }
+    #[derive(Clone, Copy)]
+    struct Capture { spec: PointerCapture, press: Option<[f32; 2]> }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ButtonState { Held, Suppressed, AwaitRelease, }
+    #[derive(Clone, Copy)]
+    struct PointerInput { id: PointerId, point: [f32; 2], phase: PointerPhase }
+    #[derive(Default)]
+    pub(crate) struct InputState {
+        captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(PointerId, NodeId); 4]>,
+        buttons: SmallVec<[((PointerId, PointerButton), ButtonState); 4]>, ancestor_path: InputPath,
+        nodes: SparseSecondaryMap<NodeId, NodeInput>,
+        drag_sources: FxHashMap<NodeId, DragPayload>, drag_lifetimes: FxHashMap<NodeId, Arc<()>>,
+        drop_targets: FxHashMap<NodeId, DropTarget>,
+        drag: Option<DragSession>,
+        drag_preview: Option<NodeId>, drag_over: Option<DropHit>,
+        cues: Vec<UiCue>, actions: Vec<UiAction>, keymap: Keymap,
+        device: ActiveInputDevice, pub(crate) activity: u64, pub(crate) root: Option<NodeId>, seat: u32, mouse_drift: [f32; 2],
+        activation: Option<NodeId>, navigation: Option<NavDirection>, pointer_lock: Option<bool>,
+    }
+}
+
+impl InputResponse {
+    accessors! {
+        fn routed(target: Option<NodeId>, blocked: bool) -> Self =
+            Self { target, consumed: blocked || target.is_some(), ..Self::default() };
+    }
+}
+
+fn take_by<A: smallvec::Array>(
+    values: &mut SmallVec<A>,
+    test: impl FnMut(&A::Item) -> bool,
+) -> Option<A::Item> {
+    let index = values.iter().position(test)?;
+    Some(values.swap_remove(index))
+}
+
+impl UiTree {
+    fn input_node(&mut self, id: NodeId, create: bool) -> Option<&mut NodeInput> {
+        if create {
+            self.kind(id)?;
+            Some(self.input.nodes.entry(id)?.or_default())
+        } else {
+            self.input.nodes.get_mut(id)
+        }
+    }
+    accessors! {
+        /// Tags subsequent cues with the caller's active controller or player.
+        pub fn set_input_seat(&mut self, seat: u32) -> () = self.input.seat = seat;
+        pub fn set_cue(&mut self, id: NodeId, trigger: CueTrigger, cue: Option<CueSpec>) -> () = {
+            if let Some(node) = self.input_node(id, cue.is_some()) {
+                node.cues.retain(|(kind, _)| *kind != trigger);
+                node.cues.extend(cue.map(|cue| (trigger, cue)));
+            }
+        };
+        /// Queues the node's configured cue for an interaction handled by a controller.
+        pub fn emit_cue(&mut self, source: NodeId, trigger: CueTrigger, source_kind: ChangeSource, screen_pos: [f32; 2]) -> bool = {
+            let cue = self.input.nodes.get(source).and_then(|node| node.cues.iter().find(|(kind, _)| *kind == trigger));
+            let Some((_, cue)) = cue else { return false };
+            self.input.cues.push(UiCue { source, trigger, cue: cue.cue.clone(), haptic: cue.haptic, source_kind, seat: self.input.seat, screen_pos });
+            true
+        };
+        pub fn drain_cues(&mut self) -> Vec<UiCue> = std::mem::take(&mut self.input.cues);
+        pub fn emit_action(&mut self, action: UiAction) -> () = {
+            // Check on admission so a queued write stays bounded after its source is removed.
+            if let UiAction::SetPath { source, value: UiValue::Str(text), .. } = &action
+                && self.input.nodes.get(*source).and_then(|node| node.action_string_limit)
+                    .is_some_and(|max| text.len() > max) {
+                return;
+            }
+            self.input.actions.push(action);
+        };
+        pub fn drain_actions(&mut self) -> std::vec::Drain<'_, UiAction> = self.input.actions.drain(..);
+        pub fn pending_actions(&self) -> &[UiAction] = &self.input.actions;
+        /// The enabled node activated by the most recent input dispatch.
+        pub fn input_activation(&self) -> Option<NodeId> = self.input.activation;
+        /// The navigation direction remaining after keymap and IME interception.
+        pub fn input_navigation(&self) -> Option<NavDirection> = self.input.navigation;
+        pub fn take_pointer_lock_request(&mut self) -> Option<bool> = self.input.pointer_lock.take();
+        pub fn set_write_bindings(&mut self, id: NodeId, bindings: &[(SmolStr, WriteBinding)]) -> () =
+            self.set_node_list(id, bindings, |node| &mut node.bindings);
+        /// Sets the byte limit for strings in SetPath actions emitted by this node.
+        pub fn set_action_string_limit(&mut self, id: NodeId, limit: Option<usize>) -> () = {
+            if let Some(node) = self.input_node(id, limit.is_some()) { node.action_string_limit = limit; }
+        };
+        pub fn set_click_action(&mut self, id: NodeId, action: ActionId) -> () = {
+            if let Some(node) = self.input_node(id, true) {
+                node.actions.retain(|(name, _)| name != "click");
+                node.actions.push(("click".into(), action));
+                self.mark_semantics(id);
+            }
+        };
+        fn cancel_bound_edits(&mut self, source: NodeId, source_kind: ChangeSource) -> () = {
+            if let Some(node) = self.input.nodes.get(source) {
+                self.input.actions.extend(node.bindings.iter().map(|(_, binding)| {
+                    binding.action(source, UiValue::Null, EditPhase::Cancel, source_kind)
+                }));
+            }
+        };
+    }
+    pub fn set_event_actions(&mut self, id: NodeId, actions: &[(SmolStr, ActionId)]) {
+        let clicked = self.event_action(id, "click");
+        self.set_node_list(id, actions, |node| &mut node.actions);
+        if self.event_action(id, "click") != clicked {
+            self.mark_semantics(id);
+        }
+    }
+    fn set_node_list<A: smallvec::Array>(
+        &mut self,
+        id: NodeId,
+        items: &[A::Item],
+        column: fn(&mut NodeInput) -> &mut SmallVec<A>,
+    ) where
+        A::Item: Clone,
+    {
+        if let Some(node) = self.input_node(id, !items.is_empty()) {
+            let list = column(node);
+            list.clear();
+            list.extend(items.iter().cloned());
+        }
+    }
+    accessors! {
+        pub(crate) fn event_action(&self, id: NodeId, event: &str) -> Option<ActionId> =
+            Some(self.input.nodes.get(id)?.actions.iter().find(|(name, _)| name == event)?.1);
+        pub(crate) fn write_binding(&self, id: NodeId, property: &str) -> Option<WriteBinding> =
+            Some(self.input.nodes.get(id)?.bindings.iter().find(|(name, _)| name == property)?.1);
+        pub fn trigger(&mut self, source: NodeId, event: &str, source_kind: ChangeSource) -> bool =
+            self.event_action(source, event).is_some_and(|action| {
+                self.trigger_id(source, action, source_kind);
+                true
+            });
+        fn trigger_id(&mut self, source: NodeId, action: ActionId, source_kind: ChangeSource) -> () =
+            self.emit_action(UiAction::Trigger { source, action, source_kind });
+    }
+    /// Emits a two-way update when the authoring policy accepts the edit.
+    pub fn edit_bound_value(&mut self, source: NodeId, property: &str, edit: ValueEdit) -> bool {
+        let Some(binding) = self.write_binding(source, property) else {
+            return false;
+        };
+        if edit.phase != EditPhase::Cancel && binding.commit != edit.trigger {
+            return false;
+        }
+        self.emit_action(binding.action(source, edit.value, edit.phase, edit.source_kind));
+        true
+    }
+    accessors! {
+        pub fn active_input_device(&self) -> ActiveInputDevice = self.input.device;
+        pub fn input_activity(&self) -> u64 = self.input.activity;
+        pub(crate) fn clear_pointer_hovers(&mut self) -> () = self.clear_hovers(None);
+        /// Gives a control first claim on activation and pointer gestures over its ancestors.
+        pub fn set_control_activation(&mut self, id: NodeId, enabled: bool) -> () = {
+            if let Some(node) = self.input_node(id, enabled) { node.owns_activation = enabled; }
+        };
+        fn owns_activation(&self, id: NodeId) -> bool = self.is_text_input(id)
+            || self.input.nodes.get(id).is_some_and(|node| node.owns_activation);
+        pub(crate) fn remove_input_node(&mut self, id: NodeId) -> () = {
+            if self.input.root == Some(id) { self.input.root = None; }
+            self.input.nodes.remove(id);
+            self.input.drag_sources.remove(&id);
+            self.input.drag_lifetimes.remove(&id);
+            self.input.drop_targets.remove(&id);
+        };
+    }
+    fn switch_device(&mut self, device: ActiveInputDevice) {
+        self.input.activity = crate::tree::next_identity();
+        self.input.mouse_drift = [0.0; 2];
+        if !update(&mut self.input.device, device) {
+            return;
+        }
+        if device.focus_visible() {
+            self.clear_pointer_hovers();
+        }
+        if let Some(focused) = self.focused() {
+            self.set_pseudo_state(focused, PseudoState::FOCUS_VISIBLE, device.focus_visible());
+        }
+    }
+
+    accessors! {
+        fn routed_ancestors(&self, root: NodeId, target: NodeId) -> impl Iterator<Item = NodeId> + '_ =
+            successors(Some(target), move |&id| if id == root { None } else { self.route_parent(id) });
+        fn route(&self, root: NodeId, target: NodeId, path: &mut InputPath) -> () =
+            path.extend(self.routed_ancestors(root, target));
+        fn bubble(&mut self, path: &[NodeId], event: &str, source: ChangeSource) -> bool =
+            path.iter().any(|&id| self.trigger(id, event, source));
+        fn disabled_in(&self, path: &[NodeId]) -> Option<NodeId> =
+            path.iter().copied().find(|&id| self.pseudo_state(id).contains(PseudoState::DISABLED));
+        fn interactive_viewport(&self, id: NodeId) -> bool =
+            matches!(self.kind(id), Some(NodeKind::Viewport { interactive: true, .. }));
+        fn blur_text_pointer(&mut self, root: NodeId) -> () = {
+            if self.focused().is_some_and(|id| self.is_text_editing(id)
+                && self.can_interact_in(root, id, Interaction::Pointer)) {
+                self.focus_with_cause(None, FocusCause::Pointer);
+            }
+        };
+    }
+    fn activate(&mut self, path: &[NodeId], source: ChangeSource, point: [f32; 2]) -> bool {
+        let owner = path
+            .iter()
+            .copied()
+            .find(|&id| self.owns_activation(id) || self.event_action(id, "click").is_some());
+        self.input.activation = owner.or(path.first().copied());
+        let editing = self.input.activation.is_some_and(|id| {
+            self.focused() == Some(id) && self.focus_text(self.interaction_root(id), id)
+        });
+        let cue = path
+            .iter()
+            .any(|&id| self.emit_cue(id, CueTrigger::Click, source, point));
+        owner.is_some_and(|id| self.trigger(id, "click", source) || self.owns_activation(id))
+            || cue
+            || editing
+    }
+    fn dismiss_layer(&mut self, source: ChangeSource) -> bool {
+        let Some(layer) = self.layers().top_overlay().filter(|l| l.light_dismiss) else {
+            return false;
+        };
+        self.trigger(layer.root, "dismiss", source);
+        self.close_layer(layer.root)
+    }
+    accessors! {
+        pub fn dispatch_input(&mut self, root: NodeId, event: InputEvent) -> InputResponse =
+            self.dispatch_input_with_drop(root, event, &|_, _, _, _, _| true);
+    }
+    /// Rechecks the host's drop policy before highlighting a target and before emitting a drop.
+    pub fn dispatch_input_with_drop(
+        &mut self,
+        root: NodeId,
+        event: InputEvent,
+        drop_allowed: &DropAllowed<'_>,
+    ) -> InputResponse {
+        self.track_observation(|stats| stats.input_events += 1);
+        self.input.root = self.kind(root).is_some().then_some(root);
+        self.input.activation = None;
+        self.input.navigation = None;
+        self.refresh_affines();
+        let mut path = std::mem::take(&mut self.input.ancestor_path);
+        path.clear();
+        let mut response = if let Some(pointer) = event.pointer() {
+            self.pointer(root, pointer, &mut path, drop_allowed)
+        } else if let InputEvent::PointerCancel { id } = event {
+            let response = self.cancel_pointer(id, false);
+            self.release_buttons(Some(id));
+            response
+        } else if let InputEvent::PointerLeave { id } = event {
+            self.update_hover(id, None, [0.0; 2]);
+            if self.pointer_drag(id).is_some() {
+                self.set_drag_over(None);
+            }
+            InputResponse::default()
+        } else {
+            self.dispatch_keys(root, event, &mut path)
+        };
+        self.input.ancestor_path = path;
+        response.pointer_lock = self.take_pointer_lock_request();
+        response
+    }
+}

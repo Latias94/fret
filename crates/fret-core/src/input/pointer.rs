@@ -1,0 +1,422 @@
+use std::sync::Arc;
+
+use super::{
+    ButtonState, Capture, CueTrigger, CursorIcon, DropAllowed, InputPath, InputResponse,
+    PointerButton, PointerCapture, PointerId, PointerInput, PointerPhase, take_by,
+};
+use crate::{
+    NodeId, PseudoState, UiTree,
+    behaviors::{FocusCause, Interaction, accepts_focus},
+    layout::Overflow,
+    tree::accessors,
+};
+
+impl UiTree {
+    accessors! {
+        pub fn set_cursor(&mut self, id: NodeId, cursor: CursorIcon) -> () = {
+            if let Some(node) = self.input_node(id, true) {
+                node.cursor = Some(cursor);
+            }
+        };
+        fn capture(&self, id: PointerId) -> Option<Capture> = self.input.captures.iter().find(|c| c.spec.id == id).copied();
+        pub fn pointer_capture(&self, id: PointerId) -> Option<PointerCapture> = Some(self.capture(id)?.spec);
+    }
+
+    /// Claims the pointer for a gesture without inheriting an implicit click or drag.
+    pub fn capture_pointer(&mut self, spec: PointerCapture) -> bool {
+        if self.pointer_drag(spec.id).is_some()
+            || self.capture(spec.id).is_some_and(|capture| {
+                capture.press.is_none() && capture.spec.target != spec.target
+            })
+            || !self.can_interact_in(
+                self.interaction_root(spec.target),
+                spec.target,
+                Interaction::Pointer,
+            )
+        {
+            return false;
+        }
+        self.input
+            .buttons
+            .retain_mut(|(key, state)| match (key.0 == spec.id, *state) {
+                (true, ButtonState::AwaitRelease) => false,
+                (true, _) => {
+                    *state = ButtonState::Held;
+                    true
+                }
+                _ => true,
+            });
+        self.set_capture(spec.id, Some(spec), None);
+        true
+    }
+    pub(super) fn set_capture(
+        &mut self,
+        id: PointerId,
+        spec: Option<PointerCapture>,
+        press: Option<[f32; 2]>,
+    ) -> Option<Capture> {
+        let captures = &mut self.input.captures;
+        let old = take_by(captures, |c| c.spec.id == id);
+        captures.extend(spec.map(|spec| Capture { spec, press }));
+        if spec.is_some_and(|c| c.pointer_lock) {
+            self.input.pointer_lock = Some(true);
+        } else if old.is_some_and(|c| c.spec.pointer_lock)
+            && !captures.iter().any(|c| c.spec.pointer_lock)
+        {
+            self.input.pointer_lock = Some(false);
+        }
+        if let Some(Capture {
+            spec,
+            press: Some(_),
+        }) = old
+            && !captures
+                .iter()
+                .any(|c| c.press.is_some() && c.spec.target == spec.target)
+        {
+            self.set_pseudo_state(spec.target, PseudoState::ACTIVE, false);
+        }
+        old
+    }
+    pub(super) fn suppress(&mut self, id: PointerId, button: PointerButton) {
+        let key = (id, button);
+        let old = take_by(&mut self.input.buttons, |p| p.0 == key);
+        self.input.buttons.push((
+            key,
+            match old {
+                Some((_, ButtonState::Held | ButtonState::Suppressed)) => ButtonState::Suppressed,
+                _ => ButtonState::AwaitRelease,
+            },
+        ));
+    }
+    pub(super) fn cancel_pointer(&mut self, id: PointerId, escape: bool) -> InputResponse {
+        self.update_hover(id, None, [0.0; 2]);
+        let drag = self.pointer_drag(id).is_some() && self.end_drag(true).is_some();
+        let target = self.set_capture(id, None, None).map(|c| {
+            self.suppress(id, c.spec.button);
+            if !escape || c.spec.cancel_on_escape {
+                self.cancel_bound_edits(c.spec.target, id.source());
+            }
+            c.spec.target
+        });
+        InputResponse::routed(target, drag)
+    }
+    fn cancel_captures(&mut self, matches: impl Fn(&Self, NodeId) -> bool, escape: bool) -> bool {
+        let mut released = false;
+        while let Some(c) = self
+            .input
+            .captures
+            .iter()
+            .find(|c| matches(self, c.spec.target))
+            .copied()
+        {
+            self.cancel_pointer(c.spec.id, escape);
+            if c.press.is_none() && matches!(c.spec.id, PointerId::Touch(_)) {
+                self.release_buttons(Some(c.spec.id));
+            }
+            released = true;
+        }
+        released
+    }
+    pub(super) fn clear_pointers(&mut self, escape: bool) -> bool {
+        let released = self.cancel_captures(|_, _| true, escape);
+        if !escape {
+            self.clear_pointer_hovers();
+            self.release_buttons(None);
+        }
+        released
+    }
+    pub(super) fn release_buttons(&mut self, pointer: Option<PointerId>) {
+        self.input
+            .buttons
+            .retain_mut(|&mut ((id, _), ref mut state)| {
+                if pointer.is_some_and(|pointer| pointer != id) {
+                    return true;
+                }
+                let suppressed = *state != ButtonState::Held;
+                *state = ButtonState::AwaitRelease;
+                suppressed && !matches!(id, PointerId::Touch(_))
+            });
+    }
+    pub(crate) fn remove_subtree_input(&mut self, root: NodeId) {
+        if self.input.drag_preview == Some(root) {
+            self.input.drag_preview = None;
+        }
+        self.cancel_target_input(root, true);
+    }
+    accessors! {
+        /// Closes attached layers and retires input for a suspended subtree.
+        pub fn suspend_input(&mut self, root: NodeId) -> () = {
+            self.close_layers_in(root);
+            self.recover_focus(root);
+            self.remove_subtree_input(root);
+        };
+        pub(crate) fn cancel_occluded_input(&mut self) -> () = {
+            let blocked = |tree: &Self, id| !tree.can_interact_in(tree.interaction_root(id), id, Interaction::Pointer);
+            if self.drag_session().and_then(|drag| self.local_drag_source(drag)).is_some_and(|id| blocked(self, id)) { self.end_drag(true); }
+            if self.drag_over().is_some_and(|(id, _)| blocked(self, id)) { self.set_drag_over(None); }
+            self.cancel_captures(blocked, false);
+        };
+    }
+    pub(crate) fn cancel_target_input(&mut self, root: NodeId, subtree: bool) {
+        let matches = |tree: &Self, id| id == root || subtree && tree.is_within(id, root);
+        if subtree {
+            let mut lifetimes = std::mem::take(&mut self.input.drag_lifetimes);
+            lifetimes.retain(|&id, lifetime| !matches(self, id) && Arc::weak_count(lifetime) > 0);
+            self.input.drag_lifetimes = lifetimes;
+        } else {
+            self.input.drag_lifetimes.remove(&root);
+        }
+        let source = self
+            .drag_session()
+            .and_then(|drag| self.local_drag_source(drag));
+        let over = self.drag_over().is_some_and(|(id, _)| matches(self, id));
+        if source.is_some_and(|id| matches(self, id)) {
+            self.end_drag(true);
+        } else if over {
+            self.set_drag_over(None);
+        }
+        self.cancel_captures(matches, false);
+        self.clear_hovers(Some(root));
+    }
+    pub(crate) fn clear_hovers(&mut self, root: Option<NodeId>) {
+        while let Some(&(id, _)) = self
+            .input
+            .hovers
+            .iter()
+            .find(|&&(_, hit)| root.is_none_or(|root| self.is_within(hit, root)))
+        {
+            self.update_hover(id, None, [0.0; 2]);
+        }
+    }
+    pub(super) fn update_hover(&mut self, id: PointerId, target: Option<NodeId>, point: [f32; 2]) {
+        let hovers = &mut self.input.hovers;
+        let old = take_by(hovers, |p| p.0 == id).map(|p| p.1);
+        hovers.extend(target.map(|target| (id, target)));
+        if old == target {
+            return;
+        }
+        for (mut node, enter) in [(old, false), (target, true)] {
+            while let Some(ancestor) = node {
+                let keep = if enter {
+                    self.pseudo_state(ancestor).contains(PseudoState::HOVERED)
+                } else {
+                    self.input
+                        .hovers
+                        .iter()
+                        .any(|&(_, hit)| self.is_within(hit, ancestor))
+                };
+                if keep {
+                    break;
+                }
+                self.set_pseudo_state(ancestor, PseudoState::HOVERED, enter);
+                if enter {
+                    self.emit_cue(ancestor, CueTrigger::Hover, id.source(), point);
+                }
+                node = self.route_parent(ancestor);
+            }
+        }
+    }
+
+    pub(super) fn pointer(
+        &mut self,
+        root: NodeId,
+        event: PointerInput,
+        path: &mut InputPath,
+        drop_allowed: &DropAllowed<'_>,
+    ) -> InputResponse {
+        use PointerPhase::*;
+        let PointerInput { id, point, phase } = event;
+        if self
+            .pointer_drag(id)
+            .is_some_and(|drag| drag.lifetime.strong_count() == 0)
+        {
+            self.end_drag(true);
+        }
+        if self.track_button(id, phase) {
+            return InputResponse::routed(None, true);
+        }
+        let stored = self.capture(id);
+        let capture = stored.map(|c| c.spec);
+        let drag = self.pointer_drag(id);
+        let held = drag
+            .map(|_| PointerButton::Primary)
+            .or(capture.map(|c| c.button));
+        let anchor = drag
+            .and_then(|drag| self.local_drag_source(drag))
+            .or(capture.map(|c| c.target));
+        let releases = matches!(phase, Up(button) if held.is_none_or(|held| held == button));
+        if anchor.is_some_and(|id| !self.can_interact_in(root, id, Interaction::Pointer)) {
+            self.cancel_pointer(id, false);
+            if let Up(button) = phase
+                && releases
+            {
+                take_by(&mut self.input.buttons, |p| p.0 == (id, button));
+            }
+            return InputResponse::routed(None, true);
+        }
+        if matches!(phase, Move(_))
+            && self.input.drag.is_none()
+            && !self.input.drag_sources.is_empty()
+            && let Some(capture) = stored
+        {
+            self.begin_drag(root, point, capture);
+        }
+        if let Some(response) = self.route_drag(root, event, drop_allowed) {
+            return response;
+        }
+        let source = id.source();
+        let (hit, shield) = if capture.is_none() || releases {
+            self.layer_hit::<false>(root, point)
+        } else {
+            (None, false)
+        };
+        let target = capture.map(|c| c.target).or(hit);
+        let mut response = InputResponse::routed(target, shield);
+        let press = releases.then(|| self.set_capture(id, None, None)).flatten();
+        if releases || matches!(phase, Move(_)) && self.input.device == id.device() {
+            let hover = if releases {
+                hit.filter(|_| !matches!(id, PointerId::Touch(_)))
+            } else {
+                target
+            };
+            self.update_hover(
+                id,
+                hover.filter(|&hit| {
+                    self.input.device == id.device()
+                        && self.can_interact_in(root, hit, Interaction::Pointer)
+                }),
+                point,
+            );
+        }
+        let Some(target) = target else {
+            if shield
+                && let Down(button) = phase
+                && self.dismiss_layer(source)
+            {
+                self.suppress(id, button);
+            }
+            if !shield && matches!(phase, Down(PointerButton::Primary)) {
+                self.blur_text_pointer(root);
+            }
+            return response;
+        };
+        self.route(root, target, path);
+        if let Some(disabled) = self.disabled_in(path) {
+            if matches!(phase, Down(PointerButton::Primary)) {
+                self.emit_cue(disabled, CueTrigger::Disabled, source, point);
+            }
+            return response;
+        }
+        let viewport = self.interactive_viewport(target);
+        if !self.can_interact_in(root, target, Interaction::Pointer) {
+            return InputResponse::routed(None, shield);
+        }
+        if viewport && let Some(inverse) = self.node_inverse(target) {
+            let [x, y] = inverse.point(point);
+            let rect = self.viewport_content_rect(target);
+            response.viewport_hit = rect
+                .contains(x, y)
+                .then_some((target, [x - rect.x, y - rect.y]));
+        }
+        use CursorIcon::{Crosshair, Default, Grabbing, Pointer, Text};
+        let clickable = || {
+            path.iter()
+                .any(|&id| self.event_action(id, "click").is_some())
+        };
+        response.cursor = path
+            .iter()
+            .find_map(|&id| self.input.nodes.get(id)?.cursor)
+            .unwrap_or_else(|| match () {
+                _ if capture.is_some_and(|c| c.pointer_lock) => Grabbing,
+                _ if self.is_text_editing(target) => Text,
+                _ if viewport => Crosshair,
+                _ if clickable() => Pointer,
+                _ => Default,
+            });
+        if let Down(button) = phase {
+            let focus = viewport.then_some(target).or_else(|| {
+                path.iter()
+                    .copied()
+                    .find(|&id| accepts_focus(&self.styles[id]))
+            });
+            if let Some(focus) = focus {
+                self.focus_with_cause(Some(focus), FocusCause::Pointer);
+            } else if button == PointerButton::Primary {
+                self.blur_text_pointer(root);
+            }
+            if button == PointerButton::Primary
+                && capture.is_none()
+                && (!viewport || self.input.drag_sources.contains_key(&target))
+            {
+                let spec = PointerCapture {
+                    id,
+                    button,
+                    target,
+                    pointer_lock: false,
+                    cancel_on_escape: false,
+                };
+                self.set_capture(id, Some(spec), Some(point));
+                self.set_pseudo_state(target, PseudoState::ACTIVE, true);
+                self.select_text_at(root, target, point, false);
+            }
+        }
+        if matches!(phase, Move(_)) && capture.is_some_and(|c| c.button == PointerButton::Primary) {
+            self.select_text_at(root, target, point, true);
+        }
+        match phase {
+            Wheel(delta) => path.iter().any(|&id| {
+                (self.styles[id].overflow == Overflow::Scroll && self.scroll_by(id, delta, false))
+                    || self.trigger(id, "wheel", source)
+            }),
+            _ => self.bubble(path, phase.event(), source),
+        };
+        let click = press
+            .is_some_and(|c| c.press.is_some() && !c.spec.cancel_on_escape && !c.spec.pointer_lock);
+        if click && hit.is_some_and(|h| self.is_within(h, target)) {
+            self.activate(path, source, point);
+        }
+        response
+    }
+    pub(super) fn track_button(&mut self, id: PointerId, phase: PointerPhase) -> bool {
+        use PointerPhase::{Down, Move, Up};
+        match phase {
+            Down(button) | Up(button) => {
+                let press = (id, button);
+                let buttons = &mut self.input.buttons;
+                let old = take_by(buttons, |p| p.0 == press);
+                if matches!(phase, Up(_)) {
+                    return old.is_some_and(|(_, state)| state != ButtonState::Held);
+                }
+                buttons.push((press, ButtonState::Held));
+                self.switch_device(id.device());
+            }
+            _ if self.input.buttons.iter().any(|&((pointer, _), state)| {
+                pointer == id && state == ButtonState::Suppressed
+            }) =>
+            {
+                return true;
+            }
+            Move(delta) if id == PointerId::Mouse => {
+                for (total, change) in self.input.mouse_drift.iter_mut().zip(delta) {
+                    if change.is_finite() {
+                        *total += change;
+                    }
+                }
+                let [dx, dy] = self.input.mouse_drift;
+                if dx * dx + dy * dy > 16.0 {
+                    self.switch_device(id.device());
+                }
+            }
+            Move(delta)
+                if id.device() != self.input.device
+                    || delta
+                        .into_iter()
+                        .any(|value| value.is_finite() && value != 0.0) =>
+            {
+                self.switch_device(id.device());
+            }
+            _ => {}
+        }
+        false
+    }
+}

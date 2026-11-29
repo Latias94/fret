@@ -77,7 +77,10 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
 
 #[test]
 fn action_drain_releases_pointer_lock_without_a_native_input_event() {
-    use super::{HostApp, SurfaceId, drain_actions};
+    use crate::{
+        dock::SurfaceId,
+        session::{HostApp, driver::drain_actions},
+    };
     use fret_core::{PointerButton, PointerId, input::PointerCapture};
     struct App;
     impl HostApp for App {}

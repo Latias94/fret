@@ -1,6 +1,6 @@
 # Plan `W6-Fix`: `W6` Review Closure, `fret-a11y` Crate Extraction & Internal Module Decomposition
 
-- **Status**: `[NEXT]`
+- **Status**: `[DONE]`
 - **Base Commit**: `9b2bb2a` (`W6`)
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0002](../adr/0002-three-tier-state-and-reactive-bindings.md), [ADR-0003](../adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md)
 

@@ -1,0 +1,200 @@
+//! Native Parley text layout and per-node caches for measurement and drawing.
+
+mod cache;
+mod edit;
+mod ime;
+
+pub use cache::{GlyphFont, SemanticTextRun, TextLayoutCache, semantic_text_runs};
+pub use ime::{ImePurpose, ImeQuery};
+
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+};
+
+use fret_render::{Color, DrawCmd, DrawList, Rect};
+use parley::{BoundingBox, Layout};
+use smol_str::SmolStr;
+
+pub use parley::fontique::Blob;
+pub use parley::{
+    Alignment, FontData, FontWeight, GenericFamily, InlineBox, InlineBoxKind, VerticalAlign,
+};
+
+use crate::{
+    layout::{DEFAULT_ROOT_FONT_SIZE, Direction, Length},
+    tree::{accessors, parse_enum, records},
+    value::{UiValue, update, update_str},
+};
+
+records! {
+    #[derive(Clone, PartialEq)]
+    /// Styling over a UTF-8 byte range. Later spans override earlier ones per property.
+    pub struct TextSpan {
+        pub range: Range<usize>, pub color: Option<Color>, pub weight: Option<FontWeight>, pub size: Option<f32>, pub underline: bool,
+    }
+    #[derive(Clone, Default, PartialEq)]
+    /// In-flow inline boxes occupy a U+FFFC at their UTF-8 byte index.
+    pub struct RichText { pub text: SmolStr, pub spans: Vec<TextSpan>, pub inline_boxes: Vec<InlineBox> }
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+    /// Paragraph direction used for shaping and logical alignment.
+    pub enum TextDirection { #[default] Auto, Inherit, Ltr, Rtl, }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum TextContent<'a> {
+    Plain(&'a str),
+    Rich(&'a Arc<RichText>),
+}
+impl<'a> From<&'a str> for TextContent<'a> {
+    fn from(text: &'a str) -> Self {
+        Self::Plain(text)
+    }
+}
+
+type Brush = Option<Color>;
+type TextLayout = Layout<Brush>;
+type GlyphRunPaint = (Range<usize>, Brush, Option<Rect>);
+
+// Declare each field, its default, and any conversion between authored and cached styles.
+macro_rules! text_styles {
+    ($style:ident, $size:ident, $value:ident, $borrow:lifetime;
+        $($(#[$doc:meta])* $field:ident: $ty:ty = $default:expr
+            $(=> $borrowed:ty => $view:expr => $owned:expr)?
+            $(; $name:literal => $read:expr)?,)+
+    ) => {
+        /// Text properties that affect shaping or line layout.
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct TextStyle { $($(#[$doc])* pub $field: $ty,)+ }
+        /// Shaping inputs with borrowed strings, resolved direction, and logical pixel size.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        pub struct ResolvedTextStyle<$borrow> {
+            $(pub $field: text_styles!(@type $ty $(=> $borrowed)?),)+
+        }
+
+        static DEFAULT_TEXT_STYLE: TextStyle = TextStyle { $($field: $default,)+ };
+        impl Default for TextStyle {
+            fn default() -> Self { DEFAULT_TEXT_STYLE.clone() }
+        }
+
+        impl TextStyle {
+            pub(crate) fn update_property(&mut self, name: &str, $value: &UiValue) -> Option<bool> {
+                Some(match (name, $value) {
+                    $( $(($name, _) => update(&mut self.$field, $read),)? )+
+                    ("font-family", UiValue::Str(value)) => update_str(&mut self.font_family, value),
+                    _ => return None,
+                })
+            }
+
+            fn resolved(&self, $size: f32) -> ResolvedTextStyle<'_> {
+                let $style = self;
+                ResolvedTextStyle { $($field: text_styles!(@value $style.$field $(=> $view)?),)+ }
+            }
+        }
+
+        impl ResolvedTextStyle<'_> {
+            fn to_cached(self) -> TextStyle {
+                let $style = self;
+                TextStyle { $($field: text_styles!(@value $style.$field $(=> $owned)?),)+ }
+            }
+        }
+    };
+    (@type $ty:ty => $borrowed:ty) => { $borrowed };
+    (@type $ty:ty) => { $ty };
+    (@value $field:expr => $converted:expr) => { $converted };
+    (@value $field:expr) => { $field };
+}
+
+text_styles! {
+    style, size, value, 'a;
+    /// CSS font-family list, in fallback order.
+    font_family: SmolStr = SmolStr::new_inline("sans-serif")
+        => &'a SmolStr => &style.font_family => style.font_family.clone(),
+    /// Font size in logical pixels (`Px`) or relative to the viewport root font (`Rem`).
+    font_size: Length = Length::Px(DEFAULT_ROOT_FONT_SIZE) => f32 => size => Length::Px(style.font_size);
+        "font-size" => match value {
+            UiValue::Length(Length::Rem(size)) if size.is_finite() => Length::Rem(*size),
+            _ => Length::Px(value.pixel_scalar()?),
+        },
+    font_weight: FontWeight = FontWeight::NORMAL; "font-weight" => FontWeight::new(value.pixel_scalar()?),
+    /// Enables soft wrapping. Explicit line breaks are always preserved.
+    wrap: bool = true; "wrap" => match value { UiValue::Bool(wrap) => *wrap, _ => return None },
+    alignment: Alignment = Alignment::Start; "text-align" =>
+        parse_enum!(value, Alignment, "start" => Start, "end" => End, "left" => Left,
+            "right" => Right, "center" => Center, "justify" => Justify),
+    direction: TextDirection = TextDirection::Auto; "text-direction" =>
+        parse_enum!(value, TextDirection, "ltr" => Ltr, "rtl" => Rtl, "auto" => Auto, "inherit" => Inherit),
+    locale: Option<SmolStr> = None => Option<&'a SmolStr> => style.locale.as_ref() => style.locale.cloned();
+        "locale" => match value {
+            UiValue::Null => None,
+            UiValue::Str(value) => Some(Arc::clone(value).into()),
+            _ => return None,
+        },
+}
+
+impl TextStyle {
+    accessors! {
+        /// Applies a shaping property from a retained binding.
+        pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool =
+            self.update_property(name, value).is_some();
+        pub(crate) fn defaulted(style: Option<&Self>) -> &Self = style.unwrap_or(&DEFAULT_TEXT_STYLE);
+    }
+
+    /// Resolves shaping inputs against the layout direction, root locale, and root font size.
+    pub fn resolve<'a>(
+        &'a self,
+        direction: Direction,
+        locale: Option<&'a SmolStr>,
+        root_font_size: f32,
+    ) -> ResolvedTextStyle<'a> {
+        let font_size = match self.font_size {
+            Length::Px(px) => px,
+            Length::Rem(rem) => rem * root_font_size,
+            _ => 0.0,
+        };
+        let direction = match (self.direction, direction) {
+            (TextDirection::Inherit, Direction::Ltr) => TextDirection::Ltr,
+            (TextDirection::Inherit, Direction::Rtl) => TextDirection::Rtl,
+            (direction, _) => direction,
+        };
+        ResolvedTextStyle {
+            direction,
+            locale: self.locale.as_ref().or(locale),
+            ..self.resolved(positive_or(font_size, 0.0))
+        }
+    }
+}
+
+impl ResolvedTextStyle<'_> {
+    fn normalized(mut self, scale: f32) -> (Self, f32) {
+        self.font_size = positive_or(self.font_size, 0.0);
+        (self, positive_or(scale, 1.0))
+    }
+}
+
+records! {
+    #[derive()]
+    struct Composition { marked: Range<usize>, replaced: String, selection: [usize; 2] }
+    #[derive(Default)]
+    /// Sparse editor state. Offsets in the draft are UTF-8 byte indices.
+    pub struct TextEditState {
+        enabled: bool, draft: SmolStr, original: Option<SmolStr>, selection: [usize; 2],
+        composition: Option<Composition>, published: bool, geometry: Mutex<Option<(Arc<TextLayout>, Rect, f32)>>,
+    }
+}
+accessors! {
+    fn positive_or(value: f32, fallback: f32) -> f32 =
+        if value.is_finite() && value > 0.0 { value } else { fallback };
+    fn first_line_caret(bounds: Rect, font_size: f32) -> Rect = Rect::new(bounds.x, bounds.y, 1.0, font_size);
+    fn logical_rect(layout: &TextLayout, bounds: Rect, r: BoundingBox) -> Rect = {
+        let scale = layout.scale();
+        Rect::new(
+            bounds.x + r.x0 as f32 / scale, bounds.y + r.y0 as f32 / scale,
+            (r.x1 - r.x0) as f32 / scale, (r.y1 - r.y0) as f32 / scale,
+        )
+    };
+    fn paint_mark(out: &mut DrawList, bounds: Rect, fill: Color) -> () = out.push(DrawCmd::SdfQuad {
+        bounds, fill, border_color: Color::TRANSPARENT, border_width: Default::default(),
+        corners: Default::default(), shadow_blur: 0.0, opacity: 1.0,
+    });
+}

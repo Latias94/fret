@@ -1,0 +1,200 @@
+use super::{
+    ActionId, ActiveInputDevice, ChangeSource, CommitPolicy, ContextTag, InputEvent, InputPath,
+    InputResponse, KeyBinding, KeyCode, KeyStroke, NavDirection,
+};
+use crate::{
+    NodeId, UiTree,
+    behaviors::Interaction,
+    tree::{accessors, records},
+};
+
+records! {
+    #[derive(Default)]
+    pub struct Keymap { bindings: Vec<KeyBinding>, pending: Option<KeyStroke> }
+}
+
+impl Keymap {
+    pub fn bind(&mut self, binding: KeyBinding) -> bool {
+        if !(1..=2).contains(&binding.chord.len()) {
+            return false;
+        }
+        self.bindings.push(binding);
+        self.pending = None;
+        true
+    }
+    accessors! { pub fn clear(&mut self) -> () = { self.bindings.clear(); self.pending = None; }; }
+    fn resolve(
+        &mut self,
+        stroke: &KeyStroke,
+        repeat: bool,
+        editing: bool,
+        depth: impl Fn(&ContextTag) -> Option<usize>,
+        globals: bool,
+    ) -> Option<Option<ActionId>> {
+        let pending = if repeat { None } else { self.pending.take() };
+        let typing = editing && !stroke.modifiers.shortcut();
+        let candidates = self.bindings.iter().filter_map(|binding| {
+            if repeat && !binding.repeat || typing && !binding.allow_in_text_input {
+                return None;
+            }
+            let (followed, complete) = match binding.chord.as_slice() {
+                [first, next] if Some(first) == pending.as_ref() && next == stroke => (true, true),
+                [first] if first == stroke => (false, true),
+                [first, _] if first == stroke && !repeat => (false, false),
+                _ => return None,
+            };
+            let depth = binding
+                .context
+                .as_ref()
+                .map_or_else(|| globals.then_some(0), &depth)?;
+            Some((
+                (followed, binding.layer, depth),
+                complete.then_some(binding.action),
+            ))
+        });
+        let (_, action) = candidates.max_by_key(|(score, _)| *score)?;
+        if action.is_none() {
+            self.pending = Some(stroke.clone());
+        }
+        Some(action)
+    }
+}
+
+impl UiTree {
+    accessors! {
+        pub fn keymap_mut(&mut self) -> &mut Keymap = &mut self.input.keymap;
+        pub fn wants_keyboard(&self, root: NodeId) -> bool = self.layers().input_scope()
+            .or(self.focused().filter(|&id| self.is_text_editing(id)))
+            .is_some_and(|id| self.can_interact_in(root, id, Interaction::Restore));
+        pub fn set_key_context(&mut self, id: NodeId, context: Option<ContextTag>) -> () = {
+            if let Some(node) = self.input_node(id, context.is_some()) { node.context = context; }
+            self.reset_key_chord();
+        };
+        pub(crate) fn reset_key_chord(&mut self) -> () = self.input.keymap.pending = None;
+    }
+
+    pub(super) fn dispatch_keys(
+        &mut self,
+        root: NodeId,
+        event: InputEvent,
+        path: &mut InputPath,
+    ) -> InputResponse {
+        use InputEvent::*;
+        use KeyCode::{Arrow, Enter, Escape, Modifier, Space, Tab};
+        let device = match &event {
+            Navigate { device, .. } | Confirm { device } | Cancel { device } => Some(*device),
+            KeyDown { stroke, .. } if stroke.key != Modifier => Some(ActiveInputDevice::Keyboard),
+            ImePreedit { .. } | TextCommit(_) => Some(ActiveInputDevice::Keyboard),
+            _ => None,
+        };
+        if let Some(device) = device {
+            self.switch_device(device);
+        }
+        let source = self.input.device.source();
+        let scope = self.focus_trap();
+        let allowed = |id| self.can_interact_in(root, id, Interaction::Focus);
+        let target = self.focused().filter(|&id| allowed(id));
+        if let Some(id) = target.or(scope).or(Some(root)).filter(|&id| allowed(id)) {
+            self.route(root, id, path);
+        }
+        let shortcuts = !self
+            .layers()
+            .paint_order()
+            .any(|layer| layer.block_shortcuts);
+        let editor = target.and_then(|id| self.selection_edit(id));
+        let composing = editor.is_some_and(|edit| edit.composing());
+        let editing = target.filter(|_| editor.is_some());
+        let cancel = matches!(event, Cancel { .. })
+            || matches!(&event,
+            KeyDown { stroke, repeat: false } if stroke.key == Escape && !stroke.modifiers.shortcut());
+        let activate =
+            |tree: &mut Self| target.is_some_and(|id| tree.activate(path, source, tree.center(id)));
+        let mut accepts_text = false;
+        let consumed = match event {
+            WindowFocus(false) => {
+                self.reset_key_chord();
+                self.focused()
+                    .is_some_and(|id| self.finish_text(id, Some(CommitPolicy::Blur), source))
+                    | self.end_drag(true).is_some()
+                    | self.clear_pointers(false)
+            }
+            WindowFocus(true) => target.is_some_and(|id| self.focus_text(root, id)),
+            ImePreedit {
+                text,
+                selection_utf16,
+            } => editing.is_some_and(|id| {
+                let changed = self.preedit_text(id, &text, selection_utf16);
+                if changed {
+                    self.reset_key_chord();
+                }
+                changed
+            }),
+            TextCommit(text) => editing.is_some_and(|id| self.commit_text(id, &text, source)),
+            _ if cancel => {
+                self.end_drag(true).is_some()
+                    || self.input.keymap.pending.take().is_some()
+                    || editing
+                        .filter(|_| composing)
+                        .is_some_and(|id| self.preedit_text(id, "", None))
+                    || self.clear_pointers(true)
+                    || editing.is_some_and(|id| self.finish_text(id, None, source))
+                    || (!path.is_empty() && self.dismiss_layer(source))
+                    || self.bubble(path, "cancel", source)
+            }
+            KeyDown { .. } | KeyUp { .. } | Confirm { .. } | Navigate { .. } if composing => true,
+            _ if path.is_empty() => false,
+            Confirm { .. } => activate(self),
+            Navigate { direction, .. } => self.navigate_input(root, direction, editing.is_some()),
+            KeyDown { stroke, repeat } if stroke.key != Modifier => {
+                let input = &mut self.input;
+                let depth = |tag: &ContextTag| {
+                    path.iter()
+                        .position(|&id| {
+                            input.nodes.get(id).and_then(|n| n.context.as_ref()) == Some(tag)
+                        })
+                        .map(|i| path.len() - i)
+                };
+                let action =
+                    input
+                        .keymap
+                        .resolve(&stroke, repeat, editing.is_some(), depth, shortcuts);
+                if let Some(action) = action {
+                    if let Some((action, source)) = action.zip(path.first().copied())
+                        && self.kind(source).is_some()
+                    {
+                        self.trigger_id(source, action, ChangeSource::Keyboard);
+                    }
+                    true
+                } else {
+                    let plain = !stroke.modifiers.shortcut();
+                    match (&stroke.key, plain, editing) {
+                        (Tab, true, _) => self.tab_focus(root, stroke.modifiers.shift),
+                        (Arrow(dir), true, None) => self.navigate_input(root, *dir, false),
+                        (Enter | Space, true, None) if !repeat => activate(self),
+                        _ => {
+                            let handled = self.bubble(path, "key-down", source)
+                                | editing.is_some_and(|id| self.edit_text_key(id, &stroke));
+                            accepts_text =
+                                editing.is_some_and(|id| self.is_text_editing(id)) && !handled;
+                            handled || editing.is_some() && plain
+                        }
+                    }
+                }
+            }
+            KeyUp { .. } => self.bubble(path, "key-up", ChangeSource::Keyboard),
+            _ => false,
+        };
+        InputResponse {
+            consumed: consumed || scope.is_some(),
+            accepts_text,
+            target: self
+                .focused()
+                .filter(|&id| self.can_interact_in(root, id, Interaction::Focus)),
+            ..Default::default()
+        }
+    }
+    fn navigate_input(&mut self, root: NodeId, direction: NavDirection, editing: bool) -> bool {
+        self.input.navigation = Some(direction);
+        editing || self.spatial_focus(root, direction)
+    }
+}

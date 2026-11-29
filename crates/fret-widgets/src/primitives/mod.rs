@@ -1,0 +1,295 @@
+//! Hostless retained primitives over Fret's input, focus, layers, and action queue.
+
+mod controls;
+mod menu;
+mod number;
+mod tree_view;
+
+pub use menu::Dropdown;
+pub use number::{DragNumber, NumberRange};
+pub use tree_view::{TreeItem, TreeView};
+
+use std::collections::HashMap;
+
+use fret_core::behaviors::{FocusScope, KeepLifecycle, NavNeighbors, NavTarget, RovingFocus};
+use fret_core::input::{CursorIcon, Modifiers};
+use fret_core::layout::{Display, FlexDirection};
+use fret_core::semantics::{
+    SemanticsActions as SemanticAction, SemanticsFlags, SemanticsNode, SemanticsRole,
+};
+use fret_core::{
+    ActionId, ChangeSource, EditPhase, NodeId, NodeKind, NodeStyle, PathId, PointerEvents,
+    TreeError, UiAction, UiTree, UiValue, WriteBinding,
+};
+use fret_render::{NineSliceInsets, TextureId, UvRect};
+use smol_str::SmolStr;
+
+use self::menu::Menu;
+use self::number::NumberMode;
+use self::tree_view::{Branch, Outline};
+
+/// The 12 canonical orthogonal widget primitives supported by Fret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WidgetKind {
+    Box,
+    Text,
+    Sprite,
+    Button,
+    TextInput,
+    ScrollView,
+    DragNumber,
+    Toggle,
+    Dropdown,
+    TreeView,
+    Tabs,
+    Viewport,
+}
+
+impl WidgetKind {
+    pub const ALL: [Self; 12] = [
+        Self::Box,
+        Self::Text,
+        Self::Sprite,
+        Self::Button,
+        Self::TextInput,
+        Self::ScrollView,
+        Self::DragNumber,
+        Self::Toggle,
+        Self::Dropdown,
+        Self::TreeView,
+        Self::Tabs,
+        Self::Viewport,
+    ];
+}
+
+/// Data used to mount a primitive. Apply visual styles through `NodeStyle` and tokens.
+#[derive(Debug)]
+pub enum Primitive {
+    Box,
+    Text(SmolStr),
+    Sprite {
+        texture: TextureId,
+        uv: UvRect,
+        nine_slice: Option<NineSliceInsets>,
+    },
+    Button {
+        label: SmolStr,
+        action: Option<ActionId>,
+    },
+    TextInput {
+        value: SmolStr,
+        binding: Option<WriteBinding>,
+    },
+    ScrollView,
+    DragNumber(DragNumber),
+    Toggle {
+        checked: bool,
+        path: Option<PathId>,
+    },
+    Dropdown(Dropdown),
+    TreeView(TreeView),
+    Tabs(Tabs),
+    Viewport {
+        texture: TextureId,
+        uv: UvRect,
+        interactive: bool,
+        content_size: Option<[f32; 2]>,
+    },
+}
+
+#[derive(Debug)]
+pub struct Tab {
+    pub label: SmolStr,
+    pub lifecycle: KeepLifecycle,
+}
+
+#[derive(Debug)]
+pub struct Tabs {
+    pub items: Vec<Tab>,
+    pub selected: usize,
+    pub path: Option<PathId>,
+}
+
+#[derive(Debug)]
+struct TabPage {
+    header: NodeId,
+    panel: Option<NodeId>,
+    lifecycle: KeepLifecycle,
+    display: Display,
+}
+
+#[derive(Debug)]
+struct TabSet {
+    pages: Vec<TabPage>,
+    selected: Option<usize>,
+    parking: NodeId,
+    path: Option<PathId>,
+}
+
+#[derive(Debug)]
+enum Control {
+    Number(DragNumber),
+    Toggle { checked: bool, path: Option<PathId> },
+    Menu(Menu),
+    Outline(Outline),
+    Tabs(TabSet),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Target {
+    Option(NodeId, usize),
+    Tab(NodeId, usize),
+    Row(Branch),
+    Fold(NodeId),
+}
+
+/// Widget state for one `UiTree`. Dispatch through this registry for interactive primitives.
+#[derive(Debug, Default)]
+pub struct Widgets {
+    kinds: HashMap<NodeId, WidgetKind>,
+    controls: HashMap<NodeId, Control>,
+    targets: HashMap<NodeId, Target>,
+    number: Option<(NodeId, NumberMode)>,
+    modifiers: Modifiers,
+    next_drag_handle: u64,
+}
+
+fn roving(tree: &mut UiTree, root: NodeId, order: &[NodeId], vertical: bool) {
+    tree.set_focus_scope(
+        root,
+        FocusScope {
+            tab_order: order.to_vec(),
+            remember_last: true,
+            ..Default::default()
+        },
+    );
+    for (index, &id) in order.iter().enumerate() {
+        let target = |backwards| {
+            RovingFocus::step_index(order.len(), Some(index), backwards, true)
+                .filter(|&neighbor| neighbor != index)
+                .map_or(NavTarget::Block, |neighbor| {
+                    NavTarget::Node(order[neighbor])
+                })
+        };
+        let (before, after) = (target(true), target(false));
+        let links = if vertical {
+            NavNeighbors {
+                up: before,
+                down: after,
+                ..Default::default()
+            }
+        } else {
+            NavNeighbors {
+                left: before,
+                right: after,
+                ..Default::default()
+            }
+        };
+        tree.set_nav_neighbors(id, links);
+    }
+}
+
+fn emit(
+    tree: &mut UiTree,
+    source: NodeId,
+    path: Option<PathId>,
+    value: UiValue,
+    phase: EditPhase,
+    source_kind: ChangeSource,
+) {
+    if let Some(path) = path {
+        tree.emit_action(UiAction::SetPath {
+            source,
+            path,
+            value,
+            phase,
+            source_kind,
+        });
+    }
+}
+
+fn spawn(
+    tree: &mut UiTree,
+    parent: Option<NodeId>,
+    kind: NodeKind,
+    style: NodeStyle,
+) -> Result<NodeId, TreeError> {
+    if parent.is_some_and(|id| tree.kind(id).is_none()) {
+        return Err(TreeError::MissingNode);
+    }
+    let id = tree.spawn(kind, style);
+    if let Some(parent) = parent {
+        tree.append_child(parent, id)?;
+    }
+    Ok(id)
+}
+
+fn text_child(tree: &mut UiTree, parent: NodeId, label: SmolStr) -> Result<NodeId, TreeError> {
+    spawn(
+        tree,
+        Some(parent),
+        NodeKind::Text(label),
+        NodeStyle {
+            pointer_events: PointerEvents::None,
+            ..Default::default()
+        },
+    )
+}
+
+fn focus_label(tree: &mut UiTree, parent: NodeId, label: SmolStr) -> Result<NodeId, TreeError> {
+    let node = spawn(
+        tree,
+        Some(parent),
+        NodeKind::Text(label),
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    )?;
+    tree.set_control_activation(node, true);
+    tree.set_cursor(node, CursorIcon::Pointer);
+    Ok(node)
+}
+
+fn column() -> NodeStyle {
+    NodeStyle {
+        flex_direction: FlexDirection::Column,
+        ..Default::default()
+    }
+}
+
+fn set_display(tree: &mut UiTree, id: NodeId, display: Display) {
+    if let Some(mut style) = tree.style(id).cloned() {
+        style.display = display;
+        let _ = tree.set_style(id, style);
+    }
+}
+
+fn set_semantics(tree: &mut UiTree, id: NodeId, role: SemanticsRole, label: Option<SmolStr>) {
+    let actions = match role {
+        SemanticsRole::Button
+        | SemanticsRole::CheckBox
+        | SemanticsRole::TreeItem
+        | SemanticsRole::Tab
+        | SemanticsRole::Option => SemanticAction::ACTIVATE,
+        _ => SemanticAction::empty(),
+    };
+    tree.set_semantics(
+        id,
+        Some(SemanticsNode {
+            role,
+            label,
+            actions,
+            ..Default::default()
+        }),
+    );
+}
+
+fn set_expanded(tree: &mut UiTree, id: NodeId, expanded: bool) {
+    if let Some(mut node) = tree.authored_semantics(id).cloned() {
+        node.flags.set(SemanticsFlags::EXPANDED, expanded);
+        node.actions.set(SemanticAction::EXPAND, !expanded);
+        node.actions.set(SemanticAction::COLLAPSE, expanded);
+        tree.set_semantics(id, Some(node));
+    }
+}

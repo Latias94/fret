@@ -1,0 +1,267 @@
+//! Native windows, a shared GPU, and per-window input and presentation state.
+
+mod driver;
+mod gpu;
+mod input;
+mod window;
+
+#[cfg(feature = "vello")]
+pub use gpu::VectorFrame;
+pub use gpu::{DeviceErrorState, SharedGpuContext};
+pub use input::NativeKey;
+pub use window::{LockOwner, SurfaceCoordinates};
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use accesskit::TreeId;
+use accesskit_winit::Event as AccessEvent;
+use fret_core::behaviors::KeepLifecycle;
+use fret_core::input::{DragKindId, DragPayload};
+use fret_core::layout::{Size, ViewportMetrics, layout_tree};
+use fret_core::semantics::SemanticActionRequest;
+use fret_core::text::TextLayoutCache;
+use fret_core::{InputEvent, InputResponse, NodeId, UiAction, UiTree};
+use fret_data::DataStore;
+use fret_render::{DrawList, UiSurface};
+use fret_wgpu::FrameStats;
+use fret_widgets::Widgets;
+use thiserror::Error;
+use winit::event_loop::{EventLoop, EventLoopProxy};
+use winit::window::WindowId;
+
+use self::driver::{Driver, MouseDrag};
+use self::window::{NativeWindow, Windows, live_window};
+use crate::a11y::{Accessibility, ActionResult};
+use crate::dock::{
+    ClosePlan, Dockspace, HostWindowId, PointerClearance, RetirementTicket, SurfaceId, accessors,
+    records,
+};
+
+records! {
+    #[derive(Debug, Clone)]
+    pub struct HostConfig {
+        pub title: String, pub width: u32, pub height: u32,
+    }
+}
+
+records! {
+    impl Default for HostConfig {
+        fn default() -> Self { Self { title: "Fret".into(), width: 1280, height: 720 } }
+    }
+}
+
+records! {
+    #[derive(Debug, Error)]
+    pub enum HostError {
+        #[error(transparent)]
+        EventLoop(#[from] winit::error::EventLoopError),
+        #[error(transparent)]
+        Window(#[from] winit::error::OsError),
+        #[error("GPU: {0}")]
+        Gpu(String),
+        #[error(transparent)]
+        Render(#[from] fret_wgpu::RenderError),
+        #[cfg(feature = "vello")]
+        #[error(transparent)]
+        Vello(#[from] fret_wgpu::VelloLayerError),
+        #[error("dock transaction was rejected")]
+        Dock,
+    }
+}
+
+records! {
+    /// Logical surface state survives a window move. GPU pass state belongs to the native window.
+    #[derive(Debug)]
+    pub struct HostedSurface {
+        pub tree: UiTree, pub store: DataStore, pub widgets: Widgets, pub root: NodeId,
+        pub text: TextLayoutCache, pub frame_stats: FrameStats, list: DrawList,
+        focused: Option<NodeId>, tree_id: TreeId, layout_fonts: Option<(u64, u64)>,
+    }
+}
+
+impl HostedSurface {
+    accessors! {
+        pub fn new(tree: UiTree, store: DataStore, widgets: Widgets, root: NodeId) -> Self = Self {
+            tree, store, widgets, root,
+            text: TextLayoutCache::new(), frame_stats: FrameStats::default(),
+            list: DrawList::with_capacity(256, 1024),
+            focused: None, tree_id: TreeId(uuid::Uuid::new_v4()), layout_fonts: None,
+        };
+        /// Routes a native request through the published tree, host, and built-in controls.
+        pub fn accessibility_action(&mut self, surface: SurfaceId, app: &mut impl HostApp,
+            bridge: &Accessibility, request: accesskit::ActionRequest) -> bool = match bridge.action(&mut self.tree, request) {
+            ActionResult::Ignored => false,
+            ActionResult::Handled => true,
+            ActionResult::Widget(request) => app.handle_semantic_action(surface, self, request)
+                || self.widgets.run_semantic_action(&mut self.tree, self.root, request),
+        };
+    }
+
+    /// Runs the same sizing path used by a native frame, also usable by headless callers.
+    pub fn layout(&mut self, surface: UiSurface) {
+        let scope = (self.text.font_namespace(), self.text.font_db_rev());
+        if self
+            .layout_fonts
+            .replace(scope)
+            .is_some_and(|old| old != scope)
+        {
+            self.tree.invalidate_text_measurements();
+        }
+        let scale = surface.scale_factor();
+        layout_tree(
+            &mut self.tree,
+            ViewportMetrics::new(surface.logical_size()),
+            |id, kind, style, known, space| {
+                let (width, height) = kind.text_content().map_or((0.0, 0.0), |content| {
+                    self.text
+                        .measure_intrinsic(id, content, style, space.width, scale)
+                });
+                Size {
+                    width: known.width.unwrap_or(width),
+                    height: known.height.unwrap_or(height),
+                }
+            },
+        );
+    }
+
+    fn suspend(&mut self) {
+        self.focused = self.tree.focused();
+        self.widgets.suspend(&mut self.tree, self.root);
+        self.tree.set_focus(None);
+    }
+
+    accessors! {
+        /// Makes a node a grip for docking this surface when it is in a floating window.
+        pub fn set_dock_drag_handle(&mut self, node: NodeId, surface: SurfaceId) -> () =
+            self.tree.set_drag_source(node, Some(DragPayload { kind: DOCK_DRAG, handle: surface.0, text: None }));
+    }
+}
+
+records! {
+    #[derive(Debug)]
+    pub enum HostCommand {
+        TearOut { surface: SurfaceId, config: HostConfig },
+        Dock { surface: SurfaceId, window: HostWindowId },
+        Show(SurfaceId),
+        Zoom { window: HostWindowId, factor: f64 },
+        Redraw(SurfaceId),
+        SetPointerLock { window: HostWindowId, owner: LockOwner },
+        Exit,
+    }
+    #[derive(Debug)]
+    pub enum HostEvent {
+        Accessibility(AccessEvent), GpuError(Arc<str>), Commands(Vec<HostCommand>),
+        GpuDrained(RetirementTicket), ResolveClose { plan: ClosePlan, approve: bool },
+    }
+}
+
+impl From<AccessEvent> for HostEvent {
+    accessors! { fn from(event: AccessEvent) -> Self = Self::Accessibility(event); }
+}
+
+pub trait HostApp {
+    accessors! {
+        fn ready(&mut self, _proxy: EventLoopProxy<HostEvent>) -> () = ();
+        /// Returns true to consume an event before the surface handles it.
+        fn intercept_input(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _event: &InputEvent) -> bool = false;
+        /// Claims a validated accessibility request before the built-in widget controller.
+        fn handle_semantic_action(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _request: SemanticActionRequest) -> bool = false;
+        fn before_frame(
+            &mut self, _id: SurfaceId, _ui: &mut HostedSurface, _gpu: &mut SharedGpuContext,
+            _encoder: &mut wgpu::CommandEncoder, _screen: UiSurface, _dt: f32,
+        ) -> bool = false;
+        #[cfg(feature = "vello")]
+        /// Encode vector layers into the same submission as the UI pass.
+        fn vector_frame(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _frame: VectorFrame<'_, '_>)
+            -> Result<(), HostError> = Ok(());
+        /// Runs after input routing. Controllers can inspect the event and claim its target or capture.
+        fn on_actions(
+            &mut self, _id: SurfaceId, _ui: &mut HostedSurface,
+            _event: Option<&InputEvent>, _response: &mut InputResponse,
+        ) -> Vec<HostCommand> = Vec::new();
+        fn unhandled_action(&mut self, _id: SurfaceId, _action: UiAction) -> () = ();
+        fn presented(&mut self, _surface: SurfaceId, _window: HostWindowId, _stats: FrameStats)
+            -> Vec<HostCommand> = Vec::new();
+        fn on_close(&mut self, _plan: &ClosePlan) -> Option<bool> = Some(true);
+        fn restore_tab(&mut self, _id: SurfaceId) -> Option<HostedSurface> = None;
+        fn pointer_clearance(&mut self, _id: SurfaceId, _ui: &HostedSurface, _point: [f32; 2])
+            -> PointerClearance = PointerClearance::Unobstructed;
+        fn on_error(&mut self, _window: HostWindowId, error: &str) -> () = eprintln!("Fret: {error}");
+    }
+}
+
+records! {
+    pub struct HostSession {
+        config: HostConfig, surfaces: Surfaces, windows: Windows, native: HashMap<WindowId, HostWindowId>,
+        dock: Dockspace, drag: MouseDrag,
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        cursor_window: Option<HostWindowId>,
+        instance: wgpu::Instance, gpu: Option<SharedGpuContext>,
+        #[cfg(feature = "vello")]
+        vectors: Option<fret_wgpu::VelloLayerRenderer>,
+        proxy: Option<EventLoopProxy<HostEvent>>, next_window: u64, fatal: Option<HostError>,
+        exiting: bool,
+    }
+}
+
+impl std::fmt::Debug for HostSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSession")
+            .field("surfaces", &self.surfaces.keys())
+            .field("windows", &self.windows.keys())
+            .finish_non_exhaustive()
+    }
+}
+
+const PRIMARY: HostWindowId = HostWindowId(1);
+const ROOT: SurfaceId = SurfaceId(1);
+const DOCK_DRAG: DragKindId = DragKindId(u32::MAX);
+type Surfaces = HashMap<SurfaceId, (HostedSurface, KeepLifecycle)>;
+
+accessors! {
+    fn restore_surface(app: &mut impl HostApp, surfaces: &mut Surfaces, id: SurfaceId) -> bool = {
+        use std::collections::hash_map::Entry;
+        match surfaces.entry(id) {
+            Entry::Occupied(_) => true,
+            Entry::Vacant(entry) => app.restore_tab(id).map(|ui| entry.insert((ui, KeepLifecycle::Destroy))).is_some(),
+        }
+    };
+}
+
+impl HostSession {
+    accessors! {
+        pub fn new(config: HostConfig, primary: HostedSurface) -> Self = Self {
+            config, surfaces: HashMap::from([(ROOT, (primary, KeepLifecycle::Keep))]),
+            windows: HashMap::new(), native: HashMap::new(), dock: Dockspace::default(),
+            drag: MouseDrag::default(),
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            cursor_window: None,
+            instance: wgpu::Instance::default(), gpu: None, proxy: None,
+            #[cfg(feature = "vello")]
+            vectors: None,
+            next_window: 2, fatal: None, exiting: false,
+        };
+        fn active_mut(&mut self, id: HostWindowId) -> Option<(&mut NativeWindow, SurfaceId, &mut HostedSurface)> = {
+            let window = live_window(&mut self.windows, id)?;
+            let surface = window.active?;
+            Some((window, surface, &mut self.surfaces.get_mut(&surface)?.0))
+        };
+        pub fn add_tab(&mut self, id: SurfaceId, ui: HostedSurface, lifecycle: KeepLifecycle) -> bool = {
+            use std::collections::hash_map::Entry;
+            let Entry::Vacant(entry) = self.surfaces.entry(id) else { return false; };
+            entry.insert((ui, lifecycle));
+            true
+        };
+    }
+
+    pub fn run(mut self, mut app: impl HostApp + 'static) -> Result<(), HostError> {
+        let events = EventLoop::<HostEvent>::with_user_event().build()?;
+        let proxy = events.create_proxy();
+        self.proxy = Some(proxy.clone());
+        app.ready(proxy);
+        let mut handler = Driver { session: self, app };
+        events.run_app(&mut handler)?;
+        handler.session.fatal.map_or(Ok(()), Err)
+    }
+}

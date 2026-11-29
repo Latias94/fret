@@ -1,0 +1,496 @@
+use std::{fmt, ops::Range, sync::Arc};
+
+use fret_render::{DrawList, GlyphKey, PositionedGlyph, Rect};
+use parley::fontique::{Collection, Synthesis};
+use parley::style::BaselineShift;
+use parley::{
+    BaseDirection, BoundingBox, ContentWidths, FontContext, LayoutContext, PositionedLayoutItem,
+    Run, StyleProperty, TextWrapMode,
+};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use unicode_segmentation::UnicodeSegmentation;
+
+use super::{
+    Alignment, Brush, FontData, GlyphRunPaint, InlineBoxKind, ResolvedTextStyle, RichText,
+    TextContent, TextDirection, TextLayout, TextStyle, logical_rect, paint_mark,
+};
+use crate::{
+    NodeId, NodeKind, UiTree,
+    behaviors::Interaction,
+    layout::{AvailableSpace, DEFAULT_ROOT_FONT_SIZE, Length},
+    tree::{accessors, records},
+};
+
+// A missing width is unbounded. A missing cache key means no lines or glyphs were built.
+type WidthKey = Option<u32>;
+
+records! {
+    #[derive(Clone)]
+    /// Font face and instance selected by Parley for a [`GlyphKey`].
+    pub struct GlyphFont {
+        pub face: FontData,
+        /// OpenType normalized variation coordinates in signed F2DOT14 representation.
+        pub normalized_coords: Vec<i16>,
+        pub synthesis: Synthesis,
+    }
+    #[derive(Default)]
+    pub(super) struct CachedTextLayout {
+        font_rev: Option<u64>, text: String, pub(super) style: TextStyle, pub(super) layout: Arc<TextLayout>,
+        rich: Option<Arc<RichText>>, runs: Vec<GlyphRunPaint>, inline: Vec<(u64, Rect)>,
+        content_widths: Option<ContentWidths>,
+        intrinsic_sizes: [Option<(f32, f32)>; 2], line_width: Option<WidthKey>,
+        glyph_width: Option<WidthKey>, glyphs: Vec<PositionedGlyph>,
+    }
+}
+
+impl CachedTextLayout {
+    accessors! {
+        fn matches(&self, text: &str, style: ResolvedTextStyle<'_>, scale: f32, font_rev: u64) -> bool =
+            self.font_rev == Some(font_rev) && self.layout.scale() == scale
+                && self.style.font_size == Length::Px(style.font_size)
+                && self.style.resolved(style.font_size) == style && self.text == text;
+        fn width_key(&self, width: Option<f32>, scale: f32) -> WidthKey = {
+            let depends_on_width = self.style.wrap || self.style.alignment != Alignment::Start || self.layout.is_rtl();
+            width.map(|width| width * scale).filter(|width| depends_on_width && width.is_finite())
+                .map(|width| width.max(0.0).to_bits())
+        };
+    }
+
+    fn break_lines(&mut self, width: WidthKey) {
+        if self.line_width != Some(width) {
+            Arc::make_mut(&mut self.layout).break_all_lines(width.map(f32::from_bits));
+            self.line_width = Some(width);
+        }
+    }
+
+    fn measure(&mut self, available_width: AvailableSpace) -> (f32, f32) {
+        let scale = self.layout.scale();
+        if let AvailableSpace::Definite(width) = available_width {
+            self.break_lines(self.width_key(Some(width), scale));
+            return (self.layout.width() / scale, self.layout.height() / scale);
+        }
+        let min_content = available_width == AvailableSpace::MinContent;
+        let index = usize::from(!min_content);
+        if let Some(size) = self.intrinsic_sizes[index] {
+            return size;
+        }
+        let widths = self
+            .content_widths
+            .get_or_insert_with(|| self.layout.calculate_content_widths());
+        let width = if min_content { widths.min } else { widths.max };
+        self.break_lines(self.width_key(min_content.then_some(width), 1.0));
+        let size = (width / scale, self.layout.height() / scale);
+        self.intrinsic_sizes[index] = Some(size);
+        size
+    }
+}
+
+#[derive(Default)]
+struct TextShaper {
+    fonts: FontContext,
+    scratch: LayoutContext<Brush>,
+    font_db_rev: u64,
+    by_face: FxHashMap<(u64, u32), SmallVec<[u32; 1]>>,
+    // Retain font instances for draw lists extracted before a font reload.
+    instances: Vec<GlyphFont>,
+}
+
+impl TextShaper {
+    fn intern(&mut self, run: &Run<'_, Brush>) -> u32 {
+        let face = run.font();
+        let coords = run.normalized_coords().iter().map(|coord| coord.to_bits());
+        let synthesis = run.synthesis();
+        let face_key = (face.data.id(), face.index);
+        let ids = self.by_face.entry(face_key).or_default();
+        if let Some(id) = ids.iter().copied().find(|&id| {
+            let font = &self.instances[id as usize];
+            font.synthesis == synthesis && font.normalized_coords.iter().copied().eq(coords.clone())
+        }) {
+            return id;
+        }
+        let id = self.instances.len() as u32;
+        self.instances.push(GlyphFont {
+            face: face.clone(),
+            normalized_coords: coords.collect(),
+            synthesis,
+        });
+        ids.push(id);
+        id
+    }
+
+    fn prepare(
+        &mut self,
+        entry: &mut CachedTextLayout,
+        content: TextContent<'_>,
+        style: ResolvedTextStyle<'_>,
+        scale: f32,
+    ) {
+        let (style, scale) = style.normalized(scale);
+        let (text, rich) = match content {
+            TextContent::Plain(text) => (text, None),
+            TextContent::Rich(rich) => (rich.text.as_str(), Some(rich)),
+        };
+        let same_rich = match (entry.rich.as_ref(), rich) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if same_rich && entry.matches(text, style, scale, self.font_db_rev) {
+            return;
+        }
+        let mut builder = self
+            .scratch
+            .ranged_builder(&mut self.fonts, text, scale, true);
+        builder.set_base_direction(match style.direction {
+            TextDirection::Auto | TextDirection::Inherit => BaseDirection::Auto,
+            TextDirection::Ltr => BaseDirection::Ltr,
+            TextDirection::Rtl => BaseDirection::Rtl,
+        });
+        let locale = style.locale.and_then(|locale| locale.parse().ok());
+        builder.push_default(StyleProperty::Locale(locale));
+        builder.push_default(StyleProperty::FontFamily(style.font_family.as_str().into()));
+        builder.push_default(StyleProperty::FontSize(style.font_size));
+        builder.push_default(style.font_weight);
+        builder.push_default(match style.wrap {
+            true => TextWrapMode::Wrap,
+            false => TextWrapMode::NoWrap,
+        });
+        if let Some(rich) = rich {
+            for span in &rich.spans {
+                if text.get(span.range.clone()).is_none_or(str::is_empty) {
+                    continue;
+                }
+                if let Some(color) = span.color {
+                    builder.push(StyleProperty::Brush(Some(color)), span.range.clone());
+                }
+                if let Some(size) = span.size.filter(|v| v.is_finite() && *v > 0.0) {
+                    builder.push(StyleProperty::FontSize(size), span.range.clone());
+                }
+                if let Some(weight) = span.weight {
+                    builder.push(weight, span.range.clone());
+                }
+                if span.underline {
+                    builder.push(StyleProperty::Underline(true), span.range.clone());
+                }
+            }
+            let mut inserted = SmallVec::<[usize; 4]>::new();
+            for slot in &rich.inline_boxes {
+                let valid = text
+                    .get(slot.index..)
+                    .is_some_and(|s| s.starts_with('\u{fffc}'))
+                    && [slot.width, slot.height]
+                        .into_iter()
+                        .all(|v| v.is_finite() && v >= 0.0)
+                    && slot.baseline.is_none_or(f32::is_finite);
+                if valid && !inserted.contains(&slot.index) {
+                    inserted.push(slot.index);
+                    let mut slot = slot.clone();
+                    slot.kind = InlineBoxKind::InFlow;
+                    slot.width *= scale;
+                    slot.height *= scale;
+                    slot.baseline = slot.baseline.map(|v| v * scale);
+                    if let BaselineShift::Length(shift) = &mut slot.vertical_align.shift {
+                        *shift *= scale;
+                    }
+                    builder.push_inline_box(slot);
+                }
+            }
+        }
+        let layout = Arc::make_mut(&mut entry.layout);
+        builder.build_into(layout, text);
+        layout.set_alignment(style.alignment, Default::default());
+
+        entry.font_rev = Some(self.font_db_rev);
+        entry.rich = rich.cloned();
+        text.clone_into(&mut entry.text);
+        entry.style = style.to_cached();
+        entry.content_widths = None;
+        entry.intrinsic_sizes = [None; 2];
+        entry.line_width = None;
+        entry.glyph_width = None;
+    }
+}
+
+/// Per-tree text cache. Register application fonts before measuring or drawing text.
+///
+/// Measurements reuse the native layout. Positioned glyphs are materialized on demand
+/// and kept at the drawing width even when later measurements probe other widths.
+pub struct TextLayoutCache {
+    shaper: TextShaper,
+    entries: FxHashMap<NodeId, CachedTextLayout>,
+    font_namespace: u64,
+}
+
+impl Default for TextLayoutCache {
+    fn default() -> Self {
+        Self {
+            shaper: TextShaper::default(),
+            entries: FxHashMap::default(),
+            font_namespace: fret_render::next_font_namespace(),
+        }
+    }
+}
+
+impl fmt::Debug for TextLayoutCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TextLayoutCache")
+            .field("font_namespace", &self.font_namespace)
+            .field("font_db_rev", &self.shaper.font_db_rev)
+            .field("entries", &self.entries.len())
+            .field("glyph_fonts", &self.shaper.instances.len())
+            .finish()
+    }
+}
+
+impl TextLayoutCache {
+    accessors! {
+        /// Shaped line ranges and bounds relative to the layout box, after extraction.
+        pub fn semantic_lines(&self, tree: &UiTree, id: NodeId) -> impl Iterator<Item = (Range<usize>, Rect)> = self.entries.get(&id).into_iter().flat_map(move |entry| {
+            let (content, _) = tree.text_layout_inputs(id);
+            let outer = tree.bounds[id];
+            let origin = content.translated([-outer.x, -outer.y]);
+            entry.layout.lines().map(move |line| {
+                let m = line.metrics();
+                let [x0, y0, x1, y1] = [m.inline_min_coord, m.block_min_coord, m.inline_max_coord, m.block_max_coord].map(f64::from);
+                let bounds = logical_rect(&entry.layout, origin, BoundingBox::new(x0, y0, x1, y1));
+                (line.text_range(), bounds)
+            })
+        });
+        pub fn new() -> Self = Self::default();
+        /// Process-unique namespace for the local font IDs issued by this cache.
+        pub fn font_namespace(&self) -> u64 = self.font_namespace;
+        /// Monotonic revision bumped whenever [`Self::font_collection_mut`] is accessed.
+        pub fn font_db_rev(&self) -> u64 = self.shaper.font_db_rev;
+        /// Resolves a font id issued by this cache for glyph rasterization.
+        pub fn font(&self, font_id: u32) -> Option<&GlyphFont> = self.shaper.instances.get(font_id as usize);
+        /// Releases the layout and glyph storage for a removed node.
+        pub fn remove(&mut self, node: NodeId) -> () = { self.entries.remove(&node); };
+        /// Accesses the font database for registration and fallback configuration.
+        /// Existing layouts are invalidated on their next use.
+        pub fn font_collection_mut(&mut self) -> &mut Collection = {
+            self.shaper.font_db_rev = self.shaper.font_db_rev.checked_add(1).expect("font revisions exhausted");
+            &mut self.shaper.fonts.collection
+        };
+        /// Returns glyphs matching the current text, style, width, scale, and font revision.
+        /// [`Self::shape_glyph_runs`] refreshes stale glyphs on demand.
+        pub fn glyphs(
+            &self, node: NodeId, text: &str, style: ResolvedTextStyle<'_>, max_width: Option<f32>, scale: f32,
+        ) -> Option<&[PositionedGlyph]> = {
+            let entry = self.entries.get(&node)?;
+            let width = entry.width_key(max_width, entry.layout.scale());
+            let (style, scale) = style.normalized(scale);
+            (entry.glyph_width == Some(width) && entry.rich.is_none()
+                && entry.matches(text, style, scale, self.shaper.font_db_rev)).then_some(&entry.glyphs)
+        };
+        /// Returns the visual-order glyphs for a node at `max_width` in logical pixels.
+        ///
+        /// Each [`PositionedGlyph`]'s `(x, y)` is the **pen/baseline origin** in logical y-down pixels
+        /// relative to the text node's top-left corner (matching `parley::GlyphRun::positioned_glyphs`).
+        /// [`GlyphKey::size_px_q4`] uses quantized physical pixel sizes.
+        pub fn shape_glyph_runs(
+            &mut self, node: NodeId, text: &str, style: ResolvedTextStyle<'_>,
+            max_width: Option<f32>, scale: f32,
+        ) -> &[PositionedGlyph] = &self.shape(node, text.into(), style, max_width, scale).glyphs;
+        /// Inline boxes in text-local logical pixels, from the last extraction.
+        pub fn inline_boxes(&self, node: NodeId) -> impl Iterator<Item = (u64, Rect)> + '_ =
+            self.entries.get(&node).into_iter().flat_map(|entry| entry.inline.iter().copied());
+        pub(crate) fn may_paint(&self, tree: &UiTree, id: NodeId, offset: [f32; 2], clip: Rect, scale: f32) -> bool = {
+            let NodeKind::Text(value) = &tree.kinds[id] else { return true; };
+            let (bounds, style) = tree.text_layout_inputs(id);
+            let y = bounds.y + offset[1];
+            let margin = 2.0 * style.font_size.max(DEFAULT_ROOT_FONT_SIZE);
+            if y - margin >= clip.y + clip.height { return false; }
+            // Above the clip, multiline text may extend below its allocated box.
+            let (style, scale) = style.normalized(scale);
+            self.entries.get(&id).filter(|entry| {
+                entry.matches(value, style, scale, self.font_db_rev())
+                    && entry.line_width == Some(entry.width_key(Some(bounds.width), scale))
+            }).is_none_or(|entry| y + entry.layout.height() / scale + margin > clip.y)
+        };
+        pub(crate) fn refresh_clipped_editor(&mut self, tree: &UiTree, root: NodeId, scale: f32) -> () = {
+            if let Some(id) = tree.focused() && let Some(edit) = tree.selection_edit(id)
+                && tree.can_interact_in(root, id, Interaction::Read)
+                && let Some(content) = tree.kinds[id].text_content()
+            {
+                let (bounds, style) = tree.text_layout_inputs(id);
+                edit.set_geometry(self.shape(id, content, style, Some(bounds.width), scale), bounds);
+            }
+        };
+    }
+
+    /// Measures a Taffy probe in logical pixels at `scale` physical pixels per logical pixel.
+    pub fn measure_intrinsic<'a>(
+        &mut self,
+        node: NodeId,
+        content: impl Into<TextContent<'a>>,
+        style: ResolvedTextStyle<'_>,
+        available_width: AvailableSpace,
+        scale: f32,
+    ) -> (f32, f32) {
+        let entry = self.entries.entry(node).or_default();
+        self.shaper.prepare(entry, content.into(), style, scale);
+        entry.measure(available_width)
+    }
+
+    fn shape(
+        &mut self,
+        node: NodeId,
+        content: TextContent<'_>,
+        style: ResolvedTextStyle<'_>,
+        max_width: Option<f32>,
+        scale: f32,
+    ) -> &mut CachedTextLayout {
+        let entry = self.entries.entry(node).or_default();
+        self.shaper.prepare(entry, content, style, scale);
+        let scale = entry.layout.scale();
+        let width = entry.width_key(max_width, scale);
+        entry.break_lines(width);
+        if entry.glyph_width == Some(width) {
+            return entry;
+        }
+        entry.glyphs.clear();
+        entry.runs.clear();
+        entry.inline.clear();
+        for item in entry.layout.lines().flat_map(|line| line.items()) {
+            let glyph_run = match item {
+                PositionedLayoutItem::GlyphRun(run) => run,
+                PositionedLayoutItem::InlineBox(slot) => {
+                    let [x, y, width, height] =
+                        [slot.x, slot.y, slot.width, slot.height].map(|v| v / scale);
+                    entry.inline.push((slot.id, Rect::new(x, y, width, height)));
+                    continue;
+                }
+            };
+            let run = glyph_run.run();
+            let font_id = self.shaper.intern(run);
+            let size_px_q4 = (run.font_size() * 16.0).round() as u16;
+            let start = entry.glyphs.len();
+            entry
+                .glyphs
+                .extend(glyph_run.positioned_glyphs().map(|glyph| PositionedGlyph {
+                    key: GlyphKey {
+                        font_id,
+                        glyph_id: u16::try_from(glyph.id).unwrap_or(0),
+                        size_px_q4,
+                    },
+                    x: glyph.x / scale,
+                    y: glyph.y / scale,
+                }));
+            if entry.rich.is_some() {
+                let styled = glyph_run.style();
+                let underline = styled.underline.as_ref().map(|line| {
+                    let x = glyph_run.offset() / scale;
+                    let y = (glyph_run.baseline() - line.offset.unwrap_or(-scale)) / scale;
+                    Rect::new(
+                        x,
+                        y,
+                        glyph_run.advance() / scale,
+                        line.size.unwrap_or(scale) / scale,
+                    )
+                });
+                entry
+                    .runs
+                    .push((start..entry.glyphs.len(), styled.brush, underline));
+            }
+        }
+        entry.glyph_width = Some(width);
+        entry
+    }
+
+    pub(crate) fn paint(
+        &mut self,
+        tree: &UiTree,
+        id: NodeId,
+        content: TextContent<'_>,
+        scale: f32,
+        opacity: f32,
+        out: &mut DrawList,
+    ) {
+        let (bounds, style) = tree.text_layout_inputs(id);
+        let entry = self.shape(id, content, style, Some(bounds.width), scale);
+        let color = tree.styles[id].text_color.modulate_alpha(opacity);
+        let origin = (bounds.x, bounds.y);
+        if let Some(edit) = tree.text_edit(id) {
+            let show_selection = edit.is_editing()
+                || tree.focused() == Some(id)
+                    && tree.selection_edit(id).is_some()
+                    && tree.can_interact_in(tree.interaction_root(id), id, Interaction::Read);
+            edit.paint(entry, bounds, color, show_selection, out);
+        }
+        if entry.runs.is_empty() && !entry.glyphs.is_empty() && color.a > 0.0 {
+            out.push_glyph_run_at(&entry.glyphs, color, origin);
+        }
+        for (range, brush, underline) in &entry.runs {
+            let color = brush.map_or(color, |brush| brush.modulate_alpha(opacity));
+            if color.a <= 0.0 {
+                continue;
+            }
+            out.push_glyph_run_at(&entry.glyphs[range.clone()], color, origin);
+            if let Some(mut line) = *underline {
+                line.x += bounds.x;
+                line.y += bounds.y;
+                paint_mark(out, line, color);
+            }
+        }
+    }
+}
+
+records! {
+    #[derive()]
+    pub struct SemanticTextRun {
+        pub bytes: Range<usize>, pub line: usize, pub lengths: Vec<u8>, pub word_starts: Vec<u8>,
+    }
+}
+
+/// Divides shaped lines into runs whose character indices, including the end, fit in a byte.
+pub fn semantic_text_runs(value: &str, lines: &[(Range<usize>, Rect)]) -> Vec<SemanticTextRun> {
+    let mut clusters = Vec::new();
+    for (offset, text) in value.grapheme_indices(true) {
+        if let Ok(length) = u8::try_from(text.len()) {
+            clusters.push((offset, length));
+        } else {
+            clusters.extend(
+                text.char_indices()
+                    .map(|(i, ch)| (offset + i, ch.len_utf8() as u8)),
+            );
+        }
+    }
+    let mut words = value
+        .unicode_word_indices()
+        .map(|(offset, _)| offset)
+        .peekable();
+    let (mut remaining, mut end) = (clusters.as_slice(), 0);
+    let mut runs = Vec::new();
+    for (line, (range, _)) in lines.iter().enumerate() {
+        let limit = lines.get(line + 1).map_or(value.len(), |_| range.end);
+        let (clusters, rest) =
+            remaining.split_at(remaining.partition_point(|&(byte, _)| byte < limit));
+        remaining = rest;
+        for chunk in clusters
+            .chunks(usize::from(u8::MAX))
+            .chain((clusters.is_empty() && rest.is_empty()).then_some(clusters))
+        {
+            let start = end;
+            end = chunk
+                .last()
+                .map_or(start, |&(byte, len)| byte + usize::from(len));
+            let word_starts = std::iter::from_fn(|| words.next_if(|&byte| byte < end))
+                .filter_map(|byte| {
+                    chunk
+                        .binary_search_by_key(&byte, |&(offset, _)| offset)
+                        .ok()
+                })
+                .map(|index| index as u8)
+                .collect();
+            let lengths = chunk.iter().map(|&(_, len)| len).collect();
+            runs.push(SemanticTextRun {
+                bytes: start..end,
+                line,
+                lengths,
+                word_starts,
+            });
+        }
+    }
+    runs
+}

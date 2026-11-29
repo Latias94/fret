@@ -1,0 +1,382 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use fret_core::behaviors::MotionProperty;
+use fret_core::layout::Overflow;
+use fret_core::text::{TextDirection, TextStyle};
+use fret_core::{NodeId, NodeKind, NodeStyle, PseudoState, UiTree};
+use fret_render::UvRect;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use smol_str::{SmolStr, format_smolstr};
+
+use super::reconcile::{ActiveProps, MountChanges};
+use super::{CustomPropSpec, CustomTagSpec, MountedNode, Property, PropertyValue};
+use crate::blueprint::{
+    BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, SpanCheck, UiBlueprint,
+    edges, fail, invalid, literal_string, namespace_segment,
+};
+use crate::expr::CompiledExpr as Expr;
+use crate::macros::{accessors, data_records};
+use crate::motion::{Effect, Effects, Keyframes, TRANSFORM_PROPERTIES};
+use crate::store::DataStore;
+use crate::value::{PathId, UiValue, ValueKind, is_system_token};
+use UiValue::{I64, Null};
+
+type Specificity = (bool, usize, usize, bool, u32);
+
+data_records! { [] pub(super) struct Selector {
+    tag: SmolStr, parts: Vec<(bool, SmolStr)>, pub(super) states: PseudoState, pub(super) specificity: Specificity,
+} }
+impl Selector {
+    fn from_text(selector: &str) -> Option<Self> {
+        let mut terms = selector.split(':');
+        let base = terms.next()?;
+        let mut states = PseudoState::empty();
+        for name in terms {
+            states |= match name {
+                "hover" => PseudoState::HOVERED,
+                "active" => PseudoState::ACTIVE,
+                "focus" => PseudoState::FOCUSED,
+                "focus-visible" => PseudoState::FOCUS_VISIBLE,
+                "disabled" => PseudoState::DISABLED,
+                "drag-over" => PseudoState::DRAG_OVER,
+                "checked" => PseudoState::CHECKED,
+                "selected" => PseudoState::SELECTED,
+                _ => return None,
+            };
+        }
+        let mut names = base.split(['.', '#']);
+        let tag = names.next()?;
+        let tag = if tag == "*" { "" } else { tag };
+        (!selector.is_empty() && (tag.is_empty() || namespace_segment(tag))).then_some(())?;
+        let markers = base.matches(['.', '#']);
+        let parts: Vec<_> = markers
+            .zip(names)
+            .map(|(marker, name)| {
+                namespace_segment(name).then(|| (marker == "#", SmolStr::new(name)))
+            })
+            .collect::<Option<_>>()?;
+        let ids = parts.iter().filter(|(id, _)| *id).count();
+        Some(Self {
+            specificity: (
+                !states.is_empty(),
+                ids,
+                parts.len() - ids,
+                !tag.is_empty(),
+                states.bits().count_ones(),
+            ),
+            tag: tag.into(),
+            parts,
+            states,
+        })
+    }
+    accessors! {
+        pub(super) fn matches(&self, tag: &str, classes: &str, id: Option<&str>) -> bool = (self.tag.is_empty() || self.tag == tag)
+            && self.parts.iter().all(|(is_id, name)| {
+                if *is_id { id == Some(name) } else { classes.split_whitespace().any(|class| name == class) }
+            });
+    }
+}
+
+data_records! {
+    [] pub(super) struct Rule {
+        pub(super) selector: Selector, pub(super) namespace: SmolStr, pub(super) properties: Vec<(Node, Option<Effect>)>,
+    }
+    [Default] pub(super) struct Theme { pub(super) rules: Vec<Rule>, pub(super) tokens: FxHashMap<SmolStr, Entry>, }
+}
+impl Theme {
+    pub(super) fn add(
+        &mut self,
+        source: &UiBlueprint,
+        node: Node,
+        keyframes: &Keyframes,
+    ) -> Result<()> {
+        if node.tag != "style" {
+            return self.add_token(source, &node);
+        }
+        let name = node.name()?;
+        let selector = Selector::from_text(name)
+            .ok_or_else(|| invalid(node.span, format!("invalid style selector `{name}`")))?;
+        let properties = node.children.into_iter().map(|node| {
+            let effect = Effect::style(&node, source, keyframes)?;
+            if effect.is_none() {
+                node.require_arg(0)?;
+            }
+            Ok((node, effect))
+        });
+        self.rules.push(Rule {
+            selector,
+            namespace: source.namespace(node.span.file_id).into(),
+            properties: properties.collect::<Result<_>>()?,
+        });
+        Ok(())
+    }
+    fn add_token(&mut self, source: &UiBlueprint, node: &Node) -> Result<()> {
+        if node.tag == "tokens" {
+            return node
+                .children
+                .iter()
+                .try_for_each(|n| self.add_token(source, n));
+        }
+        let entry = node.require_arg(0)?;
+        let tag = node.tag.strip_prefix('$').unwrap_or(&node.tag);
+        let name = format_smolstr!("${tag}");
+        node.span
+            .ensure(!is_system_token(&name), "system tokens are read-only")?;
+        let name = source.canonical_token(node.span.file_id, &name);
+        self.tokens.insert(name.into(), entry.clone());
+        Ok(())
+    }
+    accessors! {
+        pub(super) fn token_entries(&self) -> impl Iterator<Item = (&str, &Entry)> = self.tokens.iter().map(|(name, entry)| (name.as_str(), entry));
+    }
+}
+type Resolved = (UiValue, Option<Arc<Expr>>);
+impl PropertyValue {
+    accessors! {
+        pub(super) fn path(&self) -> Option<PathId> = match self { Self::Bound(expr) => expr.direct_path(), _ => None };
+        fn resolve(&self, store: &mut DataStore, defer: bool, seed: Option<UiValue>, max_bytes: usize) -> Resolved = match self {
+            Self::Literal(value) => (value.clone(), defer.then(|| Arc::new(Expr::literal(value.clone())))),
+            Self::Bound(expr) => {
+                let value = seed.unwrap_or_else(|| store.evaluate(expr, max_bytes).unwrap_or(Null));
+                (value, Some(expr.clone()))
+            }
+            Self::Declaration(..) => unreachable!("motion declarations have no property value"),
+        };
+    }
+}
+fn cascade_edge((value, expr): &mut Resolved, (incoming, binding): &Resolved, clear: bool) {
+    let valid = incoming.length().is_some();
+    if let Some(binding) = binding {
+        *expr = Some(Expr::length_or(binding, expr.take(), value, clear));
+    } else if valid {
+        *expr = None;
+    }
+    if valid {
+        *value = if clear { Null } else { incoming.clone() };
+    }
+}
+
+accessors! {
+    pub(super) fn parse_literal(value: &UiValue) -> Option<UiValue> = literal_string(value.as_str()?)?;
+}
+pub(super) fn coerce_kind(value: UiValue, kind: ValueKind) -> UiValue {
+    if kind == ValueKind::Length
+        && value != Null
+        && let Some(length) = value.length()
+    {
+        return UiValue::Length(length);
+    }
+    if matches!(kind, ValueKind::Length | ValueKind::Color)
+        && let Some(parsed) = parse_literal(&value)
+        && ValueKind::from(&parsed) == kind
+    {
+        return parsed;
+    }
+    value
+}
+impl CustomTagSpec {
+    accessors! {
+        pub(super) fn kind(self, name: &str) -> Option<ValueKind> = Some(self.props.iter().find(|prop| canonical_property(self.tag, prop.name) == name)?.kind);
+    }
+    pub(super) fn validate(&self, node: &Node) -> Result<()> {
+        let tag = self.tag;
+        for &CustomPropSpec {
+            name,
+            kind,
+            required,
+        } in self.props
+        {
+            let expected = canonical_property(tag, name);
+            let found = |entry: &&Entry| prop_name(tag, entry.field()).0 == expected;
+            if let Some(entry) = node.entries.iter().rfind(found) {
+                let bad_kind = |value| ValueKind::from(&coerce_kind(value, kind)) != kind;
+                if entry.constant().is_some_and(bad_kind) {
+                    return fail(
+                        entry.span,
+                        format!("`{tag}` property `{name}` requires {kind:?}"),
+                    );
+                }
+            } else if required {
+                return fail(node.span, format!("`{tag}` requires `{name}`"));
+            }
+        }
+        Ok(())
+    }
+}
+
+accessors! {
+    pub(super) fn prop_name<'a>(tag: &str, name: &'a str) -> (&'a str, bool) =
+        (canonical_property(tag, name), name.starts_with("bind:"));
+    fn text_tag(tag: &str) -> bool = matches!(tag, "text" | "button" | "text_input" | "text-input");
+    /// Returns the property name used by the cascade and write bindings.
+    pub fn canonical_property<'a>(tag: &str, property: &'a str) -> &'a str = match property.strip_prefix("bind:").unwrap_or(property) {
+        "bg" => "background",
+        "color" => "text-color",
+        "align" => "align-items",
+        "text" | "label" if text_tag(tag) => "value",
+        "atlas" => "texture",
+        name => name,
+    };
+}
+accessors! {
+pub(super) fn kind(tag: &str) -> NodeKind = {
+    use NodeKind::*;
+    match tag {
+        tag if text_tag(tag) => Text(SmolStr::default()),
+        "sprite" | "nine_slice" => Sprite { texture: Default::default(), uv: UvRect::FULL, nine_slice: None },
+        "viewport" => Viewport { texture: Default::default(), uv: UvRect::FULL, interactive: false },
+        "custom" => Custom { material: Default::default() },
+        _ => Box,
+    }
+};
+}
+pub(super) fn refresh_node(
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    id: NodeId,
+    node: &mut MountedNode,
+    changes: &Rc<RefCell<MountChanges>>,
+    initialize: bool,
+    seeds: &mut [Option<UiValue>],
+) {
+    let tag = node.tag.as_str();
+    let mut kind = kind(tag);
+    let is_text = matches!(kind, NodeKind::Text(_));
+    let focusable =
+        matches!(tag, "toggle" | "dropdown" | "drag_number") || tag != "text" && is_text;
+    let mut style = NodeStyle {
+        focusable,
+        overflow: if matches!(tag, "scroll_view" | "scroll-view") {
+            Overflow::Scroll
+        } else {
+            Overflow::Visible
+        },
+        ..NodeStyle::default()
+    };
+    let mut text = TextStyle {
+        direction: TextDirection::Inherit,
+        ..Default::default()
+    };
+    let editing = tree.is_text_editing(id);
+    let mut effects = Effects::default();
+    let mut edges_resolved = FxHashMap::default();
+    let max_bytes = node.max_string_bytes.unwrap_or(usize::MAX);
+    let mut ordinary = SmallVec::<[_; 8]>::new();
+    for (index, Property(name, prop, _, _)) in node.properties() {
+        let name = name.as_str();
+        let seed = seeds.get_mut(index).and_then(Option::take);
+        if let PropertyValue::Declaration(_, effect) = prop {
+            effects.apply(effect);
+        } else if let Some((group, sides)) = edges(name) {
+            let incoming = prop.resolve(store, false, seed, max_bytes);
+            let shorthand = name == group;
+            let applicable = sides
+                .iter()
+                .enumerate()
+                .filter(|(_, side)| shorthand || name == **side);
+            for (index, &side) in applicable {
+                let physical = index >= 4;
+                let default = if physical || group == "inset" {
+                    Null
+                } else {
+                    I64(0)
+                };
+                cascade_edge(
+                    edges_resolved.entry(side).or_insert((default, None)),
+                    &incoming,
+                    shorthand && physical,
+                );
+            }
+        } else {
+            ordinary.retain(|(key, _, _)| *key != name);
+            ordinary.push((name, prop, seed));
+        }
+    }
+    effects.finish();
+    let empty = Effects::default();
+    let old_effects = node.effects.as_deref().unwrap_or(&empty);
+    let animation_changed =
+        old_effects.animation != effects.animation || initialize && effects.animation.is_some();
+    let effects_changed = *old_effects != effects;
+    effects.set_cues(tree, id, old_effects);
+    let transitions = if initialize { &empty } else { &effects };
+    transitions.set_transitions(tree, id, old_effects);
+    if initialize && old_effects.animation.is_some() {
+        tree.set_animation(id, None);
+    }
+    let mut bindings = SmallVec::<[_; 2]>::new();
+    let mut values = ActiveProps::new();
+    let resolved = ordinary.into_iter().rev().map(|(name, prop, seed)| {
+        (
+            name,
+            prop.resolve(store, name == "value" && editing, seed, max_bytes),
+        )
+    });
+    for (name, (value, expr)) in resolved.chain(edges_resolved) {
+        kind.apply_property(name, &value);
+        style.apply_property(name, &value);
+        text.apply_property(name, &value);
+        if let Some(expr) = expr {
+            bindings.push((name.into(), expr, Some(value.clone())));
+        }
+        values.push((name.into(), value));
+    }
+    values.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    if !animation_changed && let Some(current) = tree.style(id) {
+        effects.preserve_animation_style(&mut style, current);
+    }
+    let is_text = matches!(kind, NodeKind::Text(_));
+    if editing && !is_text {
+        tree.cancel_text_editing(id);
+    }
+    if !is_text || !editing {
+        tree.set_kind(id, kind).expect("mounted node");
+    }
+    tree.set_style(id, style).expect("mounted node");
+    if is_text {
+        tree.set_text_style(id, text).expect("mounted node");
+        tree.set_text_input(id, matches!(tag, "text_input" | "text-input"));
+    }
+    let active = changes.borrow();
+    let disabled = find_prop(&values, "disabled");
+    if disabled.is_some() || find_prop(active.props(id), "disabled").is_some() {
+        tree.apply_property(id, "disabled", disabled.unwrap_or(&Null));
+    }
+    for &(name, property) in TRANSFORM_PROPERTIES {
+        if !animation_changed && effects.animates(property) {
+            continue;
+        }
+        let (old, value) = (find_prop(active.props(id), name), find_prop(&values, name));
+        if old != value || animation_changed && old_effects.animates(property) {
+            tree.apply_property(id, name, value.unwrap_or(&Null));
+        }
+    }
+    drop(active);
+    if initialize {
+        // Initialize newly mounted nodes at their authored values before enabling transitions.
+        effects.set_transitions(tree, id, &empty);
+    }
+    if animation_changed {
+        tree.set_animation(id, effects.animation.as_deref().cloned());
+    }
+    changes.borrow_mut().replace(id, values, effects_changed);
+    tree.set_action_string_limit(id, node.max_string_bytes);
+    store.replace_owned_bindings(
+        tree,
+        id,
+        bindings,
+        Some((changes, node.max_string_bytes)),
+        |name| MotionProperty::from_name(name).is_some_and(|p| effects.animates(p)),
+    );
+    if effects_changed {
+        node.effects = (effects != empty).then(|| Box::new(effects));
+    }
+}
+
+accessors! {
+    pub(super) fn find_prop<'a>(props: &'a [(SmolStr, UiValue)], name: &str) -> Option<&'a UiValue> =
+        props.iter().find_map(|(prop, value)| (prop == name).then_some(value));
+}
