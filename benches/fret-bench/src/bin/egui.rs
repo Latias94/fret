@@ -8,7 +8,10 @@ use egui::{
     Color32, Context, FontId, Grid, Label, Margin, Pos2, RawInput, Rect, RichText, ScrollArea,
     Sense, TextEdit, Ui, Vec2,
 };
-use fret_bench::{Gpu, Report, WORKLOADS, measure, print_reports, sample, wanted};
+use fret_bench::{
+    B4_X_STEP, B4_Y_STEP, Gpu, Report, WORKLOADS, measure, print_reports, sample, scroll_offset,
+    wanted,
+};
 
 const GRID_SIDE: usize = 100;
 const TILE_SIZE: f32 = 12.0;
@@ -157,8 +160,8 @@ fn scrolling() -> Report {
         "B4",
         "Two 960 × 768 scroll panes with 100,000 variable-height rows each. Visible list and 2D grid painting and CPU tessellation",
         |context, frame| {
-            let x = scroll_offset(frame, 37.0, x_limit);
-            let y = scroll_offset(frame, 29.0, y_limit);
+            let x = scroll_offset(frame, B4_X_STEP, f64::from(x_limit)) as f32;
+            let y = scroll_offset(frame, B4_Y_STEP, f64::from(y_limit)) as f32;
             let viewport = egui::vec2(2.0 * VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
             run_frame(context, viewport, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -183,11 +186,6 @@ fn scrolling() -> Report {
             });
         },
     )
-}
-
-fn scroll_offset(frame: usize, step: f32, limit: f32) -> f32 {
-    let phase = ((frame + 1) as f32 * step) % (limit * 2.0);
-    limit - (phase - limit).abs()
 }
 
 fn scroll_pane(
@@ -301,7 +299,7 @@ fn rebuild() -> Report {
 
     sample_ui(
         "B7",
-        "Precompiled Rust view with one background change, 500 rebuilt editable rows and CPU tessellation",
+        "The precompiled Rust view changes one background, rebuilds 500 editable rows and tessellates on the CPU",
         |context, frame| {
             run_frame(context, egui::vec2(VIEWPORT_WIDTH, VIEWPORT_HEIGHT), |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;

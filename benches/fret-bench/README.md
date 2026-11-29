@@ -10,7 +10,8 @@ python3 benches/fret-bench/run.py --samples 128 --warmup 16 --jobs 4
 ```
 
 The command runs one executable at a time, with a fresh process for each workload. It writes
-[`RESULTS.json`](RESULTS.json) and [`RESULTS.md`](RESULTS.md). For a quicker smoke run:
+[`RESULTS.json`](RESULTS.json) and [`RESULTS.md`](RESULTS.md) using the verbatim scope emitted by
+each executable. For a quicker smoke run:
 
 ```bash
 python3 benches/fret-bench/run.py --reuse --framework egui --samples 4 --output target/egui-smoke
@@ -21,24 +22,37 @@ python3 benches/fret-bench/run.py --reuse --framework egui --samples 4 --output 
 | B1 | Update one tile's fill in a 100 × 100 grid with a label on every fifth tile. |
 | B2 | Alternate `A` / `AA` in one contained cell of the same grid. |
 | B3 | Move one selection in a list of 10,000 rows. |
-| B4 | Continuously scroll 100,000 variable-height rows and a 2D grid. |
+| B4 | Scroll a 100,000-row variable-height list and grid vertically by 29 px per step. Advance the grid horizontally by 37 px per step, reflecting at the horizontal limits. |
 | B5 | Alternate viewport width between 960 and 992 with 500 nested Flex/Grid nodes and wrapped text. |
-| B6 | Flush a 1,000-node reactive diamond graph with an equality cutoff. |
+| B6 | Change the input of a 1,000-node reactive diamond graph and evaluate the changed terminal value. |
 | B7 | Make a one-line authoring edit in a 500-node view and apply it to the live UI. |
 
-Wall-clock CPU values use nearest-rank quantiles over the timed phase of each frame. The Rust
-allocator counts allocations on the sampling thread within that phase. Draws and uploads are
-maxima per sample from GPU-capable adapters. A dash indicates counters unavailable in the timed
-phase. RSS is the whole process after the last sample. Phase descriptions explain which backends
-perform layout, rendering, or host work, so the timings can be compared on that basis.
+Wall-clock durations use nearest-rank quantiles over each executable's reported phase. The Rust
+allocator counts allocations on the sampling thread within that phase. RSS is for the whole
+workload process after the last sample. Compare timings with their reported phases in view.
+
+GPU columns report the maximum per sample for Fret B1, B2, and B4 when a native adapter is available.
+Draws come from the prepared renderer batches. Upload bytes sum instance and atlas uploads and
+exclude uniforms. A dash marks an unavailable counter. Fret B1 checks zero Rust allocations
+through staging after warmup. Render-pass recording, submission and the synchronous GPU wait
+are outside that check and the timing window.
+
+Fret B4 checks that the node pool stays fixed after the first iteration. Its timing includes
+windowing, layout, extraction, and a synchronous offscreen submit and GPU wait when available.
+A 120 Hz target gives its two panes an 8.33 ms frame budget. GPUI drives vertical scrolling
+through its lazily measured `ListState`. After timing Fret B5, a changed-width probe
+and a repeated-width probe count layout's text leaf measurements and check the positioned-glyph
+cache at the paint width before extraction. The probe uses Fret's public cache lookup and leaves
+internal Taffy cache traffic and Parley shaping time outside the counts.
 
 Build metrics use a fresh target directory per framework, warmed dependency downloads, release
 optimization, symbol stripping, and Cargo incremental compilation enabled in both builds. The
 second build changes the same one-line revision constant used by each executable's JSON output.
 B7 measures runtime authoring and UI update latency independently of the Rust build timings.
 
-Fret B1 exercises the existing synchronous staging path and checks zero allocations on every
-sampled frame. The B6 sequence alternates full propagation with an early cutoff. Its tail
-percentiles show the full propagation cost. B7 reports combined parsing and reconciliation.
-Tuning GPU pin lifetime, external texture batch breaks, or draft cloning requires measurements
+B6 uses the same 333 chained diamonds and alternates seeds `1` and `0` for Fret and Slint. Each
+sample changes the value at every derived node. Fret verifies 999 evaluations per sample, and
+Slint reads and checks the lazy terminal value. Fret verifies first-fork equality cutoff before
+warmup. The Fret B7 timing includes parsing and reconciliation. Tuning GPU pin lifetime,
+external texture batch breaks, or draft cloning requires measurements
 that isolate those costs under [ADR-0010](../../docs/adr/0010-performance-registries-and-non-goals.md).

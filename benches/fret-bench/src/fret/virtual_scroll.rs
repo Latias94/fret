@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use fret_bench::{Report, measure, sample};
+use fret_bench::{B4_X_STEP, B4_Y_STEP, Report, measure, sample, scroll_offset};
 use fret_core::{
     NodeId, NodeKind, NodeStyle, UiTree,
     layout::{EdgeInsets, Length, Position, Size, ViewportMetrics, layout_tree},
@@ -11,6 +11,8 @@ use fret_render::{Color, DrawList};
 use fret_widgets::virtual_list::{
     NodePool, PoolChange, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis,
 };
+
+use super::gpu::ScrollTarget;
 
 const ROWS: usize = 100_000;
 const MIN_ROW_HEIGHT: usize = 16;
@@ -147,11 +149,6 @@ fn window(
     (start..start + slots, plan.scroll_offset)
 }
 
-fn offset(frame: usize, pixels_per_frame: f64, limit: f64) -> f64 {
-    let cycle = (frame as f64 * pixels_per_frame) % (limit * 2.0);
-    limit - (cycle - limit).abs()
-}
-
 pub(super) fn run() -> Report {
     let heights = SegmentTree::new(
         (0..ROWS)
@@ -164,20 +161,24 @@ pub(super) fn run() -> Report {
     let mut grid = VirtualView::new(100, 96);
     let y_limit = rows.total_size() - HEIGHT as f64;
     let x_limit = grid.columns.total_size() - WIDTH as f64;
-    sample(
-        "B4",
-        "Window planning, NodePool, layout and draw extraction for both a 100,000-row variable list and a dual-axis grid",
-        |frame| {
-            let x = offset(frame, 7.0, x_limit);
-            let y = offset(frame, 29.0, y_limit);
-            let mut spawned = (0, 0);
-            let measurement = measure(|| {
-                spawned = (list.scroll(&rows, 0.0, y), grid.scroll(&rows, x, y));
-                None
-            });
-            list.check_pool(frame, spawned.0);
-            grid.check_pool(frame, spawned.1);
-            measurement
-        },
-    )
+    let mut target = ScrollTarget::new(WIDTH as u32, HEIGHT as u32).ok();
+    let scope = if target.is_some() {
+        "Window planning, NodePool, layout, extraction, and completed wgpu offscreen frame for a 100,000-row list and a dual-axis grid"
+    } else {
+        "CPU window planning, NodePool, layout and draw extraction for a 100,000-row list and a dual-axis grid. No wgpu adapter available"
+    };
+    sample("B4", scope, |frame| {
+        let x = scroll_offset(frame, B4_X_STEP, x_limit);
+        let y = scroll_offset(frame, B4_Y_STEP, y_limit);
+        let mut spawned = (0, 0);
+        let measurement = measure(|| {
+            spawned = (list.scroll(&rows, 0.0, y), grid.scroll(&rows, x, y));
+            target
+                .as_mut()
+                .map(|target| target.render([&list.list, &grid.list]))
+        });
+        list.check_pool(frame, spawned.0);
+        grid.check_pool(frame, spawned.1);
+        measurement
+    })
 }

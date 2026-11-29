@@ -5,10 +5,21 @@ use std::{env, time::Instant};
 
 pub const BUILD_REVISION: u32 = 0;
 pub const WORKLOADS: [&str; 7] = ["B1", "B2", "B3", "B4", "B5", "B6", "B7"];
+pub const B4_X_STEP: f64 = 37.0;
+pub const B4_Y_STEP: f64 = 29.0;
+pub const B6_DIAMONDS: usize = 333;
+pub const B6_SEEDS: [i32; 2] = [1, 0];
+
+/// Starts one step from the origin and reverses direction at each end.
+pub fn scroll_offset(frame: usize, step: f64, limit: f64) -> f64 {
+    let phase = ((frame + 1) as f64 * step) % (2.0 * limit);
+    limit - (phase - limit).abs()
+}
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Gpu {
     pub draw_calls: u32,
+    /// Sum of instance and atlas upload bytes reported by the renderer.
     pub uploaded_bytes: u64,
 }
 
@@ -25,6 +36,18 @@ pub struct Report {
     scope: &'static str,
     #[serde(flatten)]
     result: Outcome,
+    #[cfg(feature = "fret")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resize_probes: Option<[ResizeProbe; 2]>,
+}
+
+#[cfg(feature = "fret")]
+#[derive(Debug, Default, Serialize)]
+pub struct ResizeProbe {
+    pub phase: &'static str,
+    pub leaf_measurements: usize,
+    pub glyph_cache_hits: usize,
+    pub glyph_cache_queries: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,6 +75,8 @@ impl Report {
             id,
             scope: "skipped",
             result: Outcome::Skipped { reason },
+            #[cfg(feature = "fret")]
+            resize_probes: None,
         }
     }
 }
@@ -124,6 +149,8 @@ where
             gpu_max,
             rss_bytes: memory_stats::memory_stats().map(|stats| stats.physical_mem),
         }),
+        #[cfg(feature = "fret")]
+        resize_probes: None,
     }
 }
 

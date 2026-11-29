@@ -23,6 +23,8 @@ const TILES: u32 = SIDE * SIDE;
 const LABELS: u32 = TILES / 5;
 const FILL: Color = Color::from_linear(0.1, 0.2, 0.3, 1.0);
 const HIGHLIGHT: Color = Color::from_linear(0.8, 0.2, 0.3, 1.0);
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const TARGET: PassTargetKey = PassTargetKey::new(FORMAT, None, 1);
 
 pub(super) fn run(reports: &mut Vec<Report>) {
     let workloads = [("B1", false), ("B2", true)];
@@ -40,7 +42,7 @@ pub(super) fn run(reports: &mut Vec<Report>) {
     }
 }
 
-fn request_device() -> Result<(wgpu::Device, wgpu::Queue), &'static str> {
+pub(super) fn request_device() -> Result<(wgpu::Device, wgpu::Queue), &'static str> {
     let instance = wgpu::Instance::default();
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
@@ -54,6 +56,51 @@ fn request_device() -> Result<(wgpu::Device, wgpu::Queue), &'static str> {
             "wgpu device unavailable"
         },
     )
+}
+
+pub(super) fn offscreen_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("Fret benchmark target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
+pub(super) fn color_attachment(
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPassColorAttachment<'_> {
+    wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load,
+            store: wgpu::StoreOp::Store,
+        },
+    }
+}
+
+pub(super) fn totals(stats: FrameStats) -> Gpu {
+    Gpu {
+        draw_calls: stats.draw_calls,
+        uploaded_bytes: stats.instance_upload_bytes + stats.atlas_upload_bytes,
+    }
 }
 
 fn scene() -> (UiTree, NodeId) {
@@ -123,30 +170,9 @@ fn local_update(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
 ) -> Report {
-    let format = wgpu::TextureFormat::Rgba8Unorm;
-    let target = device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("Fret benchmark target"),
-            size: wgpu::Extent3d {
-                width: EXTENT,
-                height: EXTENT,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        })
-        .create_view(&Default::default());
+    let target = offscreen_target(device, EXTENT, EXTENT);
     let mut renderer = WgpuUiRenderer::new(device);
     let mut state = renderer.create_pass_state();
-    let target_key = PassTargetKey {
-        color_format: format,
-        depth_format: None,
-        sample_count: 1,
-    };
     let mut belt = wgpu::util::StagingBelt::new(device.clone(), 2 * 1024 * 1024);
     let size = EXTENT as f32;
     let surface = UiSurface::Offscreen {
@@ -177,15 +203,7 @@ fn local_update(
     let mut list = DrawList::new();
     let mut render_frame = |alternate: bool, check_allocations: bool| {
         let mut encoder = device.create_command_encoder(&Default::default());
-        let attachment = |load| wgpu::RenderPassColorAttachment {
-            view: &target,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load,
-                store: wgpu::StoreOp::Store,
-            },
-        };
+        let attachment = |load| color_attachment(&target, load);
         drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             color_attachments: &[Some(attachment(wgpu::LoadOp::Clear(wgpu::Color::BLACK)))],
             ..Default::default()
@@ -202,7 +220,7 @@ fn local_update(
                 .prepare_with_staging(
                     &mut state,
                     &list,
-                    target_key,
+                    TARGET,
                     surface,
                     |id| {
                         text.font(id).map(|font| FontSource {
@@ -221,10 +239,7 @@ fn local_update(
                 )
                 .expect("prepare offscreen Fret frame");
             belt.finish();
-            Some(Gpu {
-                draw_calls: frame_stats.draw_calls,
-                uploaded_bytes: frame_stats.instance_upload_bytes + frame_stats.atlas_upload_bytes,
-            })
+            Some(totals(frame_stats))
         });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -258,7 +273,7 @@ fn local_update(
         if check_allocations {
             assert_eq!(
                 measurement.allocations, 0,
-                "steady fill update through GPU prepare allocated"
+                "sampled fill update through wgpu prepare and staging allocated"
             );
         }
         measurement
@@ -268,11 +283,82 @@ fn local_update(
     render_frame(true, false);
     let warmup = warmup();
     let scope = if edit_text {
-        "Contained A/AA binding, layout, extraction and wgpu prepare/staging. Synchronous offscreen encoding, submission and wait outside the sample"
+        "Contained A/AA binding, layout, extraction and wgpu prepare/staging. Render-pass recording, submission and GPU wait outside the sample"
     } else {
-        "Local fill binding, layout, extraction and wgpu prepare/staging. Synchronous offscreen encoding, submission and wait outside the sample"
+        "Local fill binding, layout, extraction and wgpu prepare/staging. Render-pass recording, submission and GPU wait outside the sample"
     };
     sample(id, scope, |frame| {
         render_frame(!frame.is_multiple_of(2), !edit_text && frame >= warmup)
     })
+}
+
+pub(super) struct ScrollTarget {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    view: wgpu::TextureView,
+    renderer: WgpuUiRenderer,
+    states: [fret_wgpu::UiPassState; 2],
+    size: (f32, f32),
+}
+
+impl ScrollTarget {
+    pub(super) fn new(pane_width: u32, height: u32) -> Result<Self, &'static str> {
+        let (device, queue) = request_device()?;
+        let view = offscreen_target(&device, pane_width * 2, height);
+        let renderer = WgpuUiRenderer::new(&device);
+        let states = std::array::from_fn(|_| renderer.create_pass_state());
+        Ok(Self {
+            device,
+            queue,
+            view,
+            renderer,
+            states,
+            size: (pane_width as f32, height as f32),
+        })
+    }
+
+    pub(super) fn render(&mut self, lists: [&DrawList; 2]) -> Gpu {
+        let (width, height) = self.size;
+        let surface = UiSurface::Offscreen {
+            width,
+            height,
+            scale_factor: 1.0,
+        };
+        let mut total = Gpu {
+            draw_calls: 0,
+            uploaded_bytes: 0,
+        };
+        for (state, list) in self.states.iter_mut().zip(lists) {
+            let stats = self
+                .renderer
+                .prepare(state, &self.queue, list, TARGET, surface)
+                .expect("prepare scrolling pane");
+            let gpu = totals(stats);
+            total.draw_calls += gpu.draw_calls;
+            total.uploaded_bytes += gpu.uploaded_bytes;
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(color_attachment(
+                    &self.view,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                ))],
+                ..Default::default()
+            });
+            let projection = ortho_projection(width, height);
+            for (index, state) in self.states.iter().enumerate() {
+                pass.set_viewport(index as f32 * width, 0.0, width, height, 0.0, 1.0);
+                self.renderer.render(state, &mut pass, projection);
+            }
+        }
+        let submission = self.queue.submit([encoder.finish()]);
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .expect("complete scrolling frame");
+        total
+    }
 }

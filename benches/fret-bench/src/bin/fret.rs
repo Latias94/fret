@@ -1,13 +1,16 @@
 use std::{fmt::Write as _, sync::Arc};
 
-use fret_bench::{Report, measure, print_reports, sample, wanted};
+use fret_bench::{
+    B6_DIAMONDS, B6_SEEDS, Report, ResizeProbe, measure, print_reports, sample, wanted,
+};
 use fret_core::{
     InputEvent, NodeId, NodeKind, NodeStyle, PointerId, UiTree,
     layout::{
-        AvailableSpace, Display, FlexDirection, Length, Size, ViewportMetrics, fr, layout_tree,
+        AvailableSpace, Direction, Display, FlexDirection, Length, Size, ViewportMetrics, fr,
+        layout_tree,
     },
     paint::extract_draw_list,
-    text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
+    text::{Blob, GenericFamily, ResolvedTextStyle, TextContent, TextLayoutCache, TextStyle},
 };
 use fret_data::{
     DataStore, UiValue,
@@ -65,13 +68,22 @@ fn layout_with_text(tree: &mut UiTree, text: &mut TextLayoutCache, viewport: (f3
             let Some(content) = kind.text_content() else {
                 return Size::ZERO;
             };
-            let probe = known
-                .width
-                .map_or(available.width, AvailableSpace::Definite);
-            let (width, height) = text.measure_intrinsic(id, content, style, probe, 1.0);
-            Size { width, height }
+            measure_label(text, id, content, style, known.width, available.width)
         },
     );
+}
+
+fn measure_label(
+    text: &mut TextLayoutCache,
+    id: NodeId,
+    content: TextContent<'_>,
+    style: ResolvedTextStyle<'_>,
+    known: Option<f32>,
+    available: AvailableSpace,
+) -> Size<f32> {
+    let probe = known.map_or(available, AvailableSpace::Definite);
+    let (width, height) = text.measure_intrinsic(id, content, style, probe, 1.0);
+    Size { width, height }
 }
 
 fn selection() -> Report {
@@ -126,6 +138,12 @@ fn selection() -> Report {
 }
 
 fn resize() -> Report {
+    const LABEL: &str = "AAAAA AAAAAA";
+    let text_style = TextStyle {
+        font_size: Length::Px(8.0),
+        wrap: true,
+        ..TextStyle::default()
+    };
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
@@ -143,6 +161,7 @@ fn resize() -> Report {
         ..NodeStyle::default()
     };
     let grid = spawn_child(&mut tree, root, NodeKind::Box, grid_style(5));
+    let mut text_nodes = Vec::with_capacity(332);
     for _ in 0..83 {
         let card = spawn_child(
             &mut tree,
@@ -158,28 +177,21 @@ fn resize() -> Report {
             let label = spawn_child(
                 &mut tree,
                 labels,
-                NodeKind::Text("AAAAA AAAAAA".into()),
+                NodeKind::Text(LABEL.into()),
                 NodeStyle {
                     text_color: Color::WHITE,
                     ..NodeStyle::default()
                 },
             );
-            tree.set_text_style(
-                label,
-                TextStyle {
-                    font_size: Length::Px(8.0),
-                    wrap: true,
-                    ..TextStyle::default()
-                },
-            )
-            .expect("benchmark label style");
+            tree.set_text_style(label, text_style.clone())
+                .expect("benchmark label style");
+            text_nodes.push(label);
         }
     }
-    let first_card = tree.children(grid)[0];
-    let first_label = tree.children(tree.children(first_card)[0])[0];
+    let first_label = text_nodes[0];
     let mut text = text_cache();
     let mut list = DrawList::new();
-    sample(
+    let mut report = sample(
         "B5",
         "Taffy layout and draw extraction with Parley text wraps across 500 nested Flex/Grid nodes",
         |frame| {
@@ -194,18 +206,51 @@ fn resize() -> Report {
             assert_eq!(text.semantic_lines(&tree, first_label).count(), lines);
             measurement
         },
-    )
+    );
+    // The probes run after sampling so cache inspection is outside the measured frame.
+    let previous_width = tree.bounds(root).unwrap().width;
+    let width = if previous_width == 960.0 {
+        992.0
+    } else {
+        960.0
+    };
+    let metrics = ViewportMetrics::new((width, 768.0));
+    let style = text_style.resolve(Direction::Ltr, None, metrics.root_font_size);
+    report.resize_probes = Some(["changed width", "retained width"].map(|phase| {
+        let mut probe = ResizeProbe {
+            phase,
+            glyph_cache_queries: text_nodes.len(),
+            ..Default::default()
+        };
+        layout_tree(&mut tree, metrics, |id, kind, style, known, available| {
+            let Some(label) = kind.text_content() else {
+                return Size::ZERO;
+            };
+            probe.leaf_measurements += 1;
+            measure_label(&mut text, id, label, style, known.width, available.width)
+        });
+        probe.glyph_cache_hits = text_nodes
+            .iter()
+            .filter(|&&id| {
+                let width = tree.bounds(id).unwrap().width;
+                text.glyphs(id, LABEL, style, Some(width), 1.0).is_some()
+            })
+            .count();
+        extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+        tree.clear_dirty();
+        probe
+    }));
+    report
 }
 
 fn diamonds() -> Report {
-    const DIAMONDS: usize = 333;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let input = store.key::<i64>("input");
     store.set_typed(input, 0);
-    let mut computed = Vec::with_capacity(3 * DIAMONDS);
+    let mut computed = Vec::with_capacity(3 * B6_DIAMONDS);
     let mut join = input.id();
-    for index in 0..DIAMONDS {
+    for index in 0..B6_DIAMONDS {
         let upstream = join;
         let left = store.path(&format!("diamond.{index}.left"));
         let right = store.path(&format!("diamond.{index}.right"));
@@ -234,32 +279,29 @@ fn diamonds() -> Report {
     store
         .replace_computed(computed)
         .expect("acyclic diamond graph");
-    assert_eq!(store.flush(&mut tree).derived_evaluated, 3 * DIAMONDS);
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 3 * B6_DIAMONDS);
+    // The seed changes but its parity stays even, so the first two results stay equal.
+    assert!(store.set_typed(input, 2));
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 2);
+    assert_eq!(store.revision(join), Some(1));
 
     sample(
         "B6",
-        "Writes alternate full propagation and first-fork equality cutoff in a 1,000-path diamond DAG",
+        "Seed write and eager flush through the 1,000-path DAG with 999 derived evaluations per sample. First-fork equality cutoff checked before warmup",
         |frame| {
-            let seed = [1, 3, 2, 4][frame % 4];
+            let seed = i64::from(B6_SEEDS[frame % B6_SEEDS.len()]);
             let mut evaluated = 0;
             let measurement = measure(|| {
                 store.set_typed(input, seed);
                 evaluated = store.flush(&mut tree).derived_evaluated;
                 None
             });
-            assert_eq!(
-                evaluated,
-                if frame.is_multiple_of(2) {
-                    3 * DIAMONDS
-                } else {
-                    2
-                }
-            );
+            assert_eq!(evaluated, 3 * B6_DIAMONDS);
             assert_eq!(
                 store.get(join),
-                Some(&UiValue::F64((seed % 2) as f64 + 2.0 * DIAMONDS as f64))
+                Some(&UiValue::F64(seed as f64 + 2.0 * B6_DIAMONDS as f64))
             );
-            assert_eq!(store.revision(join), Some(frame as u64 / 2 + 2));
+            assert_eq!(store.revision(join), Some(frame as u64 + 2));
             measurement
         },
     )

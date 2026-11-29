@@ -7,7 +7,10 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use fret_bench::{Report, WORKLOADS, measure, print_reports, sample, wanted};
+use fret_bench::{
+    B4_X_STEP, B4_Y_STEP, B6_DIAMONDS, B6_SEEDS, Report, WORKLOADS, measure, print_reports, sample,
+    scroll_offset, wanted,
+};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter, set_platform, update_timers_and_animations};
 use slint::{
@@ -282,12 +285,8 @@ fn scroll(platform: &HeadlessPlatform) -> Report {
         "B4",
         "Two 960 x 768 ListViews with 100k variable-height rows each; list and 100-column grid scroll plus software raster; vertical virtualization only",
         |frame| {
-            let offset = |step: f64, limit: f64| {
-                let phase = ((frame + 1) as f64 * step) % (2.0 * limit);
-                (phase - limit).abs() - limit
-            };
-            let x = offset(37.0, 100.0 * 96.0 - 960.0);
-            let y = offset(29.0, (total_height - 768) as f64);
+            let x = -scroll_offset(frame, B4_X_STEP, 100.0 * 96.0 - 960.0);
+            let y = -scroll_offset(frame, B4_Y_STEP, (total_height - 768) as f64);
             measure(|| {
                 ui.set_property("list-y", y.into()).expect("scroll list");
                 ui.set_property("grid-y", y.into())
@@ -337,46 +336,44 @@ fn instantiate(compiler: &Compiler, source: String, name: &str) -> ComponentInst
 }
 
 fn diamond_graph() -> Report {
-    const DIAMONDS: usize = 333;
     let mut source = String::from(
         "export component DiamondGraph inherits Window {\n    in property <int> seed;\n",
     );
     let mut input = "seed".to_string();
-    for i in 0..DIAMONDS - 1 {
-        writeln!(source, "    property <int> left-{i}: {input} + 1;").unwrap();
-        writeln!(source, "    property <int> right-{i}: {input} * 2;").unwrap();
+    for i in 0..B6_DIAMONDS {
+        let fork = if i == 0 { "mod(seed, 2)" } else { &input };
+        writeln!(source, "    property <int> left-{i}: {fork} + 1;").unwrap();
+        writeln!(source, "    property <int> right-{i}: {fork} + 3;").unwrap();
         input = format!("join-{i}");
+        let output = if i + 1 == B6_DIAMONDS { "out " } else { "" };
         writeln!(
             source,
-            "    property <int> {input}: right-{i} - left-{i} + 1;"
+            "    {output}property <int> {input}: (left-{i} + right-{i}) / 2;"
         )
         .unwrap();
     }
-    writeln!(source, "    out property <int> last-input <=> {input};").unwrap();
-    writeln!(source, "    property <bool> last-left: {input} >= 0;").unwrap();
-    writeln!(source, "    property <bool> last-right: {input} < 0;").unwrap();
-    source.push_str("    out property <bool> result: last-left && !last-right;\n}");
+    source.push('}');
 
     let ui = instantiate(&Compiler::new(), source, "DiamondGraph");
     update_timers_and_animations();
-    ui.get_property("result").expect("prime the diamond graph");
+    let base = 2 * B6_DIAMONDS as i32;
+    assert_eq!(ui.get_property(&input).unwrap(), Value::from(base));
 
     sample(
         "B6",
-        "1,000 Slint property nodes in 333 diamonds; final fork values stay equal; interpreter input write and lazy terminal read",
+        "Interpreter seed write and lazy terminal read through all 333 diamonds in the 1,000-property DAG",
         |frame| {
-            let seed = i32::from(frame.is_multiple_of(2));
+            let seed = B6_SEEDS[frame % B6_SEEDS.len()];
             let mut result = Value::Void;
             let measurement = measure(|| {
                 ui.set_property("seed", seed.into())
                     .expect("update the diamond root");
                 result = ui
-                    .get_property("result")
-                    .expect("evaluate all required bindings");
+                    .get_property(&input)
+                    .expect("evaluate the diamond terminal");
                 None
             });
-            assert_eq!(result, Value::Bool(true));
-            assert_eq!(ui.get_property("last-input").unwrap(), Value::from(seed));
+            assert_eq!(result, Value::from(base + seed));
             measurement
         },
     )

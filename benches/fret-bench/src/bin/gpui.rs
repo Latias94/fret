@@ -1,6 +1,8 @@
 //! GPUI CPU benchmarks using real layout and scene construction on its test platform.
 
-use fret_bench::{Report, measure, print_reports, sample, wanted};
+use fret_bench::{
+    B4_X_STEP, B4_Y_STEP, Report, measure, print_reports, sample, scroll_offset, wanted,
+};
 use gpui::{
     AnyView, AnyWindowHandle, Bounds, Entity, ListAlignment, ListState, Pixels, StyledText,
     TestAppContext, TextLayout, Window, WindowBounds, WindowHandle, WindowOptions, div, list,
@@ -210,8 +212,6 @@ fn selection() -> Report {
 const VIRTUAL_ROWS: usize = 100_000;
 const GRID_COLUMNS: usize = 100;
 const COLUMN_WIDTH: f32 = 96.0;
-const SCROLL_Y: f32 = 29.0;
-const SCROLL_X: f32 = 37.0;
 
 struct VirtualRows {
     list: ListState,
@@ -229,11 +229,10 @@ impl VirtualRows {
     }
 
     fn scroll(&mut self, frame: usize) {
-        self.list.scroll_by(px(SCROLL_Y));
-        self.grid.scroll_by(px(SCROLL_Y));
+        self.list.scroll_by(px(B4_Y_STEP as f32));
+        self.grid.scroll_by(px(B4_Y_STEP as f32));
         let max_left = GRID_COLUMNS as f32 * COLUMN_WIDTH - VIEWPORT_WIDTH;
-        let distance = (frame as f32 + 1.0) * SCROLL_X % (2.0 * max_left);
-        self.left = max_left - (max_left - distance).abs();
+        self.left = scroll_offset(frame, B4_X_STEP, f64::from(max_left)) as f32;
     }
 }
 
@@ -443,10 +442,10 @@ mod tests {
                     assert_eq!(state.logical_scroll_top().item_ix, 1);
                     let row = state.bounds_for_item(1).expect("lay out the second row");
                     assert_eq!(row.size.height, px(17.0));
-                    assert_eq!(row.top(), px(16.0 - SCROLL_Y));
+                    assert_eq!(row.top(), px(16.0 - B4_Y_STEP as f32));
                     assert!(state.bounds_for_item(VIRTUAL_ROWS - 1).is_none());
                 }
-                assert_eq!(view.left, SCROLL_X);
+                assert_eq!(view.left, B4_X_STEP as f32);
             })
             .expect("read both scrolled viewports");
     }

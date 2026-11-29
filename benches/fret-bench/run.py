@@ -32,7 +32,7 @@ def build(source, target, framework, jobs, incremental):
     return binary, seconds
 
 
-def workloads(binary, args):
+def workloads(binary, framework, args):
     reports = []
     for case in WORKLOADS:
         output = subprocess.check_output(
@@ -41,7 +41,11 @@ def workloads(binary, args):
                               "FRET_BENCH_WARMUP": str(args.warmup)},
         )
         report = json.loads(output.strip().splitlines()[-1])
-        [result] = [result for result in report["workloads"] if result["id"] == case]
+        if report["framework"].lower() != framework or report["build_revision"] != 0:
+            raise ValueError(f"{framework} {case}: unexpected benchmark executable or build revision")
+        [result] = report["workloads"]
+        if result["id"] != case or ("reason" not in result and result["samples"] != args.samples):
+            raise ValueError(f"{framework} {case}: unexpected workload or sample count")
         reports.append(result)
     return reports
 
@@ -51,7 +55,7 @@ def run(framework, args):
     target.mkdir(exist_ok=True)
     if args.reuse:
         binary, _ = build(ROOT, target, framework, args.jobs, incremental=False)
-        return {"build": None, "workloads": workloads(binary, args)}
+        return {"build": None, "workloads": workloads(binary, framework, args)}
     with tempfile.TemporaryDirectory(prefix=f"{framework}-", dir=target) as directory:
         scratch = Path(directory)
         source = shutil.copytree(ROOT, scratch / "source", ignore=shutil.ignore_patterns(
@@ -62,7 +66,7 @@ def run(framework, args):
         manifest.write_text(manifest.read_text().replace('"../../crates/', f'"{crates.as_posix()}/'))
         binary, cold = build(source, scratch / "target", framework, args.jobs, incremental=True)
         size = binary.stat().st_size
-        reports = workloads(binary, args)
+        reports = workloads(binary, framework, args)
         entry = source / "src/lib.rs"
         contents = entry.read_text()
         before = "pub const BUILD_REVISION: u32 = 0;"
@@ -82,16 +86,22 @@ def markdown(data):
         f"{metadata['platform']} · {metadata['cpu']} · {metadata['rustc']}", "",
         f"{metadata['samples']} samples and {metadata['warmup']} warmup frames per process. "
         f"Cargo build job limit {metadata['jobs']}. See [method and reproduction commands](README.md).",
-        "", "| Framework | Workload | Median ms | p95 ms | p99 ms | Allocations median / max | Draws max | Upload B max | RSS MiB |",
+        "",
+        "Times are wall-clock durations for the reported phases. Rust allocations are counted on the sampling thread. "
+        "GPU draws and instance and atlas uploads are available for Fret B1, B2, and B4 with an adapter. "
+        "A dash denotes an unavailable measurement.",
+        "", "| Framework | Workload | Median ms | p95 ms | p99 ms | Rust allocations median / max | GPU draws max | Instance + atlas upload B max | RSS MiB |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     scopes = []
+    resize_probes = []
     for framework, suite in data["frameworks"].items():
         for result in suite["workloads"]:
             name, case = f"{framework} {data['versions'][framework]}", result["id"]
+            scope = f"- {framework} {case} · {result['scope']}"
             if reason := result.get("reason"):
                 lines.append(f"| {name} | {case} | Skip | — | — | — | — | — | — |")
-                scopes.append(f"- {framework} {case} skipped. {reason}")
+                scopes.append(f"{scope}. {reason}")
                 continue
             gpu = result["gpu_max"] or {}
             rss = result["rss_bytes"]
@@ -101,13 +111,21 @@ def markdown(data):
                 f"{result['p99_ms']:.4f} | {result['median_allocations']:,} / {result['max_allocations']:,} | "
                 f"{gpu.get('draw_calls', '—')} | {gpu.get('uploaded_bytes', '—')} | {memory} |"
             )
-            scopes.append(f"- {framework} {case} · {result['scope']}")
+            scopes.append(scope)
+            resize_probes.extend(result.get("resize_probes", []))
     lines += ["", "## Build and edit costs", "",
               "| Framework | Cold release s | One-line Rust edit s | Stripped release bytes |",
               "| --- | ---: | ---: | ---: |"]
     for framework, suite in data["frameworks"].items():
         if measured := suite["build"]:
             lines.append(f"| {framework} | {measured['cold_seconds']:.2f} | {measured['edit_seconds']:.2f} | {measured['stripped_bytes']:,} |")
+    if resize_probes:
+        lines += ["", "## Fret B5 cache probes", "",
+                  "| Untimed probe | Text leaf measurements requested by layout | Positioned glyph cache hits |",
+                  "| --- | ---: | ---: |"]
+        for probe in resize_probes:
+            hits, total = probe['glyph_cache_hits'], probe['glyph_cache_queries']
+            lines.append(f"| {probe['phase']} | {probe['leaf_measurements']:,} | {hits:,} / {total:,} ({hits / total:.0%}) |")
     lines += ["", "## Measured phases", "", *scopes, ""]
     return "\n".join(lines)
 
