@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use fret_core::input::{Modifiers, PointerPhase};
+use fret_core::input::PointerPhase;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use fret_core::{ActiveInputDevice, NavDirection};
 use fret_core::{InputEvent, PointerButton, PointerId};
@@ -14,7 +14,7 @@ use winit::event::{
     ElementState, Ime, Modifiers as NativeModifiers, MouseButton, MouseScrollDelta, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersKeyState, NamedKey};
+use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 use super::gpu::{Gpu, ShaderChange, adapter};
@@ -158,23 +158,12 @@ impl ApplicationHandler<()> for App {
                 state.pointer(PointerPhase::Wheel(delta));
             }
             WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers,
-            WindowEvent::KeyboardInput { event, .. } => {
-                let modifiers = state.modifiers.state();
-                let key = NativeKey {
-                    key: &event.logical_key,
-                    state: event.state,
-                    repeat: event.repeat,
-                    text: event.text.as_deref(),
-                    modifiers: Modifiers {
-                        shift: modifiers.shift_key(),
-                        ctrl: modifiers.control_key(),
-                        alt: modifiers.alt_key(),
-                        meta: modifiers.super_key(),
-                    },
-                    alt_graph: !cfg!(target_os = "macos")
-                        && modifiers.alt_key()
-                        && state.modifiers.ralt_state() == ModifiersKeyState::Pressed,
-                };
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                let key = NativeKey::from_winit(&event, state.modifiers, false);
                 match state.live.hud.key(key, Instant::now()) {
                     Ok(response)
                         if !response.consumed

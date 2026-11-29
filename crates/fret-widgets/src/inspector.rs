@@ -959,6 +959,7 @@ impl VisualInspector {
             .source_span(id)
             .ok_or(VisualInspectorError::NoSelection)?;
         let tag = mounted.tag(id).ok_or(VisualInspectorError::NoSelection)?;
+        let name = name.trim();
         let mut entry = visual_property(name, literal)?;
         let name = canonical_property(tag, name);
         let tag = SmolStr::new(tag);
@@ -1034,7 +1035,7 @@ impl VisualInspector {
             Some("fret.visual.snapshot") => self.write_snapshot(tree, store),
             Some("fret.visual.export") => set_visual(store, "export", self.export_diff()),
             Some("fret.visual.apply") => {
-                let name = visual_text(store, "property").to_owned();
+                let name = visual_text(store, "property").trim().to_owned();
                 let literal = visual_text(store, "literal").to_owned();
                 let report = match self.edit(tree, store, mounted, &name, &literal) {
                     Ok(()) => format!("Applied {name}"),
@@ -1086,7 +1087,7 @@ impl VisualInspector {
                 node.label.as_deref().unwrap_or_default()
             ),
         );
-        let authored = visual_text(store, "property");
+        let authored = visual_text(store, "property").trim();
         let span = mounted.property_source(id, authored).or(node.source_span);
         let location = span.map_or_else(|| "Rust node".to_owned(), format_span);
         set_visual(store, "source", location);

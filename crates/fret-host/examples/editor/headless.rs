@@ -238,7 +238,7 @@ fn native_key(
             repeat: false,
             text,
             modifiers,
-            alt_graph: false,
+            is_synthetic: false,
         }
         .dispatch(|event| dispatch(editor, SCENE, ui, event));
     }

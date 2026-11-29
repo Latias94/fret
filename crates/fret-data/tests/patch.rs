@@ -7,7 +7,8 @@ use fret_core::{
     layout::{Direction, Length, Overflow, SafeEdge},
 };
 use fret_data::{
-    DataStore, PathOrigin, UiValue, ValueKind,
+    BlueprintDraft, DataStore, MountId, PathOrigin, SandboxLimit, SandboxPolicy, UiValue,
+    ValidationKind, ValueKind,
     blueprint::{BlueprintNode, PropExpr, SourceSpan, parse_blueprint},
     expr::CompiledExpr,
     i18n::{L10nRequest, Localizer},
@@ -750,6 +751,46 @@ impl Localizer for Formats {
         text.push_str(request.key);
         true
     }
+}
+
+#[test]
+fn sandbox_rejects_oversized_localization_args_before_formatting() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let namespace = MountId("mod.editor".into());
+    let mut policy = SandboxPolicy::for_mount(namespace.clone());
+    policy.limits.max_string_bytes = 32;
+    policy.readable_host_paths.insert("host.label".into());
+    let label = store.path("host.label");
+    let formats = Rc::new(Cell::new(0));
+    store.set_localizer(Some(Box::new(Formats(formats.clone()))));
+    let source = r#"template Main { text value="[{t('title', label=host.label)}]"; }"#;
+    let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
+
+    let at_limit = "é".repeat(16);
+    store.set(label, UiValue::Str(format!("{at_limit}a").into()));
+    let errors = draft
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            Some(namespace.clone()),
+            &policy,
+        )
+        .unwrap_err();
+    assert_eq!(
+        errors[0].kind,
+        ValidationKind::Limit(SandboxLimit::StringBytes)
+    );
+    assert_eq!(formats.get(), 0);
+
+    store.set(label, UiValue::Str(at_limit.into()));
+    let mounted = draft
+        .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
+        .unwrap();
+    let id = tree.children(mounted.root())[0];
+    assert_eq!(tree.kind(id), Some(&NodeKind::Text("[title]".into())));
+    assert_eq!(formats.get(), 1);
 }
 
 #[test]

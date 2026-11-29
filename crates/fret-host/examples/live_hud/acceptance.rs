@@ -660,7 +660,7 @@ fn press(
             repeat: false,
             text,
             modifiers,
-            alt_graph: false,
+            is_synthetic: false,
         },
         now,
     )?;

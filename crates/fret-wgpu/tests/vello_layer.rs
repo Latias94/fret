@@ -225,6 +225,44 @@ fn vello_prepass_rejects_invalid_sizes() {
 }
 
 #[test]
+fn vello_prepass_preserves_pending_layers_on_invalid_size() {
+    let (device, queue) = device_and_queue();
+    let mut layers = VelloLayerRenderer::new(&device, &queue);
+    let bindings = TextureBindings::new();
+    let scene = Scene::new(16, 16);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut prepass = layers.begin_prepass();
+    assert!(
+        prepass
+            .render(&mut encoder, ID, 1, &scene, &bindings)
+            .unwrap()
+    );
+    let view = prepass.external_texture(ID).unwrap().view.clone();
+
+    let invalid = Scene::new(0, 16);
+    assert!(matches!(
+        prepass.render(&mut encoder, ID, 2, &invalid, &bindings),
+        Err(VelloLayerError::InvalidSize {
+            width: 0,
+            height: 16,
+            ..
+        })
+    ));
+    assert_eq!(prepass.external_texture(ID).unwrap().view, view);
+
+    let second = TextureId(2);
+    assert!(
+        prepass
+            .render(&mut encoder, second, 1, &scene, &bindings)
+            .unwrap()
+    );
+    let submission = queue.submit([encoder.finish()]);
+    prepass.submitted(&submission);
+    assert_eq!(layers.external_texture(ID).unwrap().view, view);
+    assert!(layers.external_texture(second).is_some());
+}
+
+#[test]
 fn vello_prepass_composites_distinct_layers_with_opacity_in_one_submit() {
     let (device, queue) = device_and_queue();
     let mut layers = VelloLayerRenderer::new(&device, &queue);

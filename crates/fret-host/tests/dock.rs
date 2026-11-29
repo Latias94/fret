@@ -390,3 +390,43 @@ fn tickets_from_another_session_cannot_settle_the_same_window_and_surface_ids() 
     );
     assert_eq!(second.window(TAB_A), None);
 }
+
+#[test]
+fn floating_drag_can_restore_hit_testing_after_close_or_dock() {
+    for close in [false, true] {
+        let mut dock = dockspace();
+        open_tabs(&mut dock, CHILD, &[TAB_A, TAB_B]);
+        let enable = dock.set_pointer_passthrough(CHILD, true).unwrap();
+        assert!(dock.acknowledge_pointer_passthrough(enable, PointerPassthroughAck::Applied));
+        if close {
+            let plan = dock.request_close(CHILD).unwrap();
+            assert!(matches!(
+                dock.resolve_close(&plan, CloseDecision::Approve),
+                Some(CloseOutcome::Approved(_))
+            ));
+        } else {
+            let frame = dock.begin_presentation(TAB_A, ROOT).unwrap();
+            assert!(
+                dock.acknowledge(frame, PresentationReceipt::Presented(ROOT))
+                    .is_some()
+            );
+        }
+        let disable = dock.set_pointer_passthrough(CHILD, false).unwrap();
+        assert!(dock.acknowledge_pointer_passthrough(disable, PointerPassthroughAck::Applied));
+        assert_eq!(
+            dock.pointer_passthrough(CHILD),
+            Some(PointerPassthrough::Disabled)
+        );
+        if close {
+            let retired = dock.begin_retirement(CHILD).unwrap();
+            assert!(dock.acknowledge_retirement(retired));
+        } else {
+            assert!(dock.is_admitted(CHILD));
+            assert_eq!(dock.window(TAB_B), Some(CHILD));
+            assert_eq!(
+                dock.destination(TAB_B, PointerClearance::Unobstructed),
+                Some(CHILD)
+            );
+        }
+    }
+}

@@ -387,6 +387,38 @@ fn consumer_word_navigation_crosses_full_text_runs_in_both_directions() {
 }
 
 #[test]
+fn a_word_split_at_grapheme_255_has_no_extra_word_boundary() {
+    let value = "word ".repeat(50) + "fourteen next";
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let input = spawn_input(&mut tree, root, &value);
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let update = update(&mut bridge, &mut tree, root, &TextLayoutCache::new());
+    let runs = node(&update, access_id(input)).children();
+    assert_eq!(node(&update, runs[0]).character_lengths().len(), 255);
+    assert_eq!(node(&update, runs[1]).word_starts(), &[4]);
+    let consumer = accesskit_consumer::Tree::new(update, true);
+    let input = consumer
+        .state()
+        .node_by_tree_local_id(access_id(input), TreeId::ROOT)
+        .unwrap();
+    let mut word = input.document_start();
+    for _ in 0..50 {
+        word = word.forward_to_word_start();
+    }
+    assert_eq!(word.to_global_usv_index(), 250);
+    let next = word.forward_to_word_start();
+    assert_eq!(next.to_global_usv_index(), 259);
+    assert_eq!(next.backward_to_word_start(), word);
+    let mut character = word;
+    for i in 251..=257 {
+        character = character.forward_to_character_start();
+        assert_eq!(character.to_global_usv_index(), i);
+    }
+}
+
+#[test]
 fn inherited_secret_retracts_text_runs_and_author_metadata() {
     let mut tree = UiTree::new();
     let root = spawn_box(&mut tree);

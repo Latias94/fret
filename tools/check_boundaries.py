@@ -39,11 +39,11 @@ FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
 
 LOC_BUDGETS: dict[str, int] = {
     "fret-render": 2_000,
-    "fret-core": 6_000,
-    "fret-data": 5_000,
+    "fret-core": 5_650,
+    "fret-data": 4_550,
     "fret-wgpu": 6_000,
     "fret-widgets": 5_000,
-    "fret-host": 3_500,
+    "fret-host": 3_150,
 }
 
 MAX_WGSL_FILES = 5

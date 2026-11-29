@@ -336,7 +336,7 @@ impl Dockspace {
             &mut self, window: HostWindowId, enabled: bool,
         ) -> Option<SetPointerPassthrough> {
             let state = self.windows.get_mut(&window)?;
-            if !state.interactive()
+            if !(state.interactive() || !enabled && state.phase == WindowPhase::Closing)
                 || matches!(state.passthrough, PointerPassthrough::Pending(_))
                 || state.passthrough == settled_passthrough(enabled)
             {

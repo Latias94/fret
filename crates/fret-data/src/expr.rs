@@ -214,10 +214,16 @@ impl EvalScratch {
                     let mut text = fallback.as_deref().unwrap_or(key);
                     if let Some(host) = inputs.localizer {
                         self.run(&args.ops, inputs, None)?;
+                        let values = &self.stack[stack_base..];
+                        if values.iter().any(|value| {
+                            value.as_str().is_some_and(|text| text.len() > inputs.max_bytes)
+                        }) {
+                            return Err(fmt::Error);
+                        }
                         let out = &mut self.localized;
                         out.clear();
                         let request = L10nRequest {
-                            key, attr: attr.as_deref(), args: &args.names, values: &self.stack[stack_base..],
+                            key, attr: attr.as_deref(), args: &args.names, values,
                         };
                         if host.format(&request, out) {
                             text = out;

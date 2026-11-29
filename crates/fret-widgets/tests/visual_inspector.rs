@@ -244,11 +244,16 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
     assert_eq!(scene.click("Snapshot"), VisualAction::Handled);
     assert!(scene.value("report").contains("host.secret = [redacted]"));
     assert!(!scene.value("report").contains("private payload"));
+    let source = scene.value("source").to_owned();
+    let property = scene.store.find_path("fret.visual.property").unwrap();
+    assert!(scene.store.set(property, UiValue::Str(" \tbg ".into())));
     assert_eq!(scene.click("Apply"), VisualAction::Handled);
+    assert_eq!(scene.value("report"), "Applied bg");
+    assert_eq!(scene.value("source"), source);
     assert_eq!(scene.color(), Color::from_srgb8(57, 90, 145, 255));
     assert_eq!(scene.tree.parent(child), Some(target));
     for (name, value) in [
-        ("bg", "\"#456789\""),
+        ("\tbg\u{2003}", "\"#456789\""),
         ("padding-start", "19"),
         ("padding", "12"),
     ] {
@@ -379,8 +384,9 @@ fn visual_inspector_rejects_identity_and_multiline_edits() {
     scene.edit("width", "120").unwrap();
     let before = scene.inspector.export_diff();
     for (name, literal) in [
-        ("id", "\"replacement\""),
-        ("key", "\"replacement\""),
+        (" id ", "\"replacement\""),
+        ("\tkey ", "\"replacement\""),
+        (" \t", "200"),
         ("bind:width", "200"),
         ("value", "\"\"\"\nfirst\nsecond\n\"\"\""),
         ("value", "#\"\"\"\r\nfirst\r\nsecond\r\n\"\"\"#"),
