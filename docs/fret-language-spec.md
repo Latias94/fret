@@ -1,0 +1,134 @@
+# `.fret` Language Reference (KDL v2)
+
+Fret UI files (`.fret`) are pure **KDL 2.0.0** documents parsed directly by `kdl = "6"` (`fret-data`).
+There is no custom lexer and no embedded scripting VM: layouts, styles, semantic tokens, motion,
+cues, localization, and bindings are declarative data reconciled in place at **< 16 ms** without
+recompiling Rust.
+
+---
+
+## 1. Strict KDL v2 Lexical Rules
+
+| Concept | Valid `.fret` (KDL v2) | Invalid (Will Fail Parse) |
+| --- | --- | --- |
+| Booleans & null | `#true`, `#false`, `#null` | `true`, `false`, `null` |
+| Hex colors | `"#18181b"`, `"#77f5dfcc"` (must be quoted) | `#18181b` |
+| Design tokens | `$accent`, `$surface.raised`, `$ns::token` (bare identifier) | `"$accent"` (treated as literal string) |
+| Logical `px` / numbers | `16`, `1.5`, `"16px"` | `16px` (bare unit is illegal in KDL v2) |
+| Responsive lengths | `"50%"`, `"100vw"`, `"100vh"`, `"10vmin"`, `"10vmax"`, `"1.5rem"`, `"safe-top+12"` or `(pct)50`, `(vw)100`, `(rem)1.5` | `50%`, `100vw` |
+| Durations | `"180ms"`, `"0.2s"`, `(ms)180`, `(s)1` | `180ms`, `180` (bare number rejected in `transition`/`animation`) |
+| Localization | `(t)"hud.title"` or `"{t('inv.items', count=player.count)}"` | — |
+| Comments | `// line`, `/* block */`, `/- node` (slashdash) | `# comment` |
+
+---
+
+## 2. Top-Level Declarations
+
+| Declaration | Syntax | Purpose |
+| --- | --- | --- |
+| `import` | `import "theme.fret"` / `import "@fret-ui/app/button.fret" as="ui"` | Multi-file composition via hostless `AssetProvider`; tracked for transitive hot-reload |
+| `tokens` | `tokens { surface.base "#101419"; accent.primary "#77f5df"; }` | Base design tokens lowered into `PathOrigin::Token` |
+| `theme` | `theme "amber" { tokens { ... }; style ".panel" { ... }; }` | Runtime-switchable theme overlay (tokens + style overrides) |
+| `style` | `style ".btn:hover" { bg $accent.hover; transition bg "160ms" ease-out; }` | Selector rules, pseudo-states, transitions, animations, and cues |
+| `state` | `state "draft_note" "Hello"` | UI-local state defaults (`PathOrigin::Local`), preserved across hot-reload |
+| `computed` | `computed "hp_pct" "{clamp(player.hp / player.max_hp, 0, 1)}"` | Glitch-free static-DAG derived paths evaluated in topological `rank` order |
+| `keyframes` | `keyframes "pulse" { at 0.0 { opacity 0.4; }; at 1.0 { opacity 1; }; }` | Timeline animations (`offset` in `0.0..=1.0`, paint/transform properties only) |
+| `template` | `template "PlayerHud" { ... }` | Reusable UI subtree with optional `slot "name"` projection points |
+| `extern` *(opt)* | `extern "player.hp" f64 read-only=#true` | Optional host path contract recorded in `UiBlueprint::extract_manifest()` |
+| `action` *(opt)* | `action "hud.cast"` | Optional action contract recorded in `UiBlueprint::extract_manifest()` |
+
+---
+
+## 3. Built-In Tags, Flow Directives & Custom Tags
+
+### Core Visual & Interactive Tags
+- **Containers**: `box`, `scroll_view` (or `scroll-view`, auto-sets `overflow="scroll"`)
+- **Text & Actions**: `text`, `button` (focusable), `text_input` (or `text-input`, editable + focusable)
+- **Focusable Controls**: `toggle`, `dropdown`, `drag_number` (plus external primitives mounted via `Widgets`)
+- **Media & Engine Seams**:
+  - `sprite` / `nine_slice`: `texture="{...}"` (alias `atlas`), `uv="{...}"`, `nine-slice="{...}"`, `tint`
+  - `viewport`: `texture="{...}"`, `uv="{...}"`, `interactive=#true` (zero-copy 3D/2D `ExternalTextureDesc`)
+  - `custom`: `material="hud_glow.wgsl"` (or `"@pkg/mat"`), supports custom WGSL & vertex-pulled particles
+
+### Flow & Composition Directives (Inside `template`)
+- `if "{cond}" { ... }` — conditional subtree mounting/unmounting
+- `for item="row" in="{items}" key="id" { ... }` — keyed list reconciliation (always provide a stable `key`!)
+- `use "TemplateName" prop=val { ... }` / `use "ui::Button" { ... }` — template instantiation with optional `slot "<name>"`
+- **Stable Identity**: Give interactive/stateful nodes explicit `id="..."` (or `key="..."` inside `for`) so `.fret` hot-reload preserves focus, scroll offsets, IME text drafts, and active animations in place.
+
+### Third-Party Extension Tags (`CustomTagSpec`)
+External crates (`fret-table`, `fret-grid`, `fret-nodes`, etc.) register `CustomTagSpec { tag, props }` at mount time so `.fret` templates can write custom tags with full `SourceSpan` load-time validation, `MountDelta` incremental updates, and 0ms hot-reload.
+
+---
+
+## 4. Bindings, Expressions & Events
+
+### One-Way & Two-Way Bindings
+- **One-way**: `value="{player.name}"`, `bg="{is_ready ? '#16a34a' : '#334155'}"`, `text="HP: {player.hp}/{player.max_hp}"`
+- **Two-way**: `bind:value="{crew_note}" commit="change"` (`commit` accepts `"change"`, `"blur"`, or `"enter"`). Emits `UiAction::SetPath { source, path, value, phase, source_kind }`.
+- **Events**: `on-click="hud.cast"`, `on-change="..."`, `on-submit="..."`, `on-key-down="..."` (use `<pkg>.<action>` namespacing in reusable packages).
+
+### Expression Grammar (`CompiledExpr` Static DAG)
+- **Operators** (lowest to highest precedence):
+  - Ternary: `cond ? yes : no`
+  - Logical: `||`, `&&`, unary `!`
+  - Equality & comparison: `==`, `!=`, `<=`, `>=`, `<`, `>`
+  - Arithmetic: `+`, `-`, `*`, `/`, `%`, unary `-`
+  - Field access: `row.stats.hp`
+- **Built-in Functions**: `clamp(x, min, max)`, `min(a, b)`, `max(a, b)`, `round(x)`, and `t('key', arg=expr)` (localization with optional `fallback="..."` prop on the node).
+- **No loops, closures, or arbitrary side effects**: All expressions compile to a flat bounded RPN instruction stream (`max_expr_ops`), guaranteeing deterministic sandbox execution.
+
+---
+
+## 5. Style Properties, Canonical Aliases, Pseudo-States, Motion & Cues
+
+### Canonical Property Aliases
+| Shorthand | Canonical Property | Scope |
+| --- | --- | --- |
+| `bg` | `background` | All nodes |
+| `color` | `text-color` | All nodes |
+| `align` | `align-items` | All nodes |
+| `atlas` | `texture` | `sprite`, `nine_slice`, `viewport` |
+| `text`, `label` | `value` | `text`, `button`, `text_input` / `text-input` |
+
+### Supported Style & Text Properties
+- **Layout (`taffy 0.16`)**: `display` (`none|flex|grid`), `overflow` (`visible|clip|hidden|scroll`), `clip-children` (`#true|#false`), `width`, `height`, `direction` (`ltr|rtl|inherit`), `flex-direction` (`row|column|row-reverse|column-reverse`), `flex-wrap` (`wrap|no-wrap|wrap-reverse`), `flex-grow`, `flex-shrink`, `align-items` (`start|center|end|stretch`), `justify-content` (`start|center|end|space-between|space-around|space-evenly`), `position` (`relative|absolute`), `gap`, `border-width`, and edge groups `padding`, `margin`, `inset` with `-start`, `-end`, `-top`, `-bottom`, `-left`, `-right`.
+- **Visual & Hit-Test**: `background` (`bg`), `border-color`, `radius`, `shadow-blur`, `text-color` (`color`), `tint`, `opacity` (`0.0..=1.0`), `pointer-events` (`auto|box-none|none`), `z-index`, `focusable` (`#true|#false`), `tab-index`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, `rotation`.
+- **Typography (`parley 0.13`)**: `font-family`, `font-size`, `font-weight`, `text-align`, `text-direction` (`auto|inherit|ltr|rtl`), `locale` (BCP-47, e.g. `"he-IL"`, `"zh-Hans"`).
+
+### Selectors & Pseudo-States
+Selectors match tag (`text`, `button`), class (`.skill`), or combined pseudo-states: `:hover`, `:active`, `:focus`, `:focus-visible`, `:disabled`, `:drag-over`.
+
+### Motion & Sensory Cues (Inside `style` Blocks; `cue-*` Also Allowed Inline)
+- **Animatable properties (`MotionProperty`)**: `opacity`, `background`/`bg`, `border-color`, `color`/`text-color`, `tint`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, `rotation` (never layout properties — keeps animations strictly in paint!).
+- **Transition**: `transition bg "160ms" ease-out` or `transition opacity duration="200ms" curve=linear`
+  - Supported curves: `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`, `cubic-bezier x1 y1 x2 y2`, `spring response damping`, `steps count start|end`.
+- **Animation**: `animation pulse "1s" linear loop=#true essential=#false` (clear with `animation #null`).
+- **Sensory cues**: `cue-hover`, `cue-focus`, `cue-click`, `cue-disabled` taking an asset URI (or `#null`) and optional `haptic="none|light|medium|heavy"`. Drained separately via `UiTree::drain_cues()` without polluting Undo stacks.
+
+---
+
+## 6. The 36 Canonical Semantic Tokens (`ADR-0009`)
+
+Official `.fret` registries (`fret-ui-app`, `fret-ui-studio`) and portable third-party themes bind strictly to these 36 semantic tokens:
+
+| Group | Canonical Token Names |
+| --- | --- |
+| **Surface (5)** | `surface.base`, `surface.raised`, `surface.elevated`, `surface.overlay`, `surface.input` |
+| **Text (5)** | `text.primary`, `text.secondary`, `text.muted`, `text.disabled`, `text.on-accent` |
+| **Accent (4)** | `accent.primary`, `accent.hover`, `accent.active`, `accent.subtle` |
+| **Border (4)** | `border.subtle`, `border.default`, `border.strong`, `border.focus` |
+| **Status (4)** | `status.info`, `status.success`, `status.warning`, `status.danger` |
+| **Space (5)** | `space.xs`, `space.sm`, `space.md`, `space.lg`, `space.xl` |
+| **Radius (4)** | `radius.sm`, `radius.md`, `radius.lg`, `radius.pill` |
+| **Font (5)** | `font.ui`, `font.mono`, `font.size-sm`, `font.size-md`, `font.size-lg` |
+
+---
+
+## 7. Sandbox & Security Invariants
+
+Untrusted `.fret` files (game mods, plugins, AI streaming `PatchOp`s) run under `SandboxPolicy` + `SandboxLimits`:
+- Raw `UiValue::Texture(_)` literals are rejected; textures must come from allowlisted `readable_host_paths` or `allowed_assets`.
+- Every `Format`/`Localize`/`state` output enforces `max_string_bytes` before allocation.
+- `AssetUri`s use `@<pkg>/<rel-path>` or relative paths and reject `:` / path traversal.
+- `BlueprintDraft::apply` validates into a shadow copy first — any syntax, limit, or policy failure rolls back atomically without touching the live UI.

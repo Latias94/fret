@@ -23,12 +23,12 @@ consumer's render pass. For an MSAA pass, use its attachment sample count before
 
 ### 1. Route input
 
-Own one `LockOwner` per native pointer lock. `EngineFpsLook` and `EngineCameraOrbit` handle
+Own one `LockOwner` per native pointer lock (mirrored after `fret_host::session::LockOwner`). `EngineFpsLook` and `EngineCameraOrbit` handle
 relative motion in the engine. `FretWidget` sends it to the captured Fret control. `None` permits
 ordinary hit-testing. Grant a Fret pointer lock only after the platform confirms it, and send a
 `PointerCancel` when the grant fails, focus is lost, or a competing capture takes over.
 
-Track an `EngineCapture` from the start of an engine gesture through its release, covering cases
+Track a caller-owned `EngineCapture` state from the start of an engine gesture through its release, covering cases
 such as a gizmo drag, armed weapon, and camera orbit. On transition into capture, send one
 `InputEvent::PointerCancel` to Fret and route the rest of that gesture to the engine. For a 3D
 viewport right-click, use a four-logical-pixel motion threshold to choose between camera orbit
@@ -43,8 +43,10 @@ and text events, avoid generating a second commit for active preedit. The native
 
 Hit-test the 2D HUD with surface-local logical coordinates first. Honor `InputResponse::consumed`
 through button-up, including when capture has just ended. A viewport can report
-`viewport_hit = Some((node, uv))` so the engine can pick the scene displayed inside it. Test engine
-gizmos after the HUD, then compare intersections for world-space UI and scene meshes.
+`viewport_hit = Some((node, local_xy))` in fitted content-rect-local logical pixels (divide by
+`tree.viewport_content_rect(node).{width, height}` for normalized `[0..1]` UV) so the engine can
+pick the scene displayed inside it. Test engine gizmos after the HUD, then compare intersections
+for world-space UI and scene meshes.
 
 ```rust,ignore
 use fret_core::input::{Ray3, WorldUiQuad, ray_plane_to_ui_point};
@@ -84,8 +86,9 @@ automation suppress feedback while still exercising the same UI actions.
 Apply actions at the start of your deterministic game or editor step. Update changed store paths
 from the resulting model and flush the mounted blueprint. Use stable `id` and `key` values for
 authored nodes so a reload preserves local focus, scroll, and drafts. Feed elapsed UI time to
-`UiTree::tick_animations` and, where used, the mount's motion clocks. Keep events and `EditPhase`
-attached to the originating surface when multiple windows share a model.
+`UiTree::tick_animations(dt)` (declarative `.fret` transitions and keyframes lower directly onto
+`UiTree`). Keep events and `EditPhase` attached to the originating surface when multiple windows
+share a model.
 
 ### 4. Sync and render
 

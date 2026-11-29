@@ -1,7 +1,7 @@
 # Fret
 
 <p align="center">
-  <img src="assets/fret-icon.svg" width="112" height="112" alt="Fret icon" />
+  <img src="https://raw.githubusercontent.com/Latias94/fret/main/assets/fret-icon.svg" width="112" height="112" alt="Fret icon" />
 </p>
 
 <p align="center">
@@ -22,15 +22,15 @@ One core runtime powers both:
 
 ## Why Fret? (Measured Highlights)
 
-> Deep dive on design philosophy, the 5-layer performance stack, and honest comparisons with `egui`, `gpui`, `slint`, `iced`, `bevy_ui`, Godot, Unreal, and Blender: **[Read `docs/why-fret.md`](./docs/why-fret.md)**.
+> Deep dive on design philosophy, the 5-layer performance stack, and honest comparisons with `egui`, `gpui`, `slint`, `iced`, `bevy_ui`, Godot, Unreal, and Blender: **[Read `docs/why-fret.md`](https://github.com/Latias94/fret/blob/main/docs/why-fret.md)**.
 
 - **True Single-Model Retained SoA**: Permanent `NodeId`s in compact `slotmap` SoA columns + 1:1 mirrored `TaffyTree` (`taffy 0.16`) + 2-tier `parley 0.13` text cache + O(1) `DataStore` selector fanout. Zero closures on the UI tree and zero cross-frame replay machinery.
 - **5-Layer Performance Stack** *(Apple M4 / Metal measured)*:
   - **10,000 nodes + 2,000 text (local paint update)**: **~0.3 ms** CPU p95, **2 draw calls**, **0 Rust heap allocations** (balanced R-tree `BoundsTree` + per-instance shader clipping + single grow-only storage buffer + procedural `TriangleStrip 0..4` SDF).
-  - **Live HUD hot-reload** (`.fret` / WGSL save → first GPU submit): **≤ 2.43 ms** across 40 saves, preserving focus & cooldown state; **500-node full `.fret` hot-reload**: **14.54 ms** p95.
+  - **Live HUD hot-reload** (`.fret` / WGSL / theme / atlas save → first GPU submit): **≤ 2.76 ms** (< 16 ms budget), preserving focus, scroll, drafts & cooldown state; **500-node full `.fret` hot-reload**: **14.54 ms** p95.
 - **Compiler-Free Hot-Reload & Sandboxing**: Editing `.fret` assets never invokes `rustc`, a linker, or binary hot-patching (`Subsecond`) — works identically across Debug, Release, WASM/WebGPU, game mods, and sandboxed AI `PatchOp` streaming with atomic shadow-draft rollback.
 - **Three First-Class `UiSurface` Modes**: `ScreenOverlay`, `Offscreen` (bidirectional RenderTextures / curved 3D meshes), and `WorldSpace3D` (depth-tested 3D panels & XR multi-eye stereo) — supporting 4× MSAA and HDR `Rgba16Float` targets out of the box.
-- **Mechanically Enforced Simplicity**: The boundary check enforces the 6-crate topology, 27.5k LOC cap, 5 built-in shader cap, 12 ADR cap, and zero direct `syn`/`quote`/`proc-macro2` dependencies. Workspace lints forbid unsafe Rust. [Boundary check](./tools/check_boundaries.py)
+- **Mechanically Enforced Simplicity**: The [boundary check](https://github.com/Latias94/fret/blob/main/tools/check_boundaries.py) enforces the 6-crate topology, 27.5k LOC cap, 5 built-in WGSL cap, 12 ADR cap, and zero direct `syn`/`quote`/`proc-macro2` dependencies. Workspace lints forbid `unsafe` Rust.
 
 ---
 
@@ -38,21 +38,28 @@ One core runtime powers both:
 
 ### 1. Declarative `.fret` (KDL v2)
 
-See [`examples/hud.fret`](./examples/hud.fret) and [`examples/editor.fret`](./examples/editor.fret):
+See [`examples/hud.fret`](https://github.com/Latias94/fret/blob/main/examples/hud.fret), [`examples/editor.fret`](https://github.com/Latias94/fret/blob/main/examples/editor.fret), and the [`.fret` Language Reference](https://github.com/Latias94/fret/blob/main/docs/fret-language-spec.md):
 
 ```kdl
-style ".bar-fill" {
-    height 14
-    radius 4
-    material "shaders/health_bar_glow.wgsl"
+tokens {
+    accent "#77f5df"
+    surface "#132332"
 }
+
+style ".skill" {
+    height 48
+    radius 8
+    bg $surface
+    transition "bg" "160ms" "ease-out"
+}
+style ".skill:hover" { bg "#244154"; }
 
 template "PlayerHud" {
     box class="hud-root" padding=16 {
-        nine_slice atlas="ui_pack" sprite="panel_frame" padding=12 {
+        nine_slice id="panel" texture="{hud.atlas}" uv="{hud.panel_uv}" nine-slice="{hud.panel_insets}" padding=12 {
             text value="{player.name}" class="title"
-            box class="bar-fill" width="{player.hp_ratio}"
-            button label="Cast" focus-nav="auto" on-click="cast_skill"
+            custom id="cooldown" material="hud_glow.wgsl" width=128 height=128
+            button id="cast" class="skill" label="Cast" on-click="hud.cast"
         }
     }
 }
@@ -76,14 +83,14 @@ Your game engine keeps full ownership of the window, event loop, fixed-timestep 
 
 | Crate | Budget | Responsibility |
 | --- | --- | --- |
-| [`fret-render`](./crates/fret-render) | ≤ 2,000 LOC | Backend-neutral `DrawList`, `UiSurface`, atlas/9-slice/material/viewport contracts |
-| [`fret-core`](./crates/fret-core) | ≤ 6,000 LOC | SoA `UiTree`, incremental `taffy 0.16` layout + RTL, `parley 0.13` text/IME/RichText, 2D & 3D-ray hit-test, headless behaviors, semantics & `observe` |
-| [`fret-data`](./crates/fret-data) | ≤ 5,000 LOC | `.fret` KDL v2 parser, `PathId` `DataStore`, static-DAG `CompiledExpr`, `Localizer`, Sans-IO `AssetProvider`, `UiSchema`/`UiReflect`, sandboxed `PatchOp` & hot-reload |
-| [`fret-wgpu`](./crates/fret-wgpu) | ≤ 6,000 LOC | Bring-your-own-`wgpu` Extract/Prepare/Render backend (4 built-in WGSL, balanced R-tree `BoundsTree`, glyph atlas, MSAA/HDR, optional `--features vello`) |
-| [`fret-widgets`](./crates/fret-widgets) | ≤ 5,000 LOC | ≤ 12 orthogonal unstyled primitives, `SegmentTree` `VirtualAxis` + `NodePool`, reflection Inspector & self-hosted Visual UI Inspector |
-| [`fret-host`](./crates/fret-host) | ≤ 3,500 LOC | Optional standalone `winit` multi-window shell, `dockspace` atomic tear-out docking, incremental `accesskit`, live file/atlas hot-reload watcher |
+| [`fret-render`](https://github.com/Latias94/fret/tree/main/crates/fret-render) | ≤ 2,000 LOC | Backend-neutral `DrawList`, `UiSurface`, atlas/9-slice/material/viewport contracts |
+| [`fret-core`](https://github.com/Latias94/fret/tree/main/crates/fret-core) | ≤ 6,000 LOC | SoA `UiTree`, incremental `taffy 0.16` layout + RTL, `parley 0.13` text/IME/RichText, 2D & 3D-ray hit-test, headless behaviors, semantics & `observe` |
+| [`fret-data`](https://github.com/Latias94/fret/tree/main/crates/fret-data) | ≤ 5,000 LOC | `.fret` KDL v2 parser, `PathId` `DataStore`, static-DAG `CompiledExpr`, `Localizer`, Sans-IO `AssetProvider`, `UiSchema`/`UiReflect`, sandboxed `PatchOp` & hot-reload |
+| [`fret-wgpu`](https://github.com/Latias94/fret/tree/main/crates/fret-wgpu) | ≤ 6,000 LOC | Bring-your-own-`wgpu` Extract/Prepare/Render backend (4 built-in WGSL, balanced R-tree `BoundsTree`, glyph atlas, MSAA/HDR, optional `--features vello`) |
+| [`fret-widgets`](https://github.com/Latias94/fret/tree/main/crates/fret-widgets) | ≤ 5,000 LOC | ≤ 12 orthogonal unstyled primitives, `SegmentTree` `VirtualAxis` + `NodePool`, reflection Inspector & self-hosted Visual UI Inspector |
+| [`fret-host`](https://github.com/Latias94/fret/tree/main/crates/fret-host) | ≤ 3,500 LOC | Optional standalone `winit` multi-window shell, `dockspace` atomic tear-out docking, incremental `accesskit`, live file/atlas hot-reload watcher |
 
-Styled component registries (`fret-ui-app`, `fret-ui-studio`) and headless data engines (`fret-table`, `fret-grid`) live strictly outside the 6 core crates on top of the frozen ≤ 12 primitives and 36 Canonical Semantic Tokens ([ADR-0010](./docs/adr/0010-performance-registries-and-non-goals.md)).
+Styled component registries (`fret-ui-app`, `fret-ui-studio`) and headless data engines (`fret-table`, `fret-grid`) live strictly outside the 6 core crates on top of the frozen ≤ 12 primitives and 36 Canonical Semantic Tokens ([ADR-0010](https://github.com/Latias94/fret/blob/main/docs/adr/0010-performance-registries-and-non-goals.md)).
 
 ---
 
@@ -109,8 +116,7 @@ Styled component registries (`fret-ui-app`, `fret-ui-studio`) and headless data 
 | Zero-copy 3D viewport, reflected editing, and tear-out console | `cargo run --release -p fret-host --example editor` |
 | Editor with offscreen vector curves | `cargo run --release -p fret-host --features vello --example editor` |
 
-See the examples guide for scripted headless runs and the WebGPU build. The integration guide
-covers engine input, rendering, textures and extension kits. [Examples](./examples/README.md) · [Engine integration](./docs/engine-integration.md)
+See the [Examples Guide](https://github.com/Latias94/fret/blob/main/examples/README.md) for scripted headless runs and WebGPU build instructions, and the [Engine Integration Guide](https://github.com/Latias94/fret/blob/main/docs/engine-integration.md) for input routing, rendering, RenderTextures, and extension kits.
 
 ```bash
 # Run the 10k-node local update benchmark
@@ -132,14 +138,15 @@ cargo publish --workspace --dry-run
 
 ## Documentation
 
-- **[Why Fret? Philosophy, Performance Stack & Framework Comparison](./docs/why-fret.md)**
-- [Architecture Overview](./docs/architecture.md)
-- [Frozen Core Contracts](./docs/contracts.md)
-- [Engine Integration Guide](./docs/engine-integration.md)
-- [Architecture Decision Records (ADRs)](./docs/adr/README.md)
-- [Development Plan & Roadmap](./docs/development-plan.md)
-- [Examples & Validation Guide](./examples/README.md)
+- **[Why Fret? Philosophy, Performance Stack & Framework Comparison](https://github.com/Latias94/fret/blob/main/docs/why-fret.md)**
+- **[`.fret` Language Reference (KDL v2)](https://github.com/Latias94/fret/blob/main/docs/fret-language-spec.md)** | **[AI Agent Skill (`fret-authoring`)](https://github.com/Latias94/fret/blob/main/skills/fret-authoring/SKILL.md)**
+- [Architecture Overview](https://github.com/Latias94/fret/blob/main/docs/architecture.md)
+- [Frozen Core Contracts](https://github.com/Latias94/fret/blob/main/docs/contracts.md)
+- [Engine Integration Guide](https://github.com/Latias94/fret/blob/main/docs/engine-integration.md)
+- [Architecture Decision Records (ADRs)](https://github.com/Latias94/fret/blob/main/docs/adr/README.md)
+- [Development Plan & Roadmap](https://github.com/Latias94/fret/blob/main/docs/development-plan.md)
+- [Examples & Validation Guide](https://github.com/Latias94/fret/blob/main/examples/README.md)
 
 ## License
 
-Dual-licensed under [MIT](./LICENSE-MIT) or [Apache-2.0](./LICENSE-APACHE).
+Dual-licensed under [MIT](https://github.com/Latias94/fret/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/Latias94/fret/blob/main/LICENSE-APACHE).
