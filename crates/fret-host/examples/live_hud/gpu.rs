@@ -9,11 +9,45 @@ use fret_wgpu::{
     ExternalTextureDesc, FrameStats, MaterialDesc, PassTargetKey, UiPassState, WgpuUiRenderer,
     ortho_projection,
 };
+use wgpu::naga;
 
 use super::Result;
 use super::hud::{Hud, SHADER, read_asset};
 
 const MATERIAL_NAME: &str = "@hud/cooldown";
+const GLOW_NAME: &str = "HOT_GLOW";
+const GLOW_SELECT: &str = "select(HOT_GLOW, item.params[0].yzw, item.params[1].x > 0.5)";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShaderChange {
+    Parameters,
+    Pipeline,
+}
+
+pub(super) enum PreparedShader {
+    Parameters {
+        material: MaterialId,
+        rgb: [f32; 3],
+    },
+    Pipeline {
+        pipeline: wgpu::RenderPipeline,
+        glow: Option<InstanceGlow>,
+    },
+}
+
+impl PreparedShader {
+    pub fn change(&self) -> ShaderChange {
+        match self {
+            Self::Parameters { .. } => ShaderChange::Parameters,
+            Self::Pipeline { .. } => ShaderChange::Pipeline,
+        }
+    }
+}
+
+pub(super) struct InstanceGlow {
+    code: String,
+    rgb: [f32; 3],
+}
 
 pub(super) struct Gpu {
     pub device: wgpu::Device,
@@ -22,6 +56,7 @@ pub(super) struct Gpu {
     pass: UiPassState,
     target: PassTargetKey,
     material_layout: wgpu::PipelineLayout,
+    reusable_shader: Option<(MaterialId, String)>,
 }
 
 pub(super) fn adapter(
@@ -57,12 +92,30 @@ impl Gpu {
                 sample_count: 1,
             },
             material_layout,
+            reusable_shader: None,
         })
     }
 
-    pub fn compile_shader(&self, assets: &mut FsAssetProvider) -> Result<wgpu::RenderPipeline> {
+    pub fn prepare_shader(&self, assets: &mut FsAssetProvider) -> Result<PreparedShader> {
         let bytes = read_asset(assets, SHADER)?;
-        let source = std::str::from_utf8(bytes.as_ref())?;
+        let source = format!(
+            "{QUAD_SHADER_PRELUDE}\n{}",
+            std::str::from_utf8(bytes.as_ref())?
+        );
+        let glow = instance_glow(&source);
+        if let (Some(glow), Some((material, code))) = (&glow, &self.reusable_shader)
+            && *code == glow.code
+        {
+            return Ok(PreparedShader::Parameters {
+                material: *material,
+                rgb: glow.rgb,
+            });
+        }
+        let pipeline = self.compile_shader(&source)?;
+        Ok(PreparedShader::Pipeline { pipeline, glow })
+    }
+
+    fn compile_shader(&self, source: &str) -> Result<wgpu::RenderPipeline> {
         let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -70,7 +123,7 @@ impl Gpu {
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(SHADER),
-                source: wgpu::ShaderSource::Wgsl(format!("{QUAD_SHADER_PRELUDE}\n{source}").into()),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
             });
         let pipeline = self
             .device
@@ -111,8 +164,14 @@ impl Gpu {
         Ok(pipeline)
     }
 
-    pub fn install_shader(&mut self, pipeline: wgpu::RenderPipeline) -> MaterialId {
-        self.renderer.register_material(
+    pub fn install_shader(&mut self, shader: PreparedShader) -> (MaterialId, Option<[f32; 3]>) {
+        let (pipeline, glow) = match shader {
+            PreparedShader::Parameters { material, rgb } => {
+                return (material, Some(rgb));
+            }
+            PreparedShader::Pipeline { pipeline, glow } => (pipeline, glow),
+        };
+        let material = self.renderer.register_material(
             MATERIAL_NAME,
             MaterialDesc {
                 pipeline,
@@ -121,7 +180,17 @@ impl Gpu {
                 batchable: true,
                 extra_layout: None,
             },
-        )
+        );
+        match glow {
+            Some(InstanceGlow { code, rgb }) => {
+                self.reusable_shader = Some((material, code));
+                (material, Some(rgb))
+            }
+            None => {
+                self.reusable_shader = None;
+                (material, None)
+            }
+        }
     }
 
     pub fn load_page(
@@ -248,6 +317,55 @@ impl Gpu {
                 .render(&self.pass, &mut pass, ortho_projection(width, height));
         }
         self.queue.submit([encoder.finish()]);
+        hud.report_frame(stats.batch_breaks);
         Ok(stats)
     }
+}
+
+fn instance_glow(source: &str) -> Option<InstanceGlow> {
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+    use naga::{Expression, Literal, Scalar, TypeInner, VectorSize};
+
+    // The constant must appear only in its declaration and the opt-in expression.
+    if !source.contains(GLOW_SELECT) || source.matches(GLOW_NAME).count() != 2 {
+        return None;
+    }
+    let module = naga::front::wgsl::parse_str(source).ok()?;
+    let (handle, constant) = module
+        .constants
+        .iter()
+        .find(|(_, c)| c.name.as_deref() == Some(GLOW_NAME))?;
+    if !matches!(
+        module.types[constant.ty].inner,
+        TypeInner::Vector {
+            size: VectorSize::Tri,
+            scalar: Scalar::F32
+        }
+    ) {
+        return None;
+    }
+    let components = match &module.global_expressions[constant.init] {
+        Expression::Compose { components, .. } => components.as_slice().try_into().ok()?,
+        Expression::Splat { value, .. } => [*value; 3],
+        _ => return None,
+    };
+    let [Some(r), Some(g), Some(b)] =
+        components.map(|component| match module.global_expressions[component] {
+            Expression::Literal(Literal::F32(value)) if value.is_finite() => Some(value),
+            _ => None,
+        })
+    else {
+        return None;
+    };
+
+    Validator::new(ValidationFlags::all(), Capabilities::default())
+        .validate(&module)
+        .ok()?;
+    let declaration = module.constants.get_span(handle).to_range()?;
+    let mut code = source.to_owned();
+    code.replace_range(declaration, "");
+    Some(InstanceGlow {
+        code,
+        rgb: [r, g, b],
+    })
 }

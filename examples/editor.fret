@@ -102,6 +102,15 @@ style ".scene-view" {
     bg "#0c1116"
     radius 4
 }
+style ".curve-layer" {
+    position "absolute"
+    inset-start 20
+    inset-bottom 48
+    width 208
+    height 76
+    pointer-events "none"
+    z-index 1
+}
 style ".inspector" {
     flex-direction "column"
 }
@@ -125,11 +134,15 @@ template "EditorWorkspace" {
                 text class="panel-title" value="Scene Viewport"
                 viewport id="viewport" class="fill scene-view" texture="{editor.scene_texture}" interactive=#true
                 text class="muted" value="Drag to orbit · Scroll to zoom"
+                if "{editor.vectors_enabled}" {
+                    viewport id="curve_grid" class="curve-layer" texture="{editor.curve_grid}"
+                    viewport class="curve-layer" z-index=2 texture="{editor.curve_trace}"
+                }
             }
             box class="panel" width=284 {
                 text class="panel-title" value="Inspector"
                 scroll_view id="inspector_fields" class="fill inspector"
-                text class="muted" value="Drag a value to edit · Ctrl / Cmd+Z to undo"
+                text class="muted" value="Click to type · Drag · Ctrl/Cmd+Z"
             }
         }
     }

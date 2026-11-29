@@ -1,7 +1,9 @@
 use fret_core::{NodeKind, UiTree};
 use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, load_blueprint};
 use fret_data::patch::mount_blueprint;
-use fret_data::{DataStore, MountId, PathOrigin, PropExpr, UiValue};
+use fret_data::{
+    BlueprintDraft, DataStore, MountId, PatchOp, PathOrigin, PropExpr, SandboxPolicy, UiValue,
+};
 use fret_render::Color;
 
 struct Provider {
@@ -260,4 +262,75 @@ template Card {
     );
     let cue = mount.style_declarations(title, "cue-click").next().unwrap();
     assert_eq!(cue[0].as_str(), Some("ui/panels/sounds/click.ogg"));
+}
+
+#[test]
+fn draft_updates_canonical_names_in_aliased_files() {
+    let mut provider = Provider::new([
+        (
+            "root.fret",
+            Some(
+                r#"import "panel.fret" as=menu
+            state amount 3
+            style text { width 15; }
+            template Main { text value="{amount}"; use "menu::Panel"; }"#,
+            ),
+        ),
+        (
+            "panel.fret",
+            Some(
+                r#"state amount 1
+            computed total "amount"
+            style text { width 10; }
+            template Panel { text value="{total}"; }"#,
+            ),
+        ),
+    ]);
+    let source = load_blueprint(&mut provider, &AssetUri::new("root.fret").unwrap())
+        .unwrap()
+        .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let policy = SandboxPolicy::trusted();
+    let mut draft = BlueprintDraft::new(source);
+    let mut mounted = draft
+        .mount(&mut tree, &mut store, "Main", None, &policy)
+        .unwrap();
+    let style = fret_data::blueprint::parse_blueprint_with_file_id("style text { width 22; }", 1)
+        .unwrap()
+        .declarations
+        .remove(0);
+    draft
+        .apply(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            &policy,
+            [
+                PatchOp::SetLocalState {
+                    path: "menu::amount".into(),
+                    value: UiValue::I64(7),
+                },
+                PatchOp::SetComputed {
+                    path: "menu::total".into(),
+                    expression: "amount * 2".into(),
+                },
+                PatchOp::UpsertStyle { style },
+            ],
+        )
+        .unwrap();
+    let [root_text, panel_text] = tree.children(mounted.root()).try_into().unwrap();
+    assert_eq!(tree.kind(root_text), Some(&NodeKind::Text("3".into())));
+    assert_eq!(tree.kind(panel_text), Some(&NodeKind::Text("14".into())));
+    assert_eq!(
+        mounted.active_prop(root_text, "width"),
+        Some(UiValue::I64(15))
+    );
+    assert_eq!(
+        mounted.active_prop(panel_text, "width"),
+        Some(UiValue::I64(22))
+    );
+    assert_eq!(draft.source().declarations("state").count(), 2);
+    assert_eq!(draft.source().declarations("computed").count(), 1);
+    assert_eq!(draft.source().declarations("style").count(), 2);
 }

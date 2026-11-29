@@ -10,10 +10,19 @@ use std::{
     time::Duration,
 };
 
+use fret_core::text::GlyphFont;
 use fret_render::{DrawList, UiSurface};
-use fret_wgpu::{PassTargetKey, WgpuUiRenderer, ortho_projection};
+use fret_wgpu::{PassTargetKey, WgpuUiRenderer, atlas::FontSource, ortho_projection};
 
 type GoldenResult<T> = Result<T, Box<dyn Error>>;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct GoldenTolerance {
+    /// Pixels exceeding this byte delta in any RGBA channel count as different.
+    pub(super) max_channel_delta: u8,
+    /// Allowed percentage of different pixels for images with matching dimensions.
+    pub(super) max_diff_percent: f32,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct RgbaImage {
@@ -45,20 +54,25 @@ impl RgbaImage {
         let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
         let mut writer = encoder.write_header()?;
         writer.write_image_data(bytemuck::cast_slice(&self.pixels))?;
         writer.finish()?;
         Ok(())
     }
 
-    fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+    pub(super) fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         let [width, height] = self.size;
         (x < width && y < height).then(|| self.pixels[y as usize * width as usize + x as usize])
     }
 }
 
-/// Captures a glyph-free draw list on a native offscreen RGBA8 target.
-pub(super) fn render_offscreen(list: &DrawList, size: [u32; 2]) -> RgbaImage {
+/// Captures a draw list and its shaped glyphs on a native offscreen sRGB target.
+pub(super) fn render_offscreen<'a>(
+    list: &DrawList,
+    size: [u32; 2],
+    font: impl Fn(u32) -> Option<&'a GlyphFont>,
+) -> RgbaImage {
     let [width, height] = size;
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
@@ -66,7 +80,7 @@ pub(super) fn render_offscreen(list: &DrawList, size: [u32; 2]) -> RgbaImage {
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
         .expect("headless golden device");
     let key = PassTargetKey {
-        color_format: wgpu::TextureFormat::Rgba8Unorm,
+        color_format: wgpu::TextureFormat::Rgba8UnormSrgb,
         depth_format: None,
         sample_count: 1,
     };
@@ -94,7 +108,15 @@ pub(super) fn render_offscreen(list: &DrawList, size: [u32; 2]) -> RgbaImage {
     let mut renderer = WgpuUiRenderer::new(&device);
     let mut state = renderer.create_pass_state();
     renderer
-        .prepare(&mut state, &queue, list, key, surface)
+        .prepare_with_fonts(&mut state, &queue, list, key, surface, |id| {
+            font(id).map(|font| FontSource {
+                data: font.face.data.data(),
+                index: font.face.index,
+                normalized_coords: &font.normalized_coords,
+                embolden: font.synthesis.embolden(),
+                skew_degrees: font.synthesis.skew(),
+            })
+        })
         .expect("prepare golden frame");
 
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -165,8 +187,12 @@ pub(super) fn render_offscreen(list: &DrawList, size: [u32; 2]) -> RgbaImage {
     RgbaImage { size, pixels }
 }
 
-/// Matches all four channels with an inclusive byte tolerance, or updates the fixture explicitly.
-pub(super) fn match_golden(path: &Path, actual: &RgbaImage, tolerance: u8) -> GoldenResult<()> {
+/// Compares sRGB readback bytes or updates the fixture explicitly.
+pub(super) fn match_golden(
+    path: &Path,
+    actual: &RgbaImage,
+    tolerance: GoldenTolerance,
+) -> GoldenResult<()> {
     let failures = env::temp_dir()
         .join(format!("fret-golden-failures-{}", process::id()))
         .join(path.file_stem().expect("golden fixture filename"));
@@ -177,7 +203,7 @@ pub(super) fn match_golden(path: &Path, actual: &RgbaImage, tolerance: u8) -> Go
 fn compare_or_update(
     path: &Path,
     actual: &RgbaImage,
-    tolerance: u8,
+    tolerance: GoldenTolerance,
     failures: &Path,
     update: bool,
 ) -> GoldenResult<()> {
@@ -199,8 +225,16 @@ fn compare_or_update(
             path.display()
         )
     })?;
-    let difference = Difference::between(&expected, actual, tolerance);
-    if difference.pixels_over == 0 {
+    let GoldenTolerance {
+        max_channel_delta,
+        max_diff_percent,
+    } = tolerance;
+    if !(0.0..=100.0).contains(&max_diff_percent) {
+        return Err("max_diff_percent must be between 0 and 100".into());
+    }
+    let difference = Difference::between(&expected, actual, max_channel_delta);
+    let diff_percent = 100.0 * difference.pixels_over as f32 / difference.diff.pixels.len() as f32;
+    if expected.size == actual.size && diff_percent <= max_diff_percent {
         return Ok(());
     }
     fs::create_dir_all(failures)?;
@@ -213,8 +247,8 @@ fn compare_or_update(
         image.write_png(File::create(failures.join(name))?)?;
     }
     Err(format!(
-        "golden {} differs (expected {:?}, actual {:?}, {} pixels beyond tolerance {}, largest channel delta {}). See {}",
-        path.display(), expected.size, actual.size, difference.pixels_over, tolerance, difference.max_delta, failures.display(),
+        "golden {} differs (expected {:?}, actual {:?}, {} pixels ({diff_percent:.3}%) exceeded channel delta {max_channel_delta}, allowed {max_diff_percent:.3}%, largest channel delta {}). See {}",
+        path.display(), expected.size, actual.size, difference.pixels_over, difference.max_delta, failures.display(),
     ).into())
 }
 
@@ -227,7 +261,7 @@ struct Difference {
 }
 
 impl Difference {
-    fn between(expected: &RgbaImage, actual: &RgbaImage, tolerance: u8) -> Self {
+    fn between(expected: &RgbaImage, actual: &RgbaImage, max_channel_delta: u8) -> Self {
         let [width, height] = std::array::from_fn(|i| expected.size[i].max(actual.size[i]));
         let size = [width, height];
         let count = width as usize * height as usize;
@@ -246,10 +280,11 @@ impl Difference {
                 };
                 let delta = r.max(g).max(b).max(a);
                 max_delta = max_delta.max(delta);
-                let over = missing || delta > tolerance;
+                let over = missing || delta > max_channel_delta;
                 pixels_over += usize::from(over);
-                // Make alpha differences visible and mark missing pixels in magenta.
-                diff.push([r.max(a), g.max(a), b.max(a), 255]);
+                // Amplify byte differences eightfold and show alpha differences in all channels.
+                let [r, g, b] = [r.max(a), g.max(a), b.max(a)].map(|delta| delta.saturating_mul(8));
+                diff.push([r, g, b, 255]);
                 mask.push(if over { [255; 4] } else { [0, 0, 0, 255] });
             }
         }
@@ -264,38 +299,69 @@ impl Difference {
 
 #[test]
 fn golden_tolerance_failure_images_and_explicit_updates() {
+    let tolerance = GoldenTolerance {
+        max_channel_delta: 2,
+        max_diff_percent: 25.0,
+    };
     let dir = env::temp_dir().join(format!("fret-golden-test-{}", process::id()));
     fs::create_dir(&dir).unwrap();
     let fixture = dir.join("reference.png");
     let failures = dir.join("failure");
     let expected = RgbaImage {
-        size: [2, 1],
-        pixels: vec![[10, 20, 30, 40]; 2],
+        size: [4, 1],
+        pixels: vec![[10, 20, 30, 40]; 4],
     };
-    assert!(compare_or_update(&fixture, &expected, 2, &failures, false).is_err());
+    assert!(compare_or_update(&fixture, &expected, tolerance, &failures, false).is_err());
     assert!(!fixture.exists());
-    compare_or_update(&fixture, &expected, 2, &failures, true).unwrap();
+    compare_or_update(&fixture, &expected, tolerance, &failures, true).unwrap();
 
     let mut actual = RgbaImage {
-        size: [2, 1],
-        pixels: vec![[12, 20, 30, 40], [10, 20, 30, 42]],
+        size: expected.size,
+        pixels: vec![
+            [12, 20, 30, 40],
+            [10, 20, 30, 47],
+            [10, 20, 30, 42],
+            [10, 20, 30, 40],
+        ],
     };
-    compare_or_update(&fixture, &actual, 2, &failures, false).unwrap();
+    compare_or_update(&fixture, &actual, tolerance, &failures, false).unwrap();
     assert!(!failures.exists());
 
-    actual.pixels[1][3] = 47;
-    let message = compare_or_update(&fixture, &actual, 2, &failures, false).unwrap_err();
-    assert!(message.to_string().contains("1 pixels beyond tolerance 2"));
+    actual.pixels[3][1] = 255;
+    let message = compare_or_update(&fixture, &actual, tolerance, &failures, false).unwrap_err();
+    assert!(
+        message
+            .to_string()
+            .contains("2 pixels (50.000%) exceeded channel delta 2")
+    );
     let read = |name| RgbaImage::read_png(&failures.join(name)).unwrap();
     assert_eq!(read("expected.png"), expected);
     assert_eq!(read("actual.png"), actual);
-    assert_eq!(read("diff.png").pixels, [[2, 0, 0, 255], [7, 7, 7, 255]]);
+    assert_eq!(
+        read("diff.png").pixels,
+        [
+            [16, 0, 0, 255],
+            [56, 56, 56, 255],
+            [16, 16, 16, 255],
+            [0, 255, 0, 255]
+        ]
+    );
     assert_eq!(
         read("threshold-mask.png").pixels,
-        [[0, 0, 0, 255], [255; 4]]
+        [[0, 0, 0, 255], [255; 4], [0, 0, 0, 255], [255; 4]]
     );
     assert_eq!(RgbaImage::read_png(&fixture).unwrap(), expected);
-    compare_or_update(&fixture, &actual, 2, &failures, true).unwrap();
+    let resized = RgbaImage {
+        size: [1, 4],
+        pixels: expected.pixels,
+    };
+    let permissive = GoldenTolerance {
+        max_diff_percent: 100.0,
+        max_channel_delta: u8::MAX,
+    };
+    assert!(compare_or_update(&fixture, &resized, permissive, &failures, false).is_err());
+
+    compare_or_update(&fixture, &actual, tolerance, &failures, true).unwrap();
     assert_eq!(RgbaImage::read_png(&fixture).unwrap(), actual);
     fs::remove_dir_all(dir).unwrap();
 }

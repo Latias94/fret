@@ -4,8 +4,8 @@ use crate::{
     BlueprintEntry, BlueprintError, BlueprintNode as Node, DataStore, MountId, PathOrigin,
     PathPrivacy, PropExpr, SourceSpan as Span, UiBlueprint, UiValue,
     blueprint::{invalid, namespace_segment},
-    macros::data_records,
-    patch::{MountedBlueprint, mount_draft, patch_draft},
+    macros::{accessors, data_records},
+    patch::{MountedBlueprint, canonical_property, is_flow, mount_internal, patch_draft},
     value::{is_system_token, token_path},
 };
 use fret_core::UiTree;
@@ -17,13 +17,13 @@ data_records! {
     [Clone, Copy, PartialEq, Eq] pub enum SandboxLimit {
         Nodes, Depth, ForItems, Bindings, Computed, ExprOps, StringBytes, PatchOpsPerBatch,
     }
-    /// Bounds source and expanded nodes (including flow directives), expression work, and individual strings.
+    /// Bounds source nodes and entries, expanded visits, expression work, and individual strings.
     [Clone, Copy, PartialEq, Eq] pub struct SandboxLimits {
         pub max_nodes: usize, pub max_depth: usize, pub max_for_items: usize, pub max_bindings: usize,
         pub max_computed: usize, pub max_expr_ops: usize, pub max_string_bytes: usize, pub max_patch_ops_per_batch: usize,
     }
     [Clone, Copy, PartialEq, Eq] pub enum ValidationKind {
-        Limit(SandboxLimit), Namespace, Tag, ReadPath, WritePath, Action, Address, StaleDraft, Blueprint,
+        Limit(SandboxLimit), Namespace, Tag, ReadPath, WritePath, Action, Asset, Address, StaleDraft, Blueprint,
     }
     [Clone, PartialEq, Eq] pub struct ValidationIssue {
         pub kind: ValidationKind, pub span: Span, pub message: String,
@@ -34,7 +34,9 @@ data_records! {
     [Clone, Default] pub struct SandboxPolicy {
         pub limits: SandboxLimits, pub allowed_tags: SandboxTags, pub allowed_namespaces: FxHashSet<MountId>,
         pub readable_host_paths: FxHashSet<SmolStr>, pub writable_host_paths: FxHashSet<SmolStr>,
-        pub allowed_actions: FxHashMap<SmolStr, ActionPermission>, trusted: bool,
+        pub allowed_actions: FxHashMap<SmolStr, ActionPermission>,
+        /// Canonical, provider-relative URIs granted to this mount.
+        pub allowed_assets: FxHashSet<SmolStr>, trusted: bool,
     }
     [Clone, PartialEq, Eq] pub enum NodeAddress { Template(SmolStr), Key(SmolStr), SourceSpan(Span), }
     [Clone, PartialEq] pub enum PatchOp {
@@ -51,59 +53,41 @@ data_records! {
 }
 pub(crate) type Checked<T> = Result<T, ValidationIssue>;
 
-impl ValidationIssue {
-    fn new(kind: ValidationKind, span: Span, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            span,
-            message: message.into(),
-        }
+accessors! {
+    fn issue(kind: ValidationKind, span: Span, message: impl Into<String>) -> ValidationIssue =
+        ValidationIssue { kind, span, message: message.into() };
+}
+impl SandboxLimit {
+    accessors! {
+        pub(crate) fn issue(self, max: usize, span: Span) -> ValidationIssue =
+            issue(ValidationKind::Limit(self), span, format!("{self:?} limit of {max} exceeded"));
     }
 }
 impl From<BlueprintError> for ValidationIssue {
-    fn from(error: BlueprintError) -> Self {
-        Self::new(ValidationKind::Blueprint, error.span, error.message)
-    }
+    accessors! { fn from(error: BlueprintError) -> Self = issue(ValidationKind::Blueprint, error.span, error.message); }
 }
 impl From<ValidationIssue> for BlueprintError {
-    fn from(issue: ValidationIssue) -> Self {
-        invalid(issue.span, issue.message)
-    }
+    accessors! { fn from(issue: ValidationIssue) -> Self = invalid(issue.span, issue.message); }
 }
-
 impl Default for SandboxLimits {
-    fn default() -> Self {
-        Self {
-            max_nodes: 4096,
-            max_depth: 64,
-            max_for_items: 512,
-            max_bindings: 4096,
-            max_computed: 128,
-            max_expr_ops: 128,
-            max_string_bytes: 16 * 1024,
-            max_patch_ops_per_batch: 128,
-        }
+    accessors! {
+        fn default() -> Self = Self {
+            max_nodes: 4096, max_depth: 64, max_for_items: 512, max_bindings: 4096,
+            max_computed: 128, max_expr_ops: 128, max_string_bytes: 16 * 1024, max_patch_ops_per_batch: 128,
+        };
     }
 }
 impl SandboxLimits {
-    pub(crate) fn check(self, kind: SandboxLimit, count: usize, span: Span) -> Checked<()> {
-        let limit = match kind {
-            SandboxLimit::Nodes => self.max_nodes,
-            SandboxLimit::Depth => self.max_depth,
-            SandboxLimit::ForItems => self.max_for_items,
-            SandboxLimit::Bindings => self.max_bindings,
-            SandboxLimit::Computed => self.max_computed,
-            SandboxLimit::ExprOps => self.max_expr_ops,
-            SandboxLimit::StringBytes => self.max_string_bytes,
-            SandboxLimit::PatchOpsPerBatch => self.max_patch_ops_per_batch,
+    accessors! {
+        pub(crate) fn check(self, kind: SandboxLimit, count: usize, span: Span) -> Checked<()> = {
+            let limit = match kind {
+                SandboxLimit::Nodes => self.max_nodes, SandboxLimit::Depth => self.max_depth,
+                SandboxLimit::ForItems => self.max_for_items, SandboxLimit::Bindings => self.max_bindings,
+                SandboxLimit::Computed => self.max_computed, SandboxLimit::ExprOps => self.max_expr_ops,
+                SandboxLimit::StringBytes => self.max_string_bytes, SandboxLimit::PatchOpsPerBatch => self.max_patch_ops_per_batch,
+            };
+            (count <= limit).then_some(()).ok_or_else(|| kind.issue(limit, span))
         };
-        (count <= limit).then_some(()).ok_or_else(|| {
-            ValidationIssue::new(
-                ValidationKind::Limit(kind),
-                span,
-                format!("{kind:?} limit of {limit} exceeded"),
-            )
-        })
     }
 }
 
@@ -118,360 +102,227 @@ impl SandboxTags {
     pub const VIEWPORT: Self = Self(8);
     pub const CUSTOM: Self = Self(16);
 
-    fn contains(self, tag: Self) -> bool {
-        self.0 & tag.0 != 0
-    }
-
-    fn allows(self, tag: &str) -> bool {
-        self.contains(match tag {
+    accessors! {
+        fn contains(self, tag: Self) -> bool = self.0 & tag.0 != 0;
+        fn allows(self, tag: &str) -> bool = self.contains(match tag {
             "box" | "scroll_view" | "scroll-view" | "toggle" | "drag_number" | "dropdown"
-            | "tree_view" | "tabs" => Self::BOX,
+                | "tree_view" | "tabs" => Self::BOX,
             "text" | "button" | "text_input" | "text-input" => Self::TEXT,
             "sprite" | "nine_slice" => Self::SPRITE,
             "viewport" => Self::VIEWPORT,
             "custom" => Self::CUSTOM,
             _ => return false,
-        })
+        });
     }
 }
 impl Default for SandboxTags {
-    fn default() -> Self {
-        Self::BOX | Self::TEXT | Self::SPRITE
-    }
+    accessors! { fn default() -> Self = Self::BOX | Self::TEXT | Self::SPRITE; }
 }
 impl BitOr for SandboxTags {
     type Output = Self;
-    fn bitor(self, rhs: Self) -> Self {
-        Self(self.0 | rhs.0)
-    }
+    accessors! { fn bitor(self, rhs: Self) -> Self = Self(self.0 | rhs.0); }
 }
 impl SandboxPolicy {
-    /// Grants the given namespace. Host paths and actions require their own grants.
-    pub fn for_mount(namespace: MountId) -> Self {
-        Self {
-            allowed_namespaces: FxHashSet::from_iter([namespace]),
-            ..Self::default()
-        }
-    }
-
-    /// Gives host-owned editors the ordinary authoring privileges of a trusted mount.
-    /// Existing sandboxed mounts continue to use their original policy.
-    pub fn trusted() -> Self {
-        Self {
-            trusted: true,
-            ..Self::default()
-        }
+    accessors! {
+        /// Grants the given namespace. Host paths, actions, and assets require their own grants.
+        pub fn for_mount(namespace: MountId) -> Self = Self {
+            allowed_namespaces: FxHashSet::from_iter([namespace]), ..Self::default()
+        };
+        /// Gives host-owned editors the ordinary authoring privileges of a trusted mount.
+        /// Existing sandboxed mounts continue to use their original policy.
+        pub fn trusted() -> Self = Self { trusted: true, ..Self::default() };
     }
 }
 
 impl Sandbox {
-    fn new(policy: &SandboxPolicy, namespace: Option<&MountId>) -> Checked<Option<Self>> {
-        if policy.trusted {
-            return Ok(None);
-        }
-        let namespace = namespace
-            .filter(|id| {
+    accessors! {
+        fn new(policy: &SandboxPolicy, namespace: Option<&MountId>) -> Checked<Option<Self>> = {
+            if policy.trusted { return Ok(None); }
+            let namespace = namespace.filter(|id| {
                 id.0.split_once('.').is_some_and(|(kind, name)| {
                     matches!(kind, "mod" | "ai") && namespace_segment(name)
                 }) && policy.allowed_namespaces.contains(id)
-            })
-            .ok_or_else(|| {
-                ValidationIssue::new(
-                    ValidationKind::Namespace,
-                    Span::default(),
-                    "mount namespace is not allowed",
-                )
-            })?;
-        Ok(Some(Self {
-            policy: Arc::new(policy.clone()),
-            namespace: namespace.clone(),
-        }))
-    }
-
-    pub(crate) fn access(
-        &self,
-        store: &DataStore,
-        name: &str,
-        origin: PathOrigin,
-        write: bool,
-        span: Span,
-    ) -> Checked<()> {
-        use PathOrigin::*;
-        let visible = store.find_path(name).is_none_or(|id| {
-            store.origin(id) == Some(origin) && store.privacy(id) != Some(PathPrivacy::Secret)
-        });
-        let allowed = match origin {
-            Host => {
-                !name.starts_with("mod.")
-                    && !name.starts_with("ai.")
+            }).ok_or_else(|| issue(ValidationKind::Namespace, Span::default(), "mount namespace is not allowed"))?;
+            Ok(Some(Self { policy: Arc::new(policy.clone()), namespace: namespace.clone() }))
+        };
+        pub(crate) fn access(&self, store: &DataStore, name: &str, origin: PathOrigin,
+            write: bool, span: Span) -> Checked<()> = {
+            use PathOrigin::*;
+            let visible = store.find_path(name).is_none_or(|id| {
+                store.origin(id) == Some(origin) && store.privacy(id) != Some(PathPrivacy::Secret)
+            });
+            let allowed = match origin {
+                Host => !name.starts_with("mod.") && !name.starts_with("ai.")
                     && self.policy.readable_host_paths.contains(name)
-                    && (!write || self.policy.writable_host_paths.contains(name))
+                    && (!write || self.policy.writable_host_paths.contains(name)),
+                Local => self.namespace.contains(name),
+                Token => !write && (self.namespace.contains(name) || is_system_token(name)),
+            };
+            let kind = if write { ValidationKind::WritePath } else { ValidationKind::ReadPath };
+            (visible && allowed).then_some(()).ok_or_else(|| issue(kind, span, format!("path `{name}` is not accessible")))
+        };
+        pub(crate) fn action(&self, name: &str, span: Span) -> Checked<SmolStr> = {
+            let name = if namespace_segment(name) { self.namespace.qualify(name) } else { name.into() };
+            let allowed = self.namespace.contains(&name) && name.split('.').all(namespace_segment)
+                && self.policy.allowed_actions.contains_key(&name);
+            allowed.then_some(name).ok_or_else(|| issue(ValidationKind::Action, span, "action is not allowed"))
+        };
+        pub(crate) fn confirmation(&self, name: &str) -> Option<&str> =
+            self.policy.allowed_actions.get(name)?.confirmation.as_deref();
+        pub(crate) fn validate(&self, source: &UiBlueprint, store: &DataStore) -> Checked<()> = {
+            self.shape(source)?;
+            for node in source.declarations("extern") {
+                self.access(store, node.name()?, PathOrigin::Host, false, node.span)?;
             }
-            Local => self.namespace.contains(name),
-            Token => !write && (self.namespace.contains(name) || is_system_token(name)),
-        };
-        let kind = if write {
-            ValidationKind::WritePath
-        } else {
-            ValidationKind::ReadPath
-        };
-        (visible && allowed).then_some(()).ok_or_else(|| {
-            ValidationIssue::new(kind, span, format!("path `{name}` is not accessible"))
-        })
-    }
-
-    pub(crate) fn action(&self, name: &str, span: Span) -> Checked<SmolStr> {
-        let name = if namespace_segment(name) {
-            self.namespace.qualify(name)
-        } else {
-            name.into()
-        };
-        let allowed = self.namespace.contains(&name)
-            && name.split('.').all(namespace_segment)
-            && self.policy.allowed_actions.contains_key(&name);
-        allowed.then_some(name).ok_or_else(|| {
-            ValidationIssue::new(ValidationKind::Action, span, "action is not allowed")
-        })
-    }
-
-    pub(crate) fn validate(&self, source: &UiBlueprint, store: &DataStore) -> Checked<()> {
-        self.shape(source)?;
-        let mut locals = FxHashSet::default();
-        for node in &source.declarations {
-            match node.tag.as_str() {
-                "state" | "computed" => {
-                    locals.insert(source.qualified(node)?.into_owned());
+            let locals = source.declarations.iter().filter(|node| is_definition(node))
+                .map(|node| source.qualified(node).map(std::borrow::Cow::into_owned)).collect::<Result<FxHashSet<_>, _>>()?;
+            let manifest = source.extract_manifest()?;
+            for (paths, write) in [(&manifest.read_paths, false), (&manifest.write_paths, true)] {
+                for entry in paths {
+                    use PathOrigin::*;
+                    let name = entry.name.as_str();
+                    let origin = if token_path(name) { Token } else if locals.contains(name) { Local } else { Host };
+                    let scoped = (origin != Host && !is_system_token(name)).then(|| self.namespace.qualify(name));
+                    self.access(store, scoped.as_deref().unwrap_or(name), origin, write, entry.span)?;
                 }
-                "extern" => self.access(store, node.name()?, PathOrigin::Host, false, node.span)?,
-                _ => {}
             }
-        }
-        let manifest = source.extract_manifest()?;
-        for (paths, write) in [(&manifest.read_paths, false), (&manifest.write_paths, true)] {
-            for entry in paths {
-                let name = entry.name.as_str();
-                let (path, origin) = if is_system_token(name) {
-                    (entry.name.clone(), PathOrigin::Token)
-                } else if token_path(name) {
-                    (self.namespace.qualify(name), PathOrigin::Token)
-                } else if locals.contains(name) {
-                    (self.namespace.qualify(name), PathOrigin::Local)
-                } else {
-                    (entry.name.clone(), PathOrigin::Host)
-                };
-                self.access(store, &path, origin, write, entry.span)?;
+            for entry in manifest.actions { self.action(&entry.name, entry.span)?; }
+            for entry in manifest.assets {
+                self.policy.limits.check(SandboxLimit::StringBytes, entry.name.len(), entry.span)?;
+                if !self.policy.allowed_assets.contains(&entry.name) {
+                    return Err(issue(ValidationKind::Asset, entry.span, format!("asset `{}` is not allowed", entry.name)));
+                }
             }
-        }
-        for entry in manifest.actions {
-            self.action(&entry.name, entry.span)?;
-        }
-        Ok(())
+            Ok(())
+        };
+        fn shape(&self, source: &UiBlueprint) -> Checked<()> = {
+            let policy = &self.policy;
+            let computed = source.declarations("computed").count();
+            policy.limits.check(SandboxLimit::Computed, computed, Span::default())?;
+            Scan { limits: policy.limits, tags: policy.allowed_tags, nodes: 0, bindings: 0 }
+                .nodes(&source.declarations, 1, false)
+        };
     }
-
-    fn shape(&self, source: &UiBlueprint) -> Checked<()> {
-        let limits = self.policy.limits;
-        limits.check(
-            SandboxLimit::Computed,
-            source.declarations("computed").count(),
-            Span::default(),
-        )?;
-        self.scan(&source.declarations, 1, false, &mut 0, &mut 0)
-    }
-
-    fn scan(
-        &self,
-        nodes: &[Node],
-        depth: usize,
-        elements: bool,
-        count: &mut usize,
-        bindings: &mut usize,
-    ) -> Checked<()> {
-        let limits = self.policy.limits;
-        let tags = self.policy.allowed_tags;
+}
+data_records! {
+    [] struct Scan { limits: SandboxLimits, tags: SandboxTags, nodes: usize, bindings: usize }
+}
+impl Scan {
+    fn nodes(&mut self, nodes: &[Node], depth: usize, elements: bool) -> Checked<()> {
         for node in nodes {
-            *count += 1;
-            limits.check(SandboxLimit::Nodes, *count, node.span)?;
-            limits.check(SandboxLimit::Depth, depth, node.span)?;
-            limits.check(SandboxLimit::StringBytes, node.tag.len(), node.span)?;
-            let flow = matches!(node.tag.as_str(), "if" | "for" | "slot" | "use");
-            let material = if elements && !flow {
+            let span = node.span;
+            self.visit(1 + node.entries.len(), depth, span)?;
+            self.string(&node.tag, span)?;
+            let element = elements && !is_flow(&node.tag);
+            let material = if element {
                 node.entries
                     .iter()
-                    .any(|entry| matches!(entry.field(), "material" | "bind:material"))
+                    .any(|entry| canonical_property(&node.tag, entry.field()) == "material")
             } else {
                 node.tag == "style"
                     && node
                         .children
                         .iter()
-                        .any(|property| property.tag == "material")
+                        .any(|property| canonical_property("", &property.tag) == "material")
             };
-            if (material && !tags.contains(SandboxTags::CUSTOM))
-                || (elements && !flow && !tags.allows(&node.tag))
+            if element && !self.tags.allows(&node.tag)
+                || material && !self.tags.contains(SandboxTags::CUSTOM)
             {
-                return Err(ValidationIssue::new(
+                return Err(issue(
                     ValidationKind::Tag,
-                    node.span,
+                    span,
                     "tag or material capability is not allowed",
                 ));
             }
-            limits.check(SandboxLimit::Nodes, node.entries.len(), node.span)?;
             for entry in node.entries.iter() {
-                for text in [&entry.name, &entry.annotation].into_iter().flatten() {
-                    limits.check(SandboxLimit::StringBytes, text.len(), entry.span)?;
-                }
-                let bytes = match &entry.value {
-                    PropExpr::Literal(value) => {
-                        limits.value(value, depth, count, entry.span)?;
-                        continue;
-                    }
-                    PropExpr::Asset(uri) => uri.as_str().len(),
-                    PropExpr::Binding(text)
-                    | PropExpr::Expression(text)
-                    | PropExpr::Localize(text)
-                    | PropExpr::Token(text) => {
-                        *bindings += 1;
-                        limits.check(SandboxLimit::Bindings, *bindings, entry.span)?;
-                        text.len()
-                    }
-                    PropExpr::Compiled(_) => {
-                        return Err(invalid(entry.span, "expected a source expression").into());
-                    }
-                };
-                limits.check(SandboxLimit::StringBytes, bytes, entry.span)?;
+                self.entry(entry, depth)?;
             }
-            self.scan(
+            self.nodes(
                 &node.children,
                 depth + 1,
                 elements || node.tag == "template",
-                count,
-                bindings,
             )?;
         }
         Ok(())
     }
-}
-impl SandboxLimits {
-    fn value(self, value: &UiValue, depth: usize, count: &mut usize, span: Span) -> Checked<()> {
-        match value {
-            UiValue::Str(text) => self.check(SandboxLimit::StringBytes, text.len(), span),
-            UiValue::List(values) => self.values(values.iter(), depth + 1, count, span),
-            UiValue::Object(fields) => {
-                self.check(SandboxLimit::Nodes, fields.len(), span)?;
-                for key in fields.keys() {
-                    self.check(SandboxLimit::StringBytes, key.len(), span)?;
+    accessors! {
+        fn visit(&mut self, count: usize, depth: usize, span: Span) -> Checked<()> = {
+            self.nodes = self.nodes.saturating_add(count);
+            self.limits.check(SandboxLimit::Nodes, self.nodes, span)?;
+            self.limits.check(SandboxLimit::Depth, depth, span)
+        };
+        fn string(&self, text: &str, span: Span) -> Checked<()> =
+            self.limits.check(SandboxLimit::StringBytes, text.len(), span);
+        fn entry(&mut self, entry: &BlueprintEntry, depth: usize) -> Checked<()> = {
+            let span = entry.span;
+            for text in [&entry.name, &entry.annotation].into_iter().flatten() {
+                self.string(text, span)?;
+            }
+            let text = match &entry.value {
+                PropExpr::Literal(value) => return self.value(value, depth, span),
+                PropExpr::Asset(uri) => uri.as_str(),
+                PropExpr::Binding(text) | PropExpr::Expression(text) | PropExpr::Localize(text) | PropExpr::Token(text) => {
+                    self.bindings += 1;
+                    self.limits.check(SandboxLimit::Bindings, self.bindings, span)?;
+                    text.as_str()
                 }
-                self.values(fields.values(), depth + 1, count, span)
+                PropExpr::Compiled(_) => return Err(invalid(span, "expected a source expression").into()),
+            };
+            self.string(text, span)
+        };
+        fn value(&mut self, value: &UiValue, depth: usize, span: Span) -> Checked<()> = match value {
+            UiValue::Texture(_) => Err(issue(ValidationKind::Asset, span, "texture literals require a host binding")),
+            UiValue::Str(text) => self.string(text, span),
+            UiValue::List(values) => self.values(values.iter(), depth + 1, span),
+            UiValue::Object(fields) => {
+                self.limits.check(SandboxLimit::Nodes, fields.len(), span)?;
+                for key in fields.keys() { self.string(key, span)?; }
+                self.values(fields.values(), depth + 1, span)
             }
             _ => Ok(()),
-        }
-    }
-    fn values<'a>(
-        self,
-        children: impl Iterator<Item = &'a UiValue>,
-        depth: usize,
-        count: &mut usize,
-        span: Span,
-    ) -> Checked<()> {
-        for value in children {
-            *count += 1;
-            self.check(SandboxLimit::Depth, depth, span)?;
-            self.check(SandboxLimit::Nodes, *count, span)?;
-            self.value(value, depth, count, span)?;
-        }
-        Ok(())
+        };
+        fn values<'a>(&mut self, mut values: impl Iterator<Item = &'a UiValue>, depth: usize, span: Span) -> Checked<()> =
+            values.try_for_each(|value| { self.visit(1, depth, span)?; self.value(value, depth, span) });
     }
 }
 
 impl BlueprintDraft {
-    pub fn new(source: UiBlueprint) -> Self {
-        Self {
-            source: Arc::new(source),
-        }
-    }
-
-    pub fn from_mounted(mounted: &MountedBlueprint) -> Self {
-        Self {
-            source: mounted.source().clone(),
-        }
-    }
-
-    pub fn source(&self) -> &UiBlueprint {
-        &self.source
-    }
-
-    pub fn mount(
-        &self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
-        template: &str,
-        namespace: Option<MountId>,
-        policy: &SandboxPolicy,
-    ) -> Result<MountedBlueprint, Vec<ValidationIssue>> {
-        Sandbox::new(policy, namespace.as_ref())
-            .and_then(|sandbox| {
-                mount_draft(
-                    tree,
-                    store,
-                    self.source.clone(),
-                    template,
-                    namespace,
-                    sandbox,
-                )
-            })
-            .map_err(|issue| vec![issue])
-    }
-
-    pub fn apply(
-        &mut self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
-        mounted: &mut MountedBlueprint,
-        policy: &SandboxPolicy,
-        ops: impl IntoIterator<Item = PatchOp>,
-    ) -> Result<(), Vec<ValidationIssue>> {
-        self.stage(tree, store, mounted, policy, ops)
-            .map_err(|issue| vec![issue])
-    }
-
-    fn stage(
-        &mut self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
-        mounted: &mut MountedBlueprint,
-        policy: &SandboxPolicy,
-        ops: impl IntoIterator<Item = PatchOp>,
-    ) -> Checked<()> {
-        if !Arc::ptr_eq(&self.source, mounted.source()) {
-            return Err(ValidationIssue::new(
-                ValidationKind::StaleDraft,
-                Span::default(),
-                "draft source has changed",
-            ));
-        }
-        let sandbox = match mounted.sandbox() {
-            Some(sandbox) => Some(sandbox.clone()),
-            None => Sandbox::new(policy, mounted.namespace())?,
+    accessors! {
+        pub fn new(source: UiBlueprint) -> Self = Self { source: Arc::new(source) };
+        pub fn from_mounted(mounted: &MountedBlueprint) -> Self = Self { source: mounted.source().clone() };
+        pub fn source(&self) -> &UiBlueprint = &self.source;
+        pub fn mount(&self, tree: &mut UiTree, store: &mut DataStore, template: &str, namespace: Option<MountId>, policy: &SandboxPolicy) -> Result<MountedBlueprint, Vec<ValidationIssue>> =
+            Sandbox::new(policy, namespace.as_ref()).and_then(|sandbox| {
+                mount_internal(tree, store, self.source.clone(), template, namespace, &[], sandbox)
+            }).map_err(|issue| vec![issue]);
+        pub fn apply(&mut self, tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,
+            policy: &SandboxPolicy, ops: impl IntoIterator<Item = PatchOp>) -> Result<(), Vec<ValidationIssue>> = {
+            let stage = || -> Checked<()> {
+                if !Arc::ptr_eq(&self.source, mounted.source()) {
+                    return Err(issue(ValidationKind::StaleDraft, Span::default(), "draft source has changed"));
+                }
+                let sandbox = match mounted.sandbox() {
+                    Some(sandbox) => Some(sandbox.clone()),
+                    None => Sandbox::new(policy, mounted.namespace())?,
+                };
+                let mut ops = ops.into_iter().enumerate().peekable();
+                if ops.peek().is_none() { return Ok(()); }
+                let mut candidate = self.source.as_ref().clone();
+                let mut writes = FxHashSet::default();
+                for (index, op) in ops {
+                    if let Some(sandbox) = &sandbox {
+                        sandbox.policy.limits.check(SandboxLimit::PatchOpsPerBatch, index + 1, Span::default())?;
+                    }
+                    edit(&mut candidate, op, &mut writes)?;
+                    if let Some(sandbox) = &sandbox { sandbox.shape(&candidate)?; }
+                }
+                let candidate = Arc::new(candidate);
+                patch_draft(tree, store, mounted, candidate.clone(), sandbox, &writes)?;
+                self.source = candidate;
+                Ok(())
+            };
+            stage().map_err(|issue| vec![issue])
         };
-        let mut candidate = self.source.clone();
-        let mut writes = FxHashSet::default();
-        for (index, op) in ops.into_iter().enumerate() {
-            if let Some(sandbox) = &sandbox {
-                sandbox.policy.limits.check(
-                    SandboxLimit::PatchOpsPerBatch,
-                    index + 1,
-                    Span::default(),
-                )?;
-            }
-            edit(Arc::make_mut(&mut candidate), op, &mut writes)?;
-            if let Some(sandbox) = &sandbox {
-                sandbox.shape(&candidate)?;
-            }
-        }
-        if !Arc::ptr_eq(&candidate, &self.source) {
-            patch_draft(tree, store, mounted, candidate.clone(), sandbox, &writes)?;
-            self.source = candidate;
-        }
-        Ok(())
     }
 }
 
@@ -479,27 +330,37 @@ fn edit(source: &mut UiBlueprint, op: PatchOp, writes: &mut FxHashSet<SmolStr>) 
     match op {
         PatchOp::UpsertNode { parent, node } => {
             let path = find(source, &parent)?;
-            let (name, span) = (key(&node).map(SmolStr::new), node.span);
+            let (name, span) = (node.key().map(SmolStr::new), node.span);
             let existing = |old: &Node| {
                 name.as_deref()
                     .map_or(span != Span::default() && old.span == span, |keyed| {
-                        key(old) == Some(keyed)
+                        old.key() == Some(keyed)
                     })
             };
-            upsert(children(&mut source.declarations, &path), existing, node);
+            let siblings = children(&mut source.declarations, &path);
+            let index = siblings.iter().position(existing);
+            put(siblings, index, node);
         }
         PatchOp::UpdateProps { target, props } => {
             let path = find(source, &target)?;
             let (&index, parents) = path.split_last().expect("node address");
             let node = &mut children(&mut source.declarations, parents)[index];
-            let names: FxHashSet<_> = props.iter().map(|entry| &entry.name).collect();
-            let mut merged: Vec<_> = node
-                .entries
+            let tag = &node.tag;
+            let mut names = FxHashSet::default();
+            let mut merged: Vec<_> = props
                 .iter()
-                .filter(|entry| !names.contains(&entry.name))
+                .rev()
+                .filter(|&entry| names.insert(prop_key(tag, entry)))
                 .cloned()
                 .collect();
-            merged.extend(props);
+            merged.extend(
+                node.entries
+                    .iter()
+                    .rev()
+                    .filter(|entry| !names.contains(&prop_key(tag, entry)))
+                    .cloned(),
+            );
+            merged.reverse();
             node.entries = merged.into();
         }
         PatchOp::RemoveNode { target } => {
@@ -511,17 +372,14 @@ fn edit(source: &mut UiBlueprint, op: PatchOp, writes: &mut FxHashSet<SmolStr>) 
             if style.tag != "style" {
                 return Err(invalid(style.span, "expected a style declaration").into());
             }
-            let selector = style.name()?.to_owned();
-            let file = style.span.file_id;
-            upsert(
-                &mut source.declarations,
-                |old| {
-                    old.tag == "style"
-                        && old.span.file_id == file
-                        && old.name().ok() == Some(&selector)
-                },
-                style,
-            );
+            let selector = style.name()?;
+            let namespace = source.namespace(style.span.file_id);
+            let index = source.declarations.iter().rposition(|old| {
+                old.tag == "style"
+                    && old.name().ok() == Some(selector)
+                    && source.namespace(old.span.file_id) == namespace
+            });
+            put(&mut source.declarations, index, style);
         }
         PatchOp::SetLocalState { path, value } => {
             writes.insert(path.clone());
@@ -535,19 +393,15 @@ fn edit(source: &mut UiBlueprint, op: PatchOp, writes: &mut FxHashSet<SmolStr>) 
     Ok(())
 }
 
-fn key(node: &Node) -> Option<&str> {
-    node.text("id")
-        .or_else(|| node.text("key").filter(|_| node.tag != "for"))
+accessors! {
+    fn is_definition(node: &Node) -> bool = matches!(node.tag.as_str(), "state" | "computed");
+    fn prop_key<'a>(tag: &str, entry: &'a BlueprintEntry) -> Option<&'a str> =
+        if is_flow(tag) { entry.name.as_deref() } else { Some(canonical_property(tag, entry.field())) };
 }
 
-fn find(source: &UiBlueprint, target: &NodeAddress) -> Checked<Vec<usize>> {
-    fn walk(
-        source: &UiBlueprint,
-        nodes: &[Node],
-        target: &NodeAddress,
-        path: &mut Vec<usize>,
-        found: &mut Option<Vec<usize>>,
-    ) -> Checked<()> {
+accessors! {
+    fn walk(source: &UiBlueprint, nodes: &[Node], target: &NodeAddress,
+        path: &mut Vec<usize>, found: &mut Option<Vec<usize>>) -> Checked<()> = {
         for (index, node) in nodes.iter().enumerate() {
             let declaration = path.is_empty();
             path.push(index);
@@ -557,15 +411,11 @@ fn find(source: &UiBlueprint, target: &NodeAddress) -> Checked<Vec<usize>> {
                         && node.tag == "template"
                         && source.qualified(node)?.as_ref() == name.as_str()
                 }
-                NodeAddress::Key(name) => !declaration && key(node) == Some(name),
+                NodeAddress::Key(name) => !declaration && node.key() == Some(name),
                 NodeAddress::SourceSpan(span) => !declaration && *span == node.span,
             };
             if matches && found.replace(path.clone()).is_some() {
-                return Err(ValidationIssue::new(
-                    ValidationKind::Address,
-                    node.span,
-                    "ambiguous node address",
-                ));
+                return Err(issue(ValidationKind::Address, node.span, "ambiguous node address"));
             }
             if !declaration || node.tag == "template" {
                 walk(source, &node.children, target, path, found)?;
@@ -573,63 +423,45 @@ fn find(source: &UiBlueprint, target: &NodeAddress) -> Checked<Vec<usize>> {
             path.pop();
         }
         Ok(())
-    }
-    let mut found = None;
-    walk(
-        source,
-        &source.declarations,
-        target,
-        &mut Vec::new(),
-        &mut found,
-    )?;
-    let span = match target {
-        NodeAddress::SourceSpan(span) => *span,
-        _ => Span::default(),
     };
-    found.ok_or_else(|| ValidationIssue::new(ValidationKind::Address, span, "unknown node address"))
-}
-
-fn children<'a>(nodes: &'a mut Vec<Node>, path: &[usize]) -> &'a mut Vec<Node> {
-    path.iter()
-        .fold(nodes, |nodes, &index| &mut nodes[index].children)
-}
-
-fn upsert(nodes: &mut Vec<Node>, matches: impl FnMut(&Node) -> bool, node: Node) {
-    if let Some(index) = nodes.iter().position(matches) {
-        nodes[index] = node;
-    } else {
-        nodes.push(node);
-    }
-}
-
-fn definition(source: &mut UiBlueprint, path: &str, tag: &str, value: PropExpr) -> Checked<()> {
-    let span = Span::default();
-    if !path.split('.').all(namespace_segment) || token_path(path) {
-        return Err(invalid(span, "expected a local path name").into());
-    }
-    let entry = |value| BlueprintEntry {
-        name: None,
-        value,
-        annotation: None,
-        span,
+    fn find(source: &UiBlueprint, target: &NodeAddress) -> Checked<Vec<usize>> = {
+        let mut found = None;
+        walk(source, &source.declarations, target, &mut Vec::new(), &mut found)?;
+        let span = match target { NodeAddress::SourceSpan(span) => *span, _ => Span::default() };
+        found.ok_or_else(|| issue(ValidationKind::Address, span, "unknown node address"))
     };
-    let node = Node {
-        tag: tag.into(),
-        entries: Arc::from([
-            entry(PropExpr::Literal(UiValue::Str(path.into()))),
-            entry(value),
-        ]),
-        children: Vec::new(),
-        span,
+    fn children<'a>(nodes: &'a mut Vec<Node>, path: &[usize]) -> &'a mut Vec<Node> =
+        path.iter().fold(nodes, |nodes, &index| &mut nodes[index].children);
+    fn put(nodes: &mut Vec<Node>, index: Option<usize>, node: Node) -> () = {
+        if let Some(index) = index { nodes[index] = node; } else { nodes.push(node); }
     };
-    upsert(
-        &mut source.declarations,
-        |old| {
-            matches!(old.tag.as_str(), "state" | "computed")
-                && old.span.file_id == 0
-                && old.name().ok() == Some(path)
-        },
-        node,
-    );
-    Ok(())
+    fn definition(source: &mut UiBlueprint, path: &str, tag: &str, value: PropExpr) -> Checked<()> = {
+        let valid = path.split("::").flat_map(|part| part.split('.')).all(namespace_segment);
+        if !valid || token_path(path) {
+            return Err(invalid(Span::default(), "expected a local path name").into());
+        }
+        let existing = source.declarations.iter().position(|node| {
+            is_definition(node) && source.qualified(node).is_ok_and(|name| name == path)
+        });
+        if let Some(index) = existing {
+            let node = &mut source.declarations[index];
+            let mut args = Arc::make_mut(&mut node.entries).iter_mut().filter(|entry| entry.name.is_none());
+            let entry = args.nth(1).ok_or_else(|| invalid(node.span, "missing argument 2"))?;
+            entry.value = value;
+            entry.annotation = None;
+            node.tag = tag.into();
+            return Ok(());
+        }
+        let (file_id, name) = path.rsplit_once("::").and_then(|(namespace, name)| {
+            let file = source.dependencies.iter().find(|file| file.namespace == namespace)?;
+            Some((file.file_id, name))
+        }).unwrap_or((0, path));
+        let span = Span { file_id, ..Span::default() };
+        let entry = |value| BlueprintEntry { name: None, value, annotation: None, span };
+        source.declarations.push(Node {
+            tag: tag.into(), entries: Arc::from([entry(PropExpr::Literal(UiValue::Str(name.into()))), entry(value)]),
+            children: Vec::new(), span,
+        });
+        Ok(())
+    };
 }

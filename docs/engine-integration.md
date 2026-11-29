@@ -1,0 +1,274 @@
+# Embedding Fret in a wgpu engine
+
+This guide targets Fret `0.2.0` and `wgpu 30`. An engine can use `fret-render`, `fret-core`,
+`fret-data`, `fret-widgets`, and `fret-wgpu` directly. `fret-host` supplies an optional native
+`winit` shell with docking and AccessKit. [Examples](../examples/README.md) · [Contracts](contracts.md)
+
+## Lifetime and frame ownership
+
+| Owner | Resource | Lifetime |
+| --- | --- | --- |
+| Engine | `wgpu::Device`, `Queue`, attachments, error callbacks, scheduling | Shared GPU context |
+| Fret renderer | `WgpuUiRenderer`, glyph and image atlases, material registry | One per device |
+| UI surface | `UiTree`, `DataStore`, mounted blueprint, `Widgets`, `TextLayoutCache`, `DrawList` | Logical surface |
+| Render target | `UiPassState` | Per window, offscreen target, or independently prepared view |
+
+The logical surface can outlive the window or camera that presents it. Keep a reusable `DrawList`
+per surface and retain the `UiPassState` for each concurrently prepared target. Target pipeline
+selection uses `PassTargetKey { color_format, depth_format, sample_count }`, which must match the
+consumer's render pass. For an MSAA pass, use its attachment sample count before resolve.
+[Renderer ADR](adr/0004-drawlist-and-lean-wgpu-pipeline.md)
+
+## The four-stage frame loop
+
+### 1. Route input
+
+Own one `LockOwner` per native pointer lock. `EngineFpsLook` and `EngineCameraOrbit` handle
+relative motion in the engine. `FretWidget` sends it to the captured Fret control. `None` permits
+ordinary hit-testing. Grant a Fret pointer lock only after the platform confirms it, and send a
+`PointerCancel` when the grant fails, focus is lost, or a competing capture takes over.
+
+Track an `EngineCapture` from the start of an engine gesture through its release, covering cases
+such as a gizmo drag, armed weapon, and camera orbit. On transition into capture, send one
+`InputEvent::PointerCancel` to Fret and route the rest of that gesture to the engine. For a 3D
+viewport right-click, use a four-logical-pixel motion threshold to choose between camera orbit
+and a context menu.
+
+When `tree.wants_keyboard()` becomes true, release held gameplay bindings. Route keys and IME
+to Fret while it wants the keyboard, and always forward raw key releases to the engine's held-key
+tracker. Dispatch shortcuts and editing commands before offering native printable text. A
+`TextCommit` from the window system carries committed IME text. On adapters with separate key
+and text events, avoid generating a second commit for active preedit. The native host uses
+`InputResponse::accepts_text` for this decision. [Host adapter](../crates/fret-host/src/session.rs)
+
+Hit-test the 2D HUD with surface-local logical coordinates first. Honor `InputResponse::consumed`
+through button-up, including when capture has just ended. A viewport can report
+`viewport_hit = Some((node, uv))` so the engine can pick the scene displayed inside it. Test engine
+gizmos after the HUD, then compare intersections for world-space UI and scene meshes.
+
+```rust,ignore
+use fret_core::input::{Ray3, WorldUiQuad, ray_plane_to_ui_point};
+
+// ray.dir is normalized. scene_depth is the nearest scene intersection along this ray.
+fn panel_point(ray: Ray3, panel: WorldUiQuad, scene_depth: Option<f32>) -> Option<[f32; 2]> {
+    let hit = ray_plane_to_ui_point(ray, panel)?;
+    (hit.front_facing && scene_depth.is_none_or(|t| hit.distance < t))
+        .then_some([hit.x, hit.y])
+}
+```
+
+Pick the nearest eligible `WorldUiHit` across panels. Check Fret's interactive region at the hit
+before claiming a fresh press. Use `PointerId::Ray` and retain the captured panel across pointer
+motion and release. For two-sided panels, use the same facing policy in input and rendering.
+[Input ADR](adr/0007-unified-input-focus-keymaps-and-dnd.md)
+
+### 2. Drain actions and cues
+
+Drain `UiTree::drain_actions()` once in a defined order. If using `DataStore::drain_actions`, it
+consumes this queue, applies data binding actions, and returns actions for the application.
+Resolve `UiAction::Trigger` through the action interner. Route a typed `DragDrop` through its
+payload kind and handle. Route `UiAction::SetPath` to the data or ECS attribute that owns the value.
+
+For engine Undo, start a transaction on `EditPhase::Begin`, apply `Live` updates without growing
+the undo stack, and commit one original/final value pair on `Commit`. On `Cancel`, restore the
+original value and discard that transaction. A standalone commit can record one operation
+immediately. Use the reflected path and object identity as the transaction key. The editor's
+`UiReflect` inspector shows this flow. [Editor](../crates/fret-host/examples/editor/mod.rs)
+
+Drain `UiTree::drain_cues()` independently. Resolve `CueId` in the engine's sound bank and map
+`HapticKind` to the active input device. Keep game mutations in actions. This lets replay and
+automation suppress feedback while still exercising the same UI actions.
+
+### 3. Step gameplay or the editor model
+
+Apply actions at the start of your deterministic game or editor step. Update changed store paths
+from the resulting model and flush the mounted blueprint. Use stable `id` and `key` values for
+authored nodes so a reload preserves local focus, scroll, and drafts. Feed elapsed UI time to
+`UiTree::tick_animations` and, where used, the mount's motion clocks. Keep events and `EditPhase`
+attached to the originating surface when multiple windows share a model.
+
+### 4. Sync and render
+
+1. Call `layout_tree` with `ViewportMetrics` and the target's logical dimensions. Use the same
+   text cache for measurement and extraction. DPI or zoom changes both geometry and glyph scale.
+2. Call `extract_draw_list` into the surface's reusable draw list when layout or paint changed.
+3. Call `WgpuUiRenderer::prepare_with_fonts` with the target key and the logical `UiSurface`.
+   Resolve each requested font through the `TextLayoutCache` and return a `FontSource` with its
+   face index, variation coordinates, and synthesis settings. Keep face IDs unique across
+   surfaces sharing one atlas.
+4. Record `renderer.render(&pass_state, &mut pass, projection)` into an engine pass. Use
+   `ortho_projection(width, height)` for an overlay. Pass the camera view-projection matrix for
+   `WorldSpace3D` where Fret also applies the surface model matrix. Submit and present through
+   the engine.
+
+Record the scene and every texture producer before the consumer UI pass. Load an existing scene
+color attachment for an overlay. For world-space UI, use the scene depth attachment and a compatible
+target key so opaque scene geometry can occlude the panel. Set `UiPassState::set_hdr_white_scale`
+when the engine places SDR UI white above or below `1.0` in a linear HDR pass. Use explicit
+`Color::from_srgb8` for author colors and `Color::from_linear` for already linear values.
+
+Dirty layout, paint, and presentation are distinct. Camera movement can render a static UI with
+the same prepared state and a new projection. The renderer keeps target-specific state with
+`UiPassState`. Instrument incremental work with `CoreFrameStats`, `UiSnapshot`, and renderer
+`FrameStats` before adding a cache. [Performance rules](adr/0010-performance-registries-and-non-goals.md)
+
+## Zero-copy texture producers and consumers
+
+Reserve one `TextureId` for each producer. Create the texture with `RENDER_ATTACHMENT` and
+`TEXTURE_BINDING` usage and register its view. Use a sampleable resolve target if the producer
+uses MSAA. Bind that ID to a `Viewport` or emit a `DrawCmd::ExternalTexture`.
+
+```rust,ignore
+use fret_render::{AlphaMode, ColorTransfer, TextureId};
+use fret_wgpu::ExternalTextureDesc;
+
+renderer.register_external_texture(TextureId(42), ExternalTextureDesc {
+    view: resolve_target.create_view(&Default::default()),
+    transfer: ColorTransfer::Linear,
+    alpha: AlphaMode::Straight,
+    filter: wgpu::FilterMode::Linear,
+    owner: Some(pool_lease.clone()),
+});
+```
+
+The `transfer` describes the samples returned by the view. A hardware-decoding sRGB view returns
+linear samples. An UNORM view of encoded pixels needs `ColorTransfer::Srgb`. Set `alpha` to the
+producer's convention. `owner` can hold an `Arc` to a native pool lease so prepared and submitted
+work keeps the backing allocation alive. On WebGPU, the view itself can hold the texture handle.
+When a producer resizes, update the registered view with `update_external_texture` and refresh
+prepared states if sampling metadata changes. Returning a frame to a native pool also requires
+completion of the producer's engine work. [Texture contract](contracts.md#contract-1-drawlist--hostless-wgpu-rendering-fret-render--fret-wgpu)
+
+Render in the opposite direction by preparing a tree for `UiSurface::Offscreen`. Let an engine
+material sample its target, then raycast the mesh and map hit UVs to `[u * width, v * height]`
+with the same origin, mirror, wrap, and UV subrect as the material. Send the coordinates through
+the regular pointer route. Stereo and split-screen can reuse prepared `WorldSpace3D` geometry
+across identical pass target keys. Record both eyes with their own projection and depth; use
+separate state when the eyes have different preparation inputs or targets.
+
+## Fluent messages and right-to-left layout
+
+Keep locale negotiation, resource loading, fallback bundles, and the catalog lifecycle in the
+engine. Install a `Localizer` via `DataStore::set_localizer`. Read locale direction from metadata
+for the selected BCP 47 tag. On locale switches or catalog replacement, advance the revision and
+flush the mount so localizations and logical edges update together.
+
+```rust,ignore
+use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
+use fret_core::layout::Direction;
+use fret_data::{UiValue, i18n::{L10nRequest, Localizer}};
+
+struct FluentLocalizer {
+    bundle: FluentBundle<FluentResource>,
+    locale: String,
+    direction: Direction,
+    revision: u64,
+}
+
+impl Localizer for FluentLocalizer {
+    fn revision(&self) -> u64 { self.revision }
+    fn locale(&self) -> &str { &self.locale }
+    fn direction(&self) -> Direction { self.direction }
+
+    fn format(&self, req: &L10nRequest<'_>, out: &mut String) -> bool {
+        let Some(message) = self.bundle.get_message(req.key) else { return false };
+        let pattern = match req.attr {
+            Some(attr) => message.get_attribute(attr).map(|attr| attr.value()),
+            None => message.value(),
+        };
+        let Some(pattern) = pattern else { return false };
+        let mut args = FluentArgs::new();
+        for (name, value) in req.args() {
+            match value {
+                UiValue::Str(text) => args.set(name, text.as_ref()),
+                UiValue::I64(number) => args.set(name, *number),
+                UiValue::F64(number) => args.set(name, *number),
+                _ => {}
+            }
+        }
+        let mut errors = Vec::new();
+        let message = self.bundle.format_pattern(pattern, Some(&args), &mut errors);
+        if !errors.is_empty() { return false; }
+        out.push_str(&message);
+        true
+    }
+}
+```
+
+Keep host-supplied catalogs bounded when exposing localized bindings to untrusted blueprints.
+The evaluator bounds appended string output. A `Localizer` should also limit the cost of
+constructing its format result.
+
+## Extension kits and `.fret` registries
+
+| Extension | Fret integration |
+| --- | --- |
+| `fret-table` | Keep sorted and filtered rows in the kit. Mount visible stable row keys and map changes back through `UiAction`. |
+| `fret-grid` | Plan lanes and visible bands with `VirtualAxis`, then reconcile reusable element nodes with `NodePool`. Use pinned indices for editing and sticky headings. |
+| `fret-nodes` | Apply `MountDelta` to maintain ports and graph handles. Draw connection segments at their UI order using a batchable `MaterialDesc`. |
+| `RadialMenu` | Compose focus, sectors, and a modal or dismissible overlay. Map a hit angle to an action, including gamepad navigation. |
+
+These are external extension designs. Register optional `CustomTagSpec`s for schema validation,
+then call `MountedBlueprint::take_delta` with each reconciliation. Use `tag` and `active_prop`
+to initialize spawned nodes, update changed properties, and release resources associated with
+removed nodes. Keep durable state in `DataStore` or a stable row or graph model. Keep transient,
+unpooled UI state in a `SecondaryMap<NodeId, _>` keyed by live nodes. Destroy and Release tab
+policies may require restoring the mount or presentation resources.
+
+The official external registry namespaces are `fret-ui-app` for general applications and
+`fret-ui-studio` for dense editor surfaces. Resolve `@<pkg>/<path>` through your `AssetProvider`.
+Use `<pkg>.<action>` for actions and `@<pkg>/<name>` for material registrations. Apps can import
+a registry asset or own a copied `.fret` template. Both use the same 36 semantic slots in
+`PathOrigin::Token`.
+
+| Family | Slots |
+| --- | --- |
+| `surface` | `base`, `raised`, `elevated`, `overlay`, `input` |
+| `text` | `primary`, `secondary`, `muted`, `disabled`, `on-accent` |
+| `accent` | `primary`, `hover`, `active`, `subtle` |
+| `border` | `subtle`, `default`, `strong`, `focus` |
+| `status` | `info`, `success`, `warning`, `danger` |
+| `space` | `xs`, `sm`, `md`, `lg`, `xl` |
+| `radius` | `sm`, `md`, `lg`, `pill` |
+| `font` | `ui`, `mono`, `size-sm`, `size-md`, `size-lg` |
+
+Treat downloaded assets as sandboxed mounts. Expose only the model paths, material namespaces,
+assets, and capabilities needed by the mount. Stream edits into a shadow `BlueprintDraft` and
+publish only a successful validation and patch transaction. [Sandbox ADR](adr/0008-theming-i18n-assets-and-sandbox.md)
+
+## Custom GPU passes
+
+Use `MaterialDesc` with the renderer's globals and instance layouts in groups 0 and 1. Prefix
+your WGSL source with the renderer's `QUAD_SHADER_PRELUDE`. Group 2 can carry
+caller textures, storage buffers, or animation data. For many four-vertex quads, use a batchable
+pipeline and preserve the shader clip. For particles, set the custom draw's `vertex_count` to six
+vertices per particle and pull attributes with `vertex_index` in one additive draw. The renderer
+preserves paint order for this draw. Use premultiplied blend inputs where the pipeline requires
+them. [Extension ADR](adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
+
+Spine2D and Live2D can render into external textures before the UI pass. This supports their
+native multi-slot compositing and masks. A caller with one compatible interleaved material can
+also vertex-pull its skinned meshes through a custom draw. Keep animation playback, vertex
+updates, and any effects owned by the engine renderer.
+
+Enable `fret-wgpu/vello` for vector layers. Give each layer its own texture ID and revision. Use
+one `VelloLayerRenderer` and record dirty vector layers into the encoder that will draw the UI.
+
+```rust,ignore
+let mut prepass = layers.begin_prepass();
+for layer in dirty_layers {
+    if prepass.render(&mut encoder, layer.id, layer.rev, &layer.scene, &bindings)? {
+        let view = prepass.external_texture(layer.id).expect("rendered layer");
+        renderer.register_external_texture(layer.id, view.clone());
+    }
+}
+// Prepare and record the UI pass with these TextureIds, then submit it with the pre-pass.
+let submission = queue.submit([encoder.finish()]);
+prepass.submitted(&submission);
+```
+
+The pre-pass caches by size and revision. Bump the revision after changing sampled inputs. Clean
+layers keep their registered descriptors. Group opacity is applied within the layer before the
+standard external texture composite. To abandon, discard the encoder and pre-pass together and
+restore any changed registrations to their last submitted descriptors. Keep the feature off for
+consumers that use only Fret quads, images, glyphs, and custom materials.

@@ -17,7 +17,7 @@ use fret_data::{
     SandboxPolicy, UiReflect, UiSchema, UiValue as Value, ValidationIssue,
     asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, load_blueprint},
     blueprint::{BlueprintEntry, BlueprintError, PropExpr, parse_blueprint},
-    patch::{MountedBlueprint, mount_blueprint},
+    patch::{MountedBlueprint, canonical_property, mount_blueprint},
 };
 use fret_render::{Color, Rect};
 use smol_str::{SmolStr, format_smolstr};
@@ -623,6 +623,9 @@ fn number(path: PathId, value: Value, speed: f32, range: NumberRange) -> Primiti
 
 const VISUAL_URI: &str = "@fret/visual_inspector.fret";
 const VISUAL_MOUNT: &str = "fret.visual";
+const KDL_NEWLINES: [char; 7] = [
+    '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+];
 
 struct VisualAssets;
 
@@ -651,7 +654,7 @@ pub enum VisualInspectorError {
     Tree(#[from] TreeError),
     #[error("no authored node is selected")]
     NoSelection,
-    #[error("expected one CSS-style property name and one KDL literal")]
+    #[error("expected an editable CSS-style property and one single-line KDL literal")]
     Property,
     #[error("patch rejected: {0:?}")]
     Patch(Vec<ValidationIssue>),
@@ -689,13 +692,19 @@ impl VisualInspector {
     pub fn mount(tree: &mut UiTree, store: &mut DataStore) -> Result<Self, VisualInspectorError> {
         let uri = AssetUri::new(VISUAL_URI).expect("embedded inspector asset URI");
         let blueprint = load_blueprint(&mut VisualAssets, &uri)?.expect("embedded asset is ready");
-        let panel = mount_blueprint(
-            tree,
-            store,
-            blueprint,
-            "VisualInspector",
-            Some(MountId(VISUAL_MOUNT.into())),
-        )?;
+        let namespace = MountId(VISUAL_MOUNT.into());
+        // Mounting preserves initialized local paths, so restore stale panel values on reopen.
+        let defaults: Vec<_> = blueprint
+            .declarations("state")
+            .filter_map(|state| {
+                let path = store.find_path(&namespace.qualify(state.arg(0)?.as_str()?))?;
+                let PropExpr::Literal(value) = &state.arg(1)?.value else {
+                    return None;
+                };
+                (store.get(path) != Some(value)).then(|| (path, value.clone()))
+            })
+            .collect();
+        let panel = mount_blueprint(tree, store, blueprint, "VisualInspector", Some(namespace))?;
         let root = panel.root();
         tree.set_semantics(root, Some(debug_semantics()));
         let mut style = tree.style(root).cloned().unwrap_or_default();
@@ -734,6 +743,12 @@ impl VisualInspector {
             node
         });
         tree.open_layer(visual_layer(root))?;
+        if !defaults.is_empty() {
+            for (path, value) in defaults {
+                store.set(path, value);
+            }
+            store.flush(tree);
+        }
         Ok(Self {
             panel,
             selected: None,
@@ -943,12 +958,11 @@ impl VisualInspector {
         let span = mounted
             .source_span(id)
             .ok_or(VisualInspectorError::NoSelection)?;
-        let tag = mounted
-            .tag(id)
-            .ok_or(VisualInspectorError::NoSelection)?
-            .into();
-        let key = tree.key(id).map(SmolStr::new);
+        let tag = mounted.tag(id).ok_or(VisualInspectorError::NoSelection)?;
         let mut entry = visual_property(name, literal)?;
+        let name = canonical_property(tag, name);
+        let tag = SmolStr::new(tag);
+        let key = tree.key(id).map(SmolStr::new);
         entry.span = mounted.property_source(id, name).unwrap_or(span);
         let op = PatchOp::UpdateProps {
             target: NodeAddress::SourceSpan(span),
@@ -966,7 +980,7 @@ impl VisualInspector {
                 ..Default::default()
             });
         diff.new_values.retain(|(property, _)| property != name);
-        diff.new_values.push((name.into(), literal.into()));
+        diff.new_values.push((name.into(), literal.trim().into()));
         self.layout_pending = true;
         self.describe(tree, store, mounted);
         Ok(())
@@ -978,9 +992,10 @@ impl VisualInspector {
         let mut diff = String::new();
         for (&(file, byte), node) in &self.changes {
             let _ = writeln!(diff, "// Source file {file}, byte {byte}");
-            let _ = write!(diff, "{}", node.tag);
+            write_kdl_string(&mut diff, &node.tag);
             if let Some(key) = &node.key {
-                let _ = write!(diff, " id={:?}", key.as_str());
+                diff.push_str(" id=");
+                write_kdl_string(&mut diff, key);
             }
             for (name, literal) in &node.new_values {
                 let _ = write!(diff, " {name}={literal}");
@@ -1033,9 +1048,12 @@ impl VisualInspector {
             Some("fret.visual.active") => {
                 self.toggle_preview(tree, store, mounted, PseudoState::ACTIVE)
             }
-            Some("fret.visual.focus") => {
-                self.toggle_preview(tree, store, mounted, PseudoState::FOCUS_VISIBLE)
-            }
+            Some("fret.visual.focus") => self.toggle_preview(
+                tree,
+                store,
+                mounted,
+                PseudoState::FOCUSED | PseudoState::FOCUS_VISIBLE,
+            ),
             Some("fret.visual.reset") => {
                 self.clear_preview(tree, store, mounted);
                 self.describe(tree, store, mounted);
@@ -1113,7 +1131,7 @@ impl VisualInspector {
                 .forced
                 .filter(|(node, _)| *node == id)
                 .map_or(tree.pseudo_state(id), |(_, state)| state);
-            state.toggle(flag);
+            state.set(flag, !state.contains(flag));
             if mounted.force_pseudo(tree, store, id, Some(state)) {
                 self.forced = Some((id, state));
                 self.describe(tree, store, mounted);
@@ -1199,14 +1217,37 @@ fn visual_text<'a>(store: &'a DataStore, name: &str) -> &'a str {
         .unwrap_or_default()
 }
 
+fn write_kdl_string(out: &mut String, text: &str) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control()
+                || matches!(ch, '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}') =>
+            {
+                let _ = write!(out, "\\u{{{:x}}}", u32::from(ch));
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
 fn visual_property(name: &str, literal: &str) -> Result<BlueprintEntry, VisualInspectorError> {
-    if name.is_empty()
+    if matches!(name, "" | "id" | "key")
         || !name
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte == b'-' || byte.is_ascii_digit())
+        || literal.contains(KDL_NEWLINES)
     {
         return Err(VisualInspectorError::Property);
     }
+    let literal = literal.trim();
     let source = format!("template \"Edit\" {{ box {name}={literal}; }}");
     let document = parse_blueprint(&source)?;
     let [template] = document.declarations.as_slice() else {
@@ -1219,6 +1260,7 @@ fn visual_property(name: &str, literal: &str) -> Result<BlueprintEntry, VisualIn
         return Err(VisualInspectorError::Property);
     };
     if entry.name.as_deref() != Some(name)
+        || entry.span.len != name.len() + 1 + literal.len()
         || !node.children.is_empty()
         || !matches!(entry.value, PropExpr::Literal(_))
     {

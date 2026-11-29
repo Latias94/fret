@@ -1,31 +1,92 @@
-# Fret Examples & Validation Sandboxes
+# Fret showcases
 
-## Live HUD
+Run these commands from the repository root. Examples load this directory by default.
+Set `FRET_EXAMPLES_DIR` to run with a different copy of the assets.
+
+## Game HUD and diegetic 3D UI
+
+```bash
+cargo run -p fret-wgpu --example embedded_3d_sandbox
+cargo run -p fret-wgpu --example embedded_3d_sandbox -- --headless
+```
+
+The HUD uses a nine-slice frame, a cooldown glow, and one additive draw for the particle burst.
+Activate Pulse with the mouse, arrow keys and Enter, or a gamepad D-pad and south face button.
+Use Theme and Language to switch palettes and switch English to Hebrew with RTL layout.
+Click the projected world-space panel. The scene collider blocks hits where it occludes the panel.
+
+The offscreen command checks the scene, depth and pointer arbitration, the atlas and cooldown
+pixels, particle draw count and blending, gamepad cue provenance, and theme and locale updates.
+[HUD layout](./sandbox_hud.fret) · [Cooldown material](./hud_glow.wgsl) · [Particle material](./hud_particles.wgsl)
+
+### WebGPU
+
+Use a browser with WebGPU enabled. Build the same scene and renderer code for the canvas, then
+serve the checkout over localhost. Use the `wasm-bindgen-cli` version in the lockfile.
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo check --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
+cargo build --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+wasm-bindgen --target web --out-dir target/fret-webgpu \
+  target/wasm32-unknown-unknown/debug/examples/embedded_3d_sandbox.wasm
+python3 -m http.server 8000 --bind 127.0.0.1
+```
+
+Open the canvas and click it to give it keyboard focus. A standard-mapped browser gamepad uses
+the same navigation keys as the native demo. The page handles DPR, resize, and pointer coordinate
+conversion and loads the same `.fret`, WGSL, and font assets. [Open the demo](http://127.0.0.1:8000/examples/embedded_3d_sandbox.html) · [Canvas source](./embedded_3d_sandbox.html)
+
+## Live HUD and Visual UI Inspector
 
 ```bash
 cargo run --release -p fret-host --example live_hud
-```
-
-Use the D-pad and the south face button (A on an Xbox controller) on macOS or Windows. Arrow keys and Enter also work. Move focus among Shield, Pulse, Scan, and Repair, then activate a skill to start the radial cooldown. Escape closes the window.
-
-While the window is open, save a title or style edit in the blueprint or one of its imports, or change `HOT_GLOW` in the WGSL file. The HUD retains focus and cooldown state across successful edits and surface recreation. Rejected edits print a diagnostic and leave the live HUD visible. Pending edits apply together once their errors are fixed. [HUD blueprint](./hud.fret) · [Cooldown shader](./hud_glow.wgsl)
-
-The demo also watches its atlas JSON and PNG, plus optional `hud.ttf` and `hud.otf` font overrides beside the atlas. It uses an embedded Noto Sans fallback. The `ResourceMap` loader reads `tex-packer` JSON array and hash exports with rotation and trimming disabled. An optional `nineSlice` object on a frame takes `left`, `top`, `right`, and `bottom` in source pixels. [Demo assets](../crates/fret-host/examples/assets) · [tex-packer exporters](https://github.com/Latias94/tex-packer/blob/main/crates/tex-packer-core/src/export.rs)
-
-### Headless acceptance
-
-```bash
 cargo run --release -p fret-host --example live_hud -- --headless
 cargo run -p fret-host --example live_hud -- --headless-input
 ```
 
-`--headless` uses an offscreen GPU target and a temporary copy of the demo assets. It sends directional and confirm events through Fret's Gamepad route, checks focus and action provenance, and compares GPU pixels before and after accepted and rejected edits. It times four blueprint and four shader saves, reports both save-to-commit and save-to-first-submit latency, and fails if any sample takes 16 ms or longer to submit. This timing gate runs only in the explicit demo command. Pipeline compilation on the first run can exceed the budget. Display presentation timing depends on the window's refresh and compositor.
+Move focus between Shield, Pulse, Scan, and Repair using the D-pad or arrow keys and confirm to
+start a cooldown. Press F12 to toggle the Visual UI Inspector. Use Pick and click a HUD node to
+see its margins, borders, padding, and content bounds. The inspector shows core counters and
+GPU batch breaks. Toggle Hover, Focus, or Active, edit a property, and export the KDL v2 diff.
 
-`--headless-input` runs the same four-action navigation sequence without opening a window or requesting a GPU adapter. Both modes use the checked-in HUD button IDs and actions.
+While the window is open, save a title or theme change, edit the `HOT_GLOW` RGB values, or replace
+the atlas descriptor and page. The live HUD sends the RGB as instance data when the rest of the
+shader is unchanged. The 3D demo uses the shader's `HOT_GLOW` default. WGSL code edits compile a
+new pipeline. Accepted edits preserve focus, scroll, cooldowns, and drafts. Rejected edits leave
+the current frame visible. A paired atlas descriptor and image must agree on the page dimensions
+before the new revision becomes visible. [HUD](./hud.fret) · [Theme](./hud_theme.fret) · [Atlas](./hud_assets) · [Cooldown shader](./hud_glow.wgsl)
 
-## Other examples
+`--headless-input` drives the HUD through Fret's keyboard, gamepad, and pointer paths and exercises
+the inspector from toggle through pick, edit, and export. `--headless` uses a temporary asset
+directory. It checks the 16 ms save-to-submit threshold for blueprint, theme, atlas, and
+`HOT_GLOW` color edits and verifies the submitted ring color after each RGB save. A separate
+shader body edit checks the new pixels and reports pipeline compilation and save-to-submit
+latency. Window presentation follows the display's refresh and compositor.
 
-- The embedded 3D sandbox renders a screen HUD, a viewport texture, and a world-space UI panel. [Sandbox source](../crates/fret-wgpu/examples/embedded_3d_sandbox.rs)
-- The editor blueprint combines an interactive `viewport` and reflection inspector. [Editor blueprint](./editor.fret)
+## Zero-copy 3D editor
 
-The multi-viewport editor demo is planned alongside the dock host. [Development plan](../docs/development-plan.md)
+```bash
+cargo run --release -p fret-host --example editor
+cargo run -p fret-host --example editor -- --headless
+cargo run -p fret-host --features vello --example editor -- --headless
+cargo run -p fret-host --features vello --example editor
+```
+
+Select an object in the 10,000-node scene hierarchy, type in the reflected Size field, press
+Enter to commit, and undo once to restore the original. The console virtualizes 100,000 log rows
+and keeps the latest entry visible while anchored at the end. Open Console and choose Tear Out.
+In the floating console, start a drag on Dock Back and release over the main editor. A click on
+Dock Back also works. Enable `vello` to composite two vector curve layers in the scene view from
+one encoder submission. [Editor layout](./editor.fret) · [Integration guide](../docs/engine-integration.md)
+
+```bash
+cargo run -p fret-host --example editor -- --smoke
+cargo run -p fret-host --example editor -- --smoke-drag
+```
+
+Both smoke modes exercise real native surfaces. `--smoke` docks programmatically and checks the
+presented roster and retained console state. `--smoke-drag` waits for the pointer gesture when
+prompted, then verifies the returned console state. The headless modes verify input, Undo,
+virtualization and rendering offscreen. The Vello variant also verifies the composed curves.

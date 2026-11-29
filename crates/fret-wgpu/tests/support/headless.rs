@@ -6,12 +6,13 @@ use std::{
 };
 
 use fret_core::{
-    DirtyFlags, NodeId, PseudoState, UiTree,
+    DirtyFlags, NodeId, PointerButton, PointerId, PseudoState, UiTree,
+    input::PointerPhase,
     layout::{Size, ViewportMetrics, layout_tree},
     observe::{CoreFrameStats, SnapshotMode, SnapshotNode, UiObserver, UiSnapshot},
     paint::extract_draw_list,
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
-    text::TextLayoutCache,
+    text::{Blob, GenericFamily, GlyphFont, TextLayoutCache},
 };
 use fret_render::{DrawList, Rect};
 
@@ -48,12 +49,21 @@ impl Headless {
     pub(super) fn new(mut tree: UiTree, root: NodeId, size: (f32, f32)) -> Self {
         let observed = Arc::new(Mutex::new(None));
         tree.set_observer(Some(Box::new(FrameObserver(Arc::clone(&observed)))));
+        let mut text = TextLayoutCache::new();
+        let fonts = text.font_collection_mut();
+        for (family, bytes) in [
+            (GenericFamily::SansSerif, ttf_noto_sans::REGULAR),
+            (GenericFamily::Monospace, font_test_data::AHEM),
+        ] {
+            let registered = fonts.register_fonts(Blob::new(Arc::new(bytes)), None);
+            fonts.set_generic_families(family, registered.into_iter().map(|(id, _)| id));
+        }
         Self {
             tree,
             root,
             viewport: ViewportMetrics::new(size),
             elapsed: Duration::ZERO,
-            text: TextLayoutCache::new(),
+            text,
             draw_list: DrawList::new(),
             observed,
             painted: false,
@@ -66,6 +76,88 @@ impl Headless {
 
     pub(super) fn draw_list(&self) -> &DrawList {
         &self.draw_list
+    }
+
+    pub(super) fn font(&self, id: u32) -> Option<&GlyphFont> {
+        self.text.font(id)
+    }
+
+    /// Clicks the matched center in the current layout. A checked miss returns an error before dispatch.
+    pub(super) fn click(
+        &mut self,
+        finder: &Finder<'_>,
+        warn_if_missed: bool,
+    ) -> Result<(), String> {
+        self.pointer_gesture(finder, None, warn_if_missed)
+    }
+
+    /// Drags from the matched center by a surface-local offset, with the same start check as a click.
+    pub(super) fn drag(
+        &mut self,
+        finder: &Finder<'_>,
+        delta: [f32; 2],
+        warn_if_missed: bool,
+    ) -> Result<(), String> {
+        self.pointer_gesture(finder, Some(delta), warn_if_missed)
+    }
+
+    fn pointer_gesture(
+        &mut self,
+        finder: &Finder<'_>,
+        delta: Option<[f32; 2]>,
+        warn_if_missed: bool,
+    ) -> Result<(), String> {
+        let matches = finder.find(&self.snapshot());
+        let [target] = matches.as_slice() else {
+            return Err(format!(
+                "{finder:?} needs one match, found {}",
+                matches.len()
+            ));
+        };
+        let bounds = self
+            .tree
+            .visual_bounds(*target)
+            .ok_or_else(|| format!("{finder:?} ({target:?}) has no visual bounds"))?;
+        let start = [
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ];
+        if warn_if_missed {
+            let [x, y] = start;
+            let (width, height) = self.viewport.size;
+            if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
+                return Err(format!(
+                    "{finder:?} ({target:?}) missed at {start:?} outside the viewport"
+                ));
+            }
+            let hit = self.tree.hit_test(self.root, x, y);
+            let mut path = successors(hit, |&id| {
+                self.tree
+                    .parent(id)
+                    .filter(|_| id != self.root && !self.tree.layers().is_layer_root(id))
+            });
+            if !path.any(|id| id == *target) {
+                return Err(format!(
+                    "{finder:?} ({target:?}) missed at {start:?}, hit {hit:?}"
+                ));
+            }
+        }
+
+        let button = PointerButton::Primary;
+        let mut send = |phase: PointerPhase, point| {
+            self.tree
+                .dispatch_input(self.root, phase.at(PointerId::Mouse, point));
+        };
+        send(PointerPhase::Down(button), start);
+        let end = if let Some(delta) = delta {
+            let end = std::array::from_fn(|i| start[i] + delta[i]);
+            send(PointerPhase::Move(delta), end);
+            end
+        } else {
+            start
+        };
+        send(PointerPhase::Up(button), end);
+        Ok(())
     }
 
     /// Advances virtual time, runs incremental layout, and extracts paint when invalidated.
@@ -235,7 +327,7 @@ impl Finder<'_> {
     }
 }
 
-/// Checks the structure, focus and action targets of a public semantic snapshot.
+/// Checks structure, focus, action targets and secret redaction in a public semantic snapshot.
 pub(super) fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<String>> {
     use {SemanticsActions as A, SemanticsFlags as F};
     let mut errors = Vec::new();
@@ -281,6 +373,20 @@ pub(super) fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<Str
         }
         if sem.flags.contains(F::DISABLED) && !sem.actions.is_empty() {
             issue("is disabled and exposes actions");
+        }
+        if sem.flags.contains(F::SECRET)
+            && (node.key.is_some()
+                || sem.label.is_some()
+                || sem.value.is_some()
+                || sem.description.is_some()
+                || sem.test_id.is_some()
+                || sem.numeric.is_some()
+                || sem.labelled_by.is_some()
+                || sem
+                    .actions
+                    .intersects(A::EDIT_TEXT | A::SET_VALUE | A::INCREMENT | A::DECREMENT))
+        {
+            issue("exposes unredacted SECRET semantics");
         }
         let focused = snapshot.focused == Some(node.id);
         if focused != node.state.contains(PseudoState::FOCUSED)

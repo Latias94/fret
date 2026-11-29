@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use fret_core::input::{KeyCode, KeyStroke, Modifiers};
+use fret_core::input::Modifiers;
 use fret_core::observe::SnapshotMode;
 use fret_core::paint::extract_draw_list;
 use fret_core::semantics::SemanticsFlags;
@@ -11,14 +11,22 @@ use fret_core::{
     InputEvent, InputResponse, NodeId, PointerButton, PointerId, PseudoState, UiValue,
 };
 use fret_host::dock::SurfaceId;
-use fret_host::session::{HostApp, HostedSurface};
+#[cfg(feature = "vello")]
+use fret_host::session::VectorFrame;
+use fret_host::session::{HostApp, HostedSurface, NativeKey};
 use fret_render::{DrawList, Rect, UiSurface};
 use fret_wgpu::atlas::FontSource;
+#[cfg(feature = "vello")]
+use fret_wgpu::vello_layer::VelloLayerRenderer;
 use fret_wgpu::{FrameStats, PassTargetKey, UiPassState, WgpuUiRenderer, ortho_projection};
+use winit::{
+    event::ElementState,
+    keyboard::{Key, NamedKey},
+};
 
 use super::lists::LOG_COUNT;
 use super::scene::{COLOR_FORMAT, texture};
-use super::{CONSOLE, Editor, Result, SCENE, SIZE, find, model};
+use super::{CONSOLE, Editor, Result, SCENE, SCENE_TEXTURES, SIZE, find, model};
 
 const TARGET: PassTargetKey = PassTargetKey {
     color_format: COLOR_FORMAT,
@@ -40,6 +48,8 @@ struct Gpu {
     list: DrawList,
     output: wgpu::Texture,
     view: wgpu::TextureView,
+    #[cfg(feature = "vello")]
+    vectors: VelloLayerRenderer,
 }
 
 impl Gpu {
@@ -56,6 +66,8 @@ impl Gpu {
         );
         let view = output.create_view(&Default::default());
         Ok(Self {
+            #[cfg(feature = "vello")]
+            vectors: VelloLayerRenderer::new(&device, &queue),
             device,
             queue,
             renderer,
@@ -84,6 +96,19 @@ impl Gpu {
         } else {
             editor.prepare_console(ui);
         }
+        #[cfg(feature = "vello")]
+        let mut prepass = self.vectors.begin_prepass();
+        #[cfg(feature = "vello")]
+        editor.vector_frame(
+            id,
+            ui,
+            VectorFrame {
+                renderer: &mut self.renderer,
+                prepass: &mut prepass,
+                encoder: &mut encoder,
+                screen: SURFACE,
+            },
+        )?;
         ui.layout(SURFACE);
         extract_draw_list(&ui.tree, ui.root, &mut ui.text, 1.0, &mut self.list);
         ui.tree.clear_dirty();
@@ -126,7 +151,10 @@ impl Gpu {
             self.renderer
                 .render(&self.pass, &mut pass, ortho_projection(width, height));
         }
-        Ok((stats, self.queue.submit([encoder.finish()])))
+        let submission = self.queue.submit([encoder.finish()]);
+        #[cfg(feature = "vello")]
+        prepass.submitted(&submission);
+        Ok((stats, submission))
     }
 
     fn wait(&self, submission: wgpu::SubmissionIndex) -> Result<()> {
@@ -194,6 +222,26 @@ fn dispatch(
     assert!(commands.is_empty(), "unexpected host command {commands:?}");
     assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
     response
+}
+
+fn native_key(
+    editor: &mut Editor,
+    ui: &mut HostedSurface,
+    key: Key,
+    text: Option<&str>,
+    modifiers: Modifiers,
+) {
+    for state in [ElementState::Pressed, ElementState::Released] {
+        NativeKey {
+            key: &key,
+            state,
+            repeat: false,
+            text,
+            modifiers,
+            alt_graph: false,
+        }
+        .dispatch(|event| dispatch(editor, SCENE, ui, event));
+    }
 }
 
 fn center(ui: &HostedSurface, node: NodeId) -> [f32; 2] {
@@ -307,10 +355,33 @@ fn changed_pixels(before: &[u8], after: &[u8], rect: Rect) -> usize {
 fn viewport(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Result<()> {
     let node = editor.workspace.viewport;
     let (stats, _) = gpu.frame(editor, SCENE, ui)?;
-    assert_eq!(stats.external_textures, 1);
-    assert_eq!(gpu.renderer.external_texture_count(), 1);
+    assert_eq!(stats.external_textures, SCENE_TEXTURES);
+    assert_eq!(
+        gpu.renderer.external_texture_count(),
+        SCENE_TEXTURES as usize
+    );
     assert!(stats.glyph_instances > 50);
     let before = gpu.pixels()?;
+    #[cfg(feature = "vello")]
+    {
+        let curves = curve_bounds(ui)?;
+        let count = |color: [u8; 3]| {
+            region(&before, curves)
+                .filter(|pixel| pixel.iter().zip(color).all(|(&a, b)| a.abs_diff(b) <= 3))
+                .count()
+        };
+        assert!(count([76, 157, 174]) > 100, "Vello grid pixels");
+        assert!(count([253, 155, 107]) > 100, "Vello trace pixels");
+        assert_eq!(
+            ui.tree.hit_test(
+                ui.root,
+                curves.x + curves.width * 0.5,
+                curves.y + curves.height * 0.5,
+            ),
+            Some(node),
+            "the curve overlay passes pointer input to the viewport"
+        );
+    }
     let outer = ui.tree.bounds(node).expect("viewport bounds");
     let fit = ui.tree.viewport_content_rect(node);
     let [x, y] = center(ui, node);
@@ -347,6 +418,13 @@ fn viewport(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Resul
         "camera orbit changed scene pixels"
     );
     Ok(())
+}
+
+#[cfg(feature = "vello")]
+fn curve_bounds(ui: &HostedSurface) -> Result<Rect> {
+    ui.tree
+        .visual_bounds(find(ui, "curve_grid")?)
+        .ok_or_else(|| "missing curve overlay bounds".into())
 }
 
 fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Result<()> {
@@ -417,21 +495,12 @@ fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu
         "reflected size changed the rendered mesh"
     );
 
-    dispatch(
-        editor,
-        SCENE,
-        ui,
-        InputEvent::KeyDown {
-            stroke: KeyStroke {
-                key: KeyCode::Character("z".into()),
-                modifiers: Modifiers {
-                    ctrl: true,
-                    ..Modifiers::default()
-                },
-            },
-            repeat: false,
-        },
-    );
+    let undo = Modifiers {
+        ctrl: !cfg!(target_os = "macos"),
+        meta: cfg!(target_os = "macos"),
+        ..Modifiers::default()
+    };
+    native_key(editor, ui, Key::Character("z".into()), Some("z"), undo);
     assert!(editor.workspace.undo.is_empty());
     assert_eq!(editor.workspace.objects[last_id].size, value);
     assert_eq!(ui.store.get(field), Some(&UiValue::F64(value)));
@@ -441,6 +510,50 @@ fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu
         0,
         "Undo restored the previous scene pixels"
     );
+
+    click(editor, SCENE, ui, size_node);
+    assert!(ui.tree.is_text_editing(size_node));
+    for key in ["1", ".", "7", "5"] {
+        native_key(
+            editor,
+            ui,
+            Key::Character(key.into()),
+            Some(key),
+            Modifiers::default(),
+        );
+        assert!(editor.workspace.undo.is_empty(), "typing is a live edit");
+    }
+    assert_eq!(ui.tree.text_edit(size_node).unwrap().draft(), "1.75");
+    assert_eq!(editor.workspace.objects[last_id].size, 1.75);
+    native_key(
+        editor,
+        ui,
+        Key::Named(NamedKey::Enter),
+        Some("\r"),
+        Modifiers::default(),
+    );
+    assert!(!ui.tree.is_text_editing(size_node));
+    assert_eq!(editor.workspace.undo.len(), 1);
+    assert_eq!(ui.store.get(field), Some(&UiValue::F64(1.75)));
+    gpu.frame(editor, SCENE, ui)?;
+    let typed = gpu.pixels()?;
+    assert!(changed_pixels(&before, &typed, fit) > 100);
+    #[cfg(feature = "vello")]
+    assert!(changed_pixels(&before, &typed, curve_bounds(ui)?) > 100);
+
+    native_key(editor, ui, Key::Character("z".into()), Some("z"), undo);
+    assert!(editor.workspace.undo.is_empty());
+    assert_eq!(editor.workspace.objects[last_id].size, value);
+    assert_eq!(ui.store.get(field), Some(&UiValue::F64(value)));
+    gpu.frame(editor, SCENE, ui)?;
+    let restored = gpu.pixels()?;
+    assert_eq!(
+        changed_pixels(&before, &restored, fit),
+        0,
+        "Undo restored the scene after typing"
+    );
+    #[cfg(feature = "vello")]
+    assert_eq!(changed_pixels(&before, &restored, curve_bounds(ui)?), 0);
     Ok(())
 }
 
@@ -629,7 +742,7 @@ pub(super) fn run(
     benchmark(&mut editor, CONSOLE, &mut logs, &mut gpu)?;
     visual_inspector(&mut editor, &mut scene, &mut gpu)?;
     println!(
-        "EDITOR_HEADLESS_OK (viewport pixels, virtual hierarchy and console, coalesced Undo, Visual Inspector)"
+        "EDITOR_HEADLESS_OK (viewport pixels, virtual hierarchy and console, native key routing, coalesced Undo, Visual Inspector)"
     );
     Ok(())
 }

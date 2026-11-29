@@ -1,5 +1,6 @@
 //! Interned paths, typed handles, and value keys for reactive bindings.
 
+use crate::macros::{accessors, data_records};
 use fret_core::layout::Length;
 pub use fret_core::value::{PathId, UiValue};
 use fret_render::{Color, TextureId};
@@ -10,21 +11,23 @@ use thiserror::Error;
 const LOCALE_REV_NAME: &str = "$locale.rev";
 pub(crate) const INPUT_DEVICE_PATH: &str = "ui.input.device";
 pub(crate) const REDUCED_MOTION_PATH: &str = "$env.reduced-motion";
-pub(crate) fn value_at(values: &[UiValue], path: PathId) -> &UiValue {
-    values.get(path.0 as usize).unwrap_or(&UiValue::Null)
-}
-pub(crate) fn is_system_token(path: &str) -> bool {
-    path == INPUT_DEVICE_PATH || path.starts_with("$env.") || path.starts_with("$locale.")
-}
-pub(crate) fn token_path(path: &str) -> bool {
-    path.starts_with('$') || path == INPUT_DEVICE_PATH
+accessors! {
+    pub(crate) fn value_at(values: &[UiValue], path: PathId) -> &UiValue =
+        values.get(path.0 as usize).unwrap_or(&UiValue::Null);
+    pub(crate) fn is_system_token(path: &str) -> bool =
+        path == INPUT_DEVICE_PATH || path.starts_with("$env.") || path.starts_with("$locale.");
+    pub(crate) fn token_path(path: &str) -> bool = path.starts_with('$') || path == INPUT_DEVICE_PATH;
 }
 
-/// Interns data paths in dense slots, beginning with the locale revision.
-#[derive(Debug, Clone, Default)]
-pub struct PathInterner {
-    ids: FxHashMap<SmolStr, PathId>,
-    names: Vec<SmolStr>,
+data_records! {
+    /// Interns data paths in dense slots, beginning with the locale revision.
+    [Clone, Default] pub struct PathInterner { ids: FxHashMap<SmolStr, PathId>, names: Vec<SmolStr> }
+    /// Ownership of a path in the shared value store.
+    [Clone, Copy, PartialEq, Eq, Hash, Default] pub enum PathOrigin { #[default] Host, Local, Token }
+    /// Visibility in declarative expressions and data inspection.
+    [Clone, Copy, PartialEq, Eq, Default] pub enum PathPrivacy { #[default] Public, Secret }
+    /// A value with stable equality and hashing for selectors and keyed rows.
+    [Clone, PartialEq, Eq, Hash] pub enum ValueKey { Null, Bool(bool), I64(i64), Str(Arc<str>), Texture(TextureId) }
 }
 impl PathInterner {
     pub fn intern(&mut self, path: &str) -> PathId {
@@ -36,43 +39,23 @@ impl PathInterner {
             id
         })
     }
-    pub fn id(&self, path: &str) -> Option<PathId> {
-        (path == LOCALE_REV_NAME)
-            .then_some(PathId::LOCALE_REV)
-            .or_else(|| self.ids.get(path).copied())
-    }
-    pub fn resolve(&self, id: PathId) -> Option<&str> {
-        match id {
+    accessors! {
+        pub fn id(&self, path: &str) -> Option<PathId> =
+            if path == LOCALE_REV_NAME { Some(PathId::LOCALE_REV) } else { self.ids.get(path).copied() };
+        pub fn resolve(&self, id: PathId) -> Option<&str> = match id {
             PathId::LOCALE_REV => Some(LOCALE_REV_NAME),
             PathId(index) => self.names.get(index as usize - 1).map(SmolStr::as_str),
-        }
+        };
     }
-}
-/// Ownership of a path in the shared value store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum PathOrigin {
-    #[default]
-    Host,
-    Local,
-    Token,
-}
-/// Visibility in declarative expressions and data inspection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PathPrivacy {
-    #[default]
-    Public,
-    Secret,
 }
 /// Namespace prefix for local paths in a mount, such as `mod.inventory`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MountId(pub SmolStr);
 impl MountId {
-    pub fn qualify(&self, path: &str) -> SmolStr {
-        format_smolstr!("{}.{path}", self.0)
-    }
-    pub(crate) fn contains(&self, path: &str) -> bool {
-        path.strip_prefix(self.0.as_str())
-            .is_some_and(|suffix| suffix.starts_with('.'))
+    accessors! {
+        pub fn qualify(&self, path: &str) -> SmolStr = format_smolstr!("{}.{path}", self.0);
+        pub(crate) fn contains(&self, path: &str) -> bool =
+            path.strip_prefix(self.0.as_str()).is_some_and(|suffix| suffix.starts_with('.'));
     }
 }
 
@@ -161,15 +144,6 @@ codec!(f32, F64, value => f64::from(value), value => {
 codec!(Arc<str>, Str, value => value, value => Some(Arc::clone(value)));
 codec!(SmolStr, Str, value => Arc::from(value), value => Some(SmolStr::from(Arc::clone(value))));
 
-/// A value with stable equality and hashing for selectors and keyed rows.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ValueKey {
-    Null,
-    Bool(bool),
-    I64(i64),
-    Str(Arc<str>),
-    Texture(TextureId),
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("{0:?} cannot be used as a selector or row key")]
 pub struct ValueKeyError(pub ValueKind);

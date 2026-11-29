@@ -85,76 +85,56 @@ data_records! {
     }
 }
 impl Effect {
-    pub(crate) fn style(
-        node: &Node,
-        source: &UiBlueprint,
-        keyframes: &Keyframes,
-    ) -> Result<Option<Self>> {
-        let tag = node.tag.as_str();
-        let params: &[&str] = match tag {
-            "transition" => &["duration", "curve"],
-            "animation" => &["duration", "curve", "loop", "essential"],
-            name if name.starts_with("cue-") => &["haptic"],
-            _ => return Ok(None),
-        };
-        let first = node.require_arg(0)?;
-        let mut names = node.entries.iter().filter_map(|e| e.name.as_deref());
-        let valid = node.children.is_empty() && names.all(|name| params.contains(&name));
-        if tag.starts_with("cue-") {
-            let valid = valid && node.arg(1).is_none();
-            node.span
-                .ensure(valid, "expected a cue URI and optional haptic")?;
-            return Self::cue(tag, first, node.prop("haptic")).map(Some);
-        }
-        node.span.ensure(valid, "unexpected motion parameter")?;
-        if tag == "transition" {
-            let property = property(first.require_text("expected a name")?, node.span)?;
-            return Ok(Some(Self::Transition(property, timing(node)?)));
-        }
-        if first.value == Literal(Null) && node.entries.len() == 1 {
-            return Ok(Some(Self::Animation(None)));
-        }
-        let name =
-            source.canonical_name(first.span.file_id, first.require_text("expected a name")?);
-        let tracks = keyframes
-            .get(name.as_ref())
-            .ok_or_else(|| invalid(first.span, format!("unknown keyframes `{name}`")))?;
-        let TransitionSpec { duration, curve } = timing(node)?;
-        node.span
-            .ensure(duration > 0.0, "animation duration must be positive")?;
-        let animation = Animation {
-            duration,
-            curve,
-            looping: flag(node.prop("loop"))?,
-            essential: flag(node.prop("essential"))?,
-            tracks: tracks.clone(),
-        };
-        Ok(Some(Self::Animation(Some(Arc::new(animation)))))
-    }
-    pub(crate) fn inline(node: &Node, name: &str, entry: &Entry) -> Result<Option<Self>> {
-        match name {
-            "transition" | "animation" => {
-                fail(entry.span, "motion declarations belong in style blocks")
+    accessors! {
+        pub(crate) fn style(node: &Node, source: &UiBlueprint, keyframes: &Keyframes) -> Result<Option<Self>> = {
+            let tag = node.tag.as_str();
+            let cue = tag.starts_with("cue-");
+            let params: &[&str] = match tag {
+                "transition" => &["duration", "curve"],
+                "animation" => &["duration", "curve", "loop", "essential"],
+                _ if cue => &["haptic"],
+                _ => return Ok(None),
+            };
+            let first = node.require_arg(0)?;
+            let names = node
+                .entries
+                .iter()
+                .filter_map(|entry| entry.name.as_deref());
+            let valid =
+                node.children.is_empty() && names.into_iter().all(|name| params.contains(&name));
+            if cue {
+                node.span.ensure(valid && node.arg(1).is_none(), "expected a cue URI and optional haptic")?;
+                return Self::cue(tag, first, node.prop("haptic")).map(Some);
             }
-            name if name.starts_with("cue-") => {
-                Self::cue(name, entry, node.prop("haptic")).map(Some)
+            node.span.ensure(valid, "unexpected motion parameter")?;
+            if tag == "transition" {
+                let property = property(first.require_text("expected a name")?, node.span)?;
+                return Ok(Some(Self::Transition(property, timing(node)?)));
             }
+            if first.value == Literal(Null) && node.entries.len() == 1 {
+                return Ok(Some(Self::Animation(None)));
+            }
+            let name = source.canonical_name(first.span.file_id, first.require_text("expected a name")?);
+            let tracks = keyframes.get(name.as_ref()).ok_or_else(|| invalid(first.span, format!("unknown keyframes `{name}`")))?;
+            let TransitionSpec { duration, curve } = timing(node)?;
+            node.span.ensure(duration > 0.0, "animation duration must be positive")?;
+            Ok(Some(Self::Animation(Some(Arc::new(Animation {
+                duration, curve, tracks: tracks.clone(),
+                looping: flag(node.prop("loop"))?, essential: flag(node.prop("essential"))?,
+            })))))
+        };
+        pub(crate) fn inline(node: &Node, name: &str, entry: &Entry) -> Result<Option<Self>> = match name {
+            "transition" | "animation" => fail(entry.span, "motion declarations belong in style blocks"),
+            name if name.starts_with("cue-") => Self::cue(name, entry, node.prop("haptic")).map(Some),
             _ => Ok(None),
-        }
+        };
     }
     fn cue(name: &str, entry: &Entry, haptic: Option<&Entry>) -> Result<Self> {
         let &(_, trigger) = CUES
             .iter()
             .find(|&&(key, _)| key == name)
             .ok_or_else(|| invalid(entry.span, format!("unknown cue `{name}`")))?;
-        use HapticKind::{Heavy, Light, Medium};
-        let haptic = match haptic.map(|entry| (entry, entry.as_str())) {
-            None | Some((_, Some("none"))) => HapticKind::None,
-            Some((_, Some("light"))) => Light,
-            Some((_, Some("medium"))) => Medium,
-            Some((_, Some("heavy"))) => Heavy,
-            Some((entry, _)) => return fail(entry.span, "expected none, light, medium, or heavy"),
-        };
+        let haptic = haptic.map_or(Ok(HapticKind::None), parse_haptic)?;
         let cue = match &entry.value {
             Asset(uri) => Some(CueSpec {
                 cue: CueId(uri.as_str().into()),
@@ -167,6 +147,11 @@ impl Effect {
     }
 }
 accessors! {
+    fn parse_haptic(entry: &Entry) -> Result<HapticKind> = Ok(match entry.as_str() {
+        Some("none") => HapticKind::None, Some("light") => HapticKind::Light,
+        Some("medium") => HapticKind::Medium, Some("heavy") => HapticKind::Heavy,
+        _ => return fail(entry.span, "expected none, light, medium, or heavy"),
+    });
     fn property(name: &str, span: SourceSpan) -> Result<MotionProperty> = MotionProperty::from_name(name)
         .ok_or_else(|| invalid(span, format!("unsupported motion property `{name}`")));
     fn number(entry: &Entry) -> Option<f32> = numeric(entry, false);
@@ -178,34 +163,28 @@ accessors! {
         let value = numeric(entry, matches!(property, TranslateX | TranslateY));
         entry.need(value, "expected a finite keyframe number").map(|value| F64(value.into()))
     };
-}
-fn numeric(entry: &Entry, pixels: bool) -> Option<f32> {
-    let value = match entry.value {
-        Literal(I64(value)) => value as f32,
-        Literal(F64(value)) => value as f32,
-        Literal(UiValue::Length(Px(value))) if pixels => value,
-        _ => return None,
+    fn numeric(entry: &Entry, pixels: bool) -> Option<f32> = {
+        let value = match entry.value {
+            Literal(I64(value)) => value as f32,
+            Literal(F64(value)) => value as f32,
+            Literal(UiValue::Length(Px(value))) if pixels => value,
+            _ => return None,
+        };
+        value.is_finite().then_some(value)
     };
-    value.is_finite().then_some(value)
-}
-
-accessors! {
     fn flag(entry: Option<&Entry>) -> Result<bool> = entry.map_or(Ok(false), |entry| match entry.value {
         Literal(Bool(value)) => Ok(value), _ => fail(entry.span, "expected a boolean"),
     });
-}
-fn timing(node: &Node) -> Result<TransitionSpec> {
-    let mut args = node.args().skip(1);
-    let duration = node.prop("duration").or_else(|| args.next());
-    let duration = need(duration, node.span, "expected a motion duration")?;
-    let ms = number(duration).filter(|ms| *ms >= 0.0);
-    let duration = duration.need(ms, "expected a finite, non-negative duration")? / 1000.0;
-    let curve = if let Some(entry) = node.prop("curve").or_else(|| args.next()) {
-        entry.need(easing(entry, args), "invalid motion curve or parameters")?
-    } else {
-        Linear
+    fn timing(node: &Node) -> Result<TransitionSpec> = {
+        let mut args = node.args().skip(1);
+        let duration = need(node.prop("duration").or_else(|| args.next()), node.span, "expected a motion duration")?;
+        let ms = number(duration).filter(|ms| *ms >= 0.0);
+        let duration = duration.need(ms, "expected a finite, non-negative duration")? / 1000.0;
+        let curve = node.prop("curve").or_else(|| args.next()).map_or(Ok(Linear), |entry| {
+            entry.need(easing(entry, args), "invalid motion curve or parameters")
+        })?;
+        Ok(TransitionSpec { duration, curve })
     };
-    Ok(TransitionSpec { duration, curve })
 }
 fn easing<'a>(curve: &Entry, args: impl Iterator<Item = &'a Entry>) -> Option<Curve> {
     let args: SmallVec<[_; 4]> = args.collect();
@@ -237,11 +216,11 @@ fn easing<'a>(curve: &Entry, args: impl Iterator<Item = &'a Entry>) -> Option<Cu
     })
 }
 
-#[derive(Debug, Default, PartialEq)]
-pub(crate) struct Effects {
-    transitions: SmallVec<[(MotionProperty, TransitionSpec); 2]>,
-    cues: [Option<Option<CueSpec>>; CUES.len()],
-    pub(crate) animation: Option<Arc<Animation>>,
+data_records! {
+    [Default, PartialEq] pub(crate) struct Effects {
+        transitions: SmallVec<[(MotionProperty, TransitionSpec); 2]>,
+        cues: [Option<Option<CueSpec>>; CUES.len()], pub(crate) animation: Option<Arc<Animation>>,
+    }
 }
 impl Effects {
     pub(crate) fn apply(&mut self, effect: &Effect) {
@@ -255,7 +234,7 @@ impl Effects {
         }
     }
     pub(crate) fn finish(&mut self) {
-        let animation = &self.animation;
+        let animation = self.animation.as_deref();
         self.transitions
             .retain(|(prop, spec)| spec.duration > 0.0 && !animates(animation, *prop));
         self.transitions.sort_unstable_by_key(|(p, _)| *p as u8);
@@ -264,7 +243,7 @@ impl Effects {
         pub(crate) fn set_transitions(&self, tree: &mut UiTree, id: NodeId, old: &Self) -> () = {
             if self.transitions != old.transitions { tree.set_transitions(id, &self.transitions); }
         };
-        pub(crate) fn animates(&self, property: MotionProperty) -> bool = animates(&self.animation, property);
+        pub(crate) fn animates(&self, property: MotionProperty) -> bool = animates(self.animation.as_deref(), property);
     }
 
     pub(crate) fn set_cues(&self, tree: &mut UiTree, id: NodeId, old: &Self) {
@@ -289,6 +268,6 @@ impl Effects {
     }
 }
 accessors! {
-    fn animates(animation: &Option<Arc<Animation>>, property: MotionProperty) -> bool =
-        animation.iter().flat_map(|a| &a.tracks).any(|track| track.property == property);
+    fn animates(animation: Option<&Animation>, property: MotionProperty) -> bool =
+        animation.is_some_and(|animation| animation.tracks.iter().any(|track| track.property == property));
 }

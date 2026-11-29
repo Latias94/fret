@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fret · Game HUD and 3D scene</title>
+<link rel="icon" href="../assets/fret-icon.svg" type="image/svg+xml">
+<style>
+  body { margin: 0; display: grid; grid-template-rows: 1fr auto; min-height: 100dvh;
+         background: #141821; color: #dee5f3; font: 15px system-ui, sans-serif; }
+  canvas { width: 100%; height: calc(100dvh - 3rem); display: block; }
+  canvas:focus-visible { outline: 2px solid #8db9ff; outline-offset: -2px; }
+  p { margin: 0; padding: .7rem 1rem; }
+</style>
+<canvas tabindex="0" aria-label="Game HUD and interactive 3D panel"></canvas>
+<p id="status" role="status">Loading WebGPU…</p>
+<script type="module">
+  const canvas = document.querySelector('canvas');
+  const status = document.querySelector('#status');
+  const keys = new Map([
+    ['ArrowUp', 'up'], ['ArrowDown', 'down'], ['ArrowLeft', 'left'],
+    ['ArrowRight', 'right'], ['Enter', 'confirm'], [' ', 'confirm'],
+  ]);
+  const buttons = [[12, 'up'], [13, 'down'], [14, 'left'], [15, 'right'], [0, 'confirm']];
+  const held = new Set();
+  const read = async (path, type) => {
+    const response = await fetch(path);
+    if (!response.ok) throw new Error(`Could not load ${path} (${response.status})`);
+    return response[type]();
+  };
+
+  try {
+    const {default: init, BrowserSandbox} = await import('../target/fret-webgpu/embedded_3d_sandbox.js');
+    const [, hud, glow, particles, font] = await Promise.all([
+      init(), read('./sandbox_hud.fret', 'text'), read('./hud_glow.wgsl', 'text'),
+      read('./hud_particles.wgsl', 'text'), read('./NotoSansHebrew.ttf', 'arrayBuffer'),
+    ]);
+    const demo = await BrowserSandbox.create(canvas, hud, glow, particles, new Uint8Array(font));
+    status.textContent = 'Click the HUD or the 3D panel. Use arrows + Enter or a gamepad to activate HUD controls.';
+
+    canvas.addEventListener('pointerup', (event) => {
+      if (event.button !== 0) return;
+      const rect = canvas.getBoundingClientRect();
+      demo.click((event.clientX - rect.left) * canvas.width / rect.width,
+                 (event.clientY - rect.top) * canvas.height / rect.height);
+    });
+    canvas.addEventListener('keydown', (event) => {
+      if (keys.has(event.key) && demo.input(keys.get(event.key), false)) event.preventDefault();
+    });
+
+    let then = performance.now();
+    let scale = 0;
+    function render(now) {
+      try {
+        const dpr = devicePixelRatio;
+        const width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+        const height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+        if (canvas.width !== width || canvas.height !== height || scale !== dpr) {
+          canvas.width = width;
+          canvas.height = height;
+          scale = dpr;
+          demo.resize(width, height, scale);
+        }
+        const pad = Array.from(navigator.getGamepads?.() ?? []).find((pad) => pad?.mapping === 'standard');
+        for (const [index, name] of buttons) {
+          if (pad?.buttons[index]?.pressed) {
+            if (!held.has(index)) demo.input(name, true);
+            held.add(index);
+          } else {
+            held.delete(index);
+          }
+        }
+        if (demo.take_rumble()) {
+          pad?.vibrationActuator?.playEffect?.('dual-rumble', {
+            duration: 80, strongMagnitude: .35, weakMagnitude: .12,
+          }).catch(() => {});
+        }
+        demo.frame((now - then) / 1000);
+        then = now;
+        requestAnimationFrame(render);
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    }
+    requestAnimationFrame(render);
+  } catch (error) {
+    status.textContent = error.message;
+  }
+</script>
+</html>

@@ -2,9 +2,12 @@ mod headless;
 mod lists;
 mod model;
 mod scene;
+#[cfg(feature = "vello")]
+mod vector;
 
 use std::{
     cell::Cell,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
@@ -23,6 +26,8 @@ use fret_host::dock::{ClosePlan, HostWindowId, SurfaceId};
 use fret_host::session::{
     HostApp, HostCommand, HostConfig, HostEvent, HostSession, HostedSurface, SharedGpuContext,
 };
+#[cfg(feature = "vello")]
+use fret_host::session::{HostError, VectorFrame};
 use fret_render::{Color, UiSurface};
 use fret_wgpu::{FrameStats, WgpuUiRenderer};
 use fret_widgets::BuiltInspector;
@@ -36,12 +41,12 @@ use scene::{Camera, SceneGpu};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const BLUEPRINT: &str = include_str!("../../../../examples/editor.fret");
 const SCENE: SurfaceId = SurfaceId(1);
 const CONSOLE: SurfaceId = SurfaceId(2);
 const PRIMARY: HostWindowId = HostWindowId(1);
 const SIZE: [u32; 2] = [1280, 760];
 const FLOAT_SIZE: [u32; 2] = [880, 540];
+const SCENE_TEXTURES: u32 = if cfg!(feature = "vello") { 3 } else { 1 };
 
 struct Workspace {
     mount: MountedBlueprint,
@@ -56,6 +61,8 @@ struct Workspace {
     scene_dirty: bool,
     gpu: Option<SceneGpu>,
     visual: Option<(VisualInspector, VisualObservation)>,
+    #[cfg(feature = "vello")]
+    curves: vector::CurveOverlay,
 }
 
 #[derive(Clone, Default)]
@@ -212,7 +219,7 @@ impl Workspace {
         self.hierarchy.sync(ui, &self.objects, self.selected);
         self.mount
             .flush(&mut ui.tree, &mut ui.store)
-            .expect("embedded workspace bindings");
+            .expect("editor workspace bindings");
         self.visual.as_mut().is_some_and(|(panel, observation)| {
             ui.layout(screen);
             let core = *observation.0.lock().expect("editor frame stats");
@@ -250,23 +257,45 @@ enum Smoke {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SmokeMode {
+    Commands,
+    Drag,
+}
+
+#[derive(Clone)]
+struct SmokeRun {
+    mode: SmokeMode,
+    step: Rc<Cell<Smoke>>,
+}
+
 struct Editor {
     workspace: Workspace,
     console: Console,
     console_mount: MountedBlueprint,
     console_window: HostWindowId,
     proxy: Option<EventLoopProxy<HostEvent>>,
-    smoke: Option<Rc<Cell<Smoke>>>,
+    smoke: Option<SmokeRun>,
 }
 
 impl Editor {
     fn new() -> Result<(Self, HostedSurface, HostedSurface)> {
-        let blueprint = parse_blueprint(BLUEPRINT)?;
+        let blueprint = load_blueprint()?;
         let font = Blob::new(Arc::new(ttf_noto_sans::REGULAR));
 
         let mut store = DataStore::new();
         let texture = store.path("editor.scene_texture");
         store.set(texture, UiValue::Texture(scene::TEXTURE));
+        let vectors_enabled = store.path("editor.vectors_enabled");
+        store.set(vectors_enabled, UiValue::Bool(cfg!(feature = "vello")));
+        #[cfg(feature = "vello")]
+        for (path, id) in [
+            ("editor.curve_grid", vector::GRID),
+            ("editor.curve_trace", vector::TRACE),
+        ] {
+            let path = store.path(path);
+            store.set(path, UiValue::Texture(id));
+        }
         set_label(&mut store, "editor.undo_label", "Undo");
         let (mut primary, mount) =
             mount_surface(blueprint.clone(), "EditorWorkspace", store, font.clone())?;
@@ -323,6 +352,8 @@ impl Editor {
             scene_dirty: true,
             gpu: None,
             visual: None,
+            #[cfg(feature = "vello")]
+            curves: vector::CurveOverlay::default(),
         };
 
         let mut store = DataStore::new();
@@ -331,6 +362,8 @@ impl Editor {
         set_label(&mut store, "editor.window_action", "Tear Out");
         let (mut console_ui, console_mount) =
             mount_surface(blueprint, "EditorConsole", store, font)?;
+        let dock_grip = find(&console_ui, "console_window")?;
+        console_ui.set_dock_drag_handle(dock_grip, CONSOLE);
         let console = Console::new(&console_ui, find(&console_ui, "console_list")?);
         primary.store.flush(&mut primary.tree);
         primary.layout(screen(SIZE));
@@ -365,11 +398,13 @@ impl Editor {
                 _ => None,
             };
             match name {
-                Some("editor.window") => commands.push(if self.console_window == PRIMARY {
-                    tear_out()
-                } else {
-                    dock_back()
-                }),
+                Some("editor.window") => {
+                    if self.console_window == PRIMARY {
+                        commands.push(tear_out());
+                    } else if !self.drag_smoke() {
+                        commands.push(dock_back());
+                    }
+                }
                 Some("editor.show_scene") => commands.push(HostCommand::Show(SCENE)),
                 Some("editor.latest") => self.console.latest(),
                 Some("editor.append") => self.console.append(ui),
@@ -384,7 +419,7 @@ impl Editor {
         if self
             .smoke
             .as_ref()
-            .is_some_and(|step| step.get() == Smoke::Docked)
+            .is_some_and(|smoke| smoke.step.get() == Smoke::Docked)
             && self.console.count == LOG_COUNT
         {
             self.console.append(ui);
@@ -401,7 +436,13 @@ impl Editor {
         self.console.sync(ui);
         self.console_mount
             .flush(&mut ui.tree, &mut ui.store)
-            .expect("embedded console bindings");
+            .expect("editor console bindings");
+    }
+
+    fn drag_smoke(&self) -> bool {
+        self.smoke
+            .as_ref()
+            .is_some_and(|smoke| smoke.mode == SmokeMode::Drag)
     }
 
     fn verify_presentation(
@@ -412,16 +453,16 @@ impl Editor {
     ) -> Option<HostCommand> {
         let smoke = self.smoke.as_ref()?;
         let console_ok = self.console.count == LOG_COUNT + 1 && !self.console.rows.pool.is_empty();
-        let (next, command) = match (smoke.get(), surface, window) {
+        let (next, command) = match (smoke.step.get(), surface, window) {
             (Smoke::Scene, SCENE, PRIMARY)
-                if stats.external_textures == 1 && stats.glyph_instances > 0 =>
+                if stats.external_textures == SCENE_TEXTURES && stats.glyph_instances > 0 =>
             {
-                (Smoke::Docked, HostCommand::Show(CONSOLE))
+                (Smoke::Docked, Some(HostCommand::Show(CONSOLE)))
             }
             (Smoke::Docked, CONSOLE, PRIMARY) if console_ok && stats.glyph_instances > 0 => {
                 let offset = (self.console.rows.limit() - 1_400.0).max(0.0);
                 self.console.rows.offset = offset;
-                (Smoke::Floating { offset }, tear_out())
+                (Smoke::Floating { offset }, Some(tear_out()))
             }
             (Smoke::Floating { offset }, CONSOLE, window)
                 if window != PRIMARY
@@ -429,21 +470,24 @@ impl Editor {
                     && self.console.rows.offset == offset
                     && stats.glyph_instances > 0 =>
             {
-                (Smoke::Returning { offset }, dock_back())
+                (
+                    Smoke::Returning { offset },
+                    (smoke.mode == SmokeMode::Commands).then(dock_back),
+                )
             }
             (Smoke::Returning { offset }, CONSOLE, PRIMARY)
                 if console_ok
                     && self.console.rows.offset == offset
                     && stats.glyph_instances > 0 =>
             {
-                (Smoke::Complete, HostCommand::Exit)
+                (Smoke::Complete, Some(HostCommand::Exit))
             }
             (Smoke::Scene, SCENE, PRIMARY)
             | (Smoke::Docked | Smoke::Returning { .. }, CONSOLE, PRIMARY) => {
-                (Smoke::Failed, HostCommand::Exit)
+                (Smoke::Failed, Some(HostCommand::Exit))
             }
             (Smoke::Floating { .. }, CONSOLE, window) if window != PRIMARY => {
-                (Smoke::Failed, HostCommand::Exit)
+                (Smoke::Failed, Some(HostCommand::Exit))
             }
             _ => return None,
         };
@@ -451,17 +495,25 @@ impl Editor {
             "editor smoke: presented surface {} in window {} -> {next:?}",
             surface.0, window.0
         );
-        smoke.set(next);
-        Some(command)
+        if smoke.mode == SmokeMode::Drag && matches!(next, Smoke::Returning { .. }) {
+            println!("Drag Dock Back from the floating console into the main editor and release.");
+        }
+        smoke.step.set(next);
+        command
     }
 }
 
 impl HostApp for Editor {
     fn ready(&mut self, proxy: EventLoopProxy<HostEvent>) {
         self.proxy = Some(proxy.clone());
-        if self.smoke.is_some() {
+        if let Some(smoke) = &self.smoke {
+            let seconds = if smoke.mode == SmokeMode::Drag {
+                90
+            } else {
+                20
+            };
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(20));
+                std::thread::sleep(Duration::from_secs(seconds));
                 let _ = proxy.send_event(HostEvent::Commands(vec![HostCommand::Exit]));
             });
         }
@@ -485,6 +537,20 @@ impl HostApp for Editor {
             self.prepare_console(ui);
         }
         false
+    }
+
+    #[cfg(feature = "vello")]
+    fn vector_frame(
+        &mut self,
+        id: SurfaceId,
+        _ui: &mut HostedSurface,
+        frame: VectorFrame<'_, '_>,
+    ) -> std::result::Result<(), HostError> {
+        if id == SCENE {
+            let size = self.workspace.objects[self.workspace.selected].size;
+            self.workspace.curves.record(frame, size)?;
+        }
+        Ok(())
     }
 
     fn intercept_input(
@@ -536,18 +602,33 @@ impl HostApp for Editor {
     }
 
     fn on_close(&mut self, plan: &ClosePlan) -> Option<bool> {
-        if plan.window() != PRIMARY
-            && plan.surfaces() == [CONSOLE]
-            && let Some(proxy) = &self.proxy
-            && proxy
-                .send_event(HostEvent::Commands(vec![dock_back()]))
-                .is_ok()
-        {
-            // The host settles this close before the queued Dock moves its surface back.
-            return Some(false);
+        if plan.window() != PRIMARY && plan.surfaces() == [CONSOLE] {
+            if self.drag_smoke() {
+                return Some(false);
+            }
+            if let Some(proxy) = &self.proxy
+                && proxy
+                    .send_event(HostEvent::Commands(vec![dock_back()]))
+                    .is_ok()
+            {
+                // The host settles this close before the queued Dock moves its surface back.
+                return Some(false);
+            }
         }
         Some(true)
     }
+}
+
+fn load_blueprint() -> Result<UiBlueprint> {
+    let dir = std::env::var_os("FRET_EXAMPLES_DIR").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples"),
+        PathBuf::from,
+    );
+    let path = dir.join("editor.fret");
+    let source = std::fs::read_to_string(&path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    parse_blueprint(&source)
+        .map_err(|error| format!("could not parse {}: {error}", path.display()).into())
 }
 
 fn mount_surface(
@@ -655,11 +736,12 @@ fn dock_back() -> HostCommand {
 
 pub(super) fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let (smoke, headless) = match (args.next().as_deref(), args.next()) {
-        (None, None) => (false, false),
-        (Some("--smoke"), None) => (true, false),
-        (Some("--headless"), None) => (false, true),
-        _ => return Err("usage: editor [--smoke | --headless]".into()),
+    let (mode, headless) = match (args.next().as_deref(), args.next()) {
+        (None, None) => (None, false),
+        (Some("--smoke"), None) => (Some(SmokeMode::Commands), false),
+        (Some("--smoke-drag"), None) => (Some(SmokeMode::Drag), false),
+        (Some("--headless"), None) => (None, true),
+        _ => return Err("usage: editor [--smoke | --smoke-drag | --headless]".into()),
     };
     let (mut editor, primary, console) = Editor::new()?;
     if headless {
@@ -669,14 +751,24 @@ pub(super) fn run() -> Result<()> {
     if !host.add_tab(CONSOLE, console, KeepLifecycle::Keep) {
         return Err("could not register the Console tab".into());
     }
-    let state = smoke.then(|| Rc::new(Cell::new(Smoke::Scene)));
-    editor.smoke = state.clone();
+    let smoke = mode.map(|mode| SmokeRun {
+        mode,
+        step: Rc::new(Cell::new(Smoke::Scene)),
+    });
+    editor.smoke = smoke.clone();
     host.run(editor)?;
-    if let Some(state) = state {
-        if state.get() != Smoke::Complete {
-            return Err(format!("native editor smoke stopped at {:?}", state.get()).into());
+    if let Some(smoke) = smoke {
+        let step = smoke.step.get();
+        if step != Smoke::Complete {
+            return Err(format!("native editor smoke stopped at {step:?}").into());
         }
-        println!("EDITOR_NATIVE_SMOKE_OK");
+        println!(
+            "{}",
+            match smoke.mode {
+                SmokeMode::Commands => "EDITOR_NATIVE_SMOKE_OK",
+                SmokeMode::Drag => "EDITOR_NATIVE_DRAG_SMOKE_OK",
+            }
+        );
     }
     Ok(())
 }

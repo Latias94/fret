@@ -1,10 +1,12 @@
 //! Fine-grained reactive [`DataStore`] (`ADR-0002`).
 
 use crate::{
+    SourceSpan,
     expr::{CompiledExpr as Expr, EvalScratch},
     i18n::Localizer,
     macros::{accessors, data_records},
     patch::MountChanges,
+    sandbox::{Checked, SandboxLimit},
     value::{
         INPUT_DEVICE_PATH, PathId, PathInterner, PathKey, PathOrigin,
         PathOrigin::{Host, Local, Token},
@@ -14,7 +16,7 @@ use crate::{
 };
 use UiValue::{Bool, I64, Null, Str};
 use fret_core::{ActionInterner, EditPhase, NodeId, UiAction, UiTree, layout::Direction};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::{SecondaryMap, SlotMap, new_key_type};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -43,10 +45,11 @@ data_records! {
     // Selector work records match changes relative to the last evaluation or seed.
     [Clone, Copy, PartialEq, Eq] enum Refresh { Forced, Toggle, Unchanged, }
     [Default] struct NodeSubscriptions {
-        bindings: SmallVec<[BindingId; 2]>, mount: Weak<RefCell<MountChanges>>,
+        bindings: SmallVec<[BindingId; 2]>, mount: Weak<RefCell<MountChanges>>, max_string_bytes: Option<usize>,
     }
+    [PartialEq] pub(crate) struct Computed { pub expr: Expr, pub max_string_bytes: usize, pub span: SourceSpan }
     [Clone, Default] struct PathState {
-        expr: Option<Arc<Expr>>, revision: u64, rank: u32, origin: PathOrigin,
+        computed: Option<Arc<Computed>>, revision: u64, rank: u32, origin: PathOrigin,
         initialized: bool, queued: bool, secret: Option<UiValue>,
     }
     [] struct Binding {
@@ -79,6 +82,14 @@ use Refresh::{Forced, Toggle, Unchanged};
 type BindingInput = (SmolStr, Arc<Expr>, Option<UiValue>);
 type BoundExpression = (Arc<Expr>, Option<UiValue>);
 type Readers = SmallVec<[(BindingId, usize); 2]>;
+impl Computed {
+    accessors! {
+        pub(crate) fn new(expr: Expr, limit: Option<usize>, span: SourceSpan) -> Self = Self {
+            expr, max_string_bytes: limit.unwrap_or(usize::MAX),
+            span: limit.map_or(SourceSpan::default(), |_| span),
+        };
+    }
+}
 impl BindingReaders {
     accessors! {
         fn bucket(&mut self, key: Option<ValueKey>) -> &mut Readers = match key {
@@ -137,8 +148,6 @@ impl Subscriptions {
                 self.select(path, before, &values[path.0 as usize]);
             }
         };
-    }
-    accessors! {
         fn seed(&mut self, id: BindingId, seed: Option<UiValue>) -> () = {
             let binding = &mut self.bindings[id];
             if let Some(value) = seed {
@@ -146,8 +155,6 @@ impl Subscriptions {
                 binding.previous = Some(value);
             } else if binding.previous.is_none() { binding.enqueue(id, &mut self.work, Forced); }
         };
-    }
-    accessors! {
         fn insert(&mut self, node: NodeId, (prop, (expr, seed)): (SmolStr, BoundExpression), path_count: usize) -> Option<BindingId> = {
             expr.dependencies().all(|path| (path.0 as usize) < path_count).then_some(())?;
             let id = self.bindings.insert(Binding {
@@ -221,25 +228,14 @@ impl fmt::Debug for DataStore {
 impl DataStore {
     pub const INSPECT_COLLECTION_LIMIT: usize = 50;
 
-    /// Walks paths in interning order. Secret values are represented by `None`.
-    pub fn inspect_paths(
-        &self,
-        limit: usize,
-    ) -> impl Iterator<Item = (PathId, &str, Option<&UiValue>)> {
-        (0..self
-            .state
-            .values
-            .len()
-            .min(limit)
-            .min(Self::INSPECT_COLLECTION_LIMIT))
-            .filter_map(|index| {
-                let id = PathId(index as u32);
-                let value = self.state.paths[index]
-                    .secret
-                    .is_none()
-                    .then(|| &self.state.values[index]);
-                Some((id, self.resolve_path(id)?, value))
-            })
+    accessors! {
+        /// Walks paths in interning order. Secret values are represented by `None`.
+        pub fn inspect_paths(&self, limit: usize) -> impl Iterator<Item = (PathId, &str, Option<&UiValue>)> =
+            self.state.paths.iter().zip(&self.state.values).take(limit.min(Self::INSPECT_COLLECTION_LIMIT))
+                .enumerate().filter_map(|(index, (slot, value))| {
+                    let id = PathId(index as u32);
+                    Some((id, self.resolve_path(id)?, slot.secret.is_none().then_some(value)))
+                });
     }
 
     /// Updates visibility and invalidates readers of the previous public value.
@@ -282,8 +278,9 @@ impl DataStore {
         fn slot(&self, path: PathId) -> Option<&PathState> = self.state.paths.get(path.0 as usize);
         pub(crate) fn is_initialized(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot| slot.initialized);
         pub(crate) fn is_writable(&self, path: PathId) -> bool =
-            matches!(self.slot(path), Some(slot) if slot.origin != Token && slot.expr.is_none() && slot.secret.is_none());
-        pub(crate) fn evaluate(&mut self, expr: &Expr) -> UiValue = self.state.eval(expr, &mut self.scratch, None);
+            matches!(self.slot(path), Some(slot) if slot.origin != Token && slot.computed.is_none() && slot.secret.is_none());
+        pub(crate) fn evaluate(&mut self, expr: &Expr, max_bytes: usize) -> Result<UiValue, fmt::Error> =
+            self.state.eval(expr, &mut self.scratch, None, max_bytes);
         pub fn path(&mut self, path: &str) -> PathId = self.find_path(path).unwrap_or_else(|| self.path_with_origin(path, Host));
         pub fn key<T: UiValueCodec>(&mut self, path: &str) -> PathKey<T> = PathKey::new(self.path(path));
         pub fn get_typed<T: UiValueCodec>(&self, key: PathKey<T>) -> Option<T> = self.get(key.id()).and_then(T::decode);
@@ -296,8 +293,6 @@ impl DataStore {
         fn from_state(state: StoreState) -> Self = Self {
             state, nodes: SecondaryMap::new(), subs: Subscriptions::default(), scratch: EvalScratch::default(),
         };
-    }
-    accessors! {
         pub(crate) fn publish(&mut self, draft: Self) -> () = {
             let old = mem::replace(&mut self.state, draft.state);
             for (index, (old, new)) in old.values.into_iter().zip(&mut self.state.values).enumerate() {
@@ -319,23 +314,29 @@ impl DataStore {
     /// Updates a source and reports whether its value changed. Bindings refresh on the next flush.
     pub fn set(&mut self, path: PathId, value: UiValue) -> bool {
         match self.state.paths.get_mut(path.0 as usize) {
-            Some(slot) if slot.expr.is_none() && path != PathId::LOCALE_REV => {
+            Some(slot) if slot.computed.is_none() && path != PathId::LOCALE_REV => {
                 slot.initialized = true;
                 self.write(path, value)
             }
             _ => false,
         }
     }
-    /// Validates the proposed graph before changing any values, edges, or queued work.
-    /// The last replacement for a path wins. Removing an expression clears its value.
-    pub fn replace_computed(
+    accessors! {
+        /// Validates the proposed graph before changing any values, edges, or queued work.
+        /// The last replacement for a path wins. Removing an expression clears its value.
+        pub fn replace_computed(&mut self, replacements: impl IntoIterator<Item = (PathId, Option<Expr>)>) -> Result<(), StoreError> =
+            self.replace_computed_internal(replacements.into_iter().map(|(path, expr)| {
+                (path, expr.map(|expr| Computed::new(expr, None, SourceSpan::default())))
+            }));
+    }
+    pub(crate) fn replace_computed_internal(
         &mut self,
-        replacements: impl IntoIterator<Item = (PathId, Option<Expr>)>,
+        replacements: impl IntoIterator<Item = (PathId, Option<Computed>)>,
     ) -> Result<(), StoreError> {
         let mut changes = FxHashMap::default();
         for (path, replacement) in replacements {
             let slot = self.slot(path).ok_or(StoreError::InvalidPath(path))?;
-            if slot.expr.as_deref() == replacement.as_ref() {
+            if slot.computed.as_deref() == replacement.as_ref() {
                 changes.remove(&path);
                 continue;
             }
@@ -354,11 +355,14 @@ impl DataStore {
         let mut ready = Vec::new();
         for (index, slot) in state.paths.iter().enumerate() {
             let id = PathId(index as u32);
-            let expr = changes
+            let computed = changes
                 .get(&id)
-                .map_or(slot.expr.as_deref(), Option::as_ref);
-            ranks[index].0 = u32::from(expr.is_some());
-            for dep in expr.into_iter().flat_map(Expr::dependencies) {
+                .map_or(slot.computed.as_deref(), Option::as_ref);
+            ranks[index].0 = u32::from(computed.is_some());
+            for dep in computed
+                .into_iter()
+                .flat_map(|compiled| compiled.expr.dependencies())
+            {
                 let list = dependents
                     .get_mut(dep.0 as usize)
                     .ok_or(StoreError::InvalidPath(dep))?;
@@ -385,9 +389,9 @@ impl DataStore {
         for (index, (slot, (rank, _))) in state.paths.iter_mut().zip(ranks).enumerate() {
             let path = PathId(index as u32);
             slot.rank = rank;
-            if let Some(expr) = changes.remove(&path) {
-                slot.expr = expr.map(Arc::new);
-                slot.queued = slot.expr.is_some();
+            if let Some(computed) = changes.remove(&path) {
+                slot.computed = computed.map(Arc::new);
+                slot.queued = slot.computed.is_some();
                 slot.initialized &= slot.queued;
                 removed.extend((!slot.queued).then_some(path));
             }
@@ -427,21 +431,21 @@ impl DataStore {
         };
         let links = entry.or_default();
         let subs = &mut self.subs;
-        for (expr, _) in incoming.values() {
-            subs.settle_binding(expr, &self.state.values);
-        }
+        incoming
+            .values()
+            .for_each(|(expr, _)| subs.settle_binding(expr, &self.state.values));
         links.bindings.retain(|&mut id| {
             let binding = &subs.bindings[id];
-            if incoming
+            let retained = incoming
                 .get(&binding.prop)
-                .is_some_and(|(expr, _)| *expr == binding.expr)
-            {
+                .is_some_and(|(expr, _)| *expr == binding.expr);
+            if retained {
                 let (_, seed) = incoming.remove(&binding.prop).expect("retained binding");
                 subs.seed(id, seed);
-                return true;
+            } else {
+                subs.remove_binding(id);
             }
-            subs.remove_binding(id);
-            false
+            retained
         });
         links.bindings.extend(
             incoming
@@ -453,9 +457,10 @@ impl DataStore {
         }
     }
     accessors! {
-        pub(crate) fn track_mount(&mut self, id: NodeId, mount: &Rc<RefCell<MountChanges>>, animated: impl Fn(&str) -> bool) -> () = {
+        pub(crate) fn track_mount(&mut self, id: NodeId, mount: &Rc<RefCell<MountChanges>>, max_string_bytes: Option<usize>, animated: impl Fn(&str) -> bool) -> () = {
             if let Some(links) = self.nodes.get_mut(id) {
                 links.mount = Rc::downgrade(mount);
+                links.max_string_bytes = max_string_bytes;
                 for &id in &links.bindings {
                     let binding = &mut self.subs.bindings[id];
                     binding.animated = animated(&binding.prop);
@@ -480,13 +485,10 @@ impl DataStore {
             }
             _ => Some(action),
         };
-    }
-
-    accessors! {
         pub(crate) fn evaluate_derived(&mut self, tree: &mut UiTree) -> usize = {
             self.sync_tree_tokens(tree);
             if let Some((direction, locale)) = self.sync_localizer() { tree.set_root_language(direction, locale); }
-            self.settle()
+            self.settle(None).expect("reactive settling retains bounded values")
         };
         /// Settles derived values and patches the bindings affected by their final values.
         pub fn flush(&mut self, tree: &mut UiTree) -> FlushStats = {
@@ -494,20 +496,28 @@ impl DataStore {
             self.flush_bindings(tree, derived)
         };
     }
-    pub(crate) fn settle(&mut self) -> usize {
-        let mut count = 0;
-        while let Some(Reverse((_, path))) = self.state.derived_work.pop() {
-            let idx = path.0 as usize;
-            let state = &mut self.state;
-            state.paths[idx].queued = false;
-            let expr = state.paths[idx].expr.as_ref().expect("queued expression");
-            let value = state.eval(expr, &mut self.scratch, Some(&state.values[idx]));
-            self.write(path, value);
-            count += 1;
-        }
-        count
-    }
     accessors! {
+        pub(crate) fn settle(&mut self, validate: Option<&FxHashSet<PathId>>) -> Checked<usize> = {
+            let mut count = 0;
+            while let Some(Reverse((_, path))) = self.state.derived_work.pop() {
+                let idx = path.0 as usize;
+                let state = &mut self.state;
+                state.paths[idx].queued = false;
+                let computed = state.paths[idx].computed.as_ref().expect("queued expression");
+                let previous = Some(&state.values[idx]);
+                let value = state.eval(&computed.expr, &mut self.scratch, previous, computed.max_string_bytes);
+                match value {
+                    Ok(value) => { self.write(path, value); }
+                    Err(_) if validate.is_some_and(|paths| paths.contains(&path)) => {
+                        return Err(SandboxLimit::StringBytes.issue(computed.max_string_bytes, computed.span));
+                    }
+                    // Reactive host updates keep the last successful result and retry on the next change.
+                    Err(_) => {}
+                }
+                count += 1;
+            }
+            Ok(count)
+        };
         pub(crate) fn flush_bindings(&mut self, tree: &mut UiTree, derived_evaluated: usize) -> FlushStats = {
             let mut stats = FlushStats { derived_evaluated, ..FlushStats::default() };
             let subs = &mut self.subs;
@@ -534,17 +544,15 @@ impl DataStore {
                     continue;
                 }
                 stats.bindings_evaluated += 1;
-                let value = self.state.eval(&binding.expr, &mut self.scratch, binding.previous.as_ref());
+                let links = self.nodes.get(binding.node);
+                let max_bytes = links.and_then(|node| node.max_string_bytes).unwrap_or(usize::MAX);
+                let Ok(value) = self.state.eval(&binding.expr, &mut self.scratch, binding.previous.as_ref(), max_bytes) else { continue };
                 if !binding.animated {
                     stats.bindings_patched +=
                         usize::from(tree.apply_property(binding.node, &binding.prop, &value));
                 }
                 if binding.previous.as_ref() != Some(&value) {
-                    if let Some(mount) = self
-                        .nodes
-                        .get(binding.node)
-                        .and_then(|node| node.mount.upgrade())
-                    {
+                    if let Some(mount) = links.and_then(|node| node.mount.upgrade()) {
                         mount
                             .borrow_mut()
                             .update_binding(binding.node, &binding.prop, &value);
@@ -554,20 +562,18 @@ impl DataStore {
             }
             stats
         };
-    }
-    pub(crate) fn sync_localizer(&mut self) -> Option<(Direction, Option<SmolStr>)> {
-        let state = &mut self.state;
-        let localizer = state.localizer.as_deref();
-        let revision = localizer.map(Localizer::revision);
-        (state.locale_revision.replace(revision) != Some(revision)).then_some(())?;
-        let language = localizer.map_or((Direction::Ltr, None), |host| {
-            (host.direction(), Some(host.locale().into()))
-        });
-        let stamp = state.paths[0].revision.wrapping_add(1);
-        self.write(PathId::LOCALE_REV, I64(stamp as i64));
-        Some(language)
-    }
-    accessors! {
+        pub(crate) fn sync_localizer(&mut self) -> Option<(Direction, Option<SmolStr>)> = {
+            let state = &mut self.state;
+            let localizer = state.localizer.as_deref();
+            let revision = localizer.map(Localizer::revision);
+            (state.locale_revision.replace(revision) != Some(revision)).then_some(())?;
+            let language = localizer.map_or((Direction::Ltr, None), |host| {
+                (host.direction(), Some(host.locale().into()))
+            });
+            let stamp = state.paths[0].revision.wrapping_add(1);
+            self.write(PathId::LOCALE_REV, I64(stamp as i64));
+            Some(language)
+        };
         pub(crate) fn sync_tree_tokens(&mut self, tree: &UiTree) -> () = {
             let device = tree.active_input_device().as_str();
             let path = self.path(INPUT_DEVICE_PATH);
@@ -585,12 +591,13 @@ impl DataStore {
                 true
             };
         }
-        if state.values[idx] == value {
+        let slot = &mut state.values[idx];
+        if *slot == value {
             return false;
         }
-        self.subs.changed(path, &state.values[idx]);
+        self.subs.changed(path, slot);
+        *slot = value;
         state.change_revision = state.change_revision.wrapping_add(1);
-        state.values[idx] = value;
         state.paths[idx].revision = state.paths[idx].revision.wrapping_add(1);
         for &next in state.dependents.get(idx).into_iter().flatten() {
             let slot = &mut state.paths[next.0 as usize];
@@ -603,7 +610,7 @@ impl DataStore {
 }
 impl StoreState {
     accessors! {
-        fn eval(&self, expr: &Expr, scratch: &mut EvalScratch, previous: Option<&UiValue>) -> UiValue =
-            expr.evaluate(&self.values, self.localizer.as_deref(), scratch, previous);
+        fn eval(&self, expr: &Expr, scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, fmt::Error> =
+            expr.evaluate_limited(&self.values, self.localizer.as_deref(), scratch, previous, max_bytes);
     }
 }

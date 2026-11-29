@@ -199,21 +199,16 @@ records! {
 }
 
 impl CachedTextLayout {
-    fn matches(&self, text: &str, style: ResolvedTextStyle<'_>, scale: f32, font_rev: u64) -> bool {
-        self.font_rev == Some(font_rev)
-            && self.layout.scale() == scale
-            && self.style.font_size == Length::Px(style.font_size)
-            && self.style.resolved(style.font_size) == style
-            && self.text == text
-    }
-
-    fn width_key(&self, width: Option<f32>, scale: f32) -> WidthKey {
-        let depends_on_width =
-            self.style.wrap || self.style.alignment != Alignment::Start || self.layout.is_rtl();
-        width
-            .map(|width| width * scale)
-            .filter(|width| depends_on_width && width.is_finite())
-            .map(|width| width.max(0.0).to_bits())
+    accessors! {
+        fn matches(&self, text: &str, style: ResolvedTextStyle<'_>, scale: f32, font_rev: u64) -> bool =
+            self.font_rev == Some(font_rev) && self.layout.scale() == scale
+                && self.style.font_size == Length::Px(style.font_size)
+                && self.style.resolved(style.font_size) == style && self.text == text;
+        fn width_key(&self, width: Option<f32>, scale: f32) -> WidthKey = {
+            let depends_on_width = self.style.wrap || self.style.alignment != Alignment::Start || self.layout.is_rtl();
+            width.map(|width| width * scale).filter(|width| depends_on_width && width.is_finite())
+                .map(|width| width.max(0.0).to_bits())
+        };
     }
 
     fn break_lines(&mut self, width: WidthKey) {
@@ -423,13 +418,35 @@ impl TextLayoutCache {
         pub fn font(&self, font_id: u32) -> Option<&GlyphFont> = self.shaper.instances.get(font_id as usize);
         /// Releases the layout and glyph storage for a removed node.
         pub fn remove(&mut self, node: NodeId) -> () = { self.entries.remove(&node); };
-    }
-
-    /// Accesses the font database for registration and fallback configuration.
-    /// Existing layouts are invalidated on their next use.
-    pub fn font_collection_mut(&mut self) -> &mut Collection {
-        self.shaper.font_db_rev = self.shaper.font_db_rev.wrapping_add(1);
-        &mut self.shaper.fonts.collection
+        /// Accesses the font database for registration and fallback configuration.
+        /// Existing layouts are invalidated on their next use.
+        pub fn font_collection_mut(&mut self) -> &mut Collection = {
+            self.shaper.font_db_rev = self.shaper.font_db_rev.wrapping_add(1);
+            &mut self.shaper.fonts.collection
+        };
+        /// Returns glyphs matching the current text, style, width, scale, and font revision.
+        /// [`Self::shape_glyph_runs`] refreshes stale glyphs on demand.
+        pub fn glyphs(
+            &self, node: NodeId, text: &str, style: ResolvedTextStyle<'_>, max_width: Option<f32>, scale: f32,
+        ) -> Option<&[PositionedGlyph]> = {
+            let entry = self.entries.get(&node)?;
+            let width = entry.width_key(max_width, entry.layout.scale());
+            let (style, scale) = style.normalized(scale);
+            (entry.glyph_width == Some(width) && entry.rich.is_none()
+                && entry.matches(text, style, scale, self.shaper.font_db_rev)).then_some(&entry.glyphs)
+        };
+        /// Returns the visual-order glyphs for a node at `max_width` in logical pixels.
+        ///
+        /// Each [`PositionedGlyph`]'s `(x, y)` is the **pen/baseline origin** in logical y-down pixels
+        /// relative to the text node's top-left corner (matching `parley::GlyphRun::positioned_glyphs`).
+        /// [`GlyphKey::size_px_q4`] uses quantized physical pixel sizes.
+        pub fn shape_glyph_runs(
+            &mut self, node: NodeId, text: &str, style: ResolvedTextStyle<'_>,
+            max_width: Option<f32>, scale: f32,
+        ) -> &[PositionedGlyph] = &self.shape(node, text.into(), style, max_width, scale).glyphs;
+        /// Inline boxes in text-local logical pixels, from the last extraction.
+        pub fn inline_boxes(&self, node: NodeId) -> impl Iterator<Item = (u64, Rect)> + '_ =
+            self.entries.get(&node).into_iter().flat_map(|entry| entry.inline.iter().copied());
     }
 
     /// Measures a Taffy probe in logical pixels at `scale` physical pixels per logical pixel.
@@ -446,24 +463,6 @@ impl TextLayoutCache {
         entry.measure(available_width)
     }
 
-    /// Returns the visual-order glyphs for a node at `max_width` in logical pixels.
-    ///
-    /// Each [`PositionedGlyph`]'s `(x, y)` is the **pen/baseline origin** in logical y-down pixels
-    /// relative to the text node's top-left corner (matching `parley::GlyphRun::positioned_glyphs`).
-    /// [`GlyphKey::size_px_q4`] uses quantized physical pixel sizes.
-    pub fn shape_glyph_runs(
-        &mut self,
-        node: NodeId,
-        text: &str,
-        style: ResolvedTextStyle<'_>,
-        max_width: Option<f32>,
-        scale: f32,
-    ) -> &[PositionedGlyph] {
-        &self
-            .shape(node, text.into(), style, max_width, scale)
-            .glyphs
-    }
-
     fn shape(
         &mut self,
         node: NodeId,
@@ -477,28 +476,29 @@ impl TextLayoutCache {
         let scale = entry.layout.scale();
         let width = entry.width_key(max_width, scale);
         entry.break_lines(width);
-        if entry.glyph_width != Some(width) {
-            entry.glyphs.clear();
-            entry.runs.clear();
-            entry.inline.clear();
-            let items = entry.layout.lines().flat_map(|line| line.items());
-            for item in items {
-                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                    if let PositionedLayoutItem::InlineBox(slot) = item {
-                        let rect = Rect::new(
-                            slot.x / scale,
-                            slot.y / scale,
-                            slot.width / scale,
-                            slot.height / scale,
-                        );
-                        entry.inline.push((slot.id, rect));
-                    }
+        if entry.glyph_width == Some(width) {
+            return entry;
+        }
+        entry.glyphs.clear();
+        entry.runs.clear();
+        entry.inline.clear();
+        for item in entry.layout.lines().flat_map(|line| line.items()) {
+            let glyph_run = match item {
+                PositionedLayoutItem::GlyphRun(run) => run,
+                PositionedLayoutItem::InlineBox(slot) => {
+                    let [x, y, width, height] =
+                        [slot.x, slot.y, slot.width, slot.height].map(|v| v / scale);
+                    entry.inline.push((slot.id, Rect::new(x, y, width, height)));
                     continue;
-                };
-                let run = glyph_run.run();
-                let font_id = self.shaper.intern(run);
-                let size_px_q4 = (run.font_size() * 16.0).round() as u16;
-                let glyphs = glyph_run.positioned_glyphs().map(|glyph| PositionedGlyph {
+                }
+            };
+            let run = glyph_run.run();
+            let font_id = self.shaper.intern(run);
+            let size_px_q4 = (run.font_size() * 16.0).round() as u16;
+            let start = entry.glyphs.len();
+            entry
+                .glyphs
+                .extend(glyph_run.positioned_glyphs().map(|glyph| PositionedGlyph {
                     key: GlyphKey {
                         font_id,
                         glyph_id: u16::try_from(glyph.id).unwrap_or(0),
@@ -506,55 +506,26 @@ impl TextLayoutCache {
                     },
                     x: glyph.x / scale,
                     y: glyph.y / scale,
+                }));
+            if entry.rich.is_some() {
+                let styled = glyph_run.style();
+                let underline = styled.underline.as_ref().map(|line| {
+                    let x = glyph_run.offset() / scale;
+                    let y = (glyph_run.baseline() - line.offset.unwrap_or(-scale)) / scale;
+                    Rect::new(
+                        x,
+                        y,
+                        glyph_run.advance() / scale,
+                        line.size.unwrap_or(scale) / scale,
+                    )
                 });
-                let start = entry.glyphs.len();
-                entry.glyphs.extend(glyphs);
-                if entry.rich.is_some() {
-                    let styled = glyph_run.style();
-                    let underline = styled.underline.as_ref().map(|line| {
-                        let x = glyph_run.offset() / scale;
-                        let y = (glyph_run.baseline() - line.offset.unwrap_or(-scale)) / scale;
-                        Rect::new(
-                            x,
-                            y,
-                            glyph_run.advance() / scale,
-                            line.size.unwrap_or(scale) / scale,
-                        )
-                    });
-                    entry
-                        .runs
-                        .push((start..entry.glyphs.len(), styled.brush, underline));
-                }
+                entry
+                    .runs
+                    .push((start..entry.glyphs.len(), styled.brush, underline));
             }
-            entry.glyph_width = Some(width);
         }
+        entry.glyph_width = Some(width);
         entry
-    }
-
-    /// Returns glyphs matching the current text, style, width, scale, and font revision.
-    /// [`Self::shape_glyph_runs`] refreshes stale glyphs on demand.
-    pub fn glyphs(
-        &self,
-        node: NodeId,
-        text: &str,
-        style: ResolvedTextStyle<'_>,
-        max_width: Option<f32>,
-        scale: f32,
-    ) -> Option<&[PositionedGlyph]> {
-        let entry = self.entries.get(&node)?;
-        let width = entry.width_key(max_width, entry.layout.scale());
-        let (style, scale) = style.normalized(scale);
-        let valid = entry.glyph_width == Some(width);
-        (valid
-            && entry.rich.is_none()
-            && entry.matches(text, style, scale, self.shaper.font_db_rev))
-        .then_some(&entry.glyphs)
-    }
-
-    accessors! {
-        /// Inline boxes in text-local logical pixels, from the last extraction.
-        pub fn inline_boxes(&self, node: NodeId) -> impl Iterator<Item = (u64, Rect)> + '_ =
-            self.entries.get(&node).into_iter().flat_map(|entry| entry.inline.iter().copied());
     }
 
     pub(crate) fn paint(
@@ -607,12 +578,12 @@ records! {
     }
 }
 impl TextEditState {
-    pub(crate) fn sync(&mut self, text: SmolStr) {
-        self.selection = [text.len(); 2];
-        self.draft = text;
-        *self.geometry.get_mut().expect("text geometry") = None;
-    }
     accessors! {
+        pub(crate) fn sync(&mut self, text: SmolStr) -> () = {
+            self.selection = [text.len(); 2];
+            self.draft = text;
+            *self.geometry.get_mut().expect("text geometry") = None;
+        };
         pub fn draft(&self) -> &str = self.draft.as_str();
         pub fn is_editing(&self) -> bool = self.original.is_some();
         pub fn caret(&self) -> usize = self.selection[1];
@@ -676,24 +647,6 @@ impl TextEditState {
 }
 
 impl UiTree {
-    pub(crate) fn text_layout_inputs(&self, id: NodeId) -> (Rect, ResolvedTextStyle<'_>) {
-        let (inset, direction, size) = self.layout.text_metrics(id);
-        let style = TextStyle::defaulted(self.text_style(id)).resolve(
-            direction,
-            self.root_locale.as_ref(),
-            size,
-        );
-        let bounds = self.bounds[id];
-        (
-            Rect::new(
-                bounds.x + inset.left,
-                bounds.y + inset.top,
-                (bounds.width - inset.left - inset.right).max(0.0),
-                (bounds.height - inset.top - inset.bottom).max(0.0),
-            ),
-            style,
-        )
-    }
     /// Enables editing on focus for a plain-text node.
     pub fn set_text_input(&mut self, id: NodeId, enabled: bool) {
         if enabled {
@@ -710,6 +663,12 @@ impl UiTree {
         self.a11y_dirty.insert(id);
     }
     accessors! {
+        fn text_state_mut(&mut self, id: NodeId) -> Option<&mut TextEditState> = {
+            let NodeKind::Text(text) = self.kinds.get(id)? else { return None; };
+            Some(self.text_edits.entry(id)?.or_insert_with(|| TextEditState {
+                draft: text.clone(), selection: [text.len(); 2], ..Default::default()
+            }))
+        };
         pub fn cancel_text_editing(&mut self, id: NodeId) -> bool = self.finish_text(id, None, ChangeSource::Programmatic);
         pub(crate) fn is_text_input(&self, id: NodeId) -> bool = self.text_edit(id).is_some_and(|edit| edit.enabled);
         pub(crate) fn focus_text(&mut self, id: NodeId) -> bool = {
@@ -718,30 +677,15 @@ impl UiTree {
             enabled
         };
     }
-    fn text_state_mut(&mut self, id: NodeId) -> Option<&mut TextEditState> {
-        let NodeKind::Text(text) = self.kinds.get(id)? else {
-            return None;
-        };
-        Some(self.text_edits.entry(id)?.or_insert_with(|| TextEditState {
-            draft: text.clone(),
-            selection: [text.len(); 2],
-            ..Default::default()
-        }))
-    }
     pub fn set_text_editing(&mut self, id: NodeId, editing: bool) {
-        if editing {
-            if let Some(edit) = self.text_state_mut(id)
-                && !edit.is_editing()
-            {
-                edit.original = Some(edit.draft.clone());
-                self.mark_dirty(id, DirtyFlags::PAINT);
-            }
-        } else {
-            self.finish_text(
-                id,
-                Some(CommitPolicy::Blur),
-                self.active_input_device().source(),
-            );
+        if !editing {
+            let source = self.active_input_device().source();
+            self.finish_text(id, Some(CommitPolicy::Blur), source);
+        } else if let Some(edit) = self.text_state_mut(id)
+            && !edit.is_editing()
+        {
+            edit.original = Some(edit.draft.clone());
+            self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
         }
     }
     pub(crate) fn finish_text(
@@ -787,9 +731,8 @@ impl UiTree {
     accessors! {
         fn editing_text(&mut self, id: NodeId) -> Option<&mut TextEditState> =
             self.text_edits.get_mut(id).filter(|edit| edit.is_editing());
-        fn text_action(&mut self, id: NodeId, binding: crate::WriteBinding, phase: EditPhase, source_kind: ChangeSource, text: SmolStr) -> () = {
-            self.emit_action(crate::UiAction::SetPath { source: id, path: binding.path, value: UiValue::Str(text.into()), phase, source_kind });
-        };
+        fn text_action(&mut self, id: NodeId, binding: crate::WriteBinding, phase: EditPhase, source: ChangeSource, text: SmolStr) -> () =
+            self.emit_action(binding.action(id, UiValue::Str(text.into()), phase, source));
         fn publish_text_draft(&mut self, id: NodeId, binding: crate::WriteBinding, source: ChangeSource) -> () = {
             use CommitPolicy::{Change, Session};
             let edit = &mut self.text_edits[id];
@@ -891,6 +834,11 @@ impl UiTree {
             let edit = self.text_edit(id)?;
             edit.draft.get(edit.utf16_byte_range(range)?)
         };
+        /// Returns a UTF-16 caret index at a surface-space point after text extraction.
+        pub fn char_index_for_point(&self, id: NodeId, point: [f32; 2]) -> Option<usize> = {
+            let edit = self.text_edit(id)?;
+            Some(edit.utf16_offset(self.text_byte_at(id, edit, point)?))
+        };
         /// Sets the anchor and focus in UTF-16 order, including backwards selections.
         pub fn set_text_selection_utf16(&mut self, id: NodeId, [anchor, focus]: [usize; 2]) -> bool = {
             let range = anchor.min(focus)..anchor.max(focus);
@@ -898,6 +846,11 @@ impl UiTree {
             let selection = if anchor <= focus { [bytes.start, bytes.end] } else { [bytes.end, bytes.start] };
             self.set_text_selection(id, selection);
             true
+        };
+        fn set_text_selection(&mut self, id: NodeId, selection: [usize; 2]) -> () = {
+            if update(&mut self.text_edits[id].selection, selection) {
+                self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
+            }
         };
     }
     /// Applies a native accessibility text edit through the same binding commit path as IME.
@@ -908,17 +861,19 @@ impl UiTree {
         replacement: &str,
     ) -> bool {
         use crate::semantics::SemanticsActions as A;
-        if !self.semantic_action_allowed(id, A::EDIT_TEXT)
-            || self.marked_range_utf16(id).is_some()
-            || self.text_for_range(id, range.clone()).is_none()
-        {
+        if !self.semantic_action_allowed(id, A::EDIT_TEXT) {
             return false;
         }
+        let Some(range) = self
+            .text_edit(id)
+            .filter(|edit| !edit.composing())
+            .and_then(|edit| edit.utf16_byte_range(range))
+        else {
+            return false;
+        };
         let source = ChangeSource::Programmatic;
         self.set_text_editing(id, true);
-        if !self.replace_text_in_range_utf16(id, range, replacement, source) {
-            return false;
-        }
+        self.replace_draft(id, range, replacement, source);
         let commit = self
             .write_binding(id, "value")
             .map_or(CommitPolicy::Blur, |binding| binding.commit);
@@ -935,20 +890,14 @@ impl UiTree {
         text: &str,
         source: ChangeSource,
     ) -> bool {
-        let Some(edit) = self.editing_text(id) else {
-            return false;
-        };
-        let Some(range) = edit.utf16_byte_range(range) else {
-            return false;
-        };
-        if edit
-            .composition
-            .as_ref()
-            .is_some_and(|mark| source != ChangeSource::Keyboard || mark.marked != range)
-        {
-            return false;
-        }
-        self.replace_draft(id, range, text, source)
+        let range = self.editing_text(id).and_then(|edit| {
+            edit.utf16_byte_range(range).filter(|range| {
+                edit.composition
+                    .as_ref()
+                    .is_none_or(|mark| source == ChangeSource::Keyboard && mark.marked == *range)
+            })
+        });
+        range.is_some_and(|range| self.replace_draft(id, range, text, source))
     }
     /// Returns surface-space geometry for IME candidate placement after text extraction.
     pub fn bounds_for_range(&self, id: NodeId, range: Range<usize>) -> Option<Rect> {
@@ -966,12 +915,6 @@ impl UiTree {
                 |rect| logical_rect(layout, bounds, rect),
             ))
         })
-    }
-    /// Returns a UTF-16 caret index at a surface-space point after text extraction.
-    pub fn char_index_for_point(&self, id: NodeId, point: [f32; 2]) -> Option<usize> {
-        let edit = self.text_edit(id)?;
-        let index = self.text_byte_at(id, edit, point)?;
-        Some(edit.utf16_offset(index))
     }
     fn text_byte_at(&self, id: NodeId, edit: &TextEditState, point: [f32; 2]) -> Option<usize> {
         let [x, y] = self.node_inverse(id)?.point(point);
@@ -991,11 +934,6 @@ impl UiTree {
         let caret = self.text_byte_at(id, edit, point).unwrap_or(edit.caret());
         self.set_text_selection(id, [if extend { edit.selection[0] } else { caret }, caret]);
         true
-    }
-    fn set_text_selection(&mut self, id: NodeId, selection: [usize; 2]) {
-        if update(&mut self.text_edits[id].selection, selection) {
-            self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
-        }
     }
     pub(crate) fn edit_text_key(&mut self, id: NodeId, stroke: &KeyStroke) -> bool {
         use KeyCode::{Arrow, Backspace, Character, Delete, End, Enter, Home};
@@ -1030,12 +968,10 @@ impl UiTree {
             Arrow(dir @ (Left | Right)) if !mods.meta => {
                 let reversed = *dir == Left;
                 let range = edit.selection();
-                if word {
-                    step_text(text, caret, reversed, true)
-                } else if !mods.shift && !range.is_empty() {
+                if !word && !mods.shift && !range.is_empty() {
                     if reversed { range.start } else { range.end }
                 } else {
-                    step_text(text, caret, reversed, false)
+                    step_text(text, caret, reversed, word)
                 }
             }
             Home | End | Arrow(_) => edit
@@ -1060,30 +996,27 @@ impl UiTree {
             _ => return false,
         };
         let next = grapheme_floor(text, next);
-        self.set_text_selection(
-            id,
-            [if mods.shift { edit.selection[0] } else { next }, next],
-        );
+        let anchor = if mods.shift { edit.selection[0] } else { next };
+        self.set_text_selection(id, [anchor, next]);
         true
     }
 }
 
 fn byte_range(text: &str, range: Range<usize>) -> Option<Range<usize>> {
-    let byte_at = |offset| {
-        let mut units = 0;
-        for (byte, ch) in text.char_indices() {
-            if units == offset {
-                return Some(byte);
-            }
-            units += ch.len_utf16();
-            if units > offset {
-                return None;
-            }
+    if range.start > range.end {
+        return None;
+    }
+    let (mut start, mut units) = (None, 0);
+    for (byte, ch) in text.char_indices().chain([(text.len(), '\0')]) {
+        if units == range.start {
+            start = Some(byte);
         }
-        (units == offset).then_some(text.len())
-    };
-    (range.start <= range.end).then_some(())?;
-    Some(byte_at(range.start)?..byte_at(range.end)?)
+        if units >= range.end {
+            return (units == range.end).then_some(start?..byte);
+        }
+        units += ch.len_utf16();
+    }
+    None
 }
 fn grapheme_floor(text: &str, index: usize) -> usize {
     if index >= text.len() {
@@ -1104,42 +1037,31 @@ fn step_text(text: &str, caret: usize, backwards: bool, word: bool) -> usize {
     };
     next.unwrap_or(if backwards { 0 } else { text.len() })
 }
-fn selection_at(layout: &TextLayout, [anchor, focus]: [usize; 2]) -> Selection {
-    let cursor = |index| Cursor::from_byte_index(layout, index, Affinity::Downstream);
-    Selection::new(cursor(anchor), cursor(focus))
-}
-fn logical_rect(layout: &TextLayout, bounds: Rect, r: BoundingBox) -> Rect {
-    let scale = layout.scale();
-    Rect::new(
-        bounds.x + r.x0 as f32 / scale,
-        bounds.y + r.y0 as f32 / scale,
-        (r.x1 - r.x0) as f32 / scale,
-        (r.y1 - r.y0) as f32 / scale,
-    )
+accessors! {
+    fn selection_at(layout: &TextLayout, [anchor, focus]: [usize; 2]) -> Selection = {
+        let cursor = |index| Cursor::from_byte_index(layout, index, Affinity::Downstream);
+        Selection::new(cursor(anchor), cursor(focus))
+    };
+    fn logical_rect(layout: &TextLayout, bounds: Rect, r: BoundingBox) -> Rect = {
+        let scale = layout.scale();
+        Rect::new(
+            bounds.x + r.x0 as f32 / scale, bounds.y + r.y0 as f32 / scale,
+            (r.x1 - r.x0) as f32 / scale, (r.y1 - r.y0) as f32 / scale,
+        )
+    };
+    fn paint_mark(out: &mut DrawList, bounds: Rect, fill: Color) -> () = out.push(DrawCmd::SdfQuad {
+        bounds, fill, border_color: Color::TRANSPARENT, border_width: Default::default(),
+        corners: Default::default(), shadow_blur: 0.0, opacity: 1.0,
+    });
 }
 fn caret_rect(layout: &TextLayout, bounds: Rect, selection: Selection, font_size: f32) -> Rect {
-    let mut rect = logical_rect(
-        layout,
-        bounds,
-        selection.focus().geometry(layout, layout.scale()),
-    );
+    let caret = selection.focus().geometry(layout, layout.scale());
+    let mut rect = logical_rect(layout, bounds, caret);
     if rect.height <= 0.0 {
         rect.height = font_size;
     }
     rect
 }
-fn paint_mark(out: &mut DrawList, bounds: Rect, fill: Color) {
-    out.push(DrawCmd::SdfQuad {
-        bounds,
-        fill,
-        border_color: Color::TRANSPARENT,
-        border_width: Default::default(),
-        corners: Default::default(),
-        shadow_blur: 0.0,
-        opacity: 1.0,
-    });
-}
-
 records! {
     #[derive()]
     pub struct SemanticTextRun {
@@ -1147,7 +1069,7 @@ records! {
     }
 }
 
-/// Divides shaped lines into accessibility runs whose offsets fit in a byte.
+/// Divides shaped lines into runs whose character indices, including the end, fit in a byte.
 pub fn semantic_text_runs(value: &str, lines: &[(Range<usize>, Rect)]) -> Vec<SemanticTextRun> {
     let mut clusters = Vec::new();
     for (offset, text) in value.grapheme_indices(true) {
@@ -1172,7 +1094,7 @@ pub fn semantic_text_runs(value: &str, lines: &[(Range<usize>, Rect)]) -> Vec<Se
             remaining.split_at(remaining.partition_point(|&(byte, _)| byte < limit));
         remaining = rest;
         for chunk in clusters
-            .chunks(256)
+            .chunks(usize::from(u8::MAX))
             .chain((clusters.is_empty() && rest.is_empty()).then_some(clusters))
         {
             let start = end;

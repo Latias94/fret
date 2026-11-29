@@ -10,6 +10,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
 @fragment
 fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     let item = instances[input.instance];
+    // The live HUD opts in to an RGB override in the instance payload.
+    let glow_rgb = select(HOT_GLOW, item.params[0].yzw, item.params[1].x > 0.5);
     let point = input.unit * 2.0 - 1.0;
     let radius = length(point);
     let aa = max(fwidth(radius), 0.002);
@@ -28,9 +30,9 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
         tick = pow(wave, 20.0) * (1.0 - smoothstep(0.02, 0.04, abs(radius - 0.82)));
     }
 
-    let color = mix(vec3<f32>(0.13, 0.22, 0.30), HOT_GLOW, charged);
+    let color = mix(vec3<f32>(0.13, 0.22, 0.30), glow_rgb, charged);
     let base = premultiply(vec4<f32>(vec3<f32>(0.02, 0.07, 0.10), dial * 0.95));
-    let glow = premultiply(vec4<f32>(HOT_GLOW, bloom));
+    let glow = premultiply(vec4<f32>(glow_rgb, bloom));
     let face = premultiply(vec4<f32>(color, max(ring, tick * 0.40)));
     return target_color((face + (glow + base * (1.0 - glow.a)) * (1.0 - face.a)) * item.params[4].y);
 }

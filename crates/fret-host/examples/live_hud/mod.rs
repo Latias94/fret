@@ -8,34 +8,16 @@ use std::time::{Duration, Instant};
 
 use fret_host::hot_reload::FsAssetProvider;
 
-use gpu::Gpu;
-use hud::{FONT_FILES, Hud, SHADER};
+use gpu::{Gpu, ShaderChange};
+use hud::{FONT_FILES, Hud, RESOURCE_DIR, SHADER};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-struct Paths {
-    source: PathBuf,
-    resources: PathBuf,
-}
-
-impl Paths {
-    fn repository() -> Self {
-        let host = Path::new(env!("CARGO_MANIFEST_DIR"));
-        Self {
-            source: host.join("../../examples"),
-            resources: host.join("examples/assets"),
-        }
-    }
-
-    fn watch(
-        &self,
-        wake: impl Fn() + Clone + Send + 'static,
-    ) -> Result<(FsAssetProvider, FsAssetProvider)> {
-        Ok((
-            FsAssetProvider::with_wakeup(&self.source, wake.clone())?,
-            FsAssetProvider::with_wakeup(&self.resources, wake)?,
-        ))
-    }
+fn examples_dir() -> PathBuf {
+    std::env::var_os("FRET_EXAMPLES_DIR").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples"),
+        PathBuf::from,
+    )
 }
 
 #[derive(Default)]
@@ -46,78 +28,75 @@ struct Changes {
     fonts: bool,
 }
 
+#[derive(Debug)]
+struct Reload {
+    elapsed: Duration,
+    shader: Option<ShaderChange>,
+}
+
 struct Live {
     hud: Hud,
     gpu: Gpu,
-    source: FsAssetProvider,
-    resources: FsAssetProvider,
+    assets: FsAssetProvider,
     pending: Changes,
 }
 
 impl Live {
-    fn new(gpu: Gpu, paths: &Paths, wake: impl Fn() + Clone + Send + 'static) -> Result<Self> {
-        let (mut source, mut resources) = paths.watch(wake)?;
-        let blueprint = hud::blueprint(&mut source)?;
-        let text = hud::fonts(&mut resources)?;
-        let (sprite, page) = hud::atlas(&mut resources)?;
-        let pipeline = gpu.compile_shader(&mut source)?;
-        let view = gpu.load_page(&mut resources, &page)?;
-        let mut gpu = gpu;
-        let material = gpu.install_shader(pipeline);
+    fn new(mut gpu: Gpu, root: &Path, wake: impl Fn() + Send + 'static) -> Result<Self> {
+        let mut assets = FsAssetProvider::with_wakeup(root, wake)?;
+        let blueprint = hud::blueprint(&mut assets)?;
+        let text = hud::fonts(&mut assets)?;
+        let (sprite, page) = hud::atlas(&mut assets)?;
+        let shader = gpu.prepare_shader(&mut assets)?;
+        let view = gpu.load_page(&mut assets, &page)?;
+        let (material, glow) = gpu.install_shader(shader);
         gpu.install_page(sprite.texture, view);
-        let hud = Hud::new(blueprint, text, material, sprite)?;
+        let mut hud = Hud::new(blueprint, text, material, sprite)?;
+        hud.set_glow(glow);
         Ok(Self {
             hud,
             gpu,
-            source,
-            resources,
+            assets,
             pending: Changes::default(),
         })
     }
 
-    fn reload(&mut self) -> Result<Option<Duration>> {
+    fn reload(&mut self) -> Result<Option<Reload>> {
         let start = Instant::now();
-        let source = self.source.poll_changes();
-        let resources = self.resources.poll_changes();
-        for error in source.errors.into_iter().chain(resources.errors) {
+        let changes = self.assets.poll_changes();
+        for error in changes.errors {
             eprintln!("Asset watcher: {error}");
         }
-        if source.changed.is_empty() && resources.changed.is_empty() {
+        if changes.changed.is_empty() {
             return Ok(None);
         }
-        for uri in source.changed {
-            if uri.as_str() == SHADER {
-                self.pending.shader = true;
-            } else {
-                self.pending.blueprint = true;
-            }
-        }
-        for uri in resources.changed {
-            if FONT_FILES.contains(&uri.as_str()) {
-                self.pending.fonts = true;
-            } else {
-                self.pending.atlas = true;
+        for uri in changes.changed {
+            match uri.as_str() {
+                SHADER => self.pending.shader = true,
+                name if FONT_FILES.contains(&name) => self.pending.fonts = true,
+                name if name.starts_with(RESOURCE_DIR) => self.pending.atlas = true,
+                _ => self.pending.blueprint = true,
             }
         }
 
         let blueprint = self
             .pending
             .blueprint
-            .then(|| hud::blueprint(&mut self.source))
+            .then(|| hud::blueprint(&mut self.assets))
             .transpose()?;
-        let pipeline = self
+        let shader = self
             .pending
             .shader
-            .then(|| self.gpu.compile_shader(&mut self.source))
+            .then(|| self.gpu.prepare_shader(&mut self.assets))
             .transpose()?;
         let fonts = self
             .pending
             .fonts
-            .then(|| hud::fonts(&mut self.resources))
+            .then(|| hud::fonts(&mut self.assets))
             .transpose()?;
         let atlas = if self.pending.atlas {
-            let (sprite, page) = hud::atlas(&mut self.resources)?;
-            let view = self.gpu.load_page(&mut self.resources, &page)?;
+            let (sprite, page) = hud::atlas(&mut self.assets)?;
+            let view = self.gpu.load_page(&mut self.assets, &page)?;
             Some((sprite, view))
         } else {
             None
@@ -127,9 +106,12 @@ impl Live {
         if let Some(blueprint) = blueprint {
             self.hud.patch(blueprint)?;
         }
-        if let Some(pipeline) = pipeline {
-            self.gpu.install_shader(pipeline);
-        }
+        let shader = shader.map(|shader| {
+            let change = shader.change();
+            let (_, glow) = self.gpu.install_shader(shader);
+            self.hud.set_glow(glow);
+            change
+        });
         if let Some(fonts) = fonts {
             self.hud.set_fonts(fonts);
             self.gpu.clear_glyphs();
@@ -139,17 +121,20 @@ impl Live {
             self.hud.set_sprite(sprite);
         }
         self.pending = Changes::default();
-        Ok(Some(start.elapsed()))
+        Ok(Some(Reload {
+            elapsed: start.elapsed(),
+            shader,
+        }))
     }
 }
 
 pub fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let paths = Paths::repository();
+    let root = examples_dir();
     match (args.next().as_deref(), args.next()) {
-        (None, None) => window::run(paths),
-        (Some("--headless"), None) => acceptance::run(&paths),
-        (Some("--headless-input"), None) => acceptance::input_only(&paths),
+        (None, None) => window::run(root),
+        (Some("--headless"), None) => acceptance::run(&root),
+        (Some("--headless-input"), None) => acceptance::input_only(&root),
         _ => Err("usage: live_hud [--headless | --headless-input]".into()),
     }
 }

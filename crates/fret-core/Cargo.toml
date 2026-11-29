@@ -6,6 +6,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/fret-core"
+keywords = ["ui", "retained-mode", "layout", "text", "ime"]
+categories = ["gui", "game-development"]
 description = "Hostless SoA retained UI tree, incremental layout/text/IME, headless behaviors, and input engine for Fret."
 
 [lints]
@@ -25,4 +29,4 @@ thiserror = { workspace = true }
 unicode-segmentation = "1"
 
 [dev-dependencies]
-font-test-data = "0.10"
+font-test-data = { workspace = true }

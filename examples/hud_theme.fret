@@ -1,0 +1,4 @@
+theme "amber" {
+    accent "#ffdf90"
+    focus "#513b1f"
+}

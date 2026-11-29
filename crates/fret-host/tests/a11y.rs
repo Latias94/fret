@@ -288,7 +288,7 @@ fn splits_visual_lines_into_grapheme_runs_and_round_trips_selection() {
     assert!(runs.iter().all(|node| node.role() == Role::TextRun));
     assert!(
         runs.iter()
-            .all(|node| node.character_lengths().len() <= 256)
+            .all(|node| node.character_lengths().len() <= usize::from(u8::MAX))
     );
     assert_eq!(
         runs.iter()
@@ -296,7 +296,7 @@ fn splits_visual_lines_into_grapheme_runs_and_round_trips_selection() {
             .collect::<String>(),
         value
     );
-    assert_eq!(runs[0].character_lengths().len(), 256);
+    assert_eq!(runs[0].character_lengths().len(), usize::from(u8::MAX));
     assert_eq!(runs[0].character_lengths()[252], 3);
     assert_eq!(runs[0].word_starts(), &[0, 252, 254]);
     assert!(!runs[1].word_starts().contains(&0));
@@ -317,7 +317,7 @@ fn splits_visual_lines_into_grapheme_runs_and_round_trips_selection() {
         selection.focus,
         TextPosition {
             node: second,
-            character_index: 10
+            character_index: 11
         }
     );
 
@@ -346,6 +346,44 @@ fn splits_visual_lines_into_grapheme_runs_and_round_trips_selection() {
         node(&delta, access_id(input)).text_selection(),
         Some(&reversed)
     );
+}
+
+#[test]
+fn consumer_word_navigation_crosses_full_text_runs_in_both_directions() {
+    const WORDS: usize = 102;
+    const WORD: &str = "word ";
+    // 512 graphemes also put the document end at index 256 with the old chunk size.
+    let value = WORD.repeat(WORDS) + "go";
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let input = spawn_input(&mut tree, root, &value);
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let initial = update(&mut bridge, &mut tree, root, &TextLayoutCache::new());
+    let consumer = accesskit_consumer::Tree::new(initial, true);
+    let input = consumer
+        .state()
+        .node_by_tree_local_id(access_id(input), TreeId::ROOT)
+        .unwrap();
+    assert!(input.supports_text_ranges());
+
+    let start = input.document_start();
+    let end = input.document_end();
+    let mut forward = start;
+    for word in 1..=WORDS {
+        forward = forward.forward_to_word_start();
+        assert_eq!(forward.to_global_usv_index(), word * WORD.len());
+    }
+    assert_eq!(forward.forward_to_word_start(), end);
+    assert_eq!(end.forward_to_word_start(), end);
+
+    let mut backward = end;
+    for word in (0..=WORDS).rev() {
+        backward = backward.biased_to_end().backward_to_word_start();
+        assert_eq!(backward.to_global_usv_index(), word * WORD.len());
+    }
+    assert_eq!(backward, start);
+    assert_eq!(start.backward_to_word_start(), start);
 }
 
 #[test]

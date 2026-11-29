@@ -6,10 +6,17 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/fret-host"
+keywords = ["ui", "winit", "accessibility", "dockspace"]
+categories = ["gui", "game-development"]
 description = "Optional standalone multi-window winit host, AccessKit bridge, hot-reload watcher, and dockspace integration for Fret."
 
 [lints]
 workspace = true
+
+[features]
+vello = ["fret-wgpu/vello"]
 
 [dependencies]
 accesskit = { workspace = true }
@@ -17,7 +24,7 @@ fret-core = { workspace = true }
 fret-data = { workspace = true }
 fret-render = { workspace = true }
 fret-wgpu = { workspace = true }
-fret-widgets = { path = "../fret-widgets" }
+fret-widgets = { workspace = true }
 serde = { workspace = true }
 serde_json = "1"
 thiserror = { workspace = true }
@@ -32,10 +39,18 @@ pollster = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 wgpu = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winsafe = { version = "0.0.29", default-features = false, features = ["user"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-png = "0.18"
+accesskit_consumer = "0.39.2"
+png = { workspace = true }
 tempfile = "3"
-ttf-noto-sans = "0.1"
+ttf-noto-sans = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dev-dependencies]
 gilrs = "0.11"

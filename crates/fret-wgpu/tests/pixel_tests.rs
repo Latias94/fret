@@ -982,6 +982,12 @@ fn target_encoding_is_per_state_and_preserves_premultiplied_alpha() {
 
 #[test]
 fn hud_glow_encodes_color_and_keeps_the_dark_tick_regions_transparent() {
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    // Showcase shaders are distributed with the repository checkout.
+    if !examples.is_dir() {
+        return;
+    }
+    let shader = std::fs::read_to_string(examples.join("hud_glow.wgsl")).unwrap();
     let (device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device);
     let mut state = renderer.create_pass_state();
@@ -992,7 +998,7 @@ fn hud_glow_encodes_color_and_keeps_the_dark_tick_regions_transparent() {
         TARGET,
         true,
         true,
-        include_str!("../../../examples/hud_glow.wgsl"),
+        &shader,
     );
     let mut list = DrawList::new();
     list.push(solid_material(

@@ -1,5 +1,5 @@
 use fret_core::input::{KeyCode, KeyStroke, Modifiers};
-use fret_core::layout::{Display, Size, ViewportMetrics, layout_tree};
+use fret_core::layout::{Display, Length, Size, ViewportMetrics, layout_tree};
 use fret_core::paint::extract_draw_list;
 use fret_core::semantics::SemanticsFlags;
 use fret_core::text::TextLayoutCache;
@@ -10,11 +10,13 @@ use fret_data::{
     BlueprintDraft, DataStore, NodeAddress, PatchOp, PathPrivacy, SandboxPolicy, UiValue,
 };
 use fret_render::{Color, DrawCmd, DrawList};
-use fret_widgets::inspector::{VisualAction, VisualInspector};
+use fret_widgets::inspector::{VisualAction, VisualInspector, VisualInspectorError};
 
 const SCENE: &str = r##"
 style "#target" { bg "#303030"; }
 style "#target:hover" { bg "#4080d0"; }
+style "#target:focus" { bg "#a06020"; }
+style "#target:focus-visible" { border-color "#80c0a0"; }
 template "Scene" {
     box width=640 height=600 align-items="end" {
         box id="target" width=100 height=80 margin=6 border-width=2 padding=4 pointer-events="none"
@@ -33,9 +35,13 @@ struct Scene {
 
 impl Scene {
     fn new() -> Self {
+        Self::from_source(SCENE)
+    }
+
+    fn from_source(source: &str) -> Self {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
-        let blueprint = parse_blueprint_with_file_id(SCENE, FILE).unwrap();
+        let blueprint = parse_blueprint_with_file_id(source, FILE).unwrap();
         let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "Scene", None).unwrap();
         let target = tree.children(tree.children(mounted.root())[0])[0];
         let inspector = VisualInspector::mount(&mut tree, &mut store).unwrap();
@@ -108,6 +114,35 @@ impl Scene {
             .handle_action(&mut self.tree, &mut self.store, &mut self.mounted, action)
     }
 
+    fn pick_target(&mut self) {
+        let panel = self.inspector.root();
+        let root = self.mounted.root();
+        assert_eq!(self.click("Pick"), VisualAction::Handled);
+        assert_eq!(self.tree.style(panel).unwrap().display, Display::None);
+        let bounds = self.tree.visual_bounds(self.target).unwrap();
+        let point = [bounds.x + 20.0, bounds.y + 20.0];
+        assert_ne!(
+            self.tree.hit_test(root, point[0], point[1]),
+            Some(self.target)
+        );
+        for event in pointer_click(point) {
+            assert!(self.send(event));
+        }
+        assert_eq!(self.inspector.selected(), Some(self.target));
+        assert_eq!(self.tree.style(panel).unwrap().display, Display::Flex);
+        assert!(self.tree.pending_actions().is_empty());
+    }
+
+    fn edit(&mut self, name: &str, literal: &str) -> Result<(), VisualInspectorError> {
+        self.inspector.edit(
+            &mut self.tree,
+            &mut self.store,
+            &mut self.mounted,
+            name,
+            literal,
+        )
+    }
+
     fn value(&self, field: &str) -> &str {
         let path = self
             .store
@@ -144,17 +179,7 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
         .set(secret, UiValue::Str("private payload".into()));
     assert!(scene.store.set_privacy(secret, PathPrivacy::Secret));
 
-    assert_eq!(scene.click("Pick"), VisualAction::Handled);
-    assert_eq!(scene.tree.style(panel).unwrap().display, Display::None);
-    let bounds = scene.tree.visual_bounds(target).unwrap();
-    let point = [bounds.x + 20.0, bounds.y + 20.0];
-    assert_ne!(scene.tree.hit_test(root, point[0], point[1]), Some(target));
-    for event in pointer_click(point) {
-        assert!(scene.send(event));
-    }
-    assert_eq!(scene.inspector.selected(), Some(target));
-    assert_eq!(scene.tree.style(panel).unwrap().display, Display::Flex);
-    assert!(scene.tree.pending_actions().is_empty());
+    scene.pick_target();
     scene.layout();
     let boxes = scene.tree.box_model(target).unwrap();
     assert_eq!(boxes.map(|bounds| bounds.width), [112.0, 100.0, 96.0, 88.0]);
@@ -220,33 +245,36 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
     assert!(scene.value("report").contains("host.secret = [redacted]"));
     assert!(!scene.value("report").contains("private payload"));
     assert_eq!(scene.click("Apply"), VisualAction::Handled);
-    let color = Color::from_srgb8(57, 90, 145, 255);
-    assert_eq!(scene.color(), color);
+    assert_eq!(scene.color(), Color::from_srgb8(57, 90, 145, 255));
     assert_eq!(scene.tree.parent(child), Some(target));
-    for (name, value) in [("padding-start", "19"), ("padding", "12")] {
-        scene
-            .inspector
-            .edit(
-                &mut scene.tree,
-                &mut scene.store,
-                &mut scene.mounted,
-                name,
-                value,
-            )
-            .unwrap();
+    for (name, value) in [
+        ("bg", "\"#456789\""),
+        ("padding-start", "19"),
+        ("padding", "12"),
+    ] {
+        scene.edit(name, value).unwrap();
     }
+    let color = Color::from_srgb8(69, 103, 137, 255);
+    assert_eq!(scene.color(), color);
     assert_eq!(scene.click("Export diff"), VisualAction::Handled);
     let span = scene.mounted.source_span(target).unwrap();
     let kdl = scene.value("export");
     assert!(kdl.contains(&format!("Source file {FILE}, byte {}", span.start)));
     let diff =
         parse_blueprint_with_file_id(&format!("template \"Diff\" {{\n{kdl}}}"), FILE).unwrap();
-    let props = diff.declarations[0].children[0]
+    let props: Vec<_> = diff.declarations[0].children[0]
         .entries
         .iter()
         .filter(|entry| entry.name.as_deref() != Some("id"))
         .cloned()
         .collect();
+    assert_eq!(
+        props
+            .iter()
+            .filter_map(|entry| entry.name.as_deref())
+            .collect::<Vec<_>>(),
+        ["background", "padding-start", "padding"]
+    );
     let mut copy = Scene::new();
     BlueprintDraft::from_mounted(&copy.mounted)
         .apply(
@@ -285,4 +313,137 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
     assert!(scene.tree.layers().paint_order().next().is_none());
     assert!(scene.tree.kind(panel).is_none());
     assert_eq!(scene.tree.parent(child), Some(target));
+}
+
+#[test]
+fn visual_inspector_toggles_both_focus_pseudo_states() {
+    for initial in [
+        PseudoState::empty(),
+        PseudoState::FOCUSED,
+        PseudoState::FOCUS_VISIBLE,
+    ] {
+        let mut scene = Scene::new();
+        scene.pick_target();
+        scene.tree.set_pseudo_state(scene.target, initial, true);
+        let border = scene.tree.style(scene.target).unwrap().border_color;
+
+        assert_eq!(scene.click("Focus"), VisualAction::Handled);
+        assert_eq!(scene.color(), Color::from_srgb8(160, 96, 32, 255));
+        assert_eq!(
+            scene.tree.style(scene.target).unwrap().border_color,
+            Color::from_srgb8(128, 192, 160, 255)
+        );
+        assert_eq!(scene.click("Focus"), VisualAction::Handled);
+        assert_eq!(scene.color(), Color::from_srgb8(48, 48, 48, 255));
+        assert_eq!(scene.tree.style(scene.target).unwrap().border_color, border);
+        assert_eq!(scene.tree.pseudo_state(scene.target), initial);
+    }
+}
+
+#[test]
+fn visual_inspector_exports_escaped_kdl_strings() {
+    let mut scene = Scene::from_source(
+        r#"
+template "Scene" {
+    box width=640 height=600 align-items="end" {
+        "quoted node" id="a'\"\\\t\n\r\u{0}\b\u{b}\f\u{7f}\u{85}\u{200e}\u{2028}\u{2029}\u{202e}\u{2066}\u{feff} é" width=100 height=80 pointer-events="none"
+    }
+}
+"#,
+    );
+    scene.pick_target();
+    scene
+        .edit("value", r#""one \"quoted\" line\nnext""#)
+        .unwrap();
+
+    let diff = scene.inspector.export_diff();
+    assert_eq!(diff.lines().count(), 2);
+    let parsed =
+        parse_blueprint_with_file_id(&format!("template \"Diff\" {{\n{diff}}}"), FILE).unwrap();
+    let node = &parsed.declarations[0].children[0];
+    assert_eq!(node.tag, "quoted node");
+    assert_eq!(
+        node.prop("id").unwrap().as_str(),
+        scene.tree.key(scene.target)
+    );
+    assert_eq!(
+        node.prop("value").unwrap().as_str(),
+        Some("one \"quoted\" line\nnext")
+    );
+}
+
+#[test]
+fn visual_inspector_rejects_identity_and_multiline_edits() {
+    let mut scene = Scene::new();
+    scene.pick_target();
+    scene.edit("width", "120").unwrap();
+    let before = scene.inspector.export_diff();
+    for (name, literal) in [
+        ("id", "\"replacement\""),
+        ("key", "\"replacement\""),
+        ("bind:width", "200"),
+        ("value", "\"\"\"\nfirst\nsecond\n\"\"\""),
+        ("value", "#\"\"\"\r\nfirst\r\nsecond\r\n\"\"\"#"),
+        ("value", "\"\"\"\u{2028}first\u{2028}second\u{2028}\"\"\""),
+    ] {
+        assert!(matches!(
+            scene.edit(name, literal),
+            Err(VisualInspectorError::Property)
+        ));
+    }
+    assert!(scene.edit("width", "120 /- height=999").is_err());
+    assert_eq!(scene.tree.key(scene.target), Some("target"));
+    assert_eq!(
+        scene.tree.style(scene.target).unwrap().width,
+        Length::Px(120.0)
+    );
+    assert_eq!(scene.inspector.export_diff(), before);
+}
+
+#[test]
+fn visual_inspector_reopen_restores_declared_panel_defaults() {
+    let mut scene = Scene::new();
+    scene.pick_target();
+    scene
+        .inspector
+        .set_stats(&mut scene.store, Default::default(), [1; 6]);
+    for (field, value) in [("property", "width"), ("literal", "140")] {
+        let path = scene
+            .store
+            .find_path(&format!("fret.visual.{field}"))
+            .unwrap();
+        assert!(scene.store.set(path, UiValue::Str(value.into())));
+    }
+    assert_eq!(scene.click("Apply"), VisualAction::Handled);
+    assert_eq!(scene.click("Export diff"), VisualAction::Handled);
+    let defaults = [
+        ("selection", "Pick a node"),
+        ("source", ""),
+        ("stats", ""),
+        ("property", "background"),
+        ("literal", "\"#395a91\""),
+        ("report", ""),
+        ("export", ""),
+    ];
+    for (field, default) in defaults {
+        assert_ne!(scene.value(field), default, "{field}");
+    }
+
+    assert_eq!(scene.click("Close"), VisualAction::Close);
+    scene.inspector.close(
+        &mut scene.tree,
+        &mut scene.store,
+        &mut scene.mounted,
+        &mut TextLayoutCache::new(),
+    );
+    scene.inspector = VisualInspector::mount(&mut scene.tree, &mut scene.store).unwrap();
+    for (field, default) in defaults {
+        assert_eq!(scene.value(field), default, "{field}");
+    }
+    assert_eq!(scene.inspector.selected(), None);
+    assert!(scene.inspector.export_diff().is_empty());
+    assert_eq!(
+        scene.tree.style(scene.target).unwrap().width,
+        Length::Px(140.0)
+    );
 }

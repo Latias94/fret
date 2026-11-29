@@ -1,6 +1,6 @@
 //! Host-agnostic input events, change provenance, `UiAction` queue, and 3D raycast projection.
 
-use std::{ops::Range, sync::Arc};
+use std::{iter::successors, ops::Range, sync::Arc};
 
 use fret_render::{Color, Rect};
 use rustc_hash::FxHashMap;
@@ -9,10 +9,11 @@ use slotmap::SparseSecondaryMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use crate::behaviors::{FocusCause, Layer, LayerKind, can_focus};
+use crate::behaviors::{FocusCause, Layer, LayerKind, accepts_focus};
 use crate::layout::{Display, LayoutDirection, Length, Overflow};
 use crate::semantics::{SemanticsFlags, SemanticsNode};
 use crate::tree::{Affine2, accessors, records};
+use crate::value::update;
 use crate::{
     NodeId, NodeKind, NodeStyle, PathId, PointerEvents, PseudoState, Transform2d, UiTree, UiValue,
 };
@@ -43,48 +44,25 @@ records! {
     }
     #[derive(Clone, PartialEq, Copy, Eq)]
     pub struct WriteBinding { pub path: PathId, pub commit: CommitPolicy, }
-
     #[derive(Clone, PartialEq)]
     pub struct ValueEdit {
-        pub value: UiValue,
-        pub phase: EditPhase,
-        pub trigger: CommitPolicy,
-        pub source_kind: ChangeSource,
+        pub value: UiValue, pub phase: EditPhase, pub trigger: CommitPolicy, pub source_kind: ChangeSource,
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
     pub struct Modifiers { pub shift: bool, pub ctrl: bool, pub alt: bool, pub meta: bool, }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
     pub enum KeyCode {
-        Character(SmolStr),
-        Arrow(NavDirection),
-        Tab,
-        Enter,
-        Escape,
-        Space,
-        Backspace,
-        Delete,
-        Home,
-        End,
-        PageUp,
-        PageDown,
-        Function(u8),
-        Modifier,
+        Character(SmolStr), Arrow(NavDirection), Tab, Enter, Escape, Space, Backspace, Delete,
+        Home, End, PageUp, PageDown, Function(u8), Modifier,
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
-    pub struct KeyStroke {
-        pub key: KeyCode,
-        pub modifiers: Modifiers,
-    }
+    pub struct KeyStroke { pub key: KeyCode, pub modifiers: Modifiers }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
     pub struct ContextTag(pub SmolStr);
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq)]
     pub struct KeyBinding {
-        pub chord: SmallVec<[KeyStroke; 2]>,
-        pub context: Option<ContextTag>,
-        pub action: ActionId,
-        pub layer: i32,
-        pub allow_in_text_input: bool,
-        pub repeat: bool,
+        pub chord: SmallVec<[KeyStroke; 2]>, pub context: Option<ContextTag>, pub action: ActionId,
+        pub layer: i32, pub allow_in_text_input: bool, pub repeat: bool,
     }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash)]
@@ -117,6 +95,8 @@ records! {
     #[derive(Clone, PartialEq, Copy, Default)]
     pub struct InputResponse {
         pub consumed: bool,
+        /// A focused editor received the key and can accept its native text as a follow-up event.
+        pub accepts_text: bool,
         pub target: Option<NodeId>, pub viewport_hit: Option<(NodeId, [f32; 2])>,
         pub cursor: CursorIcon, pub pointer_lock: Option<bool>,
     }
@@ -132,27 +112,17 @@ records! {
     #[derive(Clone, PartialEq, Copy, Eq, Default)]
     pub enum HapticKind { #[default] None, Light, Medium, Heavy, }
     #[derive(Clone, PartialEq, Eq)]
-    pub struct CueSpec {
-        pub cue: CueId,
-        pub haptic: HapticKind,
-    }
+    pub struct CueSpec { pub cue: CueId, pub haptic: HapticKind }
 
     #[derive(Clone, PartialEq)]
     pub struct UiCue {
-        pub source: NodeId,
-        pub trigger: CueTrigger,
-        pub cue: CueId,
-        pub haptic: HapticKind,
-        pub source_kind: ChangeSource,
-        pub screen_pos: [f32; 2],
+        pub source: NodeId, pub trigger: CueTrigger, pub cue: CueId, pub haptic: HapticKind,
+        pub source_kind: ChangeSource, pub screen_pos: [f32; 2],
     }
 
     #[derive(Clone, PartialEq, Copy)]
     /// 3D picking ray in world space.
-    pub struct Ray3 {
-        pub origin: [f32; 3],
-        pub dir: [f32; 3],
-    }
+    pub struct Ray3 { pub origin: [f32; 3], pub dir: [f32; 3] }
 
     #[derive(Clone, PartialEq, Copy)]
     /// Finite 3D world-space UI quad used for diegetic raycast hit-testing.
@@ -162,8 +132,7 @@ records! {
     }
     #[derive(Clone, PartialEq, Copy)]
     pub struct WorldUiHit {
-        pub x: f32,
-        pub y: f32,
+        pub x: f32, pub y: f32,
         /// Ray parameter `t`. With a unit ray direction this is a world-space distance.
         pub distance: f32,
         pub front_facing: bool,
@@ -171,6 +140,8 @@ records! {
     #[derive(Clone, Default)]
     /// Interns action names into stable identifiers.
     pub struct ActionInterner { ids: FxHashMap<SmolStr, ActionId>, names: Vec<SmolStr> }
+    #[derive(Default)]
+    pub struct Keymap { bindings: Vec<KeyBinding>, pending: Option<KeyStroke> }
 }
 
 impl ActionInterner {
@@ -189,19 +160,16 @@ impl ActionInterner {
 }
 
 impl PointerId {
-    fn device(self) -> ActiveInputDevice {
-        match self {
+    accessors! {
+        fn device(self) -> ActiveInputDevice = match self {
             Self::Mouse => ActiveInputDevice::Mouse,
             Self::Touch(_) | Self::Pen(_) => ActiveInputDevice::Touch,
             Self::Ray(_) => ActiveInputDevice::Ray3D,
-        }
-    }
-    pub fn source(self) -> ChangeSource {
-        if matches!(self, Self::Pen(_)) {
-            ChangeSource::Pen
-        } else {
-            self.device().source()
-        }
+        };
+        pub fn source(self) -> ChangeSource = match self {
+            Self::Pen(_) => ChangeSource::Pen,
+            _ => self.device().source(),
+        };
     }
 }
 
@@ -209,17 +177,24 @@ impl Modifiers {
     accessors! { pub fn shortcut(self) -> bool = self.ctrl || self.alt || self.meta; }
 }
 
+impl WriteBinding {
+    accessors! {
+        pub(crate) fn action(self, source: NodeId, value: UiValue, phase: EditPhase, source_kind: ChangeSource) -> UiAction =
+            UiAction::SetPath { source, path: self.path, value, phase, source_kind };
+    }
+}
+
 macro_rules! devices {
-    (#[$default:meta] $first:ident: $first_name:literal, $($variant:ident: $name:literal,)*) => {
+    ($($(#[$attr:meta])* $variant:ident: $name:literal,)*) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-        pub enum ActiveInputDevice { #[$default] $first, $($variant,)* }
+        pub enum ActiveInputDevice { $($(#[$attr])* $variant,)* }
 
         impl ActiveInputDevice {
             pub const fn as_str(self) -> &'static str {
-                match self { Self::$first => $first_name, $(Self::$variant => $name,)* }
+                match self { $(Self::$variant => $name,)* }
             }
             pub fn source(self) -> ChangeSource {
-                match self { Self::$first => ChangeSource::$first, $(Self::$variant => ChangeSource::$variant,)* }
+                match self { $(Self::$variant => ChangeSource::$variant,)* }
             }
             pub(crate) fn focus_visible(self) -> bool {
                 matches!(self, Self::Keyboard | Self::Gamepad)
@@ -286,12 +261,6 @@ input_events! {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct Keymap {
-    bindings: Vec<KeyBinding>,
-    pending: Option<KeyStroke>,
-}
-
 impl Keymap {
     pub fn bind(&mut self, binding: KeyBinding) -> bool {
         if !(1..=2).contains(&binding.chord.len()) {
@@ -301,10 +270,7 @@ impl Keymap {
         self.pending = None;
         true
     }
-    pub fn clear(&mut self) {
-        self.bindings.clear();
-        self.pending = None;
-    }
+    accessors! { pub fn clear(&mut self) -> () = { self.bindings.clear(); self.pending = None; }; }
     fn resolve(
         &mut self,
         stroke: &KeyStroke,
@@ -382,14 +348,12 @@ pub fn ray_plane_to_ui_point(ray: Ray3, quad: WorldUiQuad) -> Option<WorldUiHit>
     })
 }
 
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    std::array::from_fn(|i| {
+accessors! {
+    fn dot(a: [f32; 3], b: [f32; 3]) -> f32 = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] = std::array::from_fn(|i| {
         let (j, k) = ((i + 1) % 3, (i + 2) % 3);
         a[j] * b[k] - a[k] * b[j]
-    })
+    });
 }
 
 type InputPath = SmallVec<[NodeId; 16]>;
@@ -435,12 +399,9 @@ impl DragSession {
 }
 
 impl InputResponse {
-    fn routed(target: Option<NodeId>, blocked: bool) -> Self {
-        Self {
-            target,
-            consumed: blocked || target.is_some(),
-            ..Self::default()
-        }
+    accessors! {
+        fn routed(target: Option<NodeId>, blocked: bool) -> Self =
+            Self { target, consumed: blocked || target.is_some(), ..Self::default() };
     }
 }
 
@@ -452,11 +413,11 @@ fn take_by<A: smallvec::Array>(
     Some(values.swap_remove(index))
 }
 
-fn register<T>(map: &mut FxHashMap<NodeId, T>, id: NodeId, value: Option<T>) -> Option<T> {
-    match value {
+accessors! {
+    fn register<T>(map: &mut FxHashMap<NodeId, T>, id: NodeId, value: Option<T>) -> Option<T> = match value {
         Some(value) => map.insert(id, value),
         None => map.remove(&id),
-    }
+    };
 }
 
 impl UiTree {
@@ -468,13 +429,13 @@ impl UiTree {
             self.input.nodes.get_mut(id)
         }
     }
-    pub fn set_cue(&mut self, id: NodeId, trigger: CueTrigger, cue: Option<CueSpec>) {
-        if let Some(node) = self.input_node(id, cue.is_some()) {
-            node.cues.retain(|(kind, _)| *kind != trigger);
-            node.cues.extend(cue.map(|cue| (trigger, cue)));
-        }
-    }
     accessors! {
+        pub fn set_cue(&mut self, id: NodeId, trigger: CueTrigger, cue: Option<CueSpec>) -> () = {
+            if let Some(node) = self.input_node(id, cue.is_some()) {
+                node.cues.retain(|(kind, _)| *kind != trigger);
+                node.cues.extend(cue.map(|cue| (trigger, cue)));
+            }
+        };
         pub(crate) fn emit_cue(&mut self, source: NodeId, trigger: CueTrigger, source_kind: ChangeSource, screen_pos: [f32; 2]) -> bool = {
             let cue = self.input.nodes.get(source).and_then(|node| node.cues.iter().find(|(kind, _)| *kind == trigger));
             let Some((_, cue)) = cue else { return false };
@@ -490,13 +451,22 @@ impl UiTree {
         /// The navigation direction remaining after keymap and IME interception.
         pub fn input_navigation(&self) -> Option<NavDirection> = self.input.navigation;
         pub fn take_pointer_lock_request(&mut self) -> Option<bool> = self.input.pointer_lock.take();
-    }
-    pub fn set_click_action(&mut self, id: NodeId, action: ActionId) {
-        if let Some(node) = self.input_node(id, true) {
-            node.actions.retain(|(name, _)| name != "click");
-            node.actions.push(("click".into(), action));
-            self.a11y_dirty.insert(id);
-        }
+        pub fn set_write_bindings(&mut self, id: NodeId, bindings: &[(SmolStr, WriteBinding)]) -> () =
+            self.set_node_list(id, bindings, |node| &mut node.bindings);
+        pub fn set_click_action(&mut self, id: NodeId, action: ActionId) -> () = {
+            if let Some(node) = self.input_node(id, true) {
+                node.actions.retain(|(name, _)| name != "click");
+                node.actions.push(("click".into(), action));
+                self.a11y_dirty.insert(id);
+            }
+        };
+        fn cancel_bound_edits(&mut self, source: NodeId, source_kind: ChangeSource) -> () = {
+            if let Some(node) = self.input.nodes.get(source) {
+                self.input.actions.extend(node.bindings.iter().map(|(_, binding)| {
+                    binding.action(source, UiValue::Null, EditPhase::Cancel, source_kind)
+                }));
+            }
+        };
     }
     pub fn set_event_actions(&mut self, id: NodeId, actions: &[(SmolStr, ActionId)]) {
         let clicked = self.event_action(id, "click");
@@ -504,9 +474,6 @@ impl UiTree {
         if self.event_action(id, "click") != clicked {
             self.a11y_dirty.insert(id);
         }
-    }
-    pub fn set_write_bindings(&mut self, id: NodeId, bindings: &[(SmolStr, WriteBinding)]) {
-        self.set_node_list(id, bindings, |node| &mut node.bindings);
     }
     fn set_node_list<A: smallvec::Array>(
         &mut self,
@@ -527,50 +494,24 @@ impl UiTree {
             Some(self.input.nodes.get(id)?.actions.iter().find(|(name, _)| name == event)?.1);
         pub(crate) fn write_binding(&self, id: NodeId, property: &str) -> Option<WriteBinding> =
             Some(self.input.nodes.get(id)?.bindings.iter().find(|(name, _)| name == property)?.1);
-    }
-    pub fn trigger(&mut self, source: NodeId, event: &str, source_kind: ChangeSource) -> bool {
-        let Some(action) = self.event_action(source, event) else {
-            return false;
-        };
-        self.trigger_id(source, action, source_kind);
-        true
-    }
-    fn trigger_id(&mut self, source: NodeId, action: ActionId, source_kind: ChangeSource) {
-        self.emit_action(UiAction::Trigger {
-            source,
-            action,
-            source_kind,
-        });
+        pub fn trigger(&mut self, source: NodeId, event: &str, source_kind: ChangeSource) -> bool =
+            self.event_action(source, event).is_some_and(|action| {
+                self.trigger_id(source, action, source_kind);
+                true
+            });
+        fn trigger_id(&mut self, source: NodeId, action: ActionId, source_kind: ChangeSource) -> () =
+            self.emit_action(UiAction::Trigger { source, action, source_kind });
     }
     /// Emits a two-way update when the authoring policy accepts the edit.
     pub fn edit_bound_value(&mut self, source: NodeId, property: &str, edit: ValueEdit) -> bool {
-        let Some(b) = self.write_binding(source, property) else {
+        let Some(binding) = self.write_binding(source, property) else {
             return false;
         };
-        if edit.phase != EditPhase::Cancel && b.commit != edit.trigger {
+        if edit.phase != EditPhase::Cancel && binding.commit != edit.trigger {
             return false;
         }
-        self.emit_action(UiAction::SetPath {
-            source,
-            path: b.path,
-            value: edit.value,
-            phase: edit.phase,
-            source_kind: edit.source_kind,
-        });
+        self.emit_action(binding.action(source, edit.value, edit.phase, edit.source_kind));
         true
-    }
-    fn cancel_bound_edits(&mut self, source: NodeId, source_kind: ChangeSource) {
-        if let Some(node) = self.input.nodes.get(source) {
-            self.input
-                .actions
-                .extend(node.bindings.iter().map(|(_, b)| UiAction::SetPath {
-                    source,
-                    path: b.path,
-                    value: UiValue::Null,
-                    phase: EditPhase::Cancel,
-                    source_kind,
-                }));
-        }
     }
     accessors! {
         pub fn active_input_device(&self) -> ActiveInputDevice = self.input.device;
@@ -579,14 +520,10 @@ impl UiTree {
             self.focused().filter(|&id| scope.is_none_or(|root| self.is_within(id, root)));
         pub fn wants_keyboard(&self) -> bool = self.layers().shortcut_scope().is_some()
             || self.focused().is_some_and(|id| self.is_text_editing(id));
-    }
-    pub fn set_key_context(&mut self, id: NodeId, context: Option<ContextTag>) {
-        if let Some(node) = self.input_node(id, context.is_some()) {
-            node.context = context;
-        }
-        self.reset_key_chord();
-    }
-    accessors! {
+        pub fn set_key_context(&mut self, id: NodeId, context: Option<ContextTag>) -> () = {
+            if let Some(node) = self.input_node(id, context.is_some()) { node.context = context; }
+            self.reset_key_chord();
+        };
         pub(crate) fn reset_key_chord(&mut self) -> () = self.input.keymap.pending = None;
         pub(crate) fn clear_pointer_hovers(&mut self) -> () = self.clear_hovers(None);
         /// Gives a control first claim on activation and pointer gestures over its ancestors.
@@ -612,6 +549,11 @@ impl UiTree {
         fn pointer_drag(&self, id: PointerId) -> Option<&DragSession> = self.drag_session().filter(|drag| drag.pointer == id);
         fn local_drag_source(&self, drag: &DragSession) -> Option<NodeId> = self.input.drag_origin.as_ref()
             .filter(|origin| Arc::ptr_eq(origin, &drag.origin) && self.kind(drag.source).is_some()).map(|_| drag.source);
+        fn move_drag_preview(&mut self, [x, y]: [f32; 2]) -> () = {
+            if let Some(preview) = self.input.drag_preview {
+                self.write_transform(preview, Transform2d { translate: [x + 8.0, y + 8.0], ..Default::default() });
+            }
+        };
     }
     /// Detaches the drag for transfer. Hover can resume before the originating window sees release.
     pub fn take_drag_session(&mut self) -> Option<DragSession> {
@@ -649,11 +591,8 @@ impl UiTree {
         }
         self.set_capture(drag.pointer, None, None);
         self.track_button(drag.pointer, PointerPhase::Down(PointerButton::Primary));
-        let kind = drag
-            .payload
-            .text
-            .clone()
-            .map_or(NodeKind::Box, NodeKind::Text);
+        let label = drag.payload.text.clone();
+        let kind = label.map_or(NodeKind::Box, NodeKind::Text);
         let style = NodeStyle {
             background: Color::from_linear(1.0, 1.0, 1.0, 0.85),
             pointer_events: PointerEvents::None,
@@ -683,15 +622,6 @@ impl UiTree {
         self.move_drag_preview(point);
         self.input.drag = Some(drag);
         Ok(())
-    }
-    fn move_drag_preview(&mut self, [x, y]: [f32; 2]) {
-        if let Some(preview) = self.input.drag_preview {
-            let transform = Transform2d {
-                translate: [x + 8.0, y + 8.0],
-                ..Default::default()
-            };
-            self.write_transform(preview, transform);
-        }
     }
     fn end_drag(&mut self, suppress_release: bool) -> Option<DragSession> {
         let drag = self.input.drag.take()?;
@@ -883,10 +813,9 @@ impl UiTree {
         }
     }
     fn switch_device(&mut self, device: ActiveInputDevice) {
-        if self.input.device == device {
+        if !update(&mut self.input.device, device) {
             return;
         }
-        self.input.device = device;
         self.input.mouse_drift = [0.0; 2];
         if device.focus_visible() {
             self.clear_pointer_hovers();
@@ -976,12 +905,20 @@ impl UiTree {
     }
     accessors! {
         fn routed_ancestors(&self, root: NodeId, target: NodeId) -> impl Iterator<Item = NodeId> + '_ =
-            std::iter::successors(Some(target), move |&id| (id != root).then(|| self.route_parent(id)).flatten());
+            successors(Some(target), move |&id| if id == root { None } else { self.route_parent(id) });
         fn route(&self, root: NodeId, target: NodeId, path: &mut InputPath) -> () =
             path.extend(self.routed_ancestors(root, target));
-    }
-    fn bubble(&mut self, path: &[NodeId], event: &str, source: ChangeSource) -> bool {
-        path.iter().any(|&id| self.trigger(id, event, source))
+        fn bubble(&mut self, path: &[NodeId], event: &str, source: ChangeSource) -> bool =
+            path.iter().any(|&id| self.trigger(id, event, source));
+        fn disabled_in(&self, path: &[NodeId]) -> Option<NodeId> =
+            path.iter().copied().find(|&id| self.pseudo_state(id).contains(PseudoState::DISABLED));
+        fn interactive_viewport(&self, id: NodeId) -> bool =
+            matches!(self.kind(id), Some(NodeKind::Viewport { interactive: true, .. }));
+        fn blur_text_pointer(&mut self) -> () = {
+            if self.layers().top_overlay().is_none() && self.focused().is_some_and(|id| self.is_text_editing(id)) {
+                self.focus_with_cause(None, FocusCause::Pointer);
+            }
+        };
     }
     fn activate(&mut self, path: &[NodeId], source: ChangeSource, point: [f32; 2]) -> bool {
         if let Some(id) = self.disabled_in(path) {
@@ -1003,11 +940,6 @@ impl UiTree {
         owner.is_some_and(|id| self.trigger(id, "click", source) || self.owns_activation(id))
             || cue
             || editing
-    }
-    fn disabled_in(&self, path: &[NodeId]) -> Option<NodeId> {
-        path.iter()
-            .copied()
-            .find(|&id| self.pseudo_state(id).contains(PseudoState::DISABLED))
     }
     fn dismiss_layer(&mut self, source: ChangeSource) -> bool {
         let Some(layer) = self.layers().top_overlay().filter(|l| l.light_dismiss) else {
@@ -1053,17 +985,17 @@ impl UiTree {
         &self,
         root: NodeId,
         point: [f32; 2],
-        drag: &DragSession,
+        source: Option<NodeId>,
+        payload: &DragPayload,
         allowed: &DropAllowed<'_>,
     ) -> Option<DropHit> {
         let hit = self.layer_hit::<false>(root, point).0?;
         if !self.node_available(hit) {
             return None;
         }
-        let source = self.local_drag_source(drag);
         self.routed_ancestors(root, hit).find_map(|id| {
             let target = self.input.drop_targets.get(&id)?;
-            if !target.accepts.contains(&drag.payload.kind)
+            if !target.accepts.contains(&payload.kind)
                 || source.is_some_and(|s| self.is_within(id, s))
             {
                 return None;
@@ -1079,7 +1011,7 @@ impl UiTree {
             (rect.width > 0.0
                 && rect.height > 0.0
                 && rect.contains(x, y)
-                && allowed(self, source, id, &drag.payload, zone))
+                && allowed(self, source, id, payload, zone))
             .then_some((id, zone))
         })
     }
@@ -1092,26 +1024,25 @@ impl UiTree {
         use PointerPhase::{Move, Up};
         let PointerInput { id, point, phase } = event;
         let drag = self.pointer_drag(id)?;
-        let source = self.local_drag_source(drag);
         let over = match phase {
-            Up(PointerButton::Primary) => {
-                let hit = self.drop_at(root, point, drag, allowed);
-                let payload = self.end_drag(false)?.payload;
-                if let Some((target, zone)) = hit {
-                    self.emit_action(UiAction::DragDrop {
-                        source,
-                        target,
-                        payload,
-                        zone,
-                        source_kind: id.source(),
-                    });
+            Move(_) | Up(PointerButton::Primary) => {
+                let source = self.local_drag_source(drag);
+                let hit = self.drop_at(root, point, source, &drag.payload, allowed);
+                if matches!(phase, Up(_)) {
+                    let payload = self.end_drag(false)?.payload;
+                    if let Some((target, zone)) = hit {
+                        self.emit_action(UiAction::DragDrop {
+                            source,
+                            target,
+                            payload,
+                            zone,
+                            source_kind: id.source(),
+                        });
+                    }
+                } else {
+                    self.move_drag_preview(point);
+                    self.set_drag_over(hit);
                 }
-                hit
-            }
-            Move(_) => {
-                let hit = self.drop_at(root, point, drag, allowed);
-                self.move_drag_preview(point);
-                self.set_drag_over(hit);
                 hit
             }
             _ => self.drag_over(),
@@ -1121,8 +1052,9 @@ impl UiTree {
             ..InputResponse::routed(over.map(|over| over.0), true)
         })
     }
-    pub fn dispatch_input(&mut self, root: NodeId, event: InputEvent) -> InputResponse {
-        self.dispatch_input_with_drop(root, event, &|_, _, _, _, _| true)
+    accessors! {
+        pub fn dispatch_input(&mut self, root: NodeId, event: InputEvent) -> InputResponse =
+            self.dispatch_input_with_drop(root, event, &|_, _, _, _, _| true);
     }
     /// Rechecks the host's drop policy before highlighting a target and before emitting a drop.
     pub fn dispatch_input_with_drop(
@@ -1150,15 +1082,6 @@ impl UiTree {
         self.input.ancestor_path = path;
         response.pointer_lock = self.take_pointer_lock_request();
         response
-    }
-    fn interactive_viewport(&self, id: NodeId) -> bool {
-        matches!(
-            self.kind(id),
-            Some(NodeKind::Viewport {
-                interactive: true,
-                ..
-            })
-        )
     }
     fn pointer(
         &mut self,
@@ -1266,10 +1189,9 @@ impl UiTree {
             });
         if let Down(button) = phase {
             let focus = viewport.then_some(target).or_else(|| {
-                path.iter().copied().find(|&id| {
-                    let style = &self.styles[id];
-                    style.focusable || can_focus(style)
-                })
+                path.iter()
+                    .copied()
+                    .find(|&id| accepts_focus(&self.styles[id]))
             });
             if let Some(focus) = focus {
                 self.focus_with_cause(Some(focus), FocusCause::Pointer);
@@ -1308,13 +1230,6 @@ impl UiTree {
             self.activate(path, source, point);
         }
         response
-    }
-    fn blur_text_pointer(&mut self) {
-        if self.layers().top_overlay().is_none()
-            && self.focused().is_some_and(|id| self.is_text_editing(id))
-        {
-            self.focus_with_cause(None, FocusCause::Pointer);
-        }
     }
     fn track_button(&mut self, id: PointerId, phase: PointerPhase) -> bool {
         use PointerPhase::{Down, Move, Up};
@@ -1369,12 +1284,17 @@ impl UiTree {
         let scope = self.layers().shortcut_scope();
         let target = self.keyboard_target(scope);
         self.route(root, target.or(scope).unwrap_or(root), path);
-        let editing = target.filter(|&id| self.is_text_editing(id));
-        let composing =
-            editing.is_some_and(|id| self.text_edit(id).is_some_and(|edit| edit.composing()));
+        let editor = target
+            .and_then(|id| self.text_edit(id))
+            .filter(|edit| edit.is_editing());
+        let composing = editor.is_some_and(|edit| edit.composing());
+        let editing = target.filter(|_| editor.is_some());
         let cancel = matches!(event, Cancel { .. })
             || matches!(&event,
             KeyDown { stroke, repeat: false } if stroke.key == Escape && !stroke.modifiers.shortcut());
+        let activate =
+            |tree: &mut Self| target.is_some_and(|id| tree.activate(path, source, tree.center(id)));
+        let mut accepts_text = false;
         let consumed = match event {
             WindowFocus(false) => {
                 self.reset_key_chord();
@@ -1407,7 +1327,7 @@ impl UiTree {
                     || self.bubble(path, "cancel", source)
             }
             KeyDown { .. } | KeyUp { .. } | Confirm { .. } | Navigate { .. } if composing => true,
-            Confirm { .. } => target.is_some_and(|id| self.activate(path, source, self.center(id))),
+            Confirm { .. } => activate(self),
             Navigate { direction, .. } => self.navigate_input(root, direction, editing.is_some()),
             KeyDown { stroke, repeat } if stroke.key != Modifier => {
                 let input = &mut self.input;
@@ -1418,11 +1338,14 @@ impl UiTree {
                         })
                         .map(|i| path.len() - i)
                 };
-                if let Some(action) =
-                    input
-                        .keymap
-                        .resolve(&stroke, repeat, editing.is_some(), depth, scope.is_none())
-                {
+                let action = input.keymap.resolve(
+                    &stroke,
+                    repeat,
+                    editing.is_some(),
+                    depth,
+                    scope.is_none(),
+                );
+                if let Some(action) = action {
                     if let Some((action, source)) = action.zip(path.first().copied())
                         && self.kind(source).is_some()
                     {
@@ -1434,12 +1357,12 @@ impl UiTree {
                     match (&stroke.key, plain, editing) {
                         (Tab, true, _) => self.tab_focus(root, stroke.modifiers.shift),
                         (Arrow(dir), true, None) => self.navigate_input(root, *dir, false),
-                        (Enter | Space, true, None) if !repeat => {
-                            target.is_some_and(|id| self.activate(path, source, self.center(id)))
-                        }
+                        (Enter | Space, true, None) if !repeat => activate(self),
                         _ => {
-                            self.bubble(path, "key-down", source)
-                                | editing.is_some_and(|id| self.edit_text_key(id, &stroke) || plain)
+                            let handled = self.bubble(path, "key-down", source)
+                                | editing.is_some_and(|id| self.edit_text_key(id, &stroke));
+                            accepts_text = editing.is_some() && !handled;
+                            handled || editing.is_some() && plain
                         }
                     }
                 }
@@ -1449,6 +1372,7 @@ impl UiTree {
         };
         InputResponse {
             consumed: consumed || scope.is_some(),
+            accepts_text,
             target: self.focused(),
             ..Default::default()
         }

@@ -6,6 +6,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/fret-data"
+keywords = ["ui", "kdl", "declarative", "data-binding"]
+categories = ["gui", "game-development"]
 description = "Declarative .fret KDL asset parser, PathId reactive DataStore, CompiledExpr, and UiSchema reflection bridge."
 
 [lints]

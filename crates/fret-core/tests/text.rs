@@ -38,6 +38,27 @@ fn setup() -> (TextLayoutCache, NodeId, TextStyle) {
 }
 
 #[test]
+fn starting_text_editing_keeps_the_initial_selection_dirty_for_a11y() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Text("a🦀".into()), NodeStyle::default());
+    tree.clear_dirty();
+    tree.clear_a11y_dirty();
+
+    assert_eq!(tree.selected_range_utf16(node), None);
+    tree.set_text_editing(node, true);
+    assert_eq!(tree.selected_range_utf16(node), Some(3..3));
+    assert_eq!(tree.dirty_flags(node), DirtyFlags::PAINT | DirtyFlags::A11Y);
+    tree.clear_dirty();
+    assert_eq!(tree.a11y_dirty().len(), 1);
+    assert!(tree.a11y_dirty().contains(&node));
+
+    tree.clear_a11y_dirty();
+    tree.set_text_editing(node, true);
+    assert!(tree.a11y_dirty().is_empty());
+    assert!(tree.dirty_nodes().is_empty());
+}
+
+#[test]
 fn rtl_nowrap_start_aligns_against_each_requested_width() {
     let (mut cache, node, mut style) = setup();
     style.wrap = false;

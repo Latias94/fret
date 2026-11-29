@@ -10,7 +10,12 @@ use ExprOp::*;
 use UiValue::{Bool, F64, I64, Null, Str};
 use smallvec::{SmallVec, smallvec};
 use smol_str::SmolStr;
-use std::{borrow::Cow, fmt::Write, mem, slice, sync::Arc};
+use std::{
+    borrow::Cow,
+    fmt::{self, Write},
+    mem, slice,
+    sync::Arc,
+};
 use thiserror::Error;
 type NamedSlots = SmallVec<[(SmolStr, PathId); 4]>;
 type Ops = SmallVec<[ExprOp; 8]>;
@@ -34,20 +39,21 @@ pub struct Program<A> {
     names: A,
 }
 impl<A> Program<A> {
-    fn pack(ops: Ops, names: A, locale: bool) -> Self {
-        let locale = (locale && !ops.is_empty()).then_some(PathId::LOCALE_REV);
-        let mut deps = SmallVec::from_iter(locale);
-        for &path in ops.iter().flat_map(ExprOp::paths) {
-            deps.extend((!deps.contains(&path)).then_some(path));
-        }
-        Self { ops, deps, names }
-    }
-    fn operands(&self, map: &mut impl FnMut(PathId) -> CompiledExpr) -> Ops {
-        Ops::from_iter(self.ops.iter().map(|op| match op {
-            Path(path) => map(*path).into_operand(),
-            Nested(expr) => expr.substitute(map).into_operand(),
-            op => op.clone(),
-        }))
+    accessors! {
+        fn pack(ops: Ops, names: A, locale: bool) -> Self = {
+            let include_locale = locale && !ops.is_empty();
+            let mut deps = SmallVec::from_iter(include_locale.then_some(PathId::LOCALE_REV));
+            for &path in ops.iter().flat_map(ExprOp::paths) {
+                deps.extend((!deps.contains(&path)).then_some(path));
+            }
+            Self { ops, deps, names }
+        };
+        fn operands(&self, map: &mut impl FnMut(PathId) -> CompiledExpr) -> Ops =
+            Ops::from_iter(self.ops.iter().map(|op| match op {
+                Path(path) => map(*path).into_operand(),
+                Nested(expr) => expr.substitute(map).into_operand(),
+                op => op.clone(),
+            }));
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -83,26 +89,22 @@ impl CompiledExpr {
             StackOps(mut code) if code.ops.len() == 1 => code.ops.remove(0),
             _ => Nested(Arc::new(self)),
         };
-    }
-    pub(crate) fn length_or(
-        primary: &Arc<Self>,
-        fallback: Option<Arc<Self>>,
-        seed: &UiValue,
-        clear: bool,
-    ) -> Arc<Self> {
-        Arc::new(Self::stack(smallvec![
-            Nested(primary.clone()),
-            fallback.map_or_else(|| Literal(seed.clone()), Nested),
-            LengthOr(clear),
-        ]))
-    }
-    /// Compiles a single bare or brace-wrapped expression, ignoring outer whitespace.
-    pub fn compile_expr(source: &str, resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> {
-        Parser::compile(source, resolve, false)
-    }
-    /// Interpolates `{expr}` segments and preserves surrounding text verbatim.
-    pub fn compile_template(source: &str, resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> {
-        Parser::compile(source, resolve, true)
+        pub(crate) fn length_or(primary: &Arc<Self>, fallback: Option<Arc<Self>>, seed: &UiValue, clear: bool) -> Arc<Self> =
+            Arc::new(Self::stack(smallvec![Nested(primary.clone()), fallback.map_or_else(|| Literal(seed.clone()), Nested), LengthOr(clear)]));
+        fn stack(ops: Ops) -> Self = match ops.as_slice() {
+            [Path(path)] => Direct(*path),
+            [Literal(value), op @ Field(_)] => Self::literal(op.evaluate(slice::from_ref(value))),
+            _ => StackOps(ExprCode::pack(ops, (), false)),
+        };
+        /// Compiles a single bare or brace-wrapped expression, ignoring outer whitespace.
+        pub fn compile_expr(source: &str, resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> = Parser::compile(source, resolve, false);
+        /// Interpolates `{expr}` segments and preserves surrounding text verbatim.
+        pub fn compile_template(source: &str, resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> = Parser::compile(source, resolve, true);
+        /// Lists each static path once, including the locale revision for translations.
+        pub fn dependencies(&self) -> impl Iterator<Item = PathId> + '_ = self.paths().iter().copied();
+        /// Evaluates against dense path slots. Missing paths and invalid operations yield `Null`.
+        pub fn evaluate(&self, values: &[UiValue], localizer: Option<&dyn Localizer>, scratch: &mut EvalScratch,
+            previous: Option<&UiValue>) -> UiValue = self.evaluate_limited(values, localizer, scratch, previous, usize::MAX).unwrap_or(Null);
     }
     /// Sets the fallback for translations in a template or a bare localization expression.
     pub fn set_fallback(&mut self, fallback: Option<&str>) {
@@ -114,10 +116,6 @@ impl CompiledExpr {
                 Arc::make_mut(expr).set_fallback(fallback);
             }
         }
-    }
-    /// Lists each static path once, including the locale revision for translations.
-    pub fn dependencies(&self) -> impl Iterator<Item = PathId> + '_ {
-        self.paths().iter().copied()
     }
     pub(crate) fn op_count(&self, path_cost: &mut impl FnMut(PathId) -> usize) -> usize {
         let (ops, base) = match self {
@@ -168,114 +166,113 @@ impl CompiledExpr {
             _ => None,
         }
     }
-    fn stack(ops: Ops) -> Self {
-        match ops.as_slice() {
-            [Path(path)] => Direct(*path),
-            [Literal(value), op @ Field(_)] => Self::literal(op.evaluate(slice::from_ref(value))),
-            _ => StackOps(ExprCode::pack(ops, (), false)),
-        }
-    }
-    /// Evaluates against dense path slots. Missing paths and invalid operations yield `Null`.
-    pub fn evaluate(
-        &self,
-        values: &[UiValue],
-        localizer: Option<&dyn Localizer>,
-        scratch: &mut EvalScratch,
-        previous: Option<&UiValue>,
-    ) -> UiValue {
-        let inputs = EvalInputs {
-            values,
-            localizer,
-            previous,
+    accessors! {
+        pub(crate) fn evaluate_limited(&self, values: &[UiValue], localizer: Option<&dyn Localizer>,
+            scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, fmt::Error> = {
+            let value = scratch.eval(self, &EvalInputs { values, localizer, previous, max_bytes }, None);
+            if value.is_err() { scratch.text.clear(); scratch.stack.clear(); }
+            let value = value?;
+            if value.as_str().is_some_and(|text| text.len() > max_bytes) { return Err(fmt::Error); }
+            Ok(value)
         };
-        scratch.eval::<false>(self, &inputs)
     }
 }
 struct EvalInputs<'a> {
     values: &'a [UiValue],
     localizer: Option<&'a dyn Localizer>,
     previous: Option<&'a UiValue>,
+    max_bytes: usize,
 }
-impl EvalScratch {
-    fn eval<const APPEND: bool>(
-        &mut self,
-        expr: &CompiledExpr,
-        inputs: &EvalInputs<'_>,
-    ) -> UiValue {
-        let text_base = self.text.len();
-        let stack_base = self.stack.len();
-        match expr {
-            Direct(path) => return value_at(inputs.values, *path).clone(),
-            StackOps(code) => {
-                self.run::<false>(&code.ops, inputs);
-                return self.stack.drain(stack_base..).next().unwrap_or(Null);
-            }
-            Format(code) => self.run::<true>(&code.ops, inputs),
-            Localize {
-                key,
-                attr,
-                args,
-                fallback,
-            } => {
-                let mut text = fallback.as_deref().unwrap_or(key);
-                if let Some(host) = inputs.localizer {
-                    self.run::<false>(&args.ops, inputs);
-                    let out = &mut self.localized;
-                    out.clear();
-                    let request = L10nRequest {
-                        key,
-                        attr: attr.as_deref(),
-                        args: &args.names,
-                        values: &self.stack[stack_base..],
-                    };
-                    if host.format(&request, out) {
-                        text = out;
-                    }
-                    self.stack.truncate(stack_base);
-                }
-                self.text.push_str(text);
-            }
+struct BoundedText<'a> {
+    text: &'a mut String,
+    end: usize,
+}
+impl Write for BoundedText<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if text.len() > self.end.saturating_sub(self.text.len()) {
+            return Err(fmt::Error);
         }
-        // Nested text can flow straight into the caller's output.
-        if APPEND {
-            return Null;
-        }
-        let text = &self.text[text_base..];
-        let value = match inputs.previous {
-            Some(Str(previous)) if previous.as_ref() == text => Arc::clone(previous),
-            _ => Arc::from(text),
-        };
-        self.text.truncate(text_base);
-        Str(value)
+        self.text.push_str(text);
+        Ok(())
     }
-    fn run<const TEXT: bool>(&mut self, ops: &[ExprOp], inputs: &EvalInputs<'_>) {
-        // The compiler balances each expression above the caller's stack frame.
-        for op in ops {
-            let stack = &mut self.stack;
-            let value = match op {
-                Path(path) => Cow::Borrowed(value_at(inputs.values, *path)),
-                Literal(value) => Cow::Borrowed(value),
-                Nested(expr) => Cow::Owned(self.eval::<TEXT>(expr, inputs)),
-                op => {
-                    let start = stack.len() - op.arity();
-                    let value = op.evaluate(&stack[start..]);
-                    stack.truncate(start);
-                    Cow::Owned(value)
+}
+
+impl EvalScratch {
+    accessors! {
+        fn eval(&mut self, expr: &CompiledExpr, inputs: &EvalInputs<'_>, append_end: Option<usize>) -> Result<UiValue, fmt::Error> = {
+            let text_base = self.text.len();
+            let end = append_end.unwrap_or(text_base.saturating_add(inputs.max_bytes));
+            let stack_base = self.stack.len();
+            match expr {
+                Direct(path) => return Ok(value_at(inputs.values, *path).clone()),
+                StackOps(code) => {
+                    self.run(&code.ops, inputs, None)?;
+                    return Ok(self.stack.drain(stack_base..).next().unwrap_or(Null));
                 }
-            };
-            if TEXT {
-                let out = &mut self.text;
-                let _ = match value.as_ref() {
-                    Str(value) => out.write_str(value),
-                    Bool(value) => write!(out, "{value}"),
-                    I64(value) => write!(out, "{value}"),
-                    F64(value) => write!(out, "{value}"),
-                    _ => Ok(()),
-                };
-            } else {
-                self.stack.push(value.into_owned());
+                Format(code) => self.run(&code.ops, inputs, Some(end))?,
+                Localize { key, attr, args, fallback } => {
+                    let mut text = fallback.as_deref().unwrap_or(key);
+                    if let Some(host) = inputs.localizer {
+                        self.run(&args.ops, inputs, None)?;
+                        let out = &mut self.localized;
+                        out.clear();
+                        let request = L10nRequest {
+                            key, attr: attr.as_deref(), args: &args.names, values: &self.stack[stack_base..],
+                        };
+                        if host.format(&request, out) {
+                            text = out;
+                        }
+                        self.stack.truncate(stack_base);
+                    }
+                    let result = BoundedText { text: &mut self.text, end }.write_str(text);
+                    if self.localized.len() > inputs.max_bytes {
+                        self.localized = String::new();
+                    }
+                    result?;
+                }
             }
-        }
+            // Nested text can flow straight into the caller's output.
+            if append_end.is_some() {
+                return Ok(Null);
+            }
+            let text = &self.text[text_base..];
+            let value = match inputs.previous {
+                Some(Str(previous)) if previous.as_ref() == text => Arc::clone(previous),
+                _ => Arc::from(text),
+            };
+            self.text.truncate(text_base);
+            Ok(Str(value))
+        };
+        fn run(&mut self, ops: &[ExprOp], inputs: &EvalInputs<'_>, output: Option<usize>) -> fmt::Result = {
+            // The compiler balances each expression above the caller's stack frame.
+            for op in ops {
+                let stack = &mut self.stack;
+                let value = match op {
+                    Path(path) => Cow::Borrowed(value_at(inputs.values, *path)),
+                    Literal(value) => Cow::Borrowed(value),
+                    Nested(expr) => Cow::Owned(self.eval(expr, inputs, output)?),
+                    op => {
+                        let start = stack.len() - op.arity();
+                        let value = op.evaluate(&stack[start..]);
+                        stack.truncate(start);
+                        Cow::Owned(value)
+                    }
+                };
+                if let Some(end) = output {
+                    let mut out = BoundedText { text: &mut self.text, end };
+                    match value.as_ref() {
+                        Str(value) => out.write_str(value),
+                        Bool(value) => write!(out, "{value}"),
+                        I64(value) => write!(out, "{value}"),
+                        F64(value) => write!(out, "{value}"),
+                        _ => Ok(()),
+                    }?;
+                } else {
+                    self.stack.push(value.into_owned());
+                }
+            }
+            Ok(())
+        };
     }
 }
 
@@ -373,15 +370,12 @@ instructions!(
         None => fallback.clone(),
     },
 );
-fn number(value: &UiValue) -> Option<f64> {
-    match value {
-        I64(value) => Some(*value as f64),
-        F64(value) if value.is_finite() => Some(*value),
-        _ => None,
-    }
-}
-fn finite(value: f64) -> UiValue {
-    if value.is_finite() { F64(value) } else { Null }
+accessors! {
+    fn number(value: &UiValue) -> Option<f64> = match value {
+        I64(value) => Some(*value as f64), F64(value) if value.is_finite() => Some(*value), _ => None,
+    };
+    fn finite(value: f64) -> UiValue = if value.is_finite() { F64(value) } else { Null };
+    fn text_operand(text: &str) -> Option<ExprOp> = (!text.is_empty()).then(|| Literal(Str(text.into())));
 }
 type Syntax<T> = Result<T, &'static str>;
 
@@ -398,55 +392,60 @@ impl<'a, R: FnMut(&str) -> PathId> Parser<'a, R> {
         })
     }
     fn source(&mut self, template: bool) -> Syntax<CompiledExpr> {
+        if !template {
+            self.rest = self.rest.trim_start();
+            let expr = self.segment()?;
+            self.rest = self.rest.trim_start();
+            return self
+                .rest
+                .is_empty()
+                .then_some(expr)
+                .ok_or("trailing expression input");
+        }
         let mut segments = Ops::new();
-        let text_op = |text: &str| (!text.is_empty()).then(|| Literal(Str(text.into())));
-        let mut open = (!template)
-            .then_some(0)
-            .or_else(|| self.rest.find(['{', '}']));
-        while let Some(at) = open {
-            let text = self.advance(&self.rest[at..]);
-            if template && self.rest.starts_with('}') {
+        while let Some(at) = self.rest.find(['{', '}']) {
+            let prefix = self.advance(&self.rest[at..]);
+            if self.rest.starts_with('}') {
                 return Err("unexpected `}`");
             }
-            segments.extend(text_op(text));
-            let wrapped = self.eat("{").is_some();
-            let call = self.rest.strip_prefix('t').map(str::trim_start);
-            let expr = if let Some(tail) = call.and_then(|rest| rest.strip_prefix('(')) {
-                self.advance(tail);
-                self.localize()?
-            } else {
-                let mut ops = Ops::new();
-                self.expression(&mut ops, 0, 0)?;
-                CompiledExpr::stack(ops)
-            };
-            if wrapped {
-                self.rest = self.rest.strip_prefix('}').ok_or("expected `}`")?;
-            }
-            if !template {
-                self.rest = self.rest.trim_start();
-                if !self.rest.is_empty() {
-                    return Err("trailing expression input");
-                }
-            }
+            segments.extend(text_operand(prefix));
+            let expr = self.segment()?;
             if segments.is_empty() && self.rest.is_empty() {
                 return Ok(expr);
             }
             segments.push(expr.into_operand());
-            open = self.rest.find(['{', '}']);
         }
         if segments.is_empty() {
             return Ok(CompiledExpr::literal(Str(self.rest.into())));
         }
-        segments.extend(text_op(self.rest));
+        segments.extend(text_operand(self.rest));
         Ok(Format(ExprCode::pack(segments, (), false)))
     }
-    fn advance(&mut self, rest: &'a str) -> &'a str {
-        let source = mem::replace(&mut self.rest, rest.trim_start());
-        &source[..source.len() - rest.len()]
+    fn segment(&mut self) -> Syntax<CompiledExpr> {
+        let wrapped = self.eat("{").is_some();
+        let call = self
+            .rest
+            .strip_prefix('t')
+            .and_then(|tail| tail.trim_start().strip_prefix('('));
+        let expr = if let Some(tail) = call {
+            self.advance(tail);
+            self.localize()?
+        } else {
+            let mut ops = Ops::new();
+            self.expression(&mut ops, 0, 0)?;
+            CompiledExpr::stack(ops)
+        };
+        if wrapped {
+            self.rest = self.rest.strip_prefix('}').ok_or("expected `}`")?;
+        }
+        Ok(expr)
     }
-    fn eat(&mut self, text: &str) -> Option<()> {
-        self.advance(self.rest.strip_prefix(text)?);
-        Some(())
+    accessors! {
+        fn advance(&mut self, rest: &'a str) -> &'a str = {
+            let source = mem::replace(&mut self.rest, rest.trim_start());
+            &source[..source.len() - rest.len()]
+        };
+        fn eat(&mut self, text: &str) -> Option<()> = { self.advance(self.rest.strip_prefix(text)?); Some(()) };
     }
     fn expression(&mut self, ops: &mut Ops, min: usize, depth: u8) -> Syntax<()> {
         if depth == 64 {

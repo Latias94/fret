@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <code>~21.7k LOC</code> | <code>0 unsafe</code> | <code>0 core proc-macros</code> | <code>4 built-in WGSL</code> | <code>Desktop + WASM/WebGPU</code>
+  <code>~20.6k LOC</code> | <code>0 unsafe</code> | <code>0 core proc-macros</code> | <code>4 built-in WGSL</code> | <code>Desktop + WASM/WebGPU</code>
 </p>
 
 **Fret** brings the **Unity UI Toolkit / NoesisGUI / RmlUi** paradigm to pure Rust: a single persistent SoA scene graph (`UiTree`), declarative `.fret` (KDL v2) assets, static-DAG reactive bindings (`DataStore`), and a lean `wgpu` instanced renderer that plugs straight into your engine's existing `wgpu::RenderPass` — or runs standalone with multi-window `dockspace` via optional `fret-host`.
@@ -30,7 +30,7 @@ One core runtime powers both:
   - **Live HUD hot-reload** (`.fret` / WGSL save → first GPU submit): **≤ 2.43 ms** across 40 saves, preserving focus & cooldown state; **500-node full `.fret` hot-reload**: **14.54 ms** p95.
 - **Compiler-Free Hot-Reload & Sandboxing**: Editing `.fret` assets never invokes `rustc`, a linker, or binary hot-patching (`Subsecond`) — works identically across Debug, Release, WASM/WebGPU, game mods, and sandboxed AI `PatchOp` streaming with atomic shadow-draft rollback.
 - **Three First-Class `UiSurface` Modes**: `ScreenOverlay`, `Offscreen` (bidirectional RenderTextures / curved 3D meshes), and `WorldSpace3D` (depth-tested 3D panels & XR multi-eye stereo) — supporting 4× MSAA and HDR `Rgba16Float` targets out of the box.
-- **Mechanically Enforced Simplicity**: [`tools/check_boundaries.py`](./tools/check_boundaries.py) enforces 6 fixed core crates, ≤ 27.5k LOC cap, ≤ 5 built-in WGSL shaders, ≤ 12 ADRs, `unsafe_code = "forbid"`, and zero direct `syn`/`quote`/`proc-macro2` in core.
+- **Mechanically Enforced Simplicity**: The boundary check enforces the 6-crate topology, 27.5k LOC cap, 5 built-in shader cap, 12 ADR cap, and zero direct `syn`/`quote`/`proc-macro2` dependencies. Workspace lints forbid unsafe Rust. [Boundary check](./tools/check_boundaries.py)
 
 ---
 
@@ -102,12 +102,17 @@ Styled component registries (`fret-ui-app`, `fret-ui-studio`) and headless data 
 
 ## Try It & Verify Locally
 
-```bash
-# Run examples (see examples/README.md for headless acceptance flags)
-cargo run --release -p fret-host --example live_hud
-cargo run -p fret-wgpu --example embedded_3d_sandbox
-cargo run --release -p fret-host --example editor
+| Showcase | Run from the repository root |
+| --- | --- |
+| Game HUD, custom glow and particles, and a depth-tested 3D panel | `cargo run -p fret-wgpu --example embedded_3d_sandbox` |
+| Live `.fret` editing and F12 Visual UI Inspector | `cargo run --release -p fret-host --example live_hud` |
+| Zero-copy 3D viewport, reflected editing, and tear-out console | `cargo run --release -p fret-host --example editor` |
+| Editor with offscreen vector curves | `cargo run --release -p fret-host --features vello --example editor` |
 
+See the examples guide for scripted headless runs and the WebGPU build. The integration guide
+covers engine input, rendering, textures and extension kits. [Examples](./examples/README.md) · [Engine integration](./docs/engine-integration.md)
+
+```bash
 # Run the 10k-node local update benchmark
 cargo bench -p fret-wgpu --bench local_update_10k
 
@@ -117,8 +122,12 @@ cargo test --workspace
 cargo test -p fret-wgpu --features vello
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p fret-wgpu --all-targets --features vello -- -D warnings
-cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets
 python3 tools/check_boundaries.py
+cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets
+cargo check --target wasm32-unknown-unknown -p fret-wgpu --features vello
+cargo check --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
+cargo doc --workspace --no-deps
+cargo publish --workspace --dry-run
 ```
 
 ## Documentation
@@ -126,6 +135,7 @@ python3 tools/check_boundaries.py
 - **[Why Fret? Philosophy, Performance Stack & Framework Comparison](./docs/why-fret.md)**
 - [Architecture Overview](./docs/architecture.md)
 - [Frozen Core Contracts](./docs/contracts.md)
+- [Engine Integration Guide](./docs/engine-integration.md)
 - [Architecture Decision Records (ADRs)](./docs/adr/README.md)
 - [Development Plan & Roadmap](./docs/development-plan.md)
 - [Examples & Validation Guide](./examples/README.md)

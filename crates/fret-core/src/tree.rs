@@ -57,14 +57,6 @@ const PAINT_HIT: Dirty = Dirty::PAINT.union(Dirty::HIT);
 const PAINT_A11Y: Dirty = Dirty::PAINT.union(Dirty::A11Y);
 const TEXT_LAYOUT: Dirty = Dirty::LAYOUT.union(Dirty::PAINT);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PointerEvents {
-    #[default]
-    Auto,
-    BoxNone,
-    None,
-}
-
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct PseudoState: u8 {
@@ -85,6 +77,8 @@ const SEMANTIC_PSEUDO: PseudoState = PseudoState::DISABLED
     .union(PseudoState::SELECTED);
 
 records! {
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    pub enum PointerEvents { #[default] Auto, BoxNone, None }
     #[derive(Clone, PartialEq)]
     /// Compact node kind distinguishing rendering and interaction semantics.
     pub enum NodeKind {
@@ -107,9 +101,14 @@ macro_rules! typed_value {
 }
 
 impl NodeKind {
-    /// Applies a property to a compatible primitive.
-    pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool {
-        self.update_property(name, value).is_some()
+    accessors! {
+        /// Applies a property to a compatible primitive.
+        pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool = self.update_property(name, value).is_some();
+        pub fn text_content(&self) -> Option<TextContent<'_>> = match self {
+            Self::Text(text) => Some(TextContent::Plain(text)),
+            Self::RichText(text) => Some(TextContent::Rich(text)),
+            _ => None,
+        };
     }
     fn update_property(&mut self, name: &str, value: &UiValue) -> Option<bool> {
         use UiValue as V;
@@ -148,13 +147,6 @@ impl NodeKind {
             _ => return None,
         })
     }
-    pub fn text_content(&self) -> Option<TextContent<'_>> {
-        match self {
-            Self::Text(text) => Some(TextContent::Plain(text)),
-            Self::RichText(text) => Some(TextContent::Rich(text)),
-            _ => None,
-        }
-    }
 }
 
 macro_rules! fields_with_defaults {
@@ -169,7 +161,7 @@ macro_rules! fields_with_defaults {
 macro_rules! node_style {
     ($value:ident; $($base:expr => {
         $($(#[$doc:meta])* $field:ident: $ty:ty = $default:expr
-            $(=> $name:pat => $read:expr $(; $extra:expr)?)?,)+
+            $(=> $name:pat => $read:expr)?,)+
     })+) => {
         fields_with_defaults! {
             /// Style payload stored in the SoA style column.
@@ -179,15 +171,12 @@ macro_rules! node_style {
         impl NodeStyle {
             fn changed_flags(&self, other: &Self) -> Dirty {
                 let mut flags = Dirty::empty();
-                $(
-                    if $(self.$field != other.$field)||+ { flags |= $base; }
-                    $($($(if self.$field != other.$field { flags |= $extra; })?)?)+
-                )+
+                $(if $(self.$field != other.$field)||+ { flags |= $base; })+
                 flags
             }
             fn update_property(&mut self, name: &str, $value: &UiValue) -> Option<Dirty> {
                 let (changed, flags) = match name {
-                    $($($($name => (update(&mut self.$field, $read), ($base)$(.union($extra))?),)?)+)+
+                    $($($($name => (update(&mut self.$field, $read), $base),)?)+)+
                     _ => (self.update_edges(name, $value)?, STYLE_LAYOUT),
                 };
                 Some(if changed { flags } else { Dirty::empty() })
@@ -206,13 +195,18 @@ pub(crate) use parse_enum;
 
 node_style! {
     v;
+    Dirty::ALL => {
+        display: Display = Display::default() => "display" =>
+            parse_enum!(v, Display, "none" => None, "flex" => Flex, "grid" => Grid),
+        overflow: Overflow = Overflow::Visible => "overflow" =>
+            parse_enum!(v, Overflow, "visible" => Visible, "clip" => Clip, "hidden" => Hidden, "scroll" => Scroll),
+        clip_children: bool = false => "clip-children" => typed_value!(v, Bool)?,
+    }
     STYLE_LAYOUT => {
         width: Length = Length::Auto => "width" => v.length()?,
         height: Length = Length::Auto => "height" => v.length()?,
         direction: LayoutDirection = LayoutDirection::Inherit => "direction" =>
             parse_enum!(v, LayoutDirection, "ltr" => Ltr, "rtl" => Rtl, "inherit" => Inherit),
-        display: Display = Display::default() => "display" =>
-            parse_enum!(v, Display, "none" => None, "flex" => Flex, "grid" => Grid); Dirty::A11Y,
         flex_direction: FlexDirection = FlexDirection::default() => "flex-direction" =>
             parse_enum!(v, FlexDirection, "row" => Row, "column" => Column,
                 "row-reverse" => RowReverse, "column-reverse" => ColumnReverse),
@@ -236,10 +230,17 @@ node_style! {
         padding: EdgeInsets = EdgeInsets::ZERO,
         margin: EdgeInsets = EdgeInsets::ZERO,
         gap: Length = Length::Px(0.0) => "gap" => v.length()?,
-        overflow: Overflow = Overflow::Visible => "overflow" =>
-            parse_enum!(v, Overflow, "visible" => Visible, "clip" => Clip, "hidden" => Hidden, "scroll" => Scroll),
         border_width: f32 = 0.0 => "border-width" => v.pixel_scalar()?.max(0.0),
-        clip_children: bool = false => "clip-children" => typed_value!(v, Bool)?,
+    }
+    PAINT_A11Y => {
+        focusable: bool = false => "focusable" => typed_value!(v, Bool)?,
+        tab_index: Option<i32> = None => "tab-index" =>
+            if *v == UiValue::Null { None } else { Some(v.pixel_scalar()? as i32) },
+    }
+    PAINT_HIT => {
+        pointer_events: PointerEvents = PointerEvents::Auto => "pointer-events" =>
+            parse_enum!(v, PointerEvents, "auto" => Auto, "box-none" => BoxNone, "none" => None),
+        z_index: i32 = 0 => "z-index" => v.pixel_scalar()? as i32,
     }
     Dirty::PAINT => {
         background: Color = Color::TRANSPARENT => "background" | "bg" => typed_value!(v, Color)?,
@@ -251,13 +252,7 @@ node_style! {
         shadow_blur: f32 = 0.0 => "shadow-blur" => v.pixel_scalar()?,
         text_color: Color = Color::BLACK => "color" | "text-color" => typed_value!(v, Color)?,
         tint: Color = Color::WHITE => "tint" => typed_value!(v, Color)?,
-        focusable: bool = false => "focusable" => typed_value!(v, Bool)?; Dirty::A11Y,
-        tab_index: Option<i32> = None => "tab-index" =>
-            if *v == UiValue::Null { None } else { Some(v.pixel_scalar()? as i32) }; Dirty::A11Y,
-        pointer_events: PointerEvents = PointerEvents::Auto => "pointer-events" =>
-            parse_enum!(v, PointerEvents, "auto" => Auto, "box-none" => BoxNone, "none" => None); Dirty::HIT,
         opacity: f32 = 1.0 => "opacity" => v.pixel_scalar()?.clamp(0.0, 1.0),
-        z_index: i32 = 0 => "z-index" => v.pixel_scalar()? as i32; Dirty::HIT,
     }
 }
 
@@ -296,21 +291,17 @@ records! {
     struct NodeLinks { parent: Option<NodeId>, children: SmallVec<[NodeId; 4]>, key: Option<SmolStr> }
     #[derive(Clone, Copy)]
     pub(crate) struct MaterialParameters { pub bytes: [u8; 64], pub len: u8 }
-}
-
-/// Errors produced by tree topology mutations.
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum TreeError {
-    #[error("node does not exist")]
-    MissingNode,
-    #[error("cannot reparent a node beneath itself or its descendant")]
-    CycleDetected,
-    #[error("children must be a permutation of the existing child list")]
-    InvalidChildOrder,
-    #[error("material parameters exceed 64 bytes")]
-    MaterialParametersTooLarge,
-    #[error("text is composing")]
-    TextComposing,
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) struct Affine2([[f32; 2]; 3]);
+    #[derive(Error, PartialEq, Eq)]
+    /// Errors produced by tree mutations.
+    pub enum TreeError {
+        #[error("node does not exist")] MissingNode,
+        #[error("cannot reparent a node beneath itself or its descendant")] CycleDetected,
+        #[error("children must be a permutation of the existing child list")] InvalidChildOrder,
+        #[error("material parameters exceed 64 bytes")] MaterialParametersTooLarge,
+        #[error("text is composing")] TextComposing,
+    }
 }
 
 type NodeMap<T> = SecondaryMap<NodeId, T>;
@@ -335,27 +326,22 @@ macro_rules! records {
 }
 pub(crate) use records;
 
-// Declare node columns, their simple reads, and subtree cleanup together.
+// Declare node columns and subtree cleanup together.
 macro_rules! tree_columns {
     (
         maps { $($map_vis:vis $map:ident: $value:ty
             $(=> $get:ident -> $out:ty $([$($method:ident),+])?)?,)* }
         sets { $($set_vis:vis $set:ident,)* }
         fields { $($field:tt)* }
-        reads { $($vis:vis $read:ident($($arg:ident: $ty:ty)?) -> $ret:ty: |$tree:ident| $expr:expr;)* }
-        writes { $($(#[$doc:meta])* $write_vis:vis $write:ident($($param:ident: $input:ty),*) -> $outcome:ty:
-            |$target:ident| $store:expr;)* }
     ) => {
         #[derive(Debug, Default)]
         pub struct UiTree {
-            $($map_vis $map: NodeMap<$value>,)*
+            $($map_vis $map: $value,)*
             $($set_vis $set: FxHashSet<NodeId>,)*
             $($field)*
         }
         impl UiTree {
             $($(pub fn $get(&self, id: NodeId) -> $out { self.$map.get(id)$($(.$method())+)? })?)*
-            $($vis fn $read(&self $(, $arg: $ty)?) -> $ret { let $tree = self; $expr })*
-            $($(#[$doc])* $write_vis fn $write(&mut self $(, $param: $input)*) -> $outcome { let $target = self; $store })*
             fn clear_columns(&mut self, id: NodeId) {
                 $(self.$map.remove(id);)*
                 $(self.$set.remove(&id);)*
@@ -366,18 +352,20 @@ macro_rules! tree_columns {
 
 tree_columns! {
     maps {
-        pub(crate) kinds: NodeKind => kind -> Option<&NodeKind>,
-        pub(crate) styles: NodeStyle => style -> Option<&NodeStyle>,
-        pub(crate) bounds: Rect => bounds -> Option<Rect> [copied],
-        pub(crate) text_styles: TextStyle => text_style -> Option<&TextStyle>,
-        pub(crate) material_parameters: MaterialParameters,
-        pseudo: PseudoState => pseudo_state -> PseudoState [copied, unwrap_or_default],
-        transforms: Transform2d => transform -> Option<Transform2d> [copied],
-        world_inv_affine: Option<Affine2>,
-        scroll_offsets: [f32; 2] => scroll_offset -> [f32; 2] [copied, unwrap_or_default],
-        viewport_contents: [f32; 2],
+        pub(crate) kinds: NodeMap<NodeKind> => kind -> Option<&NodeKind>,
+        pub(crate) styles: NodeMap<NodeStyle> => style -> Option<&NodeStyle>,
+        pub(crate) bounds: NodeMap<Rect> => bounds -> Option<Rect> [copied],
+        pub(crate) text_styles: NodeMap<TextStyle> => text_style -> Option<&TextStyle>,
+        pub(crate) material_parameters: NodeMap<MaterialParameters>,
+        pseudo: NodeMap<PseudoState> => pseudo_state -> PseudoState [copied, unwrap_or_default],
+        transforms: NodeMap<Transform2d> => transform -> Option<Transform2d> [copied],
+        world_inv_affine: NodeMap<Option<Affine2>>,
+        scroll_offsets: NodeMap<[f32; 2]> => scroll_offset -> [f32; 2] [copied, unwrap_or_default],
+        viewport_contents: NodeMap<[f32; 2]>,
+        pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
+        pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
     }
-    sets { pseudo_dirty, pub(crate) a11y_dirty, }
+    sets { pseudo_dirty, pub(crate) a11y_dirty, pub(crate) finished_editing, }
     fields {
         links: SlotMap<NodeId, NodeLinks>,
         dirty: NodeMap<(Dirty, usize)>,
@@ -389,48 +377,13 @@ tree_columns! {
         pub(crate) focus: FocusState,
         pub(crate) layers: LayerStack,
         pub(crate) input: InputState,
-        pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
-        pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
         pub(crate) motion: MotionState,
         pub(crate) observation: Option<Mutex<Observation>>,
-        pub(crate) finished_editing: FxHashSet<NodeId>,
         affines_dirty: bool,
-    }
-    reads {
-        pub len() -> usize: |tree| tree.links.len();
-        pub is_empty() -> bool: |tree| tree.links.is_empty();
-        pub children(id: NodeId) -> &[NodeId]: |tree| tree.links.get(id).map_or(&[], |l| l.children.as_slice());
-        pub parent(id: NodeId) -> Option<NodeId>: |tree| tree.links.get(id).and_then(|l| l.parent);
-        pub key(id: NodeId) -> Option<&str>: |tree| tree.links.get(id).and_then(|l| l.key.as_deref());
-        pub root_direction() -> Direction: |tree| tree.root_direction;
-        pub root_locale() -> Option<&str>: |tree| tree.root_locale.as_deref();
-        pub dirty_nodes() -> &[NodeId]: |tree| &tree.dirty_queue;
-        pub a11y_dirty() -> &FxHashSet<NodeId>: |tree| &tree.a11y_dirty;
-        pub dirty_flags(id: NodeId) -> DirtyFlags: |tree| tree.dirty.get(id).map_or(Dirty::empty(), |entry| entry.0);
-        pub text_edit(id: NodeId) -> Option<&TextEditState>: |tree| tree.text_edits.get(id);
-        pub is_text_editing(id: NodeId) -> bool: |tree| tree.text_edit(id).is_some_and(TextEditState::is_editing);
-        pub(crate) has_visual_transforms() -> bool: |tree|
-            !tree.transforms.is_empty() || !tree.scroll_offsets.is_empty();
-    }
-    writes {
-        pub clear_a11y_dirty() -> (): |tree| tree.a11y_dirty.clear();
-        pub drain_pseudo_dirty(matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = NodeId>:
-            |tree| tree.pseudo_dirty.extract_if(matches);
-        /// Drains nodes whose value bindings may resume after an edit.
-        pub drain_finished_text_edits() -> impl Iterator<Item = NodeId> + '_: |tree| tree.finished_editing.drain();
-        pub mark_dirty(id: NodeId, flags: DirtyFlags) -> (): |tree|
-            tree.invalidate(id, flags, InvalidationCause::Mutation);
-        pub set_text(id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError>: |tree|
-            tree.set_kind(id, NodeKind::Text(text.into()));
-        pub(crate) invalidate_affines() -> (): |tree| tree.affines_dirty = !tree.transforms.is_empty();
     }
 }
 
-pub(crate) fn set_sparse<T: PartialEq>(
-    column: &mut NodeMap<T>,
-    id: NodeId,
-    value: Option<T>,
-) -> bool {
+fn set_sparse<T: PartialEq>(column: &mut NodeMap<T>, id: NodeId, value: Option<T>) -> bool {
     let Some(value) = value else {
         return column.remove(id).is_some();
     };
@@ -442,7 +395,30 @@ pub(crate) fn set_sparse<T: PartialEq>(
 }
 
 impl UiTree {
-    accessors! { pub fn new() -> Self = Self::default(); }
+    accessors! {
+        pub fn new() -> Self = Self::default();
+        pub fn len(&self) -> usize = self.links.len();
+        pub fn is_empty(&self) -> bool = self.links.is_empty();
+        pub fn children(&self, id: NodeId) -> &[NodeId] = self.links.get(id).map_or(&[], |l| l.children.as_slice());
+        pub fn parent(&self, id: NodeId) -> Option<NodeId> = self.links.get(id).and_then(|l| l.parent);
+        pub fn key(&self, id: NodeId) -> Option<&str> = self.links.get(id)?.key.as_deref();
+        pub fn root_direction(&self) -> Direction = self.root_direction;
+        pub fn root_locale(&self) -> Option<&str> = self.root_locale.as_deref();
+        pub fn dirty_nodes(&self) -> &[NodeId] = &self.dirty_queue;
+        pub fn dirty_flags(&self, id: NodeId) -> DirtyFlags = self.dirty.get(id).map_or(Dirty::empty(), |entry| entry.0);
+        pub fn a11y_dirty(&self) -> &FxHashSet<NodeId> = &self.a11y_dirty;
+        pub fn clear_a11y_dirty(&mut self) -> () = self.a11y_dirty.clear();
+        pub fn text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edits.get(id);
+        pub fn is_text_editing(&self, id: NodeId) -> bool = self.text_edit(id).is_some_and(TextEditState::is_editing);
+        pub fn drain_pseudo_dirty(&mut self, matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = NodeId> =
+            self.pseudo_dirty.extract_if(matches);
+        /// Drains nodes whose value bindings may resume after an edit.
+        pub fn drain_finished_text_edits(&mut self) -> impl Iterator<Item = NodeId> + '_ = self.finished_editing.drain();
+        pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) -> () = self.invalidate(id, flags, InvalidationCause::Mutation);
+        pub fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> = self.set_kind(id, NodeKind::Text(text.into()));
+        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty();
+        pub(crate) fn invalidate_affines(&mut self) -> () = self.affines_dirty = !self.transforms.is_empty();
+    }
     pub fn spawn(&mut self, kind: NodeKind, style: NodeStyle) -> NodeId {
         let id = self.links.insert(NodeLinks::default());
         self.kinds.insert(id, kind);
@@ -456,10 +432,8 @@ impl UiTree {
         id
     }
     pub fn set_key(&mut self, id: NodeId, key: impl Into<SmolStr>) -> Result<(), TreeError> {
-        if update(
-            &mut self.links.get_mut(id).ok_or(TreeError::MissingNode)?.key,
-            Some(key.into()),
-        ) {
+        let link = self.links.get_mut(id).ok_or(TreeError::MissingNode)?;
+        if update(&mut link.key, Some(key.into())) {
             self.a11y_dirty.insert(id);
         }
         Ok(())
@@ -497,9 +471,6 @@ impl UiTree {
         while let Some(curr) = stack.pop() {
             self.remove_input_node(curr);
             self.remove_focus_node(curr);
-            self.finished_editing.remove(&curr);
-            self.text_edits.remove(curr);
-            self.semantics.remove(curr);
             self.motion.remove(curr);
             self.layout.remove(curr);
             self.clear_columns(curr);
@@ -549,8 +520,8 @@ impl UiTree {
         if self.text_edit(id).is_some_and(TextEditState::composing) {
             return Err(TreeError::TextComposing);
         }
-        self.edit_kind(id, |current| Some(update(current, kind)))?;
-        Ok(())
+        self.edit_kind(id, |current| Some(update(current, kind)))
+            .map(|_| ())
     }
     fn edit_kind(
         &mut self,
@@ -562,13 +533,12 @@ impl UiTree {
         let changed = edit(kind);
         if changed == Some(true) {
             let is_text = kind.text_content().is_some();
-            if let Some(state) = self.text_edits.get_mut(id) {
-                if let NodeKind::Text(text) = kind {
+            if let NodeKind::Text(text) = kind {
+                if let Some(state) = self.text_edits.get_mut(id) {
                     state.sync(text.clone());
-                } else {
-                    self.text_edits.remove(id);
-                    self.finished_editing.insert(id);
                 }
+            } else if self.text_edits.remove(id).is_some() {
+                self.finished_editing.insert(id);
             }
             let mut flags = PAINT_A11Y;
             flags.set(Dirty::LAYOUT, was_text || is_text);
@@ -703,10 +673,8 @@ impl UiTree {
         Ok(())
     }
     pub fn set_bounds(&mut self, id: NodeId, rect: Rect) {
-        if self
-            .bounds
-            .get_mut(id)
-            .is_some_and(|slot| update(slot, rect))
+        if let Some(slot) = self.bounds.get_mut(id)
+            && update(slot, rect)
         {
             self.a11y_dirty.insert(id);
             if self.transforms.contains_key(id) {
@@ -789,9 +757,6 @@ impl Transform2d {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Affine2([[f32; 2]; 3]);
-
 impl Affine2 {
     pub const IDENTITY: Self = Self([[1.0, 0.0], [0.0, 1.0], [0.0; 2]]);
 
@@ -801,12 +766,16 @@ impl Affine2 {
             let [[a, b], [c, d], [e, f]] = self.0;
             [a * x + c * y + e, b * x + d * y + f]
         };
-    }
-    pub fn compose(self, rhs: Self) -> Self {
-        let [[a, b], [c, d], _] = self.0;
-        let [x, y, t] = rhs.0;
-        let vector = |[x, y]: [f32; 2]| [a * x + c * y, b * x + d * y];
-        Self([vector(x), vector(y), self.point(t)])
+        pub fn matrix(self) -> [[f32; 4]; 4] = {
+            let [[a, b], [c, d], [e, f]] = self.0;
+            [[a, b, 0.0, 0.0], [c, d, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [e, f, 0.0, 1.0]]
+        };
+        pub fn compose(self, rhs: Self) -> Self = {
+            let [[a, b], [c, d], _] = self.0;
+            let [x, y, t] = rhs.0;
+            let vector = |[x, y]: [f32; 2]| [a * x + c * y, b * x + d * y];
+            Self([vector(x), vector(y), self.point(t)])
+        };
     }
     pub(crate) fn inverse(self, min_det: f32) -> Option<Self> {
         let [[a, b], [c, d], t] = self.0;
@@ -827,28 +796,9 @@ impl Affine2 {
         let (top, height) = axis(y, b * r.width, d * r.height);
         Rect::new(left, top, width, height)
     }
-    pub fn matrix(self) -> [[f32; 4]; 4] {
-        let [[a, b], [c, d], [e, f]] = self.0;
-        [
-            [a, b, 0.0, 0.0],
-            [c, d, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [e, f, 0.0, 1.0],
-        ]
-    }
 }
 
 impl UiTree {
-    pub fn set_transform(
-        &mut self,
-        id: NodeId,
-        mut transform: Transform2d,
-    ) -> Result<bool, TreeError> {
-        self.kind(id).ok_or(TreeError::MissingNode)?;
-        let old = self.transform(id).unwrap_or_default();
-        self.motion.retarget_transform(id, old, &mut transform);
-        Ok(self.write_transform(id, transform))
-    }
     pub(crate) fn write_transform(&mut self, id: NodeId, transform: Transform2d) -> bool {
         let axes = [transform.translate, transform.scale, transform.origin];
         if !transform.rotation.is_finite() || !axes.into_iter().flatten().all(f32::is_finite) {
@@ -872,6 +822,12 @@ impl UiTree {
         }
     }
     accessors! {
+        pub fn set_transform(&mut self, id: NodeId, mut transform: Transform2d) -> Result<bool, TreeError> = {
+            self.kind(id).ok_or(TreeError::MissingNode)?;
+            let old = self.transform(id).unwrap_or_default();
+            self.motion.retarget_transform(id, old, &mut transform);
+            Ok(self.write_transform(id, transform))
+        };
         fn local_inverse(&self, id: NodeId) -> Option<Affine2> = self.transform(id)
             .map_or(Some(Affine2::IDENTITY), |t| t.affine(self.bounds[id]).inverse(1e-6));
         fn cached_inverse(&self, id: NodeId) -> Option<Option<Affine2>> =
@@ -884,6 +840,21 @@ impl UiTree {
         pub(crate) fn center(&self, id: NodeId) -> [f32; 2] = {
             let r = self.visual_bounds(id).unwrap_or_default();
             [r.x + r.width * 0.5, r.y + r.height * 0.5]
+        };
+        pub fn viewport_content_rect(&self, id: NodeId) -> Rect = {
+            let bounds = self.bounds[id];
+            let Some(&[w, h]) = self.viewport_contents.get(id) else { return bounds; };
+            let scale = (bounds.width / w).min(bounds.height / h);
+            let [width, height] = [w * scale, h * scale];
+            let x = bounds.x + (bounds.width - width) * 0.5;
+            let y = bounds.y + (bounds.height - height) * 0.5;
+            Rect::new(x, y, width, height)
+        };
+        /// Uses this aspect ratio to fit both the viewport image and its interactive region.
+        pub fn set_viewport_content_size(&mut self, id: NodeId, size: Option<[f32; 2]>) -> () = {
+            if !matches!(self.kind(id), Some(NodeKind::Viewport { .. })) { return; }
+            let size = size.filter(|v| v.iter().all(|v| v.is_finite() && *v > 0.0));
+            if set_sparse(&mut self.viewport_contents, id, size) { self.mark_dirty(id, PAINT_HIT); }
         };
     }
     pub(crate) fn node_inverse(&self, id: NodeId) -> Option<Affine2> {
@@ -908,10 +879,8 @@ impl UiTree {
             let sum = previous[i] + delta[i];
             if sum.is_finite() { sum } else { previous[i] }
         });
-        let limit =
-            self.layout
-                .scroll_limit(id, bounds)
-                .unwrap_or(if reveal { sum } else { previous });
+        let fallback = if reveal { sum } else { previous };
+        let limit = self.layout.scroll_limit(id, bounds).unwrap_or(fallback);
         let offset = std::array::from_fn(|i| sum[i].clamp(limit[i].min(0.0), limit[i].max(0.0)));
         let stored = (offset != [0.0; 2]).then_some(offset);
         let changed = set_sparse(&mut self.scroll_offsets, id, stored);
@@ -924,27 +893,5 @@ impl UiTree {
             self.invalidate(id, PAINT_HIT, InvalidationCause::Transform);
         }
         changed
-    }
-
-    /// Uses this aspect ratio to fit both the viewport image and its interactive region.
-    pub fn set_viewport_content_size(&mut self, id: NodeId, size: Option<[f32; 2]>) {
-        if !matches!(self.kind(id), Some(NodeKind::Viewport { .. })) {
-            return;
-        }
-        let size = size.filter(|v| v.iter().all(|v| v.is_finite() && *v > 0.0));
-        if set_sparse(&mut self.viewport_contents, id, size) {
-            self.mark_dirty(id, PAINT_HIT);
-        }
-    }
-    pub fn viewport_content_rect(&self, id: NodeId) -> Rect {
-        let bounds = self.bounds[id];
-        let Some(&[w, h]) = self.viewport_contents.get(id) else {
-            return bounds;
-        };
-        let scale = (bounds.width / w).min(bounds.height / h);
-        let [width, height] = [w * scale, h * scale];
-        let x = bounds.x + (bounds.width - width) * 0.5;
-        let y = bounds.y + (bounds.height - height) * 0.5;
-        Rect::new(x, y, width, height)
     }
 }

@@ -1,5 +1,6 @@
 //! Run with `cargo run --release -p fret-host --example editor`.
-//! Use `--headless` for offscreen interaction and frame timing or `--smoke` for native docking.
+//! Enable `--features vello` to show the curve overlay. Use `--headless` for offscreen interaction
+//! and frame timing, `--smoke` for automatic docking, or `--smoke-drag` to verify docking with a mouse.
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "editor/mod.rs"]

@@ -43,8 +43,8 @@ pub(crate) trait SpanCheck {
     fn ensure(self, condition: bool, message: &'static str) -> Parsed<()>;
 }
 impl SpanCheck for SourceSpan {
-    fn ensure(self, condition: bool, message: &'static str) -> Parsed<()> {
-        need(condition.then_some(()), self, message)
+    accessors! {
+        fn ensure(self, condition: bool, message: &'static str) -> Parsed<()> = need(condition.then_some(()), self, message);
     }
 }
 impl BlueprintEntry {
@@ -100,6 +100,7 @@ impl BlueprintNode {
         pub(crate) fn args(&self) -> impl Iterator<Item = &BlueprintEntry> =
             self.entries.iter().filter(|entry| entry.name.is_none());
         pub(crate) fn text(&self, name: &str) -> Option<&str> = self.prop(name)?.as_str();
+        pub(crate) fn key(&self) -> Option<&str> = self.text("id").or_else(|| self.text("key").filter(|_| self.tag != "for"));
         fn use_parameter(&self, name: &str) -> Option<&BlueprintEntry> =
             self.prop(name).filter(|entry| use_argument(entry).is_some());
         fn named_arg(&self) -> Option<(&str, SourceSpan)> =
@@ -163,34 +164,20 @@ accessors! {
     pub(crate) fn fail<T>(span: SourceSpan, message: impl Into<String>) -> Parsed<T> = Err(invalid(span, message));
     pub(crate) fn need<T>(value: Option<T>, span: SourceSpan, message: &'static str) -> Parsed<T> =
         value.ok_or_else(|| invalid(span, message));
+    pub(crate) fn source_span(file_id: u32, start: usize, len: usize) -> SourceSpan = SourceSpan { file_id, start, len };
     pub fn parse_blueprint(source: &str) -> Parsed<UiBlueprint> = parse_blueprint_with_file_id(source, 0);
     fn parse_nodes<'a>(nodes: impl IntoIterator<Item = &'a KdlNode>, file: u32, scope: Scope) -> Parsed<Vec<BlueprintNode>> =
         nodes.into_iter().map(|node| parse_node(node, file, scope)).collect();
-}
-pub fn parse_blueprint_with_file_id(source: &str, file_id: u32) -> Parsed<UiBlueprint> {
-    let doc = KdlDocument::parse_v2(source).map_err(|error| {
-        let Some(note) = error.diagnostics.first() else {
-            return invalid(
-                SourceSpan {
-                    file_id,
-                    start: 0,
-                    len: source.len(),
-                },
-                error.to_string(),
-            );
-        };
-        let message = note.message.as_deref().or(note.label.as_deref());
-        let span = SourceSpan {
-            file_id,
-            start: note.span.offset(),
-            len: note.span.len(),
-        };
-        invalid(span, message.unwrap_or("invalid KDL v2 syntax"))
-    })?;
-    Ok(UiBlueprint {
-        declarations: parse_nodes(doc.nodes(), file_id, File)?,
-        ..Default::default()
-    })
+    pub fn parse_blueprint_with_file_id(source: &str, file_id: u32) -> Parsed<UiBlueprint> = {
+        let doc = KdlDocument::parse_v2(source).map_err(|error| match error.diagnostics.first() {
+            Some(note) => {
+                let message = note.message.as_deref().or(note.label.as_deref()).unwrap_or("invalid KDL v2 syntax");
+                invalid(source_span(file_id, note.span.offset(), note.span.len()), message)
+            }
+            None => invalid(source_span(file_id, 0, source.len()), error.to_string()),
+        })?;
+        Ok(UiBlueprint { declarations: parse_nodes(doc.nodes(), file_id, File)?, ..UiBlueprint::default() })
+    };
 }
 macro_rules! grammar_options {
     ($($name:ident { $($option:ident),+ }),+ $(,)?) => {
@@ -224,11 +211,7 @@ fn syntax(scope: Scope, tag: &str) -> Option<(&'static [Input], Option<Scope>)> 
 fn parse_node(raw: &KdlNode, file: u32, scope: Scope) -> Parsed<BlueprintNode> {
     let tag = raw.name().value();
     let location = raw.span();
-    let span = SourceSpan {
-        file_id: file,
-        start: location.offset(),
-        len: location.len(),
-    };
+    let span = source_span(file, location.offset(), location.len());
     let (signature, block) =
         syntax(scope, tag).ok_or_else(|| invalid(span, format!("unknown declaration `{tag}`")))?;
     let is_loop = scope == Template && tag == "for";
@@ -238,11 +221,7 @@ fn parse_node(raw: &KdlNode, file: u32, scope: Scope) -> Parsed<BlueprintNode> {
     let mut entries = Vec::with_capacity(raw.len());
     for entry in raw.entries() {
         let location = entry.span();
-        let span = SourceSpan {
-            file_id: file,
-            start: location.offset(),
-            len: location.len(),
-        };
+        let span = source_span(file, location.offset(), location.len());
         let name = entry.name().map(KdlIdentifier::value);
         let role = match name {
             None => signature.get(position).copied().unwrap_or(Value),
@@ -262,13 +241,10 @@ fn parse_node(raw: &KdlNode, file: u32, scope: Scope) -> Parsed<BlueprintNode> {
             )?;
         }
         position += usize::from(name.is_none());
-        let coerce_value = || !text_property(field) || signature == [Value] && name.is_none();
-        let coerce = match scope {
-            Template => tag != "use" && name.is_some_and(typed_property),
-            Style => edge_group(field).map_or_else(coerce_value, |(group, sides)| {
-                edge_matches(field, group, sides)
-            }),
-            _ => coerce_value(),
+        let coerce = match (scope, edge_group(field)) {
+            (Template, _) => tag != "use" && name.is_some_and(typed_property),
+            (Style, Some((group, sides))) => edge_matches(field, group, sides),
+            _ => !text_property(field) || signature == [Value] && name.is_none(),
         };
         let value = parse_value(entry, field, role, coerce, span)?;
         if (tag, name) == ("extern", Some("read-only")) {
@@ -294,8 +270,10 @@ fn parse_node(raw: &KdlNode, file: u32, scope: Scope) -> Parsed<BlueprintNode> {
         };
         return fail(span, message);
     }
-    let has_block = block.is_none() || raw.children().is_some();
-    span.ensure(has_block, "requires a child block")?;
+    span.ensure(
+        block.is_none() || raw.children().is_some(),
+        "requires a child block",
+    )?;
     let child_scope = block.unwrap_or(if scope == Template { Template } else { Style });
     let node = BlueprintNode {
         tag: tag.into(),
@@ -322,67 +300,53 @@ accessors! {
     fn parse_asset(text: &str, span: SourceSpan) -> Parsed<PropExpr> =
         AssetUri::new(text).map(Asset).map_err(|error| invalid(span, error.to_string()));
     fn token_name(text: &str) -> bool = text.split("::").flat_map(|part| part.split('.')).all(namespace_segment);
-}
-fn parse_value(
-    entry: &KdlEntry,
-    field: &str,
-    role: Input,
-    typed: bool,
-    span: SourceSpan,
-) -> Parsed<PropExpr> {
-    let raw = entry.value();
-    let string = raw.as_string();
-    let is_quoted = string.is_some_and(|text| quoted(entry, text));
-    let unit = match entry.ty().map_or("", KdlIdentifier::value) {
-        "t" => {
-            let key = string.filter(|key| matches!(role, Code | Value) && !key.trim().is_empty());
-            return need(key, span, "expected a translation key").map(|key| Localize(key.into()));
+    fn parse_value(entry: &KdlEntry, field: &str, role: Input, typed: bool, span: SourceSpan) -> Parsed<PropExpr> = {
+        let raw = entry.value();
+        let string = raw.as_string();
+        let is_quoted = string.is_some_and(|text| quoted(entry, text));
+        let unit = match entry.ty().map_or("", KdlIdentifier::value) {
+            "t" => {
+                let key = string.filter(|key| matches!(role, Code | Value) && !key.trim().is_empty());
+                return need(key, span, "expected a translation key").map(|key| Localize(key.into()));
+            }
+            "color" => {
+                let color = string
+                    .filter(|_| is_quoted && role == Value)
+                    .and_then(hex_color);
+                return need(color.map(V::Color), span, "expected a quoted hex color").map(Literal);
+            }
+            "pct" => "%",
+            unit => unit,
+        };
+        let number = || raw.as_float().or_else(|| raw.as_integer().map(|int| int as f64));
+        if let Some(value) = unit_value(unit, number) {
+            return need(value.filter(|_| role == Value), span, "invalid unit number").map(Literal);
         }
-        "color" => {
-            let color = string
-                .filter(|_| is_quoted && role == Value)
-                .and_then(hex_color);
-            return need(color.map(V::Color), span, "expected a quoted hex color").map(Literal);
-        }
-        "pct" => "%",
-        unit => unit,
+        Ok(Literal(match (role, raw) {
+            (Name, KdlValue::String(name)) if field == "as" && !namespace_segment(name) => {
+                return fail(span, "invalid import alias");
+            }
+            (Name, KdlValue::String(name)) if !name.trim().is_empty() => V::Str(name.as_str().into()),
+            (Name, _) => return fail(span, "expected a name"),
+            (Code, _) => return need(string, span, "expected an expression").map(|text| Expression(text.into())),
+            (Uri, _) => return parse_asset(need(string, span, "expected an asset URI")?, span),
+            (Value, KdlValue::Integer(int)) => V::I64(i64::try_from(*int).map_err(|_| invalid(span, "integer outside i64 range"))?),
+            (Value, KdlValue::Float(value)) => V::F64(*value),
+            (Value, KdlValue::Bool(value)) => V::Bool(*value),
+            (Value, KdlValue::Null) => V::Null,
+            (Value, KdlValue::String(text)) if !is_quoted && text.starts_with('$') => {
+                span.ensure(token_name(&text[1..]), "invalid token reference")?;
+                return Ok(Token(text.into()));
+            }
+            (Value, KdlValue::String(text)) if text.contains('{') => return Ok(Binding(text.into())),
+            (Value, KdlValue::String(text)) if is_asset(field) => return parse_asset(text, span),
+            (Value, KdlValue::String(text)) => match typed.then(|| literal_string(text)).flatten() {
+                Some(Some(value)) if is_quoted => value,
+                Some(_) => return fail(span, "expected a quoted hex color or unit"),
+                None => V::Str(text.as_str().into()),
+            },
+        }))
     };
-    let number = || {
-        raw.as_float()
-            .or_else(|| raw.as_integer().map(|int| int as f64))
-    };
-    if let Some(value) = unit_value(unit, number) {
-        return need(value.filter(|_| role == Value), span, "invalid unit number").map(Literal);
-    }
-    Ok(Literal(match (role, raw) {
-        (Name, KdlValue::String(name)) if field == "as" && !namespace_segment(name) => {
-            return fail(span, "invalid import alias");
-        }
-        (Name, KdlValue::String(name)) if !name.trim().is_empty() => V::Str(name.as_str().into()),
-        (Name, _) => return fail(span, "expected a name"),
-        (Code, _) => {
-            return need(string, span, "expected an expression")
-                .map(|text| Expression(text.into()));
-        }
-        (Uri, _) => return parse_asset(need(string, span, "expected an asset URI")?, span),
-        (Value, KdlValue::Integer(int)) => {
-            V::I64(i64::try_from(*int).map_err(|_| invalid(span, "integer outside i64 range"))?)
-        }
-        (Value, KdlValue::Float(value)) => V::F64(*value),
-        (Value, KdlValue::Bool(value)) => V::Bool(*value),
-        (Value, KdlValue::Null) => V::Null,
-        (Value, KdlValue::String(text)) if !is_quoted && text.starts_with('$') => {
-            span.ensure(token_name(&text[1..]), "invalid token reference")?;
-            return Ok(Token(text.into()));
-        }
-        (Value, KdlValue::String(text)) if text.contains('{') => return Ok(Binding(text.into())),
-        (Value, KdlValue::String(text)) if is_asset(field) => return parse_asset(text, span),
-        (Value, KdlValue::String(text)) => match typed.then(|| literal_string(text)).flatten() {
-            Some(Some(value)) if is_quoted => value,
-            Some(_) => return fail(span, "expected a quoted hex color or unit"),
-            None => V::Str(text.as_str().into()),
-        },
-    }))
 }
 const TEXT_FIELDS: &str =
     "value text label font-family locale haptic class id item key commit fallback";
@@ -414,71 +378,64 @@ accessors! {
         edge_group(name).filter(|(group, sides)| edge_matches(name, group, *sides));
     pub(crate) fn namespace_segment(text: &str) -> bool =
         !text.is_empty() && text.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'));
-}
-// The outer option marks a recognized unit, even if the number is invalid.
-fn unit_value(unit: &str, value: impl FnOnce() -> Option<f64>) -> Option<Option<UiValue>> {
-    if matches!(unit, "ms" | "s") {
-        let scale = if unit == "s" { 1000.0 } else { 1.0 };
-        let ms = value().map(|v| v * scale).filter(|v| v.is_finite());
-        return Some(ms.map(V::F64));
-    }
-    let length = match unit {
-        "px" => Length::Px,
-        "%" => Length::Percent,
-        "vw" => Length::Vw,
-        "vh" => Length::Vh,
-        "vmin" => Length::Vmin,
-        "vmax" => Length::Vmax,
-        "rem" => Length::Rem,
-        _ => return None,
-    };
-    let scale = if unit == "%" { 100.0 } else { 1.0 };
-    let value = value()
-        .map(|v| (v / scale) as f32)
-        .filter(|v| v.is_finite());
-    Some(value.map(|v| V::Length(length(v))))
-}
-pub(crate) fn literal_string(text: &str) -> Option<Option<UiValue>> {
-    if text.starts_with('#') {
-        return Some(hex_color(text).map(V::Color));
-    }
-    if let Some(safe) = text.strip_prefix("safe-") {
-        let split = safe.find(['+', '-']).unwrap_or(safe.len());
-        let (side, offset) = safe.split_at(split);
-        let edge = match side {
-            "top" => SafeEdge::Top,
-            "right" => SafeEdge::Right,
-            "bottom" => SafeEdge::Bottom,
-            "left" => SafeEdge::Left,
-            "start" => SafeEdge::InlineStart,
-            "end" => SafeEdge::InlineEnd,
+    // The outer option marks a recognized unit, even if the number is invalid.
+    fn unit_value(unit: &str, value: impl FnOnce() -> Option<f64>) -> Option<Option<UiValue>> = {
+        if matches!(unit, "ms" | "s") {
+            let scale = if unit == "s" { 1000.0 } else { 1.0 };
+            let ms = value().map(|v| v * scale).filter(|v| v.is_finite());
+            return Some(ms.map(V::F64));
+        }
+        let length = match unit {
+            "px" => Length::Px,
+            "%" => Length::Percent,
+            "vw" => Length::Vw,
+            "vh" => Length::Vh,
+            "vmin" => Length::Vmin,
+            "vmax" => Length::Vmax,
+            "rem" => Length::Rem,
             _ => return None,
         };
-        let offset = if offset.is_empty() {
-            Some(0.0)
-        } else {
-            offset.parse::<f32>().ok()
-        };
-        let offset = offset.filter(|n| n.is_finite());
-        return Some(offset.map(|n| V::Length(Length::SafeInset(edge, n))));
-    }
-    let split = text.find(|ch: char| !matches!(ch, '0'..='9' | '+' | '-' | '.' | 'e' | 'E'))?;
-    let (number, unit) = text.split_at(split);
-    if !number.bytes().any(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    unit_value(unit, || number.parse().ok())
-}
-fn hex_color(text: &str) -> Option<Color> {
-    let hex = text.strip_prefix('#')?;
-    (!hex.starts_with('+')).then_some(())?;
-    let rgba = u32::from_str_radix(hex, 16).ok()?;
-    let [r, g, b, a] = match hex.len() {
-        6 => (rgba << 8 | 0xff).to_be_bytes(),
-        8 => rgba.to_be_bytes(),
-        _ => return None,
+        let scale = if unit == "%" { 100.0 } else { 1.0 };
+        let value = value().map(|v| (v / scale) as f32).filter(|v| v.is_finite());
+        Some(value.map(|v| V::Length(length(v))))
     };
-    Some(Color::from_srgb8(r, g, b, a))
+    pub(crate) fn literal_string(text: &str) -> Option<Option<UiValue>> = {
+        if text.starts_with('#') {
+            return Some(hex_color(text).map(V::Color));
+        }
+        if let Some(safe) = text.strip_prefix("safe-") {
+            let split = safe.find(['+', '-']).unwrap_or(safe.len());
+            let (side, offset) = safe.split_at(split);
+            let edge = match side {
+                "top" => SafeEdge::Top,
+                "right" => SafeEdge::Right,
+                "bottom" => SafeEdge::Bottom,
+                "left" => SafeEdge::Left,
+                "start" => SafeEdge::InlineStart,
+                "end" => SafeEdge::InlineEnd,
+                _ => return None,
+            };
+            let offset = if offset.is_empty() { Ok(0.0) } else { offset.parse::<f32>() };
+            return Some(offset.ok().filter(|n| n.is_finite()).map(|n| V::Length(Length::SafeInset(edge, n))));
+        }
+        let split = text.find(|ch: char| !matches!(ch, '0'..='9' | '+' | '-' | '.' | 'e' | 'E'))?;
+        let (number, unit) = text.split_at(split);
+        if !number.bytes().any(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        unit_value(unit, || number.parse().ok())
+    };
+    fn hex_color(text: &str) -> Option<Color> = {
+        let hex = text.strip_prefix('#')?;
+        (!hex.starts_with('+')).then_some(())?;
+        let rgba = u32::from_str_radix(hex, 16).ok()?;
+        let [r, g, b, a] = match hex.len() {
+            6 => (rgba << 8 | 0xff).to_be_bytes(),
+            8 => rgba.to_be_bytes(),
+            _ => return None,
+        };
+        Some(Color::from_srgb8(r, g, b, a))
+    };
 }
 
 struct Manifest<'a> {
@@ -510,7 +467,7 @@ impl UiBlueprint {
                 "import" => scan.asset(node.import_uri()?, node.span),
                 "state" | "computed" => scan.local_paths.extend(
                     node.named_arg()
-                        .map(|(name, span)| self.canonical_name(span.file_id, name).into()),
+                        .map(|(name, _)| self.canonical_name(node.span.file_id, name).into()),
                 ),
                 _ => {}
             }
@@ -567,7 +524,7 @@ impl<'a> Manifest<'a> {
         };
         let out = &mut self.out;
         let tag = node.tag.as_str();
-        let canonical = || self.source.canonical_name(span.file_id, name);
+        let canonical = || self.source.canonical_name(node.span.file_id, name);
         match tag {
             "state" | "computed" => record(&mut out.write_paths, canonical(), span),
             "extern" => record(&mut out.read_paths, name, span),
@@ -646,10 +603,12 @@ impl<'a> Manifest<'a> {
         let caller_name = SmolStr::from(self.source.qualified(caller)?);
         walk_nodes(&caller.children, locals, &mut |node, locals| {
             if node.tag == "use" {
-                let arg = node.require_arg(0)?;
-                let name = arg.require_text("expected a name")?;
-                let callee = SmolStr::from(self.source.canonical_name(node.span.file_id, name));
-                record(&mut self.out.templates, callee.clone(), arg.span);
+                let callee = SmolStr::from(self.source.qualified(node)?);
+                record(
+                    &mut self.out.templates,
+                    callee.clone(),
+                    node.require_arg(0)?.span,
+                );
                 self.calls.entry(callee).or_default().push(Call {
                     caller: caller_name.clone(),
                     node,

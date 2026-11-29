@@ -1,0 +1,99 @@
+tokens {
+    panel "#7ca5c2"
+    preview "#7692b5"
+    foreground "#eef7ff"
+    muted "#adc1d4"
+    accent "#75f4d4"
+    control "#233e53"
+    focus "#245b56"
+}
+
+theme "amber" {
+    panel "#d2a476"
+    preview "#bea07d"
+    accent "#ffd297"
+    control "#49332c"
+    focus "#71452e"
+}
+
+style "text" {
+    font-family "sans-serif, 'Noto Sans Hebrew'"
+    text-direction "inherit"
+    wrap #false
+    color $foreground
+}
+
+style ".card" {
+    position "absolute"
+    inset-left 24
+    inset-top 24
+    width 356
+    padding 16
+    gap 10
+    flex-direction "column"
+    tint $panel
+}
+
+style ".preview" {
+    position "absolute"
+    inset-right 24
+    inset-bottom 24
+    width 344
+    height 248
+    padding 12
+    gap 4
+    flex-direction "column"
+    tint $preview
+}
+
+style ".control" {
+    width 0
+    height 36
+    flex-grow 1
+    padding-top 7
+    radius 6
+    border-width 2
+    border-color $control
+    bg $control
+    color $foreground
+    font-family "sans-serif, 'Noto Sans Hebrew'"
+    font-size 14
+    text-align "center"
+    text-direction "inherit"
+    wrap #false
+    cue-focus "sandbox/focus"
+    cue-click "sandbox/activate" haptic=light
+}
+
+style ".control:focus-visible" {
+    bg $focus
+    border-color $accent
+}
+
+template "SandboxHud" {
+    box width="100vw" height="100vh" pointer-events="box-none" {
+        nine_slice id="card" class="card" texture="{hud.atlas}" uv="{hud.card_uv}" nine-slice="{hud.insets}" {
+            text id="title" value=(t)"hud.title" height=32 font-size=24
+            box height=76 gap=12 align-items="center" {
+                box width=96 height=76 pointer-events="none" {
+                    custom id="cooldown" material="hud_glow.wgsl" position="absolute" inset-left=8 inset-top=0 width=80 height=76
+                    custom id="particles" material="hud_particles.wgsl" position="absolute" inset-left=0 inset-top=0 width=96 height=76
+                }
+                text id="status" value="{t('hud.status', cooling=hud.cooling)}" width=200 height=24 font-size=17
+            }
+            box height=36 gap=8 {
+                button id="pulse" class="control" label=(t)"hud.pulse" on-click="sandbox.pulse"
+                button id="theme" class="control" label=(t)"hud.theme" on-click="sandbox.theme"
+            }
+            box height=36 gap=8 {
+                button id="locale" class="control" label=(t)"hud.locale" on-click="sandbox.locale"
+                button id="cover" class="control" label=(t)"hud.cover" on-click="sandbox.cover"
+            }
+            text value=(t)"hud.input" height=20 font-size=13 color=$muted
+        }
+        nine_slice id="preview" class="preview" texture="{hud.atlas}" uv="{hud.preview_uv}" nine-slice="{hud.insets}" {
+            text value=(t)"hud.preview" width=320 height=20 font-size=14 color=$muted
+            viewport id="preview-image" texture="{hud.viewport}" width=320 height=200
+        }
+    }
+}

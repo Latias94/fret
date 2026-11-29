@@ -206,6 +206,65 @@ fn character(key: &str) -> KeyStroke {
 }
 
 #[test]
+fn focused_editor_accepts_native_text_after_unhandled_key_down() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let editor = tree.spawn(
+        NodeKind::Text("edit".into()),
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.append_child(root, editor).unwrap();
+    let plain = || key(KeyCode::Character("7".into()), Modifiers::default());
+    let option = || {
+        key(
+            KeyCode::Character("7".into()),
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        )
+    };
+    let route = |tree: &mut UiTree, event| {
+        let response = tree.dispatch_input(root, event);
+        (response.consumed, response.accepts_text)
+    };
+
+    assert_eq!(route(&mut tree, plain()), (false, false));
+    tree.set_text_input(editor, true);
+    tree.set_focus(Some(editor));
+    assert_eq!(route(&mut tree, plain()), (true, true));
+    assert_eq!(route(&mut tree, option()), (false, true));
+
+    tree.open_layer(Layer {
+        root: editor,
+        kind: LayerKind::Modal,
+        light_dismiss: false,
+        block_shortcuts: true,
+        hide_on_close: false,
+    })
+    .unwrap();
+    assert_eq!(route(&mut tree, option()), (true, true));
+    assert_eq!(
+        route(&mut tree, key(KeyCode::Backspace, Modifiers::default())),
+        (true, false)
+    );
+    tree.dispatch_input(
+        root,
+        InputEvent::ImePreedit {
+            text: "汉".into(),
+            selection_utf16: None,
+        },
+    );
+    assert_eq!(route(&mut tree, plain()), (true, false));
+    tree.dispatch_input(root, InputEvent::TextCommit("汉".into()));
+    tree.set_event_actions(editor, &[("key-down".into(), ActionId(1))]);
+    assert_eq!(route(&mut tree, plain()), (true, false));
+}
+
+#[test]
 fn keymap_uses_scope_priority_chords_and_ime_gate() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -251,13 +310,14 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
     }));
     fn chord(tree: &mut UiTree, root: NodeId) {
         for ch in ["k", "c"] {
-            tree.dispatch_input(
+            let response = tree.dispatch_input(
                 root,
                 InputEvent::KeyDown {
                     stroke: character(ch),
                     repeat: false,
                 },
             );
+            assert!(response.consumed && !response.accepts_text);
         }
     }
     assert!(

@@ -1123,6 +1123,7 @@ name = "fret-host"
 version = "0.2.0"
 dependencies = [
  "accesskit",
+ "accesskit_consumer",
  "accesskit_winit",
  "arboard",
  "fret-core",
@@ -1132,6 +1133,8 @@ dependencies = [
  "fret-widgets",
  "gilrs",
  "notify",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "png",
  "pollster",
  "serde",
@@ -1142,6 +1145,7 @@ dependencies = [
  "uuid",
  "wgpu",
  "winit",
+ "winsafe",
 ]
 
 [[package]]
@@ -1163,6 +1167,7 @@ dependencies = [
  "fret-core",
  "fret-data",
  "fret-render",
+ "gilrs",
  "glam",
  "png",
  "pollster",
@@ -1171,6 +1176,9 @@ dependencies = [
  "thiserror 2.0.21",
  "ttf-noto-sans",
  "vello_gpu",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wgpu",
  "winit",
 ]
@@ -4461,6 +4469,12 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "winsafe"
+version = "0.0.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ef0ffc427f045c0cc9ebffd6f4f91153dcd2a1547b5c3c29ee3f541e16e95c6"
 
 [[package]]
 name = "writeable"

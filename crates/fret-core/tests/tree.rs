@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use fret_core::layout::{Display, EdgeInsets, Length, fr, length};
+use fret_core::layout::{Display, EdgeInsets, Length, Overflow, fr, length};
+use fret_core::semantics::SemanticsRole;
 use fret_core::{
     ActionId, ChangeSource, DirtyFlags, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton,
     PointerEvents, PointerId, PseudoState, UiAction, UiTree, UiValue,
@@ -286,6 +287,42 @@ fn unrendered_nodes_do_not_hit_and_only_clipping_stops_their_children() {
     assert_eq!(tree.hit_test(root, 0.0, 5.0), Some(child));
     assert!(tree.apply_property(root, "overflow", &UiValue::Str("scroll".into())));
     assert_eq!(tree.hit_test(root, 0.0, 5.0), None);
+}
+
+#[test]
+fn clipping_style_changes_remain_dirty_until_a11y_acknowledges() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.spawn(NodeKind::Box, NodeStyle::default());
+    for (name, value, role) in [
+        (
+            "overflow",
+            UiValue::Str("scroll".into()),
+            SemanticsRole::ScrollView,
+        ),
+        ("clip-children", UiValue::Bool(true), SemanticsRole::Box),
+    ] {
+        tree.clear_dirty();
+        tree.clear_a11y_dirty();
+        assert!(tree.apply_property(node, name, &value));
+        assert!(tree.style(node).unwrap().clips_children());
+        assert_eq!(tree.semantic_node(node).unwrap().role, role);
+        assert!(tree.dirty_flags(node).contains(DirtyFlags::A11Y));
+        tree.clear_dirty();
+        assert_eq!(tree.a11y_dirty().len(), 1);
+        assert!(tree.a11y_dirty().contains(&node));
+        tree.clear_a11y_dirty();
+        assert!(!tree.apply_property(node, name, &value));
+        assert!(tree.a11y_dirty().is_empty());
+
+        tree.set_style(node, NodeStyle::default()).unwrap();
+        assert_eq!(tree.style(node).unwrap().overflow, Overflow::Visible);
+        assert!(!tree.style(node).unwrap().clips_children());
+        assert_eq!(tree.semantic_node(node).unwrap().role, SemanticsRole::Box);
+        assert!(tree.dirty_flags(node).contains(DirtyFlags::A11Y));
+        assert_eq!(tree.a11y_dirty().len(), 1);
+        assert!(tree.a11y_dirty().contains(&node));
+    }
 }
 
 #[test]

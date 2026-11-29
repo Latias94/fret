@@ -1,12 +1,19 @@
 use std::cell::Cell;
 
-use fret_core::{ActionId, ChangeSource, NodeKind, NodeStyle, PseudoState, UiAction, UiTree};
+use fret_core::{
+    ActionId, ChangeSource, EditPhase, NodeKind, NodeStyle, PseudoState, UiAction, UiTree,
+    layout::Direction, semantics::SemanticsFlags,
+};
 use fret_data::{
     ActionPermission, BlueprintDraft, BlueprintEntry, DataStore, MountId, NodeAddress, PatchOp,
     PathOrigin, PathPrivacy, PropExpr, SandboxLimit, SandboxLimits, SandboxPolicy, SourceSpan,
-    UiValue, ValidationKind, parse_blueprint,
-    patch::{MountDelta, MountedBlueprint, patch_blueprint},
+    UiValue, ValidationKind,
+    blueprint::parse_blueprint_with_file_id,
+    i18n::{L10nRequest, Localizer},
+    parse_blueprint,
+    patch::{MountDelta, MountedBlueprint, canonical_property, patch_blueprint},
 };
+use fret_render::TextureId;
 
 fn namespace() -> MountId {
     MountId("mod.editor".into())
@@ -203,6 +210,15 @@ fn sealed_capabilities_cover_action_scopes_and_material_cascade() {
     );
     let mut mounted = mount(source, &mut tree, &mut store, &policy);
     let ids = tree.children(mounted.root()).to_vec();
+    assert!(
+        !tree
+            .semantic_flags(ids[0])
+            .contains(SemanticsFlags::CONFIRM_REQUIRED)
+    );
+    assert!(
+        tree.semantic_flags(ids[1])
+            .contains(SemanticsFlags::CONFIRM_REQUIRED)
+    );
     assert!(tree.trigger(ids[1], "click", ChangeSource::Programmatic));
     let [UiAction::Trigger { action, .. }] = store.drain_actions(&mut tree)[..] else {
         panic!("expected one trigger");
@@ -243,6 +259,20 @@ fn sealed_capabilities_cover_action_scopes_and_material_cascade() {
         ValidationKind::Tag
     );
     assert_eq!(tree.children(mounted.root()), ids);
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(r#"template Main { text_input bind:value="{host.title}"; button; }"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.children(mounted.root()), ids);
+    assert!(
+        !tree
+            .semantic_flags(ids[1])
+            .contains(SemanticsFlags::CONFIRM_REQUIRED)
+    );
 }
 
 #[test]
@@ -288,7 +318,12 @@ fn secret_values_are_redacted_and_lose_live_declarative_visibility() {
 #[test]
 fn all_source_limits_and_stream_budget_reject_at_boundary() {
     type LimitCase = (SandboxLimit, fn(&mut SandboxLimits), &'static str);
-    let cases: [LimitCase; 6] = [
+    let cases: [LimitCase; 7] = [
+        (
+            SandboxLimit::Nodes,
+            |l| l.max_nodes = 5,
+            "template Main { box id=first; box id=second width=1; }",
+        ),
         (
             SandboxLimit::Nodes,
             |l| l.max_nodes = 2,
@@ -365,7 +400,7 @@ fn host_updates_enforce_loop_size_expansion_and_binding_limits() {
         policy.readable_host_paths.insert("host.rows".into());
         match limit {
             SandboxLimit::ForItems => policy.limits.max_for_items = 2,
-            SandboxLimit::Nodes => policy.limits.max_nodes = 4,
+            SandboxLimit::Nodes => policy.limits.max_nodes = 8,
             SandboxLimit::Bindings => policy.limits.max_bindings = 3,
             _ => unreachable!(),
         }
@@ -389,6 +424,232 @@ fn host_updates_enforce_loop_size_expansion_and_binding_limits() {
         assert_eq!(tree.children(mounted.root()).len(), 2);
         assert_eq!(tree.children(mounted.root())[0], id);
     }
+}
+
+#[test]
+fn empty_loop_bodies_still_spend_the_expansion_budget() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    policy.limits.max_nodes = 10;
+    policy.readable_host_paths.insert("rows".into());
+    let path = store.path("rows");
+    let mut mounted = mount(
+        r#"template Main { for item=outer in="{rows}" key=self {
+            for item=inner in="{rows}" key=self {}
+        }; }"#,
+        &mut tree,
+        &mut store,
+        &policy,
+    );
+    store.set(path, rows(2));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    store.set(path, rows(3));
+    let error = mounted.flush(&mut tree, &mut store).unwrap_err();
+    assert!(error.message.starts_with("Nodes limit"));
+    assert!(tree.children(mounted.root()).is_empty());
+    assert_eq!(mounted.take_delta(), MountDelta::default());
+}
+
+#[test]
+fn evaluated_state_strings_respect_the_byte_limit() {
+    let mut policy = policy();
+    policy.limits.max_string_bytes = 16;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let source = r#"
+        state a "éé"
+        state b "{a}{a}"
+        state c "{b}{b}"
+        template Main { text value="{c}"; }
+    "#;
+    let mut oversized = parse_blueprint(source).unwrap();
+    oversized
+        .declarations
+        .extend(parse_blueprint(r#"state d "{c}{c}""#).unwrap().declarations);
+    let errors = BlueprintDraft::new(oversized)
+        .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+        .unwrap_err();
+    assert_eq!(
+        errors[0].kind,
+        ValidationKind::Limit(SandboxLimit::StringBytes)
+    );
+    assert!(store.find_path("mod.editor.a").is_none());
+
+    policy.readable_host_paths.insert("host.label".into());
+    let path = store.path("host.label");
+    store.set(path, UiValue::Str("12345678901234567".into()));
+    let errors = BlueprintDraft::new(
+        parse_blueprint(r#"state label "{host.label}"; template Main { text value="{label}"; }"#)
+            .unwrap(),
+    )
+    .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+    .unwrap_err();
+    assert_eq!(
+        errors[0].kind,
+        ValidationKind::Limit(SandboxLimit::StringBytes)
+    );
+    assert!(store.find_path("mod.editor.label").is_none());
+
+    let mounted = mount(source, &mut tree, &mut store, &policy);
+    assert_eq!(
+        tree.kind(tree.children(mounted.root())[0]),
+        Some(&NodeKind::Text("éééééééé".into()))
+    );
+}
+
+struct Message(&'static str);
+impl Localizer for Message {
+    fn revision(&self) -> u64 {
+        0
+    }
+    fn locale(&self) -> &str {
+        "en"
+    }
+    fn direction(&self) -> Direction {
+        Direction::Ltr
+    }
+    fn format(&self, _: &L10nRequest<'_>, out: &mut String) -> bool {
+        out.push_str(self.0);
+        true
+    }
+}
+
+#[test]
+fn reactive_string_limits_preserve_values_and_reject_oversized_patch_outputs() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    policy.limits.max_string_bytes = 16;
+    policy.readable_host_paths.insert("host.label".into());
+    let input = store.path("host.label");
+    store.set(input, UiValue::Str("ok".into()));
+    store.set_localizer(Some(Box::new(Message("short"))));
+    let mut mounted = mount(
+        r#"computed title "t('title')"
+        template Main { text value="[{host.label}]"; text value="{title}"; }"#,
+        &mut tree,
+        &mut store,
+        &policy,
+    );
+    let [label, title] = tree.children(mounted.root()).try_into().unwrap();
+    let path = store.find_path("mod.editor.title").unwrap();
+    let revision = store.revision(path);
+    mounted.take_delta();
+    store.set(input, UiValue::Str("1234567890123456".into()));
+    store.set_localizer(Some(Box::new(Message("12345678901234567"))));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(store.revision(path), revision);
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("[ok]".into())));
+    assert_eq!(tree.kind(title), Some(&NodeKind::Text("short".into())));
+    assert_eq!(mounted.take_delta(), MountDelta::default());
+
+    let mut draft = BlueprintDraft::from_mounted(&mounted);
+    let before = draft.source().clone();
+    let result = draft.apply(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        &policy,
+        [
+            state("probe", UiValue::I64(1)),
+            computed("title", "t('new')"),
+        ],
+    );
+    assert_eq!(
+        result.unwrap_err()[0].kind,
+        ValidationKind::Limit(SandboxLimit::StringBytes)
+    );
+    assert_eq!(draft.source(), &before);
+    assert!(store.find_path("mod.editor.probe").is_none());
+    assert_eq!(store.revision(path), revision);
+
+    store.set(input, UiValue::Str("next".into()));
+    store.set_localizer(Some(Box::new(Message("new"))));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("[next]".into())));
+    assert_eq!(tree.kind(title), Some(&NodeKind::Text("new".into())));
+}
+
+#[test]
+fn textures_require_an_authorized_source_value() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    let path = store.path("host.texture");
+    let texture = UiValue::Texture(TextureId(7));
+    store.set(path, texture.clone());
+    let source =
+        parse_blueprint(r#"template Main { sprite id=icon atlas="{host.texture}"; }"#).unwrap();
+    let mut raw = source.clone();
+    let prop = &mut std::sync::Arc::make_mut(&mut raw.declarations[0].children[0].entries)[1];
+    prop.value = PropExpr::Literal(texture.clone());
+    let prop = prop.clone();
+    policy.readable_host_paths.insert("host.texture".into());
+    let errors = BlueprintDraft::new(raw)
+        .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+        .unwrap_err();
+    assert_eq!(errors[0].kind, ValidationKind::Asset);
+
+    let mut draft = BlueprintDraft::new(source);
+    let mut mounted = draft
+        .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+        .unwrap();
+    let id = tree.children(mounted.root())[0];
+    let batch = [
+        PatchOp::UpdateProps {
+            target: key("icon"),
+            props: vec![prop],
+        },
+        state("list", UiValue::List([texture.clone()].into())),
+    ];
+    for op in batch {
+        assert_eq!(
+            draft
+                .apply(&mut tree, &mut store, &mut mounted, &policy, [op])
+                .unwrap_err()[0]
+                .kind,
+            ValidationKind::Asset,
+        );
+        assert_eq!(mounted.active_prop(id, "texture"), Some(texture.clone()));
+        assert!(matches!(
+            tree.kind(id),
+            Some(NodeKind::Sprite {
+                texture: TextureId(7),
+                ..
+            })
+        ));
+        assert!(store.find_path("mod.editor.list").is_none());
+    }
+}
+
+#[test]
+fn cue_assets_require_explicit_capabilities_before_mounting() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    policy.readable_host_paths.insert("audio/inline.ogg".into());
+    let source = r#"
+        style "button:hover" { cue-hover "./audio/style.ogg"; }
+        template Main { button cue-click="./audio/inline.ogg"; }
+    "#;
+    let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
+    for asset in ["audio/style.ogg", "audio/inline.ogg"] {
+        let errors = draft
+            .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+            .unwrap_err();
+        assert_eq!(errors[0].kind, ValidationKind::Asset);
+        assert!(errors[0].message.contains(asset));
+        policy.allowed_assets.insert(asset.into());
+    }
+    let mounted = draft
+        .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+        .unwrap();
+    let id = tree.children(mounted.root())[0];
+    assert_eq!(
+        mounted.style_declarations(id, "cue-click").next().unwrap()[0].as_str(),
+        Some("audio/inline.ogg")
+    );
 }
 
 #[test]
@@ -479,12 +740,14 @@ fn successful_style_and_state_edits_stay_within_their_mount() {
     let mut policy = policy();
     let peer = MountId("ai.peer".into());
     policy.allowed_namespaces.insert(peer.clone());
-    let source = parse_blueprint(
+    let source = parse_blueprint_with_file_id(
         r#"
         state count 1
+        computed total "count"
         style text { width 10; }
-        template Main { text id=stable value="{count}"; }
+        template Main { text id=stable value="{total}"; }
     "#,
+        17,
     )
     .unwrap();
     let mut draft = BlueprintDraft::new(source);
@@ -507,6 +770,7 @@ fn successful_style_and_state_edits_stay_within_their_mount() {
             &policy,
             [
                 state("count", UiValue::I64(8)),
+                computed("total", "count * 2"),
                 PatchOp::UpsertStyle { style },
             ],
         )
@@ -516,8 +780,81 @@ fn successful_style_and_state_edits_stay_within_their_mount() {
         right.active_prop(right_node, "width"),
         Some(UiValue::I64(10))
     );
-    assert_eq!(tree.kind(left_node), Some(&NodeKind::Text("8".into())));
+    assert_eq!(tree.kind(left_node), Some(&NodeKind::Text("16".into())));
     assert_eq!(tree.kind(right_node), Some(&NodeKind::Text("1".into())));
+    assert_eq!(draft.source().declarations("style").count(), 1);
+    assert_eq!(
+        draft
+            .source()
+            .declarations("state")
+            .next()
+            .unwrap()
+            .span
+            .file_id,
+        17
+    );
+}
+
+#[test]
+fn prop_edits_replace_aliases_and_clear_replaced_write_bindings() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let policy = policy();
+    let mut mounted = mount(
+        r##"state local original
+        template Main { text_input id=field bind:label="{local}" bg="#000000"; }"##,
+        &mut tree,
+        &mut store,
+        &policy,
+    );
+    let id = tree.children(mounted.root())[0];
+    let value = UiValue::Str("probe".into());
+    let path = store.find_path("mod.editor.local").unwrap();
+    assert!(tree.edit_semantic_value(id, value.clone()));
+    assert_eq!(
+        tree.drain_actions().collect::<Vec<_>>(),
+        [UiAction::SetPath {
+            source: id,
+            path,
+            value: value.clone(),
+            phase: EditPhase::Commit,
+            source_kind: ChangeSource::Programmatic,
+        }]
+    );
+    let edits = parse_blueprint(
+        r##"template Main { text_input value=updated background="#ffffff" bg="#ff0000"; }"##,
+    )
+    .unwrap();
+    let mut draft = BlueprintDraft::from_mounted(&mounted);
+    draft
+        .apply(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            &policy,
+            [PatchOp::UpdateProps {
+                target: key("field"),
+                props: edits.declarations[0].children[0].entries.to_vec(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(canonical_property("text_input", "bind:label"), "value");
+    assert_eq!(canonical_property("box", "label"), "label");
+    assert!(!tree.edit_semantic_value(id, value));
+    assert!(tree.drain_actions().next().is_none());
+    assert_eq!(tree.kind(id), Some(&NodeKind::Text("updated".into())));
+    assert_eq!(
+        tree.style(id).unwrap().background,
+        fret_render::Color::from_srgb8(255, 0, 0, 255)
+    );
+    let entries = &draft
+        .source()
+        .declarations("template")
+        .next()
+        .unwrap()
+        .children[0]
+        .entries;
+    assert_eq!(entries.len(), 3);
 }
 
 #[test]

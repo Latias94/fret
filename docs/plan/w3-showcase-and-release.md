@@ -1,6 +1,6 @@
 # Plan `W3` (`W2-Fix + M7`): W2 Security & Host Hardening, 3-Crate Compression, Flagship Showcases (Native + WebGPU), Integration Guide & `0.2.0` Release Gate
 
-- **Status**: `[NEXT]`
+- **Status**: `[DONE]`
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md)
 - **Target Files**:
   - `Cargo.toml`, `crates/*/Cargo.toml` (crates.io metadata, centralize `fret-widgets` & shared dev-deps, `vello_gpu` shader feature flags, optional `fret-host` `vello = ["fret-wgpu/vello"]` forwarding feature)

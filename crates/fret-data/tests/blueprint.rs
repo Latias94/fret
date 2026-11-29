@@ -13,8 +13,15 @@ fn declaration<'a>(ui: &'a UiBlueprint, tag: &str) -> &'a BlueprintNode {
 
 #[test]
 fn parses_hud_and_editor_fret_kdl_blueprints() {
-    let hud = parse_blueprint(include_str!("../../../examples/hud.fret")).unwrap();
-    let editor = parse_blueprint(include_str!("../../../examples/editor.fret")).unwrap();
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    // Showcase assets are distributed with the repository checkout.
+    if !examples.is_dir() {
+        return;
+    }
+    let parse =
+        |name| parse_blueprint(&std::fs::read_to_string(examples.join(name)).unwrap()).unwrap();
+    let hud = parse("hud.fret");
+    let editor = parse("editor.fret");
     assert!(hud.declarations("style").next().is_some());
     let template = hud
         .declarations("template")

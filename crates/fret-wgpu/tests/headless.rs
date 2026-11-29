@@ -8,15 +8,17 @@ mod harness;
 use std::{path::Path, time::Duration};
 
 use fret_core::{
-    ActionId, DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree, UiValue,
+    ActionId, ChangeSource, DirtyFlags, NodeId, NodeKind, NodeStyle, UiAction, UiTree, UiValue,
     behaviors::{Animation, Curve, KeyframeTrack, MotionProperty},
+    input::{DragKindId, DragPayload, DropTarget, DropZone},
     layout::{EdgeInsets, Length, Position},
     semantics::{SemanticsFlags, SemanticsNode, SemanticsRole},
+    text::TextStyle,
 };
-use fret_render::{Color, Rect};
+use fret_render::{Color, Corners, Rect};
 use harness::{Finder, Headless, assert_idle, check_a11y_invariants, check_stale_paint};
 
-const SIZE: [u32; 2] = [32, 32];
+const SIZE: [u32; 2] = [112, 64];
 
 fn scene(background: Color) -> (Headless, NodeId) {
     let mut tree = UiTree::new();
@@ -37,6 +39,21 @@ fn child(tree: &mut UiTree, parent: NodeId, style: NodeStyle) -> NodeId {
     let id = tree.spawn(NodeKind::Box, style);
     tree.append_child(parent, id).unwrap();
     id
+}
+
+fn absolute_style(bounds: Rect, background: Color) -> NodeStyle {
+    NodeStyle {
+        position: Position::Absolute,
+        inset: EdgeInsets {
+            left: Some(Length::Px(bounds.x)),
+            top: Length::Px(bounds.y),
+            ..Default::default()
+        },
+        width: Length::Px(bounds.width),
+        height: Length::Px(bounds.height),
+        background,
+        ..Default::default()
+    }
 }
 
 #[test]
@@ -176,6 +193,129 @@ fn finder_composes_role_label_key_and_test_id_across_public_descendants() {
 }
 
 #[test]
+fn click_accepts_descendant_hits_and_reports_an_occluding_sibling() {
+    let (mut ui, root) = scene(Color::TRANSPARENT);
+    let bounds = Rect::new(8.0, 8.0, 20.0, 16.0);
+    let button = child(&mut ui.tree, root, absolute_style(bounds, Color::WHITE));
+    ui.tree.set_key(button, "button").unwrap();
+    ui.tree.set_click_action(button, ActionId(1));
+    let face = child(
+        &mut ui.tree,
+        button,
+        absolute_style(Rect::new(4.0, 3.0, 12.0, 10.0), Color::BLACK),
+    );
+    ui.pump(Duration::ZERO);
+    assert_eq!(ui.tree.hit_test(root, 18.0, 16.0), Some(face));
+
+    let finder = Finder::Key("button");
+    let trigger = |source, action| UiAction::Trigger {
+        source,
+        action: ActionId(action),
+        source_kind: ChangeSource::Mouse,
+    };
+    ui.click(&finder, true).unwrap();
+    assert_eq!(
+        ui.tree.drain_actions().collect::<Vec<_>>(),
+        [trigger(button, 1)]
+    );
+
+    let cover = child(&mut ui.tree, root, absolute_style(bounds, Color::BLACK));
+    ui.tree.set_click_action(cover, ActionId(2));
+    ui.pump(Duration::ZERO);
+    let miss = ui.click(&finder, true).unwrap_err();
+    assert!(miss.contains(&format!("missed at [18.0, 16.0], hit Some({cover:?})")));
+    assert_eq!(ui.observe_cached_frame().input_events, 0);
+
+    ui.click(&finder, false).unwrap();
+    assert_eq!(
+        ui.tree.drain_actions().collect::<Vec<_>>(),
+        [trigger(cover, 2)]
+    );
+}
+
+#[test]
+fn click_requires_one_match_and_checks_the_viewport() {
+    let (mut ui, root) = scene(Color::TRANSPARENT);
+    let x = SIZE[0] as f32 + 4.0;
+    let outside = child(
+        &mut ui.tree,
+        root,
+        absolute_style(Rect::new(x, 8.0, 8.0, 8.0), Color::BLACK),
+    );
+    ui.tree.set_key(outside, "outside").unwrap();
+    ui.pump(Duration::ZERO);
+    assert_eq!(ui.tree.hit_test(root, x + 4.0, 12.0), Some(outside));
+    for (finder, message) in [
+        (Finder::Key("missing"), "found 0"),
+        (Finder::Role(SemanticsRole::Box), "found 2"),
+        (Finder::Key("outside"), "outside the viewport"),
+    ] {
+        assert!(ui.click(&finder, true).unwrap_err().contains(message));
+    }
+    assert_eq!(ui.observe_cached_frame().input_events, 0);
+}
+
+#[test]
+fn drag_reports_a_clipped_start_and_dispatches_a_real_drop() {
+    let (mut ui, root) = scene(Color::TRANSPARENT);
+    let clip = child(
+        &mut ui.tree,
+        root,
+        NodeStyle {
+            clip_children: true,
+            ..absolute_style(Rect::new(4.0, 6.0, 8.0, 16.0), Color::TRANSPARENT)
+        },
+    );
+    let source = child(
+        &mut ui.tree,
+        clip,
+        absolute_style(Rect::new(0.0, 0.0, 20.0, 16.0), Color::WHITE),
+    );
+    let target = child(
+        &mut ui.tree,
+        root,
+        absolute_style(Rect::new(42.0, 6.0, 20.0, 16.0), Color::BLACK),
+    );
+    ui.tree.set_key(source, "source").unwrap();
+    let payload = DragPayload {
+        kind: DragKindId(7),
+        handle: 42,
+        text: None,
+    };
+    ui.tree.set_drag_source(source, Some(payload.clone()));
+    ui.tree.set_drop_target(
+        target,
+        Some(DropTarget {
+            accepts: [payload.kind].into_iter().collect(),
+            vertical_zones: false,
+        }),
+    );
+    let finder = Finder::Key("source");
+    let delta = [38.0, 0.0];
+    ui.pump(Duration::ZERO);
+    assert!(
+        ui.drag(&finder, delta, true)
+            .unwrap_err()
+            .contains("missed")
+    );
+    assert_eq!(ui.observe_cached_frame().input_events, 0);
+
+    ui.tree.style_mut(clip).unwrap().clip_children = false;
+    ui.pump(Duration::ZERO);
+    ui.drag(&finder, delta, true).unwrap();
+    assert_eq!(
+        ui.tree.drain_actions().collect::<Vec<_>>(),
+        [UiAction::DragDrop {
+            source: Some(source),
+            target,
+            payload,
+            zone: DropZone::Inside,
+            source_kind: ChangeSource::Mouse,
+        }]
+    );
+}
+
+#[test]
 fn a11y_invariants_require_an_actionable_label_target_in_the_public_snapshot() {
     let (mut ui, root) = scene(Color::TRANSPARENT);
     let label = child(&mut ui.tree, root, NodeStyle::default());
@@ -214,6 +354,79 @@ fn a11y_invariants_require_an_actionable_label_target_in_the_public_snapshot() {
         .set_semantics(label, label_with_flags(SemanticsFlags::empty()));
     ui.pump(Duration::ZERO);
     check_a11y_invariants(&ui.snapshot()).unwrap();
+}
+
+#[test]
+fn a11y_invariants_detect_each_unredacted_secret_field_and_edit_action() {
+    use fret_core::{
+        observe::SnapshotNode,
+        semantics::{SemanticsActions as A, SemanticsNumeric},
+    };
+
+    let (mut ui, root) = scene(Color::TRANSPARENT);
+    let secret = child(
+        &mut ui.tree,
+        root,
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    ui.tree.set_key(secret, "private key").unwrap();
+    ui.tree.set_click_action(secret, ActionId(1));
+    ui.tree.set_semantics(
+        secret,
+        Some(SemanticsNode {
+            flags: SemanticsFlags::SECRET,
+            value: Some("private value".into()),
+            actions: A::SET_VALUE,
+            ..Default::default()
+        }),
+    );
+    ui.tree.set_focus(Some(secret));
+    ui.pump(Duration::ZERO);
+
+    let snapshot = ui.snapshot();
+    check_a11y_invariants(&snapshot).unwrap();
+    let index = snapshot
+        .nodes
+        .iter()
+        .position(|node| node.id == secret)
+        .unwrap();
+    assert!(
+        snapshot.nodes[index]
+            .semantics
+            .actions
+            .contains(A::FOCUS | A::ACTIVATE)
+    );
+    let leaks: &[fn(&mut SnapshotNode)] = &[
+        |node| node.key = Some("private key".into()),
+        |node| node.semantics.label = Some("private label".into()),
+        |node| node.semantics.value = Some("private value".into()),
+        |node| node.semantics.description = Some("private description".into()),
+        |node| node.semantics.test_id = Some("private test id".into()),
+        |node| node.semantics.labelled_by = node.parent,
+        |node| {
+            node.semantics.numeric = Some(SemanticsNumeric {
+                value: 1.0,
+                min: 0.0,
+                max: 2.0,
+                step: 1.0,
+            })
+        },
+        |node| node.semantics.actions.insert(A::EDIT_TEXT),
+        |node| node.semantics.actions.insert(A::SET_VALUE),
+        |node| node.semantics.actions.insert(A::INCREMENT),
+        |node| node.semantics.actions.insert(A::DECREMENT),
+    ];
+    for leak in leaks {
+        let mut leaked = snapshot.clone();
+        leak(&mut leaked.nodes[index]);
+        assert_eq!(
+            check_a11y_invariants(&leaked).unwrap_err(),
+            [format!("{secret:?} exposes unredacted SECRET semantics")]
+        );
+    }
 }
 
 #[test]
@@ -268,46 +481,105 @@ fn real_frame_fingerprints_catch_stale_paint_and_allow_semantics_only_updates() 
     assert_idle(fresh, ui.pump(Duration::ZERO));
 }
 
-fn absolute_quad(bounds: Rect, background: Color) -> NodeStyle {
-    NodeStyle {
-        position: Position::Absolute,
-        inset: EdgeInsets {
-            left: Some(Length::Px(bounds.x)),
-            top: Length::Px(bounds.y),
-            ..Default::default()
-        },
-        width: Length::Px(bounds.width),
-        height: Length::Px(bounds.height),
-        background,
-        ..Default::default()
-    }
-}
-
 #[test]
 fn offscreen_ui_matches_golden() {
-    // Integer-aligned, opaque quads exercise draw order and clipping without a font or MSAA.
     let (mut ui, root) = scene(Color::from_linear(0.0625, 0.125, 0.25, 1.0));
     let panel = child(
         &mut ui.tree,
         root,
         NodeStyle {
             clip_children: true,
-            ..absolute_quad(
-                Rect::new(5.0, 4.0, 18.0, 12.0),
-                Color::from_linear(0.75, 0.25, 0.125, 1.0),
+            border_width: 2.0,
+            border_color: Color::from_srgb8(129, 160, 219, 255),
+            corners: Corners {
+                top_left: 8.0,
+                top_right: 12.0,
+                bottom_right: 6.0,
+                bottom_left: 10.0,
+            },
+            ..absolute_style(
+                Rect::new(8.0, 6.0, 94.0, 52.0),
+                Color::from_srgb8(31, 45, 76, 255),
             )
         },
     );
     child(
         &mut ui.tree,
         panel,
-        absolute_quad(
-            Rect::new(11.0, 6.0, 13.0, 10.0),
-            Color::from_linear(0.125, 0.75, 0.5, 1.0),
-        ),
+        NodeStyle {
+            corners: Corners::all(4.0),
+            ..absolute_style(
+                Rect::new(76.0, 21.0, 23.0, 14.0),
+                Color::from_srgb8(66, 181, 157, 176),
+            )
+        },
     );
+    for (label, family, bounds, size, color) in [
+        (
+            "Fret UI",
+            "sans-serif",
+            Rect::new(10.0, 6.0, 68.0, 25.0),
+            18.0,
+            Color::WHITE,
+        ),
+        (
+            "X X",
+            "monospace",
+            Rect::new(10.0, 33.0, 32.0, 14.0),
+            10.0,
+            Color::from_srgb8(118, 214, 196, 255),
+        ),
+    ] {
+        let text = ui.tree.spawn(
+            NodeKind::Text(label.into()),
+            NodeStyle {
+                text_color: color,
+                ..absolute_style(bounds, Color::TRANSPARENT)
+            },
+        );
+        ui.tree.append_child(panel, text).unwrap();
+        ui.tree
+            .set_text_style(
+                text,
+                TextStyle {
+                    font_family: family.into(),
+                    font_size: Length::Px(size),
+                    wrap: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
     ui.pump(Duration::ZERO);
-    let image = golden::render_offscreen(ui.draw_list(), SIZE);
+    for (family, bytes) in [
+        ("Noto Sans", ttf_noto_sans::REGULAR),
+        ("Ahem", font_test_data::AHEM),
+    ] {
+        assert!(
+            ui.draw_list().glyphs.iter().any(|glyph| {
+                ui.font(glyph.key.font_id)
+                    .is_some_and(|font| font.face.data.data() == bytes)
+            }),
+            "expected shaped glyphs from bundled {family}"
+        );
+    }
+    let image = golden::render_offscreen(ui.draw_list(), SIZE, |id| ui.font(id));
+    let corner = image.pixel(0, 0).unwrap();
+    assert!(
+        corner
+            .into_iter()
+            .zip([71, 99, 137, 255])
+            .all(|(a, b)| a.abs_diff(b) <= 2),
+        "expected sRGB background, got {corner:?}"
+    );
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/offscreen_ui.png");
-    golden::match_golden(&fixture, &image, 2).unwrap();
+    golden::match_golden(
+        &fixture,
+        &image,
+        golden::GoldenTolerance {
+            max_channel_delta: 2,
+            max_diff_percent: 0.25,
+        },
+    )
+    .unwrap();
 }
