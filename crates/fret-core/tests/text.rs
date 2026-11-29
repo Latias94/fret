@@ -422,7 +422,7 @@ fn empty_editor_caret_and_ime_bounds_use_the_resolved_font_size() {
         |_, _, _, _, _| Size::ZERO,
     );
     tree.set_bounds(id, Rect::new(10.0, 15.0, 120.0, 64.0));
-    let query = tree.ime_query().unwrap();
+    let query = tree.ime_query(id).unwrap();
     assert_eq!(query.node, id);
     assert_eq!(query.purpose, ImePurpose::Normal);
     assert_eq!(query.marked_range_utf16, None);
@@ -434,7 +434,7 @@ fn empty_editor_caret_and_ime_bounds_use_the_resolved_font_size() {
     let rect = tree.bounds_for_range(id, 0..0).unwrap();
     assert_eq!((rect.x, rect.y, rect.height), (13.0, 19.0, 22.0));
     assert!(rect.width > 0.0);
-    assert_eq!(tree.ime_query().unwrap().cursor_area, rect);
+    assert_eq!(tree.ime_query(id).unwrap().cursor_area, rect);
     assert!(
         out.commands()
             .iter()
@@ -470,7 +470,7 @@ fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
     let mut out = DrawList::new();
     extract_draw_list(&tree, root, &mut cache, 2.0, &mut out);
     assert_eq!(
-        tree.ime_query().unwrap().cursor_area,
+        tree.ime_query(root).unwrap().cursor_area,
         Rect::new(31.0, 12.0, 1.0, 6.0)
     );
 
@@ -482,7 +482,7 @@ fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
         },
     );
     extract_draw_list(&tree, root, &mut cache, 2.0, &mut out);
-    let query = tree.ime_query().unwrap();
+    let query = tree.ime_query(root).unwrap();
     assert_eq!(query.marked_range_utf16, Some(1..3));
     assert_eq!(query.cursor_area, Rect::new(31.0, 12.0, 16.0, 6.0));
 }
@@ -492,10 +492,10 @@ fn ime_and_clipboard_require_focus_and_active_editing() {
     let mut tree = UiTree::new();
     let id = text_input(&mut tree, "abc");
     let assert_blocked = |tree: &mut UiTree| {
-        assert!(tree.ime_query().is_none());
-        assert_eq!(tree.copy_selection(), None);
-        assert_eq!(tree.cut_selection(ChangeSource::Keyboard), None);
-        assert!(!tree.paste_text("changed", ChangeSource::Keyboard));
+        assert!(tree.ime_query(id).is_none());
+        assert_eq!(tree.copy_selection(id), None);
+        assert_eq!(tree.cut_selection(id, ChangeSource::Keyboard), None);
+        assert!(!tree.paste_text(id, "changed", ChangeSource::Keyboard));
     };
 
     tree.set_text_editing(id, false);
@@ -527,16 +527,16 @@ fn clipboard_replaces_selection_through_the_binding_with_the_given_source() {
             },
         )],
     );
-    assert_eq!(tree.copy_selection(), None);
-    assert_eq!(tree.cut_selection(Keyboard), None);
+    assert_eq!(tree.copy_selection(id), None);
+    assert_eq!(tree.cut_selection(id, Keyboard), None);
     assert!(tree.set_text_selection_utf16(id, [3, 1]));
-    assert_eq!(tree.copy_selection(), Some("😀"));
+    assert_eq!(tree.copy_selection(id), Some("😀"));
     assert!(tree.drain_actions().next().is_none());
-    assert_eq!(tree.cut_selection(Keyboard).as_deref(), Some("😀"));
+    assert_eq!(tree.cut_selection(id, Keyboard).as_deref(), Some("😀"));
     assert_eq!(tree.text_edit(id).unwrap().draft(), "AB");
     assert_eq!(tree.selected_range_utf16(id), Some(1..1));
     assert!(tree.set_text_selection_utf16(id, [1, 2]));
-    assert!(tree.paste_text("界", Programmatic));
+    assert!(tree.paste_text(id, "界", Programmatic));
     assert_eq!(tree.text_edit(id).unwrap().draft(), "A界");
     assert_eq!(
         tree.drain_actions().collect::<Vec<_>>(),
@@ -561,12 +561,12 @@ fn secret_editor_uses_password_ime_and_only_accepts_clipboard_input() {
             ..Default::default()
         }),
     );
-    assert_eq!(tree.ime_query().unwrap().purpose, ImePurpose::Password);
+    assert_eq!(tree.ime_query(id).unwrap().purpose, ImePurpose::Password);
     assert!(tree.set_text_selection_utf16(id, [0, 6]));
-    assert_eq!(tree.copy_selection(), None);
-    assert_eq!(tree.cut_selection(ChangeSource::Keyboard), None);
+    assert_eq!(tree.copy_selection(id), None);
+    assert_eq!(tree.cut_selection(id, ChangeSource::Keyboard), None);
     assert_eq!(tree.text_edit(id).unwrap().draft(), "secret");
-    assert!(tree.paste_text("new", ChangeSource::Keyboard));
+    assert!(tree.paste_text(id, "new", ChangeSource::Keyboard));
     assert_eq!(tree.text_edit(id).unwrap().draft(), "new");
 }
 
@@ -602,25 +602,31 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
         selection_utf16,
     };
     tree.dispatch_input(id, preedit("ni", Some(0..2)));
-    assert!(!tree.paste_text("external", ChangeSource::Keyboard));
+    assert!(!tree.paste_text(id, "external", ChangeSource::Keyboard));
     tree.dispatch_input(id, preedit("你好😀", Some(2..4)));
     assert_eq!(tree.marked_range_utf16(id), Some(1..5));
-    assert_eq!(tree.ime_query().unwrap().marked_range_utf16, Some(1..5));
+    assert_eq!(tree.ime_query(id).unwrap().marked_range_utf16, Some(1..5));
     assert_eq!(tree.selected_range_utf16(id), Some(3..5));
-    assert_eq!(tree.copy_selection(), None);
-    assert_eq!(tree.cut_selection(ChangeSource::Keyboard), None);
+    assert_eq!(tree.copy_selection(id), None);
+    assert_eq!(tree.cut_selection(id, ChangeSource::Keyboard), None);
     assert_eq!(tree.text_for_range(id, 0..6), Some("漢你好😀字"));
     assert_eq!(tree.set_text(id, "external"), Err(TreeError::TextComposing));
-    assert!(!tree.replace_text_in_range_utf16(id, 1..5, "external", ChangeSource::Programmatic));
+    assert!(!tree.replace_text_in_range_utf16(
+        id,
+        id,
+        1..5,
+        "external",
+        ChangeSource::Programmatic
+    ));
     assert!(!tree.apply_property(id, "value", &UiValue::Str("update".into())));
     assert!(tree.drain_actions().next().is_none());
 
     key(&mut tree, id, KeyCode::Escape, Modifiers::default());
     assert_eq!(tree.marked_range_utf16(id), None);
     assert_eq!(tree.selected_range_utf16(id), Some(1..3));
-    assert_eq!(tree.copy_selection(), Some("😀"));
+    assert_eq!(tree.copy_selection(id), Some("😀"));
     assert_eq!(tree.text_edit(id).unwrap().draft(), "漢😀字");
-    assert!(tree.wants_keyboard());
+    assert!(tree.wants_keyboard(id));
     assert!(tree.drain_actions().next().is_none());
 
     tree.dispatch_input(id, preedit("北京", None));
@@ -811,4 +817,45 @@ fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
             .iter()
             .any(|cmd| matches!(cmd, DrawCmd::SdfQuad { fill, .. } if *fill == blue))
     );
+}
+
+#[test]
+fn read_only_text_allows_selection_and_copy_without_any_edit_path() {
+    let mut tree = UiTree::new();
+    let field = text_input(&mut tree, "A😀B");
+    tree.set_semantics(
+        field,
+        Some(SemanticsNode {
+            flags: SemanticsFlags::READ_ONLY,
+            ..Default::default()
+        }),
+    );
+    tree.set_text_editing(field, true);
+    assert!(!tree.is_text_editing(field));
+    let source = ChangeSource::Keyboard;
+    assert!(tree.set_text_selection_utf16(field, [1, 3]));
+    assert_eq!(tree.copy_selection(field), Some("😀"));
+    assert!(tree.cut_selection(field, source).is_none());
+    assert!(!tree.paste_text(field, "C", source));
+    assert!(!tree.replace_text_in_range_utf16(field, field, 1..3, "X", source));
+    assert!(tree.ime_query(field).is_none());
+    tree.dispatch_input(
+        field,
+        InputEvent::ImePreedit {
+            text: "中".into(),
+            selection_utf16: None,
+        },
+    );
+    tree.dispatch_input(field, InputEvent::TextCommit("漢".into()));
+    key(&mut tree, field, KeyCode::Backspace, Modifiers::default());
+    assert!(tree.marked_range_utf16(field).is_none());
+    assert_eq!(tree.text_edit(field).unwrap().draft(), "A😀B");
+    assert!(tree.pending_actions().is_empty());
+    key(
+        &mut tree,
+        field,
+        KeyCode::Arrow(fret_core::NavDirection::Right),
+        Modifiers::default(),
+    );
+    assert_eq!(tree.selected_range_utf16(field), Some(3..3));
 }

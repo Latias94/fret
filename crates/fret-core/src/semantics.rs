@@ -1,9 +1,6 @@
 //! The host-neutral semantics shared by accessibility, inspection, and headless tests.
 
-use std::{
-    hash::{Hash, Hasher},
-    iter::successors,
-};
+use std::hash::{Hash, Hasher};
 
 use bitflags::bitflags;
 use slotmap::{Key, KeyData};
@@ -11,7 +8,7 @@ use smol_str::SmolStr;
 
 use crate::{
     ChangeSource, DirtyFlags, EditPhase, NodeId, NodeKind, PseudoState, UiTree, UiValue,
-    behaviors::{LayerKind, accepts_focus},
+    behaviors::{Interaction, LayerKind, accepts_focus},
     layout::{Display, Overflow},
     observe::InvalidationCause,
     text::TextEditState,
@@ -101,33 +98,60 @@ impl UiTree {
 
     accessors! {
         pub fn authored_semantics(&self, id: NodeId) -> Option<&SemanticsNode> = self.semantics.get(id);
-        pub fn semantic_action_allowed(&self, id: NodeId, action: SemanticsActions) -> bool =
-            (self.focus_allowed(id) || action == A::ACTIVATE && self.layers().top_overlay()
-                .is_some_and(|layer| layer.kind == LayerKind::Menu && layer.anchor == Some(id)))
-                && self.semantic_node(id).is_some_and(|node| node.actions.contains(action));
-        pub fn activate_semantic(&mut self, id: NodeId) -> bool = self.semantic_action_allowed(id, A::ACTIVATE)
+        pub fn semantic_action_allowed(&self, root: NodeId, id: NodeId, action: SemanticsActions) -> bool = {
+            let intent = if action == A::ACTIVATE { Interaction::Activate } else if action.intersects(A::EDIT_TEXT | A::SET_VALUE | A::INCREMENT | A::DECREMENT) {
+                Interaction::Edit
+            } else { Interaction::Focus };
+            self.can_interact_in(root, id, intent) && self.semantic_node(id).is_some_and(|node| node.actions.contains(action))
+        };
+        pub fn activate_semantic(&mut self, root: NodeId, id: NodeId) -> bool = self.semantic_action_allowed(root, id, A::ACTIVATE)
             && self.trigger(id, "click", ChangeSource::Programmatic);
         pub fn set_semantics(&mut self, id: NodeId, semantics: Option<SemanticsNode>) -> () = {
             let current = self.authored_semantics(id);
             if self.kind(id).is_none() || current == semantics.as_ref() { return; }
-            let overlay = |node: Option<&SemanticsNode>| node.is_some_and(|n| n.flags.contains(F::DEBUG_OVERLAY));
-            let overlay_changed = overlay(current) != overlay(semantics.as_ref());
+            let flags = |node: Option<&SemanticsNode>| node.map_or(F::empty(), |n| n.flags);
+            let next = flags(semantics.as_ref());
+            let changed = flags(current) ^ next;
             match semantics {
                 Some(node) => self.semantics.insert(id, node),
                 None => self.semantics.remove(id),
             };
             self.invalidate(id, DirtyFlags::A11Y, InvalidationCause::Semantics);
-            if overlay_changed && let Some(parent) = self.parent(id) { self.a11y_dirty.insert(parent); }
+            if next.intersects(changed & (F::HIDDEN | F::DISABLED)) { self.suspend_input(id); }
+            if next.intersects(changed & F::READ_ONLY) && let Some(focused) = self.focused().filter(|&focused| self.is_within(focused, id)) { self.cancel_text_editing(focused); }
+            if changed.intersects(F::DEBUG_OVERLAY | F::HIDDEN) && let Some(parent) = self.parent(id) { self.a11y_dirty.insert(parent); }
         };
         pub fn semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
-            let inherited = F::DISABLED | F::SECRET | F::AGENT_HIDDEN | F::DEBUG_OVERLAY | F::HIDDEN;
-            successors(self.parent(id), |&id| self.parent(id)).fold(self.own_semantic_flags(id), |flags, parent| {
-                flags | self.own_semantic_flags(parent).intersection(inherited)
-            })
+            let inherited = F::DISABLED | F::READ_ONLY | F::AGENT_HIDDEN | F::DEBUG_OVERLAY | F::HIDDEN;
+            let mut flags = self.ancestors(id).skip(1).fold(self.own_semantic_flags(id), |flags, parent| {
+                flags | self.availability_flags(parent).intersection(inherited)
+            });
+            // A layer changes routing ancestry while retaining its owner's privacy.
+            if std::iter::successors(self.parent(id), |&node| self.parent(node))
+                .any(|node| self.authored_semantics(node).is_some_and(|sem| sem.flags.contains(F::SECRET))) { flags.insert(F::SECRET); }
+            flags
         };
-        pub fn edit_semantic_value(&mut self, id: NodeId, action: SemanticsActions, value: UiValue) -> bool = {
+        pub(crate) fn availability_flags(&self, id: NodeId) -> SemanticsFlags = {
+            let mut flags = self.authored_semantics(id).map_or(F::empty(), |node| node.flags);
+            if self.style(id).is_none_or(|style| style.display == Display::None) || self.layers().is_closed(id) { flags.insert(F::HIDDEN); }
+            if self.pseudo_state(id).contains(PseudoState::DISABLED) { flags.insert(F::DISABLED); }
+            flags
+        };
+        fn own_semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
+            let state = self.pseudo_state(id);
+            let mut flags = self.availability_flags(id);
+            let modal = self.layers().top_overlay().is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
+            for (enabled, flag) in [
+                (state.contains(PseudoState::CHECKED), F::CHECKED),
+                (state.contains(PseudoState::SELECTED), F::SELECTED),
+                (self.style(id).is_some_and(accepts_focus), F::FOCUSABLE),
+                (modal, F::MODAL),
+            ] { if enabled { flags.insert(flag); } }
+            flags
+        };
+        pub fn edit_semantic_value(&mut self, root: NodeId, id: NodeId, action: SemanticsActions, value: UiValue) -> bool = {
             if !matches!(action, A::SET_VALUE | A::INCREMENT | A::DECREMENT)
-                || !self.semantic_action_allowed(id, action) || self.text_edit(id).is_some_and(TextEditState::composing) {
+                || !self.semantic_action_allowed(root, id, action) || self.text_edit(id).is_some_and(TextEditState::composing) {
                 return false;
             }
             self.write_binding(id, "value").is_some_and(|binding| {
@@ -135,34 +159,6 @@ impl UiTree {
                 true
             })
         };
-    }
-
-    fn own_semantic_flags(&self, id: NodeId) -> SemanticsFlags {
-        let Some(style) = self.style(id) else {
-            return F::HIDDEN;
-        };
-        let mut flags = self.semantics.get(id).map_or(F::empty(), |node| node.flags);
-        let state = self.pseudo_state(id);
-        let modal = self
-            .layers()
-            .top_overlay()
-            .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
-        for (enabled, flag) in [
-            (state.contains(PseudoState::DISABLED), F::DISABLED),
-            (state.contains(PseudoState::CHECKED), F::CHECKED),
-            (state.contains(PseudoState::SELECTED), F::SELECTED),
-            (accepts_focus(style), F::FOCUSABLE),
-            (
-                style.display == Display::None || self.layers().is_closed(id),
-                F::HIDDEN,
-            ),
-            (modal, F::MODAL),
-        ] {
-            if enabled {
-                flags.insert(flag);
-            }
-        }
-        flags
     }
 
     /// Resolves native semantics and redacts private content before it leaves the retained tree.

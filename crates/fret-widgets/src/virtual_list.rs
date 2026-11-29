@@ -453,6 +453,7 @@ impl<K: Eq + Hash> NodePool<K> {
         for key in self.ordered.drain(..).flatten() {
             let (previous, node) = match self.spare.pop() {
                 Some((old, node)) => {
+                    tree.reset_interactive_state(node);
                     tree.suspend_input(node);
                     (Some(old), node)
                 }

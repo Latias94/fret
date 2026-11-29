@@ -39,9 +39,11 @@ mod native {
             parse_blueprint(r#"template Main { box display=grid width="{width}"; }"#).unwrap();
         let mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
         let grid = tree.children(mount.root())[0];
-        let style = tree.style_mut(grid).unwrap();
-        assert_eq!(style.display, Display::Grid);
-        style.grid_template_columns = vec![length(25.0), fr(1.0)];
+        tree.style_mut(grid, |style| {
+            assert_eq!(style.display, Display::Grid);
+            style.grid_template_columns = vec![length(25.0), fr(1.0)];
+        })
+        .unwrap();
         store.set_typed(width, 100);
         assert_eq!(store.flush(&mut tree).bindings_patched, 1);
         tree.clear_dirty();
@@ -151,10 +153,13 @@ mod native {
         let labels = ["A", "AA"].map(Arc::<str>::from);
         let (path, edited) = if edit_text {
             let parent = tree.parent(label).unwrap();
-            tree.style_mut(parent).unwrap().clip_children = true;
-            let style = tree.style_mut(label).unwrap();
-            style.width = Length::Auto;
-            style.height = Length::Auto;
+            tree.style_mut(parent, |style| style.clip_children = true)
+                .unwrap();
+            tree.style_mut(label, |style| {
+                style.width = Length::Auto;
+                style.height = Length::Auto;
+            })
+            .unwrap();
             tree.set_text_style(label, text_style.clone()).unwrap();
             ("tile.label", label)
         } else {

@@ -12,6 +12,7 @@ use accesskit::{
 };
 use fret_core::{
     NodeId, Transform2d, UiTree,
+    behaviors::Interaction,
     semantics::{
         SemanticActionRequest, SemanticsActions as A, SemanticsFlags as F, SemanticsNode,
         SemanticsNumeric, SemanticsRole,
@@ -240,7 +241,7 @@ impl Accessibility {
                             && !tree.semantic_flags(child).intersects(EXCLUDED)
                     })
                     .collect();
-                let cascade = changed.intersects(F::SECRET | F::DISABLED)
+                let cascade = changed.intersects(F::SECRET | F::DISABLED | F::READ_ONLY)
                     || !moved.is_empty() && ancestors(tree, id).any(|id| moved.contains(&id));
                 work.extend(
                     children
@@ -270,7 +271,7 @@ impl Accessibility {
                         };
                         let (anchor, focus) = (text.position(anchor), text.position(focus));
                         node.set_text_selection(TextSelection { anchor, focus });
-                        if semantic.actions.contains(A::EDIT_TEXT) {
+                        if semantic.actions.contains(A::EDIT_TEXT) || semantic.flags.contains(F::READ_ONLY) {
                             node.add_action(Action::SetTextSelection);
                         }
                     }
@@ -331,7 +332,8 @@ impl Accessibility {
     }
 
     fn route_action(&self, tree: &mut UiTree, request: ActionRequest) -> Option<ActionResult> {
-        self.scope
+        let (root, _) = self
+            .scope
             .filter(|&(_, tree_id)| tree_id == request.target_tree)?;
         let id = tree.node_for_semantics_id(request.target_node.0)?;
         let published = self.nodes.get(&id)?;
@@ -339,7 +341,12 @@ impl Accessibility {
         let (_, capability) = ACTIONS
             .into_iter()
             .find(|(action, _)| *action == request.action)?;
-        if !tree.semantic_action_allowed(id, capability) {
+        let allowed = if request.action == Action::SetTextSelection {
+            !semantic.flags.contains(F::SECRET) && tree.can_interact_in(root, id, Interaction::Read)
+        } else {
+            tree.semantic_action_allowed(root, id, capability)
+        };
+        if !allowed {
             return None;
         }
         if !capability.intersects(A::ACTIVATE | A::FOCUS) && tree.marked_range_utf16(id).is_some() {
@@ -370,11 +377,11 @@ impl Accessibility {
                 tree.set_text_selection_utf16(id, [anchor, focus])
             }
             (Action::ReplaceSelectedText, Some(ActionData::Value(value))) => {
-                tree.edit_semantic_text(id, tree.selected_range_utf16(id)?, &value)
+                tree.edit_semantic_text(root, id, tree.selected_range_utf16(id)?, &value)
             }
             (Action::SetValue, Some(ActionData::Value(value))) => {
                 let end = tree.text_edit(id)?.draft().encode_utf16().count();
-                tree.edit_semantic_text(id, 0..end, &value)
+                tree.edit_semantic_text(root, id, 0..end, &value)
             }
             (Action::SetValue | Action::Increment | Action::Decrement, data) => {
                 let n = numeric(&semantic)?;

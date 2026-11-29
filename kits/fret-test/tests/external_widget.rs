@@ -209,8 +209,8 @@ fn double_click_and_enter_use_inline_core_text_editing() {
     assert!(!ui.tree.is_text_editing(field));
     ui.pump(Duration::from_millis(90)).unwrap();
     number_click(&mut ui, &mut number);
-    assert_eq!(ui.tree.ime_query().unwrap().node, field);
-    assert_eq!(ui.tree.copy_selection(), Some("10"));
+    assert_eq!(ui.tree.ime_query(ui.root()).unwrap().node, field);
+    assert_eq!(ui.tree.copy_selection(ui.root()), Some("10"));
     number_input(&mut ui, &mut number, InputEvent::TextCommit("22.5".into()));
     number_input(&mut ui, &mut number, key(KeyCode::Enter));
     assert!(!ui.tree.is_text_editing(field));
@@ -228,7 +228,7 @@ fn double_click_and_enter_use_inline_core_text_editing() {
     for (draft, exit) in [("12", KeyCode::Escape), ("invalid", KeyCode::Enter)] {
         assert!(number_input(&mut ui, &mut number, key(KeyCode::Enter)).consumed);
         assert!(ui.tree.is_text_editing(field));
-        assert_eq!(ui.tree.copy_selection(), Some("22.5"));
+        assert_eq!(ui.tree.copy_selection(ui.root()), Some("22.5"));
         number_input(&mut ui, &mut number, InputEvent::TextCommit(draft.into()));
         number_input(&mut ui, &mut number, key(exit));
         assert!(!ui.tree.is_text_editing(field));
@@ -244,6 +244,7 @@ fn double_click_and_enter_use_inline_core_text_editing() {
 fn numeric_semantic_requests_require_the_exact_enabled_target() {
     let (mut ui, mut number, path) = number_fixture(NUMBER_SOURCE);
     let field = number.field();
+    let root = ui.root();
     let parent = ui.tree.parent(field).unwrap();
     let request = |target, action, numeric| SemanticActionRequest {
         target,
@@ -259,13 +260,13 @@ fn numeric_semantic_requests_require_the_exact_enabled_target() {
             step: 0.5
         }
     );
-    assert!(!number.semantic_action(&mut ui.tree, request(parent, A::INCREMENT, None)));
+    assert!(!number.semantic_action(&mut ui.tree, root, request(parent, A::INCREMENT, None)));
     for data in [None, Some(f64::NAN), Some(f64::INFINITY)] {
-        assert!(!number.semantic_action(&mut ui.tree, request(field, A::SET_VALUE, data)));
+        assert!(!number.semantic_action(&mut ui.tree, root, request(field, A::SET_VALUE, data)));
     }
     ui.tree
         .set_pseudo_state(parent, PseudoState::DISABLED, true);
-    assert!(!number.semantic_action(&mut ui.tree, request(field, A::DECREMENT, None)));
+    assert!(!number.semantic_action(&mut ui.tree, root, request(field, A::DECREMENT, None)));
     ui.tree
         .set_pseudo_state(parent, PseudoState::DISABLED, false);
     assert!(ui.take_output().actions.is_empty());
@@ -275,7 +276,7 @@ fn numeric_semantic_requests_require_the_exact_enabled_target() {
         (A::DECREMENT, None, 10.0),
         (A::SET_VALUE, Some(200.0), 100.0),
     ] {
-        assert!(number.semantic_action(&mut ui.tree, request(field, action, data)));
+        assert!(number.semantic_action(&mut ui.tree, root, request(field, action, data)));
         assert_eq!(numeric(&ui, field).value, value);
         let output = ui.take_output();
         assert_eq!(
@@ -290,8 +291,8 @@ fn numeric_semantic_requests_require_the_exact_enabled_target() {
         assert!(output.cues.is_empty());
     }
     assert_eq!(ui.tree.focused(), None);
-    assert!(number.semantic_action(&mut ui.tree, request(field, A::ACTIVATE, None)));
-    assert_eq!(ui.tree.ime_query().unwrap().node, field);
+    assert!(number.semantic_action(&mut ui.tree, root, request(field, A::ACTIVATE, None)));
+    assert_eq!(ui.tree.ime_query(ui.root()).unwrap().node, field);
     assert!(ui.take_output().actions.is_empty());
     check_a11y_invariants(&ui.snapshot()).unwrap();
 }

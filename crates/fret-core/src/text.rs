@@ -25,6 +25,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     DirtyFlags, NodeId, NodeKind, UiTree,
+    behaviors::Interaction,
     input::{ChangeSource, CommitPolicy, EditPhase, KeyCode, KeyStroke, NavDirection},
     layout::{AvailableSpace, DEFAULT_ROOT_FONT_SIZE, Direction, Length},
     semantics::SemanticsFlags,
@@ -711,21 +712,14 @@ impl UiTree {
         };
         pub fn cancel_text_editing(&mut self, id: NodeId) -> bool = self.finish_text(id, None, ChangeSource::Programmatic);
         pub(crate) fn is_text_input(&self, id: NodeId) -> bool = self.text_edit(id).is_some_and(|edit| edit.enabled);
-        pub(crate) fn focus_text(&mut self, id: NodeId) -> bool = {
-            let enabled = self.is_text_input(id);
-            if enabled { self.set_text_editing(id, true); }
-            enabled
-        };
+        pub(crate) fn focus_text(&mut self, id: NodeId) -> bool = self.is_text_input(id) && self.begin_text(self.interaction_root(id), id);
     }
     pub fn set_text_editing(&mut self, id: NodeId, editing: bool) {
         if !editing {
             let source = self.active_input_device().source();
             self.finish_text(id, Some(CommitPolicy::Blur), source);
-        } else if let Some(edit) = self.text_state_mut(id)
-            && !edit.is_editing()
-        {
-            edit.original = Some(edit.draft.clone());
-            self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
+        } else {
+            self.begin_text(self.interaction_root(id), id);
         }
     }
     pub(crate) fn finish_text(
@@ -769,6 +763,15 @@ impl UiTree {
         true
     }
     accessors! {
+        fn begin_text(&mut self, root: NodeId, id: NodeId) -> bool = {
+            if !self.can_interact_in(root, id, Interaction::Edit) { return false; }
+            let Some(edit) = self.text_state_mut(id) else { return false; };
+            if !edit.is_editing() {
+                edit.original = Some(edit.draft.clone());
+                self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
+            }
+            true
+        };
         fn text_action(&mut self, id: NodeId, binding: crate::WriteBinding, phase: EditPhase, source: ChangeSource, text: SmolStr) -> () =
             self.emit_action(binding.action(id, UiValue::Str(text.into()), phase, source));
         fn publish_text_draft(&mut self, id: NodeId, binding: crate::WriteBinding, source: ChangeSource) -> () = {
@@ -801,6 +804,9 @@ impl UiTree {
         text: &str,
         selected: Option<Range<usize>>,
     ) -> bool {
+        if !self.can_interact_in(self.interaction_root(id), id, Interaction::Edit) {
+            return false;
+        }
         let Some(edit) = self.text_edits.get_mut(id).filter(|edit| edit.is_editing()) else {
             return false;
         };
@@ -831,9 +837,11 @@ impl UiTree {
     }
     accessors! {
         fn active_text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edit(id).filter(|edit| edit.is_editing());
-        fn non_composing_edit(&self, id: NodeId) -> Option<&TextEditState> = self.active_text_edit(id).filter(|edit| !edit.composing());
+        pub(crate) fn selection_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edit(id).filter(|edit|
+            edit.is_editing() || edit.enabled && self.semantic_flags(id).contains(SemanticsFlags::READ_ONLY));
         fn secret_text(&self, id: NodeId) -> bool = self.semantic_flags(id).contains(SemanticsFlags::SECRET);
-        fn replace_draft(&mut self, id: NodeId, range: Range<usize>, text: &str, source: ChangeSource) -> bool = {
+        fn replace_draft(&mut self, root: NodeId, id: NodeId, range: Range<usize>, text: &str, source: ChangeSource) -> bool = {
+            if !self.can_interact_in(root, id, Interaction::Edit) { return false; }
             let edit = &mut self.text_edits[id];
             let base = edit.composition.take();
             let previous = base.as_ref().map_or(&edit.draft[range.clone()], |mark| &mark.replaced);
@@ -847,10 +855,11 @@ impl UiTree {
         };
         pub(crate) fn commit_text(&mut self, id: NodeId, text: &str, source: ChangeSource) -> bool =
             self.active_text_edit(id).map(|edit| edit.marked_range().unwrap_or_else(|| edit.selection()))
-                .is_some_and(|range| self.replace_draft(id, range, text, source));
+                .is_some_and(|range| self.replace_draft(self.interaction_root(id), id, range, text, source));
         /// Returns IME state for the focused editor. Geometry uses the latest text extraction.
-        pub fn ime_query(&self) -> Option<ImeQuery> = {
+        pub fn ime_query(&self, root: NodeId) -> Option<ImeQuery> = {
             let node = self.focused()?;
+            if !self.can_interact_in(root, node, Interaction::Edit) { return None; }
             let edit = self.active_text_edit(node)?;
             let marked = edit.marked_range();
             let caret = edit.caret();
@@ -867,26 +876,27 @@ impl UiTree {
             let purpose = if self.secret_text(node) { ImePurpose::Password } else { ImePurpose::Normal };
             Some(ImeQuery { node, purpose, cursor_area, marked_range_utf16: marked.map(|range| edit.to_utf16(range)) })
         };
-        fn clipboard_selection(&self) -> Option<(NodeId, Range<usize>, &str)> = {
+        fn clipboard_selection(&self, root: NodeId) -> Option<(NodeId, Range<usize>, &str)> = {
             let id = self.focused()?;
-            let edit = self.non_composing_edit(id)?;
+            if !self.can_interact_in(root, id, Interaction::Read) { return None; }
+            let edit = self.selection_edit(id).filter(|edit| !edit.composing())?;
             let range = edit.selection();
             if range.is_empty() || self.secret_text(id) { return None; }
             Some((id, range.clone(), edit.draft.get(range)?))
         };
         /// Borrows selected text without exporting secrets or active preedit.
-        pub fn copy_selection(&self) -> Option<&str> = self.clipboard_selection().map(|(_, _, text)| text);
+        pub fn copy_selection(&self, root: NodeId) -> Option<&str> = self.clipboard_selection(root).map(|(_, _, text)| text);
         /// Cuts the selection through the binding commit path when copying is allowed.
-        pub fn cut_selection(&mut self, source: ChangeSource) -> Option<String> = {
-            let (id, range, text) = self.clipboard_selection()?;
+        pub fn cut_selection(&mut self, root: NodeId, source: ChangeSource) -> Option<String> = {
+            let (id, range, text) = self.clipboard_selection(root)?;
             let text = text.to_owned();
-            self.replace_draft(id, range, "", source).then_some(text)
+            self.replace_draft(root, id, range, "", source).then_some(text)
         };
         /// Replaces the focused selection, including in password editors, outside preedit.
-        pub fn paste_text(&mut self, text: &str, source: ChangeSource) -> bool = {
+        pub fn paste_text(&mut self, root: NodeId, text: &str, source: ChangeSource) -> bool = {
             let Some(id) = self.focused() else { return false; };
-            let Some(range) = self.non_composing_edit(id).map(TextEditState::selection) else { return false; };
-            self.replace_draft(id, range, text, source)
+            let Some(range) = self.active_text_edit(id).filter(|edit| !edit.composing()).map(TextEditState::selection) else { return false; };
+            self.replace_draft(root, id, range, text, source)
         };
         pub fn selected_range_utf16(&self, id: NodeId) -> Option<Range<usize>> = {
             let edit = self.text_edit(id)?;
@@ -918,12 +928,12 @@ impl UiTree {
                 self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
             }
         };
-        pub fn replace_text_in_range_utf16(&mut self, id: NodeId, range: Range<usize>, text: &str, source: ChangeSource) -> bool = {
+        pub fn replace_text_in_range_utf16(&mut self, root: NodeId, id: NodeId, range: Range<usize>, text: &str, source: ChangeSource) -> bool = {
             let range = self.active_text_edit(id).and_then(|edit| {
                 edit.utf16_byte_range(range).filter(|range| edit.marked_range()
                     .is_none_or(|marked| source == ChangeSource::Keyboard && marked == *range))
             });
-            range.is_some_and(|range| self.replace_draft(id, range, text, source))
+            range.is_some_and(|range| self.replace_draft(root, id, range, text, source))
         };
         /// Returns surface-space geometry for IME candidate placement after text extraction.
         pub fn bounds_for_range(&self, id: NodeId, range: Range<usize>) -> Option<Rect> = {
@@ -935,12 +945,13 @@ impl UiTree {
     /// Applies a native accessibility text edit through the same binding commit path as IME.
     pub fn edit_semantic_text(
         &mut self,
+        root: NodeId,
         id: NodeId,
         range: Range<usize>,
         replacement: &str,
     ) -> bool {
         use crate::semantics::SemanticsActions as A;
-        if !self.semantic_action_allowed(id, A::EDIT_TEXT) {
+        if !self.semantic_action_allowed(root, id, A::EDIT_TEXT) {
             return false;
         }
         let Some(range) = self
@@ -951,8 +962,9 @@ impl UiTree {
             return false;
         };
         let source = ChangeSource::Programmatic;
-        self.set_text_editing(id, true);
-        self.replace_draft(id, range, replacement, source);
+        if !self.begin_text(root, id) || !self.replace_draft(root, id, range, replacement, source) {
+            return false;
+        }
         let commit = self
             .write_binding(id, "value")
             .map_or(CommitPolicy::Blur, |binding| binding.commit);
@@ -971,7 +983,7 @@ impl UiTree {
         })
     }
     pub(crate) fn select_text_at(&mut self, id: NodeId, point: [f32; 2], extend: bool) -> bool {
-        let Some(edit) = self.non_composing_edit(id) else {
+        let Some(edit) = self.selection_edit(id).filter(|edit| !edit.composing()) else {
             return false;
         };
         let caret = self.text_byte_at(id, edit, point).unwrap_or(edit.caret());
@@ -981,7 +993,7 @@ impl UiTree {
     pub(crate) fn edit_text_key(&mut self, id: NodeId, stroke: &KeyStroke) -> bool {
         use KeyCode::{Arrow, Backspace, Character, Delete, End, Enter, Home};
         use NavDirection::{Left, Right, Up};
-        let Some(edit) = self.active_text_edit(id) else {
+        let Some(edit) = self.selection_edit(id) else {
             return false;
         };
         let text = edit.draft();
@@ -994,19 +1006,19 @@ impl UiTree {
                 self.set_text_selection(id, [0, text.len()]);
                 return true;
             }
-            Enter => {
+            Enter if edit.is_editing() => {
                 return self
                     .write_binding(id, "value")
                     .is_some_and(|b| b.commit == CommitPolicy::Blur)
                     || self.finish_text(id, Some(CommitPolicy::Enter), source);
             }
-            Backspace | Delete => {
+            Backspace | Delete if edit.is_editing() => {
                 let mut range = edit.selection();
                 if range.is_empty() {
                     let other = step_text(text, caret, stroke.key == Backspace, word);
                     range = other.min(caret)..other.max(caret);
                 }
-                return self.replace_draft(id, range, "", source);
+                return self.replace_draft(self.interaction_root(id), id, range, "", source);
             }
             Arrow(dir @ (Left | Right)) if !mods.meta => {
                 let reversed = *dir == Left;

@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 
-use crate::behaviors::{FocusState, LayerStack, MotionProperty, MotionState};
+use crate::behaviors::{FocusState, Interaction, LayerStack, MotionProperty, MotionState};
 use crate::input::InputState;
 use crate::layout::{
     AlignItems, AlignSelf, Direction, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack,
@@ -493,6 +493,11 @@ impl UiTree {
             Ok(())
         };
         /// Updates the fill color with paint-only invalidation.
+        pub fn style_mut(&mut self, id: NodeId, edit: impl FnOnce(&mut NodeStyle)) -> Result<(), TreeError> = {
+            let mut style = self.style(id).ok_or(TreeError::MissingNode)?.clone();
+            edit(&mut style);
+            self.set_style(id, style)
+        };
         pub fn set_background(&mut self, id: NodeId, background: Color) -> Result<(), TreeError> = {
             self.style(id).ok_or(TreeError::MissingNode)?;
             self.apply_property(id, "background", &UiValue::Color(background));
@@ -518,7 +523,7 @@ impl UiTree {
         self.bounds.insert(id, Rect::default());
         self.layout.spawn(id);
         self.dirty.insert(id, (DirtyFlags::empty(), 0));
-        self.update_focus_candidate(id, false);
+        self.update_focus_candidate(id);
         self.track_observation(|stats| stats.spawned += 1);
         self.invalidate(id, DirtyFlags::ALL, InvalidationCause::Topology);
         id
@@ -550,6 +555,17 @@ impl UiTree {
         Ok(())
     }
     fn reparent(&mut self, child: NodeId, old: Option<NodeId>, parent: Option<NodeId>) {
+        let focused = self
+            .focused()
+            .filter(|&id| old.is_some() && self.is_within(id, child));
+        let trap = focused.and_then(|_| self.focus_trap());
+        if old.is_some() {
+            if parent.is_none() {
+                self.remove_subtree_input(child);
+            } else {
+                self.clear_hovers(Some(child));
+            }
+        }
         self.unlink(child, old);
         self.links[child].parent = parent;
         if let Some(parent) = parent {
@@ -559,14 +575,26 @@ impl UiTree {
         self.invalidate_affines();
         self.children_changed(old.into_iter().chain(parent));
         self.mark_dirty(child, Dirty::ALL);
+        if old.is_some() {
+            self.cancel_occluded_input();
+            if let Some(id) = focused
+                && (parent.is_none()
+                    || trap.is_some_and(|scope| !self.is_within(id, scope))
+                    || !self.can_interact_in(self.interaction_root(id), id, Interaction::Focus))
+            {
+                self.cancel_text_editing(id);
+                self.set_focus(None);
+                if let Some(scope) = trap {
+                    self.focus_layer(scope);
+                }
+            }
+        }
     }
     pub fn remove_subtree(&mut self, id: NodeId) -> bool {
         if !self.links.contains_key(id) {
             return false;
         }
-        self.close_layers_in(id);
-        self.recover_focus(id);
-        self.remove_subtree_input(id);
+        self.suspend_input(id);
         let parent = self.parent(id);
         self.unlink(id, parent);
         self.children_changed(parent);
@@ -740,22 +768,14 @@ impl UiTree {
             self.invalidate_paint_order();
         }
         if flags.contains(DirtyFlags::A11Y) {
-            self.update_focus_candidate(id, false);
+            self.update_focus_candidate(id);
             if self.styles[id].display == Display::None {
-                self.recover_focus(id);
+                self.suspend_input(id);
             }
         }
         self.invalidate(id, flags, InvalidationCause::Property);
         !flags.is_empty()
     }
-    pub fn style_mut(&mut self, id: NodeId) -> Option<&mut NodeStyle> {
-        self.styles.get(id)?;
-        self.invalidate_paint_order();
-        self.mark_dirty(id, DirtyFlags::ALL);
-        self.update_focus_candidate(id, true);
-        self.styles.get_mut(id)
-    }
-
     pub fn set_pseudo_state(&mut self, id: NodeId, flag: PseudoState, enabled: bool) {
         let previous = self.pseudo_state(id);
         let mut state = previous;
@@ -770,7 +790,7 @@ impl UiTree {
         flags.set(Dirty::A11Y, changed.intersects(SEMANTIC_PSEUDO));
         self.invalidate(id, flags, InvalidationCause::Interaction);
         if enabled && changed.contains(PseudoState::DISABLED) {
-            self.recover_focus(id);
+            self.suspend_input(id);
         }
     }
     pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags, cause: InvalidationCause) {

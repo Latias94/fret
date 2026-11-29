@@ -130,13 +130,17 @@ fn flex_row_and_column_write_nested_absolute_bounds() {
     let column = fixed_box(&mut tree, 30.0, 40.0);
     let top = fixed_box(&mut tree, 8.0, 6.0);
     let bottom = fixed_box(&mut tree, 8.0, 6.0);
-    let style = tree.style_mut(root).unwrap();
-    style.padding = EdgeInsets::all(Length::Px(5.0));
-    style.gap = Length::Px(7.0);
-    let style = tree.style_mut(column).unwrap();
-    style.flex_direction = FlexDirection::Column;
-    style.padding = EdgeInsets::all(Length::Px(2.0));
-    style.gap = Length::Px(4.0);
+    tree.style_mut(root, |style| {
+        style.padding = EdgeInsets::all(Length::Px(5.0));
+        style.gap = Length::Px(7.0);
+    })
+    .unwrap();
+    tree.style_mut(column, |style| {
+        style.flex_direction = FlexDirection::Column;
+        style.padding = EdgeInsets::all(Length::Px(2.0));
+        style.gap = Length::Px(4.0);
+    })
+    .unwrap();
     tree.append_child(root, first).unwrap();
     tree.append_child(root, column).unwrap();
     tree.append_child(column, top).unwrap();
@@ -147,7 +151,8 @@ fn flex_row_and_column_write_nested_absolute_bounds() {
     assert_eq!(tree.bounds(top), Some(Rect::new(24.0, 7.0, 8.0, 6.0)));
     assert_eq!(tree.bounds(bottom), Some(Rect::new(24.0, 17.0, 8.0, 6.0)));
 
-    tree.style_mut(root).unwrap().flex_direction = FlexDirection::Column;
+    tree.style_mut(root, |style| style.flex_direction = FlexDirection::Column)
+        .unwrap();
     layout(&mut tree);
     assert_eq!(tree.bounds(column), Some(Rect::new(5.0, 22.0, 30.0, 40.0)));
     assert_eq!(tree.bounds(bottom), Some(Rect::new(7.0, 34.0, 8.0, 6.0)));
@@ -157,7 +162,8 @@ fn flex_row_and_column_write_nested_absolute_bounds() {
 fn insertion_removal_and_reparenting_update_the_mirror() {
     let mut tree = UiTree::new();
     let root = fixed_box(&mut tree, 100.0, 50.0);
-    tree.style_mut(root).unwrap().gap = Length::Px(3.0);
+    tree.style_mut(root, |style| style.gap = Length::Px(3.0))
+        .unwrap();
     let first = fixed_box(&mut tree, 10.0, 10.0);
     tree.append_child(root, first).unwrap();
     layout(&mut tree);
@@ -173,7 +179,10 @@ fn insertion_removal_and_reparenting_update_the_mirror() {
     assert_eq!(tree.bounds(next), Some(Rect::new(0.0, 0.0, 20.0, 10.0)));
 
     let other = fixed_box(&mut tree, 100.0, 50.0);
-    tree.style_mut(other).unwrap().padding = EdgeInsets::all(Length::Px(5.0));
+    tree.style_mut(other, |style| {
+        style.padding = EdgeInsets::all(Length::Px(5.0))
+    })
+    .unwrap();
     tree.append_child(other, next).unwrap();
     layout(&mut tree);
     assert_eq!(tree.bounds(next), Some(Rect::new(5.0, 5.0, 20.0, 10.0)));
@@ -187,16 +196,23 @@ fn insertion_removal_and_reparenting_update_the_mirror() {
 fn contained_edit_remeasures_only_the_changed_branch() {
     let mut tree = UiTree::new();
     let root = fixed_box(&mut tree, 200.0, 100.0);
-    tree.style_mut(root).unwrap().padding = EdgeInsets::all(Length::Px(5.0));
+    tree.style_mut(root, |style| {
+        style.padding = EdgeInsets::all(Length::Px(5.0))
+    })
+    .unwrap();
     let scroller = fixed_box(&mut tree, 150.0, 50.0);
-    let style = tree.style_mut(scroller).unwrap();
-    style.overflow = Overflow::Scroll;
-    style.padding = EdgeInsets::all(Length::Px(2.0));
+    tree.style_mut(scroller, |style| {
+        style.overflow = Overflow::Scroll;
+        style.padding = EdgeInsets::all(Length::Px(2.0));
+    })
+    .unwrap();
     let panel = fixed_box(&mut tree, 60.0, 30.0);
-    let style = tree.style_mut(panel).unwrap();
-    style.clip_children = true;
-    style.justify_content = JustifyContent::CENTER;
-    style.align_items = AlignItems::START;
+    tree.style_mut(panel, |style| {
+        style.clip_children = true;
+        style.justify_content = JustifyContent::CENTER;
+        style.align_items = AlignItems::START;
+    })
+    .unwrap();
     let label = tree.spawn(NodeKind::Text("a".into()), NodeStyle::default());
     let sibling = fixed_box(&mut tree, 50.0, 30.0);
     let sibling_label = tree.spawn(NodeKind::Text("b".into()), NodeStyle::default());
@@ -243,7 +259,8 @@ fn contained_edit_remeasures_only_the_changed_branch() {
         |_, _, _, _, _| panic!("clean layout must reuse the previous result"),
     );
 
-    tree.style_mut(panel).unwrap().width = Length::Px(70.0);
+    tree.style_mut(panel, |style| style.width = Length::Px(70.0))
+        .unwrap();
     layout_tree(
         &mut tree,
         ViewportMetrics::new((200.0, 100.0)),
@@ -251,7 +268,10 @@ fn contained_edit_remeasures_only_the_changed_branch() {
     );
     assert_eq!(tree.bounds(sibling).unwrap().x, 77.0);
 
-    tree.style_mut(root).unwrap().padding = EdgeInsets::all(Length::Px(8.0));
+    tree.style_mut(root, |style| {
+        style.padding = EdgeInsets::all(Length::Px(8.0))
+    })
+    .unwrap();
     layout_tree(
         &mut tree,
         ViewportMetrics::new((200.0, 100.0)),
@@ -276,13 +296,16 @@ fn grid_tracks_and_absolute_position_resolve_in_viewport_space() {
         },
     );
     let first = fixed_box(&mut tree, 10.0, 10.0);
-    tree.style_mut(first).unwrap().margin.left = Some(Length::Px(2.0));
+    tree.style_mut(first, |style| style.margin.left = Some(Length::Px(2.0)))
+        .unwrap();
     let second = tree.spawn(NodeKind::Box, NodeStyle::default());
     let overlay = fixed_box(&mut tree, 8.0, 10.0);
-    let style = tree.style_mut(overlay).unwrap();
-    style.position = Position::Absolute;
-    style.inset.right = Some(Length::Px(2.0));
-    style.inset.top = Length::Px(4.0);
+    tree.style_mut(overlay, |style| {
+        style.position = Position::Absolute;
+        style.inset.right = Some(Length::Px(2.0));
+        style.inset.top = Length::Px(4.0);
+    })
+    .unwrap();
     for child in [first, second, overlay] {
         tree.append_child(root, child).unwrap();
     }
@@ -292,7 +315,8 @@ fn grid_tracks_and_absolute_position_resolve_in_viewport_space() {
     assert_eq!(tree.bounds(second), Some(Rect::new(38.0, 3.0, 159.0, 34.0)));
     assert_eq!(tree.bounds(overlay), Some(Rect::new(190.0, 4.0, 8.0, 10.0)));
 
-    tree.style_mut(root).unwrap().width = Length::Px(120.0);
+    tree.style_mut(root, |style| style.width = Length::Px(120.0))
+        .unwrap();
     layout(&mut tree);
     assert_eq!(tree.bounds(second).unwrap().width, 79.0);
     assert_eq!(tree.bounds(overlay).unwrap().x, 110.0);

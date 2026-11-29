@@ -301,7 +301,8 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
     .unwrap();
     grid.sync_nodes(&mut tree, id, &[], |_, _| {}).unwrap();
     let slot = grid.node(GridSlot::Item(1)).unwrap();
-    tree.style_mut(slot).unwrap().focusable = true;
+    tree.style_mut(slot, |style| style.focusable = true)
+        .unwrap();
     tree.set_focus(Some(slot));
     assert_eq!(tree.focused(), Some(slot));
     patch_blueprint(&mut tree, &mut store, &mut mount, document()).unwrap();

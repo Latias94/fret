@@ -13,7 +13,7 @@ use slotmap::SparseSecondaryMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use crate::behaviors::{FocusCause, Layer, LayerKind, accepts_focus};
+use crate::behaviors::{FocusCause, Interaction, Layer, LayerKind, accepts_focus};
 use crate::layout::{Display, LayoutDirection, Length, Overflow};
 use crate::semantics::{SemanticsFlags, SemanticsNode};
 use crate::tree::{Affine2, accessors, records};
@@ -394,7 +394,7 @@ records! {
         drag: Option<DragSession>,
         drag_preview: Option<NodeId>, drag_over: Option<DropHit>,
         cues: Vec<UiCue>, actions: Vec<UiAction>, keymap: Keymap,
-        device: ActiveInputDevice, pub(crate) activity: u64, seat: u32, mouse_drift: [f32; 2],
+        device: ActiveInputDevice, pub(crate) activity: u64, pub(crate) root: Option<NodeId>, seat: u32, mouse_drift: [f32; 2],
         activation: Option<NodeId>, navigation: Option<NavDirection>, pointer_lock: Option<bool>,
     }
 }
@@ -521,10 +521,9 @@ impl UiTree {
         pub fn active_input_device(&self) -> ActiveInputDevice = self.input.device;
         pub fn input_activity(&self) -> u64 = self.input.activity;
         pub fn keymap_mut(&mut self) -> &mut Keymap = &mut self.input.keymap;
-        fn keyboard_target(&self, scope: Option<NodeId>) -> Option<NodeId> =
-            self.focused().filter(|&id| scope.is_none_or(|root| self.is_within(id, root)));
-        pub fn wants_keyboard(&self) -> bool = self.layers().shortcut_scope().is_some()
-            || self.focused().is_some_and(|id| self.is_text_editing(id));
+        pub fn wants_keyboard(&self, root: NodeId) -> bool = self.layers().input_scope()
+            .or(self.focused().filter(|&id| self.is_text_editing(id)))
+            .is_some_and(|id| self.can_interact_in(root, id, Interaction::Focus));
         pub fn set_key_context(&mut self, id: NodeId, context: Option<ContextTag>) -> () = {
             if let Some(node) = self.input_node(id, context.is_some()) { node.context = context; }
             self.reset_key_chord();
@@ -667,7 +666,11 @@ impl UiTree {
             || self.capture(spec.id).is_some_and(|capture| {
                 capture.press.is_none() && capture.spec.target != spec.target
             })
-            || !self.node_available(spec.target)
+            || !self.can_interact_in(
+                self.interaction_root(spec.target),
+                spec.target,
+                Interaction::Pointer,
+            )
         {
             return false;
         }
@@ -778,6 +781,20 @@ impl UiTree {
         }
         self.cancel_target_input(root, true);
     }
+    accessors! {
+        /// Closes attached layers and retires input for a suspended subtree.
+        pub fn suspend_input(&mut self, root: NodeId) -> () = {
+            self.close_layers_in(root);
+            self.recover_focus(root);
+            self.remove_subtree_input(root);
+        };
+        pub(crate) fn cancel_occluded_input(&mut self) -> () = {
+            let blocked = |tree: &Self, id| !tree.can_interact_in(tree.interaction_root(id), id, Interaction::Pointer);
+            if self.drag_session().and_then(|drag| self.local_drag_source(drag)).is_some_and(|id| blocked(self, id)) { self.end_drag(true); }
+            if self.drag_over().is_some_and(|(id, _)| blocked(self, id)) { self.set_drag_over(None); }
+            self.cancel_captures(blocked, false);
+        };
+    }
     pub(crate) fn cancel_target_input(&mut self, root: NodeId, subtree: bool) {
         if !subtree && let Some((_, lifetime)) = self.input.drag_sources.get_mut(&root) {
             *lifetime = None;
@@ -795,7 +812,7 @@ impl UiTree {
         self.cancel_captures(matches, false);
         self.clear_hovers(Some(root));
     }
-    fn clear_hovers(&mut self, root: Option<NodeId>) {
+    pub(crate) fn clear_hovers(&mut self, root: Option<NodeId>) {
         while let Some(&(id, _)) = self
             .input
             .hovers
@@ -826,7 +843,13 @@ impl UiTree {
                     break;
                 }
                 self.set_pseudo_state(ancestor, PseudoState::HOVERED, enter);
-                if enter && self.node_available(ancestor) {
+                if enter
+                    && self.can_interact_in(
+                        self.interaction_root(ancestor),
+                        ancestor,
+                        Interaction::Pointer,
+                    )
+                {
                     self.emit_cue(ancestor, CueTrigger::Hover, id.source(), point);
                 }
                 node = self.route_parent(ancestor);
@@ -896,13 +919,9 @@ impl UiTree {
         }
         let bounds = self.bounds[root];
         let drawable = bounds.width > 0.0 && bounds.height > 0.0;
-        if style.clips_children()
-            && !(drawable
-                && inverse
-                    .inverse(0.0)?
-                    .bounds(bounds)
-                    .contains(point[0], point[1]))
-        {
+        let [x, y] = inverse.point(point);
+        let inside = drawable && bounds.contains(x, y);
+        if style.clips_children() && !inside {
             return None;
         }
         let scroll = self.scroll_offset(root);
@@ -918,11 +937,7 @@ impl UiTree {
             }
         }
         best.map(|(_, hit)| hit).or_else(|| {
-            let [x, y] = inverse.point(point);
-            (drawable
-                && (INSPECT || style.pointer_events == PointerEvents::Auto)
-                && bounds.contains(x, y))
-            .then_some(root)
+            (inside && (INSPECT || style.pointer_events == PointerEvents::Auto)).then_some(root)
         })
     }
     accessors! {
@@ -936,17 +951,14 @@ impl UiTree {
             path.iter().copied().find(|&id| self.pseudo_state(id).contains(PseudoState::DISABLED));
         fn interactive_viewport(&self, id: NodeId) -> bool =
             matches!(self.kind(id), Some(NodeKind::Viewport { interactive: true, .. }));
-        fn blur_text_pointer(&mut self) -> () = {
-            if self.layers().top_overlay().is_none() && self.focused().is_some_and(|id| self.is_text_editing(id)) {
+        fn blur_text_pointer(&mut self, root: NodeId) -> () = {
+            if self.focused().is_some_and(|id| self.is_text_editing(id)
+                && self.can_interact_in(root, id, Interaction::Pointer)) {
                 self.focus_with_cause(None, FocusCause::Pointer);
             }
         };
     }
     fn activate(&mut self, path: &[NodeId], source: ChangeSource, point: [f32; 2]) -> bool {
-        if let Some(id) = self.disabled_in(path) {
-            self.emit_cue(id, CueTrigger::Disabled, source, point);
-            return true;
-        }
         let owner = path
             .iter()
             .copied()
@@ -969,14 +981,6 @@ impl UiTree {
         };
         self.trigger(layer.root, "dismiss", source);
         self.close_layer(layer.root)
-    }
-    fn capture_blocked(&self, target: NodeId) -> bool {
-        let root = self.ancestors(target).last().unwrap_or(target);
-        let layer = self
-            .layers()
-            .paint_order()
-            .rfind(|layer| layer.root == root || layer.kind != LayerKind::Persistent);
-        !self.node_available(target) || layer.is_some_and(|layer| layer.root != root)
     }
     fn begin_drag(&mut self, root: NodeId, point: [f32; 2], capture: Capture) -> Option<()> {
         let [x, y] = capture.press?;
@@ -1013,7 +1017,7 @@ impl UiTree {
         allowed: &DropAllowed<'_>,
     ) -> Option<DropHit> {
         let hit = self.layer_hit::<false>(root, point).0?;
-        if !self.node_available(hit) {
+        if !self.can_interact_in(root, hit, Interaction::Pointer) {
             return None;
         }
         self.routed_ancestors(root, hit).find_map(|id| {
@@ -1087,10 +1091,10 @@ impl UiTree {
         drop_allowed: &DropAllowed<'_>,
     ) -> InputResponse {
         self.track_observation(|stats| stats.input_events += 1);
+        self.input.root = Some(root);
         self.input.activation = None;
         self.input.navigation = None;
         self.refresh_affines();
-        self.recover_unavailable_focus();
         let mut path = std::mem::take(&mut self.input.ancestor_path);
         path.clear();
         let mut response = if let Some(pointer) = event.pointer() {
@@ -1140,7 +1144,7 @@ impl UiTree {
             .and_then(|drag| self.local_drag_source(drag))
             .or(capture.map(|c| c.target));
         let releases = matches!(phase, Up(button) if held.is_none_or(|held| held == button));
-        if anchor.is_some_and(|id| self.capture_blocked(id)) {
+        if anchor.is_some_and(|id| !self.can_interact_in(root, id, Interaction::Pointer)) {
             self.cancel_pointer(id, false);
             if let Up(button) = phase
                 && releases
@@ -1176,7 +1180,10 @@ impl UiTree {
             };
             self.update_hover(
                 id,
-                hover.filter(|_| self.input.device == id.device()),
+                hover.filter(|&hit| {
+                    self.input.device == id.device()
+                        && self.can_interact_in(root, hit, Interaction::Pointer)
+                }),
                 point,
             );
         }
@@ -1188,7 +1195,7 @@ impl UiTree {
                 self.suppress(id, button);
             }
             if !shield && matches!(phase, Down(PointerButton::Primary)) {
-                self.blur_text_pointer();
+                self.blur_text_pointer(root);
             }
             return response;
         };
@@ -1200,6 +1207,9 @@ impl UiTree {
             return response;
         }
         let viewport = self.interactive_viewport(target);
+        if !self.can_interact_in(root, target, Interaction::Pointer) {
+            return InputResponse::routed(None, shield);
+        }
         if viewport && let Some(inverse) = self.node_inverse(target) {
             let [x, y] = inverse.point(point);
             let rect = self.viewport_content_rect(target);
@@ -1231,7 +1241,7 @@ impl UiTree {
             if let Some(focus) = focus {
                 self.focus_with_cause(Some(focus), FocusCause::Pointer);
             } else if button == PointerButton::Primary {
-                self.blur_text_pointer();
+                self.blur_text_pointer(root);
             }
             if button == PointerButton::Primary
                 && capture.is_none()
@@ -1318,12 +1328,17 @@ impl UiTree {
             self.switch_device(device);
         }
         let source = self.input.device.source();
-        let scope = self.layers().shortcut_scope();
-        let target = self.keyboard_target(scope);
-        self.route(root, target.or(scope).unwrap_or(root), path);
-        let editor = target
-            .and_then(|id| self.text_edit(id))
-            .filter(|edit| edit.is_editing());
+        let scope = self.focus_trap();
+        let allowed = |id| self.can_interact_in(root, id, Interaction::Focus);
+        let target = self.focused().filter(|&id| allowed(id));
+        if let Some(id) = target.or(scope).or(Some(root)).filter(|&id| allowed(id)) {
+            self.route(root, id, path);
+        }
+        let shortcuts = !self
+            .layers()
+            .paint_order()
+            .any(|layer| layer.block_shortcuts);
+        let editor = target.and_then(|id| self.selection_edit(id));
         let composing = editor.is_some_and(|edit| edit.composing());
         let editing = target.filter(|_| editor.is_some());
         let cancel = matches!(event, Cancel { .. })
@@ -1360,10 +1375,11 @@ impl UiTree {
                         .is_some_and(|id| self.preedit_text(id, "", None))
                     || self.clear_pointers(true)
                     || editing.is_some_and(|id| self.finish_text(id, None, source))
-                    || self.dismiss_layer(source)
+                    || (!path.is_empty() && self.dismiss_layer(source))
                     || self.bubble(path, "cancel", source)
             }
             KeyDown { .. } | KeyUp { .. } | Confirm { .. } | Navigate { .. } if composing => true,
+            _ if path.is_empty() => false,
             Confirm { .. } => activate(self),
             Navigate { direction, .. } => self.navigate_input(root, direction, editing.is_some()),
             KeyDown { stroke, repeat } if stroke.key != Modifier => {
@@ -1375,13 +1391,10 @@ impl UiTree {
                         })
                         .map(|i| path.len() - i)
                 };
-                let action = input.keymap.resolve(
-                    &stroke,
-                    repeat,
-                    editing.is_some(),
-                    depth,
-                    scope.is_none(),
-                );
+                let action =
+                    input
+                        .keymap
+                        .resolve(&stroke, repeat, editing.is_some(), depth, shortcuts);
                 if let Some(action) = action {
                     if let Some((action, source)) = action.zip(path.first().copied())
                         && self.kind(source).is_some()
@@ -1398,7 +1411,8 @@ impl UiTree {
                         _ => {
                             let handled = self.bubble(path, "key-down", source)
                                 | editing.is_some_and(|id| self.edit_text_key(id, &stroke));
-                            accepts_text = editing.is_some() && !handled;
+                            accepts_text =
+                                editing.is_some_and(|id| self.is_text_editing(id)) && !handled;
                             handled || editing.is_some() && plain
                         }
                     }
@@ -1410,7 +1424,9 @@ impl UiTree {
         InputResponse {
             consumed: consumed || scope.is_some(),
             accepts_text,
-            target: self.focused(),
+            target: self
+                .focused()
+                .filter(|&id| self.can_interact_in(root, id, Interaction::Focus)),
             ..Default::default()
         }
     }

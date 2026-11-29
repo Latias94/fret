@@ -44,6 +44,17 @@ fn recycling_suspends_input_before_binding_the_next_key() {
     let mut pool = NodePool::default();
     pool.reconcile(&mut tree, [1], |_, _| {});
     let node = pool.get(&1).unwrap();
+    tree.set_text(node, "row 0").unwrap();
+    tree.set_text_input(node, true);
+    tree.set_focus(Some(node));
+    tree.dispatch_input(
+        node,
+        fret_core::InputEvent::ImePreedit {
+            text: "old".into(),
+            selection_utf16: None,
+        },
+    );
+    assert!(tree.marked_range_utf16(node).is_some());
     assert!(tree.capture_pointer(PointerCapture {
         id: PointerId::Mouse,
         button: PointerButton::Primary,
@@ -60,6 +71,12 @@ fn recycling_suspends_input_before_binding_the_next_key() {
                 ..
             }
         ));
+        assert_eq!(tree.focused(), None);
+        assert!(!tree.is_text_editing(node));
+        assert_eq!(
+            tree.kind(node),
+            Some(&fret_core::NodeKind::Text("row 0".into()))
+        );
         assert!(tree.pointer_capture(PointerId::Mouse).is_none());
         assert_eq!(tree.take_pointer_lock_request(), Some(false));
     });

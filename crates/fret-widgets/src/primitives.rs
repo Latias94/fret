@@ -390,11 +390,7 @@ impl Widgets {
     /// Drops controller state for nodes retired outside the widget registry.
     pub fn prune(&mut self, tree: &mut UiTree) {
         let live = |id, tree: &UiTree| tree.kind(id).is_some();
-        if let Some((id, _)) = self.number.as_ref()
-            && !live(*id, tree)
-        {
-            self.cancel_number(tree, *id);
-        }
+        self.cancel_interrupted_number(tree);
         self.kinds.retain(|&id, _| live(id, tree));
         self.controls.retain(|&id, _| live(id, tree));
         self.targets.retain(|&id, _| live(id, tree));
@@ -433,6 +429,22 @@ impl Widgets {
                         ChangeSource::Programmatic,
                     );
                 }
+            }
+        }
+    }
+
+    fn cancel_interrupted_number(&mut self, tree: &mut UiTree) {
+        if let Some((id, mode)) = self.number.as_ref() {
+            let captured = |pointer| {
+                tree.pointer_capture(pointer)
+                    .is_some_and(|capture| capture.target == *id)
+            };
+            if !matches!(tree.kind(*id), Some(NodeKind::Text(_))) {
+                tree.suspend_input(*id);
+                self.cancel_number(tree, *id);
+            } else if matches!(mode, NumberMode::Press { pointer, .. } | NumberMode::Scrub { pointer, .. } if !captured(*pointer))
+            {
+                self.cancel_number(tree, *id);
             }
         }
     }
@@ -507,6 +519,7 @@ impl Widgets {
 
     /// Updates an idle value from host state. Interactive edits keep their own draft.
     pub fn set_value(&mut self, tree: &mut UiTree, id: NodeId, value: UiValue) -> bool {
+        self.cancel_interrupted_number(tree);
         if self
             .number
             .as_ref()
@@ -574,12 +587,7 @@ impl Widgets {
         drop_allowed: &DropAllowed<'_>,
     ) -> InputResponse {
         use InputEvent::*;
-        if let Some((id, _)) = self.number.as_ref()
-            && !matches!(tree.kind(*id), Some(NodeKind::Text(_)))
-        {
-            tree.suspend_input(*id);
-            self.cancel_number(tree, *id);
-        }
+        self.cancel_interrupted_number(tree);
         let focus = tree.focused();
         let composing = focus.is_some_and(|id| tree.marked_range_utf16(id).is_some());
         if let KeyDown { stroke, .. } | KeyUp { stroke } = &event {
@@ -718,13 +726,14 @@ impl Widgets {
             action,
             numeric,
         } = request;
-        if !tree.semantic_action_allowed(id, action) {
+        self.cancel_interrupted_number(tree);
+        if !tree.semantic_action_allowed(root, id, action) {
             return false;
         }
         let source = ChangeSource::Programmatic;
         match action {
             SemanticAction::ACTIVATE => {
-                let triggered = tree.activate_semantic(id);
+                let triggered = tree.activate_semantic(root, id);
                 self.activate(tree, root, id, source) || triggered
             }
             SemanticAction::EXPAND | SemanticAction::COLLAPSE => {
@@ -738,7 +747,7 @@ impl Widgets {
                 }
                 let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
                     return numeric.is_some_and(|value| {
-                        tree.edit_semantic_value(id, action, UiValue::F64(value))
+                        tree.edit_semantic_value(root, id, action, UiValue::F64(value))
                     });
                 };
                 let next = match action {
@@ -1029,6 +1038,13 @@ impl Widgets {
             && let Some(&header) = tree.children(group).first()
             && let Some(Target::Row(branch)) = self.targets.get(&header)
         {
+            if let Some(mut semantics) = tree.authored_semantics(header).cloned() {
+                semantics.flags.remove(SemanticsFlags::EXPANDED);
+                semantics
+                    .actions
+                    .remove(SemanticAction::EXPAND | SemanticAction::COLLAPSE);
+                tree.set_semantics(header, Some(semantics));
+            }
             tree.set_control_activation(branch.fold, false);
             let _ = tree.set_text(branch.fold, SmolStr::default());
         }
@@ -1042,6 +1058,7 @@ impl Widgets {
                 .is_some_and(|style| style.display != Display::None);
             tree.set_control_activation(branch.fold, true);
             let _ = tree.set_text(branch.fold, fold_label(open, true));
+            set_expanded(tree, header, open);
         }
         true
     }

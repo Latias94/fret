@@ -99,3 +99,50 @@ fn action_drain_releases_pointer_lock_without_a_native_input_event() {
     assert_eq!(response.pointer_lock, Some(false));
     assert!(ui.tree.take_pointer_lock_request().is_none());
 }
+
+#[test]
+fn a_shortcut_blocking_layer_prevents_native_clipboard_and_ime_on_background_focus() {
+    use fret_core::behaviors::{Layer, LayerKind};
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Text("private".into()),
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.set_text_input(root, true);
+    tree.set_focus(Some(root));
+    tree.set_text_selection_utf16(root, [0, 7]);
+    assert_eq!(tree.copy_selection(root), Some("private"));
+    let layer = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.open_layer(Layer {
+        root: layer,
+        kind: LayerKind::Popover,
+        anchor: None,
+        light_dismiss: false,
+        block_shortcuts: true,
+        hide_on_close: false,
+    })
+    .unwrap();
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    assert!(ui.tree.ime_query(root).is_none());
+    assert!(ui.tree.copy_selection(root).is_none());
+    for key in ["c", "x", "v"] {
+        let event = InputEvent::KeyDown {
+            stroke: KeyStroke {
+                key: KeyCode::Character(key.into()),
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+            repeat: false,
+        };
+        surface_input(&mut ui, &event, |_| {
+            panic!("a background editor touched the clipboard")
+        });
+    }
+    surface_input(&mut ui, &InputEvent::TextCommit("X".into()), |_| None);
+    assert_eq!(ui.tree.kind(root), Some(&NodeKind::Text("private".into())));
+}

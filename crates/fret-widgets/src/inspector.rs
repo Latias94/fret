@@ -846,6 +846,10 @@ impl VisualInspector {
         let display = if enabled { "none" } else { "flex" };
         tree.apply_property(self.root(), "display", &Value::Str(display.into()));
         self.sync_outline(tree);
+        if !enabled && tree.kind(self.root()).is_some() {
+            tree.open_layer(visual_layer(self.root()))
+                .expect("retained inspector");
+        }
     }
 
     /// Captures the inspected UI with debug overlays removed and secret content redacted.
@@ -896,6 +900,9 @@ impl VisualInspector {
                 style.display = Display::None;
             }
             let _ = tree.set_style(id, style);
+            if rects.is_some() {
+                tree.open_layer(visual_layer(id)).expect("retained outline");
+            }
         }
         true
     }

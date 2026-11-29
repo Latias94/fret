@@ -811,6 +811,7 @@ fn prop_edits_replace_aliases_and_clear_replaced_write_bindings() {
     let value = UiValue::Str("probe".into());
     let path = store.find_path("mod.editor.local").unwrap();
     assert!(tree.edit_semantic_value(
+        mounted.root(),
         id,
         fret_core::semantics::SemanticsActions::SET_VALUE,
         value.clone()
@@ -845,6 +846,7 @@ fn prop_edits_replace_aliases_and_clear_replaced_write_bindings() {
     assert_eq!(canonical_property("text_input", "bind:label"), "value");
     assert_eq!(canonical_property("box", "label"), "label");
     assert!(!tree.edit_semantic_value(
+        mounted.root(),
         id,
         fret_core::semantics::SemanticsActions::SET_VALUE,
         value

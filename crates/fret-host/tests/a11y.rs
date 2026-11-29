@@ -1002,3 +1002,90 @@ fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
         [menu, menu]
     );
 }
+
+#[test]
+fn modal_and_focus_scope_block_every_background_semantic_request() {
+    use fret_core::behaviors::FocusScope;
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let field = spawn_input(&mut tree, root, "before");
+    tree.set_semantics(
+        field,
+        Some(SemanticsNode {
+            actions: SemanticsActions::all(),
+            numeric: Some(SemanticsNumeric {
+                value: 4.0,
+                min: 0.0,
+                max: 10.0,
+                step: 1.0,
+            }),
+            ..Default::default()
+        }),
+    );
+    let trap = spawn_box(&mut tree);
+    let inside = spawn_input(&mut tree, trap, "inside");
+    tree.append_child(root, trap).unwrap();
+    let mut ui = HostedSurface::new(tree, Default::default(), Widgets::default(), root);
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let first = update(&mut bridge, &mut ui.tree, root, &ui.text);
+    let selection = *node(&first, access_id(field)).text_selection().unwrap();
+    let mut app = SemanticHost {
+        claim: true,
+        ..Default::default()
+    };
+    ui.tree.set_focus(Some(inside));
+    ui.tree.set_focus_scope(
+        trap,
+        FocusScope {
+            trap: true,
+            ..Default::default()
+        },
+    );
+    for modal in [false, true] {
+        if modal {
+            ui.tree
+                .open_layer(Layer {
+                    root: trap,
+                    kind: LayerKind::Modal,
+                    anchor: None,
+                    light_dismiss: false,
+                    block_shortcuts: true,
+                    hide_on_close: false,
+                })
+                .unwrap();
+        }
+        for (action, data) in [
+            (Action::Click, None),
+            (Action::Focus, None),
+            (Action::SetValue, Some(ActionData::Value("blocked".into()))),
+            (Action::SetValue, Some(ActionData::NumericValue(9.0))),
+            (
+                Action::SetTextSelection,
+                Some(ActionData::SetTextSelection(selection)),
+            ),
+            (
+                Action::ReplaceSelectedText,
+                Some(ActionData::Value("blocked".into())),
+            ),
+            (Action::Increment, None),
+            (Action::Decrement, None),
+            (Action::Expand, None),
+            (Action::Collapse, None),
+        ] {
+            assert!(
+                !ui.accessibility_action(
+                    SurfaceId(1),
+                    &mut app,
+                    &bridge,
+                    request(field, action, data)
+                ),
+                "{action:?}"
+            );
+        }
+        assert_eq!(ui.tree.focused(), Some(inside));
+        assert_eq!(ui.tree.kind(field), Some(&NodeKind::Text("before".into())));
+        assert!(ui.tree.pending_actions().is_empty());
+        assert!(app.requests.is_empty());
+    }
+}

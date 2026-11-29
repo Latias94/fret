@@ -698,3 +698,60 @@ fn nested_control_owns_activation_and_scrubbing_until_its_tab_is_suspended() {
     assert!(ui.release([x, y]).consumed);
     assert!(ui.tree.pending_actions().is_empty());
 }
+
+#[test]
+fn recycling_a_row_aborts_its_number_before_rebinding() {
+    use fret_widgets::virtual_list::NodePool;
+    let mut ui = Ui::new();
+    let mut pool = NodePool::default();
+    pool.reconcile(&mut ui.tree, [0], |_, _| {});
+    let row = pool.get(&0).unwrap();
+    ui.tree.append_child(ui.root, row).unwrap();
+    let path = DataStore::new().path("row.value");
+    let number = ui
+        .widgets
+        .spawn(
+            &mut ui.tree,
+            Some(row),
+            Primitive::DragNumber(DragNumber {
+                value: UiValue::F64(2.0),
+                range: NumberRange::Float {
+                    min: 0.0,
+                    max: 10.0,
+                },
+                speed: 0.5,
+                path: Some(path),
+            }),
+            fixed(100.0, 20.0),
+        )
+        .unwrap();
+    ui.layout();
+    let [x, y] = center(ui.tree.bounds(number).unwrap());
+    ui.press([x, y]);
+    assert_eq!(
+        ui.send(InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            x: x + 6.0,
+            y,
+            delta: [6.0, 0.0]
+        })
+        .pointer_lock,
+        Some(true)
+    );
+    assert_eq!(ui.tree.drain_actions().count(), 2);
+    pool.reconcile(&mut ui.tree, [50], |tree, _| {
+        assert!(ui.widgets.set_value(tree, number, UiValue::F64(8.0)));
+    });
+    assert_eq!(pool.get(&50), Some(row));
+    assert_eq!(ui.tree.take_pointer_lock_request(), Some(false));
+    assert_ne!(ui.tree.focused(), Some(number));
+    assert_eq!(ui.tree.kind(number), Some(&NodeKind::Text("8".into())));
+    assert!(matches!(
+        ui.tree.drain_actions().next(),
+        Some(UiAction::SetPath {
+            phase: EditPhase::Cancel,
+            value: UiValue::F64(2.0),
+            ..
+        })
+    ));
+}

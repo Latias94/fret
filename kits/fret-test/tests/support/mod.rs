@@ -392,6 +392,7 @@ impl DragNumber {
     pub(super) fn semantic_action(
         &mut self,
         tree: &mut UiTree,
+        root: NodeId,
         req: SemanticActionRequest,
     ) -> bool {
         use SemanticsActions as A;
@@ -400,7 +401,7 @@ impl DragNumber {
         };
         if req.target != field
             || self.edit.is_some()
-            || !tree.semantic_action_allowed(field, req.action)
+            || !tree.semantic_action_allowed(root, field, req.action)
         {
             return false;
         }

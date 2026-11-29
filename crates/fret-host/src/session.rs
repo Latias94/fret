@@ -11,7 +11,7 @@ use accesskit_winit::{Adapter, Event as AccessEvent, WindowEvent as AccessEventK
 use fret_core::{
     CursorIcon, ImePurpose, InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, NodeId,
     PointerButton, PointerId, UiAction, UiTree,
-    behaviors::KeepLifecycle,
+    behaviors::{Interaction, KeepLifecycle},
     input::{DragKindId, DragPayload, DragSession, PointerPhase as Mouse},
     layout::{Size, ViewportMetrics, layout_tree},
     paint::extract_draw_list,
@@ -387,7 +387,7 @@ impl NativeWindow {
 
     records! {
         fn update_ime(&self, ui: &HostedSurface) {
-            let Some(query) = ui.tree.ime_query() else { self.window.set_ime_allowed(false); return; };
+            let Some(query) = ui.tree.ime_query(ui.root) else { self.window.set_ime_allowed(false); return; };
             self.window.set_ime_purpose(match query.purpose {
                 ImePurpose::Normal => WinitIme::Normal, ImePurpose::Password => WinitIme::Password,
             });
@@ -1418,17 +1418,18 @@ records! {
         let InputEvent::KeyDown { stroke: KeyStroke { key: KeyCode::Character(key), modifiers }, repeat: false } = event
         else { return false; };
         if !(modifiers.ctrl || modifiers.meta) || modifiers.alt { return false; }
-        let Some(id) = ui.tree.focused().filter(|&id| ui.tree.is_text_editing(id))
-        else { return false; };
         let cut = key.eq_ignore_ascii_case("x");
         let paste = key.eq_ignore_ascii_case("v");
         if !cut && !paste && !key.eq_ignore_ascii_case("c") { return false; }
+        let Some(id) = ui.tree.focused().filter(|&id| ui.tree.text_edit(id).is_some()) else { return false; };
+        let intent = if paste || cut { Interaction::Edit } else { Interaction::Read };
+        if !ui.tree.can_interact_in(ui.root, id, intent) { return false; }
         if ui.tree.marked_range_utf16(id).is_some() { return true; }
         if paste {
-            if let Some(text) = clipboard(None) { ui.tree.paste_text(&text, Keyboard); }
-        } else if let Some(text) = ui.tree.copy_selection()
+            if let Some(text) = clipboard(None) { ui.tree.paste_text(ui.root, &text, Keyboard); }
+        } else if let Some(text) = ui.tree.copy_selection(ui.root)
             && clipboard(Some(text)).is_some() && cut {
-            ui.tree.cut_selection(Keyboard);
+            ui.tree.cut_selection(ui.root, Keyboard);
         }
         true
     }

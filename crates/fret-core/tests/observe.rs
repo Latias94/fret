@@ -123,7 +123,7 @@ fn resolved_semantics_keep_geometry_and_input_updates_until_a11y_acknowledges() 
         tree.node_for_semantics_id(button.semantics_id()),
         Some(button)
     );
-    assert!(tree.activate_semantic(button));
+    assert!(tree.activate_semantic(button, button));
     assert!(matches!(
         tree.drain_actions().next(),
         Some(fret_core::UiAction::Trigger {

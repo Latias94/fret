@@ -300,7 +300,9 @@ fn drag_reports_a_clipped_start_and_dispatches_a_real_drop() {
     );
     assert_eq!(ui.observe_cached_frame().input_events, 0);
 
-    ui.tree.style_mut(clip).unwrap().clip_children = false;
+    ui.tree
+        .style_mut(clip, |style| style.clip_children = false)
+        .unwrap();
     ui.pump(Duration::ZERO);
     ui.drag(&finder, delta, true).unwrap();
     assert_eq!(

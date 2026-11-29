@@ -478,7 +478,6 @@ pub fn layout_tree(
     layout.viewport = Some(metrics);
     layout.pending.clear();
     tree.invalidate_affines();
-    tree.recover_unavailable_focus();
     tree.track_observation(|stats| stats.layout_passes += 1);
 }
 

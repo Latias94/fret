@@ -377,6 +377,7 @@ fn grid_property_updates_reuse_tracks_and_mark_exact_dirty_flags() {
     assert_eq!(tree.style(node).unwrap().width, Length::Px(45.0));
     assert_eq!(tree.style(node).unwrap().tab_index, None);
     assert!(!tree.apply_property(node, "padding-", &UiValue::I64(45)));
-    assert_eq!(tree.style_mut(node).unwrap().padding, EdgeInsets::ZERO);
-    assert_eq!(tree.dirty_flags(node), DirtyFlags::ALL);
+    assert_eq!(tree.style(node).unwrap().padding, EdgeInsets::ZERO);
+    tree.style_mut(node, |_| {}).unwrap();
+    assert!(tree.dirty_flags(node).is_empty());
 }

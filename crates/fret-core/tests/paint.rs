@@ -94,8 +94,9 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
     ] if *bounds == all && *slices == nine_slice && tint.a == 0.5 && uniform_bytes[..3] == [1, 2, 3]));
     assert_eq!(tree.hit_test(root, 10.0, 10.0), Some(sprite));
 
-    tree.style_mut(sprite).unwrap().z_index = -1;
-    tree.style_mut(root).unwrap().clip_children = false;
+    tree.style_mut(sprite, |style| style.z_index = -1).unwrap();
+    tree.style_mut(root, |style| style.clip_children = false)
+        .unwrap();
     assert!(tree.remove_subtree(viewport));
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
     assert!(matches!(

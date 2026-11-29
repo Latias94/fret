@@ -20,6 +20,8 @@ records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum LayerKind { Persistent, Popover, Menu, Modal, }
     #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Interaction { Pointer, Focus, Restore, Activate, Read, Edit }
+    #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct Layer { pub root: NodeId, pub kind: LayerKind, pub anchor: Option<NodeId>, pub light_dismiss: bool, pub block_shortcuts: bool, pub hide_on_close: bool, }
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum PlacementSide { Above, Below, Left, Right, }
@@ -91,8 +93,7 @@ impl LayerStack {
         pub fn is_layer_root(&self, root: NodeId) -> bool = self.roots.contains_key(&root);
         pub(crate) fn is_closed(&self, root: NodeId) -> bool = self.roots.get(&root) == Some(&false);
         pub fn top_overlay(&self) -> Option<Layer> = self.overlay(|_| true);
-        pub(crate) fn shortcut_scope(&self) -> Option<NodeId> = self.overlay(|l| l.block_shortcuts).map(|l| l.root);
-        fn trap(&self) -> Option<NodeId> = self.overlay(|l| l.kind.traps_focus()).map(|l| l.root);
+        pub(crate) fn input_scope(&self) -> Option<NodeId> = self.overlay(|l| l.block_shortcuts || l.kind.traps_focus()).map(|l| l.root);
         fn overlay(&self, matches: impl Fn(Layer) -> bool) -> Option<Layer> =
             self.paint_order().rfind(|l| l.kind != LayerKind::Persistent && matches(*l));
     }
@@ -235,11 +236,6 @@ impl SpatialNav {
 impl UiTree {
     accessors! {
         pub fn layers(&self) -> &LayerStack = &self.layers;
-        /// Closes attached overlays and cancels pointer interactions in a suspended subtree.
-        pub fn suspend_input(&mut self, root: NodeId) -> () = {
-            self.close_layers_in(root);
-            self.remove_subtree_input(root);
-        };
     }
     pub fn open_layer(&mut self, layer: Layer) -> Result<(), TreeError> {
         let id = layer.root;
@@ -261,6 +257,7 @@ impl UiTree {
         if layer.kind.traps_focus() {
             self.focus_layer(id);
         }
+        self.cancel_occluded_input();
         Ok(())
     }
     pub fn close_layer(&mut self, root: NodeId) -> bool {
@@ -269,7 +266,7 @@ impl UiTree {
     }
     fn close_layer_at(&mut self, index: usize) {
         let root = self.layers.open[index].0.root;
-        let restore = self.focused_in(root).is_some() || self.layers.trap() == Some(root);
+        let restore = self.focused_in(root).is_some() || self.layers.input_scope() == Some(root);
         self.clear_pointer_hovers();
         let (layer, target) = self.layers.open.remove(index);
         self.layers.roots.insert(root, false);
@@ -284,9 +281,11 @@ impl UiTree {
         self.remove_subtree_input(root);
         self.layers_changed(root);
         if restore {
-            let target = target.filter(|&id| self.focus_allowed(id));
+            let target = target.filter(|&id| {
+                self.can_interact_in(self.interaction_root(id), id, Interaction::Focus)
+            });
             if target.is_none()
-                && let Some(scope) = self.layers.trap()
+                && let Some(scope) = self.layers.input_scope()
             {
                 self.focus_layer(scope);
             } else {
@@ -309,7 +308,10 @@ impl UiTree {
     }
     pub(crate) fn close_layers_in(&mut self, root: NodeId) {
         while let Some(index) = self.layers.open.iter().rposition(|(layer, _)| {
-            successors(Some(layer.root), |&id| self.parent(id)).any(|id| id == root)
+            [Some(layer.root), layer.anchor]
+                .into_iter()
+                .flatten()
+                .any(|id| successors(Some(id), |&id| self.parent(id)).any(|id| id == root))
         }) {
             self.close_layer_at(index);
         }
@@ -318,11 +320,12 @@ impl UiTree {
         pub(crate) fn ancestors(&self, node: NodeId) -> impl Iterator<Item = NodeId> = successors(Some(node), |&id| self.route_parent(id));
         pub(crate) fn is_within(&self, node: NodeId, root: NodeId) -> bool = self.ancestors(node).any(|id| id == root);
         pub(crate) fn route_parent(&self, node: NodeId) -> Option<NodeId> = self.parent(node).filter(|_| !self.layers.is_layer_root(node));
+        pub(crate) fn interaction_root(&self, id: NodeId) -> NodeId = self.input.root.unwrap_or_else(|| self.ancestors(id).last().unwrap_or(id));
         pub fn focused(&self) -> Option<NodeId> = self.focus.id;
         pub fn focus_cause(&self) -> FocusCause = self.focus.cause;
         pub fn focus_visible(&self) -> bool = self.focused().is_some_and(|id| self.pseudo_state(id).contains(PseudoState::FOCUS_VISIBLE));
         pub fn set_focus(&mut self, id: Option<NodeId>) -> () = self.focus_with_cause(id, FocusCause::Programmatic);
-        fn focus_layer(&mut self, root: NodeId) -> () = {
+        pub(crate) fn focus_layer(&mut self, root: NodeId) -> () = {
             let remembered = self.focus_scope(root).and_then(|scope| scope.last_focused);
             let next = remembered.filter(|&id| self.is_focusable(id, root))
                 .or_else(|| self.tab_candidate(root, None, false, true));
@@ -345,22 +348,20 @@ impl UiTree {
         fn focus_scope(&self, id: NodeId) -> Option<&FocusScope> = self.focus.rules.get(&id)?.scope.as_ref();
         fn scopes(&self, id: NodeId) -> impl Iterator<Item = (NodeId, &FocusScope)> = self.ancestors(id).filter_map(|id| Some((id, self.focus_scope(id)?)));
     }
-    pub(crate) fn update_focus_candidate(&mut self, id: NodeId, style_may_change: bool) {
-        if style_may_change || can_focus(&self.styles[id]) {
+    pub(crate) fn update_focus_candidate(&mut self, id: NodeId) {
+        if can_focus(&self.styles[id]) {
             self.focus.candidates.insert(id);
         } else {
             self.focus.candidates.remove(&id);
         }
     }
     pub(crate) fn focus_with_cause(&mut self, id: Option<NodeId>, cause: FocusCause) {
-        if id.is_some_and(|id| {
-            let trap = if cause == FocusCause::Restored {
-                None
-            } else {
-                self.focus_trap()
-            };
-            !self.available_in(id, trap, None)
-        }) {
+        let intent = if cause == FocusCause::Restored {
+            Interaction::Restore
+        } else {
+            Interaction::Focus
+        };
+        if id.is_some_and(|id| !self.can_interact_in(self.interaction_root(id), id, intent)) {
             return;
         }
         let old = std::mem::replace(&mut self.focus.id, id);
@@ -412,35 +413,37 @@ impl UiTree {
         }
     }
 
-    fn available_in(&self, id: NodeId, root: Option<NodeId>, excluded: Option<NodeId>) -> bool {
-        let mut inside = root.is_none();
-        let available = self.ancestors(id).all(|id| {
-            inside |= root == Some(id);
-            excluded != Some(id) && self.available_style(id).is_some()
-        });
-        inside && available
-    }
-    fn focus_trap(&self) -> Option<NodeId> {
-        let layer = self.layers.trap();
-        let from = self
-            .focused()
-            .filter(|&id| self.available_in(id, layer, None));
-        from.and_then(|id| self.scopes(id).find(|(_, scope)| scope.trap))
-            .map(|(id, _)| id)
-            .or(layer)
-    }
     accessors! {
-        pub(crate) fn node_available(&self, id: NodeId) -> bool = self.available_in(id, None, None);
-        fn available_style(&self, id: NodeId) -> Option<&NodeStyle> = self.style(id).filter(|style| {
-            style.display != Display::None && !self.layers.is_closed(id)
-                && !self.pseudo_state(id).contains(PseudoState::DISABLED)
-        });
-        pub(crate) fn focus_allowed(&self, id: NodeId) -> bool = self.available_in(id, self.focus_trap(), None);
-        fn is_focusable(&self, id: NodeId, root: NodeId) -> bool = self.style(id).is_some_and(can_focus) && self.available_in(id, Some(root), None);
-        fn focused_in(&self, root: NodeId) -> Option<NodeId> = self.focused().filter(|&id| self.is_within(id, root));
-        pub(crate) fn recover_unavailable_focus(&mut self) -> () = {
-            if let Some(id) = self.focused().filter(|&id| !self.node_available(id)) { self.recover_focus(id); }
+        /// Checks routed ancestry, active scopes, and edit permissions for an interaction.
+        pub fn can_interact_in(&self, root: NodeId, id: NodeId, intent: Interaction) -> bool = {
+            use crate::semantics::SemanticsFlags as F;
+            let scope = match intent {
+                Interaction::Pointer => self.layers.paint_order().rfind(|l| l.kind != LayerKind::Persistent || self.is_within(id, l.root)).map(|l| l.root),
+                Interaction::Restore => self.layers.input_scope(),
+                _ => self.focus_trap(),
+            };
+            let anchor = intent == Interaction::Activate && self.layers.top_overlay()
+                .is_some_and(|l| l.kind == LayerKind::Menu && l.anchor == Some(id));
+            let (mut reachable, mut scoped) = (false, scope.is_none() || anchor);
+            let mut blocked = F::HIDDEN | F::DISABLED;
+            blocked.set(F::READ_ONLY, intent == Interaction::Edit);
+            !self.availability_flags(root).intersects(F::HIDDEN | F::DISABLED) && self.ancestors(id).all(|node| {
+                reachable |= node == root || self.layers.contains(node);
+                scoped |= scope == Some(node);
+                !self.availability_flags(node).intersects(blocked)
+            }) && reachable && scoped
         };
+        pub(crate) fn focus_trap(&self) -> Option<NodeId> = {
+            let layer = self.layers.input_scope();
+            self.focused().filter(|&id| layer.is_none_or(|scope| self.is_within(id, scope)))
+                .and_then(|id| self.scopes(id).find(|(_, scope)| scope.trap)).map(|(id, _)| id).or(layer)
+        };
+        fn available_style(&self, id: NodeId) -> Option<&NodeStyle> = self.style(id).filter(|_| {
+            !self.availability_flags(id).intersects(crate::semantics::SemanticsFlags::HIDDEN | crate::semantics::SemanticsFlags::DISABLED)
+        });
+        fn is_focusable(&self, id: NodeId, root: NodeId) -> bool = self.style(id).is_some_and(can_focus)
+            && self.is_within(id, root) && self.can_interact_in(root, id, Interaction::Focus);
+        fn focused_in(&self, root: NodeId) -> Option<NodeId> = self.focused().filter(|&id| self.is_within(id, root));
         fn navigation(&self, root: NodeId) -> (NodeId, Option<NodeId>, bool) = {
             let trap = self.focus_trap();
             let scope = trap.unwrap_or(root);
@@ -481,14 +484,19 @@ impl UiTree {
     fn restore_focus(&mut self, old: NodeId, unavailable: NodeId, reset: impl Fn(NodeId) -> bool) {
         let layer = self
             .layers
-            .trap()
+            .input_scope()
             .filter(|&id| !self.is_within(id, unavailable));
         let parent = self.route_parent(unavailable);
         let scope = parent
             .and_then(|id| self.scopes(id).next().map(|(id, _)| id))
             .or(layer)
             .or_else(|| self.ancestors(unavailable).last());
-        let allowed = |id| !reset(id) && self.available_in(id, scope, Some(unavailable));
+        let allowed = |id| {
+            !reset(id)
+                && !self.is_within(id, unavailable)
+                && scope.is_none_or(|scope| self.is_within(id, scope))
+                && self.can_interact_in(self.interaction_root(id), id, Interaction::Restore)
+        };
         let explicit = self.focus.rules.get(&old).and_then(|r| r.recovery);
         let [x, y] = self.center(old);
         let distance = |id| {
@@ -610,7 +618,7 @@ impl UiTree {
         let from_bounds = self.visual_bounds(from).unwrap_or_default();
         let search = |root| {
             self.nearest_focus(
-                |id| id != from && self.available_in(id, Some(root), None),
+                |id| id != from && self.is_focusable(id, root),
                 |id| SpatialNav::score(from_bounds, self.visual_bounds(id)?, direction),
             )
         };

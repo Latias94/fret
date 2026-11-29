@@ -568,6 +568,7 @@ fn associate_text_fields(tester: &mut FretTester) {
 }
 
 fn validate_actions(tester: &mut FretTester, scope: NodeId) {
+    let root = tester.root();
     let mut count = 0;
     for node in tester
         .snapshot()
@@ -575,7 +576,7 @@ fn validate_actions(tester: &mut FretTester, scope: NodeId) {
         .into_iter()
         .filter(|node| node.semantics.actions.contains(SemanticsActions::ACTIVATE))
     {
-        assert!(tester.tree.activate_semantic(node.id));
+        assert!(tester.tree.activate_semantic(root, node.id));
         let output = tester.take_output();
         let [UiAction::Trigger { source, action, .. }] = output.actions.as_slice() else {
             panic!("{:?} emitted {:?}", node.key, output.actions);
@@ -938,7 +939,8 @@ fn app_bindings_focus_dismissal_and_cues_keep_their_contracts() {
         tester.tree.style(apply).unwrap().background,
         token(&tester, "$surface.elevated")
     );
-    assert!(!tester.tree.activate_semantic(apply));
+    let root = tester.root();
+    assert!(!tester.tree.activate_semantic(root, apply));
 
     let field = Finder::Key("input").and(Finder::Role(SemanticsRole::TextInput));
     tester.click(&field, true).unwrap();

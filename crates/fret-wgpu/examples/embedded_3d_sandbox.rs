@@ -237,9 +237,7 @@ impl Hud {
             parse_blueprint(&assets.hud).map_err(|error| format!("{HUD_SOURCE} ({error})"))?;
         let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "SandboxHud", None)?;
         let root = mounted.root();
-        tree.style_mut(root)
-            .expect("mounted HUD root")
-            .pointer_events = PointerEvents::BoxNone;
+        tree.style_mut(root, |style| style.pointer_events = PointerEvents::BoxNone)?;
         let mut layer = Layer::new(renderer, tree, root);
         let hebrew = Blob::new(Arc::new(assets.hebrew));
         if layer

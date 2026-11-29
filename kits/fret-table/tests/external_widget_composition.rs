@@ -206,8 +206,10 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
     }
     assert!(ui.tree.pseudo_state(toggle).contains(PseudoState::CHECKED));
     assert_eq!(ui.tree.focused(), Some(toggle));
+    let root = ui.root();
     assert!(!number.semantic_action(
         &mut ui.tree,
+        root,
         SemanticActionRequest {
             target: toggle,
             action: SemanticsActions::ACTIVATE,

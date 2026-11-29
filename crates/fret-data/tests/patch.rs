@@ -880,7 +880,7 @@ fn disabled_binding_updates_input_semantics_and_cascade_in_one_flush() {
             tree.pseudo_state(node).contains(PseudoState::DISABLED),
             locked_out
         );
-        assert_eq!(tree.activate_semantic(node), !locked_out);
+        assert_eq!(tree.activate_semantic(mounted.root(), node), !locked_out);
     }
 }
 
@@ -1206,7 +1206,7 @@ fn mounted_text_input_gates_reads_and_applies_each_commit_policy() {
         let input = tree.children(root)[0];
         let next = tree.children(root)[1];
         tree.set_focus(Some(input));
-        assert!(tree.wants_keyboard());
+        assert!(tree.wants_keyboard(root));
         tree.dispatch_input(
             root,
             InputEvent::ImePreedit {
