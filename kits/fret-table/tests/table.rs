@@ -366,3 +366,51 @@ fn row_and_cell_selection_follow_keys_in_current_display_order() {
     assert!(table.select_cell("a", "b:c", false, true));
     assert!(!table.cell_selected("a", "b:c"));
 }
+
+#[test]
+fn replacing_data_prunes_deleted_keys_from_selection() {
+    let kept = ColumnDef::new("kept", 40.0);
+    let removed = ColumnDef::new("removed", 40.0);
+    let mut table = Table::new(vec![kept.clone(), removed.clone()]).unwrap();
+    table
+        .set_rows(vec![Row::new("stay"), Row::new("gone")])
+        .unwrap();
+    table.set_selection_mode(SelectionMode::Multiple, SelectionMode::Multiple);
+    assert!(table.select_row("stay", false, false));
+    assert!(table.select_row("gone", false, true));
+    assert!(table.select_cell("stay", "kept", false, false));
+    assert!(table.select_cell("stay", "removed", false, true));
+    assert!(table.select_cell("gone", "kept", false, true));
+
+    assert!(table.set_column_visible("kept", false));
+    table.set_rows(vec![Row::new("stay")]).unwrap();
+    assert_eq!(table.row_selection().len(), 1);
+    assert!(table.row_selection().contains("stay"));
+    assert_eq!(
+        table.row_selection().anchor().map(RowKey::as_str),
+        Some("stay")
+    );
+    assert_eq!(
+        table.selected_cells().collect::<HashSet<_>>(),
+        HashSet::from([("stay", "kept"), ("stay", "removed")])
+    );
+
+    table
+        .set_columns(vec![ColumnDef {
+            visible: false,
+            ..kept.clone()
+        }])
+        .unwrap();
+    assert_eq!(
+        table.selected_cells().collect::<Vec<_>>(),
+        [("stay", "kept")]
+    );
+
+    table.set_columns(vec![kept, removed]).unwrap();
+    table
+        .set_rows(vec![Row::new("stay"), Row::new("gone")])
+        .unwrap();
+    assert!(!table.row_selection().contains("gone"));
+    assert!(!table.cell_selected("gone", "kept"));
+    assert!(!table.cell_selected("stay", "removed"));
+}

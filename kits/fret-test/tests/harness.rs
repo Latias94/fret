@@ -1,9 +1,12 @@
 use std::time::Duration;
 
 use fret_core::{
-    InputEvent, NodeKind, NodeStyle, UiAction,
-    input::{CueTrigger, KeyCode, KeyStroke},
-    layout::{Length, Position},
+    InputEvent, NodeKind, NodeStyle, PointerButton, PointerId, UiAction,
+    input::{
+        CueTrigger, DragKindId, DragPayload, DropTarget, KeyCode, KeyStroke, PointerCapture,
+        PointerPhase,
+    },
+    layout::{Length, Position, ViewportMetrics},
     semantics::SemanticsRole,
 };
 use fret_data::parse_blueprint;
@@ -87,6 +90,117 @@ fn blocked_pointer_gestures_report_the_hit_without_firing() {
     ));
     let output = ui.take_output();
     assert!(output.actions.is_empty() && output.cues.is_empty());
+}
+
+#[test]
+fn checked_pointer_gestures_cannot_take_an_existing_mouse_capture() {
+    let mut ui = tester();
+    let container = ui.tree.children(ui.root())[0];
+    ui.pump(Duration::ZERO).unwrap();
+    let finder = Finder::Label("Save");
+    let [button] = finder.find(&ui.snapshot()).try_into().unwrap();
+    let bounds = ui.tree.visual_bounds(button).unwrap();
+    let x = bounds.x + bounds.width * 0.5;
+    let y = bounds.y + bounds.height * 0.5;
+    assert_eq!(ui.tree.hit_test(ui.root(), x, y), Some(button));
+
+    let capture = PointerCapture {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        target: container,
+        pointer_lock: false,
+        cancel_on_escape: false,
+    };
+    assert!(ui.tree.capture_pointer(capture));
+    for result in [ui.click(&finder, true), ui.drag(&finder, [0.0, 40.0], true)] {
+        assert!(matches!(
+            result,
+            Err(TestError::Missed { node, hit: Some(hit), .. }) if node == button && hit == container
+        ));
+    }
+    assert_eq!(ui.tree.pointer_capture(PointerId::Mouse), Some(capture));
+    assert_eq!(ui.pump(Duration::ZERO).unwrap().stats.input_events, 0);
+}
+
+#[test]
+fn checked_pointer_gestures_cannot_take_an_existing_mouse_drag() {
+    let mut ui = tester();
+    let container = ui.tree.children(ui.root())[0];
+    ui.pump(Duration::ZERO).unwrap();
+    let finder = Finder::Label("Save");
+    let [button] = finder.find(&ui.snapshot()).try_into().unwrap();
+    let kind = DragKindId(1);
+    ui.tree.set_drag_source(
+        button,
+        Some(DragPayload {
+            kind,
+            handle: 1,
+            text: None,
+        }),
+    );
+    ui.tree.set_drop_target(
+        container,
+        Some(DropTarget {
+            accepts: [kind].into_iter().collect(),
+            vertical_zones: false,
+        }),
+    );
+    let mouse = PointerId::Mouse;
+    ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(mouse, [48.0, 12.0]));
+    ui.dispatch(PointerPhase::Move([0.0, 28.0]).at(mouse, [48.0, 40.0]));
+    assert_eq!(ui.tree.drag_session().unwrap().pointer(), mouse);
+    assert_eq!(ui.tree.drag_over().map(|(node, _)| node), Some(container));
+    assert!(ui.tree.pointer_capture(mouse).is_none());
+    assert_eq!(ui.pump(Duration::ZERO).unwrap().stats.input_events, 2);
+
+    for result in [ui.click(&finder, true), ui.drag(&finder, [0.0, 40.0], true)] {
+        assert!(matches!(
+            result,
+            Err(TestError::Missed { node, hit: Some(hit), .. }) if node == button && hit == container
+        ));
+    }
+    assert_eq!(ui.tree.drag_session().unwrap().pointer(), mouse);
+    assert_eq!(ui.pump(Duration::ZERO).unwrap().stats.input_events, 0);
+    assert!(ui.take_output().actions.is_empty());
+}
+
+#[test]
+fn viewport_changes_refresh_retained_paint() {
+    let source = r##"
+        template "Test" {
+            box width="100vw" height=24 bg="#235180" {
+                text "A" width=80 height=24 font-size="1rem" text-color="#ffffff"
+            }
+        }
+    "##;
+    let mut ui =
+        FretTester::mount(parse_blueprint(source).unwrap(), "Test", (96.0, 64.0), &[]).unwrap();
+    let first = ui.pump(Duration::ZERO).unwrap();
+    let viewport = ViewportMetrics::new((144.0, 64.0));
+    ui.set_viewport(viewport);
+    let resized = ui.pump(Duration::ZERO).unwrap();
+    let node = ui.tree.children(ui.root())[0];
+    assert_eq!(ui.tree.bounds(node).unwrap().width, 144.0);
+    assert!(resized.repainted);
+    assert_ne!(
+        first.stats.draw_list_fingerprint,
+        resized.stats.draw_list_fingerprint
+    );
+    ui.check_retained_paint().unwrap();
+
+    ui.set_viewport(viewport);
+    assert!(!ui.pump(Duration::ZERO).unwrap().repainted);
+
+    let label = ui.tree.children(node)[0];
+    let bounds = ui.tree.bounds(label);
+    assert_eq!(ui.draw_list().glyphs()[0].key.size_px_q4, 16 * 16);
+    ui.set_viewport(ViewportMetrics {
+        root_font_size: 20.0,
+        ..viewport
+    });
+    assert!(ui.pump(Duration::ZERO).unwrap().repainted);
+    assert_eq!(ui.tree.bounds(label), bounds);
+    assert_eq!(ui.draw_list().glyphs()[0].key.size_px_q4, 20 * 16);
 }
 
 #[test]

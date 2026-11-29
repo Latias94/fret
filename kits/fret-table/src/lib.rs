@@ -136,9 +136,15 @@ impl Table {
         })
     }
 
-    /// Replaces the dataset atomically. Expansion and selection follow application keys.
+    /// Replaces the dataset atomically. Expansion follows application keys, and selection
+    /// retains keys still present in the dataset.
     pub fn set_rows(&mut self, rows: Vec<Row>) -> Result<(), TableError> {
         self.raw = RawRows::new(rows)?;
+        let raw = &self.raw;
+        retain_selection(&mut self.selected_rows, |key| raw.get(key).is_some());
+        retain_selection(&mut self.selected_cells, |key| {
+            split_selection_key(key).is_some_and(|(row, _)| raw.get(row).is_some())
+        });
         self.rows_dirty = true;
         Ok(())
     }
@@ -147,8 +153,13 @@ impl Table {
         self.raw.get(key)
     }
 
+    /// Replaces columns and removes selections for deleted columns.
     pub fn set_columns(&mut self, columns: Vec<ColumnDef>) -> Result<(), TableError> {
         self.columns = Columns::new(columns)?;
+        let columns = &self.columns;
+        retain_selection(&mut self.selected_cells, |key| {
+            split_selection_key(key).is_some_and(|(_, column)| columns.get(column).is_some())
+        });
         Ok(())
     }
 
@@ -386,6 +397,28 @@ impl Table {
             center_clip: columns.clip,
         }
     }
+}
+
+fn retain_selection(selection: &mut SelectionModel, keep: impl Fn(&str) -> bool) {
+    let anchor = selection.anchor().filter(|key| keep(key));
+    if anchor == selection.anchor() && selection.iter().all(|key| keep(key)) {
+        return;
+    }
+
+    let kept = || selection.iter().filter(|key| keep(key));
+    let anchor = anchor.or_else(|| kept().min());
+    let mut next = SelectionModel::new(selection.mode);
+    for key in kept().filter(|&key| Some(key) != anchor) {
+        next.select(key.clone(), &[], false, true);
+    }
+    if let Some(key) = anchor {
+        next.select(key.clone(), &[], false, true);
+        if !selection.contains(key) {
+            // A toggle can leave an unselected key as the range anchor.
+            next.select(key.clone(), &[], false, true);
+        }
+    }
+    *selection = next;
 }
 
 fn selection_key(row: &str, column: &str) -> RowKey {

@@ -164,11 +164,7 @@ impl GoldenRenderer {
             height: height_px,
             scale_factor: 1.0,
         };
-        let key = PassTargetKey {
-            color_format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            depth_format: None,
-            sample_count: 1,
-        };
+        let key = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb, None, 1);
         let extent = wgpu::Extent3d {
             width,
             height,

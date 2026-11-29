@@ -43,8 +43,14 @@ pub enum CatalogError {
         locale: String,
         reason: &'static str,
     },
+    #[error(
+        "Fluent message `{key}` in resource {index} uses a pattern that requires the full resolver"
+    )]
+    UnsupportedPattern { key: String, index: usize },
+    #[error("host functions require a catalog constructed with `with_full_resolver`")]
+    ResolverDisabled,
     #[error(transparent)]
-    Builtin(#[from] FluentError),
+    Fluent(#[from] FluentError),
 }
 
 /// An unsuccessful formatting request after all catalogs have been tried.
@@ -67,7 +73,7 @@ pub enum FormatError<'a> {
 pub struct FluentCatalog {
     locale: String,
     direction: Direction,
-    bundle: FluentBundle<FluentResource>,
+    bundle: Option<FluentBundle<FluentResource>>,
     rules: PluralRules,
     patterns: HashMap<Box<str>, CompiledMessage>,
 }
@@ -82,10 +88,27 @@ impl fmt::Debug for FluentCatalog {
 }
 
 impl FluentCatalog {
-    /// Parses FTL sources, registers Fluent's built-ins, and compiles common patterns.
+    /// Compiles FTL messages for allocation-free formatting into caller-reserved output.
+    /// Text, literals, variables and variable-based selects are supported.
     pub fn new(
         locale: &str,
         sources: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<Self, CatalogError> {
+        Self::load(locale, sources, false)
+    }
+
+    /// Enables Fluent's upstream resolver, which can allocate for references and functions.
+    pub fn with_full_resolver(
+        locale: &str,
+        sources: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<Self, CatalogError> {
+        Self::load(locale, sources, true)
+    }
+
+    fn load(
+        locale: &str,
+        sources: impl IntoIterator<Item = impl Into<String>>,
+        full_resolver: bool,
     ) -> Result<Self, CatalogError> {
         let language: LanguageIdentifier =
             locale.parse().map_err(|source| CatalogError::Locale {
@@ -113,12 +136,18 @@ impl FluentCatalog {
                     errors,
                 }
             })?;
-            for entry in resource.entries() {
-                if let ast::Entry::Message(message) = entry
-                    && let Some(compiled) = CompiledMessage::compile(message)
-                {
-                    patterns.insert(message.id.name.into(), compiled);
+            for message in resource.entries().filter_map(|entry| match entry {
+                ast::Entry::Message(message) => Some(message),
+                _ => None,
+            }) {
+                let compiled = CompiledMessage::compile(message);
+                if !full_resolver && !compiled.covers(message) {
+                    return Err(CatalogError::UnsupportedPattern {
+                        key: message.id.name.into(),
+                        index,
+                    });
                 }
+                patterns.insert(message.id.name.into(), compiled);
             }
             bundle
                 .add_resource(resource)
@@ -132,18 +161,22 @@ impl FluentCatalog {
         Ok(Self {
             locale,
             direction,
-            bundle,
+            bundle: full_resolver.then_some(bundle),
             rules,
             patterns,
         })
     }
 
     /// Registers a host function for this catalog's Fluent patterns.
-    pub fn add_function<F>(&mut self, name: &str, function: F) -> Result<(), FluentError>
+    pub fn add_function<F>(&mut self, name: &str, function: F) -> Result<(), CatalogError>
     where
         F: for<'a> Fn(&[FluentValue<'a>], &FluentArgs) -> FluentValue<'a> + Send + Sync + 'static,
     {
-        self.bundle.add_function(name, function)
+        self.bundle
+            .as_mut()
+            .ok_or(CatalogError::ResolverDisabled)?
+            .add_function(name, function)?;
+        Ok(())
     }
 
     fn write<'a>(&'a self, req: &L10nRequest<'_>, out: &mut String) -> Result<(), FormatError<'a>> {
@@ -155,8 +188,8 @@ impl FluentCatalog {
             return pattern.write(req, out, &self.rules);
         }
 
-        let message = self
-            .bundle
+        let bundle = self.bundle.as_ref().ok_or(FormatError::MissingPattern)?;
+        let message = bundle
             .get_message(req.key)
             .ok_or(FormatError::MissingPattern)?;
         let pattern = match req.attr {
@@ -171,8 +204,7 @@ impl FluentCatalog {
             })
             .collect::<FluentArgs<'_>>();
         let mut errors = Vec::new();
-        self.bundle
-            .write_pattern(out, pattern, Some(&args), &mut errors)?;
+        bundle.write_pattern(out, pattern, Some(&args), &mut errors)?;
         if errors.is_empty() {
             Ok(())
         } else {
@@ -190,15 +222,20 @@ struct CompiledMessage {
 }
 
 impl CompiledMessage {
-    fn compile(message: &ast::Message<&str>) -> Option<Self> {
-        let value = message.value.as_ref().and_then(Pattern::compile);
-        let attributes: Vec<_> = message
-            .attributes
-            .iter()
-            .map(|attr| (attr.id.name.into(), Pattern::compile(&attr.value)))
-            .collect();
-        (value.is_some() || attributes.iter().any(|(_, pattern)| pattern.is_some()))
-            .then_some(Self { value, attributes })
+    fn compile(message: &ast::Message<&str>) -> Self {
+        Self {
+            value: message.value.as_ref().and_then(Pattern::compile),
+            attributes: message
+                .attributes
+                .iter()
+                .map(|attr| (attr.id.name.into(), Pattern::compile(&attr.value)))
+                .collect(),
+        }
+    }
+
+    fn covers(&self, message: &ast::Message<&str>) -> bool {
+        (message.value.is_none() || self.value.is_some())
+            && self.attributes.iter().all(|(_, pattern)| pattern.is_some())
     }
 
     fn pattern(&self, attr: Option<&str>) -> Option<&Pattern> {

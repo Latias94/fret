@@ -7,7 +7,7 @@ use std::{
 };
 
 use fret_core::{
-    DirtyFlags, InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiAction, UiTree,
+    InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiAction, UiTree,
     input::{PointerPhase, UiCue},
     layout::{Size, ViewportMetrics, layout_tree},
     observe::{CoreFrameStats, SnapshotMode, UiObserver, UiSnapshot},
@@ -160,7 +160,10 @@ impl FretTester {
         &mut self.text
     }
     pub fn set_viewport(&mut self, viewport: ViewportMetrics) {
-        self.viewport = viewport;
+        if self.viewport != viewport {
+            self.viewport = viewport;
+            self.needs_paint = true;
+        }
     }
     pub fn snapshot(&self) -> UiSnapshot {
         self.tree.snapshot(SnapshotMode::Public)
@@ -224,6 +227,26 @@ impl FretTester {
         ];
         let start = [x, y];
         if check {
+            // An active drag keeps routing mouse events after it releases pointer capture.
+            if self
+                .tree
+                .drag_session()
+                .is_some_and(|drag| drag.pointer() == PointerId::Mouse)
+            {
+                return Err(TestError::Missed {
+                    node: *target,
+                    point: start,
+                    hit: self.tree.drag_over().map(|(node, _)| node),
+                });
+            }
+            // A new press cannot take over an existing gesture, even on the same node.
+            if let Some(capture) = self.tree.pointer_capture(PointerId::Mouse) {
+                return Err(TestError::Missed {
+                    node: *target,
+                    point: start,
+                    hit: Some(capture.target),
+                });
+            }
             let (width, height) = self.viewport.size;
             let hit = ((0.0..width).contains(&x) && (0.0..height).contains(&y))
                 .then(|| self.tree.hit_test(self.root, x, y))
@@ -277,13 +300,7 @@ impl FretTester {
                 }
             },
         );
-        let repainted = self.needs_paint
-            || self.tree.dirty_nodes().iter().any(|&id| {
-                self.tree
-                    .dirty_flags(id)
-                    .intersects(DirtyFlags::LAYOUT | DirtyFlags::PAINT)
-            })
-            || (self.tree.kind(self.root).is_none() && !self.list.commands.is_empty());
+        let repainted = self.needs_paint || self.tree.has_dirty_visuals();
         if repainted {
             extract_draw_list(&self.tree, self.root, &mut self.text, 1.0, &mut self.list);
             self.needs_paint = false;

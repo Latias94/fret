@@ -10,12 +10,12 @@ pub struct Paths {
     pub card_width: ::fret_data::PathKey<::fret_core::layout::Length>,
     pub draft: ::fret_data::PathId,
     pub host_message: ::fret_data::PathId,
-    pub hud_zoom: ::fret_data::PathKey<::core::primitive::f32>,
+    pub hud_zoom: ::fret_data::PathKey<::core::primitive::f64>,
     pub player_health: ::fret_data::PathKey<::core::primitive::f64>,
     pub player_items: ::fret_data::PathId,
     pub player_level: ::fret_data::PathKey<Level>,
     pub player_name: ::fret_data::PathKey<::std::sync::Arc<::core::primitive::str>>,
-    pub player_score: ::fret_data::PathKey<::core::primitive::i32>,
+    pub player_score: ::fret_data::PathKey<::core::primitive::i64>,
     pub ready: ::fret_data::PathKey<::core::primitive::bool>,
 }
 

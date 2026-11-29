@@ -34,19 +34,21 @@ pub struct Tables {
 impl Tables {
     /// Applies `MountedBlueprint::take_delta()` after a mount, flush, or hot reload.
     /// Pass `None` for `mounted` with the final delta returned by `unmount`.
+    /// `on_remove` receives each removed cell and row before deletion if it is still in the tree.
     pub fn apply_delta(
         &mut self,
         tree: &mut UiTree,
         mounted: Option<&MountedBlueprint>,
         delta: &MountDelta,
+        mut on_remove: impl FnMut(&UiTree, NodeId),
     ) {
         for &id in &delta.removed {
-            self.remove(tree, id);
+            self.remove(tree, id, &mut on_remove);
         }
         let Some(mounted) = mounted else { return };
         for &id in delta.spawned.iter().chain(&delta.props_changed) {
             if mounted.tag(id) != Some(DATA_TABLE_TAG.tag) || tree.kind(id).is_none() {
-                self.remove(tree, id);
+                self.remove(tree, id, &mut on_remove);
                 continue;
             }
             let state = self
@@ -75,10 +77,21 @@ impl Tables {
         self.tables.get_mut(&id)
     }
 
-    fn remove(&mut self, tree: &mut UiTree, root: NodeId) {
+    fn remove(
+        &mut self,
+        tree: &mut UiTree,
+        root: NodeId,
+        on_remove: &mut impl FnMut(&UiTree, NodeId),
+    ) {
         if let Some(mut table) = self.tables.remove(&root) {
             table.release_resize(tree);
-            table.clear_nodes(tree);
+            table.clear_nodes(tree, |tree, change| {
+                if let TableNodeChange::Cell(PoolChange::Remove { node, .. })
+                | TableNodeChange::Row(PoolChange::Remove { node, .. }) = change
+                {
+                    on_remove(tree, node);
+                }
+            });
         }
     }
 }
@@ -170,8 +183,8 @@ impl MountedTable {
             tree,
             window.rows.iter().map(|row| row.row.key.clone()),
             |tree, event| {
-                if let PoolChange::Bind { node, .. } = event
-                    && let Err(err) = tree.append_child(root, node)
+                if let PoolChange::Bind { node, previous, .. } = event
+                    && let Err(err) = attach_slot(tree, root, node, previous.is_some())
                 {
                     error = Some(err);
                 }
@@ -179,7 +192,7 @@ impl MountedTable {
             },
         );
         if let Some(error) = error {
-            self.clear_nodes(tree);
+            self.clear_nodes(tree, change);
             return Err(error);
         }
         let rows = &self.rows;
@@ -197,18 +210,22 @@ impl MountedTable {
                 })
             });
         self.cells.reconcile(tree, cells, |tree, event| {
-            if let PoolChange::Bind { key, node, .. } = event
+            if let PoolChange::Bind {
+                key,
+                node,
+                previous,
+            } = event
                 && let Err(err) = rows
                     .get(&TableRowKey::Data(key.row.clone()))
                     .ok_or(TreeError::MissingNode)
-                    .and_then(|parent| tree.append_child(parent, node))
+                    .and_then(|parent| attach_slot(tree, parent, node, previous.is_some()))
             {
                 error = Some(err);
             }
             change(tree, TableNodeChange::Cell(event));
         });
         if let Some(error) = error {
-            self.clear_nodes(tree);
+            self.clear_nodes(tree, change);
             return Err(error);
         }
         Ok(())
@@ -231,10 +248,8 @@ impl MountedTable {
                 .column(&resize.column)
                 .is_some_and(|col| col.visible);
             if !live_column || !within(tree, resize.divider, self.root) {
-                if live_column {
-                    self.table
-                        .set_column_size(&resize.column, f64::from(resize.width));
-                }
+                self.table
+                    .set_column_size(&resize.column, f64::from(resize.width));
                 self.release_resize(tree);
             } else if resize.captured(tree) {
                 if let InputEvent::PointerMove { id, x, .. } = *event
@@ -320,10 +335,35 @@ impl MountedTable {
         }
     }
 
-    fn clear_nodes(&mut self, tree: &mut UiTree) {
-        self.cells.reconcile(tree, [], |_, _| {});
-        self.rows.reconcile(tree, [], |_, _| {});
+    fn clear_nodes(
+        &mut self,
+        tree: &mut UiTree,
+        mut change: impl FnMut(&mut UiTree, TableNodeChange<'_>),
+    ) {
+        self.cells.reconcile(tree, [], |tree, event| {
+            change(tree, TableNodeChange::Cell(event))
+        });
+        self.rows.reconcile(tree, [], |tree, event| {
+            change(tree, TableNodeChange::Row(event))
+        });
     }
+}
+
+fn attach_slot(
+    tree: &mut UiTree,
+    parent: NodeId,
+    node: NodeId,
+    recycled: bool,
+) -> Result<(), TreeError> {
+    if recycled
+        && tree
+            .focused()
+            .is_some_and(|focused| within(tree, focused, node))
+    {
+        // Resolve blur while the old slot's bindings are still installed.
+        tree.set_focus(None);
+    }
+    tree.append_child(parent, node)
 }
 
 fn within(tree: &UiTree, node: NodeId, root: NodeId) -> bool {

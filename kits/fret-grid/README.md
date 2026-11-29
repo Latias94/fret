@@ -8,8 +8,9 @@ bands, overscan, and individually pinned cells.
 ## `data_grid` skin contract
 
 Register `DATA_GRID_TAG` with `mount_blueprint_with_tags` and pass each mount,
-binding, or patch delta to `GridMounts::apply_delta`. The host provides content,
-viewport dimensions, scroll offsets, and the visual skin.
+binding, or patch delta to `GridMounts::apply_delta`. Use its removal callback
+to release slot subscriptions, for example `|_, node| store.unsubscribe_node(node)`.
+The host provides content, viewport dimensions, scroll offsets, and the visual skin.
 
 | Property | Type | Meaning |
 | --- | --- | --- |
@@ -52,6 +53,9 @@ item, target, and both layouts before moving the item. A responsive item accepts
 insertion before or after it, a header appends to its category, and an empty
 responsive grid accepts a drop on its root. Matrix transfers require an empty
 cell. A reorder within one matrix can also swap occupied cells.
+
+For grids registered in one `GridMounts`, call `GridMounts::apply_drop` with the
+origin and destination root nodes.
 
 ## Upstream `0.4.0` evaluation
 

@@ -3,7 +3,10 @@ use fret_core::{
     input::{DropZone, PointerPhase},
     layout::{Length, Overflow, Size, ViewportMetrics, layout_tree},
 };
-use fret_grid::{Cell, Grid, GridItem, GridLayout, GridSection, GridSlot};
+use fret_data::{DataStore, parse_blueprint, patch::mount_blueprint_with_tags};
+use fret_grid::{
+    Cell, DATA_GRID_TAG, Grid, GridItem, GridLayout, GridMounts, GridSection, GridSlot,
+};
 use fret_render::Rect;
 
 const POINTER: PointerId = PointerId::Mouse;
@@ -280,4 +283,84 @@ fn empty_responsive_target_accepts_a_detached_drag_on_its_root() {
     assert!(keys(&origin).is_empty());
     assert_eq!(keys(&target), [1]);
     assert_eq!((origin.row_count(), target.row_count()), (0, 1));
+}
+
+#[test]
+fn sibling_mounted_grids_transfer_items_in_one_tree() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let source = r#"
+        template Transfer {
+            box width=160 height=60 flex-direction=row {
+                data_grid id=origin tile-width=40 tile-height=20 width=80 height=60 overflow=clip
+                data_grid id=destination tile-width=40 tile-height=20 width=80 height=60 overflow=clip
+            }
+        }
+    "#;
+    let mut mounted = mount_blueprint_with_tags(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Transfer",
+        None,
+        &[DATA_GRID_TAG],
+    )
+    .unwrap();
+    let root = mounted.root();
+    let container = tree.children(root)[0];
+    let origin = tree.children(container)[0];
+    let destination = tree.children(container)[1];
+    let mut grids = GridMounts::default();
+    let delta = mounted.take_delta();
+    let errors = grids.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    assert!(errors.is_empty(), "{errors:?}");
+
+    grids
+        .get_mut(origin)
+        .unwrap()
+        .set_sections(vec![GridSection {
+            items: vec![item(1), item(2)],
+            ..Default::default()
+        }])
+        .unwrap();
+    for id in [origin, destination] {
+        let grid = grids.get_mut(id).unwrap();
+        grid.set_viewport([80.0, 60.0]).unwrap();
+        grid.sync_nodes(&mut tree, id, &[], |_, _| {}).unwrap();
+    }
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((160.0, 60.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+
+    let item_node = grids.get(origin).unwrap().node(GridSlot::Item(1)).unwrap();
+    let from = tree.visual_bounds(item_node).unwrap();
+    let to = tree.visual_bounds(destination).unwrap();
+    start_drag(&mut tree, root, [from.x + 5.0, from.y + 5.0]);
+    route(
+        &mut tree,
+        root,
+        grids.get(destination).unwrap(),
+        grids.get(origin).unwrap(),
+        PointerPhase::Up(PRIMARY).at(POINTER, [to.x + 5.0, to.y + 5.0]),
+    );
+    let action = take_drop(&mut tree);
+    assert!(matches!(
+        &action,
+        UiAction::DragDrop { source: Some(node), target, .. }
+            if *node == item_node && *target == destination
+    ));
+    assert!(
+        grids
+            .apply_drop(&tree, origin, destination, &action)
+            .unwrap()
+    );
+    assert_eq!(keys(grids.get(origin).unwrap()), [2]);
+    assert_eq!(grids.get(destination).unwrap().item(1), Some(&item(1)));
+    assert!(
+        !grids
+            .apply_drop(&tree, origin, destination, &action)
+            .unwrap()
+    );
 }

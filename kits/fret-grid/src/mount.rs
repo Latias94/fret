@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
-use fret_core::{NodeId, UiTree, UiValue, layout::Length};
+use fret_core::{NodeId, UiAction, UiTree, UiValue, layout::Length};
 use fret_data::{
     patch::{CustomPropSpec, CustomTagSpec, MountDelta, MountedBlueprint},
     value::ValueKind,
 };
 
-use crate::{Grid, GridError, GridLayout, GridOptions, ScrollAnchor};
+use crate::{Grid, GridError, GridLayout, GridOptions, PoolChange, ScrollAnchor};
 
 /// Register this spec with `mount_blueprint_with_tags` for the `data_grid` skin tag.
 pub const DATA_GRID_TAG: CustomTagSpec = CustomTagSpec {
@@ -41,6 +41,7 @@ pub struct GridMounts {
 struct Entry {
     grid: Grid,
     authored_layout: GridLayout,
+    authored_options: GridOptions,
 }
 
 impl GridMounts {
@@ -52,16 +53,41 @@ impl GridMounts {
         self.entries.get_mut(&node).map(|entry| &mut entry.grid)
     }
 
+    /// Applies a drop between grid roots in this mount. Pass the same root for a local reorder.
+    pub fn apply_drop(
+        &mut self,
+        tree: &UiTree,
+        origin: NodeId,
+        destination: NodeId,
+        action: &UiAction,
+    ) -> Result<bool, GridError> {
+        if origin == destination {
+            return self
+                .get_mut(destination)
+                .map_or(Ok(false), |grid| grid.apply_drop(tree, action, None));
+        }
+        let [Some(origin), Some(destination)] =
+            self.entries.get_disjoint_mut([&origin, &destination])
+        else {
+            return Ok(false);
+        };
+        destination
+            .grid
+            .apply_drop(tree, action, Some(&mut origin.grid))
+    }
+
     /// Apply a delta after a mount, patch, or binding flush. This can share the delta with
     /// other tag consumers. Invalid runtime props leave the previous grid in effect.
+    /// `on_remove` receives each removed slot before deletion if it is still in the tree.
     pub fn apply_delta(
         &mut self,
         tree: &mut UiTree,
         mounted: &MountedBlueprint,
         delta: &MountDelta,
+        mut on_remove: impl FnMut(&UiTree, NodeId),
     ) -> Vec<(NodeId, GridError)> {
         for &node in &delta.removed {
-            self.remove(tree, node);
+            self.remove(tree, node, &mut on_remove);
         }
         let mut errors = Vec::new();
         for &node in delta.spawned.iter().chain(&delta.props_changed) {
@@ -70,16 +96,22 @@ impl GridMounts {
                     errors.push((node, error));
                 }
             } else {
-                self.remove(tree, node);
+                self.remove(tree, node, &mut on_remove);
             }
         }
         errors
     }
 
     /// Drops grid state for the final delta returned by `MountedBlueprint::unmount`.
-    pub fn unmount(&mut self, tree: &mut UiTree, delta: &MountDelta) {
+    /// `on_remove` receives the retired slot IDs.
+    pub fn unmount(
+        &mut self,
+        tree: &mut UiTree,
+        delta: &MountDelta,
+        mut on_remove: impl FnMut(&UiTree, NodeId),
+    ) {
         for &node in &delta.removed {
-            self.remove(tree, node);
+            self.remove(tree, node, &mut on_remove);
         }
     }
 
@@ -87,14 +119,26 @@ impl GridMounts {
         let (layout, options) = read_props(mounted, node)?;
         if let Some(entry) = self.entries.get_mut(&node) {
             let previous_options = entry.grid.options();
-            entry.grid.set_options(options);
-            if entry.authored_layout != layout {
-                if let Err(error) = entry.grid.set_layout(layout.clone()) {
-                    entry.grid.set_options(previous_options);
-                    return Err(error);
-                }
-                entry.authored_layout = layout;
+            let mut runtime_options = previous_options;
+            if entry.authored_options.overscan != options.overscan {
+                runtime_options.overscan = options.overscan;
             }
+            if entry.authored_options.sticky_headers != options.sticky_headers {
+                runtime_options.sticky_headers = options.sticky_headers;
+            }
+            if entry.authored_options.anchors[1] != options.anchors[1] {
+                runtime_options.anchors[1] = options.anchors[1];
+            }
+            entry.grid.set_options(runtime_options);
+            if let Err(error) = entry
+                .grid
+                .update_authored_layout(&entry.authored_layout, &layout)
+            {
+                entry.grid.set_options(previous_options);
+                return Err(error);
+            }
+            entry.authored_layout = layout;
+            entry.authored_options = options;
         } else {
             let mut grid = Grid::new(layout.clone())?;
             grid.set_options(options);
@@ -103,15 +147,25 @@ impl GridMounts {
                 Entry {
                     grid,
                     authored_layout: layout,
+                    authored_options: options,
                 },
             );
         }
         Ok(())
     }
 
-    fn remove(&mut self, tree: &mut UiTree, node: NodeId) {
+    fn remove(
+        &mut self,
+        tree: &mut UiTree,
+        node: NodeId,
+        on_remove: &mut impl FnMut(&UiTree, NodeId),
+    ) {
         if let Some(mut entry) = self.entries.remove(&node) {
-            entry.grid.detach_nodes(tree);
+            entry.grid.detach_nodes(tree, |tree, change| {
+                if let PoolChange::Remove { node, .. } = change {
+                    on_remove(tree, node);
+                }
+            });
         }
     }
 }

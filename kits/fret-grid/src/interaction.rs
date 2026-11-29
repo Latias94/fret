@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    iter::successors,
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -70,7 +71,7 @@ impl Grid {
             return Err(GridError::InvalidSize);
         }
         if self.slots.parent != Some(parent) {
-            self.detach_nodes(tree);
+            self.detach_nodes(tree, &mut bind);
             self.slots.parent = Some(parent);
         }
         let responsive = self.geometry.flow.is_some();
@@ -84,7 +85,17 @@ impl Grid {
             tree,
             plan.tiles.iter().map(|tile| tile.slot),
             |tree, change| {
-                if let PoolChange::Bind { key, node, .. } = &change {
+                if let PoolChange::Bind {
+                    key,
+                    node,
+                    previous,
+                } = &change
+                {
+                    if previous.is_some()
+                        && successors(tree.focused(), |&id| tree.parent(id)).any(|id| id == *node)
+                    {
+                        tree.set_focus(None);
+                    }
                     if let Err(error) = tree.append_child(parent, *node) {
                         attach_error = Some(error);
                         return;
@@ -108,7 +119,7 @@ impl Grid {
             },
         );
         if let Some(error) = attach_error {
-            self.detach_nodes(tree);
+            self.detach_nodes(tree, bind);
             return Err(error.into());
         }
 
@@ -135,11 +146,16 @@ impl Grid {
         Ok(plan)
     }
 
-    pub fn detach_nodes(&mut self, tree: &mut UiTree) {
+    /// Detaches the grid from its parent and reports each retired slot to `change`.
+    pub fn detach_nodes(
+        &mut self,
+        tree: &mut UiTree,
+        change: impl FnMut(&mut UiTree, PoolChange<'_, GridSlot>),
+    ) {
         if let Some(parent) = self.slots.parent.take() {
             tree.set_drop_target(parent, None);
         }
-        self.slots.pool.reconcile(tree, [], |_, _| {});
+        self.slots.pool.reconcile(tree, [], change);
         self.slots.targets.clear();
     }
 

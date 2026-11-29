@@ -1,10 +1,15 @@
+use std::sync::Arc;
+
 use fret_core::{
-    InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiTree,
-    input::{KeyCode, KeyStroke, Modifiers, PointerPhase},
+    CommitPolicy, InputEvent, InputResponse, NodeId, NodeKind, PointerButton, PointerId, UiTree,
+    UiValue, WriteBinding,
+    input::{DragKindId, DragPayload, KeyCode, KeyStroke, Modifiers, PointerPhase},
     layout::{Size, ViewportMetrics, layout_tree},
 };
 use fret_data::{
-    DataStore, parse_blueprint,
+    DataStore,
+    expr::CompiledExpr,
+    parse_blueprint,
     patch::{MountedBlueprint, mount_blueprint_with_tags, patch_blueprint},
 };
 use fret_table::{
@@ -48,7 +53,7 @@ impl Fixture {
         let divider = tree.children(id)[0];
         let mut tables = Tables::default();
         let delta = mounted.take_delta();
-        tables.apply_delta(&mut tree, Some(&mounted), &delta);
+        tables.apply_delta(&mut tree, Some(&mounted), &delta, |_, _| {});
         Self {
             tree,
             store,
@@ -61,8 +66,11 @@ impl Fixture {
 
     fn deliver_delta(&mut self) {
         let delta = self.mounted.take_delta();
+        let store = &mut self.store;
         self.tables
-            .apply_delta(&mut self.tree, Some(&self.mounted), &delta);
+            .apply_delta(&mut self.tree, Some(&self.mounted), &delta, |_, node| {
+                store.unsubscribe_node(node);
+            });
     }
 
     fn patch(&mut self, source: &str) {
@@ -170,6 +178,15 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
         DEFAULT_ROW_HEIGHT
     );
 
+    let slot_width = ui.store.path("slot_width");
+    ui.store.set(slot_width, UiValue::I64(40));
+    let binding = Arc::new(CompiledExpr::Direct(slot_width));
+    for node in [row, cell] {
+        ui.store
+            .replace_bindings(node, [("width".into(), Arc::clone(&binding), None)]);
+    }
+    assert_eq!(ui.store.flush(&mut ui.tree).bindings_evaluated, 2);
+
     ui.patch(
         &SOURCE
             .replace("data_table", "box")
@@ -179,11 +196,16 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     assert!(ui.tables.get(ui.id).is_none());
     assert!(ui.tree.kind(row).is_none() && ui.tree.kind(cell).is_none());
     assert_eq!(ui.tree.children(ui.id), [ui.divider]);
+    ui.store.set(slot_width, UiValue::I64(50));
+    assert_eq!(ui.store.flush(&mut ui.tree).bindings_evaluated, 0);
 
     ui.patch(SOURCE);
     assert!(ui.tables.get(ui.id).is_some());
     let final_delta = ui.mounted.unmount(&mut ui.tree, &mut ui.store);
-    ui.tables.apply_delta(&mut ui.tree, None, &final_delta);
+    ui.tables
+        .apply_delta(&mut ui.tree, None, &final_delta, |_, node| {
+            ui.store.unsubscribe_node(node)
+        });
     assert!(ui.tables.get(ui.id).is_none());
     assert!(ui.tree.is_empty());
 }
@@ -251,6 +273,84 @@ fn virtual_nodes_preserve_surviving_keys_and_rebind_reused_cells() {
     assert!(table.cell_node(&cell("two", "name")).is_none());
     let current = table.cell_node(&cell("two", "value")).unwrap();
     assert_eq!(ui.tree.parent(current), Some(stable_row));
+}
+
+#[test]
+fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
+    let mut ui = Fixture::new();
+    let name = ui.store.path("name");
+    let value = ui.store.path("value");
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table.table.set_rows(vec![Row::new("one")]).unwrap();
+    table
+        .table
+        .set_columns(vec![
+            ColumnDef::new("name", 40.0),
+            ColumnDef::new("value", 40.0),
+        ])
+        .unwrap();
+    let bind = |tree: &mut UiTree, event: TableNodeChange<'_>| {
+        if let TableNodeChange::Cell(PoolChange::Bind {
+            key,
+            node,
+            previous,
+        }) = event
+        {
+            let (text, path) = if key.column.as_str() == "name" {
+                ("First", name)
+            } else {
+                ("Second", value)
+            };
+            if previous.is_none() {
+                tree.set_text(node, text).unwrap();
+            } else {
+                tree.apply_property(node, "value", &UiValue::Str(text.into()));
+            }
+            let binding = WriteBinding {
+                path,
+                commit: CommitPolicy::Enter,
+            };
+            tree.set_write_bindings(node, &[("value".into(), binding)]);
+            tree.set_text_input(node, true);
+        }
+    };
+    let pinned_rows = ["one".into()];
+    let request = WindowRequest {
+        viewport: [40.0, 21.0],
+        pinned_rows: &pinned_rows,
+        ..WindowRequest::default()
+    };
+    let first = table.table.window(request);
+    table.reconcile_nodes(&mut ui.tree, &first, bind).unwrap();
+    let node = table.cell_node(&cell("one", "name")).unwrap();
+    let root = ui.mounted.root();
+    ui.tree.set_focus(Some(node));
+    ui.tree
+        .dispatch_input(root, InputEvent::TextCommit(" draft".into()));
+    table.reconcile_nodes(&mut ui.tree, &first, bind).unwrap();
+    assert_eq!(ui.tree.focused(), Some(node));
+    assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "First draft");
+
+    let second = table.table.window(WindowRequest {
+        scroll: [40.0, 0.0],
+        ..request
+    });
+    table.reconcile_nodes(&mut ui.tree, &second, bind).unwrap();
+    assert_eq!(table.cell_node(&cell("one", "value")), Some(node));
+    assert_eq!(ui.tree.focused(), None);
+    assert!(!ui.tree.is_text_editing(node));
+    assert_eq!(ui.tree.kind(node), Some(&NodeKind::Text("Second".into())));
+    ui.tree.dispatch_input(
+        root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke {
+                key: KeyCode::Enter,
+                modifiers: Modifiers::default(),
+            },
+            repeat: false,
+        },
+    );
+    assert!(ui.tree.drain_actions().next().is_none());
 }
 
 #[test]
@@ -327,8 +427,36 @@ fn divider_captures_outside_the_hit_area_clamps_and_cancels() {
     ui.resize_input(escape, false);
     assert_eq!(width(&ui), 65.5);
     assert!(ui.tree.pointer_capture(mouse).is_none());
+
     ui.resize_input(down(), true);
+    ui.resize_input(movement(x - 100.0), false);
+    assert_eq!(width(&ui), 80.0);
+    let set_visible = |ui: &mut Fixture, visible| {
+        ui.tables
+            .get_mut(ui.id)
+            .unwrap()
+            .table
+            .set_column_visible("name", visible)
+    };
+    assert!(set_visible(&mut ui, false));
+    ui.resize_input(movement(x - 100.0), false);
+    assert!(ui.tree.pointer_capture(mouse).is_none());
+    assert!(set_visible(&mut ui, true));
+    assert_eq!(width(&ui), 65.5);
+
+    ui.tree.set_drag_source(
+        ui.id,
+        Some(DragPayload {
+            kind: DragKindId(1),
+            handle: 1,
+            text: None,
+        }),
+    );
+    ui.resize_input(down(), true);
+    ui.resize_input(movement(x - 100.0), false);
+    assert!(ui.tree.drag_session().is_none());
     assert!(ui.tree.pointer_capture(mouse).is_some());
+    assert_eq!(width(&ui), 80.0);
     ui.patch(
         &SOURCE
             .replace("data_table", "box")

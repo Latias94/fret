@@ -59,6 +59,7 @@ fn responsive_lanes_reflow_without_changing_item_keys() {
     grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
     let key = GridSlot::Item(3);
     let stable = grid.node(key).unwrap();
+    tree.set_focus(Some(stable));
 
     grid.set_viewport([79.0, 40.0]).unwrap();
     assert_eq!((grid.lanes(), grid.row_count()), (1, 13));
@@ -66,6 +67,7 @@ fn responsive_lanes_reflow_without_changing_item_keys() {
     grid.sync_nodes(&mut tree, root, &[Cell::new(3, 0)], |_, _| {})
         .unwrap();
     assert_eq!(grid.node(key), Some(stable));
+    assert_eq!(tree.focused(), Some(stable));
     assert_eq!(tree.children(root).len(), 3);
 
     grid.set_viewport([10.0, 40.0]).unwrap();
@@ -217,10 +219,13 @@ fn marquee_uses_half_open_intersection_and_keeps_keys_offscreen() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
-    let node = grid.node(GridSlot::Item(1)).unwrap();
-    assert!(!tree.pseudo_state(node).contains(PseudoState::SELECTED));
+    let focused = grid.node(GridSlot::Item(1)).unwrap();
+    assert!(!tree.pseudo_state(focused).contains(PseudoState::SELECTED));
+    tree.set_focus(Some(focused));
     grid.scroll_to([10.0, 0.0]);
     grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
     let node = grid.node(GridSlot::Item(2)).unwrap();
+    assert_eq!(node, focused);
+    assert_eq!(tree.focused(), None);
     assert!(tree.pseudo_state(node).contains(PseudoState::SELECTED));
 }

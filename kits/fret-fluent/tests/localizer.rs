@@ -199,7 +199,11 @@ fn changing_variables_and_plural_categories_allocate_zero_with_reserved_output()
 
 #[test]
 fn bundle_formats_references_functions_and_ordinals() {
-    let mut catalog = FluentCatalog::new(
+    assert!(matches!(
+        FluentCatalog::new("en", ["label = { NUMBER($number) }"]),
+        Err(CatalogError::UnsupportedPattern { key, index: 0 }) if key == "label"
+    ));
+    let mut catalog = FluentCatalog::with_full_resolver(
         "en",
         [
             "-brand = Fret\ncaption = Widgets",
@@ -318,7 +322,7 @@ fn reports_catalog_and_format_errors_and_rolls_back_output() {
     ));
 
     let excessive = format!("excessive = {}", "{ $name }".repeat(101));
-    let localizer = FluentLocalizer::new(FluentCatalog::new("en", [
+    let localizer = FluentLocalizer::new(FluentCatalog::with_full_resolver("en", [
         "absent-attr = Text\nmissing-arg = Partial { $name }\nbroken-ref = Partial { unknown }",
         &excessive,
     ]).unwrap());

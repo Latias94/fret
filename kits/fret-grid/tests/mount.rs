@@ -1,10 +1,15 @@
+use std::sync::Arc;
+
 use fret_core::{NodeKind, PseudoState, UiTree, UiValue};
 use fret_data::{
-    DataStore, parse_blueprint,
+    DataStore,
+    expr::CompiledExpr,
+    parse_blueprint,
     patch::{mount_blueprint_with_tags, patch_blueprint},
 };
 use fret_grid::{
-    Cell, DATA_GRID_TAG, GridError, GridItem, GridMounts, GridSection, GridSlot, PoolChange,
+    Cell, DATA_GRID_TAG, GridError, GridItem, GridMounts, GridOptions, GridSection, GridSlot,
+    PoolChange, ScrollAnchor,
 };
 
 const SOURCE: &str = r#"
@@ -32,7 +37,8 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     assert_eq!(mounted.tag(id), Some(DATA_GRID_TAG.tag));
     let mut runtime = GridMounts::default();
     let delta = mounted.take_delta();
-    assert!(runtime.apply_delta(&mut tree, &mounted, &delta).is_empty());
+    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    assert!(errors.is_empty(), "{errors:?}");
 
     let grid = runtime.get_mut(id).unwrap();
     grid.set_viewport([90.0, 60.0]).unwrap();
@@ -78,7 +84,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     store.set(tile, UiValue::Bool(false));
     mounted.flush(&mut tree, &mut store).unwrap();
     let delta = mounted.take_delta();
-    let errors = runtime.apply_delta(&mut tree, &mounted, &delta);
+    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
     assert!(
         matches!(errors.as_slice(), [(node, GridError::InvalidProp("tile-width"))] if *node == id)
     );
@@ -96,7 +102,8 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     .unwrap();
     let delta = mounted.take_delta();
     assert_eq!(delta.props_changed, [id]);
-    assert!(runtime.apply_delta(&mut tree, &mounted, &delta).is_empty());
+    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    assert!(errors.is_empty(), "{errors:?}");
     let grid = runtime.get_mut(id).unwrap();
     assert_eq!(tree.children(mounted.root()), &[id]);
     assert_eq!(grid.lanes(), 2);
@@ -107,6 +114,14 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     assert_eq!(tree.kind(slot), Some(&NodeKind::Text("Asset 0".into())));
     assert!(grid.selected().contains(&0));
 
+    let label = store.path("asset_label");
+    store.set(label, UiValue::Str("Bound asset".into()));
+    store.replace_bindings(
+        slot,
+        [("value".into(), Arc::new(CompiledExpr::Direct(label)), None)],
+    );
+    assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
+
     let retagged = "template AssetGrid { box id=assets; }";
     patch_blueprint(
         &mut tree,
@@ -116,32 +131,38 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     )
     .unwrap();
     let delta = mounted.take_delta();
-    assert!(runtime.apply_delta(&mut tree, &mounted, &delta).is_empty());
+    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |tree, node| {
+        assert!(tree.kind(node).is_some());
+        store.unsubscribe_node(node);
+    });
+    assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(tree.children(mounted.root()), &[id]);
     assert!(runtime.get(id).is_none());
     assert!(tree.children(id).is_empty());
     assert!(tree.kind(slot).is_none());
+    store.set(label, UiValue::Str("Expired asset".into()));
+    assert_eq!(store.flush(&mut tree).bindings_evaluated, 0);
 }
 
 #[test]
 fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     let source = r#"
         template Inventory {
-            data_grid id=inventory row-heights="{rows}" column-widths="{columns}" width=90 anchor-end=#true
+            data_grid id=inventory row-heights="{rows}" column-widths="{columns}" width=90 anchor-end=#true overscan="{overscan}"
         }
     "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let rows = store.path("rows");
     let columns = store.path("columns");
+    let overscan = store.path("overscan");
+    store.set(overscan, UiValue::I64(2));
     store.set(
         rows,
         UiValue::List(vec![UiValue::F64(5.5), UiValue::I64(10)].into()),
     );
-    store.set(
-        columns,
-        UiValue::List(vec![UiValue::I64(10), UiValue::I64(30)].into()),
-    );
+    let authored_columns = UiValue::List(vec![UiValue::I64(10), UiValue::I64(30)].into());
+    store.set(columns, authored_columns.clone());
     let mut mounted = mount_blueprint_with_tags(
         &mut tree,
         &mut store,
@@ -154,7 +175,8 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     let id = tree.children(mounted.root())[0];
     let mut runtime = GridMounts::default();
     let delta = mounted.take_delta();
-    assert!(runtime.apply_delta(&mut tree, &mounted, &delta).is_empty());
+    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    assert!(errors.is_empty(), "{errors:?}");
     let grid = runtime.get_mut(id).unwrap();
     let stored = Cell::new(1, 1);
     grid.insert_cell(
@@ -166,7 +188,14 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     )
     .unwrap();
     grid.resize_column(0, 12.0).unwrap();
-    assert_eq!(grid.content_size(), [42.0, 15.5]);
+    grid.resize_row(1, 13.5).unwrap();
+    let options = GridOptions {
+        overscan: 3,
+        sticky_headers: false,
+        anchors: [ScrollAnchor::End, ScrollAnchor::Start],
+    };
+    grid.set_options(options);
+    assert_eq!(grid.content_size(), [42.0, 19.0]);
 
     let changed = source.replace("width=90", "width=100");
     patch_blueprint(
@@ -177,19 +206,61 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     )
     .unwrap();
     let delta = mounted.take_delta();
-    assert!(runtime.apply_delta(&mut tree, &mounted, &delta).is_empty());
-    assert_eq!(runtime.get(id).unwrap().content_size(), [42.0, 15.5]);
+    assert_eq!(delta.props_changed, [id]);
+    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    assert!(errors.is_empty(), "{errors:?}");
+    let grid = runtime.get(id).unwrap();
+    assert_eq!(grid.content_size(), [42.0, 19.0]);
+    assert_eq!(grid.options(), options);
 
-    store.set(columns, UiValue::List(vec![UiValue::I64(9)].into()));
+    store.set(
+        rows,
+        UiValue::List(vec![UiValue::I64(8), UiValue::I64(10)].into()),
+    );
+    store.set(overscan, UiValue::I64(7));
     mounted.flush(&mut tree, &mut store).unwrap();
     let delta = mounted.take_delta();
-    let errors = runtime.apply_delta(&mut tree, &mounted, &delta);
+    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    assert!(errors.is_empty(), "{errors:?}");
+    let grid = runtime.get(id).unwrap();
+    assert_eq!(grid.content_size(), [42.0, 18.0]);
+    let updated_options = GridOptions {
+        overscan: 7,
+        ..options
+    };
+    assert_eq!(grid.options(), updated_options);
+
+    store.set(columns, UiValue::List(vec![UiValue::I64(9)].into()));
+    store.set(
+        rows,
+        UiValue::List(vec![UiValue::I64(8), UiValue::I64(11)].into()),
+    );
+    store.set(overscan, UiValue::I64(2));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let delta = mounted.take_delta();
+    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
     assert!(matches!(errors.as_slice(), [(node, GridError::OutOfBounds)] if *node == id));
     let grid = runtime.get(id).unwrap();
-    assert_eq!(grid.content_size(), [42.0, 15.5]);
+    assert_eq!(grid.content_size(), [42.0, 18.0]);
+    assert_eq!(grid.options(), updated_options);
     assert_eq!(grid.item_at(stored).unwrap().key, 10);
 
+    store.set(columns, authored_columns);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let delta = mounted.take_delta();
+    let errors = runtime.apply_delta(&mut tree, &mounted, &delta, |_, _| {});
+    assert!(errors.is_empty(), "{errors:?}");
+    let grid = runtime.get(id).unwrap();
+    assert_eq!(grid.content_size(), [42.0, 19.0]);
+    assert_eq!(
+        grid.options(),
+        GridOptions {
+            overscan: 2,
+            ..options
+        }
+    );
+
     let delta = mounted.unmount(&mut tree, &mut store);
-    runtime.unmount(&mut tree, &delta);
+    runtime.unmount(&mut tree, &delta, |_, _| {});
     assert!(runtime.get(id).is_none());
 }

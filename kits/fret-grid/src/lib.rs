@@ -231,6 +231,56 @@ impl Grid {
         Ok(())
     }
 
+    fn update_authored_layout(
+        &mut self,
+        previous: &GridLayout,
+        layout: &GridLayout,
+    ) -> Result<(), GridError> {
+        if previous == layout {
+            return Ok(());
+        }
+        let (
+            GridLayout::Matrix {
+                row_heights: old_rows,
+                column_widths: old_columns,
+            },
+            GridLayout::Matrix {
+                row_heights,
+                column_widths,
+            },
+            Data::Matrix(cells),
+        ) = (previous, layout, &self.data)
+        else {
+            return self.set_layout(layout.clone());
+        };
+        let changed_axis = |before: &[f64], after: &[f64]| {
+            (before != after)
+                .then(|| Axis::variable(after.to_vec(), true))
+                .transpose()
+        };
+        let changed = [
+            changed_axis(old_columns, column_widths)?,
+            changed_axis(old_rows, row_heights)?,
+        ];
+        let [columns, rows] =
+            std::array::from_fn(|i| changed[i].as_ref().unwrap_or(&self.geometry.axes[i]).len());
+        if (columns < self.lanes() || rows < self.row_count())
+            && cells
+                .keys()
+                .any(|cell| cell.column >= columns || cell.row >= rows)
+        {
+            return Err(GridError::OutOfBounds);
+        }
+        let previous_limits = self.scroll_limits();
+        for (axis, replacement) in self.geometry.axes.iter_mut().zip(changed) {
+            if let Some(replacement) = replacement {
+                *axis = replacement;
+            }
+        }
+        self.restore_scroll(previous_limits);
+        Ok(())
+    }
+
     pub fn set_options(&mut self, options: GridOptions) {
         self.options = options;
     }

@@ -78,10 +78,12 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
     round_trip(&mut store, paths.card_icon, TextureId(7));
     round_trip(&mut store, paths.card_tint, Color::WHITE);
     round_trip(&mut store, paths.card_width, Length::Px(40.0));
-    round_trip(&mut store, paths.hud_zoom, 1.5_f32);
+    let wide_zoom = f64::from(f32::MAX) * 2.0;
+    let wide_score = i64::from(i32::MAX) + 1;
+    round_trip(&mut store, paths.hud_zoom, wide_zoom);
     round_trip(&mut store, paths.player_health, 5.0_f64);
     round_trip(&mut store, paths.player_level, 123_i64);
-    round_trip(&mut store, paths.player_score, 25_i32);
+    round_trip(&mut store, paths.player_score, wide_score);
     round_trip(&mut store, paths.ready, true);
     assert!(store.set_typed(paths.player_name, Arc::<str>::from("Player")));
     assert_eq!(
@@ -103,6 +105,8 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
         None,
     )
     .unwrap();
+    assert_eq!(store.get_typed(paths.hud_zoom), Some(wide_zoom));
+    assert_eq!(store.get_typed(paths.player_score), Some(wide_score));
     let button = tree.children(mount.root())[2];
     assert_eq!(store.origin(paths.draft), Some(PathOrigin::Local));
     assert_eq!(

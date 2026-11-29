@@ -1,8 +1,8 @@
 # fret-fluent
 
 `fret-fluent` implements Fret's host-provided `Localizer` using Project Fluent.
-Pass FTL as strings from your embedded assets or asset loader. Each catalog has
-its own Fluent bundle and CLDR cardinal rules.
+Pass FTL as strings from your embedded assets or asset loader. Each catalog uses
+its locale's CLDR cardinal rules.
 
 ```rust
 use fret_data::DataStore;
@@ -44,24 +44,25 @@ isolation follow `fluent-bundle` 0.16 defaults.
 
 ## Formatting allocation budget
 
-The allocation budget applies to `Localizer::format` after catalog construction,
-with enough spare capacity in the caller's output `String`.
+`FluentCatalog::new` guarantees zero Rust heap allocations in `Localizer::format`
+with enough spare capacity in the caller's output `String`. Keep all catalogs in
+the fallback chain on this constructor to preserve the guarantee during lookup.
 
-- **Zero Rust heap allocations** for compiled messages and attributes. These
-  can contain text, variables, string and number literals, nested placeables,
-  and variable-based selects whose branches use the same syntax. Selects
-  preserve Fluent's source-order matching for strings, exact numbers, and
-  CLDR cardinal categories. Compilation accepts up to 100 pattern placeables
-  across the pattern and all its branches. Dynamic arguments are borrowed at
-  formatting time. Fractional plural operands use a fixed stack buffer.
-- **Upstream allocation budget** for patterns that reach
-  `FluentBundle::write_pattern`. This includes message and term references,
-  calls such as `NUMBER` (including ordinal selects and number options),
-  selectors other than a variable, and patterns beyond the compilation limit.
-  With named arguments, Fluent 0.16 allocates its `FluentArgs` vector once per
-  attempt. Number rendering, owned selector strings, function calls, resolver
-  tracking, and errors can add allocations. A fallback through multiple
-  catalogs accumulates the cost of the attempts it makes.
+Compiled messages and attributes can contain text, variables, string and number
+literals, nested placeables, and variable-based selects whose branches use the
+same syntax. Selects preserve Fluent's source-order matching for strings, exact
+numbers, and CLDR cardinal categories. Compilation accepts up to 100 placeables
+across a pattern and its branches. Dynamic arguments are borrowed at formatting
+time. Fractional plural operands use a fixed stack buffer.
+`FluentCatalog::with_full_resolver` also accepts patterns that require
+`FluentBundle::write_pattern`. This includes message and term references,
+calls such as `NUMBER` (including ordinal selects and number options),
+selectors other than a variable, and patterns beyond the compilation limit.
+With named arguments, Fluent 0.16 allocates its `FluentArgs` vector once per
+attempt. Number rendering, owned selector strings, function calls, resolver
+tracking, and errors can add allocations. A fallback through multiple catalogs
+accumulates the cost of the attempts it makes. `FluentCatalog::new` reports
+`UnsupportedPattern` at construction if a message requires that resolver.
 
 The kit registers Fluent 0.16's `NUMBER` built-in and accepts additional host
 functions via `FluentCatalog::add_function`. Function and number formatting

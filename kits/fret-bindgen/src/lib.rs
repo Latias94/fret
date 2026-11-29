@@ -128,13 +128,11 @@ fn extern_types(
             span: node.span,
             message: "expected an extern type".to_owned(),
         })?;
-        // Keep these spellings aligned with fret-data's extern value kinds.
+        // Use the canonical storage type shared by each extern value kind.
         let ty = match entry.as_str() {
             Some("bool") => Some("::core::primitive::bool"),
-            Some("i32") => Some("::core::primitive::i32"),
-            Some("int" | "i64") => Some("::core::primitive::i64"),
-            Some("f32") => Some("::core::primitive::f32"),
-            Some("float" | "f64") => Some("::core::primitive::f64"),
+            Some("int" | "i32" | "i64") => Some("::core::primitive::i64"),
+            Some("float" | "f32" | "f64") => Some("::core::primitive::f64"),
             Some("string" | "str") => Some("::std::sync::Arc<::core::primitive::str>"),
             Some("vec2") => Some("[::core::primitive::f32; 2]"),
             Some("vec3") => Some("[::core::primitive::f32; 3]"),
