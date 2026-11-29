@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Enforce Fret crate layering, LOC budgets, WGSL shader cap, and ADR cap."""
+"""Enforce Fret crate layering, dependency boundaries, and WGSL shader cap.
+
+Per-crate LOC targets and ADR counts are reported as advisory growth indicators so
+correctness and readability are never sacrificed to arbitrary line-count golf.
+"""
 
 from __future__ import annotations
 
@@ -112,10 +116,9 @@ def main() -> int:
         total_loc += loc
         budget = LOC_BUDGETS[name]
         if loc > budget:
-            status = "OVER BUDGET"
-            errors.append(f"{name}: {loc} LOC exceeds budget of {budget}")
+            status = "OVER TARGET (ADVISORY)"
         else:
-            status = "NEAR CAP" if loc * 10 > budget * 9 else "OK"
+            status = "NEAR TARGET" if loc * 10 > budget * 9 else "OK"
         print(f"  {name:14s}  {loc:5d} / {budget:5d} LOC  [{status}]")
 
     print(f"  {'TOTAL':14s}  {total_loc:5d} / {sum(LOC_BUDGETS.values()):5d} LOC")

@@ -1,6 +1,6 @@
 # Fret Development Plan (Index & Execution Protocol)
 
-This document is the lightweight index for **Fret**'s roadmap through `0.2.0` release readiness.
+This document is the lightweight index for **Fret**'s roadmap through its production-grade **`v0.1.0`** public release.
 Each milestone lives in its own focused file under [`docs/plan/`](./plan/) so every Codex session
 loads only the active unit's scope, contracts, and acceptance criteria. Because Fret is pre-release,
 refactor fearlessly to canonical types with zero backwards-compatibility shims.
@@ -50,3 +50,8 @@ Prompt template:
 | `W4-Fix` (`Pre-v0.2.0 Final`) | [`docs/plan/w4-fix.md`](./plan/w4-fix.md) | `[DONE]` | Clipped paint extraction, crate-root exports, LOC headroom, `.app-*` classes, full-frame B3, and host, kit, and registry review fixes |
 | `W5` (`Architecture Hardening`) | [`docs/plan/w5-architecture-hardening.md`](./plan/w5-architecture-hardening.md) | `[DONE]` | Keyed session migration, explicit `.fret` and Rust tree ownership, `TreeId`-scoped subscriptions, shared glyph atlas font namespaces, and independent external widget tests |
 | `W6` (`Runtime Invariants & Scaling`) | [`docs/plan/w6-runtime-invariants-and-scaling.md`](./plan/w6-runtime-invariants-and-scaling.md) | `[DONE]` | Session migration and semantic routing, mount isolation and sandbox limits, unified input eligibility, incremental store and AccessKit updates, and per-surface GPU reuse |
+| **`W6-Fix`** (`W6 Closure & Topology`) | [`docs/plan/w6-fix-and-topology.md`](./plan/w6-fix-and-topology.md) | **`[NEXT]`** | **Close all 4 P0 + 17 P1 W6 review findings, extract hostless `fret-a11y` (7th core crate for embedded engines), and decompose 6 oversized source files into clean internal submodules** |
+| `W7` (`Input, Hover & Overlays`) | [`docs/plan/w7-input-hover-overlays.md`](./plan/w7-input-hover-overlays.md) | `[PLANNED]` | Stationary-cursor hover pass, HUD wheel/right-click passthrough, Capture/Tunnel phase, rounded/custom hit-test, international keyboard/`Primary`/touch delta, cascading submenus, non-modal popovers, live anchor, native overflow popups & headless tooltips |
+| `W8` (`Text, Scroll, Layout & A11y`) | [`docs/plan/w8-text-scroll-layout-a11y.md`](./plan/w8-text-scroll-layout-a11y.md) | `[PLANNED]` | Password bullet masking, caret-into-view, BiDi visual caret/`Affinity`/multi-line `TextArea`, multi-click/Undo/window-blur preservation, `min/max`/`aspect_ratio`/`HostApp::measure`, scroll clamping/`overscroll-behavior`/touch inertia, cascading `:disabled`/`:focus-within`, and full screen-reader `fret-a11y` |
+| `W9` (`Render, Atlas & GPU Resilience`) | [`docs/plan/w9-render-atlas-gpu-resilience.md`](./plan/w9-render-atlas-gpu-resilience.md) | `[PLANNED]` | `fret-host` sRGB fix, shared-GPU injection & Device-Lost recovery, dynamic `1024²` `GlyphAtlas` (zero `GlyphAtlasFull`) + X-only subpixel + luminance-aware text gamma, fractional-DPI pixel snapping, rounded/oriented clips, rich shadows & samplers |
+| `W10` (`Reactive, OS Env, Reflect & v0.1.0`) | [`docs/plan/w10-reactive-os-reflect-v010.md`](./plan/w10-reactive-os-reflect-v010.md) | `[PLANNED]` | `.fret` `for` two-way bindings/action payloads, visibility-aware lazy evaluation, live OS `ThemeChanged`/env sync, recursive `UiReflect` + multi-selection mixed `BuiltInspector`, and final `v0.1.0` public release verification |

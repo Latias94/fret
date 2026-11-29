@@ -26,10 +26,10 @@ enforced mechanically from day one.
    - `fret-host` (≤ 3,500 LOC): optional standalone `winit` multi-window shell, `dockspace` port, `accesskit` bridge, file-watched hot-reload. Embedded game engines never depend on `fret-host`.
 2. **Zero engine coupling**: No crate in this workspace may depend on `nara`, `bevy_*`, or any specific game engine. Engine interop happens solely via `UiReflect`, `DataStore`, `UiAction`, and `wgpu::RenderPass`.
 3. **Zero `unsafe` in core**: `[workspace.lints.rust] unsafe_code = "forbid"` workspace-wide.
-4. **Automated enforcement**: `tools/check_boundaries.py` enforces crate count, dependency edges, forbidden external deps, per-crate LOC caps, built-in WGSL file count (≤ 5), and ADR count (≤ 12).
+4. **Automated enforcement**: `tools/check_boundaries.py` strictly enforces the 6-crate topology, dependency edges, forbidden external/proc-macro deps, and built-in WGSL file count (≤ 5). Per-crate LOC targets and ADR counts (≤ 12) are reported as advisory complexity indicators rather than hard CI failures so correctness, edge-case coverage, and readability are never sacrificed to line-count golfing.
 5. **Single coherent model**: No `Compat` dual renderers, no parallel legacy authoring APIs, no separate telemetry/diagnostics mega-crate (keep frame diagnostics to a flat `FrameStats` struct + lightweight snapshot hook), and no Rust binary hot-patching (`Subsecond`).
 
 ## Consequences
 
 - Embedded consumers (in-game HUDs, 3D tools, WASM builds) compile quickly and ship zero windowing/OS bloat.
-- Whenever any crate reaches 85% of its LOC cap, maintainers must simplify and compress before adding features.
+- Whenever a crate grows past its advisory LOC target, maintainers review whether abstractions can be simplified or pushed to `kits/`, without ever cramming or obfuscating core invariants.

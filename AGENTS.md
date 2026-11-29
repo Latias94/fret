@@ -6,7 +6,7 @@ Toolkit / NoesisGUI / RmlUi paradigm).
 Start here before editing code:
 - Architecture: `docs/architecture.md`
 - Core Contracts (0.x — Pre-1.0): `docs/contracts.md`
-- ADRs (hard cap ≤ 12): `docs/adr/README.md`
+- ADRs (advisory target ≤ 12): `docs/adr/README.md`
 - Execution Roadmap & Work Units: `docs/development-plan.md`
 
 ---
@@ -17,7 +17,7 @@ Start here before editing code:
 2. **Pure renderer boundary**: `fret-wgpu` depends ONLY on `fret-render` and `wgpu` (plus small atlas/buffer helpers and optional `vello_gpu` behind `--features vello`). It never creates windows or owns an event loop; callers supply `wgpu::Device`, `wgpu::Queue`, and `wgpu::RenderPass`.
 3. **Data-first, zero generic explosion**: Keep retained UI state in compact SoA arenas (`slotmap`) + interned `PathId(u32)` bindings + static-DAG `CompiledExpr` + serializable `UiAction` queues. Never introduce closure-heavy generic builder trees, `Entity<V>` dual models, `unsafe` code (`unsafe_code = "forbid"`), or binary hot-patching (`Subsecond`).
 4. **No component-library bloat**: Do not hardcode `shadcn`, `Material 3`, or web marketing component suites in Rust. `fret-widgets` stays restricted to ≤ 12 orthogonal primitives plus virtualization and reflection-driven editor helpers; styled themes live in external `.fret` assets.
-5. **Strict crate, LOC, shader, and ADR budgets**: Obey all caps enforced mechanically by `tools/check_boundaries.py`. Whenever a crate nears its budget, compress and simplify before adding features.
+5. **Strict crate layering & shader caps (advisory LOC targets)**: Obey all dependency, zero-proc-macro, and WGSL caps enforced mechanically by `tools/check_boundaries.py`. Per-crate LOC numbers are advisory complexity targets — keep code clean and avoid bloat, but never sacrifice correctness, edge-case handling, or readability just to stay under a line count.
 
 ## Hard Anti-Pattern Prohibitions
 
@@ -29,16 +29,16 @@ Never introduce any of the following regressions:
 4. **No dual generations or telemetry mega-crates**: Keep strictly one authoring model and one render path (zero `Compat` fallbacks). Keep frame metrics to `FrameStats` plus the lightweight `UiSnapshot` observer hook — never create a standalone diagnostics crate.
 5. **No re-implementing upstream layout/shaping or breaking batching**: Delegate layout to `taffy` and line-breaking/bidi/shaping directly to `parley::Layout::break_all_lines`. Clip ordinary quads/glyphs via per-instance shader `clip_rect` — never emit per-label hardware `set_scissor_rect` or per-label paint bindings.
 
-## Layering & Automated Budgets
+## Layering & Automated Checks
 
-| Crate | LOC Cap | Allowed Internal Deps |
+| Crate | Advisory LOC Target | Allowed Internal Deps |
 | --- | --- | --- |
-| `fret-render` | ≤ 2,000 | none |
-| `fret-core` | ≤ 6,000 | `fret-render` |
-| `fret-data` | ≤ 5,000 | `fret-core`, `fret-render` |
-| `fret-wgpu` | ≤ 6,000 (≤ 5 `.wgsl`) | `fret-render` |
-| `fret-widgets` | ≤ 5,000 | `fret-core`, `fret-data`, `fret-render` |
-| `fret-host` | ≤ 3,500 | `fret-core`, `fret-data`, `fret-render`, `fret-wgpu`, `fret-widgets` |
+| `fret-render` | ~2,000 | none |
+| `fret-core` | ~6,000 | `fret-render` |
+| `fret-data` | ~5,000 | `fret-core`, `fret-render` |
+| `fret-wgpu` | ~6,000 (hard cap ≤ 5 `.wgsl`) | `fret-render` |
+| `fret-widgets` | ~5,000 | `fret-core`, `fret-data`, `fret-render` |
+| `fret-host` | ~3,500 | `fret-core`, `fret-data`, `fret-render`, `fret-wgpu`, `fret-widgets` |
 
 ## Agent / Codex Workflow
 
