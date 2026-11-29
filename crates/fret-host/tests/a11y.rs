@@ -90,7 +90,7 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
             .update(&mut tree, root, &text, 1.0, TreeId::ROOT)
             .is_empty()
     );
-    assert!(tree.a11y_dirty().contains(&button));
+    assert!(tree.a11y_dirty().contains_key(button));
 
     bridge.set_active(true);
     let first = update(&mut bridge, &mut tree, root, &text);
@@ -107,8 +107,15 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
     let delta = update(&mut bridge, &mut tree, root, &text);
     assert!(delta.tree.is_none());
     assert_eq!(delta.nodes.len(), 1);
+    let button_node = node(&delta, access_id(button));
     assert_eq!(
-        node(&delta, access_id(button)).bounds(),
+        button_node.bounds(),
+        Some(accesskit::Rect::new(0.0, 0.0, 40.0, 16.0))
+    );
+    assert_eq!(
+        button_node
+            .transform()
+            .map(|transform| transform.transform_rect_bbox(button_node.bounds().unwrap())),
         Some(accesskit::Rect::new(12.0, 8.0, 52.0, 24.0))
     );
     assert!(
@@ -124,9 +131,134 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
             .update(&mut tree, root, &text, 1.0, TreeId::ROOT)
             .is_empty()
     );
-    assert!(tree.a11y_dirty().contains(&sibling));
+    assert!(tree.a11y_dirty().contains_key(sibling));
     bridge.set_active(true);
     assert!(update(&mut bridge, &mut tree, root, &text).tree.is_some());
+}
+
+#[test]
+fn scroll_and_transform_project_incrementally_across_ten_thousand_text_rows() {
+    use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+    use fret_core::layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree};
+    use fret_core::{PointerId, Transform2d};
+
+    #[derive(Default)]
+    struct Changes(usize);
+
+    impl TreeChangeHandler for Changes {
+        fn node_added(&mut self, _: &NodeRef) {
+            panic!("geometry updates must preserve topology");
+        }
+        fn node_removed(&mut self, _: &NodeRef) {
+            panic!("geometry updates must preserve topology");
+        }
+        fn node_updated(&mut self, _: &NodeRef, _: &NodeRef) {
+            self.0 += 1;
+        }
+        fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
+    }
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            width: Length::Px(128.0),
+            height: Length::Px(80.0),
+            flex_direction: FlexDirection::Column,
+            overflow: Overflow::Scroll,
+            ..Default::default()
+        },
+    );
+    let rows: Vec<_> = (0..10_000)
+        .map(|i| {
+            let id = tree.spawn(
+                NodeKind::Text(format!("Row {i}").into()),
+                NodeStyle {
+                    height: Length::Px(20.0),
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                },
+            );
+            tree.append_child(root, id).unwrap();
+            id
+        })
+        .collect();
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((128.0, 80.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    let text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let initial = update(&mut bridge, &mut tree, root, &text);
+    let root_node = node(&initial, access_id(root));
+    assert!(root_node.clips_children());
+    let [scroll] = root_node.children() else {
+        panic!("expected one scroll projection");
+    };
+    let scroll = *scroll;
+    let contents = node(&initial, scroll).children()[0];
+    assert_eq!(node(&initial, contents).children().len(), 10_000);
+    let row = rows[2];
+    let run = node(&initial, access_id(row)).children()[0];
+    assert_eq!(node(&initial, run).role(), Role::TextRun);
+    let mut consumer = Tree::new(initial, true);
+    let box_for = |consumer: &Tree, id| {
+        consumer
+            .state()
+            .node_by_tree_local_id(id, TreeId::ROOT)
+            .unwrap()
+            .bounding_box()
+            .unwrap()
+    };
+    let original = box_for(&consumer, run);
+    assert_eq!(original.y0, 40.0);
+
+    tree.dispatch_input(
+        root,
+        InputEvent::Wheel {
+            id: PointerId::Mouse,
+            x: 5.0,
+            y: 5.0,
+            delta: [0.0, 1.0],
+        },
+    );
+    assert_eq!(tree.scroll_offset(root), [0.0, 1.0]);
+    let delta = update(&mut bridge, &mut tree, root, &text);
+    assert_eq!(delta.nodes.len(), 1);
+    let projection = node(&delta, scroll);
+    assert_eq!(projection.children(), &[contents]);
+    assert_eq!(
+        projection.transform(),
+        Some(&Affine::translate((0.0, -1.0)))
+    );
+    let mut changes = Changes::default();
+    consumer.update_and_process_changes(delta, &mut changes);
+    assert_eq!(changes.0, 1);
+    assert_eq!(box_for(&consumer, access_id(row)).y0, 39.0);
+    assert_eq!(
+        box_for(&consumer, run),
+        original + accesskit::Vec2::new(0.0, -1.0)
+    );
+
+    tree.set_transform(
+        root,
+        Transform2d {
+            translate: [3.0, 4.0],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let delta = update(&mut bridge, &mut tree, root, &text);
+    assert_eq!(delta.nodes.len(), 1);
+    assert_eq!(node(&delta, access_id(root)).children(), &[scroll]);
+    consumer.update_and_process_changes(delta, &mut changes);
+    assert_eq!(changes.0, 2);
+    assert_eq!(
+        box_for(&consumer, run),
+        original + accesskit::Vec2::new(3.0, 3.0)
+    );
 }
 
 #[test]
@@ -749,7 +881,7 @@ fn the_host_remeasures_intrinsic_text_after_a_font_change() {
     ui.text.font_collection_mut().clear();
     ui.layout(surface);
     assert!((ui.tree.bounds(root).unwrap().width - original).abs() > 0.5);
-    assert!(ui.tree.a11y_dirty().contains(&root));
+    assert!(ui.tree.a11y_dirty().contains_key(root));
 
     let revision = ui.text.font_db_rev();
     ui.text = TextLayoutCache::new();

@@ -163,6 +163,10 @@ impl ActionInterner {
     }
     accessors! {
         pub fn resolve(&self, id: ActionId) -> Option<&str> = self.names.get(id.0 as usize).map(SmolStr::as_str);
+        pub fn checkpoint(&self) -> usize = self.names.len();
+        pub fn rollback(&mut self, checkpoint: usize) -> () = {
+            for name in self.names.drain(checkpoint.min(self.names.len())..) { self.ids.remove(&name); }
+        };
     }
 }
 
@@ -461,7 +465,7 @@ impl UiTree {
             if let Some(node) = self.input_node(id, true) {
                 node.actions.retain(|(name, _)| name != "click");
                 node.actions.push(("click".into(), action));
-                self.a11y_dirty.insert(id);
+                self.mark_semantics(id);
             }
         };
         fn cancel_bound_edits(&mut self, source: NodeId, source_kind: ChangeSource) -> () = {
@@ -476,7 +480,7 @@ impl UiTree {
         let clicked = self.event_action(id, "click");
         self.set_node_list(id, actions, |node| &mut node.actions);
         if self.event_action(id, "click") != clicked {
-            self.a11y_dirty.insert(id);
+            self.mark_semantics(id);
         }
     }
     fn set_node_list<A: smallvec::Array>(
@@ -843,13 +847,7 @@ impl UiTree {
                     break;
                 }
                 self.set_pseudo_state(ancestor, PseudoState::HOVERED, enter);
-                if enter
-                    && self.can_interact_in(
-                        self.interaction_root(ancestor),
-                        ancestor,
-                        Interaction::Pointer,
-                    )
-                {
+                if enter {
                     self.emit_cue(ancestor, CueTrigger::Hover, id.source(), point);
                 }
                 node = self.route_parent(ancestor);

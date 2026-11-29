@@ -432,6 +432,7 @@ pub fn layout_tree(
         ..
     } = layout;
     let candidates = if resize { &*roots } else { &*solve_roots };
+    let mut bounds_changed = false;
     for &root in candidates {
         let parent = taffy.parent(root);
         if successors(parent, |&node| taffy.parent(node)).any(|node| candidates.contains(&node)) {
@@ -469,7 +470,9 @@ pub fn layout_tree(
             let (id, _) = context(taffy, node);
             let bounds = Rect::new(position.x, position.y, width, height);
             if update(&mut tree.bounds[id], bounds) {
-                tree.a11y_dirty.insert(id);
+                bounds_changed = true;
+                tree.a11y_dirty
+                    .insert(id, crate::semantics::A11yChange::Full);
                 tree.dirty_visuals = true;
             }
             stack.extend(taffy.child_ids(node).map(|child| (child, position)));
@@ -477,7 +480,9 @@ pub fn layout_tree(
     }
     layout.viewport = Some(metrics);
     layout.pending.clear();
-    tree.invalidate_affines();
+    if bounds_changed {
+        tree.invalidate_affines();
+    }
     tree.track_observation(|stats| stats.layout_passes += 1);
 }
 

@@ -409,30 +409,19 @@ impl fmt::Debug for TextLayoutCache {
 }
 
 impl TextLayoutCache {
-    /// Shaped line ranges and bounds in surface coordinates, after extraction.
-    pub fn semantic_lines<'a>(
-        &'a self,
-        tree: &'a UiTree,
-        id: NodeId,
-    ) -> impl Iterator<Item = (Range<usize>, Rect)> + 'a {
-        self.entries.get(&id).into_iter().flat_map(move |entry| {
-            let (bounds, _) = tree.text_layout_inputs(id);
-            let transform = tree.node_to_surface(id);
-            let scale = entry.layout.scale();
-            entry.layout.lines().filter_map(move |line| {
-                let m = line.metrics();
-                let rect = Rect::new(
-                    bounds.x + m.inline_min_coord / scale,
-                    bounds.y + m.block_min_coord / scale,
-                    (m.inline_max_coord - m.inline_min_coord) / scale,
-                    (m.block_max_coord - m.block_min_coord) / scale,
-                );
-                Some((line.text_range(), transform?.bounds(rect)))
-            })
-        })
-    }
-
     accessors! {
+        /// Shaped line ranges and bounds relative to the layout box, after extraction.
+        pub fn semantic_lines(&self, tree: &UiTree, id: NodeId) -> impl Iterator<Item = (Range<usize>, Rect)> = self.entries.get(&id).into_iter().flat_map(move |entry| {
+            let (content, _) = tree.text_layout_inputs(id);
+            let outer = tree.bounds[id];
+            let origin = content.translated([-outer.x, -outer.y]);
+            entry.layout.lines().map(move |line| {
+                let m = line.metrics();
+                let [x0, y0, x1, y1] = [m.inline_min_coord, m.block_min_coord, m.inline_max_coord, m.block_max_coord].map(f64::from);
+                let bounds = logical_rect(&entry.layout, origin, BoundingBox::new(x0, y0, x1, y1));
+                (line.text_range(), bounds)
+            })
+        });
         pub fn new() -> Self = Self::default();
         /// Process-unique namespace for the local font IDs issued by this cache.
         pub fn font_namespace(&self) -> u64 = self.font_namespace;
@@ -471,6 +460,19 @@ impl TextLayoutCache {
         /// Inline boxes in text-local logical pixels, from the last extraction.
         pub fn inline_boxes(&self, node: NodeId) -> impl Iterator<Item = (u64, Rect)> + '_ =
             self.entries.get(&node).into_iter().flat_map(|entry| entry.inline.iter().copied());
+        pub(crate) fn may_paint(&self, tree: &UiTree, id: NodeId, offset: [f32; 2], clip: Rect, scale: f32) -> bool = {
+            let NodeKind::Text(value) = &tree.kinds[id] else { return true; };
+            let (bounds, style) = tree.text_layout_inputs(id);
+            let y = bounds.y + offset[1];
+            let margin = 2.0 * style.font_size.max(DEFAULT_ROOT_FONT_SIZE);
+            if y - margin >= clip.y + clip.height { return false; }
+            // Above the clip, multiline text may extend below its allocated box.
+            let (style, scale) = style.normalized(scale);
+            self.entries.get(&id).filter(|entry| {
+                entry.matches(value, style, scale, self.font_db_rev())
+                    && entry.line_width == Some(entry.width_key(Some(bounds.width), scale))
+            }).is_none_or(|entry| y + entry.layout.height() / scale + margin > clip.y)
+        };
         pub(crate) fn refresh_clipped_editor(&mut self, tree: &UiTree, root: NodeId, scale: f32) -> () = {
             if let Some(id) = tree.focused() && let Some(edit) = tree.active_text_edit(id)
                 && tree.ancestors(id).any(|node| node == root || tree.layers().contains(node))
@@ -688,22 +690,20 @@ impl TextEditState {
 }
 
 impl UiTree {
-    /// Enables editing on focus for a plain-text node.
-    pub fn set_text_input(&mut self, id: NodeId, enabled: bool) {
-        if enabled {
-            if let Some(edit) = self.text_state_mut(id)
-                && update(&mut edit.enabled, true)
-                && self.focused() == Some(id)
-            {
-                self.focus_text(id);
-            }
-        } else if self.text_edit(id).is_some_and(|edit| edit.enabled) {
-            self.set_text_editing(id, false);
-            self.text_edits.remove(id);
-        }
-        self.a11y_dirty.insert(id);
-    }
     accessors! {
+        /// Enables editing on focus for a plain-text node.
+        pub fn set_text_input(&mut self, id: NodeId, enabled: bool) -> () = {
+            if self.is_text_input(id) == enabled { return; }
+            if enabled {
+                let Some(edit) = self.text_state_mut(id) else { return; };
+                edit.enabled = true;
+                if self.focused() == Some(id) { self.focus_text(id); }
+            } else {
+                self.set_text_editing(id, false);
+                self.text_edits.remove(id);
+            }
+            self.mark_semantics(id);
+        };
         fn text_state_mut(&mut self, id: NodeId) -> Option<&mut TextEditState> = {
             let NodeKind::Text(text) = self.kinds.get(id)? else { return None; };
             Some(self.text_edits.entry(id)?.or_insert_with(|| TextEditState {
@@ -1058,9 +1058,6 @@ impl UiTree {
 }
 
 fn byte_range(text: &str, range: Range<usize>) -> Option<Range<usize>> {
-    if range.start > range.end {
-        return None;
-    }
     let (mut start, mut units) = (None, 0);
     for (byte, ch) in text.char_indices().chain([(text.len(), '\0')]) {
         if units == range.start {

@@ -207,3 +207,47 @@ fn motion_defers_one_affine_refresh_for_many_transformed_nodes_until_input() {
         (0, 1)
     );
 }
+
+#[test]
+fn a_layout_solve_with_unchanged_bounds_reuses_input_affines() {
+    use fret_core::layout::{Length, Size, ViewportMetrics, layout_tree};
+    use fret_core::{InputEvent, PointerId, Transform2d};
+
+    let mut tree = UiTree::new();
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    tree.set_observer(Some(Box::new(Observer(trace.clone()))));
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            width: Length::Px(20.0),
+            height: Length::Px(20.0),
+            ..Default::default()
+        },
+    );
+    tree.set_transform(
+        root,
+        Transform2d {
+            translate: [50.0, 0.0],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let viewport = ViewportMetrics::new((100.0, 100.0));
+    let event = InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        x: 60.0,
+        y: 10.0,
+        delta: [0.0, 0.0],
+    };
+    let list = DrawList::new();
+    for _ in 0..2 {
+        tree.mark_dirty(root, DirtyFlags::LAYOUT);
+        layout_tree(&mut tree, viewport, |_, _, _, _, _| Size::ZERO);
+        assert_eq!(tree.dispatch_input(root, event.clone()).target, Some(root));
+        tree.observe_frame(&list);
+    }
+    let trace = trace.lock().unwrap();
+    assert_eq!(trace.frames[0].affine_refreshes, 1);
+    assert_eq!(trace.frames[1].layout_passes, 1);
+    assert_eq!(trace.frames[1].affine_refreshes, 0);
+}

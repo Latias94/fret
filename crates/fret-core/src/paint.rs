@@ -171,10 +171,17 @@ pub fn extract_draw_list_unobserved(
                 || active_clip.is_none_or(|clip| {
                     expanded_bounds(surface, style).intersection(clip).is_some()
                 }));
-        // Glyph ink and carets can overflow the layout box. Keep their renderer-side clipping.
-        if visible || drawable && tree.kinds[id].text_content().is_some() {
+        let text = drawable && tree.kinds[id].text_content().is_some();
+        if visible
+            || text
+                && active_clip.is_none_or(|clip| {
+                    text_cache.may_paint(tree, id, ctx.offset, clip, scale_factor)
+                })
+        {
             let text = (&mut *text_cache, scale_factor);
             paint_node(tree, id, (style, bounds, opacity, visible), text, out);
+        } else {
+            pruned_clip |= text;
         }
         if clip {
             if active_clip.is_some() && intersection.is_none() {

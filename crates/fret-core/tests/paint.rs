@@ -359,20 +359,23 @@ fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
         tree.set_bounds(id, Rect::new(8.0, y, 10.0, 10.0));
     }
 
-    let mut cache = TextLayoutCache::new();
+    let mut cache = ahem();
     let mut list = DrawList::new();
     for (scroll, expected) in [
         (0.0, &[0.0, 20.0, 40.0, 60.0, 8.0, 84.0, 82.0][..]),
         (200.0, &[200.0, 220.0, 240.0, 260.0][..]),
+        (1_800.0, &[1_800.0, 1_820.0, 1_840.0, 1_860.0][..]),
+        (2_000.0, &[2_000.0, 2_020.0, 2_040.0, 2_060.0][..]),
     ] {
-        if scroll > 0.0 {
+        let delta = scroll - tree.scroll_offset(root)[1];
+        if delta != 0.0 {
             tree.dispatch_input(
                 root,
                 InputEvent::Wheel {
                     id: PointerId::Mouse,
                     x: 5.0,
                     y: 5.0,
-                    delta: [0.0, scroll],
+                    delta: [0.0, delta],
                 },
             );
         }
@@ -388,6 +391,7 @@ fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
             })
             .collect();
         assert_eq!(painted, expected);
+        assert_eq!(list.glyphs().len(), if scroll == 1_800.0 { 9 } else { 0 });
     }
 }
 

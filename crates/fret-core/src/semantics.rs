@@ -18,6 +18,9 @@ use crate::{
 use self::{SemanticsActions as A, SemanticsFlags as F, SemanticsRole as R};
 
 records! {
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    /// Describes the minimum publication required for a dirty semantic node.
+    pub enum A11yChange { Transform, Full }
     #[derive(Clone, Copy, Default, Eq, PartialEq, Hash)]
     pub enum SemanticsRole {
         #[default] Auto, Box, Text, TextInput, Button, Image, Viewport, Custom, ScrollView,
@@ -119,7 +122,7 @@ impl UiTree {
             self.invalidate(id, DirtyFlags::A11Y, InvalidationCause::Semantics);
             if next.intersects(changed & (F::HIDDEN | F::DISABLED)) { self.suspend_input(id); }
             if next.intersects(changed & F::READ_ONLY) && let Some(focused) = self.focused().filter(|&focused| self.is_within(focused, id)) { self.cancel_text_editing(focused); }
-            if changed.intersects(F::DEBUG_OVERLAY | F::HIDDEN) && let Some(parent) = self.parent(id) { self.a11y_dirty.insert(parent); }
+            if changed.intersects(F::DEBUG_OVERLAY | F::HIDDEN) && let Some(parent) = self.parent(id) { self.mark_semantics(parent); }
         };
         pub fn semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
             let inherited = F::DISABLED | F::READ_ONLY | F::AGENT_HIDDEN | F::DEBUG_OVERLAY | F::HIDDEN;

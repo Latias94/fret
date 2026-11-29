@@ -170,7 +170,11 @@ impl Sandbox {
         pub(crate) fn confirmation(&self, name: &str) -> Option<&str> =
             self.policy.allowed_actions.get(name)?.confirmation.as_deref();
         pub(crate) fn validate(&self, source: &UiBlueprint, store: &DataStore, template: &str) -> Checked<()> = {
-            self.shape(source)?;
+            let policy = &self.policy;
+            let computed = source.declarations("computed").count();
+            policy.limits.check(SandboxLimit::Computed, computed, Span::default())?;
+            Scan { limits: policy.limits, tags: policy.allowed_tags, nodes: 0, bindings: 0 }
+                .nodes(&source.declarations, 1, false)?;
             for node in source.declarations("extern") {
                 self.access(store, node.name()?, PathOrigin::Host, false, node.span)?;
             }
@@ -194,13 +198,6 @@ impl Sandbox {
                 }
             }
             Ok(())
-        };
-        fn shape(&self, source: &UiBlueprint) -> Checked<()> = {
-            let policy = &self.policy;
-            let computed = source.declarations("computed").count();
-            policy.limits.check(SandboxLimit::Computed, computed, Span::default())?;
-            Scan { limits: policy.limits, tags: policy.allowed_tags, nodes: 0, bindings: 0 }
-                .nodes(&source.declarations, 1, false)
         };
     }
 }
@@ -314,7 +311,6 @@ impl BlueprintDraft {
                         sandbox.policy.limits.check(SandboxLimit::PatchOpsPerBatch, index + 1, Span::default())?;
                     }
                     edit(&mut candidate, op, &mut writes)?;
-                    if let Some(sandbox) = &sandbox { sandbox.shape(&candidate)?; }
                 }
                 let candidate = Arc::new(candidate);
                 patch_draft(tree, store, mounted, candidate.clone(), sandbox, &writes)?;

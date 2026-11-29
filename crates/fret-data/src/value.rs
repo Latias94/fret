@@ -40,6 +40,9 @@ impl PathInterner {
         })
     }
     accessors! {
+        pub(crate) fn truncate(&mut self, count: usize) -> () = {
+            for name in self.names.drain(count..) { self.ids.remove(&name); }
+        };
         pub fn id(&self, path: &str) -> Option<PathId> =
             if path == LOCALE_REV_NAME { Some(PathId::LOCALE_REV) } else { self.ids.get(path).copied() };
         pub fn resolve(&self, id: PathId) -> Option<&str> = match id {

@@ -24,7 +24,7 @@ use crate::layout::{
     JustifyContent, LayoutDirection, LayoutState, Length, Overflow, Position,
 };
 use crate::observe::{InvalidationCause, Observation};
-use crate::semantics::SemanticsNode;
+use crate::semantics::{A11yChange, SemanticsNode};
 use crate::{
     paint::PaintScratch,
     text::{RichText, TextContent, TextEditState, TextStyle},
@@ -387,14 +387,15 @@ tree_columns! {
         pub(crate) text_styles: NodeMap<TextStyle> => text_style -> Option<&TextStyle>,
         pub(crate) material_parameters: NodeMap<MaterialParameters>,
         pseudo: NodeMap<PseudoState> => pseudo_state -> PseudoState [copied, unwrap_or_default],
-        transforms: NodeMap<Transform2d> => transform -> Option<Transform2d> [copied],
-        world_inv_affine: NodeMap<Option<Affine2>>,
+        transforms: SparseSecondaryMap<NodeId, Transform2d> => transform -> Option<Transform2d> [copied],
+        world_inv_affine: SparseSecondaryMap<NodeId, Option<Affine2>>,
         scroll_offsets: NodeMap<[f32; 2]> => scroll_offset -> [f32; 2] [copied, unwrap_or_default],
         viewport_contents: NodeMap<[f32; 2]>,
         pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
+        pub(crate) a11y_dirty: SparseSecondaryMap<NodeId, A11yChange>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
     }
-    sets { pseudo_dirty, pub(crate) a11y_dirty, pub(crate) finished_editing, }
+    sets { pseudo_dirty, pub(crate) finished_editing, }
     fields {
         links: SlotMap<NodeId, NodeLinks>,
         dirty: NodeMap<(Dirty, usize)>,
@@ -440,8 +441,10 @@ impl UiTree {
         pub fn dirty_flags(&self, id: NodeId) -> DirtyFlags = self.dirty.get(id).map_or(Dirty::empty(), |entry| entry.0);
         /// Reports whether the draw list needs rebuilding since the last `clear_dirty`.
         pub fn has_dirty_visuals(&self) -> bool = self.dirty_visuals;
-        pub fn a11y_dirty(&self) -> &FxHashSet<NodeId> = &self.a11y_dirty;
-        pub fn clear_a11y_dirty(&mut self) -> () = self.a11y_dirty.clear();
+        pub fn a11y_dirty(&self) -> &SparseSecondaryMap<NodeId, A11yChange> = &self.a11y_dirty;
+        /// Releases the publication set so a sparse update never scans a previous large allocation.
+        pub fn clear_a11y_dirty(&mut self) -> () = self.a11y_dirty = SparseSecondaryMap::new();
+        pub(crate) fn mark_semantics(&mut self, id: NodeId) -> () = { self.a11y_dirty.insert(id, A11yChange::Full); };
         pub fn text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edits.get(id);
         pub fn is_text_editing(&self, id: NodeId) -> bool = self.text_edit(id).is_some_and(TextEditState::is_editing);
         pub fn drain_pseudo_dirty(&mut self, matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = NodeId> =
@@ -492,12 +495,13 @@ impl UiTree {
             self.mark_dirty(id, Dirty::PAINT);
             Ok(())
         };
-        /// Updates the fill color with paint-only invalidation.
+        /// Applies a style edit with the same invalidation as [`Self::set_style`].
         pub fn style_mut(&mut self, id: NodeId, edit: impl FnOnce(&mut NodeStyle)) -> Result<(), TreeError> = {
             let mut style = self.style(id).ok_or(TreeError::MissingNode)?.clone();
             edit(&mut style);
             self.set_style(id, style)
         };
+        /// Updates the fill color with paint-only invalidation.
         pub fn set_background(&mut self, id: NodeId, background: Color) -> Result<(), TreeError> = {
             self.style(id).ok_or(TreeError::MissingNode)?;
             self.apply_property(id, "background", &UiValue::Color(background));
@@ -505,7 +509,7 @@ impl UiTree {
         };
         pub fn set_bounds(&mut self, id: NodeId, rect: Rect) -> () = {
             if let Some(slot) = self.bounds.get_mut(id) && update(slot, rect) {
-                self.a11y_dirty.insert(id);
+                self.mark_semantics(id);
                 self.dirty_visuals = true;
                 if self.transforms.contains_key(id) { self.invalidate_affines(); }
             }
@@ -531,7 +535,7 @@ impl UiTree {
     pub fn set_key(&mut self, id: NodeId, key: impl Into<SmolStr>) -> Result<(), TreeError> {
         let link = self.links.get_mut(id).ok_or(TreeError::MissingNode)?;
         if update(&mut link.key, Some(key.into())) {
-            self.a11y_dirty.insert(id);
+            self.mark_semantics(id);
         }
         Ok(())
     }
@@ -546,49 +550,37 @@ impl UiTree {
         }
         Ok(())
     }
-    /// Makes the subtree a layout root and preserves its node IDs and content.
-    pub fn detach_subtree(&mut self, id: NodeId) -> Result<(), TreeError> {
-        let parent = self.links.get(id).ok_or(TreeError::MissingNode)?.parent;
-        if parent.is_some() {
-            self.reparent(id, parent, None);
-        }
-        Ok(())
-    }
-    fn reparent(&mut self, child: NodeId, old: Option<NodeId>, parent: Option<NodeId>) {
-        let focused = self
-            .focused()
-            .filter(|&id| old.is_some() && self.is_within(id, child));
-        let trap = focused.and_then(|_| self.focus_trap());
-        if old.is_some() {
-            if parent.is_none() {
-                self.remove_subtree_input(child);
-            } else {
-                self.clear_hovers(Some(child));
+    accessors! {
+        /// Makes the subtree a layout root and preserves its node IDs and content.
+        pub fn detach_subtree(&mut self, id: NodeId) -> Result<(), TreeError> = {
+            if let Some(parent) = self.links.get(id).ok_or(TreeError::MissingNode)?.parent {
+                self.reparent(id, Some(parent), None);
             }
-        }
-        self.unlink(child, old);
-        self.links[child].parent = parent;
-        if let Some(parent) = parent {
-            self.links[parent].children.push(child);
-        }
-        self.layout.reparent(child, parent);
-        self.invalidate_affines();
-        self.children_changed(old.into_iter().chain(parent));
-        self.mark_dirty(child, Dirty::ALL);
-        if old.is_some() {
-            self.cancel_occluded_input();
-            if let Some(id) = focused
-                && (parent.is_none()
-                    || trap.is_some_and(|scope| !self.is_within(id, scope))
-                    || !self.can_interact_in(self.interaction_root(id), id, Interaction::Focus))
-            {
+            Ok(())
+        };
+        fn reparent(&mut self, child: NodeId, old: Option<NodeId>, parent: Option<NodeId>) -> () = {
+            let focused = self.focused().filter(|&id| old.is_some() && self.is_within(id, child));
+            let trap = focused.and_then(|_| self.focus_trap());
+            match (old, parent) {
+                (Some(_), None) => self.remove_subtree_input(child),
+                (Some(_), Some(_)) => self.clear_hovers(Some(child)),
+                _ => {}
+            }
+            self.unlink(child, old);
+            self.links[child].parent = parent;
+            if let Some(parent) = parent { self.links[parent].children.push(child); }
+            self.layout.reparent(child, parent);
+            self.invalidate_affines();
+            self.children_changed(old.into_iter().chain(parent));
+            self.mark_dirty(child, Dirty::ALL);
+            if old.is_some() { self.cancel_occluded_input(); }
+            if let Some(id) = focused && (parent.is_none() || trap.is_some_and(|scope| !self.is_within(id, scope))
+                || !self.can_interact_in(self.interaction_root(id), id, Interaction::Focus)) {
                 self.cancel_text_editing(id);
                 self.set_focus(None);
-                if let Some(scope) = trap {
-                    self.focus_layer(scope);
-                }
+                if let Some(scope) = trap { self.focus_layer(scope); }
             }
-        }
+        };
     }
     pub fn remove_subtree(&mut self, id: NodeId) -> bool {
         if !self.links.contains_key(id) {
@@ -683,16 +675,14 @@ impl UiTree {
         Ok(changed)
     }
     pub fn set_root_language(&mut self, direction: Direction, locale: Option<SmolStr>) {
-        let direction_changed = update(&mut self.root_direction, direction);
-        let locale_changed = update(&mut self.root_locale, locale);
         let mut dirty = SmallVec::<[_; 4]>::new();
-        if direction_changed {
+        if update(&mut self.root_direction, direction) {
             dirty.extend(self.layout.root_ids().filter_map(|id| {
                 (self.styles[id].direction == LayoutDirection::Inherit)
                     .then_some((id, TEXT_LAYOUT | Dirty::HIT))
             }));
         }
-        if locale_changed {
+        if update(&mut self.root_locale, locale) {
             dirty.extend(self.kinds.iter().filter_map(|(id, kind)| {
                 let inherits = self
                     .text_style(id)
@@ -804,7 +794,7 @@ impl UiTree {
             if flags.contains(DirtyFlags::A11Y)
                 || flags.contains(TEXT_LAYOUT) && self.kinds[id].text_content().is_some()
             {
-                self.a11y_dirty.insert(id);
+                self.mark_semantics(id);
             }
             self.layout.invalidate(id, flags);
             self.observe_invalidation(id, flags, cause);
@@ -880,29 +870,27 @@ impl Affine2 {
 }
 
 impl UiTree {
-    pub(crate) fn write_transform(&mut self, id: NodeId, transform: Transform2d) -> bool {
-        let axes = [transform.translate, transform.scale, transform.origin];
-        if !transform.rotation.is_finite() || !axes.into_iter().flatten().all(f32::is_finite) {
-            return false;
-        }
-        let active = (transform != Transform2d::default()).then_some(transform);
-        let changed = set_sparse(&mut self.transforms, id, active);
-        if changed && active.is_none() {
-            self.world_inv_affine.remove(id);
-        }
-        self.spatial_changed(id, changed)
-    }
-    pub(crate) fn refresh_affines(&mut self) {
-        if self.affines_dirty {
-            for id in self.transforms.keys() {
-                let inverse = self.node_inverse(id);
-                self.world_inv_affine.insert(id, inverse);
-            }
+    accessors! {
+        pub(crate) fn write_transform(&mut self, id: NodeId, transform: Transform2d) -> bool = {
+            let axes = [transform.translate, transform.scale, transform.origin];
+            if !transform.rotation.is_finite() || !axes.into_iter().flatten().all(f32::is_finite) { return false; }
+            let changed = if transform == Transform2d::default() {
+                self.world_inv_affine.remove(id);
+                self.transforms.remove(id).is_some()
+            } else { self.transforms.insert(id, transform) != Some(transform) };
+            self.spatial_changed(id, changed)
+        };
+        pub(crate) fn refresh_affines(&mut self) -> () = {
+            if !self.affines_dirty { return; }
+            for id in self.transforms.keys() { self.world_inv_affine.insert(id, self.node_inverse(id)); }
             self.affines_dirty = false;
             self.track_observation(|stats| stats.affine_refreshes += 1);
-        }
-    }
-    accessors! {
+        };
+        /// Maps the node's layout coordinates into its parent's unscrolled layout coordinates.
+        pub fn local_affine(&self, id: NodeId) -> Option<[f64; 6]> = {
+            let Affine2(columns) = self.transform(id)?.affine(self.bounds(id)?);
+            Some(std::array::from_fn(|i| f64::from(columns[i / 2][i % 2])))
+        };
         pub fn set_transform(&mut self, id: NodeId, mut transform: Transform2d) -> Result<bool, TreeError> = {
             self.kind(id).ok_or(TreeError::MissingNode)?;
             let old = self.transform(id).unwrap_or_default();
@@ -937,6 +925,19 @@ impl UiTree {
             let size = size.filter(|v| v.iter().all(|v| v.is_finite() && *v > 0.0));
             if set_sparse(&mut self.viewport_contents, id, size) { self.mark_dirty(id, PAINT_HIT); }
         };
+        pub(crate) fn scroll_by(&mut self, id: NodeId, delta: [f32; 2], reveal: bool) -> bool = {
+            let Some(bounds) = self.bounds(id) else { return false; };
+            let previous = self.scroll_offset(id);
+            let sum = std::array::from_fn(|i| {
+                let sum = previous[i] + delta[i];
+                if sum.is_finite() { sum } else { previous[i] }
+            });
+            let fallback = if reveal { sum } else { previous };
+            let limit = self.layout.scroll_limit(id, bounds).unwrap_or(fallback);
+            let offset = std::array::from_fn(|i| sum[i].clamp(limit[i].min(0.0), limit[i].max(0.0)));
+            let changed = set_sparse(&mut self.scroll_offsets, id, (offset != [0.0; 2]).then_some(offset));
+            self.spatial_changed(id, changed)
+        };
     }
     pub(crate) fn node_inverse(&self, id: NodeId) -> Option<Affine2> {
         let mut inverse = Affine2::IDENTITY;
@@ -951,26 +952,14 @@ impl UiTree {
         }
         Some(inverse)
     }
-    pub(crate) fn scroll_by(&mut self, id: NodeId, delta: [f32; 2], reveal: bool) -> bool {
-        let Some(bounds) = self.bounds(id) else {
-            return false;
-        };
-        let previous = self.scroll_offset(id);
-        let sum = std::array::from_fn(|i| {
-            let sum = previous[i] + delta[i];
-            if sum.is_finite() { sum } else { previous[i] }
-        });
-        let fallback = if reveal { sum } else { previous };
-        let limit = self.layout.scroll_limit(id, bounds).unwrap_or(fallback);
-        let offset = std::array::from_fn(|i| sum[i].clamp(limit[i].min(0.0), limit[i].max(0.0)));
-        let stored = (offset != [0.0; 2]).then_some(offset);
-        let changed = set_sparse(&mut self.scroll_offsets, id, stored);
-        self.spatial_changed(id, changed)
-    }
+
     fn spatial_changed(&mut self, id: NodeId, changed: bool) -> bool {
         if changed {
             self.invalidate_affines();
-            self.a11y_dirty.insert(id);
+            self.a11y_dirty
+                .entry(id)
+                .expect("live node")
+                .or_insert(A11yChange::Transform);
             self.invalidate(id, PAINT_HIT, InvalidationCause::Transform);
         }
         changed

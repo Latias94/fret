@@ -27,7 +27,7 @@ fn pointer_events_respect_unclipped_overflow_and_structure_dirties_a11y() {
     tree.append_child(root, child).unwrap();
     assert_eq!(tree.hit_test(root, 15.0, 5.0), Some(child));
     tree.clear_dirty();
-    assert!(tree.a11y_dirty().contains(&root));
+    assert!(tree.a11y_dirty().contains_key(root));
     let mut style = tree.style(root).unwrap().clone();
     style.pointer_events = PointerEvents::BoxNone;
     tree.set_style(root, style.clone()).unwrap();
@@ -42,7 +42,7 @@ fn pointer_events_respect_unclipped_overflow_and_structure_dirties_a11y() {
     assert_eq!(tree.hit_test(root, 15.0, 5.0), None);
     tree.clear_a11y_dirty();
     assert!(tree.remove_subtree(child));
-    assert!(tree.a11y_dirty().contains(&root));
+    assert!(tree.a11y_dirty().contains_key(root));
 }
 
 #[test]
@@ -199,8 +199,8 @@ fn pseudo_drains_are_selective_and_dirty_a11y_only_when_semantic_bits_change() {
     tree.set_pseudo_state(first, PseudoState::ACTIVE, true);
     tree.set_focus(Some(second));
     assert_eq!(tree.dirty_flags(first), DirtyFlags::PAINT);
-    assert!(!tree.a11y_dirty().contains(&first));
-    assert!(tree.a11y_dirty().contains(&second));
+    assert!(!tree.a11y_dirty().contains_key(first));
+    assert!(tree.a11y_dirty().contains_key(second));
     tree.clear_dirty();
 
     assert_eq!(
@@ -310,7 +310,7 @@ fn clipping_style_changes_remain_dirty_until_a11y_acknowledges() {
         assert!(tree.dirty_flags(node).contains(DirtyFlags::A11Y));
         tree.clear_dirty();
         assert_eq!(tree.a11y_dirty().len(), 1);
-        assert!(tree.a11y_dirty().contains(&node));
+        assert!(tree.a11y_dirty().contains_key(node));
         tree.clear_a11y_dirty();
         assert!(!tree.apply_property(node, name, &value));
         assert!(tree.a11y_dirty().is_empty());
@@ -321,7 +321,7 @@ fn clipping_style_changes_remain_dirty_until_a11y_acknowledges() {
         assert_eq!(tree.semantic_node(node).unwrap().role, SemanticsRole::Box);
         assert!(tree.dirty_flags(node).contains(DirtyFlags::A11Y));
         assert_eq!(tree.a11y_dirty().len(), 1);
-        assert!(tree.a11y_dirty().contains(&node));
+        assert!(tree.a11y_dirty().contains_key(node));
     }
 }
 

@@ -2213,3 +2213,56 @@ fn a_mount_rejects_another_store_and_preserves_host_and_secret_origins() {
     assert!(tree.is_empty());
     assert_eq!(store.get(secret), Some(&UiValue::I64(42)));
 }
+
+#[test]
+fn local_if_toggles_and_computed_lifetimes_allocate_independently_of_other_paths() {
+    let measure = |unrelated: usize| {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let visible = store.key::<bool>("visible");
+        store.set_typed(visible, true);
+        for i in 0..unrelated {
+            let path = store.path(&format!("unrelated.longer-than-inline.path.{i}"));
+            store.set(path, UiValue::I64(i as i64));
+        }
+        let document = || {
+            parse_blueprint(
+                r#"
+            computed enabled "visible == true"
+            template Main { if "{enabled}" { box id=target; }; }
+        "#,
+            )
+            .unwrap()
+        };
+        let mount_bytes = allocation_counter::measure(|| {
+            let mut mount =
+                mount_blueprint(&mut tree, &mut store, document(), "Main", None).unwrap();
+            assert_eq!(tree.children(mount.root()).len(), 1);
+            mount.unmount(&mut tree, &mut store);
+        })
+        .bytes_total;
+        let mut mount = mount_blueprint(&mut tree, &mut store, document(), "Main", None).unwrap();
+        assert_eq!(tree.children(mount.root()).len(), 1);
+        mount.take_delta();
+        let toggle_bytes = allocation_counter::measure(|| {
+            assert!(store.set_typed(visible, false));
+            mount.flush(&mut tree, &mut store).unwrap();
+        })
+        .bytes_total;
+        assert!(tree.children(mount.root()).is_empty());
+        (toggle_bytes, mount_bytes)
+    };
+    let (toggle, mount) = measure(0);
+    let (large_toggle, large_mount) = measure(20_000);
+    eprintln!(
+        "if toggle: {toggle} -> {large_toggle} bytes; computed mount/unmount: {mount} -> {large_mount} bytes"
+    );
+    assert!(
+        large_toggle <= 2 * toggle,
+        "if toggle: {toggle} -> {large_toggle}"
+    );
+    assert!(
+        large_mount <= 2 * mount,
+        "computed mount/unmount: {mount} -> {large_mount}"
+    );
+}

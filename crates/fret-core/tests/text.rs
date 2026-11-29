@@ -52,7 +52,7 @@ fn starting_text_editing_keeps_the_initial_selection_dirty_for_a11y() {
     assert_eq!(tree.dirty_flags(node), DirtyFlags::PAINT | DirtyFlags::A11Y);
     tree.clear_dirty();
     assert_eq!(tree.a11y_dirty().len(), 1);
-    assert!(tree.a11y_dirty().contains(&node));
+    assert!(tree.a11y_dirty().contains_key(node));
 
     tree.clear_a11y_dirty();
     tree.set_text_editing(node, true);

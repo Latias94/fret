@@ -11,11 +11,11 @@ use accesskit::{
     TextSelection, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
 use fret_core::{
-    NodeId, Transform2d, UiTree,
+    NodeId, UiTree,
     behaviors::Interaction,
     semantics::{
-        SemanticActionRequest, SemanticsActions as A, SemanticsFlags as F, SemanticsNode,
-        SemanticsNumeric, SemanticsRole,
+        A11yChange, SemanticActionRequest, SemanticsActions as A, SemanticsFlags as F,
+        SemanticsNode, SemanticsNumeric, SemanticsRole,
     },
     text::{TextContent, TextLayoutCache, semantic_text_runs},
 };
@@ -41,7 +41,7 @@ const ACTIONS: [(Action, A); 9] = [
 ];
 
 type Nodes = Vec<(AccessId, Node)>;
-type Spatial = (Option<(Transform2d, Rect)>, [f32; 2]);
+type Spatial = (Rect, Affine);
 
 records! {
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -52,8 +52,8 @@ records! {
     }
     #[derive(Debug)]
     struct PublishedNode {
-        parent: Option<NodeId>, children: Vec<NodeId>, flags: F, label: Option<NodeId>,
-        spatial: Spatial, text: Option<PublishedText>,
+        parent: Option<NodeId>, children: Vec<NodeId>, origin: [f32; 2], flags: F, label: Option<NodeId>,
+        text: Option<PublishedText>, shell: Node, scroll: Option<(AccessId, Node)>,
     }
     /// Retains the topology and text positions already published to one window.
     #[derive(Debug, Default)]
@@ -186,7 +186,7 @@ impl Accessibility {
             let mut work = if initial {
                 Vec::new()
             } else {
-                tree.a11y_dirty().iter().copied().collect()
+                tree.a11y_dirty().keys().collect()
             };
             if roots != self.roots || work.iter().any(|&id| tree.layers().contains(id)) {
                 // Changing the stack may also change which existing layer is modal.
@@ -197,22 +197,38 @@ impl Accessibility {
                 );
                 work.extend(self.roots.iter().copied().filter(|id| !roots.contains(id)));
             }
-            // A moved or scrolled ancestor changes its descendants' surface-space bounds.
-            let moved: HashSet<_> = work.iter().copied().filter(|&id| {
-                    self.nodes.get(&id).is_some_and(|old| {
-                        old.spatial != spatial(tree, id)
-                            || old.parent != projected_parent(tree, roots, id)
-                    })
-                })
-                .collect();
             let mut seen = HashSet::new();
             let mut output = Vec::new();
             while let Some(id) = work.pop() {
                 if !seen.insert(id) {
                     continue;
                 }
+                let parent = projected_parent(tree, roots, id);
+                let rect = tree.bounds(id).unwrap_or_default();
+                let origin = [rect.x, rect.y];
+                let spatial = spatial(tree, id, rect, parent);
                 let old = self.nodes.remove(&id);
                 let semantic = semantic_in_scope(tree, roots, id);
+                let geometry_container = tree.transform(id).is_some()
+                    || tree.style(id).is_some_and(|style| style.overflow == fret_core::layout::Overflow::Scroll);
+                let old = match old {
+                    Some(mut old) if tree.a11y_dirty().get(id) == Some(&A11yChange::Transform) && old.parent == parent
+                        && semantic.as_ref().is_some_and(|sem| sem.flags == old.flags)
+                        && (!geometry_container || old.children.is_empty() || old.scroll.is_some()) => {
+                        if old.shell.transform() != Some(&spatial.1) {
+                            old.shell.set_transform(spatial.1);
+                            output.push((access_id(id), old.shell.clone()));
+                        }
+                        let content = content_transform(tree, id);
+                        if let Some((scroll, projection)) = &mut old.scroll && projection.transform() != Some(&content) {
+                            projection.set_transform(content);
+                            output.push((*scroll, projection.clone()));
+                        }
+                        self.nodes.insert(id, old);
+                        continue;
+                    }
+                    old => old,
+                };
                 let label = semantic.as_ref().and_then(|sem| sem.labelled_by)
                     .filter(|&label| label != id);
                 self.track_label(id, old.as_ref().and_then(|old| old.label), label);
@@ -221,7 +237,7 @@ impl Accessibility {
                 if old.is_some() != semantic.is_some() || changed.contains(F::SECRET) {
                     work.extend(self.label_users.get(&id).into_iter().flatten().copied());
                 }
-                let parent = semantic.as_ref().and_then(|_| projected_parent(tree, roots, id));
+                let parent = semantic.as_ref().and(parent);
                 let old_parent = old.as_ref().and_then(|old| old.parent);
                 if old_parent != parent {
                     work.extend(old_parent.into_iter().chain(parent));
@@ -242,13 +258,14 @@ impl Accessibility {
                     })
                     .collect();
                 let cascade = changed.intersects(F::SECRET | F::DISABLED | F::READ_ONLY)
-                    || !moved.is_empty() && ancestors(tree, id).any(|id| moved.contains(&id));
+                    || old.as_ref().is_some_and(|node| node.origin != origin);
                 work.extend(
                     children
                         .iter().copied().filter(|child| cascade || !self.nodes.contains_key(child)),
                 );
 
                 let mut node = project_node(tree, id, &semantic);
+                place(&mut node, spatial);
                 if let Some(label) = label.filter(|&label| {
                     in_scope(tree, roots, label)
                         && !tree.semantic_flags(label).intersects(EXCLUDED | F::SECRET)
@@ -256,6 +273,7 @@ impl Accessibility {
                     node.set_labelled_by([access_id(label)]);
                 }
                 let mut child_ids: Vec<_> = children.iter().copied().map(access_id).collect();
+                let old_scroll = old.as_ref().and_then(|old| old.scroll.as_ref()).map(|(id, _)| *id);
                 let published_text =
                     self.project_text(tree, id, text, &semantic, old.and_then(|old| old.text));
                 let text = published_text.map(|(text, runs)| {
@@ -279,11 +297,27 @@ impl Accessibility {
                     output.extend(runs);
                     text
                 });
-                node.set_children(child_ids);
-                output.push((access_id(id), node));
+                // Keep transform updates fixed-size even when the content has thousands of children.
+                let scroll = if !child_ids.is_empty() && (geometry_container || old_scroll.is_some()) {
+                    let scroll = old_scroll.unwrap_or_else(|| synthetic_id(&mut self.next_run));
+                    let contents = content_id(id);
+                    let mut container = Node::new(Role::GenericContainer);
+                    container.set_children([contents]);
+                    container.set_transform(content_transform(tree, id));
+                    output.push((scroll, container.clone()));
+                    node.set_children([scroll]);
+                    let mut children = Node::new(Role::GenericContainer);
+                    children.set_children(child_ids);
+                    output.push((contents, children));
+                    Some((scroll, container))
+                } else {
+                    node.set_children(child_ids);
+                    None
+                };
+                output.push((access_id(id), node.clone()));
                 self.nodes.insert(
                     id,
-                    PublishedNode { parent, children, flags, label, spatial: spatial(tree, id), text, },
+                    PublishedNode { parent, children, origin, flags, label, text, shell: node, scroll },
                 );
             }
             output
@@ -318,9 +352,10 @@ impl Accessibility {
             let value = match tree.kind(id)?.text_content()? {
                 TextContent::Plain(text) => text, TextContent::Rich(rich) => rich.text.as_str(),
             };
+            let rect = tree.bounds(id).unwrap_or_default();
             let mut lines: Vec<_> = cache.semantic_lines(tree, id).collect();
             if lines.is_empty() {
-                lines.push((0..value.len(), tree.visual_bounds(id).unwrap_or_default()));
+                lines.push((0..value.len(), Rect::new(0.0, 0.0, rect.width, rect.height)));
             }
             Some(PublishedText::build(value, lines, old, &mut self.next_run))
         }
@@ -416,9 +451,29 @@ fn numeric(semantic: &SemanticsNode) -> Option<SemanticsNumeric> {
 
 accessors! {
     fn access_id(id: NodeId) -> AccessId = AccessId(id.semantics_id());
+    // Live slotmap generations are odd, leaving bit 32 free in synthetic IDs.
+    fn content_id(id: NodeId) -> AccessId = AccessId(id.semantics_id() | TEXT_BIT);
     fn in_scope(tree: &UiTree, roots: &[NodeId], id: NodeId) -> bool = ancestors(tree, id).any(|id| roots.contains(&id));
     fn projected_parent(tree: &UiTree, roots: &[NodeId], id: NodeId) -> Option<NodeId> = tree.parent(id).filter(|_| !roots.contains(&id));
-    fn spatial(tree: &UiTree, id: NodeId) -> Spatial = (tree.transform(id).zip(tree.bounds(id)), tree.scroll_offset(id));
+    fn synthetic_id(next: &mut u64) -> AccessId = {
+        *next += 1;
+        AccessId(TEXT_BIT | (*next & u64::from(u32::MAX)) | ((*next >> 32) << 33))
+    };
+    fn spatial(tree: &UiTree, id: NodeId, rect: Rect, parent: Option<NodeId>) -> Spatial = {
+        let parent = parent.and_then(|id| tree.bounds(id)).unwrap_or_default();
+        let local = tree.local_affine(id).map_or(Affine::IDENTITY, Affine::new);
+        let transform = Affine::translate((-f64::from(parent.x), -f64::from(parent.y))) * local
+            * Affine::translate((f64::from(rect.x), f64::from(rect.y)));
+        (Rect::new(0.0, 0.0, rect.width, rect.height), transform)
+    };
+    fn content_transform(tree: &UiTree, id: NodeId) -> Affine = {
+        let [x, y] = tree.scroll_offset(id).map(f64::from);
+        Affine::translate((-x, -y))
+    };
+    fn place(node: &mut Node, (rect, transform): Spatial) -> () = {
+        node.set_bounds(bounds(rect));
+        node.set_transform(transform);
+    };
     fn native_scale(scale: f64) -> f64 = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
 }
 
@@ -488,9 +543,6 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
     }
     if let Some(test_id) = &semantic.test_id {
         node.set_author_id(test_id.as_str());
-    }
-    if let Some(rect) = tree.visual_bounds(id) {
-        node.set_bounds(bounds(rect));
     }
     if tree.style(id).is_some_and(|style| style.clips_children()) {
         node.set_clips_children();
@@ -570,8 +622,7 @@ impl PublishedText {
             let mut nodes = Nodes::new();
             let mut previous_line = None;
             let runs = semantic_text_runs(value, &lines).into_iter().map(|run| {
-                    *next_id += 1;
-                    let id = AccessId(TEXT_BIT | *next_id);
+                    let id = synthetic_id(next_id);
                     let mut node = Node::new(Role::TextRun);
                     node.set_value(&value[run.bytes.clone()]);
                     node.set_bounds(bounds(lines[run.line].1));

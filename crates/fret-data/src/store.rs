@@ -77,22 +77,32 @@ data_records! {
         paths: FxHashMap<PathId, BindingReaders>, bindings: SlotMap<BindingId, Binding>, work: FxHashMap<u64, Vec<BindingId>>,
         selected_before: FxHashMap<PathId, Option<ValueKey>>,
     }
+    [Clone, Default] struct Environment {
+        locale_revision: Option<Option<u64>>, language: Option<(Direction, Option<SmolStr>)>, input_stamps: [u64; 2],
+    }
 }
 type Dependents = SmallVec<[PathId; 2]>;
-#[derive(Clone, Default)]
+type Topology = (FxHashSet<PathId>, FxHashMap<PathId, Dependents>);
+type Work = BinaryHeap<Reverse<(u32, PathId)>>;
+#[derive(Default)]
 struct StoreState {
     interner: PathInterner,
     actions: ActionInterner,
     values: Vec<UiValue>,
     paths: Vec<PathState>,
-    dependents: Vec<Dependents>,
-    derived_work: BinaryHeap<Reverse<(u32, PathId)>>,
-    localizer: Option<Rc<dyn Localizer>>,
-    locale_revision: Option<Option<u64>>, // Outer None forces a refresh after replacement.
-    language: Option<(Direction, Option<SmolStr>)>,
-    input_stamps: [u64; 2],
+    topology: Topology,
+    derived_work: Work,
+    localizer: Option<Box<dyn Localizer>>,
+    environment: Environment,
     namespaces: FxHashSet<MountId>,
-    change_revision: u64,
+}
+struct Journal {
+    paths: usize,
+    actions: usize,
+    touched: FxHashMap<PathId, (PathState, UiValue)>,
+    topology: Option<Topology>,
+    work: Work,
+    environment: Environment,
 }
 new_key_type! { struct BindingId; }
 use Refresh::{Forced, Toggle, Unchanged};
@@ -120,11 +130,6 @@ impl TreeSubscriptions {
                 }
             }
             !self.nodes.is_empty()
-        };
-        fn notify(&mut self, path: PathId, old: &UiValue) -> bool = {
-            if !self.prune() { return false; }
-            self.subs.changed(path, old);
-            true
         };
     }
 }
@@ -194,8 +199,7 @@ impl Subscriptions {
         };
         // Flush before replacing a seed so queued deltas describe changes after that seed.
         fn settle_binding(&mut self, expr: &Expr, values: &[UiValue]) -> () = {
-            if !self.selected_before.is_empty() && let Some((path, _)) = expr.selector()
-                && let Some(before) = self.selected_before.remove(&path) {
+            if let Some((path, _)) = expr.selector() && let Some(before) = self.selected_before.remove(&path) {
                 self.select(path, before, &values[path.0 as usize]);
             }
         };
@@ -258,14 +262,20 @@ pub struct DataStore {
     state: StoreState,
     trees: FxHashMap<TreeId, TreeSubscriptions>,
     scratch: EvalScratch,
+    journal: Option<Journal>,
+    watches: FxHashMap<PathId, FxHashMap<u64, Weak<RefCell<MountChanges>>>>,
 }
 impl Default for DataStore {
     accessors! {
-        fn default() -> Self = Self::from_state(StoreId(next_id()), StoreState {
-            values: vec![I64(0)], locale_revision: Some(None),
-            paths: vec![PathState { origin: Token, initialized: true, ..PathState::default() }],
-            ..StoreState::default()
-        });
+        fn default() -> Self = Self {
+            id: StoreId(next_id()), trees: FxHashMap::default(), scratch: EvalScratch::default(),
+            journal: None, watches: FxHashMap::default(),
+            state: StoreState {
+                values: vec![I64(0)], environment: Environment { locale_revision: Some(None), ..Environment::default() },
+                paths: vec![PathState { origin: Token, initialized: true, ..PathState::default() }],
+                ..StoreState::default()
+            },
+        };
     }
 }
 impl fmt::Debug for DataStore {
@@ -326,7 +336,6 @@ impl DataStore {
             Some(_) => PathPrivacy::Secret, None => PathPrivacy::Public,
         });
         pub fn revision(&self, path: PathId) -> Option<u64> = Some(self.slot(path)?.revision);
-        pub(crate) fn change_revision(&self) -> u64 = self.state.change_revision;
         fn slot(&self, path: PathId) -> Option<&PathState> = self.state.paths.get(path.0 as usize);
         pub(crate) fn is_initialized(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot| slot.initialized);
         pub(crate) fn is_writable(&self, path: PathId) -> bool =
@@ -345,30 +354,19 @@ impl DataStore {
         pub fn set_default(&mut self, path: PathId, default: UiValue) -> () = {
             if !self.is_initialized(path) { self.set(path, default); }
         };
-        /// Stages authoring changes without touching subscriptions or retained nodes.
-        pub(crate) fn draft(&self) -> Self = Self::from_state(self.id, self.state.clone());
-        fn from_state(id: StoreId, state: StoreState) -> Self = Self {
-            id, state, trees: FxHashMap::default(), scratch: EvalScratch::default(),
-        };
-        pub(crate) fn publish(&mut self, draft: Self) -> () = {
-            let old = mem::replace(&mut self.state, draft.state);
-            for (index, (old, new)) in old.values.into_iter().zip(&mut self.state.values).enumerate() {
-                if old == *new { *new = old; } else {
-                    self.trees.retain(|_, tree| tree.notify(PathId(index as u32), &old));
-                }
-            }
-        };
         pub(crate) fn claim_namespace(&mut self, name: &MountId) -> bool =
             !self.state.namespaces.iter().any(|other| name.contains(&other.0) || other.contains(&name.0))
                 && self.state.namespaces.insert(name.clone());
         pub(crate) fn release_namespace(&mut self, name: &MountId) -> () = { self.state.namespaces.remove(name); };
         pub(crate) fn reset_source(&mut self, path: PathId) -> () = {
+            self.touch(path);
             self.state.paths[path.0 as usize].initialized = false;
             self.write(path, Null);
         };
         pub(crate) fn register_extern(&mut self, name: &str, contract: Extern) -> Result<PathId, StoreError> = {
             let path = self.path(name);
             let valid = self.get(path).is_none_or(|v| *v == Null || ValueKind::from(v) == contract.kind);
+            self.touch(path);
             let slot = &mut self.state.paths[path.0 as usize];
             let conflict = slot.extern_refs.is_some_and(|(active, _)| active != contract);
             if !valid || conflict || slot.origin != Host || slot.computed.is_some() { return Err(StoreError::Extern(path)); }
@@ -376,6 +374,7 @@ impl DataStore {
             Ok(path)
         };
         pub(crate) fn release_extern(&mut self, path: PathId) -> () = {
+            self.touch(path);
             let external = &mut self.state.paths[path.0 as usize].extern_refs;
             if let Some((_, refs)) = external { *refs -= 1; if *refs == 0 { *external = None; } }
         };
@@ -398,7 +397,10 @@ impl DataStore {
     pub fn set(&mut self, path: PathId, value: UiValue) -> bool = {
         if !self.accepts(path, ValueKind::from(&value)) || path == PathId::LOCALE_REV
             || self.state.paths[path.0 as usize].computed.is_some() { return false; }
-        self.state.paths[path.0 as usize].initialized = true;
+        if !self.state.paths[path.0 as usize].initialized {
+            self.touch(path);
+            self.state.paths[path.0 as usize].initialized = true;
+        }
         self.write(path, value)
     }; }
     accessors! {
@@ -409,85 +411,73 @@ impl DataStore {
                 (path, expr.map(|expr| Computed::new(expr, None, SourceSpan::default())))
             }));
     }
-    pub(crate) fn replace_computed_internal(
-        &mut self,
-        replacements: impl IntoIterator<Item = (PathId, Option<Computed>)>,
-    ) -> Result<(), StoreError> {
-        let mut changes = FxHashMap::default();
-        for (path, replacement) in replacements {
-            let slot = self.slot(path).ok_or(StoreError::InvalidPath(path))?;
-            if slot.computed.as_deref() == replacement.as_ref() {
-                changes.remove(&path);
-                continue;
-            }
-            if self.resolve_path(path).is_some_and(is_system_token) {
-                return Err(StoreError::InvalidPath(path));
-            }
-            if slot.extern_refs.is_some() {
-                return Err(StoreError::Extern(path));
-            }
-            changes.insert(path, replacement);
-        }
-        if changes.is_empty() {
-            return Ok(());
-        }
-
-        let state = &mut self.state;
-        let mut dependents = vec![Dependents::new(); state.paths.len()];
-        let mut ranks = vec![(0, 0); state.paths.len()];
-        let mut ready = Vec::new();
-        for (index, slot) in state.paths.iter().enumerate() {
-            let id = PathId(index as u32);
-            let computed = changes
-                .get(&id)
-                .map_or(slot.computed.as_deref(), Option::as_ref);
-            ranks[index].0 = u32::from(computed.is_some());
-            for dep in computed
-                .into_iter()
-                .flat_map(|compiled| compiled.expr.dependencies())
-            {
-                let list = dependents
-                    .get_mut(dep.0 as usize)
-                    .ok_or(StoreError::InvalidPath(dep))?;
-                list.push(id);
-                ranks[index].1 += 1;
-            }
-            ready.extend((ranks[index].1 == 0).then_some(index));
-        }
-        while let Some(index) = ready.pop() {
-            let rank = ranks[index].0 + 1;
-            for &next in &dependents[index] {
-                let (target_rank, remaining) = &mut ranks[next.0 as usize];
-                *target_rank = (*target_rank).max(rank);
-                *remaining -= 1;
-                ready.extend((*remaining == 0).then_some(next.0 as usize));
-            }
-        }
-        if ranks.iter().any(|&(_, remaining)| remaining != 0) {
-            return Err(StoreError::Cycle);
-        }
-        state.dependents = dependents;
-        let mut removed = SmallVec::<[PathId; 4]>::new();
-        state.derived_work.clear();
-        for (index, (slot, (rank, _))) in state.paths.iter_mut().zip(ranks).enumerate() {
-            let path = PathId(index as u32);
-            slot.rank = rank;
-            if let Some(computed) = changes.remove(&path) {
-                slot.computed = computed.map(Arc::new);
-                slot.queued = slot.computed.is_some();
-                slot.initialized &= slot.queued;
-                removed.extend((!slot.queued).then_some(path));
-            }
-            if slot.queued {
-                state.derived_work.push(Reverse((rank, path)));
-            }
-        }
-        for path in removed {
-            self.write(path, Null);
-        }
-        Ok(())
-    }
     accessors! {
+        pub(crate) fn replace_computed_internal(&mut self, replacements: impl IntoIterator<Item = (PathId, Option<Computed>)>) -> Result<(), StoreError> = {
+            let mut changes = FxHashMap::default();
+            for (path, replacement) in replacements {
+                let slot = self.slot(path).ok_or(StoreError::InvalidPath(path))?;
+                if slot.computed.as_deref() == replacement.as_ref() {
+                    changes.remove(&path);
+                    continue;
+                }
+                if self.resolve_path(path).is_some_and(is_system_token) { return Err(StoreError::InvalidPath(path)); }
+                if slot.extern_refs.is_some() { return Err(StoreError::Extern(path)); }
+                changes.insert(path, replacement);
+            }
+            if changes.is_empty() { return Ok(()); }
+
+            let expressions: FxHashMap<_, _> = self.state.topology.0.iter().chain(changes.keys())
+                .filter_map(|&path| {
+                    let expr = changes.get(&path).map_or(self.slot(path)?.computed.as_deref(), Option::as_ref)?;
+                    Some((path, expr))
+                }).collect();
+            let mut dependents = FxHashMap::<_, Dependents>::default();
+            let mut ranks = FxHashMap::default();
+            let mut ready = Vec::new();
+            for (&path, computed) in &expressions {
+                let mut remaining = 0;
+                for dep in computed.expr.dependencies() {
+                    self.slot(dep).ok_or(StoreError::InvalidPath(dep))?;
+                    dependents.entry(dep).or_default().push(path);
+                    remaining += usize::from(expressions.contains_key(&dep));
+                }
+                ranks.insert(path, (1, remaining));
+                if remaining == 0 { ready.push(path); }
+            }
+            let mut visited = 0;
+            while let Some(path) = ready.pop() {
+                visited += 1;
+                let rank = ranks[&path].0 + 1;
+                for next in dependents.get(&path).into_iter().flatten() {
+                    let (target, remaining) = ranks.get_mut(next).expect("computed dependent");
+                    *target = (*target).max(rank);
+                    *remaining -= 1;
+                    if *remaining == 0 { ready.push(*next); }
+                }
+            }
+            if visited != ranks.len() { return Err(StoreError::Cycle); }
+            let topology = (expressions.keys().copied().collect(), dependents);
+            let old = mem::replace(&mut self.state.topology, topology);
+            if let Some(journal) = &mut self.journal { journal.topology.get_or_insert(old); }
+            self.state.derived_work.clear();
+            for (path, (rank, _)) in ranks {
+                self.touch(path);
+                let slot = &mut self.state.paths[path.0 as usize];
+                slot.rank = rank;
+                if let Some(computed) = changes.remove(&path).flatten() {
+                    slot.computed = Some(Arc::new(computed));
+                    slot.queued = true;
+                }
+                if slot.queued { self.state.derived_work.push(Reverse((rank, path))); }
+            }
+            for path in changes.into_keys() {
+                self.reset_source(path);
+                let slot = &mut self.state.paths[path.0 as usize];
+                slot.computed = None;
+                slot.queued = false;
+            }
+            Ok(())
+        };
         /// Releases a retired tree's subscriptions and pending binding work.
         pub fn remove_tree(&mut self, tree: TreeId) -> () = { self.trees.remove(&tree); };
         /// Removes all reverse edges for the node in time proportional to its subscriptions.
@@ -500,87 +490,93 @@ impl DataStore {
         pub(crate) fn clear_mount_work(&mut self, tree: TreeId, mount: u64) -> () = {
             if let Some(t) = self.trees.get_mut(&tree) { t.subs.work.remove(&mount); }
         };
-    }
-    /// Replaces the node's bindings. A pre-applied value supersedes queued work for that property.
-    pub fn replace_bindings(
-        &mut self,
-        tree: &UiTree,
-        node: NodeId,
-        bindings: impl IntoIterator<Item = BindingInput>,
-    ) {
-        self.replace_owned_bindings(tree, node, bindings, None);
-    }
-
-    pub(crate) fn replace_owned_bindings(
-        &mut self,
-        tree: &UiTree,
-        node: NodeId,
-        bindings: impl IntoIterator<Item = BindingInput>,
-        owner: Option<(&Rc<RefCell<MountChanges>>, Option<usize>)>,
-    ) {
-        if tree.kind(node).is_none() {
-            return;
-        }
-        let mut incoming: FxHashMap<_, _> = bindings
-            .into_iter()
-            .map(|(prop, expr, seed)| (prop, (expr, seed)))
-            .collect();
-        if incoming.is_empty() {
-            self.unsubscribe_node(tree.id(), node);
-            return;
-        }
-        let TreeSubscriptions { nodes, subs, .. } = self
-            .trees
-            .entry(tree.id())
-            .or_insert_with(|| TreeSubscriptions::new(tree));
-        let Some(entry) = nodes.entry(node) else {
-            return;
+        fn touch(&mut self, path: PathId) -> () = {
+            if let Some(journal) = &mut self.journal { journal.save(&self.state, path); }
         };
-        let links = entry.or_default();
-        if let Some((mount, limit)) = owner {
-            links.owner = mount.borrow().owner;
-            links.mount = Rc::downgrade(mount);
-            links.max_string_bytes = limit;
-        }
-        let owner = links.owner;
-        incoming
-            .values()
-            .for_each(|(expr, _)| subs.settle_binding(expr, &self.state.values));
-        links.bindings.retain(|&mut id| {
-            let binding = &subs.bindings[id];
-            let retained = incoming
-                .get(&binding.prop)
-                .is_some_and(|(expr, _)| *expr == binding.expr && owner == binding.owner);
-            if retained {
-                let (_, seed) = incoming.remove(&binding.prop).expect("retained binding");
-                subs.seed(id, seed);
+        /// Validates edits before notifying binding or structural readers.
+        pub(crate) fn transaction<T>(&mut self, operation: impl FnOnce(&mut Self) -> Checked<T>) -> Checked<T> = {
+            let state = &mut self.state;
+            debug_assert!(self.journal.is_none());
+            self.journal = Some(Journal {
+                paths: state.paths.len(), actions: state.actions.checkpoint(), work: state.derived_work.clone(),
+                environment: state.environment.clone(), touched: FxHashMap::default(), topology: None,
+            });
+            let result = operation(self);
+            let journal = self.journal.take().expect("active store transaction");
+            if result.is_err() {
+                journal.rollback(&mut self.state);
             } else {
-                subs.remove_binding(id);
-            }
-            retained
-        });
-        links.bindings.extend(
-            incoming
-                .into_iter()
-                .filter_map(|input| subs.insert(node, owner, input, self.state.values.len())),
-        );
-        if links.bindings.is_empty() {
-            self.unsubscribe_node(tree.id(), node);
-        }
-    }
-    accessors! {
-        pub(crate) fn track_animations(&mut self, tree: TreeId, id: NodeId, animated: impl Fn(&str) -> bool) -> () = {
-            if let Some(TreeSubscriptions { nodes, subs, .. }) = self.trees.get_mut(&tree)
-                && let Some(links) = nodes.get_mut(id) {
-                for &id in &links.bindings {
-                    let binding = &mut subs.bindings[id];
-                    binding.animated = animated(&binding.prop);
+                for (path, (_, old)) in journal.touched {
+                    if self.state.values[path.0 as usize] != old { self.notify(path, &old); }
                 }
             }
+            result
+        };
+        pub(crate) fn watch(&mut self, mount: &Rc<RefCell<MountChanges>>, previous: &FxHashSet<PathId>, next: &FxHashSet<PathId>) -> () = {
+            let owner = mount.borrow().owner;
+            for path in previous.difference(next) {
+                if let Some(watches) = self.watches.get_mut(path) {
+                    watches.remove(&owner);
+                    if watches.is_empty() { self.watches.remove(path); }
+                }
+            }
+            for &path in next.difference(previous) { self.watches.entry(path).or_default().insert(owner, Rc::downgrade(mount)); }
+        };
+        fn notify(&mut self, path: PathId, old: &UiValue) -> () = {
+            self.trees.retain(|_, tree| {
+                let live = tree.prune();
+                if live { tree.subs.changed(path, old); }
+                live
+            });
+            if let Some(watches) = self.watches.get_mut(&path) {
+                watches.retain(|_, mount| mount.upgrade().is_some_and(|mount| {
+                    mount.borrow_mut().structural_dirty = true;
+                    true
+                }));
+                if watches.is_empty() { self.watches.remove(&path); }
+            }
+        };
+        /// Replaces the node's bindings. A pre-applied value supersedes queued work for that property.
+        pub fn replace_bindings(&mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput>) -> () =
+            self.replace_owned_bindings(tree, node, bindings, None, |_| false);
+        pub(crate) fn replace_owned_bindings(
+            &mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput>,
+            owner: Option<(&Rc<RefCell<MountChanges>>, Option<usize>)>, animated: impl Fn(&str) -> bool,
+        ) -> () = {
+            if tree.kind(node).is_none() { return; }
+            let mut incoming: FxHashMap<_, _> = bindings.into_iter().map(|(prop, expr, seed)| (prop, (expr, seed))).collect();
+            if incoming.is_empty() { self.unsubscribe_node(tree.id(), node); return; }
+            let TreeSubscriptions { nodes, subs, .. } = self.trees.entry(tree.id()).or_insert_with(|| TreeSubscriptions::new(tree));
+            let Some(entry) = nodes.entry(node) else { return; };
+            let links = entry.or_default();
+            if let Some((mount, limit)) = owner {
+                links.owner = mount.borrow().owner;
+                links.mount = Rc::downgrade(mount);
+                links.max_string_bytes = limit;
+            }
+            let owner = links.owner;
+            for (expr, _) in incoming.values() { subs.settle_binding(expr, &self.state.values); }
+            links.bindings.retain(|&mut id| {
+                let binding = &subs.bindings[id];
+                if binding.owner == owner && incoming.get(&binding.prop).is_some_and(|(expr, _)| *expr == binding.expr) {
+                    let (_, seed) = incoming.remove(&binding.prop).expect("retained binding");
+                    subs.seed(id, seed);
+                    true
+                } else {
+                    subs.remove_binding(id);
+                    false
+                }
+            });
+            links.bindings.extend(incoming.into_iter().filter_map(|input| subs.insert(node, owner, input, self.state.values.len())));
+            for &id in &links.bindings {
+                let binding = &mut subs.bindings[id];
+                binding.animated = animated(&binding.prop);
+            }
+            if links.bindings.is_empty() { self.unsubscribe_node(tree.id(), node); }
         };
         pub fn set_localizer(&mut self, localizer: Option<Box<dyn Localizer>>) -> () = {
-            if localizer.is_some() || self.state.localizer.is_some() { self.state.locale_revision = None; }
-            self.state.localizer = localizer.map(Rc::from);
+            if localizer.is_some() || self.state.localizer.is_some() { self.state.environment.locale_revision = None; }
+            self.state.localizer = localizer;
         };
         /// Applies UI-local edits and returns host edits and triggers in their original order.
         pub fn drain_actions(&mut self, tree: &mut UiTree) -> Vec<UiAction> =
@@ -616,6 +612,7 @@ impl DataStore {
         pub(crate) fn settle(&mut self, validate: Option<&FxHashSet<PathId>>) -> Checked<usize> = {
             let mut count = 0;
             while let Some(Reverse((_, path))) = self.state.derived_work.pop() {
+                self.touch(path);
                 let idx = path.0 as usize;
                 let state = &mut self.state;
                 state.paths[idx].queued = false;
@@ -687,22 +684,22 @@ impl DataStore {
             let state = &mut self.state;
             let localizer = state.localizer.as_deref();
             let revision = localizer.map(Localizer::revision);
-            if state.locale_revision.replace(revision) == Some(revision) { return; }
-            state.language = Some(localizer.map_or((Direction::Ltr, None), |host| {
+            if state.environment.locale_revision.replace(revision) == Some(revision) { return; }
+            state.environment.language = Some(localizer.map_or((Direction::Ltr, None), |host| {
                 (host.direction(), Some(host.locale().into()))
             }));
             let stamp = state.paths[0].revision.wrapping_add(1);
             self.write(PathId::LOCALE_REV, I64(stamp as i64));
         };
         pub(crate) fn sync_tree_language(&mut self, tree: &mut UiTree) -> () = {
-            if let Some((direction, locale)) = &self.state.language { tree.set_root_language(*direction, locale.clone()); }
+            if let Some((direction, locale)) = &self.state.environment.language { tree.set_root_language(*direction, locale.clone()); }
         };
         pub(crate) fn sync_tree_tokens(&mut self, tree: &UiTree) -> () = {
             let tokens = [(INPUT_DEVICE_PATH, tree.input_activity()), (REDUCED_MOTION_PATH, tree.motion_preference_revision())];
             for (index, (name, stamp)) in tokens.into_iter().enumerate() {
                 let path = self.path(name);
-                if stamp > self.state.input_stamps[index] || !self.is_initialized(path) {
-                    self.state.input_stamps[index] = stamp;
+                if stamp > self.state.environment.input_stamps[index] || !self.is_initialized(path) {
+                    self.state.environment.input_stamps[index] = stamp;
                     let value = if index == 0 { Str(tree.active_input_device().as_str().into()) } else { Bool(tree.reduced_motion()) };
                     self.set(path, value);
                 }
@@ -711,28 +708,58 @@ impl DataStore {
     }
     fn write(&mut self, path: PathId, value: UiValue) -> bool {
         let idx = path.0 as usize;
-        let state = &mut self.state;
-        if let Some(secret) = &mut state.paths[idx].secret {
-            return *secret != value && {
-                *secret = value;
-                true
-            };
-        }
-        let slot = &mut state.values[idx];
-        if *slot == value {
+        if self.get(path) == Some(&value) {
             return false;
         }
-        self.trees.retain(|_, tree| tree.notify(path, slot));
-        *slot = value;
-        state.change_revision = state.change_revision.wrapping_add(1);
+        self.touch(path);
+        if let Some(secret) = &mut self.state.paths[idx].secret {
+            *secret = value;
+            return true;
+        }
+        let old = mem::replace(&mut self.state.values[idx], value);
+        if self.journal.is_none() {
+            self.notify(path, &old);
+        }
+        let state = &mut self.state;
         state.paths[idx].revision = state.paths[idx].revision.wrapping_add(1);
-        for &next in state.dependents.get(idx).into_iter().flatten() {
-            let slot = &mut state.paths[next.0 as usize];
-            if !mem::replace(&mut slot.queued, true) {
+        for &next in state.topology.1.get(&path).into_iter().flatten() {
+            let idx = next.0 as usize;
+            if !state.paths[idx].queued {
+                if let Some(journal) = &mut self.journal {
+                    journal.save(state, next);
+                }
+                let slot = &mut state.paths[idx];
+                slot.queued = true;
                 state.derived_work.push(Reverse((slot.rank, next)));
             }
         }
         true
+    }
+}
+impl Journal {
+    fn rollback(self, state: &mut StoreState) {
+        state.paths.truncate(self.paths);
+        state.values.truncate(self.paths);
+        state.interner.truncate(self.paths - 1);
+        state.actions.rollback(self.actions);
+        for (path, (slot, value)) in self.touched {
+            state.paths[path.0 as usize] = slot;
+            state.values[path.0 as usize] = value;
+        }
+        if let Some(topology) = self.topology {
+            state.topology = topology;
+        }
+        state.derived_work = self.work;
+        state.environment = self.environment;
+    }
+
+    fn save(&mut self, state: &StoreState, path: PathId) {
+        let index = path.0 as usize;
+        if index < self.paths {
+            self.touched
+                .entry(path)
+                .or_insert_with(|| (state.paths[index].clone(), state.values[index].clone()));
+        }
     }
 }
 impl StoreState {

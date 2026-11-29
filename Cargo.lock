@@ -1108,6 +1108,7 @@ dependencies = [
 name = "fret-data"
 version = "0.2.0"
 dependencies = [
+ "allocation-counter",
  "fret-core",
  "fret-render",
  "kdl",
