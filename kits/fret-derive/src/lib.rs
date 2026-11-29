@@ -345,14 +345,20 @@ fn field_access(
             )
         }
         Kind::Vector(variant) => {
-            guard = quote!(if ::core::iter::IntoIterator::into_iter(next).all(::core::primitive::f32::is_finite));
+            guard = quote!(if ::core::iter::Iterator::all(
+                &mut ::core::iter::IntoIterator::into_iter(next),
+                ::core::primitive::f32::is_finite
+            ));
             (
                 quote!(#field_kind::#variant { drag_speed: #speed }),
                 variant,
             )
         }
         Kind::Color => {
-            guard = quote!(if ::core::iter::IntoIterator::into_iter(next.to_array()).all(::core::primitive::f32::is_finite));
+            guard = quote!(if ::core::iter::Iterator::all(
+                &mut ::core::iter::IntoIterator::into_iter(next.to_array()),
+                ::core::primitive::f32::is_finite
+            ));
             (quote!(#field_kind::Color), format_ident!("Color"))
         }
         Kind::String => {

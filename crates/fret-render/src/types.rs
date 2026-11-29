@@ -78,6 +78,17 @@ impl Rect {
 
     /// The shared area of two rectangles, excluding edge-only contact.
     pub fn intersection(self, other: Self) -> Option<Self> {
+        if !(self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && other.x.is_finite()
+            && other.y.is_finite()
+            && other.width.is_finite()
+            && other.height.is_finite())
+        {
+            return None;
+        }
         let x = self.x.max(other.x);
         let y = self.y.max(other.y);
         let width = (self.x + self.width).min(other.x + other.width) - x;
@@ -217,7 +228,7 @@ pub struct PositionedGlyph {
 
 #[cfg(test)]
 mod tests {
-    use super::Color;
+    use super::{Color, Rect};
 
     #[test]
     fn srgb_constructors_decode_channels_and_keep_alpha_linear() {
@@ -226,5 +237,22 @@ mod tests {
         assert_eq!(color.to_array()[1..], [0.0, 1.0, 128.0 / 255.0]);
         assert_eq!(Color::from_srgb(0.04, 0.0, 0.0, 1.0).r, 0.04 / 12.92);
         assert_eq!(Color::from_linear(2.0, 0.0, 0.0, 1.0).r, 2.0);
+    }
+
+    #[test]
+    fn rect_intersection_rejects_non_finite_coordinates() {
+        let valid = Rect::new(0.0, 0.0, 10.0, 10.0);
+        assert_eq!(
+            valid.intersection(Rect::new(f32::NAN, 0.0, 10.0, 10.0)),
+            None
+        );
+        assert_eq!(
+            Rect::new(0.0, 0.0, f32::INFINITY, 10.0).intersection(valid),
+            None
+        );
+        assert_eq!(
+            valid.intersection(Rect::new(4.0, 5.0, 10.0, 10.0)),
+            Some(Rect::new(4.0, 5.0, 6.0, 5.0))
+        );
     }
 }

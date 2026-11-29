@@ -878,6 +878,56 @@ fn disabled_binding_updates_input_semantics_and_cascade_in_one_flush() {
 }
 
 #[test]
+fn static_disabled_applies_cascade_on_initial_mount_and_patch() {
+    let disabled_src = r##"
+        style "button:disabled" { bg "#112233"; }
+        template Main { button id=target label="Apply" on-click="apply" disabled=#true; }
+    "##;
+    let enabled_src = r##"
+        style "button:disabled" { bg "#112233"; }
+        template Main { button id=target label="Apply" on-click="apply" disabled=#false; }
+    "##;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(disabled_src).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let node = tree.children(mounted.root())[0];
+    assert_eq!(
+        tree.style(node).unwrap().background,
+        Color::from_srgb8(17, 34, 51, 255)
+    );
+    assert!(tree.pseudo_state(node).contains(PseudoState::DISABLED));
+
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(enabled_src).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.style(node).unwrap().background, Color::TRANSPARENT);
+    assert!(!tree.pseudo_state(node).contains(PseudoState::DISABLED));
+
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint(disabled_src).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        tree.style(node).unwrap().background,
+        Color::from_srgb8(17, 34, 51, 255)
+    );
+}
+
+#[test]
 fn themes_locale_and_transitions_update_only_their_cascade_targets() {
     let source = r##"
         tokens { accent "#ff0000"; }

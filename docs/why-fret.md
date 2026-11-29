@@ -1,6 +1,6 @@
 # Why Fret? Design Philosophy, Performance Stack & Framework Comparison
 
-Fret is a pure-Rust, **hostless (`wgpu`-embeddable), data-driven retained UI framework** built to serve two demanding worlds with one ~21.7k-LOC core:
+Fret is a pure-Rust, **hostless (`wgpu`-embeddable), data-driven retained UI framework** built to serve two demanding worlds with one ~21.1k-LOC core:
 - **In-engine / in-game UI** (HUDs, complex RPG inventories, 3D diegetic panels, gamepad navigation, custom WGSL VFX/particles, sandboxed mods, WASM/WebGPU);
 - **Zero-copy `wgpu` editors & DCC tools** (reflection-driven inspectors, 100k-row virtualized trees/consoles, live 3D viewports, multi-window docking).
 
@@ -23,7 +23,7 @@ Most UI frameworks fall into one of three architectures:
 Editing a `.fret` file parses a small KDL text asset, recompiles its static expression DAG, and reconciles live `UiTree` nodes in place — preserving focus, scroll offsets, IME caret, active cooldowns, and `DataStore` state (and rejecting invalid edits atomically without touching live pixels).
 
 Because it invokes **no `rustc`, no linker, no `dlopen`, and no executable memory patching**:
-- It hits **2.43 ms** (live HUD) / **14.54 ms** (500-node tree) on Apple M4 — vs seconds for Rust incremental compile + link;
+- On Apple M4, live HUD saves reach GPU submit in **≤ 2.76 ms** and 500-node `.fret` reloads finish in **14.24 ms** p95 — vs hundreds of milliseconds to seconds for Rust incremental compile + link;
 - It never breaks on struct-layout, enum-variant, or generic return-type changes (the hard ABI wall of binary hot-patching like `Subsecond`);
 - It works identically in **Debug, Release, WASM/WebGPU, mobile, consoles**, and inside **shipped games for designers, modders, and sandboxed AI UI patches**.
 
@@ -41,11 +41,11 @@ flowchart LR
   L4 --> L5["5. Procedural GPU Submit\nSingle Storage Buffer + Strip 0..4 + SDF"]
 ```
 
-1. **Layer 1 — `O(changed)` Reactive Fanout**: Value-indexed `selects` subscriptions mean moving selection in a 10,000-row list dirties **2 nodes**, not 10,000; static-DAG expressions evaluate in topological `rank` order with equality cutoff.
-2. **Layer 2 — Incremental Layout (`taffy 0.16`) & Two-Tier Text (`parley 0.13`)**: Only `DirtyFlags::LAYOUT` nodes sync to the persistent `TaffyTree`; `Contain` stops local text edits from re-solving the whole window; `parley` separates cheap intrinsic measurement from glyph shaping and caches shaped runs.
+1. **Layer 1 — Scoped Reactive Fanout**: Value-indexed `selects` buckets locate old and new subscriber lists in `O(1)` and patch only those `k` affected targets (`O(k)`), while static-DAG expressions evaluate in topological `rank` order with equality cutoff.
+2. **Layer 2 — Incremental Layout (`taffy 0.16`) & Two-Tier Text (`parley 0.13`)**: Only `DirtyFlags::LAYOUT` nodes sync to the persistent `TaffyTree`; `Contain` prevents local text edits from reflowing the whole window; `parley` separates cheap intrinsic measurement from glyph shaping and caches shaped runs.
 3. **Layer 3 — Constant-Node Virtualization (`SegmentTree` + `NodePool`)**: A 100,000-row outliner, table, or chat log maintains `O(log N)` variable-height offsets while keeping only the ~40–60 visible `NodeId`s alive in `UiTree`.
-4. **Layer 4 — Zero-Alloc Flat Extraction + Overlap-Aware `BoundsTree` + Shader Clipping**:
-   - Capacity-retaining `DrawList` and `PaintScratch` avoid steady-frame Rust heap allocations;
+4. **Layer 4 — Zero-Alloc Flat Extraction + Clip Culling + Balanced `BoundsTree` + Shader Clipping**:
+   - Capacity-retaining `DrawList` and `PaintScratch` avoid steady-frame Rust heap allocations, and axis-aligned clipped `ScrollView`s cull off-screen subtrees during extraction;
    - Ordinary clipping passes per-instance `clip_rect: vec4<f32>` into the fragment shader instead of breaking GPU batches with hardware `set_scissor_rect`;
    - A balanced R-tree `BoundsTree` safely reorders non-overlapping quads/glyphs across Z-order, collapsing 10,000 elements + 2,000 labels into **2 draw calls**.
 5. **Layer 5 — Single Grow-Only Storage Buffer + Procedural `TriangleStrip 0..4` + Analytical SDF**:
@@ -61,10 +61,10 @@ flowchart LR
 | **Core Model** | Data-driven Retained SoA + Static DAG | Immediate Mode (ImGui) | View-Retained + Element-Immediate | Declarative AOT + Interpreter | Elm / Reactive Retained | ECS Retained |
 | **Hostless `wgpu` Embedding** | **First-class (`&mut RenderPass`)** | First-class | Owns app/window | App-host primary | App-host primary | Coupled to Bevy ECS |
 | **3D / MSAA / HDR / Offscreen RT** | **Screen / Offscreen / 3D World first-class** | 2D overlay primary | Desktop 2D | 2D / Embedded MCU | Desktop 2D | In-engine 2D/3D |
-| **10k-Node Local Update** | **`O(changed)` (~0.3 ms / 2 DC / 0 alloc)** | `O(N)` rebuild & tessellate | `O(changed)` via frame-replay | `O(changed)` | Subtree diff / signals | ECS system scans |
-| **Hot-Reload & Sandbox** | **2–15 ms `.fret` (Debug/Release/Mod/AI)** | Rust recompile | Rust recompile / fragile ABI patch | Separate interpreter path | Rust recompile | External asset tooling |
+| **10k-Node Local Update** | **Stage-scoped (`B1` 0.48 ms / `B3` 0.058 ms / 0 alloc)** | `O(N)` rebuild & tessellate | Frame-replay cache (`22.7 ms` B1 / `9.8 ms` B3) | Interpreter/AOT retained | Subtree diff / signals | ECS system scans |
+| **Hot-Reload & Sandbox** | **Compiler-free `.fret` (2.8–14.2 ms, Debug/Release/Mod/AI)** | Rust recompile | Rust recompile / fragile ABI patch | Separate interpreter path | Rust recompile | External asset tooling |
 | **Layout & Text** | `taffy 0.16` (Flex+Grid+RTL) + `parley 0.13` | Single-pass custom | `taffy` + platform/cosmic text | Custom constraint solver | Custom / `taffy` + `cosmic-text` | `taffy` + `cosmic-text` |
-| **Core Footprint & Safety** | **~21.7k LOC / 0 `unsafe` / 0 core proc-macros** | Small–medium | Large (Zed stack) | Large (compiler + runtime) | Medium–large | Full Bevy ECS |
+| **Core Footprint & Safety** | **~21.1k LOC / 0 `unsafe` / 0 core proc-macros** | Small–medium | Large (Zed stack) | Large (compiler + runtime) | Medium–large | Full Bevy ECS |
 
 **Key takeaway vs `gpui`**: The difference is not merely platform independence. Because GPUI discards its element arena and `Frame` buffers every draw, it requires complex cross-frame replay caches (`reuse_prepaint`, `reuse_paint`, tombstone slots, `PathHash` Taffy eviction). Fret's permanent SoA `NodeId` model eliminates that replay machinery entirely while unlocking compiler-free hot-reload and hostless 3D engine embedding.
 
@@ -78,7 +78,7 @@ Developers coming from mature engines often ask how Fret relates to **Godot**, *
 
 | Engine / Tool UI | Shared Genes with Fret | Key Architectural Differences |
 | --- | --- | --- |
-| **NoesisGUI (C++ / XAML)** & **RmlUi (C++ / HTML+CSS)** | **Closest architectural siblings**: hostless engine embedding, retained scene graph, declarative text assets, data binding, zero browser/JS VM. | Closed/commercial (NoesisGUI) or heavy C++ OOP/DOM (RmlUi); Fret delivers a 21.7k-LOC safe-Rust SoA core with native `wgpu` instancing, `taffy`, `parley`, `accesskit`, and sandboxing. |
+| **NoesisGUI (C++ / XAML)** & **RmlUi (C++ / HTML+CSS)** | **Closest architectural siblings**: hostless engine embedding, retained scene graph, declarative text assets, data binding, zero browser/JS VM. | Closed/commercial (NoesisGUI) or heavy C++ OOP/DOM (RmlUi); Fret delivers a 21.1k-LOC safe-Rust SoA core with native `wgpu` instancing, `taffy`, `parley`, `accesskit`, and sandboxing. |
 | **Unity UI Toolkit (UXML/USS)** | **Unified Editor + Runtime UI** on one retained Flex layout engine with declarative assets and data bindings. | Tightly bound to Unity engine and C# GC; Fret is hostless and engine-agnostic. |
 | **Godot (`Control` + `.tscn`/`.tres`)** | **Same unified Editor + Game dogfooding philosophy** (Godot's editor is built in Godot UI), retained tree, declarative text assets, bidirectional `SubViewport` RenderTextures, gamepad focus. | Heap-allocated C++ OOP `Object` hierarchy + signal callbacks + GDScript; anchor/container layout (no CSS Grid `taffy`) and tightly coupled to Godot's `SceneTree`/`RenderingServer`. |
 | **Unreal (`Slate` + `UMG`)** | Retained tree + layer-sorted draw list (`FSlateDrawElement` batching) + unified 3D Editor & AAA Game UI + multi-window docking + 3D WorldSpace widgets. | Split into two heavy layers (`Slate` C++ macro DSL for editor + UObject-GC `UMG` Blueprint wrapper for games, often needing a separate MVVM plugin); Fret unifies both into one pure-data SoA core with zero GC and fast compiles. |

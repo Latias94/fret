@@ -1216,14 +1216,12 @@ fn compare_goldens(kind: &'static str, size: [u32; 2], cases: &[(&str, &str, boo
     for &(case, theme, rtl) in cases {
         let source = revision(&mut pack, theme, size, &prefix, false);
         let tester = mount_gallery(source, size, rtl);
-        if kind == "app" {
-            let glyphs = tester.draw_list().glyphs();
-            assert!(!glyphs.is_empty());
-            assert!(
-                glyphs.iter().all(|glyph| glyph.key.glyph_id != 0),
-                "{kind}/{case} contains a .notdef glyph"
-            );
-        }
+        let glyphs = tester.draw_list().glyphs();
+        assert!(!glyphs.is_empty());
+        assert!(
+            glyphs.iter().all(|glyph| glyph.key.glyph_id != 0),
+            "{kind}/{case} contains a .notdef glyph"
+        );
         let capture = renderer.capture(&tester, size).unwrap();
         assert!(capture.stats.draw_calls > 0 && capture.stats.glyph_instances > 0);
         match_golden(

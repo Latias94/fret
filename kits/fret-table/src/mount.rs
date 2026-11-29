@@ -196,6 +196,7 @@ impl MountedTable {
                 })
             });
         let pending = &mut self.pending_cells;
+        pending.clear();
         self.cells
             .reconcile(tree, cells, |tree, event| match event {
                 PoolChange::Bind {

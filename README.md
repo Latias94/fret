@@ -24,13 +24,29 @@ One core runtime powers both:
 
 > Deep dive on design philosophy, the 5-layer performance stack, and honest comparisons with `egui`, `gpui`, `slint`, `iced`, `bevy_ui`, Godot, Unreal, and Blender: **[Read `docs/why-fret.md`](https://github.com/Latias94/fret/blob/main/docs/why-fret.md)**.
 
-- **True Single-Model Retained SoA**: Permanent `NodeId`s in compact `slotmap` SoA columns + 1:1 mirrored `TaffyTree` (`taffy 0.16`) + 2-tier `parley 0.13` text cache + O(1) `DataStore` selector fanout. Zero closures on the UI tree and zero cross-frame replay machinery.
-- **5-Layer Performance Stack** *(Apple M4 / Metal measured)*:
-  - **10,000 nodes + 2,000 text (local paint update)**: **~0.3 ms** CPU p95, **2 draw calls**, **0 Rust heap allocations** (balanced R-tree `BoundsTree` + per-instance shader clipping + single grow-only storage buffer + procedural `TriangleStrip 0..4` SDF).
-  - **Live HUD hot-reload** (`.fret` / WGSL / theme / atlas save → first GPU submit): **≤ 2.76 ms** (< 16 ms budget), preserving focus, scroll, drafts & cooldown state. **500-node full `.fret` hot-reload**: **14.24 ms** p95. [B7 results](https://github.com/Latias94/fret/blob/main/benches/fret-bench/RESULTS.md)
-- **Compiler-Free Hot-Reload & Sandboxing**: Editing `.fret` assets never invokes `rustc`, a linker, or binary hot-patching (`Subsecond`) — works identically across Debug, Release, WASM/WebGPU, game mods, and sandboxed AI `PatchOp` streaming with atomic shadow-draft rollback.
-- **Three First-Class `UiSurface` Modes**: `ScreenOverlay`, `Offscreen` (bidirectional RenderTextures / curved 3D meshes), and `WorldSpace3D` (depth-tested 3D panels & XR multi-eye stereo) — supporting 4× MSAA and HDR `Rgba16Float` targets out of the box.
-- The six core crates have a combined 27,500 LOC ceiling, a five-shader WGSL cap, and a 12 ADR cap. The workspace forbids `unsafe` and the core crates have no direct `syn`, `quote`, or `proc-macro2` dependency. [Boundary check](https://github.com/Latias94/fret/blob/main/tools/check_boundaries.py)
+- **True Single-Model Retained SoA**: Permanent `NodeId`s in compact `slotmap` SoA columns + 1:1 mirrored `TaffyTree` (`taffy 0.16`) + 2-tier `parley 0.13` text cache + `O(1)` selector-bucket lookup (`O(k)` target fanout). Zero closures on the UI tree and zero cross-frame replay machinery.
+- **Measured Performance** *(Apple M4 / Metal, full tables in [`benches/fret-bench/RESULTS.md`](https://github.com/Latias94/fret/blob/main/benches/fret-bench/RESULTS.md))*:
+  - **`B1` 10k nodes + 2k text (local fill update)**: **0.48 ms** median / **0.54 ms** p95, **2 draw calls**, **0 Rust heap allocations** (and **0.32–0.47 ms** p95 in `local_update_10k`).
+  - **`B3` 10k-row clipped `ScrollView` selection move (full frame)**: **0.058 ms** median / **0.065 ms** p95, **0 allocations** (vs `egui` 0.33 ms, `slint` 4.30 ms, `gpui` 9.83 ms).
+  - **`B4` 100k variable list + 100k×100 grid (completed offscreen GPU frame)**: **0.67 ms** median / **0.76 ms** p95, **2 draw calls**.
+  - **Compiler-Free In-Place Hot-Reload**: Live HUD `.fret` / WGSL / theme / atlas saves reach GPU submit in **≤ 2.76 ms** (< 16 ms budget) with atomic rollback on errors; **`B7` 500-node `.fret` hot-reload**: **14.24 ms** p95.
+- **Three First-Class `UiSurface` Modes**: `ScreenOverlay`, `Offscreen` (bidirectional RenderTextures / curved 3D meshes), and `WorldSpace3D` (standard-Z `LessEqual` and Reverse-Z `GreaterEqual` depth occlusion, XR multi-eye stereo) — supporting 4× MSAA, HDR `Rgba16Float`, and zero-upload steady frames out of the box.
+- **Mechanically Enforced Core Discipline**: 6 core crates (27,500 LOC ceiling, currently ~21.1k LOC), ≤ 5 built-in WGSL shaders, `unsafe_code = "forbid"`, and zero direct `syn`/`quote`/`proc-macro2` in core. [Boundary check](https://github.com/Latias94/fret/blob/main/tools/check_boundaries.py)
+
+### Official `.fret` Registries (Zero Rust Design-System Code)
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/Latias94/fret/main/kits/fret-test/tests/goldens/app-dark.png" alt="fret-ui-app dark theme gallery" />
+      <br /><sub><strong>fret-ui-app</strong> (18 components | Light / Dark / High-Contrast / RTL)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/Latias94/fret/main/kits/fret-test/tests/goldens/studio-dark.png" alt="fret-ui-studio dark theme gallery" />
+      <br /><sub><strong>fret-ui-studio</strong> (10 dense editor components | Light / Dark / RTL)</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -91,8 +107,8 @@ Your game engine keeps full ownership of the window, event loop, fixed-timestep 
 | [`fret-host`](https://github.com/Latias94/fret/tree/main/crates/fret-host) | ≤ 3,500 LOC | Optional standalone `winit` multi-window shell, `dockspace` atomic tear-out docking, incremental `accesskit`, live file/atlas hot-reload watcher |
 
 Use the `.fret` app and studio packs for themed components and the companion kits for headless
-tables, asset grids, testing, reflection derives, binding generation, and Fluent localization.
-[Component registries](https://github.com/Latias94/fret/tree/main/registries) · [Companion kits](https://github.com/Latias94/fret/tree/main/kits)
+tables, asset grids, testing, reflection derives, binding generation, and Fluent localization:
+[Component registries](https://github.com/Latias94/fret/tree/main/registries) | [Companion kits](https://github.com/Latias94/fret/tree/main/kits)
 
 The isolated benchmark workspace compares seven workloads across Fret, egui, Slint, and GPUI.
 [Results and reproduction commands](https://github.com/Latias94/fret/tree/main/benches/fret-bench)
@@ -127,17 +143,23 @@ See the [Examples Guide](https://github.com/Latias94/fret/blob/main/examples/REA
 # Run the 10k-node local update benchmark
 cargo bench -p fret-wgpu --bench local_update_10k
 
-# Full quality, WASM & boundary gates
+# Full quality, WASM, kits & boundary gates
 cargo fmt --all -- --check
+cargo fmt --manifest-path kits/Cargo.toml --all -- --check
 cargo test --workspace
 cargo test -p fret-wgpu --features vello
+cargo test -p fret-host --features vello
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p fret-wgpu --all-targets --features vello -- -D warnings
+cargo clippy -p fret-host --all-targets --features vello -- -D warnings
 python3 tools/check_boundaries.py
 cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets
 cargo check --target wasm32-unknown-unknown -p fret-wgpu --features vello
 cargo check --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
-cargo doc --workspace --no-deps
+cargo check -p fret-core --features complex-scripts
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+cargo test --manifest-path kits/Cargo.toml --workspace
+cargo clippy --manifest-path kits/Cargo.toml --workspace --all-targets -- -D warnings
 cargo publish --workspace --dry-run
 ```
 

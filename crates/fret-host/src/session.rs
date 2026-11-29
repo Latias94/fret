@@ -1275,7 +1275,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     }
                     let dragging = matches!(self.session.drag.active, Some((owner, Drag::Attached { .. })) if owner == id);
                     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                    let preserve_cursor = matches!(self.session.drag.active, Some((_, Drag::Floating(_))));
+                    let preserve_cursor = matches!(self.session.drag.active, Some((owner, Drag::Floating(_))) if owner == id);
                     #[cfg(any(target_os = "macos", target_os = "windows"))]
                     let preserve_cursor = false;
                     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1283,10 +1283,10 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                         window.cursor_entered = false;
                         if !preserve_cursor && self.session.cursor_window == Some(id) { self.session.cursor_window = None; }
                     }
-                    if preserve_cursor || dragging || window
+                    if !preserve_cursor && (dragging || window
                         .active
                         .and_then(|surface| self.session.surfaces.get(&surface))
-                        .is_none_or(|(ui, _)| ui.tree.pointer_capture(PointerId::Mouse).is_none())
+                        .is_none_or(|(ui, _)| ui.tree.pointer_capture(PointerId::Mouse).is_none()))
                     {
                         window.cursor = None;
                     }

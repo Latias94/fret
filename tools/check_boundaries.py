@@ -128,16 +128,15 @@ def main() -> int:
             f"fret-wgpu has {len(wgsl_files)} .wgsl files (cap is {MAX_WGSL_FILES})"
         )
 
-    # Enforce ADR count cap (excluding README.md)
+    # Report ADR count (advisory only so independent decisions are never crammed together)
     adr_dir = ROOT / "docs" / "adr"
     adr_files = (
         [p for p in adr_dir.glob("*.md") if p.name.lower() != "readme.md"]
         if adr_dir.exists()
         else []
     )
-    print(f"  {'ADRs':14s}  {len(adr_files):5d} / {MAX_ADR_FILES:5d} files")
-    if len(adr_files) > MAX_ADR_FILES:
-        errors.append(f"docs/adr has {len(adr_files)} ADRs (cap is {MAX_ADR_FILES})")
+    adr_status = "NOTE: CONSIDER CONSOLIDATING" if len(adr_files) > MAX_ADR_FILES else "OK"
+    print(f"  {'ADRs':14s}  {len(adr_files):5d} / {MAX_ADR_FILES:5d} files  [{adr_status}]")
 
     if errors:
         print("\nBoundary checks FAILED:", file=sys.stderr)

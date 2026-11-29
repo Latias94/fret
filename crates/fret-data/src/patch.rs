@@ -1171,6 +1171,7 @@ impl MountedBlueprint {
                 self.program = program;
                 store.flush(tree);
             }
+            self.refresh_pseudo(tree, store);
             Ok(())
         };
     }
