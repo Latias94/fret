@@ -1115,3 +1115,136 @@ fn action_routing_rejects_oversized_strings_from_sandboxed_editors() {
         assert_eq!(store.route_action(tree.id(), action).is_some(), allowed);
     }
 }
+
+#[test]
+fn overridden_read_binding_keeps_the_sandbox_write_limit_after_removal() {
+    use fret_core::semantics::SemanticsActions;
+
+    for (name, declaration) in [("draft", "state draft original"), ("host.draft", "")] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut policy = policy();
+        policy.readable_host_paths.insert("host.draft".into());
+        policy.writable_host_paths.insert("host.draft".into());
+        policy.limits.max_string_bytes = 24;
+        let source = format!(
+            "{declaration}\ntemplate Main {{ text_input bind:value=\"{{{name}}}\" value=static; }}"
+        );
+        let mounted = mount(&source, &mut tree, &mut store, &policy);
+        let host = name == "host.draft";
+        let path = store.path(if host { name } else { "mod.editor.draft" });
+        let input = tree.children(mounted.root())[0];
+        assert_eq!(tree.kind(input), Some(&NodeKind::Text("static".into())));
+        let queue = |tree: &mut UiTree, text: &str| {
+            tree.edit_semantic_value(
+                mounted.root(),
+                input,
+                SemanticsActions::SET_VALUE,
+                UiValue::Str(text.into()),
+            );
+        };
+        let large = "é".repeat(13);
+        assert!(
+            store
+                .route_action(
+                    tree.id(),
+                    UiAction::SetPath {
+                        source: input,
+                        path,
+                        value: UiValue::Str(large.clone().into()),
+                        phase: EditPhase::Commit,
+                        source_kind: ChangeSource::Programmatic,
+                    }
+                )
+                .is_none()
+        );
+        queue(&mut tree, &large);
+        assert!(store.drain_actions(&mut tree).is_empty());
+        if !host {
+            assert_eq!(store.get(path).and_then(UiValue::as_str), Some("original"));
+        }
+
+        queue(&mut tree, "allowed");
+        queue(&mut tree, &large);
+        assert!(tree.remove_subtree(input));
+        // Settling the store prunes its subscriptions before the action queue is drained.
+        store.flush(&mut tree);
+        let actions = store.drain_actions(&mut tree);
+        if host {
+            assert!(
+                matches!(actions.as_slice(), [UiAction::SetPath { source, path: target, value, .. }]
+                if *source == input && *target == path && value.as_str() == Some("allowed"))
+            );
+        } else {
+            assert!(actions.is_empty());
+            assert_eq!(store.get(path).and_then(UiValue::as_str), Some("allowed"));
+        }
+    }
+}
+
+#[test]
+fn an_unmounted_blueprint_cannot_reclaim_its_namespace_or_recreate_its_tree() {
+    use fret_data::store::FlushStats;
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let policy = policy();
+    let source = r#"
+        state ready #true
+        computed visible "ready == true"
+        tokens { show #true; }
+        theme alternate { show #false; }
+        template Main {
+            if "{ready}" { text "state"; }
+            if "{visible}" { text "computed"; }
+            if "{$show}" { text "token"; }
+        }
+    "#;
+    let mut mounted = mount(source, &mut tree, &mut store, &policy);
+    assert_eq!(tree.children(mounted.root()).len(), 3);
+    mounted.take_delta();
+    let mut draft = BlueprintDraft::from_mounted(&mounted);
+    assert!(mounted.unmount(&mut tree, &mut store).removed.len() >= 3);
+    assert!(tree.is_empty());
+    assert_eq!(
+        mounted.flush(&mut tree, &mut store).unwrap(),
+        FlushStats::default()
+    );
+    assert!(tree.is_empty());
+    assert!(
+        mounted
+            .set_themes(&mut tree, &mut store, ["alternate".into()])
+            .is_err()
+    );
+    assert!(
+        patch_blueprint(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            parse_blueprint(source).unwrap()
+        )
+        .is_err()
+    );
+    let issue = draft
+        .apply(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            &policy,
+            [state("ready", UiValue::Bool(false))],
+        )
+        .unwrap_err();
+    assert_eq!(issue[0].kind, ValidationKind::Unmounted);
+    assert_eq!(draft.source(), &parse_blueprint(source).unwrap());
+    assert!(tree.is_empty());
+
+    let fresh = mount(source, &mut tree, &mut store, &policy);
+    let live = tree.children(fresh.root()).to_vec();
+    assert_eq!(live.len(), 3);
+    assert_eq!(
+        mounted.flush(&mut tree, &mut store).unwrap(),
+        FlushStats::default()
+    );
+    assert_eq!(tree.children(fresh.root()), live);
+    assert_eq!(mounted.take_delta(), MountDelta::default());
+}

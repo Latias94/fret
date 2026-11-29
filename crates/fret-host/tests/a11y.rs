@@ -363,6 +363,207 @@ fn window_id(update: &TreeUpdate) -> AccessId {
 }
 
 #[test]
+fn scroll_updates_preserve_child_topology_and_labels_in_the_same_frame() {
+    use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+    use fret_core::{
+        PointerId,
+        layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree},
+    };
+
+    struct IgnoreChanges;
+    impl TreeChangeHandler for IgnoreChanges {
+        fn node_added(&mut self, _: &NodeRef) {}
+        fn node_removed(&mut self, _: &NodeRef) {}
+        fn node_updated(&mut self, _: &NodeRef, _: &NodeRef) {}
+        fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
+    }
+
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let panel = spawn_box(&mut tree);
+    let label = tree.spawn(NodeKind::Text("Panel name".into()), NodeStyle::default());
+    let child = spawn_box(&mut tree);
+    let spacer = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            height: Length::Px(100.0),
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+    );
+    tree.append_child(root, panel).unwrap();
+    tree.append_child(root, label).unwrap();
+    tree.append_child(panel, spacer).unwrap();
+    tree.append_child(panel, child).unwrap();
+    tree.set_semantics(
+        panel,
+        Some(SemanticsNode {
+            role: SemanticsRole::Button,
+            labelled_by: Some(label),
+            ..Default::default()
+        }),
+    );
+    tree.set_style(
+        panel,
+        NodeStyle {
+            width: Length::Px(100.0),
+            height: Length::Px(50.0),
+            flex_direction: FlexDirection::Column,
+            overflow: Overflow::Scroll,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((100.0, 100.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    let text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let initial = update(&mut bridge, &mut tree, root, &text);
+    let window = window_id(&initial);
+    let scroll = node(&initial, access_id(panel)).children()[0];
+    let contents = node(&initial, scroll).children()[0];
+    let mut consumer = Tree::new(initial, true);
+
+    let publish = |bridge: &mut Accessibility, tree: &mut UiTree, consumer: &mut Tree| {
+        let delta = update(bridge, tree, root, &text);
+        let ids: std::collections::HashSet<_> = delta.nodes.iter().map(|(id, _)| id).collect();
+        assert_eq!(ids.len(), delta.nodes.len());
+        consumer.update_and_process_changes(delta, &mut IgnoreChanges);
+    };
+    let scroll_to = |tree: &mut UiTree, offset: f32| {
+        let delta = offset - tree.scroll_offset(panel)[1];
+        tree.dispatch_input(
+            root,
+            InputEvent::Wheel {
+                id: PointerId::Mouse,
+                x: 5.0,
+                y: 5.0,
+                delta: [0.0, delta],
+            },
+        );
+        assert_eq!(tree.scroll_offset(panel), [0.0, offset]);
+        assert_eq!(
+            tree.a11y_dirty().get(panel),
+            Some(&fret_core::semantics::A11yChange::Transform)
+        );
+    };
+    let parent = |consumer: &Tree, id| {
+        consumer
+            .state()
+            .node_by_tree_local_id(id, TreeId::ROOT)
+            .and_then(|node| node.parent())
+            .map(|node| node.locate().0)
+    };
+    let projected_label = |consumer: &Tree| {
+        consumer
+            .state()
+            .node_by_tree_local_id(access_id(panel), TreeId::ROOT)
+            .unwrap()
+            .label()
+    };
+
+    for (display, offset, expected_parent) in [
+        (Display::None, 1.0, None),
+        (Display::Flex, 2.0, Some(contents)),
+    ] {
+        tree.set_style(
+            child,
+            NodeStyle {
+                display,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        scroll_to(&mut tree, offset);
+        publish(&mut bridge, &mut tree, &mut consumer);
+        assert_eq!(parent(&consumer, access_id(child)), expected_parent);
+        assert_eq!(projected_label(&consumer).as_deref(), Some("Panel name"));
+    }
+
+    scroll_to(&mut tree, 3.0);
+    tree.open_layer(Layer {
+        root: child,
+        kind: LayerKind::Popover,
+        anchor: None,
+        light_dismiss: false,
+        block_shortcuts: false,
+        hide_on_close: false,
+    })
+    .unwrap();
+    publish(&mut bridge, &mut tree, &mut consumer);
+    assert_eq!(parent(&consumer, access_id(child)), Some(window));
+    assert!(tree.close_layer(child));
+    publish(&mut bridge, &mut tree, &mut consumer);
+
+    for (flag, offset) in [(SemanticsFlags::SECRET, 4.0), (SemanticsFlags::HIDDEN, 6.0)] {
+        tree.set_semantics(
+            label,
+            Some(SemanticsNode {
+                flags: flag,
+                ..Default::default()
+            }),
+        );
+        scroll_to(&mut tree, offset);
+        publish(&mut bridge, &mut tree, &mut consumer);
+        assert_eq!(projected_label(&consumer), None);
+        tree.set_semantics(label, None);
+        scroll_to(&mut tree, offset + 1.0);
+        publish(&mut bridge, &mut tree, &mut consumer);
+        assert_eq!(projected_label(&consumer).as_deref(), Some("Panel name"));
+    }
+    assert!(tree.remove_subtree(label));
+    scroll_to(&mut tree, 8.0);
+    publish(&mut bridge, &mut tree, &mut consumer);
+    assert_eq!(projected_label(&consumer), None);
+    assert_eq!(parent(&consumer, access_id(label)), None);
+}
+
+#[test]
+fn accessibility_focuses_and_edits_a_different_root_from_the_last_pointer_event() {
+    use fret_core::PointerId;
+    let mut tree = UiTree::new();
+    let first = spawn_box(&mut tree);
+    let second = spawn_box(&mut tree);
+    let input = spawn_input(&mut tree, second, "before");
+    let text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    update(&mut bridge, &mut tree, second, &text);
+    let move_mouse = InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        x: 1.0,
+        y: 1.0,
+        delta: [1.0, 1.0],
+    };
+    tree.dispatch_input(first, move_mouse.clone());
+    assert_eq!(
+        bridge.action(&mut tree, request(input, Action::Focus, None)),
+        ActionResult::Handled
+    );
+    assert_eq!(tree.focused(), Some(input));
+    assert!(tree.is_text_editing(input));
+
+    tree.dispatch_input(first, move_mouse);
+    assert_eq!(
+        bridge.action(
+            &mut tree,
+            request(
+                input,
+                Action::SetValue,
+                Some(ActionData::Value("更新".into()))
+            )
+        ),
+        ActionResult::Handled
+    );
+    assert_eq!(tree.kind(input), Some(&NodeKind::Text("更新".into())));
+    assert!(tree.is_text_editing(input));
+}
+
+#[test]
 fn detached_modal_enters_and_leaves_the_native_root() {
     let mut tree = UiTree::new();
     let root = spawn_box(&mut tree);

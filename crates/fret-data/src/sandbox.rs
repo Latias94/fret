@@ -23,7 +23,7 @@ data_records! {
         pub max_computed: usize, pub max_expr_ops: usize, pub max_string_bytes: usize, pub max_patch_ops_per_batch: usize,
     }
     [Clone, Copy, PartialEq, Eq] pub enum ValidationKind {
-        Limit(SandboxLimit), Namespace, Tag, ReadPath, WritePath, Action, Asset, Address, StaleDraft, Blueprint,
+        Limit(SandboxLimit), Namespace, Tag, ReadPath, WritePath, Action, Asset, Address, StaleDraft, Unmounted, Blueprint,
     }
     [Clone, PartialEq, Eq] pub struct ValidationIssue {
         pub kind: ValidationKind, pub span: Span, pub message: String,
@@ -295,6 +295,7 @@ impl BlueprintDraft {
         pub fn apply(&mut self, tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,
             policy: &SandboxPolicy, ops: impl IntoIterator<Item = PatchOp>) -> Result<(), Vec<ValidationIssue>> = {
             let stage = || -> Checked<()> {
+                mounted.ensure_mounted()?;
                 if !Arc::ptr_eq(&self.source, mounted.source()) {
                     return Err(issue(ValidationKind::StaleDraft, Span::default(), "draft source has changed"));
                 }

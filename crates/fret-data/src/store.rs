@@ -545,7 +545,12 @@ impl DataStore {
         ) -> () = {
             if tree.kind(node).is_none() { return; }
             let mut incoming: FxHashMap<_, _> = bindings.into_iter().map(|(prop, expr, seed)| (prop, (expr, seed))).collect();
-            if incoming.is_empty() { self.unsubscribe_node(tree.id(), node); return; }
+            // Write limits still apply when the cascade overrides every read binding.
+            if incoming.is_empty() && owner.is_none_or(|(_, limit)| limit.is_none())
+                && self.trees.get(&tree.id()).and_then(|tree| tree.nodes.get(node)).is_none_or(|node| node.max_string_bytes.is_none()) {
+                self.unsubscribe_node(tree.id(), node);
+                return;
+            }
             let TreeSubscriptions { nodes, subs, .. } = self.trees.entry(tree.id()).or_insert_with(|| TreeSubscriptions::new(tree));
             let Some(entry) = nodes.entry(node) else { return; };
             let links = entry.or_default();
@@ -572,7 +577,7 @@ impl DataStore {
                 let binding = &mut subs.bindings[id];
                 binding.animated = animated(&binding.prop);
             }
-            if links.bindings.is_empty() { self.unsubscribe_node(tree.id(), node); }
+            if links.bindings.is_empty() && links.max_string_bytes.is_none() { self.unsubscribe_node(tree.id(), node); }
         };
         pub fn set_localizer(&mut self, localizer: Option<Box<dyn Localizer>>) -> () = {
             if localizer.is_some() || self.state.localizer.is_some() { self.state.environment.locale_revision = None; }

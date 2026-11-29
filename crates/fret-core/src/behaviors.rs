@@ -320,7 +320,9 @@ impl UiTree {
         pub(crate) fn ancestors(&self, node: NodeId) -> impl Iterator<Item = NodeId> = successors(Some(node), |&id| self.route_parent(id));
         pub(crate) fn is_within(&self, node: NodeId, root: NodeId) -> bool = self.ancestors(node).any(|id| id == root);
         pub(crate) fn route_parent(&self, node: NodeId) -> Option<NodeId> = self.parent(node).filter(|_| !self.layers.is_layer_root(node));
-        pub(crate) fn interaction_root(&self, id: NodeId) -> NodeId = self.input.root.unwrap_or_else(|| self.ancestors(id).last().unwrap_or(id));
+        pub(crate) fn interaction_root(&self, id: NodeId) -> NodeId = self.input.root
+            .filter(|&root| self.kind(root).is_some() && self.is_within(id, root))
+            .unwrap_or_else(|| self.ancestors(id).last().unwrap_or(id));
         pub fn focused(&self) -> Option<NodeId> = self.focus.id;
         pub fn focus_cause(&self) -> FocusCause = self.focus.cause;
         pub fn focus_visible(&self) -> bool = self.focused().is_some_and(|id| self.pseudo_state(id).contains(PseudoState::FOCUS_VISIBLE));
@@ -356,13 +358,21 @@ impl UiTree {
         }
     }
     pub(crate) fn focus_with_cause(&mut self, id: Option<NodeId>, cause: FocusCause) {
+        let root = id.map(|id| self.interaction_root(id)).unwrap_or_default();
+        self.focus_in(root, id, cause);
+    }
+    /// Focuses a target within the given surface and begins editing there when allowed.
+    pub fn set_focus_in(&mut self, root: NodeId, id: NodeId) -> bool {
+        self.focus_in(root, Some(id), FocusCause::Programmatic)
+    }
+    fn focus_in(&mut self, root: NodeId, id: Option<NodeId>, cause: FocusCause) -> bool {
         let intent = if cause == FocusCause::Restored {
             Interaction::Restore
         } else {
             Interaction::Focus
         };
-        if id.is_some_and(|id| !self.can_interact_in(self.interaction_root(id), id, intent)) {
-            return;
+        if id.is_some_and(|id| !self.can_interact_in(root, id, intent)) {
+            return false;
         }
         let old = std::mem::replace(&mut self.focus.id, id);
         self.focus.cause = cause;
@@ -394,10 +404,11 @@ impl UiTree {
                 self.emit_cue(id, CueTrigger::Focus, source, self.center(id));
             }
             if changed || cause == FocusCause::Pointer {
-                self.focus_text(id);
+                self.focus_text(root, id);
             }
             self.set_pseudo_state(id, PseudoState::FOCUS_VISIBLE, visible);
         }
+        true
     }
     fn remember_focus(&mut self, id: NodeId) {
         let mut next = Some(id);

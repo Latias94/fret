@@ -381,7 +381,7 @@ records! {
     struct NodeInput {
         context: Option<ContextTag>, cues: SmallVec<[(CueTrigger, CueSpec); 2]>, cursor: Option<CursorIcon>,
         actions: SmallVec<[(SmolStr, ActionId); 2]>, bindings: SmallVec<[(SmolStr, WriteBinding); 1]>,
-        owns_activation: bool,
+        owns_activation: bool, action_string_limit: Option<usize>,
     }
     #[derive(Clone, Copy)]
     struct Capture { spec: PointerCapture, press: Option<[f32; 2]> }
@@ -451,7 +451,15 @@ impl UiTree {
             true
         };
         pub fn drain_cues(&mut self) -> Vec<UiCue> = std::mem::take(&mut self.input.cues);
-        pub fn emit_action(&mut self, action: UiAction) -> () = self.input.actions.push(action);
+        pub fn emit_action(&mut self, action: UiAction) -> () = {
+            // Check on admission so a queued write stays bounded after its source is removed.
+            if let UiAction::SetPath { source, value: UiValue::Str(text), .. } = &action
+                && self.input.nodes.get(*source).and_then(|node| node.action_string_limit)
+                    .is_some_and(|max| text.len() > max) {
+                return;
+            }
+            self.input.actions.push(action);
+        };
         pub fn drain_actions(&mut self) -> std::vec::Drain<'_, UiAction> = self.input.actions.drain(..);
         pub fn pending_actions(&self) -> &[UiAction] = &self.input.actions;
         /// The enabled node activated by the most recent input dispatch.
@@ -461,6 +469,10 @@ impl UiTree {
         pub fn take_pointer_lock_request(&mut self) -> Option<bool> = self.input.pointer_lock.take();
         pub fn set_write_bindings(&mut self, id: NodeId, bindings: &[(SmolStr, WriteBinding)]) -> () =
             self.set_node_list(id, bindings, |node| &mut node.bindings);
+        /// Sets the byte limit for strings in SetPath actions emitted by this node.
+        pub fn set_action_string_limit(&mut self, id: NodeId, limit: Option<usize>) -> () = {
+            if let Some(node) = self.input_node(id, limit.is_some()) { node.action_string_limit = limit; }
+        };
         pub fn set_click_action(&mut self, id: NodeId, action: ActionId) -> () = {
             if let Some(node) = self.input_node(id, true) {
                 node.actions.retain(|(name, _)| name != "click");
@@ -541,6 +553,7 @@ impl UiTree {
         fn owns_activation(&self, id: NodeId) -> bool = self.is_text_input(id)
             || self.input.nodes.get(id).is_some_and(|node| node.owns_activation);
         pub(crate) fn remove_input_node(&mut self, id: NodeId) -> () = {
+            if self.input.root == Some(id) { self.input.root = None; }
             self.input.nodes.remove(id);
             self.input.drag_sources.remove(&id);
             self.input.drop_targets.remove(&id);
@@ -962,10 +975,9 @@ impl UiTree {
             .copied()
             .find(|&id| self.owns_activation(id) || self.event_action(id, "click").is_some());
         self.input.activation = owner.or(path.first().copied());
-        let editing = self
-            .input
-            .activation
-            .is_some_and(|id| self.focused() == Some(id) && self.focus_text(id));
+        let editing = self.input.activation.is_some_and(|id| {
+            self.focused() == Some(id) && self.focus_text(self.interaction_root(id), id)
+        });
         let cue = path
             .iter()
             .any(|&id| self.emit_cue(id, CueTrigger::Click, source, point));
@@ -1089,7 +1101,7 @@ impl UiTree {
         drop_allowed: &DropAllowed<'_>,
     ) -> InputResponse {
         self.track_observation(|stats| stats.input_events += 1);
-        self.input.root = Some(root);
+        self.input.root = self.kind(root).is_some().then_some(root);
         self.input.activation = None;
         self.input.navigation = None;
         self.refresh_affines();
@@ -1353,7 +1365,7 @@ impl UiTree {
                     | self.end_drag(true).is_some()
                     | self.clear_pointers(false)
             }
-            WindowFocus(true) => target.is_some_and(|id| self.focus_text(id)),
+            WindowFocus(true) => target.is_some_and(|id| self.focus_text(root, id)),
             ImePreedit {
                 text,
                 selection_utf16,

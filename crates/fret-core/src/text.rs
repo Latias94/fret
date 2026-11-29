@@ -697,7 +697,7 @@ impl UiTree {
             if enabled {
                 let Some(edit) = self.text_state_mut(id) else { return; };
                 edit.enabled = true;
-                if self.focused() == Some(id) { self.focus_text(id); }
+                if self.focused() == Some(id) { self.focus_text(self.interaction_root(id), id); }
             } else {
                 self.set_text_editing(id, false);
                 self.text_edits.remove(id);
@@ -712,7 +712,7 @@ impl UiTree {
         };
         pub fn cancel_text_editing(&mut self, id: NodeId) -> bool = self.finish_text(id, None, ChangeSource::Programmatic);
         pub(crate) fn is_text_input(&self, id: NodeId) -> bool = self.text_edit(id).is_some_and(|edit| edit.enabled);
-        pub(crate) fn focus_text(&mut self, id: NodeId) -> bool = self.is_text_input(id) && self.begin_text(self.interaction_root(id), id);
+        pub(crate) fn focus_text(&mut self, root: NodeId, id: NodeId) -> bool = self.is_text_input(id) && self.begin_text(root, id);
     }
     pub fn set_text_editing(&mut self, id: NodeId, editing: bool) {
         if !editing {
@@ -970,7 +970,7 @@ impl UiTree {
             .map_or(CommitPolicy::Blur, |binding| binding.commit);
         self.finish_text(id, Some(commit), source);
         if self.focused() == Some(id) {
-            self.focus_text(id);
+            self.focus_text(root, id);
         }
         true
     }

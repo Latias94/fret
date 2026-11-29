@@ -12,7 +12,7 @@ use crate::blueprint::{
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
 use crate::motion::{self, Effect, Effects, Keyframes, TRANSFORM_PROPERTIES};
-use crate::sandbox::{Checked, Sandbox, SandboxLimit};
+use crate::sandbox::{Checked, Sandbox, SandboxLimit, ValidationIssue, ValidationKind};
 use crate::store::{Computed, DataStore, Extern, FlushStats, StoreId, next_id};
 use crate::value::{
     MountId, PathId, PathInterner, PathOrigin, PathPrivacy, UiValue, ValueKey, ValueKind,
@@ -1076,6 +1076,7 @@ data_records! {
         tree: TreeId, store: StoreId, root: NodeId, template: SmolStr, namespace: MountId, program: Program,
         nodes: SparseSecondaryMap<NodeId, MountedNode>, changes: Rc<RefCell<MountChanges>>, themes: ThemeStack,
         tokens: FxHashSet<PathId>, scoped_tokens: FxHashSet<PathId>, definitions: Definitions, watched: FxHashSet<PathId>,
+        unmounted: bool,
     }
 }
 impl MountedBlueprint {
@@ -1148,8 +1149,21 @@ impl MountedBlueprint {
             delta
         };
     }
+    pub(crate) fn ensure_mounted(&self) -> Checked<()> {
+        if self.unmounted {
+            return Err(ValidationIssue {
+                kind: ValidationKind::Unmounted,
+                span: Span::default(),
+                message: "blueprint has been unmounted".into(),
+            });
+        }
+        Ok(())
+    }
     pub fn flush(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<FlushStats> {
         self.check_owner(tree, store)?;
+        if self.unmounted {
+            return Ok(FlushStats::default());
+        }
         let derived = store.evaluate_derived(tree);
         if self.changes.borrow().structural_dirty {
             let mut stats = self.apply(tree, store, None, None)?;
@@ -1199,6 +1213,7 @@ impl MountedBlueprint {
         pub fn set_themes(&mut self, tree: &mut UiTree, store: &mut DataStore,
             names: impl IntoIterator<Item = SmolStr>) -> Result<()> = {
             self.check_owner(tree, store)?;
+            self.ensure_mounted()?;
             let themes: ThemeStack = names.into_iter().collect();
             if self.themes != themes {
                 self.apply(tree, store, None, Some(themes))?;
@@ -1224,7 +1239,10 @@ impl MountedBlueprint {
         /// Removes the mount from its owning tree and returns its final delta.
         /// A different owner yields an empty delta.
         pub fn unmount(&mut self, tree: &mut UiTree, store: &mut DataStore) -> MountDelta = {
-            if self.check_owner(tree, store).is_err() || self.root == NodeId::default() { return MountDelta::default(); }
+            if self.check_owner(tree, store).is_err() || self.unmounted { return MountDelta::default(); }
+            self.unmounted = true;
+            store.watch(&self.changes, &std::mem::take(&mut self.watched), &self.watched);
+            self.changes.borrow_mut().structural_dirty = false;
             let root = std::mem::take(&mut self.root);
             self.remove(tree, store, root);
             let Definitions { externs, state, computed } = std::mem::take(&mut self.definitions);
@@ -1237,7 +1255,6 @@ impl MountedBlueprint {
             }
             store.clear_mount_work(tree.id(), self.changes.borrow().owner);
             store.release_namespace(&self.namespace);
-            store.watch(&self.changes, &std::mem::take(&mut self.watched), &self.watched);
             self.take_delta()
         };
         fn apply(&mut self, tree: &mut UiTree, store: &mut DataStore,
@@ -1490,6 +1507,7 @@ accessors! {
             program: Program { custom_tags: custom_tags.to_vec(), ..Program::default() },
             nodes: SparseSecondaryMap::new(), changes: Rc::new(RefCell::new(MountChanges { owner, ..Default::default() })), themes: ThemeStack::new(),
             tokens: FxHashSet::default(), scoped_tokens: FxHashSet::default(), definitions: Definitions::default(), watched: FxHashSet::default(),
+            unmounted: false,
         };
         patch_draft(tree, store, &mut mounted, source, sandbox, &FxHashSet::default())?;
         Ok(mounted)
@@ -1497,6 +1515,7 @@ accessors! {
     pub(crate) fn patch_draft(tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,
         source: Arc<UiBlueprint>, sandbox: Option<Sandbox>, writes: &FxHashSet<SmolStr>) -> Checked<()> = {
         mounted.check_owner(tree, store)?;
+        mounted.ensure_mounted()?;
         let sandbox = mounted.sandbox().cloned().or(sandbox);
         if let Some(sandbox) = &sandbox { sandbox.validate(&source, store, &mounted.template)?; }
         let program = Program::compile(source, &mounted.program.custom_tags, sandbox)?;
@@ -1658,6 +1677,7 @@ fn refresh_node(
         tree.set_animation(id, effects.animation.as_deref().cloned());
     }
     changes.borrow_mut().replace(id, values, effects_changed);
+    tree.set_action_string_limit(id, node.max_string_bytes);
     store.replace_owned_bindings(
         tree,
         id,

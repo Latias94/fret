@@ -43,6 +43,22 @@ const ACTIONS: [(Action, A); 9] = [
 type Nodes = Vec<(AccessId, Node)>;
 type Spatial = (Rect, Affine);
 
+#[derive(Default)]
+struct ProjectionWork {
+    pending: Vec<(NodeId, A11yChange)>,
+    full: HashSet<NodeId>,
+}
+
+impl ProjectionWork {
+    fn rebuild(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+        self.pending.extend(
+            ids.into_iter()
+                .filter(|&id| self.full.insert(id))
+                .map(|id| (id, A11yChange::Full)),
+        );
+    }
+}
+
 records! {
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub enum ActionResult {
@@ -183,67 +199,62 @@ impl Accessibility {
         fn project(
             &mut self, tree: &UiTree, roots: &[NodeId], text: &TextLayoutCache, initial: bool,
         ) -> Nodes {
-            let mut work = if initial {
-                Vec::new()
-            } else {
-                tree.a11y_dirty().keys().collect()
-            };
-            if roots != self.roots || work.iter().any(|&id| tree.layers().contains(id)) {
+            let mut work = ProjectionWork::default();
+            if !initial {
+                for (id, &change) in tree.a11y_dirty() {
+                    match change {
+                        A11yChange::Full => work.rebuild([id]),
+                        A11yChange::Transform => work.pending.push((id, change)),
+                    }
+                }
+            }
+            if roots != self.roots || work.pending.iter().any(|&(id, _)| tree.layers().contains(id)) {
                 // Changing the stack may also change which existing layer is modal.
-                work.extend(
+                work.rebuild(
                     roots
                         .iter().copied()
                         .filter(|id| tree.layers().contains(*id) || !self.nodes.contains_key(id)),
                 );
-                work.extend(self.roots.iter().copied().filter(|id| !roots.contains(id)));
+                work.rebuild(self.roots.iter().copied().filter(|id| !roots.contains(id)));
             }
-            let mut seen = HashSet::new();
+            let mut transforms = Vec::new();
             let mut output = Vec::new();
-            while let Some(id) = work.pop() {
-                if !seen.insert(id) {
+            while let Some((id, change)) = work.pending.pop() {
+                if change == A11yChange::Transform && work.full.contains(&id) {
                     continue;
                 }
                 let parent = projected_parent(tree, roots, id);
                 let rect = tree.bounds(id).unwrap_or_default();
                 let origin = [rect.x, rect.y];
                 let spatial = spatial(tree, id, rect, parent);
-                let old = self.nodes.remove(&id);
                 let semantic = semantic_in_scope(tree, roots, id);
                 let geometry_container = tree.transform(id).is_some()
                     || tree.style(id).is_some_and(|style| style.overflow == fret_core::layout::Overflow::Scroll);
-                let old = match old {
-                    Some(mut old) if tree.a11y_dirty().get(id) == Some(&A11yChange::Transform) && old.parent == parent
+                if change == A11yChange::Transform && self.nodes.get(&id).is_some_and(|old|
+                    old.parent == parent
                         && semantic.as_ref().is_some_and(|sem| sem.flags == old.flags)
-                        && (!geometry_container || old.children.is_empty() || old.scroll.is_some()) => {
-                        if old.shell.transform() != Some(&spatial.1) {
-                            old.shell.set_transform(spatial.1);
-                            output.push((access_id(id), old.shell.clone()));
-                        }
-                        let content = content_transform(tree, id);
-                        if let Some((scroll, projection)) = &mut old.scroll && projection.transform() != Some(&content) {
-                            projection.set_transform(content);
-                            output.push((*scroll, projection.clone()));
-                        }
-                        self.nodes.insert(id, old);
-                        continue;
-                    }
-                    old => old,
-                };
+                        && (!geometry_container || old.children.is_empty() || old.scroll.is_some())) {
+                    // A later child or label update can still require rebuilding this node.
+                    transforms.push((id, spatial.1));
+                    continue;
+                }
+                work.full.insert(id);
+                let old = self.nodes.remove(&id);
                 let label = semantic.as_ref().and_then(|sem| sem.labelled_by)
                     .filter(|&label| label != id);
                 self.track_label(id, old.as_ref().and_then(|old| old.label), label);
                 let flags = semantic.as_ref().map_or(F::empty(), |sem| sem.flags);
                 let changed = old.as_ref().map_or(F::empty(), |old| old.flags) ^ flags;
                 if old.is_some() != semantic.is_some() || changed.contains(F::SECRET) {
-                    work.extend(self.label_users.get(&id).into_iter().flatten().copied());
+                    work.rebuild(self.label_users.get(&id).into_iter().flatten().copied());
                 }
                 let parent = semantic.as_ref().and(parent);
                 let old_parent = old.as_ref().and_then(|old| old.parent);
                 if old_parent != parent {
-                    work.extend(old_parent.into_iter().chain(parent));
+                    work.rebuild(old_parent.into_iter().chain(parent));
                 }
                 if let Some(old) = &old {
-                    work.extend(
+                    work.rebuild(
                         old.children
                             .iter().copied()
                             .filter(|&child| semantic.is_none() || tree.parent(child) != Some(id)),
@@ -259,7 +270,7 @@ impl Accessibility {
                     .collect();
                 let cascade = changed.intersects(F::SECRET | F::DISABLED | F::READ_ONLY)
                     || old.as_ref().is_some_and(|node| node.origin != origin);
-                work.extend(
+                work.rebuild(
                     children
                         .iter().copied().filter(|child| cascade || !self.nodes.contains_key(child)),
                 );
@@ -319,6 +330,19 @@ impl Accessibility {
                     id,
                     PublishedNode { parent, children, origin, flags, label, text, shell: node, scroll },
                 );
+            }
+            for (id, transform) in transforms {
+                if work.full.contains(&id) { continue; }
+                let old = self.nodes.get_mut(&id).expect("projected transform");
+                if old.shell.transform() != Some(&transform) {
+                    old.shell.set_transform(transform);
+                    output.push((access_id(id), old.shell.clone()));
+                }
+                let content = content_transform(tree, id);
+                if let Some((scroll, projection)) = &mut old.scroll && projection.transform() != Some(&content) {
+                    projection.set_transform(content);
+                    output.push((*scroll, projection.clone()));
+                }
             }
             output
         }
@@ -397,10 +421,7 @@ impl Accessibility {
         };
         let handled = match (request.action, request.data) {
             (Action::Click, None) => return widget(None),
-            (Action::Focus, None) => {
-                tree.set_focus(Some(id));
-                tree.focused() == Some(id)
-            }
+            (Action::Focus, None) => tree.set_focus_in(root, id),
             (Action::SetTextSelection, Some(ActionData::SetTextSelection(selection))) => {
                 let edit = tree.text_edit(id)?;
                 let text = published

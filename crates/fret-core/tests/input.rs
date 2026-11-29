@@ -67,6 +67,46 @@ fn action_names_have_stable_identifiers() {
     assert_eq!(actions.resolve(ActionId(u32::MAX)), None);
 }
 
+#[test]
+fn removing_the_last_dispatched_root_leaves_new_editors_interactive() {
+    let mut tree = UiTree::new();
+    let old = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.dispatch_input(
+        old,
+        InputEvent::PointerLeave {
+            id: PointerId::Mouse,
+        },
+    );
+    assert!(tree.remove_subtree(old));
+
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let editor = tree.spawn(
+        NodeKind::Text("draft".into()),
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.append_child(root, editor).unwrap();
+    tree.set_text_input(editor, true);
+    tree.set_focus(Some(editor));
+    assert_eq!(tree.focused(), Some(editor));
+    assert!(tree.is_text_editing(editor));
+    assert!(tree.capture_pointer(PointerCapture {
+        id: PointerId::Mouse,
+        target: editor,
+        button: PointerButton::Primary,
+        pointer_lock: true,
+        cancel_on_escape: true,
+    }));
+    assert_eq!(tree.take_pointer_lock_request(), Some(true));
+    assert!(tree.paste_text(root, " recovered", ChangeSource::Keyboard));
+    assert_eq!(
+        tree.kind(editor),
+        Some(&NodeKind::Text("draft recovered".into()))
+    );
+}
+
 fn child(tree: &mut UiTree, parent: NodeId, bounds: Rect) -> NodeId {
     let id = tree.spawn(
         NodeKind::Box,
