@@ -109,7 +109,7 @@ impl LayerStack {
     accessors! {
         pub fn paint_order(&self) -> impl DoubleEndedIterator<Item = Layer> + '_ = self.open.iter().map(|&(layer, _)| layer);
         pub fn contains(&self, root: NodeId) -> bool = self.roots.get(&root).copied().unwrap_or_default();
-        pub(crate) fn is_layer_root(&self, root: NodeId) -> bool = self.roots.contains_key(&root);
+        pub fn is_layer_root(&self, root: NodeId) -> bool = self.roots.contains_key(&root);
         pub fn top_overlay(&self) -> Option<Layer> = self.overlay(|_| true);
         pub(crate) fn shortcut_scope(&self) -> Option<NodeId> = self.overlay(|l| l.block_shortcuts).map(|l| l.root);
         fn trap(&self) -> Option<NodeId> = self.overlay(|l| l.kind.traps_focus()).map(|l| l.root);

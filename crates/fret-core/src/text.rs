@@ -392,6 +392,33 @@ impl fmt::Debug for TextLayoutCache {
 }
 
 impl TextLayoutCache {
+    /// Shaped line ranges and bounds in surface coordinates, after extraction.
+    pub fn semantic_lines<'a>(
+        &'a self,
+        tree: &'a UiTree,
+        id: NodeId,
+    ) -> impl Iterator<Item = (Range<usize>, Rect)> + 'a {
+        self.entries.get(&id).into_iter().flat_map(move |entry| {
+            let (bounds, _) = tree.text_layout_inputs(id);
+            let transform = tree
+                .node_inverse(id)
+                .and_then(|inverse| inverse.inverse(0.0));
+            entry.layout.lines().filter_map(move |line| {
+                let m = line.metrics();
+                let rect = BoundingBox {
+                    x0: m.inline_min_coord as f64,
+                    x1: m.inline_max_coord as f64,
+                    y0: m.block_min_coord as f64,
+                    y1: m.block_max_coord as f64,
+                };
+                Some((
+                    line.text_range(),
+                    transform?.bounds(logical_rect(&entry.layout, bounds, rect)),
+                ))
+            })
+        })
+    }
+
     accessors! {
         pub fn new() -> Self = Self::default();
         /// Monotonic revision bumped whenever [`Self::font_collection_mut`] is accessed.
@@ -683,6 +710,7 @@ impl UiTree {
             self.set_text_editing(id, false);
             self.text_edits.remove(id);
         }
+        self.a11y_dirty.insert(id);
     }
     accessors! {
         pub fn cancel_text_editing(&mut self, id: NodeId) -> bool = self.finish_text(id, None, ChangeSource::Programmatic);
@@ -875,6 +903,36 @@ impl UiTree {
             return false;
         };
         self.set_text_selection(id, [range.start, range.end]);
+        true
+    }
+    /// Applies a native accessibility text edit through the same binding commit path as IME.
+    pub fn edit_semantic_text(
+        &mut self,
+        id: NodeId,
+        range: Range<usize>,
+        replacement: &str,
+    ) -> bool {
+        use crate::semantics::SemanticsActions as A;
+        if !self
+            .semantic_node(id)
+            .is_some_and(|node| node.actions.contains(A::EDIT_TEXT))
+            || self.marked_range_utf16(id).is_some()
+            || self.text_for_range(id, range.clone()).is_none()
+        {
+            return false;
+        }
+        let source = ChangeSource::Programmatic;
+        self.set_text_editing(id, true);
+        if !self.replace_text_in_range_utf16(id, range, replacement, source) {
+            return false;
+        }
+        let commit = self
+            .write_binding(id, "value")
+            .map_or(CommitPolicy::Blur, |binding| binding.commit);
+        self.finish_text(id, Some(commit), source);
+        if self.focused() == Some(id) {
+            self.focus_text(id);
+        }
         true
     }
     pub fn replace_text_in_range_utf16(
@@ -1087,4 +1145,63 @@ fn paint_mark(out: &mut DrawList, bounds: Rect, fill: Color) {
         shadow_blur: 0.0,
         opacity: 1.0,
     });
+}
+
+records! {
+    #[derive()]
+    pub struct SemanticTextRun {
+        pub bytes: Range<usize>, pub line: usize, pub lengths: Vec<u8>, pub word_starts: Vec<u8>,
+    }
+}
+
+/// Divides shaped lines into accessibility runs whose offsets fit in a byte.
+pub fn semantic_text_runs(value: &str, lines: &[(Range<usize>, Rect)]) -> Vec<SemanticTextRun> {
+    let mut clusters = Vec::new();
+    for (offset, text) in value.grapheme_indices(true) {
+        if let Ok(length) = u8::try_from(text.len()) {
+            clusters.push((offset, length));
+        } else {
+            clusters.extend(
+                text.char_indices()
+                    .map(|(i, ch)| (offset + i, ch.len_utf8() as u8)),
+            );
+        }
+    }
+    let mut words = value
+        .unicode_word_indices()
+        .map(|(offset, _)| offset)
+        .peekable();
+    let (mut remaining, mut end) = (clusters.as_slice(), 0);
+    let mut runs = Vec::new();
+    for (line, (range, _)) in lines.iter().enumerate() {
+        let limit = lines.get(line + 1).map_or(value.len(), |_| range.end);
+        let (clusters, rest) =
+            remaining.split_at(remaining.partition_point(|&(byte, _)| byte < limit));
+        remaining = rest;
+        for chunk in clusters
+            .chunks(256)
+            .chain((clusters.is_empty() && rest.is_empty()).then_some(clusters))
+        {
+            let start = end;
+            end = chunk
+                .last()
+                .map_or(start, |&(byte, len)| byte + usize::from(len));
+            let word_starts = std::iter::from_fn(|| words.next_if(|&byte| byte < end))
+                .filter_map(|byte| {
+                    chunk
+                        .binary_search_by_key(&byte, |&(offset, _)| offset)
+                        .ok()
+                })
+                .map(|index| index as u8)
+                .collect();
+            let lengths = chunk.iter().map(|&(_, len)| len).collect();
+            runs.push(SemanticTextRun {
+                bytes: start..end,
+                line,
+                lengths,
+                word_starts,
+            });
+        }
+    }
+    runs
 }

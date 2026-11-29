@@ -11,6 +11,7 @@ use smol_str::SmolStr;
 
 use crate::behaviors::{FocusCause, Layer, LayerKind, can_focus};
 use crate::layout::{Display, LayoutDirection, Length, Overflow};
+use crate::semantics::{SemanticsFlags, SemanticsNode};
 use crate::tree::{Affine2, accessors, records};
 use crate::{
     NodeId, NodeKind, NodeStyle, PathId, PointerEvents, PseudoState, Transform2d, UiTree, UiValue,
@@ -246,9 +247,12 @@ macro_rules! input_events {
         }
 
         #[derive(Debug, Clone, Copy)]
-        enum PointerPhase { $($phase($ty),)* }
+        pub enum PointerPhase { $($phase($ty),)* }
         impl PointerPhase {
             fn event(self) -> &'static str { match self { $(Self::$phase(_) => $bubble,)* } }
+            pub fn at(self, id: PointerId, [x, y]: [f32; 2]) -> InputEvent {
+                match self { $(Self::$phase($arg) => InputEvent::$event { id, x, y, $arg },)* }
+            }
         }
         impl InputEvent {
             fn pointer(&self) -> Option<PointerInput> {
@@ -491,10 +495,15 @@ impl UiTree {
         if let Some(node) = self.input_node(id, true) {
             node.actions.retain(|(name, _)| name != "click");
             node.actions.push(("click".into(), action));
+            self.a11y_dirty.insert(id);
         }
     }
     pub fn set_event_actions(&mut self, id: NodeId, actions: &[(SmolStr, ActionId)]) {
+        let clicked = self.event_action(id, "click");
         self.set_node_list(id, actions, |node| &mut node.actions);
+        if self.event_action(id, "click") != clicked {
+            self.a11y_dirty.insert(id);
+        }
     }
     pub fn set_write_bindings(&mut self, id: NodeId, bindings: &[(SmolStr, WriteBinding)]) {
         self.set_node_list(id, bindings, |node| &mut node.bindings);
@@ -654,6 +663,13 @@ impl UiTree {
             ..Default::default()
         };
         let preview = self.spawn(kind, style);
+        self.set_semantics(
+            preview,
+            Some(SemanticsNode {
+                flags: SemanticsFlags::DEBUG_OVERLAY,
+                ..Default::default()
+            }),
+        );
         self.set_bounds(preview, Rect::new(0.0, 0.0, 96.0, 24.0));
         self.open_layer(Layer {
             root: preview,

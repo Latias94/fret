@@ -1,9 +1,8 @@
 use std::sync::{Arc, Mutex};
 
-use fret_core::observe::{
-    CoreFrameStats, InvalidationCause, Semantics, SnapshotFlags, SnapshotMode, UiObserver,
-};
+use fret_core::observe::{CoreFrameStats, InvalidationCause, SnapshotMode, UiObserver};
 use fret_core::paint::extract_draw_list;
+use fret_core::semantics::{SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsRole};
 use fret_core::text::TextLayoutCache;
 use fret_core::{DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree};
 use fret_render::{Color, DrawList, Rect};
@@ -44,23 +43,30 @@ fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
     tree.append_child(root, secret).unwrap();
     tree.set_semantics(
         secret,
-        Some(Semantics {
-            flags: SnapshotFlags::SECRET,
+        Some(SemanticsNode {
+            flags: SemanticsFlags::SECRET,
+            value: Some("hidden value".into()),
+            description: Some("hidden description".into()),
+            test_id: Some("hidden identifier".into()),
             ..Default::default()
         }),
     );
     let debug = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.set_semantics(
         debug,
-        Some(Semantics {
-            flags: SnapshotFlags::DEBUG_OVERLAY,
+        Some(SemanticsNode {
+            flags: SemanticsFlags::DEBUG_OVERLAY,
             ..Default::default()
         }),
     );
     tree.append_child(root, debug).unwrap();
     let public = tree.snapshot(SnapshotMode::Public);
     assert_eq!(public.nodes.len(), 2);
-    assert!(public.nodes[1].label.is_none() && public.nodes[1].key.is_none());
+    assert!(public.nodes[1].semantics.label.is_none() && public.nodes[1].key.is_none());
+    assert_eq!(public.nodes[1].semantics.role, SemanticsRole::Text);
+    assert!(public.nodes[1].semantics.value.is_none());
+    assert!(public.nodes[1].semantics.description.is_none());
+    assert!(public.nodes[1].semantics.test_id.is_none());
     assert_eq!(tree.snapshot(SnapshotMode::Inspector).nodes.len(), 3);
 
     let mut out = DrawList::new();
@@ -68,7 +74,7 @@ fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
     extract_draw_list(&tree, root, &mut text, 1.0, &mut out);
     tree.set_semantics(
         root,
-        Some(Semantics {
+        Some(SemanticsNode {
             label: Some("paint changed".into()),
             ..Default::default()
         }),
@@ -89,6 +95,43 @@ fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
     assert_eq!(stale.semantics_fingerprint, current.semantics_fingerprint);
     assert_ne!(current.draw_list_fingerprint, stale.draw_list_fingerprint);
     assert!(trace.causes.contains(&InvalidationCause::Semantics));
+}
+
+#[test]
+fn resolved_semantics_keep_geometry_and_input_updates_until_a11y_acknowledges() {
+    let mut tree = UiTree::new();
+    let button = tree.spawn(
+        NodeKind::Text("Submit".into()),
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.clear_a11y_dirty();
+    tree.set_click_action(button, fret_core::ActionId(42));
+    tree.set_bounds(button, Rect::new(1.0, 2.0, 40.0, 16.0));
+    tree.clear_dirty();
+    assert_eq!(tree.a11y_dirty().len(), 1);
+    let semantics = tree.semantic_node(button).unwrap();
+    assert_eq!(semantics.role, SemanticsRole::Button);
+    assert!(
+        semantics
+            .actions
+            .contains(SemanticsActions::ACTIVATE | SemanticsActions::FOCUS)
+    );
+    assert_eq!(
+        tree.node_for_semantics_id(button.semantics_id()),
+        Some(button)
+    );
+    assert!(tree.activate_semantic(button));
+    assert!(matches!(
+        tree.drain_actions().next(),
+        Some(fret_core::UiAction::Trigger {
+            action: fret_core::ActionId(42),
+            source_kind: fret_core::ChangeSource::Programmatic,
+            ..
+        })
+    ));
 }
 
 #[test]

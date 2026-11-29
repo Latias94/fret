@@ -1,0 +1,349 @@
+use std::{f32::consts::TAU, mem::size_of, sync::Arc};
+
+use fret_core::input::{CursorIcon, PointerCapture};
+use fret_core::{InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiTree};
+use fret_render::{AlphaMode, ColorTransfer, TextureId};
+use fret_wgpu::{ExternalTextureDesc, WgpuUiRenderer};
+
+use super::model::{GROUP_SIZE, SceneObject};
+
+pub(super) const TEXTURE: TextureId = TextureId(1);
+pub(super) const EXTENT: [u32; 2] = [768, 512];
+pub(super) const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const UNIFORM_SIZE: usize = (GROUP_SIZE + 1) * size_of::<[f32; 4]>();
+
+pub(super) struct Camera {
+    pub yaw: f32,
+    pitch: f32,
+    distance: f32,
+    drag: Option<PointerId>,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            yaw: 0.65,
+            pitch: 0.49,
+            distance: 10.0,
+            drag: None,
+        }
+    }
+}
+
+impl Camera {
+    pub fn input(
+        &mut self,
+        tree: &mut UiTree,
+        viewport: NodeId,
+        event: Option<&InputEvent>,
+        response: &mut InputResponse,
+    ) -> bool {
+        let hit = response
+            .viewport_hit
+            .is_some_and(|(node, _)| node == viewport);
+        if self.drag.is_some_and(|pointer| {
+            tree.pointer_capture(pointer)
+                .is_none_or(|capture| capture.target != viewport)
+        }) {
+            self.drag = None;
+        }
+        let changed = match event {
+            Some(InputEvent::PointerDown {
+                id,
+                button: PointerButton::Primary,
+                ..
+            }) if hit && self.drag.is_none() => {
+                if tree.capture_pointer(PointerCapture {
+                    id: *id,
+                    target: viewport,
+                    button: PointerButton::Primary,
+                    pointer_lock: false,
+                    cancel_on_escape: true,
+                }) {
+                    self.drag = Some(*id);
+                }
+                false
+            }
+            Some(InputEvent::PointerMove {
+                id,
+                delta: [dx, dy],
+                ..
+            }) if self.drag == Some(*id) && dx.is_finite() && dy.is_finite() => {
+                self.orbit(*dx, *dy);
+                *dx != 0.0 || *dy != 0.0
+            }
+            Some(InputEvent::Wheel { delta: [_, dy], .. }) if hit && dy.is_finite() => {
+                let distance = (self.distance * (*dy * 0.0018).exp()).clamp(4.5, 18.0);
+                let changed = distance != self.distance;
+                self.distance = distance;
+                changed
+            }
+            _ => false,
+        };
+        if self.drag.is_some() || hit {
+            response.consumed = true;
+            response.cursor = if self.drag.is_some() {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::Grab
+            };
+        }
+        changed
+    }
+
+    pub fn orbit(&mut self, dx: f32, dy: f32) {
+        self.yaw = (self.yaw - dx * 0.008).rem_euclid(TAU);
+        self.pitch = (self.pitch + dy * 0.006).clamp(0.12, 1.35);
+    }
+}
+
+pub(super) struct SceneGpu {
+    pipeline: wgpu::RenderPipeline,
+    uniform: wgpu::Buffer,
+    binding: wgpu::BindGroup,
+    color: wgpu::TextureView,
+    depth: wgpu::TextureView,
+}
+
+impl SceneGpu {
+    pub fn new(device: &wgpu::Device, renderer: &mut WgpuUiRenderer) -> Self {
+        let color = texture(
+            device,
+            "Editor scene color",
+            EXTENT,
+            COLOR_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let view = color.create_view(&Default::default());
+        renderer.register_external_texture(
+            TEXTURE,
+            ExternalTextureDesc {
+                view: view.clone(),
+                transfer: ColorTransfer::Linear,
+                alpha: AlphaMode::Straight,
+                filter: wgpu::FilterMode::Linear,
+                owner: Some(Arc::new(color)),
+            },
+        );
+        let depth = texture(
+            device,
+            "Editor scene depth",
+            EXTENT,
+            DEPTH_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        )
+        .create_view(&Default::default());
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Editor scene"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Editor scene"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(COLOR_FORMAT.into())],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Editor scene uniforms"),
+            size: UNIFORM_SIZE as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Editor scene uniforms"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            }],
+        });
+        Self {
+            pipeline,
+            uniform,
+            binding,
+            color: view,
+            depth,
+        }
+    }
+
+    pub fn draw(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &Camera,
+        objects: &[SceneObject],
+        selected: usize,
+    ) {
+        let aspect = EXTENT[0] as f32 / EXTENT[1] as f32;
+        let camera = [camera.yaw, camera.pitch, camera.distance, aspect];
+        let first = selected / GROUP_SIZE * GROUP_SIZE;
+        let objects = objects[first..first + GROUP_SIZE].iter().map(|object| {
+            [
+                object.size as f32,
+                object.elevation as f32,
+                f32::from(u8::from(object.visible)),
+                f32::from(u8::from(object.id == selected)),
+            ]
+        });
+        let mut data = [0; UNIFORM_SIZE];
+        let uniforms = std::iter::once(camera).chain(objects).flatten();
+        for (bytes, value) in data
+            .as_chunks_mut::<{ size_of::<f32>() }>()
+            .0
+            .iter_mut()
+            .zip(uniforms)
+        {
+            bytes.copy_from_slice(&value.to_le_bytes());
+        }
+        queue.write_buffer(&self.uniform, 0, &data);
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Editor scene pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.009,
+                        g: 0.015,
+                        b: 0.022,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.binding, &[]);
+        pass.draw(0..6, 0..1);
+        pass.draw(0..36, 1..GROUP_SIZE as u32 + 1);
+    }
+}
+
+pub(super) fn texture(
+    device: &wgpu::Device,
+    label: &str,
+    [width, height]: [u32; 2],
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+const SHADER: &str = r"
+struct Scene {
+    camera: vec4<f32>,
+    objects: array<vec4<f32>, 10>,
+}
+@group(0) @binding(0) var<uniform> scene: Scene;
+
+const POINTS = array(
+    vec3f(-1,-1,-1), vec3f(1,-1,-1), vec3f(1,1,-1), vec3f(-1,1,-1),
+    vec3f(-1,-1,1), vec3f(1,-1,1), vec3f(1,1,1), vec3f(-1,1,1));
+const TRIANGLES = array(
+    0u,2u,1u,0u,3u,2u, 4u,5u,6u,4u,6u,7u, 0u,4u,7u,0u,7u,3u,
+    1u,2u,6u,1u,6u,5u, 3u,7u,6u,3u,6u,2u, 0u,1u,5u,0u,5u,4u);
+const NORMALS = array(
+    vec3f(0,0,-1), vec3f(0,0,1), vec3f(-1,0,0), vec3f(1,0,0), vec3f(0,1,0), vec3f(0,-1,0));
+const PALETTE = array(vec3f(0.18,0.39,0.56), vec3f(0.18,0.42,0.36), vec3f(0.49,0.30,0.12));
+const FLOOR = array(vec2f(-18,-18), vec2f(18,-18), vec2f(18,18), vec2f(-18,-18), vec2f(18,18), vec2f(-18,18));
+
+struct Vertex {
+    @builtin(position) position: vec4f,
+    @location(0) world: vec3f,
+    @location(1) color: vec3f,
+    @location(2) @interpolate(flat) floor: u32,
+}
+
+fn project(world: vec3f) -> vec4f {
+    let camera = scene.camera;
+    let orbit = vec3f(sin(camera.x) * cos(camera.y), sin(camera.y), cos(camera.x) * cos(camera.y));
+    let forward = -orbit;
+    let right = normalize(cross(forward, vec3f(0,1,0)));
+    let up = cross(right, forward);
+    let relative = world - vec3f(0,0.4,0) - orbit * camera.z;
+    let depth = dot(relative, forward);
+    let focal = 2.25;
+    let near = 0.1;
+    let far = 60.0;
+    return vec4f(dot(relative, right) * focal / camera.w, dot(relative, up) * focal,
+        (depth - near) * far / (far - near), depth);
+}
+
+@vertex fn vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Vertex {
+    if instance == 0u {
+        let world = vec3f(FLOOR[vertex].x, -0.03, FLOOR[vertex].y);
+        return Vertex(project(world), world, vec3f(0.0), 1u);
+    }
+    let i = instance - 1u;
+    let object = scene.objects[i];
+    if object.z == 0.0 {
+        return Vertex(vec4f(3,3,1,1), vec3f(0.0), vec3f(0.0), 0u);
+    }
+    let point = (POINTS[TRIANGLES[vertex]] + vec3f(0,1,0)) * object.x * 0.5;
+    let ring = f32(i) * 0.6981317;
+    let radius = select(2.4 + 0.35 * f32(i % 2u), 0.0, i == 0u);
+    let world = point + vec3f(sin(ring) * radius, object.y, cos(ring) * radius);
+    let base = select(PALETTE[i % 3u], vec3f(0.20,0.75,0.52), object.w > 0.0);
+    let light = 0.40 + 0.60 * max(0.0, dot(NORMALS[vertex / 6u], normalize(vec3f(0.25,0.9,0.45))));
+    return Vertex(project(world), world, base * light * (0.84 + 0.14 * point.y), 0u);
+}
+
+@fragment fn fs(vertex: Vertex) -> @location(0) vec4f {
+    let p = vertex.world.xz;
+    let width = max(fwidth(p), vec2f(0.001));
+    if vertex.floor == 0u {
+        return vec4f(vertex.color, 1.0);
+    }
+    let offset = abs(fract(p + 0.5) - 0.5) / width;
+    let grid = 1.0 - min(min(offset.x, offset.y), 1.0);
+    let fade = 1.0 - smoothstep(3.5, 15.0, length(p));
+    let base = vec3f(0.009,0.015,0.022);
+    return vec4f(base + fade * (vec3f(0.014,0.021,0.027) + grid * vec3f(0.034,0.049,0.060)), 1.0);
+}
+";

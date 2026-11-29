@@ -1,18 +1,151 @@
-// Sample zero-copy engine editor layout (e.g. nara) combining a 3D viewport and reflection inspector.
+tokens {
+    surface.base "#101519"
+    surface.raised "#242d34"
+    surface.elevated "#192126"
+    surface.input "#10171c"
+    text.primary "#e9eff2"
+    text.secondary "#a8b9c3"
+    text.muted "#8096a2"
+    border.default "#37454e"
+    accent.primary "#80e6cb"
+    accent.subtle "#25483f"
+    status.warning "#e7b978"
+    radius.sm 4
+    font.ui "sans-serif"
+    font.size-md 14
+}
 
+style "text" {
+    color $text.primary
+    font-size $font.size-md
+    wrap #false
+}
+style ".screen" {
+    width "100vw"
+    height "100vh"
+    flex-direction "column"
+    bg $surface.base
+    padding 10
+    gap 8
+    overflow "clip"
+}
+style ".toolbar" {
+    height 40
+    flex-shrink 0
+    align-items "center"
+    gap 8
+    padding-start 6
+    padding-end 4
+}
+style ".title" {
+    color $accent.primary
+    font-size 20
+    font-weight 700
+}
+style ".muted" {
+    color $text.muted
+    font-size 13
+}
+style ".spacer" {
+    flex-grow 1
+    width 0
+}
+style ".button" {
+    bg $surface.raised
+    color $text.primary
+    border-width 1
+    border-color $border.default
+    radius $radius.sm
+    padding 6
+    padding-start 11
+    padding-end 11
+    font-size 13
+    wrap #false
+}
+style ".button:hover" {
+    bg $accent.subtle
+}
+style ".button:focus-visible" {
+    border-color $accent.primary
+}
+style ".workspace" {
+    height 0
+    flex-grow 1
+    gap 8
+}
 style ".panel" {
-    padding 8
+    flex-direction "column"
+    bg $surface.elevated
+    border-width 1
+    border-color $border.default
+    radius 6
+    padding 9
     gap 6
+    overflow "clip"
+}
+style ".panel-title" {
+    color $text.secondary
+    font-size 13
+    font-weight 700
+    height 23
+    flex-shrink 0
+}
+style ".fill" {
+    height 0
+    flex-grow 1
+}
+style ".list" {
+    bg $surface.input
+    overflow "clip"
+}
+style ".scene-view" {
+    bg "#0c1116"
+    radius 4
+}
+style ".inspector" {
+    flex-direction "column"
 }
 
 template "EditorWorkspace" {
-    box class="editor-root" {
-        box class="panel" id="scene_panel" {
-            viewport texture="nara_scene_color" interactive=#true
+    box class="screen" id="workspace" {
+        box class="toolbar" {
+            text class="title" value="Fret Editor"
+            box class="spacer"
+            button id="undo" class="button" label="{editor.undo_label}" on-click="editor.undo"
+            button class="button" label="Console" on-click="editor.show_console"
         }
-        box class="panel" id="inspector_panel" width=320 {
-            reflect_inspector source="{editor.selected_component}"
-            button label="Play" on-click="editor_toggle_play"
+        box class="workspace" {
+            box class="panel" width=244 {
+                text class="panel-title" value="Scene Hierarchy"
+                text class="muted" value="10,000 scene nodes"
+                box id="hierarchy_list" class="fill list"
+            }
+            box class="panel" width=0 flex-grow=1 {
+                text class="panel-title" value="Scene Viewport"
+                viewport id="viewport" class="fill scene-view" texture="{editor.scene_texture}" interactive=#true
+                text class="muted" value="Drag to orbit · Scroll to zoom"
+            }
+            box class="panel" width=284 {
+                text class="panel-title" value="Inspector"
+                scroll_view id="inspector_fields" class="fill inspector"
+                text class="muted" value="Drag a value to edit · Ctrl / Cmd+Z to undo"
+            }
         }
+    }
+}
+
+template "EditorConsole" {
+    box class="screen" id="console" {
+        box class="toolbar" {
+            text class="title" value="Log Console"
+            text class="muted" value="{editor.log_count}"
+            box class="spacer"
+            button id="row_mode" class="button" label="{editor.row_mode}" on-click="editor.row_mode"
+            button id="latest" class="button" label="Latest" on-click="editor.latest"
+            button id="append" class="button" label="Append" on-click="editor.append"
+            button id="console_window" class="button" label="{editor.window_action}" on-click="editor.window"
+            button class="button" label="Scene" on-click="editor.show_scene"
+        }
+        box id="console_list" class="fill list"
     }
 }

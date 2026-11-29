@@ -17,6 +17,7 @@ fret-core = { workspace = true }
 fret-data = { workspace = true }
 fret-render = { workspace = true }
 fret-wgpu = { workspace = true }
+fret-widgets = { path = "../fret-widgets" }
 serde = { workspace = true }
 serde_json = "1"
 thiserror = { workspace = true }
@@ -24,14 +25,17 @@ winit = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # kqueue delivers edits without the macOS FSEvents coalescing delay.
-notify = { version = "8.2", default-features = false, features = ["macos_kqueue"] }
+notify = { version = "9", default-features = false, features = ["macos_kqueue"] }
+accesskit_winit = "0.34.2"
+arboard = { version = "3.7", default-features = false }
+pollster = "0.4"
+uuid = { version = "1", features = ["v4"] }
+wgpu = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 png = "0.18"
-pollster = "0.4"
 tempfile = "3"
 ttf-noto-sans = "0.1"
-wgpu = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dev-dependencies]
 gilrs = "0.11"

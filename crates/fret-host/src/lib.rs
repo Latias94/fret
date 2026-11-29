@@ -1,13 +1,12 @@
-//! Optional standalone multi-window desktop host for Fret.
-//!
-//! Embedded `wgpu` engines do **not** need to depend on `fret-host`. Standalone tools and
-//! editors use this crate to bridge `winit`, incremental `accesskit`, `.fret` file watching,
-//! and multi-viewport `dockspace` hosting.
+//! Optional native windowing, accessibility, docking, and file-watched asset reload for Fret.
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod a11y;
 pub mod dock;
 pub mod hot_reload;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod session;
 
-pub use dock::DockHostPort;
-pub use session::{HostApp, HostConfig, HostError, HostSession, HostWindowBinding, HostWindowId};
+pub use dock::{HostWindowId, SurfaceId};
+#[cfg(not(target_arch = "wasm32"))]
+pub use session::{HostApp, HostConfig, HostError, HostSession};

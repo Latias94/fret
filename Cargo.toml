@@ -30,9 +30,9 @@ slotmap = "1"
 smallvec = "1"
 smol_str = "0.3"
 swash = "0.2"
-taffy = { version = "0.15.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid"] }
+taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid"] }
 thiserror = "2"
-wgpu = "30"
+wgpu = "30.0.2"
 winit = "0.30"
 
 fret-render = { path = "crates/fret-render" }

@@ -19,7 +19,8 @@ use crate::layout::{
     AlignItems, AlignSelf, Direction, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack,
     JustifyContent, LayoutDirection, LayoutState, Length, Overflow, Position,
 };
-use crate::observe::{InvalidationCause, Observation, Semantics};
+use crate::observe::{InvalidationCause, Observation};
+use crate::semantics::SemanticsNode;
 use crate::{
     paint::PaintScratch,
     text::{RichText, TextContent, TextEditState, TextStyle},
@@ -339,7 +340,7 @@ macro_rules! tree_columns {
     (
         maps { $($map_vis:vis $map:ident: $value:ty
             $(=> $get:ident -> $out:ty $([$($method:ident),+])?)?,)* }
-        sets { $($set:ident,)* }
+        sets { $($set_vis:vis $set:ident,)* }
         fields { $($field:tt)* }
         reads { $($vis:vis $read:ident($($arg:ident: $ty:ty)?) -> $ret:ty: |$tree:ident| $expr:expr;)* }
         writes { $($(#[$doc:meta])* $write_vis:vis $write:ident($($param:ident: $input:ty),*) -> $outcome:ty:
@@ -348,7 +349,7 @@ macro_rules! tree_columns {
         #[derive(Debug, Default)]
         pub struct UiTree {
             $($map_vis $map: NodeMap<$value>,)*
-            $($set: FxHashSet<NodeId>,)*
+            $($set_vis $set: FxHashSet<NodeId>,)*
             $($field)*
         }
         impl UiTree {
@@ -370,14 +371,13 @@ tree_columns! {
         pub(crate) bounds: Rect => bounds -> Option<Rect> [copied],
         pub(crate) text_styles: TextStyle => text_style -> Option<&TextStyle>,
         pub(crate) material_parameters: MaterialParameters,
-        pub(crate) semantics: Semantics,
         pseudo: PseudoState => pseudo_state -> PseudoState [copied, unwrap_or_default],
         transforms: Transform2d => transform -> Option<Transform2d> [copied],
         world_inv_affine: Option<Affine2>,
         scroll_offsets: [f32; 2] => scroll_offset -> [f32; 2] [copied, unwrap_or_default],
         viewport_contents: [f32; 2],
     }
-    sets { pseudo_dirty, a11y_dirty, }
+    sets { pseudo_dirty, pub(crate) a11y_dirty, }
     fields {
         links: SlotMap<NodeId, NodeLinks>,
         dirty: NodeMap<(Dirty, usize)>,
@@ -389,6 +389,7 @@ tree_columns! {
         pub(crate) focus: FocusState,
         pub(crate) layers: LayerStack,
         pub(crate) input: InputState,
+        pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
         pub(crate) motion: MotionState,
         pub(crate) observation: Option<Mutex<Observation>>,
@@ -455,7 +456,12 @@ impl UiTree {
         id
     }
     pub fn set_key(&mut self, id: NodeId, key: impl Into<SmolStr>) -> Result<(), TreeError> {
-        self.links.get_mut(id).ok_or(TreeError::MissingNode)?.key = Some(key.into());
+        if update(
+            &mut self.links.get_mut(id).ok_or(TreeError::MissingNode)?.key,
+            Some(key.into()),
+        ) {
+            self.a11y_dirty.insert(id);
+        }
         Ok(())
     }
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), TreeError> {
@@ -493,6 +499,7 @@ impl UiTree {
             self.remove_focus_node(curr);
             self.finished_editing.remove(&curr);
             self.text_edits.remove(curr);
+            self.semantics.remove(curr);
             self.motion.remove(curr);
             self.layout.remove(curr);
             self.clear_columns(curr);
@@ -700,9 +707,11 @@ impl UiTree {
             .bounds
             .get_mut(id)
             .is_some_and(|slot| update(slot, rect))
-            && self.transforms.contains_key(id)
         {
-            self.invalidate_affines();
+            self.a11y_dirty.insert(id);
+            if self.transforms.contains_key(id) {
+                self.invalidate_affines();
+            }
         }
     }
     pub fn set_pseudo_state(&mut self, id: NodeId, flag: PseudoState, enabled: bool) {
@@ -729,7 +738,9 @@ impl UiTree {
                 self.dirty_queue.push(id);
             }
             entry.insert(flags);
-            if flags.contains(DirtyFlags::A11Y) {
+            if flags.contains(DirtyFlags::A11Y)
+                || flags.contains(TEXT_LAYOUT) && self.kinds[id].text_content().is_some()
+            {
                 self.a11y_dirty.insert(id);
             }
             self.layout.invalidate(id, flags);
@@ -908,6 +919,7 @@ impl UiTree {
     fn spatial_changed(&mut self, id: NodeId, changed: bool) -> bool {
         if changed {
             self.invalidate_affines();
+            self.a11y_dirty.insert(id);
             self.invalidate(id, PAINT_HIT, InvalidationCause::Transform);
         }
         changed

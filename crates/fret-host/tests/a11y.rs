@@ -1,0 +1,615 @@
+use std::sync::Arc;
+
+use accesskit::{
+    Action, ActionData, ActionRequest, Affine, Node, NodeId as AccessId, Role, TextPosition,
+    TextSelection, TreeId, TreeUpdate, Uuid,
+};
+use fret_core::{
+    ActionId, ChangeSource, CommitPolicy, EditPhase, InputEvent, NodeId, NodeKind, NodeStyle,
+    PathId, UiAction, UiTree, UiValue, WriteBinding,
+    behaviors::{Layer, LayerKind},
+    layout::Display,
+    paint::extract_draw_list,
+    semantics::{SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsNumeric, SemanticsRole},
+    text::{Blob, GenericFamily, TextLayoutCache},
+};
+use fret_host::a11y::{Accessibility, ActionResult};
+use fret_render::{DrawList, Rect};
+use fret_widgets::primitives::Widgets;
+
+fn access_id(id: NodeId) -> AccessId {
+    AccessId(id.semantics_id())
+}
+
+fn node(update: &TreeUpdate, id: AccessId) -> &Node {
+    &update.nodes.iter().find(|(key, _)| *key == id).unwrap().1
+}
+
+fn contains(update: &TreeUpdate, id: NodeId) -> bool {
+    update.nodes.iter().any(|(key, _)| *key == access_id(id))
+}
+
+fn spawn_box(tree: &mut UiTree) -> NodeId {
+    tree.spawn(NodeKind::Box, NodeStyle::default())
+}
+
+fn spawn_input(tree: &mut UiTree, parent: NodeId, value: &str) -> NodeId {
+    let input = tree.spawn(
+        NodeKind::Text(value.into()),
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.append_child(parent, input).unwrap();
+    tree.set_text_input(input, true);
+    input
+}
+
+fn update(
+    bridge: &mut Accessibility,
+    tree: &mut UiTree,
+    root: NodeId,
+    text: &TextLayoutCache,
+) -> TreeUpdate {
+    let updates = bridge.update(tree, root, text, 1.0, TreeId::ROOT);
+    let [update]: [TreeUpdate; 1] = updates.try_into().unwrap();
+    update
+}
+
+fn request(id: NodeId, action: Action, data: Option<ActionData>) -> ActionRequest {
+    ActionRequest {
+        action,
+        target_tree: TreeId::ROOT,
+        target_node: access_id(id),
+        data,
+    }
+}
+
+#[test]
+fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremental() {
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let sibling = spawn_box(&mut tree);
+    let button = spawn_box(&mut tree);
+    tree.append_child(root, sibling).unwrap();
+    tree.append_child(root, button).unwrap();
+    tree.set_click_action(button, ActionId(1));
+    let mut bridge = Accessibility::default();
+    let text = TextLayoutCache::new();
+    tree.clear_dirty();
+    assert!(
+        bridge
+            .update(&mut tree, root, &text, 1.0, TreeId::ROOT)
+            .is_empty()
+    );
+    assert!(tree.a11y_dirty().contains(&button));
+
+    bridge.set_active(true);
+    let first = update(&mut bridge, &mut tree, root, &text);
+    let window = first.tree.as_ref().unwrap().root;
+    assert_eq!(first.focus, window);
+    assert_eq!(node(&first, window).role(), Role::Window);
+    assert_eq!(node(&first, window).children(), &[access_id(root)]);
+    assert_eq!(node(&first, access_id(button)).role(), Role::Button);
+    assert!(node(&first, access_id(button)).supports_action(Action::Click));
+    assert!(tree.a11y_dirty().is_empty());
+
+    tree.set_bounds(button, Rect::new(12.0, 8.0, 40.0, 16.0));
+    tree.clear_dirty();
+    let delta = update(&mut bridge, &mut tree, root, &text);
+    assert!(delta.tree.is_none());
+    assert_eq!(delta.nodes.len(), 1);
+    assert_eq!(
+        node(&delta, access_id(button)).bounds(),
+        Some(accesskit::Rect::new(12.0, 8.0, 52.0, 24.0))
+    );
+    assert!(
+        bridge
+            .update(&mut tree, root, &text, 1.0, TreeId::ROOT)
+            .is_empty()
+    );
+
+    bridge.set_active(false);
+    tree.set_bounds(sibling, Rect::new(0.0, 4.0, 6.0, 8.0));
+    assert!(
+        bridge
+            .update(&mut tree, root, &text, 1.0, TreeId::ROOT)
+            .is_empty()
+    );
+    assert!(tree.a11y_dirty().contains(&sibling));
+    bridge.set_active(true);
+    assert!(update(&mut bridge, &mut tree, root, &text).tree.is_some());
+}
+
+#[test]
+fn moving_and_hiding_subtrees_updates_parents_and_external_label_references() {
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let left = spawn_box(&mut tree);
+    let right = spawn_box(&mut tree);
+    let branch = spawn_box(&mut tree);
+    let label = tree.spawn(NodeKind::Text("Name".into()), NodeStyle::default());
+    tree.append_child(root, left).unwrap();
+    tree.append_child(root, right).unwrap();
+    tree.append_child(branch, label).unwrap();
+    tree.set_semantics(
+        left,
+        Some(SemanticsNode {
+            labelled_by: Some(label),
+            ..Default::default()
+        }),
+    );
+    let text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let first = update(&mut bridge, &mut tree, root, &text);
+    assert!(!contains(&first, branch));
+    assert!(node(&first, access_id(left)).labelled_by().is_empty());
+
+    tree.append_child(left, branch).unwrap();
+    let mounted = update(&mut bridge, &mut tree, root, &text);
+    assert_eq!(
+        node(&mounted, access_id(left)).children(),
+        &[access_id(branch)]
+    );
+    assert_eq!(
+        node(&mounted, access_id(left)).labelled_by(),
+        &[access_id(label)]
+    );
+    assert_eq!(node(&mounted, access_id(label)).value(), Some("Name"));
+
+    tree.append_child(right, branch).unwrap();
+    let moved = update(&mut bridge, &mut tree, root, &text);
+    assert!(node(&moved, access_id(left)).children().is_empty());
+    assert_eq!(
+        node(&moved, access_id(right)).children(),
+        &[access_id(branch)]
+    );
+    assert!(!contains(&moved, root));
+
+    tree.set_semantics(
+        branch,
+        Some(SemanticsNode {
+            flags: SemanticsFlags::DEBUG_OVERLAY,
+            ..Default::default()
+        }),
+    );
+    tree.set_text(label, "Debug only").unwrap();
+    let hidden = update(&mut bridge, &mut tree, root, &text);
+    assert!(node(&hidden, access_id(left)).labelled_by().is_empty());
+    assert!(node(&hidden, access_id(right)).children().is_empty());
+    assert!(!contains(&hidden, branch) && !contains(&hidden, label));
+    assert!(hidden.nodes.iter().all(|(id, _)| id.0 >> 63 == 0));
+
+    tree.set_semantics(branch, None);
+    let shown = update(&mut bridge, &mut tree, root, &text);
+    assert_eq!(
+        node(&shown, access_id(right)).children(),
+        &[access_id(branch)]
+    );
+    assert_eq!(
+        node(&shown, access_id(left)).labelled_by(),
+        &[access_id(label)]
+    );
+    assert_eq!(node(&shown, access_id(label)).value(), Some("Debug only"));
+
+    tree.set_style(
+        branch,
+        NodeStyle {
+            display: Display::None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hidden = update(&mut bridge, &mut tree, root, &text);
+    assert!(node(&hidden, access_id(right)).children().is_empty());
+    assert!(!contains(&hidden, branch));
+    tree.set_style(branch, NodeStyle::default()).unwrap();
+    update(&mut bridge, &mut tree, root, &text);
+
+    assert!(tree.remove_subtree(branch));
+    let removed = update(&mut bridge, &mut tree, root, &text);
+    assert!(node(&removed, access_id(left)).labelled_by().is_empty());
+    assert!(node(&removed, access_id(right)).children().is_empty());
+    assert!(!contains(&removed, branch) && !contains(&removed, label));
+    assert!(tree.remove_subtree(root));
+    let removed_root = update(&mut bridge, &mut tree, root, &text);
+    assert_eq!(removed_root.nodes.len(), 1);
+    assert!(node(&removed_root, window_id(&first)).children().is_empty());
+}
+
+fn window_id(update: &TreeUpdate) -> AccessId {
+    update.tree.as_ref().unwrap().root
+}
+
+#[test]
+fn detached_modal_enters_and_leaves_the_native_root() {
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let dialog = spawn_box(&mut tree);
+    let input = spawn_input(&mut tree, dialog, "modal");
+    let text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let first = update(&mut bridge, &mut tree, root, &text);
+    assert!(!contains(&first, dialog));
+    tree.open_layer(Layer {
+        root: dialog,
+        kind: LayerKind::Modal,
+        light_dismiss: false,
+        block_shortcuts: true,
+        hide_on_close: false,
+    })
+    .unwrap();
+    let opened = update(&mut bridge, &mut tree, root, &text);
+    let window = window_id(&first);
+    assert_eq!(
+        node(&opened, window).children(),
+        &[access_id(root), access_id(dialog)]
+    );
+    assert!(node(&opened, access_id(dialog)).is_modal());
+    assert_eq!(opened.focus, access_id(input));
+    assert!(tree.close_layer(dialog));
+    let closed = update(&mut bridge, &mut tree, root, &text);
+    assert_eq!(node(&closed, window).children(), &[access_id(root)]);
+    assert_eq!(closed.focus, window);
+    assert!(!contains(&closed, dialog) && !contains(&closed, input));
+}
+
+#[test]
+fn splits_visual_lines_into_grapheme_runs_and_round_trips_selection() {
+    let value = format!("{} e\u{301} {} 👩‍🚀\r\n猫", "a".repeat(251), "x".repeat(10));
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let input = spawn_input(&mut tree, root, &value);
+    let mut text = TextLayoutCache::new();
+    let fonts = text.font_collection_mut();
+    let families = fonts.register_fonts(Blob::new(Arc::new(ttf_noto_sans::REGULAR)), None);
+    fonts.set_generic_families(
+        GenericFamily::SansSerif,
+        families.into_iter().map(|(id, _)| id),
+    );
+    tree.set_bounds(input, Rect::new(10.0, 15.0, 16_000.0, 300.0));
+    tree.set_focus(Some(input));
+    let end = value[..value.find('\r').unwrap()].encode_utf16().count();
+    assert!(tree.set_selected_range_utf16(input, 252..end));
+    extract_draw_list(&tree, root, &mut text, 1.0, &mut DrawList::new());
+
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let initial = update(&mut bridge, &mut tree, root, &text);
+    let input_node = node(&initial, access_id(input));
+    let &[first, second, last] = input_node.children() else {
+        panic!("expected three text runs")
+    };
+    let runs = [first, second, last].map(|id| node(&initial, id));
+    assert!([first, second, last].iter().all(|id| id.0 >> 63 == 1));
+    assert!(runs.iter().all(|node| node.role() == Role::TextRun));
+    assert!(
+        runs.iter()
+            .all(|node| node.character_lengths().len() <= 256)
+    );
+    assert_eq!(
+        runs.iter()
+            .map(|node| node.value().unwrap())
+            .collect::<String>(),
+        value
+    );
+    assert_eq!(runs[0].character_lengths().len(), 256);
+    assert_eq!(runs[0].character_lengths()[252], 3);
+    assert_eq!(runs[0].word_starts(), &[0, 252, 254]);
+    assert!(!runs[1].word_starts().contains(&0));
+    assert_eq!(runs[1].character_lengths().last(), Some(&2));
+    assert_eq!(runs[0].next_on_line(), Some(second));
+    assert_eq!(runs[1].previous_on_line(), Some(first));
+    assert_eq!(runs[1].next_on_line(), None);
+    assert!(runs[2].bounds().unwrap().y0 > runs[0].bounds().unwrap().y0);
+    let selection = *input_node.text_selection().unwrap();
+    assert_eq!(
+        selection.anchor,
+        TextPosition {
+            node: first,
+            character_index: 252
+        }
+    );
+    assert_eq!(
+        selection.focus,
+        TextPosition {
+            node: second,
+            character_index: 10
+        }
+    );
+
+    let position = TextPosition {
+        node: last,
+        character_index: 1,
+    };
+    let action = request(
+        input,
+        Action::SetTextSelection,
+        Some(ActionData::SetTextSelection(TextSelection {
+            anchor: selection.anchor,
+            focus: position,
+        })),
+    );
+    assert_eq!(bridge.action(&mut tree, action), ActionResult::Handled);
+    assert_eq!(
+        tree.selected_range_utf16(input),
+        Some(252..value.encode_utf16().count())
+    );
+    let delta = update(&mut bridge, &mut tree, root, &text);
+    assert_eq!(delta.nodes.len(), 1);
+    assert_eq!(
+        node(&delta, access_id(input))
+            .text_selection()
+            .unwrap()
+            .focus,
+        position
+    );
+}
+
+#[test]
+fn inherited_secret_retracts_text_runs_and_author_metadata() {
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let input = spawn_input(&mut tree, root, "private value");
+    tree.set_semantics(
+        input,
+        Some(SemanticsNode {
+            label: Some("private label".into()),
+            description: Some("private description".into()),
+            test_id: Some("private id".into()),
+            ..Default::default()
+        }),
+    );
+    let text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let first = update(&mut bridge, &mut tree, root, &text);
+    assert!(!node(&first, access_id(input)).children().is_empty());
+
+    tree.set_semantics(
+        root,
+        Some(SemanticsNode {
+            flags: SemanticsFlags::SECRET,
+            ..Default::default()
+        }),
+    );
+    let redacted = update(&mut bridge, &mut tree, root, &text);
+    let input_node = node(&redacted, access_id(input));
+    assert_eq!(input_node.role(), Role::PasswordInput);
+    assert!(input_node.children().is_empty() && input_node.text_selection().is_none());
+    assert_eq!(
+        (
+            input_node.label(),
+            input_node.value(),
+            input_node.description(),
+            input_node.author_id()
+        ),
+        (None, None, None, None)
+    );
+    assert!(!input_node.supports_action(Action::SetValue));
+    let action = request(
+        input,
+        Action::SetValue,
+        Some(ActionData::Value("replacement".into())),
+    );
+    assert_eq!(bridge.action(&mut tree, action), ActionResult::Ignored);
+}
+
+#[test]
+fn dispatches_programmatic_actions_and_protects_ime_preedit() {
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let button = spawn_box(&mut tree);
+    tree.append_child(root, button).unwrap();
+    tree.set_click_action(button, ActionId(9));
+    let input = spawn_input(&mut tree, root, "before");
+    let binding = WriteBinding {
+        path: PathId(5),
+        commit: CommitPolicy::Blur,
+    };
+    tree.set_write_bindings(input, &[("value".into(), binding)]);
+    let text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let first = update(&mut bridge, &mut tree, root, &text);
+    let ActionResult::Widget {
+        id,
+        action,
+        numeric,
+    } = bridge.action(&mut tree, request(button, Action::Click, None))
+    else {
+        panic!("expected widget activation");
+    };
+    assert!(tree.pending_actions().is_empty());
+    assert!(Widgets::default().run_semantic_action(&mut tree, root, id, action, numeric));
+    assert_eq!(
+        tree.drain_actions().collect::<Vec<_>>(),
+        [UiAction::Trigger {
+            source: button,
+            action: ActionId(9),
+            source_kind: ChangeSource::Programmatic,
+        }]
+    );
+    assert_eq!(
+        bridge.action(&mut tree, request(input, Action::Focus, None)),
+        ActionResult::Handled
+    );
+    assert_eq!(tree.focused(), Some(input));
+
+    let preedit = |text: &str| InputEvent::ImePreedit {
+        text: text.into(),
+        selection_utf16: None,
+    };
+    tree.dispatch_input(root, preedit("編集中"));
+    let mark = tree.marked_range_utf16(input).unwrap();
+    let set_value = || {
+        request(
+            input,
+            Action::SetValue,
+            Some(ActionData::Value("after 🦀".into())),
+        )
+    };
+    let selection = *node(&first, access_id(input)).text_selection().unwrap();
+    for action in [
+        set_value(),
+        request(
+            input,
+            Action::ReplaceSelectedText,
+            Some(ActionData::Value("no".into())),
+        ),
+        request(
+            input,
+            Action::SetTextSelection,
+            Some(ActionData::SetTextSelection(selection)),
+        ),
+    ] {
+        assert_eq!(bridge.action(&mut tree, action), ActionResult::Ignored);
+    }
+    assert_eq!(tree.marked_range_utf16(input), Some(mark));
+    assert!(tree.pending_actions().is_empty());
+
+    tree.dispatch_input(root, preedit(""));
+    assert_eq!(bridge.action(&mut tree, set_value()), ActionResult::Handled);
+    assert_eq!(
+        tree.drain_actions().collect::<Vec<_>>(),
+        [UiAction::SetPath {
+            source: input,
+            path: binding.path,
+            value: UiValue::Str("after 🦀".into()),
+            phase: EditPhase::Commit,
+            source_kind: ChangeSource::Programmatic,
+        }]
+    );
+    assert_eq!(
+        bridge.action(
+            &mut tree,
+            request(
+                input,
+                Action::SetTextSelection,
+                Some(ActionData::SetTextSelection(selection))
+            )
+        ),
+        ActionResult::Ignored
+    );
+}
+
+#[test]
+fn numeric_actions_validate_capabilities_and_publish_programmatic_binding_changes() {
+    let mut tree = UiTree::new();
+    let number = spawn_box(&mut tree);
+    tree.set_semantics(
+        number,
+        Some(SemanticsNode {
+            role: SemanticsRole::SpinButton,
+            actions: SemanticsActions::SET_VALUE | SemanticsActions::INCREMENT,
+            numeric: Some(SemanticsNumeric {
+                value: 9.0,
+                min: 0.0,
+                max: 10.0,
+                step: 2.0,
+            }),
+            ..Default::default()
+        }),
+    );
+    tree.set_write_bindings(
+        number,
+        &[(
+            "value".into(),
+            WriteBinding {
+                path: PathId(7),
+                commit: CommitPolicy::Enter,
+            },
+        )],
+    );
+    let text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let first = update(&mut bridge, &mut tree, number, &text);
+    let projected = node(&first, access_id(number));
+    assert_eq!(projected.numeric_value(), Some(9.0));
+    assert!(!projected.supports_action(Action::Decrement));
+    assert_eq!(
+        bridge.action(&mut tree, request(number, Action::Decrement, None)),
+        ActionResult::Ignored
+    );
+    let invalid = request(
+        number,
+        Action::SetValue,
+        Some(ActionData::NumericValue(f64::NAN)),
+    );
+    assert_eq!(bridge.action(&mut tree, invalid), ActionResult::Ignored);
+    assert_eq!(
+        bridge.action(&mut tree, request(number, Action::Increment, None)),
+        ActionResult::Handled
+    );
+    assert_eq!(
+        tree.pending_actions(),
+        &[UiAction::SetPath {
+            source: number,
+            path: PathId(7),
+            value: UiValue::F64(10.0),
+            phase: EditPhase::Commit,
+            source_kind: ChangeSource::Programmatic,
+        }]
+    );
+}
+
+#[test]
+fn native_root_grafts_a_logical_surface_before_focusing_it() {
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let input = spawn_input(&mut tree, root, "floating");
+    tree.set_focus(Some(input));
+    let text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let tree_id = TreeId(Uuid::from_u128(1));
+    let [native, subtree, focus]: [TreeUpdate; 3] = bridge
+        .update(&mut tree, root, &text, 2.0, tree_id)
+        .try_into()
+        .unwrap();
+    let native_root = window_id(&native);
+    let window = node(&native, native_root);
+    let &[graft] = window.children() else {
+        panic!("expected a graft")
+    };
+    assert_eq!((native.tree_id, native.focus), (TreeId::ROOT, native_root));
+    assert_eq!(window.role(), Role::Window);
+    assert_eq!(window.transform(), Some(&Affine::scale(2.0)));
+    assert_eq!(node(&native, graft).tree_id(), Some(tree_id));
+    assert!(node(&native, graft).children().is_empty());
+    assert_eq!(
+        (subtree.tree_id, subtree.focus),
+        (tree_id, access_id(input))
+    );
+    assert_eq!(
+        node(&subtree, window_id(&subtree)).children(),
+        &[access_id(root)]
+    );
+    assert_eq!((focus.tree_id, focus.focus), (TreeId::ROOT, graft));
+    assert!(focus.tree.is_none() && focus.nodes.is_empty());
+
+    tree.set_bounds(input, Rect::new(4.0, 6.0, 80.0, 20.0));
+    let [delta]: [TreeUpdate; 1] = bridge
+        .update(&mut tree, root, &text, 2.0, tree_id)
+        .try_into()
+        .unwrap();
+    assert_eq!(delta.tree_id, tree_id);
+    assert!(delta.tree.is_none());
+    assert!(contains(&delta, input));
+
+    let replacement_id = TreeId(Uuid::from_u128(2));
+    let [new_native, new_subtree, _]: [TreeUpdate; 3] = bridge
+        .update(&mut tree, root, &text, 2.0, replacement_id)
+        .try_into()
+        .unwrap();
+    assert_eq!(new_native.focus, native_root);
+    assert_eq!(node(&new_native, graft).tree_id(), Some(replacement_id));
+    assert_eq!(new_subtree.tree_id, replacement_id);
+    let mut stale = request(input, Action::Focus, None);
+    stale.target_tree = tree_id;
+    assert_eq!(bridge.action(&mut tree, stale), ActionResult::Ignored);
+}

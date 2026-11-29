@@ -1,0 +1,562 @@
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use fret_core::input::{KeyCode, KeyStroke, Modifiers};
+use fret_core::paint::extract_draw_list;
+use fret_core::{
+    InputEvent, InputResponse, NodeId, PointerButton, PointerId, PseudoState, UiValue,
+};
+use fret_host::dock::SurfaceId;
+use fret_host::session::{HostApp, HostedSurface};
+use fret_render::{DrawList, Rect, UiSurface};
+use fret_wgpu::atlas::FontSource;
+use fret_wgpu::{FrameStats, PassTargetKey, UiPassState, WgpuUiRenderer, ortho_projection};
+
+use super::lists::LOG_COUNT;
+use super::scene::{COLOR_FORMAT, texture};
+use super::{CONSOLE, Editor, Result, SCENE, SIZE, find, model};
+
+const TARGET: PassTargetKey = PassTargetKey {
+    color_format: COLOR_FORMAT,
+    depth_format: None,
+    sample_count: 1,
+};
+const SURFACE: UiSurface = UiSurface::Offscreen {
+    width: SIZE[0] as f32,
+    height: SIZE[1] as f32,
+    scale_factor: 1.0,
+};
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: WgpuUiRenderer,
+    pass: UiPassState,
+    list: DrawList,
+    output: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+impl Gpu {
+    fn new(adapter: &wgpu::Adapter) -> Result<Self> {
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let renderer = WgpuUiRenderer::new(&device);
+        let pass = renderer.create_pass_state();
+        let output = texture(
+            &device,
+            "Editor smoke output",
+            SIZE,
+            COLOR_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let view = output.create_view(&Default::default());
+        Ok(Self {
+            device,
+            queue,
+            renderer,
+            pass,
+            list: DrawList::with_capacity(256, 1024),
+            output,
+            view,
+        })
+    }
+
+    fn frame(
+        &mut self,
+        editor: &mut Editor,
+        id: SurfaceId,
+        ui: &mut HostedSurface,
+    ) -> Result<(FrameStats, wgpu::SubmissionIndex)> {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        if id == SCENE {
+            editor.workspace.prepare(ui);
+            editor.workspace.draw_scene(
+                &self.device,
+                &self.queue,
+                &mut self.renderer,
+                &mut encoder,
+            );
+        } else {
+            editor.prepare_console(ui);
+        }
+        ui.layout(SURFACE);
+        extract_draw_list(&ui.tree, ui.root, &mut ui.text, 1.0, &mut self.list);
+        ui.tree.clear_dirty();
+        // Give the two local text caches distinct IDs in the one shared renderer.
+        let namespace = u32::from(id == CONSOLE);
+        for glyph in &mut self.list.glyphs {
+            glyph.key.font_id = 2 * glyph.key.font_id + namespace;
+        }
+        let stats = self.renderer.prepare_with_fonts(
+            &mut self.pass,
+            &self.queue,
+            &self.list,
+            TARGET,
+            SURFACE,
+            |id| {
+                ui.text.font(id / 2).map(|font| FontSource {
+                    data: font.face.data.data(),
+                    index: font.face.index,
+                    normalized_coords: &font.normalized_coords,
+                    embolden: font.synthesis.embolden(),
+                    skew_degrees: font.synthesis.skew(),
+                })
+            },
+        )?;
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            let (width, height) = SURFACE.logical_size();
+            self.renderer
+                .render(&self.pass, &mut pass, ortho_projection(width, height));
+        }
+        Ok((stats, self.queue.submit([encoder.finish()])))
+    }
+
+    fn wait(&self, submission: wgpu::SubmissionIndex) -> Result<()> {
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(TIMEOUT),
+        })?;
+        Ok(())
+    }
+
+    fn pixels(&self) -> Result<Vec<u8>> {
+        let stride = (SIZE[0] * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Editor smoke readback"),
+            size: u64::from(stride) * u64::from(SIZE[1]),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            self.output.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            self.output.size(),
+        );
+        let submission = self.queue.submit([encoder.finish()]);
+        let (tx, rx) = mpsc::channel();
+        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+            let _ = tx.send(result);
+        });
+        self.wait(submission)?;
+        rx.recv_timeout(TIMEOUT)??;
+        let mapping = buffer.get_mapped_range(..)?;
+        let pixels = mapping
+            .chunks_exact(stride as usize)
+            .flat_map(|row| row[..SIZE[0] as usize * 4].iter().copied())
+            .collect();
+        Ok(pixels)
+    }
+}
+
+fn dispatch(
+    editor: &mut Editor,
+    id: SurfaceId,
+    ui: &mut HostedSurface,
+    event: InputEvent,
+) -> InputResponse {
+    let mut response = ui
+        .widgets
+        .dispatch_input(&mut ui.tree, ui.root, event.clone());
+    let commands = editor.on_actions(id, ui, Some(&event), &mut response);
+    assert!(commands.is_empty(), "unexpected host command {commands:?}");
+    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    response
+}
+
+fn center(ui: &HostedSurface, node: NodeId) -> [f32; 2] {
+    let bounds = ui.tree.visual_bounds(node).expect("laid-out test node");
+    assert!(
+        bounds.width > 0.0 && bounds.height > 0.0,
+        "empty test node {node:?}"
+    );
+    [
+        bounds.x + bounds.width * 0.5,
+        bounds.y + bounds.height * 0.5,
+    ]
+}
+
+fn press(
+    editor: &mut Editor,
+    id: SurfaceId,
+    ui: &mut HostedSurface,
+    [x, y]: [f32; 2],
+) -> InputResponse {
+    dispatch(
+        editor,
+        id,
+        ui,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            x,
+            y,
+            button: PointerButton::Primary,
+        },
+    )
+}
+
+fn release(editor: &mut Editor, id: SurfaceId, ui: &mut HostedSurface, [x, y]: [f32; 2]) {
+    dispatch(
+        editor,
+        id,
+        ui,
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            x,
+            y,
+            button: PointerButton::Primary,
+        },
+    );
+}
+
+fn click(editor: &mut Editor, id: SurfaceId, ui: &mut HostedSurface, node: NodeId) {
+    let point = center(ui, node);
+    assert!(press(editor, id, ui, point).consumed);
+    release(editor, id, ui, point);
+}
+
+fn motion(
+    editor: &mut Editor,
+    ui: &mut HostedSurface,
+    [x, y]: [f32; 2],
+    delta: [f32; 2],
+) -> InputResponse {
+    dispatch(
+        editor,
+        SCENE,
+        ui,
+        InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            x,
+            y,
+            delta,
+        },
+    )
+}
+
+fn wheel(editor: &mut Editor, id: SurfaceId, ui: &mut HostedSurface, [x, y]: [f32; 2], dy: f32) {
+    assert!(
+        dispatch(
+            editor,
+            id,
+            ui,
+            InputEvent::Wheel {
+                id: PointerId::Mouse,
+                x,
+                y,
+                delta: [0.0, dy]
+            }
+        )
+        .consumed
+    );
+}
+
+fn region(pixels: &[u8], rect: Rect) -> impl Iterator<Item = &[u8; 4]> {
+    let x0 = (rect.x.ceil() as usize).min(SIZE[0] as usize);
+    let x1 = ((rect.x + rect.width).floor() as usize).min(SIZE[0] as usize);
+    let y0 = (rect.y.ceil() as usize).min(SIZE[1] as usize);
+    let y1 = ((rect.y + rect.height).floor() as usize).min(SIZE[1] as usize);
+    (y0..y1).flat_map(move |y| {
+        let row = y * SIZE[0] as usize;
+        pixels[(row + x0) * 4..(row + x1) * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+    })
+}
+
+fn changed_pixels(before: &[u8], after: &[u8], rect: Rect) -> usize {
+    region(before, rect)
+        .zip(region(after, rect))
+        .filter(|(a, b)| a != b)
+        .count()
+}
+
+fn viewport(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Result<()> {
+    let node = editor.workspace.viewport;
+    let (stats, _) = gpu.frame(editor, SCENE, ui)?;
+    assert_eq!(stats.external_textures, 1);
+    assert_eq!(gpu.renderer.external_texture_count(), 1);
+    assert!(stats.glyph_instances > 50);
+    let before = gpu.pixels()?;
+    let outer = ui.tree.bounds(node).expect("viewport bounds");
+    let fit = ui.tree.viewport_content_rect(node);
+    let [x, y] = center(ui, node);
+    assert!(
+        region(&before, fit)
+            .filter(|p| p[1].saturating_sub(p[0]) > 32 && p[1].saturating_sub(p[2]) > 14)
+            .count()
+            > 100,
+        "the selected 3D object is visible in the leased texture"
+    );
+
+    let yaw = editor.workspace.camera.yaw;
+    let margin = if fit.y > outer.y + 2.0 {
+        [x, (fit.y + outer.y) * 0.5]
+    } else {
+        [(fit.x + outer.x) * 0.5, y]
+    };
+    assert!(outer.contains(margin[0], margin[1]) && !fit.contains(margin[0], margin[1]));
+    assert_eq!(press(editor, SCENE, ui, margin).viewport_hit, None);
+    motion(editor, ui, [margin[0] + 30.0, margin[1]], [30.0, 0.0]);
+    release(editor, SCENE, ui, [margin[0] + 30.0, margin[1]]);
+    assert_eq!(editor.workspace.camera.yaw, yaw);
+
+    let response = press(editor, SCENE, ui, [x, y]);
+    let (target, local) = response.viewport_hit.expect("scene input handoff");
+    assert_eq!(target, node);
+    assert!((local[0] - fit.width * 0.5).abs() < 1.0 && (local[1] - fit.height * 0.5).abs() < 1.0);
+    motion(editor, ui, [x + 85.0, y + 28.0], [85.0, 28.0]);
+    release(editor, SCENE, ui, [x + 85.0, y + 28.0]);
+    assert_ne!(editor.workspace.camera.yaw, yaw);
+    gpu.frame(editor, SCENE, ui)?;
+    assert!(
+        changed_pixels(&before, &gpu.pixels()?, fit) > 1_000,
+        "camera orbit changed scene pixels"
+    );
+    Ok(())
+}
+
+fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Result<()> {
+    let hierarchy = &editor.workspace.hierarchy;
+    assert_eq!(editor.workspace.objects.len(), 10_000);
+    assert!((1..=6).contains(&hierarchy.rows.pool.len()));
+    let origin: Vec<_> = hierarchy
+        .rows
+        .window
+        .clone()
+        .filter_map(|id| hierarchy.rows.pool.get(&id))
+        .collect();
+    let panel = center(ui, hierarchy.rows.panel);
+    let first = hierarchy.row(ui, 0).expect("first sector");
+    let fold = ui.tree.children(first)[0];
+    click(editor, SCENE, ui, fold);
+    gpu.frame(editor, SCENE, ui)?;
+    assert!(!editor.workspace.hierarchy.open[0]);
+
+    wheel(editor, SCENE, ui, panel, 1_000_000.0);
+    gpu.frame(editor, SCENE, ui)?;
+    let hierarchy = &editor.workspace.hierarchy;
+    assert!((1..=6).contains(&hierarchy.rows.pool.len()));
+    assert!(
+        hierarchy
+            .rows
+            .window
+            .clone()
+            .filter_map(|id| hierarchy.rows.pool.get(&id))
+            .any(|node| origin.contains(&node)),
+        "sector slots recycled"
+    );
+    let last_id = editor.workspace.objects.len() - 1;
+    let last = hierarchy.row(ui, last_id).expect("last scene object");
+    click(editor, SCENE, ui, last);
+    assert_eq!(editor.workspace.selected, last_id);
+    assert!(ui.tree.pseudo_state(last).contains(PseudoState::SELECTED));
+    wheel(editor, SCENE, ui, panel, -1_000_000.0);
+    gpu.frame(editor, SCENE, ui)?;
+    assert!(!editor.workspace.hierarchy.open[0]);
+    assert_eq!(editor.workspace.selected, last_id);
+
+    let before = gpu.pixels()?;
+    let fit = ui.tree.viewport_content_rect(editor.workspace.viewport);
+    let field = ui
+        .store
+        .find_path(model::SIZE)
+        .expect("reflected size path");
+    let size_node = editor.workspace.inspector.editor_nodes(field)[0];
+    let [x, y] = center(ui, size_node);
+    let value = editor.workspace.objects[last_id].size;
+    assert_eq!(press(editor, SCENE, ui, [x, y]).target, Some(size_node));
+    assert_eq!(
+        motion(editor, ui, [x + 18.0, y], [18.0, 0.0]).pointer_lock,
+        Some(true)
+    );
+    motion(editor, ui, [x + 48.0, y], [30.0, 0.0]);
+    assert!(
+        editor.workspace.undo.is_empty(),
+        "live edits never create an Undo step"
+    );
+    assert_ne!(editor.workspace.objects[last_id].size, value);
+    release(editor, SCENE, ui, [x + 48.0, y]);
+    assert_eq!(editor.workspace.undo.len(), 1);
+    gpu.frame(editor, SCENE, ui)?;
+    assert!(
+        changed_pixels(&before, &gpu.pixels()?, fit) > 100,
+        "reflected size changed the rendered mesh"
+    );
+
+    dispatch(
+        editor,
+        SCENE,
+        ui,
+        InputEvent::KeyDown {
+            stroke: KeyStroke {
+                key: KeyCode::Character("z".into()),
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                },
+            },
+            repeat: false,
+        },
+    );
+    assert!(editor.workspace.undo.is_empty());
+    assert_eq!(editor.workspace.objects[last_id].size, value);
+    assert_eq!(ui.store.get(field), Some(&UiValue::F64(value)));
+    gpu.frame(editor, SCENE, ui)?;
+    assert_eq!(
+        changed_pixels(&before, &gpu.pixels()?, fit),
+        0,
+        "Undo restored the previous scene pixels"
+    );
+    Ok(())
+}
+
+fn console(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Result<()> {
+    let (stats, _) = gpu.frame(editor, CONSOLE, ui)?;
+    assert_eq!(stats.external_textures, 0);
+    assert!(stats.glyph_instances > 200);
+    assert!((1..=45).contains(&editor.console.rows.pool.len()));
+    assert_eq!(editor.console.rows.offset, editor.console.rows.limit());
+    assert!(editor.console.rows.pool.get(&(LOG_COUNT - 1)).is_some());
+
+    let append = find(ui, "append")?;
+    let mode = find(ui, "row_mode")?;
+    let latest = find(ui, "latest")?;
+    click(editor, CONSOLE, ui, append);
+    gpu.frame(editor, CONSOLE, ui)?;
+    assert_eq!(editor.console.count, LOG_COUNT + 1);
+    assert_eq!(editor.console.rows.offset, editor.console.rows.limit());
+    assert!(editor.console.rows.pool.get(&LOG_COUNT).is_some());
+
+    let panel = center(ui, editor.console.rows.panel);
+    wheel(editor, CONSOLE, ui, panel, -620.0);
+    gpu.frame(editor, CONSOLE, ui)?;
+    let reading = editor.console.rows.offset;
+    let first = editor.console.rows.axis.lookup(reading);
+    click(editor, CONSOLE, ui, append);
+    gpu.frame(editor, CONSOLE, ui)?;
+    assert_eq!(editor.console.count, LOG_COUNT + 2);
+    assert_eq!(editor.console.rows.offset, reading);
+
+    click(editor, CONSOLE, ui, mode);
+    gpu.frame(editor, CONSOLE, ui)?;
+    assert!(!editor.console.variable);
+    assert_eq!(
+        editor.console.rows.axis.lookup(editor.console.rows.offset),
+        first
+    );
+    click(editor, CONSOLE, ui, latest);
+    click(editor, CONSOLE, ui, append);
+    gpu.frame(editor, CONSOLE, ui)?;
+    assert_eq!(editor.console.count, LOG_COUNT + 3);
+    assert_eq!(editor.console.rows.offset, editor.console.rows.limit());
+    assert!(editor.console.rows.pool.get(&(LOG_COUNT + 2)).is_some());
+    click(editor, CONSOLE, ui, mode);
+    gpu.frame(editor, CONSOLE, ui)?;
+    assert!(editor.console.variable);
+    assert_eq!(editor.console.rows.offset, editor.console.rows.limit());
+    Ok(())
+}
+
+fn benchmark(
+    editor: &mut Editor,
+    id: SurfaceId,
+    ui: &mut HostedSurface,
+    gpu: &mut Gpu,
+) -> Result<()> {
+    const WARMUP: usize = 16;
+    const SAMPLES: usize = 120;
+    let (name, panel) = if id == SCENE {
+        ("scene + hierarchy", editor.workspace.hierarchy.rows.panel)
+    } else {
+        ("variable console", editor.console.rows.panel)
+    };
+    let point = center(ui, panel);
+    let mut cpu = Vec::with_capacity(SAMPLES);
+    let mut total = Vec::with_capacity(SAMPLES);
+    let mut draws = 0;
+    for step in 0..WARMUP + SAMPLES {
+        let start = Instant::now();
+        let direction = if step % 32 < 16 { 1.0 } else { -1.0 };
+        if id == SCENE {
+            editor.workspace.camera.orbit(1.25, direction * 0.25);
+            editor.workspace.scene_dirty = true;
+        }
+        wheel(
+            editor,
+            id,
+            ui,
+            point,
+            direction * if id == SCENE { 24.0 } else { -36.0 },
+        );
+        let (stats, submission) = gpu.frame(editor, id, ui)?;
+        let encoded = start.elapsed();
+        gpu.wait(submission)?;
+        if step >= WARMUP {
+            cpu.push(encoded);
+            total.push(start.elapsed());
+            draws = draws.max(stats.draw_calls);
+        }
+    }
+    cpu.sort_unstable();
+    total.sort_unstable();
+    let p95 = SAMPLES * 95 / 100 - 1;
+    let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+    println!(
+        "{name}: {SAMPLES} frames, CPU submit p95 {:.2} ms, submit + GPU wait p95 {:.2} ms, max {draws} UI draw calls (120 Hz budget 8.33 ms)",
+        ms(cpu[p95]),
+        ms(total[p95])
+    );
+    Ok(())
+}
+
+pub(super) fn run(
+    mut editor: Editor,
+    mut scene: HostedSurface,
+    mut logs: HostedSurface,
+) -> Result<()> {
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let info = adapter.get_info();
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    println!(
+        "editor offscreen: {} ({:?}), {profile}, {}×{}",
+        info.name, info.backend, SIZE[0], SIZE[1]
+    );
+    let mut gpu = Gpu::new(&adapter)?;
+    viewport(&mut editor, &mut scene, &mut gpu)?;
+    hierarchy_and_undo(&mut editor, &mut scene, &mut gpu)?;
+    console(&mut editor, &mut logs, &mut gpu)?;
+    benchmark(&mut editor, SCENE, &mut scene, &mut gpu)?;
+    benchmark(&mut editor, CONSOLE, &mut logs, &mut gpu)?;
+    println!("EDITOR_HEADLESS_OK (viewport pixels, virtual hierarchy and console, coalesced Undo)");
+    Ok(())
+}

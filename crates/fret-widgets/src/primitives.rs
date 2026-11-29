@@ -15,6 +15,10 @@ use fret_core::{
         PointerCapture,
     },
     layout::{Display, EdgeInsets, FlexDirection, Length, Overflow, Position},
+    semantics::{
+        SemanticsActions as SemanticAction, SemanticsFlags, SemanticsNode, SemanticsNumeric,
+        SemanticsRole,
+    },
 };
 use fret_data::{DataStore, PathOrigin, expr::CompiledExpr};
 use fret_render::{NineSliceInsets, TextureId, UvRect};
@@ -293,6 +297,22 @@ impl Widgets {
             self.remove(tree, id);
             return Err(error);
         }
+        use SemanticsRole as Role;
+        let role = match widget {
+            WidgetKind::Button | WidgetKind::Dropdown => Role::Button,
+            WidgetKind::Toggle => Role::CheckBox,
+            WidgetKind::TreeView => Role::Tree,
+            WidgetKind::Tabs => Role::Tabs,
+            WidgetKind::DragNumber => Role::SpinButton,
+            _ => Role::Auto,
+        };
+        if role != Role::Auto {
+            set_semantics(tree, id, role, None);
+        }
+        if let Some(Control::Menu(menu)) = self.controls.get(&id) {
+            menu.show(tree, id);
+        }
+        self.update_number_semantics(tree, id);
         Ok(id)
     }
 
@@ -479,6 +499,7 @@ impl Widgets {
                     return false;
                 };
                 number.value = value;
+                number.semantics(tree, id);
                 tree.set_text(id, number.label()).is_ok()
             }
             Some(Control::Toggle { checked, .. }) => {
@@ -497,7 +518,7 @@ impl Widgets {
                     return false;
                 }
                 menu.config.selected = selected;
-                menu.show(tree);
+                menu.show(tree, id);
                 true
             }
             Some(Control::Tabs(_)) => match value {
@@ -598,7 +619,7 @@ impl Widgets {
                     return false;
                 };
                 menu.config.selected = Some(index);
-                menu.show(tree);
+                menu.show(tree, owner);
                 tree.close_layer(menu.layer);
                 emit(
                     tree,
@@ -663,6 +684,75 @@ impl Widgets {
         }
     }
 
+    pub fn run_semantic_action(
+        &mut self,
+        tree: &mut UiTree,
+        root: NodeId,
+        id: NodeId,
+        action: SemanticAction,
+        value: Option<f64>,
+    ) -> bool {
+        if !tree
+            .semantic_node(id)
+            .is_some_and(|node| node.actions.contains(action))
+        {
+            return false;
+        }
+        let source = ChangeSource::Programmatic;
+        match action {
+            SemanticAction::ACTIVATE => {
+                tree.activate_semantic(id) && {
+                    self.activate(tree, root, id, source);
+                    true
+                }
+            }
+            SemanticAction::EXPAND => self.toggle_row(tree, id, Some(true)),
+            SemanticAction::COLLAPSE => self.toggle_row(tree, id, Some(false)),
+            SemanticAction::INCREMENT | SemanticAction::DECREMENT | SemanticAction::SET_VALUE => {
+                let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
+                    return false;
+                };
+                let next = match action {
+                    SemanticAction::INCREMENT => number.scrub_value(&number.value, 1.0),
+                    SemanticAction::DECREMENT => number.scrub_value(&number.value, -1.0),
+                    _ => {
+                        let Some(value) = value.filter(|v| v.is_finite()) else {
+                            return false;
+                        };
+                        match number.range {
+                            NumberRange::Integer { min, max } => {
+                                UiValue::I64((value.round() as i64).clamp(min, max))
+                            }
+                            NumberRange::Float { min, max } => UiValue::F64(value.clamp(min, max)),
+                        }
+                    }
+                };
+                if next == number.value || tree.is_text_editing(id) {
+                    return false;
+                }
+                number.value = next;
+                let _ = tree.set_text(id, number.label());
+                number.semantics(tree, id);
+                emit(
+                    tree,
+                    id,
+                    number.path,
+                    number.value.clone(),
+                    EditPhase::Commit,
+                    source,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn update_number_semantics(&self, tree: &mut UiTree, id: NodeId) {
+        if let Some(Control::Number(number)) = self.controls.get(&id) {
+            number.semantics(tree, id);
+        }
+    }
+
     fn mount_menu(
         &mut self,
         tree: &mut UiTree,
@@ -688,18 +778,17 @@ impl Widgets {
         let mut options = Vec::with_capacity(config.options.len());
         for (index, text) in config.options.iter().enumerate() {
             let option = focus_label(tree, layer, text.clone())?;
+            set_semantics(tree, option, SemanticsRole::Option, Some(text.clone()));
             self.targets.insert(option, Target::Option(id, index));
             options.push(option);
         }
         roving(tree, layer, &options, true);
-        let menu = Menu {
+        Ok(Menu {
             config,
             label,
             layer,
             options,
-        };
-        menu.show(tree);
-        Ok(menu)
+        })
     }
 
     pub fn dropdown_layer(&self, id: NodeId) -> Option<NodeId> {
@@ -745,6 +834,10 @@ impl Widgets {
                 NodeStyle::default(),
             )?;
             tree.set_control_activation(fold, !item.children.is_empty());
+            set_semantics(tree, row, SemanticsRole::TreeItem, Some(item.label.clone()));
+            if !item.children.is_empty() {
+                set_expanded(tree, row, item.expanded);
+            }
             text_child(tree, row, item.label)?;
             let children = spawn(
                 tree,
@@ -828,6 +921,7 @@ impl Widgets {
             .style(branch.children)
             .is_some_and(|style| style.display == Display::None);
         let open = open.unwrap_or(hidden);
+        set_expanded(tree, row, open);
         if !open {
             self.suspend(tree, branch.children);
         }
@@ -949,6 +1043,7 @@ impl Widgets {
         };
         for (index, tab) in config.items.into_iter().enumerate() {
             let header = focus_label(tree, strip, tab.label)?;
+            set_semantics(tree, header, SemanticsRole::Tab, None);
             self.targets.insert(header, Target::Tab(root, index));
             let active = selected == Some(index);
             tree.set_pseudo_state(header, PseudoState::SELECTED, active);
@@ -1235,6 +1330,7 @@ impl Widgets {
                             && number.value != value
                         {
                             number.value = value.clone();
+                            number.semantics(tree, id);
                             emit(tree, id, number.path, value, EditPhase::Live, source);
                         }
                         Some(NumberMode::Type { base })
@@ -1277,14 +1373,18 @@ impl Widgets {
 }
 
 impl Menu {
-    fn show(&self, tree: &mut UiTree) {
+    fn show(&self, tree: &mut UiTree, id: NodeId) {
         let text = self
             .config
             .selected
             .and_then(|index| self.config.options.get(index))
             .cloned()
             .unwrap_or_default();
-        let _ = tree.set_text(self.label, text);
+        let _ = tree.set_text(self.label, text.clone());
+        if let Some(mut node) = tree.authored_semantics(id).cloned() {
+            node.value = Some(text);
+            tree.set_semantics(id, Some(node));
+        }
         for (index, &option) in self.options.iter().enumerate() {
             tree.set_pseudo_state(
                 option,
@@ -1390,6 +1490,26 @@ impl NumberRange {
 }
 
 impl DragNumber {
+    fn semantics(&self, tree: &mut UiTree, id: NodeId) {
+        let (value, min, max) = match (self.range, &self.value) {
+            (NumberRange::Integer { min, max }, UiValue::I64(value)) => {
+                (*value as f64, min as f64, max as f64)
+            }
+            (NumberRange::Float { min, max }, UiValue::F64(value)) => (*value, min, max),
+            _ => return,
+        };
+        let step = self.speed.abs() as f64;
+        let mut node = tree.authored_semantics(id).cloned().unwrap_or_default();
+        node.actions |=
+            SemanticAction::SET_VALUE | SemanticAction::INCREMENT | SemanticAction::DECREMENT;
+        node.numeric = Some(SemanticsNumeric {
+            value,
+            min,
+            max,
+            step,
+        });
+        tree.set_semantics(id, Some(node));
+    }
     fn coerce(&self, value: &UiValue) -> Option<UiValue> {
         use NumberRange::{Float, Integer};
         Some(match (self.range, value) {
@@ -1475,6 +1595,7 @@ fn number_live(
 ) {
     if number.value != value {
         number.value = value.clone();
+        number.semantics(tree, id);
         let _ = tree.set_text(id, number.label());
         emit(tree, id, number.path, value, EditPhase::Live, source);
     }
@@ -1495,6 +1616,7 @@ fn finish_number(
         EditPhase::Cancel
     };
     number.value = value.unwrap_or(base);
+    number.semantics(tree, id);
     let _ = tree.set_text(id, number.label());
     tree.set_cursor(id, CursorIcon::Grab);
     emit(tree, id, number.path, number.value.clone(), phase, source);
@@ -1652,6 +1774,35 @@ fn set_display(tree: &mut UiTree, id: NodeId, display: Display) {
     if let Some(mut style) = tree.style(id).cloned() {
         style.display = display;
         let _ = tree.set_style(id, style);
+    }
+}
+
+fn set_semantics(tree: &mut UiTree, id: NodeId, role: SemanticsRole, label: Option<SmolStr>) {
+    let actions = match role {
+        SemanticsRole::Button
+        | SemanticsRole::CheckBox
+        | SemanticsRole::TreeItem
+        | SemanticsRole::Tab
+        | SemanticsRole::Option => SemanticAction::ACTIVATE,
+        _ => SemanticAction::empty(),
+    };
+    tree.set_semantics(
+        id,
+        Some(SemanticsNode {
+            role,
+            label,
+            actions,
+            ..Default::default()
+        }),
+    );
+}
+
+fn set_expanded(tree: &mut UiTree, id: NodeId, expanded: bool) {
+    if let Some(mut node) = tree.authored_semantics(id).cloned() {
+        node.flags.set(SemanticsFlags::EXPANDED, expanded);
+        node.actions.set(SemanticAction::EXPAND, !expanded);
+        node.actions.set(SemanticAction::COLLAPSE, expanded);
+        tree.set_semantics(id, Some(node));
     }
 }
 

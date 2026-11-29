@@ -466,7 +466,11 @@ pub fn layout_tree(
             let position = origin + layout.location;
             let Size { width, height } = layout.size;
             let (id, _) = context(taffy, node);
-            tree.bounds[id] = Rect::new(position.x, position.y, width, height);
+            let bounds = Rect::new(position.x, position.y, width, height);
+            if tree.bounds[id] != bounds {
+                tree.bounds[id] = bounds;
+                tree.a11y_dirty.insert(id);
+            }
             stack.extend(taffy.child_ids(node).map(|child| (child, position)));
         }
     }

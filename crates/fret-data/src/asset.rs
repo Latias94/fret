@@ -132,7 +132,11 @@ impl Load {
         let source = std::str::from_utf8(bytes).map_err(|error| {
             let start = error.valid_up_to();
             let len = error.error_len().unwrap_or(bytes.len() - start);
-            let span = SourceSpan::new(file_id, start, len);
+            let span = SourceSpan {
+                file_id,
+                start,
+                len,
+            };
             invalid(span, format!("{uri}: {error}"))
         })?;
         let parsed = parse_blueprint_with_file_id(source, file_id)

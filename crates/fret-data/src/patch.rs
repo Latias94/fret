@@ -6,8 +6,8 @@
 
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, PropExpr, SourceSpan as Span,
-    UiBlueprint, commit_policy, edges, fail, invalid, literal_string, namespace_segment, path_head,
-    typed_property, use_argument,
+    SpanCheck, UiBlueprint, commit_policy, edges, fail, invalid, literal_string, namespace_segment,
+    path_head, typed_property, use_argument,
 };
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
@@ -1108,6 +1108,15 @@ impl MountedBlueprint {
             });
             if changed {
                 refresh_node(tree, store, id, node, &self.changes, spawned);
+            }
+            if tree
+                .authored_semantics(id)
+                .and_then(|node| node.source_span)
+                != Some(node.span)
+            {
+                let mut semantics = tree.authored_semantics(id).cloned().unwrap_or_default();
+                semantics.source_span = Some(node.span);
+                tree.set_semantics(id, Some(semantics));
             }
             tree.set_event_actions(id, &item.actions);
             tree.set_write_bindings(id, &item.writes);

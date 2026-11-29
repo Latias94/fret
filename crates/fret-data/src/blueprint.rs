@@ -8,6 +8,7 @@ use crate::{
 };
 use PropExpr::*;
 use UiValue as V;
+pub use fret_core::semantics::SourceSpan;
 use fret_core::{
     CommitPolicy,
     layout::{Length, SafeEdge},
@@ -21,8 +22,6 @@ use std::{borrow::Cow, sync::Arc};
 use thiserror::Error;
 
 data_records! {
-    /// A byte range in one source document.
-    [Clone, PartialEq, Copy, Default, Eq, Hash] pub struct SourceSpan { pub file_id: u32, pub start: usize, pub len: usize }
     [Clone, PartialEq] pub struct BlueprintEntry {
         pub name: Option<SmolStr>, pub value: PropExpr, pub annotation: Option<SmolStr>, pub span: SourceSpan,
     }
@@ -40,11 +39,12 @@ data_records! {
         #[doc(hidden)] Compiled(Arc<Expr>),
     }
 }
-impl SourceSpan {
-    accessors! {
-        pub(crate) fn new(file_id: u32, start: usize, len: usize) -> Self = Self { file_id, start, len };
-        pub(crate) fn ensure(self, condition: bool, message: &'static str) -> Parsed<()> =
-            need(condition.then_some(()), self, message);
+pub(crate) trait SpanCheck {
+    fn ensure(self, condition: bool, message: &'static str) -> Parsed<()>;
+}
+impl SpanCheck for SourceSpan {
+    fn ensure(self, condition: bool, message: &'static str) -> Parsed<()> {
+        need(condition.then_some(()), self, message)
     }
 }
 impl BlueprintEntry {
@@ -170,10 +170,21 @@ accessors! {
 pub fn parse_blueprint_with_file_id(source: &str, file_id: u32) -> Parsed<UiBlueprint> {
     let doc = KdlDocument::parse_v2(source).map_err(|error| {
         let Some(note) = error.diagnostics.first() else {
-            return invalid(SourceSpan::new(file_id, 0, source.len()), error.to_string());
+            return invalid(
+                SourceSpan {
+                    file_id,
+                    start: 0,
+                    len: source.len(),
+                },
+                error.to_string(),
+            );
         };
         let message = note.message.as_deref().or(note.label.as_deref());
-        let span = SourceSpan::new(file_id, note.span.offset(), note.span.len());
+        let span = SourceSpan {
+            file_id,
+            start: note.span.offset(),
+            len: note.span.len(),
+        };
         invalid(span, message.unwrap_or("invalid KDL v2 syntax"))
     })?;
     Ok(UiBlueprint {
@@ -213,7 +224,11 @@ fn syntax(scope: Scope, tag: &str) -> Option<(&'static [Input], Option<Scope>)> 
 fn parse_node(raw: &KdlNode, file: u32, scope: Scope) -> Parsed<BlueprintNode> {
     let tag = raw.name().value();
     let location = raw.span();
-    let span = SourceSpan::new(file, location.offset(), location.len());
+    let span = SourceSpan {
+        file_id: file,
+        start: location.offset(),
+        len: location.len(),
+    };
     let (signature, block) =
         syntax(scope, tag).ok_or_else(|| invalid(span, format!("unknown declaration `{tag}`")))?;
     let is_loop = scope == Template && tag == "for";
@@ -223,7 +238,11 @@ fn parse_node(raw: &KdlNode, file: u32, scope: Scope) -> Parsed<BlueprintNode> {
     let mut entries = Vec::with_capacity(raw.len());
     for entry in raw.entries() {
         let location = entry.span();
-        let span = SourceSpan::new(file, location.offset(), location.len());
+        let span = SourceSpan {
+            file_id: file,
+            start: location.offset(),
+            len: location.len(),
+        };
         let name = entry.name().map(KdlIdentifier::value);
         let role = match name {
             None => signature.get(position).copied().unwrap_or(Value),

@@ -1,0 +1,605 @@
+mod headless;
+mod lists;
+mod model;
+mod scene;
+
+use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+
+use fret_core::behaviors::KeepLifecycle;
+use fret_core::input::{KeyBinding, KeyCode, KeyStroke, Modifiers};
+use fret_core::text::{Blob, GenericFamily};
+use fret_core::{
+    ActionId, EditPhase, InputEvent, InputResponse, NodeId, PointerId, UiAction, UiTree, UiValue,
+};
+use fret_data::patch::{MountedBlueprint, mount_blueprint};
+use fret_data::{DataStore, UiBlueprint, UiReflect, parse_blueprint};
+use fret_host::dock::{ClosePlan, HostWindowId, SurfaceId};
+use fret_host::session::{
+    HostApp, HostCommand, HostConfig, HostEvent, HostSession, HostedSurface, SharedGpuContext,
+};
+use fret_render::{Color, UiSurface};
+use fret_wgpu::{FrameStats, WgpuUiRenderer};
+use fret_widgets::BuiltInspector;
+use fret_widgets::inspector::InspectorAction;
+use fret_widgets::primitives::Widgets;
+use winit::event_loop::EventLoopProxy;
+
+use lists::{Console, Hierarchy, LOG_COUNT};
+use model::{GROUP_SIZE, GROUPS, SceneObject, Undo};
+use scene::{Camera, SceneGpu};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const BLUEPRINT: &str = include_str!("../../../../examples/editor.fret");
+const SCENE: SurfaceId = SurfaceId(1);
+const CONSOLE: SurfaceId = SurfaceId(2);
+const PRIMARY: HostWindowId = HostWindowId(1);
+const SIZE: [u32; 2] = [1280, 760];
+const FLOAT_SIZE: [u32; 2] = [880, 540];
+
+struct Workspace {
+    mount: MountedBlueprint,
+    hierarchy: Hierarchy,
+    inspector: BuiltInspector,
+    objects: Vec<SceneObject>,
+    selected: usize,
+    undo: Vec<Undo>,
+    undo_action: ActionId,
+    viewport: NodeId,
+    camera: Camera,
+    scene_dirty: bool,
+    gpu: Option<SceneGpu>,
+}
+
+impl Workspace {
+    fn actions(
+        &mut self,
+        ui: &mut HostedSurface,
+        event: Option<&InputEvent>,
+        response: &mut InputResponse,
+    ) -> Vec<HostCommand> {
+        self.scene_dirty |= self
+            .camera
+            .input(&mut ui.tree, self.viewport, event, response);
+        let selection = self
+            .hierarchy
+            .input(ui, event, response)
+            .filter(|&id| id != self.selected);
+        let undo_scrub = ui.tree.pointer_capture(PointerId::Mouse).is_some_and(|capture| capture.pointer_lock)
+            && ui.tree.pending_actions().iter().any(|action| {
+                matches!(action, UiAction::Trigger { action, .. } if *action == self.undo_action)
+            });
+        if selection.is_some() || undo_scrub {
+            ui.widgets.suspend(&mut ui.tree, self.inspector.root);
+        }
+        let mut actions = Vec::new();
+        self.inspector.drain_actions(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut ui.widgets,
+            &mut self.objects[self.selected],
+            response,
+            |action| actions.push(action),
+        );
+        let mut commands = Vec::new();
+        let undo_size = self.undo.len();
+        for action in actions {
+            match action {
+                InspectorAction::Applied {
+                    action:
+                        UiAction::SetPath {
+                            path, value, phase, ..
+                        },
+                    before,
+                } => {
+                    self.scene_dirty |= phase != EditPhase::Begin;
+                    // The Inspector supplies the original value across all Live updates.
+                    if phase == EditPhase::Commit && before != value {
+                        self.undo.push(Undo {
+                            object: self.selected,
+                            path,
+                            before,
+                        });
+                    }
+                }
+                InspectorAction::Forward(UiAction::Trigger { action, .. })
+                    if action == self.undo_action =>
+                {
+                    self.undo(ui);
+                }
+                InspectorAction::Forward(action @ UiAction::Trigger { action: id, .. }) => {
+                    if ui.store.action_interner().resolve(id) == Some("editor.show_console") {
+                        commands.push(HostCommand::Show(CONSOLE));
+                    } else {
+                        ui.tree.emit_action(action);
+                    }
+                }
+                InspectorAction::Forward(action) => ui.tree.emit_action(action),
+                InspectorAction::Applied { .. } => {}
+            }
+        }
+        if undo_size != self.undo.len() {
+            let label = if self.undo.is_empty() {
+                "Undo".to_owned()
+            } else {
+                format!("Undo ({})", self.undo.len())
+            };
+            set_label(&mut ui.store, "editor.undo_label", label);
+        }
+        if let Some(selected) = selection {
+            self.hierarchy.select(ui, self.selected, selected);
+            self.selected = selected;
+            self.refresh_inspector(ui);
+            self.scene_dirty = true;
+        }
+        commands
+    }
+
+    fn undo(&mut self, ui: &mut HostedSurface) {
+        if let Some(Undo {
+            object,
+            path,
+            before,
+        }) = self.undo.pop()
+            && let Some(field) = ui.store.resolve_path(path)
+            && self.objects[object].set_field(field, before)
+        {
+            if object == self.selected {
+                self.refresh_inspector(ui);
+            }
+            self.scene_dirty = true;
+        }
+    }
+
+    fn refresh_inspector(&self, ui: &mut HostedSurface) {
+        self.inspector.refresh(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut ui.widgets,
+            &self.objects[self.selected],
+        );
+    }
+
+    fn prepare(&mut self, ui: &mut HostedSurface) {
+        self.hierarchy.sync(ui, &self.objects, self.selected);
+        self.mount
+            .flush(&mut ui.tree, &mut ui.store)
+            .expect("embedded workspace bindings");
+    }
+
+    fn draw_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &mut WgpuUiRenderer,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if self.scene_dirty {
+            let scene = self
+                .gpu
+                .get_or_insert_with(|| SceneGpu::new(device, renderer));
+            scene.draw(queue, encoder, &self.camera, &self.objects, self.selected);
+            self.scene_dirty = false;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Smoke {
+    Scene,
+    Docked,
+    Floating { offset: f64 },
+    Returning { offset: f64 },
+    Complete,
+    Failed,
+}
+
+struct Editor {
+    workspace: Workspace,
+    console: Console,
+    console_mount: MountedBlueprint,
+    console_window: HostWindowId,
+    proxy: Option<EventLoopProxy<HostEvent>>,
+    smoke: Option<Rc<Cell<Smoke>>>,
+}
+
+impl Editor {
+    fn new() -> Result<(Self, HostedSurface, HostedSurface)> {
+        let blueprint = parse_blueprint(BLUEPRINT)?;
+        let font = Blob::new(Arc::new(ttf_noto_sans::REGULAR));
+
+        let mut store = DataStore::new();
+        let texture = store.path("editor.scene_texture");
+        store.set(texture, UiValue::Texture(scene::TEXTURE));
+        set_label(&mut store, "editor.undo_label", "Undo");
+        let (mut primary, mount) =
+            mount_surface(blueprint.clone(), "EditorWorkspace", store, font.clone())?;
+        let viewport = find(&primary, "viewport")?;
+        primary
+            .tree
+            .set_viewport_content_size(viewport, Some(scene::EXTENT.map(|n| n as f32)));
+        let hierarchy = Hierarchy::new(&primary, find(&primary, "hierarchy_list")?);
+        let objects: Vec<_> = (0..GROUPS * GROUP_SIZE).map(SceneObject::new).collect();
+        let inspector = BuiltInspector::from_reflect(
+            &mut primary.tree,
+            &mut primary.store,
+            &mut primary.widgets,
+            &objects[0],
+        )?;
+        let fields = find(&primary, "inspector_fields")?;
+        primary.tree.append_child(fields, inspector.root)?;
+        style_inspector(&mut primary, &inspector);
+        let undo_action = primary.store.action_interner_mut().intern("editor.undo");
+        for modifiers in [
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                meta: true,
+                ..Modifiers::default()
+            },
+        ] {
+            primary.tree.keymap_mut().bind(KeyBinding {
+                chord: [KeyStroke {
+                    key: KeyCode::Character("z".into()),
+                    modifiers,
+                }]
+                .into_iter()
+                .collect(),
+                context: None,
+                action: undo_action,
+                layer: 0,
+                allow_in_text_input: false,
+                repeat: false,
+            });
+        }
+        let workspace = Workspace {
+            mount,
+            hierarchy,
+            inspector,
+            objects,
+            selected: 0,
+            undo: Vec::new(),
+            undo_action,
+            viewport,
+            camera: Camera::default(),
+            scene_dirty: true,
+            gpu: None,
+        };
+
+        let mut store = DataStore::new();
+        set_label(&mut store, "editor.log_count", "100000 entries");
+        set_label(&mut store, "editor.row_mode", "Uniform rows");
+        set_label(&mut store, "editor.window_action", "Tear Out");
+        let (mut console_ui, console_mount) =
+            mount_surface(blueprint, "EditorConsole", store, font)?;
+        let console = Console::new(&console_ui, find(&console_ui, "console_list")?);
+        primary.store.flush(&mut primary.tree);
+        primary.layout(screen(SIZE));
+        console_ui.layout(screen(SIZE));
+
+        Ok((
+            Self {
+                workspace,
+                console,
+                console_mount,
+                console_window: PRIMARY,
+                proxy: None,
+                smoke: None,
+            },
+            primary,
+            console_ui,
+        ))
+    }
+
+    fn console_actions(
+        &mut self,
+        ui: &mut HostedSurface,
+        event: Option<&InputEvent>,
+        response: &mut InputResponse,
+    ) -> Vec<HostCommand> {
+        self.console.input(ui, event, response);
+        let actions: Vec<_> = ui.tree.drain_actions().collect();
+        let mut commands = Vec::new();
+        for action in actions {
+            let name = match &action {
+                UiAction::Trigger { action, .. } => ui.store.action_interner().resolve(*action),
+                _ => None,
+            };
+            match name {
+                Some("editor.window") => commands.push(if self.console_window == PRIMARY {
+                    tear_out()
+                } else {
+                    dock_back()
+                }),
+                Some("editor.show_scene") => commands.push(HostCommand::Show(SCENE)),
+                Some("editor.latest") => self.console.latest(),
+                Some("editor.append") => self.console.append(ui),
+                Some("editor.row_mode") => self.console.toggle_mode(ui),
+                _ => ui.tree.emit_action(action),
+            }
+        }
+        commands
+    }
+
+    fn prepare_console(&mut self, ui: &mut HostedSurface) {
+        if self
+            .smoke
+            .as_ref()
+            .is_some_and(|step| step.get() == Smoke::Docked)
+            && self.console.count == LOG_COUNT
+        {
+            self.console.append(ui);
+        }
+        set_label(
+            &mut ui.store,
+            "editor.window_action",
+            if self.console_window == PRIMARY {
+                "Tear Out"
+            } else {
+                "Dock Back"
+            },
+        );
+        self.console.sync(ui);
+        self.console_mount
+            .flush(&mut ui.tree, &mut ui.store)
+            .expect("embedded console bindings");
+    }
+
+    fn verify_presentation(
+        &mut self,
+        surface: SurfaceId,
+        window: HostWindowId,
+        stats: FrameStats,
+    ) -> Option<HostCommand> {
+        let smoke = self.smoke.as_ref()?;
+        let console_ok = self.console.count == LOG_COUNT + 1 && !self.console.rows.pool.is_empty();
+        let (next, command) = match (smoke.get(), surface, window) {
+            (Smoke::Scene, SCENE, PRIMARY)
+                if stats.external_textures == 1 && stats.glyph_instances > 0 =>
+            {
+                (Smoke::Docked, HostCommand::Show(CONSOLE))
+            }
+            (Smoke::Docked, CONSOLE, PRIMARY) if console_ok && stats.glyph_instances > 0 => {
+                let offset = (self.console.rows.limit() - 1_400.0).max(0.0);
+                self.console.rows.offset = offset;
+                (Smoke::Floating { offset }, tear_out())
+            }
+            (Smoke::Floating { offset }, CONSOLE, window)
+                if window != PRIMARY
+                    && console_ok
+                    && self.console.rows.offset == offset
+                    && stats.glyph_instances > 0 =>
+            {
+                (Smoke::Returning { offset }, dock_back())
+            }
+            (Smoke::Returning { offset }, CONSOLE, PRIMARY)
+                if console_ok
+                    && self.console.rows.offset == offset
+                    && stats.glyph_instances > 0 =>
+            {
+                (Smoke::Complete, HostCommand::Exit)
+            }
+            (Smoke::Scene, SCENE, PRIMARY)
+            | (Smoke::Docked | Smoke::Returning { .. }, CONSOLE, PRIMARY) => {
+                (Smoke::Failed, HostCommand::Exit)
+            }
+            (Smoke::Floating { .. }, CONSOLE, window) if window != PRIMARY => {
+                (Smoke::Failed, HostCommand::Exit)
+            }
+            _ => return None,
+        };
+        println!(
+            "editor smoke: presented surface {} in window {} -> {next:?}",
+            surface.0, window.0
+        );
+        smoke.set(next);
+        Some(command)
+    }
+}
+
+impl HostApp for Editor {
+    fn ready(&mut self, proxy: EventLoopProxy<HostEvent>) {
+        self.proxy = Some(proxy.clone());
+        if self.smoke.is_some() {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(20));
+                let _ = proxy.send_event(HostEvent::Commands(vec![HostCommand::Exit]));
+            });
+        }
+    }
+
+    fn before_frame(
+        &mut self,
+        id: SurfaceId,
+        ui: &mut HostedSurface,
+        gpu: &mut SharedGpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        _dt: f32,
+    ) -> bool {
+        if id == SCENE {
+            self.workspace.prepare(ui);
+            self.workspace
+                .draw_scene(&gpu.device, &gpu.queue, &mut gpu.renderer, encoder);
+        } else if id == CONSOLE {
+            self.prepare_console(ui);
+        }
+        false
+    }
+
+    fn on_actions(
+        &mut self,
+        id: SurfaceId,
+        ui: &mut HostedSurface,
+        event: Option<&InputEvent>,
+        response: &mut InputResponse,
+    ) -> Vec<HostCommand> {
+        match id {
+            SCENE => self.workspace.actions(ui, event, response),
+            CONSOLE => self.console_actions(ui, event, response),
+            _ => Vec::new(),
+        }
+    }
+
+    fn presented(
+        &mut self,
+        surface: SurfaceId,
+        window: HostWindowId,
+        stats: FrameStats,
+    ) -> Vec<HostCommand> {
+        let update_button = surface == CONSOLE && self.console_window != window;
+        if surface == CONSOLE {
+            self.console_window = window;
+        }
+        self.verify_presentation(surface, window, stats)
+            .or_else(|| update_button.then_some(HostCommand::Redraw(CONSOLE)))
+            .into_iter()
+            .collect()
+    }
+
+    fn on_close(&mut self, plan: &ClosePlan) -> Option<bool> {
+        if plan.window() != PRIMARY
+            && plan.surfaces() == [CONSOLE]
+            && let Some(proxy) = &self.proxy
+            && proxy
+                .send_event(HostEvent::Commands(vec![dock_back()]))
+                .is_ok()
+        {
+            // The host settles this close before the queued Dock moves its surface back.
+            return Some(false);
+        }
+        Some(true)
+    }
+}
+
+fn mount_surface(
+    blueprint: UiBlueprint,
+    template: &str,
+    mut store: DataStore,
+    font: Blob<u8>,
+) -> Result<(HostedSurface, MountedBlueprint)> {
+    let mut tree = UiTree::new();
+    let mount = mount_blueprint(&mut tree, &mut store, blueprint, template, None)?;
+    let mut ui = HostedSurface::new(tree, store, Widgets::default(), mount.root());
+    let fonts = ui.text.font_collection_mut();
+    let families = fonts.register_fonts(font, None);
+    fonts.set_generic_families(
+        GenericFamily::SansSerif,
+        families.into_iter().map(|(id, _)| id),
+    );
+    Ok((ui, mount))
+}
+
+fn style_inspector(ui: &mut HostedSurface, inspector: &BuiltInspector) {
+    ui.widgets
+        .bind_theme(&ui.tree, &mut ui.store, inspector.root);
+    let tree = &mut ui.tree;
+    tree.apply_property(inspector.root, "gap", &UiValue::F64(8.0));
+    for category in ["Transform", "Rendering"] {
+        let (header, content) = inspector
+            .category_nodes(category)
+            .expect("reflected category");
+        tree.apply_property(header, "padding", &UiValue::F64(6.0));
+        tree.apply_property(content, "gap", &UiValue::F64(3.0));
+    }
+    for (field, row) in &inspector.field_nodes {
+        tree.apply_property(*row, "height", &UiValue::F64(30.0));
+        tree.apply_property(*row, "padding-start", &UiValue::F64(7.0));
+        tree.apply_property(*row, "align-items", &UiValue::Str("center".into()));
+        tree.apply_property(
+            *row,
+            "justify-content",
+            &UiValue::Str("space-between".into()),
+        );
+        if let Some(path) = ui.store.find_path(field) {
+            for &editor in inspector.editor_nodes(path) {
+                tree.apply_property(editor, "padding", &UiValue::F64(5.0));
+            }
+        }
+    }
+}
+
+fn find(ui: &HostedSurface, key: &str) -> Result<NodeId> {
+    let mut nodes = vec![ui.root];
+    while let Some(node) = nodes.pop() {
+        if ui.tree.key(node) == Some(key) {
+            return Ok(node);
+        }
+        nodes.extend_from_slice(ui.tree.children(node));
+    }
+    Err(format!("editor blueprint is missing `{key}`").into())
+}
+
+fn set_label(store: &mut DataStore, name: &str, text: impl AsRef<str>) {
+    let path = store.path(name);
+    let text = text.as_ref();
+    if store.get(path).and_then(UiValue::as_str) != Some(text) {
+        store.set(path, UiValue::Str(text.into()));
+    }
+}
+
+fn token_color(store: &DataStore, name: &str) -> Color {
+    match store.find_path(name).and_then(|path| store.get(path)) {
+        Some(UiValue::Color(color)) => *color,
+        _ => panic!("editor blueprint is missing color token `{name}`"),
+    }
+}
+
+fn screen([width, height]: [u32; 2]) -> UiSurface {
+    UiSurface::ScreenOverlay {
+        width: width as f32,
+        height: height as f32,
+        scale_factor: 1.0,
+    }
+}
+
+fn config(title: &str, [width, height]: [u32; 2]) -> HostConfig {
+    HostConfig {
+        title: title.to_owned(),
+        width,
+        height,
+    }
+}
+
+fn tear_out() -> HostCommand {
+    HostCommand::TearOut {
+        surface: CONSOLE,
+        config: config("Fret Editor · Log Console", FLOAT_SIZE),
+    }
+}
+
+fn dock_back() -> HostCommand {
+    HostCommand::Dock {
+        surface: CONSOLE,
+        window: PRIMARY,
+    }
+}
+
+pub(super) fn run() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let (smoke, headless) = match (args.next().as_deref(), args.next()) {
+        (None, None) => (false, false),
+        (Some("--smoke"), None) => (true, false),
+        (Some("--headless"), None) => (false, true),
+        _ => return Err("usage: editor [--smoke | --headless]".into()),
+    };
+    let (mut editor, primary, console) = Editor::new()?;
+    if headless {
+        return headless::run(editor, primary, console);
+    }
+    let mut host = HostSession::new(config("Fret Editor", SIZE), primary);
+    if !host.add_tab(CONSOLE, console, KeepLifecycle::Keep) {
+        return Err("could not register the Console tab".into());
+    }
+    let state = smoke.then(|| Rc::new(Cell::new(Smoke::Scene)));
+    editor.smoke = state.clone();
+    host.run(editor)?;
+    if let Some(state) = state {
+        if state.get() != Smoke::Complete {
+            return Err(format!("native editor smoke stopped at {:?}", state.get()).into());
+        }
+        println!("EDITOR_NATIVE_SMOKE_OK");
+    }
+    Ok(())
+}

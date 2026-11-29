@@ -2,7 +2,7 @@
 
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, PropExpr, SourceSpan,
-    UiBlueprint, fail, invalid, need,
+    SpanCheck, UiBlueprint, fail, invalid, need,
 };
 use crate::macros::{accessors, data_records};
 use crate::value::UiValue::{self, Bool, Color, F64, I64, Null};
