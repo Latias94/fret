@@ -242,7 +242,7 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     let binding = Arc::new(CompiledExpr::Direct(slot_width));
     for node in [row, cell] {
         ui.store.replace_bindings(
-            ui.tree.id(),
+            &ui.tree,
             node,
             [("width".into(), Arc::clone(&binding), None)],
         );

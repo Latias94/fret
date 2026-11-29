@@ -21,7 +21,10 @@ use fret_data::{
 };
 use fret_render::{Color, Rect};
 use smol_str::{SmolStr, format_smolstr};
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::atomic::{AtomicU64, Ordering},
+};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -105,6 +108,11 @@ fn validate_paths(store: &DataStore, schema: &UiSchema) -> Result<(), InspectorE
 }
 
 impl BuiltInspector {
+    /// Retires editors and their theme subscriptions with the inspector root.
+    pub fn close(self, tree: &mut UiTree, widgets: &mut Widgets) {
+        widgets.remove(tree, self.root);
+    }
+
     /// Seeds the store from a reflected object and mounts the resulting editor.
     pub fn from_reflect(
         tree: &mut UiTree,
@@ -622,7 +630,7 @@ fn number(path: PathId, value: Value, speed: f32, range: NumberRange) -> Primiti
 }
 
 const VISUAL_URI: &str = "@fret/visual_inspector.fret";
-const VISUAL_MOUNT: &str = "fret.visual";
+static VISUAL_MOUNT: AtomicU64 = AtomicU64::new(1);
 const KDL_NEWLINES: [char; 7] = [
     '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
 ];
@@ -692,18 +700,8 @@ impl VisualInspector {
     pub fn mount(tree: &mut UiTree, store: &mut DataStore) -> Result<Self, VisualInspectorError> {
         let uri = AssetUri::new(VISUAL_URI).expect("embedded inspector asset URI");
         let blueprint = load_blueprint(&mut VisualAssets, &uri)?.expect("embedded asset is ready");
-        let namespace = MountId(VISUAL_MOUNT.into());
-        // Mounting preserves initialized local paths, so restore stale panel values on reopen.
-        let defaults: Vec<_> = blueprint
-            .declarations("state")
-            .filter_map(|state| {
-                let path = store.find_path(&namespace.qualify(state.arg(0)?.as_str()?))?;
-                let PropExpr::Literal(value) = &state.arg(1)?.value else {
-                    return None;
-                };
-                (store.get(path) != Some(value)).then(|| (path, value.clone()))
-            })
-            .collect();
+        let sequence = VISUAL_MOUNT.fetch_add(1, Ordering::Relaxed);
+        let namespace = MountId(format_smolstr!("fret.visual.{sequence}"));
         let panel = mount_blueprint(tree, store, blueprint, "VisualInspector", Some(namespace))?;
         let root = panel.root();
         tree.set_semantics(root, Some(debug_semantics()));
@@ -743,12 +741,6 @@ impl VisualInspector {
             node
         });
         tree.open_layer(visual_layer(root))?;
-        if !defaults.is_empty() {
-            for (path, value) in defaults {
-                store.set(path, value);
-            }
-            store.flush(tree);
-        }
         Ok(Self {
             panel,
             selected: None,
@@ -764,6 +756,24 @@ impl VisualInspector {
 
     pub fn root(&self) -> NodeId {
         self.panel.root()
+    }
+
+    pub fn namespace(&self) -> &MountId {
+        self.panel.namespace()
+    }
+
+    fn set_visual(&self, store: &mut DataStore, name: &str, value: impl Into<std::sync::Arc<str>>) {
+        if let Some(path) = store.find_path(&self.namespace().qualify(name)) {
+            store.set(path, Value::Str(value.into()));
+        }
+    }
+
+    fn visual_text<'a>(&self, store: &'a DataStore, name: &str) -> &'a str {
+        store
+            .find_path(&self.namespace().qualify(name))
+            .and_then(|id| store.get(id))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
     }
 
     pub fn selected(&self) -> Option<NodeId> {
@@ -893,7 +903,7 @@ impl VisualInspector {
     /// Receives both the observer counters and the renderer histogram without a GPU dependency.
     pub fn set_stats(&self, store: &mut DataStore, core: CoreFrameStats, batch_breaks: [u32; 6]) {
         let [pipeline, texture, order, transform, barrier, scissor] = batch_breaks;
-        set_visual(
+        self.set_visual(
             store,
             "stats",
             format!(
@@ -950,9 +960,12 @@ impl VisualInspector {
         let id = self
             .selected
             .filter(|&id| {
-                !tree.semantic_flags(id).intersects(
-                    SemanticsFlags::SECRET | SemanticsFlags::HIDDEN | SemanticsFlags::DEBUG_OVERLAY,
-                )
+                tree.kind(id).is_some()
+                    && !tree.semantic_flags(id).intersects(
+                        SemanticsFlags::SECRET
+                            | SemanticsFlags::HIDDEN
+                            | SemanticsFlags::DEBUG_OVERLAY,
+                    )
             })
             .ok_or(VisualInspectorError::NoSelection)?;
         let span = mounted
@@ -1021,7 +1034,7 @@ impl VisualInspector {
             if let UiAction::SetPath { source, .. } = action
                 && self.owns(tree, *source)
             {
-                store.route_action(action.clone());
+                store.route_action(tree.id(), action.clone());
                 return VisualAction::Handled;
             }
             return VisualAction::Forward;
@@ -1033,15 +1046,15 @@ impl VisualInspector {
             Some("fret.visual.close") => return VisualAction::Close,
             Some("fret.visual.pick") => self.set_picking(tree, true),
             Some("fret.visual.snapshot") => self.write_snapshot(tree, store),
-            Some("fret.visual.export") => set_visual(store, "export", self.export_diff()),
+            Some("fret.visual.export") => self.set_visual(store, "export", self.export_diff()),
             Some("fret.visual.apply") => {
-                let name = visual_text(store, "property").trim().to_owned();
-                let literal = visual_text(store, "literal").to_owned();
+                let name = self.visual_text(store, "property").trim().to_owned();
+                let literal = self.visual_text(store, "literal").to_owned();
                 let report = match self.edit(tree, store, mounted, &name, &literal) {
                     Ok(()) => format!("Applied {name}"),
                     Err(error) => error.to_string(),
                 };
-                set_visual(store, "report", report);
+                self.set_visual(store, "report", report);
             }
             Some("fret.visual.hover") => {
                 self.toggle_preview(tree, store, mounted, PseudoState::HOVERED)
@@ -1073,11 +1086,11 @@ impl VisualInspector {
             .selected
             .and_then(|id| Some((id, tree.semantic_node(id)?)))
         else {
-            set_visual(store, "selection", "Pick a node");
-            set_visual(store, "source", "");
+            self.set_visual(store, "selection", "Pick a node");
+            self.set_visual(store, "source", "");
             return;
         };
-        set_visual(
+        self.set_visual(
             store,
             "selection",
             format!(
@@ -1087,10 +1100,10 @@ impl VisualInspector {
                 node.label.as_deref().unwrap_or_default()
             ),
         );
-        let authored = visual_text(store, "property").trim();
+        let authored = self.visual_text(store, "property").trim();
         let span = mounted.property_source(id, authored).or(node.source_span);
         let location = span.map_or_else(|| "Rust node".to_owned(), format_span);
-        set_visual(store, "source", location);
+        self.set_visual(store, "source", location);
     }
 
     fn write_snapshot(&self, tree: &UiTree, store: &mut DataStore) {
@@ -1117,7 +1130,7 @@ impl VisualInspector {
                 value.map_or_else(|| "[redacted]".to_owned(), |value| visual_value(value, 0));
             let _ = write!(text, "\n{key} = {preview}");
         }
-        set_visual(store, "report", text);
+        self.set_visual(store, "report", text);
     }
 
     fn toggle_preview(
@@ -1127,7 +1140,7 @@ impl VisualInspector {
         mounted: &mut MountedBlueprint,
         flag: PseudoState,
     ) {
-        if let Some(id) = self.selected {
+        if let Some(id) = self.selected.filter(|&id| tree.kind(id).is_some()) {
             let mut state = self
                 .forced
                 .filter(|(node, _)| *node == id)
@@ -1146,7 +1159,9 @@ impl VisualInspector {
         store: &mut DataStore,
         mounted: &mut MountedBlueprint,
     ) {
-        if let Some((id, _)) = self.forced.take() {
+        if let Some((id, _)) = self.forced.take()
+            && tree.kind(id).is_some()
+        {
             mounted.force_pseudo(tree, store, id, None);
         }
     }
@@ -1203,20 +1218,6 @@ fn visual_layer(root: NodeId) -> Layer {
         block_shortcuts: false,
         hide_on_close: false,
     }
-}
-
-fn set_visual(store: &mut DataStore, name: &str, value: impl Into<std::sync::Arc<str>>) {
-    if let Some(path) = store.find_path(&format!("{VISUAL_MOUNT}.{name}")) {
-        store.set(path, Value::Str(value.into()));
-    }
-}
-
-fn visual_text<'a>(store: &'a DataStore, name: &str) -> &'a str {
-    store
-        .find_path(&format!("{VISUAL_MOUNT}.{name}"))
-        .and_then(|id| store.get(id))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
 }
 
 fn write_kdl_string(out: &mut String, text: &str) {

@@ -231,7 +231,7 @@ fn removed_subtrees_leave_no_pending_edits_or_invalidations() {
     tree.set_pseudo_state(leaf, PseudoState::ACTIVE, true);
     assert!(tree.remove_subtree(branch));
     assert_eq!(tree.dirty_nodes(), &[root]);
-    assert!(tree.drain_finished_text_edits().next().is_none());
+    assert!(tree.drain_finished_text_edits(|_| true).next().is_none());
     assert!(tree.drain_pseudo_dirty(|_| true).next().is_none());
     assert_eq!(tree.a11y_dirty().len(), 1);
 }

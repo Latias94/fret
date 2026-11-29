@@ -101,18 +101,18 @@ fn removing_bindings_repairs_pending_work_and_reverse_indices() {
         ]
     };
     for node in nodes {
-        store.replace_bindings(tree.id(), node, binding());
+        store.replace_bindings(&tree, node, binding());
     }
     assert!(store.set(path, UiValue::Str("one".into())));
     assert!(!store.set(path, UiValue::Str("one".into())));
     assert_eq!(store.flush(&mut tree).bindings_patched, 3);
     tree.clear_dirty();
-    store.replace_bindings(tree.id(), kept, binding());
+    store.replace_bindings(&tree, kept, binding());
     assert_eq!(store.flush(&mut tree), FlushStats::default());
 
     store.set(path, UiValue::Str("two".into()));
-    store.replace_bindings(tree.id(), kept, binding());
-    store.replace_bindings(tree.id(), first, Vec::new());
+    store.replace_bindings(&tree, kept, binding());
+    store.replace_bindings(&tree, first, Vec::new());
     assert!(store.set(path, UiValue::Str("three".into())));
     store.unsubscribe_node(tree.id(), first);
     store.unsubscribe_node(tree.id(), last);
@@ -142,11 +142,7 @@ fn pre_applied_bindings_cancel_pending_work_for_their_property() {
     let binding = |seed| vec![("value".into(), Arc::clone(&expr), seed)];
     let [seeded, waiting] = [(); 2].map(|_| {
         let node = tree.spawn(NodeKind::Text("initial".into()), NodeStyle::default());
-        store.replace_bindings(
-            tree.id(),
-            node,
-            binding(Some(UiValue::Str("initial".into()))),
-        );
+        store.replace_bindings(&tree, node, binding(Some(UiValue::Str("initial".into()))));
         node
     });
     assert_eq!(store.flush(&mut tree), FlushStats::default());
@@ -154,8 +150,8 @@ fn pre_applied_bindings_cancel_pending_work_for_their_property() {
     let value = UiValue::Str("updated".into());
     store.set(path, value.clone());
     assert!(tree.apply_property(seeded, "value", &value));
-    store.replace_bindings(tree.id(), seeded, binding(Some(value)));
-    store.replace_bindings(tree.id(), waiting, binding(None));
+    store.replace_bindings(&tree, seeded, binding(Some(value)));
+    store.replace_bindings(&tree, waiting, binding(None));
     assert_eq!(
         store.flush(&mut tree),
         FlushStats {
@@ -176,17 +172,17 @@ fn pre_applied_selectors_compare_against_the_seeded_selection() {
     let expr = Arc::new(CompiledExpr::compile_expr("selected == 2", |_| path).unwrap());
     let binding = |seed| vec![("focusable".into(), Arc::clone(&expr), seed)];
     store.set(path, UiValue::I64(1));
-    store.replace_bindings(tree.id(), node, binding(None));
+    store.replace_bindings(&tree, node, binding(None));
     store.flush(&mut tree);
 
     store.set(path, UiValue::I64(2));
     assert!(tree.apply_property(node, "focusable", &UiValue::Bool(true)));
-    store.replace_bindings(tree.id(), node, binding(Some(UiValue::Bool(true))));
+    store.replace_bindings(&tree, node, binding(Some(UiValue::Bool(true))));
     assert_eq!(store.flush(&mut tree), FlushStats::default());
 
     store.set(path, UiValue::I64(1));
     assert!(tree.apply_property(node, "focusable", &UiValue::Bool(false)));
-    store.replace_bindings(tree.id(), node, binding(Some(UiValue::Bool(false))));
+    store.replace_bindings(&tree, node, binding(Some(UiValue::Bool(false))));
     store.set(path, UiValue::I64(2));
     assert_eq!(
         store.flush(&mut tree),
@@ -212,11 +208,7 @@ fn selector_work_is_bucketed_per_tree_and_removable_with_pending_work() {
                 let expr =
                     CompiledExpr::compile_expr(&format!("selected == {index}"), |_| selected.id())
                         .unwrap();
-                store.replace_bindings(
-                    tree.id(),
-                    node,
-                    [("focusable".into(), Arc::new(expr), None)],
-                );
+                store.replace_bindings(&tree, node, [("focusable".into(), Arc::new(expr), None)]);
                 node
             })
             .collect();
@@ -256,7 +248,7 @@ fn value_bindings_resume_with_the_latest_source_after_an_edit() {
     let original = UiValue::Str("original".into());
     store.set(path, original.clone());
     store.replace_bindings(
-        tree.id(),
+        &tree,
         node,
         vec![(
             "value".into(),

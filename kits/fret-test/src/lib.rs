@@ -206,8 +206,9 @@ impl FretTester {
     }
 
     fn collect_output(&mut self) {
+        let tree = self.tree.id();
         for action in self.tree.drain_actions() {
-            self.store.route_action(action.clone());
+            self.store.route_action(tree, action.clone());
             self.output.actions.push(action);
         }
         self.output.cues.extend(self.tree.drain_cues());

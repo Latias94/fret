@@ -313,7 +313,7 @@ impl Editor {
         )?;
         let fields = find(&primary, "inspector_fields")?;
         primary.tree.append_child(fields, inspector.root)?;
-        style_inspector(&mut primary, &inspector);
+        style_inspector(&mut primary, &inspector, mount.namespace());
         let undo_action = primary.store.action_interner_mut().intern("editor.undo");
         for modifiers in [
             Modifiers {
@@ -649,9 +649,13 @@ fn mount_surface(
     Ok((ui, mount))
 }
 
-fn style_inspector(ui: &mut HostedSurface, inspector: &BuiltInspector) {
+fn style_inspector(
+    ui: &mut HostedSurface,
+    inspector: &BuiltInspector,
+    namespace: &fret_data::MountId,
+) {
     ui.widgets
-        .bind_theme(&ui.tree, &mut ui.store, inspector.root);
+        .bind_theme(&ui.tree, &mut ui.store, inspector.root, Some(namespace));
     let tree = &mut ui.tree;
     tree.apply_property(inspector.root, "gap", &UiValue::F64(8.0));
     for category in ["Transform", "Rendering"] {

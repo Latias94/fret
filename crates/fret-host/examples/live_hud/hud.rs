@@ -216,7 +216,7 @@ impl Hud {
                         VisualAction::Forward => {}
                     }
                 }
-                if let Some(action) = self.store.route_action(action) {
+                if let Some(action) = self.store.route_action(self.tree.id(), action) {
                     if let UiAction::Trigger { action, .. } = &action
                         && let Some(status) = match self.store.action_interner().resolve(*action) {
                             Some("hud.shield") => Some("Shield deployed"),

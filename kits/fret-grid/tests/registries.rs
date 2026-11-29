@@ -684,7 +684,7 @@ fn all_components_are_live(pack: &Pack, tester: &FretTester, blueprint: &UiBluep
         }
     }
     for token in TOKENS {
-        let key = tester.store.find_path(&format!("${token}")).unwrap();
+        let key = mounted_path(tester, &format!("${token}"));
         assert_eq!(tester.store.origin(key), Some(PathOrigin::Token));
         assert!(!matches!(tester.store.get(key), None | Some(UiValue::Null)));
     }
@@ -897,8 +897,15 @@ fn registries_preserve_live_nodes_and_focus_on_reload() {
     }
 }
 
+fn mounted_path(tester: &FretTester, name: &str) -> fret_data::PathId {
+    tester
+        .store
+        .find_path(&tester.mounted().unwrap().namespace().qualify(name))
+        .unwrap()
+}
+
 fn token(tester: &FretTester, name: &str) -> Color {
-    let path = tester.store.find_path(name).unwrap();
+    let path = mounted_path(tester, name);
     let Some(UiValue::Color(color)) = tester.store.get(path) else {
         panic!("missing color token {name}")
     };
@@ -935,7 +942,7 @@ fn app_bindings_focus_dismissal_and_cues_keep_their_contracts() {
 
     let field = Finder::Key("input").and(Finder::Role(SemanticsRole::TextInput));
     tester.click(&field, true).unwrap();
-    let path = tester.store.find_path("project_name").unwrap();
+    let path = mounted_path(&tester, "project_name");
     let input = tester.tree.focused().unwrap();
     tester.dispatch(InputEvent::TextCommit("X".into()));
     let output = tester.take_output();
@@ -1054,7 +1061,7 @@ fn studio_scrub_routes_the_pointer_and_marks_pointer_focus() {
     );
     tester.dispatch(InputEvent::TextCommit("7".into()));
     key(&mut tester, KeyCode::Enter);
-    let exposure = tester.store.find_path("studio_exposure").unwrap();
+    let exposure = mounted_path(&tester, "studio_exposure");
     let output = tester.take_output();
     assert!(output.actions.iter().any(
         |action| matches!(action, UiAction::SetPath { source, path, .. }

@@ -146,7 +146,7 @@ impl Scene {
     fn value(&self, field: &str) -> &str {
         let path = self
             .store
-            .find_path(&format!("fret.visual.{field}"))
+            .find_path(&self.inspector.namespace().qualify(field))
             .unwrap();
         self.store.get(path).and_then(UiValue::as_str).unwrap()
     }
@@ -245,7 +245,10 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
     assert!(scene.value("report").contains("host.secret = [redacted]"));
     assert!(!scene.value("report").contains("private payload"));
     let source = scene.value("source").to_owned();
-    let property = scene.store.find_path("fret.visual.property").unwrap();
+    let property = scene
+        .store
+        .find_path(&scene.inspector.namespace().qualify("property"))
+        .unwrap();
     assert!(scene.store.set(property, UiValue::Str(" \tbg ".into())));
     assert_eq!(scene.click("Apply"), VisualAction::Handled);
     assert_eq!(scene.value("report"), "Applied bg");
@@ -416,7 +419,7 @@ fn visual_inspector_reopen_restores_declared_panel_defaults() {
     for (field, value) in [("property", "width"), ("literal", "140")] {
         let path = scene
             .store
-            .find_path(&format!("fret.visual.{field}"))
+            .find_path(&scene.inspector.namespace().qualify(field))
             .unwrap();
         assert!(scene.store.set(path, UiValue::Str(value.into())));
     }
@@ -452,4 +455,46 @@ fn visual_inspector_reopen_restores_declared_panel_defaults() {
         scene.tree.style(scene.target).unwrap().width,
         Length::Px(140.0)
     );
+}
+
+#[test]
+fn simultaneous_inspectors_keep_independent_panel_state_and_ignore_removed_selection() {
+    let mut scene = Scene::new();
+    scene.pick_target();
+    let mut other = VisualInspector::mount(&mut scene.tree, &mut scene.store).unwrap();
+    assert_ne!(scene.inspector.namespace(), other.namespace());
+    let stats = fret_core::observe::CoreFrameStats {
+        live_nodes: 97,
+        ..Default::default()
+    };
+    other.set_stats(&mut scene.store, stats, [0; 6]);
+    assert_eq!(scene.value("stats"), "");
+    let path = scene
+        .store
+        .find_path(&other.namespace().qualify("stats"))
+        .unwrap();
+    assert!(
+        scene
+            .store
+            .get(path)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with("97 nodes")
+    );
+    assert!(scene.tree.remove_subtree(scene.target));
+    assert!(matches!(
+        scene.edit("width", "44"),
+        Err(VisualInspectorError::NoSelection)
+    ));
+    other.flush(&mut scene.tree, &mut scene.store).unwrap();
+    let mut text = TextLayoutCache::new();
+    other.close(
+        &mut scene.tree,
+        &mut scene.store,
+        &mut scene.mounted,
+        &mut text,
+    );
+    assert_eq!(scene.store.get(path), Some(&UiValue::Null));
+    assert!(scene.tree.kind(scene.inspector.root()).is_some());
 }

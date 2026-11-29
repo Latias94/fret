@@ -169,14 +169,14 @@ impl Sandbox {
         };
         pub(crate) fn confirmation(&self, name: &str) -> Option<&str> =
             self.policy.allowed_actions.get(name)?.confirmation.as_deref();
-        pub(crate) fn validate(&self, source: &UiBlueprint, store: &DataStore) -> Checked<()> = {
+        pub(crate) fn validate(&self, source: &UiBlueprint, store: &DataStore, template: &str) -> Checked<()> = {
             self.shape(source)?;
             for node in source.declarations("extern") {
                 self.access(store, node.name()?, PathOrigin::Host, false, node.span)?;
             }
             let locals = source.declarations.iter().filter(|node| is_definition(node))
                 .map(|node| source.qualified(node).map(std::borrow::Cow::into_owned)).collect::<Result<FxHashSet<_>, _>>()?;
-            let manifest = source.extract_manifest()?;
+            let manifest = source.manifest_for(template)?;
             for (paths, write) in [(&manifest.read_paths, false), (&manifest.write_paths, true)] {
                 for entry in paths {
                     use PathOrigin::*;
@@ -303,7 +303,7 @@ impl BlueprintDraft {
                 }
                 let sandbox = match mounted.sandbox() {
                     Some(sandbox) => Some(sandbox.clone()),
-                    None => Sandbox::new(policy, mounted.namespace())?,
+                    None => Sandbox::new(policy, Some(mounted.namespace()))?,
                 };
                 let mut ops = ops.into_iter().enumerate().peekable();
                 if ops.peek().is_none() { return Ok(()); }

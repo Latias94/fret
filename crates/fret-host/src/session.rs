@@ -754,7 +754,10 @@ impl<A: HostApp> Driver<A> {
                 let lifecycle = if closed { KeepLifecycle::Destroy } else { *lifecycle };
                 match lifecycle {
                     KeepLifecycle::Release => ui.list = DrawList::new(),
-                    KeepLifecycle::Destroy => { self.session.surfaces.remove(&surface); }
+                    KeepLifecycle::Destroy => {
+                        ui.store.remove_tree(ui.tree.id());
+                        self.session.surfaces.remove(&surface);
+                    }
                     KeepLifecycle::Keep => {}
                 }
                 self.commands(event_loop, commands);

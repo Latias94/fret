@@ -3,7 +3,7 @@ use std::{path::Path, process::Command, sync::Arc};
 use fret_bindgen::{Error, Options, generate, generate_with_provider};
 use fret_core::{ChangeSource, UiAction, UiTree, layout::Length};
 use fret_data::{
-    DataStore, PathKey, PathOrigin, UiValue, UiValueCodec,
+    DataStore, MountId, PathKey, PathOrigin, UiValue, UiValueCodec,
     asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri},
     parse_blueprint,
     patch::{mount_blueprint, patch_blueprint},
@@ -57,7 +57,8 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
     let mut store = DataStore::new();
     let health = store.key::<f64>("player.health");
     let cast = store.action_interner_mut().intern("hud.cast");
-    let paths = Paths::intern(&mut store);
+    let namespace = MountId("hud".into());
+    let paths = Paths::intern(&mut store, &namespace);
     let actions = Actions::intern(&mut store);
     assert_eq!(paths.player_health.id(), health.id());
     assert_eq!(actions.cast_spell, cast);
@@ -102,7 +103,7 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
         &mut store,
         parse_blueprint(SOURCE).unwrap(),
         "Hud",
-        None,
+        Some(namespace.clone()),
     )
     .unwrap();
     assert_eq!(store.get_typed(paths.hud_zoom), Some(wide_zoom));
@@ -122,7 +123,10 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
     )
     .unwrap();
     assert_eq!(tree.children(mount.root())[2], button);
-    assert_eq!(Paths::intern(&mut store).player_health.id(), health.id());
+    assert_eq!(
+        Paths::intern(&mut store, &namespace).player_health.id(),
+        health.id()
+    );
     assert!(tree.trigger(button, "click", ChangeSource::Programmatic));
     assert!(
         matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { action, .. }] if *action == cast)

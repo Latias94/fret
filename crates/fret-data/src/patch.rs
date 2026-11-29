@@ -13,10 +13,10 @@ use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
 use crate::motion::{self, Effect, Effects, Keyframes, TRANSFORM_PROPERTIES};
 use crate::sandbox::{Checked, Sandbox, SandboxLimit};
-use crate::store::{Computed, DataStore, FlushStats};
+use crate::store::{Computed, DataStore, Extern, FlushStats, StoreId, next_id};
 use crate::value::{
-    MountId, PathId, PathInterner, PathOrigin, UiValue, ValueKey, ValueKind, is_system_token,
-    token_path,
+    MountId, PathId, PathInterner, PathOrigin, PathPrivacy, UiValue, ValueKey, ValueKind,
+    is_system_token, token_path,
 };
 use PropExpr::{Asset, Compiled, Literal, Token};
 use UiValue::{Bool, F64, I64, List, Null, Object, Str};
@@ -29,7 +29,7 @@ use fret_core::{
 };
 use fret_render::UvRect;
 use rustc_hash::{FxHashMap, FxHashSet};
-use slotmap::SecondaryMap;
+use slotmap::SparseSecondaryMap;
 use smallvec::{SmallVec, smallvec};
 use smol_str::{SmolStr, format_smolstr};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -147,7 +147,7 @@ data_records! {
         source: Arc<UiBlueprint>, sandbox: Option<Sandbox>, symbols: PathInterner,
         templates: FxHashMap<SmolStr, Template>, base: Theme, themes: FxHashMap<SmolStr, Theme>,
         local: FxHashSet<SmolStr>, definitions: Vec<(SmolStr, Entry, bool)>,
-        externs: FxHashMap<SmolStr, (ValueKind, bool, Span)>, actions: FxHashSet<SmolStr>, custom_tags: Vec<CustomTagSpec>,
+        externs: FxHashMap<SmolStr, (Extern, Span)>, actions: FxHashSet<SmolStr>, custom_tags: Vec<CustomTagSpec>,
     }
     [] enum Template { Source(Vec<Node>), Checking, Compiled(Vec<Node>) }
 }
@@ -202,8 +202,17 @@ impl Program {
                     let kind = entry.as_str().and_then(ValueKind::named);
                     let kind = entry.need(kind, "unknown extern value kind")?;
                     let access = node.prop("read-only").map(|entry| &entry.value);
-                    let definition = (kind, matches!(access, Some(Literal(Bool(true)))), node.span);
-                    program.externs.insert(node.name()?.into(), definition);
+                    let contract = Extern {
+                        kind,
+                        read_only: matches!(access, Some(Literal(Bool(true)))),
+                    };
+                    let previous = program
+                        .externs
+                        .insert(node.name()?.into(), (contract, node.span));
+                    node.span.ensure(
+                        previous.is_none_or(|(old, _)| old == contract),
+                        "conflicting extern declarations",
+                    )?;
                 }
                 "action" => {
                     program.actions.insert(node.name()?.into());
@@ -258,7 +267,10 @@ impl Program {
             let scoped = namespace.map(|mount| mount.qualify(path));
             let name = scoped.as_deref().unwrap_or(path);
             if let Some(sandbox) = &self.sandbox { sandbox.access(store, name, origin, false, span)?; }
-            Ok(if origin == PathOrigin::Host { store.path(name) } else { store.path_with_origin(name, origin) })
+            let id = store.path_with_origin(name, origin);
+            span.ensure(store.origin(id) == Some(origin) && (origin == PathOrigin::Host || store.privacy(id) != Some(PathPrivacy::Secret)),
+                "path is already owned by a different source")?;
+            Ok(id)
         };
         fn theme(&self, name: &str, span: Span) -> Result<&Theme> = self.themes.get(name)
             .ok_or_else(|| invalid(span, format!("unknown theme `{name}`")));
@@ -334,54 +346,38 @@ impl Program {
         Ok(())
     }
     accessors! {
-        fn install_tokens(&self, names: &[SmolStr], store: &mut DataStore, namespace: Option<&MountId>, previous: &FxHashSet<PathId>) -> Checked<FxHashSet<PathId>> = {
+        fn install_tokens(&self, names: &[SmolStr], store: &mut DataStore, namespace: &MountId, previous: &FxHashSet<PathId>) -> Checked<FxHashSet<PathId>> = {
             let mut active: FxHashMap<_, _> = self.base.token_entries().collect();
             for name in names {
                 active.extend(self.theme(name, Span::default())?.token_entries());
             }
-            let mut values = FxHashMap::default();
-            let mut resolve = |scope, tokens: &FxHashMap<&str, &Entry>| -> Result<()> {
-                for (&name, &entry) in tokens {
-                    values.insert(token_scope(scope, name), self.resolve_token(tokens, entry)?);
-                }
-                Ok(())
-            };
-            resolve(None, &active)?;
-            for (name, theme) in &self.themes {
-                let mut tokens = active.clone();
-                tokens.extend(theme.token_entries());
-                resolve(Some(name), &tokens)?;
-            }
             let mut seen = FxHashSet::default();
-            for (name, value) in values {
-                let path = self.intern(store, namespace, &name, PathOrigin::Token, Span::default())?;
-                store.set(path, value);
+            for (&name, &entry) in &active {
+                let path = self.intern(store, Some(namespace), name, PathOrigin::Token, entry.span)?;
+                store.set(path, self.resolve_token(entry, |name| active.get(name).copied())?);
                 seen.insert(path);
             }
-            for id in store.replace_mount_paths(previous, &seen) {
-                store.set(id, Null);
-            }
+            for &id in previous.difference(&seen) { store.reset_source(id); }
             Ok(seen)
         };
-        fn resolve_token(&self, tokens: &FxHashMap<&str, &Entry>, entry: &Entry) -> Result<UiValue> = {
+        fn scoped_token(&self, theme: &str, names: &[SmolStr], path: &str) -> Result<UiValue> = {
+            let layers = std::iter::once(theme).chain(names.iter().rev().map(SmolStr::as_str));
+            let find = |name: &str| layers.clone().filter_map(|theme| self.themes.get(theme))
+                .chain(std::iter::once(&self.base)).find_map(|layer| layer.tokens.get(name));
+            find(path).map_or(Ok(Null), |entry| self.resolve_token(entry, find))
+        };
+        fn resolve_token<'a>(&self, entry: &'a Entry, find: impl Fn(&str) -> Option<&'a Entry>) -> Result<UiValue> = {
             let mut entry = entry;
-            for _ in 0..=tokens.len() {
-                let Token(token) = &entry.value else {
-                    return entry.need(entry.literal(), "expected a token literal");
-                };
+            let mut seen = FxHashSet::default();
+            while let Token(token) = &entry.value {
                 let token = self.source.canonical_token(entry.span.file_id, token);
-                entry = tokens.get(token.as_ref())
+                entry.span.ensure(seen.insert(token.clone()), "theme token dependency cycle")?;
+                entry = find(token.as_ref())
                     .ok_or_else(|| invalid(entry.span, format!("unknown theme token `{token}`")))?;
             }
-            fail(entry.span, "theme token dependency cycle")
+            entry.need(entry.literal(), "expected a token literal")
         };
     }
-}
-
-accessors! {
-    fn token_scope(theme: Option<&str>, token: &str) -> SmolStr = match theme {
-        Some(theme) => format_smolstr!("$theme::{theme}::{token}"), None => token.into(),
-    };
 }
 
 /// Publishes the host's viewport and breakpoint. Reduced motion is mirrored from the tree.
@@ -493,9 +489,10 @@ type WriteBindings = SmallVec<[(SmolStr, WriteBinding); 1]>;
 struct Expansion<'a> {
     program: &'a Program,
     store: &'a mut DataStore,
-    namespace: Option<&'a MountId>,
+    namespace: &'a MountId,
     themes: &'a [SmolStr],
     watched: Watches,
+    scoped_tokens: FxHashSet<PathId>,
     visits: usize,
     bindings: usize,
 }
@@ -530,11 +527,15 @@ impl Expansion<'_> {
                 .source
                 .path_name(file, name, |p| program.local.contains(p));
             let global = origin == PathOrigin::Host || is_system_token(name);
-            let namespace = self.namespace.filter(|_| !global);
-            let themed =
-                (origin == PathOrigin::Token && !global).then(|| token_scope(scope.theme, &path));
-            let path = themed.as_deref().unwrap_or(&path);
-            match program.intern(self.store, namespace, path, origin, entry.span) {
+            match self.intern(
+                scope
+                    .theme
+                    .filter(|_| origin == PathOrigin::Token && !global),
+                !global,
+                &path,
+                origin,
+                entry.span,
+            ) {
                 Ok(id) => Expr::Direct(id),
                 Err(issue) => {
                     error.get_or_insert(issue);
@@ -550,6 +551,14 @@ impl Expansion<'_> {
         error.map_or(Ok(expr), Err)
     }
     accessors! {
+        fn intern(&mut self, theme: Option<&str>, scoped: bool, path: &str, origin: PathOrigin, span: Span) -> Checked<PathId> = {
+            let name = theme.map(|theme| format_smolstr!("$theme::{theme}::{path}"));
+            let id = self.program.intern(self.store, scoped.then_some(self.namespace), name.as_deref().unwrap_or(path), origin, span)?;
+            if let Some(theme) = theme && self.scoped_tokens.insert(id) {
+                self.store.set(id, self.program.scoped_token(theme, self.themes, path)?);
+            }
+            Ok(id)
+        };
         fn count_binding(&mut self, span: Span) -> Checked<()> = {
             self.bindings += 1;
             self.program.check_limit(SandboxLimit::Bindings, self.bindings, span)
@@ -562,30 +571,32 @@ impl Expansion<'_> {
             let max_bytes = self.program.string_limit().unwrap_or(usize::MAX);
             self.store.evaluate(expr, max_bytes).map_err(|_| SandboxLimit::StringBytes.issue(max_bytes, span))
         };
-        fn install(&mut self, previous: &FxHashSet<PathId>, writes: &FxHashSet<SmolStr>) -> Checked<FxHashSet<PathId>> = {
+        fn install(&mut self, previous: &Definitions, writes: &FxHashSet<SmolStr>) -> Checked<Definitions> = {
             let program = self.program;
-            for (name, &(kind, _, span)) in &program.externs {
-                let value = self.store.find_path(name).and_then(|id| self.store.get(id));
-                if value.is_some_and(|v| *v != Null && ValueKind::from(v) != kind) {
-                    return Err(invalid(span, format!("host path `{name}` must contain {kind:?}")).into());
-                }
+            let mut next = Definitions::default();
+            for &id in &previous.externs { self.store.release_extern(id); }
+            for (name, &(contract, span)) in &program.externs {
+                let id = self.store.register_extern(name, contract).map_err(|_| invalid(span, format!("incompatible extern `{name}`")))?;
+                next.externs.push(id);
             }
             let scope = Scope::default();
             let mut first_computed = None;
             let mut defaults = Vec::new();
             let mut changes = Vec::new();
             for (name, entry, computed) in &program.definitions {
-                let path = program.intern(self.store, self.namespace, name, PathOrigin::Local, entry.span)?;
+                let path = program.intern(self.store, Some(self.namespace), name, PathOrigin::Local, entry.span)?;
                 if *computed {
+                    next.computed.insert(path);
                     first_computed.get_or_insert(entry.span);
                     let expr = self.bind(&scope, entry)?;
                     changes.push((path, Some(Computed::new(expr, program.string_limit(), entry.span))));
                 } else {
+                    next.state.insert(path);
                     defaults.push((path, entry, writes.contains(name)));
                 }
             }
-            let computed = changes.iter().map(|&(path, _)| path).collect();
-            changes.extend(self.store.replace_mount_paths(previous, &computed).into_iter().map(|id| (id, None)));
+            for &id in previous.state.difference(&next.state) { self.store.reset_source(id); }
+            changes.extend(previous.computed.difference(&next.computed).map(|&id| (id, None)));
             self.store
                 .replace_computed_internal(changes)
                 .map_err(|error| invalid(first_computed.unwrap_or_default(), error.to_string()))?;
@@ -600,11 +611,11 @@ impl Expansion<'_> {
                 !self.store.is_initialized(path)
             });
             for (path, entry, _) in defaults {
-                self.store.settle(Some(&computed))?;
+                self.store.settle(Some(&next.computed))?;
                 let value = self.read_value(&scope, entry)?;
                 self.store.set_default(path, value);
             }
-            Ok(computed)
+            Ok(next)
         };
         fn read_value(&mut self, scope: &Scope<'_>, entry: &Entry) -> Checked<UiValue> = {
             let expr = self.bind(scope, entry)?;
@@ -871,9 +882,9 @@ impl Expansion<'_> {
                 {
                     sandbox.access(self.store, name, origin, true, entry.span)?;
                 }
-                let read_only = matches!(self.program.externs.get(name), Some((_, true, _)));
-                let writable = !read_only && self.store.is_writable(path);
-                entry.span.ensure(writable, "binding path is read-only")?;
+                entry
+                    .span
+                    .ensure(self.store.is_writable(path), "binding path is read-only")?;
                 writes.push((prop.into(), WriteBinding { path, commit }));
             }
             props.push(Property(
@@ -882,6 +893,9 @@ impl Expansion<'_> {
                 PseudoState::empty(),
                 Some(entry.span),
             ));
+        }
+        if sandbox.is_some() {
+            self.check_edge_bindings(&props)?;
         }
         writes.sort_by(|(left, _), (right, _)| left.cmp(right));
         let max_string_bytes = self.program.string_limit();
@@ -920,6 +934,23 @@ impl Expansion<'_> {
         })
     }
     accessors! {
+        fn check_edge_bindings(&mut self, props: &[Property]) -> Checked<()> = {
+            let mut cost: FxHashMap<&str, (usize, usize)> = FxHashMap::default();
+            for Property(name, value, _, span) in props {
+                let (PropertyValue::Bound(expr), Some((group, sides))) = (value, edges(name)) else { continue; };
+                let span = span.unwrap_or_default();
+                let ops = expr.op_count(&mut |_| 1) + 1;
+                for (i, &side) in sides.iter().enumerate().filter(|(_, side)| name == group || name == **side) {
+                    if i != 0 && name == group { self.count_binding(span)?; }
+                    let (total, depth) = cost.entry(side).or_insert((1, 0));
+                    *total += ops;
+                    *depth += 1;
+                    self.program.check_limit(SandboxLimit::ExprOps, *total, span)?;
+                    self.program.check_limit(SandboxLimit::Depth, *depth, span)?;
+                }
+            }
+            Ok(())
+        };
         fn property(&mut self, scope: &Scope<'_>, name: &str, entry: &Entry, spec: TagSpec) -> Checked<PropertyValue> = {
             if let Asset(uri) = &entry.value
                 && matches!(name, "texture" | "material")
@@ -927,13 +958,7 @@ impl Expansion<'_> {
                 self.program
                     .check_limit(SandboxLimit::ExprOps, 1, entry.span)?;
                 self.count_binding(entry.span)?;
-                let path = self.program.intern(
-                    self.store,
-                    None,
-                    uri.as_str(),
-                    PathOrigin::Host,
-                    entry.span,
-                )?;
+                let path = self.store.path(uri.as_str());
                 return Ok(PropertyValue::Bound(Arc::new(Expr::Direct(path))));
             }
             let value = if let Some(value) = entry.constant() {
@@ -1021,6 +1046,7 @@ impl CustomTagSpec {
 type ActiveProps = SmallVec<[(SmolStr, UiValue); 2]>;
 
 data_records! { [Default] pub(crate) struct MountChanges {
+    pub(crate) owner: u64,
     values: FxHashMap<NodeId, ActiveProps>, pending: FxHashMap<NodeId, Change>,
     sessions_reset: FxHashSet<NodeId>,
 } }
@@ -1056,11 +1082,12 @@ impl MountChanges {
 }
 
 data_records! {
+    [Default] struct Definitions { externs: Vec<PathId>, state: FxHashSet<PathId>, computed: FxHashSet<PathId> }
     /// The compiled source and retained node identities for one mounted template.
     [] pub struct MountedBlueprint {
-        tree: TreeId, root: NodeId, template: SmolStr, namespace: Option<MountId>, program: Program,
-        nodes: SecondaryMap<NodeId, MountedNode>, changes: Rc<RefCell<MountChanges>>, themes: ThemeStack,
-        tokens: FxHashSet<PathId>, computed: FxHashSet<PathId>, watched: Watches, store_revision: u64,
+        tree: TreeId, store: StoreId, root: NodeId, template: SmolStr, namespace: MountId, program: Program,
+        nodes: SparseSecondaryMap<NodeId, MountedNode>, changes: Rc<RefCell<MountChanges>>, themes: ThemeStack,
+        tokens: FxHashSet<PathId>, scoped_tokens: FxHashSet<PathId>, definitions: Definitions, watched: Watches, store_revision: u64,
     }
 }
 impl MountedBlueprint {
@@ -1068,7 +1095,8 @@ impl MountedBlueprint {
         pub fn root(&self) -> NodeId = self.root;
         pub fn tree_id(&self) -> TreeId = self.tree;
         pub(crate) fn source(&self) -> &Arc<UiBlueprint> = &self.program.source;
-        pub(crate) fn namespace(&self) -> Option<&MountId> = self.namespace.as_ref();
+        /// The prefix for this mount's local declarations and design tokens.
+        pub fn namespace(&self) -> &MountId = &self.namespace;
         pub(crate) fn sandbox(&self) -> Option<&Sandbox> = self.program.sandbox.as_ref();
         pub fn source_span(&self, id: NodeId) -> Option<Span> = Some(self.nodes.get(id)?.span);
         pub fn tag(&self, id: NodeId) -> Option<&str> = Some(self.nodes.get(id)?.tag.as_str());
@@ -1082,8 +1110,12 @@ impl MountedBlueprint {
                 .filter(move |&id| self.tree == tree.id() && !self.is_host_container(id))
                 .flat_map(move |parent| tree.children(parent).iter().copied().filter_map(move |child|
                     (!self.nodes.contains_key(child)).then_some(MountOwnership { parent, child })));
-        fn check_tree(&self, tree: &UiTree) -> Result<()> =
-            Span::default().ensure(self.tree == tree.id(), "mount belongs to a different UI tree");
+        fn check_store(&self, store: &DataStore) -> Result<()> =
+            Span::default().ensure(self.store == store.id(), "mount belongs to a different DataStore");
+        fn check_owner(&self, tree: &UiTree, store: &DataStore) -> Result<()> = {
+            Span::default().ensure(self.tree == tree.id(), "mount belongs to a different UI tree")?;
+            self.check_store(store)
+        };
         /// Returns the authored value after the latest binding flush. Edge shorthands expose their longhands.
         pub fn active_prop(&self, id: NodeId, prop: &str) -> Option<UiValue> =
             find_prop(self.changes.borrow().props(id), canonical_property(self.tag(id)?, prop)).cloned();
@@ -1104,7 +1136,7 @@ impl MountedBlueprint {
         };
         /// Returns the host's confirmation prompt for a sandboxed action.
         pub fn action_confirmation(&self, store: &DataStore, action: ActionId) -> Option<&str> =
-            self.sandbox()?.confirmation(store.action_interner().resolve(action)?);
+            { self.check_store(store).ok()?; self.sandbox()?.confirmation(store.action_interner().resolve(action)?) };
         pub fn take_delta(&mut self) -> MountDelta = {
             let mut delta = MountDelta::default();
             let mut changes = self.changes.borrow_mut();
@@ -1129,7 +1161,7 @@ impl MountedBlueprint {
         };
     }
     pub fn flush(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<FlushStats> {
-        self.check_tree(tree)?;
+        self.check_owner(tree, store)?;
         let derived = store.evaluate_derived(tree);
         let dirty = |(&path, &rev)| store.revision(path) != Some(rev);
         if self.store_revision != store.change_revision() && self.watched.iter().any(dirty) {
@@ -1148,7 +1180,8 @@ impl MountedBlueprint {
         derived: usize,
     ) -> FlushStats {
         self.refresh_pseudo(tree, store);
-        let stats = store.flush_bindings(tree, derived);
+        let owner = self.changes.borrow().owner;
+        let stats = store.flush_bindings(tree, derived, Some(owner));
         self.refresh_pseudo(tree, store);
         stats
     }
@@ -1168,7 +1201,7 @@ impl MountedBlueprint {
         /// Previews a cascade state while preserving the tree's actual input state.
         pub fn force_pseudo(&mut self, tree: &mut UiTree, store: &mut DataStore,
             id: NodeId, forced: Option<PseudoState>) -> bool = {
-            if self.tree != tree.id() { return false; }
+            if self.check_owner(tree, store).is_err() || tree.kind(id).is_none() { return false; }
             let Some(node) = self.nodes.get_mut(id) else { return false };
             node.forced = forced;
             if node.sync_pseudo(tree.pseudo_state(id)) {
@@ -1179,7 +1212,7 @@ impl MountedBlueprint {
         /// Applies theme layers in order. Subtree theme overrides retain precedence.
         pub fn set_themes(&mut self, tree: &mut UiTree, store: &mut DataStore,
             names: impl IntoIterator<Item = SmolStr>) -> Result<()> = {
-            self.check_tree(tree)?;
+            self.check_owner(tree, store)?;
             let themes: ThemeStack = names.into_iter().collect();
             if self.themes != themes {
                 self.apply(tree, store, None, Some(themes))?;
@@ -1189,7 +1222,7 @@ impl MountedBlueprint {
         /// Updates the top cascade tier. Clearing a property reveals its underlying value.
         pub fn set_transition_value(&mut self, tree: &mut UiTree, store: &mut DataStore,
             id: NodeId, property: &str, value: Option<UiValue>) -> bool = {
-            if self.tree != tree.id() { return false; }
+            if self.check_owner(tree, store).is_err() || tree.kind(id).is_none() { return false; }
             let Some(node) = self.nodes.get_mut(id) else { return false };
             let prop = canonical_property(&node.tag, property);
             let position = node.active.iter().position(|Property(name, _, _, _)| name == prop);
@@ -1203,31 +1236,40 @@ impl MountedBlueprint {
             true
         };
         /// Removes the mount from its owning tree and returns its final delta.
-        /// A different tree yields an empty delta. The mount can still be unmounted from its owner.
+        /// A different owner yields an empty delta.
         pub fn unmount(&mut self, tree: &mut UiTree, store: &mut DataStore) -> MountDelta = {
-            if self.tree != tree.id() { return MountDelta::default(); }
+            if self.check_owner(tree, store).is_err() || self.root == NodeId::default() { return MountDelta::default(); }
             let root = std::mem::take(&mut self.root);
             self.remove(tree, store, root);
-            let empty = FxHashSet::default();
-            let computed = store.replace_mount_paths(&std::mem::take(&mut self.computed), &empty);
+            let Definitions { externs, state, computed } = std::mem::take(&mut self.definitions);
             let _ = store.replace_computed(computed.into_iter().map(|id| (id, None)));
-            for id in store.replace_mount_paths(&std::mem::take(&mut self.tokens), &empty) { store.set(id, Null); }
+            for id in state.into_iter().chain(self.tokens.drain()).chain(self.scoped_tokens.drain()) { store.reset_source(id); }
+            for path in externs { store.release_extern(path); }
+            for (id, node) in self.nodes.drain() {
+                self.changes.borrow_mut().remove(id, node.host_container);
+                store.unsubscribe_node(tree.id(), id);
+            }
+            store.clear_mount_work(tree.id(), self.changes.borrow().owner);
+            store.release_namespace(&self.namespace);
             self.watched.clear();
             self.take_delta()
         };
         fn apply(&mut self, tree: &mut UiTree, store: &mut DataStore,
             replacement: Option<(Program, &FxHashSet<SmolStr>)>, themes: Option<ThemeStack>) -> Checked<FlushStats> = {
-            self.check_tree(tree)?;
             let program = replacement.as_ref().map_or(&self.program, |(program, _)| program);
-            let namespace = self.namespace.as_ref();
+            let namespace = &self.namespace;
             let next_themes = themes.as_deref().unwrap_or(&self.themes);
             let names = self.themes.iter().chain(next_themes).map(SmolStr::as_str);
             let rebuild = replacement.is_some()
                 || program.sandbox.is_some()
                 || themes.is_none()
                 || !self.watched.is_empty()
+                || !self.scoped_tokens.is_empty()
                 || program.rules(names).next().is_some();
             let mut draft = store.draft();
+            if self.root == NodeId::default() && !draft.claim_namespace(namespace) {
+                return Err(invalid(Span::default(), "mount namespace is already in use").into());
+            }
             draft.sync_tree_tokens(tree);
             draft.sync_localizer();
             let tokens = (themes.is_some() || replacement.is_some())
@@ -1242,17 +1284,19 @@ impl MountedBlueprint {
             }
             let mut expansion = Expansion {
                 program, store: &mut draft, namespace, themes: next_themes,
-                watched: Watches::default(), visits: 0, bindings: 0,
+                watched: Watches::default(), scoped_tokens: FxHashSet::default(), visits: 0, bindings: 0,
             };
-            let computed = replacement
+            let definitions = replacement
                 .as_ref()
-                .map(|(_, writes)| expansion.install(&self.computed, writes))
+                .map(|(_, writes)| expansion.install(&self.definitions, writes))
                 .transpose()?;
-            let derived = expansion.store.settle(computed.as_ref())?;
+            let derived = expansion.store.settle(definitions.as_ref().map(|paths| &paths.computed))?;
             let template = program.template(&self.template, Span::default())?;
             let desired = expansion.children(&Scope::default(), template, 1)?;
             self.watched = expansion.watched;
-            if let Some(computed) = computed { self.computed = computed; }
+            for &id in self.scoped_tokens.difference(&expansion.scoped_tokens) { expansion.store.reset_source(id); }
+            self.scoped_tokens = expansion.scoped_tokens;
+            if let Some(definitions) = definitions { self.definitions = definitions; }
             if let Some(tokens) = tokens { self.tokens = tokens; }
             store.publish(draft);
             self.store_revision = store.change_revision();
@@ -1279,9 +1323,7 @@ impl MountedBlueprint {
             }
             drop(changes);
             if let Some(themes) = themes { self.themes = themes; }
-            if let Some((program, _)) = replacement {
-                self.program = program;
-            }
+            if let Some((program, _)) = replacement { self.program = program; }
             self.refresh_pseudo(tree, store);
             Ok(stats)
         };
@@ -1466,19 +1508,22 @@ accessors! {
 accessors! {
     pub(crate) fn mount_internal(tree: &mut UiTree, store: &mut DataStore, source: Arc<UiBlueprint>,
         template: &str, namespace: Option<MountId>, custom_tags: &[CustomTagSpec], sandbox: Option<Sandbox>) -> Checked<MountedBlueprint> = {
+        let owner = next_id();
         let mut mounted = MountedBlueprint {
-            tree: tree.id(), root: NodeId::default(), template: template.into(), namespace,
+            tree: tree.id(), store: store.id(), root: NodeId::default(), template: template.into(),
+            namespace: namespace.unwrap_or_else(|| MountId(format_smolstr!("fret.mount.{owner}"))),
             program: Program { custom_tags: custom_tags.to_vec(), ..Program::default() },
-            nodes: SecondaryMap::new(), changes: Rc::default(), themes: ThemeStack::new(),
-            tokens: FxHashSet::default(), computed: FxHashSet::default(), watched: Watches::default(), store_revision: 0,
+            nodes: SparseSecondaryMap::new(), changes: Rc::new(RefCell::new(MountChanges { owner, ..Default::default() })), themes: ThemeStack::new(),
+            tokens: FxHashSet::default(), scoped_tokens: FxHashSet::default(), definitions: Definitions::default(), watched: Watches::default(), store_revision: 0,
         };
         patch_draft(tree, store, &mut mounted, source, sandbox, &FxHashSet::default())?;
         Ok(mounted)
     };
     pub(crate) fn patch_draft(tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,
         source: Arc<UiBlueprint>, sandbox: Option<Sandbox>, writes: &FxHashSet<SmolStr>) -> Checked<()> = {
+        mounted.check_owner(tree, store)?;
         let sandbox = mounted.sandbox().cloned().or(sandbox);
-        if let Some(sandbox) = &sandbox { sandbox.validate(&source, store)?; }
+        if let Some(sandbox) = &sandbox { sandbox.validate(&source, store, &mounted.template)?; }
         let program = Program::compile(source, &mounted.program.custom_tags, sandbox)?;
         mounted.apply(tree, store, Some((program, writes)), None).map(|_| ())
     };
@@ -1640,8 +1685,8 @@ fn refresh_node(
         tree.set_animation(id, effects.animation.as_deref().cloned());
     }
     changes.borrow_mut().replace(id, values, effects_changed);
-    store.replace_bindings(tree.id(), id, bindings);
-    store.track_mount(tree.id(), id, changes, node.max_string_bytes, |name| {
+    store.replace_owned_bindings(tree, id, bindings, Some((changes, node.max_string_bytes)));
+    store.track_animations(tree.id(), id, |name| {
         MotionProperty::from_name(name).is_some_and(|p| effects.animates(p))
     });
     if effects_changed {

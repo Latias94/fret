@@ -334,3 +334,27 @@ fn draft_updates_canonical_names_in_aliased_files() {
     assert_eq!(draft.source().declarations("computed").count(), 1);
     assert_eq!(draft.source().declarations("style").count(), 2);
 }
+
+#[test]
+fn imported_externs_cannot_widen_or_retype_root_contracts() {
+    for peer in ["extern score i32", "extern score bool read-only=#true"] {
+        let mut provider = Provider::new([
+            (
+                "root.fret",
+                Some(
+                    "import \"peer.fret\" as=peer\nextern score i32 read-only=#true\ntemplate Main { text \"{score}\"; }",
+                ),
+            ),
+            ("peer.fret", Some(peer)),
+        ]);
+        let blueprint = load_blueprint(&mut provider, &AssetUri::new("root.fret").unwrap())
+            .unwrap()
+            .unwrap();
+        let mut store = DataStore::new();
+        let mut tree = UiTree::new();
+        let error = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap_err();
+        assert!(error.message.contains("conflicting extern"));
+        assert!(tree.is_empty());
+        assert!(store.find_path("score").is_none());
+    }
+}

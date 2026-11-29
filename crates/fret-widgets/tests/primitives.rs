@@ -219,7 +219,7 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
     }
     let token = store.path_with_origin("$surface.raised", PathOrigin::Token);
     store.set(token, UiValue::Color(Color::WHITE));
-    ui.widgets.bind_theme(&ui.tree, &mut store, ui.root);
+    ui.widgets.bind_theme(&ui.tree, &mut store, ui.root, None);
     store.flush(&mut ui.tree);
     assert_eq!(ui.tree.style(button).unwrap().background, Color::WHITE);
     store.set(token, UiValue::Color(Color::BLACK));
@@ -564,11 +564,28 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     ui.navigate(NavDirection::Right);
     let third = ui.widgets.tab_panel(tabs, 2).unwrap();
     assert_eq!(ui.tree.parent(second), Some(parked));
+    let mut store = DataStore::new();
+    let label = ui
+        .widgets
+        .spawn(
+            &mut ui.tree,
+            Some(third),
+            Primitive::Text("Temporary".into()),
+            Default::default(),
+        )
+        .unwrap();
+    let color = store.path("$text.primary");
+    store.set(color, UiValue::Color(Color::BLACK));
+    ui.widgets.bind_theme(&ui.tree, &mut store, third, None);
+    assert!(store.flush(&mut ui.tree).bindings_evaluated > 0);
+    assert_eq!(ui.tree.style(label).unwrap().text_color, Color::BLACK);
     ui.navigate(NavDirection::Right);
     assert_eq!(ui.widgets.selected_tab(tabs), Some(0));
     assert_eq!(ui.widgets.tab_panel(tabs, 0), Some(first));
     assert_eq!(ui.tree.style(first).unwrap().display, Display::Grid);
     assert!(ui.tree.kind(third).is_none());
+    store.set(color, UiValue::Color(Color::WHITE));
+    assert_eq!(store.flush(&mut ui.tree).bindings_evaluated, 0);
     assert_eq!(WidgetKind::ALL.len(), 12);
 }
 

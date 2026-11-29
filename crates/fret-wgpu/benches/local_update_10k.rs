@@ -163,7 +163,7 @@ mod native {
         let path = store.path_with_origin(path, PathOrigin::Local);
         let property = if edit_text { "value" } else { "background" };
         store.replace_bindings(
-            tree.id(),
+            &tree,
             edited,
             [(property.into(), Arc::new(CompiledExpr::Direct(path)), None)],
         );

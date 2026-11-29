@@ -924,3 +924,192 @@ fn deterministic_random_stream_matches_state_model_after_each_batch() {
         );
     }
 }
+
+#[test]
+fn empty_themes_do_not_multiply_interned_token_paths() {
+    use std::fmt::Write;
+    let mut source = String::from("tokens {\n");
+    for i in 0..1_000 {
+        writeln!(source, "    t{i} {i};").unwrap();
+    }
+    source.push_str("}\n");
+    for i in 0..1_000 {
+        writeln!(source, "theme t{i} {{}}").unwrap();
+    }
+    source.push_str("template Main { text theme=t999 value=$t998; }");
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let before = store.path("probe.before");
+    let mounted = mount(&source, &mut tree, &mut store, &policy());
+    let after = store.path("probe.after");
+    assert_eq!(
+        tree.kind(tree.children(mounted.root())[0]),
+        Some(&NodeKind::Text("998".into()))
+    );
+    assert!(
+        after.0 - before.0 <= 1_008,
+        "{} interned paths",
+        after.0 - before.0
+    );
+}
+
+#[test]
+fn an_uncalled_decoy_cannot_hide_entry_point_reads_or_writes() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    for (prop, kind) in [
+        ("value", ValidationKind::ReadPath),
+        ("bind:value", ValidationKind::WritePath),
+    ] {
+        let source = format!(
+            r#"
+          template Main {{ if "false" {{ text_input {prop}="{{secret.field}}"; }}; }}
+          template Decoy {{ use Main secret="0"; }}
+        "#
+        );
+        let document = parse_blueprint(&source).unwrap();
+        let manifest = document.extract_manifest().unwrap();
+        assert!(
+            manifest
+                .read_paths
+                .iter()
+                .any(|entry| entry.name == "secret.field")
+        );
+        if prop.starts_with("bind:") {
+            assert!(
+                manifest
+                    .write_paths
+                    .iter()
+                    .any(|entry| entry.name == "secret.field")
+            );
+        }
+        let mut policy = policy();
+        if prop.starts_with("bind:") {
+            policy.readable_host_paths.insert("secret.field".into());
+        }
+        let draft = BlueprintDraft::new(document);
+        assert_eq!(
+            draft
+                .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+                .unwrap_err()[0]
+                .kind,
+            kind
+        );
+        assert!(tree.is_empty());
+        assert!(store.find_path("secret.field").is_none());
+    }
+}
+
+#[test]
+fn edge_cascade_accounts_for_shorthand_fanout_and_nested_operations() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    policy.readable_host_paths.insert("pad".into());
+    policy.limits.max_bindings = 5;
+    let draft =
+        BlueprintDraft::new(parse_blueprint(r#"template Main { box padding="{pad}"; }"#).unwrap());
+    assert_eq!(
+        draft
+            .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+            .unwrap_err()[0]
+            .kind,
+        ValidationKind::Limit(SandboxLimit::Bindings)
+    );
+    policy.limits.max_bindings = 16_000;
+    policy.limits.max_nodes = 8_000;
+    let source = format!(
+        "style box {{ {} }}\ntemplate Main {{ box; }}",
+        r#"margin-start "{pad}";"#.repeat(2_000)
+    );
+    let draft = BlueprintDraft::new(parse_blueprint(&source).unwrap());
+    assert!(matches!(
+        draft
+            .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+            .unwrap_err()[0]
+            .kind,
+        ValidationKind::Limit(SandboxLimit::Depth | SandboxLimit::ExprOps)
+    ));
+    assert!(tree.is_empty());
+}
+
+#[test]
+fn granted_texture_uris_need_only_asset_permission() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    policy.allowed_assets.insert("art/icon.png".into());
+    let texture = store.key::<TextureId>("art/icon.png");
+    store.set_typed(texture, TextureId(19));
+    let mounted = mount(
+        r#"template Main { sprite atlas="art/icon.png"; }"#,
+        &mut tree,
+        &mut store,
+        &policy,
+    );
+    let id = tree.children(mounted.root())[0];
+    assert!(matches!(
+        tree.kind(id),
+        Some(NodeKind::Sprite {
+            texture: TextureId(19),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn assets_on_action_entries_still_require_action_permission() {
+    use fret_data::asset::AssetUri;
+    let mut source = parse_blueprint("template Main { button on-click=accept; }").unwrap();
+    let button = &mut source.declarations[0].children[0];
+    std::sync::Arc::make_mut(&mut button.entries)[0].value =
+        PropExpr::Asset(AssetUri::new("accept").unwrap());
+    let mut policy = policy();
+    policy.allowed_assets.insert("accept".into());
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let draft = BlueprintDraft::new(source);
+    assert_eq!(
+        draft
+            .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+            .unwrap_err()[0]
+            .kind,
+        ValidationKind::Action
+    );
+    policy
+        .allowed_actions
+        .insert("mod.editor.accept".into(), ActionPermission::default());
+    assert!(
+        draft
+            .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+            .is_ok()
+    );
+}
+
+#[test]
+fn action_routing_rejects_oversized_strings_from_sandboxed_editors() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let path = store.path("host.label");
+    let mut policy = policy();
+    policy.readable_host_paths.insert("host.label".into());
+    policy.writable_host_paths.insert("host.label".into());
+    policy.limits.max_string_bytes = 48;
+    let mounted = mount(
+        r#"template Main { text_input bind:value="{host.label}"; }"#,
+        &mut tree,
+        &mut store,
+        &policy,
+    );
+    let source = tree.children(mounted.root())[0];
+    for (size, allowed) in [(48, true), (49, false)] {
+        let action = UiAction::SetPath {
+            source,
+            path,
+            value: UiValue::Str("x".repeat(size).into()),
+            phase: EditPhase::Commit,
+            source_kind: ChangeSource::Programmatic,
+        };
+        assert_eq!(store.route_action(tree.id(), action).is_some(), allowed);
+    }
+}

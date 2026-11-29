@@ -76,7 +76,25 @@ pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<String, Er
     )?;
     let path_names = paths.iter().map(|handle| handle.name).collect();
     validate_overrides(&options.path_types, &path_names, "path")?;
+    let locals: BTreeSet<_> = blueprint
+        .declarations
+        .iter()
+        .filter(|node| matches!(node.tag.as_str(), "state" | "computed"))
+        .filter_map(|node| {
+            Some(blueprint.canonical_name(node.span.file_id, node.arg(0)?.as_str()?))
+        })
+        .collect();
     for path in &mut paths {
+        path.origin = if locals.contains(path.name) {
+            Some("Local")
+        } else if path.name.starts_with('$')
+            && !path.name.starts_with("$env.")
+            && !path.name.starts_with("$locale.")
+        {
+            Some("Token")
+        } else {
+            None
+        };
         let ty = match options.path_types.get(path.name) {
             Some(ty) => {
                 let parsed =
@@ -157,6 +175,7 @@ struct Handle<'a> {
     name: &'a str,
     ident: String,
     kind: HandleKind<'a>,
+    origin: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -203,6 +222,7 @@ fn handles<'a>(
                 name,
                 ident,
                 kind: handle_kind.clone(),
+                origin: None,
             })
         })
         .collect()
@@ -276,8 +296,13 @@ fn render_group(out: &mut String, group: &str, handles: &[Handle<'_>]) {
     if !handles.is_empty() {
         out.push('\n');
     }
+    let scope = if handles.iter().any(|handle| handle.origin.is_some()) {
+        ", namespace: &::fret_data::MountId"
+    } else {
+        ""
+    };
     out.push_str(&format!(
-        "    pub fn intern({store}: &mut ::fret_data::DataStore) -> Self {{\n"
+        "    pub fn intern({store}: &mut ::fret_data::DataStore{scope}) -> Self {{\n"
     ));
     if handles.is_empty() {
         out.push_str("        Self {}\n");
@@ -291,9 +316,20 @@ fn render_group(out: &mut String, group: &str, handles: &[Handle<'_>]) {
                 HandleKind::DynamicPath => "path",
                 HandleKind::Action => "action_interner_mut().intern",
             };
-            out.push_str(&format!(
-                "            {ident}: store.{intern}(Self::{constant}),\n"
-            ));
+            if let Some(origin) = handle.origin {
+                let path =
+                    format!("store.path_with_origin(&name, ::fret_data::PathOrigin::{origin})");
+                let resolve = if matches!(handle.kind, HandleKind::TypedPath(_)) {
+                    format!("{path}; store.key(&name)")
+                } else {
+                    path
+                };
+                out.push_str(&format!("            {ident}: {{ let name = namespace.qualify(Self::{constant}); {resolve} }},\n"));
+            } else {
+                out.push_str(&format!(
+                    "            {ident}: store.{intern}(Self::{constant}),\n"
+                ));
+            }
         }
         out.push_str("        }\n");
     }

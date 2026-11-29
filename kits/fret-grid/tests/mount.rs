@@ -117,7 +117,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     let label = store.path("asset_label");
     store.set(label, UiValue::Str("Bound asset".into()));
     store.replace_bindings(
-        tree.id(),
+        &tree,
         slot,
         [("value".into(), Arc::new(CompiledExpr::Direct(label)), None)],
     );

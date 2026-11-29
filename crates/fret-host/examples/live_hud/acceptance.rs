@@ -398,13 +398,12 @@ fn verify_inspector(
     mut frame: impl FnMut(&mut Hud) -> Result<[u32; 6]>,
 ) -> Result<()> {
     press_named(hud, NamedKey::F12, now)?;
-    let panel = hud
-        .inspector()
-        .ok_or("F12 did not open the inspector")?
-        .root();
+    let inspector = hud.inspector().ok_or("F12 did not open the inspector")?;
+    let panel = inspector.root();
+    let namespace = inspector.namespace().clone();
     let [pipeline, texture, order, transform, barrier, scissor] = frame(hud)?;
     frame(hud)?;
-    let stats = value(hud, "fret.visual.stats")
+    let stats = value(hud, &namespace.qualify("stats"))
         .and_then(UiValue::as_str)
         .unwrap_or_default();
     if !stats.starts_with(&format!("{} nodes", hud.tree.len()))
@@ -493,7 +492,7 @@ fn verify_inspector(
         return Err("inspector did not patch the retained Pulse skill".into());
     }
     click_inspector(hud, "Export diff", now)?;
-    let export = value(hud, "fret.visual.export")
+    let export = value(hud, &namespace.qualify("export"))
         .and_then(UiValue::as_str)
         .ok_or("inspector export is missing")?;
     let diff = parse_blueprint(&format!("template \"Export\" {{\n{export}}}"))?;

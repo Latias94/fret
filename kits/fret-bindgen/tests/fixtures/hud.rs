@@ -36,7 +36,7 @@ impl Paths {
     pub const PLAYER_SCORE: &str = "player.score";
     pub const READY: &str = "ready";
 
-    pub fn intern(store: &mut ::fret_data::DataStore) -> Self {
+    pub fn intern(store: &mut ::fret_data::DataStore, namespace: &::fret_data::MountId) -> Self {
         Self {
             camera_offset: store.key(Self::CAMERA_OFFSET),
             camera_position: store.key(Self::CAMERA_POSITION),
@@ -44,7 +44,7 @@ impl Paths {
             card_icon: store.key(Self::CARD_ICON),
             card_tint: store.key(Self::CARD_TINT),
             card_width: store.key(Self::CARD_WIDTH),
-            draft: store.path(Self::DRAFT),
+            draft: { let name = namespace.qualify(Self::DRAFT); store.path_with_origin(&name, ::fret_data::PathOrigin::Local) },
             host_message: store.path(Self::HOST_MESSAGE),
             hud_zoom: store.key(Self::HUD_ZOOM),
             player_health: store.key(Self::PLAYER_HEALTH),

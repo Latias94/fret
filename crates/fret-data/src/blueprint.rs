@@ -457,7 +457,12 @@ struct Call<'a> {
     locals: Locals<'a>,
 }
 impl UiBlueprint {
+    /// Describes the document's host dependencies, with `Main` treated as an entry point.
     pub fn extract_manifest(&self) -> Parsed<BlueprintManifest> {
+        self.manifest_for("Main")
+    }
+
+    pub(crate) fn manifest_for(&self, entry: &str) -> Parsed<BlueprintManifest> {
         let mut scan = Manifest {
             source: self,
             symbols: PathInterner::default(),
@@ -477,6 +482,7 @@ impl UiBlueprint {
                 _ => {}
             }
         }
+        scan.calls.remove(entry);
         for node in self.declarations.iter().filter(|node| node.tag != "import") {
             let template = scan.declaration(node);
             let body = match node.tag.as_str() {
@@ -548,7 +554,8 @@ impl<'a> Manifest<'a> {
         let field = entry.field();
         if let Asset(uri) = &entry.value {
             self.asset(uri, span);
-        } else if field.starts_with("on-")
+        }
+        if field.starts_with("on-")
             && let Some(action) = entry.as_str()
         {
             record(&mut self.out.actions, action, span);

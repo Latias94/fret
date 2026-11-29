@@ -20,7 +20,7 @@ use fret_core::{
         SemanticsNumeric, SemanticsRole,
     },
 };
-use fret_data::{DataStore, PathOrigin, expr::CompiledExpr};
+use fret_data::{DataStore, MountId, PathOrigin, expr::CompiledExpr};
 use fret_render::{NineSliceInsets, TextureId, UvRect};
 use smol_str::{SmolStr, format_smolstr};
 
@@ -387,6 +387,19 @@ impl Widgets {
         tree.remove_subtree(id)
     }
 
+    /// Drops controller state for nodes retired outside the widget registry.
+    pub fn prune(&mut self, tree: &mut UiTree) {
+        let live = |id, tree: &UiTree| tree.kind(id).is_some();
+        if let Some((id, _)) = self.number.as_ref()
+            && !live(*id, tree)
+        {
+            self.cancel_number(tree, *id);
+        }
+        self.kinds.retain(|&id, _| live(id, tree));
+        self.controls.retain(|&id, _| live(id, tree));
+        self.targets.retain(|&id, _| live(id, tree));
+    }
+
     /// Suspends popup and pointer routing and ends edits before hiding a subtree.
     pub fn suspend(&mut self, tree: &mut UiTree, root: NodeId) {
         if let Some((node, _)) = self.number.as_ref()
@@ -430,7 +443,13 @@ impl Widgets {
 
     /// Binds the widget subtree to the canonical theme paths. Call when mounting a themed subtree.
     /// These are the style bindings for these nodes. Values continue to update via `DataStore::flush`.
-    pub fn bind_theme(&self, tree: &UiTree, store: &mut DataStore, root: NodeId) {
+    pub fn bind_theme(
+        &self,
+        tree: &UiTree,
+        store: &mut DataStore,
+        root: NodeId,
+        namespace: Option<&MountId>,
+    ) {
         let mut nodes = vec![(root, false)];
         while let Some((id, popup)) = nodes.pop() {
             for &child in tree.children(id) {
@@ -473,11 +492,15 @@ impl Widgets {
                 let bindings: Vec<_> = tokens
                     .into_iter()
                     .map(|(prop, token)| {
-                        let path = store.path_with_origin(token, PathOrigin::Token);
+                        let scoped = namespace.map(|scope| scope.qualify(token));
+                        let path = store.path_with_origin(
+                            scoped.as_deref().unwrap_or(token),
+                            PathOrigin::Token,
+                        );
                         (prop.into(), Arc::new(CompiledExpr::Direct(path)), None)
                     })
                     .collect();
-                store.replace_bindings(tree.id(), id, bindings);
+                store.replace_bindings(tree, id, bindings);
             }
         }
     }

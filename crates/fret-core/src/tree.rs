@@ -5,6 +5,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
+        mpsc,
     },
 };
 
@@ -407,6 +408,7 @@ tree_columns! {
         pub(crate) input: InputState,
         pub(crate) motion: MotionState,
         pub(crate) observation: Option<Mutex<Observation>>,
+        removal_listeners: Mutex<SmallVec<[mpsc::Sender<NodeId>; 1]>>,
         affines_dirty: bool,
         pub(crate) dirty_visuals: bool,
     }
@@ -445,7 +447,14 @@ impl UiTree {
         pub fn drain_pseudo_dirty(&mut self, matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = NodeId> =
             self.pseudo_dirty.extract_if(matches);
         /// Drains nodes whose value bindings may resume after an edit.
-        pub fn drain_finished_text_edits(&mut self) -> impl Iterator<Item = NodeId> + '_ = self.finished_editing.drain();
+        pub fn drain_finished_text_edits(&mut self, matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = NodeId> =
+            self.finished_editing.extract_if(matches);
+        /// Reports retired IDs to binding owners outside the core crate.
+        pub fn watch_removals(&self) -> mpsc::Receiver<NodeId> = {
+            let (sender, receiver) = mpsc::channel();
+            self.removal_listeners.lock().expect("removal listeners").push(sender);
+            receiver
+        };
         /// Cancels a reused node's interaction before its authored identity or binding changes.
         pub fn reset_interactive_state(&mut self, id: NodeId) -> () = {
             self.cancel_text_editing(id);
@@ -569,6 +578,10 @@ impl UiTree {
             self.motion.remove(curr);
             self.layout.remove(curr);
             self.clear_columns(curr);
+            self.removal_listeners
+                .get_mut()
+                .expect("removal listeners")
+                .retain(|listener| listener.send(curr).is_ok());
             self.track_observation(|stats| stats.removed += 1);
             stack.extend(self.links.remove(curr).expect("live child").children);
             if let Some((flags, index)) = self.dirty.remove(curr)

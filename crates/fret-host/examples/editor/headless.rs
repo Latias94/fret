@@ -612,19 +612,22 @@ fn visual_inspector(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) 
             .expect("visual inspector control")
             .id
     };
+    let namespace = editor
+        .workspace
+        .visual
+        .as_ref()
+        .unwrap()
+        .0
+        .namespace()
+        .clone();
     let read = |ui: &HostedSurface, path| {
         ui.store
-            .find_path(path)
+            .find_path(&namespace.qualify(path))
             .and_then(|id| ui.store.get(id))
             .cloned()
             .expect("visual inspector state")
     };
-    assert!(
-        read(ui, "fret.visual.stats")
-            .as_str()
-            .unwrap()
-            .contains("Batch breaks")
-    );
+    assert!(read(ui, "stats").as_str().unwrap().contains("Batch breaks"));
     let pick = find_control(ui, "Pick");
     click(editor, SCENE, ui, pick);
     let viewport = editor.workspace.viewport;
@@ -638,10 +641,7 @@ fn visual_inspector(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) 
     gpu.frame(editor, SCENE, ui)?;
     let action = find_control(ui, "Apply");
     click(editor, SCENE, ui, action);
-    assert_eq!(
-        read(ui, "fret.visual.report").as_str(),
-        Some("Applied background")
-    );
+    assert_eq!(read(ui, "report").as_str(), Some("Applied background"));
     assert_eq!(
         ui.tree.style(viewport).unwrap().background,
         fret_render::Color::from_srgb8(57, 90, 145, 255)

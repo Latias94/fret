@@ -65,7 +65,7 @@ records! {
     #[derive(Default)]
     struct NodeMotion { transitions: SmallVec<[TransitionTrack; 2]>, player: Option<AnimationPlayer> }
     #[derive(Default)]
-    pub(crate) struct MotionState { reduced: bool, nodes: FxHashMap<NodeId, NodeMotion>, active: BTreeSet<NodeId> }
+    pub(crate) struct MotionState { reduced: bool, preference_revision: u64, nodes: FxHashMap<NodeId, NodeMotion>, active: BTreeSet<NodeId> }
     #[derive(Default)]
     pub struct LayerStack {
         // Persistent layers follow overlays in paint order.
@@ -910,6 +910,7 @@ impl MotionState {
 impl UiTree {
     accessors! {
         pub fn reduced_motion(&self) -> bool = self.motion.reduced;
+        pub fn motion_preference_revision(&self) -> u64 = self.motion.preference_revision;
         /// Reports motion that still needs frame ticks under the current motion preference.
         pub fn has_active_animations(&self) -> bool = self.motion.active.iter().any(|id| {
             let node = &self.motion.nodes[id];
@@ -917,7 +918,10 @@ impl UiTree {
                 || node.player.as_ref().is_some_and(|player| player.running(self.motion.reduced))
         });
         pub fn set_reduced_motion(&mut self, reduced: bool) -> () = {
-            if update(&mut self.motion.reduced, reduced) { self.tick_animations(0.0); }
+            if update(&mut self.motion.reduced, reduced) {
+                self.motion.preference_revision = crate::tree::next_identity();
+                self.tick_animations(0.0);
+            }
         };
         pub(crate) fn animate_property(&mut self, id: NodeId, prop: MotionProperty, value: &UiValue) -> bool =
             prop.value(value).is_some_and(|value| self.apply_motion(id, prop, value, true));

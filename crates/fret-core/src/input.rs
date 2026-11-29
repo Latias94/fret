@@ -394,7 +394,7 @@ records! {
         drag: Option<DragSession>,
         drag_preview: Option<NodeId>, drag_over: Option<DropHit>,
         cues: Vec<UiCue>, actions: Vec<UiAction>, keymap: Keymap,
-        device: ActiveInputDevice, seat: u32, mouse_drift: [f32; 2],
+        device: ActiveInputDevice, pub(crate) activity: u64, seat: u32, mouse_drift: [f32; 2],
         activation: Option<NodeId>, navigation: Option<NavDirection>, pointer_lock: Option<bool>,
     }
 }
@@ -519,6 +519,7 @@ impl UiTree {
     }
     accessors! {
         pub fn active_input_device(&self) -> ActiveInputDevice = self.input.device;
+        pub fn input_activity(&self) -> u64 = self.input.activity;
         pub fn keymap_mut(&mut self) -> &mut Keymap = &mut self.input.keymap;
         fn keyboard_target(&self, scope: Option<NodeId>) -> Option<NodeId> =
             self.focused().filter(|&id| scope.is_none_or(|root| self.is_within(id, root)));
@@ -833,6 +834,7 @@ impl UiTree {
         }
     }
     fn switch_device(&mut self, device: ActiveInputDevice) {
+        self.input.activity = crate::tree::next_identity();
         if !update(&mut self.input.device, device) {
             return;
         }
@@ -1307,13 +1309,15 @@ impl UiTree {
         use InputEvent::*;
         use KeyCode::{Arrow, Enter, Escape, Modifier, Space, Tab};
         let device = match &event {
-            Navigate { device, .. } | Confirm { device } | Cancel { device } => *device,
-            KeyDown { stroke, .. } if stroke.key != Modifier => ActiveInputDevice::Keyboard,
-            ImePreedit { .. } | TextCommit(_) => ActiveInputDevice::Keyboard,
-            _ => self.input.device,
+            Navigate { device, .. } | Confirm { device } | Cancel { device } => Some(*device),
+            KeyDown { stroke, .. } if stroke.key != Modifier => Some(ActiveInputDevice::Keyboard),
+            ImePreedit { .. } | TextCommit(_) => Some(ActiveInputDevice::Keyboard),
+            _ => None,
         };
-        self.switch_device(device);
-        let source = device.source();
+        if let Some(device) = device {
+            self.switch_device(device);
+        }
+        let source = self.input.device.source();
         let scope = self.layers().shortcut_scope();
         let target = self.keyboard_target(scope);
         self.route(root, target.or(scope).unwrap_or(root), path);
