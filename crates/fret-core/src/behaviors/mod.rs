@@ -3,18 +3,24 @@
 mod focus;
 mod layers;
 mod motion;
+mod placement;
+pub mod tooltip;
 
 pub use focus::{
     FocusCause, FocusRecovery, FocusScope, Interaction, NavNeighbors, NavTarget, RovingFocus,
     SpatialNav,
 };
-pub use layers::{Layer, LayerKind, LayerStack, PlacementSide, compute_placement};
+pub use layers::{Layer, LayerKind, LayerStack};
 pub use motion::{
     Animation, Curve, KeyframeTrack, MotionProperty, SpringSolver, TransitionSpec, TransitionTrack,
+};
+pub use placement::{
+    Placement, PlacementAdjustments, PlacementAlign, PlacementSide, compute_placement,
 };
 
 pub(crate) use focus::{FocusState, accepts_focus};
 pub(crate) use motion::MotionState;
+pub use tooltip::Tooltip;
 
 use fret_render::Rect;
 use rustc_hash::FxHashSet;

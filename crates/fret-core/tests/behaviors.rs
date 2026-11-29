@@ -1,6 +1,6 @@
 use fret_core::behaviors::{
     Animation, Curve, FocusCause, FocusRecovery, FocusScope, KeyframeTrack, MotionProperty,
-    NavNeighbors, NavTarget, PlacementSide, RovingFocus, SelectionMode, SelectionModel,
+    NavNeighbors, NavTarget, Placement, PlacementSide, RovingFocus, SelectionMode, SelectionModel,
     SpringSolver, TransitionSpec, compute_placement,
 };
 use fret_core::input::{KeyCode, KeyStroke, Modifiers};
@@ -116,12 +116,14 @@ fn spacing_selection_and_roving_focus_are_headless() {
         Rect::new(91.0, 85.0, 7.0, 12.0),
         [30.0, 20.0],
         Rect::new(0.0, 0.0, 100.0, 100.0),
-        PlacementSide::Below,
-        5.0,
+        Placement {
+            gap: 5.0,
+            ..Default::default()
+        },
     );
     assert_eq!(
         (rect, side),
-        (Rect::new(70.0, 60.0, 30.0, 20.0), PlacementSide::Above)
+        (Rect::new(68.0, 60.0, 30.0, 20.0), PlacementSide::Above)
     );
     let rows = ["a", "b", "c"].map(fret_core::behaviors::RowKey::new);
     let mut selection = SelectionModel::new(SelectionMode::Multiple);
@@ -380,6 +382,9 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
             root: menu,
             kind: LayerKind::Menu,
             anchor: None,
+            parent_layer: None,
+            placement: None,
+            click_through_dismiss: false,
             light_dismiss: true,
             block_shortcuts: false,
             hide_on_close: false,
@@ -396,6 +401,9 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
             root: popover,
             kind: LayerKind::Popover,
             anchor: None,
+            parent_layer: None,
+            placement: None,
+            click_through_dismiss: false,
             light_dismiss: true,
             block_shortcuts: false,
             hide_on_close: false,
@@ -423,6 +431,9 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
             root: modal,
             kind: LayerKind::Modal,
             anchor: None,
+            parent_layer: None,
+            placement: None,
+            click_through_dismiss: false,
             light_dismiss: false,
             block_shortcuts: true,
             hide_on_close: false,
@@ -489,8 +500,10 @@ fn geometry_behaviors_have_finite_results_for_invalid_inputs() {
         bounds,
         [1.0, f32::NAN],
         invalid,
-        PlacementSide::Below,
-        f32::NAN,
+        Placement {
+            gap: f32::NAN,
+            ..Default::default()
+        },
     );
     assert!(
         [placed.x, placed.y, placed.width, placed.height]
@@ -568,6 +581,9 @@ fn resetting_anchors_restores_saved_focus_or_focuses_the_exposed_modal() {
         root: id,
         kind,
         anchor,
+        parent_layer: None,
+        placement: None,
+        click_through_dismiss: false,
         light_dismiss: false,
         block_shortcuts: false,
         hide_on_close: false,

@@ -13,18 +13,21 @@ use std::{
     time::Duration,
 };
 
-use fret_core::behaviors::KeepLifecycle;
+use fret_core::behaviors::{KeepLifecycle, Placement};
 use fret_core::input::{KeyBinding, KeyCode, KeyStroke, Modifiers};
+use fret_core::layout::Length;
 use fret_core::observe::{CoreFrameStats, UiObserver};
 use fret_core::text::{Blob, GenericFamily};
 use fret_core::{
-    ActionId, EditPhase, InputEvent, InputResponse, NodeId, PointerId, UiAction, UiTree, UiValue,
+    ActionId, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PointerId,
+    UiAction, UiTree, UiValue,
 };
 use fret_data::patch::{MountedBlueprint, mount_blueprint};
 use fret_data::{DataStore, UiBlueprint, UiReflect, parse_blueprint};
 use fret_host::dock::{ClosePlan, HostWindowId, SurfaceId};
 use fret_host::session::{
-    HostApp, HostCommand, HostConfig, HostEvent, HostSession, HostedSurface, SharedGpuContext,
+    HostApp, HostCommand, HostConfig, HostEvent, HostSession, HostedSurface, NativePopup,
+    SharedGpuContext,
 };
 #[cfg(feature = "vello")]
 use fret_host::session::{HostError, VectorFrame};
@@ -43,6 +46,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const SCENE: SurfaceId = SurfaceId(1);
 const CONSOLE: SurfaceId = SurfaceId(2);
+const OVERFLOW: SurfaceId = SurfaceId(3);
 const PRIMARY: HostWindowId = HostWindowId(1);
 const SIZE: [u32; 2] = [1280, 760];
 const FLOAT_SIZE: [u32; 2] = [880, 540];
@@ -252,6 +256,7 @@ enum Smoke {
     Scene,
     Docked,
     Floating { offset: f64 },
+    OpeningPopup { offset: f64 },
     Returning { offset: f64 },
     Complete,
     Failed,
@@ -267,6 +272,7 @@ enum SmokeMode {
 struct SmokeRun {
     mode: SmokeMode,
     step: Rc<Cell<Smoke>>,
+    popup_closed: Rc<Cell<bool>>,
 }
 
 struct Editor {
@@ -303,7 +309,7 @@ impl Editor {
         primary
             .tree
             .set_viewport_content_size(viewport, Some(scene::EXTENT.map(|n| n as f32)));
-        let hierarchy = Hierarchy::new(&primary, find(&primary, "hierarchy_list")?);
+        let hierarchy = Hierarchy::new(&primary, &mount, find(&primary, "hierarchy_list")?)?;
         let objects: Vec<_> = (0..GROUPS * GROUP_SIZE).map(SceneObject::new).collect();
         let inspector = BuiltInspector::from_reflect(
             &mut primary.tree,
@@ -353,7 +359,11 @@ impl Editor {
             mount_surface(blueprint, "EditorConsole", store, font)?;
         let dock_grip = find(&console_ui, "console_window")?;
         console_ui.set_dock_drag_handle(dock_grip, CONSOLE);
-        let console = Console::new(&console_ui, find(&console_ui, "console_list")?);
+        let console = Console::new(
+            &console_ui,
+            &console_mount,
+            find(&console_ui, "console_list")?,
+        )?;
         primary.store.flush(&mut primary.tree);
         primary.layout(screen(SIZE));
         console_ui.layout(screen(SIZE));
@@ -459,15 +469,31 @@ impl Editor {
                     && self.console.rows.offset == offset
                     && stats.glyph_instances > 0 =>
             {
-                (
-                    Smoke::Returning { offset },
-                    (smoke.mode == SmokeMode::Commands).then(dock_back),
-                )
+                if smoke.mode == SmokeMode::Commands {
+                    (
+                        Smoke::OpeningPopup { offset },
+                        Some(HostCommand::OpenPopup(NativePopup {
+                            owner: window,
+                            surface: OVERFLOW,
+                            anchor: self.console.rows.panel,
+                            placement: Placement::default(),
+                            working_area: None,
+                        })),
+                    )
+                } else {
+                    (Smoke::Returning { offset }, None)
+                }
+            }
+            (Smoke::OpeningPopup { offset }, OVERFLOW, window)
+                if window != PRIMARY && window != self.console_window && stats.draw_calls > 0 =>
+            {
+                (Smoke::Returning { offset }, Some(dock_back()))
             }
             (Smoke::Returning { offset }, CONSOLE, PRIMARY)
                 if console_ok
                     && self.console.rows.offset == offset
-                    && stats.glyph_instances > 0 =>
+                    && stats.glyph_instances > 0
+                    && (smoke.mode == SmokeMode::Drag || smoke.popup_closed.get()) =>
             {
                 (Smoke::Complete, Some(HostCommand::Exit))
             }
@@ -570,6 +596,16 @@ impl HostApp for Editor {
         match id {
             SCENE => self.workspace.actions(ui, event, response),
             CONSOLE => self.console_actions(ui, event, response),
+            OVERFLOW => {
+                if let Some(smoke) = &self.smoke
+                    && event.is_none()
+                    && smoke.mode == SmokeMode::Commands
+                    && matches!(smoke.step.get(), Smoke::Returning { .. })
+                {
+                    smoke.popup_closed.set(true);
+                }
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -690,10 +726,11 @@ fn set_label(store: &mut DataStore, name: &str, text: impl AsRef<str>) {
     }
 }
 
-fn token_color(store: &DataStore, name: &str) -> Color {
-    match store.find_path(name).and_then(|path| store.get(path)) {
-        Some(UiValue::Color(color)) => *color,
-        _ => panic!("editor blueprint is missing color token `{name}`"),
+fn token_color(store: &DataStore, mount: &MountedBlueprint, name: &str) -> Result<Color> {
+    let path = mount.namespace().qualify(name);
+    match store.find_path(&path).and_then(|path| store.get(path)) {
+        Some(UiValue::Color(color)) => Ok(*color),
+        _ => Err(format!("editor blueprint is missing color token `{path}`").into()),
     }
 }
 
@@ -744,9 +781,26 @@ pub(super) fn run() -> Result<()> {
     if !host.add_tab(CONSOLE, console, KeepLifecycle::Keep) {
         return Err("could not register the Console tab".into());
     }
+    if mode == Some(SmokeMode::Commands) {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle {
+                width: Length::Px(920.0),
+                height: Length::Px(72.0),
+                background: Color::from_srgb8(40, 82, 100, 255),
+                ..Default::default()
+            },
+        );
+        let popup = HostedSurface::new(tree, DataStore::new(), Widgets::default(), root);
+        if !host.add_tab(OVERFLOW, popup, KeepLifecycle::Destroy) {
+            return Err("could not register the native smoke popup".into());
+        }
+    }
     let smoke = mode.map(|mode| SmokeRun {
         mode,
         step: Rc::new(Cell::new(Smoke::Scene)),
+        popup_closed: Rc::new(Cell::new(false)),
     });
     editor.smoke = smoke.clone();
     host.run(editor)?;

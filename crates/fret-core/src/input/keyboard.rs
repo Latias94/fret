@@ -131,6 +131,7 @@ impl UiTree {
                     .is_some_and(|id| self.finish_text(id, Some(CommitPolicy::Blur), source))
                     | self.end_drag(true).is_some()
                     | self.clear_pointers(false)
+                    | self.dismiss_blurred_layers(root, source)
             }
             WindowFocus(true) => target.is_some_and(|id| self.focus_text(root, id)),
             ImePreedit {
@@ -152,7 +153,11 @@ impl UiTree {
                         .is_some_and(|id| self.preedit_text(root, id, "", None))
                     || self.clear_pointers(true)
                     || editing.is_some_and(|id| self.finish_text(id, None, source))
-                    || (!path.is_empty() && self.dismiss_layer(root, source))
+                    || self
+                        .layers()
+                        .top_overlay(root)
+                        .filter(|layer| layer.light_dismiss)
+                        .is_some_and(|layer| self.dismiss_layer(layer, source, false))
                     || self.bubble(path, "cancel", source)
                     || (target.is_some_and(|id| self.interactive_viewport(id))
                         && self.focus_in(root, None, crate::behaviors::FocusCause::Navigated))

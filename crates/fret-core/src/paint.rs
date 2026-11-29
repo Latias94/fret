@@ -164,12 +164,12 @@ pub fn extract_draw_list_unobserved(
             index = end;
             continue;
         }
-        let local = has_transforms.then(|| tree.transform(id)).flatten();
+        let local = has_transforms.then(|| tree.paint_affine(id)).flatten();
         let active_clip = ctx.clip.filter(|_| !ctx.transformed && local.is_none());
         let surface = bounds.translated(ctx.offset);
         let intersection = active_clip.and_then(|clip| clip.intersection(surface));
         if let Some(local) = local {
-            out.push(PushTransform(local.affine(bounds).matrix()));
+            out.push(PushTransform(local.matrix()));
         }
         let visible = drawable
             && (intersection.is_some()

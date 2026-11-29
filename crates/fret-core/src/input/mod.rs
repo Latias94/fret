@@ -451,6 +451,7 @@ impl UiTree {
         pub(crate) fn remove_input_node(&mut self, id: NodeId) -> () = {
             if self.input.root == Some(id) { self.input.root = None; }
             self.input.pointer_positions.retain(|pointer| pointer.root != id);
+            self.remove_tooltip(id);
             self.input.nodes.remove(id);
             self.input.drag_sources.remove(&id);
             self.input.drag_lifetimes.remove(&id);
@@ -510,13 +511,6 @@ impl UiTree {
             || cue
             || editing
     }
-    fn dismiss_layer(&mut self, root: NodeId, source: ChangeSource) -> bool {
-        let Some(layer) = self.layers().top_overlay(root).filter(|l| l.light_dismiss) else {
-            return false;
-        };
-        self.trigger(layer.root, "dismiss", source);
-        self.close_layer(layer.root)
-    }
     accessors! {
         pub fn dispatch_input(&mut self, root: NodeId, event: InputEvent) -> InputResponse =
             self.dispatch_input_with_drop(root, event, &|_, _, _, _, _| true);
@@ -570,6 +564,14 @@ impl UiTree {
         let mut path = std::mem::take(&mut self.input.ancestor_path);
         path.clear();
         let pointer = event.pointer();
+        let cancel_tooltip = matches!(
+            event,
+            InputEvent::PointerDown { .. }
+                | InputEvent::Wheel { .. }
+                | InputEvent::KeyDown { .. }
+                | InputEvent::Cancel { .. }
+                | InputEvent::WindowFocus(false)
+        );
         let mut response = if let Some(pointer) = pointer {
             self.pointer(root, pointer, &mut path, filters)
         } else if let InputEvent::PointerCancel { id } = event {
@@ -591,6 +593,11 @@ impl UiTree {
             self.reconcile_pointer_hover_with_hit_filter(root, Some(filter));
         } else {
             self.reconcile_active_pointer_hover();
+        }
+        if cancel_tooltip {
+            self.cancel_tooltip(root);
+        } else if pointer.is_some() || self.has_tooltip_work() {
+            self.tick_tooltips(root, 0.0);
         }
         self.refresh_mouse_cursor(root);
         if pointer.is_some_and(|pointer| pointer.id == PointerId::Mouse) {

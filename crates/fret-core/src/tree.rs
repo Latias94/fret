@@ -317,6 +317,7 @@ records! {
     #[derive(Error, PartialEq, Eq)]
     /// Errors produced by tree mutations.
     pub enum TreeError {
+        #[error("invalid layer anchor, parent, or surface")] InvalidLayer,
         #[error("node does not exist")] MissingNode,
         #[error("cannot reparent a node beneath itself or its descendant")] CycleDetected,
         #[error("children must be a permutation of the existing child list")] InvalidChildOrder,
@@ -391,6 +392,7 @@ tree_columns! {
         pub(crate) material_parameters: NodeMap<MaterialParameters>,
         pseudo: NodeMap<PseudoState> => pseudo_state -> PseudoState [copied, unwrap_or_default],
         transforms: SparseSecondaryMap<NodeId, Transform2d> => transform -> Option<Transform2d> [copied],
+        pub(crate) layer_offsets: NodeMap<[f32; 2]>,
         world_inv_affine: SparseSecondaryMap<NodeId, Option<Affine2>>,
         scroll_offsets: NodeMap<[f32; 2]> => scroll_offset -> [f32; 2] [copied, unwrap_or_default],
         viewport_contents: NodeMap<[f32; 2]>,
@@ -411,6 +413,7 @@ tree_columns! {
         pub(crate) layers: LayerStack,
         pub(crate) input: InputState,
         pub(crate) motion: MotionState,
+        pub(crate) tooltips: crate::behaviors::tooltip::TooltipState,
         pub(crate) observation: Option<Mutex<Observation>>,
         removal_listeners: Mutex<SmallVec<[mpsc::Sender<NodeId>; 1]>>,
         affines_dirty: bool,
@@ -480,7 +483,7 @@ impl UiTree {
         };
         pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) -> () = self.invalidate(id, flags, InvalidationCause::Mutation);
         pub fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> = self.set_kind(id, NodeKind::Text(text.into()));
-        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty();
+        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.layer_offsets.is_empty();
         pub(crate) fn invalidate_affines(&mut self) -> () = self.affines_dirty = !self.transforms.is_empty();
         pub(crate) fn invalidate_paint_order(&mut self) -> () = {
             self.dirty_visuals = true;
@@ -584,7 +587,7 @@ impl UiTree {
             self.unlink(child, old);
             self.links[child].parent = parent;
             if let Some(parent) = parent { self.links[parent].children.push(child); }
-            self.layout.reparent(child, parent);
+            if self.layers.placement(child).is_none() { self.layout.reparent(child, parent); }
             self.invalidate_affines();
             self.children_changed(old.into_iter().chain(parent));
             self.mark_dirty(child, Dirty::ALL);
@@ -638,6 +641,21 @@ impl UiTree {
         self.invalidate_affines();
         true
     }
+    pub(crate) fn reparent_layer_layout(&mut self, id: NodeId, parent: Option<NodeId>) {
+        self.layout.reparent(id, parent);
+        if let Some(owner) = self.parent(id) {
+            self.layout.reorder_children(
+                owner,
+                self.links[owner]
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&id| self.layers.placement(id).is_none()),
+            );
+            self.children_changed([owner]);
+        }
+        self.mark_dirty(id, Dirty::ALL);
+    }
     fn unlink(&mut self, child: NodeId, parent: Option<NodeId>) {
         if let Some(parent) = parent {
             self.links[parent].children.retain(|id| *id != child);
@@ -662,7 +680,13 @@ impl UiTree {
             return Err(TreeError::InvalidChildOrder);
         }
         children.copy_from_slice(order);
-        self.layout.reorder_children(parent, order);
+        self.layout.reorder_children(
+            parent,
+            order
+                .iter()
+                .copied()
+                .filter(|&id| self.layers.placement(id).is_none()),
+        );
         self.children_changed([parent]);
         Ok(())
     }
@@ -929,8 +953,20 @@ impl UiTree {
         };
         /// Maps the node's layout coordinates into its parent's unscrolled layout coordinates.
         pub fn local_affine(&self, id: NodeId) -> Option<[f64; 6]> = {
-            let Affine2(columns) = self.transform(id)?.affine(self.bounds(id)?);
+            let Affine2(columns) = self.paint_affine(id)?;
             Some(std::array::from_fn(|i| f64::from(columns[i / 2][i % 2])))
+        };
+        pub(crate) fn paint_affine(&self, id: NodeId) -> Option<Affine2> = {
+            let placement = self.placement_affine(id);
+            let local = self.transform(id).map(|transform| transform.affine(self.bounds[id]));
+            match (placement, local) {
+                (Some(placement), Some(local)) => Some(placement.compose(local)),
+                (placement, local) => placement.or(local),
+            }
+        };
+        pub(crate) fn set_layer_offset(&mut self, id: NodeId, offset: [f32; 2]) -> () = {
+            let changed = set_sparse(&mut self.layer_offsets, id, (offset != [0.0; 2]).then_some(offset));
+            self.spatial_changed(id, changed);
         };
         pub fn set_transform(&mut self, id: NodeId, mut transform: Transform2d) -> Result<bool, TreeError> = {
             self.kind(id).ok_or(TreeError::MissingNode)?;
@@ -940,8 +976,8 @@ impl UiTree {
             self.reconcile_active_pointer_hover();
             Ok(changed)
         };
-        fn local_inverse(&self, id: NodeId) -> Option<Affine2> = self.transform(id)
-            .map_or(Some(Affine2::IDENTITY), |t| t.affine(self.bounds[id]).inverse(1e-6));
+        fn local_inverse(&self, id: NodeId) -> Option<Affine2> = self.paint_affine(id)
+            .map_or(Some(Affine2::IDENTITY), |affine| affine.inverse(1e-6));
         fn cached_inverse(&self, id: NodeId) -> Option<Option<Affine2>> =
             (!self.affines_dirty).then(|| self.world_inv_affine.get(id).copied()).flatten();
         pub(crate) fn world_inverse(&self, id: NodeId, parent: Affine2) -> Option<Affine2> =

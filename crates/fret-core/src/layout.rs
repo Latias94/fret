@@ -8,7 +8,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use slotmap::SecondaryMap;
 use taffy::geometry::Point;
-use taffy::prelude::{Style, TaffyTree, TraversePartialTree, auto};
+use taffy::prelude::{Style, TaffyMaxContent, TaffyTree, TraversePartialTree, auto};
 use taffy::style::{Contain, Dimension, LengthPercentage, LengthPercentageAuto};
 use taffy::{CacheTree, NodeId as TaffyId, TaffyResult, compute_leaf_layout};
 
@@ -19,6 +19,7 @@ pub use taffy::prelude::{
 };
 pub use taffy::style::{Direction, Overflow};
 
+use crate::behaviors::Placement;
 use crate::text::{ResolvedTextStyle, TextStyle};
 use crate::tree::{DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree, accessors, records};
 use crate::value::update;
@@ -213,6 +214,7 @@ layout_state! {
     // True means the pending node also needs a style sync.
     pending: FxHashMap<TaffyId, bool>,
     viewport: Option<ViewportMetrics>,
+    popup: Option<(NodeId, Placement)>,
     relative: FxHashMap<TaffyId, UnitFlags>,
     root_direction: Direction,
     stack: Vec<(TaffyId, Point<f32>)>,
@@ -222,6 +224,7 @@ layout_state! {
 
 impl LayoutState {
     accessors! {
+        pub(crate) fn view(&self) -> Option<ViewportMetrics> = self.viewport.filter(|_| self.popup.is_none());
         pub(crate) fn root_ids(&self) -> impl Iterator<Item = NodeId> + '_ =
             self.roots.iter().map(|&id| context(&self.taffy, id).0);
         fn direction(&self, node: TaffyId) -> Direction =
@@ -231,8 +234,8 @@ impl LayoutState {
             self.ids.insert(id, node);
             self.roots.insert(node);
         };
-        pub(crate) fn reorder_children(&mut self, parent: NodeId, children: &[NodeId]) -> () = {
-            let children: smallvec::SmallVec<[TaffyId; 16]> = children.iter().map(|&id| self.ids[id]).collect();
+        pub(crate) fn reorder_children(&mut self, parent: NodeId, children: impl IntoIterator<Item = NodeId>) -> () = {
+            let children: smallvec::SmallVec<[TaffyId; 16]> = children.into_iter().map(|id| self.ids[id]).collect();
             mirrored(self.taffy.set_children(self.ids[parent], &children));
         };
         pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags) -> () = {
@@ -402,6 +405,38 @@ impl UiTree {
 pub fn layout_tree(
     tree: &mut UiTree,
     metrics: ViewportMetrics,
+    measure: impl FnMut(
+        NodeId,
+        &NodeKind,
+        ResolvedTextStyle<'_>,
+        Size<Option<f32>>,
+        Size<AvailableSpace>,
+    ) -> Size<f32>,
+) {
+    layout_surface(tree, metrics, None, measure);
+}
+
+/// Measures a native popup root against the monitor's logical working area.
+pub fn layout_popup_tree(
+    tree: &mut UiTree,
+    metrics: ViewportMetrics,
+    root: NodeId,
+    placement: Placement,
+    measure: impl FnMut(
+        NodeId,
+        &NodeKind,
+        ResolvedTextStyle<'_>,
+        Size<Option<f32>>,
+        Size<AvailableSpace>,
+    ) -> Size<f32>,
+) {
+    layout_surface(tree, metrics, Some((root, placement)), measure);
+}
+
+fn layout_surface(
+    tree: &mut UiTree,
+    metrics: ViewportMetrics,
+    popup: Option<(NodeId, Placement)>,
     mut measure: impl FnMut(
         NodeId,
         &NodeKind,
@@ -411,6 +446,14 @@ pub fn layout_tree(
     ) -> Size<f32>,
 ) {
     let layout = &mut tree.layout;
+    if layout.popup != popup {
+        for (id, _) in layout.popup.into_iter().chain(popup) {
+            if layout.ids.contains_key(id) {
+                layout.invalidate(id, DirtyFlags::LAYOUT);
+            }
+        }
+        layout.popup = popup;
+    }
     if layout.viewport == Some(metrics)
         && layout.pending.is_empty()
         && tree.root_direction == layout.root_direction
@@ -442,7 +485,7 @@ pub fn layout_tree(
         let available = parent.map_or_else(|| viewport, |_| taffy.unrounded_layout(root).size);
         // Content and style stay fixed during this solve.
         measures.clear();
-        let leaf = |input, _, node: Option<&mut NodeContext>, style: &Style| {
+        let mut leaf = |input, _, node: Option<&mut NodeContext>, style: &Style| {
             let (id, _) = *node.expect("mirrored leaf");
             let intrinsic = |known: Size<Option<f32>>, space: Size<AvailableSpace>| {
                 let bits = [known.width, known.height].map(|value| value.map(f32::to_bits));
@@ -455,8 +498,37 @@ pub fn layout_tree(
             };
             compute_leaf_layout(input, style, |_, _| 0.0, intrinsic)
         };
-        let available = available.map(AvailableSpace::Definite);
-        mirrored(taffy.compute_layout_with_measure(root, available, leaf));
+        let id = context(taffy, root).0;
+        let popup = tree
+            .layers
+            .placement(id)
+            .or(popup.filter(|(node, _)| *node == id));
+        let available = if popup.is_some() {
+            Size::MAX_CONTENT
+        } else {
+            available.map(AvailableSpace::Definite)
+        };
+        mirrored(taffy.compute_layout_with_measure(root, available, &mut leaf));
+        if let Some((_, placement)) = popup {
+            let natural = taffy.unrounded_layout(root).size;
+            let limit = placement.limit(
+                [natural.width, natural.height],
+                Rect::new(0.0, 0.0, width, height),
+            );
+            if limit != [natural.width, natural.height] {
+                let authored = mirrored(taffy.style(root)).clone();
+                let mut capped = authored.clone();
+                capped.size = Size {
+                    width: length(limit[0]),
+                    height: length(limit[1]),
+                };
+                capped.min_size = auto();
+                capped.max_size = auto();
+                mirrored(taffy.set_style(root, capped));
+                mirrored(taffy.compute_layout_with_measure(root, available, &mut leaf));
+                mirrored(taffy.set_style(root, authored));
+            }
+        }
         if parent.is_some() {
             // The enclosing layout still owns the boundary's outer rectangle.
             let Rect { x, y, .. } = tree.bounds[context(taffy, root).0];

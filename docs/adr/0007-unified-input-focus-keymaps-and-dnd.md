@@ -28,7 +28,7 @@ In-game HUDs, 3D diegetic panels, and multi-viewport GPU editors (`nara` + `dock
   - **On-demand scheduling queries**: `UiTree::has_dirty_visuals(&self) -> bool` and `UiTree::has_active_animations(&self) -> bool` let standalone desktop/WebGPU/mobile hosts sleep cleanly at 0% GPU when idle.
   - A composite press marks its activation chain `:active`. Release over a different child of the same activation owner still clicks. Secondary press cancels drags and cancellable captures. Drag and scrub travel defaults to 4 logical pixels for mouse and 8 for touch.
   - **Capture-release non-leakage**: On `PointerUp`, compute `consumed = was_captured || target.is_some()` BEFORE clearing capture so releasing a UI drag never leaks a stray click into the 3D scene.
-  - **Fail-closed occlusion**: When a modal/popover/menu is open, clicks outside its subtree return `consumed = true` (`Blocked` for `dockspace` `PointerClearance` and engine 3D gizmos).
+  - **Overlay occlusion**: Modal and menu shields consume outside presses and wheels. Non-modal popovers leave background input available. Persistent layers share ordinary hit-testing, and tooltips pass input through.
   - **Interactive `Viewport` handoff**: Hitting `NodeKind::Viewport { interactive: true, uv, .. }` focuses the pane and returns content-local `(x, y)` (excluding letterbox margins) so the host engine routes orbit/picking cleanly.
 
 ### 2. Zero-Closure Dispatch & `PointerCapture`
@@ -74,6 +74,13 @@ allow semantic activation of its own anchor to close it.
   - The source tree keeps the drag's lifetime. Removing its source or resetting an incompatible reused source invalidates the transferred session and suppresses its pending drop.
 - **Hostless Audio & Haptic Cues (`UiCue`)**:
   - Separate `UiTree::drain_cues() -> Vec<UiCue>` (`source`, `trigger: CueTrigger`, `cue: CueId`, `haptic: HapticKind`, `source_kind: ChangeSource`, `seat: u32`, `screen_pos: [f32; 2]`), populated from `.fret` `style` / element `cue-*` rules with caller-tagged `UiTree::set_input_seat(seat: u32)` (default `0`) so multi-controller games route rumble to the exact activating seat without audio deps in Fret or Undo pollution.
+
+### 5. Anchored Layers and Tooltips
+
+- Link cascading menus with `Layer::parent_layer`. Pointer routing can reach the ancestor menus in a group, and the hover corridor from a trigger to the near submenu edge preserves the trigger during diagonal movement. Outside light dismissal closes the group and recovers focus. `click_through_dismiss` routes the same press to the newly exposed target. Outside wheels and window focus loss also close light-dismiss layers.
+- `Layer::placement` measures the popup with Taffy outside the anchor's layout flow. Both axes support flip, slide, and resize, with a viewport margin and cross-axis alignment. The resulting offset follows anchor movement after scroll, transforms, and layout, and is shared by painting, hit-testing, and accessibility.
+- `UiTree::set_tooltip` registers retained content for a hover trigger. `tick_tooltips` advances dwell with a caller-provided clock. Warm transfer shows the next tooltip immediately, and pointer press, wheel, key press, or blur clears it. Native hosts can use the animation scheduling hook to advance pending dwell.
+- `fret-host` accepts a `NativePopup` with a distinct content surface and an owner anchor. It uses the anchor monitor's desktop working area and retires the popup when the owner surface or anchor goes away. Native positioning needs global window coordinates. Compositors such as Wayland can use the in-tree popup path when those coordinates are unavailable.
 
 ## Consequences
 

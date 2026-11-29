@@ -1,12 +1,11 @@
 use std::iter::successors;
 
-use fret_render::Rect;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use super::{FocusCause, axis_overflow, finite, rect_axes};
+use super::{FocusCause, Placement};
 use crate::{
-    DirtyFlags, NodeId, TreeError, UiTree,
+    ChangeSource, DirtyFlags, NodeId, TreeError, UiTree,
     layout::Display,
     observe::InvalidationCause,
     tree::{accessors, records},
@@ -14,13 +13,16 @@ use crate::{
 
 records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum LayerKind { Persistent, Popover, Menu, Modal, }
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub struct Layer { pub root: NodeId, pub kind: LayerKind, pub anchor: Option<NodeId>, pub light_dismiss: bool, pub block_shortcuts: bool, pub hide_on_close: bool, }
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum PlacementSide { Above, Below, Left, Right, }
+    pub enum LayerKind { Persistent, Popover, Menu, Modal, Tooltip, }
+    #[derive(Clone, Copy, PartialEq)]
+    pub struct Layer {
+        pub root: NodeId, pub kind: LayerKind, pub anchor: Option<NodeId>,
+        pub parent_layer: Option<NodeId>, pub placement: Option<Placement>,
+        pub light_dismiss: bool, pub click_through_dismiss: bool,
+        pub block_shortcuts: bool, pub hide_on_close: bool,
+    }
     #[derive(Clone, Copy)]
-    struct OpenLayer { layer: Layer, surface: NodeId, return_focus: Option<NodeId> }
+    struct OpenLayer { layer: Layer, surface: NodeId, return_focus: Option<NodeId>, menu_group: NodeId }
     #[derive(Default)]
     pub struct LayerStack {
         // Persistent layers follow overlays in paint order.
@@ -31,11 +33,22 @@ records! {
 }
 
 impl LayerKind {
-    accessors! { fn traps_focus(self) -> bool = matches!(self, Self::Menu | Self::Modal); }
+    accessors! {
+        pub(crate) fn traps_focus(self) -> bool = matches!(self, Self::Menu | Self::Modal);
+        fn paint_rank(self) -> u8 = match self { Self::Tooltip => 2, Self::Persistent => 1, _ => 0 };
+    }
 }
 
 impl LayerStack {
     accessors! {
+        pub(crate) fn len(&self) -> usize = self.open.len();
+        pub(crate) fn entry(&self, index: usize) -> (NodeId, Layer) = (self.open[index].surface, self.open[index].layer);
+        pub(crate) fn placement(&self, root: NodeId) -> Option<(NodeId, Placement)> = {
+            let entry = self.open.iter().find(|entry| entry.layer.root == root)?;
+            Some((entry.surface, entry.layer.placement?))
+        };
+        pub(crate) fn layer(&self, root: NodeId) -> Option<Layer> = self.open.iter().find(|entry| entry.layer.root == root).map(|entry| entry.layer);
+        pub(crate) fn menu_group(&self, root: NodeId) -> Option<NodeId> = self.open.iter().find(|entry| entry.layer.root == root && entry.layer.kind == LayerKind::Menu).map(|entry| entry.menu_group);
         pub fn paint_order(&self) -> impl DoubleEndedIterator<Item = Layer> + '_ = self.open.iter().map(|entry| entry.layer);
         pub fn paint_order_in(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ =
             self.open.iter().filter(move |entry| entry.surface == surface).map(|entry| entry.layer);
@@ -46,47 +59,8 @@ impl LayerStack {
         pub fn top_overlay(&self, surface: NodeId) -> Option<Layer> = self.overlay(surface, |_| true);
         pub(crate) fn input_scope(&self, surface: NodeId) -> Option<NodeId> = self.overlay(surface, |l| l.block_shortcuts || l.kind.traps_focus()).map(|l| l.root);
         fn overlay(&self, surface: NodeId, matches: impl Fn(Layer) -> bool) -> Option<Layer> =
-            self.paint_order_in(surface).rfind(|l| l.kind != LayerKind::Persistent && matches(*l));
+            self.paint_order_in(surface).rfind(|l| l.kind.paint_rank() == 0 && matches(*l));
     }
-}
-
-/// Positions a popup on its preferred side, flips if that fits better, then shifts into the viewport.
-pub fn compute_placement(
-    anchor: Rect,
-    size: [f32; 2],
-    viewport: Rect,
-    side: PlacementSide,
-    gap: f32,
-) -> (Rect, PlacementSide) {
-    use PlacementSide::*;
-    let (axis, before, opposite) = match side {
-        Above => (1, true, Below),
-        Below => (1, false, Above),
-        Left => (0, true, Right),
-        Right => (0, false, Left),
-    };
-    let clean = |rect| rect_axes(rect).map(|[start, len]| [finite(start), finite(len).max(0.0)]);
-    let (anchor, viewport) = (clean(anchor), clean(viewport));
-    let size = size.map(|v| finite(v).max(0.0));
-    let [start, extent] = anchor[axis];
-    let gap = finite(gap);
-    let (near, far) = (start - size[axis] - gap, start + extent + gap);
-    let (mut at, other) = if before { (near, far) } else { (far, near) };
-    let overflow = |x| {
-        axis_overflow(viewport[axis], [x, size[axis]])
-            .into_iter()
-            .sum::<f32>()
-    };
-    let mut side = side;
-    if overflow(other) < overflow(at) {
-        (at, side) = (other, opposite);
-    }
-    let [x, y] = std::array::from_fn(|i| {
-        let [lo, span] = viewport[i];
-        let wanted = if i == axis { at } else { anchor[i][0] };
-        finite(wanted).max(lo).min(lo + (span - size[i]).max(0.0))
-    });
-    (Rect::new(x, y, size[0], size[1]), side)
 }
 
 impl UiTree {
@@ -101,20 +75,57 @@ impl UiTree {
         if self.layers.contains(id) {
             return Ok(());
         }
+        if id == surface
+            || layer.placement.is_some()
+                && !layer.anchor.is_some_and(|anchor| {
+                    !self.is_within(anchor, id)
+                        && self.kind(anchor).is_some()
+                        && (self.is_within(anchor, surface)
+                            || self.layers.surface(self.routed_root(anchor)) == Some(surface))
+                })
+        {
+            return Err(TreeError::InvalidLayer);
+        }
+        let menu_group = if let Some(parent) = layer.parent_layer {
+            let group = self
+                .layers
+                .menu_group(parent)
+                .filter(|_| {
+                    self.layers.surface(parent) == Some(surface) && layer.kind == LayerKind::Menu
+                })
+                .ok_or(TreeError::InvalidLayer)?;
+            if !layer
+                .anchor
+                .is_some_and(|anchor| self.is_within(anchor, parent))
+            {
+                return Err(TreeError::InvalidLayer);
+            }
+            let sibling = self
+                .layers
+                .paint_order_in(surface)
+                .find(|sibling| sibling.parent_layer == Some(parent));
+            if let Some(sibling) = sibling {
+                self.close_layer(sibling.root);
+            }
+            group
+        } else {
+            id
+        };
         self.cancel_presses_in(id);
         self.layers.roots.insert(id, Some(surface));
         let entry = OpenLayer {
             layer,
             surface,
             return_focus: self.focused(),
+            menu_group,
         };
         let stack = &mut self.layers.open;
-        let index = if layer.kind == LayerKind::Persistent {
-            stack.len()
-        } else {
-            stack.partition_point(|entry| entry.layer.kind != LayerKind::Persistent)
-        };
+        let index =
+            stack.partition_point(|entry| entry.layer.kind.paint_rank() <= layer.kind.paint_rank());
         stack.insert(index, entry);
+        if layer.placement.is_some() {
+            self.reparent_layer_layout(id, None);
+        }
         self.layers_changed(id);
         if layer.kind.traps_focus() {
             self.focus_layer(surface, id, |_| true);
@@ -123,10 +134,10 @@ impl UiTree {
         Ok(())
     }
     pub fn close_layer(&mut self, root: NodeId) -> bool {
-        let Some(index) = self.layers.paint_order().position(|l| l.root == root) else {
+        if !self.layers.contains(root) {
             return false;
-        };
-        let recovery = self.close_layer_at(index);
+        }
+        let recovery = self.close_layers_where(|_, id| id == root);
         self.restore_layer_focus(recovery, |_| true);
         self.reconcile_active_pointer_hover();
         true
@@ -137,6 +148,7 @@ impl UiTree {
             layer,
             surface,
             return_focus,
+            ..
         } = entry;
         let root = layer.root;
         let focused = self.focused_in(root).is_some();
@@ -144,6 +156,10 @@ impl UiTree {
             focused || self.focused().is_none() && self.layers.input_scope(surface) == Some(root);
         self.layers.open.remove(index);
         self.layers.roots.insert(root, None);
+        if layer.placement.is_some() {
+            self.set_layer_offset(root, [0.0; 2]);
+            self.reparent_layer_layout(root, self.parent(root));
+        }
         for index in 0..self.layers.open.len() {
             if self.layers.open[index].surface == surface
                 && self.layers.open[index]
@@ -211,18 +227,80 @@ impl UiTree {
             );
         }
     }
+    pub(crate) fn layer_contains_hit(&self, layer: Layer, hit: NodeId) -> bool {
+        self.is_within(hit, layer.root)
+            || layer.kind == LayerKind::Menu
+                && self
+                    .layers
+                    .menu_group(self.routed_root(hit))
+                    .zip(self.layers.menu_group(layer.root))
+                    .is_some_and(|(a, b)| a == b)
+    }
+
+    pub(crate) fn dismiss_layer(
+        &mut self,
+        layer: Layer,
+        source: ChangeSource,
+        group: bool,
+    ) -> bool {
+        let root = if group {
+            self.layers.menu_group(layer.root).unwrap_or(layer.root)
+        } else {
+            layer.root
+        };
+        let targets: SmallVec<[_; 4]> = self
+            .layers
+            .paint_order()
+            .rev()
+            .filter(|entry| {
+                entry.root == root || group && self.layers.menu_group(entry.root) == Some(root)
+            })
+            .map(|entry| entry.root)
+            .collect();
+        for target in targets {
+            self.trigger(target, "dismiss", source);
+        }
+        self.close_layer(root)
+    }
+
+    pub(crate) fn dismiss_blurred_layers(&mut self, surface: NodeId, source: ChangeSource) -> bool {
+        let mut changed = false;
+        while let Some(layer) = self.layers.overlay(surface, |layer| layer.light_dismiss) {
+            changed |= self.dismiss_layer(layer, source, true);
+        }
+        changed
+    }
+
     fn close_layers_where(&mut self, matches: impl Fn(&Self, NodeId) -> bool) -> Option<OpenLayer> {
+        let mut closing = SmallVec::<[NodeId; 4]>::new();
+        loop {
+            let count = closing.len();
+            for entry in &self.layers.open {
+                if !closing.contains(&entry.layer.root)
+                    && [
+                        Some(entry.layer.root),
+                        entry.layer.anchor,
+                        entry.layer.parent_layer,
+                        Some(entry.surface),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| matches(self, id) || closing.contains(&id))
+                {
+                    closing.push(entry.layer.root);
+                }
+            }
+            if closing.len() == count {
+                break;
+            }
+        }
         let mut recovery = None;
-        while let Some(index) = self.layers.open.iter().rposition(|entry| {
-            [
-                Some(entry.layer.root),
-                entry.layer.anchor,
-                Some(entry.surface),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|id| matches(self, id))
-        }) {
+        while let Some(index) = self
+            .layers
+            .open
+            .iter()
+            .rposition(|entry| closing.contains(&entry.layer.root))
+        {
             recovery = self.close_layer_at(index).or(recovery);
         }
         recovery
@@ -246,7 +324,10 @@ impl UiTree {
                 }
             }
             pending.extend(self.layers.paint_order().filter_map(|layer| {
-                (layer.anchor.is_some_and(|anchor| reset.contains(&anchor))
+                ([layer.anchor, layer.parent_layer]
+                    .into_iter()
+                    .flatten()
+                    .any(|node| reset.contains(&node))
                     && !reset.contains(&layer.root))
                 .then_some(layer.root)
             }));

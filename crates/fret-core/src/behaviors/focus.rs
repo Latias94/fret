@@ -207,21 +207,31 @@ impl UiTree {
         pub fn can_interact_in(&self, root: NodeId, id: NodeId, intent: Interaction) -> bool = {
             use crate::semantics::SemanticsFlags as F;
             let scope = match intent {
-                Interaction::Pointer => self.layers.paint_order_in(root).rfind(|l| l.kind != LayerKind::Persistent || self.is_within(id, l.root)).map(|l| l.root),
+                Interaction::Pointer => None,
                 Interaction::Restore => self.keyboard_layer(root, Some(id)),
                 _ => self.focus_trap_in(root, self.keyboard_layer(root, Some(id))),
             };
+            if intent == Interaction::Pointer && !self.pointer_layer_allows(root, id) { return false; }
             let anchor = intent == Interaction::Activate && self.layers.top_overlay(root)
                 .is_some_and(|l| l.kind == LayerKind::Menu && l.anchor == Some(id));
             let (mut reachable, mut scoped) = (false, scope.is_none() || anchor);
             let mut blocked = F::HIDDEN | F::DISABLED;
             blocked.set(F::READ_ONLY, intent == Interaction::Edit);
             !self.availability_flags(root).intersects(blocked) && self.ancestors(id).all(|node| {
-                reachable |= node == root || self.layers.surface(node) == Some(root);
+                if self.layers.surface(node) == Some(root) {
+                    if self.layers.layer(node).is_some_and(|layer| layer.kind == LayerKind::Tooltip) { return false; }
+                    reachable = true;
+                }
+                reachable |= node == root;
                 scoped |= scope == Some(node);
                 !self.availability_flags(node).intersects(blocked)
                     && (intent != Interaction::Pointer || self.styles[node].pointer_events != crate::PointerEvents::None)
             }) && reachable && scoped
+        };
+        fn pointer_layer_allows(&self, root: NodeId, id: NodeId) -> bool = {
+            let overlay = self.layers.paint_order_in(root).rev().find(|layer| layer.kind != LayerKind::Tooltip
+                && (layer.kind.traps_focus() || self.is_within(id, layer.root)));
+            overlay.is_none_or(|layer| self.layer_contains_hit(layer, id))
         };
         pub(crate) fn focus_trap(&self, root: NodeId) -> Option<NodeId> = self.focus_trap_in(root, self.keyboard_layer(root, self.focused()));
         fn top_popover(&self, root: NodeId, target: Option<NodeId>) -> Option<NodeId> = self.layers.top_overlay(root)

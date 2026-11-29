@@ -17,17 +17,17 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents};
 use winit::keyboard::{Key, NamedKey};
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::WindowId;
+use winit::window::{WindowAttributes, WindowId};
 
 use super::NativeKey;
 #[cfg(feature = "vello")]
 use super::gpu::VectorFrame;
 use super::gpu::gpu_error;
 use super::input::{ime_input, mouse_button, refresh_input_layout, surface_input};
-use super::window::{live_window, native_drop_target};
+use super::window::{live_window, native_drop_target, window_attributes};
 use super::{
-    DOCK_DRAG, HostApp, HostCommand, HostConfig, HostError, HostEvent, HostSession, HostedSurface,
-    LockOwner, PRIMARY, ROOT, restore_surface,
+    DOCK_DRAG, HostApp, HostCommand, HostError, HostEvent, HostSession, HostedSurface, LockOwner,
+    PRIMARY, ROOT, restore_surface,
 };
 use crate::a11y::GraftTarget;
 use crate::dock::{
@@ -104,9 +104,14 @@ impl<A: HostApp> Driver<A> {
                 TearOut { surface, config } => {
                     let id = HostWindowId(host.next_window);
                     host.next_window += 1;
-                    self.present_at(event_loop, surface, id, Some(&config))
+                    self.present_at(event_loop, surface, id, Some(window_attributes(&config)))
                 }
                 Dock { surface, window } => self.present_at(event_loop, surface, window, None),
+                OpenPopup(popup) => self.open_popup(event_loop, popup),
+                ClosePopup(surface) => {
+                    self.close_popup(event_loop, surface);
+                    Ok(())
+                }
                 Show(surface) => {
                     let window = host.dock.window(surface).unwrap_or(PRIMARY);
                     self.present_at(event_loop, surface, window, None)
@@ -147,15 +152,16 @@ impl<A: HostApp> Driver<A> {
     }
 
     records! {
-        fn present_at(
+        pub(super) fn present_at(
             &mut self, event_loop: &ActiveEventLoop, surface: SurfaceId, id: HostWindowId,
-            create: Option<&HostConfig>,
+            create: Option<WindowAttributes>,
         ) -> Result<(), HostError> {
             let host = &mut self.session;
             let source = host.dock.window(surface);
             if host.exiting
+                || source.and_then(|id| host.windows.get(&id)).is_some_and(|w| w.popup.is_some())
                 || host.windows.get(&id).map_or(create.is_none(), |w| {
-                    w.retiring || matches!(w.pending, Some((_, Some(_))))
+                    w.retiring || w.popup.is_some() || matches!(w.pending, Some((_, Some(_))))
                 })
                 || !host.surfaces.contains_key(&surface)
                     && (source.is_none()
@@ -168,8 +174,9 @@ impl<A: HostApp> Driver<A> {
                         .begin_presentation(surface, id).ok_or(HostError::Dock)
                 })
                 .transpose()?;
-            if let Some(config) = create
-                && let Err(error) = host.open(event_loop, id, config)
+            let creating = create.is_some();
+            if let Some(attributes) = create
+                && let Err(error) = host.open(event_loop, id, attributes)
             {
                 if let Some(ticket) = transfer {
                     host.dock
@@ -181,7 +188,7 @@ impl<A: HostApp> Driver<A> {
                 return Err(error);
             }
             let window = host.windows.get_mut(&id).ok_or(HostError::Dock)?;
-            if create.is_some() {
+            if creating {
                 window.window.set_visible(true);
             }
             if window.active != Some(surface) {
@@ -190,7 +197,7 @@ impl<A: HostApp> Driver<A> {
             window.window.request_redraw();
             Ok(())
         }
-        fn close(&mut self, event_loop: &ActiveEventLoop, plan: ClosePlan, approve: bool) {
+        pub(super) fn close(&mut self, event_loop: &ActiveEventLoop, plan: ClosePlan, approve: bool) {
             let decision = if approve { CloseDecision::Approve } else { CloseDecision::Reject };
             let Some(CloseOutcome::Approved(surfaces)) = self.session.dock.resolve_close(&plan, decision)
             else { return; };
@@ -198,8 +205,9 @@ impl<A: HostApp> Driver<A> {
             for surface in surfaces { self.suspend(event_loop, surface, true); }
             if plan.window() == PRIMARY { self.session.shutdown(event_loop); }
             else { self.session.retire(event_loop, plan.window()); }
+            self.sync_popups(event_loop, plan.window());
         }
-        fn suspend(&mut self, event_loop: &ActiveEventLoop, surface: SurfaceId, closed: bool) {
+        pub(super) fn suspend(&mut self, event_loop: &ActiveEventLoop, surface: SurfaceId, closed: bool) {
             if let Some((ui, lifecycle)) = self.session.surfaces.get_mut(&surface) {
                 ui.suspend();
                 let commands = drain_actions(&mut self.app, surface, ui, None, &mut InputResponse::default());
@@ -231,9 +239,9 @@ impl<A: HostApp> Driver<A> {
                 self.suspend(event_loop, previous, false);
             }
             if let Some(PresentationOutcome::Presented { bindings, .. }) = moved {
-                let host = &mut self.session;
                 for binding in bindings {
                     let Some(source) = binding.source else { continue; };
+                    let host = &mut self.session;
                     if host.windows.get(&source).is_some_and(|window| window.active == Some(binding.surface)) {
                         if binding.surface == surface { host.drag.rebind(source, id); }
                         host.clear_drag(event_loop, Some(source));
@@ -249,6 +257,7 @@ impl<A: HostApp> Driver<A> {
                     if source != PRIMARY && host.dock.surfaces(source).next().is_none() {
                         host.retire(event_loop, source);
                     }
+                    self.sync_popups(event_loop, source);
                 }
             }
             if let Some((ui, _)) = self.session.surfaces.get_mut(&surface)
@@ -258,7 +267,7 @@ impl<A: HostApp> Driver<A> {
             }
         }
 
-        fn drop_frame(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
+        pub(super) fn drop_frame(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
             let host = &mut self.session;
             let Some((surface, ticket)) = host.windows.get_mut(&id).and_then(|w| w.pending.take())
             else { return; };
@@ -275,6 +284,10 @@ impl<A: HostApp> Driver<A> {
         }
 
         fn redraw(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) -> Result<(), HostError> {
+            if self.sync_popup(id).is_none() {
+                self.close_popup_at(event_loop, id);
+                return Ok(());
+            }
             use wgpu::CurrentSurfaceTexture as Acquire;
             let host = &mut self.session;
             let (Some(window), Some(gpu)) = (live_window(&mut host.windows, id), host.gpu.as_mut())
@@ -311,7 +324,7 @@ impl<A: HostApp> Driver<A> {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             let screen = window.coordinates.surface();
             if window.extracted != Some(surface) {
-                ui.layout(screen);
+                window.layout_ui(ui);
             }
             let continuous = self.app.before_frame(surface, ui, gpu, &mut encoder, screen, dt);
             #[cfg(feature = "vello")]
@@ -326,7 +339,7 @@ impl<A: HostApp> Driver<A> {
             ui.store.flush(&mut ui.tree);
             let fonts_changed = ui.list.font_scope() != (ui.text.font_namespace(), ui.text.font_db_rev());
             if window.extracted != Some(surface) || ui.tree.has_dirty_visuals() || fonts_changed {
-                ui.layout(screen);
+                window.layout_ui(ui);
                 extract_draw_list(&ui.tree, ui.root, &mut ui.text, screen.scale_factor(), &mut ui.list);
                 window.extracted = Some(surface);
                 ui.tree.clear_dirty();
@@ -375,6 +388,7 @@ impl<A: HostApp> Driver<A> {
             if self.session.active_mut(id).is_some_and(|(_, _, ui)| !ui.tree.pending_actions().is_empty()) {
                 self.actions(event_loop, id, None, InputResponse::default());
             }
+            self.sync_popups(event_loop, id);
             self.refresh_native(id);
             let commands = self.app.presented(surface, id, stats);
             self.commands(event_loop, commands);
@@ -421,7 +435,7 @@ impl<A: HostApp> Driver<A> {
         ) -> InputResponse {
             let Some((window, surface, ui)) = self.session.active_mut(id)
             else { return InputResponse::default(); };
-            refresh_input_layout(ui, window.coordinates.surface(), &event);
+            refresh_input_layout(ui, &event, |ui| window.layout_ui(ui));
             if self.app.intercept_input(surface, ui, &event) {
                 window.window.request_redraw();
                 return InputResponse { consumed: true, ..Default::default() };
@@ -600,7 +614,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 return;
             }
             let config = self.session.config.clone();
-            let result = self.session.open(event_loop, PRIMARY, &config);
+            let result = self.session.open(event_loop, PRIMARY, window_attributes(&config));
             if let Err(error) = result {
                 self.session.fatal = Some(error);
                 event_loop.exit();
@@ -672,10 +686,13 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
             match event {
                 WindowEvent::RedrawRequested => {
                     if let Err(error) = self.redraw(event_loop, id) {
-                        self.drop_frame(event_loop, id);
+                        if !self.close_popup_at(event_loop, id) {
+                            self.drop_frame(event_loop, id);
+                        }
                         self.app.on_error(id, &error.to_string());
                     }
                 }
+                WindowEvent::Moved(_) => self.sync_popups(event_loop, id),
                 WindowEvent::Resized(size) => {
                     window.resize(&self.session.gpu.as_ref().expect("window GPU").device, size);
                 }
@@ -684,6 +701,9 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     window.resize(&self.session.gpu.as_ref().expect("window GPU").device, window.window.inner_size());
                 }
                 WindowEvent::Occluded(false) => window.window.request_redraw(),
+                WindowEvent::CloseRequested if window.popup.is_some() => {
+                    self.close_popup_at(event_loop, id);
+                }
                 WindowEvent::CloseRequested => match self.session.dock.request_close(id) {
                     Some(plan) => {
                         if let Some(decision) = self.app.on_close(&plan) { self.close(event_loop, plan, decision); }

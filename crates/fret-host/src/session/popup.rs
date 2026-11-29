@@ -1,0 +1,477 @@
+use std::iter::successors;
+
+use fret_core::NodeId;
+use fret_core::behaviors::{Placement, compute_placement};
+use fret_core::semantics::SemanticsFlags;
+use fret_render::{Rect, UiSurface};
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event_loop::ActiveEventLoop;
+use winit::monitor::MonitorHandle;
+use winit::window::{Window, WindowAttributes, WindowLevel};
+
+use super::driver::Driver;
+use super::window::NativeWindow;
+use super::{HostApp, HostError, HostedSurface, restore_surface};
+use crate::dock::{HostWindowId, SurfaceId};
+
+/// Presents an application-supplied popup surface in a borderless native window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NativePopup {
+    pub owner: HostWindowId,
+    pub surface: SurfaceId,
+    pub anchor: NodeId,
+    pub placement: Placement,
+    /// Overrides the platform working area in desktop physical pixels.
+    pub working_area: Option<Rect>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Frame {
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct Target {
+    anchor: Rect,
+    monitor: MonitorHandle,
+    monitor_bounds: Rect,
+    area: Rect,
+    scale: f32,
+}
+
+impl Target {
+    fn screen(&self) -> UiSurface {
+        UiSurface::ScreenOverlay {
+            width: self.area.width / self.scale,
+            height: self.area.height / self.scale,
+            scale_factor: self.scale,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PopupWindow {
+    request: NativePopup,
+    owner_surface: SurfaceId,
+    target: Target,
+    frame: Frame,
+}
+
+impl PopupWindow {
+    pub(super) fn layout(&self, ui: &mut HostedSurface) {
+        ui.layout_with_placement(self.target.screen(), Some(self.request.placement));
+    }
+}
+
+impl<A: HostApp> Driver<A> {
+    pub(super) fn open_popup(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        request: NativePopup,
+    ) -> Result<(), HostError> {
+        let host = &mut self.session;
+        if host.dock.window(request.surface).is_some()
+            || host.windows.values().any(|window| {
+                window
+                    .popup
+                    .as_ref()
+                    .is_some_and(|popup| popup.request.surface == request.surface)
+            })
+        {
+            return Err(HostError::Dock);
+        }
+        let owner = host
+            .windows
+            .get(&request.owner)
+            .filter(|owner| !owner.retiring)
+            .ok_or(HostError::PopupUnavailable)?;
+        let owner_surface = owner.active.ok_or(HostError::PopupUnavailable)?;
+        let owner_ui = &host
+            .surfaces
+            .get(&owner_surface)
+            .ok_or(HostError::PopupUnavailable)?
+            .0;
+        let target =
+            popup_target(owner, owner_ui, request, None).ok_or(HostError::PopupUnavailable)?;
+        let zoom = owner.coordinates.zoom;
+        let owner_window = owner.window.clone();
+        let registered = host.surfaces.contains_key(&request.surface);
+        if !restore_surface(&mut self.app, &mut host.surfaces, request.surface) {
+            return Err(HostError::PopupUnavailable);
+        }
+        let frame = measure(
+            &mut host
+                .surfaces
+                .get_mut(&request.surface)
+                .expect("popup restored")
+                .0,
+            &target,
+            request.placement,
+        );
+        let id = HostWindowId(host.next_window);
+        host.next_window += 1;
+        let result = frame.ok_or(HostError::PopupUnavailable).and_then(|frame| {
+            self.present_at(
+                event_loop,
+                request.surface,
+                id,
+                Some(popup_attributes(&owner_window, frame)),
+            )?;
+            Ok(frame)
+        });
+        let frame = match result {
+            Ok(frame) => frame,
+            Err(error) => {
+                if !registered {
+                    self.session.surfaces.remove(&request.surface);
+                }
+                return Err(error);
+            }
+        };
+        let window = self
+            .session
+            .windows
+            .get_mut(&id)
+            .expect("popup window created");
+        window.coordinates.zoom = zoom;
+        window.popup = Some(PopupWindow {
+            request,
+            owner_surface,
+            target,
+            frame,
+        });
+        Ok(())
+    }
+
+    pub(super) fn close_popup(&mut self, event_loop: &ActiveEventLoop, surface: SurfaceId) {
+        let id = self.session.windows.iter().find_map(|(&id, window)| {
+            (!window.retiring
+                && window
+                    .popup
+                    .as_ref()
+                    .is_some_and(|popup| popup.request.surface == surface))
+            .then_some(id)
+        });
+        if let Some(id) = id {
+            self.close_popup_at(event_loop, id);
+        }
+    }
+
+    pub(super) fn close_popup_at(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: HostWindowId,
+    ) -> bool {
+        let Some(popup) = self
+            .session
+            .windows
+            .get_mut(&id)
+            .and_then(|window| window.popup.take())
+        else {
+            return false;
+        };
+        self.drop_frame(event_loop, id);
+        self.session.dock.quiesce(id);
+        self.session.retire(event_loop, id);
+        self.suspend(event_loop, popup.request.surface, true);
+        self.sync_popups(event_loop, id);
+        true
+    }
+
+    pub(super) fn sync_popups(&mut self, event_loop: &ActiveEventLoop, owner: HostWindowId) {
+        let popups: Vec<_> = self
+            .session
+            .windows
+            .iter()
+            .filter_map(|(&id, window)| {
+                window
+                    .popup
+                    .as_ref()
+                    .filter(|popup| popup.request.owner == owner && !window.retiring)?;
+                Some(id)
+            })
+            .collect();
+        for id in popups {
+            if self.sync_popup(id).is_none() {
+                self.close_popup_at(event_loop, id);
+            } else if let Some(window) = self.session.windows.get(&id)
+                && (window.extracted.is_none()
+                    || window
+                        .active
+                        .and_then(|surface| self.session.surfaces.get(&surface))
+                        .is_some_and(|(ui, _)| ui.tree.has_dirty_visuals()))
+            {
+                window.window.request_redraw();
+            }
+        }
+    }
+
+    pub(super) fn sync_popup(&mut self, id: HostWindowId) -> Option<()> {
+        let host = &mut self.session;
+        let window = host.windows.get(&id)?;
+        let Some(popup) = window.popup.as_ref() else {
+            return Some(());
+        };
+        let owner = host
+            .windows
+            .get(&popup.request.owner)
+            .filter(|owner| !owner.retiring && owner.active == Some(popup.owner_surface))?;
+        let owner_ui = &host.surfaces.get(&popup.owner_surface)?.0;
+        let target = popup_target(owner, owner_ui, popup.request, Some(&popup.target))?;
+        let zoom = owner.coordinates.zoom;
+        let window = host.windows.get_mut(&id)?;
+        let popup = window.popup.as_ref()?;
+        let ui = &mut host.surfaces.get_mut(&popup.request.surface)?.0;
+        let frame = measure(ui, &target, popup.request.placement)?;
+        if window.coordinates.zoom != zoom {
+            window.coordinates.zoom = zoom;
+            window.extracted = None;
+        }
+        if frame.position != popup.frame.position {
+            window.window.set_outer_position(frame.position);
+        }
+        if frame.size != popup.frame.size
+            && let Some(size) = window.window.request_inner_size(frame.size)
+            && let Some(gpu) = &host.gpu
+        {
+            window.resize(&gpu.device, size);
+        }
+        let popup = window.popup.as_mut()?;
+        popup.target = target;
+        popup.frame = frame;
+        Some(())
+    }
+}
+
+fn measure(ui: &mut HostedSurface, target: &Target, placement: Placement) -> Option<Frame> {
+    ui.store.flush(&mut ui.tree);
+    ui.layout_with_placement(target.screen(), Some(placement));
+    let size = ui.tree.bounds(ui.root)?;
+    popup_frame(
+        target.anchor,
+        [size.width, size.height],
+        target.area,
+        target.scale,
+        placement,
+    )
+}
+
+fn popup_frame(
+    anchor: Rect,
+    size: [f32; 2],
+    area: Rect,
+    scale: f32,
+    mut placement: Placement,
+) -> Option<Frame> {
+    if !scale.is_finite() || scale <= 0.0 || size.into_iter().any(|v| !v.is_finite() || v <= 0.0) {
+        return None;
+    }
+    placement.gap *= scale;
+    placement.margin *= scale;
+    let (rect, _) = compute_placement(anchor, size.map(|v| v * scale), area, placement);
+    (rect.width >= 1.0 && rect.height >= 1.0).then(|| Frame {
+        position: PhysicalPosition::new(rect.x.round() as i32, rect.y.round() as i32),
+        size: PhysicalSize::new(rect.width.floor() as u32, rect.height.floor() as u32),
+    })
+}
+
+fn popup_target(
+    owner: &NativeWindow,
+    ui: &HostedSurface,
+    request: NativePopup,
+    previous: Option<&Target>,
+) -> Option<Target> {
+    let anchor = anchor_bounds(ui, request.anchor)?;
+    let origin = owner.window.inner_position().ok()?;
+    let scale = owner.coordinates.scale() as f32;
+    let anchor = Rect::new(
+        origin.x as f32 + anchor.x * scale,
+        origin.y as f32 + anchor.y * scale,
+        anchor.width * scale,
+        anchor.height * scale,
+    );
+    let center = [
+        anchor.x + anchor.width * 0.5,
+        anchor.y + anchor.height * 0.5,
+    ];
+    let monitor = owner
+        .window
+        .available_monitors()
+        .find(|monitor| monitor_bounds(monitor).contains(center[0], center[1]))
+        .or_else(|| owner.window.current_monitor())?;
+    let monitor_bounds = monitor_bounds(&monitor);
+    let area = if let Some(area) = request.working_area {
+        area.intersection(monitor_bounds)?
+    } else if let Some(previous) = previous
+        .filter(|previous| previous.monitor == monitor && previous.monitor_bounds == monitor_bounds)
+    {
+        previous.area
+    } else {
+        working_area(&monitor, center)
+            .and_then(|area| area.intersection(monitor_bounds))
+            .unwrap_or(monitor_bounds)
+    };
+    Some(Target {
+        anchor,
+        area,
+        scale: (monitor.scale_factor() * owner.coordinates.zoom) as f32,
+        monitor,
+        monitor_bounds,
+    })
+}
+
+fn anchor_bounds(ui: &HostedSurface, anchor: NodeId) -> Option<Rect> {
+    let flags = SemanticsFlags::HIDDEN | SemanticsFlags::DISABLED;
+    let tree = &ui.tree;
+    let routed_root = successors(Some(anchor), |&node| tree.parent(node))
+        .find(|&node| node == ui.root || tree.layers().contains(node))?;
+    (routed_root == ui.root
+        || tree
+            .layers()
+            .paint_order_in(ui.root)
+            .any(|layer| layer.root == routed_root))
+    .then_some(())?;
+    if tree.semantic_flags(ui.root).intersects(flags)
+        || tree.semantic_flags(anchor).intersects(flags)
+    {
+        return None;
+    }
+    tree.visual_bounds(anchor)
+}
+
+fn monitor_bounds(monitor: &MonitorHandle) -> Rect {
+    let position = monitor.position();
+    let size = monitor.size();
+    Rect::new(
+        position.x as f32,
+        position.y as f32,
+        size.width as f32,
+        size.height as f32,
+    )
+}
+
+fn popup_attributes(_owner: &Window, frame: Frame) -> WindowAttributes {
+    let attributes = Window::default_attributes()
+        .with_visible(false)
+        .with_active(false)
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_window_level(WindowLevel::AlwaysOnTop)
+        .with_inner_size(frame.size)
+        .with_position(frame.position);
+    #[cfg(target_os = "windows")]
+    {
+        use winit::platform::windows::WindowAttributesExtWindows;
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let attributes = attributes.with_skip_taskbar(true);
+        if let Ok(RawWindowHandle::Win32(handle)) =
+            _owner.window_handle().map(|handle| handle.as_raw())
+        {
+            return attributes.with_owner_window(handle.hwnd.get() as _);
+        }
+        attributes
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use winit::platform::x11::{WindowAttributesExtX11, WindowType};
+        attributes.with_x11_window_type(vec![WindowType::PopupMenu])
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    attributes
+}
+
+#[cfg(target_os = "windows")]
+fn working_area(_monitor: &MonitorHandle, [x, y]: [f32; 2]) -> Option<Rect> {
+    use winsafe::{HMONITOR, POINT, co::MONITOR};
+    let monitor = HMONITOR::MonitorFromPoint(
+        POINT::with(x.round() as i32, y.round() as i32),
+        MONITOR::DEFAULTTONEAREST,
+    );
+    let area = monitor.GetMonitorInfo().ok()?.rcWork;
+    Some(Rect::new(
+        area.left as f32,
+        area.top as f32,
+        (area.right - area.left) as f32,
+        (area.bottom - area.top) as f32,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn working_area(monitor: &MonitorHandle, _center: [f32; 2]) -> Option<Rect> {
+    use objc2_app_kit::NSScreen;
+    use objc2_foundation::{MainThreadMarker, NSNumber, NSString};
+    use winit::platform::macos::MonitorHandleExtMacOS;
+    let screens = NSScreen::screens(MainThreadMarker::new()?);
+    let key = NSString::from_str("NSScreenNumber");
+    let screen = screens.iter().find(|screen| {
+        screen
+            .deviceDescription()
+            .objectForKey(&key)
+            .and_then(|value| value.downcast::<NSNumber>().ok())
+            .is_some_and(|number| number.unsignedIntValue() == monitor.native_id())
+    })?;
+    let frame = screen.frame();
+    let visible = screen.visibleFrame();
+    let scale = monitor.scale_factor();
+    let origin = monitor.position();
+    Some(Rect::new(
+        (f64::from(origin.x) + (visible.origin.x - frame.origin.x) * scale) as f32,
+        (f64::from(origin.y)
+            + (frame.origin.y + frame.size.height - visible.origin.y - visible.size.height) * scale)
+            as f32,
+        (visible.size.width * scale) as f32,
+        (visible.size.height * scale) as f32,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn working_area(_monitor: &MonitorHandle, _center: [f32; 2]) -> Option<Rect> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+    let (connection, index) = x11rb::connect(None).ok()?;
+    let root = connection.setup().roots.get(index)?.root;
+    let atom = |name| Some(connection.intern_atom(true, name).ok()?.reply().ok()?.atom);
+    let desktop = connection
+        .get_property(
+            false,
+            root,
+            atom(b"_NET_CURRENT_DESKTOP")?,
+            AtomEnum::CARDINAL,
+            0,
+            1,
+        )
+        .ok()?
+        .reply()
+        .ok()?
+        .value32()?
+        .next()?;
+    let area = connection
+        .get_property(
+            false,
+            root,
+            atom(b"_NET_WORKAREA")?,
+            AtomEnum::CARDINAL,
+            desktop.checked_mul(4)?,
+            4,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    let mut values = area.value32()?;
+    Some(Rect::new(
+        values.next()? as i32 as f32,
+        values.next()? as i32 as f32,
+        values.next()? as f32,
+        values.next()? as f32,
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn working_area(_monitor: &MonitorHandle, _center: [f32; 2]) -> Option<Rect> {
+    None
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/native_popup.rs"]
+mod tests;

@@ -1,6 +1,6 @@
-use fret_core::behaviors::{Layer, LayerKind, PlacementSide, RovingFocus, compute_placement};
+use fret_core::behaviors::{Layer, LayerKind, Placement, RovingFocus};
 use fret_core::input::CursorIcon;
-use fret_core::layout::{Display, EdgeInsets, Length, Overflow, Position};
+use fret_core::layout::{Display, Length, Overflow};
 use fret_core::semantics::SemanticsRole;
 use fret_core::{NodeId, NodeKind, NodeStyle, PathId, PseudoState, TreeError, UiTree};
 use smol_str::SmolStr;
@@ -42,7 +42,6 @@ impl Widgets {
             NodeKind::Box,
             NodeStyle {
                 display: Display::None,
-                position: Position::Absolute,
                 overflow: Overflow::Scroll,
                 ..column()
             },
@@ -105,24 +104,12 @@ impl Menu {
             return false;
         }
         let row_height = anchor.height.max(1.0);
-        let size = [
-            anchor.width.min(viewport.width),
-            (row_height * self.options.len() as f32).min(viewport.height),
-        ];
-        let (place, _) = compute_placement(anchor, size, viewport, PlacementSide::Below, 0.0);
-        let origin = tree.bounds(id).unwrap_or_default();
-        let border = tree.style(id).map_or(0.0, |style| style.border_width);
         let Some(mut style) = tree.style(self.layer).cloned() else {
             return false;
         };
         style.display = Display::Flex;
-        style.width = Length::Px(place.width);
-        style.height = Length::Px(place.height);
-        style.inset = EdgeInsets {
-            left: Some(Length::Px(place.x - origin.x - border)),
-            top: Length::Px(place.y - origin.y - border),
-            ..Default::default()
-        };
+        style.width = Length::Px(anchor.width);
+        style.height = Length::Auto;
         let _ = tree.set_style(self.layer, style);
         for &option in &self.options {
             if let Some(mut style) = tree.style(option).cloned() {
@@ -138,6 +125,9 @@ impl Menu {
                     root: self.layer,
                     kind: LayerKind::Menu,
                     anchor: Some(id),
+                    parent_layer: None,
+                    placement: Some(Placement::default()),
+                    click_through_dismiss: false,
                     light_dismiss: true,
                     block_shortcuts: true,
                     hide_on_close: true,

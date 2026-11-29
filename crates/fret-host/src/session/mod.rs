@@ -4,12 +4,14 @@ mod driver;
 mod gpu;
 mod input;
 mod key;
+mod popup;
 mod window;
 
 #[cfg(feature = "vello")]
 pub use gpu::VectorFrame;
 pub use gpu::{DeviceErrorState, SharedGpuContext};
 pub use key::NativeKey;
+pub use popup::NativePopup;
 pub use window::{LockOwner, SurfaceCoordinates};
 
 use std::collections::HashMap;
@@ -17,9 +19,9 @@ use std::sync::Arc;
 
 use accesskit::TreeId;
 use accesskit_winit::Event as AccessEvent;
-use fret_core::behaviors::KeepLifecycle;
+use fret_core::behaviors::{KeepLifecycle, Placement};
 use fret_core::input::{DragKindId, DragPayload};
-use fret_core::layout::{Size, ViewportMetrics, layout_tree};
+use fret_core::layout::{Size, ViewportMetrics, layout_popup_tree, layout_tree};
 use fret_core::semantics::SemanticActionRequest;
 use fret_core::text::TextLayoutCache;
 use fret_core::{InputEvent, InputResponse, NodeId, UiAction, UiTree};
@@ -66,6 +68,8 @@ records! {
         #[cfg(feature = "vello")]
         #[error(transparent)]
         Vello(#[from] fret_wgpu::VelloLayerError),
+        #[error("native popup positioning is unavailable for this owner and anchor")]
+        PopupUnavailable,
         #[error("dock transaction was rejected")]
         Dock,
     }
@@ -101,6 +105,10 @@ impl HostedSurface {
 
     /// Runs the same sizing path used by a native frame, also usable by headless callers.
     pub fn layout(&mut self, surface: UiSurface) {
+        self.layout_with_placement(surface, None);
+    }
+
+    fn layout_with_placement(&mut self, surface: UiSurface, popup: Option<Placement>) {
         let scope = (self.text.font_namespace(), self.text.font_db_rev());
         if self
             .layout_fonts
@@ -110,20 +118,26 @@ impl HostedSurface {
             self.tree.invalidate_text_measurements();
         }
         let scale = surface.scale_factor();
-        layout_tree(
-            &mut self.tree,
-            ViewportMetrics::new(surface.logical_size()),
-            |id, kind, style, known, space| {
-                let (width, height) = kind.text_content().map_or((0.0, 0.0), |content| {
-                    self.text
-                        .measure_intrinsic(id, content, style, space.width, scale)
-                });
-                Size {
-                    width: known.width.unwrap_or(width),
-                    height: known.height.unwrap_or(height),
-                }
-            },
-        );
+        let metrics = ViewportMetrics::new(surface.logical_size());
+        let measure = |id,
+                       kind: &fret_core::NodeKind,
+                       style: fret_core::text::ResolvedTextStyle<'_>,
+                       known: Size<Option<f32>>,
+                       space: Size<fret_core::layout::AvailableSpace>| {
+            let (width, height) = kind.text_content().map_or((0.0, 0.0), |content| {
+                self.text
+                    .measure_intrinsic(id, content, style, space.width, scale)
+            });
+            Size {
+                width: known.width.unwrap_or(width),
+                height: known.height.unwrap_or(height),
+            }
+        };
+        if let Some(placement) = popup {
+            layout_popup_tree(&mut self.tree, metrics, self.root, placement, measure);
+        } else {
+            layout_tree(&mut self.tree, metrics, measure);
+        }
     }
 
     fn suspend(&mut self) {
@@ -145,6 +159,8 @@ records! {
         TearOut { surface: SurfaceId, config: HostConfig },
         Dock { surface: SurfaceId, window: HostWindowId },
         Show(SurfaceId),
+        OpenPopup(NativePopup),
+        ClosePopup(SurfaceId),
         Zoom { window: HostWindowId, factor: f64 },
         Redraw(SurfaceId),
         SetPointerLock { window: HostWindowId, owner: LockOwner },

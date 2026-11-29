@@ -243,6 +243,12 @@ impl UiTree {
     ) -> InputResponse {
         use PointerPhase::*;
         let PointerInput { id, point, phase } = event;
+        let previous = self
+            .input
+            .pointer_positions
+            .iter()
+            .find(|p| p.id == id && p.root == root)
+            .map(|p| p.point);
         self.remember_pointer(root, id, point, filters.hit.is_some());
         if self
             .pointer_drag(id)
@@ -288,7 +294,32 @@ impl UiTree {
             return response;
         }
         let source = id.source();
-        let (hit, shield) = self.layer_hit::<false>(root, point, filters.hit);
+        let (mut hit, mut shield) = self.layer_hit::<false>(root, point, filters.hit);
+        if matches!(phase, Move(_))
+            && capture.is_none()
+            && let Some(safe) = previous.and_then(|from| self.submenu_hover(root, from, point, hit))
+        {
+            hit = Some(safe);
+        }
+        if let Some(layer) = self
+            .layers()
+            .top_overlay(root)
+            .filter(|layer| layer.light_dismiss)
+            && matches!(phase, Down(_) | Wheel(_))
+            && capture.is_none()
+            && hit.is_none_or(|hit| !self.layer_contains_hit(layer, hit))
+        {
+            self.dismiss_layer(layer, source, true);
+            if let Down(button) = phase {
+                if !layer.click_through_dismiss {
+                    self.suppress(id, button);
+                    return InputResponse::routed(None, true);
+                }
+            } else if shield {
+                return InputResponse::routed(None, true);
+            }
+            (hit, shield) = self.layer_hit::<false>(root, point, filters.hit);
+        }
         let target = capture.map(|c| c.target).or(hit);
         let mut response = InputResponse::routed(target, shield);
         if passthrough {
@@ -308,12 +339,6 @@ impl UiTree {
             response.cursor = self.pointer_cursor(root, id, hit);
         }
         let Some(target) = target else {
-            if shield
-                && let Down(button) = phase
-                && self.dismiss_layer(root, source)
-            {
-                self.suppress(id, button);
-            }
             if !shield && matches!(phase, Down(PointerButton::Primary)) {
                 self.blur_pointer_focus(root);
             }

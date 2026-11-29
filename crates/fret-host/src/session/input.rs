@@ -84,12 +84,12 @@ impl TouchPositions {
 }
 
 records! {
-    pub(super) fn refresh_input_layout(ui: &mut HostedSurface, screen: fret_render::UiSurface, event: &InputEvent) {
+    pub(super) fn refresh_input_layout(ui: &mut HostedSurface, event: &InputEvent, layout: impl FnOnce(&mut HostedSurface)) {
         use InputEvent::*;
         if matches!(event, PointerDown { .. } | PointerUp { .. } | PointerMove { .. } | Wheel { .. }
             | KeyDown { .. } | Navigate { .. }) {
             ui.store.flush(&mut ui.tree);
-            ui.layout(screen);
+            layout(ui);
         }
     }
     pub(super) fn surface_input(ui: &mut HostedSurface, event: &InputEvent, clipboard: impl FnOnce(Option<&str>) -> Option<String>) -> InputResponse {

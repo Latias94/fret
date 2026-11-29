@@ -20,10 +20,13 @@ impl UiTree {
     }
 
     pub(crate) fn reconcile_active_pointer_hover(&mut self) {
-        if self.input.hover_dirty
-            && let Some(root) = self.input.root
-        {
-            self.reconcile_pointer_hover(root);
+        if self.input.hover_dirty {
+            if let Some(root) = self.input.root {
+                self.reconcile_pointer_hover(root);
+            } else {
+                self.refresh_layer_placements();
+                self.input.hover_dirty = false;
+            }
         }
     }
 
@@ -38,6 +41,7 @@ impl UiTree {
         root: NodeId,
         filter: Option<&HitFilter<'_>>,
     ) {
+        self.refresh_layer_placements();
         self.input.hover_dirty = false;
         self.cancel_occluded_input();
         let positions = self.input.pointer_positions.clone();
@@ -124,6 +128,26 @@ impl UiTree {
         self.update_hover(id, path, point);
     }
 
+    pub(crate) fn hovered_trigger(
+        &self,
+        root: NodeId,
+        accepts: impl Fn(NodeId) -> bool,
+    ) -> Option<(PointerId, NodeId, [f32; 2])> {
+        self.input
+            .pointer_positions
+            .iter()
+            .rev()
+            .filter(|p| p.root == root)
+            .find_map(|p| {
+                let (_, path) = self
+                    .input
+                    .hovers
+                    .iter()
+                    .find(|(pointer, _)| *pointer == p.id)?;
+                let id = path.iter().copied().find(|&id| accepts(id))?;
+                Some((p.id, id, p.point))
+            })
+    }
     pub(super) fn refresh_mouse_cursor(&mut self, root: NodeId) {
         let id = PointerId::Mouse;
         let hit = self
@@ -189,6 +213,7 @@ impl UiTree {
         let old = take_by(&mut self.input.hovers, |(pointer, _)| *pointer == id)
             .map_or_else(InputPath::new, |(_, path)| path);
         if old != path {
+            self.tooltip_hover_changed();
             for &node in &old {
                 if !path.contains(&node)
                     && !self

@@ -424,10 +424,12 @@ fn dropdown_roves_gamepad_focus_flips_and_returns_focus_to_its_trigger() {
     let menu = ui.widgets.dropdown_layer(dropdown).unwrap();
     ui.layout();
     assert!(ui.tree.layers().contains(menu));
+    let popup_rect = ui.tree.visual_bounds(menu).unwrap();
     assert_eq!(
-        ui.tree.bounds(menu).unwrap().y + ui.tree.bounds(menu).unwrap().height,
-        ui.tree.bounds(dropdown).unwrap().y
+        popup_rect.y + popup_rect.height,
+        ui.tree.visual_bounds(dropdown).unwrap().y
     );
+    assert_eq!(popup_rect.height, 90.0);
     let options = ui.tree.children(menu).to_vec();
     assert_eq!(ui.tree.focused(), Some(options[0]));
     ui.navigate(NavDirection::Up);

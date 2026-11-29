@@ -4,6 +4,7 @@ use fret_core::behaviors::SelectionMode;
 use fret_core::layout::{AlignItems, Display, EdgeInsets, Length, Position};
 use fret_core::text::{TextLayoutCache, TextStyle};
 use fret_core::{InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PseudoState, UiTree};
+use fret_data::patch::MountedBlueprint;
 use fret_host::session::HostedSurface;
 use fret_render::Color;
 use fret_widgets::primitives::{Primitive, TreeItem, TreeView, Widgets};
@@ -12,7 +13,7 @@ use fret_widgets::virtual_list::{
 };
 
 use super::model::{GROUP_SIZE, GROUPS, SceneObject};
-use super::{set_label, token_color};
+use super::{Result, set_label, token_color};
 
 const TREE_ROW: f64 = 25.0;
 const LOG_ROW: f64 = 23.0;
@@ -140,14 +141,15 @@ struct RowColors {
 }
 
 impl RowColors {
-    fn new(ui: &HostedSurface) -> Self {
-        Self {
-            text: token_color(&ui.store, "$text.primary"),
-            muted: token_color(&ui.store, "$text.muted"),
-            accent: token_color(&ui.store, "$accent.primary"),
-            selected: token_color(&ui.store, "$accent.subtle"),
-            warning: token_color(&ui.store, "$status.warning"),
-        }
+    fn new(ui: &HostedSurface, mount: &MountedBlueprint) -> Result<Self> {
+        let color = |name| token_color(&ui.store, mount, name);
+        Ok(Self {
+            text: color("$text.primary")?,
+            muted: color("$text.muted")?,
+            accent: color("$accent.primary")?,
+            selected: color("$accent.subtle")?,
+            warning: color("$status.warning")?,
+        })
     }
 }
 
@@ -158,15 +160,15 @@ pub(super) struct Hierarchy {
 }
 
 impl Hierarchy {
-    pub fn new(ui: &HostedSurface, panel: NodeId) -> Self {
+    pub fn new(ui: &HostedSurface, mount: &MountedBlueprint, panel: NodeId) -> Result<Self> {
         let sizes =
             SegmentTree::new(vec![TREE_ROW * GROUP_SIZE as f64; GROUPS]).expect("sector heights");
         let axis = VirtualAxis::new(GROUPS, 1, SizeModel::Variable(sizes)).expect("sector axis");
-        Self {
+        Ok(Self {
             rows: VirtualRows::new(panel, axis),
             open: vec![true; GROUPS],
-            colors: RowColors::new(ui),
-        }
+            colors: RowColors::new(ui, mount)?,
+        })
     }
 
     pub fn row(&self, ui: &HostedSurface, id: usize) -> Option<NodeId> {
@@ -305,15 +307,15 @@ pub(super) struct Console {
 }
 
 impl Console {
-    pub fn new(ui: &HostedSurface, panel: NodeId) -> Self {
+    pub fn new(ui: &HostedSurface, mount: &MountedBlueprint, panel: NodeId) -> Result<Self> {
         let mut rows = VirtualRows::new(panel, log_axis(LOG_COUNT, true));
         rows.offset = rows.limit();
-        Self {
+        Ok(Self {
             rows,
             count: LOG_COUNT,
             variable: true,
-            colors: RowColors::new(ui),
-        }
+            colors: RowColors::new(ui, mount)?,
+        })
     }
 
     pub fn input(

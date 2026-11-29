@@ -301,7 +301,7 @@ impl UiTree {
         pub fn reduced_motion(&self) -> bool = self.motion.reduced;
         pub fn motion_preference_revision(&self) -> u64 = self.motion.preference_revision;
         /// Reports motion that still needs frame ticks under the current motion preference.
-        pub fn has_active_animations(&self) -> bool = self.motion.active.iter().any(|id| {
+        pub fn has_active_animations(&self) -> bool = self.has_tooltip_work() || self.motion.active.iter().any(|id| {
             let node = &self.motion.nodes[id];
             node.transitions.iter().any(|track| track.running.is_some())
                 || node.player.as_ref().is_some_and(|player| player.running(self.motion.reduced))
@@ -391,6 +391,9 @@ impl UiTree {
         self.motion.nodes = nodes;
         self.motion.active = active;
         self.reconcile_active_pointer_hover();
+        if let Some(root) = self.input.root {
+            busy |= self.tick_tooltips(root, dt);
+        }
         busy
     }
     fn apply_motion(

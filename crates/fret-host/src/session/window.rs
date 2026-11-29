@@ -11,10 +11,11 @@ use winit::event::Modifiers as NativeModifiers;
 use winit::event_loop::ActiveEventLoop;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorGrabMode, ImePurpose as WinitIme, Window};
+use winit::window::{CursorGrabMode, ImePurpose as WinitIme, Window, WindowAttributes};
 
 use super::gpu::gpu_error;
 use super::input::{TouchPositions, cursor_icon};
+use super::popup::PopupWindow;
 use super::{HostConfig, HostError, HostEvent, HostSession, HostedSurface, SharedGpuContext};
 use crate::a11y::Accessibility;
 use crate::dock::{
@@ -49,6 +50,7 @@ records! {
         pub(super) cursor: Option<PhysicalPosition<f64>>, pub(super) lock: LockOwner, pub(super) frame: Option<Instant>,
         ui_cursor: CursorIcon,
         pub(super) touches: TouchPositions,
+        pub(super) popup: Option<PopupWindow>,
         pub(super) extracted: Option<SurfaceId>, pub(super) retiring: bool, pub(super) active: Option<SurfaceId>,
         pub(super) pending: Option<(SurfaceId, Option<PresentationTicket>)>,
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -70,6 +72,7 @@ impl NativeWindow {
                 clipboard: None, modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
                 ui_cursor: CursorIcon::Default,
                 touches: TouchPositions::default(),
+                popup: None,
                 frame: None, extracted: None, retiring: false, active: None, pending: None,
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 focused_at: None,
@@ -95,6 +98,14 @@ impl NativeWindow {
             self.config.height = size.height;
             self.surface.configure(device, &self.config);
             self.window.request_redraw();
+        }
+    }
+
+    pub(super) fn layout_ui(&self, ui: &mut HostedSurface) {
+        if let Some(popup) = &self.popup {
+            popup.layout(ui);
+        } else {
+            ui.layout(self.coordinates.surface());
         }
     }
 
@@ -227,13 +238,18 @@ records! {
     }
 }
 
+pub(super) fn window_attributes(config: &HostConfig) -> WindowAttributes {
+    Window::default_attributes()
+        .with_title(&config.title)
+        .with_visible(false)
+        .with_inner_size(LogicalSize::new(config.width, config.height))
+}
+
 impl HostSession {
     records! {
         pub(super) fn open(
-            &mut self, event_loop: &ActiveEventLoop, id: HostWindowId, config: &HostConfig,
+            &mut self, event_loop: &ActiveEventLoop, id: HostWindowId, attributes: WindowAttributes,
         ) -> Result<(), HostError> {
-            let attributes = Window::default_attributes().with_title(&config.title).with_visible(false)
-                .with_inner_size(LogicalSize::new(config.width, config.height));
             let window = Arc::new(event_loop.create_window(attributes)?);
             let proxy = self.proxy.as_ref().expect("running host").clone();
             let accesskit = Adapter::with_event_loop_proxy(event_loop, &window, proxy.clone());
