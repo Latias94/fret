@@ -1,3 +1,4 @@
+use fret_core::EventKind;
 use fret_core::input::{CaptureIntercept as C, CaptureRule, PointerPhase};
 use fret_core::layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree};
 use fret_core::{
@@ -32,12 +33,12 @@ fn capture_runs_outer_first_then_intercepts_pointer_key_and_wheel_before_the_tar
     tree.set_event_actions(
         button,
         &[
-            ("pointer-down".into(), ActionId(3)),
-            ("key-down".into(), ActionId(4)),
-            ("wheel".into(), ActionId(5)),
+            (EventKind::PointerDown, ActionId(3)),
+            (EventKind::KeyDown, ActionId(4)),
+            (EventKind::Wheel, ActionId(5)),
         ],
     );
-    tree.set_click_action(button, ActionId(6));
+    tree.set_click_action(button, Some(ActionId(6)));
     tree.set_capture_rules(
         root,
         &[CaptureRule {
@@ -88,7 +89,7 @@ fn capture_runs_outer_first_then_intercepts_pointer_key_and_wheel_before_the_tar
         );
     }
     tree.set_capture_rules(pane, &[]);
-    tree.dispatch_input(root, PointerPhase::Down(primary).at(mouse, [5.0, 5.0]));
+    let _ = tree.dispatch_input(root, PointerPhase::Down(primary).at(mouse, [5.0, 5.0]));
     assert_eq!(
         actions(&mut tree),
         [(root, ActionId(1)), (button, ActionId(3))]
@@ -100,24 +101,22 @@ fn touch_slop_distinguishes_clicking_a_child_from_scrolling_its_parent() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(50.0),
-            height: Length::Px(25.0),
-            overflow: Overflow::Scroll,
-            flex_direction: FlexDirection::Column,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(50.0);
+            style.height = Length::Px(25.0);
+            style.overflow = Overflow::Scroll;
+            style.flex_direction = FlexDirection::Column;
+        }),
     );
     let button = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            height: Length::Px(75.0),
-            flex_shrink: 0.0,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.height = Length::Px(75.0);
+            style.flex_shrink = 0.0;
+        }),
     );
     tree.append_child(root, button).unwrap();
-    tree.set_click_action(button, ActionId(7));
+    tree.set_click_action(button, Some(ActionId(7)));
     layout_tree(
         &mut tree,
         ViewportMetrics::new((50.0, 25.0)),
@@ -137,7 +136,7 @@ fn touch_slop_distinguishes_clicking_a_child_from_scrolling_its_parent() {
             assert_eq!(moved.target, Some(root));
             assert_eq!(tree.scroll_offset(root), [0.0, travel]);
             assert!(!tree.pseudo_state(button).contains(PseudoState::ACTIVE));
-            tree.dispatch_input(
+            let _ = tree.dispatch_input(
                 root,
                 PointerPhase::Move([0.0, -3.0]).at(touch, [5.0, point[1] - 3.0]),
             );
@@ -166,21 +165,19 @@ fn rounded_hit_and_transformed_custom_shape_share_pointer_routing() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            pointer_events: PointerEvents::BoxNone,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.pointer_events = PointerEvents::BoxNone;
+        }),
     );
     let circle = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            corners: Corners::all(50.0),
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.corners = Corners::all(50.0);
+        }),
     );
     tree.append_child(root, circle).unwrap();
     tree.set_bounds(circle, Rect::new(20.0, 30.0, 100.0, 100.0));
-    tree.set_click_action(circle, ActionId(8));
+    tree.set_click_action(circle, Some(ActionId(8)));
     assert_eq!(tree.hit_test(root, 21.0, 31.0), None);
     assert_eq!(tree.hit_test(root, 70.0, 31.0), Some(circle));
     assert_eq!(tree.hit_test(root, 70.0, 80.0), Some(circle));

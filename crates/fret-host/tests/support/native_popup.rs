@@ -19,11 +19,10 @@ fn a_measured_popup_can_outgrow_its_owner_and_fit_a_negative_coordinate_monitor(
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(340.0),
-            height: Length::Px(90.0),
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(340.0);
+            style.height = Length::Px(90.0);
+        }),
     );
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
     let scale = 1.25;

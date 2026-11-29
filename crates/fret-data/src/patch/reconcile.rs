@@ -19,6 +19,27 @@ use crate::blueprint::{
 };
 use crate::macros::{accessors, data_records};
 use crate::sandbox::{Checked, Sandbox, ValidationIssue, ValidationKind};
+
+#[derive(Debug, thiserror::Error)]
+enum PatchError {
+    #[error("mount node {0:?} no longer exists")]
+    MissingNode(NodeId),
+    #[error(transparent)]
+    Tree(#[from] fret_core::TreeError),
+}
+
+impl From<PatchError> for ValidationIssue {
+    fn from(error: PatchError) -> Self {
+        Self {
+            kind: match error {
+                PatchError::MissingNode(_) => ValidationKind::MissingNode,
+                PatchError::Tree(_) => ValidationKind::Blueprint,
+            },
+            span: Span::default(),
+            message: error.to_string(),
+        }
+    }
+}
 use crate::store::{DataStore, FlushStats, MountToken, StoreId, next_id};
 use crate::value::{MountId, PathId, UiValue};
 
@@ -187,6 +208,7 @@ impl MountedBlueprint {
         if self.unmounted {
             return Ok(FlushStats::default());
         }
+        self.ensure_root(tree)?;
         let derived = store.evaluate_derived(tree);
         if store
             .mount_changes(self.token)
@@ -197,6 +219,13 @@ impl MountedBlueprint {
             return Ok(stats);
         }
         Ok(self.flush_changes(tree, store, derived))
+    }
+
+    fn ensure_root(&self, tree: &UiTree) -> Checked<()> {
+        if self.root != NodeId::default() && tree.kind(self.root).is_none() {
+            return Err(PatchError::MissingNode(self.root).into());
+        }
+        Ok(())
     }
 
     fn flush_changes(
@@ -224,6 +253,7 @@ impl MountedBlueprint {
     }
     accessors! {
         /// Previews a cascade state while preserving the tree's actual input state.
+        #[must_use]
         pub fn force_pseudo(&mut self, tree: &mut UiTree, store: &mut DataStore,
             id: NodeId, forced: Option<PseudoState>) -> bool = {
             if self.check_owner(tree, store).is_err() || tree.kind(id).is_none() { return false; }
@@ -246,6 +276,7 @@ impl MountedBlueprint {
             Ok(())
         };
         /// Updates the top cascade tier. Clearing a property reveals its underlying value.
+        #[must_use]
         pub fn set_transition_value(&mut self, tree: &mut UiTree, store: &mut DataStore,
             id: NodeId, property: &str, value: Option<UiValue>) -> bool = {
             if self.check_owner(tree, store).is_err() || tree.kind(id).is_none() { return false; }
@@ -282,6 +313,7 @@ impl MountedBlueprint {
         };
         fn apply(&mut self, tree: &mut UiTree, store: &mut DataStore,
             replacement: Option<(Program, &FxHashSet<SmolStr>)>, themes: Option<ThemeStack>) -> Checked<FlushStats> = {
+            self.ensure_root(tree)?;
             let program = replacement.as_ref().map_or(&self.program, |(program, _)| program);
             let namespace = &self.namespace;
             let next_themes = themes.as_deref().unwrap_or(&self.themes);
@@ -331,13 +363,13 @@ impl MountedBlueprint {
                 store.unsubscribe_node(tree.id(), id);
                 false
             });
-            if tree.kind(self.root).is_none() {
-                self.root = tree.spawn(NodeKind::Box, NodeStyle {
-                    pointer_events: fret_core::PointerEvents::BoxNone, ..NodeStyle::default()
-                });
+            if mounting {
+                self.root = tree.spawn(NodeKind::Box, NodeStyle::default().with(|style| {
+                    style.pointer_events = fret_core::PointerEvents::BoxNone;
+                }));
             }
             let mut resets = SessionResets { reload: replacement.is_some(), ..Default::default() };
-            self.reconcile(tree, store, self.root, desired, false, &mut resets);
+            self.reconcile(tree, store, self.root, desired, false, &mut resets)?;
             let stats = self.flush_changes(tree, store, derived);
             if let Some(id) = resets.focus {
                 tree.recover_reset_focus(id, |id| resets.nodes.contains(&id)
@@ -360,10 +392,11 @@ impl MountedBlueprint {
         desired: Vec<Desired>,
         ancestor_reset: bool,
         resets: &mut SessionResets,
-    ) {
+    ) -> std::result::Result<(), PatchError> {
+        tree.kind(parent).ok_or(PatchError::MissingNode(parent))?;
         let children = tree.children(parent);
         if children.is_empty() && desired.is_empty() {
-            return;
+            return Ok(());
         }
         let mut old: SmallVec<[NodeId; 16]> = children
             .iter()
@@ -401,7 +434,7 @@ impl MountedBlueprint {
                 ) == SessionCompatibility::Reset;
                 if reset {
                     if tree.focused() == Some(id) {
-                        tree.cancel_text_editing(id);
+                        let _ = tree.cancel_text_editing(id);
                         tree.set_focus(None);
                         resets.focus = Some(id);
                     }
@@ -415,10 +448,10 @@ impl MountedBlueprint {
                     .mount_changes_mut(self.token)
                     .pending
                     .insert(id, Change::Spawned);
-                tree.append_child(parent, id).expect("mounted parent");
+                tree.append_child(parent, id)?;
                 if node.identity.ordinal.is_none() {
                     let key = node.identity.key.clone();
-                    tree.set_key(id, key).expect("mounted node");
+                    tree.set_key(id, key)?;
                 }
                 id
             };
@@ -456,7 +489,7 @@ impl MountedBlueprint {
             tree.set_semantics(id, Some(semantics));
             tree.set_event_actions(id, &item.actions);
             tree.set_write_bindings(id, &node.writes);
-            self.reconcile(tree, store, id, item.children, reset, resets);
+            self.reconcile(tree, store, id, item.children, reset, resets)?;
             next.push(id);
         }
         for id in old.into_iter().filter(|id| *id != NodeId::default()) {
@@ -470,18 +503,18 @@ impl MountedBlueprint {
                 next = children
                     .map(|id| {
                         if authored(id) {
-                            updated.next().expect("authored child")
+                            updated.next().ok_or(PatchError::MissingNode(id))
                         } else {
-                            id
+                            Ok(id)
                         }
                     })
-                    .collect();
+                    .collect::<std::result::Result<_, _>>()?;
             } else {
                 next.extend(children.filter(|&id| !authored(id)));
             }
         }
-        tree.reorder_children(parent, &next)
-            .expect("mounted children");
+        tree.reorder_children(parent, &next)?;
+        Ok(())
     }
     fn remove(&mut self, tree: &mut UiTree, store: &mut DataStore, root: NodeId) {
         let mut nodes: SmallVec<[NodeId; 16]> = smallvec![root];
@@ -494,7 +527,7 @@ impl MountedBlueprint {
             }
             store.unsubscribe_node(tree.id(), id);
         }
-        tree.remove_subtree(root);
+        let _ = tree.remove_subtree(root);
     }
 }
 

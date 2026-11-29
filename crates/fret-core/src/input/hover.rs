@@ -1,12 +1,14 @@
 use super::{CueTrigger, CursorIcon, HitFilter, InputPath, PointerId, PointerPosition, take_by};
+use crate::EventKind;
 use crate::{NodeId, PseudoState, UiTree, behaviors::Interaction};
 
 impl UiTree {
-    pub fn set_cursor(&mut self, id: NodeId, cursor: CursorIcon) {
-        if let Some(node) = self.input_node(id, true)
-            && node.cursor.replace(cursor) != Some(cursor)
+    pub fn set_cursor(&mut self, id: NodeId, cursor: Option<CursorIcon>) {
+        if let Some(node) = self.input_node(id, cursor.is_some())
+            && crate::value::update(&mut node.cursor, cursor)
         {
             self.invalidate_pointer_geometry();
+            self.reconcile_active_pointer_hover();
         }
     }
 
@@ -188,7 +190,7 @@ impl UiTree {
                     Crosshair
                 } else if self
                     .routed_ancestors(root, target)
-                    .any(|id| self.event_action(id, "click").is_some())
+                    .any(|id| self.event_action(id, &EventKind::Click).is_some())
                 {
                     Pointer
                 } else {
@@ -223,14 +225,14 @@ impl UiTree {
                         .any(|(_, other)| other.contains(&node))
                 {
                     self.set_pseudo_state(node, PseudoState::HOVERED, false);
-                    self.trigger(node, "pointer-leave", id.source());
+                    let _ = self.trigger(node, &EventKind::PointerLeave, id.source());
                 }
             }
             for &node in &path {
                 if !self.pseudo_state(node).contains(PseudoState::HOVERED) {
                     self.set_pseudo_state(node, PseudoState::HOVERED, true);
-                    self.trigger(node, "pointer-enter", id.source());
-                    self.emit_cue(node, CueTrigger::Hover, id.source(), point);
+                    let _ = self.trigger(node, &EventKind::PointerEnter, id.source());
+                    let _ = self.emit_cue(node, CueTrigger::Hover, id.source(), point);
                 }
             }
         }

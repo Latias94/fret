@@ -167,7 +167,7 @@ fn close_defers_the_whole_roster_and_rejection_leaves_each_tab_live() {
         Some(CHILD)
     );
     assert_eq!(
-        dock.resolve_close(&rejected, CloseDecision::Reject),
+        dock.resolve_close(&rejected, CloseDecision::Cancel),
         Some(CloseOutcome::Rejected)
     );
     assert!(dock.is_admitted(CHILD));
@@ -175,9 +175,9 @@ fn close_defers_the_whole_roster_and_rejection_leaves_each_tab_live() {
 
     let approved = dock.request_close(CHILD).unwrap();
     assert_ne!(rejected, approved);
-    assert_eq!(dock.resolve_close(&rejected, CloseDecision::Approve), None);
+    assert_eq!(dock.resolve_close(&rejected, CloseDecision::Allow), None);
     assert_eq!(
-        dock.resolve_close(&approved, CloseDecision::Approve),
+        dock.resolve_close(&approved, CloseDecision::Allow),
         Some(CloseOutcome::Approved(vec![TAB_A, TAB_B]))
     );
     assert!(!dock.is_admitted(CHILD));
@@ -199,7 +199,7 @@ fn only_a_valid_move_invalidates_close_plans_for_its_participants() {
     assert!(dock.begin_presentations(&[MAIN, MAIN], CHILD).is_none());
     assert!(dock.begin_presentations(&[MAIN, TAB_A], CHILD).is_none());
     assert_eq!(
-        dock.resolve_close(&source_close, CloseDecision::Reject),
+        dock.resolve_close(&source_close, CloseDecision::Cancel),
         Some(CloseOutcome::Rejected)
     );
 
@@ -208,11 +208,11 @@ fn only_a_valid_move_invalidates_close_plans_for_its_participants() {
     assert!(dock.request_close(ROOT).is_none());
     assert!(dock.request_close(CHILD).is_none());
     assert_eq!(
-        dock.resolve_close(&source_close, CloseDecision::Approve),
+        dock.resolve_close(&source_close, CloseDecision::Allow),
         None
     );
     assert_eq!(
-        dock.resolve_close(&target_close, CloseDecision::Approve),
+        dock.resolve_close(&target_close, CloseDecision::Allow),
         None
     );
     assert_eq!(
@@ -334,7 +334,7 @@ fn an_empty_live_window_waits_for_its_close_plan_before_retirement() {
     assert!(close.surfaces().is_empty());
     assert!(dock.begin_retirement(CHILD).is_none());
     assert_eq!(
-        dock.resolve_close(&close, CloseDecision::Reject),
+        dock.resolve_close(&close, CloseDecision::Cancel),
         Some(CloseOutcome::Rejected)
     );
     let drain = dock.begin_retirement(CHILD).unwrap();
@@ -359,7 +359,7 @@ fn shutdown_detaches_all_tabs_and_invalidates_deferred_close_after_presentation_
     let plan = dock.request_close(CHILD).unwrap();
     let effect = dock.set_pointer_passthrough(CHILD, true).unwrap();
     assert_eq!(dock.quiesce(CHILD), Some(vec![TAB_A, TAB_B]));
-    assert_eq!(dock.resolve_close(&plan, CloseDecision::Approve), None);
+    assert_eq!(dock.resolve_close(&plan, CloseDecision::Allow), None);
     assert_eq!(dock.window(TAB_A), None);
     assert_eq!(dock.window(TAB_B), None);
     assert_eq!(dock.window(MAIN), Some(ROOT));
@@ -401,7 +401,7 @@ fn floating_drag_can_restore_hit_testing_after_close_or_dock() {
         if close {
             let plan = dock.request_close(CHILD).unwrap();
             assert!(matches!(
-                dock.resolve_close(&plan, CloseDecision::Approve),
+                dock.resolve_close(&plan, CloseDecision::Allow),
                 Some(CloseOutcome::Approved(_))
             ));
         } else {

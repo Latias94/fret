@@ -23,7 +23,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let tile = store.path("tile");
-    store.set(tile, UiValue::I64(30));
+    let _ = store.set(tile, UiValue::I64(30));
     let mut mounted = mount_blueprint_with_tags(
         &mut tree,
         &mut store,
@@ -81,7 +81,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     );
     assert!(mounted.take_delta(&mut store).props_changed.is_empty());
 
-    store.set(tile, UiValue::Bool(false));
+    let _ = store.set(tile, UiValue::Bool(false));
     mounted.flush(&mut tree, &mut store).unwrap();
     let delta = mounted.take_delta(&mut store);
     let errors = runtime.apply_delta(&mut tree, &store, &mounted, &delta, |_, _| {});
@@ -90,7 +90,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     );
     assert_eq!(runtime.get(id).unwrap().lanes(), 3);
 
-    store.set(tile, UiValue::F64(44.5));
+    let _ = store.set(tile, UiValue::F64(44.5));
     mounted.flush(&mut tree, &mut store).unwrap();
     let changed = SOURCE.replace("tile-height=20", "tile-height=25");
     patch_blueprint(
@@ -115,7 +115,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     assert!(grid.selected().contains(&0));
 
     let label = store.path("asset_label");
-    store.set(label, UiValue::Str("Bound asset".into()));
+    let _ = store.set(label, UiValue::Str("Bound asset".into()));
     store.replace_bindings(
         &tree,
         slot,
@@ -140,7 +140,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     assert!(runtime.get(id).is_none());
     assert!(tree.children(id).is_empty());
     assert!(tree.kind(slot).is_none());
-    store.set(label, UiValue::Str("Expired asset".into()));
+    let _ = store.set(label, UiValue::Str("Expired asset".into()));
     assert_eq!(store.flush(&mut tree).bindings_evaluated, 0);
 }
 
@@ -156,13 +156,13 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     let rows = store.path("rows");
     let columns = store.path("columns");
     let overscan = store.path("overscan");
-    store.set(overscan, UiValue::I64(2));
-    store.set(
+    let _ = store.set(overscan, UiValue::I64(2));
+    let _ = store.set(
         rows,
         UiValue::List(vec![UiValue::F64(5.5), UiValue::I64(10)].into()),
     );
     let authored_columns = UiValue::List(vec![UiValue::I64(10), UiValue::I64(30)].into());
-    store.set(columns, authored_columns.clone());
+    let _ = store.set(columns, authored_columns.clone());
     let mut mounted = mount_blueprint_with_tags(
         &mut tree,
         &mut store,
@@ -213,11 +213,11 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     assert_eq!(grid.content_size(), [42.0, 19.0]);
     assert_eq!(grid.options(), options);
 
-    store.set(
+    let _ = store.set(
         rows,
         UiValue::List(vec![UiValue::I64(8), UiValue::I64(10)].into()),
     );
-    store.set(overscan, UiValue::I64(7));
+    let _ = store.set(overscan, UiValue::I64(7));
     mounted.flush(&mut tree, &mut store).unwrap();
     let delta = mounted.take_delta(&mut store);
     let errors = runtime.apply_delta(&mut tree, &store, &mounted, &delta, |_, _| {});
@@ -230,12 +230,12 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     };
     assert_eq!(grid.options(), updated_options);
 
-    store.set(columns, UiValue::List(vec![UiValue::I64(9)].into()));
-    store.set(
+    let _ = store.set(columns, UiValue::List(vec![UiValue::I64(9)].into()));
+    let _ = store.set(
         rows,
         UiValue::List(vec![UiValue::I64(8), UiValue::I64(11)].into()),
     );
-    store.set(overscan, UiValue::I64(2));
+    let _ = store.set(overscan, UiValue::I64(2));
     mounted.flush(&mut tree, &mut store).unwrap();
     let delta = mounted.take_delta(&mut store);
     let errors = runtime.apply_delta(&mut tree, &store, &mounted, &delta, |_, _| {});
@@ -245,7 +245,7 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     assert_eq!(grid.options(), updated_options);
     assert_eq!(grid.item_at(stored).unwrap().key, 10);
 
-    store.set(columns, authored_columns);
+    let _ = store.set(columns, authored_columns);
     mounted.flush(&mut tree, &mut store).unwrap();
     let delta = mounted.take_delta(&mut store);
     let errors = runtime.apply_delta(&mut tree, &store, &mounted, &delta, |_, _| {});
@@ -316,10 +316,9 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
     let [first, second] = slots.map(|slot| {
         let editor = tree.spawn(
             NodeKind::Text("original".into()),
-            NodeStyle {
-                focusable: true,
-                ..Default::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.focusable = true;
+            }),
         );
         tree.append_child(slot, editor).unwrap();
         tree.set_text_input(editor, true);
@@ -350,7 +349,7 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
         }),
     );
     tree.set_focus(Some(first));
-    tree.dispatch_input(mount.root(), InputEvent::TextCommit(" draft".into()));
+    let _ = tree.dispatch_input(mount.root(), InputEvent::TextCommit(" draft".into()));
     assert_eq!(
         tree.kind(first),
         Some(&NodeKind::Text("original draft".into()))

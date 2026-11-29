@@ -83,6 +83,56 @@ impl UiValue {
     }
 }
 
+macro_rules! value_accessors {
+    ($($get:ident : $ty:ty = $variant:ident),+ $(,)?) => {$ (
+        impl UiValue {
+            pub fn $get(&self) -> Option<$ty> {
+                match self { Self::$variant(value) => Some(*value), _ => None }
+            }
+        }
+
+        impl From<$ty> for UiValue {
+            fn from(value: $ty) -> Self { Self::$variant(value) }
+        }
+    )+};
+}
+
+value_accessors! {
+    as_bool: bool = Bool, as_i64: i64 = I64, as_f64: f64 = F64, as_color: Color = Color,
+    as_vec2: [f32; 2] = Vec2, as_vec3: [f32; 3] = Vec3, as_vec4: [f32; 4] = Vec4,
+    as_texture: TextureId = Texture, as_length: Length = Length,
+}
+
+impl UiValue {
+    pub fn as_list(&self) -> Option<&[Self]> {
+        match self {
+            Self::List(values) => Some(values),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&BTreeMap<SmolStr, Self>> {
+        match self {
+            Self::Object(values) => Some(values),
+            _ => None,
+        }
+    }
+}
+
+macro_rules! value_from {
+    ($variant:ident: $($ty:ty),+ $(,)?) => {$ (
+        impl From<$ty> for UiValue {
+            fn from(value: $ty) -> Self { Self::$variant(value.into()) }
+        }
+    )+};
+}
+
+value_from!(I64: i32, u32);
+value_from!(F64: f32);
+value_from!(Str: &str, String, SmolStr, Arc<str>);
+value_from!(List: Vec<UiValue>, Arc<[UiValue]>);
+value_from!(Object: BTreeMap<SmolStr, UiValue>, Arc<BTreeMap<SmolStr, UiValue>>);
+
 pub(crate) fn update<T: PartialEq>(slot: &mut T, value: T) -> bool {
     if *slot == value {
         return false;

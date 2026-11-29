@@ -1,5 +1,5 @@
-use std::iter::successors;
-use std::sync::Arc;
+use fret_core::EventKind;
+use std::{iter::successors, sync::Arc};
 
 use fret_core::behaviors::KeepLifecycle;
 use fret_core::input::{CursorIcon, DragPayload, DropAllowed, KeyCode, Modifiers};
@@ -11,13 +11,11 @@ use fret_core::{
     ChangeSource, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PseudoState,
     TreeError, UiTree, UiValue,
 };
-use fret_data::expr::CompiledExpr;
-use fret_data::{DataStore, MountId, PathOrigin};
 use smol_str::SmolStr;
 
 use super::tree_view::visible_rows;
 use super::{
-    Control, NumberMode, NumberRange, Primitive, TabPage, TabSet, Tabs, Target, WidgetKind,
+    Control, NumberMode, NumberRange, Primitive, TabPage, TabSet, Tabs, Target, Toggle, WidgetKind,
     Widgets, column, emit, focus_label, roving, set_display, set_semantics, spawn,
 };
 
@@ -29,6 +27,9 @@ impl Widgets {
         primitive: Primitive,
         mut style: NodeStyle,
     ) -> Result<NodeId, TreeError> {
+        if !self.owns_tree(tree) {
+            return Err(TreeError::ForeignTree);
+        }
         use Primitive::*;
         let widget = match &primitive {
             Box => WidgetKind::Box,
@@ -38,7 +39,7 @@ impl Widgets {
             TextInput { .. } => WidgetKind::TextInput,
             ScrollView => WidgetKind::ScrollView,
             DragNumber(_) => WidgetKind::DragNumber,
-            Toggle { .. } => WidgetKind::Toggle,
+            Toggle(_) => WidgetKind::Toggle,
             Dropdown(_) => WidgetKind::Dropdown,
             TreeView(_) => WidgetKind::TreeView,
             Tabs(_) => WidgetKind::Tabs,
@@ -67,7 +68,7 @@ impl Widgets {
                 uv: *uv,
                 interactive: *interactive,
             },
-            DragNumber(_) | Toggle { .. } => NodeKind::Text(SmolStr::default()),
+            DragNumber(_) | Toggle(_) => NodeKind::Text(SmolStr::default()),
             _ => NodeKind::Box,
         };
         style.focusable |= matches!(
@@ -75,7 +76,7 @@ impl Widgets {
             Button { .. }
                 | TextInput { .. }
                 | DragNumber(_)
-                | Toggle { .. }
+                | Toggle(_)
                 | Dropdown(_)
                 | Viewport {
                     interactive: true,
@@ -89,9 +90,10 @@ impl Widgets {
             style.flex_direction = FlexDirection::Column;
         }
         let id = spawn(tree, parent, kind, style)?;
+        self.tree_id = Some(tree.id());
         self.kinds.insert(id, widget);
         if let Err(error) = self.configure(tree, id, primitive) {
-            self.remove(tree, id);
+            let _ = self.remove(tree, id);
             return Err(error);
         }
         use SemanticsRole as Role;
@@ -123,7 +125,7 @@ impl Widgets {
             primitive,
             Primitive::Button { .. }
                 | Primitive::DragNumber(_)
-                | Primitive::Toggle { .. }
+                | Primitive::Toggle(_)
                 | Primitive::Dropdown(_)
         ) {
             tree.set_control_activation(id, true);
@@ -131,16 +133,16 @@ impl Widgets {
         let control = match primitive {
             Primitive::Button { action, .. } => {
                 if let Some(action) = action {
-                    tree.set_click_action(id, action);
+                    tree.set_click_action(id, Some(action));
                 }
-                tree.set_cursor(id, CursorIcon::Pointer);
+                tree.set_cursor(id, Some(CursorIcon::Pointer));
                 return Ok(());
             }
             Primitive::TextInput { binding, .. } => {
                 if let Some(binding) = binding {
                     tree.set_write_bindings(id, &[("value".into(), binding)]);
                 }
-                tree.set_cursor(id, CursorIcon::Text);
+                tree.set_cursor(id, Some(CursorIcon::Text));
                 tree.set_text_input(id, true);
                 return Ok(());
             }
@@ -150,13 +152,13 @@ impl Widgets {
                     .coerce(&number.value)
                     .unwrap_or_else(|| number.range.zero());
                 tree.set_text(id, number.label())?;
-                tree.set_cursor(id, CursorIcon::Grab);
+                tree.set_cursor(id, Some(CursorIcon::Grab));
                 Control::Number(number)
             }
-            Primitive::Toggle { checked, path } => {
-                show_toggle(tree, id, checked);
-                tree.set_cursor(id, CursorIcon::Pointer);
-                Control::Toggle { checked, path }
+            Primitive::Toggle(toggle) => {
+                toggle.show(tree, id);
+                tree.set_cursor(id, Some(CursorIcon::Pointer));
+                Control::Toggle(toggle)
             }
             Primitive::Dropdown(config) => Control::Menu(self.mount_menu(tree, id, config)?),
             Primitive::TreeView(config) => Control::Outline(self.mount_outline(tree, id, config)?),
@@ -172,7 +174,11 @@ impl Widgets {
     }
 
     /// Removes a widget subtree and its retained control state.
+    #[must_use]
     pub fn remove(&mut self, tree: &mut UiTree, id: NodeId) -> bool {
+        if !self.owns_tree(tree) {
+            return false;
+        }
         self.suspend(tree, id);
         let mut nodes = vec![id];
         while let Some(node) = nodes.pop() {
@@ -186,6 +192,9 @@ impl Widgets {
 
     /// Drops controller state for nodes retired outside the widget registry.
     pub fn prune(&mut self, tree: &mut UiTree) {
+        if !self.owns_tree(tree) {
+            return;
+        }
         let live = |id, tree: &UiTree| tree.kind(id).is_some();
         self.cancel_interrupted_number(tree);
         self.kinds.retain(|&id, _| live(id, tree));
@@ -195,6 +204,9 @@ impl Widgets {
 
     /// Suspends popup and pointer routing and ends edits before hiding a subtree.
     pub fn suspend(&mut self, tree: &mut UiTree, root: NodeId) {
+        if !self.owns_tree(tree) {
+            return;
+        }
         if let Some((node, _)) = self.number.as_ref()
             && successors(Some(*node), |&node| tree.parent(node)).any(|node| node == root)
         {
@@ -207,72 +219,12 @@ impl Widgets {
         self.kinds.get(&id).copied()
     }
 
-    /// Binds the widget subtree to the canonical theme paths. Call when mounting a themed subtree.
-    /// These are the style bindings for these nodes. Values continue to update via `DataStore::flush`.
-    pub fn bind_theme(
-        &self,
-        tree: &UiTree,
-        store: &mut DataStore,
-        root: NodeId,
-        namespace: Option<&MountId>,
-    ) {
-        let mut nodes = vec![(root, false)];
-        while let Some((id, popup)) = nodes.pop() {
-            for &child in tree.children(id) {
-                let popup = self.dropdown_layer(id) == Some(child);
-                nodes.push((child, popup));
-            }
-            let surface = match (self.kind(id), self.targets.get(&id)) {
-                (
-                    Some(
-                        WidgetKind::TextInput
-                        | WidgetKind::DragNumber
-                        | WidgetKind::Dropdown
-                        | WidgetKind::Toggle,
-                    ),
-                    _,
-                ) => Some("$surface.input"),
-                (Some(WidgetKind::ScrollView | WidgetKind::Viewport), _) => Some("$surface.base"),
-                (Some(WidgetKind::Button), _) | (_, Some(Target::Option(..) | Target::Tab(..))) => {
-                    Some("$surface.raised")
-                }
-                _ => popup.then_some("$surface.overlay"),
-            };
-            let text = tree.kind(id).and_then(NodeKind::text_content).is_some();
-            let mut tokens = Vec::new();
-            if text {
-                tokens.extend([
-                    ("text-color", "$text.primary"),
-                    ("font-family", "$font.ui"),
-                    ("font-size", "$font.size-md"),
-                ]);
-            }
-            if let Some(surface) = surface {
-                tokens.extend([
-                    ("background", surface),
-                    ("border-color", "$border.default"),
-                    ("radius", "$radius.sm"),
-                ]);
-            }
-            if !tokens.is_empty() {
-                let bindings: Vec<_> = tokens
-                    .into_iter()
-                    .map(|(prop, token)| {
-                        let scoped = namespace.map(|scope| scope.qualify(token));
-                        let path = store.path_with_origin(
-                            scoped.as_deref().unwrap_or(token),
-                            PathOrigin::Token,
-                        );
-                        (prop.into(), Arc::new(CompiledExpr::Direct(path)), None)
-                    })
-                    .collect();
-                store.replace_bindings(tree, id, bindings);
-            }
-        }
-    }
-
     /// Updates an idle value from host state. Interactive edits keep their own draft.
+    #[must_use]
     pub fn set_value(&mut self, tree: &mut UiTree, id: NodeId, value: UiValue) -> bool {
+        if !self.owns_tree(tree) {
+            return false;
+        }
         self.cancel_interrupted_number(tree);
         if self
             .number
@@ -292,12 +244,12 @@ impl Widgets {
                 number.semantics(tree, id);
                 tree.set_text(id, number.label()).is_ok()
             }
-            Some(Control::Toggle { checked, .. }) => {
+            Some(Control::Toggle(toggle)) => {
                 let UiValue::Bool(value) = value else {
                     return false;
                 };
-                *checked = value;
-                show_toggle(tree, id, value);
+                toggle.checked = value;
+                toggle.show(tree, id);
                 true
             }
             Some(Control::Menu(menu)) => {
@@ -324,6 +276,7 @@ impl Widgets {
         }
     }
 
+    #[must_use]
     pub fn dispatch_input(
         &mut self,
         tree: &mut UiTree,
@@ -333,6 +286,7 @@ impl Widgets {
         self.dispatch_input_with_drop(tree, root, event, &|_, _, _, _, _| true)
     }
 
+    #[must_use]
     pub fn dispatch_input_with_drop(
         &mut self,
         tree: &mut UiTree,
@@ -341,6 +295,9 @@ impl Widgets {
         drop_allowed: &DropAllowed<'_>,
     ) -> InputResponse {
         use InputEvent::*;
+        if !self.owns_tree(tree) {
+            return InputResponse::default();
+        }
         self.cancel_interrupted_number(tree);
         let focus = tree.focused();
         let composing = focus.is_some_and(|id| tree.marked_range_utf16(id).is_some());
@@ -353,7 +310,7 @@ impl Widgets {
         let allowed =
             |tree: &UiTree, source: Option<NodeId>, target, payload: &DragPayload, zone| {
                 let branch = source.and_then(|id| match self.targets.get(&id) {
-                    Some(Target::Row(branch)) => Some(branch.group),
+                    Some(Target::Row(branch)) => Some(branch.parts.group),
                     _ => None,
                 });
                 !branch.is_some_and(|group| {
@@ -405,7 +362,7 @@ impl Widgets {
                 };
                 menu.config.selected = Some(index);
                 menu.show(tree, owner);
-                tree.close_layer(menu.layer);
+                let _ = tree.close_layer(menu.layer);
                 emit(
                     tree,
                     owner,
@@ -432,9 +389,17 @@ impl Widgets {
                     Vec::new()
                 };
                 let prior: Vec<_> = outline.selection.iter().cloned().collect();
-                outline
-                    .selection
-                    .select(key, &order, extend, self.modifiers.primary());
+                outline.selection.select(
+                    key,
+                    &order,
+                    if extend {
+                        fret_core::behaviors::SelectionOp::Extend
+                    } else if self.modifiers.primary() {
+                        fret_core::behaviors::SelectionOp::Toggle
+                    } else {
+                        fret_core::behaviors::SelectionOp::Replace
+                    },
+                );
                 for key in prior.iter().chain(outline.selection.iter()) {
                     if let Some(&row) = outline.rows.get(key) {
                         tree.set_pseudo_state(
@@ -447,14 +412,14 @@ impl Widgets {
                 true
             }
             None => match self.controls.get_mut(&id) {
-                Some(Control::Toggle { checked, path }) => {
-                    *checked = !*checked;
-                    show_toggle(tree, id, *checked);
+                Some(Control::Toggle(toggle)) => {
+                    toggle.checked = !toggle.checked;
+                    toggle.show(tree, id);
                     emit(
                         tree,
                         id,
-                        *path,
-                        UiValue::Bool(*checked),
+                        toggle.path,
+                        UiValue::Bool(toggle.checked),
                         EditPhase::Commit,
                         source,
                     );
@@ -466,12 +431,16 @@ impl Widgets {
         }
     }
 
+    #[must_use]
     pub fn run_semantic_action(
         &mut self,
         tree: &mut UiTree,
         root: NodeId,
         request: SemanticActionRequest,
     ) -> bool {
+        if !self.owns_tree(tree) {
+            return false;
+        }
         let SemanticActionRequest {
             target: id,
             action,
@@ -489,8 +458,15 @@ impl Widgets {
             }
             SemanticAction::EXPAND | SemanticAction::COLLAPSE => {
                 let expand = action == SemanticAction::EXPAND;
-                tree.trigger(id, if expand { "expand" } else { "collapse" }, source)
-                    || self.toggle_row(tree, id, Some(expand))
+                tree.trigger(
+                    id,
+                    if expand {
+                        &EventKind::Expand
+                    } else {
+                        &EventKind::Collapse
+                    },
+                    source,
+                ) || self.toggle_row(tree, id, Some(expand))
             }
             SemanticAction::INCREMENT | SemanticAction::DECREMENT | SemanticAction::SET_VALUE => {
                 if matches!(self.number, Some((node, NumberMode::Scrub { .. })) if node == id) {
@@ -547,10 +523,9 @@ impl Widgets {
             tree,
             Some(root),
             NodeKind::Box,
-            NodeStyle {
-                display: Display::None,
-                ..Default::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.display = Display::None;
+            }),
         )?;
         let selected =
             (!config.items.is_empty()).then(|| config.selected.min(config.items.len() - 1));
@@ -576,10 +551,9 @@ impl Widgets {
                     tree,
                     Some(parent),
                     NodeKind::Box,
-                    NodeStyle {
-                        display: if active { Display::Flex } else { Display::None },
-                        ..column()
-                    },
+                    column().with(|style| {
+                        style.display = if active { Display::Flex } else { Display::None };
+                    }),
                 )?)
             } else {
                 None
@@ -649,7 +623,7 @@ impl Widgets {
         }
         if let Some((panel, lifecycle)) = retired {
             if lifecycle == KeepLifecycle::Destroy {
-                self.remove(tree, panel);
+                let _ = self.remove(tree, panel);
             } else {
                 self.suspend(tree, panel);
                 set_display(tree, panel, Display::None);
@@ -710,7 +684,9 @@ pub(super) fn is_cancel(event: &InputEvent) -> bool {
     )
 }
 
-fn show_toggle(tree: &mut UiTree, id: NodeId, checked: bool) {
-    tree.set_pseudo_state(id, PseudoState::CHECKED, checked);
-    let _ = tree.set_text(id, if checked { "✓" } else { "□" });
+impl Toggle {
+    fn show(&self, tree: &mut UiTree, id: NodeId) {
+        tree.set_pseudo_state(id, PseudoState::CHECKED, self.checked);
+        let _ = tree.set_text(id, self.indicators[usize::from(self.checked)].clone());
+    }
 }

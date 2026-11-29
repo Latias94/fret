@@ -3,8 +3,9 @@ use crate::{
     behaviors::LayerKind,
     layout::Display,
     semantics::SemanticsFlags,
-    tree::{Affine2, accessors, records},
+    tree::{accessors, records},
 };
+use fret_render::Affine2d;
 
 /// Refines a node's shape in coordinates relative to its untransformed top-left corner.
 pub type HitFilter<'a> = dyn Fn(NodeId, [f32; 2]) -> bool + 'a;
@@ -173,7 +174,7 @@ impl UiTree {
         &self,
         root: NodeId,
         point: [f32; 2],
-        inverse: Affine2,
+        inverse: Affine2d,
         filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
         let style = self.styles.get(root)?;
@@ -198,7 +199,7 @@ impl UiTree {
             return None;
         }
         let scroll = self.scroll_offset(root);
-        let child_inverse = Affine2::translation(scroll).compose(inverse);
+        let child_inverse = Affine2d::translation(scroll).compose(inverse);
         let mut best = None;
         for child in self.inline_children(root).rev() {
             let z = self.styles[child].z_index;

@@ -400,8 +400,7 @@ accessors! {
             "rem" => Length::Rem,
             _ => return None,
         };
-        let scale = if unit == "%" { 100.0 } else { 1.0 };
-        let value = value().map(|v| (v / scale) as f32).filter(|v| v.is_finite());
+        let value = value().map(|v| v as f32).filter(|v| v.is_finite());
         Some(value.map(|v| V::Length(length(v))))
     };
     pub(crate) fn literal_string(text: &str) -> Option<Option<UiValue>> = {

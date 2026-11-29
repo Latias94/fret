@@ -13,7 +13,7 @@ use fret_core::behaviors::SelectionModel;
 use fret_widgets::virtual_list::{SizeModel, VirtualAxis};
 use thiserror::Error;
 
-pub use fret_core::behaviors::{RowKey, SelectionMode};
+pub use fret_core::behaviors::{RowKey, SelectionMode, SelectionOp};
 pub use fret_widgets::virtual_list::{PoolChange, ScrollAnchor};
 
 pub use columns::{ColumnDef, ColumnPin, VisibleColumn};
@@ -273,8 +273,7 @@ impl Table {
         self.selected_rows.select(
             self.order.selectable[index].clone(),
             &self.order.selectable,
-            extend,
-            toggle,
+            selection_op(extend, toggle),
         );
         true
     }
@@ -323,7 +322,8 @@ impl Table {
                 range.push(key.clone());
             }
         }
-        self.selected_cells.select(key, &range, extend, toggle);
+        self.selected_cells
+            .select(key, &range, selection_op(extend, toggle));
         true
     }
 
@@ -409,13 +409,13 @@ fn retain_selection(selection: &mut SelectionModel, keep: impl Fn(&str) -> bool)
     let anchor = anchor.or_else(|| kept().min());
     let mut next = SelectionModel::new(selection.mode);
     for key in kept().filter(|&key| Some(key) != anchor) {
-        next.select(key.clone(), &[], false, true);
+        next.select(key.clone(), &[], SelectionOp::Toggle);
     }
     if let Some(key) = anchor {
-        next.select(key.clone(), &[], false, true);
+        next.select(key.clone(), &[], SelectionOp::Toggle);
         if !selection.contains(key) {
             // A toggle can leave an unselected key as the range anchor.
-            next.select(key.clone(), &[], false, true);
+            next.select(key.clone(), &[], SelectionOp::Toggle);
         }
     }
     *selection = next;
@@ -432,4 +432,14 @@ fn split_selection_key(key: &str) -> Option<(&str, &str)> {
 
 fn finite(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
+}
+
+fn selection_op(extend: bool, toggle: bool) -> SelectionOp {
+    if extend {
+        SelectionOp::Extend
+    } else if toggle {
+        SelectionOp::Toggle
+    } else {
+        SelectionOp::Replace
+    }
 }

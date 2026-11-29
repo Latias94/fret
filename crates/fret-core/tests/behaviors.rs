@@ -1,7 +1,7 @@
 use fret_core::behaviors::{
-    Animation, Curve, FocusCause, FocusRecovery, FocusScope, KeyframeTrack, MotionProperty,
-    NavNeighbors, NavTarget, Placement, PlacementSide, RovingFocus, SelectionMode, SelectionModel,
-    SpringSolver, TransitionSpec, compute_placement,
+    Animation, Curve, FocusCause, FocusDirection, FocusRecovery, FocusScope, FocusStep,
+    KeyframeTrack, MotionProperty, NavNeighbors, NavTarget, Placement, PlacementSide, RovingFocus,
+    SelectionMode, SelectionModel, SelectionOp, SpringSolver, TransitionSpec, compute_placement,
 };
 use fret_core::input::{KeyCode, KeyStroke, Modifiers};
 use fret_core::layout::{Display, Overflow};
@@ -15,10 +15,9 @@ use fret_render::{Color, Rect};
 fn child(tree: &mut UiTree, parent: NodeId, bounds: Rect) -> NodeId {
     let id = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.set_bounds(id, bounds);
     tree.append_child(parent, id).unwrap();
@@ -26,7 +25,7 @@ fn child(tree: &mut UiTree, parent: NodeId, bounds: Rect) -> NodeId {
 }
 
 fn navigate(tree: &mut UiTree, root: NodeId, direction: NavDirection) {
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::Navigate {
             direction,
@@ -41,10 +40,9 @@ fn navigation_prefers_scrollers_and_obeys_links_scopes_and_focus_recovery() {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let scope = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            overflow: Overflow::Scroll,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.overflow = Overflow::Scroll;
+        }),
     );
     tree.append_child(root, scope).unwrap();
     tree.set_bounds(scope, Rect::new(0.0, 0.0, 20.0, 30.0));
@@ -59,12 +57,12 @@ fn navigation_prefers_scrollers_and_obeys_links_scopes_and_focus_recovery() {
     assert_eq!(tree.hit_test(root, 5.0, 25.0), Some(second));
     tree.set_focus_scope(
         scope,
-        FocusScope {
+        Some(FocusScope {
             trap: true,
             remember_last: true,
             tab_order: vec![first, second, third],
             ..Default::default()
-        },
+        }),
     );
     tree.set_focus(Some(outside));
     assert_eq!(tree.focused(), Some(second));
@@ -72,17 +70,17 @@ fn navigation_prefers_scrollers_and_obeys_links_scopes_and_focus_recovery() {
     tree.set_key(third, "third").unwrap();
     tree.set_nav_neighbors(
         second,
-        NavNeighbors {
+        Some(NavNeighbors {
             down: NavTarget::Block,
             right: NavTarget::Key("third".into()),
             ..Default::default()
-        },
+        }),
     );
     navigate(&mut tree, root, NavDirection::Down);
     assert_eq!(tree.focused(), Some(second));
     navigate(&mut tree, root, NavDirection::Right);
     assert_eq!(tree.focused(), Some(third));
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::KeyDown {
             stroke: KeyStroke {
@@ -100,10 +98,10 @@ fn navigation_prefers_scrollers_and_obeys_links_scopes_and_focus_recovery() {
             target: Some(third),
         },
     );
-    tree.remove_subtree(first);
+    let _ = tree.remove_subtree(first);
     assert_eq!(tree.focused(), Some(third));
     assert_eq!(tree.focus_cause(), FocusCause::Restored);
-    tree.apply_property(third, "display", &UiValue::Str("none".into()));
+    let _ = tree.apply_property(third, "display", &UiValue::Str("none".into()));
     assert_eq!(tree.style(third).unwrap().display, Display::None);
     assert_eq!(tree.focused(), Some(second));
     tree.set_pseudo_state(second, PseudoState::DISABLED, true);
@@ -129,16 +127,26 @@ fn spacing_selection_and_roving_focus_are_headless() {
     let mut selection = SelectionModel::new(SelectionMode::Multiple);
     assert!(selection.is_empty());
     assert_eq!(selection.anchor(), None);
-    selection.select(rows[2].clone(), &rows, false, false);
-    selection.select(rows[0].clone(), &rows, true, false);
+    selection.select(rows[2].clone(), &rows, SelectionOp::Replace);
+    selection.select(rows[0].clone(), &rows, SelectionOp::Extend);
     let mut selected: Vec<_> = selection.iter().map(|key| key.as_str()).collect();
     selected.sort_unstable();
     assert_eq!(selected, ["a", "b", "c"]);
     assert_eq!(selection.len(), 3);
     assert_eq!(selection.anchor(), Some(&rows[2]));
-    selection.select(rows[1].clone(), &rows, false, true);
+    selection.select(rows[1].clone(), &rows, SelectionOp::Toggle);
     assert!(!selection.contains("b"));
-    assert_eq!(RovingFocus::step(&[1, 2, 3], Some(1), true, true), Some(3));
+    assert_eq!(
+        RovingFocus::step(
+            &[1, 2, 3],
+            Some(1),
+            FocusStep {
+                direction: FocusDirection::Backward,
+                wrap: true
+            }
+        ),
+        Some(3)
+    );
 }
 
 #[test]
@@ -166,7 +174,7 @@ fn animations_stay_in_paint_and_obey_reduced_motion() {
     tree.set_semantics(node, Some(SemanticsNode::default()));
     assert!(!tree.has_dirty_visuals());
     tree.clear_dirty();
-    tree.apply_property(node, "opacity", &UiValue::F64(0.0));
+    let _ = tree.apply_property(node, "opacity", &UiValue::F64(0.0));
     tree.set_transform(
         node,
         Transform2d {
@@ -195,16 +203,19 @@ fn animations_stay_in_paint_and_obey_reduced_motion() {
             curve: Curve::Linear,
             looping: true,
             essential: false,
-            tracks: vec![KeyframeTrack {
-                property: MotionProperty::Background,
-                frames: vec![
-                    (0.0, UiValue::Color(Color::BLACK)),
-                    (1.0, UiValue::Color(Color::WHITE)),
-                ],
-            }],
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::Background,
+                    vec![
+                        (0.0, UiValue::Color(Color::BLACK)),
+                        (1.0, UiValue::Color(Color::WHITE)),
+                    ],
+                )
+                .unwrap(),
+            ],
         }),
     );
-    tree.tick_animations(0.125);
+    let _ = tree.tick_animations(0.125);
     assert_eq!(tree.style(node).unwrap().background, Color::BLACK);
     assert!(!tree.tick_animations(0.125));
     assert!(!tree.has_active_animations());
@@ -226,14 +237,14 @@ fn removing_a_trapping_scope_can_restore_focus_outside_it() {
     let next = child(&mut tree, root, Rect::new(45.0, 0.0, 10.0, 10.0));
     tree.set_focus_scope(
         panel,
-        FocusScope {
+        Some(FocusScope {
             trap: true,
             ..Default::default()
-        },
+        }),
     );
     tree.set_focus(Some(first));
     tree.set_focus_recovery(first, FocusRecovery { target: Some(next) });
-    tree.remove_subtree(panel);
+    let _ = tree.remove_subtree(panel);
     assert_eq!(tree.focused(), Some(next));
 }
 
@@ -245,20 +256,18 @@ fn a_scroll_view_reveals_unclipped_overflow_from_nested_layout_children() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(100.0),
-            height: Length::Px(100.0),
-            overflow: Overflow::Scroll,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(100.0);
+            style.height = Length::Px(100.0);
+            style.overflow = Overflow::Scroll;
+        }),
     );
     let wrapper = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(100.0),
-            height: Length::Px(100.0),
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(100.0);
+            style.height = Length::Px(100.0);
+        }),
     );
     tree.append_child(root, wrapper).unwrap();
     let first = child(&mut tree, wrapper, Rect::default());
@@ -266,17 +275,16 @@ fn a_scroll_view_reveals_unclipped_overflow_from_nested_layout_children() {
     for (node, top) in [(first, 0.0), (last, 150.0)] {
         tree.set_style(
             node,
-            NodeStyle {
-                width: Length::Px(10.0),
-                height: Length::Px(10.0),
-                position: Position::Absolute,
-                inset: EdgeInsets {
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(10.0);
+                style.height = Length::Px(10.0);
+                style.position = Position::Absolute;
+                style.inset = EdgeInsets {
                     top: Length::Px(top),
                     ..Default::default()
-                },
-                focusable: true,
-                ..Default::default()
-            },
+                };
+                style.focusable = true;
+            }),
         )
         .unwrap();
     }
@@ -290,7 +298,7 @@ fn a_scroll_view_reveals_unclipped_overflow_from_nested_layout_children() {
     assert_eq!(tree.focused(), Some(last));
     assert_eq!(tree.scroll_offset(root), [0.0, 60.0]);
     assert_eq!(tree.hit_test(root, 5.0, 95.0), Some(last));
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::Wheel {
             id: PointerId::Mouse,
@@ -300,7 +308,7 @@ fn a_scroll_view_reveals_unclipped_overflow_from_nested_layout_children() {
         },
     );
     assert_eq!(tree.scroll_offset(root), [0.0, 60.0]);
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::Wheel {
             id: PointerId::Mouse,
@@ -321,8 +329,8 @@ fn dropping_a_transition_keeps_the_authored_transform() {
         curve: Curve::Linear,
     };
     tree.set_transitions(node, &[(MotionProperty::TranslateX, spec)]);
-    tree.apply_property(node, "translate-x", &UiValue::F64(20.0));
-    tree.tick_animations(0.25);
+    let _ = tree.apply_property(node, "translate-x", &UiValue::F64(20.0));
+    let _ = tree.tick_animations(0.25);
     assert_eq!(tree.transform(node).unwrap().translate[0], 10.0);
     tree.set_transitions(node, &[]);
     assert_eq!(tree.transform(node).unwrap().translate[0], 20.0);
@@ -340,11 +348,11 @@ fn non_trapping_scopes_apply_local_tab_order_and_allow_exit() {
     let next = child(&mut tree, root, Rect::new(30.0, 0.0, 10.0, 10.0));
     tree.set_focus_scope(
         panel,
-        FocusScope {
+        Some(FocusScope {
             trap: false,
             tab_order: vec![b, a],
             ..Default::default()
-        },
+        }),
     );
     tree.set_focus(Some(b));
     let tab = InputEvent::KeyDown {
@@ -355,9 +363,9 @@ fn non_trapping_scopes_apply_local_tab_order_and_allow_exit() {
         },
         repeat: false,
     };
-    tree.dispatch_input(root, tab.clone());
+    let _ = tree.dispatch_input(root, tab.clone());
     assert_eq!(tree.focused(), Some(a));
-    tree.dispatch_input(root, tab);
+    let _ = tree.dispatch_input(root, tab);
     assert_eq!(tree.focused(), Some(next));
     tree.set_focus(Some(b));
     navigate(&mut tree, root, NavDirection::Right);
@@ -378,40 +386,24 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
     tree.set_focus(Some(opener));
     tree.open_layer(
         root,
-        Layer {
-            root: menu,
-            kind: LayerKind::Menu,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: true,
-            block_shortcuts: false,
-            hide_on_close: false,
-        },
+        Layer::new(menu, LayerKind::Menu).with(|layer| {
+            layer.light_dismiss = true;
+        }),
     )
     .unwrap();
-    tree.remove_subtree(owner);
+    let _ = tree.remove_subtree(owner);
     assert_eq!(tree.focused(), Some(opener));
     let popover = tree.spawn(NodeKind::Box, NodeStyle::default());
     let option = child(&mut tree, popover, Rect::new(0.0, 0.0, 10.0, 10.0));
     tree.open_layer(
         root,
-        Layer {
-            root: popover,
-            kind: LayerKind::Popover,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: true,
-            block_shortcuts: false,
-            hide_on_close: false,
-        },
+        Layer::new(popover, LayerKind::Popover).with(|layer| {
+            layer.light_dismiss = true;
+        }),
     )
     .unwrap();
     tree.set_focus(Some(option));
-    tree.remove_subtree(popover);
+    let _ = tree.remove_subtree(popover);
     assert_eq!(tree.focused(), Some(opener));
     let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
     let inner = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -420,24 +412,16 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
     let b = child(&mut tree, modal, Rect::new(20.0, 0.0, 10.0, 10.0));
     tree.set_focus_scope(
         inner,
-        FocusScope {
+        Some(FocusScope {
             trap: true,
             ..Default::default()
-        },
+        }),
     );
     tree.open_layer(
         root,
-        Layer {
-            root: modal,
-            kind: LayerKind::Modal,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: true,
-            hide_on_close: false,
-        },
+        Layer::new(modal, LayerKind::Modal).with(|layer| {
+            layer.block_shortcuts = true;
+        }),
     )
     .unwrap();
     assert_eq!(tree.focused(), Some(a));
@@ -451,10 +435,9 @@ fn motion_clamps_retargets_applies_initial_frame_and_snaps_reduced_spatial_track
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            opacity: 0.0,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.opacity = 0.0;
+        }),
     );
     tree.set_bounds(root, Rect::new(0.0, 0.0, 10.0, 10.0));
     tree.set_transitions(
@@ -467,8 +450,8 @@ fn motion_clamps_retargets_applies_initial_frame_and_snaps_reduced_spatial_track
             },
         )],
     );
-    tree.apply_property(root, "opacity", &UiValue::F64(4.0));
-    tree.tick_animations(0.25);
+    let _ = tree.apply_property(root, "opacity", &UiValue::F64(4.0));
+    let _ = tree.tick_animations(0.25);
     assert_eq!(tree.style(root).unwrap().opacity, 0.25);
     tree.set_animation(
         root,
@@ -477,14 +460,17 @@ fn motion_clamps_retargets_applies_initial_frame_and_snaps_reduced_spatial_track
             curve: Curve::Linear,
             essential: false,
             looping: false,
-            tracks: vec![KeyframeTrack {
-                property: MotionProperty::TranslateX,
-                frames: vec![(0.0, UiValue::F64(10.0)), (1.0, UiValue::F64(60.0))],
-            }],
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::TranslateX,
+                    vec![(0.0, UiValue::F64(10.0)), (1.0, UiValue::F64(60.0))],
+                )
+                .unwrap(),
+            ],
         }),
     );
     assert_eq!(tree.visual_bounds(root).unwrap().x, 10.0);
-    tree.tick_animations(1.0);
+    let _ = tree.tick_animations(1.0);
     assert_eq!(tree.hit_test(root, 40.0, 5.0), Some(root));
     tree.set_reduced_motion(true);
     assert_eq!(tree.visual_bounds(root).unwrap().x, 60.0);
@@ -531,21 +517,19 @@ fn scroll_ignores_non_finite_axes_without_discarding_the_other_axis() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(20.0),
-            height: Length::Px(20.0),
-            overflow: Overflow::Scroll,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(20.0);
+            style.height = Length::Px(20.0);
+            style.overflow = Overflow::Scroll;
+        }),
     );
     let overflow = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(100.0),
-            height: Length::Px(100.0),
-            flex_shrink: 0.0,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(100.0);
+            style.height = Length::Px(100.0);
+            style.flex_shrink = 0.0;
+        }),
     );
     tree.append_child(root, overflow).unwrap();
     layout_tree(
@@ -557,7 +541,7 @@ fn scroll_ignores_non_finite_axes_without_discarding_the_other_axis() {
         ([f32::NAN, 5.0], [0.0, 5.0]),
         ([7.0, f32::INFINITY], [7.0, 5.0]),
     ] {
-        tree.dispatch_input(
+        let _ = tree.dispatch_input(
             root,
             InputEvent::Wheel {
                 id: PointerId::Mouse,
@@ -577,16 +561,10 @@ fn resetting_anchors_restores_saved_focus_or_focuses_the_exposed_modal() {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let opener = child(&mut tree, root, Rect::new(0.0, 0.0, 20.0, 20.0));
     let anchor = child(&mut tree, root, Rect::new(25.0, 0.0, 20.0, 20.0));
-    let layer = |id, kind, anchor| Layer {
-        root: id,
-        kind,
-        anchor,
-        parent_layer: None,
-        placement: None,
-        click_through_dismiss: false,
-        light_dismiss: false,
-        block_shortcuts: false,
-        hide_on_close: false,
+    let layer = |id, kind, anchor| {
+        Layer::new(id, kind).with(|layer| {
+            layer.anchor = anchor;
+        })
     };
     let popup = tree.spawn(NodeKind::Box, NodeStyle::default());
     let item = child(&mut tree, popup, Rect::new(0.0, 0.0, 20.0, 20.0));
@@ -618,10 +596,9 @@ fn spatial_navigation_skips_clipped_sibling_rows_and_reveals_in_nested_scrollers
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let from = child(&mut tree, root, Rect::new(0.0, 0.0, 10.0, 10.0));
-    let scroll_style = NodeStyle {
-        overflow: Overflow::Scroll,
-        ..Default::default()
-    };
+    let scroll_style = NodeStyle::default().with(|style| {
+        style.overflow = Overflow::Scroll;
+    });
     let sibling = tree.spawn(NodeKind::Box, scroll_style.clone());
     tree.append_child(root, sibling).unwrap();
     tree.set_bounds(sibling, Rect::new(15.0, 0.0, 10.0, 20.0));

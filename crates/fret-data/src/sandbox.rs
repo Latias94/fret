@@ -11,7 +11,7 @@ use crate::{
 use fret_core::UiTree;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
-use std::{ops::BitOr, sync::Arc};
+use std::{fmt, ops::BitOr, sync::Arc};
 
 data_records! {
     [Clone, Copy, PartialEq, Eq] pub enum SandboxLimit {
@@ -22,8 +22,9 @@ data_records! {
         pub max_nodes: usize, pub max_depth: usize, pub max_for_items: usize, pub max_bindings: usize,
         pub max_computed: usize, pub max_expr_ops: usize, pub max_string_bytes: usize, pub max_patch_ops_per_batch: usize,
     }
+    #[non_exhaustive]
     [Clone, Copy, PartialEq, Eq] pub enum ValidationKind {
-        Limit(SandboxLimit), Namespace, Tag, ReadPath, WritePath, Action, Asset, Address, StaleDraft, Unmounted, Blueprint,
+        Limit(SandboxLimit), Namespace, Tag, ReadPath, WritePath, Action, Asset, Address, StaleDraft, Unmounted, MissingNode, Blueprint,
     }
     [Clone, PartialEq, Eq] pub struct ValidationIssue {
         pub kind: ValidationKind, pub span: Span, pub message: String,
@@ -32,13 +33,14 @@ data_records! {
     [Clone, Default] pub struct ActionPermission { pub confirmation: Option<SmolStr>, }
     /// Capabilities apply to a single mount and use exact, fully qualified names.
     [Clone, Default] pub struct SandboxPolicy {
-        pub limits: SandboxLimits, pub allowed_tags: SandboxTags, pub allowed_namespaces: FxHashSet<MountId>,
-        pub readable_host_paths: FxHashSet<SmolStr>, pub writable_host_paths: FxHashSet<SmolStr>,
-        pub allowed_actions: FxHashMap<SmolStr, ActionPermission>,
+        pub limits: SandboxLimits, pub allowed_tags: SandboxTags, allowed_namespaces: FxHashSet<MountId>,
+        readable_host_paths: FxHashSet<SmolStr>, writable_host_paths: FxHashSet<SmolStr>,
+        allowed_actions: FxHashMap<SmolStr, ActionPermission>,
         /// Canonical, provider-relative URIs granted to this mount.
-        pub allowed_assets: FxHashSet<SmolStr>, trusted: bool,
+        allowed_assets: FxHashSet<SmolStr>, trusted: bool,
     }
     [Clone, PartialEq, Eq] pub enum NodeAddress { Template(SmolStr), Key(SmolStr), SourceSpan(Span), }
+    #[non_exhaustive]
     [Clone, PartialEq] pub enum PatchOp {
         UpsertNode { parent: NodeAddress, node: Node },
         UpdateProps { target: NodeAddress, props: Vec<BlueprintEntry> },
@@ -52,6 +54,17 @@ data_records! {
     [Clone] pub(crate) struct Sandbox { pub policy: Arc<SandboxPolicy>, pub namespace: MountId, }
 }
 pub(crate) type Checked<T> = Result<T, ValidationIssue>;
+
+impl fmt::Display for ValidationIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:?} at byte {}: {}",
+            self.kind, self.span.start, self.message
+        )
+    }
+}
+impl std::error::Error for ValidationIssue {}
 
 accessors! {
     fn issue(kind: ValidationKind, span: Span, message: impl Into<String>) -> ValidationIssue =
@@ -131,6 +144,35 @@ impl SandboxPolicy {
         /// Gives host-owned editors the ordinary authoring privileges of a trusted mount.
         /// Existing sandboxed mounts continue to use their original policy.
         pub fn trusted() -> Self = Self { trusted: true, ..Self::default() };
+    }
+
+    pub fn allow_namespace(&mut self, namespace: MountId) -> &mut Self {
+        self.allowed_namespaces.insert(namespace);
+        self
+    }
+
+    pub fn allow_read(&mut self, path: impl Into<SmolStr>) -> &mut Self {
+        self.readable_host_paths.insert(path.into());
+        self
+    }
+
+    pub fn allow_write(&mut self, path: impl Into<SmolStr>) -> &mut Self {
+        self.writable_host_paths.insert(path.into());
+        self
+    }
+
+    pub fn allow_action(
+        &mut self,
+        name: impl Into<SmolStr>,
+        permission: ActionPermission,
+    ) -> &mut Self {
+        self.allowed_actions.insert(name.into(), permission);
+        self
+    }
+
+    pub fn allow_asset(&mut self, uri: impl Into<SmolStr>) -> &mut Self {
+        self.allowed_assets.insert(uri.into());
+        self
     }
 }
 

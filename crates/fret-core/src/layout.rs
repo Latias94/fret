@@ -26,6 +26,21 @@ use crate::value::update;
 /// A grid track size or repeated track definition.
 pub use grid::{GridMax, GridMin, GridTrack, RepetitionCount, TrackSize};
 
+/// Resolved CSS boxes in surface coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxModel {
+    pub margin: Rect,
+    pub border: Rect,
+    pub padding: Rect,
+    pub content: Rect,
+}
+
+impl BoxModel {
+    pub fn rects(self) -> [Rect; 4] {
+        [self.margin, self.border, self.padding, self.content]
+    }
+}
+
 mod grid;
 mod solve;
 use solve::{LayoutNode, Solve, has_enclosing_solve, taffy_id};
@@ -35,7 +50,7 @@ records! {
     /// Positions a node relative to its parent or the viewport for a root.
     pub enum Position { #[default] Relative, Absolute, }
     #[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
-    /// A logical length. `Percent` uses a ratio and viewport units use percentages.
+    /// A logical length. `Percent` and viewport-relative units use CSS percentages.
     pub enum Length {
         #[default] Auto,
         Px(f32), Percent(f32), Vw(f32), Vh(f32), Vmin(f32), Vmax(f32), Rem(f32), SafeInset(SafeEdge, f32),
@@ -60,7 +75,28 @@ pub(crate) const DEFAULT_ROOT_FONT_SIZE: f32 = 16.0;
 
 impl ViewportMetrics {
     accessors! {
-        pub fn new(size: (f32, f32)) -> Self = Self { size, safe_area: Edges::default(), root_font_size: DEFAULT_ROOT_FONT_SIZE };
+        pub fn new(size: (f32, f32)) -> Self = Self { size, safe_area: Edges::default(), root_font_size: DEFAULT_ROOT_FONT_SIZE }.normalized();
+    }
+}
+
+impl ViewportMetrics {
+    fn normalized(self) -> Self {
+        let extent = |value: f32| {
+            if value.is_finite() {
+                value.max(0.0)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            size: (extent(self.size.0), extent(self.size.1)),
+            safe_area: self.safe_area.map(extent),
+            root_font_size: if self.root_font_size.is_finite() && self.root_font_size > 0.0 {
+                self.root_font_size
+            } else {
+                DEFAULT_ROOT_FONT_SIZE
+            },
+        }
     }
 }
 
@@ -117,7 +153,7 @@ impl Length {
         let (px, flags) = match self {
             Self::Auto => return automatic,
             Self::Px(px) => return LengthPercentage::length(px).into(),
-            Self::Percent(ratio) => return LengthPercentage::percent(ratio).into(),
+            Self::Percent(percent) => return LengthPercentage::percent(percent / 100.0).into(),
             Self::Vw(part) => (width * (part / 100.0), UnitFlags::VIEWPORT),
             Self::Vh(part) => (height * (part / 100.0), UnitFlags::VIEWPORT),
             Self::Vmin(part) => (width.min(height) * (part / 100.0), UnitFlags::VIEWPORT),
@@ -388,7 +424,7 @@ impl UiTree {
     }
 
     /// Margin, border, padding, and content boxes in surface coordinates.
-    pub fn box_model(&self, id: NodeId) -> Option<[Rect; 4]> {
+    pub fn box_model(&self, id: NodeId) -> Option<BoxModel> {
         let state = &self.layout;
         let layout = state.nodes.get(id)?.measured;
         let border = self.bounds(id)?;
@@ -400,7 +436,13 @@ impl UiTree {
             inset_rect(padding, layout.padding),
         ];
         let world = self.node_to_surface(id)?;
-        Some(boxes.map(|rect| world.bounds(rect)))
+        let [margin, border, padding, content] = boxes.map(|rect| world.bounds(rect));
+        Some(BoxModel {
+            margin,
+            border,
+            padding,
+            content,
+        })
     }
 }
 
@@ -453,6 +495,7 @@ fn layout_surface(
         Size<AvailableSpace>,
     ) -> Size<f32>,
 ) {
+    let metrics = metrics.normalized();
     let layout = &mut tree.layout;
     if layout.popup != popup {
         for (id, _) in layout.popup.into_iter().chain(popup) {

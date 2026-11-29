@@ -1,7 +1,7 @@
 use fret_core::behaviors::{RowKey, SelectionMode, SelectionModel};
 use fret_core::{NodeKind, NodeStyle, PointerButton, PointerId, UiTree, input::PointerCapture};
 use fret_widgets::virtual_list::{
-    NodePool, PoolChange, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis,
+    BandInsert, NodePool, PoolChange, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis,
 };
 
 #[test]
@@ -23,18 +23,21 @@ fn appending_at_a_rounded_f32_scroll_end_keeps_following_it() {
     let mut axis =
         VirtualAxis::new(0, 1, SizeModel::Variable(SegmentTree::new(vec![]).unwrap())).unwrap();
     for count in 1..=100_000 {
-        axis.append(1, &[0.125]).unwrap();
+        axis.append(BandInsert::Variable(&[0.125])).unwrap();
         assert_eq!(axis.total_size(), f64::from(count) * 0.125);
     }
     let viewport = 201.15;
     let offset = (axis.total_size() - viewport) as f32;
     assert!(f64::from(offset) < axis.total_size() - viewport);
     let frame = axis.begin_frame(f64::from(offset), viewport, ScrollAnchor::End);
-    axis.append(2, &[0.125, 0.25]).unwrap();
+    axis.append(BandInsert::Variable(&[0.125, 0.25])).unwrap();
     let end = axis.total_size();
     assert_eq!(axis.plan(&frame, 0, &[], &[]).visible.end, 100_002);
     assert_eq!(axis.plan(&frame, 0, &[], &[]).scroll_offset, end - viewport);
-    assert!(axis.append(2, &[1.0, f64::INFINITY]).is_none());
+    assert!(
+        axis.append(BandInsert::Variable(&[1.0, f64::INFINITY]))
+            .is_err()
+    );
     assert_eq!(axis.total_size(), end);
 }
 
@@ -47,7 +50,7 @@ fn recycling_suspends_input_before_binding_the_next_key() {
     tree.set_text(node, "row 0").unwrap();
     tree.set_text_input(node, true);
     tree.set_focus(Some(node));
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         node,
         fret_core::InputEvent::ImePreedit {
             text: "old".into(),
@@ -99,29 +102,26 @@ fn recycling_a_container_cancels_descendant_blur_edits_and_clears_nested_scroll(
     tree.append_child(root, slot).unwrap();
     let scroller = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(80.0),
-            height: Length::Px(30.0),
-            flex_direction: FlexDirection::Column,
-            overflow: Overflow::Scroll,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(80.0);
+            style.height = Length::Px(30.0);
+            style.flex_direction = FlexDirection::Column;
+            style.overflow = Overflow::Scroll;
+        }),
     );
     let field = tree.spawn(
         NodeKind::Text("original".into()),
-        NodeStyle {
-            focusable: true,
-            height: Length::Px(100.0),
-            flex_shrink: 0.0,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+            style.height = Length::Px(100.0);
+            style.flex_shrink = 0.0;
+        }),
     );
     let fallback = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.append_child(root, fallback).unwrap();
     tree.append_child(slot, scroller).unwrap();
@@ -143,7 +143,7 @@ fn recycling_a_container_cancels_descendant_blur_edits_and_clears_nested_scroll(
         |_, _, _, _, _| Size::ZERO,
     );
     let Rect { x, y, .. } = tree.bounds(scroller).unwrap();
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         scroller,
         InputEvent::Wheel {
             id: PointerId::Mouse,
@@ -154,7 +154,7 @@ fn recycling_a_container_cancels_descendant_blur_edits_and_clears_nested_scroll(
     );
     assert_eq!(tree.scroll_offset(scroller), [0.0, 12.0]);
     tree.set_focus(Some(field));
-    tree.dispatch_input(root, InputEvent::TextCommit(" draft".into()));
+    let _ = tree.dispatch_input(root, InputEvent::TextCommit(" draft".into()));
     assert_eq!(
         tree.kind(field),
         Some(&NodeKind::Text("original draft".into()))
@@ -211,7 +211,7 @@ fn lanes_sticky_push_off_and_pins_share_a_bounded_window() {
     assert!(plan.pinned_indices.is_empty());
 
     let mut frame = axis.begin_frame(80.0, 10.0, ScrollAnchor::Start);
-    axis.prepend(2, &[], &mut frame).unwrap();
+    axis.prepend(BandInsert::Uniform(2), &mut frame).unwrap();
     let plan = axis.plan(&frame, 1, &[], &[]);
     assert_eq!(
         (plan.visible, plan.window, plan.scroll_delta),
@@ -224,7 +224,8 @@ fn end_anchor_compensates_prepend_and_resize_in_the_same_frame() {
     let sizes = SizeModel::Variable(SegmentTree::new(vec![10.0; 4]).unwrap());
     let mut axis = VirtualAxis::new(4, 1, sizes).unwrap();
     let mut frame = axis.begin_frame(20.0, 20.0, ScrollAnchor::End);
-    axis.prepend(2, &[5.0, 7.0], &mut frame).unwrap();
+    axis.prepend(BandInsert::Variable(&[5.0, 7.0]), &mut frame)
+        .unwrap();
     axis.resize(5, 15.0).unwrap();
     axis.resize(0, 8.0).unwrap();
     let plan = axis.plan(&frame, 0, &[], &[]);
@@ -233,7 +234,8 @@ fn end_anchor_compensates_prepend_and_resize_in_the_same_frame() {
 
     let mut frame = axis.begin_frame(37.0, 20.0, ScrollAnchor::End);
     axis.resize(5, 1.0).unwrap();
-    axis.prepend(1, &[12.0], &mut frame).unwrap();
+    axis.prepend(BandInsert::Variable(&[12.0]), &mut frame)
+        .unwrap();
     axis.resize(6, 15.0).unwrap();
     axis.resize(1, 10.0).unwrap();
     let plan = axis.plan(&frame, 0, &[], &[]);
@@ -295,7 +297,11 @@ fn hundred_thousand_rows_keep_only_the_window_resident() {
 fn pinned_focus_and_keyed_selection_survive_recycling() {
     let rows = ["focused", "selected", "incoming"].map(RowKey::new);
     let mut selection = SelectionModel::new(SelectionMode::Multiple);
-    selection.select(rows[1].clone(), &rows, false, false);
+    selection.select(
+        rows[1].clone(),
+        &rows,
+        fret_core::behaviors::SelectionOp::Replace,
+    );
     let mut tree = UiTree::new();
     let mut pool = NodePool::default();
     pool.reconcile(&mut tree, rows[..2].iter().cloned(), |_, _| {});
@@ -303,10 +309,9 @@ fn pinned_focus_and_keyed_selection_survive_recycling() {
     let recycled = pool.get(&rows[1]).unwrap();
     let focused = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.append_child(focus_row, focused).unwrap();
     tree.set_focus(Some(focused));

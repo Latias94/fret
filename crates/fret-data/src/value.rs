@@ -6,7 +6,11 @@ pub use fret_core::value::{PathId, UiValue};
 use fret_render::{Color, TextureId};
 use rustc_hash::FxHashMap;
 use smol_str::{SmolStr, format_smolstr};
-use std::{marker::PhantomData, sync::Arc};
+use std::{
+    hash::{Hash, Hasher},
+    marker::PhantomData,
+    sync::Arc,
+};
 use thiserror::Error;
 const LOCALE_REV_NAME: &str = "$locale.rev";
 pub(crate) const INPUT_DEVICE_PATH: &str = "ui.input.device";
@@ -72,6 +76,17 @@ impl<T> Clone for PathKey<T> {
         *self
     }
 }
+impl<T> PartialEq for PathKey<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl<T> Eq for PathKey<T> {}
+impl<T> Hash for PathKey<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 impl<T> PathKey<T> {
     pub(crate) const fn new(id: PathId) -> Self {
         Self(id, PhantomData)
@@ -113,7 +128,8 @@ mod private {
 /// Converts a supported Rust type to and from its canonical value variant.
 pub trait UiValueCodec: private::Sealed + Sized {
     const KIND: ValueKind;
-    fn encode(self) -> UiValue;
+    /// Returns `None` if the value cannot be represented by the storage kind.
+    fn encode(self) -> Option<UiValue>;
     fn decode(value: &UiValue) -> Option<Self>;
 }
 macro_rules! codec {
@@ -121,9 +137,9 @@ macro_rules! codec {
         impl private::Sealed for $ty {}
         impl UiValueCodec for $ty {
             const KIND: ValueKind = ValueKind::$variant;
-            fn encode(self) -> UiValue {
+            fn encode(self) -> Option<UiValue> {
                 let $owned = self;
-                UiValue::$variant($encode)
+                Some(UiValue::$variant($encode))
             }
             fn decode(value: &UiValue) -> Option<Self> {
                 match value {
@@ -146,6 +162,21 @@ codec!(f32, F64, value => f64::from(value), value => {
 });
 codec!(Arc<str>, Str, value => value, value => Some(Arc::clone(value)));
 codec!(SmolStr, Str, value => Arc::from(value), value => Some(SmolStr::from(Arc::clone(value))));
+codec!(String, Str, value => Arc::from(value), value => Some(value.to_string()));
+codec!(u32, I64, value => i64::from(value), value => u32::try_from(*value).ok());
+
+macro_rules! unsigned_codecs {
+    ($($ty:ty),+) => {$ (
+        impl private::Sealed for $ty {}
+        impl UiValueCodec for $ty {
+            const KIND: ValueKind = ValueKind::I64;
+            fn encode(self) -> Option<UiValue> { i64::try_from(self).ok().map(UiValue::I64) }
+            fn decode(value: &UiValue) -> Option<Self> { Self::try_from(value.as_i64()?).ok() }
+        }
+    )+};
+}
+
+unsigned_codecs!(u64, usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("{0:?} cannot be used as a selector or row key")]

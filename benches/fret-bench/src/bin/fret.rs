@@ -97,17 +97,16 @@ fn selection() -> Report {
     let selected = store.key::<i64>("selected");
     let fill_key = store.key::<Color>("fill");
     let highlight_key = store.key::<Color>("highlight");
-    store.set_typed(fill_key, fill);
-    store.set_typed(highlight_key, highlight);
+    let _ = store.set_typed(fill_key, fill);
+    let _ = store.set_typed(highlight_key, highlight);
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(VIEWPORT.0),
-            height: Length::Px(VIEWPORT.1),
-            flex_direction: FlexDirection::Column,
-            overflow: Overflow::Scroll,
-            ..NodeStyle::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(VIEWPORT.0);
+            style.height = Length::Px(VIEWPORT.1);
+            style.flex_direction = FlexDirection::Column;
+            style.overflow = Overflow::Scroll;
+        }),
     );
     let rows: Vec<_> = (0..ROWS)
         .map(|index| {
@@ -115,11 +114,10 @@ fn selection() -> Report {
                 &mut tree,
                 root,
                 NodeKind::Box,
-                NodeStyle {
-                    height: Length::Px(ROW_HEIGHT as f32),
-                    flex_shrink: 0.0,
-                    ..NodeStyle::default()
-                },
+                NodeStyle::default().with(|style| {
+                    style.height = Length::Px(ROW_HEIGHT as f32);
+                    style.flex_shrink = 0.0;
+                }),
             );
             let expr = CompiledExpr::compile_expr(
                 &format!("selected == {index} ? highlight : fill"),
@@ -136,7 +134,7 @@ fn selection() -> Report {
         })
         .collect();
     let mut previous = 11;
-    store.set_typed(selected, previous as i64);
+    let _ = store.set_typed(selected, previous as i64);
     assert_eq!(store.flush(&mut tree).bindings_evaluated, ROWS);
     let mut text = TextLayoutCache::new();
     let mut list = DrawList::new();
@@ -153,7 +151,7 @@ fn selection() -> Report {
             let next = if previous == 11 { 12 } else { 11 };
             let mut counts = (0, 0);
             let measurement = measure(|| {
-                store.set_typed(selected, next as i64);
+                let _ = store.set_typed(selected, next as i64);
                 let stats = store.flush(&mut tree);
                 counts = (stats.bindings_evaluated, stats.bindings_patched);
                 layout(&mut tree);
@@ -176,26 +174,25 @@ fn selection() -> Report {
 
 fn resize() -> Report {
     const LABEL: &str = "AAAAA AAAAAA";
-    let text_style = TextStyle {
-        font_size: Length::Px(8.0),
-        wrap: true,
-        ..TextStyle::default()
-    };
+    let text_style = TextStyle::default().with(|style| {
+        style.font_size = Length::Px(8.0);
+        style.wrap = true;
+    });
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Vw(100.0),
-            height: Length::Px(768.0),
-            flex_direction: FlexDirection::Column,
-            ..NodeStyle::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Vw(100.0);
+            style.height = Length::Px(768.0);
+            style.flex_direction = FlexDirection::Column;
+        }),
     );
-    let grid_style = |columns| NodeStyle {
-        display: Display::Grid,
-        grid_template_columns: vec![GridTrack::fr(1.0); columns],
-        gap: Length::Px(2.0),
-        ..NodeStyle::default()
+    let grid_style = |columns| {
+        NodeStyle::default().with(|style| {
+            style.display = Display::Grid;
+            style.grid_template_columns = vec![GridTrack::fr(1.0); columns];
+            style.gap = Length::Px(2.0);
+        })
     };
     let grid = spawn_child(&mut tree, root, NodeKind::Box, grid_style(5));
     let mut text_nodes = Vec::with_capacity(332);
@@ -204,10 +201,9 @@ fn resize() -> Report {
             &mut tree,
             grid,
             NodeKind::Box,
-            NodeStyle {
-                flex_direction: FlexDirection::Column,
-                ..NodeStyle::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.flex_direction = FlexDirection::Column;
+            }),
         );
         let labels = spawn_child(&mut tree, card, NodeKind::Box, grid_style(2));
         for _ in 0..4 {
@@ -215,12 +211,11 @@ fn resize() -> Report {
                 &mut tree,
                 labels,
                 NodeKind::Text(LABEL.into()),
-                NodeStyle {
-                    text_color: Color::WHITE,
-                    ..NodeStyle::default()
-                },
+                NodeStyle::default().with(|style| {
+                    style.text_color = Color::WHITE;
+                }),
             );
-            tree.set_text_style(label, text_style.clone())
+            tree.set_text_style(label, Some(text_style.clone()))
                 .expect("benchmark label style");
             text_nodes.push(label);
         }
@@ -285,7 +280,7 @@ fn diamonds() -> Report {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let input = store.key::<i64>("input");
-    store.set_typed(input, 0);
+    let _ = store.set_typed(input, 0);
     let mut computed = Vec::with_capacity(3 * B6_DIAMONDS);
     let mut join = input.id();
     for index in 0..B6_DIAMONDS {
@@ -330,7 +325,7 @@ fn diamonds() -> Report {
             let seed = i64::from(B6_SEEDS[frame % B6_SEEDS.len()]);
             let mut evaluated = 0;
             let measurement = measure(|| {
-                store.set_typed(input, seed);
+                let _ = store.set_typed(input, seed);
                 evaluated = store.flush(&mut tree).derived_evaluated;
                 None
             });
@@ -385,7 +380,7 @@ fn reload() -> Report {
     let field = store.find_path("field").expect("bound editor source");
 
     layout_with_text(&mut tree, &mut text_cache(), (960.0, 768.0));
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::Wheel {
             id: PointerId::Mouse,
@@ -399,7 +394,7 @@ fn reload() -> Report {
     tree.set_focus(Some(editor));
     tree.set_text_editing(editor, true);
     assert!(tree.set_text_selection_utf16(editor, [0, 5]));
-    tree.dispatch_input(root, InputEvent::TextCommit("draft".into()));
+    let _ = tree.dispatch_input(root, InputEvent::TextCommit("draft".into()));
     mount.take_delta(&mut store);
     tree.clear_dirty();
 

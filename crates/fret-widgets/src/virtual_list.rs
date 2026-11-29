@@ -196,6 +196,32 @@ pub struct VirtualAxis {
     sizes: SizeModel,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum BandInsert<'a> {
+    Uniform(usize),
+    Variable(&'a [f64]),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum VirtualAxisError {
+    #[error("inserted bands must use the axis size model")]
+    SizeModel,
+    #[error("the resulting band count or size exceeds the axis range")]
+    Overflow,
+    #[error("variable band sizes must be positive and finite")]
+    InvalidSize,
+}
+
+impl BandInsert<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Uniform(n) => n,
+            Self::Variable(sizes) => sizes.len(),
+        }
+    }
+}
+
 impl VirtualAxis {
     /// The final band can be partial. A variable model needs one size per band.
     pub fn new(items: usize, lanes: usize, sizes: SizeModel) -> Option<Self> {
@@ -268,36 +294,52 @@ impl VirtualAxis {
 
     /// Appends complete bands. Uniform axes take no sizes; variable axes take one size
     /// per new band and take amortized O(log n) time per band.
-    pub fn append(&mut self, bands: usize, sizes: &[f64]) -> Option<()> {
-        let items = bands.checked_mul(self.lanes)?.checked_add(self.items)?;
-        match &mut self.sizes {
-            SizeModel::Uniform(size)
-                if sizes.is_empty() && (items.div_ceil(self.lanes) as f64 * *size).is_finite() => {}
-            SizeModel::Variable(tree) if sizes.len() == bands => tree.append(sizes)?,
-            _ => return None,
-        }
-        self.items = items;
-        Some(())
+    pub fn append(&mut self, insert: BandInsert<'_>) -> Result<(), VirtualAxisError> {
+        self.insert(insert, false)
     }
 
     /// Prepends complete bands to preserve lane membership. Uniform axes take an empty `sizes`
     /// slice in O(1). Variable axes rebuild in linear time using one size per new band.
-    pub fn prepend(&mut self, bands: usize, sizes: &[f64], frame: &mut ScrollFrame) -> Option<()> {
-        let items = bands.checked_mul(self.lanes)?.checked_add(self.items)?;
-        match &mut self.sizes {
-            SizeModel::Uniform(size)
-                if sizes.is_empty() && (items.div_ceil(self.lanes) as f64 * *size).is_finite() => {}
-            SizeModel::Variable(tree) if sizes.len() == bands => {
-                if bands != 0 {
-                    *tree =
-                        SegmentTree::new(sizes.iter().chain(&tree.levels[0]).copied().collect())?;
+    pub fn prepend(
+        &mut self,
+        insert: BandInsert<'_>,
+        frame: &mut ScrollFrame,
+    ) -> Result<(), VirtualAxisError> {
+        self.insert(insert, true)?;
+        frame.band = frame.band.map(|band| band.saturating_add(insert.len()));
+        Ok(())
+    }
+
+    fn insert(&mut self, insert: BandInsert<'_>, prepend: bool) -> Result<(), VirtualAxisError> {
+        use VirtualAxisError as E;
+        let items = insert
+            .len()
+            .checked_mul(self.lanes)
+            .and_then(|count| count.checked_add(self.items))
+            .ok_or(E::Overflow)?;
+        match (&mut self.sizes, insert) {
+            (SizeModel::Uniform(size), BandInsert::Uniform(_)) => {
+                if !(items.div_ceil(self.lanes) as f64 * *size).is_finite() {
+                    return Err(E::Overflow);
                 }
             }
-            _ => return None,
+            (SizeModel::Variable(tree), BandInsert::Variable(sizes)) if !sizes.is_empty() => {
+                if !sizes.iter().copied().all(valid_size) {
+                    return Err(E::InvalidSize);
+                }
+                if prepend {
+                    *tree =
+                        SegmentTree::new(sizes.iter().chain(&tree.levels[0]).copied().collect())
+                            .ok_or(E::Overflow)?;
+                } else {
+                    tree.append(sizes).ok_or(E::Overflow)?;
+                }
+            }
+            (SizeModel::Variable(_), BandInsert::Variable(_)) => {}
+            _ => return Err(E::SizeModel),
         }
-        frame.band = frame.band.map(|band| band.saturating_add(bands));
         self.items = items;
-        Some(())
+        Ok(())
     }
 
     /// `overscan` counts bands. `sticky_headers` contains sorted item indices.
@@ -468,7 +510,7 @@ impl<K: Eq + Hash> NodePool<K> {
         }
         for (key, node) in self.spare.drain(..) {
             change(tree, PoolChange::Remove { key: &key, node });
-            tree.remove_subtree(node);
+            let _ = tree.remove_subtree(node);
         }
     }
 }

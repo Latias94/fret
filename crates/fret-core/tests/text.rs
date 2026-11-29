@@ -48,15 +48,18 @@ fn starting_text_editing_keeps_the_initial_selection_dirty_for_a11y() {
 
     assert_eq!(tree.selected_range_utf16(node), None);
     tree.set_text_editing(node, true);
-    assert_eq!(tree.selected_range_utf16(node), Some(3..3));
+    assert_eq!(
+        tree.selected_range_utf16(node),
+        Some(fret_core::Utf16Range::new(3, 3))
+    );
     assert_eq!(tree.dirty_flags(node), DirtyFlags::PAINT | DirtyFlags::A11Y);
     tree.clear_dirty();
-    assert_eq!(tree.a11y_dirty().len(), 1);
-    assert!(tree.a11y_dirty().contains_key(node));
+    assert_eq!(tree.a11y_dirty().count(), 1);
+    assert!(tree.a11y_dirty().any(|(id, _)| id == node));
 
     tree.clear_a11y_dirty();
     tree.set_text_editing(node, true);
-    assert!(tree.a11y_dirty().is_empty());
+    assert!(!tree.has_a11y_dirty());
     assert!(tree.dirty_nodes().is_empty());
 }
 
@@ -89,10 +92,9 @@ fn intrinsic_measurement_wraps_without_allocating_positioned_glyphs() {
     let mut tree = UiTree::new();
     let node = tree.spawn(
         NodeKind::Text(text.into()),
-        NodeStyle {
-            width: Length::Px(40.0),
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(40.0);
+        }),
     );
     let mut cache = TextLayoutCache::new();
     register_ahem(&mut cache);
@@ -293,7 +295,7 @@ fn rem_font_tracks_the_viewport_root_font_in_layout_and_paint() {
     assert!(tree.apply_property(rem, "font-size", &UiValue::Length(Length::Rem(1.5))));
     let mut style = TextStyle::default();
     assert!(style.apply_property("font-size", &UiValue::I64(9)));
-    tree.set_text_style(pixels, style).unwrap();
+    tree.set_text_style(pixels, Some(style)).unwrap();
     let mut cache = TextLayoutCache::new();
     register_ahem(&mut cache);
     let mut list = DrawList::new();
@@ -334,11 +336,10 @@ fn text_measure_and_paint_resolve_layout_direction_and_inherited_locale() {
     tree.set_root_language(Direction::Ltr, Some("es".into()));
     let node = tree.spawn(
         NodeKind::Text("A".into()),
-        NodeStyle {
-            width: Length::Px(60.0),
-            direction: LayoutDirection::Rtl,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(60.0);
+            style.direction = LayoutDirection::Rtl;
+        }),
     );
     let locale = UiValue::Str("ar-SA".into());
     assert!(tree.apply_property(node, "text-direction", &UiValue::Str("inherit".into())));
@@ -399,10 +400,9 @@ fn invalid_resolved_font_sizes_share_the_sanitized_glyph_cache_entry() {
 fn text_input(tree: &mut UiTree, text: &str) -> NodeId {
     let id = tree.spawn(
         NodeKind::Text(text.into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.set_text_input(id, true);
     tree.set_focus(Some(id));
@@ -413,9 +413,9 @@ fn text_input(tree: &mut UiTree, text: &str) -> NodeId {
 fn empty_editor_caret_and_ime_bounds_use_the_resolved_font_size() {
     let mut tree = UiTree::new();
     let id = text_input(&mut tree, "");
-    tree.apply_property(id, "font-size", &UiValue::F64(22.0));
-    tree.apply_property(id, "padding-left", &UiValue::I64(3));
-    tree.apply_property(id, "padding-top", &UiValue::I64(4));
+    let _ = tree.apply_property(id, "font-size", &UiValue::F64(22.0));
+    let _ = tree.apply_property(id, "padding-left", &UiValue::I64(3));
+    let _ = tree.apply_property(id, "padding-top", &UiValue::I64(4));
     layout_tree(
         &mut tree,
         ViewportMetrics::new((160.0, 100.0)),
@@ -431,7 +431,9 @@ fn empty_editor_caret_and_ime_bounds_use_the_resolved_font_size() {
     let mut cache = TextLayoutCache::new();
     let mut out = DrawList::new();
     extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
-    let rect = tree.bounds_for_range(id, 0..0).unwrap();
+    let rect = tree
+        .bounds_for_range_utf16(id, fret_core::Utf16Range::new(0, 0))
+        .unwrap();
     assert_eq!((rect.x, rect.y, rect.height), (13.0, 19.0, 22.0));
     assert!(rect.width > 0.0);
     assert_eq!(tree.ime_query(id).unwrap().cursor_area, rect);
@@ -447,14 +449,13 @@ fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            clip_children: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.clip_children = true;
+        }),
     );
     let id = text_input(&mut tree, "A");
     tree.append_child(root, id).unwrap();
-    tree.apply_property(id, "wrap", &UiValue::Bool(false));
+    let _ = tree.apply_property(id, "wrap", &UiValue::Bool(false));
     tree.set_bounds(root, Rect::new(0.0, 12.0, 80.0, 6.0));
     tree.set_bounds(id, Rect::new(10.0, 4.0, 32.0, 60.0));
     tree.set_transform(
@@ -474,16 +475,19 @@ fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
         Rect::new(31.0, 12.0, 1.0, 6.0)
     );
 
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::ImePreedit {
             text: "BC".into(),
-            selection_utf16: Some(0..0),
+            selection_utf16: Some(fret_core::Utf16Range::new(0, 0)),
         },
     );
     extract_draw_list(&tree, root, &mut cache, 2.0, &mut out);
     let query = tree.ime_query(root).unwrap();
-    assert_eq!(query.marked_range_utf16, Some(1..3));
+    assert_eq!(
+        query.marked_range_utf16,
+        Some(fret_core::Utf16Range::new(1, 3))
+    );
     assert_eq!(query.cursor_area, Rect::new(31.0, 12.0, 16.0, 6.0));
 }
 
@@ -534,7 +538,10 @@ fn clipboard_replaces_selection_through_the_binding_with_the_given_source() {
     assert!(tree.drain_actions().next().is_none());
     assert_eq!(tree.cut_selection(id, Keyboard).as_deref(), Some("😀"));
     assert_eq!(tree.text_edit(id).unwrap().draft(), "AB");
-    assert_eq!(tree.selected_range_utf16(id), Some(1..1));
+    assert_eq!(
+        tree.selected_range_utf16(id),
+        Some(fret_core::Utf16Range::new(1, 1))
+    );
     assert!(tree.set_text_selection_utf16(id, [1, 2]));
     assert!(tree.paste_text(id, "界", Programmatic));
     assert_eq!(tree.text_edit(id).unwrap().draft(), "A界");
@@ -556,10 +563,9 @@ fn secret_editor_uses_password_ime_and_only_accepts_clipboard_input() {
     let id = text_input(&mut tree, "secret");
     tree.set_semantics(
         id,
-        Some(SemanticsNode {
-            flags: SemanticsFlags::SECRET,
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.flags = SemanticsFlags::SECRET;
+        })),
     );
     assert_eq!(tree.ime_query(id).unwrap().purpose, ImePurpose::Password);
     assert!(tree.set_text_selection_utf16(id, [0, 6]));
@@ -594,27 +600,48 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
     tree.set_write_bindings(id, &[("value".into(), binding)]);
     assert!(!tree.set_text_selection_utf16(id, [2, 3]));
     assert!(tree.set_text_selection_utf16(id, [1, 3]));
-    assert_eq!(tree.text_for_range(id, 1..3), Some("😀"));
-    assert_eq!(tree.text_for_range(id, 2..3), None);
+    assert_eq!(
+        tree.text_for_range_utf16(id, fret_core::Utf16Range::new(1, 3)),
+        Some("😀")
+    );
+    assert_eq!(
+        tree.text_for_range_utf16(id, fret_core::Utf16Range::new(2, 3)),
+        None
+    );
 
     let preedit = |text: &str, selection_utf16| InputEvent::ImePreedit {
         text: text.into(),
         selection_utf16,
     };
-    tree.dispatch_input(id, preedit("ni", Some(0..2)));
+    let _ = tree.dispatch_input(id, preedit("ni", Some(fret_core::Utf16Range::new(0, 2))));
     assert!(!tree.paste_text(id, "external", ChangeSource::Keyboard));
-    tree.dispatch_input(id, preedit("你好😀", Some(2..4)));
-    assert_eq!(tree.marked_range_utf16(id), Some(1..5));
-    assert_eq!(tree.ime_query(id).unwrap().marked_range_utf16, Some(1..5));
-    assert_eq!(tree.selected_range_utf16(id), Some(3..5));
+    let _ = tree.dispatch_input(
+        id,
+        preedit("你好😀", Some(fret_core::Utf16Range::new(2, 4))),
+    );
+    assert_eq!(
+        tree.marked_range_utf16(id),
+        Some(fret_core::Utf16Range::new(1, 5))
+    );
+    assert_eq!(
+        tree.ime_query(id).unwrap().marked_range_utf16,
+        Some(fret_core::Utf16Range::new(1, 5))
+    );
+    assert_eq!(
+        tree.selected_range_utf16(id),
+        Some(fret_core::Utf16Range::new(3, 5))
+    );
     assert_eq!(tree.copy_selection(id), None);
     assert_eq!(tree.cut_selection(id, ChangeSource::Keyboard), None);
-    assert_eq!(tree.text_for_range(id, 0..6), Some("漢你好😀字"));
+    assert_eq!(
+        tree.text_for_range_utf16(id, fret_core::Utf16Range::new(0, 6)),
+        Some("漢你好😀字")
+    );
     assert_eq!(tree.set_text(id, "external"), Err(TreeError::TextComposing));
     assert!(!tree.replace_text_in_range_utf16(
         id,
         id,
-        1..5,
+        fret_core::Utf16Range::new(1, 5),
         "external",
         ChangeSource::Programmatic
     ));
@@ -623,16 +650,22 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
 
     key(&mut tree, id, KeyCode::Escape, Modifiers::default());
     assert_eq!(tree.marked_range_utf16(id), None);
-    assert_eq!(tree.selected_range_utf16(id), Some(1..3));
+    assert_eq!(
+        tree.selected_range_utf16(id),
+        Some(fret_core::Utf16Range::new(1, 3))
+    );
     assert_eq!(tree.copy_selection(id), Some("😀"));
     assert_eq!(tree.text_edit(id).unwrap().draft(), "漢😀字");
     assert!(tree.wants_keyboard(id));
     assert!(tree.drain_actions().next().is_none());
 
-    tree.dispatch_input(id, preedit("北京", None));
-    tree.dispatch_input(id, InputEvent::TextCommit("北京".into()));
+    let _ = tree.dispatch_input(id, preedit("北京", None));
+    let _ = tree.dispatch_input(id, InputEvent::TextCommit("北京".into()));
     assert_eq!(tree.marked_range_utf16(id), None);
-    assert_eq!(tree.selected_range_utf16(id), Some(3..3));
+    assert_eq!(
+        tree.selected_range_utf16(id),
+        Some(fret_core::Utf16Range::new(3, 3))
+    );
     assert_eq!(
         tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::SetPath {
@@ -663,7 +696,7 @@ fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
     let mut out = DrawList::new();
     extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
 
-    tree.set_text_selection_utf16(id, [7, 7]);
+    let _ = tree.set_text_selection_utf16(id, [7, 7]);
     key(
         &mut tree,
         id,
@@ -673,7 +706,10 @@ fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
             ..Default::default()
         },
     );
-    assert_eq!(tree.selected_range_utf16(id), Some(2..7));
+    assert_eq!(
+        tree.selected_range_utf16(id),
+        Some(fret_core::Utf16Range::new(2, 7))
+    );
     key(&mut tree, id, KeyCode::Backspace, Modifiers::default());
     assert_eq!(tree.text_edit(id).unwrap().draft(), "A  B\nCD");
     key(
@@ -682,7 +718,10 @@ fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
         KeyCode::Arrow(NavDirection::Right),
         Modifiers::PRIMARY,
     );
-    assert_eq!(tree.selected_range_utf16(id), Some(4..4));
+    assert_eq!(
+        tree.selected_range_utf16(id),
+        Some(fret_core::Utf16Range::new(4, 4))
+    );
 
     extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
     key(
@@ -693,16 +732,21 @@ fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
     );
     assert!(tree.selected_range_utf16(id).unwrap().start >= 5);
     key(&mut tree, id, KeyCode::Home, Modifiers::default());
-    assert_eq!(tree.selected_range_utf16(id), Some(5..5));
-    let rect = tree.bounds_for_range(id, 5..6).unwrap();
+    assert_eq!(
+        tree.selected_range_utf16(id),
+        Some(fret_core::Utf16Range::new(5, 5))
+    );
+    let rect = tree
+        .bounds_for_range_utf16(id, fret_core::Utf16Range::new(5, 6))
+        .unwrap();
     assert!((rect.x - 15.0).abs() < 0.01 && rect.y > 25.0 && rect.width > 0.0 && rect.height > 0.0);
     assert_eq!(
-        tree.char_index_for_point(id, [rect.x + 1.0, rect.y + 1.0]),
+        tree.char_index_for_point_utf16(id, [rect.x + 1.0, rect.y + 1.0]),
         Some(5)
     );
 
     let point = [rect.x + 1.0, rect.y + 1.0];
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         id,
         InputEvent::PointerDown {
             id: PointerId::Mouse,
@@ -711,7 +755,7 @@ fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
             button: PointerButton::Primary,
         },
     );
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         id,
         InputEvent::PointerMove {
             id: PointerId::Mouse,
@@ -720,7 +764,10 @@ fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
             delta: [30.0, 0.0],
         },
     );
-    assert_eq!(tree.selected_range_utf16(id), Some(5..7));
+    assert_eq!(
+        tree.selected_range_utf16(id),
+        Some(fret_core::Utf16Range::new(5, 7))
+    );
     extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
     assert!(
         out.commands()
@@ -822,10 +869,9 @@ fn read_only_text_allows_selection_and_copy_without_any_edit_path() {
     let field = text_input(&mut tree, "A😀B");
     tree.set_semantics(
         field,
-        Some(SemanticsNode {
-            flags: SemanticsFlags::READ_ONLY,
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.flags = SemanticsFlags::READ_ONLY;
+        })),
     );
     tree.set_text_editing(field, true);
     assert!(!tree.is_text_editing(field));
@@ -834,16 +880,22 @@ fn read_only_text_allows_selection_and_copy_without_any_edit_path() {
     assert_eq!(tree.copy_selection(field), Some("😀"));
     assert!(tree.cut_selection(field, source).is_none());
     assert!(!tree.paste_text(field, "C", source));
-    assert!(!tree.replace_text_in_range_utf16(field, field, 1..3, "X", source));
+    assert!(!tree.replace_text_in_range_utf16(
+        field,
+        field,
+        fret_core::Utf16Range::new(1, 3),
+        "X",
+        source
+    ));
     assert!(tree.ime_query(field).is_none());
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         field,
         InputEvent::ImePreedit {
             text: "中".into(),
             selection_utf16: None,
         },
     );
-    tree.dispatch_input(field, InputEvent::TextCommit("漢".into()));
+    let _ = tree.dispatch_input(field, InputEvent::TextCommit("漢".into()));
     key(&mut tree, field, KeyCode::Backspace, Modifiers::default());
     assert!(tree.marked_range_utf16(field).is_none());
     assert_eq!(tree.text_edit(field).unwrap().draft(), "A😀B");
@@ -854,7 +906,10 @@ fn read_only_text_allows_selection_and_copy_without_any_edit_path() {
         KeyCode::Arrow(fret_core::NavDirection::Right),
         Modifiers::default(),
     );
-    assert_eq!(tree.selected_range_utf16(field), Some(3..3));
+    assert_eq!(
+        tree.selected_range_utf16(field),
+        Some(fret_core::Utf16Range::new(3, 3))
+    );
 }
 
 #[test]
@@ -869,10 +924,9 @@ fn read_only_editor_paints_focus_and_ignores_pointer_selection_when_unfocused_or
     tree.set_bounds(field, Rect::new(0.0, 0.0, 90.0, 24.0));
     tree.set_semantics(
         field,
-        Some(SemanticsNode {
-            flags: SemanticsFlags::READ_ONLY,
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.flags = SemanticsFlags::READ_ONLY;
+        })),
     );
     let (mut cache, _, _) = setup();
     let mut list = DrawList::new();
@@ -889,20 +943,19 @@ fn read_only_editor_paints_focus_and_ignores_pointer_selection_when_unfocused_or
     let trap = tree.spawn(NodeKind::Box, NodeStyle::default());
     let trapped = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.append_child(root, trap).unwrap();
     tree.append_child(trap, trapped).unwrap();
     tree.set_focus(Some(trapped));
     tree.set_focus_scope(
         trap,
-        FocusScope {
+        Some(FocusScope {
             trap: true,
             ..Default::default()
-        },
+        }),
     );
     let click = |tree: &mut UiTree| {
         for pressed in [true, false] {
@@ -911,23 +964,29 @@ fn read_only_editor_paints_focus_and_ignores_pointer_selection_when_unfocused_or
             } else {
                 fret_core::input::PointerPhase::Up
             };
-            tree.dispatch_input(
+            let _ = tree.dispatch_input(
                 root,
                 phase(PointerButton::Primary).at(PointerId::Mouse, [2.0, 2.0]),
             );
         }
     };
-    assert_eq!(tree.char_index_for_point(field, [2.0, 2.0]), Some(0));
+    assert_eq!(tree.char_index_for_point_utf16(field, [2.0, 2.0]), Some(0));
     click(&mut tree);
     assert_eq!(tree.focused(), Some(trapped));
-    assert_eq!(tree.selected_range_utf16(field), Some(1..1));
+    assert_eq!(
+        tree.selected_range_utf16(field),
+        Some(fret_core::Utf16Range::new(1, 1))
+    );
 
     tree.set_focus(None);
     tree.style_mut(field, |style| style.focusable = false)
         .unwrap();
     click(&mut tree);
     assert_eq!(tree.focused(), None);
-    assert_eq!(tree.selected_range_utf16(field), Some(1..1));
+    assert_eq!(
+        tree.selected_range_utf16(field),
+        Some(fret_core::Utf16Range::new(1, 1))
+    );
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
     assert!(
         list.commands()
@@ -950,10 +1009,9 @@ fn reparenting_under_read_only_cancels_the_edit_without_blur_commit() {
     tree.append_child(root, read_only).unwrap();
     tree.set_semantics(
         read_only,
-        Some(SemanticsNode {
-            flags: SemanticsFlags::READ_ONLY,
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.flags = SemanticsFlags::READ_ONLY;
+        })),
     );
     for (id, path) in [(editor, 1), (background, 2)] {
         tree.set_write_bindings(
@@ -971,7 +1029,7 @@ fn reparenting_under_read_only_cancels_the_edit_without_blur_commit() {
     assert!(tree.replace_text_in_range_utf16(
         root,
         background,
-        8..8,
+        fret_core::Utf16Range::new(8, 8),
         " background draft",
         ChangeSource::Programmatic
     ));
@@ -1005,16 +1063,15 @@ fn unfocused_programmatic_edits_cancel_when_ancestry_becomes_unavailable() {
             assert!(tree.replace_text_in_range_utf16(
                 root,
                 editor,
-                0..8,
+                fret_core::Utf16Range::new(0, 8),
                 "draft",
                 ChangeSource::Programmatic
             ));
             tree.set_semantics(
                 blocked,
-                Some(SemanticsNode {
-                    flags: flag,
-                    ..Default::default()
-                }),
+                Some(SemanticsNode::default().with(|node| {
+                    node.flags = flag;
+                })),
             );
             if reparent {
                 assert!(tree.is_text_editing(editor));

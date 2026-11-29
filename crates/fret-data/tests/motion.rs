@@ -29,7 +29,7 @@ fn tree_tokens_are_mirrored_before_expansion_and_binding_flush() {
     let mut store = DataStore::new();
     let root = tree.spawn(NodeKind::Box, Default::default());
     let confirm = |device| InputEvent::Confirm { device };
-    tree.dispatch_input(root, confirm(ActiveInputDevice::Gamepad));
+    let _ = tree.dispatch_input(root, confirm(ActiveInputDevice::Gamepad));
     tree.set_reduced_motion(true);
     let mut mounted = mount_blueprint(
         &mut tree,
@@ -54,7 +54,7 @@ fn tree_tokens_are_mirrored_before_expansion_and_binding_flush() {
         );
     }
 
-    tree.dispatch_input(root, confirm(ActiveInputDevice::Keyboard));
+    let _ = tree.dispatch_input(root, confirm(ActiveInputDevice::Keyboard));
     tree.set_reduced_motion(false);
     let rejected = source.replace("{pad}", "{ui.input.device}");
     assert!(
@@ -84,7 +84,7 @@ fn tree_tokens_are_mirrored_before_expansion_and_binding_flush() {
         Some(&UiValue::Bool(true))
     );
 
-    tree.dispatch_input(root, confirm(ActiveInputDevice::Gamepad));
+    let _ = tree.dispatch_input(root, confirm(ActiveInputDevice::Gamepad));
     assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
     assert_eq!(
         mounted.active_prop(&store, prompt, "value"),
@@ -117,7 +117,7 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
     let root = mounted.root();
     let target = tree.children(root)[0];
     tree.set_bounds(target, Rect::new(0.0, 0.0, 30.0, 30.0));
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::PointerMove {
             id: PointerId::Mouse,
@@ -130,9 +130,9 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
     let confirm = InputEvent::Confirm {
         device: ActiveInputDevice::Gamepad,
     };
-    tree.dispatch_input(root, confirm.clone());
+    let _ = tree.dispatch_input(root, confirm.clone());
     tree.set_pseudo_state(target, PseudoState::DISABLED, true);
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::PointerDown {
             id: PointerId::Mouse,
@@ -191,7 +191,7 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
     .unwrap();
     tree.set_focus(Some(target));
     tree.drain_cues();
-    tree.dispatch_input(root, confirm);
+    let _ = tree.dispatch_input(root, confirm);
     assert!(tree.drain_cues().is_empty());
 }
 
@@ -232,7 +232,7 @@ fn transitions_retarget_both_axes_and_honor_reduced_motion() {
     assert!(tree.transform(target).is_none());
     assert!(tree.tick_animations(0.05));
     assert_eq!(tree.style(target).unwrap().opacity, 0.5);
-    tree.tick_animations(0.05);
+    let _ = tree.tick_animations(0.05);
     assert_eq!(tree.style(target).unwrap().opacity, 1.0);
 }
 
@@ -245,17 +245,17 @@ fn a_store_flush_starts_a_transition_after_an_idle_tick() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let alpha = store.key::<f64>("alpha");
-    store.set_typed(alpha, 1.0);
+    let _ = store.set_typed(alpha, 1.0);
     let mounted = mount(source, &mut tree, &mut store);
     let node = tree.children(mounted.root())[0];
 
-    store.set_typed(alpha, 0.0);
+    let _ = store.set_typed(alpha, 0.0);
     assert!(!tree.tick_animations(0.0));
     assert_eq!(store.flush(&mut tree).bindings_patched, 1);
     assert!(tree.has_active_animations());
-    tree.tick_animations(0.1);
+    let _ = tree.tick_animations(0.1);
     assert_eq!(tree.style(node).unwrap().opacity, 0.5);
-    tree.tick_animations(0.1);
+    let _ = tree.tick_animations(0.1);
     assert_eq!(tree.style(node).unwrap().opacity, 0.0);
     assert!(!tree.has_active_animations());
 }
@@ -271,13 +271,13 @@ fn keyframes_stay_at_their_playhead_through_reload_and_can_be_removed() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let base = store.key::<f64>("underlying");
-    store.set_typed(base, 0.75);
+    let _ = store.set_typed(base, 0.75);
     let mut mounted = mount(source, &mut tree, &mut store);
     let [regular, essential] = tree.children(mounted.root()).try_into().unwrap();
-    tree.tick_animations(0.25);
+    let _ = tree.tick_animations(0.25);
     assert_eq!(tree.style(regular).unwrap().opacity, 0.25);
     assert_eq!(tree.transform(regular).unwrap().translate[0], 5.0);
-    store.set_typed(base, 0.625);
+    let _ = store.set_typed(base, 0.625);
     assert_eq!(store.flush(&mut tree).bindings_patched, 0);
     assert_eq!(
         mounted.active_prop(&store, regular, "opacity"),
@@ -293,13 +293,13 @@ fn keyframes_stay_at_their_playhead_through_reload_and_can_be_removed() {
     )
     .unwrap();
     assert_eq!(tree.style(regular).unwrap().opacity, 0.25);
-    tree.tick_animations(0.25);
+    let _ = tree.tick_animations(0.25);
     assert_eq!(tree.style(regular).unwrap().opacity, 0.5);
 
     tree.set_reduced_motion(true);
     assert_eq!(tree.style(regular).unwrap().opacity, 0.0);
     assert!(tree.transform(regular).is_none());
-    tree.tick_animations(0.25);
+    let _ = tree.tick_animations(0.25);
     assert_eq!(tree.style(regular).unwrap().opacity, 0.0);
     assert_eq!(tree.style(essential).unwrap().opacity, 0.75);
 
@@ -314,7 +314,7 @@ fn keyframes_stay_at_their_playhead_through_reload_and_can_be_removed() {
         parse_blueprint(&removed).unwrap(),
     )
     .unwrap();
-    tree.tick_animations(0.101);
+    let _ = tree.tick_animations(0.101);
     assert_eq!(tree.style(regular).unwrap().opacity, 0.625);
     assert!(tree.transform(regular).is_none());
 }
@@ -391,7 +391,7 @@ fn authored_null_cue_clears_a_runtime_cue_on_a_retained_button() {
     let confirm = InputEvent::Confirm {
         device: ActiveInputDevice::Keyboard,
     };
-    tree.dispatch_input(root, confirm.clone());
+    let _ = tree.dispatch_input(root, confirm.clone());
     assert_eq!(tree.drain_cues().len(), 1);
     let replacement = r#"template Main { button id=field "Open" cue-click=#null; }"#;
     patch_blueprint(
@@ -402,6 +402,6 @@ fn authored_null_cue_clears_a_runtime_cue_on_a_retained_button() {
     )
     .unwrap();
     assert_eq!(tree.children(root), &[button]);
-    tree.dispatch_input(root, confirm);
+    let _ = tree.dispatch_input(root, confirm);
     assert!(tree.drain_cues().is_empty());
 }

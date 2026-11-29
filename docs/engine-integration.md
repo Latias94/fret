@@ -142,8 +142,8 @@ On a cache hit, prepare reports zero instance and atlas upload bytes. A static w
 render with a new camera projection directly. Pass a new `WorldSpace3D` model matrix or
 pixels-per-unit to prepare to update only uniforms. Gamma, HDR white scale, and target encoding
 are read at render time and also preserve prepared geometry. Call
-`UiPassState::staging_submitted` after submitting a `prepare_with_staging` upload to make it eligible
-for reuse. On WebGPU (`wasm32`), register a bundled font into `TextLayoutCache::font_collection_mut()`
+`StagingUploadToken::submitted` with the submission of the encoder used by `prepare_with_staging`
+to make the uploaded frame eligible for reuse. On WebGPU (`wasm32`), register a bundled font into `TextLayoutCache::font_collection_mut()`
 because browsers do not expose OS font directories. Instrument incremental work with
 `CoreFrameStats`, `UiSnapshot`, and renderer `FrameStats` before adding a cache.
 [Performance rules](adr/0010-performance-registries-and-non-goals.md)

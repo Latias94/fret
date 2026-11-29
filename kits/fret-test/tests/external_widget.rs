@@ -32,7 +32,7 @@ const OUTSIDE: [f32; 2] = [240.0, 90.0];
 fn number_fixture(source: &str) -> (FretTester, DragNumber, PathKey<f64>) {
     let mut store = DataStore::new();
     let path = store.key::<f64>("editor.exposure");
-    store.set_typed(path, 10.0);
+    let _ = store.set_typed(path, 10.0);
     let mut number = DragNumber::new(path.id(), store.get_typed(path).unwrap());
     let mut ui = FretTester::mount_with_store(
         parse_blueprint(source).unwrap(),
@@ -142,18 +142,18 @@ fn drag_number_locks_on_press_and_coalesces_outside_updates_into_one_undo() {
         match phase {
             Begin => before = ui.store.get_typed(path),
             Live => {
-                ui.store.set_typed(path, value);
+                let _ = ui.store.set_typed(path, value);
             }
             Commit => {
                 undo.push(before.take().unwrap());
-                ui.store.set_typed(path, value);
+                let _ = ui.store.set_typed(path, value);
             }
             EditPhase::Cancel => unreachable!(),
         };
     }
     assert_eq!(ui.store.get_typed(path), Some(16.0));
     assert_eq!(undo, [10.0]);
-    ui.store.set_typed(path, undo.pop().unwrap());
+    let _ = ui.store.set_typed(path, undo.pop().unwrap());
     assert_eq!(ui.store.get_typed(path), Some(10.0));
 }
 
@@ -354,10 +354,13 @@ fn keyed_custom_tag_reload_keeps_the_active_scrub_and_ime_draft() {
         &mut number,
         InputEvent::ImePreedit {
             text: "２０".into(),
-            selection_utf16: Some(2..2),
+            selection_utf16: Some(fret_core::Utf16Range::new(2, 2)),
         },
     );
-    assert_eq!(ui.tree.marked_range_utf16(field), Some(0..2));
+    assert_eq!(
+        ui.tree.marked_range_utf16(field),
+        Some(fret_core::Utf16Range::new(0, 2))
+    );
     ui.reload(parse_blueprint(&changed.replace("Gain", "Exposure gain")).unwrap())
         .unwrap();
     assert!(
@@ -367,7 +370,10 @@ fn keyed_custom_tag_reload_keeps_the_active_scrub_and_ime_draft() {
     );
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(ui.tree.focused(), Some(field));
-    assert_eq!(ui.tree.marked_range_utf16(field), Some(0..2));
+    assert_eq!(
+        ui.tree.marked_range_utf16(field),
+        Some(fret_core::Utf16Range::new(0, 2))
+    );
     assert_eq!(ui.tree.text_edit(field).unwrap().draft(), "２０");
     number_input(&mut ui, &mut number, InputEvent::TextCommit("20".into()));
     number_input(&mut ui, &mut number, key(KeyCode::Enter));

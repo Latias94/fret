@@ -8,6 +8,7 @@ use thiserror::Error;
 
 records! {
     #[derive(Debug, Error)]
+    #[non_exhaustive]
     pub enum AtlasError {
         #[error("invalid atlas JSON: {0}")]
         Json(#[from] serde_json::Error),

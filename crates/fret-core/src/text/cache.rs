@@ -1,6 +1,6 @@
 use std::{fmt, ops::Range, sync::Arc};
 
-use fret_render::{DrawList, GlyphKey, PositionedGlyph, Rect};
+use fret_render::{DrawList, FontScope, GlyphKey, PositionedGlyph, Rect};
 use parley::fontique::{Collection, CollectionOptions, Synthesis};
 use parley::style::BaselineShift;
 use parley::{
@@ -16,7 +16,7 @@ use super::{
     TextContent, TextDirection, TextLayout, TextStyle, logical_rect, paint_mark,
 };
 use crate::{
-    NodeId, NodeKind, UiTree,
+    NodeId, NodeKind, TreeId, UiTree,
     behaviors::Interaction,
     layout::{AvailableSpace, DEFAULT_ROOT_FONT_SIZE, Length},
     tree::{accessors, records},
@@ -234,6 +234,7 @@ impl TextShaper {
 pub struct TextLayoutCache {
     shaper: TextShaper,
     entries: FxHashMap<NodeId, CachedTextLayout>,
+    tree: Option<TreeId>,
     font_namespace: u64,
 }
 
@@ -265,13 +266,25 @@ impl TextLayoutCache {
         Self {
             shaper: TextShaper::new(system_fonts),
             entries: FxHashMap::default(),
+            tree: None,
             font_namespace: fret_render::next_font_namespace(),
+        }
+    }
+
+    pub(crate) fn bind_tree(&mut self, tree: TreeId) {
+        if self
+            .tree
+            .replace(tree)
+            .is_some_and(|previous| previous != tree)
+        {
+            self.entries.clear();
         }
     }
 
     accessors! {
         /// Shaped line ranges and bounds relative to the layout box, after extraction.
-        pub fn semantic_lines(&self, tree: &UiTree, id: NodeId) -> impl Iterator<Item = (Range<usize>, Rect)> = self.entries.get(&id).into_iter().flat_map(move |entry| {
+        pub fn semantic_lines(&self, tree: &UiTree, id: NodeId) -> impl Iterator<Item = (Range<usize>, Rect)> = self.entries.get(&id)
+            .filter(|_| self.tree == Some(tree.id()) && tree.kind(id).is_some_and(|kind| kind.text_content().is_some())).into_iter().flat_map(move |entry| {
             let (content, _) = tree.text_layout_inputs(id);
             let outer = tree.bounds[id];
             let origin = content.translated([-outer.x, -outer.y]);
@@ -287,6 +300,7 @@ impl TextLayoutCache {
         pub fn font_namespace(&self) -> u64 = self.font_namespace;
         /// Monotonic revision bumped whenever [`Self::font_collection_mut`] is accessed.
         pub fn font_db_rev(&self) -> u64 = self.shaper.font_db_rev;
+        pub fn font_scope(&self) -> FontScope = FontScope { namespace: self.font_namespace, revision: self.shaper.font_db_rev };
         /// Resolves a font id issued by this cache for glyph rasterization.
         pub fn font(&self, font_id: u32) -> Option<&GlyphFont> = self.shaper.instances.get(font_id as usize);
         /// Releases the layout and glyph storage for a removed node.

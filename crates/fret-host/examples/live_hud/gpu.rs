@@ -251,13 +251,12 @@ impl Gpu {
     pub fn install_page(&mut self, id: TextureId, view: wgpu::TextureView) {
         self.renderer.register_external_texture(
             id,
-            ExternalTextureDesc {
+            ExternalTextureDesc::new(
                 view,
-                transfer: ColorTransfer::Linear,
-                alpha: AlphaMode::Straight,
-                filter: wgpu::FilterMode::Linear,
-                owner: None,
-            },
+                ColorTransfer::Linear,
+                AlphaMode::Straight,
+                wgpu::FilterMode::Linear,
+            ),
         );
     }
 

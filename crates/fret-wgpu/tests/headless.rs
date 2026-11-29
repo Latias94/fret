@@ -25,12 +25,11 @@ fn scene(background: Color) -> (Headless, NodeId) {
     let [width, height] = SIZE.map(|n| n as f32);
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(width),
-            height: Length::Px(height),
-            background,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(width);
+            style.height = Length::Px(height);
+            style.background = background;
+        }),
     );
     (Headless::new(tree, root, (width, height)), root)
 }
@@ -42,18 +41,17 @@ fn child(tree: &mut UiTree, parent: NodeId, style: NodeStyle) -> NodeId {
 }
 
 fn absolute_style(bounds: Rect, background: Color) -> NodeStyle {
-    NodeStyle {
-        position: Position::Absolute,
-        inset: EdgeInsets {
+    NodeStyle::default().with(|style| {
+        style.position = Position::Absolute;
+        style.inset = EdgeInsets {
             left: Some(Length::Px(bounds.x)),
             top: Length::Px(bounds.y),
             ..Default::default()
-        },
-        width: Length::Px(bounds.width),
-        height: Length::Px(bounds.height),
-        background,
-        ..Default::default()
-    }
+        };
+        style.width = Length::Px(bounds.width);
+        style.height = Length::Px(bounds.height);
+        style.background = background;
+    })
 }
 
 #[test]
@@ -74,10 +72,13 @@ fn pump_uses_virtual_time_and_reuses_idle_frames() {
             curve: Curve::Linear,
             looping: false,
             essential: false,
-            tracks: vec![KeyframeTrack {
-                property: MotionProperty::Opacity,
-                frames: vec![(0.0, UiValue::F64(1.0)), (1.0, UiValue::F64(0.5))],
-            }],
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::Opacity,
+                    vec![(0.0, UiValue::F64(1.0)), (1.0, UiValue::F64(0.5))],
+                )
+                .unwrap(),
+            ],
         }),
     );
     let step = Duration::from_millis(250);
@@ -139,20 +140,18 @@ fn finder_composes_role_label_key_and_test_id_across_public_descendants() {
         let id = child(
             tree,
             parent,
-            NodeStyle {
-                focusable: true,
-                ..Default::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.focusable = true;
+            }),
         );
-        tree.set_click_action(id, ActionId(1));
+        tree.set_click_action(id, Some(ActionId(1)));
         tree.set_semantics(
             id,
-            Some(SemanticsNode {
-                label: Some("Save".into()),
-                test_id: Some(test_id.into()),
-                flags,
-                ..Default::default()
-            }),
+            Some(SemanticsNode::default().with(|node| {
+                node.label = Some("Save".into());
+                node.test_id = Some(test_id.into());
+                node.flags = flags;
+            })),
         );
         id
     };
@@ -198,7 +197,7 @@ fn click_accepts_descendant_hits_and_reports_an_occluding_sibling() {
     let bounds = Rect::new(8.0, 8.0, 20.0, 16.0);
     let button = child(&mut ui.tree, root, absolute_style(bounds, Color::WHITE));
     ui.tree.set_key(button, "button").unwrap();
-    ui.tree.set_click_action(button, ActionId(1));
+    ui.tree.set_click_action(button, Some(ActionId(1)));
     let face = child(
         &mut ui.tree,
         button,
@@ -220,7 +219,7 @@ fn click_accepts_descendant_hits_and_reports_an_occluding_sibling() {
     );
 
     let cover = child(&mut ui.tree, root, absolute_style(bounds, Color::BLACK));
-    ui.tree.set_click_action(cover, ActionId(2));
+    ui.tree.set_click_action(cover, Some(ActionId(2)));
     ui.pump(Duration::ZERO);
     let miss = ui.click(&finder, true).unwrap_err();
     assert!(miss.contains(&format!("missed at [18.0, 16.0], hit Some({cover:?})")));
@@ -261,10 +260,9 @@ fn drag_reports_a_clipped_start_and_dispatches_a_real_drop() {
     let clip = child(
         &mut ui.tree,
         root,
-        NodeStyle {
-            clip_children: true,
-            ..absolute_style(Rect::new(4.0, 6.0, 8.0, 16.0), Color::TRANSPARENT)
-        },
+        absolute_style(Rect::new(4.0, 6.0, 8.0, 16.0), Color::TRANSPARENT).with(|style| {
+            style.clip_children = true;
+        }),
     );
     let source = child(
         &mut ui.tree,
@@ -322,20 +320,18 @@ fn a11y_invariants_require_an_actionable_label_target_in_the_public_snapshot() {
     let (mut ui, root) = scene(Color::TRANSPARENT);
     let label = child(&mut ui.tree, root, NodeStyle::default());
     let button = child(&mut ui.tree, root, NodeStyle::default());
-    ui.tree.set_click_action(button, ActionId(1));
+    ui.tree.set_click_action(button, Some(ActionId(1)));
     ui.tree.set_semantics(
         button,
-        Some(SemanticsNode {
-            labelled_by: Some(label),
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.labelled_by = Some(label);
+        })),
     );
     let label_with_flags = |flags| {
-        Some(SemanticsNode {
-            label: Some("Open".into()),
-            flags,
-            ..Default::default()
-        })
+        Some(SemanticsNode::default().with(|node| {
+            node.label = Some("Open".into());
+            node.flags = flags;
+        }))
     };
     ui.tree
         .set_semantics(label, label_with_flags(SemanticsFlags::HIDDEN));
@@ -369,21 +365,19 @@ fn a11y_invariants_detect_each_unredacted_secret_field_and_edit_action() {
     let secret = child(
         &mut ui.tree,
         root,
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     ui.tree.set_key(secret, "private key").unwrap();
-    ui.tree.set_click_action(secret, ActionId(1));
+    ui.tree.set_click_action(secret, Some(ActionId(1)));
     ui.tree.set_semantics(
         secret,
-        Some(SemanticsNode {
-            flags: SemanticsFlags::SECRET,
-            value: Some("private value".into()),
-            actions: A::SET_VALUE,
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.flags = SemanticsFlags::SECRET;
+            node.value = Some("private value".into());
+            node.actions = A::SET_VALUE;
+        })),
     );
     ui.tree.set_focus(Some(secret));
     ui.pump(Duration::ZERO);
@@ -437,10 +431,9 @@ fn real_frame_fingerprints_catch_stale_paint_and_allow_semantics_only_updates() 
     let initial = ui.pump(Duration::ZERO);
     ui.tree.set_semantics(
         root,
-        Some(SemanticsNode {
-            label: Some("Updated".into()),
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.label = Some("Updated".into());
+        })),
     );
     let semantics_only = ui.pump(Duration::ZERO);
     assert!(!semantics_only.repainted);
@@ -489,32 +482,32 @@ fn offscreen_ui_matches_golden() {
     let panel = child(
         &mut ui.tree,
         root,
-        NodeStyle {
-            clip_children: true,
-            border_width: 2.0,
-            border_color: Color::from_srgb8(129, 160, 219, 255),
-            corners: Corners {
+        absolute_style(
+            Rect::new(8.0, 6.0, 94.0, 52.0),
+            Color::from_srgb8(31, 45, 76, 255),
+        )
+        .with(|style| {
+            style.clip_children = true;
+            style.border_width = 2.0;
+            style.border_color = Color::from_srgb8(129, 160, 219, 255);
+            style.corners = Corners {
                 top_left: 8.0,
                 top_right: 12.0,
                 bottom_right: 6.0,
                 bottom_left: 10.0,
-            },
-            ..absolute_style(
-                Rect::new(8.0, 6.0, 94.0, 52.0),
-                Color::from_srgb8(31, 45, 76, 255),
-            )
-        },
+            };
+        }),
     );
     child(
         &mut ui.tree,
         panel,
-        NodeStyle {
-            corners: Corners::all(4.0),
-            ..absolute_style(
-                Rect::new(76.0, 21.0, 23.0, 14.0),
-                Color::from_srgb8(66, 181, 157, 176),
-            )
-        },
+        absolute_style(
+            Rect::new(76.0, 21.0, 23.0, 14.0),
+            Color::from_srgb8(66, 181, 157, 176),
+        )
+        .with(|style| {
+            style.corners = Corners::all(4.0);
+        }),
     );
     for (label, family, bounds, size, color) in [
         (
@@ -534,21 +527,19 @@ fn offscreen_ui_matches_golden() {
     ] {
         let text = ui.tree.spawn(
             NodeKind::Text(label.into()),
-            NodeStyle {
-                text_color: color,
-                ..absolute_style(bounds, Color::TRANSPARENT)
-            },
+            absolute_style(bounds, Color::TRANSPARENT).with(|style| {
+                style.text_color = color;
+            }),
         );
         ui.tree.append_child(panel, text).unwrap();
         ui.tree
             .set_text_style(
                 text,
-                TextStyle {
-                    font_family: family.into(),
-                    font_size: Length::Px(size),
-                    wrap: false,
-                    ..Default::default()
-                },
+                Some(TextStyle::default().with(|style| {
+                    style.font_family = family.into();
+                    style.font_size = Length::Px(size);
+                    style.wrap = false;
+                })),
             )
             .unwrap();
     }

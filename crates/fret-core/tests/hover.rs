@@ -1,3 +1,4 @@
+use fret_core::EventKind;
 use fret_core::behaviors::{Curve, Layer, LayerKind, MotionProperty, TransitionSpec};
 use fret_core::input::PointerPhase;
 use fret_core::layout::{
@@ -12,7 +13,7 @@ use fret_render::Rect;
 const MOUSE: PointerId = PointerId::Mouse;
 
 fn hover(tree: &mut UiTree, root: NodeId, point: [f32; 2]) {
-    tree.dispatch_input(root, PointerPhase::Move([12.0, 0.0]).at(MOUSE, point));
+    let _ = tree.dispatch_input(root, PointerPhase::Move([12.0, 0.0]).at(MOUSE, point));
 }
 
 fn hovered(tree: &UiTree, id: NodeId) -> bool {
@@ -20,17 +21,7 @@ fn hovered(tree: &UiTree, id: NodeId) -> bool {
 }
 
 fn layer(id: NodeId, kind: LayerKind) -> Layer {
-    Layer {
-        root: id,
-        kind,
-        anchor: None,
-        parent_layer: None,
-        placement: None,
-        click_through_dismiss: false,
-        light_dismiss: false,
-        block_shortcuts: false,
-        hide_on_close: false,
-    }
+    Layer::new(id, kind)
 }
 
 #[test]
@@ -38,34 +29,32 @@ fn wheel_updates_stationary_hover_cursor_and_only_changed_ancestry() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(50.0),
-            height: Length::Px(20.0),
-            overflow: Overflow::Scroll,
-            flex_direction: FlexDirection::Column,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(50.0);
+            style.height = Length::Px(20.0);
+            style.overflow = Overflow::Scroll;
+            style.flex_direction = FlexDirection::Column;
+        }),
     );
     let [first, second] = [CursorIcon::Grab, CursorIcon::Help].map(|cursor| {
         let id = tree.spawn(
             NodeKind::Box,
-            NodeStyle {
-                height: Length::Px(20.0),
-                flex_shrink: 0.0,
-                ..Default::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.height = Length::Px(20.0);
+                style.flex_shrink = 0.0;
+            }),
         );
         tree.append_child(root, id).unwrap();
-        tree.set_cursor(id, cursor);
+        tree.set_cursor(id, Some(cursor));
         id
     });
-    tree.set_event_actions(root, &[("pointer-leave".into(), ActionId(10))]);
-    tree.set_event_actions(first, &[("pointer-leave".into(), ActionId(11))]);
+    tree.set_event_actions(root, &[(EventKind::PointerLeave, ActionId(10))]);
+    tree.set_event_actions(first, &[(EventKind::PointerLeave, ActionId(11))]);
     tree.set_event_actions(
         second,
         &[
-            ("pointer-enter".into(), ActionId(12)),
-            ("click".into(), ActionId(13)),
+            (EventKind::PointerEnter, ActionId(12)),
+            (EventKind::Click, ActionId(13)),
         ],
     );
     layout_tree(
@@ -97,17 +86,15 @@ fn layout_animation_and_availability_update_hover_until_the_pointer_leaves() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            flex_direction: FlexDirection::Column,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.flex_direction = FlexDirection::Column;
+        }),
     );
-    let mut style = NodeStyle {
-        width: Length::Px(25.0),
-        height: Length::Px(20.0),
-        flex_shrink: 0.0,
-        ..Default::default()
-    };
+    let mut style = NodeStyle::default().with(|style| {
+        style.width = Length::Px(25.0);
+        style.height = Length::Px(20.0);
+        style.flex_shrink = 0.0;
+    });
     let first = tree.spawn(NodeKind::Box, style.clone());
     let second = tree.spawn(NodeKind::Box, style.clone());
     tree.append_child(root, first).unwrap();
@@ -165,7 +152,7 @@ fn layout_animation_and_availability_update_hover_until_the_pointer_leaves() {
     tree.style_mut(second, |style| style.display = Display::None)
         .unwrap();
     assert!(!hovered(&tree, second));
-    tree.dispatch_input(root, InputEvent::PointerLeave { id: MOUSE });
+    let _ = tree.dispatch_input(root, InputEvent::PointerLeave { id: MOUSE });
     tree.style_mut(second, |style| style.display = Display::Flex)
         .unwrap();
     solve(&mut tree);
@@ -180,28 +167,26 @@ fn passive_layer_preserves_its_trigger_and_closing_a_menu_unmasks_it() {
     let trigger = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.append_child(root, trigger).unwrap();
     tree.set_bounds(trigger, Rect::new(0.0, 0.0, 30.0, 30.0));
-    tree.set_event_actions(trigger, &[("pointer-leave".into(), ActionId(1))]);
-    tree.set_cursor(trigger, CursorIcon::Help);
+    tree.set_event_actions(trigger, &[(EventKind::PointerLeave, ActionId(1))]);
+    tree.set_cursor(trigger, Some(CursorIcon::Help));
     hover(&mut tree, root, [5.0, 5.0]);
     let tooltip = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            pointer_events: PointerEvents::None,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.pointer_events = PointerEvents::None;
+        }),
     );
     tree.set_bounds(tooltip, Rect::new(0.0, 0.0, 50.0, 30.0));
     tree.open_layer(
         root,
-        Layer {
-            anchor: Some(trigger),
-            ..layer(tooltip, LayerKind::Persistent)
-        },
+        layer(tooltip, LayerKind::Persistent).with(|layer| {
+            layer.anchor = Some(trigger);
+        }),
     )
     .unwrap();
     assert!(hovered(&tree, trigger));
     assert!(tree.pending_actions().is_empty());
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         PointerPhase::Down(PointerButton::Primary).at(MOUSE, [5.0, 5.0]),
     );
@@ -212,10 +197,10 @@ fn passive_layer_preserves_its_trigger_and_closing_a_menu_unmasks_it() {
     assert!(hovered(&tree, menu));
     assert!(!hovered(&tree, trigger));
     assert!(tree.pointer_capture(MOUSE).is_none());
-    tree.close_layer(menu);
+    let _ = tree.close_layer(menu);
     assert!(hovered(&tree, trigger));
     assert_eq!(tree.cursor_icon(), CursorIcon::Help);
-    tree.set_click_action(trigger, ActionId(2));
+    tree.set_click_action(trigger, Some(ActionId(2)));
     assert!(
         tree.dispatch_input(
             root,
@@ -243,7 +228,7 @@ fn newly_covering_sibling_retires_stationary_capture_without_clicking() {
     tree.set_bounds(first, Rect::new(0.0, 0.0, 20.0, 20.0));
     tree.set_bounds(second, Rect::new(20.0, 0.0, 20.0, 20.0));
     let primary = PointerButton::Primary;
-    tree.dispatch_input(root, PointerPhase::Down(primary).at(MOUSE, [5.0, 5.0]));
+    let _ = tree.dispatch_input(root, PointerPhase::Down(primary).at(MOUSE, [5.0, 5.0]));
     assert_eq!(tree.pointer_capture(MOUSE).unwrap().target, first);
     tree.set_transform(
         second,
@@ -255,6 +240,6 @@ fn newly_covering_sibling_retires_stationary_capture_without_clicking() {
     .unwrap();
     assert!(hovered(&tree, second));
     assert!(tree.pointer_capture(MOUSE).is_none());
-    tree.dispatch_input(root, PointerPhase::Up(primary).at(MOUSE, [5.0, 5.0]));
+    let _ = tree.dispatch_input(root, PointerPhase::Up(primary).at(MOUSE, [5.0, 5.0]));
     assert!(tree.pending_actions().is_empty());
 }

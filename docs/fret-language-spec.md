@@ -52,7 +52,7 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 - **Text & Actions**: `text`, `button` (focusable), `text_input` (or `text-input`, editable + focusable)
 - **Focusable Controls**: `toggle`, `dropdown`, `drag_number` (plus external primitives mounted via `Widgets`)
 - **Media & Engine Seams**:
-  - `sprite` / `nine_slice`: `texture="{...}"` (alias `atlas`), `uv="{...}"`, `nine-slice="{...}"`, `tint`
+  - `sprite` / `nine_slice`: `texture="{...}"` (alias `atlas`), `uv="{...}"`, `nine-slice="{...}"` (left, right, top, bottom), `tint`
   - `viewport`: `texture="{...}"`, `uv="{...}"`, `interactive=#true` (zero-copy 3D/2D `ExternalTextureDesc`)
   - `custom`: `material="hud_glow.wgsl"` (or `"@pkg/mat"`), supports custom WGSL & vertex-pulled particles
 

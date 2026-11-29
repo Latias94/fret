@@ -246,19 +246,17 @@ pub(super) fn refresh_node(
     let is_text = matches!(kind, NodeKind::Text(_));
     let focusable =
         matches!(tag, "toggle" | "dropdown" | "drag_number") || tag != "text" && is_text;
-    let mut style = NodeStyle {
-        focusable,
-        overflow: if matches!(tag, "scroll_view" | "scroll-view") {
+    let mut style = NodeStyle::default().with(|style| {
+        style.focusable = focusable;
+        style.overflow = if matches!(tag, "scroll_view" | "scroll-view") {
             Overflow::Scroll
         } else {
             Overflow::Visible
-        },
-        ..NodeStyle::default()
-    };
-    let mut text = TextStyle {
-        direction: TextDirection::Inherit,
-        ..Default::default()
-    };
+        };
+    });
+    let mut text = TextStyle::default().with(|style| {
+        style.direction = TextDirection::Inherit;
+    });
     let editing = tree.is_text_editing(id);
     let mut effects = Effects::default();
     let mut edges_resolved = FxHashMap::default();
@@ -315,9 +313,9 @@ pub(super) fn refresh_node(
         )
     });
     for (name, (value, expr)) in resolved.chain(edges_resolved) {
-        kind.apply_property(name, &value);
-        style.apply_property(name, &value);
-        text.apply_property(name, &value);
+        let _ = kind.apply_property(name, &value);
+        let _ = style.apply_property(name, &value);
+        let _ = text.apply_property(name, &value);
         if let Some(expr) = expr {
             bindings.push((name.into(), expr, Some(value.clone())));
         }
@@ -329,20 +327,20 @@ pub(super) fn refresh_node(
     }
     let is_text = matches!(kind, NodeKind::Text(_));
     if editing && !is_text {
-        tree.cancel_text_editing(id);
+        let _ = tree.cancel_text_editing(id);
     }
     if !is_text || !editing {
         tree.set_kind(id, kind).expect("mounted node");
     }
     tree.set_style(id, style).expect("mounted node");
     if is_text {
-        tree.set_text_style(id, text).expect("mounted node");
+        tree.set_text_style(id, Some(text)).expect("mounted node");
         tree.set_text_input(id, matches!(tag, "text_input" | "text-input"));
     }
     let active = store.mount_changes(mount).expect("active mount");
     let disabled = find_prop(&values, "disabled");
     if disabled.is_some() || find_prop(active.props(id), "disabled").is_some() {
-        tree.apply_property(id, "disabled", disabled.unwrap_or(&Null));
+        let _ = tree.apply_property(id, "disabled", disabled.unwrap_or(&Null));
     }
     for &(name, property) in TRANSFORM_PROPERTIES {
         if !animation_changed && effects.animates(property) {
@@ -350,7 +348,7 @@ pub(super) fn refresh_node(
         }
         let (old, value) = (find_prop(active.props(id), name), find_prop(&values, name));
         if old != value || animation_changed && old_effects.animates(property) {
-            tree.apply_property(id, name, value.unwrap_or(&Null));
+            let _ = tree.apply_property(id, name, value.unwrap_or(&Null));
         }
     }
     if initialize {

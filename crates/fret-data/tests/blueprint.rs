@@ -142,7 +142,7 @@ template Main {
     }
     assert_eq!(container.prop("placeholder").unwrap().as_str(), Some("#1"));
     for (name, length) in [
-        ("width", Length::Percent(0.5)),
+        ("width", Length::Percent(50.0)),
         (
             "padding-start",
             Length::SafeInset(SafeEdge::InlineStart, 12.0),

@@ -14,6 +14,7 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 - Retain Taffy layout results and caches in a `SecondaryMap` keyed directly by `NodeId`. A temporary adapter supplies resolved styles and calls Taffy's flexbox, grid, leaf, and positioning algorithms. Keeping compact Taffy styles local to each solve lets `UiTree` move and be shared across threads.
 - **Responsive `Length` & `ViewportMetrics`**:
   - Replace raw pixel-only layout dimensions with a compact `Copy` `Length` enum: `Auto | Px(f32) | Percent(f32) | Vw(f32) | Vh(f32) | Vmin(f32) | Vmax(f32) | Rem(f32) | SafeInset(SafeEdge, f32)`.
+  - `Length::Percent(50.0)` represents `50%`, in the same units as the viewport-relative variants.
   - `layout_tree` takes `ViewportMetrics { size: (f32, f32), safe_area: Edges<f32>, root_font_size: f32 }` (supporting mobile notches, console TV 5–10% overscan, and 10-foot UI scaling).
   - Track a 1-byte `UnitFlags` column on `UiTree` so viewport/safe-area/rem changes re-sync ONLY nodes using viewport-relative units.
 - **Native RTL Layout**:
@@ -36,7 +37,7 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 
 ### 3. UTF-16 IME, Host Query & Clipboard Helpers (`fret-core::text`)
 - Implement compact UTF-8/grapheme/word-boundary navigation (~400–500 LOC) directly in `fret-core::text`.
-- Store editing state in a sparse `SecondaryMap<NodeId, TextEditState>` column exposing the standard platform IME contract (`selected_range_utf16`, `marked_range_utf16`, `text_for_range`, `bounds_for_range`, `char_index_for_point`, `replace_text_in_range_utf16`), plus:
+- Store editing state in a sparse `SecondaryMap<NodeId, TextEditState>` column. The platform IME methods (`selected_range_utf16`, `marked_range_utf16`, `text_for_range_utf16`, `bounds_for_range_utf16`, `char_index_for_point_utf16`, `replace_text_in_range_utf16`) use UTF-16 indices and `Utf16Range` for half-open ranges.
   - `UiTree::ime_query(root)` returns `ImeQuery { node, purpose, cursor_area, marked_range_utf16 }` in surface-local logical pixels. Secret editors use `ImePurpose::Password`.
   - `copy_selection`, `cut_selection`, and `paste_text` take the surface root and enforce the current interaction scope, editing eligibility, and active preedit rules. Secret fields suppress clipboard export.
 - Reject conflicting accessibility text edits while IME preedit composition is active so CJK composition is never dropped or double-committed.

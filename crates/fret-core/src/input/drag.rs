@@ -15,9 +15,33 @@ use crate::{
 };
 
 records! {
+    #[derive(Clone)]
+    /// Appearance and pointer-relative offset of a drag preview.
+    pub struct DragPreview { pub kind: Option<NodeKind>, pub style: NodeStyle, pub offset: [f32; 2] }
+    #[derive()]
+    pub(super) struct DragSource { payload: DragPayload, preview: Option<Arc<DragPreview>> }
     #[derive()]
     /// An in-flight drag that can be moved to another tree by the host.
-    pub struct DragSession { origin: TreeId, source: NodeId, pointer: PointerId, payload: DragPayload, pub(super) lifetime: Weak<()> }
+    pub struct DragSession {
+        origin: TreeId, source: NodeId, pointer: PointerId, payload: DragPayload,
+        preview: Option<Arc<DragPreview>>, pub(super) lifetime: Weak<()>,
+    }
+}
+
+impl Default for DragPreview {
+    fn default() -> Self {
+        Self {
+            kind: None,
+            style: NodeStyle {
+                background: Color::from_linear(1.0, 1.0, 1.0, 0.85),
+                direction: LayoutDirection::Ltr,
+                width: Length::Px(96.0),
+                height: Length::Px(24.0),
+                ..Default::default()
+            },
+            offset: [8.0; 2],
+        }
+    }
 }
 
 impl DragSession {
@@ -36,7 +60,8 @@ impl UiTree {
             (self.id() == drag.origin && self.kind(drag.source).is_some()).then_some(drag.source);
         fn move_drag_preview(&mut self, [x, y]: [f32; 2]) -> () = {
             if let Some(preview) = self.input.drag_preview {
-                self.write_transform(preview, Transform2d { translate: [x + 8.0, y + 8.0], ..Default::default() });
+                let [dx, dy] = self.drag_session().and_then(|drag| drag.preview.as_ref()).map_or([8.0; 2], |preview| preview.offset);
+                self.write_transform(preview, Transform2d { translate: [x + dx, y + dy], ..Default::default() });
             }
         };
     }
@@ -53,11 +78,28 @@ impl UiTree {
     }
     pub fn set_drag_source(&mut self, id: NodeId, payload: Option<DragPayload>) {
         if let Some(payload) = payload.filter(|_| self.kind(id).is_some()) {
-            self.input.drag_sources.insert(id, payload);
+            self.input
+                .drag_sources
+                .entry(id)
+                .and_modify(|source| source.payload.clone_from(&payload))
+                .or_insert(DragSource {
+                    payload,
+                    preview: None,
+                });
         } else {
             self.input.drag_sources.remove(&id);
             self.input.drag_lifetimes.remove(&id);
         }
+    }
+
+    /// Sets the preview for future drags from this registered source.
+    #[must_use]
+    pub fn set_drag_preview(&mut self, id: NodeId, preview: Option<DragPreview>) -> bool {
+        let Some(source) = self.input.drag_sources.get_mut(&id) else {
+            return false;
+        };
+        source.preview = preview.map(Arc::new);
+        true
     }
     pub fn set_drop_target(&mut self, id: NodeId, target: Option<DropTarget>) {
         let target = target.filter(|_| self.kind(id).is_some());
@@ -86,18 +128,23 @@ impl UiTree {
         {
             return Err(drag);
         }
-        self.set_capture(drag.pointer, None, None);
-        self.track_button(drag.pointer, PointerPhase::Down(PointerButton::Primary));
-        let label = drag.payload.text.clone();
-        let kind = label.map_or(NodeKind::Box, NodeKind::Text);
-        let style = NodeStyle {
-            background: Color::from_linear(1.0, 1.0, 1.0, 0.85),
-            pointer_events: PointerEvents::None,
-            direction: LayoutDirection::Ltr,
-            width: Length::Px(96.0),
-            height: Length::Px(24.0),
-            ..Default::default()
+        let DragPreview {
+            kind, mut style, ..
+        } = drag.preview.as_deref().cloned().unwrap_or_default();
+        let kind = kind.unwrap_or_else(|| {
+            drag.payload
+                .text
+                .clone()
+                .map_or(NodeKind::Box, NodeKind::Text)
+        });
+        style.pointer_events = PointerEvents::None;
+        style.focusable = false;
+        style.tab_index = None;
+        let pixels = |length| match length {
+            Length::Px(px) if px.is_finite() => px.max(0.0),
+            _ => 0.0,
         };
+        let bounds = Rect::new(0.0, 0.0, pixels(style.width), pixels(style.height));
         let preview = self.spawn(kind, style);
         self.set_semantics(
             preview,
@@ -106,25 +153,19 @@ impl UiTree {
                 ..Default::default()
             }),
         );
-        self.set_bounds(preview, Rect::new(0.0, 0.0, 96.0, 24.0));
-        self.open_layer(
-            root,
-            Layer {
-                root: preview,
-                kind: LayerKind::Persistent,
-                anchor: None,
-                parent_layer: None,
-                placement: None,
-                click_through_dismiss: false,
-                light_dismiss: false,
-                block_shortcuts: false,
-                hide_on_close: false,
-            },
-        )
-        .expect("fresh drag preview");
+        self.set_bounds(preview, bounds);
+        if self
+            .open_layer(root, Layer::new(preview, LayerKind::Persistent))
+            .is_err()
+        {
+            let _ = self.remove_subtree(preview);
+            return Err(drag);
+        }
+        self.set_capture(drag.pointer, None, None);
+        self.track_button(drag.pointer, PointerPhase::Down(PointerButton::Primary));
         self.input.drag_preview = Some(preview);
-        self.move_drag_preview(point);
         self.input.drag = Some(drag);
+        self.move_drag_preview(point);
         Ok(())
     }
     pub(super) fn end_drag(&mut self, suppress_release: bool) -> Option<DragSession> {
@@ -134,7 +175,7 @@ impl UiTree {
             self.suppress(drag.pointer, PointerButton::Primary);
         }
         if let Some(id) = self.input.drag_preview.take() {
-            self.remove_subtree(id);
+            let _ = self.remove_subtree(id);
         }
         Some(drag)
     }
@@ -168,13 +209,14 @@ impl UiTree {
                     || self.owns_activation(*id)
                     || self.interactive_viewport(*id)
             })?;
-        let payload = self.input.drag_sources.get(&source)?.clone();
+        let config = self.input.drag_sources.get(&source)?;
         let lifetime = Arc::downgrade(self.input.drag_lifetimes.entry(source).or_default());
         let pointer = capture.spec.id;
         let drag = DragSession {
             source,
             pointer,
-            payload,
+            payload: config.payload.clone(),
+            preview: config.preview.clone(),
             origin: self.id(),
             lifetime,
         };

@@ -1,4 +1,4 @@
-use super::{Drag, HostWindowId, Mouse, MouseDrag, PRIMARY, PointerButton, PointerId, SurfaceId};
+use super::{Drag, HostWindowId, Mouse, MouseDrag, PointerButton, PointerId, SurfaceId};
 use fret_core::{
     NodeKind, NodeStyle, UiAction, UiTree,
     input::{DragKindId, DragPayload, DropTarget},
@@ -36,19 +36,19 @@ fn ordinary_drag_can_drop_on_the_same_tree_after_moving_windows() {
     );
     let button = PointerButton::Primary;
     let pointer = PointerId::Mouse;
-    tree.dispatch_input(root, Mouse::Down(button).at(pointer, [5.0, 5.0]));
-    tree.dispatch_input(root, Mouse::Move([45.0, 0.0]).at(pointer, [50.0, 5.0]));
+    let _ = tree.dispatch_input(root, Mouse::Down(button).at(pointer, [5.0, 5.0]));
+    let _ = tree.dispatch_input(root, Mouse::Move([45.0, 0.0]).at(pointer, [50.0, 5.0]));
     assert!(tree.drag_session().is_some());
 
     let mut drag = MouseDrag {
-        active: Some((PRIMARY, Drag::Attached { transferable: true })),
+        active: Some((HostWindowId::PRIMARY, Drag::Attached { transferable: true })),
         ..Default::default()
     };
-    drag.rebind(PRIMARY, CHILD);
-    assert!(drag.take(Some(PRIMARY)).is_none());
+    drag.rebind(HostWindowId::PRIMARY, CHILD);
+    assert!(drag.take(Some(HostWindowId::PRIMARY)).is_none());
     assert!(matches!(drag.active, Some((CHILD, Drag::Attached { .. }))));
 
-    tree.dispatch_input(root, Mouse::Up(button).at(pointer, [50.0, 5.0]));
+    let _ = tree.dispatch_input(root, Mouse::Up(button).at(pointer, [50.0, 5.0]));
     assert!(matches!(
         tree.drain_actions().next(),
         Some(UiAction::DragDrop { source: Some(origin), target: hit, payload, .. })
@@ -63,7 +63,7 @@ fn floating_drag_stays_with_its_native_passthrough_window() {
         active: Some((CHILD, Drag::Floating(surface))),
         ..Default::default()
     };
-    drag.rebind(CHILD, PRIMARY);
+    drag.rebind(CHILD, HostWindowId::PRIMARY);
     assert!(matches!(drag.take(Some(CHILD)), Some((CHILD, Drag::Floating(id))) if id == surface));
 }
 
@@ -71,7 +71,7 @@ fn floating_drag_stays_with_its_native_passthrough_window() {
 fn raw_release_only_survives_for_the_drag_it_ended() {
     let mut drag = MouseDrag::default();
     drag.note_release();
-    drag.active = Some((PRIMARY, Drag::Attached { transferable: true }));
+    drag.active = Some((HostWindowId::PRIMARY, Drag::Attached { transferable: true }));
     assert!(!drag.released);
 
     drag.note_release();

@@ -6,8 +6,8 @@ use smol_str::SmolStr;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
-    TextEditState, TextLayout, cache::CachedTextLayout, first_line_caret, ime::byte_range,
-    logical_rect, paint_mark, positive_or,
+    TextEditState, TextLayout, Utf16Range, cache::CachedTextLayout, first_line_caret,
+    ime::byte_range, logical_rect, paint_mark, positive_or,
 };
 use crate::{
     DirtyFlags, NodeId, NodeKind, UiTree,
@@ -33,9 +33,9 @@ impl TextEditState {
         pub fn selection(&self) -> Range<usize> = self.selection[0].min(self.caret())..self.selection[0].max(self.caret());
         pub(crate) fn composing(&self) -> bool = self.composition.is_some();
         pub(super) fn marked_range(&self) -> Option<Range<usize>> = Some(self.composition.as_ref()?.marked.clone());
-        pub(super) fn utf16_byte_range(&self, range: Range<usize>) -> Option<Range<usize>> = byte_range(&self.draft, range);
+        pub(super) fn utf16_byte_range(&self, range: Utf16Range) -> Option<Range<usize>> = byte_range(&self.draft, range);
         pub(super) fn utf16_offset(&self, byte: usize) -> usize = self.draft[..byte].encode_utf16().count();
-        pub(super) fn to_utf16(&self, range: Range<usize>) -> Range<usize> = self.utf16_offset(range.start)..self.utf16_offset(range.end);
+        pub(super) fn to_utf16(&self, range: Range<usize>) -> Utf16Range = Utf16Range::new(self.utf16_offset(range.start), self.utf16_offset(range.end));
         fn geometry<T>(&self, f: impl FnOnce(&TextLayout, Rect, f32) -> T) -> Option<T> = {
             let geometry = self.geometry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (layout, bounds, font_size) = geometry.as_ref()?;
@@ -132,12 +132,13 @@ impl UiTree {
                 draft: text.clone(), selection: [text.len(); 2], ..Default::default()
             }))
         };
+        #[must_use]
         pub fn cancel_text_editing(&mut self, id: NodeId) -> bool = self.finish_text(id, None, ChangeSource::Programmatic);
         pub(crate) fn cancel_text_edits_in(&mut self, root: NodeId) -> () = {
             if self.text_edits.is_empty() { return; }
             let mut pending: smallvec::SmallVec<[_; 16]> = smallvec::smallvec![root];
             while let Some(id) = pending.pop() {
-                self.cancel_text_editing(id);
+                let _ = self.cancel_text_editing(id);
                 pending.extend(self.inline_children(id));
             }
         };
@@ -262,6 +263,7 @@ impl UiTree {
             self.replace_draft(root, id, range, "", source).then_some(text)
         };
         /// Replaces the focused selection, including in password editors, outside preedit.
+        #[must_use]
         pub fn paste_text(&mut self, root: NodeId, text: &str, source: ChangeSource) -> bool = {
             let Some(id) = self.focused() else { return false; };
             let Some(range) = self.active_text_edit(id).filter(|edit| !edit.composing()).map(TextEditState::selection) else { return false; };

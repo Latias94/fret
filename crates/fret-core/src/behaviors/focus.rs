@@ -39,29 +39,38 @@ records! {
 
 #[derive(Debug)]
 pub struct RovingFocus;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusDirection {
+    Forward,
+    Backward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusStep {
+    pub direction: FocusDirection,
+    pub wrap: bool,
+}
+
 impl RovingFocus {
     pub fn step<T: Copy + PartialEq>(
         order: &[T],
         current: Option<T>,
-        backwards: bool,
-        wrap: bool,
+        step: FocusStep,
     ) -> Option<T> {
         let current = current.and_then(|id| order.iter().position(|&item| item == id));
-        Self::step_index(order.len(), current, backwards, wrap).map(|i| order[i])
+        Self::step_index(order.len(), current, step).map(|i| order[i])
     }
-    pub fn step_index(
-        len: usize,
-        index: Option<usize>,
-        backwards: bool,
-        wrap: bool,
-    ) -> Option<usize> {
+    pub fn step_index(len: usize, index: Option<usize>, step: FocusStep) -> Option<usize> {
         let index = index.filter(|&index| index < len);
+        let backwards = step.direction == FocusDirection::Backward;
         let delta = if backwards { -1 } else { 1 };
         index
             .and_then(|i| i.checked_add_signed(delta))
             .filter(|&i| i < len)
             .or_else(|| {
-                (len > 0 && (wrap || index.is_none())).then(|| if backwards { len - 1 } else { 0 })
+                (len > 0 && (step.wrap || index.is_none()))
+                    .then(|| if backwards { len - 1 } else { 0 })
             })
     }
 }
@@ -115,15 +124,17 @@ impl UiTree {
                 .or_else(|| self.tab_candidate(scope, None, false, true, eligible));
             self.focus_in(surface, next, FocusCause::Restored);
         };
-        pub fn set_focus_scope(&mut self, id: NodeId, mut scope: FocusScope) -> () = {
-            if scope.remember_last { scope.last_focused = self.focused_in(id).or(scope.last_focused); }
-            if let Some(rules) = self.focus_rules_mut(id) { rules.scope = Some(scope); }
+        pub fn set_focus_scope(&mut self, id: NodeId, mut scope: Option<FocusScope>) -> () = {
+            if let Some(scope) = scope.as_mut().filter(|scope| scope.remember_last) {
+                scope.last_focused = self.focused_in(id).or(scope.last_focused);
+            }
+            if let Some(rules) = self.focus_rules_mut(id) { rules.scope = scope; }
         };
         pub fn set_focus_recovery(&mut self, id: NodeId, recovery: FocusRecovery) -> () = {
             if let Some(rules) = self.focus_rules_mut(id) { rules.recovery = recovery.target; }
         };
-        pub fn set_nav_neighbors(&mut self, id: NodeId, links: NavNeighbors) -> () = {
-            if let Some(rules) = self.focus_rules_mut(id) { rules.neighbors = Some(links); }
+        pub fn set_nav_neighbors(&mut self, id: NodeId, links: Option<NavNeighbors>) -> () = {
+            if let Some(rules) = self.focus_rules_mut(id) { rules.neighbors = links; }
         };
         fn focus_rules_mut(&mut self, id: NodeId) -> Option<&mut FocusRules> = {
             self.kind(id)?;
@@ -140,6 +151,7 @@ impl UiTree {
         }
     }
     /// Focuses a target within the given surface and begins editing there when allowed.
+    #[must_use]
     pub fn set_focus_in(&mut self, root: NodeId, id: NodeId) -> bool {
         self.focus_in(root, Some(id), FocusCause::Programmatic)
     }
@@ -179,7 +191,7 @@ impl UiTree {
             if changed {
                 self.set_pseudo_state(id, PseudoState::FOCUSED, true);
                 self.remember_focus(id);
-                self.emit_cue(id, CueTrigger::Focus, source, self.center(id));
+                let _ = self.emit_cue(id, CueTrigger::Focus, source, self.center(id));
             }
             if changed || cause == FocusCause::Pointer {
                 self.focus_text(root, id);

@@ -117,14 +117,14 @@ pub(super) fn captured_input(
     }
 }
 
-pub(super) const DRAG_NUMBER_TAG: CustomTagSpec = CustomTagSpec {
-    tag: "external_drag_number",
-    props: &[CustomPropSpec {
+pub(super) const DRAG_NUMBER_TAG: CustomTagSpec = CustomTagSpec::new(
+    "external_drag_number",
+    &[CustomPropSpec {
         name: "caption",
         kind: ValueKind::Str,
         required: true,
     }],
-};
+);
 
 const MIN: f64 = 0.0;
 const MAX: f64 = 100.0;
@@ -195,7 +195,7 @@ impl DragNumber {
                 }
                 self.last_click = None;
                 if removed {
-                    tree.remove_subtree(field);
+                    let _ = tree.remove_subtree(field);
                     self.nodes = None;
                 }
             }
@@ -207,16 +207,15 @@ impl DragNumber {
             }
             assert!(mount.is_host_container(container));
             let nodes = self.nodes.get_or_insert_with(|| {
-                let style = NodeStyle {
-                    focusable: true,
-                    width: Length::Percent(1.0),
-                    height: Length::Percent(1.0),
-                    ..Default::default()
-                };
+                let style = NodeStyle::default().with(|style| {
+                    style.focusable = true;
+                    style.width = Length::Percent(100.0);
+                    style.height = Length::Percent(100.0);
+                });
                 let field = tree.spawn(NodeKind::Text(self.value.to_string().into()), style);
                 tree.append_child(container, field).unwrap();
                 tree.set_control_activation(field, true);
-                tree.set_cursor(field, CursorIcon::Grab);
+                tree.set_cursor(field, Some(CursorIcon::Grab));
                 tree.set_cue(
                     field,
                     CueTrigger::Click,
@@ -248,7 +247,7 @@ impl DragNumber {
             Some(Edit::Scrub(scrub)) => self.scrub_input(tree, field, scrub, event, response, now),
             Some(Edit::Text) if tree.is_text_editing(field) => self.edit = Some(Edit::Text),
             Some(Edit::Text) => {
-                tree.set_cursor(field, CursorIcon::Grab);
+                tree.set_cursor(field, Some(CursorIcon::Grab));
                 let enter = matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Enter);
                 if enter
                     && response.target == Some(field)
@@ -332,7 +331,7 @@ impl DragNumber {
             CapturedInput::Release(point) => {
                 if scrub.moved {
                     self.emit(tree, field, self.value, EditPhase::Commit, source);
-                    tree.emit_cue(field, CueTrigger::Click, source, point);
+                    let _ = tree.emit_cue(field, CueTrigger::Click, source, point);
                 } else if tree
                     .visual_bounds(field)
                     .is_some_and(|rect| rect.contains(point[0], point[1]))
@@ -385,7 +384,7 @@ impl DragNumber {
         tree.set_text_editing(field, true);
         let end = self.value.to_string().len();
         assert!(tree.set_text_selection_utf16(field, [0, end]));
-        tree.set_cursor(field, CursorIcon::Text);
+        tree.set_cursor(field, Some(CursorIcon::Text));
         self.edit = Some(Edit::Text);
         self.last_click = None;
         true

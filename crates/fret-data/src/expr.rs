@@ -28,12 +28,14 @@ data_records! {
     [Default] pub struct EvalScratch { text: String, localized: String, stack: SmallVec<[UiValue; 8]>, }
 }
 /// Named localization operands and their dense request slots.
-pub type LocalizeArgs = Program<NamedSlots>;
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LocalizeArgs(Program<NamedSlots>);
 /// Compiled operations and their static store dependencies.
-pub type ExprCode = Program<()>;
-#[doc(hidden)]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExprCode(Program<()>);
+
 #[derive(Debug, Default, Clone, PartialEq)]
-pub struct Program<A> {
+struct Program<A> {
     ops: Ops,
     deps: SmallVec<[PathId; 4]>,
     names: A,
@@ -69,7 +71,7 @@ impl CompiledExpr {
         pub fn literal(value: UiValue) -> Self = Self::stack(smallvec![Literal(value)]);
         pub(crate) fn constant(&self) -> Option<&UiValue> = {
             let StackOps(code) = self else { return None };
-            let [Literal(value)] = code.ops.as_slice() else { return None };
+            let [Literal(value)] = code.0.ops.as_slice() else { return None };
             Some(value)
         };
         pub(crate) fn direct_path(&self) -> Option<PathId> = match self {
@@ -80,13 +82,13 @@ impl CompiledExpr {
             Self::stack(smallvec![self.clone().into_operand(), Field(fields.into())]);
         fn paths(&self) -> &[PathId] = match self {
             Direct(path) => slice::from_ref(path),
-            Format(code) | StackOps(code) => &code.deps,
-            Localize { args, .. } if !args.deps.is_empty() => &args.deps,
+            Format(code) | StackOps(code) => &code.0.deps,
+            Localize { args, .. } if !args.0.deps.is_empty() => &args.0.deps,
             Localize { .. } => &[PathId::LOCALE_REV],
         };
         fn into_operand(self) -> ExprOp = match self {
             Direct(path) => Path(path),
-            StackOps(mut code) if code.ops.len() == 1 => code.ops.remove(0),
+            StackOps(mut code) if code.0.ops.len() == 1 => code.0.ops.remove(0),
             _ => Nested(Arc::new(self)),
         };
         pub(crate) fn length_or(primary: &Arc<Self>, fallback: Option<Arc<Self>>, seed: &UiValue, clear: bool) -> Arc<Self> =
@@ -94,7 +96,7 @@ impl CompiledExpr {
         fn stack(ops: Ops) -> Self = match ops.as_slice() {
             [Path(path)] => Direct(*path),
             [Literal(value), op @ Field(_)] => Self::literal(op.evaluate(slice::from_ref(value))),
-            _ => StackOps(ExprCode::pack(ops, (), false)),
+            _ => StackOps(ExprCode(Program::pack(ops, (), false))),
         };
         /// Compiles a single bare or brace-wrapped expression, ignoring outer whitespace.
         pub fn compile_expr(source: &str, resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> = Parser::compile(source, resolve, false);
@@ -111,7 +113,7 @@ impl CompiledExpr {
         if let Localize { fallback: text, .. } = self {
             *text = fallback.map(SmolStr::new);
         } else if let Format(code) = self {
-            for op in &mut code.ops {
+            for op in &mut code.0.ops {
                 let Nested(expr) = op else { continue };
                 Arc::make_mut(expr).set_fallback(fallback);
             }
@@ -120,8 +122,8 @@ impl CompiledExpr {
     pub(crate) fn op_count(&self, path_cost: &mut impl FnMut(PathId) -> usize) -> usize {
         let (ops, base) = match self {
             Direct(path) => return path_cost(*path),
-            Format(code) | StackOps(code) => (&code.ops, 0usize),
-            Localize { args, .. } => (&args.ops, 1),
+            Format(code) | StackOps(code) => (&code.0.ops, 0usize),
+            Localize { args, .. } => (&args.0.ops, 1),
         };
         ops.iter().fold(base, |sum, op| {
             sum.saturating_add(match op {
@@ -134,8 +136,8 @@ impl CompiledExpr {
     pub(crate) fn substitute(&self, map: &mut impl FnMut(PathId) -> CompiledExpr) -> CompiledExpr {
         match self {
             Direct(path) => map(*path),
-            Format(code) => Format(ExprCode::pack(code.operands(map), (), false)),
-            StackOps(code) => Self::stack(code.operands(map)),
+            Format(code) => Format(ExprCode(Program::pack(code.0.operands(map), (), false))),
+            StackOps(code) => Self::stack(code.0.operands(map)),
             Localize {
                 key,
                 attr,
@@ -144,14 +146,18 @@ impl CompiledExpr {
             } => Localize {
                 key: key.clone(),
                 attr: attr.clone(),
-                args: Box::new(Program::pack(args.operands(map), args.names.clone(), true)),
+                args: Box::new(LocalizeArgs(Program::pack(
+                    args.0.operands(map),
+                    args.0.names.clone(),
+                    true,
+                ))),
                 fallback: fallback.clone(),
             },
         }
     }
     pub(crate) fn selector(&self) -> Option<(PathId, ValueKey)> {
         let StackOps(code) = self else { return None };
-        match code.ops.as_slice() {
+        match code.0.ops.as_slice() {
             [Nested(expr), fallback, LengthOr(_)] => {
                 let (path, value) = expr.selector()?;
                 (!fallback.reads(path)).then_some((path, value))
@@ -206,14 +212,14 @@ impl EvalScratch {
             match expr {
                 Direct(path) => return Ok(value_at(inputs.values, *path).clone()),
                 StackOps(code) => {
-                    self.run(&code.ops, inputs, None)?;
+                    self.run(&code.0.ops, inputs, None)?;
                     return Ok(self.stack.drain(stack_base..).next().unwrap_or(Null));
                 }
-                Format(code) => self.run(&code.ops, inputs, Some(end))?,
+                Format(code) => self.run(&code.0.ops, inputs, Some(end))?,
                 Localize { key, attr, args, fallback } => {
                     let mut text = fallback.as_deref().unwrap_or(key);
                     if let Some(host) = inputs.localizer {
-                        self.run(&args.ops, inputs, None)?;
+                        self.run(&args.0.ops, inputs, None)?;
                         let values = &self.stack[stack_base..];
                         if values.iter().any(|value| {
                             value.as_str().is_some_and(|text| text.len() > inputs.max_bytes)
@@ -223,7 +229,7 @@ impl EvalScratch {
                         let out = &mut self.localized;
                         out.clear();
                         let request = L10nRequest {
-                            key, attr: attr.as_deref(), args: &args.names, values,
+                            key, attr: attr.as_deref(), args: &args.0.names, values,
                         };
                         if host.format(&request, out) {
                             text = out;
@@ -425,7 +431,7 @@ impl<'a, R: FnMut(&str) -> PathId> Parser<'a, R> {
             return Ok(CompiledExpr::literal(Str(self.rest.into())));
         }
         segments.extend(text_operand(self.rest));
-        Ok(Format(ExprCode::pack(segments, (), false)))
+        Ok(Format(ExprCode(Program::pack(segments, (), false))))
     }
     fn segment(&mut self) -> Syntax<CompiledExpr> {
         let wrapped = self.eat("{").is_some();
@@ -527,7 +533,7 @@ impl<'a, R: FnMut(&str) -> PathId> Parser<'a, R> {
         Ok(Localize {
             key: key.into(),
             attr,
-            args: Box::new(LocalizeArgs::pack(ops, names, true)),
+            args: Box::new(LocalizeArgs(Program::pack(ops, names, true))),
             fallback: None,
         })
     }

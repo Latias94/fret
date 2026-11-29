@@ -16,13 +16,13 @@ pub mod value;
 
 pub use input::{
     ActionId, ActionInterner, ActiveInputDevice, CaptureIntercept, CaptureRule, ChangeSource,
-    CommitPolicy, CueId, CueTrigger, CursorIcon, EditPhase, GestureSlop, HapticKind, HitFilter,
-    InputEvent, InputResponse, KeyBinding, KeyCode, KeyStroke, Keymap, Modifiers, NavDirection,
-    PhysicalKey, PointerButton, PointerId, Ray3, UiAction, UiCue, ValueEdit, WorldUiHit,
-    WorldUiQuad, WriteBinding, ray_plane_to_ui_point,
+    CommitPolicy, CueId, CueTrigger, CursorIcon, DragPreview, EditPhase, EventKind, GestureSlop,
+    HapticKind, HitFilter, InputEvent, InputResponse, KeyBinding, KeyChord, KeyCode, KeyStroke,
+    Keymap, Modifiers, NavDirection, PhysicalKey, PointerButton, PointerId, Ray3, UiAction, UiCue,
+    ValueEdit, WorldUiHit, WorldUiQuad, WriteBinding, ray_plane_to_ui_point,
 };
 pub use removals::RemovalCursor;
-pub use text::{ImePurpose, ImeQuery};
+pub use text::{ImePurpose, ImeQuery, Utf16Range};
 pub use tree::{
     DirtyFlags, NodeId, NodeKind, NodeStyle, PointerEvents, PseudoState, Transform2d, TreeError,
     TreeId, UiTree,

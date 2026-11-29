@@ -6,6 +6,7 @@ use crate::{macros::data_records, value::UiValue};
 
 data_records! {
     /// Reflection field kind used by editor inspectors without coupling to a specific ECS.
+    #[non_exhaustive]
     [Clone, PartialEq] pub enum FieldKind {
         Bool,
         Int { min: Option<i64>, max: Option<i64> },

@@ -54,7 +54,7 @@ mod external {
     fn expands_without_a_prelude_or_unqualified_fret_types() {
         let mut store = data::DataStore::new();
         let paths = ExternalPaths::intern(&mut store);
-        store.set_typed(paths.visible, true);
+        let _ = store.set_typed(paths.visible, true);
         core::assert_eq!(
             store.get_typed(paths.visible),
             core::option::Option::Some(true)
@@ -80,8 +80,8 @@ mod external {
 fn macros_use_canonical_handles_and_schema_types() {
     let mut store = data::DataStore::new();
     let paths = HudPaths::intern(&mut store);
-    store.set_typed(paths.health, 25);
-    store.set_typed(paths.paused, true);
+    let _ = store.set_typed(paths.health, 25);
+    let _ = store.set_typed(paths.paused, true);
     let paths = HudPaths::intern(&mut store);
     assert_eq!(store.get_typed(paths.health), Some(25));
     assert_eq!(store.get_typed(paths.paused), Some(true));

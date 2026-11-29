@@ -10,9 +10,9 @@ use fret_data::{
 use crate::{Grid, GridError, GridLayout, GridOptions, PoolChange, ScrollAnchor};
 
 /// Register this spec with `mount_blueprint_with_tags` for the `data_grid` skin tag.
-pub const DATA_GRID_TAG: CustomTagSpec = CustomTagSpec {
-    tag: "data_grid",
-    props: &[
+pub const DATA_GRID_TAG: CustomTagSpec = CustomTagSpec::new(
+    "data_grid",
+    &[
         prop("tile-width", ValueKind::Length),
         prop("tile-height", ValueKind::Length),
         prop("header-height", ValueKind::Length),
@@ -22,7 +22,7 @@ pub const DATA_GRID_TAG: CustomTagSpec = CustomTagSpec {
         prop("sticky-headers", ValueKind::Bool),
         prop("anchor-end", ValueKind::Bool),
     ],
-};
+);
 
 const fn prop(name: &'static str, kind: ValueKind) -> CustomPropSpec {
     CustomPropSpec {

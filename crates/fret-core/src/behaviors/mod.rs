@@ -7,12 +7,12 @@ mod placement;
 pub mod tooltip;
 
 pub use focus::{
-    FocusCause, FocusRecovery, FocusScope, Interaction, NavNeighbors, NavTarget, RovingFocus,
-    SpatialNav,
+    FocusCause, FocusDirection, FocusRecovery, FocusScope, FocusStep, Interaction, NavNeighbors,
+    NavTarget, RovingFocus, SpatialNav,
 };
 pub use layers::{Layer, LayerKind, LayerStack};
 pub use motion::{
-    Animation, Curve, KeyframeTrack, MotionProperty, SpringSolver, TransitionSpec, TransitionTrack,
+    Animation, Curve, KeyframeError, KeyframeTrack, MotionProperty, SpringSolver, TransitionSpec,
 };
 pub use placement::{
     Placement, PlacementAdjustments, PlacementAlign, PlacementSide, compute_placement,
@@ -33,6 +33,8 @@ records! {
     pub enum KeepLifecycle { #[default] Keep, Release, Destroy, }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
     pub enum SelectionMode { #[default] Single, Multiple, }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum SelectionOp { Replace, Toggle, Extend, }
     #[derive(Default)]
     pub struct SelectionModel { pub mode: SelectionMode, selected: FxHashSet<RowKey>, anchor: Option<RowKey> }
 }
@@ -49,15 +51,15 @@ impl SelectionModel {
         pub fn anchor(&self) -> Option<&RowKey> = self.anchor.as_ref();
         pub fn clear(&mut self) -> () = { self.selected.clear(); self.anchor = None; };
     }
-    pub fn select(&mut self, key: RowKey, ordered: &[RowKey], extend: bool, toggle: bool) {
+    pub fn select(&mut self, key: RowKey, ordered: &[RowKey], op: SelectionOp) {
         let multiple = self.mode == SelectionMode::Multiple;
-        let toggle = multiple && toggle;
+        let toggle = multiple && op == SelectionOp::Toggle;
         if !toggle {
             self.selected.clear();
         }
         let index = |key: &RowKey| ordered.iter().position(|k| k == key);
         if multiple
-            && extend
+            && op == SelectionOp::Extend
             && let (Some(a), Some(b)) = (self.anchor.as_ref().and_then(index), index(&key))
         {
             self.selected

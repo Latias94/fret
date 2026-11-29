@@ -1,7 +1,8 @@
 use super::{
     ActionId, ActiveInputDevice, CaptureIntercept, ChangeSource, CommitPolicy, ContextTag,
-    InputEvent, InputPath, InputResponse, KeyBinding, KeyCode, KeyStroke, NavDirection,
+    InputEvent, InputPath, InputResponse, KeyBinding, KeyChord, KeyCode, KeyStroke, NavDirection,
 };
+use crate::EventKind;
 use crate::{
     NodeId, UiTree,
     behaviors::Interaction,
@@ -14,13 +15,9 @@ records! {
 }
 
 impl Keymap {
-    pub fn bind(&mut self, binding: KeyBinding) -> bool {
-        if !(1..=2).contains(&binding.chord.len()) {
-            return false;
-        }
+    pub fn bind(&mut self, binding: KeyBinding) {
         self.bindings.push(binding);
         self.pending = None;
-        true
     }
     accessors! { pub fn clear(&mut self) -> () = { self.bindings.clear(); self.pending = None; }; }
     fn resolve(
@@ -37,8 +34,8 @@ impl Keymap {
             if repeat && !binding.repeat || typing && !binding.allow_in_text_input {
                 return None;
             }
-            let (followed, complete) = match binding.chord.as_slice() {
-                [first, next]
+            let (followed, complete) = match &binding.chord {
+                KeyChord::Sequence(first, next)
                     if pending
                         .as_ref()
                         .is_some_and(|pending| first.matches(pending))
@@ -46,8 +43,8 @@ impl Keymap {
                 {
                     (true, true)
                 }
-                [first] if first.matches(stroke) => (false, true),
-                [first, _] if first.matches(stroke) && !repeat => (false, false),
+                KeyChord::Single(first) if first.matches(stroke) => (false, true),
+                KeyChord::Sequence(first, _) if first.matches(stroke) && !repeat => (false, false),
                 _ => return None,
             };
             let depth = binding
@@ -69,6 +66,7 @@ impl Keymap {
 
 impl UiTree {
     accessors! {
+        pub fn keymap(&self) -> &Keymap = &self.input.keymap;
         pub fn keymap_mut(&mut self) -> &mut Keymap = &mut self.input.keymap;
         pub fn wants_keyboard(&self, root: NodeId) -> bool = [self.layers().input_scope(root),
             self.focused().filter(|&id| self.is_text_editing(id) || self.interactive_viewport(id))]
@@ -158,7 +156,7 @@ impl UiTree {
                         .top_overlay(root)
                         .filter(|layer| layer.light_dismiss)
                         .is_some_and(|layer| self.dismiss_layer(layer, source, false))
-                    || self.bubble(path, "cancel", source)
+                    || self.bubble(path, &EventKind::Cancel, source)
                     || (target.is_some_and(|id| self.interactive_viewport(id))
                         && self.focus_in(root, None, crate::behaviors::FocusCause::Navigated))
             }
@@ -193,12 +191,12 @@ impl UiTree {
                         (Arrow(_), true, None)
                             if target.is_some_and(|id| self.interactive_viewport(id)) =>
                         {
-                            self.bubble(path, "key-down", source)
+                            self.bubble(path, &EventKind::KeyDown, source)
                         }
                         (Arrow(dir), true, None) => self.navigate_input(root, *dir, false),
                         (Enter | Space, true, None) if !repeat => activate(self),
                         _ => {
-                            let handled = self.bubble(path, "key-down", source)
+                            let handled = self.bubble(path, &EventKind::KeyDown, source)
                                 | editing.is_some_and(|id| self.edit_text_key(root, id, &stroke));
                             accepts_text =
                                 editing.is_some_and(|id| self.is_text_editing(id)) && !handled;
@@ -207,7 +205,7 @@ impl UiTree {
                     }
                 }
             }
-            KeyUp { .. } => self.bubble(path, "key-up", ChangeSource::Keyboard),
+            KeyUp { .. } => self.bubble(path, &EventKind::KeyUp, ChangeSource::Keyboard),
             _ => false,
         };
         InputResponse {

@@ -30,10 +30,10 @@ fn diamond_settles_once_before_structural_reads() {
         ])
         .unwrap();
     let mut tree = UiTree::new();
-    store.set(source, UiValue::I64(1));
+    let _ = store.set(source, UiValue::I64(1));
     assert_eq!(store.flush(&mut tree).derived_evaluated, 4);
-    store.set(source, UiValue::I64(2));
-    store.set(source, UiValue::I64(3));
+    let _ = store.set(source, UiValue::I64(2));
+    let _ = store.set(source, UiValue::I64(3));
     assert_eq!(store.flush(&mut tree).derived_evaluated, 4);
     assert_eq!(store.get(sum), Some(&UiValue::I64(6)));
     assert_eq!(store.revision(sum), Some(2));
@@ -48,7 +48,7 @@ fn rejected_graph_changes_preserve_pending_work_and_equality_cutoff() {
     let [source, positive, sink, spare] =
         ["source", "positive", "sink", "spare"].map(|p| store.path(p));
     let filter = CompiledExpr::compile_expr("source > 0", |path| store.path(path)).unwrap();
-    store.set(source, UiValue::I64(1));
+    let _ = store.set(source, UiValue::I64(1));
     store
         .replace_computed([(positive, Some(filter.clone()))])
         .unwrap();
@@ -58,7 +58,7 @@ fn rejected_graph_changes_preserve_pending_work_and_equality_cutoff() {
     let mut tree = UiTree::new();
     assert_eq!(store.flush(&mut tree).derived_evaluated, 2);
 
-    store.set(source, UiValue::I64(2));
+    let _ = store.set(source, UiValue::I64(2));
     assert_eq!(
         store.replace_computed([(spare, Some(Direct(source))), (source, Some(Direct(sink)))]),
         Err(StoreError::Cycle)
@@ -113,7 +113,7 @@ fn removing_bindings_repairs_pending_work_and_reverse_indices() {
     store.replace_bindings(&tree, kept, binding());
     assert_eq!(store.flush(&mut tree), FlushStats::default());
 
-    store.set(path, UiValue::Str("two".into()));
+    let _ = store.set(path, UiValue::Str("two".into()));
     store.replace_bindings(&tree, kept, binding());
     store.replace_bindings(&tree, first, Vec::new());
     assert!(store.set(path, UiValue::Str("three".into())));
@@ -144,12 +144,12 @@ fn reused_node_slots_drop_the_old_subscription_before_adding_a_new_one() {
     let binding = |path| [("value".into(), Arc::new(CompiledExpr::Direct(path)), None)];
     let old = tree.spawn(NodeKind::Text("old".into()), NodeStyle::default());
     store.replace_bindings(&tree, old, binding(old_path));
-    tree.remove_subtree(old);
+    let _ = tree.remove_subtree(old);
     let next = tree.spawn(NodeKind::Text("next".into()), NodeStyle::default());
     store.replace_bindings(&tree, next, binding(next_path));
 
-    store.set(old_path, UiValue::Str("stale value".into()));
-    store.set(next_path, UiValue::Str("new value".into()));
+    let _ = store.set(old_path, UiValue::Str("stale value".into()));
+    let _ = store.set(next_path, UiValue::Str("new value".into()));
     let stats = store.flush(&mut tree);
     assert_eq!(stats.bindings_evaluated, 1);
     assert_eq!(tree.kind(next), Some(&NodeKind::Text("new value".into())));
@@ -160,7 +160,7 @@ fn pre_applied_bindings_cancel_pending_work_for_their_property() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let path = store.path("label");
-    store.set(path, UiValue::Str("initial".into()));
+    let _ = store.set(path, UiValue::Str("initial".into()));
     let expr = Arc::new(CompiledExpr::Direct(path));
     let binding = |seed| vec![("value".into(), Arc::clone(&expr), seed)];
     let [seeded, waiting] = [(); 2].map(|_| {
@@ -171,7 +171,7 @@ fn pre_applied_bindings_cancel_pending_work_for_their_property() {
     assert_eq!(store.flush(&mut tree), FlushStats::default());
 
     let value = UiValue::Str("updated".into());
-    store.set(path, value.clone());
+    let _ = store.set(path, value.clone());
     assert!(tree.apply_property(seeded, "value", &value));
     store.replace_bindings(&tree, seeded, binding(Some(value)));
     store.replace_bindings(&tree, waiting, binding(None));
@@ -194,19 +194,19 @@ fn pre_applied_selectors_compare_against_the_seeded_selection() {
     let path = store.path("selected");
     let expr = Arc::new(CompiledExpr::compile_expr("selected == 2", |_| path).unwrap());
     let binding = |seed| vec![("focusable".into(), Arc::clone(&expr), seed)];
-    store.set(path, UiValue::I64(1));
+    let _ = store.set(path, UiValue::I64(1));
     store.replace_bindings(&tree, node, binding(None));
     store.flush(&mut tree);
 
-    store.set(path, UiValue::I64(2));
+    let _ = store.set(path, UiValue::I64(2));
     assert!(tree.apply_property(node, "focusable", &UiValue::Bool(true)));
     store.replace_bindings(&tree, node, binding(Some(UiValue::Bool(true))));
     assert_eq!(store.flush(&mut tree), FlushStats::default());
 
-    store.set(path, UiValue::I64(1));
+    let _ = store.set(path, UiValue::I64(1));
     assert!(tree.apply_property(node, "focusable", &UiValue::Bool(false)));
     store.replace_bindings(&tree, node, binding(Some(UiValue::Bool(false))));
-    store.set(path, UiValue::I64(2));
+    let _ = store.set(path, UiValue::I64(2));
     assert_eq!(
         store.flush(&mut tree),
         FlushStats {
@@ -222,7 +222,7 @@ fn pre_applied_selectors_compare_against_the_seeded_selection() {
 fn selector_work_is_bucketed_per_tree_and_removable_with_pending_work() {
     let mut store = DataStore::new();
     let selected = store.key::<i64>("selected");
-    store.set_typed(selected, 1);
+    let _ = store.set_typed(selected, 1);
     let mut mount = || {
         let mut tree = UiTree::new();
         let nodes: Vec<_> = (0..128)
@@ -248,14 +248,14 @@ fn selector_work_is_bucketed_per_tree_and_removable_with_pending_work() {
             .position(|&id| tree.style(id).unwrap().focusable)
     };
 
-    store.set_typed(selected, 2);
+    let _ = store.set_typed(selected, 2);
     assert_eq!(store.flush(&mut hud).bindings_evaluated, 2);
     assert_eq!((selection(&hud), selection(&world)), (Some(2), Some(1)));
-    store.set_typed(selected, 3);
+    let _ = store.set_typed(selected, 3);
     assert_eq!(store.flush(&mut world).bindings_evaluated, 2);
     assert_eq!(store.flush(&mut hud).bindings_evaluated, 2);
     assert_eq!((selection(&hud), selection(&world)), (Some(3), Some(3)));
-    store.set_typed(selected, 4);
+    let _ = store.set_typed(selected, 4);
     store.remove_tree(world.id());
     assert_eq!(store.flush(&mut world), FlushStats::default());
     assert_eq!(store.flush(&mut hud).bindings_evaluated, 2);
@@ -269,7 +269,7 @@ fn value_bindings_resume_with_the_latest_source_after_an_edit() {
     let node = tree.spawn(NodeKind::Text("original".into()), NodeStyle::default());
     let path = store.path("label");
     let original = UiValue::Str("original".into());
-    store.set(path, original.clone());
+    let _ = store.set(path, original.clone());
     store.replace_bindings(
         &tree,
         node,
@@ -281,7 +281,7 @@ fn value_bindings_resume_with_the_latest_source_after_an_edit() {
     );
 
     tree.set_text_editing(node, true);
-    store.set(path, UiValue::Str("latest".into()));
+    let _ = store.set(path, UiValue::Str("latest".into()));
     let stats = store.flush(&mut tree);
     assert_eq!((stats.bindings_evaluated, stats.bindings_patched), (1, 0));
     assert_eq!(tree.kind(node), Some(&NodeKind::Text("original".into())));
@@ -301,7 +301,7 @@ fn action_drain_applies_qualified_local_state_and_preserves_host_events() {
     let local = store.path_with_origin(&qualified, PathOrigin::Local);
     store.set_default(local, UiValue::I64(1));
     let host = store.key::<i32>("tab");
-    store.set_typed(host, 3);
+    let _ = store.set_typed(host, 3);
     let token = store.path("$env.reduced-motion");
     assert_eq!(store.find_path(&qualified), Some(local));
     assert_eq!(store.origin(token), Some(PathOrigin::Token));

@@ -34,7 +34,7 @@ mod native {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let width = store.key::<i32>("width");
-        store.set_typed(width, 80);
+        let _ = store.set_typed(width, 80);
         let source =
             parse_blueprint(r#"template Main { box display=grid width="{width}"; }"#).unwrap();
         let mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
@@ -45,11 +45,11 @@ mod native {
                 vec![GridTrack::length(Length::Px(25.0)), GridTrack::fr(1.0)];
         })
         .unwrap();
-        store.set_typed(width, 100);
+        let _ = store.set_typed(width, 100);
         assert_eq!(store.flush(&mut tree).bindings_patched, 1);
         tree.clear_dirty();
         let allocations = allocation_counter::measure(|| {
-            store.set_typed(width, 120);
+            let _ = store.set_typed(width, 120);
             assert_eq!(store.flush(&mut tree).bindings_patched, 1);
         });
         let style = tree.style(grid).unwrap();
@@ -67,40 +67,37 @@ mod native {
         let tile_size = TILE_SIZE as f32;
         let root = tree.spawn(
             NodeKind::Box,
-            NodeStyle {
-                width: Length::Px(side),
-                height: Length::Px(side),
-                ..Default::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(side);
+                style.height = Length::Px(side);
+            }),
         );
         let mut last_tile = root;
         let mut first_label = root;
         for i in 0..SIDE * SIDE {
             let tile = tree.spawn(
                 NodeKind::Box,
-                NodeStyle {
-                    width: Length::Px(tile_size),
-                    height: Length::Px(tile_size),
-                    position: Position::Absolute,
-                    inset: EdgeInsets {
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(tile_size);
+                    style.height = Length::Px(tile_size);
+                    style.position = Position::Absolute;
+                    style.inset = EdgeInsets {
                         left: Some(Length::Px((i % SIDE) as f32 * tile_size)),
                         top: Length::Px((i / SIDE) as f32 * tile_size),
                         ..Default::default()
-                    },
-                    background: Color::from_linear(0.1, 0.2, 0.3, 1.0),
-                    ..Default::default()
-                },
+                    };
+                    style.background = Color::from_linear(0.1, 0.2, 0.3, 1.0);
+                }),
             );
             tree.append_child(root, tile).unwrap();
             if i % 5 == 0 {
                 let label = tree.spawn(
                     NodeKind::Text("A".into()),
-                    NodeStyle {
-                        width: Length::Px(tile_size),
-                        height: Length::Px(tile_size),
-                        text_color: Color::WHITE,
-                        ..Default::default()
-                    },
+                    NodeStyle::default().with(|style| {
+                        style.width = Length::Px(tile_size);
+                        style.height = Length::Px(tile_size);
+                        style.text_color = Color::WHITE;
+                    }),
                 );
                 tree.append_child(tile, label).unwrap();
                 if i == 0 {
@@ -150,10 +147,9 @@ mod native {
         };
         let (mut tree, root, tile, label) = scene();
         let mut store = DataStore::new();
-        let text_style = TextStyle {
-            font_size: Length::Px(8.0),
-            ..Default::default()
-        };
+        let text_style = TextStyle::default().with(|style| {
+            style.font_size = Length::Px(8.0);
+        });
         let labels = ["A", "AA"].map(Arc::<str>::from);
         let (path, edited) = if edit_text {
             let parent = tree.parent(label).unwrap();
@@ -164,7 +160,8 @@ mod native {
                 style.height = Length::Auto;
             })
             .unwrap();
-            tree.set_text_style(label, text_style.clone()).unwrap();
+            tree.set_text_style(label, Some(text_style.clone()))
+                .unwrap();
             ("tile.label", label)
         } else {
             ("tile.highlight", tile)
@@ -208,6 +205,7 @@ mod native {
             }));
             let alternate = frame.is_multiple_of(2);
             let start = Instant::now();
+            let mut upload = None;
             let allocation = allocation_counter::measure(|| {
                 let text = &labels[usize::from(alternate)];
                 let value = if edit_text {
@@ -216,7 +214,7 @@ mod native {
                     let red = if alternate { 0.8 } else { 0.1 };
                     UiValue::Color(Color::from_linear(red, 0.2, 0.3, 1.0))
                 };
-                store.set(path, value);
+                let _ = store.set(path, value);
                 store.flush(&mut tree);
                 layout_tree(
                     &mut tree,
@@ -240,7 +238,7 @@ mod native {
                 );
                 extract_draw_list(&tree, root, &mut text_cache, 1.0, &mut list);
                 tree.clear_dirty();
-                stats = renderer
+                let staged = renderer
                     .prepare_with_staging(
                         &mut ui_pass,
                         &list,
@@ -262,6 +260,8 @@ mod native {
                         },
                     )
                     .unwrap();
+                stats = staged.stats();
+                upload = Some(staged);
                 belt.finish();
             });
             let elapsed = start.elapsed();
@@ -270,14 +270,20 @@ mod native {
                 allocated += allocation.count_total;
                 max_draw_calls = max_draw_calls.max(stats.draw_calls);
             }
+            let uploaded = upload.expect("recorded UI upload");
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     color_attachments: &[Some(color_attachment(wgpu::LoadOp::Load))],
                     ..Default::default()
                 });
-                renderer.render(&ui_pass, &mut pass, ortho_projection(logical, logical));
+                renderer.render(
+                    uploaded.pass_state(),
+                    &mut pass,
+                    ortho_projection(logical, logical),
+                );
             }
             let submission = queue.submit([encoder.finish()]);
+            uploaded.submitted(&submission);
             belt.recall();
             device
                 .poll(wgpu::PollType::Wait {

@@ -124,7 +124,7 @@ fn record(values: impl IntoIterator<Item = (&'static str, UiValue)>) -> UiValue 
 
 fn set_list(store: &mut DataStore, name: &str, items: impl IntoIterator<Item = UiValue>) {
     let path = store.path(name);
-    store.set(path, UiValue::List(items.into_iter().collect()));
+    let _ = store.set(path, UiValue::List(items.into_iter().collect()));
 }
 
 fn gallery_data() -> DataStore {
@@ -757,16 +757,17 @@ fn slider_and_select_scoped_styles_pass_sandbox_and_binding_generation() {
 
     let id = MountId("mod.controls".into());
     let mut policy = SandboxPolicy::for_mount(id.clone());
-    policy.readable_host_paths.extend(expected.map(Into::into));
-    policy.allowed_assets.extend(
-        [
-            "@fret-ui/app/themes/light.fret",
-            "@fret-ui/app/components/slider.fret",
-            "@fret-ui/app/components/select.fret",
-            "@fret-ui/app/cues/click",
-        ]
-        .map(Into::into),
-    );
+    for path in expected {
+        policy.allow_read(path);
+    }
+    for asset in [
+        "@fret-ui/app/themes/light.fret",
+        "@fret-ui/app/components/slider.fret",
+        "@fret-ui/app/components/select.fret",
+        "@fret-ui/app/cues/click",
+    ] {
+        policy.allow_asset(asset);
+    }
     // The sandbox requires the caller's action namespace when a registry is vendored into a mod.
     for component in ["slider", "select"] {
         let name = format!("components/{component}.fret");
@@ -778,17 +779,15 @@ fn slider_and_select_scoped_styles_pass_sandbox_and_binding_generation() {
         "mod.controls.select.toggle",
         "mod.controls.select.choose",
     ] {
-        policy
-            .allowed_actions
-            .insert(action.into(), Default::default());
+        policy.allow_action(action, Default::default());
     }
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let level = store.key::<i64>("level");
-    store.set_typed(level, 2);
+    let _ = store.set_typed(level, 2);
     set_list(&mut store, "levels", [1, 2, 3].map(UiValue::I64));
     let mode = store.path("mode");
-    store.set(mode, text("B"));
+    let _ = store.set(mode, text("B"));
     set_list(&mut store, "modes", ["A", "B"].map(text));
     BlueprintDraft::new(pack.load("controls.fret"))
         .mount(&mut tree, &mut store, "Main", Some(id), &policy)
@@ -978,17 +977,9 @@ fn app_bindings_focus_dismissal_and_cues_keep_their_contracts() {
     );
 
     let panel = keyed(&tester, "menu-panel");
-    let mut layer = Layer {
-        root: panel,
-        kind: LayerKind::Menu,
-        anchor: None,
-        parent_layer: None,
-        placement: None,
-        click_through_dismiss: false,
-        light_dismiss: false,
-        block_shortcuts: true,
-        hide_on_close: false,
-    };
+    let mut layer = Layer::new(panel, LayerKind::Menu).with(|layer| {
+        layer.block_shortcuts = true;
+    });
     tester.tree.open_layer(tester.root(), layer).unwrap();
     assert_eq!(tester.tree.focused(), Some(duplicate));
     for expected in ["Export", "Duplicate", "Export"] {

@@ -36,12 +36,11 @@ impl VirtualView {
         let mut tree = UiTree::new();
         let root = tree.spawn(
             NodeKind::Box,
-            NodeStyle {
-                width: Length::Px(WIDTH as f32),
-                height: Length::Px(HEIGHT as f32),
-                clip_children: true,
-                ..NodeStyle::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(WIDTH as f32);
+                style.height = Length::Px(HEIGHT as f32);
+                style.clip_children = true;
+            }),
         );
         Self {
             tree,
@@ -95,18 +94,17 @@ impl VirtualView {
             self.tree
                 .set_style(
                     node,
-                    NodeStyle {
-                        position: Position::Absolute,
-                        width: Length::Px(self.column_width as f32),
-                        height: Length::Px((rows.prefix(row + 1) - row_top) as f32),
-                        inset: EdgeInsets {
+                    NodeStyle::default().with(|style| {
+                        style.position = Position::Absolute;
+                        style.width = Length::Px(self.column_width as f32);
+                        style.height = Length::Px((rows.prefix(row + 1) - row_top) as f32);
+                        style.inset = EdgeInsets {
                             start: Length::Px((column_left - left) as f32),
                             top: Length::Px((row_top - top) as f32),
                             ..EdgeInsets::default()
-                        },
-                        background: Color::from_linear(shade, 0.25, 0.35, 1.0),
-                        ..NodeStyle::default()
-                    },
+                        };
+                        style.background = Color::from_linear(shade, 0.25, 0.35, 1.0);
+                    }),
                 )
                 .expect("pooled cell geometry");
         }

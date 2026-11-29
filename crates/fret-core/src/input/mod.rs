@@ -9,12 +9,12 @@ mod keys;
 mod pointer;
 
 pub use capture::{CaptureIntercept, CaptureRule};
-pub use drag::DragSession;
+pub use drag::{DragPreview, DragSession};
 pub use hit::{HitFilter, Ray3, WorldUiHit, WorldUiQuad, ray_plane_to_ui_point};
 pub use keyboard::Keymap;
 pub use keys::PhysicalKey;
 
-use std::{iter::successors, ops::Range, sync::Arc};
+use std::{iter::successors, sync::Arc};
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    NodeId, NodeKind, PathId, PseudoState, UiTree, UiValue,
+    NodeId, NodeKind, PathId, PseudoState, UiTree, UiValue, Utf16Range,
     behaviors::{FocusCause, Interaction},
     tree::{accessors, records},
     value::update,
@@ -71,8 +71,11 @@ records! {
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
     pub struct ContextTag(pub SmolStr);
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq)]
+    #[non_exhaustive]
+    pub enum KeyChord { Single(KeyStroke), Sequence(KeyStroke, KeyStroke), }
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Eq)]
     pub struct KeyBinding {
-        pub chord: SmallVec<[KeyStroke; 2]>, pub context: Option<ContextTag>, pub action: ActionId,
+        pub chord: KeyChord, pub context: Option<ContextTag>, pub action: ActionId,
         pub layer: i32, pub allow_in_text_input: bool, pub repeat: bool,
     }
 
@@ -91,6 +94,7 @@ records! {
 
     #[derive(Clone, PartialEq, Serialize, Deserialize)]
     /// Action emitted by UI interaction for the host engine to consume at a deterministic frame point.
+    #[non_exhaustive]
     pub enum UiAction {
         Trigger { source: NodeId, action: ActionId, source_kind: ChangeSource },
         SetPath { source: NodeId, path: PathId, value: UiValue, phase: EditPhase, source_kind: ChangeSource },
@@ -191,6 +195,10 @@ impl WriteBinding {
     }
 }
 
+impl DragKindId {
+    pub const DOCK: Self = Self(u32::MAX);
+}
+
 macro_rules! devices {
     ($($(#[$attr:meta])* $variant:ident: $name:literal,)*) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -219,10 +227,11 @@ devices! {
 }
 
 macro_rules! input_events {
-    (pointer { $($event:ident => $phase:ident($arg:ident: $ty:ty) = $bubble:literal,)* }
+    (pointer { $($event:ident => $phase:ident($arg:ident: $ty:ty),)* }
      other { $($other:tt)* }) => {
         /// Surface-local input. Hosts map platform events before dispatch.
         #[derive(Debug, Clone, PartialEq)]
+        #[non_exhaustive]
         pub enum InputEvent {
             $($event { id: PointerId, x: f32, y: f32, $arg: $ty },)*
             $($other)*
@@ -231,7 +240,7 @@ macro_rules! input_events {
         #[derive(Debug, Clone, Copy)]
         pub enum PointerPhase { $($phase($ty),)* }
         impl PointerPhase {
-            fn event(self) -> &'static str { match self { $(Self::$phase(_) => $bubble,)* } }
+            fn event(self) -> EventKind { match self { $(Self::$phase(_) => EventKind::$event,)* } }
             pub fn at(self, id: PointerId, [x, y]: [f32; 2]) -> InputEvent {
                 match self { $(Self::$phase($arg) => InputEvent::$event { id, x, y, $arg },)* }
             }
@@ -247,12 +256,37 @@ macro_rules! input_events {
     };
 }
 
+macro_rules! event_kinds {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        /// An action route attached to a node.
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[non_exhaustive]
+        pub enum EventKind { $($variant,)+ Custom(SmolStr) }
+
+        impl EventKind {
+            pub fn named(name: &str) -> Self {
+                match name { $($name => Self::$variant,)+ _ => Self::Custom(name.into()) }
+            }
+
+            pub fn as_str(&self) -> &str {
+                match self { $(Self::$variant => $name,)+ Self::Custom(name) => name.as_str() }
+            }
+        }
+    };
+}
+
+event_kinds! {
+    Click => "click", PointerDown => "pointer-down", PointerUp => "pointer-up", PointerMove => "pointer-move",
+    PointerEnter => "pointer-enter", PointerLeave => "pointer-leave", Wheel => "wheel", ContextMenu => "context-menu",
+    KeyDown => "key-down", KeyUp => "key-up", Cancel => "cancel", Dismiss => "dismiss", Expand => "expand", Collapse => "collapse",
+}
+
 input_events! {
     pointer {
-        PointerMove => Move(delta: [f32; 2]) = "pointer-move",
-        PointerDown => Down(button: PointerButton) = "pointer-down",
-        PointerUp => Up(button: PointerButton) = "pointer-up",
-        Wheel => Wheel(delta: [f32; 2]) = "wheel",
+        PointerMove => Move(delta: [f32; 2]),
+        PointerDown => Down(button: PointerButton),
+        PointerUp => Up(button: PointerButton),
+        Wheel => Wheel(delta: [f32; 2]),
     }
     other {
         PointerLeave { id: PointerId },
@@ -261,7 +295,7 @@ input_events! {
         KeyDown { stroke: KeyStroke, repeat: bool },
         KeyUp { stroke: KeyStroke },
         /// The optional selection is relative to `text`, in UTF-16 code units.
-        ImePreedit { text: SmolStr, selection_utf16: Option<Range<usize>> },
+        ImePreedit { text: SmolStr, selection_utf16: Option<Utf16Range> },
         TextCommit(SmolStr),
         Navigate { direction: NavDirection, device: ActiveInputDevice },
         Confirm { device: ActiveInputDevice },
@@ -284,7 +318,7 @@ records! {
     #[derive(Default)]
     struct NodeInput {
         context: Option<ContextTag>, cues: SmallVec<[(CueTrigger, CueSpec); 2]>, cursor: Option<CursorIcon>,
-        actions: SmallVec<[(SmolStr, ActionId); 2]>, bindings: SmallVec<[(SmolStr, WriteBinding); 1]>,
+        actions: SmallVec<[(EventKind, ActionId); 2]>, bindings: SmallVec<[(SmolStr, WriteBinding); 1]>,
         capture: SmallVec<[CaptureRule; 1]>,
         owns_activation: bool, action_string_limit: Option<usize>,
     }
@@ -305,7 +339,7 @@ records! {
         gesture_slop: GestureSlop,
         buttons: SmallVec<[((PointerId, PointerButton), ButtonState); 4]>, ancestor_path: InputPath,
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
-        drag_sources: FxHashMap<NodeId, DragPayload>, drag_lifetimes: FxHashMap<NodeId, Arc<()>>,
+        drag_sources: FxHashMap<NodeId, drag::DragSource>, drag_lifetimes: FxHashMap<NodeId, Arc<()>>,
         drop_targets: FxHashMap<NodeId, DropTarget>,
         drag: Option<DragSession>,
         drag_preview: Option<NodeId>, drag_over: Option<DropHit>,
@@ -349,6 +383,7 @@ impl UiTree {
             }
         };
         /// Queues the node's configured cue for an interaction handled by a controller.
+        #[must_use]
         pub fn emit_cue(&mut self, source: NodeId, trigger: CueTrigger, source_kind: ChangeSource, screen_pos: [f32; 2]) -> bool = {
             let cue = self.input.nodes.get(source).and_then(|node| node.cues.iter().find(|(kind, _)| *kind == trigger));
             let Some((_, cue)) = cue else { return false };
@@ -366,7 +401,11 @@ impl UiTree {
             self.input.actions.push(action);
         };
         pub fn drain_actions(&mut self) -> std::vec::Drain<'_, UiAction> = self.input.actions.drain(..);
+        #[must_use]
+        pub fn take_actions(&mut self) -> Vec<UiAction> = std::mem::take(&mut self.input.actions);
+        pub fn retain_actions(&mut self, keep: impl FnMut(&UiAction) -> bool) -> () = self.input.actions.retain(keep);
         pub fn pending_actions(&self) -> &[UiAction] = &self.input.actions;
+        pub fn has_input_output(&self) -> bool = !self.input.actions.is_empty() || !self.input.cues.is_empty();
         /// The enabled node activated by the most recent input dispatch.
         pub fn input_activation(&self) -> Option<NodeId> = self.input.activation;
         /// The navigation direction remaining after keymap and IME interception.
@@ -378,10 +417,11 @@ impl UiTree {
         pub fn set_action_string_limit(&mut self, id: NodeId, limit: Option<usize>) -> () = {
             if let Some(node) = self.input_node(id, limit.is_some()) { node.action_string_limit = limit; }
         };
-        pub fn set_click_action(&mut self, id: NodeId, action: ActionId) -> () = {
-            if let Some(node) = self.input_node(id, true) {
-                node.actions.retain(|(name, _)| name != "click");
-                node.actions.push(("click".into(), action));
+        pub fn set_click_action(&mut self, id: NodeId, action: Option<ActionId>) -> () = {
+            if self.event_action(id, &EventKind::Click) != action
+                && let Some(node) = self.input_node(id, action.is_some()) {
+                node.actions.retain(|(name, _)| *name != EventKind::Click);
+                node.actions.extend(action.map(|action| (EventKind::Click, action)));
                 self.mark_semantics(id);
             }
         };
@@ -393,10 +433,10 @@ impl UiTree {
             }
         };
     }
-    pub fn set_event_actions(&mut self, id: NodeId, actions: &[(SmolStr, ActionId)]) {
-        let clicked = self.event_action(id, "click");
+    pub fn set_event_actions(&mut self, id: NodeId, actions: &[(EventKind, ActionId)]) {
+        let clicked = self.event_action(id, &EventKind::Click);
         self.set_node_list(id, actions, |node| &mut node.actions);
-        if self.event_action(id, "click") != clicked {
+        if self.event_action(id, &EventKind::Click) != clicked {
             self.mark_semantics(id);
         }
     }
@@ -415,11 +455,12 @@ impl UiTree {
         }
     }
     accessors! {
-        pub(crate) fn event_action(&self, id: NodeId, event: &str) -> Option<ActionId> =
+        pub(crate) fn event_action(&self, id: NodeId, event: &EventKind) -> Option<ActionId> =
             Some(self.input.nodes.get(id)?.actions.iter().find(|(name, _)| name == event)?.1);
         pub(crate) fn write_binding(&self, id: NodeId, property: &str) -> Option<WriteBinding> =
             Some(self.input.nodes.get(id)?.bindings.iter().find(|(name, _)| name == property)?.1);
-        pub fn trigger(&mut self, source: NodeId, event: &str, source_kind: ChangeSource) -> bool =
+        #[must_use]
+        pub fn trigger(&mut self, source: NodeId, event: &EventKind, source_kind: ChangeSource) -> bool =
             self.event_action(source, event).is_some_and(|action| {
                 self.trigger_id(source, action, source_kind);
                 true
@@ -428,6 +469,7 @@ impl UiTree {
             self.emit_action(UiAction::Trigger { source, action, source_kind });
     }
     /// Emits a two-way update when the authoring policy accepts the edit.
+    #[must_use]
     pub fn edit_bound_value(&mut self, source: NodeId, property: &str, edit: ValueEdit) -> bool {
         let Some(binding) = self.write_binding(source, property) else {
             return false;
@@ -477,7 +519,7 @@ impl UiTree {
             successors(Some(target), move |&id| if id == root { None } else { self.route_parent(id) });
         fn route(&self, root: NodeId, target: NodeId, path: &mut InputPath) -> () =
             path.extend(self.routed_ancestors(root, target));
-        fn bubble(&mut self, path: &[NodeId], event: &str, source: ChangeSource) -> bool =
+        fn bubble(&mut self, path: &[NodeId], event: &EventKind, source: ChangeSource) -> bool =
             path.iter().any(|&id| self.trigger(id, event, source));
         fn disabled_in(&self, path: &[NodeId]) -> Option<NodeId> =
             path.iter().copied().find(|&id| self.pseudo_state(id).contains(PseudoState::DISABLED));
@@ -489,7 +531,7 @@ impl UiTree {
             }
         };
         fn activation_owner(&self, path: &[NodeId]) -> Option<NodeId> = path.iter().copied()
-            .find(|&id| self.owns_activation(id) || self.event_action(id, "click").is_some());
+            .find(|&id| self.owns_activation(id) || self.event_action(id, &EventKind::Click).is_some());
     }
     fn activate(
         &mut self,
@@ -507,15 +549,18 @@ impl UiTree {
         let cue = path
             .iter()
             .any(|&id| self.emit_cue(id, CueTrigger::Click, source, point));
-        owner.is_some_and(|id| self.trigger(id, "click", source) || self.owns_activation(id))
-            || cue
+        owner.is_some_and(|id| {
+            self.trigger(id, &EventKind::Click, source) || self.owns_activation(id)
+        }) || cue
             || editing
     }
     accessors! {
+        #[must_use]
         pub fn dispatch_input(&mut self, root: NodeId, event: InputEvent) -> InputResponse =
             self.dispatch_input_with_drop(root, event, &|_, _, _, _, _| true);
     }
     /// Rechecks the host's drop policy before highlighting a target and before emitting a drop.
+    #[must_use]
     pub fn dispatch_input_with_drop(
         &mut self,
         root: NodeId,
@@ -533,6 +578,7 @@ impl UiTree {
     }
 
     /// Refines pointer hit-testing with a caller predicate for this dispatch.
+    #[must_use]
     pub fn dispatch_input_with_hit_filter(
         &mut self,
         root: NodeId,
@@ -597,7 +643,7 @@ impl UiTree {
         if cancel_tooltip {
             self.cancel_tooltip(root);
         } else if pointer.is_some() || self.has_tooltip_work() {
-            self.tick_tooltips(root, 0.0);
+            let _ = self.tick_tooltips(root, 0.0);
         }
         self.refresh_mouse_cursor(root);
         if pointer.is_some_and(|pointer| pointer.id == PointerId::Mouse) {

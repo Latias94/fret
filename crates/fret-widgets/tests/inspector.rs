@@ -96,7 +96,7 @@ impl Fixture {
         let (mut tree, mut store, mut widgets) =
             (UiTree::new(), DataStore::new(), Widgets::default());
         let path = store.path("position");
-        store.set(path, Value::Vec3([0.0; 3]));
+        let _ = store.set(path, Value::Vec3([0.0; 3]));
         let object = Object::new();
         let inspector =
             BuiltInspector::from_reflect(&mut tree, &mut store, &mut widgets, &object).unwrap();
@@ -314,7 +314,11 @@ fn builds_typed_editors_and_collapses_categories_in_place() {
     assert_eq!(names, ["count", "gain", "tint"]);
     let gain = fixture.editor("gain", 0);
     for display in [Display::None, Display::Flex] {
-        assert!(fixture.tree.trigger(header, "click", ChangeSource::Mouse));
+        assert!(
+            fixture
+                .tree
+                .trigger(header, &fret_core::EventKind::Click, ChangeSource::Mouse)
+        );
         assert!(fixture.drain().is_empty());
         assert_eq!(fixture.tree.style(content).unwrap().display, display);
         assert_eq!(fixture.editor("gain", 0), gain);
@@ -529,7 +533,11 @@ fn collapsing_a_category_closes_its_dropdown_layer() {
     let mut fixture = Fixture::new();
     let layer = fixture.open_menu(fixture.editor("mode", 0));
     let (header, content) = fixture.inspector.category_nodes("Transform").unwrap();
-    assert!(fixture.tree.trigger(header, "click", ChangeSource::Mouse));
+    assert!(
+        fixture
+            .tree
+            .trigger(header, &fret_core::EventKind::Click, ChangeSource::Mouse)
+    );
     assert!(fixture.drain().is_empty());
     assert_eq!(fixture.tree.style(content).unwrap().display, Display::None);
     assert!(!fixture.tree.layers().contains(layer));
@@ -540,7 +548,11 @@ fn collapsing_a_category_cancels_its_number_transaction() {
     let mut fixture = Fixture::new();
     let (node, path, original, _) = fixture.scrub_position();
     let (header, content) = fixture.inspector.category_nodes("Transform").unwrap();
-    assert!(fixture.tree.trigger(header, "click", ChangeSource::Mouse));
+    assert!(
+        fixture
+            .tree
+            .trigger(header, &fret_core::EventKind::Click, ChangeSource::Mouse)
+    );
     let mut response = InputResponse::default();
     let mut edits = Vec::new();
     fixture.inspector.drain_actions(

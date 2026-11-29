@@ -1,3 +1,4 @@
+use crate::EventKind;
 use std::iter::successors;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -15,6 +16,7 @@ records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum LayerKind { Persistent, Popover, Menu, Modal, Tooltip, }
     #[derive(Clone, Copy, PartialEq)]
+    #[non_exhaustive]
     pub struct Layer {
         pub root: NodeId, pub kind: LayerKind, pub anchor: Option<NodeId>,
         pub parent_layer: Option<NodeId>, pub placement: Option<Placement>,
@@ -29,6 +31,27 @@ records! {
         open: Vec<OpenLayer>,
         // Closed layers retain their routing boundary until removal.
         pub(super) roots: FxHashMap<NodeId, Option<NodeId>>,
+    }
+}
+
+impl Layer {
+    pub fn new(root: NodeId, kind: LayerKind) -> Self {
+        Self {
+            root,
+            kind,
+            anchor: None,
+            parent_layer: None,
+            placement: None,
+            light_dismiss: false,
+            click_through_dismiss: false,
+            block_shortcuts: false,
+            hide_on_close: false,
+        }
+    }
+
+    pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
+        edit(&mut self);
+        self
     }
 }
 
@@ -73,7 +96,13 @@ impl UiTree {
         self.kind(id).ok_or(TreeError::MissingNode)?;
         self.kind(surface).ok_or(TreeError::MissingNode)?;
         if self.layers.contains(id) {
-            return Ok(());
+            return if self.layers.surface(id) == Some(surface)
+                && self.layers.layer(id) == Some(layer)
+            {
+                Ok(())
+            } else {
+                Err(TreeError::InvalidLayer)
+            };
         }
         if id == surface
             || layer.placement.is_some()
@@ -105,7 +134,7 @@ impl UiTree {
                 .paint_order_in(surface)
                 .find(|sibling| sibling.parent_layer == Some(parent));
             if let Some(sibling) = sibling {
-                self.close_layer(sibling.root);
+                let _ = self.close_layer(sibling.root);
             }
             group
         } else {
@@ -133,6 +162,7 @@ impl UiTree {
         self.reconcile_pointer_hover(surface);
         Ok(())
     }
+    #[must_use]
     pub fn close_layer(&mut self, root: NodeId) -> bool {
         if !self.layers.contains(root) {
             return false;
@@ -258,7 +288,7 @@ impl UiTree {
             .map(|entry| entry.root)
             .collect();
         for target in targets {
-            self.trigger(target, "dismiss", source);
+            let _ = self.trigger(target, &EventKind::Dismiss, source);
         }
         self.close_layer(root)
     }
@@ -337,7 +367,7 @@ impl UiTree {
         }
         let focused = self.focused().filter(|id| reset.contains(id));
         for &id in &reset {
-            self.cancel_text_editing(id);
+            let _ = self.cancel_text_editing(id);
             self.reset_scroll(id);
         }
         let recovery = self.close_layers_where(|_, id| reset.contains(&id));

@@ -11,7 +11,10 @@ use std::{
 };
 
 use bytemuck::{Pod, Zeroable};
-use fret_render::{ColorTransfer, DrawCmd, DrawList, MaterialId, Rect, TextureId, UiSurface};
+use fret_render::{
+    BatchBreakCounts, ColorTransfer, DrawCmd, DrawList, DrawListCacheKey, MaterialId, Rect,
+    TextureId, UiSurface,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
@@ -63,12 +66,13 @@ impl Default for GammaParams {
 
 /// Attachment formats, depth comparison, and sample count of the caller's render pass.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct PassTargetKey {
     pub color_format: wgpu::TextureFormat,
     pub depth_format: Option<wgpu::TextureFormat>,
     /// Defaults to `LessEqual` with a depth attachment and is ignored without one.
     pub depth_compare: Option<wgpu::CompareFunction>,
-    pub sample_count: u32,
+    sample_count: u32,
 }
 
 impl PassTargetKey {
@@ -81,9 +85,18 @@ impl PassTargetKey {
             color_format,
             depth_format,
             depth_compare: None,
-            sample_count,
+            sample_count: if sample_count == 0 { 1 } else { sample_count },
         }
         .with_depth_compare(wgpu::CompareFunction::LessEqual)
+    }
+
+    pub const fn sample_count(self) -> u32 {
+        self.sample_count
+    }
+
+    pub const fn with_color_format(mut self, format: wgpu::TextureFormat) -> Self {
+        self.color_format = format;
+        self
     }
 
     pub const fn with_depth_compare(mut self, compare: wgpu::CompareFunction) -> Self {
@@ -95,7 +108,7 @@ impl PassTargetKey {
         self
     }
 
-    /// Returns the comparison used by pipelines, including defaults for struct literals.
+    /// Returns the comparison used by pipelines.
     pub const fn effective_depth_compare(self) -> Option<wgpu::CompareFunction> {
         match (self.depth_format, self.depth_compare) {
             (None, _) => None,
@@ -150,7 +163,10 @@ pub struct MaterialDesc<'a> {
 
 /// Errors emitted by [`WgpuUiRenderer`].
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RenderError {
+    #[error("unsupported draw command")]
+    UnsupportedDrawCommand,
     #[error("draw list contains unbalanced PushClip/PopClip or PushTransform/PopTransform")]
     UnbalancedDrawList,
     #[error("texture {0:?} is not registered")]
@@ -181,6 +197,7 @@ pub enum RenderError {
 
 /// Statistics for a successfully prepared frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FrameStats {
     pub quad_instances: u32,
     pub sprite_instances: u32,
@@ -189,10 +206,17 @@ pub struct FrameStats {
     pub custom_materials: u32,
     pub clip_changes: u32,
     pub draw_calls: u32,
-    /// One reason per draw boundary, indexed by [`crate::BatchBreakReason`].
-    pub batch_breaks: [u32; 6],
+    /// Counts grouped by the reason for each draw boundary.
+    pub batch_breaks: BatchBreakCounts,
     pub instance_upload_bytes: u64,
     pub atlas_upload_bytes: u64,
+}
+
+impl FrameStats {
+    pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
+        edit(&mut self);
+        self
+    }
 }
 
 /// Reusable staging resources owned by the caller.
@@ -202,6 +226,34 @@ pub struct InstanceUpload<'a> {
     pub queue: &'a wgpu::Queue,
     pub encoder: &'a mut wgpu::CommandEncoder,
     pub belt: &'a mut wgpu::util::StagingBelt,
+}
+
+/// A staged frame awaiting submission of the encoder that recorded its upload.
+/// Dropping it leaves the frame ineligible for upload reuse.
+#[derive(Debug)]
+#[must_use = "submit the upload encoder and acknowledge its submission"]
+pub struct StagingUploadToken<'a> {
+    state: &'a mut UiPassState,
+}
+
+impl StagingUploadToken<'_> {
+    pub fn stats(&self) -> FrameStats {
+        self.state.last_stats()
+    }
+
+    /// Borrows the prepared pass for recording after the upload in the same encoder.
+    pub fn pass_state(&self) -> &UiPassState {
+        self.state
+    }
+
+    /// Acknowledges the caller's submission of the encoder containing the upload.
+    pub fn submitted(self, _submission: &wgpu::SubmissionIndex) {
+        if let Some(frame) = &mut self.state.prepared
+            && frame.reuse == PrepareReuse::PendingSubmission
+        {
+            frame.reuse = PrepareReuse::Ready;
+        }
+    }
 }
 
 /// Computes a top-left orthographic matrix for `ScreenOverlay` and `Offscreen` surfaces.
@@ -252,7 +304,7 @@ struct Geometry {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PrepareSignature {
-    draw_list: (u64, u64, (u64, u64)),
+    draw_list: DrawListCacheKey,
     logical_size: (f32, f32),
     scale: f32,
     world_space: bool,
@@ -334,16 +386,6 @@ impl UiPassState {
     /// Defaults to linear. With `Srgb`, the shader encodes before blending in sRGB space.
     pub fn set_target_encoding(&mut self, encoding: ColorTransfer) {
         self.target_encoding = encoding;
-    }
-
-    /// Makes the latest staged instance upload reusable after its encoder is submitted.
-    /// Pass the submission of that encoder before preparing this state again.
-    pub fn staging_submitted(&mut self, _submission: &wgpu::SubmissionIndex) {
-        if let Some(frame) = &mut self.prepared
-            && frame.reuse == PrepareReuse::PendingSubmission
-        {
-            frame.reuse = PrepareReuse::Ready;
-        }
     }
 }
 
@@ -468,6 +510,7 @@ impl WgpuUiRenderer {
     /// Replaces a registered view. A view or filter update reaches prepared states that share
     /// the current registration. Changing transfer or alpha starts a new binding for future
     /// prepares because those modes are part of the instance data.
+    #[must_use]
     pub fn update_external_texture(&mut self, id: TextureId, desc: ExternalTextureDesc) -> bool {
         if !self.textures.contains_key(&id) {
             return false;
@@ -477,6 +520,7 @@ impl WgpuUiRenderer {
     }
 
     /// Removes the registry entry. Previously prepared states may still draw it.
+    #[must_use]
     pub fn unregister_external_texture(&mut self, id: TextureId) -> bool {
         self.textures.remove(&id).is_some()
     }
@@ -489,6 +533,11 @@ impl WgpuUiRenderer {
     /// Both layouts use binding zero. [`QUAD_SHADER_PRELUDE`] provides the WGSL ABI.
     pub fn material_layouts(&self) -> [&wgpu::BindGroupLayout; 2] {
         [&self.uniform_layout, &self.instance_layout]
+    }
+
+    /// Looks up the stable ID assigned to a material name by this renderer.
+    pub fn material_id(&self, name: &str) -> Option<MaterialId> {
+        self.material_names.get(name).copied()
     }
 
     /// Registers a custom pipeline for a name such as `@pkg/name` and one pass target.
@@ -530,6 +579,7 @@ impl WgpuUiRenderer {
     }
 
     /// Sets the group 2 binding for a material target whose descriptor supplied an extra layout.
+    #[must_use]
     pub fn set_material_bind_group(
         &mut self,
         id: MaterialId,
@@ -550,6 +600,7 @@ impl WgpuUiRenderer {
         true
     }
 
+    #[must_use]
     pub fn unregister_material(&mut self, id: MaterialId) -> bool {
         let count = self.materials.len();
         self.materials
@@ -630,17 +681,16 @@ impl WgpuUiRenderer {
     }
 
     /// Records the instance upload into the caller's encoder before the UI pass.
-    /// To reuse a staged upload on later prepares, call [`UiPassState::staging_submitted`]
-    /// after submitting that encoder.
-    pub fn prepare_with_staging<'a>(
+    /// Acknowledge submission with [`StagingUploadToken::submitted`] to enable reuse.
+    pub fn prepare_with_staging<'state, 'fonts>(
         &mut self,
-        state: &mut UiPassState,
+        state: &'state mut UiPassState,
         draw_list: &DrawList,
         target: PassTargetKey,
         surface: UiSurface,
-        fonts: impl Fn(u32) -> Option<FontSource<'a>>,
+        fonts: impl Fn(u32) -> Option<FontSource<'fonts>>,
         upload: InstanceUpload<'_>,
-    ) -> Result<FrameStats, RenderError> {
+    ) -> Result<StagingUploadToken<'state>, RenderError> {
         self.prepare_frame(
             state,
             upload.queue,
@@ -652,7 +702,8 @@ impl WgpuUiRenderer {
                 write_instances(view.slice(..), instances, permutation);
                 Ok(PrepareReuse::PendingSubmission)
             },
-        )
+        )?;
+        Ok(StagingUploadToken { state })
     }
 
     fn prepare_frame<'a>(
@@ -1092,6 +1143,7 @@ impl WgpuUiRenderer {
                         .ok_or(RenderError::UnbalancedDrawList)?;
                     raster = glyph_raster(scale, geometry.transforms[transform]);
                 }
+                _ => return Err(RenderError::UnsupportedDrawCommand),
             }
         }
         if !geometry.clips.is_empty() || !geometry.transform_stack.is_empty() {

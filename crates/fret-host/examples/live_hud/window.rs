@@ -182,8 +182,9 @@ impl ApplicationHandler<()> for App {
                     Ime::Preedit(text, range) => {
                         let utf16 =
                             |byte| text.get(..byte).map(|prefix| prefix.encode_utf16().count());
-                        let selection_utf16 =
-                            range.and_then(|(start, end)| Some(utf16(start)?..utf16(end)?));
+                        let selection_utf16 = range.and_then(|(start, end)| {
+                            Some(fret_core::Utf16Range::new(utf16(start)?, utf16(end)?))
+                        });
                         InputEvent::ImePreedit {
                             text: text.into(),
                             selection_utf16,
@@ -364,7 +365,7 @@ impl Windowed {
         self.window.set_ime_allowed(editing.is_some());
         if let Some(bounds) = editing.and_then(|id| {
             let caret = tree.text_edit(id)?.caret_utf16();
-            tree.bounds_for_range(id, caret..caret)
+            tree.bounds_for_range_utf16(id, fret_core::Utf16Range::new(caret, caret))
         }) {
             self.window.set_ime_cursor_area(
                 LogicalPosition::new(bounds.x, bounds.y),

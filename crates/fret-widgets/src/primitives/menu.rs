@@ -1,8 +1,8 @@
-use fret_core::behaviors::{Layer, LayerKind, Placement, RovingFocus};
+use fret_core::behaviors::{FocusDirection, FocusStep, Layer, LayerKind, Placement, RovingFocus};
 use fret_core::input::CursorIcon;
 use fret_core::layout::{Display, Length, Overflow};
 use fret_core::semantics::SemanticsRole;
-use fret_core::{NodeId, NodeKind, NodeStyle, PathId, PseudoState, TreeError, UiTree};
+use fret_core::{NodeId, NodeKind, PathId, PseudoState, TreeError, UiTree};
 use smol_str::SmolStr;
 
 use super::{
@@ -35,16 +35,15 @@ impl Widgets {
             .selected
             .filter(|&index| index < config.options.len());
         let label = text_child(tree, id, SmolStr::default())?;
-        tree.set_cursor(id, CursorIcon::Pointer);
+        tree.set_cursor(id, Some(CursorIcon::Pointer));
         let layer = spawn(
             tree,
             Some(id),
             NodeKind::Box,
-            NodeStyle {
-                display: Display::None,
-                overflow: Overflow::Scroll,
-                ..column()
-            },
+            column().with(|style| {
+                style.display = Display::None;
+                style.overflow = Overflow::Scroll;
+            }),
         )?;
         let mut options = Vec::with_capacity(config.options.len());
         for (index, text) in config.options.iter().enumerate() {
@@ -121,23 +120,26 @@ impl Menu {
         if tree
             .open_layer(
                 root,
-                Layer {
-                    root: self.layer,
-                    kind: LayerKind::Menu,
-                    anchor: Some(id),
-                    parent_layer: None,
-                    placement: Some(Placement::default()),
-                    click_through_dismiss: false,
-                    light_dismiss: true,
-                    block_shortcuts: true,
-                    hide_on_close: true,
-                },
+                Layer::new(self.layer, LayerKind::Menu).with(|layer| {
+                    layer.anchor = Some(id);
+                    layer.placement = Some(Placement::default());
+                    layer.light_dismiss = true;
+                    layer.block_shortcuts = true;
+                    layer.hide_on_close = true;
+                }),
             )
             .is_err()
         {
             return false;
         }
-        let first = RovingFocus::step(&self.options, None, false, true);
+        let first = RovingFocus::step(
+            &self.options,
+            None,
+            FocusStep {
+                direction: FocusDirection::Forward,
+                wrap: true,
+            },
+        );
         tree.set_focus(
             self.config
                 .selected

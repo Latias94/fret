@@ -19,11 +19,13 @@ impl Color {
     pub const WHITE: Self = Self::from_linear(1.0, 1.0, 1.0, 1.0);
 
     #[inline]
+    #[must_use]
     pub const fn from_linear(r: f32, g: f32, b: f32, a: f32) -> Self {
         Self { r, g, b, a }
     }
 
     /// Decodes the sRGB color channels. Alpha is already linear.
+    #[must_use]
     pub fn from_srgb(r: f32, g: f32, b: f32, a: f32) -> Self {
         fn decode(channel: f32) -> f32 {
             if channel <= 0.04045 {
@@ -35,16 +37,19 @@ impl Color {
         Self::from_linear(decode(r), decode(g), decode(b), a)
     }
 
+    #[must_use]
     pub fn from_srgb8(r: u8, g: u8, b: u8, a: u8) -> Self {
         let [r, g, b, a] = [r, g, b, a].map(|value| f32::from(value) / 255.0);
         Self::from_srgb(r, g, b, a)
     }
 
+    #[must_use]
     pub const fn modulate_alpha(self, opacity: f32) -> Self {
         Self::from_linear(self.r, self.g, self.b, self.a * opacity)
     }
 
     #[inline]
+    #[must_use]
     pub const fn to_array(self) -> [f32; 4] {
         [self.r, self.g, self.b, self.a]
     }
@@ -52,7 +57,7 @@ impl Color {
 
 /// Axis-aligned rectangle in surface-local logical pixels.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable, Serialize, Deserialize)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -62,6 +67,7 @@ pub struct Rect {
 
 impl Rect {
     #[inline]
+    #[must_use]
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
         Self {
             x,
@@ -72,11 +78,13 @@ impl Rect {
     }
 
     #[inline]
+    #[must_use]
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
     }
 
     /// The shared area of two rectangles, excluding edge-only contact.
+    #[must_use]
     pub fn intersection(self, other: Self) -> Option<Self> {
         if !(self.x.is_finite()
             && self.y.is_finite()
@@ -97,11 +105,13 @@ impl Rect {
     }
 
     #[inline]
+    #[must_use]
     pub fn translated(self, [x, y]: [f32; 2]) -> Self {
         Self::new(self.x + x, self.y + y, self.width, self.height)
     }
 
     /// Extends each edge by its outset and the shared padding.
+    #[must_use]
     pub fn outset(self, insets: NineSliceInsets, pad: f32) -> Self {
         let [left, right, top, bottom] =
             [insets.left, insets.right, insets.top, insets.bottom].map(|edge| edge.max(0.0) + pad);
@@ -114,9 +124,80 @@ impl Rect {
     }
 }
 
+/// Column-major affine transform in surface-local logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Affine2d([[f32; 2]; 3]);
+
+impl Affine2d {
+    pub const IDENTITY: Self = Self([[1.0, 0.0], [0.0, 1.0], [0.0; 2]]);
+
+    #[must_use]
+    pub const fn from_cols(x: [f32; 2], y: [f32; 2], translation: [f32; 2]) -> Self {
+        Self([x, y, translation])
+    }
+
+    #[must_use]
+    pub const fn to_cols_array(self) -> [f32; 6] {
+        let [[a, b], [c, d], [e, f]] = self.0;
+        [a, b, c, d, e, f]
+    }
+
+    #[must_use]
+    pub const fn translation(offset: [f32; 2]) -> Self {
+        Self([[1.0, 0.0], [0.0, 1.0], offset])
+    }
+
+    #[must_use]
+    pub fn point(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let [[a, b], [c, d], [e, f]] = self.0;
+        [a * x + c * y + e, b * x + d * y + f]
+    }
+
+    #[must_use]
+    pub fn matrix(self) -> [[f32; 4]; 4] {
+        let [[a, b], [c, d], [e, f]] = self.0;
+        [
+            [a, b, 0.0, 0.0],
+            [c, d, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [e, f, 0.0, 1.0],
+        ]
+    }
+
+    #[must_use]
+    pub fn compose(self, rhs: Self) -> Self {
+        let [[a, b], [c, d], _] = self.0;
+        let [x, y, t] = rhs.0;
+        let vector = |[x, y]: [f32; 2]| [a * x + c * y, b * x + d * y];
+        Self([vector(x), vector(y), self.point(t)])
+    }
+
+    #[must_use]
+    pub fn inverse(self, min_det: f32) -> Option<Self> {
+        let [[a, b], [c, d], t] = self.0;
+        let det = a * d - b * c;
+        if !det.is_finite() || det == 0.0 || det.abs() < min_det {
+            return None;
+        }
+        let mut inverse = Self([[d / det, -b / det], [-c / det, a / det], [0.0; 2]]);
+        inverse.0[2] = inverse.point(t.map(|f| -f));
+        let finite = inverse.0.into_iter().flatten().all(f32::is_finite);
+        finite.then_some(inverse)
+    }
+    #[must_use]
+    pub fn bounds(self, r: Rect) -> Rect {
+        let [[a, b], [c, d], _] = self.0;
+        let [x, y] = self.point([r.x, r.y]);
+        let axis = |origin, u: f32, v: f32| (origin + u.min(0.0) + v.min(0.0), u.abs() + v.abs());
+        let (left, width) = axis(x, a * r.width, c * r.height);
+        let (top, height) = axis(y, b * r.width, d * r.height);
+        Rect::new(left, top, width, height)
+    }
+}
+
 /// Per-corner border radii (`top_left`, `top_right`, `bottom_right`, `bottom_left`).
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable, Serialize, Deserialize)]
 pub struct Corners {
     pub top_left: f32,
     pub top_right: f32,
@@ -126,6 +207,7 @@ pub struct Corners {
 
 impl Corners {
     #[inline]
+    #[must_use]
     pub const fn all(radius: f32) -> Self {
         Self {
             top_left: radius,
@@ -138,7 +220,7 @@ impl Corners {
 
 /// Four-sided insets (`left`, `right`, `top`, `bottom`), used for 9-slice sprites and borders.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable, Serialize, Deserialize)]
 pub struct NineSliceInsets {
     pub left: f32,
     pub right: f32,
@@ -148,6 +230,7 @@ pub struct NineSliceInsets {
 
 impl NineSliceInsets {
     #[inline]
+    #[must_use]
     pub const fn all(v: f32) -> Self {
         Self {
             left: v,
@@ -160,7 +243,7 @@ impl NineSliceInsets {
 
 /// Normalized UV sub-rectangle (`0.0..=1.0`), directly compatible with `tex-packer` atlas regions.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
 pub struct UvRect {
     pub u0: f32,
     pub v0: f32,
@@ -206,7 +289,7 @@ pub enum AlphaMode {
 }
 
 /// Opaque caller-managed custom WGSL UI material handle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct MaterialId(pub u32);
 
 /// Opaque font/glyph handle emitted inside a glyph run.

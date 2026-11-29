@@ -166,6 +166,7 @@ impl UiTree {
     }
 
     /// Advances hover dwell with a caller-controlled clock and reports layer changes.
+    #[must_use]
     pub fn tick_tooltips(&mut self, root: NodeId, dt: f32) -> bool {
         self.tooltips.dirty = false;
         let Some((hover, provider)) = self.tooltip_candidate(root) else {

@@ -28,22 +28,21 @@ impl CurveEditor {
     pub(super) fn mount(tree: &mut UiTree, parent: NodeId, material: MaterialId) -> Self {
         let node = tree.spawn(
             NodeKind::Custom { material },
-            NodeStyle {
-                width: Length::Percent(1.0),
-                height: Length::Percent(1.0),
-                focusable: true,
-                ..Default::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.width = Length::Percent(100.0);
+                style.height = Length::Percent(100.0);
+                style.focusable = true;
+            }),
         );
         tree.append_child(parent, node).unwrap();
         tree.set_nav_neighbors(
             node,
-            NavNeighbors {
+            Some(NavNeighbors {
                 up: NavTarget::Block,
                 down: NavTarget::Block,
                 left: NavTarget::Block,
                 right: NavTarget::Block,
-            },
+            }),
         );
         let editor = Self {
             node,
@@ -162,22 +161,22 @@ impl CurveEditor {
         for (bytes, value) in payload.as_chunks_mut::<4>().0.iter_mut().zip(parameters) {
             *bytes = value.to_ne_bytes();
         }
-        tree.set_material_parameters(self.node, &payload).unwrap();
+        tree.set_material_parameters(self.node, Some(&payload))
+            .unwrap();
         let [x, y] = self.points[self.selected];
         tree.set_semantics(
             self.node,
-            Some(SemanticsNode {
-                role: SemanticsRole::Custom,
-                label: Some("Curve editor".into()),
-                value: Some(format!("Point {} of 3, X {x:.3}, Y {y:.3}", self.selected + 1).into()),
-                numeric: Some(SemanticsNumeric {
+            Some(SemanticsNode::new(SemanticsRole::Custom).with(|node| {
+                node.label = Some("Curve editor".into());
+                node.value =
+                    Some(format!("Point {} of 3, X {x:.3}, Y {y:.3}", self.selected + 1).into());
+                node.numeric = Some(SemanticsNumeric {
                     value: f64::from(y),
                     min: 0.0,
                     max: 1.0,
                     step: f64::from(STEP),
-                }),
-                ..Default::default()
-            }),
+                });
+            })),
         );
     }
 }

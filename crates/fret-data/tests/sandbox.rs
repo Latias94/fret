@@ -61,9 +61,7 @@ fn full_batch_rolls_back_derived_values_topology_focus_and_action_interning() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut policy = policy();
-    policy
-        .allowed_actions
-        .insert("mod.editor.confirm".into(), ActionPermission::default());
+    policy.allow_action("mod.editor.confirm", ActionPermission::default());
     let mut mounted = mount(
         r#"
         state count 2
@@ -151,13 +149,13 @@ fn sealed_capabilities_cover_action_scopes_and_material_cascade() {
     let mut store = DataStore::new();
     let mut policy = policy();
     let foreign = store.path_with_origin("mod.other.value", PathOrigin::Local);
-    store.set(foreign, UiValue::I64(13));
-    policy.readable_host_paths.insert("mod.other.value".into());
+    let _ = store.set(foreign, UiValue::I64(13));
+    policy.allow_read("mod.other.value");
     let host = store.path("host.title");
-    store.set(host, UiValue::Str("public".into()));
-    policy.readable_host_paths.insert("host.title".into());
-    policy.allowed_actions.insert(
-        "mod.editor.accept".into(),
+    let _ = store.set(host, UiValue::Str("public".into()));
+    policy.allow_read("host.title");
+    policy.allow_action(
+        "mod.editor.accept",
         ActionPermission {
             confirmation: Some("Apply changes?".into()),
         },
@@ -191,7 +189,7 @@ fn sealed_capabilities_cover_action_scopes_and_material_cascade() {
         assert_eq!(error[0].kind, kind, "{source}");
     }
 
-    policy.writable_host_paths.insert("host.title".into());
+    policy.allow_write("host.title");
     let source =
         r#"template Main { text_input bind:value="{host.title}"; button on-click=accept; }"#;
     let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
@@ -219,7 +217,11 @@ fn sealed_capabilities_cover_action_scopes_and_material_cascade() {
         tree.semantic_flags(ids[1])
             .contains(SemanticsFlags::CONFIRM_REQUIRED)
     );
-    assert!(tree.trigger(ids[1], "click", ChangeSource::Programmatic));
+    assert!(tree.trigger(
+        ids[1],
+        &fret_core::EventKind::Click,
+        ChangeSource::Programmatic
+    ));
     let [UiAction::Trigger { action, .. }] = store.drain_actions(&mut tree)[..] else {
         panic!("expected one trigger");
     };
@@ -281,8 +283,8 @@ fn secret_values_are_redacted_and_lose_live_declarative_visibility() {
     let mut store = DataStore::new();
     let mut policy = policy();
     let path = store.path("host.secret");
-    store.set(path, UiValue::Str("initial".into()));
-    policy.readable_host_paths.insert("host.secret".into());
+    let _ = store.set(path, UiValue::Str("initial".into()));
+    policy.allow_read("host.secret");
     let source = r#"template Main { text value="{host.secret}"; }"#;
     let mut mounted = mount(source, &mut tree, &mut store, &policy);
     let id = tree.children(mounted.root())[0];
@@ -397,7 +399,7 @@ fn host_updates_enforce_loop_size_expansion_and_binding_limits() {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let mut policy = policy();
-        policy.readable_host_paths.insert("host.rows".into());
+        policy.allow_read("host.rows");
         match limit {
             SandboxLimit::ForItems => policy.limits.max_for_items = 2,
             SandboxLimit::Nodes => policy.limits.max_nodes = 8,
@@ -405,7 +407,7 @@ fn host_updates_enforce_loop_size_expansion_and_binding_limits() {
             _ => unreachable!(),
         }
         let path = store.path("host.rows");
-        store.set(path, rows(1));
+        let _ = store.set(path, rows(1));
         let mut mounted = mount(
             r#"template Main { for item=row in="{host.rows}" key=self { text value="{row}"; }; }"#,
             &mut tree,
@@ -414,12 +416,12 @@ fn host_updates_enforce_loop_size_expansion_and_binding_limits() {
         );
         let id = tree.children(mounted.root())[0];
         mounted.take_delta(&mut store);
-        store.set(path, rows(5));
+        let _ = store.set(path, rows(5));
         let error = mounted.flush(&mut tree, &mut store).unwrap_err();
         assert!(error.message.starts_with(&format!("{limit:?} limit")));
         assert_eq!(tree.children(mounted.root()), &[id]);
         assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
-        store.set(path, rows(2));
+        let _ = store.set(path, rows(2));
         mounted.flush(&mut tree, &mut store).unwrap();
         assert_eq!(tree.children(mounted.root()).len(), 2);
         assert_eq!(tree.children(mounted.root())[0], id);
@@ -432,7 +434,7 @@ fn empty_loop_bodies_still_spend_the_expansion_budget() {
     let mut store = DataStore::new();
     let mut policy = policy();
     policy.limits.max_nodes = 10;
-    policy.readable_host_paths.insert("rows".into());
+    policy.allow_read("rows");
     let path = store.path("rows");
     let mut mounted = mount(
         r#"template Main { for item=outer in="{rows}" key=self {
@@ -442,9 +444,9 @@ fn empty_loop_bodies_still_spend_the_expansion_budget() {
         &mut store,
         &policy,
     );
-    store.set(path, rows(2));
+    let _ = store.set(path, rows(2));
     mounted.flush(&mut tree, &mut store).unwrap();
-    store.set(path, rows(3));
+    let _ = store.set(path, rows(3));
     let error = mounted.flush(&mut tree, &mut store).unwrap_err();
     assert!(error.message.starts_with("Nodes limit"));
     assert!(tree.children(mounted.root()).is_empty());
@@ -476,9 +478,9 @@ fn evaluated_state_strings_respect_the_byte_limit() {
     );
     assert!(store.find_path("mod.editor.a").is_none());
 
-    policy.readable_host_paths.insert("host.label".into());
+    policy.allow_read("host.label");
     let path = store.path("host.label");
-    store.set(path, UiValue::Str("12345678901234567".into()));
+    let _ = store.set(path, UiValue::Str("12345678901234567".into()));
     let errors = BlueprintDraft::new(
         parse_blueprint(r#"state label "{host.label}"; template Main { text value="{label}"; }"#)
             .unwrap(),
@@ -521,9 +523,9 @@ fn reactive_string_limits_preserve_values_and_reject_oversized_patch_outputs() {
     let mut store = DataStore::new();
     let mut policy = policy();
     policy.limits.max_string_bytes = 16;
-    policy.readable_host_paths.insert("host.label".into());
+    policy.allow_read("host.label");
     let input = store.path("host.label");
-    store.set(input, UiValue::Str("ok".into()));
+    let _ = store.set(input, UiValue::Str("ok".into()));
     store.set_localizer(Some(Box::new(Message("short"))));
     let mut mounted = mount(
         r#"computed title "t('title')"
@@ -536,7 +538,7 @@ fn reactive_string_limits_preserve_values_and_reject_oversized_patch_outputs() {
     let path = store.find_path("mod.editor.title").unwrap();
     let revision = store.revision(path);
     mounted.take_delta(&mut store);
-    store.set(input, UiValue::Str("1234567890123456".into()));
+    let _ = store.set(input, UiValue::Str("1234567890123456".into()));
     store.set_localizer(Some(Box::new(Message("12345678901234567"))));
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(store.revision(path), revision);
@@ -564,7 +566,7 @@ fn reactive_string_limits_preserve_values_and_reject_oversized_patch_outputs() {
     assert!(store.find_path("mod.editor.probe").is_none());
     assert_eq!(store.revision(path), revision);
 
-    store.set(input, UiValue::Str("next".into()));
+    let _ = store.set(input, UiValue::Str("next".into()));
     store.set_localizer(Some(Box::new(Message("new"))));
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.kind(label), Some(&NodeKind::Text("[next]".into())));
@@ -578,14 +580,14 @@ fn textures_require_an_authorized_source_value() {
     let mut policy = policy();
     let path = store.path("host.texture");
     let texture = UiValue::Texture(TextureId(7));
-    store.set(path, texture.clone());
+    let _ = store.set(path, texture.clone());
     let source =
         parse_blueprint(r#"template Main { sprite id=icon atlas="{host.texture}"; }"#).unwrap();
     let mut raw = source.clone();
     let prop = &mut std::sync::Arc::make_mut(&mut raw.declarations[0].children[0].entries)[1];
     prop.value = PropExpr::Literal(texture.clone());
     let prop = prop.clone();
-    policy.readable_host_paths.insert("host.texture".into());
+    policy.allow_read("host.texture");
     let errors = BlueprintDraft::new(raw)
         .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
         .unwrap_err();
@@ -631,7 +633,7 @@ fn cue_assets_require_explicit_capabilities_before_mounting() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut policy = policy();
-    policy.readable_host_paths.insert("audio/inline.ogg".into());
+    policy.allow_read("audio/inline.ogg");
     let source = r#"
         style "button:hover" { cue-hover "./audio/style.ogg"; }
         template Main { button cue-click="./audio/inline.ogg"; }
@@ -643,7 +645,7 @@ fn cue_assets_require_explicit_capabilities_before_mounting() {
             .unwrap_err();
         assert_eq!(errors[0].kind, ValidationKind::Asset);
         assert!(errors[0].message.contains(asset));
-        policy.allowed_assets.insert(asset.into());
+        policy.allow_asset(asset);
     }
     let mounted = draft
         .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
@@ -742,7 +744,7 @@ fn successful_style_and_state_edits_stay_within_their_mount() {
     let mut store = DataStore::new();
     let mut policy = policy();
     let peer = MountId("ai.peer".into());
-    policy.allowed_namespaces.insert(peer.clone());
+    policy.allow_namespace(peer.clone());
     let source = parse_blueprint_with_file_id(
         r#"
         state count 1
@@ -996,7 +998,7 @@ fn an_uncalled_decoy_cannot_hide_entry_point_reads_or_writes() {
         }
         let mut policy = policy();
         if prop.starts_with("bind:") {
-            policy.readable_host_paths.insert("secret.field".into());
+            policy.allow_read("secret.field");
         }
         let draft = BlueprintDraft::new(document);
         assert_eq!(
@@ -1016,7 +1018,7 @@ fn edge_cascade_accounts_for_shorthand_fanout_and_nested_operations() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut policy = policy();
-    policy.readable_host_paths.insert("pad".into());
+    policy.allow_read("pad");
     policy.limits.max_bindings = 5;
     let draft =
         BlueprintDraft::new(parse_blueprint(r#"template Main { box padding="{pad}"; }"#).unwrap());
@@ -1049,9 +1051,9 @@ fn granted_texture_uris_need_only_asset_permission() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut policy = policy();
-    policy.allowed_assets.insert("art/icon.png".into());
+    policy.allow_asset("art/icon.png");
     let texture = store.key::<TextureId>("art/icon.png");
-    store.set_typed(texture, TextureId(19));
+    let _ = store.set_typed(texture, TextureId(19));
     let mounted = mount(
         r#"template Main { sprite atlas="art/icon.png"; }"#,
         &mut tree,
@@ -1076,7 +1078,7 @@ fn assets_on_action_entries_still_require_action_permission() {
     std::sync::Arc::make_mut(&mut button.entries)[0].value =
         PropExpr::Asset(AssetUri::new("accept").unwrap());
     let mut policy = policy();
-    policy.allowed_assets.insert("accept".into());
+    policy.allow_asset("accept");
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let draft = BlueprintDraft::new(source);
@@ -1087,9 +1089,7 @@ fn assets_on_action_entries_still_require_action_permission() {
             .kind,
         ValidationKind::Action
     );
-    policy
-        .allowed_actions
-        .insert("mod.editor.accept".into(), ActionPermission::default());
+    policy.allow_action("mod.editor.accept", ActionPermission::default());
     assert!(
         draft
             .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
@@ -1103,8 +1103,8 @@ fn action_routing_rejects_oversized_strings_from_sandboxed_editors() {
     let mut store = DataStore::new();
     let path = store.path("host.label");
     let mut policy = policy();
-    policy.readable_host_paths.insert("host.label".into());
-    policy.writable_host_paths.insert("host.label".into());
+    policy.allow_read("host.label");
+    policy.allow_write("host.label");
     policy.limits.max_string_bytes = 48;
     let mounted = mount(
         r#"template Main { text_input bind:value="{host.label}"; }"#,
@@ -1133,8 +1133,8 @@ fn overridden_read_binding_keeps_the_sandbox_write_limit_after_removal() {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let mut policy = policy();
-        policy.readable_host_paths.insert("host.draft".into());
-        policy.writable_host_paths.insert("host.draft".into());
+        policy.allow_read("host.draft");
+        policy.allow_write("host.draft");
         policy.limits.max_string_bytes = 24;
         let source = format!(
             "{declaration}\ntemplate Main {{ text_input bind:value=\"{{{name}}}\" value=static; }}"
@@ -1145,7 +1145,7 @@ fn overridden_read_binding_keeps_the_sandbox_write_limit_after_removal() {
         let input = tree.children(mounted.root())[0];
         assert_eq!(tree.kind(input), Some(&NodeKind::Text("static".into())));
         let queue = |tree: &mut UiTree, text: &str| {
-            tree.edit_semantic_value(
+            let _ = tree.edit_semantic_value(
                 mounted.root(),
                 input,
                 SemanticsActions::SET_VALUE,
@@ -1264,8 +1264,8 @@ fn nested_strings_are_bounded_in_action_queue_and_direct_store_routing() {
     let mut store = DataStore::new();
     let mut policy = policy();
     policy.limits.max_string_bytes = 32;
-    policy.readable_host_paths.insert("host.edit".into());
-    policy.writable_host_paths.insert("host.edit".into());
+    policy.allow_read("host.edit");
+    policy.allow_write("host.edit");
     let path = store.path("host.edit");
     let mounted = mount(
         r#"template Main { box id="sender"; }"#,

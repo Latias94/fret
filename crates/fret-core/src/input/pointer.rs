@@ -1,3 +1,4 @@
+use crate::EventKind;
 use std::sync::Arc;
 
 use super::{
@@ -30,6 +31,7 @@ impl UiTree {
     }
 
     /// Claims the pointer for a gesture without inheriting an implicit click or drag.
+    #[must_use]
     pub fn capture_pointer(&mut self, spec: PointerCapture) -> bool {
         if self.pointer_drag(spec.id).is_some()
             || self.capture(spec.id).is_some_and(|capture| {
@@ -347,7 +349,7 @@ impl UiTree {
         self.route(root, target, path);
         if let Some(disabled) = self.disabled_in(path) {
             if matches!(phase, Down(PointerButton::Primary)) {
-                self.emit_cue(disabled, CueTrigger::Disabled, source, point);
+                let _ = self.emit_cue(disabled, CueTrigger::Disabled, source, point);
             }
             return response;
         }
@@ -382,9 +384,11 @@ impl UiTree {
             }
         }
         self.stop_pointer_bubble(path);
-        if viewport && let Some(inverse) = self.node_inverse(target) {
+        if viewport
+            && let Some(inverse) = self.node_inverse(target)
+            && let Some(rect) = self.viewport_content_rect(target)
+        {
             let [x, y] = inverse.point(point);
-            let rect = self.viewport_content_rect(target);
             response.viewport_hit = rect
                 .contains(x, y)
                 .then_some((target, [x - rect.x, y - rect.y]));
@@ -419,10 +423,14 @@ impl UiTree {
         response.consumed |= match phase {
             Wheel(delta) => path.iter().any(|&id| {
                 (self.styles[id].overflow == Overflow::Scroll && self.scroll_by(id, delta, false))
-                    || self.trigger(id, "wheel", source)
+                    || self.trigger(id, &EventKind::Wheel, source)
             }),
-            Down(PointerButton::Secondary) if self.bubble(path, "context-menu", source) => true,
-            _ => self.bubble(path, phase.event(), source),
+            Down(PointerButton::Secondary)
+                if self.bubble(path, &EventKind::ContextMenu, source) =>
+            {
+                true
+            }
+            _ => self.bubble(path, &phase.event(), source),
         };
         if let Some((press, hit)) = press.and_then(|c| c.press).zip(hit)
             && self.can_interact_in(root, hit, Interaction::Pointer)

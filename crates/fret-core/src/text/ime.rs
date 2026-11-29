@@ -10,6 +10,19 @@ use crate::{
     tree::{accessors, records},
 };
 
+/// A half-open range of UTF-16 code units. Splitting a surrogate pair is invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Utf16Range {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Utf16Range {
+    pub const fn new(start: usize, end: usize) -> Self {
+        Self { start, end }
+    }
+}
+
 records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
     /// Host input method purpose for the focused editor.
@@ -18,7 +31,7 @@ records! {
     /// Host IME state with a candidate area in surface-local logical pixels.
     pub struct ImeQuery {
         pub node: NodeId, pub purpose: ImePurpose, pub cursor_area: Rect,
-        pub marked_range_utf16: Option<Range<usize>>,
+        pub marked_range_utf16: Option<Utf16Range>,
     }
 }
 
@@ -29,7 +42,7 @@ impl UiTree {
         root: NodeId,
         id: NodeId,
         text: &str,
-        selected: Option<Range<usize>>,
+        selected: Option<Utf16Range>,
     ) -> bool {
         if !self.can_interact_in(root, id, Interaction::Edit) {
             return false;
@@ -86,32 +99,34 @@ impl UiTree {
             let purpose = if self.secret_text(node) { ImePurpose::Password } else { ImePurpose::Normal };
             Some(ImeQuery { node, purpose, cursor_area, marked_range_utf16: marked.map(|range| edit.to_utf16(range)) })
         };
-        pub fn selected_range_utf16(&self, id: NodeId) -> Option<Range<usize>> = {
+        pub fn selected_range_utf16(&self, id: NodeId) -> Option<Utf16Range> = {
             let edit = self.text_edit(id)?;
             Some(edit.to_utf16(edit.selection()))
         };
-        pub fn marked_range_utf16(&self, id: NodeId) -> Option<Range<usize>> = {
+        pub fn marked_range_utf16(&self, id: NodeId) -> Option<Utf16Range> = {
             let edit = self.text_edit(id)?;
             Some(edit.to_utf16(edit.marked_range()?))
         };
-        pub fn text_for_range(&self, id: NodeId, range: Range<usize>) -> Option<&str> = {
+        pub fn text_for_range_utf16(&self, id: NodeId, range: Utf16Range) -> Option<&str> = {
             let edit = self.text_edit(id)?;
             edit.draft.get(edit.utf16_byte_range(range)?)
         };
         /// Returns a UTF-16 caret index at a surface-space point after text extraction.
-        pub fn char_index_for_point(&self, id: NodeId, point: [f32; 2]) -> Option<usize> = {
+        pub fn char_index_for_point_utf16(&self, id: NodeId, point: [f32; 2]) -> Option<usize> = {
             let edit = self.text_edit(id)?;
             Some(edit.utf16_offset(self.text_byte_at(id, edit, point)?))
         };
         /// Sets the anchor and focus in UTF-16 order, including backwards selections.
+        #[must_use]
         pub fn set_text_selection_utf16(&mut self, id: NodeId, [anchor, focus]: [usize; 2]) -> bool = {
-            let range = anchor.min(focus)..anchor.max(focus);
+            let range = Utf16Range::new(anchor.min(focus), anchor.max(focus));
             let Some(bytes) = self.text_edit(id).and_then(|edit| edit.utf16_byte_range(range)) else { return false; };
             let selection = if anchor <= focus { [bytes.start, bytes.end] } else { [bytes.end, bytes.start] };
             self.set_text_selection(id, selection);
             true
         };
-        pub fn replace_text_in_range_utf16(&mut self, root: NodeId, id: NodeId, range: Range<usize>, text: &str, source: ChangeSource) -> bool = {
+        #[must_use]
+        pub fn replace_text_in_range_utf16(&mut self, root: NodeId, id: NodeId, range: Utf16Range, text: &str, source: ChangeSource) -> bool = {
             let range = self.active_text_edit(id).and_then(|edit| {
                 edit.utf16_byte_range(range).filter(|range| edit.marked_range()
                     .is_none_or(|marked| source == ChangeSource::Keyboard && marked == *range))
@@ -119,7 +134,7 @@ impl UiTree {
             range.is_some_and(|range| self.replace_draft(root, id, range, text, source))
         };
         /// Returns surface-space geometry for IME candidate placement after text extraction.
-        pub fn bounds_for_range(&self, id: NodeId, range: Range<usize>) -> Option<Rect> = {
+        pub fn bounds_for_range_utf16(&self, id: NodeId, range: Utf16Range) -> Option<Rect> = {
             let edit = self.text_edit(id)?;
             let area = edit.range_bounds(edit.utf16_byte_range(range)?)?;
             Some(self.node_to_surface(id)?.bounds(area))
@@ -127,11 +142,12 @@ impl UiTree {
     }
 
     /// Applies a native accessibility text edit through the same binding commit path as IME.
-    pub fn edit_semantic_text(
+    #[must_use]
+    pub fn edit_semantic_text_utf16(
         &mut self,
         root: NodeId,
         id: NodeId,
-        range: Range<usize>,
+        range: Utf16Range,
         replacement: &str,
     ) -> bool {
         use crate::semantics::SemanticsActions as A;
@@ -160,7 +176,7 @@ impl UiTree {
     }
 }
 
-pub(super) fn byte_range(text: &str, range: Range<usize>) -> Option<Range<usize>> {
+pub(super) fn byte_range(text: &str, range: Utf16Range) -> Option<Range<usize>> {
     let (mut start, mut units) = (None, 0);
     for (byte, ch) in text.char_indices().chain([(text.len(), '\0')]) {
         if units == range.start {

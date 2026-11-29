@@ -127,7 +127,11 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
         Paths::intern(&mut store, &namespace).player_health.id(),
         health.id()
     );
-    assert!(tree.trigger(button, "click", ChangeSource::Programmatic));
+    assert!(tree.trigger(
+        button,
+        &fret_core::EventKind::Click,
+        ChangeSource::Programmatic
+    ));
     assert!(
         matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { action, .. }] if *action == cast)
     );

@@ -1,5 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+use fret_core::EventKind;
 use std::sync::Arc;
 
 use accesskit::{Action, ActionData, ActionRequest, Node, NodeId as AccessId, TreeId, TreeUpdate};
@@ -33,10 +34,9 @@ fn spawn_box(tree: &mut UiTree) -> NodeId {
 fn spawn_input(tree: &mut UiTree, parent: NodeId, value: &str) -> NodeId {
     let input = tree.spawn(
         NodeKind::Text(value.into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.append_child(parent, input).unwrap();
     tree.set_text_input(input, true);
@@ -121,7 +121,7 @@ fn the_host_remeasures_intrinsic_text_after_a_font_change() {
     ui.text.font_collection_mut().clear();
     ui.layout(surface);
     assert!((ui.tree.bounds(root).unwrap().width - original).abs() > 0.5);
-    assert!(ui.tree.a11y_dirty().contains_key(root));
+    assert!(ui.tree.a11y_dirty().any(|(id, _)| id == root));
 
     let revision = ui.text.font_db_rev();
     ui.text = TextLayoutCache::new();
@@ -139,23 +139,22 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
     let root = spawn_box(&mut tree);
     tree.set_semantics(
         root,
-        Some(SemanticsNode {
-            actions: A::all(),
-            numeric: Some(SemanticsNumeric {
+        Some(SemanticsNode::default().with(|node| {
+            node.actions = A::all();
+            node.numeric = Some(SemanticsNumeric {
                 value: 5.0,
                 min: 0.0,
                 max: 10.0,
                 step: 1.0,
-            }),
-            ..Default::default()
-        }),
+            });
+        })),
     );
     tree.set_event_actions(
         root,
         &[
-            ("click".into(), ActionId(1)),
-            ("expand".into(), ActionId(2)),
-            ("collapse".into(), ActionId(3)),
+            (EventKind::Click, ActionId(1)),
+            (EventKind::Expand, ActionId(2)),
+            (EventKind::Collapse, ActionId(3)),
         ],
     );
     tree.set_write_bindings(
@@ -271,7 +270,7 @@ fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
         .unwrap();
     let peer = spawn_box(&mut tree);
     tree.append_child(root, peer).unwrap();
-    tree.set_click_action(peer, ActionId(8));
+    tree.set_click_action(peer, Some(ActionId(8)));
     tree.set_bounds(root, Rect::new(0.0, 0.0, 120.0, 100.0));
     tree.set_bounds(menu, Rect::new(0.0, 0.0, 80.0, 24.0));
     let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
@@ -304,16 +303,15 @@ fn modal_and_focus_scope_block_every_background_semantic_request() {
     let field = spawn_input(&mut tree, root, "before");
     tree.set_semantics(
         field,
-        Some(SemanticsNode {
-            actions: SemanticsActions::all(),
-            numeric: Some(SemanticsNumeric {
+        Some(SemanticsNode::default().with(|node| {
+            node.actions = SemanticsActions::all();
+            node.numeric = Some(SemanticsNumeric {
                 value: 4.0,
                 min: 0.0,
                 max: 10.0,
                 step: 1.0,
-            }),
-            ..Default::default()
-        }),
+            });
+        })),
     );
     let trap = spawn_box(&mut tree);
     let inside = spawn_input(&mut tree, trap, "inside");
@@ -330,27 +328,19 @@ fn modal_and_focus_scope_block_every_background_semantic_request() {
     ui.tree.set_focus(Some(inside));
     ui.tree.set_focus_scope(
         trap,
-        FocusScope {
+        Some(FocusScope {
             trap: true,
             ..Default::default()
-        },
+        }),
     );
     for modal in [false, true] {
         if modal {
             ui.tree
                 .open_layer(
                     ui.root,
-                    Layer {
-                        root: trap,
-                        kind: LayerKind::Modal,
-                        anchor: None,
-                        parent_layer: None,
-                        placement: None,
-                        click_through_dismiss: false,
-                        light_dismiss: false,
-                        block_shortcuts: true,
-                        hide_on_close: false,
-                    },
+                    Layer::new(trap, LayerKind::Modal).with(|layer| {
+                        layer.block_shortcuts = true;
+                    }),
                 )
                 .unwrap();
         }

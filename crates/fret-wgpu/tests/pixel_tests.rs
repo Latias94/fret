@@ -118,14 +118,14 @@ fn record_pixels(
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
     );
     let view = target.create_view(&Default::default());
-    let msaa = (key.sample_count > 1).then(|| {
+    let msaa = (key.sample_count() > 1).then(|| {
         sampled_texture(
             device,
             SIDE,
             SIDE,
             key.color_format,
             wgpu::TextureUsages::RENDER_ATTACHMENT,
-            key.sample_count,
+            key.sample_count(),
         )
         .create_view(&Default::default())
     });
@@ -136,7 +136,7 @@ fn record_pixels(
             SIDE,
             format,
             wgpu::TextureUsages::RENDER_ATTACHMENT,
-            key.sample_count,
+            key.sample_count(),
         )
         .create_view(&Default::default())
     });
@@ -275,7 +275,7 @@ fn pipeline(
             bias: Default::default(),
         }),
         multisample: wgpu::MultisampleState {
-            count: target.sample_count,
+            count: target.sample_count(),
             ..Default::default()
         },
         fragment: Some(wgpu::FragmentState {
@@ -379,13 +379,12 @@ fn solid_material(material: MaterialId, bounds: Rect, color: Color, opacity: f32
 }
 
 fn texture_desc(texture: &wgpu::Texture) -> ExternalTextureDesc {
-    ExternalTextureDesc {
-        view: texture.create_view(&Default::default()),
-        transfer: ColorTransfer::Linear,
-        alpha: AlphaMode::Straight,
-        filter: wgpu::FilterMode::Linear,
-        owner: None,
-    }
+    ExternalTextureDesc::new(
+        texture.create_view(&Default::default()),
+        ColorTransfer::Linear,
+        AlphaMode::Straight,
+        wgpu::FilterMode::Linear,
+    )
 }
 
 fn external(id: u32, bounds: Rect, tint: Color) -> DrawCmd {
@@ -493,7 +492,7 @@ fn prepare_reuses_pixels_on_view_replacement_and_uploads_after_list_changes() {
     let bounds = Rect::new(4.0, 4.0, 16.0, 16.0);
     let draw = |color| {
         let mut list = DrawList::new();
-        list.set_font_scope(namespace, 0);
+        list.set_font_scope(fret_render::FontScope::new(namespace, 0));
         list.push(quad(bounds, color));
         list.push(external(1, Rect::new(24.0, 4.0, 16.0, 16.0), Color::WHITE));
         list.push_glyph_run(&[positioned_glyph(font, 'A', 16, 44.0, 20.0)], Color::WHITE);
@@ -523,20 +522,16 @@ fn prepare_reuses_pixels_on_view_replacement_and_uploads_after_list_changes() {
     assert_eq!(at(&initial, 8, 8), [255, 0, 0, 255]);
     assert_eq!(at(&initial, 28, 8), [0, 255, 0, 255]);
 
-    let depthless = PassTargetKey {
-        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-        ..TARGET
-    };
+    let depthless = TARGET.with_depth_compare(wgpu::CompareFunction::GreaterEqual);
     let hit = renderer
         .prepare(&mut state, &queue, &list, depthless, SURFACE)
         .unwrap();
     assert_eq!(
         hit,
-        FrameStats {
-            instance_upload_bytes: 0,
-            atlas_upload_bytes: 0,
-            ..first
-        }
+        first.with(|stats| {
+            stats.instance_upload_bytes = 0;
+            stats.atlas_upload_bytes = 0;
+        })
     );
     assert_eq!(state.last_stats(), hit);
     assert_eq!(pixels(&renderer, &state), initial);
@@ -631,10 +626,7 @@ fn static_panel_ignores_other_surfaces_texture_updates_and_removal() {
     assert_eq!(at(&pixels(&renderer, &viewport), 8, 8), [0, 0, 255, 255]);
     assert!(renderer.update_external_texture(
         id,
-        ExternalTextureDesc {
-            alpha: AlphaMode::Premultiplied,
-            ..texture_desc(&blue)
-        }
+        texture_desc(&blue).with(|desc| desc.alpha = AlphaMode::Premultiplied)
     ));
     assert_no_upload(
         renderer
@@ -788,11 +780,13 @@ fn only_submitted_staging_uploads_can_be_reused() {
     let mut belt = wgpu::util::StagingBelt::new(device.clone(), 1024);
     let mut list = DrawList::new();
     list.push(quad(Rect::new(4.0, 4.0, 16.0, 16.0), RED));
-    let mut stage = |renderer: &mut WgpuUiRenderer, state: &mut UiPassState| {
+    let mut uploaded = None;
+    let mut initial = Vec::new();
+    for submit in [false, true] {
         let mut encoder = device.create_command_encoder(&Default::default());
-        let stats = renderer
+        let frame = renderer
             .prepare_with_staging(
-                state,
+                &mut state,
                 &list,
                 TARGET,
                 SURFACE,
@@ -805,23 +799,26 @@ fn only_submitted_staging_uploads_can_be_reused() {
             )
             .unwrap();
         belt.finish();
-        (encoder, stats)
-    };
-    let (discarded, first) = stage(&mut renderer, &mut state);
-    assert!(first.instance_upload_bytes > 0);
-    drop(discarded);
-    let (mut encoder, retry) = stage(&mut renderer, &mut state);
-    assert_eq!(retry.instance_upload_bytes, first.instance_upload_bytes);
-    let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render(&state, pass, projection())
-    });
-    let submission = queue.submit([encoder.finish()]);
-    state.staging_submitted(&submission);
-    let initial = read_pixels(&device, submission, &readback);
+        let bytes = frame.stats().instance_upload_bytes;
+        assert!(bytes > 0);
+        if submit {
+            assert_eq!(uploaded, Some(bytes));
+            let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
+                renderer.render(frame.pass_state(), pass, projection())
+            });
+            let submission = queue.submit([encoder.finish()]);
+            frame.submitted(&submission);
+            belt.recall();
+            initial = read_pixels(&device, submission, &readback);
+        }
+        uploaded = Some(bytes);
+    }
     assert_eq!(at(&initial, 8, 8), [255, 0, 0, 255]);
-
-    let (_, hit) = stage(&mut renderer, &mut state);
-    assert_eq!(hit.instance_upload_bytes, 0);
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap(),
+    );
     assert_eq!(
         render_pixels(
             &device,
@@ -842,15 +839,9 @@ fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission
     let mut screen = renderer.create_pass_state();
     let mut msaa = renderer.create_pass_state();
     let mut hdr = renderer.create_pass_state();
-    let screen_target = PassTargetKey {
-        color_format: wgpu::TextureFormat::Bgra8UnormSrgb,
-        ..TARGET
-    };
+    let screen_target = TARGET.with_color_format(wgpu::TextureFormat::Bgra8UnormSrgb);
     let msaa_target = PassTargetKey::new(FORMAT, Some(wgpu::TextureFormat::Depth24Plus), 4);
-    let hdr_target = PassTargetKey {
-        color_format: wgpu::TextureFormat::Rgba16Float,
-        ..TARGET
-    };
+    let hdr_target = TARGET.with_color_format(wgpu::TextureFormat::Rgba16Float);
     hdr.set_hdr_white_scale(2.0);
     let glyph = positioned_glyph(font_test_data::AHEM, 'A', 16, 8.0, 80.0);
     let mut list = DrawList::new();
@@ -940,20 +931,18 @@ fn shared_atlas_isolates_font_namespaces_and_revisions() {
     };
     register(&mut text_a, Blob::new(Arc::new(font_test_data::AHEM)));
     register(&mut text_b, noto.clone());
-    let style = TextStyle {
-        font_size: Length::Px(40.0),
-        ..Default::default()
-    };
+    let style = TextStyle::default().with(|style| {
+        style.font_size = Length::Px(40.0);
+    });
     let label = || {
         let mut tree = UiTree::new();
         let node = tree.spawn(
             NodeKind::Text("!".into()),
-            NodeStyle {
-                text_color: Color::WHITE,
-                ..Default::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.text_color = Color::WHITE;
+            }),
         );
-        tree.set_text_style(node, style.clone()).unwrap();
+        tree.set_text_style(node, Some(style.clone())).unwrap();
         (tree, node)
     };
     let (mut tree_a, label_a) = label();
@@ -1050,7 +1039,7 @@ fn manual_font_scope_revision_rebuilds_the_same_local_font_and_glyph() {
     assert_eq!(glyph.key.font_id, 0);
     let namespace = next_font_namespace();
     let mut list = DrawList::new();
-    list.set_font_scope(namespace, 1);
+    list.set_font_scope(fret_render::FontScope::new(namespace, 1));
     assert_ne!(namespace, TextLayoutCache::new().font_namespace());
     list.push_glyph_run(&[glyph], Color::WHITE);
     let capture =
@@ -1073,7 +1062,7 @@ fn manual_font_scope_revision_rebuilds_the_same_local_font_and_glyph() {
         };
     let before = capture(&mut renderer, &mut state, &list, ahem);
     let fingerprint = list.fingerprint();
-    list.set_font_scope(namespace, 2);
+    list.set_font_scope(fret_render::FontScope::new(namespace, 2));
     assert_eq!(list.fingerprint(), fingerprint);
     let after = capture(&mut renderer, &mut state, &list, noto);
     assert_eq!(at(&before, 20, 40), [255; 4]);
@@ -1097,7 +1086,7 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
     let namespace = next_font_namespace();
     let run = |font_id, x, color| {
         let mut list = DrawList::new();
-        list.set_font_scope(namespace, 0);
+        list.set_font_scope(fret_render::FontScope::new(namespace, 0));
         let key = GlyphKey {
             font_id,
             ..glyph.key
@@ -1182,7 +1171,7 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
 
     let space = positioned_glyph(font, ' ', 16, 8.0, 24.0);
     let mut whitespace = DrawList::new();
-    whitespace.set_font_scope(namespace, 0);
+    whitespace.set_font_scope(fret_render::FontScope::new(namespace, 0));
     whitespace.push_glyph_run(&[space], Color::WHITE);
     renderer
         .prepare_with_fonts(&mut b, &queue, &whitespace, TARGET, SURFACE, resolve)
@@ -1284,7 +1273,7 @@ fn affine_nested_clips_use_transformed_bounds_without_splitting_quads() {
     assert_eq!(stats.quad_instances, 2);
     assert_eq!(stats.clip_changes, 6);
     assert_eq!(stats.draw_calls, 1);
-    assert_eq!(stats.batch_breaks, [0; 6]);
+    assert_eq!(stats.batch_breaks, Default::default());
     let pixels = render_pixels(
         &device,
         &queue,
@@ -1331,7 +1320,7 @@ fn zoomed_glyphs_use_the_explicit_high_resolution_tile_and_reuse_the_zoom_bin() 
     assert_eq!(stats.glyph_instances, 2);
     assert_eq!(stats.draw_calls, 2);
     assert_eq!(
-        stats.batch_breaks[BatchBreakReason::TransformChange as usize],
+        stats.batch_breaks.count(BatchBreakReason::TransformChange),
         1
     );
     assert_eq!(misses.get(), 1);
@@ -1572,7 +1561,7 @@ fn empty_glyph_variants_reuse_recent_misses_without_growing_the_atlas() {
         .unwrap();
     let mut batch = DrawList::new();
     // Both lists resolve local font ID zero to the same immutable database.
-    batch.set_font_scope(list.font_scope().0, 0);
+    batch.set_font_scope(fret_render::FontScope::new(list.font_scope().namespace, 0));
     let spaces: Vec<_> = (257..=1280)
         .map(|size_px_q4| {
             space.key.size_px_q4 = size_px_q4;
@@ -1668,10 +1657,7 @@ fn culled_sprites_and_external_textures_are_revalidated_after_registry_changes()
         );
         assert!(renderer.update_external_texture(
             id,
-            ExternalTextureDesc {
-                alpha: AlphaMode::Premultiplied,
-                ..texture_desc(&image)
-            }
+            texture_desc(&image).with(|desc| desc.alpha = AlphaMode::Premultiplied)
         ));
         let updated = renderer
             .prepare(&mut state, &queue, &list, TARGET, SURFACE)
@@ -1743,14 +1729,8 @@ fn target_encoding_is_per_state_and_preserves_premultiplied_alpha() {
     let mut hardware = renderer.create_pass_state();
     software.set_target_encoding(ColorTransfer::Srgb);
     hardware.set_target_encoding(ColorTransfer::Srgb);
-    let target = PassTargetKey {
-        color_format: wgpu::TextureFormat::Bgra8Unorm,
-        ..TARGET
-    };
-    let srgb_target = PassTargetKey {
-        color_format: target.color_format.add_srgb_suffix(),
-        ..target
-    };
+    let target = TARGET.with_color_format(wgpu::TextureFormat::Bgra8Unorm);
+    let srgb_target = target.with_color_format(target.color_format.add_srgb_suffix());
 
     let color = Color::from_linear(0.25, 0.25, 0.25, 0.5);
     let white = texture(
@@ -1960,7 +1940,7 @@ fn fractional_dpi_scissor_stays_within_the_attachment_and_skips_empty_draws() {
     assert_eq!(stats.custom_materials, 1);
     assert_eq!(stats.draw_calls, 2);
     assert_eq!(
-        stats.batch_breaks[BatchBreakReason::HardwareScissor as usize],
+        stats.batch_breaks.count(BatchBreakReason::HardwareScissor),
         1
     );
 }
@@ -2349,11 +2329,10 @@ fn texture_descriptors_mix_alpha_transfer_and_filter_in_one_pass() {
         put(&queue, &image, &bytes);
         renderer.register_external_texture(
             TextureId(id),
-            ExternalTextureDesc {
-                transfer,
-                alpha,
-                ..texture_desc(&image)
-            },
+            texture_desc(&image).with(|desc| {
+                desc.transfer = transfer;
+                desc.alpha = alpha;
+            }),
         );
         list.push(external(
             id,
@@ -2370,10 +2349,9 @@ fn texture_descriptors_mix_alpha_transfer_and_filter_in_one_pass() {
     ] {
         renderer.register_external_texture(
             TextureId(id),
-            ExternalTextureDesc {
-                filter,
-                ..texture_desc(&gradient)
-            },
+            texture_desc(&gradient).with(|desc| {
+                desc.filter = filter;
+            }),
         );
         list.push(external(id, Rect::new(x, 32.0, 32.0, 16.0), Color::WHITE));
     }
@@ -2423,11 +2401,10 @@ fn premultiplied_srgb_samples_clamp_overshoot_and_discard_zero_alpha_rgb() {
         put(&queue, &image, &bytes);
         renderer.register_external_texture(
             TextureId(id),
-            ExternalTextureDesc {
-                transfer: ColorTransfer::Srgb,
-                alpha: AlphaMode::Premultiplied,
-                ..texture_desc(&image)
-            },
+            texture_desc(&image).with(|desc| {
+                desc.transfer = ColorTransfer::Srgb;
+                desc.alpha = AlphaMode::Premultiplied;
+            }),
         );
         let bounds = Rect::new(x, 0.0, 16.0, 16.0);
         list.push(external(id, bounds, Color::WHITE));
@@ -2467,13 +2444,7 @@ fn texture_view_update_reuses_geometry_and_leases_follow_the_recorded_pass() {
     let red_lease = Arc::downgrade(&owner);
     let id = TextureId(1);
     assert!(!renderer.update_external_texture(id, texture_desc(&red)));
-    renderer.register_external_texture(
-        id,
-        ExternalTextureDesc {
-            owner: Some(owner),
-            ..texture_desc(&red)
-        },
-    );
+    renderer.register_external_texture(id, texture_desc(&red).with_owner(owner));
     let mut list = DrawList::new();
     list.push(external(1, Rect::new(4.0, 4.0, 16.0, 16.0), Color::WHITE));
     let stats = renderer
@@ -2500,13 +2471,7 @@ fn texture_view_update_reuses_geometry_and_leases_follow_the_recorded_pass() {
 
     let owner = Arc::new(());
     let discarded_lease = Arc::downgrade(&owner);
-    assert!(renderer.update_external_texture(
-        id,
-        ExternalTextureDesc {
-            owner: Some(owner),
-            ..texture_desc(&red)
-        }
-    ));
+    assert!(renderer.update_external_texture(id, texture_desc(&red).with_owner(owner)));
     let mut encoder = device.create_command_encoder(&Default::default());
     record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         renderer.render(&state, pass, projection())
@@ -2542,11 +2507,10 @@ fn texture_mode_changes_keep_previous_and_new_prepared_descriptors_coherent() {
         .unwrap();
     assert!(renderer.update_external_texture(
         id,
-        ExternalTextureDesc {
-            transfer: ColorTransfer::Srgb,
-            alpha: AlphaMode::Premultiplied,
-            ..texture_desc(&second)
-        }
+        texture_desc(&second).with(|desc| {
+            desc.transfer = ColorTransfer::Srgb;
+            desc.alpha = AlphaMode::Premultiplied;
+        })
     ));
     renderer
         .prepare(&mut newer, &queue, &list, TARGET, SURFACE)
@@ -2607,7 +2571,7 @@ fn a_hundred_shader_clipped_material_quads_share_one_draw_and_apply_opacity() {
         .unwrap();
     assert_eq!(stats.custom_materials, 100);
     assert_eq!(stats.draw_calls, 1);
-    assert_eq!(stats.batch_breaks, [0; 6]);
+    assert_eq!(stats.batch_breaks, Default::default());
     assert_eq!(stats.clip_changes, 2);
     let pixels = render_pixels(
         &device,
@@ -2622,10 +2586,7 @@ fn a_hundred_shader_clipped_material_quads_share_one_draw_and_apply_opacity() {
     assert_eq!(at(&pixels, 6, 20), [0, 0, 128, 128]);
     assert_eq!(at(&pixels, 96, 100), [0, 0, 128, 128]);
 
-    let depthless = PassTargetKey {
-        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-        ..TARGET
-    };
+    let depthless = TARGET.with_depth_compare(wgpu::CompareFunction::GreaterEqual);
     assert_eq!(
         register_solid_material(
             &device,
@@ -2785,7 +2746,7 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
     assert_eq!((stats.custom_materials, stats.draw_calls), (1, 3));
-    assert_eq!(stats.batch_breaks[BatchBreakReason::Barrier as usize], 2);
+    assert_eq!(stats.batch_breaks.count(BatchBreakReason::Barrier), 2);
     let pixels = render_pixels(
         &device,
         &queue,
@@ -2875,8 +2836,10 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
     for id in [1, 2] {
         renderer.register_external_texture(TextureId(id), texture_desc(&image));
     }
+    assert_eq!(renderer.material_id("@test/breaks"), None);
     let material =
         register_solid_material(&device, &mut renderer, "@test/breaks", TARGET, false, true);
+    assert_eq!(renderer.material_id("@test/breaks"), Some(material));
     let at_x = |x| Rect::new(x, 4.0, 8.0, 8.0);
     let mut list = DrawList::new();
     list.push(quad(at_x(4.0), BLUE));
@@ -2904,7 +2867,18 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
         .unwrap();
     let trace: Vec<_> = trace.collect();
     assert_eq!(stats.draw_calls, 8);
-    assert_eq!(stats.batch_breaks, [1, 1, 1, 1, 2, 1]);
+    assert_eq!(
+        [
+            PipelineKind,
+            TextureOrAtlasPage,
+            OverlapOrder,
+            TransformChange,
+            Barrier,
+            HardwareScissor
+        ]
+        .map(|reason| stats.batch_breaks.count(reason)),
+        [1, 1, 1, 1, 2, 1],
+    );
     assert!(stats.instance_upload_bytes > 0);
     let expected = [
         PipelineKind,
@@ -2931,11 +2905,10 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
         .unwrap();
     assert_eq!(
         reused,
-        FrameStats {
-            instance_upload_bytes: 0,
-            atlas_upload_bytes: 0,
-            ..stats
-        }
+        stats.with(|stats| {
+            stats.instance_upload_bytes = 0;
+            stats.atlas_upload_bytes = 0;
+        })
     );
     let pixels = render_pixels(
         &device,
@@ -2949,4 +2922,11 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
     assert_eq!(at(&pixels, 69, 8), [0, 0, 255, 255]);
     assert_eq!(at(&pixels, 104, 8), [0, 0, 255, 255]);
     assert_eq!(at(&pixels, 112, 8), [0; 4]);
+}
+
+#[test]
+fn zero_sample_count_is_canonical_single_sampling() {
+    let key = PassTargetKey::new(FORMAT, None, 0);
+    assert_eq!(key.sample_count(), 1);
+    assert_eq!(key, PassTargetKey::new(FORMAT, None, 1));
 }

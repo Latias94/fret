@@ -24,20 +24,56 @@ pub struct TreeView {
     pub items: Vec<TreeItem>,
     pub selection: SelectionMode,
     pub drag_kind: Option<DragKindId>,
+    indicators: [SmolStr; 2],
+}
+
+impl TreeView {
+    pub fn new(items: Vec<TreeItem>, selection: SelectionMode) -> Self {
+        Self {
+            items,
+            selection,
+            drag_kind: None,
+            indicators: ["▸".into(), "▾".into()],
+        }
+    }
+
+    #[must_use]
+    pub fn with_indicators(
+        mut self,
+        expanded: impl Into<SmolStr>,
+        collapsed: impl Into<SmolStr>,
+    ) -> Self {
+        self.indicators = [collapsed.into(), expanded.into()];
+        self
+    }
+
+    #[must_use]
+    pub fn with_drag_kind(mut self, kind: DragKindId) -> Self {
+        self.drag_kind = Some(kind);
+        self
+    }
+}
+
+/// Retained nodes that make up an outline row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeRowParts {
+    pub group: NodeId,
+    pub children: NodeId,
+    pub fold: NodeId,
+    pub label: NodeId,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Branch {
     pub(super) tree: NodeId,
-    pub(super) group: NodeId,
-    pub(super) children: NodeId,
-    pub(super) fold: NodeId,
+    pub(super) parts: TreeRowParts,
 }
 
 #[derive(Debug)]
 pub(super) struct Outline {
     pub(super) selection: SelectionModel,
     pub(super) rows: HashMap<RowKey, NodeId>,
+    indicators: [SmolStr; 2],
 }
 
 impl Widgets {
@@ -59,57 +95,64 @@ impl Widgets {
                 tree,
                 Some(group),
                 NodeKind::Box,
-                NodeStyle {
-                    focusable: true,
-                    ..Default::default()
-                },
+                NodeStyle::default().with(|style| {
+                    style.focusable = true;
+                }),
             )?;
             if rows.insert(item.key.clone(), row).is_some() {
                 return Err(TreeError::InvalidChildOrder);
             }
             tree.set_key(row, item.key)?;
             tree.set_control_activation(row, true);
-            tree.set_cursor(row, CursorIcon::Pointer);
+            tree.set_cursor(row, Some(CursorIcon::Pointer));
+            let expandable = !item.children.is_empty();
+            let indicator = if expandable {
+                config.indicators[usize::from(item.expanded)].clone()
+            } else {
+                SmolStr::default()
+            };
             let fold = spawn(
                 tree,
                 Some(row),
-                NodeKind::Text(fold_label(item.expanded, !item.children.is_empty())),
+                NodeKind::Text(indicator),
                 NodeStyle::default(),
             )?;
-            tree.set_control_activation(fold, !item.children.is_empty());
+            tree.set_control_activation(fold, expandable);
             set_semantics(tree, row, SemanticsRole::TreeItem, Some(item.label.clone()));
-            if !item.children.is_empty() {
+            if expandable {
                 set_expanded(tree, row, item.expanded);
             }
-            text_child(tree, row, item.label)?;
+            let label = text_child(tree, row, item.label)?;
             let children = spawn(
                 tree,
                 Some(group),
                 NodeKind::Box,
-                NodeStyle {
-                    display: if item.expanded {
+                column().with(|style| {
+                    style.display = if item.expanded {
                         Display::Flex
                     } else {
                         Display::None
-                    },
-                    ..column()
-                },
+                    };
+                }),
             )?;
             tree.set_nav_neighbors(
                 row,
-                NavNeighbors {
+                Some(NavNeighbors {
                     left: NavTarget::Block,
                     right: NavTarget::Block,
                     ..Default::default()
-                },
+                }),
             );
             self.targets.insert(
                 row,
                 Target::Row(Branch {
                     tree: root,
-                    group,
-                    children,
-                    fold,
+                    parts: TreeRowParts {
+                        group,
+                        children,
+                        fold,
+                        label,
+                    },
                 }),
             );
             self.targets.insert(fold, Target::Fold(row));
@@ -136,6 +179,7 @@ impl Widgets {
         Ok(Outline {
             selection: SelectionModel::new(config.selection),
             rows,
+            indicators: config.indicators,
         })
     }
 
@@ -153,6 +197,29 @@ impl Widgets {
         }
     }
 
+    pub fn tree_row_parts(&self, row: NodeId) -> Option<TreeRowParts> {
+        match self.targets.get(&row)? {
+            Target::Row(branch) => Some(branch.parts),
+            _ => None,
+        }
+    }
+
+    pub fn is_tree_row_expanded(&self, tree: &UiTree, row: NodeId) -> bool {
+        self.owns_tree(tree)
+            && self.tree_row_parts(row).is_some()
+            && tree.semantic_flags(row).contains(SemanticsFlags::EXPANDED)
+    }
+
+    fn update_indicator(&self, tree: &mut UiTree, branch: Branch, open: bool) {
+        let Some(Control::Outline(outline)) = self.controls.get(&branch.tree) else {
+            return;
+        };
+        let _ = tree.set_text(
+            branch.parts.fold,
+            outline.indicators[usize::from(open)].clone(),
+        );
+    }
+
     pub(super) fn toggle_row(
         &mut self,
         tree: &mut UiTree,
@@ -162,24 +229,24 @@ impl Widgets {
         let Some(Target::Row(branch)) = self.targets.get(&row).copied() else {
             return false;
         };
-        if tree.children(branch.children).is_empty() {
+        if tree.children(branch.parts.children).is_empty() {
             return false;
         }
         let hidden = tree
-            .style(branch.children)
+            .style(branch.parts.children)
             .is_some_and(|style| style.display == Display::None);
         let open = open.unwrap_or(hidden);
         set_expanded(tree, row, open);
         if !open {
-            self.suspend(tree, branch.children);
+            self.suspend(tree, branch.parts.children);
         }
         set_display(
             tree,
-            branch.children,
+            branch.parts.children,
             if open { Display::Flex } else { Display::None },
         );
-        tree.set_control_activation(branch.fold, true);
-        let _ = tree.set_text(branch.fold, fold_label(open, true));
+        tree.set_control_activation(branch.parts.fold, true);
+        self.update_indicator(tree, branch, open);
         true
     }
 
@@ -197,7 +264,11 @@ impl Widgets {
     }
 
     /// Applies an accepted local TreeView drop after the host validates the move.
+    #[must_use]
     pub fn apply_tree_drop(&mut self, tree: &mut UiTree, action: &UiAction) -> bool {
+        if !self.owns_tree(tree) {
+            return false;
+        }
         let UiAction::DragDrop {
             source: Some(source),
             target,
@@ -218,12 +289,12 @@ impl Widgets {
             return false;
         }
         let parent = match zone {
-            DropZone::Inside => Some(to.children),
-            _ => tree.parent(to.group),
+            DropZone::Inside => Some(to.parts.children),
+            _ => tree.parent(to.parts.group),
         };
         let Some(parent) = parent else { return false };
-        let previous = tree.parent(from.group);
-        if tree.append_child(parent, from.group).is_err() {
+        let previous = tree.parent(from.parts.group);
+        if tree.append_child(parent, from.parts.group).is_err() {
             return false;
         }
         if *zone == DropZone::Inside {
@@ -232,17 +303,17 @@ impl Widgets {
             let siblings: Vec<_> = tree
                 .children(parent)
                 .iter()
-                .filter(|&&child| child != from.group)
+                .filter(|&&child| child != from.parts.group)
                 .copied()
                 .collect();
             let mut order = Vec::with_capacity(siblings.len() + 1);
             for sibling in siblings {
-                if sibling == to.group && *zone == DropZone::Before {
-                    order.push(from.group);
+                if sibling == to.parts.group && *zone == DropZone::Before {
+                    order.push(from.parts.group);
                 }
                 order.push(sibling);
-                if sibling == to.group && *zone == DropZone::After {
-                    order.push(from.group);
+                if sibling == to.parts.group && *zone == DropZone::After {
+                    order.push(from.parts.group);
                 }
             }
             let _ = tree.reorder_children(parent, &order);
@@ -260,8 +331,8 @@ impl Widgets {
                     .remove(SemanticAction::EXPAND | SemanticAction::COLLAPSE);
                 tree.set_semantics(header, Some(semantics));
             }
-            tree.set_control_activation(branch.fold, false);
-            let _ = tree.set_text(branch.fold, SmolStr::default());
+            tree.set_control_activation(branch.parts.fold, false);
+            let _ = tree.set_text(branch.parts.fold, SmolStr::default());
         }
         if *zone != DropZone::Inside
             && let Some(group) = tree.parent(parent)
@@ -271,8 +342,8 @@ impl Widgets {
             let open = tree
                 .style(parent)
                 .is_some_and(|style| style.display != Display::None);
-            tree.set_control_activation(branch.fold, true);
-            let _ = tree.set_text(branch.fold, fold_label(open, true));
+            tree.set_control_activation(branch.parts.fold, true);
+            self.update_indicator(tree, *branch, open);
             set_expanded(tree, header, open);
         }
         true
@@ -296,12 +367,4 @@ pub(super) fn visible_rows(tree: &UiTree, root: NodeId) -> Vec<RowKey> {
         }
     }
     keys
-}
-
-fn fold_label(open: bool, expandable: bool) -> SmolStr {
-    if !expandable {
-        SmolStr::default()
-    } else {
-        if open { "▾" } else { "▸" }.into()
-    }
 }

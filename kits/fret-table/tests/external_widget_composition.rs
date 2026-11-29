@@ -45,8 +45,8 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
     let mut store = DataStore::new();
     let exposure = store.key::<f64>("editor.exposure");
     let snap = store.key::<bool>("editor.snap");
-    store.set_typed(exposure, 10.0);
-    store.set_typed(snap, false);
+    let _ = store.set_typed(exposure, 10.0);
+    let _ = store.set_typed(snap, false);
     let mut number = DragNumber::new(exposure.id(), store.get_typed(exposure).unwrap());
     let mut tables = Tables::default();
     let mut ui = FretTester::mount_with_store(
@@ -73,12 +73,11 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
         .unwrap();
     let divider = ui.tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(12.0),
-            height: Length::Px(24.0),
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(12.0);
+            style.height = Length::Px(24.0);
+            style.focusable = true;
+        }),
     );
     ui.tree.append_child(table_root, divider).unwrap();
     let controls = ui.mounted().unwrap().host_slot("controls").unwrap();
@@ -87,15 +86,11 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
         .spawn(
             &mut ui.tree,
             Some(controls),
-            Primitive::Toggle {
-                checked: false,
-                path: Some(snap.id()),
-            },
-            NodeStyle {
-                width: Length::Px(100.0),
-                height: Length::Px(24.0),
-                ..Default::default()
-            },
+            Primitive::Toggle(fret_widgets::Toggle::new(false, Some(snap.id()))),
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(100.0);
+                style.height = Length::Px(24.0);
+            }),
         )
         .unwrap();
     let mut semantics = ui.tree.authored_semantics(toggle).cloned().unwrap();

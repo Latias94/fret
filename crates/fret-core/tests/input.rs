@@ -1,7 +1,8 @@
+use fret_core::EventKind;
 use fret_core::behaviors::{Layer, LayerKind};
 use fret_core::input::{
-    ContextTag, CueId, CueSpec, CueTrigger, CursorIcon, HapticKind, KeyBinding, KeyCode, KeyStroke,
-    Modifiers, PointerCapture,
+    ContextTag, CueId, CueSpec, CueTrigger, CursorIcon, HapticKind, KeyBinding, KeyChord, KeyCode,
+    KeyStroke, Modifiers, PointerCapture,
 };
 use fret_core::{
     ActionId, ActionInterner, ActiveInputDevice, ChangeSource, CommitPolicy, EditPhase, InputEvent,
@@ -71,7 +72,7 @@ fn action_names_have_stable_identifiers() {
 fn removing_the_last_dispatched_root_leaves_new_editors_interactive() {
     let mut tree = UiTree::new();
     let old = tree.spawn(NodeKind::Box, NodeStyle::default());
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         old,
         InputEvent::PointerLeave {
             id: PointerId::Mouse,
@@ -82,10 +83,9 @@ fn removing_the_last_dispatched_root_leaves_new_editors_interactive() {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let editor = tree.spawn(
         NodeKind::Text("draft".into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.append_child(root, editor).unwrap();
     tree.set_text_input(editor, true);
@@ -120,26 +120,19 @@ fn a_modal_with_a_nested_focus_trap_owns_the_keyboard_and_restores_focus() {
     let button = child(&mut tree, trap, Rect::new(0.0, 0.0, 20.0, 20.0));
     tree.set_focus_scope(
         trap,
-        FocusScope {
+        Some(FocusScope {
             trap: true,
             ..Default::default()
-        },
+        }),
     );
     tree.set_focus(Some(before));
     for kind in [LayerKind::Modal, LayerKind::Menu] {
         tree.open_layer(
             root,
-            Layer {
-                root: modal,
-                kind,
-                anchor: Some(before),
-                parent_layer: None,
-                placement: None,
-                click_through_dismiss: false,
-                light_dismiss: false,
-                block_shortcuts: true,
-                hide_on_close: false,
-            },
+            Layer::new(modal, kind).with(|layer| {
+                layer.anchor = Some(before);
+                layer.block_shortcuts = true;
+            }),
         )
         .unwrap();
         assert_eq!(tree.focused(), Some(button));
@@ -163,17 +156,9 @@ fn detaching_a_branch_closes_layers_inside_it_and_layers_anchored_to_it() {
     for (layer, anchor) in [(attached, None), (anchored, Some(anchor))] {
         tree.open_layer(
             root,
-            Layer {
-                root: layer,
-                anchor,
-                kind: LayerKind::Popover,
-                parent_layer: None,
-                placement: None,
-                click_through_dismiss: false,
-                light_dismiss: false,
-                block_shortcuts: false,
-                hide_on_close: false,
-            },
+            Layer::new(layer, LayerKind::Popover).with(|layer| {
+                layer.anchor = anchor;
+            }),
         )
         .unwrap();
     }
@@ -187,10 +172,9 @@ fn detaching_a_branch_closes_layers_inside_it_and_layers_anchored_to_it() {
 fn child(tree: &mut UiTree, parent: NodeId, bounds: Rect) -> NodeId {
     let id = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.set_bounds(id, bounds);
     tree.append_child(parent, id).unwrap();
@@ -220,17 +204,16 @@ fn capture_release_cancel_and_removal_never_leak_a_click() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            pointer_events: PointerEvents::BoxNone,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.pointer_events = PointerEvents::BoxNone;
+        }),
     );
     let a = child(&mut tree, root, Rect::new(0.0, 0.0, 20.0, 20.0));
     let b = child(&mut tree, root, Rect::new(30.0, 0.0, 20.0, 20.0));
     let mouse = PointerId::Mouse;
     let touch = PointerId::Touch(7);
-    tree.set_click_action(a, ActionId(1));
-    tree.set_click_action(b, ActionId(2));
+    tree.set_click_action(a, Some(ActionId(1)));
+    tree.set_click_action(b, Some(ActionId(2)));
     tree.set_write_bindings(
         a,
         &[(
@@ -257,7 +240,7 @@ fn capture_release_cancel_and_removal_never_leak_a_click() {
     assert!(tree.pointer_capture(mouse).is_none());
     assert!(tree.drain_actions().next().is_none());
     assert!(tree.pseudo_state(b).contains(PseudoState::ACTIVE));
-    tree.dispatch_input(root, InputEvent::PointerCancel { id: touch });
+    let _ = tree.dispatch_input(root, InputEvent::PointerCancel { id: touch });
     assert!(!tree.pseudo_state(b).contains(PseudoState::ACTIVE));
 
     let capture = PointerCapture {
@@ -298,7 +281,7 @@ fn capture_release_cancel_and_removal_never_leak_a_click() {
     );
     assert!(tree.pointer_capture(mouse).is_none());
     assert!(tree.capture_pointer(capture));
-    tree.remove_subtree(a);
+    let _ = tree.remove_subtree(a);
     assert!(tree.pointer_capture(mouse).is_none());
     let response = tree.dispatch_input(root, up(mouse, 500.0, 5.0));
     assert_eq!(response.pointer_lock, Some(false));
@@ -329,10 +312,9 @@ fn focused_editor_accepts_native_text_after_unhandled_key_down() {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let editor = tree.spawn(
         NodeKind::Text("edit".into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.append_child(root, editor).unwrap();
     let plain = || key(KeyCode::Character("7".into()), Modifiers::default());
@@ -358,17 +340,9 @@ fn focused_editor_accepts_native_text_after_unhandled_key_down() {
 
     tree.open_layer(
         root,
-        Layer {
-            root: editor,
-            kind: LayerKind::Modal,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: true,
-            hide_on_close: false,
-        },
+        Layer::new(editor, LayerKind::Modal).with(|layer| {
+            layer.block_shortcuts = true;
+        }),
     )
     .unwrap();
     assert_eq!(route(&mut tree, option()), (true, true));
@@ -376,7 +350,7 @@ fn focused_editor_accepts_native_text_after_unhandled_key_down() {
         route(&mut tree, key(KeyCode::Backspace, Modifiers::default())),
         (true, false)
     );
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::ImePreedit {
             text: "汉".into(),
@@ -384,8 +358,8 @@ fn focused_editor_accepts_native_text_after_unhandled_key_down() {
         },
     );
     assert_eq!(route(&mut tree, plain()), (true, false));
-    tree.dispatch_input(root, InputEvent::TextCommit("汉".into()));
-    tree.set_event_actions(editor, &[("key-down".into(), ActionId(1))]);
+    let _ = tree.dispatch_input(root, InputEvent::TextCommit("汉".into()));
+    tree.set_event_actions(editor, &[(EventKind::KeyDown, ActionId(1))]);
     assert_eq!(route(&mut tree, plain()), (true, false));
 }
 
@@ -396,10 +370,9 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
     let outer = child(&mut tree, root, Rect::new(0.0, 0.0, 30.0, 30.0));
     let editor = tree.spawn(
         NodeKind::Text("edit".into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.append_child(outer, editor).unwrap();
     tree.set_focus(Some(editor));
@@ -413,27 +386,27 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
         (Some("panel"), 3),
         (Some("editor"), 4),
     ] {
-        assert!(tree.keymap_mut().bind(KeyBinding {
-            chord: smallvec::smallvec![character("k"), character("c")],
+        tree.keymap_mut().bind(KeyBinding {
+            chord: KeyChord::Sequence(character("k"), character("c")),
             context: context.map(|s| ContextTag(s.into())),
             action: ActionId(action),
             layer: 0,
             allow_in_text_input: false,
             repeat: false,
-        }));
+        });
     }
-    assert!(tree.keymap_mut().bind(KeyBinding {
-        chord: smallvec::smallvec![KeyStroke {
+    tree.keymap_mut().bind(KeyBinding {
+        chord: KeyChord::Single(KeyStroke {
             physical_key: None,
             key: KeyCode::Character("x".into()),
-            modifiers: Modifiers::default()
-        }],
+            modifiers: Modifiers::default(),
+        }),
         context: None,
         action: ActionId(5),
         layer: 0,
         allow_in_text_input: false,
         repeat: false,
-    }));
+    });
     fn chord(tree: &mut UiTree, root: NodeId) {
         for ch in ["k", "c"] {
             let response = tree.dispatch_input(
@@ -451,16 +424,19 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
             root,
             InputEvent::ImePreedit {
                 text: "你好".into(),
-                selection_utf16: Some(0..2)
+                selection_utf16: Some(fret_core::Utf16Range::new(0, 2))
             }
         )
         .consumed
     );
     chord(&mut tree, root);
     assert!(tree.drain_actions().next().is_none());
-    assert_eq!(tree.marked_range_utf16(editor), Some(4..6));
-    tree.dispatch_input(root, InputEvent::TextCommit("你好".into()));
-    tree.dispatch_input(
+    assert_eq!(
+        tree.marked_range_utf16(editor),
+        Some(fret_core::Utf16Range::new(4, 6))
+    );
+    let _ = tree.dispatch_input(root, InputEvent::TextCommit("你好".into()));
+    let _ = tree.dispatch_input(
         root,
         key(KeyCode::Character("x".into()), Modifiers::default()),
     );
@@ -489,23 +465,16 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
     let b = child(&mut tree, modal, Rect::new(75.0, 0.0, 20.0, 20.0));
     tree.open_layer(
         root,
-        Layer {
-            root: modal,
-            kind: LayerKind::Modal,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: true,
-            block_shortcuts: true,
-            hide_on_close: false,
-        },
+        Layer::new(modal, LayerKind::Modal).with(|layer| {
+            layer.light_dismiss = true;
+            layer.block_shortcuts = true;
+        }),
     )
     .unwrap();
     assert_eq!(tree.focused(), Some(a));
     tree.set_focus(Some(below));
     assert_eq!(tree.focused(), Some(a));
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::Navigate {
             direction: NavDirection::Right,
@@ -515,14 +484,14 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
     assert_eq!(tree.focused(), Some(b));
     assert!(tree.focus_visible());
     tree.keymap_mut().bind(KeyBinding {
-        chord: smallvec::smallvec![character("k")],
+        chord: KeyChord::Single(character("k")),
         context: None,
         action: ActionId(6),
         layer: 0,
         allow_in_text_input: true,
         repeat: false,
     });
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::KeyDown {
             stroke: character("k"),
@@ -530,16 +499,16 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
         },
     );
     assert!(tree.drain_actions().next().is_none());
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::Navigate {
             direction: NavDirection::Right,
             device: ActiveInputDevice::Gamepad,
         },
     );
-    tree.dispatch_input(root, key(KeyCode::Modifier, Modifiers::default()));
+    let _ = tree.dispatch_input(root, key(KeyCode::Modifier, Modifiers::default()));
     for (x, dx) in [(80.0, 2.0), (82.0, 2.0)] {
-        tree.dispatch_input(
+        let _ = tree.dispatch_input(
             root,
             InputEvent::PointerMove {
                 id: PointerId::Mouse,
@@ -551,7 +520,7 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
     }
     assert_eq!(tree.active_input_device(), ActiveInputDevice::Gamepad);
     assert!(!tree.pseudo_state(b).contains(PseudoState::HOVERED));
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::PointerMove {
             id: PointerId::Mouse,
@@ -575,10 +544,9 @@ fn transformed_viewport_hit_uses_fitted_content_and_cues_are_separate() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            pointer_events: PointerEvents::BoxNone,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.pointer_events = PointerEvents::BoxNone;
+        }),
     );
     let viewport = tree.spawn(
         NodeKind::Viewport {
@@ -634,7 +602,7 @@ fn transformed_viewport_hit_uses_fitted_content_and_cues_are_separate() {
             }),
         );
     }
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::PointerMove {
             id: PointerId::Mouse,
@@ -643,11 +611,11 @@ fn transformed_viewport_hit_uses_fitted_content_and_cues_are_separate() {
             delta: [1.0, 0.0],
         },
     );
-    tree.dispatch_input(root, down(PointerId::Mouse, 5.0, 5.0));
+    let _ = tree.dispatch_input(root, down(PointerId::Mouse, 5.0, 5.0));
     tree.set_input_seat(3);
-    tree.dispatch_input(root, up(PointerId::Mouse, 5.0, 5.0));
+    let _ = tree.dispatch_input(root, up(PointerId::Mouse, 5.0, 5.0));
     tree.set_pseudo_state(button, PseudoState::DISABLED, true);
-    tree.dispatch_input(root, down(PointerId::Mouse, 5.0, 5.0));
+    let _ = tree.dispatch_input(root, down(PointerId::Mouse, 5.0, 5.0));
     assert!(tree.drain_actions().next().is_none());
     let cues = tree.drain_cues();
     assert_eq!(
@@ -670,9 +638,9 @@ fn layer_changes_clear_old_hover_chains_and_suppress_closed_capture_releases() {
     tree.set_bounds(root, Rect::new(0.0, 0.0, 100.0, 100.0));
     let menu = child(&mut tree, root, Rect::new(0.0, 0.0, 30.0, 30.0));
     let target = child(&mut tree, menu, Rect::new(0.0, 0.0, 20.0, 20.0));
-    tree.set_click_action(target, ActionId(8));
+    tree.set_click_action(target, Some(ActionId(8)));
     let id = PointerId::Mouse;
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::PointerMove {
             id,
@@ -684,53 +652,37 @@ fn layer_changes_clear_old_hover_chains_and_suppress_closed_capture_releases() {
     assert!(tree.pseudo_state(root).contains(PseudoState::HOVERED));
     tree.open_layer(
         root,
-        Layer {
-            root: menu,
-            kind: LayerKind::Menu,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: true,
-            block_shortcuts: false,
-            hide_on_close: false,
-        },
+        Layer::new(menu, LayerKind::Menu).with(|layer| {
+            layer.light_dismiss = true;
+        }),
     )
     .unwrap();
     assert!(!tree.pseudo_state(root).contains(PseudoState::HOVERED));
-    tree.dispatch_input(root, down(id, 5.0, 5.0));
+    let _ = tree.dispatch_input(root, down(id, 5.0, 5.0));
     assert_eq!(
         tree.pointer_capture(id).map(|capture| capture.target),
         Some(target)
     );
-    tree.close_layer(menu);
+    let _ = tree.close_layer(menu);
     let release = tree.dispatch_input(root, up(id, 5.0, 5.0));
     assert!(release.consumed && release.target.is_none());
     assert!(tree.pointer_capture(id).is_none());
     assert!(tree.drain_actions().next().is_none());
 
     let below = child(&mut tree, root, Rect::new(70.0, 0.0, 20.0, 20.0));
-    tree.dispatch_input(root, down(id, 75.0, 5.0));
+    let _ = tree.dispatch_input(root, down(id, 75.0, 5.0));
     assert_eq!(
         tree.pointer_capture(id).map(|capture| capture.target),
         Some(below)
     );
     tree.open_layer(
         root,
-        Layer {
-            root: menu,
-            kind: LayerKind::Modal,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: true,
-            hide_on_close: false,
-        },
+        Layer::new(menu, LayerKind::Modal).with(|layer| {
+            layer.block_shortcuts = true;
+        }),
     )
     .unwrap();
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::PointerMove {
             id,
@@ -740,7 +692,7 @@ fn layer_changes_clear_old_hover_chains_and_suppress_closed_capture_releases() {
         },
     );
     assert!(tree.pointer_capture(id).is_none());
-    tree.close_layer(menu);
+    let _ = tree.close_layer(menu);
     let release = tree.dispatch_input(root, up(id, 105.0, 5.0));
     assert!(release.consumed && release.target.is_none());
 }
@@ -758,14 +710,14 @@ fn viewport_children_capture_click_and_keep_hover_after_matching_release() {
     );
     tree.set_bounds(viewport, Rect::new(0.0, 0.0, 100.0, 100.0));
     let button = child(&mut tree, viewport, Rect::new(0.0, 0.0, 30.0, 30.0));
-    tree.set_click_action(button, ActionId(1));
+    tree.set_click_action(button, Some(ActionId(1)));
     let mouse = PointerId::Mouse;
     let press = tree.dispatch_input(viewport, down(mouse, 5.0, 5.0));
     assert_eq!(
         (press.target, press.viewport_hit, press.cursor),
         (Some(button), None, CursorIcon::Pointer)
     );
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         viewport,
         InputEvent::PointerUp {
             id: mouse,
@@ -776,7 +728,7 @@ fn viewport_children_capture_click_and_keep_hover_after_matching_release() {
     );
     assert_eq!(tree.pointer_capture(mouse).unwrap().target, button);
     assert!(tree.pseudo_state(button).contains(PseudoState::ACTIVE));
-    tree.dispatch_input(viewport, up(mouse, 5.0, 5.0));
+    let _ = tree.dispatch_input(viewport, up(mouse, 5.0, 5.0));
     assert!(tree.pseudo_state(button).contains(PseudoState::HOVERED));
     assert!(!tree.pseudo_state(button).contains(PseudoState::ACTIVE));
     assert!(matches!(
@@ -798,8 +750,8 @@ fn modal_shield_cancels_capture_without_routing_to_overlay() {
     tree.set_event_actions(
         button,
         &[
-            ("pointer-move".into(), ActionId(1)),
-            ("wheel".into(), ActionId(2)),
+            (EventKind::PointerMove, ActionId(1)),
+            (EventKind::Wheel, ActionId(2)),
         ],
     );
     let id = PointerId::Mouse;
@@ -809,20 +761,12 @@ fn modal_shield_cancels_capture_without_routing_to_overlay() {
         y: 5.0,
         delta: [5.0, 0.0],
     };
-    tree.dispatch_input(root, down(id, 5.0, 5.0));
+    let _ = tree.dispatch_input(root, down(id, 5.0, 5.0));
     tree.open_layer(
         root,
-        Layer {
-            root: overlay,
-            kind: LayerKind::Modal,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: true,
-            hide_on_close: false,
-        },
+        Layer::new(overlay, LayerKind::Modal).with(|layer| {
+            layer.block_shortcuts = true;
+        }),
     )
     .unwrap();
     let wheel = InputEvent::Wheel {
@@ -841,7 +785,7 @@ fn modal_shield_cancels_capture_without_routing_to_overlay() {
         tree.dispatch_input(root, motion.clone()).target,
         Some(button)
     );
-    tree.close_layer(overlay);
+    let _ = tree.close_layer(overlay);
     let capture = PointerCapture {
         id,
         button: PointerButton::Primary,
@@ -850,7 +794,7 @@ fn modal_shield_cancels_capture_without_routing_to_overlay() {
         cancel_on_escape: true,
     };
     assert!(tree.capture_pointer(capture));
-    tree.dispatch_input(root, key(KeyCode::Escape, Modifiers::default()));
+    let _ = tree.dispatch_input(root, key(KeyCode::Escape, Modifiers::default()));
     assert_eq!(
         tree.dispatch_input(root, motion.clone()).target,
         Some(below)
@@ -861,8 +805,8 @@ fn modal_shield_cancels_capture_without_routing_to_overlay() {
         Some(below)
     );
 
-    tree.dispatch_input(root, down(id, 5.0, 5.0));
-    tree.dispatch_input(root, key(KeyCode::Escape, Modifiers::default()));
+    let _ = tree.dispatch_input(root, down(id, 5.0, 5.0));
+    let _ = tree.dispatch_input(root, key(KeyCode::Escape, Modifiers::default()));
     let secondary = tree.dispatch_input(
         root,
         InputEvent::PointerUp {
@@ -893,38 +837,29 @@ fn empty_preedit_and_aborted_chord_allow_edit_keys_inside_modal() {
     let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
     let input = tree.spawn(
         NodeKind::Text("".into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.append_child(modal, input).unwrap();
     tree.open_layer(
         root,
-        Layer {
-            root: modal,
-            kind: LayerKind::Modal,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: true,
-            hide_on_close: false,
-        },
+        Layer::new(modal, LayerKind::Modal).with(|layer| {
+            layer.block_shortcuts = true;
+        }),
     )
     .unwrap();
     tree.set_text_editing(input, true);
     tree.set_event_actions(
         input,
         &[
-            ("key-down".into(), ActionId(1)),
-            ("cancel".into(), ActionId(2)),
+            (EventKind::KeyDown, ActionId(1)),
+            (EventKind::Cancel, ActionId(2)),
         ],
     );
     tree.set_key_context(input, Some(ContextTag("edit".into())));
     tree.keymap_mut().bind(KeyBinding {
-        chord: smallvec::smallvec![character("k"), character("c")],
+        chord: KeyChord::Sequence(character("k"), character("c")),
         context: Some(ContextTag("edit".into())),
         action: ActionId(3),
         layer: 0,
@@ -934,46 +869,41 @@ fn empty_preedit_and_aborted_chord_allow_edit_keys_inside_modal() {
     let popup = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.open_layer(
         root,
-        Layer {
-            root: popup,
-            kind: LayerKind::Popover,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: true,
-            block_shortcuts: false,
-            hide_on_close: false,
-        },
+        Layer::new(popup, LayerKind::Popover).with(|layer| {
+            layer.light_dismiss = true;
+        }),
     )
     .unwrap();
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::KeyDown {
             stroke: character("k"),
             repeat: false,
         },
     );
-    tree.dispatch_input(root, key(KeyCode::Escape, Modifiers::default()));
+    let _ = tree.dispatch_input(root, key(KeyCode::Escape, Modifiers::default()));
     assert!(tree.layers().contains(popup));
     assert!(tree.drain_actions().next().is_none());
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::ImePreedit {
             text: "汉".into(),
             selection_utf16: None,
         },
     );
-    assert_eq!(tree.marked_range_utf16(input), Some(0..1));
-    tree.dispatch_input(
+    assert_eq!(
+        tree.marked_range_utf16(input),
+        Some(fret_core::Utf16Range::new(0, 1))
+    );
+    let _ = tree.dispatch_input(
         root,
         InputEvent::ImePreedit {
             text: "".into(),
-            selection_utf16: Some(0..0),
+            selection_utf16: Some(fret_core::Utf16Range::new(0, 0)),
         },
     );
     assert!(tree.marked_range_utf16(input).is_none());
-    tree.dispatch_input(root, key(KeyCode::Backspace, Modifiers::default()));
+    let _ = tree.dispatch_input(root, key(KeyCode::Backspace, Modifiers::default()));
     assert!(
         matches!(tree.drain_actions().next(), Some(UiAction::Trigger { source, action: ActionId(1), .. }) if source == input)
     );
@@ -1033,10 +963,10 @@ fn releasing_a_capture_rehits_non_touch_hover_without_activating_either_node() {
         let root = tree.spawn(NodeKind::Box, NodeStyle::default());
         let first = child(&mut tree, root, Rect::new(0.0, 0.0, 20.0, 20.0));
         let second = child(&mut tree, root, Rect::new(20.0, 0.0, 20.0, 20.0));
-        tree.set_click_action(first, ActionId(1));
-        tree.set_click_action(second, ActionId(2));
-        tree.dispatch_input(root, down(id, 5.0, 5.0));
-        tree.dispatch_input(
+        tree.set_click_action(first, Some(ActionId(1)));
+        tree.set_click_action(second, Some(ActionId(2)));
+        let _ = tree.dispatch_input(root, down(id, 5.0, 5.0));
+        let _ = tree.dispatch_input(
             root,
             InputEvent::PointerMove {
                 id,
@@ -1067,9 +997,9 @@ fn pointer_leave_clears_only_that_pointer_without_releasing_capture() {
     let second = child(&mut tree, root, Rect::new(20.0, 0.0, 20.0, 20.0));
     let pen = PointerId::Pen(1);
     let touch = PointerId::Touch(2);
-    tree.dispatch_input(root, down(pen, 10.0, 5.0));
+    let _ = tree.dispatch_input(root, down(pen, 10.0, 5.0));
     for (id, x) in [(pen, 10.0), (touch, 30.0)] {
-        tree.dispatch_input(
+        let _ = tree.dispatch_input(
             root,
             InputEvent::PointerMove {
                 id,
@@ -1082,7 +1012,7 @@ fn pointer_leave_clears_only_that_pointer_without_releasing_capture() {
     let hovered = |tree: &UiTree, id| tree.pseudo_state(id).contains(PseudoState::HOVERED);
     assert!(hovered(&tree, first));
     assert!(hovered(&tree, second));
-    tree.dispatch_input(root, InputEvent::PointerLeave { id: pen });
+    let _ = tree.dispatch_input(root, InputEvent::PointerLeave { id: pen });
     assert!(!hovered(&tree, first));
     assert!(hovered(&tree, second));
     assert!(hovered(&tree, root));
@@ -1091,8 +1021,8 @@ fn pointer_leave_clears_only_that_pointer_without_releasing_capture() {
         tree.dispatch_input(root, up(pen, 30.0, 5.0)).target,
         Some(first)
     );
-    tree.dispatch_input(root, InputEvent::PointerLeave { id: pen });
-    tree.dispatch_input(root, InputEvent::PointerLeave { id: touch });
+    let _ = tree.dispatch_input(root, InputEvent::PointerLeave { id: pen });
+    let _ = tree.dispatch_input(root, InputEvent::PointerLeave { id: touch });
     assert!(!hovered(&tree, second));
     assert!(!hovered(&tree, root));
 }
@@ -1104,14 +1034,13 @@ fn detaching_an_editor_retires_its_focus_clipboard_ime_and_capture() {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let editor = tree.spawn(
         NodeKind::Text("ABC".into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.append_child(root, editor).unwrap();
     tree.set_text_input(editor, true);
-    tree.set_click_action(editor, ActionId(45));
+    tree.set_click_action(editor, Some(ActionId(45)));
     tree.set_focus(Some(editor));
     assert!(tree.set_text_selection_utf16(editor, [0, 3]));
     assert_eq!(tree.copy_selection(root), Some("ABC"));
@@ -1159,10 +1088,9 @@ fn moving_a_hovered_editor_out_of_a_modal_clears_old_ancestors_and_recovers_focu
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
     let branch = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let focusable = NodeStyle {
-        focusable: true,
-        ..Default::default()
-    };
+    let focusable = NodeStyle::default().with(|style| {
+        style.focusable = true;
+    });
     let editor = tree.spawn(NodeKind::Text("old".into()), focusable.clone());
     let fallback = tree.spawn(NodeKind::Box, focusable);
     tree.append_child(modal, fallback).unwrap();
@@ -1174,21 +1102,13 @@ fn moving_a_hovered_editor_out_of_a_modal_clears_old_ancestors_and_recovers_focu
     tree.set_text_input(editor, true);
     tree.open_layer(
         root,
-        Layer {
-            root: modal,
-            kind: LayerKind::Modal,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: true,
-            hide_on_close: false,
-        },
+        Layer::new(modal, LayerKind::Modal).with(|layer| {
+            layer.block_shortcuts = true;
+        }),
     )
     .unwrap();
     tree.set_focus(Some(editor));
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         PointerPhase::Move([12.0, 0.0]).at(PointerId::Mouse, [8.0, 8.0]),
     );
@@ -1205,10 +1125,9 @@ fn rotated_child_clip_uses_the_containers_local_rectangle() {
     let mut tree = UiTree::new();
     let clip = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            clip_children: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.clip_children = true;
+        }),
     );
     let child = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.append_child(clip, child).unwrap();
@@ -1234,10 +1153,9 @@ fn menu_over_modal_receives_keys_and_blurs_its_editor_on_background_click() {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
     let menu = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let focusable = NodeStyle {
-        focusable: true,
-        ..Default::default()
-    };
+    let focusable = NodeStyle::default().with(|style| {
+        style.focusable = true;
+    });
     let button = tree.spawn(NodeKind::Box, focusable.clone());
     let editor = tree.spawn(NodeKind::Text("draft".into()), focusable);
     tree.append_child(menu, editor).unwrap();
@@ -1246,34 +1164,26 @@ fn menu_over_modal_receives_keys_and_blurs_its_editor_on_background_click() {
     tree.set_bounds(editor, Rect::new(0.0, 0.0, 50.0, 20.0));
     tree.set_bounds(button, Rect::new(0.0, 40.0, 50.0, 20.0));
     tree.set_text_input(editor, true);
-    tree.set_click_action(button, ActionId(78));
+    tree.set_click_action(button, Some(ActionId(78)));
     for (layer, kind, block_shortcuts) in [
         (modal, LayerKind::Modal, true),
         (menu, LayerKind::Menu, false),
     ] {
         tree.open_layer(
             root,
-            Layer {
-                root: layer,
-                kind,
-                anchor: None,
-                parent_layer: None,
-                placement: None,
-                click_through_dismiss: false,
-                light_dismiss: false,
-                block_shortcuts,
-                hide_on_close: false,
-            },
+            Layer::new(layer, kind).with(|layer| {
+                layer.block_shortcuts = block_shortcuts;
+            }),
         )
         .unwrap();
     }
     tree.set_focus(Some(editor));
     assert!(tree.is_text_editing(editor));
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, [80.0, 80.0]),
     );
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, [80.0, 80.0]),
     );
@@ -1305,7 +1215,7 @@ fn hiding_disabling_or_covering_a_branch_releases_pointer_lock_immediately() {
             tree.set_bounds(id, Rect::new(0.0, 0.0, 40.0, 40.0));
         }
         let mouse = PointerId::Mouse;
-        tree.dispatch_input(root, PointerPhase::Move([8.0, 0.0]).at(mouse, [8.0, 8.0]));
+        let _ = tree.dispatch_input(root, PointerPhase::Move([8.0, 0.0]).at(mouse, [8.0, 8.0]));
         assert!(tree.pseudo_state(button).contains(PseudoState::HOVERED));
         assert!(tree.capture_pointer(PointerCapture {
             id: mouse,
@@ -1324,17 +1234,9 @@ fn hiding_disabling_or_covering_a_branch_releases_pointer_lock_immediately() {
                 let layer = tree.spawn(NodeKind::Box, NodeStyle::default());
                 tree.open_layer(
                     root,
-                    Layer {
-                        root: layer,
-                        kind: LayerKind::Modal,
-                        anchor: None,
-                        parent_layer: None,
-                        placement: None,
-                        click_through_dismiss: false,
-                        light_dismiss: false,
-                        block_shortcuts: true,
-                        hide_on_close: false,
-                    },
+                    Layer::new(layer, LayerKind::Modal).with(|layer| {
+                        layer.block_shortcuts = true;
+                    }),
                 )
                 .unwrap();
             }
@@ -1356,17 +1258,9 @@ fn closed_layer_does_not_restore_its_return_editor_after_it_leaves_the_surface()
     let popup = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.open_layer(
         root,
-        Layer {
-            root: popup,
-            kind: LayerKind::Modal,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: true,
-            hide_on_close: false,
-        },
+        Layer::new(popup, LayerKind::Modal).with(|layer| {
+            layer.block_shortcuts = true;
+        }),
     )
     .unwrap();
     let stash = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -1390,7 +1284,7 @@ fn reparenting_to_a_detached_container_retires_capture_editing_and_focus() {
     }
     tree.set_text_input(editor, true);
     let mouse = PointerId::Mouse;
-    tree.dispatch_input(root, PointerPhase::Move([9.0, 0.0]).at(mouse, [10.0, 10.0]));
+    let _ = tree.dispatch_input(root, PointerPhase::Move([9.0, 0.0]).at(mouse, [10.0, 10.0]));
     assert!(tree.set_focus_in(root, editor));
     assert!(tree.capture_pointer(PointerCapture {
         id: mouse,
@@ -1399,7 +1293,7 @@ fn reparenting_to_a_detached_container_retires_capture_editing_and_focus() {
         pointer_lock: true,
         cancel_on_escape: true,
     }));
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::ImePreedit {
             text: "仮".into(),
@@ -1432,10 +1326,9 @@ fn detached_layer_cannot_bypass_an_unavailable_surface_or_paint_its_caret() {
         let popup = tree.spawn(NodeKind::Box, NodeStyle::default());
         let editor = tree.spawn(
             NodeKind::Text("draft".into()),
-            NodeStyle {
-                focusable: true,
-                ..Default::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.focusable = true;
+            }),
         );
         tree.append_child(popup, editor).unwrap();
         tree.set_bounds(editor, Rect::new(0.0, 0.0, 80.0, 24.0));
@@ -1444,24 +1337,15 @@ fn detached_layer_cannot_bypass_an_unavailable_surface_or_paint_its_caret() {
         assert!(tree.is_text_editing(editor));
         tree.set_semantics(
             root,
-            Some(SemanticsNode {
-                flags: flag,
-                ..Default::default()
-            }),
+            Some(SemanticsNode::default().with(|node| {
+                node.flags = flag;
+            })),
         );
         tree.open_layer(
             root,
-            Layer {
-                root: popup,
-                kind: LayerKind::Modal,
-                anchor: None,
-                parent_layer: None,
-                placement: None,
-                click_through_dismiss: false,
-                light_dismiss: false,
-                block_shortcuts: true,
-                hide_on_close: false,
-            },
+            Layer::new(popup, LayerKind::Modal).with(|layer| {
+                layer.block_shortcuts = true;
+            }),
         )
         .unwrap();
         let mut cache = TextLayoutCache::new();
@@ -1473,7 +1357,7 @@ fn detached_layer_cannot_bypass_an_unavailable_surface_or_paint_its_caret() {
                 .iter()
                 .any(|cmd| matches!(cmd, DrawCmd::SdfQuad { .. }))
         );
-        tree.cancel_text_editing(editor);
+        let _ = tree.cancel_text_editing(editor);
         tree.set_focus(Some(editor));
         tree.set_text_editing(editor, true);
         assert_eq!(tree.focused(), None);
@@ -1506,20 +1390,18 @@ fn active_popover_editor_wants_keys_above_an_unavailable_modal_and_keeps_its_tra
     let behind = child(&mut tree, modal, Rect::new(50.0, 50.0, 20.0, 20.0));
     tree.set_semantics(
         modal,
-        Some(SemanticsNode {
-            flags: F::DISABLED,
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.flags = F::DISABLED;
+        })),
     );
     let popover = tree.spawn(NodeKind::Box, NodeStyle::default());
     let trap = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.append_child(popover, trap).unwrap();
     let editor = tree.spawn(
         NodeKind::Text("draft".into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.append_child(trap, editor).unwrap();
     tree.set_text_input(editor, true);
@@ -1527,27 +1409,13 @@ fn active_popover_editor_wants_keys_above_an_unavailable_modal_and_keeps_its_tra
     let outside = child(&mut tree, popover, Rect::new(20.0, 0.0, 20.0, 20.0));
     tree.set_focus_scope(
         trap,
-        FocusScope {
+        Some(FocusScope {
             trap: true,
             ..Default::default()
-        },
+        }),
     );
     for (id, kind) in [(modal, LayerKind::Modal), (popover, LayerKind::Popover)] {
-        tree.open_layer(
-            root,
-            Layer {
-                root: id,
-                kind,
-                anchor: None,
-                parent_layer: None,
-                placement: None,
-                click_through_dismiss: false,
-                light_dismiss: false,
-                block_shortcuts: false,
-                hide_on_close: false,
-            },
-        )
-        .unwrap();
+        tree.open_layer(root, Layer::new(id, kind)).unwrap();
     }
     assert!(!tree.wants_keyboard(root));
     assert!(tree.set_focus_in(root, editor));
@@ -1556,7 +1424,7 @@ fn active_popover_editor_wants_keys_above_an_unavailable_modal_and_keeps_its_tra
     assert!(!tree.set_focus_in(root, behind));
     assert!(!tree.set_focus_in(root, outside));
     for expected in [other, editor] {
-        tree.dispatch_input(
+        let _ = tree.dispatch_input(
             root,
             InputEvent::KeyDown {
                 stroke: KeyStroke {
@@ -1578,44 +1446,39 @@ fn passive_hud_wheel_and_non_primary_buttons_pass_through_without_blurring() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            flex_direction: FlexDirection::Column,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.flex_direction = FlexDirection::Column;
+        }),
     );
     let text = tree.spawn(
         NodeKind::Text("HUD".into()),
-        NodeStyle {
-            width: Length::Px(90.0),
-            height: Length::Px(20.0),
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(90.0);
+            style.height = Length::Px(20.0);
+        }),
     );
     let editor = tree.spawn(
         NodeKind::Text("edit".into()),
-        NodeStyle {
-            height: Length::Px(20.0),
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.height = Length::Px(20.0);
+            style.focusable = true;
+        }),
     );
     let scroll = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(90.0),
-            height: Length::Px(20.0),
-            overflow: Overflow::Scroll,
-            flex_direction: FlexDirection::Column,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(90.0);
+            style.height = Length::Px(20.0);
+            style.overflow = Overflow::Scroll;
+            style.flex_direction = FlexDirection::Column;
+        }),
     );
     let rows = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            height: Length::Px(40.0),
-            flex_shrink: 0.0,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.height = Length::Px(40.0);
+            style.flex_shrink = 0.0;
+        }),
     );
     for id in [text, editor, scroll] {
         tree.append_child(root, id).unwrap();
@@ -1649,8 +1512,8 @@ fn passive_hud_wheel_and_non_primary_buttons_pass_through_without_blurring() {
     tree.set_event_actions(
         text,
         &[
-            ("wheel".into(), ActionId(1)),
-            ("context-menu".into(), ActionId(2)),
+            (EventKind::Wheel, ActionId(1)),
+            (EventKind::ContextMenu, ActionId(2)),
         ],
     );
     assert!(tree.dispatch_input(root, wheel(5.0)).consumed);
@@ -1676,7 +1539,7 @@ fn passive_hud_wheel_and_non_primary_buttons_pass_through_without_blurring() {
     ));
     assert_eq!(tree.focused(), Some(editor));
     tree.set_text_editing(editor, false);
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         PointerPhase::Down(PointerButton::Primary).at(mouse, [5.0, 5.0]),
     );
@@ -1694,10 +1557,10 @@ fn composite_press_can_release_on_a_sibling_with_the_same_activation_owner() {
     tree.append_child(button, label).unwrap();
     tree.set_bounds(icon, Rect::new(0.0, 0.0, 20.0, 20.0));
     tree.set_bounds(label, Rect::new(25.0, 0.0, 30.0, 20.0));
-    tree.set_click_action(button, ActionId(35));
+    tree.set_click_action(button, Some(ActionId(35)));
     let active = |tree: &UiTree, id| tree.pseudo_state(id).contains(PseudoState::ACTIVE);
     let mouse = PointerId::Mouse;
-    tree.dispatch_input(root, down(mouse, 9.0, 5.0));
+    let _ = tree.dispatch_input(root, down(mouse, 9.0, 5.0));
     assert!(active(&tree, icon) && active(&tree, button));
     assert!(!active(&tree, root) && !active(&tree, label));
     let released = tree.dispatch_input(root, up(mouse, 35.0, 5.0));
@@ -1719,10 +1582,9 @@ fn arrows_in_interactive_viewports_preserve_focus_until_explicit_navigation() {
             uv: UvRect::FULL,
             interactive: true,
         },
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.append_child(root, viewport).unwrap();
     tree.set_bounds(viewport, Rect::new(0.0, 0.0, 20.0, 20.0));
@@ -1735,7 +1597,7 @@ fn arrows_in_interactive_viewports_preserve_focus_until_explicit_navigation() {
         },
         repeat: false,
     };
-    tree.dispatch_input(root, down(PointerId::Mouse, 5.0, 5.0));
+    let _ = tree.dispatch_input(root, down(PointerId::Mouse, 5.0, 5.0));
     assert!(tree.wants_keyboard(root));
     let arrow = tree.dispatch_input(root, key(KeyCode::Arrow(NavDirection::Right)));
     assert!(!arrow.consumed);

@@ -24,7 +24,7 @@ use fret_core::input::{DragKindId, DragPayload};
 use fret_core::layout::{Size, ViewportMetrics, layout_popup_tree, layout_tree};
 use fret_core::semantics::SemanticActionRequest;
 use fret_core::text::TextLayoutCache;
-use fret_core::{InputEvent, InputResponse, NodeId, UiAction, UiTree};
+use fret_core::{InputEvent, InputResponse, NodeId, UiAction, UiCue, UiTree};
 use fret_data::DataStore;
 use fret_render::{DrawList, UiSurface};
 use fret_wgpu::FrameStats;
@@ -37,14 +37,25 @@ use self::driver::{Driver, MouseDrag};
 use self::window::{NativeWindow, Windows, live_window};
 use crate::a11y::{Accessibility, ActionResult};
 use crate::dock::{
-    ClosePlan, Dockspace, HostWindowId, PointerClearance, RetirementTicket, SurfaceId, accessors,
-    records,
+    CloseDecision, ClosePlan, Dockspace, HostWindowId, PointerClearance, RetirementTicket,
+    SurfaceId, accessors, records,
 };
 
 records! {
     #[derive(Debug, Clone)]
+    #[non_exhaustive]
     pub struct HostConfig {
         pub title: String, pub width: u32, pub height: u32,
+    }
+}
+
+impl HostConfig {
+    pub fn new(title: impl Into<String>, width: u32, height: u32) -> Self {
+        Self {
+            title: title.into(),
+            width: width.max(1),
+            height: height.max(1),
+        }
     }
 }
 
@@ -56,6 +67,7 @@ records! {
 
 records! {
     #[derive(Debug, Error)]
+    #[non_exhaustive]
     pub enum HostError {
         #[error(transparent)]
         EventLoop(#[from] winit::error::EventLoopError),
@@ -81,7 +93,7 @@ records! {
     pub struct HostedSurface {
         pub tree: UiTree, pub store: DataStore, pub widgets: Widgets, pub root: NodeId,
         pub text: TextLayoutCache, pub frame_stats: FrameStats, list: DrawList,
-        focused: Option<NodeId>, tree_id: TreeId, layout_fonts: Option<(u64, u64)>,
+        focused: Option<NodeId>, tree_id: TreeId, layout_fonts: Option<fret_render::FontScope>,
     }
 }
 
@@ -94,12 +106,14 @@ impl HostedSurface {
             focused: None, tree_id: TreeId(uuid::Uuid::new_v4()), layout_fonts: None,
         };
         /// Routes a native request through the published tree, host, and built-in controls.
+        #[must_use]
         pub fn accessibility_action(&mut self, surface: SurfaceId, app: &mut impl HostApp,
             bridge: &Accessibility, request: accesskit::ActionRequest) -> bool = match bridge.action(&mut self.tree, request) {
             ActionResult::Ignored => false,
             ActionResult::Handled => true,
             ActionResult::Widget(request) => app.handle_semantic_action(surface, self, request)
                 || self.widgets.run_semantic_action(&mut self.tree, self.root, request),
+            _ => false,
         };
     }
 
@@ -109,7 +123,7 @@ impl HostedSurface {
     }
 
     fn layout_with_placement(&mut self, surface: UiSurface, popup: Option<Placement>) {
-        let scope = (self.text.font_namespace(), self.text.font_db_rev());
+        let scope = self.text.font_scope();
         if self
             .layout_fonts
             .replace(scope)
@@ -149,12 +163,13 @@ impl HostedSurface {
     accessors! {
         /// Makes a node a grip for docking this surface when it is in a floating window.
         pub fn set_dock_drag_handle(&mut self, node: NodeId, surface: SurfaceId) -> () =
-            self.tree.set_drag_source(node, Some(DragPayload { kind: DOCK_DRAG, handle: surface.0, text: None }));
+            self.tree.set_drag_source(node, Some(DragPayload { kind: DragKindId::DOCK, handle: surface.0, text: None }));
     }
 }
 
 records! {
     #[derive(Debug)]
+    #[non_exhaustive]
     pub enum HostCommand {
         TearOut { surface: SurfaceId, config: HostConfig },
         Dock { surface: SurfaceId, window: HostWindowId },
@@ -167,10 +182,18 @@ records! {
         Exit,
     }
     #[derive(Debug)]
+    #[non_exhaustive]
     pub enum HostEvent {
         Accessibility(AccessEvent), GpuError(Arc<str>), Commands(Vec<HostCommand>),
-        GpuDrained(RetirementTicket), ResolveClose { plan: ClosePlan, approve: bool },
+        GpuDrained(RetirementTicket), ResolveClose { plan: ClosePlan, decision: CloseDecision },
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RedrawPolicy {
+    #[default]
+    OnDemand,
+    Continuous,
 }
 
 impl From<AccessEvent> for HostEvent {
@@ -187,7 +210,7 @@ pub trait HostApp {
         fn before_frame(
             &mut self, _id: SurfaceId, _ui: &mut HostedSurface, _gpu: &mut SharedGpuContext,
             _encoder: &mut wgpu::CommandEncoder, _screen: UiSurface, _dt: f32,
-        ) -> bool = false;
+        ) -> RedrawPolicy = RedrawPolicy::OnDemand;
         #[cfg(feature = "vello")]
         /// Encode vector layers into the same submission as the UI pass.
         fn vector_frame(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _frame: VectorFrame<'_, '_>)
@@ -198,9 +221,10 @@ pub trait HostApp {
             _event: Option<&InputEvent>, _response: &mut InputResponse,
         ) -> Vec<HostCommand> = Vec::new();
         fn unhandled_action(&mut self, _id: SurfaceId, _action: UiAction) -> () = ();
+        fn on_cues(&mut self, _id: SurfaceId, _cues: &[UiCue]) -> () = ();
         fn presented(&mut self, _surface: SurfaceId, _window: HostWindowId, _stats: FrameStats)
             -> Vec<HostCommand> = Vec::new();
-        fn on_close(&mut self, _plan: &ClosePlan) -> Option<bool> = Some(true);
+        fn on_close(&mut self, _plan: &ClosePlan) -> CloseDecision = CloseDecision::Allow;
         fn restore_tab(&mut self, _id: SurfaceId) -> Option<HostedSurface> = None;
         fn pointer_clearance(&mut self, _id: SurfaceId, _ui: &HostedSurface, _point: [f32; 2])
             -> PointerClearance = PointerClearance::Unobstructed;
@@ -231,9 +255,6 @@ impl std::fmt::Debug for HostSession {
     }
 }
 
-const PRIMARY: HostWindowId = HostWindowId(1);
-const ROOT: SurfaceId = SurfaceId(1);
-const DOCK_DRAG: DragKindId = DragKindId(u32::MAX);
 type Surfaces = HashMap<SurfaceId, (HostedSurface, KeepLifecycle)>;
 
 accessors! {
@@ -249,7 +270,7 @@ accessors! {
 impl HostSession {
     accessors! {
         pub fn new(config: HostConfig, primary: HostedSurface) -> Self = Self {
-            config, surfaces: HashMap::from([(ROOT, (primary, KeepLifecycle::Keep))]),
+            config, surfaces: HashMap::from([(SurfaceId::ROOT, (primary, KeepLifecycle::Keep))]),
             windows: HashMap::new(), native: HashMap::new(), dock: Dockspace::default(),
             drag: MouseDrag::default(),
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -264,6 +285,7 @@ impl HostSession {
             let surface = window.active?;
             Some((window, surface, &mut self.surfaces.get_mut(&surface)?.0))
         };
+        #[must_use]
         pub fn add_tab(&mut self, id: SurfaceId, ui: HostedSurface, lifecycle: KeepLifecycle) -> bool = {
             use std::collections::hash_map::Entry;
             let Entry::Vacant(entry) = self.surfaces.entry(id) else { return false; };

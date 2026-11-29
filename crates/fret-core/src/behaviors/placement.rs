@@ -1,8 +1,8 @@
 use bitflags::bitflags;
-use fret_render::Rect;
+use fret_render::{Affine2d, Rect};
 
 use super::{axis_overflow, finite, rect_axes};
-use crate::{NodeId, UiTree, tree::Affine2};
+use crate::{NodeId, UiTree};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PlacementSide {
@@ -164,10 +164,10 @@ impl UiTree {
         }
     }
 
-    pub(crate) fn placement_affine(&self, id: NodeId) -> Option<Affine2> {
+    pub(crate) fn placement_affine(&self, id: NodeId) -> Option<Affine2d> {
         self.layer_offsets
             .get(id)
             .copied()
-            .map(Affine2::translation)
+            .map(Affine2d::translation)
     }
 }

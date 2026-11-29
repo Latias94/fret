@@ -16,14 +16,14 @@ const ROW_HEIGHT_PROP: &str = "row-height";
 
 /// Register this spec with `fret_data::patch::mount_blueprint_with_tags`.
 /// `row-height` accepts a positive logical pixel length and defaults to 24.
-pub const DATA_TABLE_TAG: CustomTagSpec = CustomTagSpec {
-    tag: "data_table",
-    props: &[CustomPropSpec {
+pub const DATA_TABLE_TAG: CustomTagSpec = CustomTagSpec::new(
+    "data_table",
+    &[CustomPropSpec {
         name: ROW_HEIGHT_PROP,
         kind: ValueKind::Length,
         required: false,
     }],
-};
+);
 
 /// Dispatch the same delta to every kit that owns nodes in this tree.
 #[derive(Debug, Default)]

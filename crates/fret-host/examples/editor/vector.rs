@@ -1,6 +1,6 @@
 use fret_host::session::VectorFrame;
 use fret_render::TextureId;
-use fret_wgpu::vello_layer::{VelloLayerError, vello_gpu};
+use fret_wgpu::vello_layer::{VelloLayerError, VelloLayerId, vello_gpu};
 use vello_gpu::{
     Scene, TextureBindings,
     color::AlphaColor,
@@ -9,6 +9,8 @@ use vello_gpu::{
 
 pub(super) const GRID: TextureId = TextureId(2);
 pub(super) const TRACE: TextureId = TextureId(3);
+const GRID_LAYER: VelloLayerId = VelloLayerId(0);
+const TRACE_LAYER: VelloLayerId = VelloLayerId(1);
 const PLOT_SIZE: [u16; 2] = [208, 76];
 
 #[derive(Default)]
@@ -41,21 +43,26 @@ impl CurveOverlay {
         let grid_changed =
             frame
                 .prepass
-                .render(frame.encoder, GRID, 0, &scenes.grid, &self.bindings)?;
+                .render(frame.encoder, GRID_LAYER, 0, &scenes.grid, &self.bindings)?;
         let trace_changed = frame.prepass.render(
             frame.encoder,
-            TRACE,
+            TRACE_LAYER,
             size.to_bits(),
             &scenes.trace,
             &self.bindings,
         )?;
-        for (id, changed) in [(GRID, grid_changed), (TRACE, trace_changed)] {
+        for (id, texture, changed) in [
+            (GRID_LAYER, GRID, grid_changed),
+            (TRACE_LAYER, TRACE, trace_changed),
+        ] {
             if changed {
                 let desc = frame
                     .prepass
                     .external_texture(id)
                     .expect("encoded curve layer");
-                frame.renderer.register_external_texture(id, desc.clone());
+                frame
+                    .renderer
+                    .register_external_texture(texture, desc.clone());
             }
         }
         Ok(())

@@ -246,7 +246,7 @@ template Card {
     );
     let mut store = DataStore::new();
     let hp = store.key::<i32>("player.hp");
-    store.set_typed(hp, 7);
+    let _ = store.set_typed(hp, 7);
     let mut tree = UiTree::new();
     let namespace = MountId("mod.hud".into());
     let mount =

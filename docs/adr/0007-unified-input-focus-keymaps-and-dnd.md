@@ -64,12 +64,12 @@ allow semantic activation of its own anchor to close it.
 
 ### 4. Pure-Data Context `Keymap`, Typed `DragSession` & Separate `UiCue` Queue
 - **`Keymap` (~250–350 LOC, zero `Box<dyn Action>`)**:
-  - Sparse `key_contexts: SecondaryMap<NodeId, ContextTag>` + serializable `KeyBinding { chord: SmallVec<[KeyStroke; 2]>, context, action, layer, allow_in_text_input, repeat }`.
+  - Sparse `key_contexts: SecondaryMap<NodeId, ContextTag>` and serializable `KeyBinding` with a `KeyChord::Single` or two-stroke `KeyChord::Sequence`.
   - Logical character bindings compare case-insensitively. Use `KeyStroke::physical` for a USB HID key position and `Modifiers::PRIMARY` for Command on macOS or Control on Windows and Linux.
   - Native keyboard routing offers AltGr text to the editor and preserves modified dead keys for shortcuts. Native touch moves carry per-contact logical deltas. The host resolves pending layout before picking.
   - Automatically bypassed during active IME preedit (`marked_range.is_some()`), suppressed below modal `block_shortcuts` layers, and gated during `TextEditState::is_editing` for unmodified keys; scored by `(layer, context_depth, registration_index)`.
 - **Host-Neutral Transfer Drag-and-Drop (`DragSession`, M4/M5)**:
-  - Compact POD `DragPayload { kind: DragKindId, handle: u64, text: Option<SmolStr> }`, `DropZone::{Inside, Before, After}`, sparse `drag_sources` / `drop_targets`, top-layer `PointerEvents::None` drag preview.
+  - `DragPayload { kind: DragKindId, handle: u64, text: Option<SmolStr> }`, `DropZone::{Inside, Before, After}`, sparse drag sources and drop targets, and an optional `DragPreview` configuration that follows the session. The preview layer passes pointer input through.
   - Detachable via `take_drag_session` / `resume_drag_session` so `fret-host` can hand an active drag seamlessly across `dockspace` tear-out OS windows.
   - The source tree keeps the drag's lifetime. Removing its source or resetting an incompatible reused source invalidates the transferred session and suppresses its pending drop.
 - **Hostless Audio & Haptic Cues (`UiCue`)**:

@@ -9,7 +9,7 @@ use fret_host::session::HostedSurface;
 use fret_render::Color;
 use fret_widgets::primitives::{Primitive, TreeItem, TreeView, Widgets};
 use fret_widgets::virtual_list::{
-    NodePool, PoolChange, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis,
+    BandInsert, NodePool, PoolChange, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis,
 };
 
 use super::model::{GROUP_SIZE, GROUPS, SceneObject};
@@ -88,7 +88,7 @@ impl VirtualRows {
                     // Hierarchy slots own one registered TreeView subtree.
                     if let Some(&child) = tree.children(node).first() {
                         forget_text(tree, text, child);
-                        widgets.remove(tree, child);
+                        let _ = widgets.remove(tree, child);
                     }
                     if let Some(key) = key {
                         tree.append_child(panel, node).expect("virtual row parent");
@@ -107,17 +107,16 @@ impl VirtualRows {
             let height = Length::Px((self.axis.prefix(key + 1) - start) as f32);
             let style = ui.tree.style(node).expect("pooled row style");
             if style.inset.top != top || style.height != height {
-                let style = NodeStyle {
-                    position: Position::Absolute,
-                    width: Length::Percent(1.0),
-                    height,
-                    inset: EdgeInsets {
+                let style = style.clone().with(|style| {
+                    style.position = Position::Absolute;
+                    style.width = Length::Percent(100.0);
+                    style.height = height;
+                    style.inset = EdgeInsets {
                         top,
                         start: Length::Px(0.0),
                         ..EdgeInsets::default()
-                    },
-                    ..style.clone()
-                };
+                    };
+                });
                 ui.tree.set_style(node, style).expect("pooled row layout");
             }
         }
@@ -245,37 +244,35 @@ impl Hierarchy {
                     .spawn(
                         tree,
                         Some(slot),
-                        Primitive::TreeView(TreeView {
-                            items: vec![TreeItem {
+                        Primitive::TreeView(TreeView::new(
+                            vec![TreeItem {
                                 children: (first + 1..first + GROUP_SIZE).map(item).collect(),
                                 ..item(first)
                             }],
-                            selection: SelectionMode::Single,
-                            drag_kind: None,
+                            SelectionMode::Single,
+                        )),
+                        NodeStyle::default().with(|style| {
+                            style.width = Length::Percent(100.0);
                         }),
-                        NodeStyle {
-                            width: Length::Percent(1.0),
-                            ..NodeStyle::default()
-                        },
                     )
                     .expect("sector outline");
                 for id in first..first + GROUP_SIZE {
                     let row = widgets
                         .tree_row(outline, &id.to_string())
                         .expect("sector row");
-                    let style = NodeStyle {
-                        height: Length::Px(TREE_ROW as f32),
-                        flex_shrink: 0.0,
-                        align_items: AlignItems::CENTER,
-                        gap: Length::Px(5.0),
-                        padding: EdgeInsets {
+                    let style = tree.style(row).expect("row style").clone().with(|style| {
+                        style.height = Length::Px(TREE_ROW as f32);
+                        style.flex_shrink = 0.0;
+                        style.align_items = AlignItems::CENTER;
+                        style.gap = Length::Px(5.0);
+                        style.padding = EdgeInsets {
                             start: Length::Px(if id == first { 8.0 } else { 23.0 }),
                             ..EdgeInsets::ZERO
-                        },
-                        ..tree.style(row).expect("row style").clone()
-                    };
+                        };
+                    });
                     tree.set_style(row, style).expect("sector row layout");
-                    let [fold, label] = [tree.children(row)[0], tree.children(row)[1]];
+                    let fret_widgets::TreeRowParts { fold, label, .. } =
+                        widgets.tree_row_parts(row).expect("sector row parts");
                     text_style(tree, fold, 13.0, colors.accent);
                     text_style(
                         tree,
@@ -338,7 +335,11 @@ impl Console {
             .begin_frame(rows.offset, rows.height, ScrollAnchor::End);
         let sizes = [log_height(self.count)];
         rows.axis
-            .append(1, if self.variable { &sizes } else { &[] })
+            .append(if self.variable {
+                BandInsert::Variable(&sizes)
+            } else {
+                BandInsert::Uniform(1)
+            })
             .expect("log append");
         self.count += 1;
         rows.offset = rows.axis.plan(&frame, 0, &[], &[]).scroll_offset;
@@ -384,14 +385,13 @@ impl Console {
             .sync(ui, ScrollAnchor::End, 3, |tree, _, node, key| {
                 tree.set_style(
                     node,
-                    NodeStyle {
-                        padding: EdgeInsets {
+                    NodeStyle::default().with(|style| {
+                        style.padding = EdgeInsets {
                             start: Length::Px(10.0),
                             top: Length::Px(3.0),
                             ..EdgeInsets::ZERO
-                        },
-                        ..NodeStyle::default()
-                    },
+                        };
+                    }),
                 )
                 .expect("log row padding");
                 log_label(tree, node, key, variable, colors);
@@ -441,14 +441,13 @@ fn log_label(tree: &mut UiTree, node: NodeId, key: usize, variable: bool, colors
 }
 
 fn text_style(tree: &mut UiTree, node: NodeId, size: f32, color: Color) {
-    tree.apply_property(node, "text-color", &fret_core::UiValue::Color(color));
+    let _ = tree.apply_property(node, "text-color", &fret_core::UiValue::Color(color));
     tree.set_text_style(
         node,
-        TextStyle {
-            font_size: Length::Px(size),
-            wrap: false,
-            ..TextStyle::default()
-        },
+        Some(TextStyle::default().with(|style| {
+            style.font_size = Length::Px(size);
+            style.wrap = false;
+        })),
     )
     .expect("list text style");
 }

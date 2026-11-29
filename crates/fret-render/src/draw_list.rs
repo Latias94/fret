@@ -32,6 +32,7 @@ pub fn next_font_namespace() -> u64 {
 
 /// Single command inside a flat [`DrawList`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum DrawCmd {
     /// Analytical SDF rounded rectangle with optional border and single-pass `erf7` shadow.
     SdfQuad {
@@ -96,8 +97,31 @@ pub struct DrawList {
     glyphs: Vec<PositionedGlyph>,
     id: u64,
     revision_base: u64,
-    font_namespace: u64,
-    font_db_rev: u64,
+    font_scope: FontScope,
+}
+
+/// Identifies the font cache and its current database revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FontScope {
+    pub namespace: u64,
+    pub revision: u64,
+}
+
+impl FontScope {
+    pub const fn new(namespace: u64, revision: u64) -> Self {
+        Self {
+            namespace,
+            revision,
+        }
+    }
+}
+
+/// Identifies the command and glyph snapshot to a draw-list consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DrawListCacheKey {
+    pub id: u64,
+    pub revision: u64,
+    pub font_scope: FontScope,
 }
 
 impl Default for DrawList {
@@ -113,8 +137,7 @@ impl Clone for DrawList {
             glyphs: self.glyphs.clone(),
             id: next_id(&DRAW_LIST_IDS),
             revision_base: self.revision_base,
-            font_namespace: self.font_namespace,
-            font_db_rev: self.font_db_rev,
+            font_scope: self.font_scope,
         }
     }
 }
@@ -130,8 +153,7 @@ impl DrawList {
             glyphs: Vec::with_capacity(glyphs),
             id: next_id(&DRAW_LIST_IDS),
             revision_base: 0,
-            font_namespace: next_font_namespace(),
-            font_db_rev: 0,
+            font_scope: FontScope::new(next_font_namespace(), 0),
         }
     }
 
@@ -175,26 +197,29 @@ impl DrawList {
 
     /// Returns the font namespace and database revision for all glyphs in the list.
     #[inline]
-    pub fn font_scope(&self) -> (u64, u64) {
-        (self.font_namespace, self.font_db_rev)
+    pub fn font_scope(&self) -> FontScope {
+        self.font_scope
     }
 
     /// Sets the font namespace and database revision used to resolve local font IDs.
     /// A new list gets its own namespace and revision zero. Use [`next_font_namespace`] once
     /// for a font database shared by several manual lists, and stamp them with the same revision.
     /// Core extraction sets both values from its text cache.
-    pub fn set_font_scope(&mut self, namespace: u64, revision: u64) {
-        if self.font_scope() != (namespace, revision) {
+    pub fn set_font_scope(&mut self, scope: FontScope) {
+        if self.font_scope() != scope {
             self.bump_revision();
-            self.font_namespace = namespace;
-            self.font_db_rev = revision;
+            self.font_scope = scope;
         }
     }
 
     /// Returns the list identity, revision, and font scope for renderer caches.
     #[inline]
-    pub fn cache_key(&self) -> (u64, u64, (u64, u64)) {
-        (self.id, self.revision(), self.font_scope())
+    pub fn cache_key(&self) -> DrawListCacheKey {
+        DrawListCacheKey {
+            id: self.id,
+            revision: self.revision(),
+            font_scope: self.font_scope(),
+        }
     }
 
     #[inline]
@@ -455,22 +480,25 @@ mod tests {
     #[test]
     fn font_scope_is_retained_and_part_of_the_cache_key() {
         let mut list = DrawList::new();
-        assert_eq!(list.font_scope().1, 0);
-        assert_ne!(list.font_scope().0, DrawList::new().font_scope().0);
+        assert_eq!(list.font_scope().revision, 0);
+        assert_ne!(
+            list.font_scope().namespace,
+            DrawList::new().font_scope().namespace
+        );
         let namespace = next_font_namespace();
-        assert!(namespace > list.font_scope().0);
-        list.set_font_scope(namespace, 11);
+        assert!(namespace > list.font_scope().namespace);
+        list.set_font_scope(FontScope::new(namespace, 11));
         let key = list.cache_key();
-        assert_eq!(key.2, (namespace, 11));
-        list.set_font_scope(namespace, 11);
+        assert_eq!(key.font_scope, FontScope::new(namespace, 11));
+        list.set_font_scope(FontScope::new(namespace, 11));
         assert_eq!(list.cache_key(), key);
 
         let snapshot = list.clone();
-        list.set_font_scope(namespace, 12);
-        assert_eq!(list.cache_key().2, (namespace, 12));
-        assert_eq!(snapshot.font_scope(), (namespace, 11));
+        list.set_font_scope(FontScope::new(namespace, 12));
+        assert_eq!(list.cache_key().font_scope, FontScope::new(namespace, 12));
+        assert_eq!(snapshot.font_scope(), FontScope::new(namespace, 11));
         list.clear();
-        assert_eq!(list.font_scope(), (namespace, 12));
+        assert_eq!(list.font_scope(), FontScope::new(namespace, 12));
     }
 
     #[test]

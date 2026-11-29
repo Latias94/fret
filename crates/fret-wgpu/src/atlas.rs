@@ -3,7 +3,7 @@
 use std::{fmt, sync::Arc};
 
 use etagere::{AllocId, Allocation, BucketedAtlasAllocator, Rectangle, Size, point2, size2};
-use fret_render::{GlyphKey, PositionedGlyph, Rect};
+use fret_render::{FontScope, GlyphKey, PositionedGlyph, Rect};
 use rustc_hash::{FxHashMap, FxHashSet};
 use swash::FontRef;
 use swash::scale::{
@@ -31,7 +31,7 @@ pub struct FontSource<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Variant {
-    font_scope: (u64, u64),
+    font_scope: FontScope,
     glyph: GlyphKey,
     subpixel: [u8; 2],
 }
@@ -196,7 +196,7 @@ pub(crate) struct GlyphAtlas {
     serial: u64,
     revision: u64,
     scaler: ScaleContext,
-    scaler_scope: (u64, u64),
+    scaler_scope: FontScope,
     scaler_epoch: u64,
     scratch: Image,
     layout: wgpu::BindGroupLayout,
@@ -222,7 +222,7 @@ impl GlyphAtlas {
             serial: 0,
             revision: 0,
             scaler: ScaleContext::new(),
-            scaler_scope: (0, 0),
+            scaler_scope: FontScope::new(0, 0),
             scaler_epoch: 0,
             scratch: Image::new(),
             layout: layout.clone(),
@@ -239,7 +239,7 @@ impl GlyphAtlas {
         self.entries.clear();
         self.empty.clear();
         self.scaler = ScaleContext::new();
-        self.scaler_scope = (0, 0);
+        self.scaler_scope = FontScope::new(0, 0);
         self.scaler_epoch = 0;
         self.pages.clear();
     }
@@ -259,7 +259,7 @@ impl GlyphAtlas {
     pub fn tile<'a>(
         &mut self,
         device: &wgpu::Device,
-        (font_scope, glyph): ((u64, u64), PositionedGlyph),
+        (font_scope, glyph): (FontScope, PositionedGlyph),
         raster: GlyphRaster,
         fonts: &impl Fn(u32) -> Option<FontSource<'a>>,
         pins: &mut Vec<Arc<()>>,

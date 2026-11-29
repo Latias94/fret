@@ -109,36 +109,33 @@ fn scene() -> (UiTree, NodeId) {
     let tile = TILE as f32;
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(size),
-            height: Length::Px(size),
-            ..NodeStyle::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(size);
+            style.height = Length::Px(size);
+        }),
     );
-    let style = TextStyle {
-        font_size: Length::Px(6.0),
-        wrap: false,
-        ..TextStyle::default()
-    };
+    let style = TextStyle::default().with(|style| {
+        style.font_size = Length::Px(6.0);
+        style.wrap = false;
+    });
     for index in 0..TILES {
         let contained = index == 0;
         let node = spawn_child(
             &mut tree,
             root,
             NodeKind::Box,
-            NodeStyle {
-                width: Length::Px(tile),
-                height: Length::Px(tile),
-                position: Position::Absolute,
-                inset: EdgeInsets {
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(tile);
+                style.height = Length::Px(tile);
+                style.position = Position::Absolute;
+                style.inset = EdgeInsets {
                     left: Some(Length::Px((index % SIDE) as f32 * tile)),
                     top: Length::Px((index / SIDE) as f32 * tile),
                     ..EdgeInsets::default()
-                },
-                background: FILL,
-                clip_children: contained,
-                ..NodeStyle::default()
-            },
+                };
+                style.background = FILL;
+                style.clip_children = contained;
+            }),
         );
         if index.is_multiple_of(5) {
             let size = if contained {
@@ -150,14 +147,13 @@ fn scene() -> (UiTree, NodeId) {
                 &mut tree,
                 node,
                 NodeKind::Text("A".into()),
-                NodeStyle {
-                    width: size,
-                    height: size,
-                    text_color: Color::WHITE,
-                    ..NodeStyle::default()
-                },
+                NodeStyle::default().with(|style| {
+                    style.width = size;
+                    style.height = size;
+                    style.text_color = Color::WHITE;
+                }),
             );
-            tree.set_text_style(label, style.clone())
+            tree.set_text_style(label, Some(style.clone()))
                 .expect("tile label style");
         }
     }
@@ -211,13 +207,14 @@ fn local_update(
         }));
         let mut frame_stats = FrameStats::default();
         let mut bindings_patched = 0;
+        let mut upload = None;
         let measurement = measure(|| {
-            store.set(path, values[usize::from(alternate)].clone());
+            let _ = store.set(path, values[usize::from(alternate)].clone());
             bindings_patched = store.flush(&mut tree).bindings_patched;
             layout_with_text(&mut tree, &mut text, (size, size));
             extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
             tree.clear_dirty();
-            frame_stats = renderer
+            let staged = renderer
                 .prepare_with_staging(
                     &mut state,
                     &list,
@@ -239,17 +236,21 @@ fn local_update(
                     },
                 )
                 .expect("prepare offscreen Fret frame");
+            frame_stats = staged.stats();
+            upload = Some(staged);
             belt.finish();
             Some(totals(frame_stats))
         });
+        let uploaded = upload.expect("recorded UI upload");
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(attachment(wgpu::LoadOp::Load))],
                 ..Default::default()
             });
-            renderer.render(&state, &mut pass, projection);
+            renderer.render(uploaded.pass_state(), &mut pass, projection);
         }
         let submission = queue.submit([encoder.finish()]);
+        uploaded.submitted(&submission);
         belt.recall();
         device
             .poll(wgpu::PollType::Wait {

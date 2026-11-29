@@ -71,13 +71,12 @@ fn blocked_pointer_gestures_report_the_hit_without_firing() {
     let container = ui.tree.children(ui.root())[0];
     let blocker = ui.tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(96.0),
-            height: Length::Px(24.0),
-            position: Position::Absolute,
-            z_index: 1,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(96.0);
+            style.height = Length::Px(24.0);
+            style.position = Position::Absolute;
+            style.z_index = 1;
+        }),
     );
     ui.tree.append_child(container, blocker).unwrap();
     ui.pump(Duration::ZERO).unwrap();
@@ -258,10 +257,9 @@ fn paint_check_preserves_pending_observer_counters_for_the_next_pump() {
     let root = ui.tree.children(ui.root())[0];
     let empty = ui.tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            position: Position::Absolute,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.position = Position::Absolute;
+        }),
     );
     ui.tree.append_child(root, empty).unwrap();
     layout_tree(

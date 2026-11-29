@@ -60,6 +60,7 @@ impl ProjectionWork {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum ActionResult {
     Ignored,
     Handled,
@@ -90,6 +91,7 @@ pub struct GraftTarget {
 #[derive(Debug, Default)]
 pub struct Accessibility {
     active: bool,
+    source_tree: Option<fret_core::TreeId>,
     scope: Option<(NodeId, TreeId)>,
     roots: Vec<NodeId>,
     focus: Option<AccessId>,
@@ -129,18 +131,25 @@ impl Accessibility {
             return;
         }
         let mut updates = Vec::new().into_iter();
+        let mut sent = None;
         deliver(&mut || {
+            if let Some((tree_id, focus)) = sent {
+                return update(tree_id, false, focus, Vec::new());
+            }
             updates = self.update(tree, root, text, target).into_iter();
-            updates
+            let first = updates
                 .next()
-                .unwrap_or_else(|| update(target.tree_id, false, self.focus(tree), Vec::new()))
+                .unwrap_or_else(|| update(target.tree_id, false, self.focus(tree), Vec::new()));
+            sent = Some((first.tree_id, first.focus));
+            first
         });
-        for update in updates {
-            let mut pending = Some(update);
+        for next in updates {
+            let (tree_id, focus) = (next.tree_id, next.focus);
+            let mut pending = Some(next);
             deliver(&mut || {
                 pending
                     .take()
-                    .expect("adapter calls the update factory once")
+                    .unwrap_or_else(|| update(tree_id, false, focus, Vec::new()))
             });
             if pending.is_some() {
                 self.reset();
@@ -151,15 +160,17 @@ impl Accessibility {
 
     fn needs_update(&self, tree: &UiTree, root: NodeId, target: GraftTarget) -> bool {
         self.active
-            && (self.scope != Some((root, target.tree_id))
+            && (self.source_tree != Some(tree.id())
+                || self.scope != Some((root, target.tree_id))
                 || self.scale != native_scale(target.scale)
                 || self.focus != Some(self.focus(tree))
-                || !tree.a11y_dirty().is_empty()
+                || tree.has_a11y_dirty()
                 || self.roots.iter().any(|&root| tree.kind(root).is_none()))
     }
 
     /// Builds updates for an active consumer. Submit them in order to the same adapter.
     /// The window graft precedes the first subtree update and its focus notification follows it.
+    #[must_use]
     pub fn update(
         &mut self,
         tree: &mut UiTree,
@@ -172,7 +183,7 @@ impl Accessibility {
         }
         let GraftTarget { tree_id, scale } = target;
         let scale = native_scale(scale);
-        let initial = self.scope != Some((root, tree_id));
+        let initial = self.source_tree != Some(tree.id()) || self.scope != Some((root, tree_id));
         if initial {
             self.reset();
         }
@@ -221,6 +232,7 @@ impl Accessibility {
             updates.push(update(TreeId::ROOT, false, GRAFT, vec![]));
         }
         self.scope = Some((root, tree_id));
+        self.source_tree = Some(tree.id());
         self.focus = Some(focus);
         self.roots = roots;
         self.scale = scale;
@@ -246,7 +258,7 @@ impl Accessibility {
     ) -> Nodes {
         let mut work = ProjectionWork::default();
         if !initial {
-            for (id, &change) in tree.a11y_dirty() {
+            for (id, change) in tree.a11y_dirty() {
                 match change {
                     A11yChange::Full => work.rebuild([id]),
                     A11yChange::Transform => work.pending.push((id, change)),
@@ -473,12 +485,14 @@ impl Accessibility {
     }
 
     /// Applies a native request or returns a validated action for the caller's controller.
+    #[must_use]
     pub fn action(&self, tree: &mut UiTree, request: ActionRequest) -> ActionResult {
         self.route_action(tree, request)
             .unwrap_or(ActionResult::Ignored)
     }
 
     fn route_action(&self, tree: &mut UiTree, request: ActionRequest) -> Option<ActionResult> {
+        (self.source_tree == Some(tree.id())).then_some(())?;
         let (root, _) = self
             .scope
             .filter(|&(_, tree_id)| tree_id == request.target_tree)?;
@@ -521,11 +535,11 @@ impl Accessibility {
                 tree.set_text_selection_utf16(id, [anchor, focus])
             }
             (Action::ReplaceSelectedText, Some(ActionData::Value(value))) => {
-                tree.edit_semantic_text(root, id, tree.selected_range_utf16(id)?, &value)
+                tree.edit_semantic_text_utf16(root, id, tree.selected_range_utf16(id)?, &value)
             }
             (Action::SetValue, Some(ActionData::Value(value))) => {
                 let end = tree.text_edit(id)?.draft().encode_utf16().count();
-                tree.edit_semantic_text(root, id, 0..end, &value)
+                tree.edit_semantic_text_utf16(root, id, fret_core::Utf16Range::new(0, end), &value)
             }
             (Action::SetValue | Action::Increment | Action::Decrement, data) => {
                 let n = numeric(&semantic)?;
@@ -582,7 +596,9 @@ fn synthetic_id(next: &mut u64) -> AccessId {
 
 fn spatial(tree: &UiTree, id: NodeId, rect: Rect, parent: Option<NodeId>) -> Spatial {
     let parent = parent.and_then(|id| tree.bounds(id)).unwrap_or_default();
-    let local = tree.local_affine(id).map_or(Affine::IDENTITY, Affine::new);
+    let local = tree.local_affine(id).map_or(Affine::IDENTITY, |matrix| {
+        Affine::new(matrix.to_cols_array().map(f64::from))
+    });
     let transform = Affine::translate((-f64::from(parent.x), -f64::from(parent.y)))
         * local
         * Affine::translate((f64::from(rect.x), f64::from(rect.y)));
@@ -660,6 +676,7 @@ fn role(semantic: &SemanticsNode) -> Role {
         R::TabPanel => Role::TabPanel,
         R::SpinButton => Role::SpinButton,
         R::Dialog => Role::Dialog,
+        _ => Role::GenericContainer,
     }
 }
 

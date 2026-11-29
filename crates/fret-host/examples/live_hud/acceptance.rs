@@ -49,8 +49,8 @@ pub(super) fn input_only(root: &Path) -> Result<()> {
     navigate(&mut hud, now)?;
     verify_inspector(&mut hud, now, |hud| {
         hud.extract(SURFACE, now)?;
-        hud.report_frame([0; 6]);
-        Ok([0; 6])
+        hud.report_frame(Default::default());
+        Ok(Default::default())
     })?;
     println!(
         "HUD gamepad navigation and Visual Inspector acceptance passed without a window or GPU."
@@ -395,13 +395,23 @@ pub(super) fn run(repository: &Path) -> Result<()> {
 fn verify_inspector(
     hud: &mut Hud,
     now: Instant,
-    mut frame: impl FnMut(&mut Hud) -> Result<[u32; 6]>,
+    mut frame: impl FnMut(&mut Hud) -> Result<fret_render::BatchBreakCounts>,
 ) -> Result<()> {
     press_named(hud, NamedKey::F12, now)?;
     let inspector = hud.inspector().ok_or("F12 did not open the inspector")?;
     let panel = inspector.root();
     let namespace = inspector.namespace().clone();
-    let [pipeline, texture, order, transform, barrier, scissor] = frame(hud)?;
+    use fret_render::BatchBreakReason::*;
+    let counts = frame(hud)?;
+    let [pipeline, texture, order, transform, barrier, scissor] = [
+        PipelineKind,
+        TextureOrAtlasPage,
+        OverlapOrder,
+        TransformChange,
+        Barrier,
+        HardwareScissor,
+    ]
+    .map(|reason| counts.count(reason));
     frame(hud)?;
     let stats = value(hud, &namespace.qualify("stats"))
         .and_then(UiValue::as_str)
@@ -429,7 +439,11 @@ fn verify_inspector(
         return Err("inspector did not pick Pulse".into());
     }
     frame(hud)?;
-    let boxes = hud.tree.box_model(target).ok_or("Pulse has no box model")?;
+    let boxes = hud
+        .tree
+        .box_model(target)
+        .ok_or("Pulse has no box model")?
+        .rects();
     let layers = hud
         .tree
         .layers()

@@ -20,6 +20,7 @@ records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum InvalidationCause { Mutation, Topology, Property, Interaction, Transform, Semantics, }
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    #[non_exhaustive]
     pub struct CoreFrameStats {
         pub live_nodes: usize, pub spawned: usize, pub removed: usize, pub invalidations: usize,
         pub layout_passes: usize, pub affine_refreshes: usize, pub input_events: usize,
@@ -35,6 +36,13 @@ records! {
     }
     #[derive(Clone, Default, PartialEq)]
     pub struct UiSnapshot { pub nodes: Vec<SnapshotNode>, pub focused: Option<NodeId> }
+}
+
+impl CoreFrameStats {
+    pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
+        edit(&mut self);
+        self
+    }
 }
 
 pub trait UiObserver: Send + Sync {

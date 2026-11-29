@@ -12,7 +12,9 @@ use rustc_hash::FxHashMap;
 use crate::ExternalTextureDesc;
 
 /// The reserved texture ID used to composite this layer in the UI pass.
-pub use fret_render::TextureId as VelloLayerId;
+/// Identifier in a Vello layer cache. The caller assigns texture IDs for UI sampling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VelloLayerId(pub u32);
 pub use vello_gpu;
 
 // Vello writes premultiplied sRGB values. A UNORM view lets Fret decode them after unpremultiplying.
@@ -21,6 +23,7 @@ type VelloBackend = (vello_gpu::Renderer, vello_gpu::Resources);
 
 /// Errors from encoding a Vello layer.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum VelloLayerError {
     /// The scene has a zero dimension or exceeds the device's 2D texture limit.
     #[error("invalid Vello layer size {width}x{height}, expected dimensions in 1..={limit}")]
@@ -72,6 +75,7 @@ impl VelloLayerRenderer {
     /// Evicts a layer. Remove its registration with
     /// [`WgpuUiRenderer::unregister_external_texture`](crate::WgpuUiRenderer::unregister_external_texture)
     /// when retiring the ID from the UI. Existing views and leases keep the texture alive.
+    #[must_use]
     pub fn remove(&mut self, id: VelloLayerId) -> bool {
         self.layers.remove(&id).is_some()
     }

@@ -9,6 +9,19 @@ use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, Touch, TouchPhase};
 
 #[test]
+fn native_coordinates_normalize_invalid_scales_before_hit_testing() {
+    for dpi in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-40] {
+        let coordinates = SurfaceCoordinates::new([200, 100], dpi, 2.0);
+        assert_eq!(coordinates.scale(), 2.0);
+        assert_eq!(coordinates.logical([12.0, 24.0]), [6.0, 12.0]);
+        assert_eq!(coordinates.surface().logical_size(), (100.0, 50.0));
+    }
+    let saturated = SurfaceCoordinates::new([200, 100], 1e30, 1e30);
+    assert_eq!(saturated.scale(), 1.0);
+    assert_eq!(saturated.surface().logical_size(), (200.0, 100.0));
+}
+
+#[test]
 fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -26,19 +39,14 @@ fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
                 speed: 1.0,
                 path: None,
             }),
-            NodeStyle {
-                width: Length::Px(60.0),
-                height: Length::Px(30.0),
-                ..Default::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(60.0);
+                style.height = Length::Px(30.0);
+            }),
         )
         .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
-    let coordinates = SurfaceCoordinates {
-        pixels: [200, 200],
-        dpi: 2.0,
-        zoom: 1.0,
-    };
+    let coordinates = SurfaceCoordinates::new([200, 200], 2.0, 1.0);
     ui.layout(coordinates.surface());
     let touch = |id, phase, x, y| Touch {
         device_id: DeviceId::dummy(),
@@ -102,33 +110,24 @@ fn resized_surface_routes_pointer_to_new_bounds_before_the_next_render() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            pointer_events: PointerEvents::BoxNone,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.pointer_events = PointerEvents::BoxNone;
+        }),
     );
     let button = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Vw(50.0),
-            height: Length::Px(20.0),
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Vw(50.0);
+            style.height = Length::Px(20.0);
+        }),
     );
     tree.append_child(root, button).unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
-    let old = SurfaceCoordinates {
-        pixels: [100, 100],
-        dpi: 1.0,
-        zoom: 1.0,
-    };
+    let old = SurfaceCoordinates::new([100, 100], 1.0, 1.0);
     ui.layout(old.surface());
     let point = [90.0, 10.0];
     assert_eq!(ui.tree.hit_test(root, point[0], point[1]), None);
-    let resized = SurfaceCoordinates {
-        pixels: [200, 100],
-        ..old
-    };
+    let resized = SurfaceCoordinates::new([200, 100], 1.0, 1.0);
     let down = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point);
     refresh_input_layout(&mut ui, &down, |ui| ui.layout(resized.surface()));
     assert_eq!(surface_input(&mut ui, &down, |_| None).target, Some(button));

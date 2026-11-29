@@ -377,7 +377,7 @@ fn viewport(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Resul
         );
     }
     let outer = ui.tree.bounds(node).expect("viewport bounds");
-    let fit = ui.tree.viewport_content_rect(node);
+    let fit = ui.tree.viewport_content_rect(node).unwrap();
     let [x, y] = center(ui, node);
     assert!(
         region(&before, fit)
@@ -462,7 +462,10 @@ fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu
     assert_eq!(editor.workspace.selected, last_id);
 
     let before = gpu.pixels()?;
-    let fit = ui.tree.viewport_content_rect(editor.workspace.viewport);
+    let fit = ui
+        .tree
+        .viewport_content_rect(editor.workspace.viewport)
+        .unwrap();
     let field = ui
         .store
         .find_path(model::SIZE)

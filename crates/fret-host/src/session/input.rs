@@ -34,7 +34,7 @@ accessors! {
     pub(super) fn ime_input(ime: Ime) -> Option<InputEvent> = Some(match ime {
         Ime::Preedit(text, range) => {
             let units = |byte| text.get(..byte).map(|text| text.encode_utf16().count());
-            let selection_utf16 = range.and_then(|(a, b)| Some(units(a)?..units(b)?));
+            let selection_utf16 = range.and_then(|(a, b)| Some(fret_core::Utf16Range::new(units(a)?, units(b)?)));
             InputEvent::ImePreedit { text: text.into(), selection_utf16 }
         }
         Ime::Commit(text) => InputEvent::TextCommit(text.into()),
@@ -109,7 +109,7 @@ records! {
         if !ui.tree.can_interact_in(ui.root, id, intent) { return false; }
         if ui.tree.marked_range_utf16(id).is_some() { return true; }
         if paste {
-            if let Some(text) = clipboard(None) { ui.tree.paste_text(ui.root, &text, Keyboard); }
+            if let Some(text) = clipboard(None) { let _ = ui.tree.paste_text(ui.root, &text, Keyboard); }
         } else if let Some(text) = ui.tree.copy_selection(ui.root)
             && clipboard(Some(text)).is_some() && cut {
             ui.tree.cut_selection(ui.root, Keyboard);

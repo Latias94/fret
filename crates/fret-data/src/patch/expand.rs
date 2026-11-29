@@ -236,7 +236,7 @@ impl Program {
             let mut seen = FxHashSet::default();
             for (&name, &entry) in &active {
                 let path = self.intern(store, Some(namespace), name, PathOrigin::Token, entry.span)?;
-                store.set(path, self.resolve_token(entry, |name| active.get(name).copied())?);
+                let _ = store.set(path, self.resolve_token(entry, |name| active.get(name).copied())?);
                 seen.insert(path);
             }
             for &id in previous.difference(&seen) { store.reset_source(id); }
@@ -363,7 +363,7 @@ impl Expansion<'_> {
             let name = theme.map(|theme| format_smolstr!("$theme::{theme}::{path}"));
             let id = self.program.intern(self.store, scoped.then_some(self.namespace), name.as_deref().unwrap_or(path), origin, span)?;
             if let Some(theme) = theme && self.scoped_tokens.insert(id) {
-                self.store.set(id, self.program.scoped_token(theme, self.themes, path)?);
+                let _ = self.store.set(id, self.program.scoped_token(theme, self.themes, path)?);
             }
             Ok(id)
         };
@@ -410,14 +410,14 @@ impl Expansion<'_> {
                 .map_err(|error| invalid(first_computed.unwrap_or_default(), error.to_string()))?;
             defaults.retain(|&(path, entry, write)| {
                 if !write && self.store.is_initialized(path) { return false; }
-                if let Some(value) = entry.literal() { self.store.set(path, value); return false; }
+                if let Some(value) = entry.literal() { let _ = self.store.set(path, value); return false; }
                 true
             });
             for (path, entry, _) in defaults {
                 self.store.settle(Some(&next.computed))?;
                 let expr = self.bind(&scope, entry)?;
                 let value = self.evaluate(&expr, entry.span)?;
-                self.store.set(path, value);
+                let _ = self.store.set(path, value);
             }
             Ok(next)
         };
@@ -671,7 +671,7 @@ impl Expansion<'_> {
                     action
                 };
                 let id = self.store.action_interner_mut().intern(action);
-                actions.push((event.into(), id));
+                actions.push((fret_core::EventKind::named(event), id));
                 continue;
             }
             let (prop, binding) = prop_name(&node.tag, field);

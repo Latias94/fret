@@ -25,10 +25,20 @@ use crate::dock::{
 records! {
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct SurfaceCoordinates {
-        pub pixels: [u32; 2], pub dpi: f64, pub zoom: f64,
+        pub pixels: [u32; 2], dpi: f64, zoom: f64,
     }
     impl SurfaceCoordinates {
+        /// Normalizes unusable scale components to 1.0.
+        pub fn new(pixels: [u32; 2], dpi: f64, zoom: f64) -> Self {
+            let fallback = |value| if valid_scale(value) { value } else { 1.0 };
+            let (dpi, zoom) = (fallback(dpi), fallback(zoom));
+            if valid_scale(dpi * zoom) { Self { pixels, dpi, zoom } }
+            else { Self { pixels, dpi: 1.0, zoom: 1.0 } }
+        }
         pub fn scale(self) -> f64 { self.dpi * self.zoom }
+        pub fn zoom(self) -> f64 { self.zoom }
+        pub(super) fn set_zoom(&mut self, zoom: f64) { *self = Self::new(self.pixels, self.dpi, zoom); }
+        pub(super) fn set_dpi(&mut self, dpi: f64) { *self = Self::new(self.pixels, dpi, self.zoom); }
         pub fn logical(self, xy: [f64; 2]) -> [f32; 2] { xy.map(|p| (p / self.scale()) as f32) }
         pub fn surface(self) -> UiSurface {
             let [width, height] = self.logical(self.pixels.map(f64::from));
@@ -40,6 +50,11 @@ records! {
         #[default]
         None, EngineFpsLook, EngineCameraOrbit, FretWidget,
     }
+}
+
+fn valid_scale(value: f64) -> bool {
+    let scale = value as f32;
+    scale > 0.0 && scale.is_finite() && (f64::from(u32::MAX) / value) < f64::from(f32::MAX)
 }
 
 records! {
@@ -65,7 +80,7 @@ impl NativeWindow {
         fn new(window: Arc<Window>, surface: wgpu::Surface<'static>, config: wgpu::SurfaceConfiguration,
             accesskit: Adapter, gpu: &SharedGpuContext) -> Self = {
             let size = window.inner_size();
-            let coordinates = SurfaceCoordinates { pixels: [size.width, size.height], dpi: window.scale_factor(), zoom: 1.0 };
+            let coordinates = SurfaceCoordinates::new([size.width, size.height], window.scale_factor(), 1.0);
             Self {
                 window, surface, config, coordinates, accesskit,
                 a11y: Accessibility::default(), pass: gpu.renderer.create_pass_state(),

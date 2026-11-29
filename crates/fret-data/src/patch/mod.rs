@@ -17,7 +17,7 @@ pub use style::canonical_property;
 use std::sync::Arc;
 
 use fret_core::layout::ViewportMetrics;
-use fret_core::{ActionId, NodeId, PseudoState, WriteBinding};
+use fret_core::{ActionId, EventKind, NodeId, PseudoState, WriteBinding};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -50,6 +50,7 @@ data_records! {
     [PartialEq] enum PropertyValue { Literal(UiValue), Bound(Arc<Expr>), Declaration(Arc<[Entry]>, Effect), }
     [PartialEq, Eq, Hash, Clone] struct Identity { group: SmolStr, key: SmolStr, ordinal: Option<usize>, }
     /// Source-level contract for an opt-in third-party tag.
+    #[non_exhaustive]
     [Clone, Copy] pub struct CustomTagSpec { pub tag: &'static str, pub props: &'static [CustomPropSpec], }
     /// Required properties are validated on the element. Reactive consumers still check the runtime kind.
     [Clone, Copy] pub struct CustomPropSpec { pub name: &'static str, pub kind: ValueKind, pub required: bool, }
@@ -71,9 +72,15 @@ data_records! {
         max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
     }
 }
+
+impl CustomTagSpec {
+    pub const fn new(tag: &'static str, props: &'static [CustomPropSpec]) -> Self {
+        Self { tag, props }
+    }
+}
 #[derive(Debug, PartialEq)]
 struct Property(SmolStr, PropertyValue, PseudoState, Option<Span>);
-type EventActions = SmallVec<[(SmolStr, ActionId); 2]>;
+type EventActions = SmallVec<[(EventKind, ActionId); 2]>;
 type WriteBindings = SmallVec<[(SmolStr, WriteBinding); 1]>;
 
 data_records! {
@@ -93,7 +100,7 @@ pub fn set_environment(store: &mut DataStore, view: ViewportMetrics, breakpoint:
         ("$env.bp", Str(breakpoint.into())),
     ] {
         let path = store.path_with_origin(name, PathOrigin::Token);
-        store.set(path, value);
+        let _ = store.set(path, value);
     }
 }
 

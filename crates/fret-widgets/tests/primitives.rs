@@ -21,6 +21,86 @@ struct Ui {
     root: NodeId,
 }
 
+#[test]
+fn theme_defaults_preserve_pending_and_explicit_bindings() {
+    use fret_data::expr::CompiledExpr;
+    use std::sync::Arc;
+
+    let mut ui = Ui::new();
+    let button = ui.spawn(
+        Primitive::Button {
+            label: "Save".into(),
+            action: None,
+        },
+        NodeStyle::default(),
+    );
+    let mut store = DataStore::new();
+    let explicit = store.path("host.button.fill");
+    let alpha = store.path("host.button.opacity");
+    let mut paths = fret_widgets::WidgetThemePaths::canonical(&mut store, None);
+    let custom_text = store.path("host.button.ink");
+    paths.text_primary = Some(custom_text);
+    assert!(store.set(explicit, Color::WHITE.into()));
+    assert!(store.set(alpha, 0.5.into()));
+    assert!(store.set(custom_text, Color::BLACK.into()));
+    assert!(store.set(paths.surface_raised.unwrap(), Color::BLACK.into()));
+    store.replace_bindings(
+        &ui.tree,
+        button,
+        [
+            (
+                "background".into(),
+                Arc::new(CompiledExpr::Direct(explicit)),
+                None,
+            ),
+            (
+                "opacity".into(),
+                Arc::new(CompiledExpr::Direct(alpha)),
+                None,
+            ),
+        ],
+    );
+    ui.widgets.bind_theme(&ui.tree, &mut store, ui.root, paths);
+    store.flush(&mut ui.tree);
+    let style = ui.tree.style(button).unwrap();
+    assert_eq!(
+        (style.background, style.opacity, style.text_color),
+        (Color::WHITE, 0.5, Color::BLACK)
+    );
+    assert!(store.set(alpha, 0.75.into()));
+    ui.widgets.bind_theme(&ui.tree, &mut store, ui.root, paths);
+    assert_eq!(store.flush(&mut ui.tree).bindings_evaluated, 1);
+    assert_eq!(ui.tree.style(button).unwrap().opacity, 0.75);
+}
+
+#[test]
+fn registry_rejects_overlapping_node_keys_from_a_foreign_tree() {
+    let mut a = Ui::new();
+    let mut b = Ui::new();
+    let a_toggle = a.spawn(
+        Primitive::Toggle(fret_widgets::Toggle::new(false, None)),
+        NodeStyle::default(),
+    );
+    let b_toggle = b.spawn(
+        Primitive::Toggle(fret_widgets::Toggle::new(false, None)),
+        NodeStyle::default(),
+    );
+    assert_eq!(a_toggle, b_toggle);
+    assert!(!a.widgets.set_value(&mut b.tree, b_toggle, true.into()));
+    assert!(!a.widgets.remove(&mut b.tree, b_toggle));
+    assert!(b.tree.kind(b_toggle).is_some());
+    assert!(!b.tree.pseudo_state(b_toggle).contains(PseudoState::CHECKED));
+    assert_eq!(
+        a.widgets.spawn(
+            &mut b.tree,
+            Some(b.root),
+            Primitive::Box,
+            NodeStyle::default()
+        ),
+        Err(fret_core::TreeError::ForeignTree)
+    );
+}
+
 impl Ui {
     fn new() -> Self {
         let mut tree = UiTree::new();
@@ -30,10 +110,9 @@ impl Ui {
                 &mut tree,
                 None,
                 Primitive::Box,
-                NodeStyle {
-                    flex_direction: FlexDirection::Column,
-                    ..fixed(240.0, 320.0)
-                },
+                fixed(240.0, 320.0).with(|style| {
+                    style.flex_direction = FlexDirection::Column;
+                }),
             )
             .unwrap();
         Self {
@@ -127,12 +206,11 @@ impl Ui {
 }
 
 fn fixed(width: f32, height: f32) -> NodeStyle {
-    NodeStyle {
-        width: Length::Px(width),
-        height: Length::Px(height),
-        flex_shrink: 0.0,
-        ..Default::default()
-    }
+    NodeStyle::default().with(|style| {
+        style.width = Length::Px(width);
+        style.height = Length::Px(height);
+        style.flex_shrink = 0.0;
+    })
 }
 
 fn center(rect: Rect) -> [f32; 2] {
@@ -178,10 +256,9 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
     );
     let scroll = ui.spawn(
         Primitive::ScrollView,
-        NodeStyle {
-            flex_direction: FlexDirection::Column,
-            ..fixed(80.0, 30.0)
-        },
+        fixed(80.0, 30.0).with(|style| {
+            style.flex_direction = FlexDirection::Column;
+        }),
     );
     let row = ui
         .widgets
@@ -219,11 +296,12 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
         assert_eq!(ui.widgets.kind(id), Some(kind));
     }
     let token = store.path_with_origin("$surface.raised", PathOrigin::Token);
-    store.set(token, UiValue::Color(Color::WHITE));
-    ui.widgets.bind_theme(&ui.tree, &mut store, ui.root, None);
+    let _ = store.set(token, UiValue::Color(Color::WHITE));
+    let paths = fret_widgets::WidgetThemePaths::canonical(&mut store, None);
+    ui.widgets.bind_theme(&ui.tree, &mut store, ui.root, paths);
     store.flush(&mut ui.tree);
     assert_eq!(ui.tree.style(button).unwrap().background, Color::WHITE);
-    store.set(token, UiValue::Color(Color::BLACK));
+    let _ = store.set(token, UiValue::Color(Color::BLACK));
     store.flush(&mut ui.tree);
     assert_eq!(ui.tree.style(button).unwrap().background, Color::BLACK);
     ui.layout();
@@ -290,7 +368,7 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
     assert!(draw.commands().iter().any(
         |op| matches!(op, DrawCmd::Sprite { nine_slice: Some(actual), .. } if *actual == insets)
     ));
-    assert!(draw.commands().iter().any(|op| matches!(op, DrawCmd::ExternalTexture { uv: actual, bounds: area, .. } if *actual == uv && *area == ui.tree.viewport_content_rect(viewport))));
+    assert!(draw.commands().iter().any(|op| matches!(op, DrawCmd::ExternalTexture { uv: actual, bounds: area, .. } if *actual == uv && *area == ui.tree.viewport_content_rect(viewport).unwrap())));
 }
 
 #[test]
@@ -379,7 +457,10 @@ fn number_scrubs_with_pointer_lock_and_one_undo_step_then_types_or_cancels() {
     );
 
     ui.click(number);
-    assert_eq!(ui.tree.selected_range_utf16(number), Some(0..1));
+    assert_eq!(
+        ui.tree.selected_range_utf16(number),
+        Some(fret_core::Utf16Range::new(0, 1))
+    );
     ui.send(InputEvent::TextCommit("9.25".into()));
     assert!(ui.key(KeyCode::Enter).consumed);
     assert_eq!(ui.tree.kind(number), Some(&NodeKind::Text("9.25".into())));
@@ -412,10 +493,9 @@ fn dropdown_roves_gamepad_focus_flips_and_returns_focus_to_its_trigger() {
             selected: Some(0),
             path: Some(path),
         }),
-        NodeStyle {
-            border_width: 2.0,
-            ..fixed(110.0, 30.0)
-        },
+        fixed(110.0, 30.0).with(|style| {
+            style.border_width = 2.0;
+        }),
     );
     ui.layout();
     assert_eq!(ui.widgets.kind(dropdown), Some(WidgetKind::Dropdown));
@@ -455,15 +535,16 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     let mut ui = Ui::new();
     let path = DataStore::new().path("toggle");
     let toggle = ui.spawn(
-        Primitive::Toggle {
-            checked: false,
-            path: Some(path),
-        },
+        Primitive::Toggle(
+            fret_widgets::Toggle::new(false, Some(path)).with_indicators("yes", "no"),
+        ),
         fixed(40.0, 20.0),
     );
+    assert_eq!(ui.tree.kind(toggle), Some(&NodeKind::Text("no".into())));
     ui.tree.set_focus(Some(toggle));
     ui.confirm();
     assert_eq!(ui.widgets.kind(toggle), Some(WidgetKind::Toggle));
+    assert_eq!(ui.tree.kind(toggle), Some(&NodeKind::Text("yes".into())));
     assert!(ui.tree.pseudo_state(toggle).contains(PseudoState::CHECKED));
     assert!(
         matches!(ui.tree.drain_actions().next(), Some(UiAction::SetPath { source, value: UiValue::Bool(true), .. }) if source == toggle)
@@ -476,20 +557,32 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
         children,
     };
     let outline = ui.spawn(
-        Primitive::TreeView(TreeView {
-            items: vec![item("A", vec![item("B", vec![])]), item("C", vec![])],
-            selection: SelectionMode::Multiple,
-            drag_kind: Some(DragKindId(13)),
-        }),
+        Primitive::TreeView(
+            TreeView::new(
+                vec![item("A", vec![item("B", vec![])]), item("C", vec![])],
+                SelectionMode::Multiple,
+            )
+            .with_drag_kind(DragKindId(13))
+            .with_indicators("−", "+"),
+        ),
         NodeStyle::default(),
     );
     assert_eq!(ui.widgets.kind(outline), Some(WidgetKind::TreeView));
     let [a, b, c] = ["A", "B", "C"].map(|key| ui.widgets.tree_row(outline, key).unwrap());
-    let group = ui.tree.parent(a).unwrap();
-    let children = ui.tree.children(group)[1];
+    let fret_widgets::TreeRowParts {
+        fold,
+        label,
+        children,
+        ..
+    } = ui.widgets.tree_row_parts(a).unwrap();
+    assert_eq!(ui.tree.kind(fold), Some(&NodeKind::Text("+".into())));
+    assert_eq!(ui.tree.kind(label), Some(&NodeKind::Text("A".into())));
+    assert!(!ui.widgets.is_tree_row_expanded(&ui.tree, a));
     ui.layout();
     ui.tree.set_focus(Some(a));
     ui.navigate(NavDirection::Right);
+    assert!(ui.widgets.is_tree_row_expanded(&ui.tree, a));
+    assert_eq!(ui.tree.kind(fold), Some(&NodeKind::Text("−".into())));
     assert_eq!(ui.tree.style(children).unwrap().display, Display::Flex);
     ui.confirm();
     assert!(ui.widgets.tree_selection(outline).unwrap().contains("A"));
@@ -527,7 +620,7 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     assert_eq!(ui.widgets.tree_row(outline, "B"), Some(b));
     assert_eq!(
         ui.tree.parent(ui.tree.parent(b).unwrap()),
-        Some(ui.tree.children(ui.tree.parent(c).unwrap())[1])
+        Some(ui.widgets.tree_row_parts(c).unwrap().children)
     );
 
     let tabs = ui.spawn(
@@ -578,8 +671,9 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
         )
         .unwrap();
     let color = store.path("$text.primary");
-    store.set(color, UiValue::Color(Color::BLACK));
-    ui.widgets.bind_theme(&ui.tree, &mut store, third, None);
+    let _ = store.set(color, UiValue::Color(Color::BLACK));
+    let paths = fret_widgets::WidgetThemePaths::canonical(&mut store, None);
+    ui.widgets.bind_theme(&ui.tree, &mut store, third, paths);
     assert!(store.flush(&mut ui.tree).bindings_evaluated > 0);
     assert_eq!(ui.tree.style(label).unwrap().text_color, Color::BLACK);
     ui.navigate(NavDirection::Right);
@@ -587,7 +681,7 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     assert_eq!(ui.widgets.tab_panel(tabs, 0), Some(first));
     assert_eq!(ui.tree.style(first).unwrap().display, Display::Grid);
     assert!(ui.tree.kind(third).is_none());
-    store.set(color, UiValue::Color(Color::WHITE));
+    let _ = store.set(color, UiValue::Color(Color::WHITE));
     assert_eq!(store.flush(&mut ui.tree).bindings_evaluated, 0);
     assert_eq!(WidgetKind::ALL.len(), 12);
 }
@@ -619,30 +713,29 @@ fn nested_control_owns_activation_and_scrubbing_until_its_tab_is_suspended() {
         .spawn(
             &mut ui.tree,
             Some(panel),
-            Primitive::TreeView(TreeView {
-                items: vec![TreeItem {
-                    key: "row".into(),
-                    label: "Row".into(),
-                    expanded: false,
-                    children: vec![],
-                }],
-                selection: SelectionMode::Single,
-                drag_kind: Some(DragKindId(9)),
-            }),
+            Primitive::TreeView(
+                TreeView::new(
+                    vec![TreeItem {
+                        key: "row".into(),
+                        label: "Row".into(),
+                        expanded: false,
+                        children: vec![],
+                    }],
+                    SelectionMode::Single,
+                )
+                .with_drag_kind(DragKindId(9)),
+            ),
             NodeStyle::default(),
         )
         .unwrap();
     let row = ui.widgets.tree_row(outline, "row").unwrap();
-    ui.tree.set_click_action(row, ActionId(81));
+    ui.tree.set_click_action(row, Some(ActionId(81)));
     let toggle = ui
         .widgets
         .spawn(
             &mut ui.tree,
             Some(row),
-            Primitive::Toggle {
-                checked: false,
-                path: Some(path),
-            },
+            Primitive::Toggle(fret_widgets::Toggle::new(false, Some(path))),
             fixed(20.0, 20.0),
         )
         .unwrap();

@@ -15,6 +15,7 @@ use thiserror::Error;
 records! {
     /// Failure to open or watch an asset directory.
     #[derive(Debug, Error)]
+    #[non_exhaustive]
     pub enum FsAssetError {
         #[error("asset directory `{path}`: {source}")]
         Root { path: PathBuf, source: io::Error },

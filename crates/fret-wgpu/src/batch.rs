@@ -1,6 +1,6 @@
 //! Overlap-aware ordering of primitives using a capacity-retaining bounds tree.
 
-use fret_render::Rect;
+use fret_render::{BatchBreakCounts, BatchBreakReason, Rect};
 
 const MAX_CHILDREN: usize = 12;
 const MIN_CHILDREN: usize = MAX_CHILDREN.div_ceil(2);
@@ -84,18 +84,6 @@ impl Pipeline {
             _ => BatchBreakReason::PipelineKind,
         }
     }
-}
-
-/// Index into [`crate::FrameStats::batch_breaks`] and reason for an emitted draw boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(usize)]
-pub enum BatchBreakReason {
-    PipelineKind,
-    TextureOrAtlasPage,
-    OverlapOrder,
-    TransformChange,
-    Barrier,
-    HardwareScissor,
 }
 
 /// A draw boundary and the first instance in the new batch, in GPU upload order.
@@ -397,7 +385,7 @@ pub(crate) struct Batcher {
     keys: Vec<(Key, u32)>,
     pub permutation: Vec<u32>,
     pub batches: Vec<Batch>,
-    pub breaks: [u32; 6],
+    pub breaks: BatchBreakCounts,
 }
 
 impl Batcher {
@@ -405,7 +393,7 @@ impl Batcher {
         self.items.clear();
         self.permutation.clear();
         self.batches.clear();
-        self.breaks = [0; 6];
+        self.breaks = BatchBreakCounts::default();
     }
 
     pub fn begin(&mut self) {
@@ -435,7 +423,7 @@ impl Batcher {
         self.items.truncate(self.len);
         self.permutation.clear();
         self.batches.clear();
-        self.breaks = [0; 6];
+        self.breaks = BatchBreakCounts::default();
         let mut start = 0;
         let mut reason = None;
         while let Some(first) = self.items.get(start) {
@@ -502,7 +490,7 @@ impl Batcher {
 
     fn start_batch(&mut self, key: BatchKey, start: u32, reason: Option<BatchBreakReason>) {
         if let Some(reason) = reason {
-            self.breaks[reason as usize] += 1;
+            self.breaks.record(reason);
         }
         self.batches.push(Batch {
             key,

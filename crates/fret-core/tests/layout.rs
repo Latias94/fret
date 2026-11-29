@@ -11,24 +11,22 @@ fn responsive_units_and_logical_edges_use_viewport_metrics_and_taffy_rtl() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Vw(50.0),
-            height: Length::Rem(5.0),
-            padding: EdgeInsets {
+        NodeStyle::default().with(|style| {
+            style.width = Length::Vw(50.0);
+            style.height = Length::Rem(5.0);
+            style.padding = EdgeInsets {
                 start: Length::SafeInset(SafeEdge::Left, 2.0),
                 top: Length::SafeInset(SafeEdge::Top, 12.0),
                 ..EdgeInsets::default()
-            },
-            ..NodeStyle::default()
-        },
+            };
+        }),
     );
     let first = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Percent(0.5),
-            height: Length::Px(10.0),
-            ..NodeStyle::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Percent(50.0);
+            style.height = Length::Px(10.0);
+        }),
     );
     let second = fixed_box(&mut tree, 10.0, 10.0);
     tree.append_child(root, first).unwrap();
@@ -56,11 +54,10 @@ fn logical_safe_edges_mirror_and_resurface_after_clearing_physical_overrides() {
     let root = fixed_box(&mut tree, 160.0, 40.0);
     let label = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Percent(1.0),
-            height: Length::Px(10.0),
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Percent(100.0);
+            style.height = Length::Px(10.0);
+        }),
     );
     tree.append_child(root, label).unwrap();
     let mut view = ViewportMetrics::new((200.0, 80.0));
@@ -100,11 +97,10 @@ fn logical_safe_edges_mirror_and_resurface_after_clearing_physical_overrides() {
 fn fixed_box(tree: &mut UiTree, width: f32, height: f32) -> NodeId {
     tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(width),
-            height: Length::Px(height),
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(width);
+            style.height = Length::Px(height);
+        }),
     )
 }
 
@@ -285,15 +281,15 @@ fn grid_tracks_and_absolute_position_resolve_in_viewport_space() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            display: Display::Grid,
-            width: Length::Px(200.0),
-            height: Length::Px(40.0),
-            padding: EdgeInsets::all(Length::Px(3.0)),
-            gap: Length::Px(5.0),
-            grid_template_columns: vec![GridTrack::length(Length::Px(30.0)), GridTrack::fr(1.0)],
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.display = Display::Grid;
+            style.width = Length::Px(200.0);
+            style.height = Length::Px(40.0);
+            style.padding = EdgeInsets::all(Length::Px(3.0));
+            style.gap = Length::Px(5.0);
+            style.grid_template_columns =
+                vec![GridTrack::length(Length::Px(30.0)), GridTrack::fr(1.0)];
+        }),
     );
     let first = fixed_box(&mut tree, 10.0, 10.0);
     tree.style_mut(first, |style| style.margin.left = Some(Length::Px(2.0)))
@@ -355,7 +351,7 @@ fn viewport_resize_and_external_measure_revision_update_a_clean_root() {
     );
     assert_eq!(tree.bounds(root).unwrap().width, 30.0);
     tree.clear_dirty();
-    tree.remove_subtree(root);
+    let _ = tree.remove_subtree(root);
     assert!(tree.dirty_nodes().is_empty());
     assert!(tree.has_dirty_visuals());
 }
@@ -380,18 +376,16 @@ fn viewport_font_scale_can_dirty_paint_without_changing_bounds() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Text("Label".into()),
-        NodeStyle {
-            width: Length::Px(100.0),
-            height: Length::Px(40.0),
-            ..NodeStyle::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(100.0);
+            style.height = Length::Px(40.0);
+        }),
     );
     tree.set_text_style(
         root,
-        TextStyle {
-            font_size: Length::Rem(1.0),
-            ..Default::default()
-        },
+        Some(TextStyle::default().with(|style| {
+            style.font_size = Length::Rem(1.0);
+        })),
     )
     .unwrap();
     let mut metrics = ViewportMetrics::new((100.0, 40.0));

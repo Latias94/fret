@@ -3,11 +3,11 @@
 use std::cmp::Reverse;
 
 use fret_render::DrawCmd::{PopClip, PopTransform, PushClip, PushTransform};
-use fret_render::{DrawCmd, DrawList, Rect};
+use fret_render::{Affine2d, DrawCmd, DrawList, Rect};
 
 use crate::layout::Display;
 use crate::text::TextLayoutCache;
-use crate::tree::{Affine2, accessors};
+use crate::tree::accessors;
 use crate::{NodeId, NodeKind, NodeStyle, UiTree};
 
 #[derive(Debug)]
@@ -126,7 +126,8 @@ pub fn extract_draw_list_unobserved(
     out: &mut DrawList,
 ) {
     out.clear();
-    out.set_font_scope(text_cache.font_namespace(), text_cache.font_db_rev());
+    text_cache.bind_tree(tree.id());
+    out.set_font_scope(text_cache.font_scope());
     if tree.kind(root).is_none() {
         return;
     }
@@ -165,7 +166,7 @@ pub fn extract_draw_list_unobserved(
             index = end;
             continue;
         }
-        let local = has_transforms.then(|| tree.paint_affine(id)).flatten();
+        let local = has_transforms.then(|| tree.local_affine(id)).flatten();
         let active_clip = ctx.clip.filter(|_| !ctx.transformed && local.is_none());
         let surface = bounds.translated(ctx.offset);
         let intersection = active_clip.and_then(|clip| clip.intersection(surface));
@@ -202,7 +203,7 @@ pub fn extract_draw_list_unobserved(
             .then(|| tree.scroll_offset(id))
             .filter(|v| *v != [0.0; 2]);
         if let Some(scroll) = scroll {
-            let translation = Affine2::translation(scroll.map(|v| -v));
+            let translation = Affine2d::translation(scroll.map(|v| -v));
             out.push(PushTransform(translation.matrix()));
         }
         let pops = [scroll.is_some(), clip, local.is_some()];
@@ -273,7 +274,7 @@ fn paint_node(
             nine_slice,
         },
         NodeKind::Viewport { texture, uv, .. } => DrawCmd::ExternalTexture {
-            bounds: tree.viewport_content_rect(id),
+            bounds: tree.viewport_content_rect(id).unwrap_or(bounds),
             texture,
             uv,
             tint: tint(),

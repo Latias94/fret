@@ -1,3 +1,4 @@
+use fret_core::EventKind;
 use fret_core::behaviors::{
     Layer, LayerKind, Placement, PlacementAdjustments as Fit, PlacementAlign, PlacementSide,
     Tooltip, compute_placement,
@@ -16,26 +17,15 @@ const MOUSE: PointerId = PointerId::Mouse;
 const PRIMARY: PointerButton = PointerButton::Primary;
 
 fn layer(root: NodeId, kind: LayerKind) -> Layer {
-    Layer {
-        root,
-        kind,
-        anchor: None,
-        parent_layer: None,
-        placement: None,
-        light_dismiss: false,
-        click_through_dismiss: false,
-        block_shortcuts: false,
-        hide_on_close: false,
-    }
+    Layer::new(root, kind)
 }
 
 fn boxed(tree: &mut UiTree, parent: Option<NodeId>, rect: Rect) -> NodeId {
     let id = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.set_bounds(id, rect);
     if let Some(parent) = parent {
@@ -73,7 +63,7 @@ fn cascading_menu_routes_to_ancestors_and_closes_the_entire_group_in_one_press()
     let middle = boxed(&mut tree, None, Rect::new(55.0, 35.0, 45.0, 80.0));
     let anchor2 = boxed(&mut tree, Some(middle), Rect::new(60.0, 45.0, 30.0, 20.0));
     let last = boxed(&mut tree, None, Rect::new(110.0, 60.0, 45.0, 80.0));
-    tree.set_click_action(other, ActionId(9));
+    tree.set_click_action(other, Some(ActionId(9)));
     tree.set_focus(Some(trigger));
     for (index, (popup, anchor, parent_layer)) in [
         (parent, trigger, None),
@@ -83,15 +73,14 @@ fn cascading_menu_routes_to_ancestors_and_closes_the_entire_group_in_one_press()
     .into_iter()
     .enumerate()
     {
-        tree.set_event_actions(popup, &[("dismiss".into(), ActionId(index as u32 + 1))]);
+        tree.set_event_actions(popup, &[(EventKind::Dismiss, ActionId(index as u32 + 1))]);
         tree.open_layer(
             root,
-            Layer {
-                anchor: Some(anchor),
-                parent_layer,
-                light_dismiss: true,
-                ..layer(popup, LayerKind::Menu)
-            },
+            layer(popup, LayerKind::Menu).with(|layer| {
+                layer.anchor = Some(anchor);
+                layer.parent_layer = parent_layer;
+                layer.light_dismiss = true;
+            }),
         )
         .unwrap();
     }
@@ -155,8 +144,8 @@ fn popovers_allow_background_clicks_and_click_through_dismiss_activates_in_one_c
     let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 160.0, 90.0));
     let button = boxed(&mut tree, Some(root), Rect::new(90.0, 0.0, 40.0, 40.0));
     let popup = boxed(&mut tree, None, Rect::new(0.0, 0.0, 50.0, 50.0));
-    tree.set_click_action(button, ActionId(2));
-    tree.set_event_actions(popup, &[("dismiss".into(), ActionId(1))]);
+    tree.set_click_action(button, Some(ActionId(2)));
+    tree.set_event_actions(popup, &[(EventKind::Dismiss, ActionId(1))]);
     tree.open_layer(root, layer(popup, LayerKind::Popover))
         .unwrap();
     for phase in [PointerPhase::Down(PRIMARY), PointerPhase::Up(PRIMARY)] {
@@ -167,14 +156,13 @@ fn popovers_allow_background_clicks_and_click_through_dismiss_activates_in_one_c
     }
     assert!(tree.layers().contains(popup));
     assert_eq!(actions(&mut tree), [ActionId(2)]);
-    tree.close_layer(popup);
+    let _ = tree.close_layer(popup);
     tree.open_layer(
         root,
-        Layer {
-            light_dismiss: true,
-            click_through_dismiss: true,
-            ..layer(popup, LayerKind::Menu)
-        },
+        layer(popup, LayerKind::Menu).with(|layer| {
+            layer.light_dismiss = true;
+            layer.click_through_dismiss = true;
+        }),
     )
     .unwrap();
     for phase in [PointerPhase::Down(PRIMARY), PointerPhase::Up(PRIMARY)] {
@@ -193,13 +181,12 @@ fn wheel_outside_and_window_blur_dismiss_light_layers() {
     let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 100.0, 100.0));
     let popup = boxed(&mut tree, None, Rect::new(0.0, 0.0, 40.0, 40.0));
     let persistent = boxed(&mut tree, None, Rect::new(0.0, 0.0, 10.0, 10.0));
-    tree.set_event_actions(popup, &[("dismiss".into(), ActionId(1))]);
+    tree.set_event_actions(popup, &[(EventKind::Dismiss, ActionId(1))]);
     tree.open_layer(root, layer(persistent, LayerKind::Persistent))
         .unwrap();
-    let menu = Layer {
-        light_dismiss: true,
-        ..layer(popup, LayerKind::Menu)
-    };
+    let menu = layer(popup, LayerKind::Menu).with(|layer| {
+        layer.light_dismiss = true;
+    });
     tree.open_layer(root, menu).unwrap();
     assert!(
         send(
@@ -212,7 +199,7 @@ fn wheel_outside_and_window_blur_dismiss_light_layers() {
     );
     assert!(!tree.layers().contains(popup));
     tree.open_layer(root, menu).unwrap();
-    tree.dispatch_input(root, InputEvent::WindowFocus(false));
+    let _ = tree.dispatch_input(root, InputEvent::WindowFocus(false));
     assert!(!tree.layers().contains(popup) && tree.layers().contains(persistent));
     assert_eq!(actions(&mut tree), [ActionId(1), ActionId(1)]);
 }
@@ -222,41 +209,37 @@ fn positioned_popover_uses_measured_content_and_follows_scroll_transform_and_res
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Vw(100.0),
-            height: Length::Vh(100.0),
-            flex_direction: FlexDirection::Column,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Vw(100.0);
+            style.height = Length::Vh(100.0);
+            style.flex_direction = FlexDirection::Column;
+        }),
     );
     let scroller = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(80.0),
-            height: Length::Px(100.0),
-            overflow: Overflow::Scroll,
-            flex_direction: FlexDirection::Column,
-            flex_shrink: 0.0,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(80.0);
+            style.height = Length::Px(100.0);
+            style.overflow = Overflow::Scroll;
+            style.flex_direction = FlexDirection::Column;
+            style.flex_shrink = 0.0;
+        }),
     );
     let anchor = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(25.0),
-            height: Length::Px(15.0),
-            flex_shrink: 0.0,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(25.0);
+            style.height = Length::Px(15.0);
+            style.flex_shrink = 0.0;
+        }),
     );
     let filler = |tree: &mut UiTree, height| {
         tree.spawn(
             NodeKind::Box,
-            NodeStyle {
-                height: Length::Px(height),
-                flex_shrink: 0.0,
-                ..Default::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.height = Length::Px(height);
+                style.flex_shrink = 0.0;
+            }),
         )
     };
     let before = filler(&mut tree, 35.0);
@@ -267,12 +250,11 @@ fn positioned_popover_uses_measured_content_and_follows_scroll_transform_and_res
     }
     let popup = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(50.0),
-            background: Color::WHITE,
-            flex_direction: FlexDirection::Column,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(50.0);
+            style.background = Color::WHITE;
+            style.flex_direction = FlexDirection::Column;
+        }),
     );
     tree.append_child(anchor, popup).unwrap();
     let first = filler(&mut tree, 12.0);
@@ -281,14 +263,13 @@ fn positioned_popover_uses_measured_content_and_follows_scroll_transform_and_res
     tree.append_child(popup, second).unwrap();
     tree.open_layer(
         root,
-        Layer {
-            anchor: Some(anchor),
-            placement: Some(Placement {
+        layer(popup, LayerKind::Popover).with(|layer| {
+            layer.anchor = Some(anchor);
+            layer.placement = Some(Placement {
                 gap: 5.0,
                 ..Default::default()
-            }),
-            ..layer(popup, LayerKind::Popover)
-        },
+            });
+        }),
     )
     .unwrap();
     let solve = |tree: &mut UiTree, w, h| {
@@ -415,13 +396,13 @@ fn tooltip_waits_through_jitter_transfers_warm_and_cancels_without_stealing_hove
         },
     ] {
         assert!(tree.layers().contains(popup_b));
-        tree.dispatch_input(root, cancel);
+        let _ = tree.dispatch_input(root, cancel);
         assert!(!tree.layers().contains(popup_b));
         assert!(!tree.tick_tooltips(root, 1.0));
         send(&mut tree, root, PointerPhase::Up(PRIMARY), [55.0, 5.0]);
         send(&mut tree, root, mv, [75.0, 5.0]);
         assert!(tree.tick_tooltips(root, 0.5));
     }
-    tree.dispatch_input(root, InputEvent::PointerLeave { id: MOUSE });
+    let _ = tree.dispatch_input(root, InputEvent::PointerLeave { id: MOUSE });
     assert!(!tree.layers().contains(popup_b));
 }

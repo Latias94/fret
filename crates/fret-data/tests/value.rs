@@ -26,11 +26,14 @@ fn path_keys_preserve_ids_and_mount_paths_stay_distinct() {
 #[test]
 fn selector_keys_share_numeric_and_string_equality() {
     let text = Arc::<str>::from("row");
-    let value = text.clone().encode();
+    let value = text.clone().encode().unwrap();
     assert_eq!(ValueKey::try_from(&value), Ok(ValueKey::Str(text)));
-    assert_eq!(ValueKey::try_from(&1.0_f64.encode()), Ok(ValueKey::I64(1)));
     assert_eq!(
-        ValueKey::try_from(&1.5_f64.encode()),
+        ValueKey::try_from(&1.0_f64.encode().unwrap()),
+        Ok(ValueKey::I64(1))
+    );
+    assert_eq!(
+        ValueKey::try_from(&1.5_f64.encode().unwrap()),
         Err(ValueKeyError(ValueKind::F64))
     );
     assert_eq!(
@@ -52,12 +55,43 @@ fn selector_keys_share_numeric_and_string_equality() {
 #[test]
 fn codecs_use_canonical_value_variants() {
     assert_eq!(i32::KIND, ValueKind::I64);
-    assert_eq!(i32::decode(&7_i32.encode()), Some(7));
+    assert_eq!(i32::decode(&7_i32.encode().unwrap()), Some(7));
     assert_eq!(i32::decode(&UiValue::I64(i64::MAX)), None);
     assert_eq!(f32::decode(&UiValue::F64(f64::MAX)), None);
     assert_eq!(bool::decode(&UiValue::Null), None);
 
     let text = Arc::<str>::from("row");
-    let value = text.clone().encode();
+    let value = text.clone().encode().unwrap();
     assert!(Arc::ptr_eq(&text, &Arc::<str>::decode(&value).unwrap()));
+}
+
+#[test]
+fn unsigned_codec_rejects_values_outside_the_signed_storage_domain() {
+    let mut store = DataStore::new();
+    let key = store.try_key::<u64>("count").unwrap();
+    assert!(store.set_typed(key, i64::MAX as u64));
+    assert!(!store.set_typed(key, i64::MAX as u64 + 1));
+    assert_eq!(store.get_typed(key), Some(i64::MAX as u64));
+    assert_eq!(u64::decode(&UiValue::I64(-1)), None);
+    assert_eq!(usize::decode(&UiValue::I64(-1)), None);
+    if let Ok(value) = usize::try_from(u64::MAX) {
+        assert_eq!(value.encode(), None);
+    }
+    assert_eq!(
+        String::decode(&UiValue::from("count")),
+        Some("count".into())
+    );
+    assert_eq!(u32::decode(&UiValue::from(u32::MAX)), Some(u32::MAX));
+    assert_eq!(f32::decode(&UiValue::from(0.5_f32)), Some(0.5));
+}
+
+#[test]
+fn locale_and_theme_paths_cannot_be_hidden_as_private_data() {
+    use fret_data::PathPrivacy;
+    let mut store = DataStore::new();
+    let token = store.path("$surface.input");
+    assert!(store.set(token, 7_i32.into()));
+    assert!(!store.set_privacy(token, PathPrivacy::Secret));
+    assert!(!store.set_privacy(PathId::LOCALE_REV, PathPrivacy::Secret));
+    assert_eq!(store.get(token).and_then(UiValue::as_i64), Some(7));
 }

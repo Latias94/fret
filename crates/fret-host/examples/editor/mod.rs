@@ -14,7 +14,7 @@ use std::{
 };
 
 use fret_core::behaviors::{KeepLifecycle, Placement};
-use fret_core::input::{KeyBinding, KeyCode, KeyStroke, Modifiers};
+use fret_core::input::{KeyBinding, KeyChord, KeyCode, KeyStroke, Modifiers};
 use fret_core::layout::Length;
 use fret_core::observe::{CoreFrameStats, UiObserver};
 use fret_core::text::{Blob, GenericFamily};
@@ -24,10 +24,10 @@ use fret_core::{
 };
 use fret_data::patch::{MountedBlueprint, mount_blueprint};
 use fret_data::{DataStore, UiBlueprint, UiReflect, parse_blueprint};
-use fret_host::dock::{ClosePlan, HostWindowId, SurfaceId};
+use fret_host::dock::{CloseDecision, ClosePlan, HostWindowId, SurfaceId};
 use fret_host::session::{
     HostApp, HostCommand, HostConfig, HostEvent, HostSession, HostedSurface, NativePopup,
-    SharedGpuContext,
+    RedrawPolicy, SharedGpuContext,
 };
 #[cfg(feature = "vello")]
 use fret_host::session::{HostError, VectorFrame};
@@ -143,7 +143,7 @@ impl Workspace {
                     }
                 }
                 InspectorAction::Forward(action) => ui.tree.emit_action(action),
-                InspectorAction::Applied { .. } => {}
+                _ => {}
             }
         }
         if undo_size != self.undo.len() {
@@ -183,13 +183,23 @@ impl Workspace {
         let response = if toggle {
             VisualAction::Close
         } else {
-            panel.handle_action(&mut ui.tree, &mut ui.store, &mut self.mount, action)
+            match panel.handle_action(&mut ui.tree, &mut ui.store, &mut self.mount, action) {
+                Ok(response) => response,
+                Err(error) => {
+                    eprintln!("Visual Inspector: {error}");
+                    return false;
+                }
+            }
         };
         if response == VisualAction::Close
             && let Some((panel, _)) = self.visual.take()
         {
             ui.tree.set_observer(None);
-            panel.close(&mut ui.tree, &mut ui.store, &mut self.mount, &mut ui.text);
+            if let Err(error) =
+                panel.close(&mut ui.tree, &mut ui.store, &mut self.mount, &mut ui.text)
+            {
+                eprintln!("Visual Inspector: {error}");
+            }
         }
         response != VisualAction::Forward
     }
@@ -291,16 +301,16 @@ impl Editor {
 
         let mut store = DataStore::new();
         let texture = store.path("editor.scene_texture");
-        store.set(texture, UiValue::Texture(scene::TEXTURE));
+        let _ = store.set(texture, UiValue::Texture(scene::TEXTURE));
         let vectors_enabled = store.path("editor.vectors_enabled");
-        store.set(vectors_enabled, UiValue::Bool(cfg!(feature = "vello")));
+        let _ = store.set(vectors_enabled, UiValue::Bool(cfg!(feature = "vello")));
         #[cfg(feature = "vello")]
         for (path, id) in [
             ("editor.curve_grid", vector::GRID),
             ("editor.curve_trace", vector::TRACE),
         ] {
             let path = store.path(path);
-            store.set(path, UiValue::Texture(id));
+            let _ = store.set(path, UiValue::Texture(id));
         }
         set_label(&mut store, "editor.undo_label", "Undo");
         let (mut primary, mount) =
@@ -322,12 +332,10 @@ impl Editor {
         style_inspector(&mut primary, &inspector, mount.namespace());
         let undo_action = primary.store.action_interner_mut().intern("editor.undo");
         primary.tree.keymap_mut().bind(KeyBinding {
-            chord: [KeyStroke::logical(
+            chord: KeyChord::Single(KeyStroke::logical(
                 KeyCode::Character("z".into()),
                 Modifiers::PRIMARY,
-            )]
-            .into_iter()
-            .collect(),
+            )),
             context: None,
             action: undo_action,
             layer: 0,
@@ -542,16 +550,20 @@ impl HostApp for Editor {
         encoder: &mut wgpu::CommandEncoder,
         screen: UiSurface,
         _dt: f32,
-    ) -> bool {
+    ) -> RedrawPolicy {
         if id == SCENE {
             let redraw = self.workspace.prepare(ui, screen);
             self.workspace
                 .draw_scene(&gpu.device, &gpu.queue, &mut gpu.renderer, encoder);
-            return redraw;
+            return if redraw {
+                RedrawPolicy::Continuous
+            } else {
+                RedrawPolicy::OnDemand
+            };
         } else if id == CONSOLE {
             self.prepare_console(ui);
         }
-        false
+        RedrawPolicy::OnDemand
     }
 
     #[cfg(feature = "vello")]
@@ -576,13 +588,18 @@ impl HostApp for Editor {
     ) -> bool {
         id == SCENE
             && self.workspace.visual.as_mut().is_some_and(|(panel, _)| {
-                panel.pick_input(
-                    &mut ui.tree,
-                    &mut ui.store,
-                    &mut self.workspace.mount,
-                    ui.root,
-                    event,
-                )
+                panel
+                    .pick_input(
+                        &mut ui.tree,
+                        &mut ui.store,
+                        &mut self.workspace.mount,
+                        ui.root,
+                        event,
+                    )
+                    .unwrap_or_else(|error| {
+                        eprintln!("Visual Inspector: {error}");
+                        false
+                    })
             })
     }
 
@@ -626,10 +643,10 @@ impl HostApp for Editor {
             .collect()
     }
 
-    fn on_close(&mut self, plan: &ClosePlan) -> Option<bool> {
+    fn on_close(&mut self, plan: &ClosePlan) -> CloseDecision {
         if plan.window() != PRIMARY && plan.surfaces() == [CONSOLE] {
             if self.drag_smoke() {
-                return Some(false);
+                return CloseDecision::Cancel;
             }
             if let Some(proxy) = &self.proxy
                 && proxy
@@ -637,10 +654,10 @@ impl HostApp for Editor {
                     .is_ok()
             {
                 // The host settles this close before the queued Dock moves its surface back.
-                return Some(false);
+                return CloseDecision::Cancel;
             }
         }
-        Some(true)
+        CloseDecision::Allow
     }
 }
 
@@ -679,29 +696,30 @@ fn style_inspector(
     inspector: &BuiltInspector,
     namespace: &fret_data::MountId,
 ) {
+    let paths = fret_widgets::WidgetThemePaths::canonical(&mut ui.store, Some(namespace));
     ui.widgets
-        .bind_theme(&ui.tree, &mut ui.store, inspector.root, Some(namespace));
+        .bind_theme(&ui.tree, &mut ui.store, inspector.root, paths);
     let tree = &mut ui.tree;
-    tree.apply_property(inspector.root, "gap", &UiValue::F64(8.0));
+    let _ = tree.apply_property(inspector.root, "gap", &UiValue::F64(8.0));
     for category in ["Transform", "Rendering"] {
         let (header, content) = inspector
             .category_nodes(category)
             .expect("reflected category");
-        tree.apply_property(header, "padding", &UiValue::F64(6.0));
-        tree.apply_property(content, "gap", &UiValue::F64(3.0));
+        let _ = tree.apply_property(header, "padding", &UiValue::F64(6.0));
+        let _ = tree.apply_property(content, "gap", &UiValue::F64(3.0));
     }
     for (field, row) in &inspector.field_nodes {
-        tree.apply_property(*row, "height", &UiValue::F64(30.0));
-        tree.apply_property(*row, "padding-start", &UiValue::F64(7.0));
-        tree.apply_property(*row, "align-items", &UiValue::Str("center".into()));
-        tree.apply_property(
+        let _ = tree.apply_property(*row, "height", &UiValue::F64(30.0));
+        let _ = tree.apply_property(*row, "padding-start", &UiValue::F64(7.0));
+        let _ = tree.apply_property(*row, "align-items", &UiValue::Str("center".into()));
+        let _ = tree.apply_property(
             *row,
             "justify-content",
             &UiValue::Str("space-between".into()),
         );
         if let Some(path) = ui.store.find_path(field) {
             for &editor in inspector.editor_nodes(path) {
-                tree.apply_property(editor, "padding", &UiValue::F64(5.0));
+                let _ = tree.apply_property(editor, "padding", &UiValue::F64(5.0));
             }
         }
     }
@@ -722,7 +740,7 @@ fn set_label(store: &mut DataStore, name: &str, text: impl AsRef<str>) {
     let path = store.path(name);
     let text = text.as_ref();
     if store.get(path).and_then(UiValue::as_str) != Some(text) {
-        store.set(path, UiValue::Str(text.into()));
+        let _ = store.set(path, UiValue::Str(text.into()));
     }
 }
 
@@ -743,11 +761,7 @@ fn screen([width, height]: [u32; 2]) -> UiSurface {
 }
 
 fn config(title: &str, [width, height]: [u32; 2]) -> HostConfig {
-    HostConfig {
-        title: title.to_owned(),
-        width,
-        height,
-    }
+    HostConfig::new(title.to_owned(), width, height)
 }
 
 fn tear_out() -> HostCommand {
@@ -785,12 +799,11 @@ pub(super) fn run() -> Result<()> {
         let mut tree = UiTree::new();
         let root = tree.spawn(
             NodeKind::Box,
-            NodeStyle {
-                width: Length::Px(920.0),
-                height: Length::Px(72.0),
-                background: Color::from_srgb8(40, 82, 100, 255),
-                ..Default::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(920.0);
+                style.height = Length::Px(72.0);
+                style.background = Color::from_srgb8(40, 82, 100, 255);
+            }),
         );
         let popup = HostedSurface::new(tree, DataStore::new(), Widgets::default(), root);
         if !host.add_tab(OVERFLOW, popup, KeepLifecycle::Destroy) {

@@ -34,6 +34,7 @@ use std::{
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum StoreError {
     #[error("invalid computed path {0:?}")]
     InvalidPath(PathId),
@@ -43,7 +44,7 @@ pub enum StoreError {
     Extern(PathId),
 }
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoreId(u64);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -306,11 +307,15 @@ impl DataStore {
     }
 
     /// Updates visibility and invalidates readers of the previous public value.
+    #[must_use]
     pub fn set_privacy(&mut self, path: PathId, privacy: PathPrivacy) -> bool {
         let index = path.0 as usize;
         let Some(slot) = self.state.paths.get_mut(index) else {
             return false;
         };
+        if slot.origin == Token || path == PathId::LOCALE_REV {
+            return false;
+        }
         match (privacy, slot.secret.as_ref()) {
             (PathPrivacy::Secret, None) => {
                 let value = self.state.values[index].clone();
@@ -352,13 +357,17 @@ impl DataStore {
         pub fn path(&mut self, path: &str) -> PathId = self.find_path(path).unwrap_or_else(|| self.path_with_origin(path, Host));
         pub fn key<T: UiValueCodec>(&mut self, path: &str) -> PathKey<T> = PathKey::new(self.path(path));
         pub fn try_key<T: UiValueCodec>(&mut self, path: &str) -> Result<PathKey<T>, StoreError> = {
-            let key = self.key::<T>(path);
-            self.accepts(key.id(), T::KIND).then_some(key).ok_or(StoreError::Extern(key.id()))
+            if let Some(id) = self.find_path(path) && !self.accepts(id, T::KIND) {
+                return Err(StoreError::Extern(id));
+            }
+            Ok(self.key(path))
         };
         pub fn get_typed<T: UiValueCodec>(&self, key: PathKey<T>) -> Option<T> = self.get(key.id()).and_then(T::decode);
-        pub fn set_typed<T: UiValueCodec>(&mut self, key: PathKey<T>, value: T) -> bool = self.set(key.id(), value.encode());
+        #[must_use]
+        pub fn set_typed<T: UiValueCodec>(&mut self, key: PathKey<T>, value: T) -> bool =
+            value.encode().is_some_and(|value| self.set(key.id(), value));
         pub fn set_default(&mut self, path: PathId, default: UiValue) -> () = {
-            if !self.is_initialized(path) { self.set(path, default); }
+            if !self.is_initialized(path) { let _ = self.set(path, default); }
         };
         pub(crate) fn claim_namespace(&mut self, name: &MountId) -> bool =
             !self.state.namespaces.iter().any(|other| name.contains(&other.0) || other.contains(&name.0))
@@ -400,6 +409,7 @@ impl DataStore {
     }
     accessors! {
     /// Updates a source and reports whether its value changed. Bindings refresh on the next flush.
+    #[must_use]
     pub fn set(&mut self, path: PathId, value: UiValue) -> bool = {
         if !self.accepts(path, ValueKind::from(&value)) || path == PathId::LOCALE_REV
             || self.state.paths[path.0 as usize].computed.is_some() { return false; }
@@ -552,6 +562,22 @@ impl DataStore {
         /// Replaces the node's bindings. A pre-applied value supersedes queued work for that property.
         pub fn replace_bindings(&mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput>) -> () =
             self.replace_owned_bindings(tree, node, bindings, None, |_| false);
+        /// Adds missing property bindings while preserving existing subscriptions and queued work.
+        pub fn bind_defaults(&mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput>) -> () = {
+            if tree.kind(node).is_none() { return; }
+            let mut bindings = bindings.into_iter().peekable();
+            if bindings.peek().is_none() { return; }
+            let subscriptions = self.trees.entry(tree.id()).or_insert_with(|| TreeSubscriptions::new(tree));
+            subscriptions.prune(tree);
+            let TreeSubscriptions { nodes, subs, .. } = subscriptions;
+            let Some(entry) = nodes.entry(node) else { return; };
+            let links = entry.or_default();
+            for (property, expr, seed) in bindings {
+                if links.bindings.iter().any(|&id| subs.bindings[id].prop == property) { continue; }
+                subs.settle_binding(&expr, &self.state.values);
+                links.bindings.extend(subs.insert(node, links.owner, (property, (expr, seed)), self.state.values.len()));
+            }
+        };
         pub(crate) fn replace_owned_bindings(
             &mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput>,
             owner: Option<(MountToken, Option<usize>)>, animated: impl Fn(&str) -> bool,
@@ -612,7 +638,7 @@ impl DataStore {
             if phase == EditPhase::Cancel && *value == Null { return (self.origin(path) == Some(Host)).then_some(action); }
             if !self.accepts(path, ValueKind::from(value)) { return None; }
             if self.origin(path) == Some(Host) { return Some(action); }
-            if let UiAction::SetPath { value, .. } = action { self.set(path, value); }
+            if let UiAction::SetPath { value, .. } = action { let _ = self.set(path, value); }
             None
         };
         pub(crate) fn evaluate_derived(&mut self, tree: &mut UiTree) -> usize = {
@@ -719,7 +745,7 @@ impl DataStore {
                 if stamp > self.state.environment.input_stamps[index] || !self.is_initialized(path) {
                     self.state.environment.input_stamps[index] = stamp;
                     let value = if index == 0 { Str(tree.active_input_device().as_str().into()) } else { Bool(tree.reduced_motion()) };
-                    self.set(path, value);
+                    let _ = self.set(path, value);
                 }
             }
         };

@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use fret_render::Color;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
+use thiserror::Error;
 
 use super::finite;
 use crate::{
@@ -21,22 +22,29 @@ records! {
     }
     #[derive(Clone, PartialEq)]
     pub struct KeyframeTrack {
-        pub property: MotionProperty,
+        property: MotionProperty,
         /// Ordered offsets in `0..=1`, with paint-only values.
-        pub frames: Vec<(f32, UiValue)>,
+        frames: Vec<(f32, UiValue)>,
     }
     #[derive(Clone, PartialEq)]
     pub struct Animation {
         pub duration: f32, pub curve: Curve, pub looping: bool, pub essential: bool, pub tracks: Vec<KeyframeTrack>,
     }
     #[derive()]
-    pub struct TransitionTrack { property: MotionProperty, spec: TransitionSpec, running: Option<([Sample; 2], f32)> }
+    struct TransitionTrack { property: MotionProperty, spec: TransitionSpec, running: Option<([Sample; 2], f32)> }
     #[derive()]
     struct AnimationPlayer { animation: Animation, elapsed: f32, sampled: Option<(f32, bool)> }
     #[derive(Default)]
     struct NodeMotion { transitions: SmallVec<[TransitionTrack; 2]>, player: Option<AnimationPlayer> }
     #[derive(Default)]
     pub(crate) struct MotionState { reduced: bool, preference_revision: u64, nodes: FxHashMap<NodeId, NodeMotion>, active: BTreeSet<NodeId> }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum KeyframeError {
+    #[error("keyframes require finite, strictly increasing offsets in 0..=1")]
+    InvalidOffsets,
 }
 
 impl Curve {
@@ -309,7 +317,7 @@ impl UiTree {
         pub fn set_reduced_motion(&mut self, reduced: bool) -> () = {
             if update(&mut self.motion.reduced, reduced) {
                 self.motion.preference_revision = crate::tree::next_identity();
-                self.tick_animations(0.0);
+                let _ = self.tick_animations(0.0);
             }
         };
         pub(crate) fn animate_property(&mut self, id: NodeId, prop: MotionProperty, value: &UiValue) -> bool =
@@ -369,6 +377,7 @@ impl UiTree {
         self.motion.nodes.entry(id).or_default().player = player;
     }
     /// Advances running motion and reports whether the frame changed or motion remains active.
+    #[must_use]
     pub fn tick_animations(&mut self, delta_seconds: f32) -> bool {
         let mut nodes = std::mem::take(&mut self.motion.nodes);
         let mut active = std::mem::take(&mut self.motion.active);
@@ -423,6 +432,29 @@ impl UiTree {
 }
 
 impl KeyframeTrack {
+    pub fn new(
+        property: MotionProperty,
+        frames: Vec<(f32, UiValue)>,
+    ) -> Result<Self, KeyframeError> {
+        if frames.is_empty()
+            || frames
+                .iter()
+                .any(|(offset, _)| !(0.0..=1.0).contains(offset))
+            || frames.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        {
+            return Err(KeyframeError::InvalidOffsets);
+        }
+        Ok(Self { property, frames })
+    }
+
+    pub fn property(&self) -> MotionProperty {
+        self.property
+    }
+
+    pub fn frames(&self) -> &[(f32, UiValue)] {
+        &self.frames
+    }
+
     fn sample(&self, at: f32, curve: Curve) -> Option<Sample> {
         let i = self.frames.partition_point(|(time, _)| *time <= at);
         let (start, from) = self.frames.get(i.saturating_sub(1))?;

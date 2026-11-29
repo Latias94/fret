@@ -151,7 +151,7 @@ impl Widgets {
                             );
                             let value = number.scrub_value(&base, delta[0]);
                             number_live(tree, id, number, value, source);
-                            tree.set_cursor(id, CursorIcon::Grabbing);
+                            tree.set_cursor(id, Some(CursorIcon::Grabbing));
                             response.cursor = CursorIcon::Grabbing;
                             Some(NumberMode::Scrub {
                                 pointer,
@@ -416,8 +416,8 @@ fn start_number_typing(
 ) -> NumberMode {
     tree.set_text_editing(id, true);
     let units = number.label().encode_utf16().count();
-    tree.set_text_selection_utf16(id, [0, units]);
-    tree.set_cursor(id, CursorIcon::Text);
+    let _ = tree.set_text_selection_utf16(id, [0, units]);
+    tree.set_cursor(id, Some(CursorIcon::Text));
     let base = number.value.clone();
     emit(
         tree,
@@ -462,6 +462,6 @@ fn finish_number(
     number.value = value.unwrap_or(base);
     number.semantics(tree, id);
     let _ = tree.set_text(id, number.label());
-    tree.set_cursor(id, CursorIcon::Grab);
+    tree.set_cursor(id, Some(CursorIcon::Grab));
     emit(tree, id, number.path, number.value.clone(), phase, source);
 }

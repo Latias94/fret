@@ -77,10 +77,9 @@ fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
     tree.set_observer(Some(Arc::new(Observer(trace.clone()))));
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            background: Color::BLACK,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.background = Color::BLACK;
+        }),
     );
     tree.set_bounds(root, Rect::new(0.0, 0.0, 100.0, 100.0));
     let secret = tree.spawn(NodeKind::Text("private text".into()), NodeStyle::default());
@@ -88,21 +87,19 @@ fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
     tree.append_child(root, secret).unwrap();
     tree.set_semantics(
         secret,
-        Some(SemanticsNode {
-            flags: SemanticsFlags::SECRET,
-            value: Some("hidden value".into()),
-            description: Some("hidden description".into()),
-            test_id: Some("hidden identifier".into()),
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.flags = SemanticsFlags::SECRET;
+            node.value = Some("hidden value".into());
+            node.description = Some("hidden description".into());
+            node.test_id = Some("hidden identifier".into());
+        })),
     );
     let debug = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.set_semantics(
         debug,
-        Some(SemanticsNode {
-            flags: SemanticsFlags::DEBUG_OVERLAY,
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.flags = SemanticsFlags::DEBUG_OVERLAY;
+        })),
     );
     tree.append_child(root, debug).unwrap();
     let public = tree.snapshot(SnapshotMode::Public);
@@ -119,10 +116,9 @@ fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
     extract_draw_list(&tree, root, &mut text, 1.0, &mut out);
     tree.set_semantics(
         root,
-        Some(SemanticsNode {
-            label: Some("paint changed".into()),
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.label = Some("paint changed".into());
+        })),
     );
     tree.set_background(root, Color::WHITE).unwrap();
     tree.observe_frame(&out);
@@ -147,16 +143,15 @@ fn resolved_semantics_keep_geometry_and_input_updates_until_a11y_acknowledges() 
     let mut tree = UiTree::new();
     let button = tree.spawn(
         NodeKind::Text("Submit".into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.clear_a11y_dirty();
-    tree.set_click_action(button, fret_core::ActionId(42));
+    tree.set_click_action(button, Some(fret_core::ActionId(42)));
     tree.set_bounds(button, Rect::new(1.0, 2.0, 40.0, 16.0));
     tree.clear_dirty();
-    assert_eq!(tree.a11y_dirty().len(), 1);
+    assert_eq!(tree.a11y_dirty().count(), 1);
     let semantics = tree.semantic_node(button).unwrap();
     assert_eq!(semantics.role, SemanticsRole::Button);
     assert!(
@@ -187,7 +182,7 @@ fn observing_an_empty_frame_reports_the_last_root_removal() {
     tree.set_observer(Some(Arc::new(Observer(trace.clone()))));
     let mut list = DrawList::new();
     let mut text = TextLayoutCache::new();
-    tree.remove_subtree(root);
+    let _ = tree.remove_subtree(root);
     extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
     let trace = trace.lock().unwrap();
     let [frame] = trace.frames.as_slice() else {
@@ -213,10 +208,13 @@ fn motion_defers_one_affine_refresh_for_many_transformed_nodes_until_input() {
         curve: Curve::Linear,
         looping: false,
         essential: false,
-        tracks: vec![KeyframeTrack {
-            property: MotionProperty::TranslateX,
-            frames: vec![(0.0, UiValue::F64(0.0)), (1.0, UiValue::F64(32.0))],
-        }],
+        tracks: vec![
+            KeyframeTrack::new(
+                MotionProperty::TranslateX,
+                vec![(0.0, UiValue::F64(0.0)), (1.0, UiValue::F64(32.0))],
+            )
+            .unwrap(),
+        ],
     };
     let ids: Vec<_> = (0..8)
         .map(|i| {
@@ -263,11 +261,10 @@ fn a_layout_solve_with_unchanged_bounds_reuses_input_affines() {
     tree.set_observer(Some(Arc::new(Observer(trace.clone()))));
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(20.0),
-            height: Length::Px(20.0),
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(20.0);
+            style.height = Length::Px(20.0);
+        }),
     );
     tree.set_transform(
         root,

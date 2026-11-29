@@ -22,14 +22,37 @@ fn ahem() -> TextLayoutCache {
 }
 
 #[test]
+fn semantic_lines_reject_retired_nodes_and_overlapping_keys_from_another_tree() {
+    let mut first = UiTree::new();
+    let mut second = UiTree::new();
+    let id = first.spawn(NodeKind::Text("AA".into()), NodeStyle::default());
+    let foreign = second.spawn(NodeKind::Text("BBBB".into()), NodeStyle::default());
+    assert_eq!(id, foreign);
+    for tree in [&mut first, &mut second] {
+        tree.set_bounds(id, Rect::new(0.0, 0.0, 200.0, 30.0));
+    }
+    let mut cache = ahem();
+    let mut list = DrawList::new();
+    extract_draw_list(&first, id, &mut cache, 1.0, &mut list);
+    assert_eq!(cache.semantic_lines(&first, id).next().unwrap().0, 0..2);
+    assert_eq!(cache.semantic_lines(&second, foreign).count(), 0);
+    assert!(first.remove_subtree(id));
+    assert_eq!(cache.semantic_lines(&first, id).count(), 0);
+    extract_draw_list(&second, foreign, &mut cache, 1.0, &mut list);
+    assert_eq!(
+        cache.semantic_lines(&second, foreign).next().unwrap().0,
+        0..4
+    );
+}
+
+#[test]
 fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            clip_children: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.clip_children = true;
+        }),
     );
     let all = Rect::new(0.0, 0.0, 80.0, 60.0);
     tree.set_bounds(root, all);
@@ -40,11 +63,10 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
             uv: UvRect::FULL,
             nine_slice: Some(nine_slice),
         },
-        NodeStyle {
-            z_index: 1,
-            opacity: 0.5,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.z_index = 1;
+            style.opacity = 0.5;
+        }),
     );
     let viewport = tree.spawn(
         NodeKind::Viewport {
@@ -60,20 +82,19 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
         },
         NodeStyle::default(),
     );
-    tree.set_material_parameters(custom, &[1, 2, 3]).unwrap();
+    tree.set_material_parameters(custom, Some(&[1, 2, 3]))
+        .unwrap();
     let hidden = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            display: Display::None,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.display = Display::None;
+        }),
     );
     let hidden_child = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            background: Color::WHITE,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.background = Color::WHITE;
+        }),
     );
     tree.append_child(hidden, hidden_child).unwrap();
     tree.set_bounds(hidden_child, all);
@@ -111,10 +132,9 @@ fn translates_cached_glyph_origins_after_a_local_bounds_change() {
     let mut tree = UiTree::new();
     let text = tree.spawn(
         NodeKind::Text("A".into()),
-        NodeStyle {
-            background: Color::WHITE,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.background = Color::WHITE;
+        }),
     );
     tree.set_bounds(text, Rect::new(10.0, 15.0, 50.0, 24.0));
     let mut cache = ahem();
@@ -144,29 +164,26 @@ fn opacity_compounds_through_cached_scopes_and_restores_siblings() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            opacity: 0.5,
-            background: Color::WHITE,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.opacity = 0.5;
+            style.background = Color::WHITE;
+        }),
     );
     let branch = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            opacity: 0.5,
-            clip_children: true,
-            background: Color::WHITE,
-            border_color: Color::BLACK,
-            border_width: 1.0,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.opacity = 0.5;
+            style.clip_children = true;
+            style.background = Color::WHITE;
+            style.border_color = Color::BLACK;
+            style.border_width = 1.0;
+        }),
     );
     let glyph = tree.spawn(
         NodeKind::Text("A".into()),
-        NodeStyle {
-            opacity: 0.5,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.opacity = 0.5;
+        }),
     );
     let sprite = tree.spawn(
         NodeKind::Sprite {
@@ -182,10 +199,9 @@ fn opacity_compounds_through_cached_scopes_and_restores_siblings() {
             uv: fret_render::UvRect::FULL,
             interactive: false,
         },
-        NodeStyle {
-            opacity: f32::INFINITY,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.opacity = f32::INFINITY;
+        }),
     );
     tree.append_child(root, branch).unwrap();
     tree.append_child(branch, glyph).unwrap();
@@ -235,25 +251,23 @@ fn overflow_modes_update_cached_paint_clips_and_hit_testing() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(30.0),
-            height: Length::Px(30.0),
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(30.0);
+            style.height = Length::Px(30.0);
+        }),
     );
     let child = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(25.0),
-            height: Length::Px(15.0),
-            position: Position::Absolute,
-            inset: EdgeInsets {
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(25.0);
+            style.height = Length::Px(15.0);
+            style.position = Position::Absolute;
+            style.inset = EdgeInsets {
                 left: Some(Length::Px(20.0)),
                 ..Default::default()
-            },
-            background: Color::WHITE,
-            ..Default::default()
-        },
+            };
+            style.background = Color::WHITE;
+        }),
     );
     tree.append_child(root, child).unwrap();
     let view = ViewportMetrics::new((100.0, 100.0));
@@ -299,13 +313,12 @@ fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(160.0),
-            height: Length::Px(80.0),
-            flex_direction: FlexDirection::Column,
-            overflow: Overflow::Scroll,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(160.0);
+            style.height = Length::Px(80.0);
+            style.flex_direction = FlexDirection::Column;
+            style.overflow = Overflow::Scroll;
+        }),
     );
     let rows: Vec<_> = (0..10_000)
         .map(|index| {
@@ -316,13 +329,12 @@ fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
             };
             let row = tree.spawn(
                 kind,
-                NodeStyle {
-                    height: Length::Px(20.0),
-                    flex_shrink: 0.0,
-                    clip_children: index == 50,
-                    background: Color::WHITE,
-                    ..Default::default()
-                },
+                NodeStyle::default().with(|style| {
+                    style.height = Length::Px(20.0);
+                    style.flex_shrink = 0.0;
+                    style.clip_children = index == 50;
+                    style.background = Color::WHITE;
+                }),
             );
             tree.append_child(root, row).unwrap();
             row
@@ -338,14 +350,13 @@ fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
     let badges = additions.map(|(parent, y, background, shadow_blur, border_width)| {
         let id = tree.spawn(
             NodeKind::Box,
-            NodeStyle {
-                position: Position::Absolute,
-                background,
-                shadow_blur,
-                border_width,
-                border_color: Color::BLACK,
-                ..Default::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.position = Position::Absolute;
+                style.background = background;
+                style.shadow_blur = shadow_blur;
+                style.border_width = border_width;
+                style.border_color = Color::BLACK;
+            }),
         );
         tree.append_child(parent, id).unwrap();
         (id, y)
@@ -369,7 +380,7 @@ fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
     ] {
         let delta = scroll - tree.scroll_offset(root)[1];
         if delta != 0.0 {
-            tree.dispatch_input(
+            let _ = tree.dispatch_input(
                 root,
                 InputEvent::Wheel {
                     id: PointerId::Mouse,
@@ -398,32 +409,28 @@ fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
 #[test]
 fn clipped_branches_preserve_visible_glyph_overflow_and_focused_editor_geometry() {
     let mut tree = UiTree::new();
-    let clip = NodeStyle {
-        clip_children: true,
-        ..Default::default()
-    };
+    let clip = NodeStyle::default().with(|style| {
+        style.clip_children = true;
+    });
     let root = tree.spawn(NodeKind::Box, clip.clone());
     let hidden = tree.spawn(NodeKind::Box, clip);
     let label = tree.spawn(
         NodeKind::Text("AAAAA".into()),
-        NodeStyle {
-            background: Color::WHITE,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.background = Color::WHITE;
+        }),
     );
     let editor = tree.spawn(
         NodeKind::Text("A".into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.set_text_style(
         label,
-        TextStyle {
-            wrap: false,
-            ..Default::default()
-        },
+        Some(TextStyle::default().with(|style| {
+            style.wrap = false;
+        })),
     )
     .unwrap();
     tree.append_child(root, label).unwrap();
@@ -435,8 +442,11 @@ fn clipped_branches_preserve_visible_glyph_overflow_and_focused_editor_geometry(
     tree.set_bounds(editor, Rect::new(0.0, 90.0, 60.0, 40.0));
     tree.set_text_input(editor, true);
     tree.set_focus(Some(editor));
-    tree.dispatch_input(root, InputEvent::TextCommit("\nA".into()));
-    assert!(tree.bounds_for_range(editor, 2..3).is_none());
+    let _ = tree.dispatch_input(root, InputEvent::TextCommit("\nA".into()));
+    assert!(
+        tree.bounds_for_range_utf16(editor, fret_core::Utf16Range::new(2, 3))
+            .is_none()
+    );
 
     let mut list = DrawList::new();
     extract_draw_list(&tree, root, &mut ahem(), 1.0, &mut list);
@@ -449,7 +459,10 @@ fn clipped_branches_preserve_visible_glyph_overflow_and_focused_editor_geometry(
         ]
     ));
     assert!(list.glyphs().iter().any(|glyph| glyph.x >= 0.0));
-    assert!(tree.bounds_for_range(editor, 2..3).is_some());
+    assert!(
+        tree.bounds_for_range_utf16(editor, fret_core::Utf16Range::new(2, 3))
+            .is_some()
+    );
 }
 
 #[test]
@@ -459,17 +472,15 @@ fn a_clipped_focused_read_only_editor_refreshes_selection_geometry() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            clip_children: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.clip_children = true;
+        }),
     );
     let editor = tree.spawn(
         NodeKind::Text("AB".into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.append_child(root, editor).unwrap();
     tree.set_bounds(root, Rect::new(0.0, 0.0, 80.0, 80.0));
@@ -477,23 +488,27 @@ fn a_clipped_focused_read_only_editor_refreshes_selection_geometry() {
     tree.set_text_input(editor, true);
     tree.set_semantics(
         editor,
-        Some(SemanticsNode {
-            flags: SemanticsFlags::READ_ONLY,
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.flags = SemanticsFlags::READ_ONLY;
+        })),
     );
     tree.set_focus(Some(editor));
-    assert!(tree.bounds_for_range(editor, 0..1).is_none());
+    assert!(
+        tree.bounds_for_range_utf16(editor, fret_core::Utf16Range::new(0, 1))
+            .is_none()
+    );
 
     let mut cache = ahem();
     let mut list = DrawList::new();
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
     assert!(list.glyphs().is_empty());
-    let old = tree.bounds_for_range(editor, 0..1).unwrap();
+    let old = tree
+        .bounds_for_range_utf16(editor, fret_core::Utf16Range::new(0, 1))
+        .unwrap();
     tree.set_bounds(editor, Rect::new(0.0, 240.0, 60.0, 30.0));
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
     assert_eq!(
-        tree.bounds_for_range(editor, 0..1),
+        tree.bounds_for_range_utf16(editor, fret_core::Utf16Range::new(0, 1)),
         Some(old.translated([0.0, 40.0]))
     );
 }
@@ -503,27 +518,25 @@ fn a_narrow_clip_survives_a_large_scroll_translation() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(8.0),
-            height: Length::Px(1.0),
-            overflow: Overflow::Scroll,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(8.0);
+            style.height = Length::Px(1.0);
+            style.overflow = Overflow::Scroll;
+        }),
     );
     let y = 16_777_216.0;
     let child = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(8.0),
-            height: Length::Px(2.0),
-            position: Position::Absolute,
-            inset: EdgeInsets {
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(8.0);
+            style.height = Length::Px(2.0);
+            style.position = Position::Absolute;
+            style.inset = EdgeInsets {
                 top: Length::Px(y),
                 ..Default::default()
-            },
-            background: Color::WHITE,
-            ..Default::default()
-        },
+            };
+            style.background = Color::WHITE;
+        }),
     );
     tree.append_child(root, child).unwrap();
     layout_tree(
@@ -531,7 +544,7 @@ fn a_narrow_clip_survives_a_large_scroll_translation() {
         ViewportMetrics::new((8.0, 1.0)),
         |_, _, _, _, _| Size::ZERO,
     );
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::Wheel {
             id: PointerId::Mouse,
@@ -563,43 +576,38 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            opacity: 0.5,
-            clip_children: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.opacity = 0.5;
+            style.clip_children = true;
+        }),
     );
     let panel = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            clip_children: true,
-            shadow_blur: 2.0,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.clip_children = true;
+            style.shadow_blur = 2.0;
+        }),
     );
     let effect = tree.spawn(
         NodeKind::Custom {
             material: MaterialId(9),
         },
-        NodeStyle {
-            opacity: 0.5,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.opacity = 0.5;
+        }),
     );
     let bad_shadow = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            shadow_blur: f32::INFINITY,
-            pointer_events: fret_core::PointerEvents::None,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.shadow_blur = f32::INFINITY;
+            style.pointer_events = fret_core::PointerEvents::None;
+        }),
     );
     let overlay = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            background: Color::WHITE,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.background = Color::WHITE;
+        }),
     );
     for child in [panel, bad_shadow, overlay] {
         tree.append_child(root, child).unwrap();
@@ -618,21 +626,8 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
         },
     )
     .unwrap();
-    tree.open_layer(
-        root,
-        Layer {
-            root: overlay,
-            kind: LayerKind::Persistent,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: false,
-            hide_on_close: false,
-        },
-    )
-    .unwrap();
+    tree.open_layer(root, Layer::new(overlay, LayerKind::Persistent))
+        .unwrap();
     let mut cache = TextLayoutCache::new();
     let mut list = DrawList::new();
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);

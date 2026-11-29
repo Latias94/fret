@@ -1,7 +1,7 @@
 use super::{HostedSurface, NativeKey, surface_input};
 use fret_core::{
     ActionId, InputEvent, NodeKind, NodeStyle, UiTree,
-    input::{KeyBinding, KeyCode, KeyStroke, Modifiers},
+    input::{KeyBinding, KeyChord, KeyCode, KeyStroke, Modifiers},
 };
 use winit::{event::ElementState, keyboard::Key};
 
@@ -10,23 +10,20 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Text("hi".into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.set_text_input(root, true);
     tree.set_focus(Some(root));
-    tree.set_text_selection_utf16(root, [0, 2]);
+    let _ = tree.set_text_selection_utf16(root, [0, 2]);
     let command = Modifiers::PRIMARY;
     tree.keymap_mut().bind(KeyBinding {
-        chord: [KeyStroke {
+        chord: KeyChord::Single(KeyStroke {
             physical_key: None,
             key: KeyCode::Character("v".into()),
             modifiers: command,
-        }]
-        .into_iter()
-        .collect(),
+        }),
         context: None,
         action: ActionId(1),
         layer: 0,
@@ -61,16 +58,17 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
     press(&mut ui, "v", command);
     assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "hi");
     assert!(ui.tree.drain_actions().next().is_none());
-    ui.tree.dispatch_input(
+    let _ = ui.tree.dispatch_input(
         root,
         InputEvent::ImePreedit {
             text: "ni".into(),
-            selection_utf16: Some(2..2),
+            selection_utf16: Some(fret_core::Utf16Range::new(2, 2)),
         },
     );
     press(&mut ui, "v", command);
     assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "hini");
-    ui.tree
+    let _ = ui
+        .tree
         .dispatch_input(root, InputEvent::TextCommit("你".into()));
     press(&mut ui, "v", Modifiers::default());
     assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "hi你v");
@@ -110,29 +108,20 @@ fn a_shortcut_blocking_layer_prevents_native_clipboard_and_ime_on_background_foc
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Text("private".into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.set_text_input(root, true);
     tree.set_focus(Some(root));
-    tree.set_text_selection_utf16(root, [0, 7]);
+    let _ = tree.set_text_selection_utf16(root, [0, 7]);
     assert_eq!(tree.copy_selection(root), Some("private"));
     let layer = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.open_layer(
         root,
-        Layer {
-            root: layer,
-            kind: LayerKind::Popover,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: true,
-            hide_on_close: false,
-        },
+        Layer::new(layer, LayerKind::Popover).with(|layer| {
+            layer.block_shortcuts = true;
+        }),
     )
     .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
@@ -160,14 +149,13 @@ fn escaped_text_input_passes_copy_cut_and_paste_shortcuts_to_the_keymap() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Text("hi".into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.set_text_input(root, true);
     tree.set_focus(Some(root));
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::KeyDown {
             stroke: KeyStroke {
@@ -189,7 +177,7 @@ fn escaped_text_input_passes_copy_cut_and_paste_shortcuts_to_the_keymap() {
             modifiers: Modifiers::PRIMARY,
         };
         ui.tree.keymap_mut().bind(KeyBinding {
-            chord: [stroke.clone()].into_iter().collect(),
+            chord: KeyChord::Single(stroke.clone()),
             context: None,
             action,
             layer: 0,
@@ -222,55 +210,37 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let modal = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.open_layer(
         root,
-        Layer {
-            root: modal,
-            kind: LayerKind::Modal,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: true,
-            hide_on_close: false,
-        },
+        Layer::new(modal, LayerKind::Modal).with(|layer| {
+            layer.block_shortcuts = true;
+        }),
     )
     .unwrap();
     tree.set_focus_scope(
         modal,
-        FocusScope {
+        Some(FocusScope {
             trap: true,
             ..Default::default()
-        },
+        }),
     );
     let editor = tree.spawn(
         NodeKind::Text("copy".into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.set_bounds(editor, Rect::new(0.0, 0.0, 80.0, 24.0));
     tree.set_text_input(editor, true);
     tree.open_layer(
         root,
-        Layer {
-            root: editor,
-            kind: LayerKind::Popover,
-            anchor: Some(modal),
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: false,
-            hide_on_close: false,
-        },
+        Layer::new(editor, LayerKind::Popover).with(|layer| {
+            layer.anchor = Some(modal);
+        }),
     )
     .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
@@ -308,13 +278,16 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
             &mut ui,
             &InputEvent::ImePreedit {
                 text: "ni".into(),
-                selection_utf16: Some(2..2)
+                selection_utf16: Some(fret_core::Utf16Range::new(2, 2))
             },
             |_| None
         )
         .consumed
     );
-    assert_eq!(ui.tree.marked_range_utf16(editor), Some(5..7));
+    assert_eq!(
+        ui.tree.marked_range_utf16(editor),
+        Some(fret_core::Utf16Range::new(5, 7))
+    );
     assert!(surface_input(&mut ui, &InputEvent::TextCommit("你".into()), |_| None).consumed);
     assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "paste你");
 }
@@ -344,11 +317,17 @@ fn primary_clipboard_and_select_all_accept_physical_keys_without_accepting_the_o
     surface_input(&mut ui, &key(b'a', other), |_| {
         panic!("clipboard touched by select all")
     });
-    assert_eq!(ui.tree.selected_range_utf16(root), Some(6..6));
+    assert_eq!(
+        ui.tree.selected_range_utf16(root),
+        Some(fret_core::Utf16Range::new(6, 6))
+    );
     surface_input(&mut ui, &key(b'a', primary), |_| {
         panic!("clipboard touched by select all")
     });
-    assert_eq!(ui.tree.selected_range_utf16(root), Some(0..6));
+    assert_eq!(
+        ui.tree.selected_range_utf16(root),
+        Some(fret_core::Utf16Range::new(0, 6))
+    );
     for letter in *b"cv" {
         surface_input(&mut ui, &key(letter, other), |_| {
             panic!("clipboard touched by the other modifier")

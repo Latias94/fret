@@ -23,10 +23,9 @@ fn surface() -> (UiTree, NodeId) {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            pointer_events: PointerEvents::BoxNone,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.pointer_events = PointerEvents::BoxNone;
+        }),
     );
     (tree, root)
 }
@@ -51,6 +50,46 @@ fn fixture() -> (UiTree, NodeId, NodeId, NodeId) {
         }),
     );
     (tree, root, source, target)
+}
+
+#[test]
+fn custom_drag_preview_transfers_with_session_and_keeps_drop_target_hittable() {
+    let (mut owner, root, source, _) = fixture();
+    assert!(owner.set_drag_preview(
+        source,
+        Some(fret_core::DragPreview {
+            kind: Some(NodeKind::Text("Ghost".into())),
+            offset: [-4.0, -3.0],
+            style: NodeStyle::default().with(|style| {
+                style.width = fret_core::layout::Length::Px(28.0);
+                style.height = fret_core::layout::Length::Px(12.0);
+            }),
+        })
+    ));
+    down(&mut owner, root);
+    assert!(motion(&mut owner, root, 18.0, 12.0).consumed);
+    let session = owner.take_drag_session().unwrap();
+    let (mut receiver, root, _, target) = fixture();
+    receiver
+        .resume_drag_session(root, session, [75.0, 5.0])
+        .unwrap();
+    let preview = receiver.layers().paint_order().next().unwrap().root;
+    assert_eq!(
+        receiver.kind(preview),
+        Some(&NodeKind::Text("Ghost".into()))
+    );
+    assert_eq!(
+        receiver.visual_bounds(preview),
+        Some(Rect::new(71.0, 2.0, 28.0, 12.0))
+    );
+    assert_eq!(receiver.hit_test(root, 75.0, 5.0), Some(target));
+    assert_eq!(motion(&mut receiver, root, 80.0, 8.0).target, Some(target));
+    assert_eq!(
+        receiver.visual_bounds(preview),
+        Some(Rect::new(76.0, 5.0, 28.0, 12.0))
+    );
+    assert!(up(&mut receiver, root, 80.0, 8.0, PointerButton::Primary).consumed);
+    assert!(receiver.kind(preview).is_none());
 }
 
 fn down(tree: &mut UiTree, root: NodeId) {
@@ -106,8 +145,8 @@ fn preview(tree: &UiTree) -> NodeId {
 fn pointer_drag_routes_through_the_preview_and_emits_a_reparent_command() {
     let (mut tree, root, source, target) = fixture();
     let label = child(&mut tree, target, 70.0);
-    tree.set_click_action(source, ActionId(1));
-    tree.set_click_action(label, ActionId(2));
+    tree.set_click_action(source, Some(ActionId(1)));
+    tree.set_click_action(label, Some(ActionId(2)));
     down(&mut tree, root);
     motion(&mut tree, root, 9.0, 5.0);
     assert!(tree.drag_session().is_none());
@@ -263,21 +302,8 @@ fn closing_an_attached_persistent_layer_can_remove_an_earlier_drag_preview() {
     down(&mut tree, root);
     motion(&mut tree, root, 15.0, 5.0);
     let ghost = preview(&tree);
-    tree.open_layer(
-        root,
-        Layer {
-            root: source,
-            kind: LayerKind::Persistent,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: false,
-            hide_on_close: false,
-        },
-    )
-    .unwrap();
+    tree.open_layer(root, Layer::new(source, LayerKind::Persistent))
+        .unwrap();
     tree.suspend_input(root);
     assert!(tree.drag_session().is_none());
     assert!(tree.kind(ghost).is_none());
@@ -353,9 +379,9 @@ fn host_drop_veto_is_checked_on_hover_and_again_on_release() {
         assert_eq!((from, to, zone), (Some(source), target, DropZone::Inside));
         false
     };
-    tree.dispatch_input_with_drop(root, hover.clone(), &deny);
+    let _ = tree.dispatch_input_with_drop(root, hover.clone(), &deny);
     assert_eq!(tree.drag_over(), None);
-    tree.dispatch_input(root, hover);
+    let _ = tree.dispatch_input(root, hover);
     assert_eq!(tree.drag_over(), Some((target, DropZone::Inside)));
     let up = InputEvent::PointerUp {
         id: POINTER,
@@ -378,17 +404,9 @@ fn removing_the_hovered_target_and_opening_a_modal_clears_drag_routing() {
     let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.open_layer(
         root,
-        Layer {
-            root: modal,
-            kind: LayerKind::Modal,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: true,
-            hide_on_close: false,
-        },
+        Layer::new(modal, LayerKind::Modal).with(|layer| {
+            layer.block_shortcuts = true;
+        }),
     )
     .unwrap();
     let released = up(&mut tree, root, 75.0, 5.0, PointerButton::Primary);
@@ -457,13 +475,13 @@ fn touch_drag_requires_more_travel_and_uses_the_configured_slop() {
         if let Some(slop) = slop {
             tree.set_gesture_slop(slop);
         }
-        tree.dispatch_input(
+        let _ = tree.dispatch_input(
             root,
             PointerPhase::Down(PointerButton::Primary).at(id, [5.0, 5.0]),
         );
-        tree.dispatch_input(root, PointerPhase::Move([5.0, 0.0]).at(id, [10.0, 5.0]));
+        let _ = tree.dispatch_input(root, PointerPhase::Move([5.0, 0.0]).at(id, [10.0, 5.0]));
         assert_eq!(tree.drag_session().is_some(), starts_at_five);
-        tree.dispatch_input(root, PointerPhase::Move([4.0, 0.0]).at(id, [14.0, 5.0]));
+        let _ = tree.dispatch_input(root, PointerPhase::Move([4.0, 0.0]).at(id, [14.0, 5.0]));
         assert!(tree.drag_session().is_some());
     }
 }

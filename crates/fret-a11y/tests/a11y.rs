@@ -48,10 +48,9 @@ fn spawn_box(tree: &mut UiTree) -> NodeId {
 fn spawn_input(tree: &mut UiTree, parent: NodeId, value: &str) -> NodeId {
     let input = tree.spawn(
         NodeKind::Text(value.into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     tree.append_child(parent, input).unwrap();
     tree.set_text_input(input, true);
@@ -87,6 +86,46 @@ fn request(id: NodeId, action: Action, data: Option<ActionData>) -> ActionReques
 }
 
 #[test]
+fn update_factory_can_be_polled_twice_and_does_not_route_to_other_trees() {
+    let mut first = UiTree::new();
+    let mut second = UiTree::new();
+    let root = spawn_box(&mut first);
+    let foreign_root = spawn_box(&mut second);
+    let input = spawn_input(&mut first, root, "first");
+    let foreign = spawn_input(&mut second, foreign_root, "foreign");
+    assert_eq!((root, input), (foreign_root, foreign));
+    let text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let target = GraftTarget {
+        tree_id: TreeId(Uuid::from_u128(7)),
+        scale: 1.0,
+    };
+    let mut sent = Vec::new();
+    bridge.update_if_active(&mut first, root, &text, target, |produce| {
+        let update = produce();
+        let duplicate = produce();
+        assert_eq!(
+            (duplicate.tree_id, duplicate.focus),
+            (update.tree_id, update.focus)
+        );
+        assert!(duplicate.nodes.is_empty() && duplicate.tree.is_none());
+        sent.push(update);
+    });
+    assert_eq!(sent.len(), 3);
+    assert_eq!(node(&sent[1], access_id(input)).value(), Some("first"));
+    let mut focus = request(input, Action::Focus, None);
+    focus.target_tree = target.tree_id;
+    assert_eq!(
+        bridge.action(&mut second, focus.clone()),
+        ActionResult::Ignored
+    );
+    assert_eq!(second.focused(), None);
+    assert_eq!(bridge.action(&mut first, focus), ActionResult::Handled);
+    assert_eq!(first.focused(), Some(input));
+}
+
+#[test]
 fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremental() {
     let mut tree = UiTree::new();
     let root = spawn_box(&mut tree);
@@ -94,7 +133,7 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
     let button = spawn_box(&mut tree);
     tree.append_child(root, sibling).unwrap();
     tree.append_child(root, button).unwrap();
-    tree.set_click_action(button, ActionId(1));
+    tree.set_click_action(button, Some(ActionId(1)));
     let mut bridge = Accessibility::default();
     let text = TextLayoutCache::new();
     tree.clear_dirty();
@@ -111,7 +150,7 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
             )
             .is_empty()
     );
-    assert!(tree.a11y_dirty().contains_key(button));
+    assert!(tree.a11y_dirty().any(|(id, _)| id == button));
 
     bridge.set_active(true);
     let first = update(&mut bridge, &mut tree, root, &text);
@@ -121,7 +160,7 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
     assert_eq!(node(&first, window).children(), &[access_id(root)]);
     assert_eq!(node(&first, access_id(button)).role(), Role::Button);
     assert!(node(&first, access_id(button)).supports_action(Action::Click));
-    assert!(tree.a11y_dirty().is_empty());
+    assert!(!tree.has_a11y_dirty());
 
     tree.set_bounds(button, Rect::new(12.0, 8.0, 40.0, 16.0));
     tree.clear_dirty();
@@ -168,7 +207,7 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
             )
             .is_empty()
     );
-    assert!(tree.a11y_dirty().contains_key(sibling));
+    assert!(tree.a11y_dirty().any(|(id, _)| id == sibling));
     bridge.set_active(true);
     assert!(update(&mut bridge, &mut tree, root, &text).tree.is_some());
 }
@@ -197,23 +236,21 @@ fn scroll_and_transform_project_incrementally_across_ten_thousand_text_rows() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            width: Length::Px(128.0),
-            height: Length::Px(80.0),
-            flex_direction: FlexDirection::Column,
-            overflow: Overflow::Scroll,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(128.0);
+            style.height = Length::Px(80.0);
+            style.flex_direction = FlexDirection::Column;
+            style.overflow = Overflow::Scroll;
+        }),
     );
     let rows: Vec<_> = (0..10_000)
         .map(|i| {
             let id = tree.spawn(
                 NodeKind::Text(format!("Row {i}").into()),
-                NodeStyle {
-                    height: Length::Px(20.0),
-                    flex_shrink: 0.0,
-                    ..Default::default()
-                },
+                NodeStyle::default().with(|style| {
+                    style.height = Length::Px(20.0);
+                    style.flex_shrink = 0.0;
+                }),
             );
             tree.append_child(root, id).unwrap();
             id
@@ -251,7 +288,7 @@ fn scroll_and_transform_project_incrementally_across_ten_thousand_text_rows() {
     let original = box_for(&consumer, run);
     assert_eq!(original.y0, 40.0);
 
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::Wheel {
             id: PointerId::Mouse,
@@ -310,10 +347,9 @@ fn moving_and_hiding_subtrees_updates_parents_and_external_label_references() {
     tree.append_child(branch, label).unwrap();
     tree.set_semantics(
         left,
-        Some(SemanticsNode {
-            labelled_by: Some(label),
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.labelled_by = Some(label);
+        })),
     );
     let text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
@@ -345,10 +381,9 @@ fn moving_and_hiding_subtrees_updates_parents_and_external_label_references() {
 
     tree.set_semantics(
         branch,
-        Some(SemanticsNode {
-            flags: SemanticsFlags::DEBUG_OVERLAY,
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.flags = SemanticsFlags::DEBUG_OVERLAY;
+        })),
     );
     tree.set_text(label, "Debug only").unwrap();
     let hidden = update(&mut bridge, &mut tree, root, &text);
@@ -371,10 +406,9 @@ fn moving_and_hiding_subtrees_updates_parents_and_external_label_references() {
 
     tree.set_style(
         branch,
-        NodeStyle {
-            display: Display::None,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.display = Display::None;
+        }),
     )
     .unwrap();
     let hidden = update(&mut bridge, &mut tree, root, &text);
@@ -412,11 +446,10 @@ fn scroll_updates_preserve_child_topology_and_labels_in_the_same_frame() {
     let child = spawn_box(&mut tree);
     let spacer = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            height: Length::Px(100.0),
-            flex_shrink: 0.0,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.height = Length::Px(100.0);
+            style.flex_shrink = 0.0;
+        }),
     );
     tree.append_child(root, panel).unwrap();
     tree.append_child(root, label).unwrap();
@@ -424,21 +457,18 @@ fn scroll_updates_preserve_child_topology_and_labels_in_the_same_frame() {
     tree.append_child(panel, child).unwrap();
     tree.set_semantics(
         panel,
-        Some(SemanticsNode {
-            role: SemanticsRole::Button,
-            labelled_by: Some(label),
-            ..Default::default()
-        }),
+        Some(SemanticsNode::new(SemanticsRole::Button).with(|node| {
+            node.labelled_by = Some(label);
+        })),
     );
     tree.set_style(
         panel,
-        NodeStyle {
-            width: Length::Px(100.0),
-            height: Length::Px(50.0),
-            flex_direction: FlexDirection::Column,
-            overflow: Overflow::Scroll,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(100.0);
+            style.height = Length::Px(50.0);
+            style.flex_direction = FlexDirection::Column;
+            style.overflow = Overflow::Scroll;
+        }),
     )
     .unwrap();
     layout_tree(
@@ -463,7 +493,7 @@ fn scroll_updates_preserve_child_topology_and_labels_in_the_same_frame() {
     };
     let scroll_to = |tree: &mut UiTree, offset: f32| {
         let delta = offset - tree.scroll_offset(panel)[1];
-        tree.dispatch_input(
+        let _ = tree.dispatch_input(
             root,
             InputEvent::Wheel {
                 id: PointerId::Mouse,
@@ -474,8 +504,9 @@ fn scroll_updates_preserve_child_topology_and_labels_in_the_same_frame() {
         );
         assert_eq!(tree.scroll_offset(panel), [0.0, offset]);
         assert_eq!(
-            tree.a11y_dirty().get(panel),
-            Some(&fret_core::semantics::A11yChange::Transform)
+            tree.a11y_dirty()
+                .find_map(|(id, change)| (id == panel).then_some(change)),
+            Some(fret_core::semantics::A11yChange::Transform)
         );
     };
     let parent = |consumer: &Tree, id| {
@@ -499,10 +530,9 @@ fn scroll_updates_preserve_child_topology_and_labels_in_the_same_frame() {
     ] {
         tree.set_style(
             child,
-            NodeStyle {
-                display,
-                ..Default::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.display = display;
+            }),
         )
         .unwrap();
         scroll_to(&mut tree, offset);
@@ -512,21 +542,8 @@ fn scroll_updates_preserve_child_topology_and_labels_in_the_same_frame() {
     }
 
     scroll_to(&mut tree, 3.0);
-    tree.open_layer(
-        root,
-        Layer {
-            root: child,
-            kind: LayerKind::Popover,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: false,
-            hide_on_close: false,
-        },
-    )
-    .unwrap();
+    tree.open_layer(root, Layer::new(child, LayerKind::Popover))
+        .unwrap();
     publish(&mut bridge, &mut tree, &mut consumer);
     assert_eq!(parent(&consumer, access_id(child)), Some(window));
     assert!(tree.close_layer(child));
@@ -535,10 +552,9 @@ fn scroll_updates_preserve_child_topology_and_labels_in_the_same_frame() {
     for (flag, offset) in [(SemanticsFlags::SECRET, 4.0), (SemanticsFlags::HIDDEN, 6.0)] {
         tree.set_semantics(
             label,
-            Some(SemanticsNode {
-                flags: flag,
-                ..Default::default()
-            }),
+            Some(SemanticsNode::default().with(|node| {
+                node.flags = flag;
+            })),
         );
         scroll_to(&mut tree, offset);
         publish(&mut bridge, &mut tree, &mut consumer);
@@ -572,7 +588,7 @@ fn accessibility_focuses_and_edits_a_different_root_from_the_last_pointer_event(
         y: 1.0,
         delta: [1.0, 1.0],
     };
-    tree.dispatch_input(first, move_mouse.clone());
+    let _ = tree.dispatch_input(first, move_mouse.clone());
     assert_eq!(
         bridge.action(&mut tree, request(input, Action::Focus, None)),
         ActionResult::Handled
@@ -580,7 +596,7 @@ fn accessibility_focuses_and_edits_a_different_root_from_the_last_pointer_event(
     assert_eq!(tree.focused(), Some(input));
     assert!(tree.is_text_editing(input));
 
-    tree.dispatch_input(first, move_mouse);
+    let _ = tree.dispatch_input(first, move_mouse);
     assert_eq!(
         bridge.action(
             &mut tree,
@@ -609,10 +625,9 @@ fn disabled_read_only_text_does_not_offer_accessible_selection() {
         flags.set(SemanticsFlags::DISABLED, disabled);
         tree.set_semantics(
             editor,
-            Some(SemanticsNode {
-                flags,
-                ..Default::default()
-            }),
+            Some(SemanticsNode::default().with(|node| {
+                node.flags = flags;
+            })),
         );
         let delta = update(&mut bridge, &mut tree, root, &text);
         let projected = node(&delta, access_id(editor));
@@ -652,24 +667,16 @@ fn an_unblocking_popover_accepts_accesskit_actions_above_a_trapped_modal_or_menu
         let blocked = spawn_input(&mut tree, modal, "behind");
         tree.set_focus_scope(
             modal,
-            FocusScope {
+            Some(FocusScope {
                 trap: true,
                 ..Default::default()
-            },
+            }),
         );
         tree.open_layer(
             root,
-            Layer {
-                root: modal,
-                kind,
-                anchor: None,
-                parent_layer: None,
-                placement: None,
-                click_through_dismiss: false,
-                light_dismiss: false,
-                block_shortcuts: true,
-                hide_on_close: false,
-            },
+            Layer::new(modal, kind).with(|layer| {
+                layer.block_shortcuts = true;
+            }),
         )
         .unwrap();
         assert_eq!(tree.focused(), Some(blocked));
@@ -677,17 +684,9 @@ fn an_unblocking_popover_accepts_accesskit_actions_above_a_trapped_modal_or_menu
         let editor = spawn_input(&mut tree, popover, "front");
         tree.open_layer(
             root,
-            Layer {
-                root: popover,
-                kind: LayerKind::Popover,
-                anchor: Some(blocked),
-                parent_layer: None,
-                placement: None,
-                click_through_dismiss: false,
-                light_dismiss: false,
-                block_shortcuts: false,
-                hide_on_close: false,
-            },
+            Layer::new(popover, LayerKind::Popover).with(|layer| {
+                layer.anchor = Some(blocked);
+            }),
         )
         .unwrap();
         let mut bridge = Accessibility::default();
@@ -744,17 +743,9 @@ fn detached_modal_enters_and_leaves_the_native_root() {
     assert!(!contains(&first, dialog));
     tree.open_layer(
         root,
-        Layer {
-            root: dialog,
-            kind: LayerKind::Modal,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: true,
-            hide_on_close: false,
-        },
+        Layer::new(dialog, LayerKind::Modal).with(|layer| {
+            layer.block_shortcuts = true;
+        }),
     )
     .unwrap();
     let opened = update(&mut bridge, &mut tree, root, &text);
@@ -852,7 +843,10 @@ fn splits_visual_lines_into_grapheme_runs_and_round_trips_selection() {
     assert_eq!(bridge.action(&mut tree, action), ActionResult::Handled);
     assert_eq!(
         tree.selected_range_utf16(input),
-        Some(252..value.encode_utf16().count())
+        Some(fret_core::Utf16Range::new(
+            252,
+            value.encode_utf16().count()
+        ))
     );
     assert_eq!(tree.text_edit(input).unwrap().caret_utf16(), 252);
     let delta = update(&mut bridge, &mut tree, root, &text);
@@ -940,12 +934,11 @@ fn inherited_secret_retracts_text_runs_and_author_metadata() {
     let input = spawn_input(&mut tree, root, "private value");
     tree.set_semantics(
         input,
-        Some(SemanticsNode {
-            label: Some("private label".into()),
-            description: Some("private description".into()),
-            test_id: Some("private id".into()),
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.label = Some("private label".into());
+            node.description = Some("private description".into());
+            node.test_id = Some("private id".into());
+        })),
     );
     let text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
@@ -955,10 +948,9 @@ fn inherited_secret_retracts_text_runs_and_author_metadata() {
 
     tree.set_semantics(
         root,
-        Some(SemanticsNode {
-            flags: SemanticsFlags::SECRET,
-            ..Default::default()
-        }),
+        Some(SemanticsNode::default().with(|node| {
+            node.flags = SemanticsFlags::SECRET;
+        })),
     );
     let redacted = update(&mut bridge, &mut tree, root, &text);
     let input_node = node(&redacted, access_id(input));
@@ -988,7 +980,7 @@ fn dispatches_programmatic_actions_and_protects_ime_preedit() {
     let root = spawn_box(&mut tree);
     let button = spawn_box(&mut tree);
     tree.append_child(root, button).unwrap();
-    tree.set_click_action(button, ActionId(9));
+    tree.set_click_action(button, Some(ActionId(9)));
     let input = spawn_input(&mut tree, root, "before");
     let binding = WriteBinding {
         path: PathId(5),
@@ -1026,7 +1018,7 @@ fn dispatches_programmatic_actions_and_protects_ime_preedit() {
         text: text.into(),
         selection_utf16: None,
     };
-    tree.dispatch_input(root, preedit("編集中"));
+    let _ = tree.dispatch_input(root, preedit("編集中"));
     let mark = tree.marked_range_utf16(input).unwrap();
     let set_value = || {
         request(
@@ -1054,7 +1046,7 @@ fn dispatches_programmatic_actions_and_protects_ime_preedit() {
     assert_eq!(tree.marked_range_utf16(input), Some(mark));
     assert!(tree.pending_actions().is_empty());
 
-    tree.dispatch_input(root, preedit(""));
+    let _ = tree.dispatch_input(root, preedit(""));
     assert_eq!(bridge.action(&mut tree, set_value()), ActionResult::Handled);
     assert_eq!(
         tree.drain_actions().collect::<Vec<_>>(),
@@ -1085,17 +1077,15 @@ fn numeric_actions_validate_capabilities_and_publish_programmatic_binding_change
     let number = spawn_box(&mut tree);
     tree.set_semantics(
         number,
-        Some(SemanticsNode {
-            role: SemanticsRole::SpinButton,
-            actions: SemanticsActions::INCREMENT,
-            numeric: Some(SemanticsNumeric {
+        Some(SemanticsNode::new(SemanticsRole::SpinButton).with(|node| {
+            node.actions = SemanticsActions::INCREMENT;
+            node.numeric = Some(SemanticsNumeric {
                 value: 9.0,
                 min: 0.0,
                 max: 10.0,
                 step: 2.0,
-            }),
-            ..Default::default()
-        }),
+            });
+        })),
     );
     tree.set_write_bindings(
         number,
@@ -1154,20 +1144,18 @@ fn external_controls_receive_validated_semantic_requests_without_write_bindings(
     let number = spawn_box(&mut tree);
     tree.set_semantics(
         number,
-        Some(SemanticsNode {
-            role: SemanticsRole::SpinButton,
-            actions: SemanticsActions::ACTIVATE
+        Some(SemanticsNode::new(SemanticsRole::SpinButton).with(|node| {
+            node.actions = SemanticsActions::ACTIVATE
                 | SemanticsActions::SET_VALUE
                 | SemanticsActions::INCREMENT
-                | SemanticsActions::DECREMENT,
-            numeric: Some(SemanticsNumeric {
+                | SemanticsActions::DECREMENT;
+            node.numeric = Some(SemanticsNumeric {
                 value: 6.0,
                 min: 0.0,
                 max: 10.0,
                 step: 1.0,
-            }),
-            ..Default::default()
-        }),
+            });
+        })),
     );
     let text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
@@ -1219,17 +1207,9 @@ fn external_controls_receive_validated_semantic_requests_without_write_bindings(
     let modal = spawn_box(&mut tree);
     tree.open_layer(
         number,
-        Layer {
-            root: modal,
-            kind: LayerKind::Modal,
-            anchor: None,
-            parent_layer: None,
-            placement: None,
-            click_through_dismiss: false,
-            light_dismiss: false,
-            block_shortcuts: true,
-            hide_on_close: false,
-        },
+        Layer::new(modal, LayerKind::Modal).with(|layer| {
+            layer.block_shortcuts = true;
+        }),
     )
     .unwrap();
     assert_eq!(
@@ -1362,7 +1342,7 @@ fn deactivated_adapter_keeps_pending_semantics_and_rebuilds_interrupted_grafts()
     let mut calls = 0;
     bridge.update_if_active(&mut tree, root, &text, target, |_| calls += 1);
     assert_eq!(calls, 1);
-    assert!(tree.a11y_dirty().contains_key(label));
+    assert!(tree.a11y_dirty().any(|(id, _)| id == label));
 
     calls = 0;
     bridge.update_if_active(&mut tree, root, &text, target, |produce| {
@@ -1387,5 +1367,5 @@ fn deactivated_adapter_keeps_pending_semantics_and_rebuilds_interrupted_grafts()
         [TreeId::ROOT, target.tree_id, TreeId::ROOT]
     );
     assert_eq!(node(&applied[1], access_id(label)).value(), Some("latest"));
-    assert!(tree.a11y_dirty().is_empty());
+    assert!(!tree.has_a11y_dirty());
 }

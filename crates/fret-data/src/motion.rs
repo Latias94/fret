@@ -69,11 +69,15 @@ pub(crate) fn keyframes(source: &UiBlueprint) -> Result<Keyframes> {
             !tracks.is_empty(),
             "keyframes require at least one property",
         )?;
-        let tracks = tracks.into_values().map(|(property, mut frames)| {
-            frames.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            KeyframeTrack { property, frames }
-        });
-        let unique = names.insert(name.into(), tracks.collect()).is_none();
+        let tracks = tracks
+            .into_values()
+            .map(|(property, mut frames)| {
+                frames.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                KeyframeTrack::new(property, frames)
+                    .map_err(|error| crate::blueprint::invalid(node.span, error.to_string()))
+            })
+            .collect::<Result<_>>()?;
+        let unique = names.insert(name.into(), tracks).is_none();
         node.span.ensure(unique, "duplicate keyframes name")?;
     }
     Ok(names)
@@ -256,7 +260,7 @@ impl Effects {
     }
     pub(crate) fn preserve_animation_style(&self, style: &mut NodeStyle, current: &NodeStyle) {
         for track in self.animation.iter().flat_map(|a| &a.tracks) {
-            match track.property {
+            match track.property() {
                 Background => style.background = current.background,
                 BorderColor => style.border_color = current.border_color,
                 TextColor => style.text_color = current.text_color,
@@ -269,5 +273,5 @@ impl Effects {
 }
 accessors! {
     fn animates(animation: Option<&Animation>, property: MotionProperty) -> bool =
-        animation.is_some_and(|animation| animation.tracks.iter().any(|track| track.property == property));
+        animation.is_some_and(|animation| animation.tracks.iter().any(|track| track.property() == property));
 }

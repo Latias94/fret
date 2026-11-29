@@ -1,5 +1,6 @@
 //! The host-neutral semantics shared by accessibility, inspection, and headless tests.
 
+use crate::EventKind;
 use std::hash::{Hash, Hasher};
 
 use bitflags::bitflags;
@@ -22,6 +23,7 @@ records! {
     /// Describes the minimum publication required for a dirty semantic node.
     pub enum A11yChange { Transform, Full }
     #[derive(Clone, Copy, Default, Eq, PartialEq, Hash)]
+    #[non_exhaustive]
     pub enum SemanticsRole {
         #[default] Auto, Box, Text, TextInput, Button, Image, Viewport, Custom, ScrollView,
         CheckBox, ListBox, Option, Tree, TreeItem, Tabs, Tab, TabPanel, SpinButton, Dialog,
@@ -35,6 +37,7 @@ records! {
     /// A host-neutral request for an advertised action on a retained node.
     pub struct SemanticActionRequest { pub target: NodeId, pub action: SemanticsActions, pub numeric: Option<f64> }
     #[derive(Clone, Default, PartialEq)]
+    #[non_exhaustive]
     pub struct SemanticsNode {
         pub role: SemanticsRole, pub label: Option<SmolStr>, pub value: Option<SmolStr>,
         pub description: Option<SmolStr>, pub test_id: Option<SmolStr>, pub flags: SemanticsFlags,
@@ -74,6 +77,19 @@ bitflags! {
 }
 
 impl SemanticsNode {
+    /// Sets the explicitly authored role for a node.
+    pub fn new(role: SemanticsRole) -> Self {
+        Self {
+            role,
+            ..Self::default()
+        }
+    }
+
+    pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
+        edit(&mut self);
+        self
+    }
+
     accessors! {
         pub(crate) fn hash(&self, hash: &mut impl Hasher) -> () = (
             (self.role, self.flags, self.actions, self.labelled_by, self.source_span),
@@ -107,8 +123,9 @@ impl UiTree {
             } else { Interaction::Focus };
             self.can_interact_in(root, id, intent) && self.semantic_node(id).is_some_and(|node| node.actions.contains(action))
         };
+        #[must_use]
         pub fn activate_semantic(&mut self, root: NodeId, id: NodeId) -> bool = self.semantic_action_allowed(root, id, A::ACTIVATE)
-            && self.trigger(id, "click", ChangeSource::Programmatic);
+            && self.trigger(id, &EventKind::Click, ChangeSource::Programmatic);
         pub fn set_semantics(&mut self, id: NodeId, semantics: Option<SemanticsNode>) -> () = {
             let current = self.authored_semantics(id);
             if self.kind(id).is_none() || current == semantics.as_ref() { return; }
@@ -157,6 +174,7 @@ impl UiTree {
             ] { if enabled { flags.insert(flag); } }
             flags
         };
+        #[must_use]
         pub fn edit_semantic_value(&mut self, root: NodeId, id: NodeId, action: SemanticsActions, value: UiValue) -> bool = {
             if !matches!(action, A::SET_VALUE | A::INCREMENT | A::DECREMENT)
                 || !self.semantic_action_allowed(root, id, action) || self.text_edit(id).is_some_and(TextEditState::composing) {
@@ -174,7 +192,7 @@ impl UiTree {
         let kind = self.kind(id)?;
         let mut node = self.authored_semantics(id).cloned().unwrap_or_default();
         node.flags = self.semantic_flags(id);
-        let click = self.event_action(id, "click").is_some();
+        let click = self.event_action(id, &EventKind::Click).is_some();
         let input = self.is_text_input(id);
         if node.role == R::Auto {
             node.role = match kind {

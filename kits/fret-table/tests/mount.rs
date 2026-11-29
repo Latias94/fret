@@ -43,7 +43,7 @@ impl Fixture {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let height = store.key::<f64>("row_height");
-        store.set_typed(height, 10.5);
+        let _ = store.set_typed(height, 10.5);
         let mounted = mount_blueprint_with_tags(
             &mut tree,
             &mut store,
@@ -188,10 +188,9 @@ fn reloading_a_table_resets_all_cell_subtrees_before_restoring_focus() {
         let slot = table.cell_node(&cell("one", column)).unwrap();
         let editor = ui.tree.spawn(
             NodeKind::Text("original".into()),
-            NodeStyle {
-                focusable: true,
-                ..Default::default()
-            },
+            NodeStyle::default().with(|style| {
+                style.focusable = true;
+            }),
         );
         ui.tree.append_child(slot, editor).unwrap();
         ui.tree.set_text_input(editor, true);
@@ -223,7 +222,8 @@ fn reloading_a_table_resets_all_cell_subtrees_before_restoring_focus() {
         }),
     );
     ui.tree.set_focus(Some(first));
-    ui.tree
+    let _ = ui
+        .tree
         .dispatch_input(ui.mounted.root(), InputEvent::TextCommit(" draft".into()));
     assert_eq!(
         ui.tree.kind(first),
@@ -283,11 +283,11 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     assert_eq!(ui.tree.parent(cell), Some(row));
 
     let height = ui.store.key::<f64>("row_height");
-    ui.store.set_typed(height, 18.75);
+    let _ = ui.store.set_typed(height, 18.75);
     ui.mounted.flush(&mut ui.tree, &mut ui.store).unwrap();
     ui.deliver_delta();
     assert_eq!(ui.tables.get(ui.id).unwrap().table.row_height(), 18.75);
-    ui.store.set_typed(height, -1.0);
+    let _ = ui.store.set_typed(height, -1.0);
     ui.mounted.flush(&mut ui.tree, &mut ui.store).unwrap();
     ui.deliver_delta();
     assert_eq!(
@@ -328,7 +328,7 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     );
 
     let slot_width = ui.store.path("slot_width");
-    ui.store.set(slot_width, UiValue::I64(40));
+    let _ = ui.store.set(slot_width, UiValue::I64(40));
     let binding = Arc::new(CompiledExpr::Direct(slot_width));
     for node in [row, cell] {
         ui.store.replace_bindings(
@@ -348,7 +348,7 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     assert!(ui.tables.get(ui.id).is_none());
     assert!(ui.tree.kind(row).is_none() && ui.tree.kind(cell).is_none());
     assert_eq!(ui.tree.children(ui.id), [ui.divider]);
-    ui.store.set(slot_width, UiValue::I64(50));
+    let _ = ui.store.set(slot_width, UiValue::I64(50));
     assert_eq!(ui.store.flush(&mut ui.tree).bindings_evaluated, 0);
 
     ui.patch(SOURCE);
@@ -546,7 +546,7 @@ fn recycling_a_data_row_for_a_group_does_not_delete_a_recycled_cell() {
             }) => {
                 assert_eq!(node, old_row);
                 while let Some(&child) = tree.children(node).first() {
-                    tree.remove_subtree(child);
+                    let _ = tree.remove_subtree(child);
                 }
                 tree.set_focus(Some(old_cell));
                 assert!(tree.is_text_editing(old_cell));
@@ -598,7 +598,7 @@ fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
             if previous.is_none() {
                 tree.set_text(node, text).unwrap();
             } else {
-                tree.apply_property(node, "value", &UiValue::Str(text.into()));
+                let _ = tree.apply_property(node, "value", &UiValue::Str(text.into()));
             }
             let binding = WriteBinding {
                 path,
@@ -619,7 +619,8 @@ fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
     let node = table.cell_node(&cell("one", "name")).unwrap();
     let root = ui.mounted.root();
     ui.tree.set_focus(Some(node));
-    ui.tree
+    let _ = ui
+        .tree
         .dispatch_input(root, InputEvent::TextCommit(" draft".into()));
     table.reconcile_nodes(&mut ui.tree, &first, bind).unwrap();
     assert_eq!(ui.tree.focused(), Some(node));
@@ -634,7 +635,7 @@ fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
     assert_eq!(ui.tree.focused(), None);
     assert!(!ui.tree.is_text_editing(node));
     assert_eq!(ui.tree.kind(node), Some(&NodeKind::Text("Second".into())));
-    ui.tree.dispatch_input(
+    let _ = ui.tree.dispatch_input(
         root,
         InputEvent::KeyDown {
             stroke: KeyStroke {

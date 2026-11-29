@@ -225,8 +225,8 @@ fn substitutes_compiled_arguments_in_formats_stack_ops_and_localizations() {
     let mut store = DataStore::new();
     let count = store.path("count");
     let player = store.path("player");
-    store.set(count, UiValue::I64(3));
-    store.set(
+    let _ = store.set(count, UiValue::I64(3));
+    let _ = store.set(
         player,
         UiValue::Object(Arc::new(
             [(
@@ -257,7 +257,7 @@ fn substitutes_compiled_arguments_in_formats_stack_ops_and_localizations() {
         tree.kind(conditional),
         Some(&NodeKind::Text("3 items".into()))
     );
-    store.set(count, UiValue::I64(4));
+    let _ = store.set(count, UiValue::I64(4));
     let stats = mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!((stats.bindings_evaluated, stats.bindings_patched), (2, 2));
     assert_eq!(
@@ -286,13 +286,13 @@ fn substituted_row_keys_select_only_two_bindings_with_dynamic_branches() {
     let rows = store.path("rows");
     let on = store.path("on");
     let off = store.path("off");
-    store.set(selected, UiValue::I64(1));
-    store.set(
+    let _ = store.set(selected, UiValue::I64(1));
+    let _ = store.set(
         rows,
         UiValue::List(Arc::from((1..=4).map(UiValue::I64).collect::<Vec<_>>())),
     );
-    store.set(on, UiValue::F64(1.0));
-    store.set(off, UiValue::F64(0.125));
+    let _ = store.set(on, UiValue::F64(1.0));
+    let _ = store.set(off, UiValue::F64(0.125));
     let mut mounted = mount_blueprint(
         &mut tree,
         &mut store,
@@ -305,7 +305,7 @@ fn substituted_row_keys_select_only_two_bindings_with_dynamic_branches() {
     let second = tree.children(mounted.root())[1];
     assert_eq!(tree.style(first).unwrap().opacity, 1.0);
     assert_eq!(tree.style(second).unwrap().opacity, 0.25);
-    store.set(selected, UiValue::F64(2.0));
+    let _ = store.set(selected, UiValue::F64(2.0));
     assert_eq!(
         mounted
             .flush(&mut tree, &mut store)
@@ -315,7 +315,7 @@ fn substituted_row_keys_select_only_two_bindings_with_dynamic_branches() {
     );
     assert_eq!(tree.style(first).unwrap().opacity, 0.25);
     assert_eq!(tree.style(second).unwrap().opacity, 1.0);
-    store.set(off, UiValue::F64(0.375));
+    let _ = store.set(off, UiValue::F64(0.375));
     assert_eq!(
         mounted
             .flush(&mut tree, &mut store)

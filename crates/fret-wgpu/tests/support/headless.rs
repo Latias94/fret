@@ -145,7 +145,8 @@ impl Headless {
 
         let button = PointerButton::Primary;
         let mut send = |phase: PointerPhase, point| {
-            self.tree
+            let _ = self
+                .tree
                 .dispatch_input(self.root, phase.at(PointerId::Mouse, point));
         };
         send(PointerPhase::Down(button), start);
@@ -265,14 +266,13 @@ pub(super) fn assert_idle(previous: Frame, idle: Frame) {
     assert!(!idle.motion_busy, "idle frame reported motion work");
     assert_eq!(
         idle.stats,
-        CoreFrameStats {
-            live_nodes: previous.stats.live_nodes,
-            draw_commands: previous.stats.draw_commands,
-            glyphs: previous.stats.glyphs,
-            semantics_fingerprint: previous.stats.semantics_fingerprint,
-            draw_list_fingerprint: previous.stats.draw_list_fingerprint,
-            ..CoreFrameStats::default()
-        },
+        CoreFrameStats::default().with(|stats| {
+            stats.live_nodes = previous.stats.live_nodes;
+            stats.draw_commands = previous.stats.draw_commands;
+            stats.glyphs = previous.stats.glyphs;
+            stats.semantics_fingerprint = previous.stats.semantics_fingerprint;
+            stats.draw_list_fingerprint = previous.stats.draw_list_fingerprint;
+        }),
         "idle frame must reuse its output with zero structural work"
     );
 }

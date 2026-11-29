@@ -16,6 +16,7 @@ const SIDE: u32 = 64;
 const ROW_BYTES: u32 = SIDE * 4;
 const SIZE: f32 = SIDE as f32;
 const ID: VelloLayerId = VelloLayerId(1);
+const TEXTURE: TextureId = TextureId(1);
 const TARGET: PassTargetKey = PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm, None, 1);
 const WORLD_TARGET: PassTargetKey = PassTargetKey::new(
     TARGET.color_format,
@@ -35,7 +36,7 @@ fn vello_layer_composites_and_tracks_submitted_revisions() {
     let mut list = DrawList::new();
     list.push(DrawCmd::ExternalTexture {
         bounds: Rect::new(0.0, 0.0, SIZE, SIZE),
-        texture: ID,
+        texture: TEXTURE,
         uv: UvRect::FULL,
         tint: Color::WHITE,
     });
@@ -62,7 +63,7 @@ fn vello_layer_composites_and_tracks_submitted_revisions() {
     assert_eq!(desc.filter, wgpu::FilterMode::Linear);
     assert!(desc.owner.is_some());
     let original_view = desc.view.clone();
-    ui.register_external_texture(ID, desc.clone());
+    ui.register_external_texture(TEXTURE, desc.clone());
 
     let mut overlay = ui.create_pass_state();
     ui.prepare(
@@ -177,7 +178,7 @@ fn vello_layer_composites_and_tracks_submitted_revisions() {
         let desc = prepass.external_texture(ID).unwrap();
         assert_ne!(desc.view, last_view);
         assert_eq!(desc.view.texture().width(), u32::from(side));
-        assert!(ui.update_external_texture(ID, desc.clone()));
+        assert!(ui.update_external_texture(TEXTURE, desc.clone()));
         last_view = desc.view.clone();
         let resized_pixels = record_composite(&device, &mut encoder, &ui, &offscreen, ortho, None);
         let submission = queue.submit([encoder.finish()]);
@@ -194,7 +195,7 @@ fn vello_layer_composites_and_tracks_submitted_revisions() {
     }
     assert!(layers.remove(ID));
     assert!(layers.external_texture(ID).is_none());
-    assert!(ui.unregister_external_texture(ID));
+    assert!(ui.unregister_external_texture(TEXTURE));
     drop((overlay, world, offscreen));
 }
 
@@ -247,7 +248,7 @@ fn vello_prepass_preserves_pending_layers_on_invalid_size() {
     ));
     assert_eq!(prepass.external_texture(ID).unwrap().view, view);
 
-    let second = TextureId(2);
+    let second = VelloLayerId(2);
     assert!(
         prepass
             .render(&mut encoder, second, 1, &scene, &bindings)
@@ -265,7 +266,7 @@ fn vello_prepass_composites_distinct_layers_with_opacity_in_one_submit() {
     let mut layers = VelloLayerRenderer::new(&device, &queue);
     let mut ui = WgpuUiRenderer::new(&device);
     let bindings = TextureBindings::new();
-    let gradient_id = TextureId(2);
+    let gradient_id = VelloLayerId(2);
 
     let mut group = Scene::new(32, 32);
     group.push_opacity_layer(0.5);
@@ -285,16 +286,19 @@ fn vello_prepass_composites_distinct_layers_with_opacity_in_one_submit() {
     let mut list = DrawList::new();
     let mut encoder = device.create_command_encoder(&Default::default());
     let mut prepass = layers.begin_prepass();
-    for (id, x, scene) in [(ID, 0.0, &group), (gradient_id, SIZE / 2.0, &gradient)] {
+    for (id, texture, x, scene) in [
+        (ID, TEXTURE, 0.0, &group),
+        (gradient_id, TextureId(2), SIZE / 2.0, &gradient),
+    ] {
         assert!(
             prepass
                 .render(&mut encoder, id, 1, scene, &bindings)
                 .unwrap()
         );
-        ui.register_external_texture(id, prepass.external_texture(id).unwrap().clone());
+        ui.register_external_texture(texture, prepass.external_texture(id).unwrap().clone());
         list.push(DrawCmd::ExternalTexture {
             bounds: Rect::new(x, 0.0, SIZE / 2.0, SIZE / 2.0),
-            texture: id,
+            texture,
             uv: UvRect::FULL,
             tint: Color::WHITE,
         });
@@ -378,7 +382,7 @@ fn vello_prepass_discards_pending_layers_on_render_error() {
         });
         scene.fill_rect(&VelloRect::new(0.0, 0.0, 16.0, 16.0));
         assert!(matches!(
-            prepass.render(&mut encoder, TextureId(2), 1, &scene, &bindings),
+            prepass.render(&mut encoder, VelloLayerId(2), 1, &scene, &bindings),
             Err(VelloLayerError::Render(vello_gpu::RenderError::MissingTextureBinding(id)))
                 if id == image_id
         ));

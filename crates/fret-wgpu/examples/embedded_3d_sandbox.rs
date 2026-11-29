@@ -227,10 +227,10 @@ impl Hud {
             (PARTICLE_SHADER, UiValue::I64(i64::from(particles.0))),
         ] {
             let path = store.path(name);
-            store.set(path, value);
+            let _ = store.set(path, value);
         }
         let cooling_path = store.path("hud.cooling");
-        store.set(cooling_path, UiValue::Bool(false));
+        let _ = store.set(cooling_path, UiValue::Bool(false));
         let locale = Locale::English;
         store.set_localizer(Some(Box::new(locale)));
         let blueprint =
@@ -286,7 +286,8 @@ impl Hud {
     fn extract(&mut self, surface: UiSurface, dt: f32) {
         self.cooldown = (self.cooldown - dt).max(0.0);
         self.burst_age = (self.burst_age + dt).min(BURST);
-        self.store
+        let _ = self
+            .store
             .set(self.cooling_path, UiValue::Bool(self.cooldown > 0.0));
         self.mounted
             .flush(&mut self.layer.tree, &mut self.store)
@@ -299,10 +300,13 @@ impl Hud {
         let mut particle_params = [[0.0; 4], accent.to_array()];
         particle_params[0][0] = self.burst_age / BURST;
         let tree = &mut self.layer.tree;
-        tree.set_material_parameters(self.cooldown_node, &ready.to_ne_bytes())
+        tree.set_material_parameters(self.cooldown_node, Some(&ready.to_ne_bytes()))
             .expect("cooldown payload");
-        tree.set_material_parameters(self.particle_node, bytemuck::bytes_of(&particle_params))
-            .expect("particle payload");
+        tree.set_material_parameters(
+            self.particle_node,
+            Some(bytemuck::bytes_of(&particle_params)),
+        )
+        .expect("particle payload");
         self.layer.extract(surface);
         for cmd in self.layer.list.commands_mut() {
             if let DrawCmd::CustomMaterial {
@@ -332,17 +336,16 @@ fn find_node(tree: &UiTree, root: NodeId, key: &str) -> Option<NodeId> {
 }
 
 fn fixed(width: f32, height: f32, left: f32, top: f32) -> NodeStyle {
-    NodeStyle {
-        width: Length::Px(width),
-        height: Length::Px(height),
-        position: Position::Absolute,
-        inset: EdgeInsets {
+    NodeStyle::default().with(|style| {
+        style.width = Length::Px(width);
+        style.height = Length::Px(height);
+        style.position = Position::Absolute;
+        style.inset = EdgeInsets {
             left: Some(Length::Px(left)),
             top: Length::Px(top),
             ..Default::default()
-        },
-        ..Default::default()
-    }
+        };
+    })
 }
 
 fn child(tree: &mut UiTree, parent: NodeId, kind: NodeKind, style: NodeStyle) -> NodeId {
@@ -363,11 +366,10 @@ fn label(
     let id = child(tree, parent, NodeKind::Text(text.into()), style);
     tree.set_text_style(
         id,
-        TextStyle {
-            font_size: Length::Px(size),
-            wrap: false,
-            ..Default::default()
-        },
+        Some(TextStyle::default().with(|style| {
+            style.font_size = Length::Px(size);
+            style.wrap = false;
+        })),
     )
     .unwrap();
     id
@@ -377,13 +379,12 @@ fn panel(renderer: &WgpuUiRenderer) -> (Layer, NodeId) {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            background: SURFACE,
-            border_color: ACCENT,
-            border_width: 1.0,
-            corners: Corners::all(12.0),
-            ..fixed(PANEL_SIZE[0], PANEL_SIZE[1], 0.0, 0.0)
-        },
+        fixed(PANEL_SIZE[0], PANEL_SIZE[1], 0.0, 0.0).with(|style| {
+            style.background = SURFACE;
+            style.border_color = ACCENT;
+            style.border_width = 1.0;
+            style.corners = Corners::all(12.0);
+        }),
     );
     label(
         &mut tree,
@@ -397,17 +398,16 @@ fn panel(renderer: &WgpuUiRenderer) -> (Layer, NodeId) {
         &mut tree,
         root,
         "Pause rotation",
-        NodeStyle {
-            background: ACCENT,
-            corners: Corners::all(6.0),
-            padding: EdgeInsets::all(Length::Px(11.0)),
-            focusable: true,
-            ..fixed(214.0, 48.0, 18.0, 68.0)
-        },
+        fixed(214.0, 48.0, 18.0, 68.0).with(|style| {
+            style.background = ACCENT;
+            style.corners = Corners::all(6.0);
+            style.padding = EdgeInsets::all(Length::Px(11.0));
+            style.focusable = true;
+        }),
         17.0,
         SURFACE,
     );
-    tree.set_click_action(button, TOGGLE);
+    tree.set_click_action(button, Some(TOGGLE));
     (Layer::new(renderer, tree, root), button)
 }
 
@@ -480,13 +480,12 @@ fn hud_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
 }
 
 fn sampled(view: wgpu::TextureView) -> ExternalTextureDesc {
-    ExternalTextureDesc {
+    ExternalTextureDesc::new(
         view,
-        transfer: ColorTransfer::Linear,
-        alpha: AlphaMode::Straight,
-        filter: wgpu::FilterMode::Linear,
-        owner: None,
-    }
+        ColorTransfer::Linear,
+        AlphaMode::Straight,
+        wgpu::FilterMode::Linear,
+    )
 }
 
 fn register_effect(

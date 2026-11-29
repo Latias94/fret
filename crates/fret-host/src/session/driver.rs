@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use accesskit_winit::WindowEvent as AccessEventKind;
 use fret_core::behaviors::KeepLifecycle;
-use fret_core::input::{DragSession, PointerPhase as Mouse};
+use fret_core::input::{DragKindId, DragSession, PointerPhase as Mouse};
 use fret_core::paint::extract_draw_list;
 use fret_core::{InputEvent, InputResponse, PointerButton, PointerId};
 use fret_render::DrawList;
@@ -26,8 +26,8 @@ use super::gpu::gpu_error;
 use super::input::{ime_input, mouse_button, refresh_input_layout, surface_input};
 use super::window::{live_window, native_drop_target, window_attributes};
 use super::{
-    DOCK_DRAG, HostApp, HostCommand, HostError, HostEvent, HostSession, HostedSurface, LockOwner,
-    PRIMARY, ROOT, restore_surface,
+    HostApp, HostCommand, HostError, HostEvent, HostSession, HostedSurface, LockOwner,
+    RedrawPolicy, restore_surface,
 };
 use crate::a11y::GraftTarget;
 use crate::dock::{
@@ -88,6 +88,10 @@ pub(super) fn drain_actions(
     for action in ui.store.drain_actions(&mut ui.tree) {
         app.unhandled_action(surface, action);
     }
+    let cues = ui.tree.drain_cues();
+    if !cues.is_empty() {
+        app.on_cues(surface, &cues);
+    }
     response.pointer_lock = ui
         .tree
         .take_pointer_lock_request()
@@ -113,14 +117,14 @@ impl<A: HostApp> Driver<A> {
                     Ok(())
                 }
                 Show(surface) => {
-                    let window = host.dock.window(surface).unwrap_or(PRIMARY);
+                    let window = host.dock.window(surface).unwrap_or(HostWindowId::PRIMARY);
                     self.present_at(event_loop, surface, window, None)
                 }
                 Zoom { window, factor } => {
                     if let Some(window) = live_window(&mut host.windows, window)
                         && factor.is_finite()
                     {
-                        window.coordinates.zoom = factor.clamp(0.25, 4.0);
+                        window.coordinates.set_zoom(factor.clamp(0.25, 4.0));
                         window.extracted = None;
                         window.window.request_redraw();
                     }
@@ -146,7 +150,7 @@ impl<A: HostApp> Driver<A> {
                 }
             };
             if let Err(error) = result {
-                self.app.on_error(PRIMARY, &error.to_string());
+                self.app.on_error(HostWindowId::PRIMARY, &error.to_string());
             }
         }
     }
@@ -183,7 +187,7 @@ impl<A: HostApp> Driver<A> {
                         .acknowledge(ticket, PresentationReceipt::Dropped(id));
                 }
                 if let Some(ticket) = host.dock.begin_retirement(id) {
-                    host.dock.acknowledge_retirement(ticket);
+                    let _ = host.dock.acknowledge_retirement(ticket);
                 }
                 return Err(error);
             }
@@ -197,13 +201,12 @@ impl<A: HostApp> Driver<A> {
             window.window.request_redraw();
             Ok(())
         }
-        pub(super) fn close(&mut self, event_loop: &ActiveEventLoop, plan: ClosePlan, approve: bool) {
-            let decision = if approve { CloseDecision::Approve } else { CloseDecision::Reject };
+        pub(super) fn close(&mut self, event_loop: &ActiveEventLoop, plan: ClosePlan, decision: CloseDecision) {
             let Some(CloseOutcome::Approved(surfaces)) = self.session.dock.resolve_close(&plan, decision)
             else { return; };
             self.session.clear_drag(event_loop, Some(plan.window()));
             for surface in surfaces { self.suspend(event_loop, surface, true); }
-            if plan.window() == PRIMARY { self.session.shutdown(event_loop); }
+            if plan.window() == HostWindowId::PRIMARY { self.session.shutdown(event_loop); }
             else { self.session.retire(event_loop, plan.window()); }
             self.sync_popups(event_loop, plan.window());
         }
@@ -254,7 +257,7 @@ impl<A: HostApp> Driver<A> {
                             window.window.request_redraw();
                         }
                     }
-                    if source != PRIMARY && host.dock.surfaces(source).next().is_none() {
+                    if source != HostWindowId::PRIMARY && host.dock.surfaces(source).next().is_none() {
                         host.retire(event_loop, source);
                     }
                     self.sync_popups(event_loop, source);
@@ -326,7 +329,7 @@ impl<A: HostApp> Driver<A> {
             if window.extracted != Some(surface) {
                 window.layout_ui(ui);
             }
-            let continuous = self.app.before_frame(surface, ui, gpu, &mut encoder, screen, dt);
+            let redraw = self.app.before_frame(surface, ui, gpu, &mut encoder, screen, dt);
             #[cfg(feature = "vello")]
             let mut prepass = host.vectors.get_or_insert_with(|| {
                 fret_wgpu::VelloLayerRenderer::new(&gpu.device, &gpu.queue)
@@ -335,9 +338,9 @@ impl<A: HostApp> Driver<A> {
             self.app.vector_frame(surface, ui, VectorFrame {
                 renderer: &mut gpu.renderer, prepass: &mut prepass, encoder: &mut encoder, screen,
             })?;
-            ui.tree.tick_animations(dt);
+            let _ = ui.tree.tick_animations(dt);
             ui.store.flush(&mut ui.tree);
-            let fonts_changed = ui.list.font_scope() != (ui.text.font_namespace(), ui.text.font_db_rev());
+            let fonts_changed = ui.list.font_scope() != ui.text.font_scope();
             if window.extracted != Some(surface) || ui.tree.has_dirty_visuals() || fonts_changed {
                 window.layout_ui(ui);
                 extract_draw_list(&ui.tree, ui.root, &mut ui.text, screen.scale_factor(), &mut ui.list);
@@ -373,7 +376,7 @@ impl<A: HostApp> Driver<A> {
             if suboptimal {
                 window.resize(&gpu.device, window.window.inner_size());
             }
-            if continuous || ui.tree.has_active_animations() {
+            if redraw == RedrawPolicy::Continuous || ui.tree.has_active_animations() {
                 window.window.request_redraw();
             }
             finish_presentation(
@@ -385,7 +388,7 @@ impl<A: HostApp> Driver<A> {
                 },
                 |driver, response| { driver.actions(event_loop, id, None, response); },
             );
-            if self.session.active_mut(id).is_some_and(|(_, _, ui)| !ui.tree.pending_actions().is_empty()) {
+            if self.session.active_mut(id).is_some_and(|(_, _, ui)| ui.tree.has_input_output()) {
                 self.actions(event_loop, id, None, InputResponse::default());
             }
             self.sync_popups(event_loop, id);
@@ -451,8 +454,8 @@ impl<A: HostApp> Driver<A> {
             if let Some(drag) = ui
                 .tree.drag_session().filter(|drag| drag.pointer() == PointerId::Mouse)
             {
-                let transferable = drag.payload().kind != DOCK_DRAG;
-                let floating = !transferable && id != PRIMARY && drag.payload().handle == surface.0;
+                let transferable = drag.payload().kind != DragKindId::DOCK;
+                let floating = !transferable && id != HostWindowId::PRIMARY && drag.payload().handle == surface.0;
                 if self.session.drag.active.replace((id, Drag::Attached { transferable })).is_none() {
                     event_loop.listen_device_events(DeviceEvents::Always);
                 }
@@ -476,9 +479,9 @@ impl<A: HostApp> Driver<A> {
             let Some(drag) = ui.tree.take_drag_session() else { host.clear_drag(event_loop, Some(id)); return; };
             window.extracted = None;
             window.window.request_redraw();
-            if drag.payload().kind != DOCK_DRAG {
+            if drag.payload().kind != DragKindId::DOCK {
                 host.drag.active = Some((id, Drag::Transfer(drag)));
-            } else if id != PRIMARY && drag.payload().handle == surface.0 {
+            } else if id != HostWindowId::PRIMARY && drag.payload().handle == surface.0 {
                 host.drag.active = Some((id, Drag::Floating(surface)));
                 if !host.passthrough(id, true) {
                     host.clear_drag(event_loop, Some(id));
@@ -614,15 +617,15 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 return;
             }
             let config = self.session.config.clone();
-            let result = self.session.open(event_loop, PRIMARY, window_attributes(&config));
+            let result = self.session.open(event_loop, HostWindowId::PRIMARY, window_attributes(&config));
             if let Err(error) = result {
                 self.session.fatal = Some(error);
                 event_loop.exit();
                 return;
             }
-            self.session.dock.register(ROOT, PRIMARY);
-            let window = self.session.windows.get_mut(&PRIMARY).expect("primary window");
-            window.active = Some(ROOT);
+            let _ = self.session.dock.register(SurfaceId::ROOT, HostWindowId::PRIMARY);
+            let window = self.session.windows.get_mut(&HostWindowId::PRIMARY).expect("primary window");
+            window.active = Some(SurfaceId::ROOT);
             window.window.set_visible(true);
             window.window.request_redraw();
         }
@@ -658,7 +661,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 }
             }
             HostEvent::Commands(commands) => self.commands(event_loop, commands),
-            HostEvent::ResolveClose { plan, approve } => self.close(event_loop, plan, approve),
+            HostEvent::ResolveClose { plan, decision } => self.close(event_loop, plan, decision),
             HostEvent::GpuDrained(ticket) => {
                 if self.session.dock.acknowledge_retirement(ticket)
                     && let Some(window) = self.session.windows.remove(&ticket.window())
@@ -697,7 +700,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     window.resize(&self.session.gpu.as_ref().expect("window GPU").device, size);
                 }
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                    window.coordinates.dpi = scale_factor;
+                    window.coordinates.set_dpi(scale_factor);
                     window.resize(&self.session.gpu.as_ref().expect("window GPU").device, window.window.inner_size());
                 }
                 WindowEvent::Occluded(false) => window.window.request_redraw(),
@@ -706,7 +709,8 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 }
                 WindowEvent::CloseRequested => match self.session.dock.request_close(id) {
                     Some(plan) => {
-                        if let Some(decision) = self.app.on_close(&plan) { self.close(event_loop, plan, decision); }
+                        let decision = self.app.on_close(&plan);
+                        self.close(event_loop, plan, decision);
                     }
                     None if !self.session.dock.is_admitted(id) => self.drop_frame(event_loop, id),
                     None => {}

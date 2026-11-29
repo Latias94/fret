@@ -185,7 +185,7 @@ impl Hud {
                 &mut self.mounted,
                 root,
                 &event,
-            )
+            )?
         {
             return Ok((consumed, None));
         }
@@ -199,7 +199,7 @@ impl Hud {
                         &mut self.store,
                         &mut self.mounted,
                         &action,
-                    ) {
+                    )? {
                         VisualAction::Handled => {
                             if let UiAction::Trigger { action, .. } = &action
                                 && self.store.action_interner().resolve(*action)
@@ -210,10 +210,10 @@ impl Hud {
                             continue;
                         }
                         VisualAction::Close => {
-                            self.close_inspector();
+                            self.close_inspector()?;
                             continue;
                         }
-                        VisualAction::Forward => {}
+                        _ => {}
                     }
                 }
                 if let Some(action) = self.store.route_action(self.tree.id(), action) {
@@ -247,7 +247,7 @@ impl Hud {
 
     fn toggle_inspector(&mut self) -> Result<()> {
         if self.visual.is_some() {
-            self.close_inspector();
+            self.close_inspector()?;
         } else {
             let panel =
                 VisualInspector::mount(&mut self.tree, self.mounted.root(), &mut self.store)?;
@@ -262,7 +262,7 @@ impl Hud {
         Ok(())
     }
 
-    fn close_inspector(&mut self) {
+    fn close_inspector(&mut self) -> Result<()> {
         if let Some(visual) = self.visual.take() {
             self.tree.set_observer(None);
             visual.panel.close(
@@ -270,15 +270,16 @@ impl Hud {
                 &mut self.store,
                 &mut self.mounted,
                 &mut self.text,
-            );
+            )?;
         }
+        Ok(())
     }
 
     pub fn inspector(&self) -> Option<&VisualInspector> {
         self.visual.as_ref().map(|visual| &visual.panel)
     }
 
-    pub fn report_frame(&mut self, batch_breaks: [u32; 6]) {
+    pub fn report_frame(&mut self, batch_breaks: fret_render::BatchBreakCounts) {
         // Publish one sample, then redraw its text without feeding that frame back.
         if let Some(visual) = &mut self.visual
             && !std::mem::take(&mut visual.stats_pending)
@@ -316,10 +317,10 @@ impl Hud {
             if let Some([r, g, b]) = self.glow {
                 let bytes = [progress, r, g, b, 1.0].map(f32::to_ne_bytes);
                 self.tree
-                    .set_material_parameters(node, bytes.as_flattened())?;
+                    .set_material_parameters(node, Some(bytes.as_flattened()))?;
             } else {
                 self.tree
-                    .set_material_parameters(node, &progress.to_ne_bytes())?;
+                    .set_material_parameters(node, Some(&progress.to_ne_bytes()))?;
             }
         }
         if let Some(visual) = &mut self.visual {
@@ -327,7 +328,7 @@ impl Hud {
         }
         self.layout(surface);
         if let Some(visual) = &mut self.visual
-            && visual.panel.sync_outline(&mut self.tree)
+            && visual.panel.sync_outline(&mut self.tree)?
         {
             self.layout(surface);
         }
@@ -366,7 +367,7 @@ impl Hud {
 
 fn set(store: &mut DataStore, name: &str, value: UiValue) {
     let id = store.path(name);
-    store.set(id, value);
+    let _ = store.set(id, value);
 }
 
 fn write_sprite(store: &mut DataStore, sprite: AtlasSprite) {

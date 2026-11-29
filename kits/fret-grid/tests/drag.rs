@@ -46,12 +46,11 @@ fn surface(grid: &mut Grid) -> (UiTree, NodeId) {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
-        NodeStyle {
-            overflow: Overflow::Clip,
-            width: Length::Px(80.0),
-            height: Length::Px(60.0),
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.overflow = Overflow::Clip;
+            style.width = Length::Px(80.0);
+            style.height = Length::Px(60.0);
+        }),
     );
     grid.set_viewport([80.0, 60.0]).unwrap();
     layout(grid, &mut tree, root);
@@ -70,7 +69,7 @@ fn start_drag(tree: &mut UiTree, root: NodeId, start: [f32; 2]) {
         tree.dispatch_input(root, PointerPhase::Down(PRIMARY).at(POINTER, start))
             .consumed
     );
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         PointerPhase::Move([8.0, 0.0]).at(POINTER, [start[0] + 8.0, start[1]]),
     );
@@ -78,7 +77,7 @@ fn start_drag(tree: &mut UiTree, root: NodeId, start: [f32; 2]) {
 }
 
 fn route(tree: &mut UiTree, root: NodeId, destination: &Grid, source: &Grid, event: InputEvent) {
-    tree.dispatch_input_with_drop(root, event, &|_, _, target, payload, zone| {
+    let _ = tree.dispatch_input_with_drop(root, event, &|_, _, target, payload, zone| {
         destination.allows_drop_from(source, target, payload, zone)
     });
 }
@@ -116,9 +115,9 @@ fn responsive_reorder_applies_after_release_and_survives_cancel_and_veto() {
         );
         assert_eq!(keys(&grid), [10, 20, 30]);
         if cancel {
-            tree.dispatch_input(root, InputEvent::PointerCancel { id: POINTER });
+            let _ = tree.dispatch_input(root, InputEvent::PointerCancel { id: POINTER });
         } else {
-            tree.dispatch_input_with_drop(
+            let _ = tree.dispatch_input_with_drop(
                 root,
                 PointerPhase::Up(PRIMARY).at(POINTER, at),
                 &|_, _, _, _, _| false,
@@ -169,7 +168,7 @@ fn start_transfer(
     destination
         .resume_drag_session(destination_root, session, [5.0, 5.0])
         .unwrap();
-    tree.dispatch_input(root, PointerPhase::Up(PRIMARY).at(POINTER, [5.0, 5.0]));
+    let _ = tree.dispatch_input(root, PointerPhase::Up(PRIMARY).at(POINTER, [5.0, 5.0]));
 }
 
 #[test]

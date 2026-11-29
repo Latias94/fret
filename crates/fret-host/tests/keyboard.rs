@@ -1,6 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use fret_core::input::{KeyBinding, KeyCode, KeyStroke, Modifiers};
+use fret_core::input::{KeyBinding, KeyChord, KeyCode, KeyStroke, Modifiers};
 use fret_core::{ActionId, InputEvent, InputResponse, NodeKind, NodeStyle, UiAction, UiTree};
 use fret_host::session::NativeKey;
 use fret_widgets::primitives::Widgets;
@@ -14,23 +14,20 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Text("".into()),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     );
     let mut widgets = Widgets::default();
     tree.set_text_input(root, true);
     tree.set_focus(Some(root));
     let shortcut = ActionId(1);
     tree.keymap_mut().bind(KeyBinding {
-        chord: [KeyStroke {
+        chord: KeyChord::Single(KeyStroke {
             physical_key: None,
             key: KeyCode::Character("k".into()),
             modifiers: Modifiers::default(),
-        }]
-        .into_iter()
-        .collect(),
+        }),
         context: None,
         action: shortcut,
         layer: 0,
@@ -120,11 +117,11 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
         ElementState::Pressed,
     );
     assert!(tree.drain_actions().next().is_none());
-    tree.dispatch_input(
+    let _ = tree.dispatch_input(
         root,
         InputEvent::ImePreedit {
             text: "ni".into(),
-            selection_utf16: Some(2..2),
+            selection_utf16: Some(fret_core::Utf16Range::new(2, 2)),
         },
     );
     route(
@@ -136,7 +133,7 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
         ElementState::Pressed,
     );
     assert_eq!(tree.text_edit(root).unwrap().draft(), format!("{prefix}ni"));
-    tree.dispatch_input(root, InputEvent::TextCommit("你".into()));
+    let _ = tree.dispatch_input(root, InputEvent::TextCommit("你".into()));
     tree.set_focus(None);
     route(
         &mut tree,
@@ -180,14 +177,14 @@ fn physical_primary_shortcuts_work_on_non_latin_layouts_and_shift_case_matches()
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let mut bind = |key, action| {
-        assert!(tree.keymap_mut().bind(KeyBinding {
-            chord: [key].into_iter().collect(),
+        tree.keymap_mut().bind(KeyBinding {
+            chord: KeyChord::Single(key),
             context: None,
             action: ActionId(action),
             layer: 0,
             allow_in_text_input: false,
             repeat: false,
-        }));
+        });
     };
     let ctrl_shift = Modifiers {
         ctrl: true,
@@ -244,9 +241,7 @@ fn modified_dead_key_uses_unmodified_ascii_for_shortcuts_without_committing() {
         ..Default::default()
     };
     tree.keymap_mut().bind(KeyBinding {
-        chord: [KeyStroke::logical(KeyCode::Character("`".into()), ctrl)]
-            .into_iter()
-            .collect(),
+        chord: KeyChord::Single(KeyStroke::logical(KeyCode::Character("`".into()), ctrl)),
         context: None,
         action: ActionId(7),
         layer: 0,

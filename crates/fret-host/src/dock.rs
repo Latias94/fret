@@ -35,6 +35,14 @@ records! {
     }
 }
 
+impl SurfaceId {
+    pub const ROOT: Self = Self(1);
+}
+
+impl HostWindowId {
+    pub const PRIMARY: Self = Self(1);
+}
+
 records! {
     /// The host's terminal result for the ticket's actual presentation window.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +103,7 @@ records! {
 records! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum CloseDecision {
-        Approve, Reject,
+        Allow, Cancel, Defer,
     }
     /// Approval removes the roster together and allows the window to proceed to retirement.
     #[derive(Debug, PartialEq, Eq)]
@@ -149,6 +157,7 @@ records! {
 
 impl Dockspace {
     /// Bootstraps the already live primary surface and window at session startup.
+    #[must_use]
     pub fn register(&mut self, surface: SurfaceId, window: HostWindowId) -> bool {
         if self.started {
             return false;
@@ -172,6 +181,7 @@ impl Dockspace {
             self.windows.get(&window).into_iter().flat_map(|state| state.surfaces.iter().copied());
         pub fn is_admitted(&self, window: HostWindowId) -> bool =
             self.windows.get(&window).is_some_and(|state| state.phase == WindowPhase::Live);
+        #[must_use]
         pub fn begin_presentation(&mut self, surface: SurfaceId, target: HostWindowId)
             -> Option<PresentationTicket> = self.begin_presentations(&[surface], target);
     }
@@ -179,6 +189,7 @@ impl Dockspace {
     records! {
         /// Reserves the roster together and invalidates participant close plans. A new window
         /// enters the live roster only after its first accepted `Presented` receipt.
+        #[must_use]
         pub fn begin_presentations(
             &mut self, surfaces: &[SurfaceId], target: HostWindowId,
         ) -> Option<PresentationTicket> {
@@ -287,6 +298,7 @@ impl Dockspace {
 
     records! {
         /// Captures an unreserved window's roster for one deferred approval.
+        #[must_use]
         pub fn request_close(&mut self, window: HostWindowId) -> Option<ClosePlan> {
             let state = self.windows.get_mut(&window)?;
             if state.phase != WindowPhase::Live || state.presenting || state.close.is_some() {
@@ -299,6 +311,7 @@ impl Dockspace {
     }
 
     /// Settles a current plan. Rejection preserves bindings, routing and window lifetime.
+    #[must_use]
     pub fn resolve_close(
         &mut self,
         plan: &ClosePlan,
@@ -309,11 +322,12 @@ impl Dockspace {
             return None;
         }
         match decision {
-            CloseDecision::Approve => self.quiesce(plan.window).map(CloseOutcome::Approved),
-            CloseDecision::Reject => {
+            CloseDecision::Allow => self.quiesce(plan.window).map(CloseOutcome::Approved),
+            CloseDecision::Cancel => {
                 state.close = None;
                 Some(CloseOutcome::Rejected)
             }
+            CloseDecision::Defer => None,
         }
     }
 
@@ -332,6 +346,7 @@ impl Dockspace {
     }
 
     records! {
+        #[must_use]
         pub fn set_pointer_passthrough(
             &mut self, window: HostWindowId, enabled: bool,
         ) -> Option<SetPointerPassthrough> {
@@ -372,6 +387,7 @@ impl Dockspace {
     }
 
     /// Freezes an empty window with no pending protocol work before draining GPU submissions.
+    #[must_use]
     pub fn begin_retirement(&mut self, window: HostWindowId) -> Option<RetirementTicket> {
         let state = self.windows.get_mut(&window)?;
         if !state.surfaces.is_empty()
@@ -391,6 +407,7 @@ impl Dockspace {
     }
 
     /// After GPU quiescence, authorizes dropping the corresponding native window.
+    #[must_use]
     pub fn acknowledge_retirement(&mut self, ticket: RetirementTicket) -> bool {
         if self
             .windows

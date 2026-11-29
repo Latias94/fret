@@ -5,7 +5,7 @@ mod edit;
 mod ime;
 
 pub use cache::{GlyphFont, SemanticTextRun, TextLayoutCache, semantic_text_runs};
-pub use ime::{ImePurpose, ImeQuery};
+pub use ime::{ImePurpose, ImeQuery, Utf16Range};
 
 use std::{
     ops::Range,
@@ -65,6 +65,7 @@ macro_rules! text_styles {
     ) => {
         /// Text properties that affect shaping or line layout.
         #[derive(Debug, Clone, PartialEq)]
+        #[non_exhaustive]
         pub struct TextStyle { $($(#[$doc])* pub $field: $ty,)+ }
         /// Shaping inputs with borrowed strings, resolved direction, and logical pixel size.
         #[derive(Debug, Clone, Copy, PartialEq)]
@@ -78,6 +79,8 @@ macro_rules! text_styles {
         }
 
         impl TextStyle {
+            pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self { edit(&mut self); self }
+
             pub(crate) fn update_property(&mut self, name: &str, $value: &UiValue) -> Option<bool> {
                 Some(match (name, $value) {
                     $( $(($name, _) => update(&mut self.$field, $read),)? )+
@@ -135,6 +138,7 @@ text_styles! {
 impl TextStyle {
     accessors! {
         /// Applies a shaping property from a retained binding.
+        #[must_use]
         pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool =
             self.update_property(name, value).is_some();
         pub(crate) fn defaulted(style: Option<&Self>) -> &Self = style.unwrap_or(&DEFAULT_TEXT_STYLE);

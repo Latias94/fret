@@ -73,13 +73,15 @@ impl Scene {
 
     fn send(&mut self, event: InputEvent) -> bool {
         let root = self.mounted.root();
-        self.inspector.pick_input(
-            &mut self.tree,
-            &mut self.store,
-            &mut self.mounted,
-            root,
-            &event,
-        )
+        self.inspector
+            .pick_input(
+                &mut self.tree,
+                &mut self.store,
+                &mut self.mounted,
+                root,
+                &event,
+            )
+            .unwrap()
     }
 
     fn click(&mut self, label: &str) -> VisualAction {
@@ -112,6 +114,7 @@ impl Scene {
         };
         self.inspector
             .handle_action(&mut self.tree, &mut self.store, &mut self.mounted, action)
+            .unwrap()
     }
 
     fn pick_target(&mut self) {
@@ -174,14 +177,14 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
     let child = scene.tree.spawn(NodeKind::Box, Default::default());
     scene.tree.append_child(target, child).unwrap();
     let secret = scene.store.path("host.secret");
-    scene
+    let _ = scene
         .store
         .set(secret, UiValue::Str("private payload".into()));
     assert!(scene.store.set_privacy(secret, PathPrivacy::Secret));
 
     scene.pick_target();
     scene.layout();
-    let boxes = scene.tree.box_model(target).unwrap();
+    let boxes = scene.tree.box_model(target).unwrap().rects();
     assert_eq!(boxes.map(|bounds| bounds.width), [112.0, 100.0, 96.0, 88.0]);
     let highlights: Vec<_> = scene
         .tree
@@ -313,15 +316,29 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
     }));
     assert_eq!(scene.inspector.selected(), Some(target));
     assert_eq!(scene.click("Close"), VisualAction::Close);
-    scene.inspector.close(
-        &mut scene.tree,
-        &mut scene.store,
-        &mut scene.mounted,
-        &mut text,
-    );
+    scene
+        .inspector
+        .close(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut scene.mounted,
+            &mut text,
+        )
+        .unwrap();
     assert!(scene.tree.layers().paint_order().next().is_none());
     assert!(scene.tree.kind(panel).is_none());
     assert_eq!(scene.tree.parent(child), Some(target));
+}
+
+#[test]
+fn inspector_reports_a_retired_surface_during_outline_refresh() {
+    let mut scene = Scene::new();
+    let root = scene.mounted.root();
+    assert!(scene.tree.remove_subtree(root));
+    assert!(matches!(
+        scene.inspector.sync_outline(&mut scene.tree),
+        Err(fret_core::TreeError::MissingNode)
+    ));
 }
 
 #[test]
@@ -414,9 +431,16 @@ fn visual_inspector_rejects_identity_and_multiline_edits() {
 fn visual_inspector_reopen_restores_declared_panel_defaults() {
     let mut scene = Scene::new();
     scene.pick_target();
+    let mut breaks = fret_render::BatchBreakCounts::default();
+    for reason in [
+        fret_render::BatchBreakReason::PipelineKind,
+        fret_render::BatchBreakReason::HardwareScissor,
+    ] {
+        breaks.record(reason);
+    }
     scene
         .inspector
-        .set_stats(&mut scene.store, Default::default(), [1; 6]);
+        .set_stats(&mut scene.store, Default::default(), breaks);
     for (field, value) in [("property", "width"), ("literal", "140")] {
         let path = scene
             .store
@@ -440,12 +464,15 @@ fn visual_inspector_reopen_restores_declared_panel_defaults() {
     }
 
     assert_eq!(scene.click("Close"), VisualAction::Close);
-    scene.inspector.close(
-        &mut scene.tree,
-        &mut scene.store,
-        &mut scene.mounted,
-        &mut TextLayoutCache::new(),
-    );
+    scene
+        .inspector
+        .close(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut scene.mounted,
+            &mut TextLayoutCache::new(),
+        )
+        .unwrap();
     scene.inspector =
         VisualInspector::mount(&mut scene.tree, scene.mounted.root(), &mut scene.store).unwrap();
     for (field, default) in defaults {
@@ -466,11 +493,10 @@ fn simultaneous_inspectors_keep_independent_panel_state_and_ignore_removed_selec
     let mut other =
         VisualInspector::mount(&mut scene.tree, scene.mounted.root(), &mut scene.store).unwrap();
     assert_ne!(scene.inspector.namespace(), other.namespace());
-    let stats = fret_core::observe::CoreFrameStats {
-        live_nodes: 97,
-        ..Default::default()
-    };
-    other.set_stats(&mut scene.store, stats, [0; 6]);
+    let stats = fret_core::observe::CoreFrameStats::default().with(|stats| {
+        stats.live_nodes = 97;
+    });
+    other.set_stats(&mut scene.store, stats, Default::default());
     assert_eq!(scene.value("stats"), "");
     let path = scene
         .store
@@ -492,12 +518,14 @@ fn simultaneous_inspectors_keep_independent_panel_state_and_ignore_removed_selec
     ));
     other.flush(&mut scene.tree, &mut scene.store).unwrap();
     let mut text = TextLayoutCache::new();
-    other.close(
-        &mut scene.tree,
-        &mut scene.store,
-        &mut scene.mounted,
-        &mut text,
-    );
+    other
+        .close(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut scene.mounted,
+            &mut text,
+        )
+        .unwrap();
     assert_eq!(scene.store.get(path), Some(&UiValue::Null));
     assert!(scene.tree.kind(scene.inspector.root()).is_some());
 }

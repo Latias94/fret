@@ -3,11 +3,13 @@
 mod controls;
 mod menu;
 mod number;
+mod theme;
 mod tree_view;
 
 pub use menu::Dropdown;
 pub use number::{DragNumber, NumberRange};
-pub use tree_view::{TreeItem, TreeView};
+pub use theme::WidgetThemePaths;
+pub use tree_view::{TreeItem, TreeRowParts, TreeView};
 
 use std::collections::HashMap;
 
@@ -82,10 +84,7 @@ pub enum Primitive {
     },
     ScrollView,
     DragNumber(DragNumber),
-    Toggle {
-        checked: bool,
-        path: Option<PathId>,
-    },
+    Toggle(Toggle),
     Dropdown(Dropdown),
     TreeView(TreeView),
     Tabs(Tabs),
@@ -95,6 +94,33 @@ pub enum Primitive {
         interactive: bool,
         content_size: Option<[f32; 2]>,
     },
+}
+
+#[derive(Debug)]
+pub struct Toggle {
+    pub checked: bool,
+    pub path: Option<PathId>,
+    indicators: [SmolStr; 2],
+}
+
+impl Toggle {
+    pub fn new(checked: bool, path: Option<PathId>) -> Self {
+        Self {
+            checked,
+            path,
+            indicators: ["□".into(), "✓".into()],
+        }
+    }
+
+    #[must_use]
+    pub fn with_indicators(
+        mut self,
+        checked: impl Into<SmolStr>,
+        unchecked: impl Into<SmolStr>,
+    ) -> Self {
+        self.indicators = [unchecked.into(), checked.into()];
+        self
+    }
 }
 
 #[derive(Debug)]
@@ -129,7 +155,7 @@ struct TabSet {
 #[derive(Debug)]
 enum Control {
     Number(DragNumber),
-    Toggle { checked: bool, path: Option<PathId> },
+    Toggle(Toggle),
     Menu(Menu),
     Outline(Outline),
     Tabs(TabSet),
@@ -146,6 +172,7 @@ enum Target {
 /// Widget state for one `UiTree`. Dispatch through this registry for interactive primitives.
 #[derive(Debug, Default)]
 pub struct Widgets {
+    tree_id: Option<fret_core::TreeId>,
     kinds: HashMap<NodeId, WidgetKind>,
     controls: HashMap<NodeId, Control>,
     targets: HashMap<NodeId, Target>,
@@ -154,22 +181,39 @@ pub struct Widgets {
     next_drag_handle: u64,
 }
 
+impl Widgets {
+    fn owns_tree(&self, tree: &UiTree) -> bool {
+        self.tree_id.is_none_or(|id| id == tree.id())
+    }
+}
+
 fn roving(tree: &mut UiTree, root: NodeId, order: &[NodeId], vertical: bool) {
     tree.set_focus_scope(
         root,
-        FocusScope {
+        Some(FocusScope {
             tab_order: order.to_vec(),
             remember_last: true,
             ..Default::default()
-        },
+        }),
     );
     for (index, &id) in order.iter().enumerate() {
         let target = |backwards| {
-            RovingFocus::step_index(order.len(), Some(index), backwards, true)
-                .filter(|&neighbor| neighbor != index)
-                .map_or(NavTarget::Block, |neighbor| {
-                    NavTarget::Node(order[neighbor])
-                })
+            RovingFocus::step_index(
+                order.len(),
+                Some(index),
+                fret_core::behaviors::FocusStep {
+                    direction: if backwards {
+                        fret_core::behaviors::FocusDirection::Backward
+                    } else {
+                        fret_core::behaviors::FocusDirection::Forward
+                    },
+                    wrap: true,
+                },
+            )
+            .filter(|&neighbor| neighbor != index)
+            .map_or(NavTarget::Block, |neighbor| {
+                NavTarget::Node(order[neighbor])
+            })
         };
         let (before, after) = (target(true), target(false));
         let links = if vertical {
@@ -185,7 +229,7 @@ fn roving(tree: &mut UiTree, root: NodeId, order: &[NodeId], vertical: bool) {
                 ..Default::default()
             }
         };
-        tree.set_nav_neighbors(id, links);
+        tree.set_nav_neighbors(id, Some(links));
     }
 }
 
@@ -229,10 +273,9 @@ fn text_child(tree: &mut UiTree, parent: NodeId, label: SmolStr) -> Result<NodeI
         tree,
         Some(parent),
         NodeKind::Text(label),
-        NodeStyle {
-            pointer_events: PointerEvents::None,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.pointer_events = PointerEvents::None;
+        }),
     )
 }
 
@@ -241,21 +284,19 @@ fn focus_label(tree: &mut UiTree, parent: NodeId, label: SmolStr) -> Result<Node
         tree,
         Some(parent),
         NodeKind::Text(label),
-        NodeStyle {
-            focusable: true,
-            ..Default::default()
-        },
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+        }),
     )?;
     tree.set_control_activation(node, true);
-    tree.set_cursor(node, CursorIcon::Pointer);
+    tree.set_cursor(node, Some(CursorIcon::Pointer));
     Ok(node)
 }
 
 fn column() -> NodeStyle {
-    NodeStyle {
-        flex_direction: FlexDirection::Column,
-        ..Default::default()
-    }
+    NodeStyle::default().with(|style| {
+        style.flex_direction = FlexDirection::Column;
+    })
 }
 
 fn set_display(tree: &mut UiTree, id: NodeId, display: Display) {
@@ -276,12 +317,10 @@ fn set_semantics(tree: &mut UiTree, id: NodeId, role: SemanticsRole, label: Opti
     };
     tree.set_semantics(
         id,
-        Some(SemanticsNode {
-            role,
-            label,
-            actions,
-            ..Default::default()
-        }),
+        Some(SemanticsNode::new(role).with(|node| {
+            node.label = label;
+            node.actions = actions;
+        })),
     );
 }
 

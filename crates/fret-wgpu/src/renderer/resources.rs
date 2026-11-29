@@ -305,6 +305,7 @@ fn pipeline(
 
 /// A filterable 2D view used by an external-texture or sprite draw.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ExternalTextureDesc {
     pub view: wgpu::TextureView,
     pub transfer: ColorTransfer,
@@ -322,6 +323,31 @@ pub type TextureLease = Arc<dyn Any + Send + Sync>;
 pub type TextureLease = Arc<dyn Any>;
 
 impl ExternalTextureDesc {
+    pub fn new(
+        view: wgpu::TextureView,
+        transfer: ColorTransfer,
+        alpha: AlphaMode,
+        filter: wgpu::FilterMode,
+    ) -> Self {
+        Self {
+            view,
+            transfer,
+            alpha,
+            filter,
+            owner: None,
+        }
+    }
+
+    pub fn with_owner(mut self, owner: TextureLease) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
+        edit(&mut self);
+        self
+    }
+
     /// Samples the default view of an owned texture and retains its backing resource.
     pub fn from_texture(
         texture: wgpu::Texture,

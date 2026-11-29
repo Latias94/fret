@@ -94,7 +94,7 @@ pub(super) fn render_offscreen<'a>(
         label: Some("golden offscreen target"),
         size: extent,
         mip_level_count: 1,
-        sample_count: key.sample_count,
+        sample_count: key.sample_count(),
         dimension: wgpu::TextureDimension::D2,
         format: key.color_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,

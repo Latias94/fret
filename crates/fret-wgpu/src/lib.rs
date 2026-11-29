@@ -10,11 +10,11 @@ pub mod renderer;
 pub mod vello_layer;
 
 pub use atlas::FontSource;
-pub use batch::{BatchBreak, BatchBreakReason};
-pub use fret_render::{AlphaMode, ColorTransfer};
+pub use batch::BatchBreak;
+pub use fret_render::{AlphaMode, BatchBreakCounts, BatchBreakReason, ColorTransfer};
 pub use renderer::{
     ExternalTextureDesc, FrameStats, GammaParams, MaterialDesc, PassTargetKey, QuadInstance,
-    RenderError, TextureLease, UiPassState, WgpuUiRenderer, ortho_projection,
+    RenderError, StagingUploadToken, TextureLease, UiPassState, WgpuUiRenderer, ortho_projection,
 };
 #[cfg(feature = "vello")]
 pub use vello_layer::{VelloLayerError, VelloLayerId, VelloLayerRenderer, VelloPrepass};

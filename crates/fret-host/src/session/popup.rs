@@ -94,7 +94,7 @@ impl<A: HostApp> Driver<A> {
             .0;
         let target =
             popup_target(owner, owner_ui, request, None).ok_or(HostError::PopupUnavailable)?;
-        let zoom = owner.coordinates.zoom;
+        let zoom = owner.coordinates.zoom();
         let owner_window = owner.window.clone();
         let registered = host.surfaces.contains_key(&request.surface);
         if !restore_surface(&mut self.app, &mut host.surfaces, request.surface) {
@@ -134,7 +134,7 @@ impl<A: HostApp> Driver<A> {
             .windows
             .get_mut(&id)
             .expect("popup window created");
-        window.coordinates.zoom = zoom;
+        window.coordinates.set_zoom(zoom);
         window.popup = Some(PopupWindow {
             request,
             owner_surface,
@@ -219,13 +219,13 @@ impl<A: HostApp> Driver<A> {
             .filter(|owner| !owner.retiring && owner.active == Some(popup.owner_surface))?;
         let owner_ui = &host.surfaces.get(&popup.owner_surface)?.0;
         let target = popup_target(owner, owner_ui, popup.request, Some(&popup.target))?;
-        let zoom = owner.coordinates.zoom;
+        let zoom = owner.coordinates.zoom();
         let window = host.windows.get_mut(&id)?;
         let popup = window.popup.as_ref()?;
         let ui = &mut host.surfaces.get_mut(&popup.request.surface)?.0;
         let frame = measure(ui, &target, popup.request.placement)?;
-        if window.coordinates.zoom != zoom {
-            window.coordinates.zoom = zoom;
+        if window.coordinates.zoom() != zoom {
+            window.coordinates.set_zoom(zoom);
             window.extracted = None;
         }
         if frame.position != popup.frame.position {
@@ -315,7 +315,7 @@ fn popup_target(
     Some(Target {
         anchor,
         area,
-        scale: (monitor.scale_factor() * owner.coordinates.zoom) as f32,
+        scale: (monitor.scale_factor() * owner.coordinates.zoom()) as f32,
         monitor,
         monitor_bounds,
     })

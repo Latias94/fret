@@ -7,7 +7,7 @@ use fret_core::{
     UiTree, WriteBinding,
     behaviors::{Layer, LayerKind},
     input::{KeyCode, KeyStroke},
-    layout::{Display, FlexDirection, Length},
+    layout::{BoxModel, Display, FlexDirection, Length},
     observe::{CoreFrameStats, SnapshotMode, UiSnapshot},
     semantics::{SemanticsFlags, SemanticsNode, SourceSpan},
     text::TextLayoutCache,
@@ -15,11 +15,10 @@ use fret_core::{
 use fret_data::{
     BlueprintDraft, DataStore, FieldKind, FieldMeta, MountId, NodeAddress, PatchOp, PathOrigin,
     SandboxPolicy, UiReflect, UiSchema, UiValue as Value, ValidationIssue,
-    asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, load_blueprint},
     blueprint::{BlueprintEntry, BlueprintError, PropExpr, parse_blueprint},
     patch::{MountedBlueprint, canonical_property, mount_blueprint},
 };
-use fret_render::{Color, Rect};
+use fret_render::{BatchBreakCounts, BatchBreakReason, Color};
 use smol_str::{SmolStr, format_smolstr};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -28,6 +27,7 @@ use std::{
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum InspectorError {
     #[error(transparent)]
     Tree(#[from] TreeError),
@@ -37,6 +37,7 @@ pub enum InspectorError {
 
 /// A routed action or an edit already applied to the reflected object and store.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum InspectorAction {
     Forward(UiAction),
     Applied { action: UiAction, before: Value },
@@ -88,7 +89,7 @@ pub fn build_inspector(
         editors: HashMap::new(),
     };
     if let Err(error) = inspector.build(tree, store, widgets, schema) {
-        widgets.remove(tree, root);
+        let _ = widgets.remove(tree, root);
         return Err(error.into());
     }
     Ok(inspector)
@@ -110,7 +111,7 @@ fn validate_paths(store: &DataStore, schema: &UiSchema) -> Result<(), InspectorE
 impl BuiltInspector {
     /// Retires editors and their theme subscriptions with the inspector root.
     pub fn close(self, tree: &mut UiTree, widgets: &mut Widgets) {
-        widgets.remove(tree, self.root);
+        let _ = widgets.remove(tree, self.root);
     }
 
     /// Seeds the store from a reflected object and mounts the resulting editor.
@@ -125,7 +126,7 @@ impl BuiltInspector {
         for field in &schema.fields {
             let path = store.path(&field.path);
             if store.origin(path) == Some(PathOrigin::Host) {
-                store.set(path, object.get_field(&field.path).unwrap_or_default());
+                let _ = store.set(path, object.get_field(&field.path).unwrap_or_default());
             }
         }
         let mut inspector = build_inspector(tree, store, widgets, &schema)?;
@@ -304,7 +305,7 @@ impl BuiltInspector {
         let result = field.edit(object, source, axis, phase, value, &current);
         if phase != EditPhase::Begin {
             let canonical = result.as_ref().map_or(&current, |(value, _)| value);
-            store.set(path, canonical.clone());
+            let _ = store.set(path, canonical.clone());
             field.show(tree, widgets, canonical);
         }
         let (value, phase) = result?;
@@ -332,7 +333,7 @@ impl BuiltInspector {
             let value = object.get_field(&field.meta.path).unwrap_or_default();
             field.show(tree, widgets, &value);
             if store.origin(field.path) == Some(PathOrigin::Host) {
-                store.set(field.path, value);
+                let _ = store.set(field.path, value);
             }
         }
     }
@@ -348,15 +349,14 @@ impl Field {
         value: &Value,
     ) -> Result<Self, TreeError> {
         let swatch = if matches!(meta.kind, FieldKind::Color) {
-            let style = NodeStyle {
-                width: Length::Px(18.0),
-                height: Length::Px(18.0),
-                background: match value {
+            let style = NodeStyle::default().with(|style| {
+                style.width = Length::Px(18.0);
+                style.height = Length::Px(18.0);
+                style.background = match value {
                     Value::Color(color) => *color,
                     _ => Default::default(),
-                },
-                ..Default::default()
-            };
+                };
+            });
             Some(widgets.spawn(tree, Some(row), Primitive::Box, style)?)
         } else {
             None
@@ -478,10 +478,9 @@ fn spawn(
 }
 
 fn column() -> NodeStyle {
-    NodeStyle {
-        flex_direction: FlexDirection::Column,
-        ..Default::default()
-    }
+    NodeStyle::default().with(|style| {
+        style.flex_direction = FlexDirection::Column;
+    })
 }
 
 fn display(value: &Value) -> SmolStr {
@@ -576,10 +575,9 @@ fn edited_value(kind: &FieldKind, current: &Value, axis: usize, value: Value) ->
 
 fn scalar(kind: &FieldKind, path: PathId, value: &Value) -> Primitive {
     match kind {
-        FieldKind::Bool => Primitive::Toggle {
-            checked: *value == Value::Bool(true),
-            path: Some(path),
-        },
+        FieldKind::Bool => {
+            Primitive::Toggle(crate::Toggle::new(*value == Value::Bool(true), Some(path)))
+        }
         FieldKind::Int { min, max } => number(
             path,
             value.clone(),
@@ -629,32 +627,13 @@ fn number(path: PathId, value: Value, speed: f32, range: NumberRange) -> Primiti
     })
 }
 
-const VISUAL_URI: &str = "@fret/visual_inspector.fret";
 static VISUAL_MOUNT: AtomicU64 = AtomicU64::new(1);
 const KDL_NEWLINES: [char; 7] = [
     '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
 ];
 
-struct VisualAssets;
-
-impl AssetProvider for VisualAssets {
-    fn fetch(&mut self, uri: &str) -> AssetStatus {
-        if uri == VISUAL_URI {
-            AssetStatus::Ready {
-                bytes: AssetBytes::Static(include_bytes!("visual_inspector.fret")),
-                rev: 1,
-            }
-        } else {
-            AssetStatus::NotFound
-        }
-    }
-
-    fn revision(&self, uri: &str) -> Option<u64> {
-        (uri == VISUAL_URI).then_some(1)
-    }
-}
-
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum VisualInspectorError {
     #[error(transparent)]
     Source(#[from] BlueprintError),
@@ -669,6 +648,7 @@ pub enum VisualInspectorError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VisualAction {
     Handled,
     Forward,
@@ -689,7 +669,7 @@ pub struct VisualInspector {
     panel: MountedBlueprint,
     selected: Option<NodeId>,
     outline: [NodeId; 4],
-    outline_rects: Option<[Rect; 4]>,
+    outline_rects: Option<BoxModel>,
     picking: bool,
     picked_pointer: Option<PointerId>,
     forced: Option<(NodeId, PseudoState)>,
@@ -704,8 +684,7 @@ impl VisualInspector {
         store: &mut DataStore,
     ) -> Result<Self, VisualInspectorError> {
         tree.kind(surface).ok_or(TreeError::MissingNode)?;
-        let uri = AssetUri::new(VISUAL_URI).expect("embedded inspector asset URI");
-        let blueprint = load_blueprint(&mut VisualAssets, &uri)?.expect("embedded asset is ready");
+        let blueprint = parse_blueprint(include_str!("visual_inspector.fret"))?;
         let sequence = VISUAL_MOUNT.fetch_add(1, Ordering::Relaxed);
         let namespace = MountId(format_smolstr!("fret.visual.{sequence}"));
         let panel = mount_blueprint(tree, store, blueprint, "VisualInspector", Some(namespace))?;
@@ -728,24 +707,23 @@ impl VisualInspector {
             [112, 201, 146],
             [100, 173, 231],
         ];
-        let outline = colors.map(|[r, g, b]| {
+        let mut outline = [NodeId::default(); 4];
+        for (outline, [r, g, b]) in outline.iter_mut().zip(colors) {
             let color = Color::from_srgb8(r, g, b, 255);
             let node = tree.spawn(
                 NodeKind::Box,
-                NodeStyle {
-                    display: Display::None,
-                    pointer_events: PointerEvents::None,
-                    background: color.modulate_alpha(0.08),
-                    border_color: color,
-                    border_width: 1.0,
-                    ..Default::default()
-                },
+                NodeStyle::default().with(|style| {
+                    style.display = Display::None;
+                    style.pointer_events = PointerEvents::None;
+                    style.background = color.modulate_alpha(0.08);
+                    style.border_color = color;
+                    style.border_width = 1.0;
+                }),
             );
             tree.set_semantics(node, Some(debug_semantics()));
-            tree.open_layer(surface, visual_layer(node))
-                .expect("fresh outline node");
-            node
-        });
+            tree.open_layer(surface, visual_layer(node))?;
+            *outline = node;
+        }
         tree.open_layer(surface, visual_layer(root))?;
         Ok(Self {
             surface,
@@ -771,7 +749,7 @@ impl VisualInspector {
 
     fn set_visual(&self, store: &mut DataStore, name: &str, value: impl Into<std::sync::Arc<str>>) {
         if let Some(path) = store.find_path(&self.namespace().qualify(name)) {
-            store.set(path, Value::Str(value.into()));
+            let _ = store.set(path, Value::Str(value.into()));
         }
     }
 
@@ -795,9 +773,10 @@ impl VisualInspector {
         mounted: &mut MountedBlueprint,
         root: NodeId,
         event: &InputEvent,
-    ) -> bool {
+    ) -> Result<bool, VisualInspectorError> {
+        self.check_tree(tree)?;
         use InputEvent::*;
-        match *event {
+        Ok(match *event {
             PointerUp {
                 id,
                 button: PointerButton::Primary,
@@ -817,7 +796,7 @@ impl VisualInspector {
             } if self.picking => {
                 self.clear_preview(tree, store, mounted);
                 self.selected = tree.inspect_hit_test(root, [x, y]);
-                self.set_picking(tree, false);
+                self.set_picking(tree, false)?;
                 self.picked_pointer = Some(id);
                 self.describe(tree, store, mounted);
                 true
@@ -834,30 +813,42 @@ impl VisualInspector {
             | Cancel { .. }
                 if self.picking =>
             {
-                self.set_picking(tree, false);
+                self.set_picking(tree, false)?;
                 true
             }
             WindowFocus(false) => {
                 self.picked_pointer = None;
-                self.set_picking(tree, false);
+                self.set_picking(tree, false)?;
                 false
             }
             _ => false,
-        }
+        })
     }
 
-    fn set_picking(&mut self, tree: &mut UiTree, enabled: bool) {
+    fn check_tree(&self, tree: &UiTree) -> Result<(), TreeError> {
+        if self.panel.tree_id() != tree.id() {
+            return Err(TreeError::ForeignTree);
+        }
+        Ok(())
+    }
+
+    fn set_picking(&mut self, tree: &mut UiTree, enabled: bool) -> Result<(), TreeError> {
         if self.picking == enabled {
-            return;
+            return Ok(());
         }
+        tree.kind(self.surface).ok_or(TreeError::MissingNode)?;
+        let display = if enabled {
+            Display::None
+        } else {
+            Display::Flex
+        };
+        tree.style_mut(self.root(), |style| style.display = display)?;
         self.picking = enabled;
-        let display = if enabled { "none" } else { "flex" };
-        tree.apply_property(self.root(), "display", &Value::Str(display.into()));
-        self.sync_outline(tree);
-        if !enabled && tree.kind(self.root()).is_some() {
-            tree.open_layer(self.surface, visual_layer(self.root()))
-                .expect("retained inspector");
+        self.sync_outline(tree)?;
+        if !enabled {
+            tree.open_layer(self.surface, visual_layer(self.root()))?;
         }
+        Ok(())
     }
 
     /// Captures the inspected UI with debug overlays removed and secret content redacted.
@@ -875,7 +866,9 @@ impl VisualInspector {
     }
 
     /// Refreshes the retained outline after layout and reports whether it changed.
-    pub fn sync_outline(&mut self, tree: &mut UiTree) -> bool {
+    pub fn sync_outline(&mut self, tree: &mut UiTree) -> Result<bool, TreeError> {
+        self.check_tree(tree)?;
+        tree.kind(self.surface).ok_or(TreeError::MissingNode)?;
         let rects = self
             .selected
             .filter(|&id| {
@@ -886,39 +879,50 @@ impl VisualInspector {
             })
             .and_then(|id| tree.box_model(id));
         if rects == self.outline_rects {
-            return false;
+            return Ok(false);
         }
-        self.outline_rects = rects;
         for (index, id) in self.outline.into_iter().enumerate() {
-            let Some(mut style) = tree.style(id).cloned() else {
-                continue;
-            };
-            if let Some(rect) = rects.map(|boxes| boxes[index]) {
+            let mut style = tree.style(id).cloned().ok_or(TreeError::MissingNode)?;
+            if let Some(rect) = rects.map(|boxes| boxes.rects()[index]) {
                 style.display = Display::Flex;
                 style.width = Length::Px(rect.width);
                 style.height = Length::Px(rect.height);
-                let _ = tree.set_transform(
+                tree.set_transform(
                     id,
                     Transform2d {
                         translate: [rect.x, rect.y],
                         ..Default::default()
                     },
-                );
+                )?;
             } else {
                 style.display = Display::None;
             }
-            let _ = tree.set_style(id, style);
+            tree.set_style(id, style)?;
             if rects.is_some() {
-                tree.open_layer(self.surface, visual_layer(id))
-                    .expect("retained outline");
+                tree.open_layer(self.surface, visual_layer(id))?;
             }
         }
-        true
+        self.outline_rects = rects;
+        Ok(true)
     }
 
     /// Receives both the observer counters and the renderer histogram without a GPU dependency.
-    pub fn set_stats(&self, store: &mut DataStore, core: CoreFrameStats, batch_breaks: [u32; 6]) {
-        let [pipeline, texture, order, transform, barrier, scissor] = batch_breaks;
+    pub fn set_stats(
+        &self,
+        store: &mut DataStore,
+        core: CoreFrameStats,
+        batch_breaks: BatchBreakCounts,
+    ) {
+        use BatchBreakReason::*;
+        let [pipeline, texture, order, transform, barrier, scissor] = [
+            PipelineKind,
+            TextureOrAtlasPage,
+            OverlapOrder,
+            TransformChange,
+            Barrier,
+            HardwareScissor,
+        ]
+        .map(|reason| batch_breaks.count(reason));
         self.set_visual(
             store,
             "stats",
@@ -942,9 +946,9 @@ impl VisualInspector {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-    ) -> Result<bool, BlueprintError> {
+    ) -> Result<bool, VisualInspectorError> {
         self.flush(tree, store)?;
-        Ok(self.sync_outline(tree) | std::mem::take(&mut self.layout_pending))
+        Ok(self.sync_outline(tree)? | std::mem::take(&mut self.layout_pending))
     }
 
     pub fn close(
@@ -953,16 +957,18 @@ impl VisualInspector {
         store: &mut DataStore,
         mounted: &mut MountedBlueprint,
         text: &mut TextLayoutCache,
-    ) {
+    ) -> Result<(), VisualInspectorError> {
+        self.check_tree(tree)?;
         self.clear_preview(tree, store, mounted);
         for node in self.outline {
-            tree.remove_subtree(node);
+            let _ = tree.remove_subtree(node);
         }
         // Newly mounted nodes may already have been shaped before the first delta was read.
         self.panel.take_delta(store);
         for id in self.panel.unmount(tree, store).removed {
             text.remove(id);
         }
+        Ok(())
     }
 
     pub fn edit(
@@ -973,6 +979,7 @@ impl VisualInspector {
         name: &str,
         literal: &str,
     ) -> Result<(), VisualInspectorError> {
+        self.check_tree(tree)?;
         let id = self
             .selected
             .filter(|&id| {
@@ -1042,7 +1049,8 @@ impl VisualInspector {
         store: &mut DataStore,
         mounted: &mut MountedBlueprint,
         action: &UiAction,
-    ) -> VisualAction {
+    ) -> Result<VisualAction, VisualInspectorError> {
+        self.check_tree(tree)?;
         let UiAction::Trigger {
             source, action: id, ..
         } = action
@@ -1051,16 +1059,16 @@ impl VisualInspector {
                 && self.owns(tree, *source)
             {
                 store.route_action(tree.id(), action.clone());
-                return VisualAction::Handled;
+                return Ok(VisualAction::Handled);
             }
-            return VisualAction::Forward;
+            return Ok(VisualAction::Forward);
         };
         if !self.owns(tree, *source) {
-            return VisualAction::Forward;
+            return Ok(VisualAction::Forward);
         }
         match store.action_interner().resolve(*id) {
-            Some("fret.visual.close") => return VisualAction::Close,
-            Some("fret.visual.pick") => self.set_picking(tree, true),
+            Some("fret.visual.close") => return Ok(VisualAction::Close),
+            Some("fret.visual.pick") => self.set_picking(tree, true)?,
             Some("fret.visual.snapshot") => self.write_snapshot(tree, store),
             Some("fret.visual.export") => self.set_visual(store, "export", self.export_diff()),
             Some("fret.visual.apply") => {
@@ -1088,9 +1096,9 @@ impl VisualInspector {
                 self.clear_preview(tree, store, mounted);
                 self.describe(tree, store, mounted);
             }
-            _ => return VisualAction::Forward,
+            _ => return Ok(VisualAction::Forward),
         }
-        VisualAction::Handled
+        Ok(VisualAction::Handled)
     }
 
     fn owns(&self, tree: &UiTree, id: NodeId) -> bool {
@@ -1178,7 +1186,7 @@ impl VisualInspector {
         if let Some((id, _)) = self.forced.take()
             && tree.kind(id).is_some()
         {
-            mounted.force_pseudo(tree, store, id, None);
+            let _ = mounted.force_pseudo(tree, store, id, None);
         }
     }
 }
@@ -1219,24 +1227,13 @@ fn visual_value(value: &Value, depth: u8) -> String {
 }
 
 fn debug_semantics() -> SemanticsNode {
-    SemanticsNode {
-        flags: SemanticsFlags::DEBUG_OVERLAY,
-        ..Default::default()
-    }
+    SemanticsNode::default().with(|node| {
+        node.flags = SemanticsFlags::DEBUG_OVERLAY;
+    })
 }
 
 fn visual_layer(root: NodeId) -> Layer {
-    Layer {
-        root,
-        kind: LayerKind::Persistent,
-        anchor: None,
-        parent_layer: None,
-        placement: None,
-        click_through_dismiss: false,
-        light_dismiss: false,
-        block_shortcuts: false,
-        hide_on_close: false,
-    }
+    Layer::new(root, LayerKind::Persistent)
 }
 
 fn write_kdl_string(out: &mut String, text: &str) {
