@@ -2,7 +2,7 @@
 
 Fret is a pure-Rust, hostless, data-driven retained UI framework designed to run identically inside
 a `wgpu` game/3D engine render pass (desktop & WASM/WebGPU) and as a zero-copy multi-viewport
-desktop editor (`nara` + `dockspace`).
+desktop editor (`fret-host` + `dockspace`).
 
 ## Pipeline Overview
 
@@ -38,6 +38,11 @@ flowchart LR
 - One zero-closure input pipeline handles `PointerEvents` 3D click pass-through, `PointerCapture`, multi-touch, `ActiveInputDevice` modality switching, scoped `SpatialNav`, context `Keymap`s, and cross-window `DragSession`s.
 - One sparse `SemanticsNode` + `UiSnapshot` + opt-in `UiObserver` spine powers incremental `accesskit`, the self-hosted Visual UI Inspector, and headless semantic testing/AI automation with zero duplication.
 - Heavy domain kits (node graphs, curve editors, `fret-bindgen`, `fret-derive`, `fret-fluent`, `fret-mcp`) live outside the 6 core crates on top of frozen seams (`MaterialDesc`, `ExternalTextureDesc`, `Localizer`, `AssetProvider`, `SandboxPolicy`).
+
+### 5. Architectural Positioning, Cache Discipline & Explicit Non-Goals ([ADR-0010](./adr/0010-performance-registries-and-non-goals.md))
+- **True Single-Model Retained SoA**: Unlike immediate-mode UIs (`egui`) that rebuild every widget each frame or hybrid View-retained / Element-immediate UIs (`gpui`) that reconstruct element arenas and replay frame slices (`reuse_prepaint`/`reuse_paint`), Fret retains permanent `NodeId`s in compact SoA columns with a 1:1 `TaffyTree` mirror and static-DAG `DataStore` bindings. This avoids cross-frame replay complexity and enables deterministic compiler-free 2–15 ms `.fret` hot-reload across Debug, Release, WASM, game mods, and AI patches.
+- **3-Layer Official `.fret` Component Registries**: Styled UI packs (`fret-ui-app`, `fret-ui-studio`, future `fret-ui-hud`) and headless data engines (`fret-table`, `fret-grid`) live strictly outside the 6 core crates on top of the frozen ≤ 12 primitives and 36 Canonical Semantic Tokens.
+- **Explicit Non-Goals**: Fret does not try to replace `egui` for 10-line ad-hoc debug windows, Tauri/WebView for Web-ecosystem SaaS apps, full Word/CSS document engines, or `Slint` MCU / LVGL for GPU-less microcontrollers.
 
 ## Navigate
 

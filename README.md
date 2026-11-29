@@ -8,7 +8,7 @@
 
 One core runtime powers both:
 - **In-engine / in-game UI**: HUDs, menus, 9-slice sprite atlases (`tex-packer`), custom WGSL UI materials, 3D world-space / diegetic UI, gamepad spatial navigation, and WASM/WebGPU.
-- **Zero-copy `wgpu` editors & GPU tools**: reflection-driven inspectors, virtualized trees/consoles (`virtualizer`), embedded zero-copy 3D/2D `wgpu::TextureView` viewports, and optional multi-viewport docking (`dockspace`).
+- **Zero-copy `wgpu` editors & GPU tools**: reflection-driven inspectors, `SegmentTree`-backed virtualized trees/consoles, embedded zero-copy 3D/2D `wgpu::TextureView` viewports, optional `--features vello` vector layers, and multi-viewport docking (`dockspace`).
 
 ## Design Principles
 
@@ -50,6 +50,19 @@ template "PlayerHud" {
     }
 }
 ```
+
+## When to Use Fret (and When Not To)
+
+| Use Case | Fit | Notes |
+| --- | --- | --- |
+| Custom `wgpu` game HUDs, inventories, 3D diegetic UI, gamepad menus | **Ideal** | Hostless `RenderPass` guest, MSAA/HDR/3D, custom WGSL particles, 2 ms `.fret` artist hot-reload, sandboxed mods |
+| 3D scene editors, DCCs, engine tooling with live viewports & 100k lists | **Ideal** | One stack for editor + runtime: `UiReflect` inspector, `dockspace` tear-out, O(changed) retained updates |
+| AI-assisted / plugin-extensible native UI with atomic rollback | **Strong** | Declarative `.fret` + `PatchOp` shadow drafts + `SandboxPolicy` with zero JS VM |
+| 10-line throwaway debug overlay or quick algorithm slider window | **Use `egui`** | Immediate mode has lower boilerplate for ad-hoc scratch panels |
+| Conventional SaaS CRUD desktop apps relying on Web/JS widgets | **Use Tauri / Web** | Existing browser ecosystem beats rebuilding web widgets natively |
+| GPU-less / low-RAM embedded MCU displays | **Use `Slint` / LVGL** | Fret targets modern `wgpu` (Metal, Vulkan, DX12, WebGPU) |
+
+See [ADR-0010](./docs/adr/0010-performance-registries-and-non-goals.md) for the full cache discipline, component registry strategy, and trade-offs.
 
 ## Verify Locally
 

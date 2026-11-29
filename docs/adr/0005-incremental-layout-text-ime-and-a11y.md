@@ -17,7 +17,7 @@ UI frameworks frequently degrade in both latency and maintainability when they w
   - `layout_tree` takes `ViewportMetrics { size: (f32, f32), safe_area: Edges<f32>, root_font_size: f32 }` (supporting mobile notches, console TV 5–10% overscan, and 10-foot UI scaling).
   - Track a 1-byte `UnitFlags` column on `UiTree` so viewport/safe-area/rem changes re-sync ONLY nodes using viewport-relative units.
 - **Native RTL Layout**:
-  - `NodeStyle::direction: LayoutDirection` (`Inherit | Ltr | Rtl`) resolves down from `UiTree::root_direction` and passes directly into `taffy::Style::direction` (`taffy 0.15` natively mirrors Flex Row, Grid alignment, and scroll gutters).
+  - `NodeStyle::direction: LayoutDirection` (`Inherit | Ltr | Rtl`) resolves down from `UiTree::root_direction` and passes directly into `taffy::Style::direction` (`taffy 0.16` natively mirrors Flex Row, Grid alignment, and scroll gutters).
   - Store logical-aware 4-sided `EdgeInsets` (`start`, `end`, `top`, `bottom` + optional physical overrides `left`, `right` for non-mirroring HUD elements like minimaps/compasses) and resolve to physical `taffy::Rect` inside `to_taffy(resolved_dir, viewport)`.
 - On `DirtyFlags::LAYOUT`, sync only dirty Taffy styles/children and re-solve from the nearest layout containment boundary (viewport or fixed-size scroll/clip container) rather than invalidating the whole window.
 - Cache leaf text measurements per solve keyed by `(NodeId, known_size_bits, avail_space_key)` invalidated by a node content+font-revision fingerprint.
@@ -41,7 +41,7 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 - **Incremental A11y Invariants**:
   - Structural mutations (`append_child`, `remove_subtree`) MUST mark `DirtyFlags::A11Y` on the modified `parent` so AccessKit always receives updated child lists.
   - Track `a11y_dirty: FxHashSet<NodeId>` separately from per-frame paint `clear_dirty()` so lazy `accesskit` activation (`update_if_active`) never loses updates between frames and pays 0 cost when no screen reader is active.
-  - Map `NodeId` to `u64` via `slotmap::Key::data().as_ffi()` with bit-63 = `0` for real UI nodes and bit-63 = `1` reserved for synthetic `Role::TextRun` child nodes (chunked at 256 graphemes to satisfy `accesskit`'s `u8` `word_starts`).
+  - Map `NodeId` to `u64` via `slotmap::Key::data().as_ffi()` with bit-63 = `0` for real UI nodes and bit-63 = `1` reserved for synthetic `Role::TextRun` child nodes (chunked at **`255` graphemes (`u8::MAX`)**, never `256`, so `character_index` values in `accesskit`'s `u8` `word_starts` never wrap to `0`).
 - `fret-host::a11y` consumes ONLY `a11y_dirty` nodes to emit incremental `accesskit::TreeUpdate` patches (supporting `TreeId` subtrees for `dockspace` tear-out windows) and maps `ActionRequest`s back into standard `UiAction`s with `ChangeSource::Programmatic`.
 
 ## Consequences

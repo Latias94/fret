@@ -1,7 +1,7 @@
 # Plan `W4` (Post-`0.2.0` Roadmap): Performance Benchmarks, Headless `Table`/`Grid` & Official `.fret` Component Registries (`fret-ui-app` + `fret-ui-studio`)
 
 - **Status**: `[ROADMAP]` (executes after `0.2.0` ships; external kits & cross-framework benches live **outside** the frozen 6-crate core workspace)
-- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
+- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md)
 
 ---
 

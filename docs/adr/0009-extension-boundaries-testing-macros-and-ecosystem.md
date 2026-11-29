@@ -27,7 +27,7 @@ Heavy-UI games and professional 3D engine editors demand extensible VFX (UI part
 
 ### 2. Composable Virtualization & Third-Party Widget Protocol
 - **Composable Virtualization Core (`fret-widgets::virtual_list`)**:
-  - Factor virtualization into pure-math `VirtualAxis` (`SizeModel::Uniform` `O(1)` + `SizeModel::Variable(FenwickTree<f64>)` `O(log N)` point-resize/prefix/lookup, `lanes`, `sticky_headers` push-off planner, `pinned_indices`, `ScrollAnchor::End` + same-frame resize/prepend `scroll_delta` compensation) + keyed `NodePool<K>` (preserving surviving `NodeId`s across scrolls).
+  - Factor virtualization into pure-math `VirtualAxis` (`SizeModel::Uniform` `O(1)` + `SizeModel::Variable(SegmentTree<f64>)` non-subtractive monotonic `O(log N)` point-resize/prefix/lookup, `lanes`, `sticky_headers` push-off planner, `pinned_indices`, `ScrollAnchor::End` + same-frame resize/prepend `scroll_delta` compensation) + keyed `NodePool<K>` (preserving surviving `NodeId`s across scrolls).
   - Unifies 100k `VirtualList`, 2D Virtual Grids (inventory/asset thumbnails), Multi-Column `TreeTable`s, Sticky Section Headers, and Reverse-Anchor Chat/Log Consoles without duplicating pooling logic.
 - **Third-Party Widget Extension Protocol (Zero `WidgetKind` Bloat)**:
   - `MountedBlueprint` exposes `take_delta() -> MountDelta { spawned, props_changed, removed }`, `tag(id)`, `active_prop(id, prop)`, and optional `CustomTagSpec` validation (~60 LOC in `fret-data::patch`).
