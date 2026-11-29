@@ -99,7 +99,7 @@ style ".app-command-result:focus-visible" { border-color $border.focus; }
 
 template "CommandPalette" {
     box id="command-palette" class="app-command-palette" {
-        slot "trigger" {
+        slot "trigger" id="slot-trigger" {
             button id="command-palette-trigger" class="app-command-button" \
                 label="{trigger_label == null ? 'Open command palette' : trigger_label}" on-click="fret-ui-app.command.open"
         }
@@ -120,11 +120,11 @@ template "CommandPalette" {
                 text_input id="command-palette-search" class="app-command-search" bind:value="{query}" commit="change"
                 scroll_view id="command-palette-results" class="app-command-results" \
                     height="{results_height == null ? 96 : results_height}" {
-                    slot "results" {
+                    slot "results" id="slot-results" {
                         text id="command-palette-empty" class="app-command-label" value="No matching commands"
                     }
                 }
-                slot "footer"
+                slot "footer" id="slot-footer"
             }
         }
     }

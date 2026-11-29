@@ -89,11 +89,13 @@ impl GridMounts {
         for &node in &delta.removed {
             self.remove(tree, node, &mut on_remove);
         }
-        for &node in &delta.sessions_reset {
-            if let Some(grid) = self.get_mut(node) {
-                grid.reset_slot_sessions(tree);
-            }
-        }
+        tree.reset_interactive_subtrees(
+            delta
+                .sessions_reset
+                .iter()
+                .filter_map(|&node| self.get(node))
+                .flat_map(Grid::slot_nodes),
+        );
         let mut errors = Vec::new();
         for &node in delta.spawned.iter().chain(&delta.props_changed) {
             if mounted.tag(node) == Some(DATA_GRID_TAG.tag) {
@@ -184,7 +186,8 @@ fn read_props(
         positive_size(&read(name).ok_or(GridError::InvalidProp(name))?)
             .ok_or(GridError::InvalidProp(name))
     };
-    let layout = match (read("row-heights"), read("column-widths")) {
+    let bands = |name| read(name).filter(|value| *value != UiValue::Null);
+    let layout = match (bands("row-heights"), bands("column-widths")) {
         (None, None) => {
             let tile_height = tile_size("tile-height")?;
             GridLayout::Responsive {

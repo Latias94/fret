@@ -81,13 +81,13 @@ template "Toast" {
                     text id="toast-status" class="app-toast-status" \
                         value="{tone == 'success' ? 'Success' : tone == 'warning' ? 'Warning' : tone == 'danger' ? 'Error' : 'Info'}"
                     text id="toast-title" class="app-toast-title" value="{title == null ? 'Notification' : title}"
-                    slot "body" {
+                    slot "body" id="slot-body" {
                         if "{message != null}" {
                             text id="toast-message" class="app-toast-message" value="{message}"
                         }
                     }
                 }
-                slot "actions" {
+                slot "actions" id="slot-actions" {
                     button id="toast-dismiss" class="app-toast-dismiss" \
                         label="{dismiss_label == null ? 'Dismiss' : dismiss_label}" on-click="fret-ui-app.toast.dismiss"
                 }

@@ -453,6 +453,52 @@ fn clipped_branches_preserve_visible_glyph_overflow_and_focused_editor_geometry(
 }
 
 #[test]
+fn a_clipped_focused_read_only_editor_refreshes_selection_geometry() {
+    use fret_core::semantics::{SemanticsFlags, SemanticsNode};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            clip_children: true,
+            ..Default::default()
+        },
+    );
+    let editor = tree.spawn(
+        NodeKind::Text("AB".into()),
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.append_child(root, editor).unwrap();
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 80.0, 80.0));
+    tree.set_bounds(editor, Rect::new(0.0, 200.0, 60.0, 30.0));
+    tree.set_text_input(editor, true);
+    tree.set_semantics(
+        editor,
+        Some(SemanticsNode {
+            flags: SemanticsFlags::READ_ONLY,
+            ..Default::default()
+        }),
+    );
+    tree.set_focus(Some(editor));
+    assert!(tree.bounds_for_range(editor, 0..1).is_none());
+
+    let mut cache = ahem();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    assert!(list.glyphs().is_empty());
+    let old = tree.bounds_for_range(editor, 0..1).unwrap();
+    tree.set_bounds(editor, Rect::new(0.0, 240.0, 60.0, 30.0));
+    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    assert_eq!(
+        tree.bounds_for_range(editor, 0..1),
+        Some(old.translated([0.0, 40.0]))
+    );
+}
+
+#[test]
 fn a_narrow_clip_survives_a_large_scroll_translation() {
     let mut tree = UiTree::new();
     let root = tree.spawn(

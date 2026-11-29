@@ -300,7 +300,8 @@ impl Accessibility {
                         };
                         let (anchor, focus) = (text.position(anchor), text.position(focus));
                         node.set_text_selection(TextSelection { anchor, focus });
-                        if semantic.actions.contains(A::EDIT_TEXT) || semantic.flags.contains(F::READ_ONLY) {
+                        if !semantic.flags.contains(F::DISABLED)
+                            && (semantic.actions.contains(A::EDIT_TEXT) || semantic.flags.contains(F::READ_ONLY)) {
                             node.add_action(Action::SetTextSelection);
                         }
                     }

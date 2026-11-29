@@ -447,16 +447,13 @@ impl<K: Eq + Hash> NodePool<K> {
             }
             exists
         });
+        tree.reset_interactive_subtrees(self.spare.iter().map(|(_, node)| *node));
         for (key, index) in self.incoming.drain() {
             self.ordered[index] = Some(key);
         }
         for key in self.ordered.drain(..).flatten() {
             let (previous, node) = match self.spare.pop() {
-                Some((old, node)) => {
-                    tree.reset_interactive_state(node);
-                    tree.suspend_input(node);
-                    (Some(old), node)
-                }
+                Some((old, node)) => (Some(old), node),
                 None => (None, tree.spawn(NodeKind::Box, NodeStyle::default())),
             };
             change(

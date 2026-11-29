@@ -747,12 +747,19 @@ fn uniform_only_settings_reuse_geometry_and_change_rendered_pixels() {
             .any(|(after, before)| after[3] > before[3])
     );
     assert_no_upload(prepare(&mut renderer, &mut state, SURFACE));
-    renderer.set_gamma(GammaParams {
-        gamma: f32::NAN,
-        contrast: 0.0,
-    });
-    assert_no_upload(prepare(&mut renderer, &mut state, SURFACE));
-    assert_eq!(capture(&renderer, &state), gamma);
+    for (invalid_gamma, contrast) in [
+        (0.0, 0.0),
+        (-1.0, 0.0),
+        (f32::NAN, 0.0),
+        (1.0, f32::INFINITY),
+    ] {
+        renderer.set_gamma(GammaParams {
+            gamma: invalid_gamma,
+            contrast,
+        });
+        assert_no_upload(prepare(&mut renderer, &mut state, SURFACE));
+        assert_eq!(capture(&renderer, &state), gamma);
+    }
     state.set_hdr_white_scale(2.0);
     assert_no_upload(prepare(&mut renderer, &mut state, SURFACE));
     let brighter = capture(&renderer, &state);
@@ -1588,6 +1595,143 @@ fn empty_glyph_variants_reuse_recent_misses_without_growing_the_atlas() {
     renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
+}
+
+#[test]
+fn clearing_the_atlas_revalidates_invisible_glyphs_but_reuses_quad_only_instances() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut with_space = renderer.create_pass_state();
+    let mut quad_only = renderer.create_pass_state();
+    let font = font_test_data::AHEM;
+    let mut text = DrawList::new();
+    text.push_glyph_run(&[positioned_glyph(font, ' ', 16, 8.0, 24.0)], Color::WHITE);
+    let quads = static_panel(GREEN);
+    let stats = renderer
+        .prepare_with_fonts(&mut with_space, &queue, &text, TARGET, SURFACE, |_| {
+            Some(regular_font(font))
+        })
+        .unwrap();
+    assert_eq!(stats.glyph_instances, 0);
+    assert_eq!(renderer.glyph_atlas_page_count(), 0);
+    assert_no_upload(
+        renderer
+            .prepare(&mut with_space, &queue, &text, TARGET, SURFACE)
+            .unwrap(),
+    );
+    let first = renderer
+        .prepare(&mut quad_only, &queue, &quads, TARGET, SURFACE)
+        .unwrap();
+    assert!(first.instance_upload_bytes > 0);
+    queue.submit([]);
+
+    renderer.clear_glyph_atlas();
+    assert_no_upload(
+        renderer
+            .prepare(&mut quad_only, &queue, &quads, TARGET, SURFACE)
+            .unwrap(),
+    );
+    assert!(matches!(
+        renderer.prepare(&mut with_space, &queue, &text, TARGET, SURFACE),
+        Err(RenderError::MissingFont(0))
+    ));
+}
+
+#[test]
+fn culled_sprites_and_external_textures_are_revalidated_after_registry_changes() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let image = texture(&device, 1, 1, FORMAT, wgpu::TextureUsages::TEXTURE_BINDING);
+    let offscreen = Rect::new(256.0, 256.0, 8.0, 8.0);
+    for draw in [sprite, external] {
+        let id = TextureId(7);
+        renderer.register_external_texture(id, texture_desc(&image));
+        let mut state = renderer.create_pass_state();
+        let mut list = DrawList::new();
+        list.push(quad(Rect::new(4.0, 4.0, 8.0, 8.0), GREEN));
+        list.push(draw(id.0, offscreen, Color::WHITE));
+        let stats = renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap();
+        assert_eq!(
+            (
+                stats.draw_calls,
+                stats.sprite_instances,
+                stats.external_textures
+            ),
+            (1, 0, 0)
+        );
+        assert_no_upload(
+            renderer
+                .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+                .unwrap(),
+        );
+        assert!(renderer.update_external_texture(
+            id,
+            ExternalTextureDesc {
+                alpha: AlphaMode::Premultiplied,
+                ..texture_desc(&image)
+            }
+        ));
+        let updated = renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap();
+        assert_eq!(updated.instance_upload_bytes, stats.instance_upload_bytes);
+        assert!(renderer.unregister_external_texture(id));
+        assert!(
+            matches!(renderer.prepare(&mut state, &queue, &list, TARGET, SURFACE), Err(RenderError::MissingTexture(missing)) if missing == id)
+        );
+        queue.submit([]);
+    }
+}
+
+#[test]
+fn culled_materials_are_revalidated_when_unregistered_or_incompatible_with_the_pass() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let surface = UiSurface::WorldSpace3D {
+        width: 128.0,
+        height: 128.0,
+        pixels_per_unit: 40.0,
+        model_matrix: IDENTITY,
+    };
+    let name = "@test/culled";
+    let material = register_solid_material(&device, &mut renderer, name, WORLD_TARGET, true, true);
+    let mut list = DrawList::new();
+    list.push(DrawCmd::PushClip(Rect::new(0.0, 0.0, 0.0, 0.0)));
+    list.push(solid_material(
+        material,
+        Rect::new(4.0, 4.0, 8.0, 8.0),
+        GREEN,
+        1.0,
+    ));
+    list.push(DrawCmd::PopClip);
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, WORLD_TARGET, surface)
+        .unwrap();
+    assert_eq!((stats.draw_calls, stats.custom_materials), (0, 0));
+    assert!(renderer.unregister_material(material));
+    assert!(
+        matches!(renderer.prepare(&mut state, &queue, &list, WORLD_TARGET, surface), Err(RenderError::MissingMaterial(id)) if id == material)
+    );
+
+    assert_eq!(
+        register_solid_material(&device, &mut renderer, name, WORLD_TARGET, true, true),
+        material
+    );
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &list, WORLD_TARGET, surface)
+            .unwrap(),
+    );
+    assert_eq!(
+        register_solid_material(&device, &mut renderer, name, WORLD_TARGET, false, true),
+        material
+    );
+    assert!(
+        matches!(renderer.prepare(&mut state, &queue, &list, WORLD_TARGET, surface), Err(RenderError::WorldMaterialRequiresShaderClip(id)) if id == material)
+    );
 }
 
 #[test]

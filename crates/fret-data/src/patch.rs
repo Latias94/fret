@@ -250,6 +250,7 @@ impl Program {
                     locals.extend(node.text("item").map(SmolStr::new));
                 }
             }
+            validate_flow_keys(&node.children)?;
             for child in &mut node.children {
                 self.compile_node(child, locals.as_deref_mut(), depth + 1)?;
             }
@@ -298,6 +299,7 @@ impl Program {
             Template::Source(body) => std::mem::take(body),
         };
         *template = Template::Checking;
+        validate_flow_keys(&body)?;
         for node in &mut body {
             self.compile_node(node, Some(&mut SmallVec::new()), depth)?;
         }
@@ -678,9 +680,18 @@ impl Expansion<'_> {
                 continue;
             }
             child.row_key = row_key;
-            child.positional |= identity.ordinal.is_some() && tag != "slot";
-            child.group =
-                format_smolstr!("{}/{:?}:{:?}", scope.group, identity.key, identity.ordinal);
+            child.positional |= identity.ordinal.is_some();
+            child.group = if tag == "slot" {
+                format_smolstr!(
+                    "{}/slot:{:?}:{:?}:{:?}",
+                    scope.group,
+                    node.name()?,
+                    identity.key,
+                    identity.ordinal
+                )
+            } else {
+                format_smolstr!("{}/{:?}:{:?}", scope.group, identity.key, identity.ordinal)
+            };
             let args;
             let mut children = node.children.as_slice();
             match tag {
@@ -1365,7 +1376,7 @@ impl MountedBlueprint {
             let previous = (index < prefix)
                 .then_some(index)
                 .or_else(|| keys.remove(&node.identity))
-                .filter(|&i| self.nodes[old[i]].tag != "host_slot" || node.host_container);
+                .filter(|&i| self.nodes[old[i]].tag != "host_slot" || node.tag == "host_slot");
             let spawned = previous.is_none();
             let mut reset = false;
             let id = if let Some(index) = previous {
@@ -1480,6 +1491,17 @@ impl MountedBlueprint {
         }
         tree.remove_subtree(root);
     }
+}
+
+fn validate_flow_keys(nodes: &[Node]) -> Result<()> {
+    let mut keys = FxHashSet::default();
+    for node in nodes.iter().filter(|node| is_flow(&node.tag)) {
+        if let Some(key) = node.key() {
+            node.span
+                .ensure(keys.insert(key), "duplicate sibling flow id")?;
+        }
+    }
+    Ok(())
 }
 
 accessors! {

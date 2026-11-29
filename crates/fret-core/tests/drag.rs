@@ -276,6 +276,29 @@ fn closing_an_attached_persistent_layer_can_remove_an_earlier_drag_preview() {
 }
 
 #[test]
+fn suspending_or_detaching_a_drag_source_subtree_expires_its_transferred_session() {
+    for detach in [false, true] {
+        let (mut tree, root, source, _) = fixture();
+        let branch = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.set_bounds(branch, Rect::new(0.0, 0.0, 65.0, 90.0));
+        tree.append_child(root, branch).unwrap();
+        tree.append_child(branch, source).unwrap();
+        down(&mut tree, root);
+        motion(&mut tree, root, 15.0, 5.0);
+        let drag = tree.take_drag_session().unwrap();
+        if detach {
+            tree.detach_subtree(branch).unwrap();
+        } else {
+            tree.suspend_input(branch);
+        }
+        assert!(tree.kind(source).is_some());
+        let (mut destination, _, _, _) = fixture();
+        assert!(destination.resume_drag_session(drag, [75.0, 5.0]).is_err());
+        assert!(destination.drag_session().is_none());
+    }
+}
+
+#[test]
 fn an_interactive_viewport_does_not_start_its_panes_drag() {
     let (mut tree, root, pane, _) = fixture();
     let viewport = tree.spawn(

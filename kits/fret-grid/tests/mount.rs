@@ -268,9 +268,20 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
 
 #[test]
 fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
+    use fret_core::{
+        CommitPolicy, InputEvent, NodeStyle, WriteBinding,
+        behaviors::FocusRecovery,
+        input::{CueId, CueSpec, CueTrigger, HapticKind},
+    };
+
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let source = SOURCE.replace("id=assets tile-width=\"{tile}\"", "tile-width=30");
+    let source = SOURCE
+        .replace("id=assets tile-width=\"{tile}\"", "tile-width=30")
+        .replace(
+            "overflow=clip",
+            "overflow=clip\n        box id=landing focusable=#true",
+        );
     let document = || parse_blueprint(&source).unwrap();
     let mut mount = mount_blueprint_with_tags(
         &mut tree,
@@ -281,7 +292,7 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
         &[DATA_GRID_TAG],
     )
     .unwrap();
-    let id = tree.children(mount.root())[0];
+    let [id, landing]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
     let mut grids = GridMounts::default();
     let delta = mount.take_delta();
     assert!(
@@ -292,19 +303,59 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
     let grid = grids.get_mut(id).unwrap();
     grid.set_viewport([90.0, 60.0]).unwrap();
     grid.set_sections(vec![GridSection {
-        items: vec![GridItem {
-            key: 1,
-            value: UiValue::I64(1),
-        }],
+        items: [1, 2]
+            .map(|key| GridItem {
+                key,
+                value: UiValue::I64(key.into()),
+            })
+            .into(),
         ..Default::default()
     }])
     .unwrap();
     grid.sync_nodes(&mut tree, id, &[], |_, _| {}).unwrap();
-    let slot = grid.node(GridSlot::Item(1)).unwrap();
-    tree.style_mut(slot, |style| style.focusable = true)
-        .unwrap();
-    tree.set_focus(Some(slot));
-    assert_eq!(tree.focused(), Some(slot));
+    let slots = [1, 2].map(|key| grid.node(GridSlot::Item(key)).unwrap());
+    let [first, second] = slots.map(|slot| {
+        let editor = tree.spawn(
+            NodeKind::Text("original".into()),
+            NodeStyle {
+                focusable: true,
+                ..Default::default()
+            },
+        );
+        tree.append_child(slot, editor).unwrap();
+        tree.set_text_input(editor, true);
+        tree.set_write_bindings(
+            editor,
+            &[(
+                "value".into(),
+                WriteBinding {
+                    path: store.path("draft"),
+                    commit: CommitPolicy::Blur,
+                },
+            )],
+        );
+        editor
+    });
+    tree.set_focus_recovery(
+        first,
+        FocusRecovery {
+            target: Some(second),
+        },
+    );
+    tree.set_cue(
+        second,
+        CueTrigger::Focus,
+        Some(CueSpec {
+            cue: CueId("bounce".into()),
+            haptic: HapticKind::None,
+        }),
+    );
+    tree.set_focus(Some(first));
+    tree.dispatch_input(mount.root(), InputEvent::TextCommit(" draft".into()));
+    assert_eq!(
+        tree.kind(first),
+        Some(&NodeKind::Text("original draft".into()))
+    );
     patch_blueprint(&mut tree, &mut store, &mut mount, document()).unwrap();
     let delta = mount.take_delta();
     assert_eq!(delta.sessions_reset, [id]);
@@ -313,6 +364,13 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
             .apply_delta(&mut tree, &mount, &delta, |_, _| {})
             .is_empty()
     );
-    assert_eq!(grids.get(id).unwrap().node(GridSlot::Item(1)), Some(slot));
-    assert_ne!(tree.focused(), Some(slot));
+    assert_eq!(
+        [1, 2].map(|key| grids.get(id).unwrap().node(GridSlot::Item(key)).unwrap()),
+        slots
+    );
+    assert_eq!(tree.focused(), Some(landing));
+    assert_eq!(tree.kind(first), Some(&NodeKind::Text("original".into())));
+    assert!(!tree.is_text_editing(first) && !tree.is_text_editing(second));
+    assert!(tree.pending_actions().is_empty());
+    assert!(tree.drain_cues().is_empty());
 }

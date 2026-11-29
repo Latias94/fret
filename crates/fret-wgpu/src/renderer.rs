@@ -273,6 +273,7 @@ struct PreparedPass {
     surface: UiSurface,
     reuse: PrepareReuse,
     atlas_revision: u64,
+    consulted_atlas: bool,
     viewport_size: [f32; 2],
     pixel_extent: [u32; 2],
 }
@@ -432,7 +433,7 @@ impl WgpuUiRenderer {
     }
 
     pub fn set_gamma(&mut self, gamma: GammaParams) {
-        if gamma.gamma.is_finite() && gamma.contrast.is_finite() {
+        if gamma.gamma.is_finite() && gamma.gamma > 0.0 && gamma.contrast.is_finite() {
             self.gamma = gamma;
         }
     }
@@ -702,7 +703,7 @@ impl WgpuUiRenderer {
             frame.reuse == PrepareReuse::Ready
                 && frame.queue == *queue
                 && frame.signature == signature
-                && (state.last_stats.glyph_instances == 0 || frame.atlas_revision == atlas_revision)
+                && (!frame.consulted_atlas || frame.atlas_revision == atlas_revision)
                 && self.resources_current(&state.revisions, target)
         }) {
             frame.surface = surface;
@@ -721,6 +722,7 @@ impl WgpuUiRenderer {
             signature,
             surface,
             atlas_revision,
+            consulted_atlas: false,
             reuse: PrepareReuse::Ready,
             viewport_size,
             pixel_extent: viewport_size.map(|size| size.floor() as u32),
@@ -741,7 +743,14 @@ impl WgpuUiRenderer {
         };
         let geometry = &mut state.geometry;
         let mut stats = self
-            .collect(geometry, list, &pass, &resolve, pins)
+            .collect(
+                geometry,
+                list,
+                &mut pass,
+                &mut state.revisions,
+                &resolve,
+                pins,
+            )
             .inspect_err(|_| {
                 geometry.batcher.invalidate();
                 pins.clear();
@@ -789,7 +798,6 @@ impl WgpuUiRenderer {
                 Pipeline::Sprite(id) | Pipeline::External(id) => {
                     let id = TextureId(id);
                     let slot = Arc::clone(&self.textures[&id]);
-                    state.revisions.textures.insert((id, slot.revision));
                     if matches!(batch.key.pipeline, Pipeline::Sprite(_)) {
                         BatchResources::Sprite(slot)
                     } else {
@@ -799,7 +807,6 @@ impl WgpuUiRenderer {
                 Pipeline::Custom(id) => {
                     let id = MaterialId(id);
                     let material = Arc::clone(&self.materials[&(id, target)]);
-                    state.revisions.materials.insert((id, material.revision));
                     BatchResources::Custom(material)
                 }
             };
@@ -831,7 +838,8 @@ impl WgpuUiRenderer {
         &mut self,
         geometry: &mut Geometry,
         list: &DrawList,
-        pass: &PreparedPass,
+        pass: &mut PreparedPass,
+        revisions: &mut ResourceRevisions,
         fonts: &impl Fn(u32) -> Option<FontSource<'a>>,
         pins: &mut Vec<Arc<()>>,
     ) -> Result<FrameStats, RenderError> {
@@ -908,7 +916,7 @@ impl WgpuUiRenderer {
                     tint,
                     nine_slice,
                 } => {
-                    let flags = self.texture_flags(texture)?;
+                    let flags = self.texture_flags(texture, revisions)?;
                     let insets = nine_slice.unwrap_or_default();
                     let params = [
                         tint.to_array(),
@@ -931,7 +939,7 @@ impl WgpuUiRenderer {
                     uv,
                     tint,
                 } => {
-                    let flags = self.texture_flags(texture)?;
+                    let flags = self.texture_flags(texture, revisions)?;
                     let params = [
                         tint.to_array(),
                         [uv.u0, uv.v0, uv.u1, uv.v1],
@@ -958,6 +966,7 @@ impl WgpuUiRenderer {
                         .glyphs()
                         .get(start..start.saturating_add(count))
                         .ok_or(RenderError::InvalidGlyphRange)?;
+                    pass.consulted_atlas |= !glyphs.is_empty();
                     if clip.is_empty() {
                         continue;
                     }
@@ -1008,6 +1017,7 @@ impl WgpuUiRenderer {
                         .materials
                         .get(&(material, pass.signature.target))
                         .ok_or(RenderError::MissingMaterial(material))?;
+                    revisions.materials.insert((material, registered.revision));
                     if registered.extra_layout.is_some()
                         && registered
                             .extra_group
@@ -1090,11 +1100,17 @@ impl WgpuUiRenderer {
         Ok(stats)
     }
 
-    fn texture_flags(&self, id: TextureId) -> Result<f32, RenderError> {
-        self.textures
+    fn texture_flags(
+        &self,
+        id: TextureId,
+        revisions: &mut ResourceRevisions,
+    ) -> Result<f32, RenderError> {
+        let slot = self
+            .textures
             .get(&id)
-            .map(|slot| slot.flags as f32)
-            .ok_or(RenderError::MissingTexture(id))
+            .ok_or(RenderError::MissingTexture(id))?;
+        revisions.textures.insert((id, slot.revision));
+        Ok(slot.flags as f32)
     }
 
     /// Records this state inside the caller's active pass. Use [`ortho_projection`] for a

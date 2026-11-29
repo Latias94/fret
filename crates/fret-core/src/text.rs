@@ -474,8 +474,8 @@ impl TextLayoutCache {
             }).is_none_or(|entry| y + entry.layout.height() / scale + margin > clip.y)
         };
         pub(crate) fn refresh_clipped_editor(&mut self, tree: &UiTree, root: NodeId, scale: f32) -> () = {
-            if let Some(id) = tree.focused() && let Some(edit) = tree.active_text_edit(id)
-                && tree.ancestors(id).any(|node| node == root || tree.layers().contains(node))
+            if let Some(id) = tree.focused() && let Some(edit) = tree.selection_edit(id)
+                && tree.can_interact_in(root, id, Interaction::Read)
                 && let Some(content) = tree.kinds[id].text_content()
             {
                 let (bounds, style) = tree.text_layout_inputs(id);
@@ -577,7 +577,11 @@ impl TextLayoutCache {
         let color = tree.styles[id].text_color.modulate_alpha(opacity);
         let origin = (bounds.x, bounds.y);
         if let Some(edit) = tree.text_edit(id) {
-            edit.paint(entry, bounds, color, out);
+            let show_selection = edit.is_editing()
+                || tree.focused() == Some(id)
+                    && tree.selection_edit(id).is_some()
+                    && tree.can_interact_in(tree.interaction_root(id), id, Interaction::Read);
+            edit.paint(entry, bounds, color, show_selection, out);
         }
         if entry.runs.is_empty() && !entry.glyphs.is_empty() && color.a > 0.0 {
             out.push_glyph_run_at(&entry.glyphs, color, origin);
@@ -661,9 +665,16 @@ impl TextEditState {
             Some((text.layout.clone(), bounds, font_size));
         font_size
     }
-    fn paint(&self, text: &CachedTextLayout, bounds: Rect, color: Color, out: &mut DrawList) {
+    fn paint(
+        &self,
+        text: &CachedTextLayout,
+        bounds: Rect,
+        color: Color,
+        show_selection: bool,
+        out: &mut DrawList,
+    ) {
         let font_size = self.set_geometry(text, bounds);
-        if !self.is_editing() || color.a <= 0.0 {
+        if !show_selection || color.a <= 0.0 {
             return;
         }
         let layout = &text.layout;
@@ -982,7 +993,16 @@ impl UiTree {
             grapheme_floor(&edit.draft, cursor.index())
         })
     }
-    pub(crate) fn select_text_at(&mut self, id: NodeId, point: [f32; 2], extend: bool) -> bool {
+    pub(crate) fn select_text_at(
+        &mut self,
+        root: NodeId,
+        id: NodeId,
+        point: [f32; 2],
+        extend: bool,
+    ) -> bool {
+        if self.focused() != Some(id) || !self.can_interact_in(root, id, Interaction::Read) {
+            return false;
+        }
         let Some(edit) = self.selection_edit(id).filter(|edit| !edit.composing()) else {
             return false;
         };

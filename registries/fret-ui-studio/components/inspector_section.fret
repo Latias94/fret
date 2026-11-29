@@ -39,11 +39,11 @@ template "InspectorSection" {
         box id="header" class="studio-inspector-header" {
             button id="toggle" class="studio-inspector-toggle" studio-key="{section_key}" \
                 label="{expanded == false ? '+' : '−'}  {label}" on-click="fret-ui-studio.inspector.toggle"
-            slot "tools"
+            slot "tools" id="slot-tools"
         }
         box height=1 flex-shrink=0 bg=$border.default pointer-events="none"
         box id="body" display="{expanded == false ? 'none' : 'flex'}" flex-direction="column" {
-            slot "default"
+            slot "default" id="slot-default"
         }
     }
 }

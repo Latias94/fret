@@ -84,6 +84,94 @@ fn recycling_suspends_input_before_binding_the_next_key() {
 }
 
 #[test]
+fn recycling_a_container_cancels_descendant_blur_edits_and_clears_nested_scroll() {
+    use fret_core::{
+        CommitPolicy, InputEvent, PathId, WriteBinding,
+        layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree},
+    };
+    use fret_render::Rect;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut pool = NodePool::default();
+    pool.reconcile(&mut tree, [1], |_, _| {});
+    let slot = pool.get(&1).unwrap();
+    tree.append_child(root, slot).unwrap();
+    let scroller = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            width: Length::Px(80.0),
+            height: Length::Px(30.0),
+            flex_direction: FlexDirection::Column,
+            overflow: Overflow::Scroll,
+            ..Default::default()
+        },
+    );
+    let field = tree.spawn(
+        NodeKind::Text("original".into()),
+        NodeStyle {
+            focusable: true,
+            height: Length::Px(100.0),
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+    );
+    let fallback = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.append_child(root, fallback).unwrap();
+    tree.append_child(slot, scroller).unwrap();
+    tree.append_child(scroller, field).unwrap();
+    tree.set_text_input(field, true);
+    tree.set_write_bindings(
+        field,
+        &[(
+            "value".into(),
+            WriteBinding {
+                path: PathId(0),
+                commit: CommitPolicy::Blur,
+            },
+        )],
+    );
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((120.0, 100.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    let Rect { x, y, .. } = tree.bounds(scroller).unwrap();
+    tree.dispatch_input(
+        scroller,
+        InputEvent::Wheel {
+            id: PointerId::Mouse,
+            x: x + 1.0,
+            y: y + 1.0,
+            delta: [0.0, 12.0],
+        },
+    );
+    assert_eq!(tree.scroll_offset(scroller), [0.0, 12.0]);
+    tree.set_focus(Some(field));
+    tree.dispatch_input(root, InputEvent::TextCommit(" draft".into()));
+    assert_eq!(
+        tree.kind(field),
+        Some(&NodeKind::Text("original draft".into()))
+    );
+
+    pool.reconcile(&mut tree, [2], |tree, change| {
+        assert!(
+            matches!(change, PoolChange::Bind { node, previous: Some(&1), .. } if node == slot)
+        );
+        assert_eq!(tree.focused(), Some(fallback));
+        assert_eq!(tree.kind(field), Some(&NodeKind::Text("original".into())));
+        assert_eq!(tree.scroll_offset(scroller), [0.0; 2]);
+        assert!(tree.pending_actions().is_empty());
+    });
+}
+
+#[test]
 fn uniform_and_variable_bands_use_half_open_boundaries() {
     let uniform = VirtualAxis::new(13, 3, SizeModel::Uniform(10.0)).unwrap();
     let mut tree = SegmentTree::new(vec![10.0; 5]).unwrap();

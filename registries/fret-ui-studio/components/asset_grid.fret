@@ -73,14 +73,14 @@ template "AssetGrid" {
     box id="asset-browser" class="studio-asset-grid" {
         box class="studio-asset-grid-header" {
             text class="studio-asset-grid-title" value="{label}"
-            slot "tools"
+            slot "tools" id="slot-tools"
         }
         box height=1 flex-shrink=0 bg=$border.default pointer-events="none"
         data_grid id="grid" width="100%" height="{view_height == null ? 144 : view_height}" \
             tile-width="{tile_width == null ? 96 : tile_width}" tile-height="{tile_height == null ? 72 : tile_height}" \
             header-height=24 sticky-headers="{sticky_headers != false}" \
             flex-wrap="wrap" align-items="start" overflow="clip" bg=$surface.base pointer-events="auto" {
-            slot "default"
+            slot "default" id="slot-default"
         }
     }
 }
@@ -89,7 +89,7 @@ template "AssetTile" {
     box id="tile" class="studio-asset-tile" {
         box id="card" class="studio-asset-card" border-color="{selected == true ? $accent.primary : $border.default}" {
             box id="preview" class="studio-asset-preview" {
-                slot "preview" {
+                slot "preview" id="slot-preview" {
                     text value="{kind_label}" font-family=$font.ui font-size=$font.size-sm color=$text.muted wrap=#false
                 }
             }

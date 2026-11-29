@@ -859,3 +859,132 @@ fn read_only_text_allows_selection_and_copy_without_any_edit_path() {
     );
     assert_eq!(tree.selected_range_utf16(field), Some(3..3));
 }
+
+#[test]
+fn read_only_editor_paints_focus_and_ignores_pointer_selection_when_unfocused_or_trapped() {
+    use fret_core::behaviors::FocusScope;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let field = text_input(&mut tree, "ABCD");
+    tree.append_child(root, field).unwrap();
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 200.0, 80.0));
+    tree.set_bounds(field, Rect::new(0.0, 0.0, 90.0, 24.0));
+    tree.set_semantics(
+        field,
+        Some(SemanticsNode {
+            flags: SemanticsFlags::READ_ONLY,
+            ..Default::default()
+        }),
+    );
+    let (mut cache, _, _) = setup();
+    let mut list = DrawList::new();
+    for (selection, expected_alpha) in [([1, 3], 0.25), ([1, 1], 1.0)] {
+        assert!(tree.set_text_selection_utf16(field, selection));
+        extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+        assert!(
+            list.commands().iter().any(
+                |cmd| matches!(cmd, DrawCmd::SdfQuad { fill, .. } if fill.a == expected_alpha)
+            )
+        );
+    }
+
+    let trap = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let trapped = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.append_child(root, trap).unwrap();
+    tree.append_child(trap, trapped).unwrap();
+    tree.set_focus(Some(trapped));
+    tree.set_focus_scope(
+        trap,
+        FocusScope {
+            trap: true,
+            ..Default::default()
+        },
+    );
+    let click = |tree: &mut UiTree| {
+        for pressed in [true, false] {
+            let phase = if pressed {
+                fret_core::input::PointerPhase::Down
+            } else {
+                fret_core::input::PointerPhase::Up
+            };
+            tree.dispatch_input(
+                root,
+                phase(PointerButton::Primary).at(PointerId::Mouse, [2.0, 2.0]),
+            );
+        }
+    };
+    assert_eq!(tree.char_index_for_point(field, [2.0, 2.0]), Some(0));
+    click(&mut tree);
+    assert_eq!(tree.focused(), Some(trapped));
+    assert_eq!(tree.selected_range_utf16(field), Some(1..1));
+
+    tree.set_focus(None);
+    tree.style_mut(field, |style| style.focusable = false)
+        .unwrap();
+    click(&mut tree);
+    assert_eq!(tree.focused(), None);
+    assert_eq!(tree.selected_range_utf16(field), Some(1..1));
+    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    assert!(
+        list.commands()
+            .iter()
+            .all(|cmd| !matches!(cmd, DrawCmd::SdfQuad { .. }))
+    );
+}
+
+#[test]
+fn reparenting_under_read_only_cancels_the_edit_without_blur_commit() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let read_only = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let branch = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let editor = text_input(&mut tree, "original");
+    let background = tree.spawn(NodeKind::Text("original".into()), NodeStyle::default());
+    tree.append_child(root, branch).unwrap();
+    tree.append_child(branch, editor).unwrap();
+    tree.append_child(branch, background).unwrap();
+    tree.append_child(root, read_only).unwrap();
+    tree.set_semantics(
+        read_only,
+        Some(SemanticsNode {
+            flags: SemanticsFlags::READ_ONLY,
+            ..Default::default()
+        }),
+    );
+    for (id, path) in [(editor, 1), (background, 2)] {
+        tree.set_write_bindings(
+            id,
+            &[(
+                "value".into(),
+                WriteBinding {
+                    path: PathId(path),
+                    commit: CommitPolicy::Blur,
+                },
+            )],
+        );
+    }
+    tree.set_text_editing(background, true);
+    assert!(tree.replace_text_in_range_utf16(
+        root,
+        background,
+        8..8,
+        " background draft",
+        ChangeSource::Programmatic
+    ));
+    assert!(tree.paste_text(root, " draft", ChangeSource::Keyboard));
+    tree.append_child(read_only, branch).unwrap();
+    assert_eq!(tree.focused(), Some(editor));
+    for id in [editor, background] {
+        assert!(!tree.is_text_editing(id));
+        assert_eq!(tree.kind(id), Some(&NodeKind::Text("original".into())));
+    }
+    assert!(tree.ime_query(root).is_none());
+    assert!(tree.pending_actions().is_empty());
+}

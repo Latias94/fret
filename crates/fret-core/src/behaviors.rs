@@ -262,9 +262,11 @@ impl UiTree {
     }
     pub fn close_layer(&mut self, root: NodeId) -> bool {
         let index = self.layers.paint_order().position(|l| l.root == root);
-        index.inspect(|&index| self.close_layer_at(index)).is_some()
+        index
+            .inspect(|&index| self.close_layer_at(index, true))
+            .is_some()
     }
-    fn close_layer_at(&mut self, index: usize) {
+    fn close_layer_at(&mut self, index: usize, recover: bool) {
         let root = self.layers.open[index].0.root;
         let restore = self.focused_in(root).is_some() || self.layers.input_scope() == Some(root);
         self.clear_pointer_hovers();
@@ -280,9 +282,9 @@ impl UiTree {
         }
         self.remove_subtree_input(root);
         self.layers_changed(root);
-        if restore {
+        if recover && restore {
             let target = target.filter(|&id| {
-                self.can_interact_in(self.interaction_root(id), id, Interaction::Focus)
+                self.can_interact_in(self.interaction_root(id), id, Interaction::Restore)
             });
             if target.is_none()
                 && let Some(scope) = self.layers.input_scope()
@@ -307,13 +309,66 @@ impl UiTree {
         self.reset_key_chord();
     }
     pub(crate) fn close_layers_in(&mut self, root: NodeId) {
+        self.close_layers_where(
+            |tree, id| successors(Some(id), |&id| tree.parent(id)).any(|id| id == root),
+            true,
+        );
+    }
+    fn close_layers_where(&mut self, matches: impl Fn(&Self, NodeId) -> bool, recover: bool) {
         while let Some(index) = self.layers.open.iter().rposition(|(layer, _)| {
             [Some(layer.root), layer.anchor]
                 .into_iter()
                 .flatten()
-                .any(|id| successors(Some(id), |&id| self.parent(id)).any(|id| id == root))
+                .any(|id| matches(self, id))
         }) {
-            self.close_layer_at(index);
+            self.close_layer_at(index, recover);
+        }
+    }
+
+    /// Cancels sessions in recycled subtrees and recovers focus once, outside the entire batch.
+    pub fn reset_interactive_subtrees(&mut self, roots: impl IntoIterator<Item = NodeId>) {
+        let roots: SmallVec<[_; 8]> = roots
+            .into_iter()
+            .filter(|&id| self.kind(id).is_some())
+            .collect();
+        if roots.is_empty() {
+            return;
+        }
+        let mut pending = roots.clone();
+        let mut reset = FxHashSet::default();
+        loop {
+            while let Some(id) = pending.pop() {
+                if reset.insert(id) {
+                    pending.extend_from_slice(self.children(id));
+                }
+            }
+            pending.extend(self.layers.paint_order().filter_map(|layer| {
+                (layer.anchor.is_some_and(|anchor| reset.contains(&anchor))
+                    && !reset.contains(&layer.root))
+                .then_some(layer.root)
+            }));
+            if pending.is_empty() {
+                break;
+            }
+        }
+        let focused = self.focused().filter(|id| reset.contains(id));
+        for &id in &reset {
+            self.cancel_text_editing(id);
+            self.reset_scroll(id);
+        }
+        if focused.is_some() {
+            self.set_focus(None);
+        }
+        self.close_layers_where(|_, id| reset.contains(&id), false);
+        for root in roots {
+            self.remove_subtree_input(root);
+        }
+        if let Some(id) = focused {
+            let unavailable = successors(Some(id), |&id| self.parent(id))
+                .take_while(|id| reset.contains(id))
+                .last()
+                .unwrap_or(id);
+            self.restore_focus(id, unavailable, |id| reset.contains(&id));
         }
     }
     accessors! {
@@ -430,8 +485,8 @@ impl UiTree {
             use crate::semantics::SemanticsFlags as F;
             let scope = match intent {
                 Interaction::Pointer => self.layers.paint_order().rfind(|l| l.kind != LayerKind::Persistent || self.is_within(id, l.root)).map(|l| l.root),
-                Interaction::Restore => self.layers.input_scope(),
-                _ => self.focus_trap(),
+                Interaction::Restore => self.keyboard_layer(Some(id)),
+                _ => self.focus_trap_in(self.keyboard_layer(Some(id))),
             };
             let anchor = intent == Interaction::Activate && self.layers.top_overlay()
                 .is_some_and(|l| l.kind == LayerKind::Menu && l.anchor == Some(id));
@@ -444,9 +499,16 @@ impl UiTree {
                 !self.availability_flags(node).intersects(blocked)
             }) && reachable && scoped
         };
-        pub(crate) fn focus_trap(&self) -> Option<NodeId> = {
-            let layer = self.layers.input_scope();
+        pub(crate) fn focus_trap(&self) -> Option<NodeId> = self.focus_trap_in(self.keyboard_layer(self.focused()));
+        fn keyboard_layer(&self, target: Option<NodeId>) -> Option<NodeId> = {
+            let blocking = self.layers.input_scope()?;
+            // A popover above a blocking layer can have its own focused controls.
+            Some(self.layers.top_overlay().filter(|l| l.kind == LayerKind::Popover && !l.block_shortcuts
+                && target.is_some_and(|id| self.is_within(id, l.root))).map_or(blocking, |l| l.root))
+        };
+        fn focus_trap_in(&self, layer: Option<NodeId>) -> Option<NodeId> = {
             self.focused().filter(|&id| layer.is_none_or(|scope| self.is_within(id, scope)))
+                .filter(|&id| self.ancestors(id).all(|node| self.available_style(node).is_some()))
                 .and_then(|id| self.scopes(id).find(|(_, scope)| scope.trap)).map(|(id, _)| id).or(layer)
         };
         fn available_style(&self, id: NodeId) -> Option<&NodeStyle> = self.style(id).filter(|_| {

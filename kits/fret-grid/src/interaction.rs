@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    iter::successors,
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -46,10 +45,8 @@ struct ItemMove {
 }
 
 impl Grid {
-    pub(crate) fn reset_slot_sessions(&mut self, tree: &mut UiTree) {
-        for node in self.slots.pool.nodes() {
-            tree.reset_interactive_state(node);
-        }
+    pub(crate) fn slot_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.slots.pool.nodes()
     }
 
     pub fn node(&self, slot: GridSlot) -> Option<NodeId> {
@@ -91,17 +88,7 @@ impl Grid {
             tree,
             plan.tiles.iter().map(|tile| tile.slot),
             |tree, change| {
-                if let PoolChange::Bind {
-                    key,
-                    node,
-                    previous,
-                } = &change
-                {
-                    if previous.is_some()
-                        && successors(tree.focused(), |&id| tree.parent(id)).any(|id| id == *node)
-                    {
-                        tree.set_focus(None);
-                    }
+                if let PoolChange::Bind { key, node, .. } = &change {
                     if let Err(error) = tree.append_child(parent, *node) {
                         attach_error = Some(error);
                         return;

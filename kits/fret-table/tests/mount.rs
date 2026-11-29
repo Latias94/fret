@@ -152,6 +152,94 @@ fn reusing_a_positional_table_cancels_its_rust_divider_resize() {
     assert_eq!(width(&ui), 40.0);
 }
 
+#[test]
+fn reloading_a_table_resets_all_cell_subtrees_before_restoring_focus() {
+    use fret_core::{
+        NodeStyle,
+        behaviors::FocusRecovery,
+        input::{CueId, CueSpec, CueTrigger, HapticKind},
+    };
+
+    let source = SOURCE.replace("id=orders ", "").replace(
+        "        }\n",
+        "        }\n        box id=landing focusable=#true\n",
+    );
+    let mut ui = Fixture::from_source(&source);
+    let landing = ui.tree.children(ui.mounted.root())[1];
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table.table.set_rows(vec![Row::new("one")]).unwrap();
+    table
+        .table
+        .set_columns(vec![
+            ColumnDef::new("name", 40.0),
+            ColumnDef::new("value", 40.0),
+        ])
+        .unwrap();
+    let window = table.table.window(WindowRequest {
+        viewport: [120.0, 100.0],
+        ..Default::default()
+    });
+    table
+        .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
+        .unwrap();
+    let editors = ["name", "value"].map(|column| {
+        let slot = table.cell_node(&cell("one", column)).unwrap();
+        let editor = ui.tree.spawn(
+            NodeKind::Text("original".into()),
+            NodeStyle {
+                focusable: true,
+                ..Default::default()
+            },
+        );
+        ui.tree.append_child(slot, editor).unwrap();
+        ui.tree.set_text_input(editor, true);
+        ui.tree.set_write_bindings(
+            editor,
+            &[(
+                "value".into(),
+                WriteBinding {
+                    path: ui.store.path(column),
+                    commit: CommitPolicy::Blur,
+                },
+            )],
+        );
+        editor
+    });
+    let [first, second] = editors;
+    ui.tree.set_focus_recovery(
+        first,
+        FocusRecovery {
+            target: Some(second),
+        },
+    );
+    ui.tree.set_cue(
+        second,
+        CueTrigger::Focus,
+        Some(CueSpec {
+            cue: CueId("bounce".into()),
+            haptic: HapticKind::None,
+        }),
+    );
+    ui.tree.set_focus(Some(first));
+    ui.tree
+        .dispatch_input(ui.mounted.root(), InputEvent::TextCommit(" draft".into()));
+    assert_eq!(
+        ui.tree.kind(first),
+        Some(&NodeKind::Text("original draft".into()))
+    );
+    ui.patch(&source);
+    assert_eq!(ui.tree.focused(), Some(landing));
+    for editor in editors {
+        assert_eq!(
+            ui.tree.kind(editor),
+            Some(&NodeKind::Text("original".into()))
+        );
+        assert!(!ui.tree.is_text_editing(editor));
+    }
+    assert!(ui.tree.pending_actions().is_empty());
+    assert!(ui.tree.drain_cues().is_empty());
+}
+
 fn row(key: &str) -> TableRowKey {
     TableRowKey::Data(key.into())
 }

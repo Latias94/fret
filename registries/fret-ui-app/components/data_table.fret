@@ -62,17 +62,17 @@ style ".app-data-table-cell.app-data-table-column" {
 template "DataTable" {
     box id="data-table" class="app-data-table" {
         box id="data-table-header" class="app-data-table-header" {
-            slot "header"
+            slot "header" id="slot-header"
         }
         data_table id="data-table-viewport" class="app-data-table-viewport" \
             row-height="{row_height == null ? 30 : row_height}" \
             height="{viewport_height == null ? 96 : viewport_height}" {
-            slot "row" {
+            slot "row" id="slot-row" {
                 for item="row" in="{rows}" key="id" {
                     box id="data-table-row" class="app-data-table-row" \
                         height="{row_height == null ? 30 : row_height}" \
                         bg="{row.id == selected ? $accent.subtle : $surface.raised}" {
-                        slot "cell" {
+                        slot "cell" id="slot-cell" {
                             for item="cell" in="{row.cells}" key="id" {
                                 text id="data-table-cell" class="app-data-table-cell" value="{cell.label}"
                             }

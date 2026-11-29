@@ -62,7 +62,7 @@ template "DockTabBar" {
                     }
                 }
             }
-            slot "tools"
+            slot "tools" id="slot-tools"
         }
         box height=1 flex-shrink=0 bg=$border.default pointer-events="none"
     }

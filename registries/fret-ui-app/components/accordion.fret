@@ -62,7 +62,7 @@ style ".app-accordion-copy" {
 
 template "Accordion" {
     box id="accordion-sections" class="app-accordion" {
-        slot "sections" {
+        slot "sections" id="slot-sections" {
             for item="section" in="{items}" key="id" {
                 box id="accordion-section" class="app-accordion-section" {
                     box id="accordion-header" class="app-accordion-header" {
@@ -74,7 +74,7 @@ template "Accordion" {
                     }
                     if "{section.id == expanded}" id="accordion-expanded" {
                         box id="accordion-body" class="app-accordion-body" {
-                            slot "content" {
+                            slot "content" id="slot-content" {
                                 text id="accordion-content" class="app-accordion-copy" value="{section.content}"
                             }
                         }

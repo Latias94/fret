@@ -54,7 +54,7 @@ style ".app-popover-description" {
 
 template "Popover" {
     box id="popover" class="app-popover" {
-        slot "trigger" {
+        slot "trigger" id="slot-trigger" {
             button id="popover-trigger" class="app-popover-trigger" \
                 label="{trigger_label == null ? 'Show details' : trigger_label}" on-click="fret-ui-app.popover.toggle"
         }
@@ -67,12 +67,12 @@ template "Popover" {
                 if "{title != null}" {
                     text id="popover-title" class="app-popover-title" value="{title}"
                 }
-                slot "body" {
+                slot "body" id="slot-body" {
                     if "{description != null}" {
                         text id="popover-description" class="app-popover-description" value="{description}"
                     }
                 }
-                slot "footer"
+                slot "footer" id="slot-footer"
             }
         }
     }

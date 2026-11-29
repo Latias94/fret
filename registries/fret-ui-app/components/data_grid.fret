@@ -68,31 +68,19 @@ style ".app-data-grid-tile:drag-over" { border-color $accent.primary; }
 template "DataGrid" {
     box id="data-grid" class="app-data-grid" {
         box id="data-grid-header" class="app-data-grid-header" {
-            slot "header"
+            slot "header" id="slot-header"
         }
-        if "{row_heights == null && column_widths == null}" id="data-grid-layout" {
-            data_grid id="data-grid-viewport" class="app-data-grid-viewport" \
-                height="{viewport_height == null ? 116 : viewport_height}" \
-                tile-width="{tile_width == null ? 92 : tile_width}" \
-                tile-height="{tile_height == null ? 54 : tile_height}" \
-                header-height="{header_height == null ? 24 : header_height}" \
-                overscan="{overscan == null ? 1 : overscan}" \
-                sticky-headers="{sticky_headers == null ? true : sticky_headers}" \
-                anchor-end="{anchor_end == null ? false : anchor_end}" {
-                slot "category"
-                slot "tile"
-            }
-        }
-        if "{row_heights != null || column_widths != null}" id="data-grid-layout" {
-            data_grid id="data-grid-viewport" class="app-data-grid-viewport" \
-                height="{viewport_height == null ? 116 : viewport_height}" \
-                row-heights="{row_heights}" column-widths="{column_widths}" \
-                overscan="{overscan == null ? 1 : overscan}" \
-                sticky-headers="{sticky_headers == null ? true : sticky_headers}" \
-                anchor-end="{anchor_end == null ? false : anchor_end}" {
-                slot "category"
-                slot "tile"
-            }
+        data_grid id="data-grid-viewport" class="app-data-grid-viewport" \
+            height="{viewport_height == null ? 116 : viewport_height}" \
+            tile-width="{tile_width == null ? 92 : tile_width}" \
+            tile-height="{tile_height == null ? 54 : tile_height}" \
+            header-height="{header_height == null ? 24 : header_height}" \
+            row-heights="{row_heights}" column-widths="{column_widths}" \
+            overscan="{overscan == null ? 1 : overscan}" \
+            sticky-headers="{sticky_headers == null ? true : sticky_headers}" \
+            anchor-end="{anchor_end == null ? false : anchor_end}" {
+            slot "category" id="slot-category"
+            slot "tile" id="slot-tile"
         }
     }
 }

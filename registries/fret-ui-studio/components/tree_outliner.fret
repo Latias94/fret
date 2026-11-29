@@ -55,7 +55,7 @@ template "TreeOutliner" {
     box id="outliner" class="studio-outliner" {
         box class="studio-outliner-header" {
             text class="studio-outliner-title" value="{label}"
-            slot "tools"
+            slot "tools" id="slot-tools"
         }
         box height=1 flex-shrink=0 bg=$border.default pointer-events="none"
         scroll_view id="rows" height="{view_height == null ? 120 : view_height}" flex-direction="column" {

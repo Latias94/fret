@@ -29,7 +29,7 @@ template "PropertyRow" {
                 text class="studio-property-label" value="{label}"
             }
             box id="control" width="0%" height=22 flex-grow=1 align-items="center" overflow="clip" {
-                slot "control"
+                slot "control" id="slot-control"
             }
         }
         box height=1 flex-shrink=0 bg=$border.subtle pointer-events="none"

@@ -68,7 +68,7 @@ style ".app-dialog-primary:active" { bg $accent.active; }
 
 template "Dialog" {
     box id="dialog" class="app-dialog" {
-        slot "trigger" {
+        slot "trigger" id="slot-trigger" {
             button id="dialog-trigger" class="app-dialog-button" \
                 label="{trigger_label == null ? 'Open dialog' : trigger_label}" on-click="fret-ui-app.dialog.open"
         }
@@ -82,9 +82,9 @@ template "Dialog" {
                 if "{description != null}" {
                     text id="dialog-description" class="app-dialog-description" value="{description}"
                 }
-                slot "body"
+                slot "body" id="slot-body"
                 box id="dialog-footer" class="app-dialog-footer" {
-                    slot "footer" {
+                    slot "footer" id="slot-footer" {
                         button id="dialog-cancel" class="app-dialog-button" \
                             label="{cancel_label == null ? 'Cancel' : cancel_label}" on-click="fret-ui-app.dialog.dismiss"
                         button id="dialog-confirm" class="app-dialog-button app-dialog-primary" \

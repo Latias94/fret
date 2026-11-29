@@ -30,6 +30,6 @@ template "Card" {
         if "{description != null && description != ''}" id="card-has-description" {
             text id="card-description" class="app-card-description" value="{description}" pointer-events="none"
         }
-        slot "default"
+        slot "default" id="slot-default"
     }
 }

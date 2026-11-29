@@ -175,7 +175,7 @@ fn keyed_flow_and_slot_projection_preserve_identity_after_reorder() {
 }
 
 #[test]
-fn disjoint_branches_share_one_key_and_use_literals_follow_the_destination_type() {
+fn distinct_branches_have_distinct_identities_and_use_literals_follow_the_destination_type() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let show = store.key::<bool>("show");
@@ -183,8 +183,8 @@ fn disjoint_branches_share_one_key_and_use_literals_follow_the_destination_type(
     let source = r#"
         template Card { text id=label width="{width}" value="{width}"; }
         template Main {
-            if "{show}" id=body { use Card width="50%"; }
-            if "{!show}" id=body { use Card width="25%"; }
+            if "{show}" id=wide { use Card width="50%"; }
+            if "{!show}" id=narrow { use Card width="25%"; }
         }
     "#;
     let mut mount = mount_blueprint(
@@ -200,9 +200,141 @@ fn disjoint_branches_share_one_key_and_use_literals_follow_the_destination_type(
     assert_eq!(tree.kind(label), Some(&NodeKind::Text("50%".into())));
     store.set_typed(show, false);
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(tree.children(mount.root()), &[label]);
+    assert!(tree.kind(label).is_none());
+    let label = tree.children(mount.root())[0];
     assert_eq!(tree.style(label).unwrap().width, Length::Percent(0.25));
     assert_eq!(tree.kind(label), Some(&NodeKind::Text("25%".into())));
+}
+
+#[test]
+fn sibling_flow_ids_are_unique_even_in_inactive_branches_and_distinct_templates() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    for body in [
+        r#"if "{false}" id=duplicate { text id=a; }; if "{true}" id=duplicate { text id=b; };"#,
+        "use A id=duplicate; use B id=duplicate;",
+        r#"if "{false}" id=duplicate { text id=a; }; use B id=duplicate;"#,
+    ] {
+        let source = format!(
+            "template A {{ text id=a; }}\ntemplate B {{ text id=b; }}\ntemplate Main {{ {body} }}"
+        );
+        let error = mount_blueprint(
+            &mut tree,
+            &mut store,
+            parse_blueprint(&source).unwrap(),
+            "Main",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.message, "duplicate sibling flow id");
+        assert!(tree.is_empty());
+    }
+}
+
+#[test]
+fn changing_a_keyed_slots_name_replaces_its_projected_identity() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let source = |name| {
+        parse_blueprint(&format!(
+            r#"
+        template Card {{ slot {name} id=projection; }}
+        template Main {{ use Card id=card {{
+            slot title {{ text_input id=label value=title; }}
+            slot body {{ text_input id=label value=body; }}
+        }}; }}
+    "#
+        ))
+        .unwrap()
+    };
+    let mut mounted =
+        mount_blueprint(&mut tree, &mut store, source("title"), "Main", None).unwrap();
+    let label = tree.children(mounted.root())[0];
+    tree.set_focus(Some(label));
+    tree.dispatch_input(mounted.root(), InputEvent::TextCommit(" draft".into()));
+    assert_eq!(
+        tree.kind(label),
+        Some(&NodeKind::Text("title draft".into()))
+    );
+    patch_blueprint(&mut tree, &mut store, &mut mounted, source("body")).unwrap();
+    assert!(tree.kind(label).is_none());
+    let replacement = tree.children(mounted.root())[0];
+    assert_eq!(tree.kind(replacement), Some(&NodeKind::Text("body".into())));
+}
+
+#[test]
+fn positional_slots_reset_keyed_descendants_on_reload() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let source = || {
+        parse_blueprint(
+            r#"
+        template Card { slot default; }
+        template Main { use Card id=card { text_input id=field value=original; }; }
+    "#,
+        )
+        .unwrap()
+    };
+    let mut mounted = mount_blueprint(&mut tree, &mut store, source(), "Main", None).unwrap();
+    let field = tree.children(mounted.root())[0];
+    mounted.take_delta();
+    tree.set_focus(Some(field));
+    tree.dispatch_input(mounted.root(), InputEvent::TextCommit(" draft".into()));
+    assert_eq!(
+        tree.kind(field),
+        Some(&NodeKind::Text("original draft".into()))
+    );
+    patch_blueprint(&mut tree, &mut store, &mut mounted, source()).unwrap();
+    assert_eq!(tree.children(mounted.root()), &[field]);
+    assert_eq!(mounted.take_delta().sessions_reset, [field]);
+    assert!(!tree.is_text_editing(field));
+    assert_eq!(tree.kind(field), Some(&NodeKind::Text("original".into())));
+}
+
+#[test]
+fn mouse_motion_retakes_the_shared_device_token_after_keyboard_input_in_another_tree() {
+    use fret_core::{PointerId, input::PointerPhase};
+
+    let mut store = DataStore::new();
+    let mut left = UiTree::new();
+    let mut right = UiTree::new();
+    let left_root = left.spawn(NodeKind::Box, Default::default());
+    let right_root = right.spawn(NodeKind::Box, Default::default());
+    let device = store.path("ui.input.device");
+    store.flush(&mut left);
+    assert_eq!(store.get(device).and_then(UiValue::as_str), Some("mouse"));
+    right.dispatch_input(
+        right_root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke {
+                key: KeyCode::Character("a".into()),
+                modifiers: Modifiers::default(),
+            },
+            repeat: false,
+        },
+    );
+    store.flush(&mut right);
+    assert_eq!(
+        store.get(device).and_then(UiValue::as_str),
+        Some("keyboard")
+    );
+    for delta in [0.0, 1.0] {
+        left.dispatch_input(
+            left_root,
+            PointerPhase::Move([delta, 0.0]).at(PointerId::Mouse, [10.0 + delta, 10.0]),
+        );
+        store.flush(&mut left);
+        assert_eq!(
+            store.get(device).and_then(UiValue::as_str),
+            Some("keyboard")
+        );
+    }
+    left.dispatch_input(
+        left_root,
+        PointerPhase::Move([4.0, 0.0]).at(PointerId::Mouse, [15.0, 10.0]),
+    );
+    store.flush(&mut left);
+    assert_eq!(store.get(device).and_then(UiValue::as_str), Some("mouse"));
 }
 
 #[test]
@@ -1655,6 +1787,44 @@ fn retagging_a_host_slot_before_the_first_delta_reports_its_removal() {
     assert!(tree.kind(child).is_none());
     assert!(tree.kind(slot).is_none());
     assert!(mount.check_ownership(&tree).next().is_none());
+}
+
+#[test]
+fn retagging_a_host_slot_as_a_custom_container_removes_its_rust_subtree() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let tags = [CustomTagSpec {
+        tag: "data_grid",
+        props: &[],
+    }];
+    let mut mount = mount_blueprint_with_tags(
+        &mut tree,
+        &mut store,
+        parse_blueprint("template Main { host_slot id=tools; }").unwrap(),
+        "Main",
+        None,
+        &tags,
+    )
+    .unwrap();
+    let slot = mount.host_slot("tools").unwrap();
+    let child = tree.spawn(NodeKind::Box, Default::default());
+    tree.append_child(slot, child).unwrap();
+    mount.take_delta();
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint("template Main { data_grid id=tools; }").unwrap(),
+    )
+    .unwrap();
+    let replacement = tree.children(mount.root())[0];
+    assert_eq!(mount.tag(replacement), Some("data_grid"));
+    assert!(mount.is_host_container(replacement));
+    let delta = mount.take_delta();
+    assert_eq!(delta.removed, [slot]);
+    assert_eq!(delta.spawned, [replacement]);
+    assert!(tree.kind(slot).is_none() && tree.kind(child).is_none());
+    assert!(tree.children(replacement).is_empty());
 }
 
 #[test]

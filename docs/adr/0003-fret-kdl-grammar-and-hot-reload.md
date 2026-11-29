@@ -38,13 +38,14 @@ Rust UI iteration is often bottlenecked by compile/link cycles, while runtime bi
 When a `.fret` file or any transitive `import` changes on disk (or an external live patch arrives):
 1. Parse into a new `UiBlueprint` and validate a shadow draft. Errors roll back atomically and report the KDL `SourceSpan`.
 2. Reconcile the new blueprint in-place against the existing mounted `UiTree` using stable match keys: `(parent, explicit id/key)` first, falling back to `(parent, tag, sibling_ordinal)`.
+   Sibling flow nodes require distinct explicit IDs. Slot names are part of projected child identity. A positional slot resets its children's sessions on source reload.
 3. **Node reuse and session migration.** A match may keep its `NodeId`. During a source reload, sessions require an explicit identity match and compatible tags and write bindings, including paths and commit policies. Resetting a positional ancestor also resets its descendants. An unkeyed node may keep its session on a runtime refresh when its source identity and bindings stay the same. A row key identifies a single root along an unambiguous loop branch. Use a loop `id` for repeated or computed loop sources and assign explicit IDs to interactive descendants and multi-root row elements.
 4. Recompute affected cascades and update reverse binding edges. Flush pending values before recovering focus. `MountDelta::sessions_reset` reports the reused nodes whose controller state needs cancellation.
 
 ### 3. Tree Ownership
 
 1. **Blueprint-owned nodes**. `.fret` owns its declared child structure, cascade styles, and bound properties. Rust changes bound values through `DataStore`.
-2. **Host-owned subtree containers.** Declare `host_slot id="viewport_tools"` in a trusted mount or register a `CustomTagSpec`. Use `MountedBlueprint::host_slot` or `is_host_container` to find the insertion point. A surviving container keeps its Rust children in place while authored children reconcile. Removing a container or retagging `host_slot` as an ordinary node reports it in `MountDelta::removed` and removes attached children with it. Detach children first if they must outlive the container. `MountedBlueprint::check_ownership` reports stray attachments.
+2. **Host-owned subtree containers.** Declare `host_slot id="viewport_tools"` in a trusted mount or register a `CustomTagSpec`. Use `MountedBlueprint::host_slot` or `is_host_container` to find the insertion point. A surviving container keeps its Rust children in place while authored children reconcile. Removing a container or retagging `host_slot` reports it in `MountDelta::removed` and removes attached children with it. Detach children first if they must outlive the container. `MountedBlueprint::check_ownership` reports stray attachments.
 3. **Pure Rust subtrees**. Rust controls nodes outside a `MountedBlueprint`, including their lifecycle, style, and layout.
 
 ### 4. Single Patch Path for Visual Inspector & Sandboxed Plugins / AI

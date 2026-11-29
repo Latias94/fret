@@ -81,3 +81,85 @@ fn raw_release_only_survives_for_the_drag_it_ended() {
     assert!(drag.take(None).is_some());
     assert!(!drag.released);
 }
+
+#[test]
+fn first_frame_and_tab_switch_route_pointer_lock_to_the_presented_surface() {
+    use super::{HostApp, HostedSurface, InputResponse, drain_actions, finish_presentation};
+    use fret_core::input::PointerCapture;
+
+    #[derive(Default)]
+    struct App(Vec<SurfaceId>);
+    impl HostApp for App {
+        fn on_actions(
+            &mut self,
+            id: SurfaceId,
+            _: &mut HostedSurface,
+            _: Option<&fret_core::InputEvent>,
+            response: &mut InputResponse,
+        ) -> Vec<super::HostCommand> {
+            assert_eq!(response.pointer_lock, Some(true));
+            self.0.push(id);
+            Vec::new()
+        }
+    }
+    struct Window {
+        active: Option<SurfaceId>,
+        locked: bool,
+        tabs: [HostedSurface; 2],
+        app: App,
+    }
+    let mut window = Window {
+        active: None,
+        locked: false,
+        tabs: std::array::from_fn(|_| {
+            let mut tree = UiTree::new();
+            let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+            assert!(tree.capture_pointer(PointerCapture {
+                id: PointerId::Mouse,
+                button: PointerButton::Primary,
+                target: root,
+                pointer_lock: true,
+                cancel_on_escape: true
+            }));
+            HostedSurface::new(tree, Default::default(), Default::default(), root)
+        }),
+        app: App::default(),
+    };
+    for surface in [SurfaceId(0), SurfaceId(1)] {
+        finish_presentation(
+            &mut window,
+            |window| {
+                // Switching the native tab resets its cursor grab and suspends the old surface.
+                window.locked = false;
+                if let Some(old) = window.active.replace(surface) {
+                    window.tabs[old.0 as usize].suspend();
+                }
+            },
+            |window| {
+                window.tabs[window.active?.0 as usize]
+                    .tree
+                    .take_pointer_lock_request()
+            },
+            |window, mut response| {
+                let active = window.active.unwrap();
+                drain_actions(
+                    &mut window.app,
+                    active,
+                    &mut window.tabs[active.0 as usize],
+                    None,
+                    &mut response,
+                );
+                window.locked = response.pointer_lock.unwrap();
+            },
+        );
+        assert!(window.locked);
+        assert_eq!(window.app.0.last(), Some(&surface));
+        assert!(
+            window.tabs[surface.0 as usize]
+                .tree
+                .take_pointer_lock_request()
+                .is_none()
+        );
+    }
+    assert_eq!(window.app.0, [SurfaceId(0), SurfaceId(1)]);
+}

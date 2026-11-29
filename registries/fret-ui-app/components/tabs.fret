@@ -55,7 +55,7 @@ style ".app-tabs-copy" {
 template "Tabs" {
     box id="tabs" class="app-tabs" {
         box id="tabs-list" class="app-tabs-list" {
-            slot "tabs" {
+            slot "tabs" id="slot-tabs" {
                 for item="tab" in="{items}" key="id" {
                     button id="tab" class="app-tab" label="{tab.label}" app-key="{tab.id}" \
                         bg="{tab.id == selected ? $accent.primary : $surface.raised}" \
@@ -65,7 +65,7 @@ template "Tabs" {
             }
         }
         box id="tabs-panel" class="app-tabs-panel" {
-            slot "panel" {
+            slot "panel" id="slot-panel" {
                 for item="tab" in="{items}" key="id" {
                     if "{tab.id == selected}" {
                         text id="tabs-content" class="app-tabs-copy" value="{tab.content}"

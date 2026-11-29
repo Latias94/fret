@@ -89,7 +89,7 @@ style ".app-menu-mark" {
 
 template "Menu" {
     box id="menu" class="app-menu" {
-        slot "trigger" {
+        slot "trigger" id="slot-trigger" {
             button id="menu-trigger" class="app-menu-trigger" \
                 label="{trigger_label == null ? 'Open menu' : trigger_label}" on-click="fret-ui-app.menu.toggle"
         }
@@ -103,15 +103,15 @@ template "Menu" {
                     text id="menu-title" class="app-menu-title" value="{title}"
                 }
                 box id="menu-items" class="app-menu-items" {
-                    slot "items" {
+                    slot "items" id="slot-items" {
                         for item="option" in="{items}" key="id" {
                             box id="menu-row" class="app-menu-row" \
                                 bg="{option.id == selected ? $accent.subtle : $surface.overlay}" {
-                                if "{option.disabled != true}" id="menu-option-kind" {
+                                if "{option.disabled != true}" id="menu-option-enabled" {
                                     button id="menu-option" class="app-menu-option" \
                                         label="{option.label}" app-key="{option.id}" on-click="fret-ui-app.menu.select"
                                 }
-                                if "{option.disabled == true}" id="menu-option-kind" {
+                                if "{option.disabled == true}" id="menu-option-unavailable" {
                                     text id="menu-option-disabled" class="app-menu-option app-menu-disabled" \
                                         value="{option.label}" app-key="{option.id}" disabled=#true
                                 }

@@ -564,6 +564,129 @@ fn accessibility_focuses_and_edits_a_different_root_from_the_last_pointer_event(
 }
 
 #[test]
+fn disabled_read_only_text_does_not_offer_accessible_selection() {
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let editor = spawn_input(&mut tree, root, "selectable");
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let text = TextLayoutCache::new();
+    for disabled in [false, true] {
+        let mut flags = SemanticsFlags::READ_ONLY;
+        flags.set(SemanticsFlags::DISABLED, disabled);
+        tree.set_semantics(
+            editor,
+            Some(SemanticsNode {
+                flags,
+                ..Default::default()
+            }),
+        );
+        let delta = update(&mut bridge, &mut tree, root, &text);
+        let projected = node(&delta, access_id(editor));
+        assert_eq!(projected.is_disabled(), disabled);
+        assert_eq!(
+            projected.supports_action(Action::SetTextSelection),
+            !disabled
+        );
+        let selection = *projected.text_selection().unwrap();
+        assert_eq!(
+            bridge.action(
+                &mut tree,
+                request(
+                    editor,
+                    Action::SetTextSelection,
+                    Some(ActionData::SetTextSelection(selection))
+                )
+            ),
+            if disabled {
+                ActionResult::Ignored
+            } else {
+                ActionResult::Handled
+            }
+        );
+    }
+}
+
+#[test]
+fn an_unblocking_popover_accepts_accesskit_actions_above_a_trapped_modal_or_menu() {
+    use fret_core::behaviors::FocusScope;
+
+    for kind in [LayerKind::Modal, LayerKind::Menu] {
+        let mut tree = UiTree::new();
+        let root = spawn_box(&mut tree);
+        let background = spawn_input(&mut tree, root, "background");
+        let modal = spawn_box(&mut tree);
+        let blocked = spawn_input(&mut tree, modal, "behind");
+        tree.set_focus_scope(
+            modal,
+            FocusScope {
+                trap: true,
+                ..Default::default()
+            },
+        );
+        tree.open_layer(Layer {
+            root: modal,
+            kind,
+            anchor: None,
+            light_dismiss: false,
+            block_shortcuts: true,
+            hide_on_close: false,
+        })
+        .unwrap();
+        assert_eq!(tree.focused(), Some(blocked));
+        let popover = spawn_box(&mut tree);
+        let editor = spawn_input(&mut tree, popover, "front");
+        tree.open_layer(Layer {
+            root: popover,
+            kind: LayerKind::Popover,
+            anchor: Some(blocked),
+            light_dismiss: false,
+            block_shortcuts: false,
+            hide_on_close: false,
+        })
+        .unwrap();
+        let mut bridge = Accessibility::default();
+        bridge.set_active(true);
+        update(&mut bridge, &mut tree, root, &TextLayoutCache::new());
+        assert_eq!(
+            bridge.action(&mut tree, request(editor, Action::Focus, None)),
+            ActionResult::Handled
+        );
+        assert_eq!(tree.focused(), Some(editor));
+        assert!(tree.is_text_editing(editor));
+        assert_eq!(
+            bridge.action(
+                &mut tree,
+                request(
+                    editor,
+                    Action::SetValue,
+                    Some(ActionData::Value("new".into()))
+                )
+            ),
+            ActionResult::Handled
+        );
+        assert_eq!(tree.kind(editor), Some(&NodeKind::Text("new".into())));
+        assert_eq!(
+            bridge.action(
+                &mut tree,
+                request(
+                    background,
+                    Action::SetValue,
+                    Some(ActionData::Value("unexpected".into()))
+                )
+            ),
+            ActionResult::Ignored
+        );
+        assert_eq!(
+            tree.kind(background),
+            Some(&NodeKind::Text("background".into()))
+        );
+        assert!(tree.close_layer(popover));
+        assert_eq!(tree.focused(), Some(blocked));
+    }
+}
+
+#[test]
 fn detached_modal_enters_and_leaves_the_native_root() {
     let mut tree = UiTree::new();
     let root = spawn_box(&mut tree);

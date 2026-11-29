@@ -70,11 +70,11 @@ template "LogConsole" {
             if "{clear_label != null}" id="clear-control" {
                 button id="clear" class="studio-console-clear" label="{clear_label}" on-click="fret-ui-studio.console.clear"
             }
-            slot "tools"
+            slot "tools" id="slot-tools"
         }
         box height=1 flex-shrink=0 bg=$border.default pointer-events="none"
         scroll_view id="entries" height="{view_height == null ? 120 : view_height}" flex-direction="column" bg=$surface.base {
-            slot "default" {
+            slot "default" id="slot-default" {
                 for id="log-items" item="entry" in="{rows}" key="id" {
                     box id="entry" class="studio-console-entry" {
                         text width=54 flex-shrink=0 value="{entry.time}" font-family=$font.mono \

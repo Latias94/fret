@@ -60,14 +60,14 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 - `if "{cond}" { ... }` — conditional subtree mounting/unmounting
 - `for item="row" in="{items}" key="id" { ... }` — keyed list reconciliation (always provide a stable `key`!)
 - `use "TemplateName" prop=val { ... }` / `use "ui::Button" { ... }` — template instantiation with optional `slot "<name>"`
-- Give interactive nodes an explicit `id="..."`. A row key also identifies a single root when its loop has an `id` or a distinct direct source path among siblings. On source reload, focus, scroll, IME drafts, and gestures migrate when the explicit identity, tag, and write bindings match and the enclosing scope survives. Runtime flow or theme refreshes can also preserve unchanged unkeyed sessions.
+- Give interactive nodes an explicit `id="..."`. Sibling flow nodes require distinct IDs when present. A row key also identifies a single root when its loop has an `id` or a distinct direct source path among siblings. On source reload, focus, scroll, IME drafts, and gestures migrate when the explicit identity, tag, and write bindings match and the enclosing scope survives. A positional `slot` resets sessions in its projected children on reload. Runtime flow or theme refreshes can also preserve unchanged unkeyed sessions.
 
 ### Third-Party Extension Tags (`CustomTagSpec`)
 External crates register `CustomTagSpec { tag, props }` at mount time to validate custom tags with `SourceSpan` diagnostics and receive incremental `MountDelta` updates.
 
 ### Attaching Rust Subtrees
 
-Use `host_slot id="viewport_tools"` for a plain host container in a trusted mount, or register a custom tag when the controller needs authored props. Rust children retain their sibling order while the container survives a reload. Removing or retagging a `host_slot` as an ordinary node removes its attached subtree and reports the old slot in `MountDelta::removed`. `slot "name"` projects template content and belongs to the blueprint. `MountedBlueprint::check_ownership` reports Rust attachments to ordinary blueprint nodes. Write blueprint-bound values through `DataStore`. [Tree ownership](./adr/0003-fret-kdl-grammar-and-hot-reload.md#3-tree-ownership)
+Use `host_slot id="viewport_tools"` for a plain host container in a trusted mount, or register a custom tag when the controller needs authored props. Rust children retain their sibling order while the container survives a reload. Removing or retagging a `host_slot` removes its attached subtree and reports the old slot in `MountDelta::removed`. `slot "name"` projects template content and belongs to the blueprint. `MountedBlueprint::check_ownership` reports Rust attachments to ordinary blueprint nodes. Write blueprint-bound values through `DataStore`. [Tree ownership](./adr/0003-fret-kdl-grammar-and-hot-reload.md#3-tree-ownership)
 
 ---
 

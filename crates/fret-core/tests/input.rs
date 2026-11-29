@@ -107,6 +107,71 @@ fn removing_the_last_dispatched_root_leaves_new_editors_interactive() {
     );
 }
 
+#[test]
+fn a_modal_with_a_nested_focus_trap_owns_the_keyboard_and_restores_focus() {
+    use fret_core::behaviors::FocusScope;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let before = child(&mut tree, root, Rect::new(0.0, 0.0, 20.0, 20.0));
+    let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let trap = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.append_child(modal, trap).unwrap();
+    let button = child(&mut tree, trap, Rect::new(0.0, 0.0, 20.0, 20.0));
+    tree.set_focus_scope(
+        trap,
+        FocusScope {
+            trap: true,
+            ..Default::default()
+        },
+    );
+    tree.set_focus(Some(before));
+    for kind in [LayerKind::Modal, LayerKind::Menu] {
+        tree.open_layer(Layer {
+            root: modal,
+            kind,
+            anchor: Some(before),
+            light_dismiss: false,
+            block_shortcuts: true,
+            hide_on_close: false,
+        })
+        .unwrap();
+        assert_eq!(tree.focused(), Some(button));
+        assert!(tree.wants_keyboard(root));
+        assert!(tree.close_layer(modal));
+        assert_eq!(tree.focused(), Some(before));
+        assert!(!tree.wants_keyboard(root));
+    }
+}
+
+#[test]
+fn detaching_a_branch_closes_layers_inside_it_and_layers_anchored_to_it() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let branch = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let attached = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let anchored = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let anchor = child(&mut tree, branch, Rect::new(0.0, 0.0, 10.0, 10.0));
+    tree.append_child(root, branch).unwrap();
+    tree.append_child(branch, attached).unwrap();
+    for (root, anchor) in [(attached, None), (anchored, Some(anchor))] {
+        tree.open_layer(Layer {
+            root,
+            anchor,
+            kind: LayerKind::Popover,
+            light_dismiss: false,
+            block_shortcuts: false,
+            hide_on_close: false,
+        })
+        .unwrap();
+    }
+    assert_eq!(tree.layers().paint_order().count(), 2);
+    tree.detach_subtree(branch).unwrap();
+    assert_eq!(tree.parent(branch), None);
+    assert_eq!(tree.parent(attached), Some(branch));
+    assert!(tree.layers().paint_order().next().is_none());
+}
+
 fn child(tree: &mut UiTree, parent: NodeId, bounds: Rect) -> NodeId {
     let id = tree.spawn(
         NodeKind::Box,

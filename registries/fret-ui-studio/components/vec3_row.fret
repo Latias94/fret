@@ -15,7 +15,7 @@ style ".studio-vec3-axis" {
 
 template "Vec3Row" {
     use "PropertyRow" id="property-row" label="{label}" {
-        slot "control" {
+        slot "control" id="slot-control" {
             box id="axes" class="studio-vec3-axes" {
                 box id="x" class="studio-vec3-axis" {
                     use "ScrubNumber" id="scrub-x" label="X" field_key="{field_key}.x" target="{x}"

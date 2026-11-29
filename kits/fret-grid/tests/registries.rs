@@ -1072,7 +1072,7 @@ fn studio_scrub_routes_the_pointer_and_marks_pointer_focus() {
 }
 
 #[test]
-fn app_matrix_skin_mounts_typed_bands_and_reconciles_live_cells() {
+fn app_grid_keeps_its_viewport_when_switching_to_matrix_bands() {
     let mut pack = Pack::read("app");
     pack.replace(
         "matrix.fret",
@@ -1085,15 +1085,12 @@ fn app_matrix_skin_mounts_typed_bands_and_reconciles_live_cells() {
     "#
         .into(),
     );
-    let mut store = DataStore::new();
-    set_list(&mut store, "rows", [12, 18].map(UiValue::I64));
-    set_list(&mut store, "columns", [24, 32, 40].map(UiValue::I64));
     let mut tester = FretTester::mount_with_store(
         pack.load("matrix.fret"),
         "Main",
         (120.0, 48.0),
         &TAGS,
-        store,
+        DataStore::new(),
     )
     .unwrap();
     tester.pump(Duration::ZERO).unwrap();
@@ -1104,6 +1101,17 @@ fn app_matrix_skin_mounts_typed_bands_and_reconciles_live_cells() {
         })
         .unwrap();
     let viewport = keyed(&tester, "data-grid-viewport");
+    assert!(grids.get(viewport).is_some());
+    set_list(&mut tester.store, "rows", [12, 18].map(UiValue::I64));
+    set_list(&mut tester.store, "columns", [24, 32, 40].map(UiValue::I64));
+    tester.pump(Duration::ZERO).unwrap();
+    tester
+        .sync_mount(|tree, mount, delta| {
+            assert!(delta.removed.is_empty() && delta.spawned.is_empty());
+            assert!(grids.apply_delta(tree, mount, &delta, |_, _| {}).is_empty());
+        })
+        .unwrap();
+    assert_eq!(keyed(&tester, "data-grid-viewport"), viewport);
     let grid = grids.get_mut(viewport).unwrap();
     assert_eq!(grid.content_size(), [96.0, 30.0]);
     grid.set_viewport([120.0, 40.0]).unwrap();

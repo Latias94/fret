@@ -45,14 +45,17 @@ impl Tables {
         for &id in &delta.removed {
             self.remove(tree, id, &mut on_remove);
         }
+        let mut reset = Vec::new();
         for &id in &delta.sessions_reset {
             if let Some(table) = self.tables.get_mut(&id) {
-                table.cancel_resize(tree);
-                for node in table.rows.nodes().chain(table.cells.nodes()) {
-                    tree.reset_interactive_state(node);
-                }
+                let divider = table
+                    .rollback_resize()
+                    .filter(|resize| resize.captured(tree));
+                reset.extend(divider.map(|resize| resize.divider));
+                reset.extend(table.rows.nodes().chain(table.cells.nodes()));
             }
         }
+        tree.reset_interactive_subtrees(reset);
         let Some(mounted) = mounted else { return };
         for &id in delta.spawned.iter().chain(&delta.props_changed) {
             if mounted.tag(id) != Some(DATA_TABLE_TAG.tag) || tree.kind(id).is_none() {
@@ -212,11 +215,10 @@ impl MountedTable {
                     node,
                     previous,
                 } => {
-                    if previous.is_some() {
-                        end_slot_edit(tree, node);
-                        if let Err(err) = tree.detach_subtree(node) {
-                            error = Some(err);
-                        }
+                    if previous.is_some()
+                        && let Err(err) = tree.detach_subtree(node)
+                    {
+                        error = Some(err);
                     }
                     pending.push((key.clone(), node, previous.cloned()));
                 }
@@ -227,8 +229,8 @@ impl MountedTable {
                 tree,
                 window.rows.iter().map(|row| row.row.key.clone()),
                 |tree, event| {
-                    if let PoolChange::Bind { node, previous, .. } = event
-                        && let Err(err) = attach_slot(tree, root, node, previous.is_some())
+                    if let PoolChange::Bind { node, .. } = event
+                        && let Err(err) = tree.append_child(root, node)
                     {
                         error = Some(err);
                     }
@@ -237,12 +239,18 @@ impl MountedTable {
             );
         }
         if error.is_none() {
+            // Row callbacks can start an edit on a detached cell before its new binding arrives.
+            tree.reset_interactive_subtrees(
+                pending
+                    .iter()
+                    .filter_map(|(_, node, previous)| previous.as_ref().map(|_| *node)),
+            );
             for (key, node, previous) in pending.drain(..) {
                 let result = self
                     .rows
                     .get(&TableRowKey::Data(key.row.clone()))
                     .ok_or(TreeError::MissingNode)
-                    .and_then(|parent| attach_slot(tree, parent, node, previous.is_some()));
+                    .and_then(|parent| tree.append_child(parent, node));
                 if let Err(err) = result {
                     error = Some(err);
                     break;
@@ -367,11 +375,18 @@ impl MountedTable {
     }
 
     fn cancel_resize(&mut self, tree: &mut UiTree) {
-        if let Some(resize) = &self.resize {
-            self.table
-                .set_column_size(&resize.column, f64::from(resize.width));
-            self.release_resize(tree);
+        if let Some(resize) = self.rollback_resize()
+            && resize.captured(tree)
+        {
+            tree.reset_interactive_state(resize.divider);
         }
+    }
+
+    fn rollback_resize(&mut self) -> Option<Resize> {
+        let resize = self.resize.take()?;
+        self.table
+            .set_column_size(&resize.column, f64::from(resize.width));
+        Some(resize)
     }
 
     fn clear_nodes(
@@ -385,28 +400,6 @@ impl MountedTable {
         self.rows.reconcile(tree, [], |tree, event| {
             change(tree, TableNodeChange::Row(event))
         });
-    }
-}
-
-fn attach_slot(
-    tree: &mut UiTree,
-    parent: NodeId,
-    node: NodeId,
-    recycled: bool,
-) -> Result<(), TreeError> {
-    if recycled {
-        end_slot_edit(tree, node);
-    }
-    tree.append_child(parent, node)
-}
-
-fn end_slot_edit(tree: &mut UiTree, node: NodeId) {
-    if tree
-        .focused()
-        .is_some_and(|focused| within(tree, focused, node))
-    {
-        // Resolve blur while the old slot's bindings are still installed.
-        tree.set_focus(None);
     }
 }
 

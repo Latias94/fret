@@ -146,3 +146,158 @@ fn a_shortcut_blocking_layer_prevents_native_clipboard_and_ime_on_background_foc
     surface_input(&mut ui, &InputEvent::TextCommit("X".into()), |_| None);
     assert_eq!(ui.tree.kind(root), Some(&NodeKind::Text("private".into())));
 }
+
+#[test]
+fn escaped_text_input_passes_copy_cut_and_paste_shortcuts_to_the_keymap() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Text("hi".into()),
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.set_text_input(root, true);
+    tree.set_focus(Some(root));
+    tree.dispatch_input(
+        root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke {
+                key: KeyCode::Escape,
+                modifiers: Modifiers::default(),
+            },
+            repeat: false,
+        },
+    );
+    assert_eq!(tree.focused(), Some(root));
+    assert!(!tree.is_text_editing(root));
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    for (index, key) in ["c", "x", "v"].into_iter().enumerate() {
+        let action = ActionId(index as u32 + 1);
+        let stroke = KeyStroke {
+            key: KeyCode::Character(key.into()),
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        };
+        ui.tree.keymap_mut().bind(KeyBinding {
+            chord: [stroke.clone()].into_iter().collect(),
+            context: None,
+            action,
+            layer: 0,
+            allow_in_text_input: false,
+            repeat: false,
+        });
+        surface_input(
+            &mut ui,
+            &InputEvent::KeyDown {
+                stroke,
+                repeat: false,
+            },
+            |_| panic!("inactive editor accessed clipboard"),
+        );
+        assert!(
+            matches!(ui.tree.drain_actions().next(), Some(fret_core::UiAction::Trigger { action: actual, .. }) if actual == action)
+        );
+    }
+}
+
+#[test]
+fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
+    use fret_core::{
+        PointerButton, PointerId,
+        behaviors::{FocusScope, Layer, LayerKind},
+    };
+    use fret_render::Rect;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let modal = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.open_layer(Layer {
+        root: modal,
+        kind: LayerKind::Modal,
+        anchor: None,
+        light_dismiss: false,
+        block_shortcuts: true,
+        hide_on_close: false,
+    })
+    .unwrap();
+    tree.set_focus_scope(
+        modal,
+        FocusScope {
+            trap: true,
+            ..Default::default()
+        },
+    );
+    let editor = tree.spawn(
+        NodeKind::Text("copy".into()),
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.set_bounds(editor, Rect::new(0.0, 0.0, 80.0, 24.0));
+    tree.set_text_input(editor, true);
+    tree.open_layer(Layer {
+        root: editor,
+        kind: LayerKind::Popover,
+        anchor: Some(modal),
+        light_dismiss: false,
+        block_shortcuts: false,
+        hide_on_close: false,
+    })
+    .unwrap();
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let down = InputEvent::PointerDown {
+        id: PointerId::Mouse,
+        x: 5.0,
+        y: 5.0,
+        button: PointerButton::Primary,
+    };
+    surface_input(&mut ui, &down, |_| None);
+    assert_eq!(ui.tree.focused(), Some(editor));
+    assert!(ui.tree.ime_query(root).is_some());
+    assert!(ui.tree.set_text_selection_utf16(editor, [0, 4]));
+    let key = |key: &str| InputEvent::KeyDown {
+        stroke: KeyStroke {
+            key: KeyCode::Character(key.into()),
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        },
+        repeat: false,
+    };
+    let mut copied = String::new();
+    assert!(
+        surface_input(&mut ui, &key("c"), |text| {
+            copied = text.unwrap().into();
+            Some(String::new())
+        })
+        .consumed
+    );
+    assert_eq!(copied, "copy");
+    assert!(surface_input(&mut ui, &key("v"), |_| Some("paste".into())).consumed);
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "paste");
+    assert!(
+        surface_input(
+            &mut ui,
+            &InputEvent::ImePreedit {
+                text: "ni".into(),
+                selection_utf16: Some(2..2)
+            },
+            |_| None
+        )
+        .consumed
+    );
+    assert_eq!(ui.tree.marked_range_utf16(editor), Some(5..7));
+    assert!(surface_input(&mut ui, &InputEvent::TextCommit("你".into()), |_| None).consumed);
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "paste你");
+}

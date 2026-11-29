@@ -41,7 +41,7 @@ template "StatusBar" {
                 bg="{tone == 'success' ? $status.success : tone == 'warning' ? $status.warning : tone == 'danger' ? $status.danger : tone == 'info' ? $status.info : $text.muted}"
             text class="studio-status-label" value="{label}"
             text class="studio-status-metric" value="{metric}"
-            slot "trailing"
+            slot "trailing" id="slot-trailing"
         }
     }
 }

@@ -24,7 +24,7 @@ use crate::layout::{
     JustifyContent, LayoutDirection, LayoutState, Length, Overflow, Position,
 };
 use crate::observe::{InvalidationCause, Observation};
-use crate::semantics::{A11yChange, SemanticsNode};
+use crate::semantics::{A11yChange, SemanticsFlags, SemanticsNode};
 use crate::{
     paint::PaintScratch,
     text::{RichText, TextContent, TextEditState, TextStyle},
@@ -463,6 +463,9 @@ impl UiTree {
             self.cancel_text_editing(id);
             if self.focused() == Some(id) { self.recover_focus(id); }
             self.cancel_target_input(id, false);
+            self.reset_scroll(id);
+        };
+        pub(crate) fn reset_scroll(&mut self, id: NodeId) -> () = {
             let scrolled = self.scroll_offsets.remove(id).is_some();
             self.spatial_changed(id, scrolled);
         };
@@ -559,6 +562,7 @@ impl UiTree {
             Ok(())
         };
         fn reparent(&mut self, child: NodeId, old: Option<NodeId>, parent: Option<NodeId>) -> () = {
+            if old.is_some() && parent.is_none() { self.close_layers_in(child); }
             let focused = self.focused().filter(|&id| old.is_some() && self.is_within(id, child));
             let trap = focused.and_then(|_| self.focus_trap());
             match (old, parent) {
@@ -574,13 +578,34 @@ impl UiTree {
             self.children_changed(old.into_iter().chain(parent));
             self.mark_dirty(child, Dirty::ALL);
             if old.is_some() { self.cancel_occluded_input(); }
-            if let Some(id) = focused && (parent.is_none() || trap.is_some_and(|scope| !self.is_within(id, scope))
-                || !self.can_interact_in(self.interaction_root(id), id, Interaction::Focus)) {
-                self.cancel_text_editing(id);
-                self.set_focus(None);
-                if let Some(scope) = trap { self.focus_layer(scope); }
+            if parent.is_some() { self.cancel_edits_under_read_only_parent(child); }
+            if let Some(id) = focused {
+                let root = self.interaction_root(id);
+                let loses_focus = parent.is_none() || trap.is_some_and(|scope| !self.is_within(id, scope))
+                    || !self.can_interact_in(root, id, Interaction::Focus);
+                if loses_focus {
+                    self.cancel_text_editing(id);
+                    self.set_focus(None);
+                    if let Some(scope) = trap { self.focus_layer(scope); }
+                }
             }
         };
+    }
+    fn cancel_edits_under_read_only_parent(&mut self, root: NodeId) {
+        if self.text_edits.is_empty()
+            || self.children(root).is_empty() && !self.is_text_editing(root)
+            || !self.ancestors(root).skip(1).any(|id| {
+                self.availability_flags(id)
+                    .contains(SemanticsFlags::READ_ONLY)
+            })
+        {
+            return;
+        }
+        let mut pending: SmallVec<[NodeId; 16]> = smallvec::smallvec![root];
+        while let Some(id) = pending.pop() {
+            self.cancel_text_editing(id);
+            pending.extend(self.inline_children(id));
+        }
     }
     pub fn remove_subtree(&mut self, id: NodeId) -> bool {
         if !self.links.contains_key(id) {

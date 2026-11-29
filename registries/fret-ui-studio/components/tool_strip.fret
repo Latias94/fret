@@ -47,7 +47,7 @@ template "ToolStrip" {
                     }
                 }
             }
-            slot "trailing"
+            slot "trailing" id="slot-trailing"
         }
         box height=1 flex-shrink=0 bg=$border.default pointer-events="none"
     }

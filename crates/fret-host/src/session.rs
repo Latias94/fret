@@ -621,6 +621,24 @@ struct Driver<A> {
     app: A,
 }
 
+fn finish_presentation<H>(
+    host: &mut H,
+    settle: impl FnOnce(&mut H),
+    take_lock: impl FnOnce(&mut H) -> Option<bool>,
+    apply_lock: impl FnOnce(&mut H, InputResponse),
+) {
+    settle(host);
+    if let Some(lock) = take_lock(host) {
+        apply_lock(
+            host,
+            InputResponse {
+                pointer_lock: Some(lock),
+                ..Default::default()
+            },
+        );
+    }
+}
+
 fn drain_actions(
     app: &mut impl HostApp,
     surface: SurfaceId,
@@ -904,17 +922,21 @@ impl<A: HostApp> Driver<A> {
             window.window.pre_present_notify();
             gpu.queue.present(frame);
             let stats = ui.frame_stats;
-            let pointer_lock = ui.tree.take_pointer_lock_request();
             if suboptimal {
                 window.resize(&gpu.device);
             }
             if continuous || ui.tree.has_active_animations() {
                 window.window.request_redraw();
             }
-            if pointer_lock.is_some() {
-                self.actions(event_loop, id, None, InputResponse { pointer_lock, ..Default::default() });
-            }
-            self.settle_frame(event_loop, id, surface);
+            finish_presentation(
+                self,
+                |driver| driver.settle_frame(event_loop, id, surface),
+                |driver| {
+                    let (_, active, ui) = driver.session.active_mut(id)?;
+                    (active == surface).then(|| ui.tree.take_pointer_lock_request()).flatten()
+                },
+                |driver, response| { driver.actions(event_loop, id, None, response); },
+            );
             self.refresh_native(id);
             let commands = self.app.presented(surface, id, stats);
             self.commands(event_loop, commands);
@@ -1421,7 +1443,9 @@ records! {
         let cut = key.eq_ignore_ascii_case("x");
         let paste = key.eq_ignore_ascii_case("v");
         if !cut && !paste && !key.eq_ignore_ascii_case("c") { return false; }
-        let Some(id) = ui.tree.focused().filter(|&id| ui.tree.text_edit(id).is_some()) else { return false; };
+        let Some(id) = ui.tree.focused().filter(|&id| ui.tree.is_text_editing(id)
+            || ui.tree.text_edit(id).is_some() && ui.tree.semantic_flags(id).contains(fret_core::semantics::SemanticsFlags::READ_ONLY))
+        else { return false; };
         let intent = if paste || cut { Interaction::Edit } else { Interaction::Read };
         if !ui.tree.can_interact_in(ui.root, id, intent) { return false; }
         if ui.tree.marked_range_utf16(id).is_some() { return true; }

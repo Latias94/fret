@@ -394,7 +394,8 @@ records! {
         captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(PointerId, NodeId); 4]>,
         buttons: SmallVec<[((PointerId, PointerButton), ButtonState); 4]>, ancestor_path: InputPath,
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
-        drag_sources: FxHashMap<NodeId, (DragPayload, Option<Arc<()>>)>, drop_targets: FxHashMap<NodeId, DropTarget>,
+        drag_sources: FxHashMap<NodeId, DragPayload>, drag_lifetimes: FxHashMap<NodeId, Arc<()>>,
+        drop_targets: FxHashMap<NodeId, DropTarget>,
         drag: Option<DragSession>,
         drag_preview: Option<NodeId>, drag_over: Option<DropHit>,
         cues: Vec<UiCue>, actions: Vec<UiAction>, keymap: Keymap,
@@ -539,7 +540,7 @@ impl UiTree {
         pub fn keymap_mut(&mut self) -> &mut Keymap = &mut self.input.keymap;
         pub fn wants_keyboard(&self, root: NodeId) -> bool = self.layers().input_scope()
             .or(self.focused().filter(|&id| self.is_text_editing(id)))
-            .is_some_and(|id| self.can_interact_in(root, id, Interaction::Focus));
+            .is_some_and(|id| self.can_interact_in(root, id, Interaction::Restore));
         pub fn set_key_context(&mut self, id: NodeId, context: Option<ContextTag>) -> () = {
             if let Some(node) = self.input_node(id, context.is_some()) { node.context = context; }
             self.reset_key_chord();
@@ -556,6 +557,7 @@ impl UiTree {
             if self.input.root == Some(id) { self.input.root = None; }
             self.input.nodes.remove(id);
             self.input.drag_sources.remove(&id);
+            self.input.drag_lifetimes.remove(&id);
             self.input.drop_targets.remove(&id);
         };
         pub fn set_cursor(&mut self, id: NodeId, cursor: CursorIcon) -> () = {
@@ -588,14 +590,10 @@ impl UiTree {
     }
     pub fn set_drag_source(&mut self, id: NodeId, payload: Option<DragPayload>) {
         if let Some(payload) = payload.filter(|_| self.kind(id).is_some()) {
-            let lifetime = self
-                .input
-                .drag_sources
-                .remove(&id)
-                .and_then(|(_, lifetime)| lifetime);
-            self.input.drag_sources.insert(id, (payload, lifetime));
+            self.input.drag_sources.insert(id, payload);
         } else {
             self.input.drag_sources.remove(&id);
+            self.input.drag_lifetimes.remove(&id);
         }
     }
     pub fn set_drop_target(&mut self, id: NodeId, target: Option<DropTarget>) {
@@ -813,10 +811,14 @@ impl UiTree {
         };
     }
     pub(crate) fn cancel_target_input(&mut self, root: NodeId, subtree: bool) {
-        if !subtree && let Some((_, lifetime)) = self.input.drag_sources.get_mut(&root) {
-            *lifetime = None;
-        }
         let matches = |tree: &Self, id| id == root || subtree && tree.is_within(id, root);
+        if subtree {
+            let mut lifetimes = std::mem::take(&mut self.input.drag_lifetimes);
+            lifetimes.retain(|&id, lifetime| !matches(self, id) && Arc::weak_count(lifetime) > 0);
+            self.input.drag_lifetimes = lifetimes;
+        } else {
+            self.input.drag_lifetimes.remove(&root);
+        }
         let source = self
             .drag_session()
             .and_then(|drag| self.local_drag_source(drag));
@@ -869,10 +871,10 @@ impl UiTree {
     }
     fn switch_device(&mut self, device: ActiveInputDevice) {
         self.input.activity = crate::tree::next_identity();
+        self.input.mouse_drift = [0.0; 2];
         if !update(&mut self.input.device, device) {
             return;
         }
-        self.input.mouse_drift = [0.0; 2];
         if device.focus_visible() {
             self.clear_pointer_hovers();
         }
@@ -1006,13 +1008,13 @@ impl UiTree {
                     || self.owns_activation(*id)
                     || self.interactive_viewport(*id)
             })?;
-        let (payload, lifetime) = self.input.drag_sources.get_mut(&source)?;
-        let lifetime = Arc::downgrade(lifetime.get_or_insert_with(Arc::default));
+        let payload = self.input.drag_sources.get(&source)?.clone();
+        let lifetime = Arc::downgrade(self.input.drag_lifetimes.entry(source).or_default());
         let pointer = capture.spec.id;
         let drag = DragSession {
             source,
             pointer,
-            payload: payload.clone(),
+            payload,
             origin: self.id(),
             lifetime,
         };
@@ -1266,11 +1268,11 @@ impl UiTree {
                 };
                 self.set_capture(id, Some(spec), Some(point));
                 self.set_pseudo_state(target, PseudoState::ACTIVE, true);
-                self.select_text_at(target, point, false);
+                self.select_text_at(root, target, point, false);
             }
         }
         if matches!(phase, Move(_)) && capture.is_some_and(|c| c.button == PointerButton::Primary) {
-            self.select_text_at(target, point, true);
+            self.select_text_at(root, target, point, true);
         }
         match phase {
             Wheel(delta) => path.iter().any(|&id| {
@@ -1305,16 +1307,24 @@ impl UiTree {
             {
                 return true;
             }
-            Move(delta) if id.device() != self.input.device => {
+            Move(delta) if id == PointerId::Mouse => {
                 for (total, change) in self.input.mouse_drift.iter_mut().zip(delta) {
                     if change.is_finite() {
                         *total += change;
                     }
                 }
                 let [dx, dy] = self.input.mouse_drift;
-                if id != PointerId::Mouse || dx * dx + dy * dy > 16.0 {
+                if dx * dx + dy * dy > 16.0 {
                     self.switch_device(id.device());
                 }
+            }
+            Move(delta)
+                if id.device() != self.input.device
+                    || delta
+                        .into_iter()
+                        .any(|value| value.is_finite() && value != 0.0) =>
+            {
+                self.switch_device(id.device());
             }
             _ => {}
         }
