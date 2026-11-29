@@ -1,38 +1,12 @@
-# Plan `W7`: `W6-Fix` Closure + Production Input Physics, Stationary Hover Pass, International Keyboard & Full Overlay / Tooltip Stack
+# Plan `W7`: Production Input Physics, Stationary Hover Pass, International Keyboard, OS File DnD, Multi-Seat & Full Overlay / Tooltip Stack
 
-- **Status**: `[NEXT]`
-- **Prerequisite**: `W6-Fix` (`[DONE]`)
+- **Status**: `[PLANNED]`
+- **Prerequisite**: `W7-Prep` (`[DONE]`)
 - **Owning ADRs**: [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
-- **Reference Patterns**: `repo-ref/godot` (`viewport.cpp`, `control.cpp`, `popup_menu.cpp`), `repo-ref/RmlUi` (`Context.cpp`, `Element.cpp`), `repo-ref/xilem/masonry_core` (`passes/update.rs`), `repo-ref/Avalonia` (`EventRoute.cs`, `ManagedPopupPositioner.cs`), `repo-ref/zed/crates/gpui` (`keystroke.rs`, `anchored.rs`)
+- **Reference Patterns**: `repo-ref/godot` (`viewport.cpp`, `control.cpp`, `popup_menu.cpp`), `repo-ref/RmlUi` (`Context.cpp`, `Element.cpp`), `repo-ref/xilem/masonry_core` (`passes/update.rs`), `repo-ref/Avalonia` (`EventRoute.cs`, `ManagedPopupPositioner.cs`), `repo-ref/zed/crates/gpui` (`keystroke.rs`, `anchored.rs`), `repo-ref/bevy` (`bevy_window/src/event.rs`)
 
 > [!IMPORTANT]
-> Execute cleanly `Part 0 -> Part 5` on `main`, landing **one clean, independently verified commit per Part**.
-
----
-
-## Part 0: `W6-Fix` Review Closure (2 `[P0]` + 7 `[P1]`)
-
-Close every defect found in the adversarial review of `W6-Fix` (`7f77672..06e2911`) before adding new `W7` input/overlay mechanics:
-
-1. **`[P0]` Linux CI `unused_imports` build failure (`crates/fret-host/src/session/window.rs:12`)**:
-   - Gate `use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};` with `#[cfg(any(target_os = "macos", target_os = "windows"))]` so `cargo clippy --workspace --all-targets -- -D warnings` passes on Linux CI (`ubuntu-latest`).
-2. **`[P0]` Fix `interaction_root(id)` making `self.input.root` inert (`crates/fret-core/src/behaviors/{focus.rs,layers.rs}`, `crates/fret-core/src/{tree.rs,paint.rs}`, `crates/fret-core/src/input/{mod.rs,pointer.rs,keyboard.rs}`, `crates/fret-core/src/text/{cache.rs,edit.rs,ime.rs}`)**:
-   - **Root bug**: `interaction_root(id)` falls back to `self.ancestors(id).last()` whenever `!is_within(id, self.input.root)`, making `reachable |= node == root` unconditionally `true` and regressing: (a) `close_layer_at` restoring focus/editing onto a detached node, (b) `reparent` into an off-tree detached container `stash` failing to clear focus/editing/captures/drags, and (c) open layers bypassing a `DISABLED`/`HIDDEN` surface `root`.
-   - **Fix**:
-     - Thread the explicit `root: NodeId` directly through `TextLayoutCache::paint`, `pointer` (`focus_in`), `activate`, `dispatch_keys`, `preedit_text`, `commit_text`, and `edit_text_key`;
-     - Record the originating surface root alongside `layers.open`'s saved focus target so `close_layer_at` validates the saved target against its real originating surface root (rejecting detached targets!) and checks surface-root availability for open layers;
-     - In `reparent`, when `old_root != new_root` (moving a branch out of the active surface root into a detached off-tree container), cancel focus, editing, captures, and drags on the moved branch.
-   - **Tests**: Detached `open_layer` return target is NOT restored on `close_layer`; reparenting a focused/editing/captured branch into an off-tree detached container clears focus/editing/captures; open layer over a `DISABLED`/`HIDDEN` surface root rejects `set_focus`/`capture_pointer`/`set_text_editing`/`TextLayoutCache::paint` consistently.
-3. **`[P1]` Fix `reset_interactive_subtrees` anchored-layer focus recovery & unfocused lower blocking layer (`crates/fret-core/src/behaviors/layers.rs:180-224`)**:
-   - Preserve saved return-focus targets when closing anchored/detached layers inside `reset_interactive_subtrees` instead of discarding them and falling back to an unsatisfiable `restore_focus(..., popup)` scope; also re-focus a newly exposed lower blocking layer (`Modal1`) even when the closing top layer (`Modal2`) had `focused == None`.
-4. **`[P1]` Fix `wants_keyboard`, trapped `Popover` over `Modal`, recursive `max_string_bytes`, and unfocused `READ_ONLY`/`DISABLED`/`HIDDEN` edits**:
-   - `wants_keyboard(root)` (`input/keyboard.rs:66-68`): check `[input_scope, focused_editor]` rather than short-circuiting on a `DISABLED`/`HIDDEN` blocking layer underneath an active `Popover { block_shortcuts: false }`.
-   - `focus_trap_in` (`behaviors/focus.rs:209-234`): honor a topmost `Popover { block_shortcuts: false }`'s own `FocusScope { trap: true }` even when a `Modal`/`Menu` sits beneath it.
-   - Sandbox `max_string_bytes` (`input/mod.rs:332-340`, `store.rs:593-597`): validate string lengths recursively inside `UiValue::List` and `UiValue::Object` keys/values (matching `sandbox.rs:270-280`), not just top-level `UiValue::Str`.
-   - Cancel unfocused programmatic text edits (`is_text_editing == true`) in `set_semantics(READ_ONLY)` (`semantics.rs:124`) AND when reparenting under `DISABLED`/`HIDDEN` ancestors (`tree.rs:581,594-609`), not only `READ_ONLY`.
-5. **`[P1]` `fret-host` eager `a11y.update` & stale 6-crate docs (`crates/fret-host/src/session/driver.rs:382-385`, `README.md`, `docs/adr/0008`, `docs/adr/0009`, `kits/README.md`)**:
-   - Guard `window.a11y.update(...)` inside `window.accesskit.update_if_active(|| ...)` (or ensure `ui.tree.a11y_dirty()` is NOT cleared / deltas dropped if the native adapter deactivated asynchronously);
-   - Update stale 6-crate references in `README.md:12,34,158` (add `-p fret-a11y` to the local WASM check command), `docs/adr/0008-theming-i18n-assets-and-sandbox.md:9,51,56`, `docs/adr/0009-extension-boundaries-testing-macros-and-ecosystem.md:9,56`, and `kits/README.md:3`, plus `crates/fret-a11y/src/lib.rs:64` wording and `pub use accesskit;`.
+> Execute cleanly `Part 1 -> Part 6` on `main`, landing **one clean, independently verified commit per Part**.
 
 ---
 
@@ -51,18 +25,18 @@ Close every defect found in the adversarial review of `W6-Fix` (`7f77672..06e291
 ## Part 2: Game HUD Passthrough, Composite Controls & 3D `Viewport` Focus Integrity (`fret-core` + `fret-data` + `fret-widgets`)
 
 1. **Exact `consumed` semantics for 3D gameplay passthrough**:
-   - `PointerPhase::Wheel`: return `consumed = true` ONLY when a `ScrollView` actually consumed non-zero scroll delta, an explicit `"wheel"` listener/capture handled it, or a blocking overlay shield intercepted it (scrolling over passive HUD text or a `ScrollView` at its scroll limit returns `consumed = false` so 3D camera zoom works!).
+   - `PointerPhase::Wheel`: return `consumed = true` ONLY when a `ScrollView` actually consumed non-zero scroll delta, an explicit `EventKind::Wheel` listener/capture handled it, or a blocking overlay shield intercepted it (scrolling over passive HUD text or a `ScrollView` at its scroll limit returns `consumed = false` so 3D camera zoom works!).
    - Non-primary `PointerDown` (`Secondary`/`Middle`) over passive `Box`/`Text` with no listener/context-menu/shield returns `consumed = false`, and non-primary clicks do NOT steal keyboard focus.
    - Allow `.fret` root / container declaration of `pointer-events="box-none"` / `stop-propagation` (matching Godot `MOUSE_FILTER_STOP | PASS | IGNORE`) so HUD overlays never need Rust boilerplate to let gameplay clicks pass through empty layout space.
 2. **Composite button `:active` & release semantics + gesture polish**:
-   - Propagate `PseudoState::ACTIVE` along the pressed activation ancestor chain (not only leaf `target`), and verify click release against the shared activation owner so pressing on an icon child and releasing on a sibling label child inside the same `on-click` button reliably fires `"click"`.
+   - Propagate `PseudoState::ACTIVE` along the pressed activation ancestor chain (not only leaf `target`), and verify click release against the shared activation owner so pressing on an icon child and releasing on a sibling label child inside the same `on-click` button reliably fires `EventKind::Click`.
    - Allow `PointerDown(Secondary)` (right-click) to cancel an in-flight `DragSession` and built-in/external `DragNumber` scrub cleanly.
-   - Make drag/scrub slop configurable with sensible separate defaults for mouse (`4px`) vs touch (`8px`).
+   - Make drag/scrub slop configurable with separate sensible defaults for mouse (`4px`) vs touch (`8px`).
 3. **3D `Viewport` & spatial focus fixes**:
    - Protect a focused `NodeKind::Viewport { interactive: true }` from losing focus on Arrow keys (`spatial_focus` must not rip focus off an active 3D viewport; only explicit `Tab`/`Escape`/unfocus or pointer click outside transfers focus), and include focused interactive viewports in `wants_keyboard(root)`.
    - Intersect spatial-nav candidate bounds with ancestor `clips_children()` rects so `spatial_focus` never jumps into scrolled-off-screen clipped items inside sibling `ScrollView`s; walk nested `ScrollView` ancestors when revealing a newly focused node.
    - Clicking empty non-focusable background canvas blurs non-text focused widgets (e.g., `TreeView`) cleanly when appropriate.
-4. **Tests**: Unhandled wheel & right-click pass through HUD (`consumed == false`); composite button press-icon/release-label fires `"click"` and styles `:active`; right-click cancels active drag & `DragNumber` scrub; Arrow keys inside focused `Viewport` keep focus; `spatial_focus` skips off-screen clipped rows in sibling `ScrollView`.
+4. **Tests**: Unhandled wheel & right-click pass through HUD (`consumed == false`); composite button press-icon/release-label fires `Click` and styles `:active`; right-click cancels active drag & `DragNumber` scrub; Arrow keys inside focused `Viewport` keep focus; `spatial_focus` skips off-screen clipped rows in sibling `ScrollView`.
 
 ---
 
@@ -83,9 +57,9 @@ Close every defect found in the adversarial review of `W6-Fix` (`7f77672..06e291
 
 1. **Physical key, Shift-case normalization, dead keys, `AltGr` & `Primary` modifier**:
    - Carry `physical_key: Option<PhysicalKey>` alongside logical `key: KeyCode` on `KeyEvent` and `Keymap` bindings (supporting physical-key bindings for non-Latin shortcuts & WASD fly-cam plus ASCII fallback via `key_without_modifiers()`).
-   - Add `Modifiers::PRIMARY` (resolving to `Meta`/`Cmd` on macOS and `Ctrl` on Windows/Linux) and stop conflating `ctrl`/`meta`/`alt` across OSes in `text.rs` and `session.rs` (`Ctrl+A`/`Ctrl+C` no longer hijack macOS; `Win+C` no longer copies on Windows).
+   - Add `Modifiers::PRIMARY` (resolving to `Meta`/`Cmd` on macOS and `Ctrl` on Windows/Linux) and stop conflating `ctrl`/`meta`/`alt` across OSes in `text/` and `session/` (`Ctrl+A`/`Ctrl+C` no longer hijack macOS; `Win+C` no longer copies on Windows).
    - Normalize `KeyCode::Character` case in `Keymap::resolve` so `Ctrl+Shift+Z` (where `winit` reports `"Z"`) reliably matches `"z"` + `SHIFT`.
-   - Fix `NativeKey::dispatch` (`session.rs`) so Windows/Linux `AltGr` (`Ctrl+Alt` or `Alt` producing printable text) commits characters (`@`, `€`, `{`, `}`, `[`, `]`, `\`, `|`, `~`), and dead keys (`Key::Dead(_)`) can still match dead-key shortcuts (e.g., ``Ctrl+` ``) when modifiers are held.
+   - Fix `NativeKey::dispatch` (`session/input.rs`) so Windows/Linux `AltGr` (`Ctrl+Alt` or `Alt` producing printable text) commits characters (`@`, `€`, `{`, `}`, `[`, `]`, `\`, `|`, `~`), and dead keys (`Key::Dead(_)`) can still match dead-key shortcuts (e.g., ``Ctrl+` ``) when modifiers are held.
 2. **Fix `fret-host` touch delta & input-frame layout sync**:
    - Track per-`Touch` last position in `fret-host` so `TouchPhase::Moved` emits real non-zero `delta` (fixing touch `DragNumber` scrubbing!).
    - Refresh dirty layout before hit-testing in `fret-host` when `Resized`/`ScaleFactorChanged`/widget mutations invalidated bounds since the last frame so rapid input events never hit stale geometry.
@@ -108,6 +82,18 @@ Close every defect found in the adversarial review of `W6-Fix` (`7f77672..06e291
 
 ---
 
+## Part 6: OS External File Drag-and-Drop & Multi-Seat Focus Foundation (`fret-core` + `fret-host`)
+
+1. **OS external file drag-and-drop (`fret-core` + `fret-host/src/session/driver.rs`)**:
+   - Add `InputEvent::ExternalFileHover { paths: Vec<PathBuf>, x: f32, y: f32 }`, `ExternalFileDrop { paths: Vec<PathBuf>, x: f32, y: f32 }`, and `ExternalFileLeave` (with target drop-zone hit-testing, hover visual feedback, and serializable `UiAction::ExternalFileDrop { target, paths }`!).
+   - Wire `winit::event::WindowEvent::{HoveredFile, DroppedFile, HoveredFileCancelled}` in `fret-host/src/session/driver.rs` (accumulating multi-file drops cleanly and routing through logical surface coordinates).
+2. **Multi-seat focus & gamepad input (`fret-core`)**:
+   - Key `FocusState` and per-seat `ActiveInputDevice` by `SeatId(u32)` (default seat `0` keeping zero overhead for single-seat apps!) and carry `seat: SeatId` on `InputEvent::{Navigate, Confirm, Cancel}` so two gamepads in a local co-op lobby or split-screen HUD navigate simultaneously without clobbering each other's focus, `:focus-visible`, or `UiCue.seat`!
+   - Expand `CueTrigger` with `{ ValueChange, Open, Close, DragStart, Drop, Boundary }` for richer game-feel audio/haptics.
+3. **Tests**: External file hover highlights drop zone, leave clears highlight, drop emits `UiAction::ExternalFileDrop` with target and paths; two seats (`SeatId(0)` and `SeatId(1)`) navigate independent panels simultaneously in one `UiTree` with distinct `UiCue.seat` emissions.
+
+---
+
 ## Verification Gates
 
-Run all standard workspace, `vello`, `complex-scripts`, `clippy`, `rustdoc`, `wasm32`, `kits`, `benches/fret-bench`, and `python3 tools/check_boundaries.py` gates, then mark `W7` `[DONE]` in `docs/development-plan.md`.
+Run all workspace, `fret-a11y`, `vello`, `complex-scripts`, `clippy`, `rustdoc`, `wasm32` (including `-p fret-a11y`), `kits`, `benches/fret-bench`, and `python3 tools/check_boundaries.py` gates, then mark `W7` `[DONE]` in `docs/development-plan.md`.

@@ -1,12 +1,12 @@
-# Plan `W9`: High-Fidelity Rendering, Dynamic `GlyphAtlas`, Rounded / Oriented Clipping & Host GPU Resilience
+# Plan `W9`: High-Fidelity Rendering, Compositing (`SaveLayer`), Rotated/3D AA, Dynamic `GlyphAtlas`, `BoundsTree`/`Vello` & Host GPU Resilience
 
 - **Status**: `[PLANNED]`
 - **Prerequisite**: `W8` (`[DONE]`)
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md)
-- **Reference Patterns**: `repo-ref/zed/crates/gpui_wgpu` (`wgpu_atlas.rs`, `wgpu_renderer.rs`, `shaders.wgsl`), `repo-ref/nara` (`ADR-003`, `examples/shared-viewport/`, `nara_render/src/gpu/`), `repo-ref/godot` (`control.cpp`), `repo-ref/RmlUi` (`Element.cpp`, `ComputeProperty.cpp`)
+- **Reference Patterns**: `repo-ref/zed/crates/gpui_wgpu` (`wgpu_atlas.rs`, `wgpu_renderer.rs`, `shaders.wgsl`, `bounds_tree.rs`), `repo-ref/nara` (`ADR-003`, `examples/shared-viewport/`, `nara_render/src/gpu/`), `repo-ref/godot` (`control.cpp`), `repo-ref/RmlUi` (`Element.cpp`, `ComputeProperty.cpp`), `repo-ref/flutter` (`layer.dart`), `repo-ref/bevy` (`ui.wesl`, `gradient.rs`)
 
 > [!IMPORTANT]
-> Execute cleanly `Part 1 -> Part 3` on `main`, landing **one clean, independently verified commit per Part**.
+> Execute cleanly `Part 1 -> Part 4` on `main`, landing **one clean, independently verified commit per Part**.
 > Hard invariant: built-in shaders in `crates/fret-wgpu/src/shaders/` MUST stay **`<= 5` `.wgsl` files**!
 
 ---
@@ -40,7 +40,7 @@
 
 ---
 
-## Part 3: Fractional-DPI Pixel Snapping, Rounded & Oriented Clipping, Rich Shadows & Samplers (`fret-render` + `fret-core` + `fret-wgpu`)
+## Part 3: Fractional-DPI Pixel Snapping, Rounded & Oriented Clipping, Rich Shadows, Gradients & Samplers (`fret-render` + `fret-core` + `fret-wgpu`)
 
 1. **Edge-matched physical-pixel snapping at fractional DPI (125% / 150%)**:
    - For unrotated `ScreenOverlay` quads, 1px borders, dividers, carets, and underlines, compute edge-matched physical pixel alignment (`bottom_right.round() - top_left.round()`, clamping positive border widths to `>= 1` physical pixel) so fractional DPI & flex splits never blur 1px hairlines or open seams between adjacent panels.
@@ -48,18 +48,48 @@
 2. **Rounded-rect child & texture clipping + true oriented/rotated clip planes**:
    - Extend `DrawCmd::PushClip` / per-instance clip descriptors with optional `corners: [f32; 4]` (rounded-rect SDF clip mask in `sdf_quad.wgsl`, `glyph.wgsl`, `sprite.wgsl`, `external_texture.wgsl`), and add `corners: [f32; 4]` to `Sprite` & `ExternalTexture` so rounded cards, rounded scroll lists, rounded popovers, and rounded avatars/viewports clip cleanly without custom materials.
    - Replace `transformed_bounds` AABB inflation for rotated/projective `PushClip` with true oriented clip-space coordinates (passing local clip inverse/planes per clipped instance or scoped transform clip), fixing both rotated-clip leakage and projective `PushClip` silently turning into a no-op!
-3. **Rich `SdfQuad` shadows, HiDPI 9-slice scale & extended texture samplers**:
+3. **Rich `SdfQuad` shadows, built-in linear gradients, HiDPI 9-slice scale & extended texture samplers**:
    - Extend `SdfQuad` shadow parameters from scalar `shadow_blur` to compact `(shadow_offset: [f32; 2], shadow_spread: f32, shadow_blur: f32, shadow_color: Color)` (supporting elevation drop shadows, spread rings, and colored focus glows in `sdf_quad.wgsl`).
-   - Add optional `inset_scale: f32` (default `1.0`) on `NineSliceInsets` so 2x/HiDPI sprite atlases render 9-slice borders at exact logical thickness.
-   - Support `Repeat` address mode and `Linear` mipmap filtering options on `Sprite` / `ExternalTexture` descriptors for tiled backgrounds and downscaled asset thumbnails.
+   - Add compact built-in 2-stop `LinearGradient { angle, start, end }` support inside `sdf_quad.wgsl` (keeping total built-in WGSL files `<= 5`) so themes/buttons/headers don't need custom shaders for standard linear gradients.
+   - Add optional `inset_scale: f32` (default `1.0`) on `NineSliceInsets` so 2x/HiDPI sprite atlases render 9-slice borders at exact logical thickness, and support `Repeat` address mode + `Linear` mipmap filtering on `Sprite`/`ExternalTexture`.
 4. **GPU Pixel Tests (`crates/fret-wgpu/tests/pixel_tests.rs`)**:
    - 125% and 150% DPI 1px border & adjacent panel seam pixel tests;
    - Rounded container clipping child quads, text, and `ExternalTexture` inside corner radius (zero corner bleed);
-   - Rotated `45°` clip container clipping children strictly along the rotated edges (not the inflated AABB);
-   - Offset colored drop shadow, 2x HiDPI 9-slice border thickness, and repeating texture tiling pixel tests.
+   - Rotated `45°` clip container clipping children strictly along rotated edges;
+   - Offset colored drop shadow, built-in linear gradient, 2x HiDPI 9-slice border thickness, and repeating texture tiling pixel tests.
+
+---
+
+## Part 4: Compositing Correctness (`SaveLayer`), Rotated/3D AA, `BoundsTree` & `VelloLayerRenderer` Hardening (`fret-render` + `fret-core` + `fret-wgpu` + `fret-host`)
+
+1. **Fix single-quad border/fill opacity double-blending & rotated/3D outer-edge AA (`crates/fret-wgpu/src/shaders/sdf_quad.wgsl`, `renderer.rs`)**:
+   - **Single-quad opacity bug (`sdf_quad.wgsl:71-86`)**: Composite `border` over `fill` using un-faded alphas first, THEN multiply the final quad coverage/color by `quad_opacity`, so an opaque white box with an opaque black border at `opacity = 0.5` renders black at 50% alpha (NOT washed-out gray at 75% alpha!).
+   - **Rotated/3D outer-edge AA (`sdf_quad.wgsl:3-7,62-69`, `renderer.rs:893-896`)**:
+     - Disable `SIMPLE_PRIMITIVE_FLAG` whenever `transform != 0` or `pass.signature.world_space` is active;
+     - Expand vertex bounds by `>= 1.5` physical pixels (even when `shadow_blur == 0.0`) on transformed/3D quads so hardware rasterization never clips the outer `0.5 -> 0.0` SDF AA ramp (fixing rotated chevrons in `select.fret` and tilted 3D diegetic panels at `sample_count == 1`!);
+     - Use directional gradient `length(vec2(dpdx(distance), dpdy(distance)))` instead of isotropic `max(dxy.x, dxy.y)` so grazing 3D panels stay crisp.
+2. **Pre-pass Isolated Group Opacity (`SaveLayer`) & Blend Modes (`fret-render` + `fret-core` + `fret-wgpu`)**:
+   - Add an opt-in isolated group compositing seam (`DrawCmd::PushLayer { opacity, blend_mode, bounds }` / `PopLayer`, emitted automatically when a container has `opacity < 1.0` with >1 overlapping child or explicit `isolation: Isolate` / non-`SrcOver` `BlendMode::{Multiply, Screen, Additive}`).
+   - Render isolated groups in a pre-pass (`WgpuUiRenderer::prepare_layers(&mut encoder, ...)` — zero cost when a frame has zero isolated layers, keeping the single-pass fast path 100% intact and staying `<= 5` `.wgsl` files!), then composite the resulting layer texture in the main pass with zero child-overlap double-blending!
+   - Also allow `hdr_white_scale` on `Rgb10a2Unorm` / `Rgba32Float` in addition to `Rgba16Float`.
+3. **Fix `BoundsTree` & Batcher `[P0]`/`[P1]` bugs (`crates/fret-wgpu/src/{batch.rs,renderer.rs}`)**:
+   - Remove the hard global `barrier` from `Pipeline::External(_)` (`batch.rs:363`) so `ExternalTexture`s batch identically to `Sprite`s without shattering all surrounding `Quad`/`Glyph` batching (and two non-overlapping instances of the same `ExternalTexture` batch into 1 draw call!).
+   - Fix fractional-DPI `pixel_extent` hardware-scissor truncation (`renderer.rs:728,1177,1224`): use `ceil()` clamped to actual attachment size (or pass attachment pixel extent cleanly) so resetting scissor never clips the rightmost/bottom pixel!
+   - Harden `Bounds` (`batch.rs:15-66`) against `f32` overflow (`f64` or clamped half-perimeter/area), `NaN`, and inverted rects (`min > max`); pre-filter `max_overlap` children by `child.max_key > best && bounds.overlaps(child.bounds)` (preventing `O(N^2)` stack blowup) and fall back to min-edge/max-edge split when centers coincide (fixing concentric layout degeneration); deduplicate `IDENTITY` and identical `PushTransform` matrices in `geometry.transforms` to eliminate spurious `TransformChange` barriers.
+4. **Fix `VelloLayerRenderer` `[P0]`/`[P1]` bugs (`crates/fret-wgpu/src/vello_layer.rs`, `crates/fret-host/src/session/`)**:
+   - Expose `VelloPrepass::remove(id)` (and `HostSession` layer eviction) so dynamic vector layers release their `wgpu::Texture` VRAM cleanly;
+   - Restore `self.renderer.backend` cleanly via RAII / error recovery on any render error or dropped `VelloPrepass`, and defer `WgpuUiRenderer` texture swaps until `prepass.submitted(...)` (or roll back on failure) so failed frames never bind unrendered blank textures;
+   - Guard against Cargo feature unification of `vello_gpu/text` breaking encoder transactionality (handle or reject cleanly);
+   - Expose `VelloLayerRenderer::reset_and_shrink()` / `clear()`, use bucketed/padded backing textures with sub-`UvRect` to eliminate 1px resize churn, and support configurable `Rgba8UnormSrgb` / `Rgba16Float` / optional depth-buffer & mipmapped 3D sampling.
+5. **GPU Pixel & Regression Tests (`crates/fret-wgpu/tests/pixel_tests.rs`)**:
+   - Opaque white box + opaque black border at `opacity = 0.5` has exact 50% black border pixels (zero gray bleed);
+   - Isolated group opacity (`PushLayer { opacity: 0.5 }`) over two overlapping colored children produces exact uniform 50% composited alpha (zero double-blend seam);
+   - Rotated `45°` quad and tilted 3D panel at `sample_count == 1` show smooth antialiased outer edge pixels;
+   - Two non-overlapping `ExternalTexture`s between `Quad`s do NOT shatter `Quad` batching;
+   - Degenerate concentric & huge-coord `BoundsTree` stress test + `VelloPrepass` drop/error recovery & `remove(id)` test.
 
 ---
 
 ## Verification Gates
 
-Run all standard workspace, `fret-a11y`, `vello`, `complex-scripts`, `clippy`, `rustdoc`, `wasm32`, `kits`, `benches/fret-bench`, and `python3 tools/check_boundaries.py` (`WGSL <= 5`) gates, then mark `W9` `[DONE]` in `docs/development-plan.md`.
+Run all workspace, `fret-a11y`, `vello`, `complex-scripts`, `clippy`, `rustdoc`, `wasm32` (including `-p fret-a11y`), `kits`, `benches/fret-bench`, and `python3 tools/check_boundaries.py` (`WGSL <= 5`) gates, then mark `W9` `[DONE]` in `docs/development-plan.md`.

@@ -1,12 +1,12 @@
-# Plan `W8`: Production Text Editing, Multi-Line `TextArea`, Scroll & Layout Completeness, and Full Screen-Reader `fret-a11y`
+# Plan `W8`: Production Text Editing, Multi-Line `TextArea`, Scroll & Layout Completeness, Full `fret-a11y` & WAI-ARIA Primitives Overhaul
 
 - **Status**: `[PLANNED]`
 - **Prerequisite**: `W7` (`[DONE]`)
 - **Owning ADRs**: [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
-- **Reference Patterns**: `repo-ref/xilem/masonry` (`text_area.rs`, `portal.rs`, `text_accessibility.rs`), `repo-ref/slint/internal/core` (`items/text.rs`, `items/flickable.rs`, `accessibility/accesskit_tree.rs`), `repo-ref/godot` (`line_edit.cpp`, `text_edit.cpp`, `scroll_container.cpp`)
+- **Reference Patterns**: `repo-ref/xilem/masonry` (`text_area.rs`, `portal.rs`, `text_accessibility.rs`), `repo-ref/slint/internal/core` (`items/text.rs`, `items/flickable.rs`, `accessibility/accesskit_tree.rs`), `repo-ref/godot` (`line_edit.cpp`, `text_edit.cpp`, `scroll_container.cpp`), `repo-ref/aria-practices`, `repo-ref/base-ui`
 
 > [!IMPORTANT]
-> Execute cleanly `Part 1 -> Part 4` on `main`, landing **one clean, independently verified commit per Part**.
+> Execute cleanly `Part 1 -> Part 5` on `main`, landing **one clean, independently verified commit per Part**.
 
 ---
 
@@ -45,7 +45,7 @@
 
 1. **Complete CSS-box sizing & custom node measurement**:
    - Add `min_width`, `max_width`, `min_height`, `max_height`, and `aspect_ratio` to `NodeStyle` (wiring directly into Taffy in `layout.rs`, no longer hardcoded to `auto()`) and expose them in `.fret` blueprints.
-   - Add a `HostApp::measure(&mut self, tree: &UiTree, node: NodeId, known: [Option<f32>; 2], available: [AvailableSpace; 2]) -> Option<[f32; 2]>` hook in `fret-host`'s `HostedSurface::layout` so third-party charts, aspect-ratio images, math, and custom canvases participate in intrinsic and height-for-width Taffy layout.
+   - Add a `HostApp::measure(...)` hook in `fret-host`'s `HostedSurface::layout` (backed by `layout_tree_with_text_and_measure` from `W7-Prep`) so third-party charts, aspect-ratio images, math, and custom canvases participate in intrinsic and height-for-width Taffy layout.
 2. **Complete scroll physics & public scroll API**:
    - Automatically re-clamp `tree.scroll_offsets` against updated `scroll_limit` inside `layout_tree` whenever content shrinks or viewport grows (never stranding users in blank void!).
    - Expose public `UiTree::set_scroll_offset(id, [f32; 2])` and `UiTree::scroll_into_view(root, id)`.
@@ -57,12 +57,13 @@
 
 ---
 
-## Part 4: Full Screen-Reader `fret-a11y` Compliance (`fret-core` + `fret-a11y` + `fret-widgets` + `kits/`)
+## Part 4: Full Screen-Reader `fret-a11y` Compliance & Modal Background Inertness (`fret-core` + `fret-a11y` + `fret-widgets` + `kits/`)
 
 1. **Stable `TextRun` AccessKit IDs & complete character geometry**:
    - Reuse stable per-line/per-run `AccessId`s across edits on the same `UiTree` text node instead of minting fresh IDs on every keystroke (fixing NVDA/VoiceOver teardown/re-announcement!).
    - Populate `character_positions`, `character_widths`, per-run `text_direction` (LTR/RTL), exact per-run bounding rects (not full line width for every run), trailing hard-newline phantom line, and wrap-affinity in `PublishedText::position`.
-2. **Live regions, virtualized collections & full ARIA roles**:
+2. **Live regions, virtualized collections, modal inertness & full ARIA roles**:
+   - **Modal background inertness (`crates/fret-a11y/src/lib.rs:179-184`)**: when a `LayerKind::Modal` is open, omit or mark the occluded background surface `root` hidden/inert in AccessKit so screen-reader browse mode (NVDA/JAWS/VoiceOver virtual cursor) cannot escape behind the modal!
    - Extend `SemanticsNode` & `fret-a11y` with:
      - `live: Option<LiveRegion>` (`Polite` / `Assertive`);
      - `active_descendant: Option<NodeId>`, `position_in_set: Option<usize>`, `size_of_set: Option<usize>` (wired into `VirtualAxis`/`NodePool`, `fret-table`, `fret-grid`, and `Dropdown`!), `placeholder`, `orientation`, `has_popup`, `controls`, `owns`, `described_by`;
@@ -70,10 +71,31 @@
 3. **Complete AccessKit actions, scroll bounds & OS focus gating**:
    - Add `ScrollIntoView`, `SetScrollOffset`, `ScrollUp/Down/Left/Right`, `ShowContextMenu`, `Blur`, and `ShowTooltip`/`HideTooltip` to `SemanticsActions` and `fret-a11y` routing.
    - Publish `scroll_x/y` + min/max bounds on `ScrollView` nodes, populate `Tree::toolkit_name = Some("Fret")` + `toolkit_version`, and gate published AccessKit focus on OS window activation (`window_has_focus`).
-4. **Tests**: Typing 5 chars preserves `TextRun` `AccessId`s and updates `character_positions`/`character_widths` accurately; `LiveRegion::Polite` announcement; virtualized list reports `position_in_set`/`size_of_set`; AccessKit `ScrollIntoView`/`SetScrollOffset`/`Blur` work end-to-end; inactive OS window publishes `focus = ROOT`.
+4. **Tests**: Typing 5 chars preserves `TextRun` `AccessId`s and updates `character_positions`/`character_widths`; opening `Modal` makes background inert in AccessKit tree; `LiveRegion::Polite` announcement; virtualized list reports `position_in_set`/`size_of_set`; AccessKit `ScrollIntoView`/`SetScrollOffset`/`Blur` work end-to-end; inactive OS window publishes `focus = ROOT`.
+
+---
+
+## Part 5: WAI-ARIA Primitives Overhaul & Missing Core Controls (`fret-core` + `fret-widgets`)
+
+Stay strictly within `<= 12` orthogonal headless primitives in `fret-widgets` (styled themes stay in `.fret` registries!).
+
+1. **Fix Roving Tabindex (eliminate Tab-stop explosion) & add `Home`/`End`/`PageUp`/`PageDown`**:
+   - Implement true roving tabindex in `FocusScope` + `Tabs`, `Dropdown`/`Menu`, and `TreeView`: only ONE active item per composite widget participates in global `Tab` order (a 500-row `TreeView` is 1 Tab stop, not 500!), while arrow keys / `Home` / `End` / `PageUp` / `PageDown` navigate within the widget.
+2. **Complete WAI-ARIA keyboard patterns for built-in primitives**:
+   - **`TreeView`**: `Right` expands collapsed node OR moves to first child if expanded; `Left` collapses expanded node OR moves to parent row; `*` expands all siblings; `Shift+Arrow` extends multi-selection; `Primary+A` selects all; typeahead prefix search jumps to matching label.
+   - **`Dropdown` / `Menu`**: typeahead search; `Down`/`Up`/`Alt+Down` opens closed dropdown trigger; rich `MenuItem` descriptor supporting disabled items, separators, checkable items, and nested submenus.
+   - **`Tabs`**: vertical orientation (`Up`/`Down`), manual vs automatic activation mode, `Home`/`End`, and `closable` tab focus handoff to adjacent tab.
+   - **`DragNumber` (`SpinButton`)**: keyboard `ArrowUp`/`ArrowDown` step, `PageUp`/`PageDown` 10x step, `Home`/`End` min/max, plus `Shift` (fine 0.1x) / `Alt` (coarse 10x) scrub precision modifiers.
+   - **`Modal` / `Dialog`**: split `light_dismiss` into independent `dismiss_on_escape: bool` and `dismiss_on_backdrop: bool`, add `initial_focus: Option<NodeId>` (`autofocus`), and fall back to focusing the modal container itself when it has zero focusable children.
+3. **Add missing orthogonal core primitives (`Slider`, `SplitPane`, interactive `ScrollBar`, headless `Toast` queue)**:
+   - Continuous **`Slider`** (horizontal/vertical, track click-to-jump, thumb drag capture, `Left`/`Right`/`Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End`, AccessKit `Role::Slider`);
+   - **`SplitPane`** (`windowsplitter`: draggable divider with min/max pane constraints, keyboard arrow resizing, double-click reset);
+   - Interactive **`ScrollBar`** thumb/track behavior wired cleanly to `UiTree::set_scroll_offset` (drag thumb, track click-to-page, `ScrollView` keyboard `PageUp`/`PageDown`/`Home`/`End`);
+   - Headless **`ToastQueue`** manager (stacking limit, auto-dismiss timeout, pause-on-hover, polite/assertive live-region priority).
+4. **Tests**: 500-row `TreeView` is 1 Tab stop; `TreeView` `Right`->first-child / `Left`->parent / `Shift+Down` multi-select / typeahead; `Dropdown` typeahead & `Alt+Down`; `Tabs` vertical/manual/close handoff; `DragNumber` keyboard stepping & `Shift` fine scrub; continuous `Slider` drag/track-click/keys; `SplitPane` resize & min-clamp; `ScrollBar` thumb drag & track page; `Modal` independent Escape/backdrop & `initial_focus`.
 
 ---
 
 ## Verification Gates
 
-Run all standard workspace, `fret-a11y`, `vello`, `complex-scripts`, `clippy`, `rustdoc`, `wasm32`, `kits`, `benches/fret-bench`, and `python3 tools/check_boundaries.py` gates, then mark `W8` `[DONE]` in `docs/development-plan.md`.
+Run all workspace, `fret-a11y`, `vello`, `complex-scripts`, `clippy`, `rustdoc`, `wasm32` (including `-p fret-a11y`), `kits`, `benches/fret-bench`, and `python3 tools/check_boundaries.py` gates, then mark `W8` `[DONE]` in `docs/development-plan.md`.
