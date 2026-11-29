@@ -5,7 +5,7 @@
 
 > [!IMPORTANT]
 > **Hard Core Isolation & Budget Rules (Enforced by `tools/check_boundaries.py`)**:
-> 1. **Core 6 crates stay frozen**: Never add a 7th crate to root `Cargo.toml`'s `[workspace].members`. Keep core LOC under `W3` compressed ceilings (`fret-core <= 5,650`, `fret-data <= 4,550`, `fret-host <= 3,150`, `WGSL <= 5`, `ADRs <= 12`, `unsafe_code = "forbid"`, zero direct `syn`/`quote`/`proc-macro2` in core).
+> 1. **Core 6 crates stay frozen**: Never add a 7th crate to root `Cargo.toml`'s `[workspace].members`. Keep core LOC under tight ceilings (`fret-core <= 5,750`, `fret-data <= 4,550`, `fret-host <= 3,150`, `WGSL <= 5`, `ADRs <= 12`, `unsafe_code = "forbid"`, zero direct `syn`/`quote`/`proc-macro2` in core).
 > 2. **Isolated sibling workspaces inside the repo**: Place peer benchmarks in `benches/fret-bench/` (its own `[workspace]`) and external ecosystem crates in `kits/` (its own `[workspace]`), and add `exclude = ["benches/fret-bench", "kits"]` to root `Cargo.toml` so peer frameworks (`egui`, `gpui`, `slint`) and proc-macro/test kits never enter the 6-crate core dependency graph.
 > 3. **Recommended commit cadence**: Execute cleanly in order `Part 0 → Part A → Part B → Part C` directly on `main` (landing separate clean commits per part is encouraged so each phase is independently verifiable).
 
@@ -30,6 +30,27 @@
 - Add a mid-word split crossing grapheme `255` stepped via `accesskit_consumer::Tree` in `crates/fret-host/tests/a11y.rs`.
 - Pre-check `Str` arg lengths against `inputs.max_bytes` before `host.format` in `crates/fret-data/src/expr.rs:216-231`; trim property names (`name.trim()`) in `crates/fret-widgets/src/inspector.rs:1250`; add a mid-prepass `InvalidSize` preservation test in `crates/fret-wgpu/tests/vello_layer.rs`.
 - Bundle `LICENSE-MIT` and `LICENSE-APACHE` in all 6 core `.crate` tarballs (verified via `cargo publish --workspace --dry-run` + `tar -tzf target/package/fret-*-0.2.0.crate`).
+
+### 0C. Real-World Engine & App Integration Seams (From Nara DX12/Vulkan Dogfooding + App Audit)
+1. **Reverse-Z & custom depth comparison in `PassTargetKey` (`fret-wgpu`, [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md))**:
+   - Add `pub depth_compare: Option<wgpu::CompareFunction>` to `PassTargetKey` (plus `PassTargetKey::new(color_format, depth_format, sample_count)` defaulting to `LessEqual` when `depth_format.is_some()`, and `.with_depth_compare(CompareFunction::GreaterEqual)`).
+   - Normalize `depth_compare` to `None` when `depth_format.is_none()` so 2D passes never duplicate cached pipelines, include it in `FxHashMap<PassTargetKey, PipelineSet>` keys, and wire it into `wgpu::DepthStencilState::depth_compare` (`crates/fret-wgpu/src/renderer/resources.rs:283`).
+   - **Test**: Add a Reverse-Z (`GreaterEqual`) `WorldSpace3D` depth-occlusion GPU pixel test in `crates/fret-wgpu/tests/pixel_tests.rs`.
+2. **Steady-frame zero-upload `prepare` fast-path (`fret-render` + `fret-wgpu`, [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md))**:
+   - Add a monotonic `revision: u64` on `DrawList` bumped when extraction writes or mutates commands/glyphs; cache the last prepared signature `(draw_list_rev, surface, target, atlas_rev, external_rev, gamma, hdr_white_scale, target_encoding)` on `UiPassState` (bumping `external_rev` on texture/material registration/update/unregistration).
+   - When unchanged, `prepare` / `prepare_with_fonts` skips instance/staging upload and returns `Ok(stats)` with `upload_bytes == 0`.
+   - **Test**: Verify preparing an unchanged non-empty `DrawList` twice uploads `0` bytes on the second call while producing identical pixels, and that `DrawList` mutation or `update_external_texture` invalidates the cache.
+3. **Public host IME query & hostless clipboard helpers (`fret-core` + `fret-host`, [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md))**:
+   - Add `ImePurpose { Normal, Password }`, `ImeQuery { pub node: NodeId, pub purpose: ImePurpose, pub cursor_area: Rect, pub marked_range_utf16: Option<Range<usize>> }`, and `UiTree::ime_query(&self) -> Option<ImeQuery>` (using `marked_range_utf16` or `caret_utf16..caret_utf16` in surface-local logical pixels, falling back to node content rect first-line height when empty, clipped to the editor clip rect, and mapping `SemanticsFlags::SECRET` to `ImePurpose::Password`).
+   - Add hostless clipboard helpers on `UiTree`: `copy_selection(&self) -> Option<&str>`, `cut_selection(&mut self, source: ChangeSource) -> Option<String>`, and `paste_text(&mut self, text: &str, source: ChangeSource) -> bool` (honoring `is_text_editing`, active IME preedit guard, and `SemanticsFlags::SECRET` redaction).
+   - Refactor `fret-host/src/session.rs` (`update_ime` and `clipboard_key`) to call these `fret-core` APIs directly.
+   - **Tests**: Unit tests in `crates/fret-core/tests/text.rs` for `ime_query` (empty input, caret, preedit range, `SECRET` -> `Password`) and clipboard copy/cut/paste (`SECRET` blocked, preedit blocked).
+4. **Expanded `CursorIcon`, `PointerLeave`, multi-controller `seat`, idle scheduling & `complex-scripts` feature (`fret-core` + `fret-host`, [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md))**:
+   - Expand `CursorIcon` with standard resize & status cursors (`EwResize`, `NsResize`, `NeswResize`, `NwseResize`, `ColResize`, `RowResize`, `Move`, `NotAllowed`, `Wait`, `Progress`, `Help`, `Copy`, `ZoomIn`, `ZoomOut`) and map all variants in `fret-host`.
+   - Add `InputEvent::PointerLeave { id: PointerId }` cleanly clearing `:hover` chains for `id` (wired in `fret-host` on `WindowEvent::CursorLeft`).
+   - Add `UiTree::set_input_seat(&mut self, seat: u32)` (default `0`) propagated into `UiCue::seat: u32` so multi-controller games route rumble to the exact activating controller.
+   - Expose `UiTree::has_dirty_visuals(&self) -> bool` and `UiTree::has_active_animations(&self) -> bool` for battery-friendly on-demand redraw scheduling.
+   - Add opt-in Cargo feature `complex-scripts = ["parley/complex-scripts"]` in `crates/fret-core/Cargo.toml` (forwarded in `fret-data`, `fret-widgets`, and `fret-host`, default OFF) and verify `cargo check -p fret-core --features complex-scripts` passes.
 
 ---
 
@@ -97,7 +118,8 @@ Follow the 3-layer separation from [ADR-0010](../adr/0010-performance-registries
    - `cargo fmt --all -- --check`
    - `cargo test --workspace && cargo test -p fret-wgpu --features vello && cargo test -p fret-host --features vello`
    - `cargo clippy --workspace --all-targets -- -D warnings && cargo clippy -p fret-wgpu --all-targets --features vello -- -D warnings && cargo clippy -p fret-host --all-targets --features vello -- -D warnings`
-   - `python3 tools/check_boundaries.py` (`fret-core <= 5,650`, `fret-data <= 4,550`, `fret-host <= 3,150`, `WGSL <= 5`, `ADRs <= 12`)
+   - `python3 tools/check_boundaries.py` (`fret-core <= 5,750`, `fret-data <= 4,550`, `fret-host <= 3,150`, `WGSL <= 5`, `ADRs <= 12`)
+   - `cargo check -p fret-core --features complex-scripts && cargo check -p fret-host --features complex-scripts`
    - `cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets && cargo check --target wasm32-unknown-unknown -p fret-wgpu --features vello && cargo check --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox`
    - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
    - `cargo publish --workspace --dry-run` (verifying `LICENSE-MIT`, `LICENSE-APACHE`, and `README.md` inside every `.crate` archive)

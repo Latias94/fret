@@ -20,7 +20,9 @@ In-game HUDs, 3D diegetic panels, and multi-viewport GPU editors (`nara` + `dock
   - A parent skips child descent ONLY if it clips (`clip_children || overflow != Overflow::Visible`) AND the point lies outside its rect; unclipped containers always test children first (supporting floating badges/popups).
   - Nodes inside transformed subtrees use a sparse `world_inv_affine: SecondaryMap<NodeId, Affine2>` cache (testing surface-space clip first, then inverse-transformed local bounds).
 - **`UiTree::dispatch_input(&mut self, root: NodeId, event: InputEvent) -> InputResponse`**:
-  - `InputResponse { consumed: bool, target: Option<NodeId>, viewport_hit: Option<(NodeId, [f32; 2])>, cursor: CursorIcon, pointer_lock: Option<bool> }`.
+  - `InputResponse { consumed: bool, accepts_text: bool, target: Option<NodeId>, viewport_hit: Option<(NodeId, [f32; 2])>, cursor: CursorIcon, pointer_lock: Option<bool> }`, where `CursorIcon` covers standard pointer, resize (`EwResize`, `NsResize`, `NeswResize`, `NwseResize`, `ColResize`, `RowResize`, `Move`), and status (`NotAllowed`, `Wait`, `Progress`, `Help`, `Copy`, `ZoomIn`, `ZoomOut`) cursors.
+  - **`InputEvent::PointerLeave { id: PointerId }`**: cleanly clears hover chains when a pointer exits a window or a 3D ray leaves a `WorldSpace3D` panel without faking off-screen coordinates.
+  - **On-demand scheduling queries**: `UiTree::has_dirty_visuals(&self) -> bool` and `UiTree::has_active_animations(&self) -> bool` let standalone desktop/WebGPU/mobile hosts sleep cleanly at 0% GPU when idle.
   - **Capture-release non-leakage**: On `PointerUp`, compute `consumed = was_captured || target.is_some()` BEFORE clearing capture so releasing a UI drag never leaks a stray click into the 3D scene.
   - **Fail-closed occlusion**: When a modal/popover/menu is open, clicks outside its subtree return `consumed = true` (`Blocked` for `dockspace` `PointerClearance` and engine 3D gizmos).
   - **Interactive `Viewport` handoff**: Hitting `NodeKind::Viewport { interactive: true, uv, .. }` focuses the pane and returns content-local `(x, y)` (excluding letterbox margins) so the host engine routes orbit/picking cleanly.
@@ -55,7 +57,7 @@ Using a reusable `ancestor_path: SmallVec<[NodeId; 16]>` (zero closures, zero he
   - Compact POD `DragPayload { kind: DragKindId, handle: u64, text: Option<SmolStr> }`, `DropZone::{Inside, Before, After}`, sparse `drag_sources` / `drop_targets`, top-layer `PointerEvents::None` drag preview.
   - Detachable via `take_drag_session` / `resume_drag_session` so `fret-host` can hand an active drag seamlessly across `dockspace` tear-out OS windows.
 - **Hostless Audio & Haptic Cues (`UiCue`)**:
-  - Separate `UiTree::drain_cues() -> Vec<UiCue>` (`source`, `trigger: CueTrigger`, `cue: CueId`, `haptic: HapticKind`, `source_kind: ChangeSource`, `screen_pos: [f32; 2]`), populated from `.fret` `style` / element `cue-*` rules so host engines drive FMOD/Wwise/Kira/rumble without audio deps in Fret and without polluting `UiAction` / Undo stacks.
+  - Separate `UiTree::drain_cues() -> Vec<UiCue>` (`source`, `trigger: CueTrigger`, `cue: CueId`, `haptic: HapticKind`, `source_kind: ChangeSource`, `seat: u32`, `screen_pos: [f32; 2]`), populated from `.fret` `style` / element `cue-*` rules with caller-tagged `UiTree::set_input_seat(seat: u32)` (default `0`) so multi-controller games route rumble to the exact activating seat without audio deps in Fret or Undo pollution.
 
 ## Consequences
 

@@ -15,8 +15,10 @@ This guide targets Fret `0.2.0` and `wgpu 30`. An engine can use `fret-render`, 
 
 The logical surface can outlive the window or camera that presents it. Keep a reusable `DrawList`
 per surface and retain the `UiPassState` for each concurrently prepared target. Target pipeline
-selection uses `PassTargetKey { color_format, depth_format, sample_count }`, which must match the
-consumer's render pass. For an MSAA pass, use its attachment sample count before resolve.
+selection uses `PassTargetKey { color_format, depth_format, depth_compare, sample_count }`, which
+must match the consumer's render pass (default `LessEqual` when depth is present; pass
+`Some(wgpu::CompareFunction::GreaterEqual)` for Reverse-Z 3D view passes). For an MSAA pass, use
+its attachment sample count before resolve.
 [Renderer ADR](adr/0004-drawlist-and-lean-wgpu-pipeline.md)
 
 ## The four-stage frame loop
@@ -39,7 +41,19 @@ to Fret while it wants the keyboard, and always forward raw key releases to the 
 tracker. Dispatch shortcuts and editing commands before offering native printable text. A
 `TextCommit` from the window system carries committed IME text. On adapters with separate key
 and text events, avoid generating a second commit for active preedit. The native host uses
-`InputResponse::accepts_text` for this decision. [Host adapter](../crates/fret-host/src/session.rs)
+`InputResponse::accepts_text` for this decision. Query `UiTree::ime_query()` after layout to
+publish OS IME enablement, `ImePurpose` (`Normal` / `Password`), and logical candidate rectangle,
+and use `UiTree::{copy_selection, cut_selection, paste_text}` for hostless clipboard wiring
+(automatically respecting `SemanticsFlags::SECRET` and active IME preedit). For CJK/SEA dictionary
+segmentation, enable the opt-in `complex-scripts` feature on `fret-core` (or `fret-host`).
+[Host adapter](../crates/fret-host/src/session.rs)
+
+Send `InputEvent::PointerLeave { id }` when a cursor leaves a window or a 3D ray leaves a
+`WorldSpace3D` panel so `:hover` clears without fake off-screen coordinates. For multi-controller
+games, tag the active controller via `UiTree::set_input_seat(seat)` before dispatching input so
+emitted `UiCue::seat` routes rumble to the exact controller. Standalone desktop/WebGPU/mobile
+hosts can check `UiTree::has_dirty_visuals()` and `UiTree::has_active_animations()` to sleep at
+0% GPU when idle.
 
 Hit-test the 2D HUD with surface-local logical coordinates first. Honor `InputResponse::consumed`
 through button-up, including when capture has just ended. A viewport can report
@@ -111,9 +125,13 @@ when the engine places SDR UI white above or below `1.0` in a linear HDR pass. U
 `Color::from_srgb8` for author colors and `Color::from_linear` for already linear values.
 
 Dirty layout, paint, and presentation are distinct. Camera movement can render a static UI with
-the same prepared state and a new projection. The renderer keeps target-specific state with
-`UiPassState`. Instrument incremental work with `CoreFrameStats`, `UiSnapshot`, and renderer
-`FrameStats` before adding a cache. [Performance rules](adr/0010-performance-registries-and-non-goals.md)
+the same prepared state and a new projection. Both host-side skip (`!tree.has_dirty_visuals()`)
+and `UiPassState`'s internal unchanged-`DrawList` revision signature avoid re-uploading instance
+buffers on steady frames (0 upload bytes on DX12/Vulkan/Metal). On WebGPU (`wasm32`), always
+register at least one bundled font into `TextLayoutCache::font_collection_mut()` because browsers
+do not expose OS font directories. Instrument incremental work with `CoreFrameStats`, `UiSnapshot`,
+and renderer `FrameStats` before adding a cache.
+[Performance rules](adr/0010-performance-registries-and-non-goals.md)
 
 ## Zero-copy texture producers and consumers
 

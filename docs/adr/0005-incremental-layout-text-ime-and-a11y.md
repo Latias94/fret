@@ -30,10 +30,13 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 - **RTL width-key invariant**: Omitting `max_width` on unwrapped `Alignment::Start` text is valid ONLY when `!layout.is_rtl()` (in RTL, `Start` right-aligns against the container width).
 - **Pure-Data Rich Text Boundary (M4)**: Expose a compact data-only `RichText` (`Vec<TextSpan>` for per-range color/weight/size/underline + `parley::InlineBox` slots for inline game button/currency icons) directly over `parley::RangedBuilder`. Markup parsers (Markdown, BBCode, game dialogue tags) and syntax highlighters (`tree-sitter`/`syntect`) stay strictly outside core and feed `Vec<TextSpan>` into Fret.
 - Separate lightweight intrinsic metric measurement (`min_content` / `max_content`) from glyph emission so Taffy probe passes never construct glyph run vectors.
+- Forward `parley/complex-scripts` through an opt-in Cargo feature `complex-scripts` on `fret-core` (re-exported by `fret-data`/`fret-widgets`/`fret-host`, default OFF) so CJK/SEA hosts enable ICU4X dictionary segmentation through Fret's dependency surface without depending on `parley` directly.
 
-### 3. UTF-16 IME & Grapheme Navigation (`fret-core::text`)
+### 3. UTF-16 IME, Host Query & Clipboard Helpers (`fret-core::text`)
 - Implement compact UTF-8/grapheme/word-boundary navigation (~400–500 LOC) directly in `fret-core::text`.
-- Store editing state in a sparse `SecondaryMap<NodeId, TextEditState>` column exposing the standard platform IME contract (`selected_range_utf16`, `marked_range_utf16`, `text_for_range`, `bounds_for_range`, `char_index_for_point`, `replace_text_in_range_utf16`).
+- Store editing state in a sparse `SecondaryMap<NodeId, TextEditState>` column exposing the standard platform IME contract (`selected_range_utf16`, `marked_range_utf16`, `text_for_range`, `bounds_for_range`, `char_index_for_point`, `replace_text_in_range_utf16`), plus:
+  - **`UiTree::ime_query(&self) -> Option<ImeQuery>`** returning `{ node, purpose: ImePurpose::{Normal, Password}, cursor_area: Rect, marked_range_utf16 }` in surface-local logical pixels (mapping `SemanticsFlags::SECRET` to `Password` and falling back to the editor content rect when empty) so `fret-host` and every embedded engine bridge share one calculation;
+  - **Hostless clipboard helpers** (`copy_selection`, `cut_selection`, `paste_text`) honoring `is_text_editing`, active IME preedit guards, and `SemanticsFlags::SECRET` redaction.
 - Reject conflicting accessibility text edits while IME preedit composition is active so CJK composition is never dropped or double-committed.
 
 ### 4. Host-Neutral Incremental Semantics & AccessKit (`fret-core::semantics` + `fret-host::a11y`)
