@@ -21,7 +21,7 @@ use fret_core::semantics::{
 };
 use fret_core::{
     ActionId, ChangeSource, EditPhase, NodeId, NodeKind, NodeStyle, PathId, PointerEvents,
-    TreeError, UiAction, UiTree, UiValue, WriteBinding,
+    RemovalCursor, TreeError, UiAction, UiTree, UiValue, WriteBinding,
 };
 use fret_render::{NineSliceInsets, TextureId, UvRect};
 use smol_str::SmolStr;
@@ -173,6 +173,7 @@ enum Target {
 #[derive(Debug, Default)]
 pub struct Widgets {
     tree_id: Option<fret_core::TreeId>,
+    removals: Option<RemovalCursor>,
     kinds: HashMap<NodeId, WidgetKind>,
     controls: HashMap<NodeId, Control>,
     targets: HashMap<NodeId, Target>,

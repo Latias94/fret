@@ -102,7 +102,7 @@ style ".skill:focus" { border-color $accent; }
 style ".skill:focus-visible" { bg $focus; }
 
 template "PlayerHud" {
-    box class="screen" {
+    box id="screen" class="screen" {
         nine_slice id="panel" class="panel" texture="{hud.atlas}" uv="{hud.panel_uv}" nine-slice="{hud.panel_insets}" {
             text class="eyebrow" value="ORBITAL STATION / 07"
             text id="title" class="title" value="Field operations"
@@ -121,7 +121,7 @@ template "PlayerHud" {
                 button id="repair" class="skill" label="Repair" on-click="hud.repair"
                 button id="scan" class="skill" label="Scan" on-click="hud.scan"
             }
-            box class="row" {
+            box id="log-and-note" class="row" {
                 box id="log" class="log" {
                     text class="log-line" value="08:41  Dock link established"
                     text class="log-line" value="08:43  Shield array online"

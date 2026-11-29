@@ -9,7 +9,6 @@ pub mod renderer;
 #[cfg(feature = "vello")]
 pub mod vello_layer;
 
-pub use atlas::FontSource;
 pub use batch::BatchBreak;
 pub use fret_render::{AlphaMode, BatchBreakCounts, BatchBreakReason, ColorTransfer};
 pub use renderer::{

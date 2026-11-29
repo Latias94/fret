@@ -227,7 +227,7 @@ pub(super) fn kind(tag: &str) -> NodeKind = {
         tag if text_tag(tag) => Text(SmolStr::default()),
         "sprite" | "nine_slice" => Sprite { texture: Default::default(), uv: UvRect::FULL, nine_slice: None },
         "viewport" => Viewport { texture: Default::default(), uv: UvRect::FULL, interactive: false },
-        "custom" => Custom { material: Default::default() },
+        "custom" => NodeKind::custom(Default::default()),
         _ => Box,
     }
 };

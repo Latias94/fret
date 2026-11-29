@@ -61,7 +61,7 @@ fn update(
     bridge: &mut Accessibility,
     tree: &mut UiTree,
     root: NodeId,
-    text: &TextLayoutCache,
+    text: &mut TextLayoutCache,
 ) -> TreeUpdate {
     let updates = bridge.update(
         tree,
@@ -86,6 +86,44 @@ fn request(id: NodeId, action: Action, data: Option<ActionData>) -> ActionReques
 }
 
 #[test]
+fn accessibility_projects_wrapped_text_before_any_paint_extraction() {
+    use fret_core::layout::{Length, ViewportMetrics, layout_tree_with_text};
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let input = spawn_input(&mut tree, root, "AA\nAA\nAA");
+    let _ = tree.apply_property(
+        input,
+        "width",
+        &fret_core::UiValue::Length(Length::Px(160.0)),
+    );
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(ttf_noto_sans::REGULAR), 1);
+    layout_tree_with_text(
+        &mut tree,
+        ViewportMetrics::new((200.0, 100.0)),
+        &mut text,
+        1.0,
+    );
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let published = update(&mut bridge, &mut tree, root, &mut text);
+    let runs: Vec<_> = node(&published, access_id(input))
+        .children()
+        .iter()
+        .map(|&id| node(&published, id))
+        .collect();
+    assert_eq!(runs.len(), 3);
+    assert!(runs.iter().all(|run| run.role() == Role::TextRun));
+    assert_eq!(
+        runs.iter()
+            .filter_map(|run| run.value())
+            .collect::<String>(),
+        "AA\nAA\nAA"
+    );
+    assert!(runs[2].bounds().unwrap().y0 > runs[0].bounds().unwrap().y0);
+}
+
+#[test]
 fn update_factory_can_be_polled_twice_and_does_not_route_to_other_trees() {
     let mut first = UiTree::new();
     let mut second = UiTree::new();
@@ -94,7 +132,7 @@ fn update_factory_can_be_polled_twice_and_does_not_route_to_other_trees() {
     let input = spawn_input(&mut first, root, "first");
     let foreign = spawn_input(&mut second, foreign_root, "foreign");
     assert_eq!((root, input), (foreign_root, foreign));
-    let text = TextLayoutCache::new();
+    let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let target = GraftTarget {
@@ -102,7 +140,7 @@ fn update_factory_can_be_polled_twice_and_does_not_route_to_other_trees() {
         scale: 1.0,
     };
     let mut sent = Vec::new();
-    bridge.update_if_active(&mut first, root, &text, target, |produce| {
+    bridge.update_if_active(&mut first, root, &mut text, target, |produce| {
         let update = produce();
         let duplicate = produce();
         assert_eq!(
@@ -135,14 +173,14 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
     tree.append_child(root, button).unwrap();
     tree.set_click_action(button, Some(ActionId(1)));
     let mut bridge = Accessibility::default();
-    let text = TextLayoutCache::new();
+    let mut text = TextLayoutCache::new();
     tree.clear_dirty();
     assert!(
         bridge
             .update(
                 &mut tree,
                 root,
-                &text,
+                &mut text,
                 GraftTarget {
                     tree_id: TreeId::ROOT,
                     scale: 1.0
@@ -153,7 +191,7 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
     assert!(tree.a11y_dirty().any(|(id, _)| id == button));
 
     bridge.set_active(true);
-    let first = update(&mut bridge, &mut tree, root, &text);
+    let first = update(&mut bridge, &mut tree, root, &mut text);
     let window = first.tree.as_ref().unwrap().root;
     assert_eq!(first.focus, window);
     assert_eq!(node(&first, window).role(), Role::Window);
@@ -164,7 +202,7 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
 
     tree.set_bounds(button, Rect::new(12.0, 8.0, 40.0, 16.0));
     tree.clear_dirty();
-    let delta = update(&mut bridge, &mut tree, root, &text);
+    let delta = update(&mut bridge, &mut tree, root, &mut text);
     assert!(delta.tree.is_none());
     assert_eq!(delta.nodes.len(), 1);
     let button_node = node(&delta, access_id(button));
@@ -183,7 +221,7 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
             .update(
                 &mut tree,
                 root,
-                &text,
+                &mut text,
                 GraftTarget {
                     tree_id: TreeId::ROOT,
                     scale: 1.0
@@ -199,7 +237,7 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
             .update(
                 &mut tree,
                 root,
-                &text,
+                &mut text,
                 GraftTarget {
                     tree_id: TreeId::ROOT,
                     scale: 1.0
@@ -209,7 +247,11 @@ fn inactive_publication_preserves_dirty_nodes_and_active_publication_is_incremen
     );
     assert!(tree.a11y_dirty().any(|(id, _)| id == sibling));
     bridge.set_active(true);
-    assert!(update(&mut bridge, &mut tree, root, &text).tree.is_some());
+    assert!(
+        update(&mut bridge, &mut tree, root, &mut text)
+            .tree
+            .is_some()
+    );
 }
 
 #[test]
@@ -261,10 +303,10 @@ fn scroll_and_transform_project_incrementally_across_ten_thousand_text_rows() {
         ViewportMetrics::new((128.0, 80.0)),
         |_, _, _, _, _| Size::ZERO,
     );
-    let text = TextLayoutCache::new();
+    let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let initial = update(&mut bridge, &mut tree, root, &text);
+    let initial = update(&mut bridge, &mut tree, root, &mut text);
     let root_node = node(&initial, access_id(root));
     assert!(root_node.clips_children());
     let [scroll] = root_node.children() else {
@@ -298,7 +340,7 @@ fn scroll_and_transform_project_incrementally_across_ten_thousand_text_rows() {
         },
     );
     assert_eq!(tree.scroll_offset(root), [0.0, 1.0]);
-    let delta = update(&mut bridge, &mut tree, root, &text);
+    let delta = update(&mut bridge, &mut tree, root, &mut text);
     assert_eq!(delta.nodes.len(), 1);
     let projection = node(&delta, scroll);
     assert_eq!(projection.children(), &[contents]);
@@ -323,7 +365,7 @@ fn scroll_and_transform_project_incrementally_across_ten_thousand_text_rows() {
         },
     )
     .unwrap();
-    let delta = update(&mut bridge, &mut tree, root, &text);
+    let delta = update(&mut bridge, &mut tree, root, &mut text);
     assert_eq!(delta.nodes.len(), 1);
     assert_eq!(node(&delta, access_id(root)).children(), &[scroll]);
     consumer.update_and_process_changes(delta, &mut changes);
@@ -351,15 +393,15 @@ fn moving_and_hiding_subtrees_updates_parents_and_external_label_references() {
             node.labelled_by = Some(label);
         })),
     );
-    let text = TextLayoutCache::new();
+    let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let first = update(&mut bridge, &mut tree, root, &text);
+    let first = update(&mut bridge, &mut tree, root, &mut text);
     assert!(!contains(&first, branch));
     assert!(node(&first, access_id(left)).labelled_by().is_empty());
 
     tree.append_child(left, branch).unwrap();
-    let mounted = update(&mut bridge, &mut tree, root, &text);
+    let mounted = update(&mut bridge, &mut tree, root, &mut text);
     assert_eq!(
         node(&mounted, access_id(left)).children(),
         &[access_id(branch)]
@@ -371,7 +413,7 @@ fn moving_and_hiding_subtrees_updates_parents_and_external_label_references() {
     assert_eq!(node(&mounted, access_id(label)).value(), Some("Name"));
 
     tree.append_child(right, branch).unwrap();
-    let moved = update(&mut bridge, &mut tree, root, &text);
+    let moved = update(&mut bridge, &mut tree, root, &mut text);
     assert!(node(&moved, access_id(left)).children().is_empty());
     assert_eq!(
         node(&moved, access_id(right)).children(),
@@ -386,14 +428,14 @@ fn moving_and_hiding_subtrees_updates_parents_and_external_label_references() {
         })),
     );
     tree.set_text(label, "Debug only").unwrap();
-    let hidden = update(&mut bridge, &mut tree, root, &text);
+    let hidden = update(&mut bridge, &mut tree, root, &mut text);
     assert!(node(&hidden, access_id(left)).labelled_by().is_empty());
     assert!(node(&hidden, access_id(right)).children().is_empty());
     assert!(!contains(&hidden, branch) && !contains(&hidden, label));
     assert!(hidden.nodes.iter().all(|(id, _)| id.0 >> 63 == 0));
 
     tree.set_semantics(branch, None);
-    let shown = update(&mut bridge, &mut tree, root, &text);
+    let shown = update(&mut bridge, &mut tree, root, &mut text);
     assert_eq!(
         node(&shown, access_id(right)).children(),
         &[access_id(branch)]
@@ -411,19 +453,19 @@ fn moving_and_hiding_subtrees_updates_parents_and_external_label_references() {
         }),
     )
     .unwrap();
-    let hidden = update(&mut bridge, &mut tree, root, &text);
+    let hidden = update(&mut bridge, &mut tree, root, &mut text);
     assert!(node(&hidden, access_id(right)).children().is_empty());
     assert!(!contains(&hidden, branch));
     tree.set_style(branch, NodeStyle::default()).unwrap();
-    update(&mut bridge, &mut tree, root, &text);
+    update(&mut bridge, &mut tree, root, &mut text);
 
     assert!(tree.remove_subtree(branch));
-    let removed = update(&mut bridge, &mut tree, root, &text);
+    let removed = update(&mut bridge, &mut tree, root, &mut text);
     assert!(node(&removed, access_id(left)).labelled_by().is_empty());
     assert!(node(&removed, access_id(right)).children().is_empty());
     assert!(!contains(&removed, branch) && !contains(&removed, label));
     assert!(tree.remove_subtree(root));
-    let removed_root = update(&mut bridge, &mut tree, root, &text);
+    let removed_root = update(&mut bridge, &mut tree, root, &mut text);
     assert_eq!(removed_root.nodes.len(), 1);
     assert!(node(&removed_root, window_id(&first)).children().is_empty());
 }
@@ -476,17 +518,17 @@ fn scroll_updates_preserve_child_topology_and_labels_in_the_same_frame() {
         ViewportMetrics::new((100.0, 100.0)),
         |_, _, _, _, _| Size::ZERO,
     );
-    let text = TextLayoutCache::new();
+    let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let initial = update(&mut bridge, &mut tree, root, &text);
+    let initial = update(&mut bridge, &mut tree, root, &mut text);
     let window = window_id(&initial);
     let scroll = node(&initial, access_id(panel)).children()[0];
     let contents = node(&initial, scroll).children()[0];
     let mut consumer = Tree::new(initial, true);
 
-    let publish = |bridge: &mut Accessibility, tree: &mut UiTree, consumer: &mut Tree| {
-        let delta = update(bridge, tree, root, &text);
+    let mut publish = |bridge: &mut Accessibility, tree: &mut UiTree, consumer: &mut Tree| {
+        let delta = update(bridge, tree, root, &mut text);
         let ids: std::collections::HashSet<_> = delta.nodes.iter().map(|(id, _)| id).collect();
         assert_eq!(ids.len(), delta.nodes.len());
         consumer.update_and_process_changes(delta, &mut IgnoreChanges);
@@ -578,10 +620,10 @@ fn accessibility_focuses_and_edits_a_different_root_from_the_last_pointer_event(
     let first = spawn_box(&mut tree);
     let second = spawn_box(&mut tree);
     let input = spawn_input(&mut tree, second, "before");
-    let text = TextLayoutCache::new();
+    let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    update(&mut bridge, &mut tree, second, &text);
+    update(&mut bridge, &mut tree, second, &mut text);
     let move_mouse = InputEvent::PointerMove {
         id: PointerId::Mouse,
         x: 1.0,
@@ -619,7 +661,7 @@ fn disabled_read_only_text_does_not_offer_accessible_selection() {
     let editor = spawn_input(&mut tree, root, "selectable");
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let text = TextLayoutCache::new();
+    let mut text = TextLayoutCache::new();
     for disabled in [false, true] {
         let mut flags = SemanticsFlags::READ_ONLY;
         flags.set(SemanticsFlags::DISABLED, disabled);
@@ -629,7 +671,7 @@ fn disabled_read_only_text_does_not_offer_accessible_selection() {
                 node.flags = flags;
             })),
         );
-        let delta = update(&mut bridge, &mut tree, root, &text);
+        let delta = update(&mut bridge, &mut tree, root, &mut text);
         let projected = node(&delta, access_id(editor));
         assert_eq!(projected.is_disabled(), disabled);
         assert_eq!(
@@ -691,7 +733,7 @@ fn an_unblocking_popover_accepts_accesskit_actions_above_a_trapped_modal_or_menu
         .unwrap();
         let mut bridge = Accessibility::default();
         bridge.set_active(true);
-        update(&mut bridge, &mut tree, root, &TextLayoutCache::new());
+        update(&mut bridge, &mut tree, root, &mut TextLayoutCache::new());
         assert_eq!(
             bridge.action(&mut tree, request(editor, Action::Focus, None)),
             ActionResult::Handled
@@ -736,10 +778,10 @@ fn detached_modal_enters_and_leaves_the_native_root() {
     let root = spawn_box(&mut tree);
     let dialog = spawn_box(&mut tree);
     let input = spawn_input(&mut tree, dialog, "modal");
-    let text = TextLayoutCache::new();
+    let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let first = update(&mut bridge, &mut tree, root, &text);
+    let first = update(&mut bridge, &mut tree, root, &mut text);
     assert!(!contains(&first, dialog));
     tree.open_layer(
         root,
@@ -748,7 +790,7 @@ fn detached_modal_enters_and_leaves_the_native_root() {
         }),
     )
     .unwrap();
-    let opened = update(&mut bridge, &mut tree, root, &text);
+    let opened = update(&mut bridge, &mut tree, root, &mut text);
     let window = window_id(&first);
     assert_eq!(
         node(&opened, window).children(),
@@ -757,7 +799,7 @@ fn detached_modal_enters_and_leaves_the_native_root() {
     assert!(node(&opened, access_id(dialog)).is_modal());
     assert_eq!(opened.focus, access_id(input));
     assert!(tree.close_layer(dialog));
-    let closed = update(&mut bridge, &mut tree, root, &text);
+    let closed = update(&mut bridge, &mut tree, root, &mut text);
     assert_eq!(node(&closed, window).children(), &[access_id(root)]);
     assert_eq!(closed.focus, window);
     assert!(!contains(&closed, dialog) && !contains(&closed, input));
@@ -784,7 +826,7 @@ fn splits_visual_lines_into_grapheme_runs_and_round_trips_selection() {
 
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let initial = update(&mut bridge, &mut tree, root, &text);
+    let initial = update(&mut bridge, &mut tree, root, &mut text);
     let input_node = node(&initial, access_id(input));
     let &[first, second, last] = input_node.children() else {
         panic!("expected three text runs")
@@ -849,7 +891,7 @@ fn splits_visual_lines_into_grapheme_runs_and_round_trips_selection() {
         ))
     );
     assert_eq!(tree.text_edit(input).unwrap().caret_utf16(), 252);
-    let delta = update(&mut bridge, &mut tree, root, &text);
+    let delta = update(&mut bridge, &mut tree, root, &mut text);
     assert_eq!(delta.nodes.len(), 1);
     assert_eq!(
         node(&delta, access_id(input)).text_selection(),
@@ -868,7 +910,7 @@ fn consumer_word_navigation_crosses_full_text_runs_in_both_directions() {
     let input = spawn_input(&mut tree, root, &value);
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let initial = update(&mut bridge, &mut tree, root, &TextLayoutCache::new());
+    let initial = update(&mut bridge, &mut tree, root, &mut TextLayoutCache::new());
     let consumer = accesskit_consumer::Tree::new(initial, true);
     let input = consumer
         .state()
@@ -903,7 +945,7 @@ fn a_word_split_at_grapheme_255_has_no_extra_word_boundary() {
     let input = spawn_input(&mut tree, root, &value);
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let update = update(&mut bridge, &mut tree, root, &TextLayoutCache::new());
+    let update = update(&mut bridge, &mut tree, root, &mut TextLayoutCache::new());
     let runs = node(&update, access_id(input)).children();
     assert_eq!(node(&update, runs[0]).character_lengths().len(), 255);
     assert_eq!(node(&update, runs[1]).word_starts(), &[4]);
@@ -940,10 +982,10 @@ fn inherited_secret_retracts_text_runs_and_author_metadata() {
             node.test_id = Some("private id".into());
         })),
     );
-    let text = TextLayoutCache::new();
+    let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let first = update(&mut bridge, &mut tree, root, &text);
+    let first = update(&mut bridge, &mut tree, root, &mut text);
     assert!(!node(&first, access_id(input)).children().is_empty());
 
     tree.set_semantics(
@@ -952,7 +994,7 @@ fn inherited_secret_retracts_text_runs_and_author_metadata() {
             node.flags = SemanticsFlags::SECRET;
         })),
     );
-    let redacted = update(&mut bridge, &mut tree, root, &text);
+    let redacted = update(&mut bridge, &mut tree, root, &mut text);
     let input_node = node(&redacted, access_id(input));
     assert_eq!(input_node.role(), Role::PasswordInput);
     assert!(input_node.children().is_empty() && input_node.text_selection().is_none());
@@ -987,10 +1029,10 @@ fn dispatches_programmatic_actions_and_protects_ime_preedit() {
         commit: CommitPolicy::Blur,
     };
     tree.set_write_bindings(input, &[("value".into(), binding)]);
-    let text = TextLayoutCache::new();
+    let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let first = update(&mut bridge, &mut tree, root, &text);
+    let first = update(&mut bridge, &mut tree, root, &mut text);
     let ActionResult::Widget(widget_request) =
         bridge.action(&mut tree, request(button, Action::Click, None))
     else {
@@ -1097,10 +1139,10 @@ fn numeric_actions_validate_capabilities_and_publish_programmatic_binding_change
             },
         )],
     );
-    let text = TextLayoutCache::new();
+    let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let first = update(&mut bridge, &mut tree, number, &text);
+    let first = update(&mut bridge, &mut tree, number, &mut text);
     let projected = node(&first, access_id(number));
     assert_eq!(projected.numeric_value(), Some(9.0));
     assert!(!projected.supports_action(Action::Decrement));
@@ -1157,10 +1199,10 @@ fn external_controls_receive_validated_semantic_requests_without_write_bindings(
             });
         })),
     );
-    let text = TextLayoutCache::new();
+    let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    update(&mut bridge, &mut tree, number, &text);
+    update(&mut bridge, &mut tree, number, &mut text);
     for (native, data, action, numeric) in [
         (Action::Click, None, SemanticsActions::ACTIVATE, None),
         (
@@ -1225,7 +1267,7 @@ fn native_root_grafts_a_logical_surface_before_focusing_it() {
     let root = spawn_box(&mut tree);
     let input = spawn_input(&mut tree, root, "floating");
     tree.set_focus(Some(input));
-    let text = TextLayoutCache::new();
+    let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let tree_id = TreeId(Uuid::from_u128(1));
@@ -1234,7 +1276,7 @@ fn native_root_grafts_a_logical_surface_before_focusing_it() {
         scale: 2.0,
     };
     let [native, subtree, focus]: [TreeUpdate; 3] = bridge
-        .update(&mut tree, root, &text, target)
+        .update(&mut tree, root, &mut text, target)
         .try_into()
         .unwrap();
     let native_root = window_id(&native);
@@ -1271,7 +1313,7 @@ fn native_root_grafts_a_logical_surface_before_focusing_it() {
 
     tree.set_bounds(input, Rect::new(4.0, 6.0, 80.0, 20.0));
     let [delta]: [TreeUpdate; 1] = bridge
-        .update(&mut tree, root, &text, target)
+        .update(&mut tree, root, &mut text, target)
         .try_into()
         .unwrap();
     assert_eq!(delta.tree_id, tree_id);
@@ -1282,7 +1324,7 @@ fn native_root_grafts_a_logical_surface_before_focusing_it() {
         .update(
             &mut tree,
             root,
-            &text,
+            &mut text,
             GraftTarget {
                 scale: 3.0,
                 ..target
@@ -1304,7 +1346,7 @@ fn native_root_grafts_a_logical_surface_before_focusing_it() {
         .update(
             &mut tree,
             root,
-            &text,
+            &mut text,
             GraftTarget {
                 tree_id: replacement_id,
                 scale: 2.0,
@@ -1332,7 +1374,7 @@ fn deactivated_adapter_keeps_pending_semantics_and_rebuilds_interrupted_grafts()
     let mut tree = UiTree::new();
     let root = spawn_box(&mut tree);
     let label = spawn_input(&mut tree, root, "initial");
-    let text = TextLayoutCache::new();
+    let mut text = TextLayoutCache::new();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let target = GraftTarget {
@@ -1340,12 +1382,12 @@ fn deactivated_adapter_keeps_pending_semantics_and_rebuilds_interrupted_grafts()
         scale: 1.0,
     };
     let mut calls = 0;
-    bridge.update_if_active(&mut tree, root, &text, target, |_| calls += 1);
+    bridge.update_if_active(&mut tree, root, &mut text, target, |_| calls += 1);
     assert_eq!(calls, 1);
     assert!(tree.a11y_dirty().any(|(id, _)| id == label));
 
     calls = 0;
-    bridge.update_if_active(&mut tree, root, &text, target, |produce| {
+    bridge.update_if_active(&mut tree, root, &mut text, target, |produce| {
         calls += 1;
         if calls == 1 {
             let first = produce();
@@ -1356,7 +1398,7 @@ fn deactivated_adapter_keeps_pending_semantics_and_rebuilds_interrupted_grafts()
     assert_eq!(calls, 2);
     tree.set_text(label, "latest").unwrap();
     let mut applied = Vec::new();
-    bridge.update_if_active(&mut tree, root, &text, target, |produce| {
+    bridge.update_if_active(&mut tree, root, &mut text, target, |produce| {
         applied.push(produce())
     });
     assert_eq!(

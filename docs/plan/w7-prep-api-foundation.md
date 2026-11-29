@@ -1,6 +1,6 @@
 # Plan `W7-Prep`: `W6-Fix` Closure + `v0.1.0` Public API Foundation (`Send + Sync`, WASM Safety, Semver & Frame-Loop Ergonomics)
 
-- **Status**: `[NEXT]`
+- **Status**: `[DONE]`
 - **Base Commit**: `58457e4` (`W6-Fix`)
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0002](../adr/0002-three-tier-state-and-reactive-bindings.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
 

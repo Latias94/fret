@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use accesskit_winit::Adapter;
 use fret_core::{CursorIcon, ImePurpose};
+use fret_data::frame::SurfaceFrameInput;
 use fret_render::UiSurface;
 use fret_wgpu::UiPassState;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
@@ -16,7 +17,9 @@ use winit::window::{CursorGrabMode, ImePurpose as WinitIme, Window, WindowAttrib
 use super::gpu::gpu_error;
 use super::input::{TouchPositions, cursor_icon};
 use super::popup::PopupWindow;
-use super::{HostConfig, HostError, HostEvent, HostSession, HostedSurface, SharedGpuContext};
+use super::{
+    HostConfig, HostError, HostEvent, HostSession, HostedSurface, SharedGpuContext, frame_input,
+};
 use crate::a11y::Accessibility;
 use crate::dock::{
     HostWindowId, PresentationReceipt, PresentationTicket, SurfaceId, accessors, records,
@@ -117,10 +120,14 @@ impl NativeWindow {
     }
 
     pub(super) fn layout_ui(&self, ui: &mut HostedSurface) {
+        self.frame_input(ui, 0.0).layout(&mut ui.tree, &mut ui.text);
+    }
+
+    pub(super) fn frame_input(&self, ui: &HostedSurface, dt: f32) -> SurfaceFrameInput {
         if let Some(popup) = &self.popup {
-            popup.layout(ui);
+            popup.frame_input(ui.root, dt)
         } else {
-            ui.layout(self.coordinates.surface());
+            frame_input(ui.root, self.coordinates.surface(), dt)
         }
     }
 
@@ -171,8 +178,8 @@ impl NativeWindow {
     }
 
     records! {
-        pub(super) fn update_ime(&self, ui: &HostedSurface) {
-            let Some(query) = ui.tree.ime_query(ui.root) else { self.window.set_ime_allowed(false); return; };
+        pub(super) fn update_ime(&self, ui: &mut HostedSurface) {
+            let Some(query) = ui.tree.ime_query(ui.root, &mut ui.text) else { self.window.set_ime_allowed(false); return; };
             self.window.set_ime_purpose(match query.purpose {
                 ImePurpose::Normal => WinitIme::Normal, ImePurpose::Password => WinitIme::Password,
             });

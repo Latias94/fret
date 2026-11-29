@@ -16,8 +16,7 @@ use std::{
 
 use fret_render::{MaterialId, UiSurface};
 use fret_wgpu::{
-    FrameStats, MaterialDesc, PassTargetKey, WgpuUiRenderer, atlas::FontSource, ortho_projection,
-    renderer::QUAD_SHADER_PRELUDE,
+    FrameStats, MaterialDesc, PassTargetKey, WgpuUiRenderer, renderer::QUAD_SHADER_PRELUDE,
 };
 use thiserror::Error;
 
@@ -254,21 +253,13 @@ impl GoldenRenderer {
         });
         let view = target.create_view(&Default::default());
         let mut state = self.renderer.create_pass_state();
-        let stats = self.renderer.prepare_with_fonts(
+        let stats = self.renderer.prepare_with_resolver(
             &mut state,
             &self.queue,
             tester.draw_list(),
             TARGET,
             surface,
-            |id| {
-                tester.text.font(id).map(|font| FontSource {
-                    data: font.face.data.data(),
-                    index: font.face.index,
-                    normalized_coords: &font.normalized_coords,
-                    embolden: font.synthesis.embolden(),
-                    skew_degrees: font.synthesis.skew(),
-                })
-            },
+            &tester.text,
         )?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -284,8 +275,7 @@ impl GoldenRenderer {
                 })],
                 ..Default::default()
             });
-            self.renderer
-                .render(&state, &mut pass, ortho_projection(width_px, height_px));
+            self.renderer.render_screen(&state, &mut pass)?;
         }
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Fret golden readback"),

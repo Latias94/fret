@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fret_core::input::KeyCode;
-use fret_core::layout::{AvailableSpace, Size, ViewportMetrics, layout_tree};
+use fret_core::layout::{ViewportMetrics, layout_tree_with_text};
 use fret_core::observe::{CoreFrameStats, UiObserver};
 use fret_core::paint::extract_draw_list;
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache};
@@ -343,25 +343,21 @@ impl Hud {
         Ok(())
     }
 
+    pub fn ime_query(&mut self) -> Option<fret_core::ImeQuery> {
+        self.tree.ime_query(self.mounted.root(), &mut self.text)
+    }
+
+    pub fn mounted_value(&self, name: &str) -> Option<&UiValue> {
+        self.store.get(
+            self.store
+                .find_path(&self.mounted.namespace().qualify(name))?,
+        )
+    }
+
     fn layout(&mut self, surface: UiSurface) {
         let metrics = ViewportMetrics::new(surface.logical_size());
         let scale = surface.scale_factor();
-        layout_tree(
-            &mut self.tree,
-            metrics,
-            |id, kind, style, known, available| {
-                let Some(content) = kind.text_content() else {
-                    return Size::ZERO;
-                };
-                let available = known
-                    .width
-                    .map_or(available.width, AvailableSpace::Definite);
-                let (width, height) = self
-                    .text
-                    .measure_intrinsic(id, content, style, available, scale);
-                Size { width, height }
-            },
-        );
+        layout_tree_with_text(&mut self.tree, metrics, &mut self.text, scale);
     }
 }
 

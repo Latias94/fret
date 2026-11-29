@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use fret_render::Rect;
 
-use super::{Composition, first_line_caret};
+use super::{Composition, TextLayoutCache, first_line_caret};
 use crate::{
     NodeId, UiTree,
     behaviors::Interaction,
@@ -79,11 +79,12 @@ impl UiTree {
         pub(crate) fn commit_text(&mut self, root: NodeId, id: NodeId, text: &str, source: ChangeSource) -> bool =
             self.active_text_edit(id).map(|edit| edit.marked_range().unwrap_or_else(|| edit.selection()))
                 .is_some_and(|range| self.replace_draft(root, id, range, text, source));
-        /// Returns IME state for the focused editor. Geometry uses the latest text extraction.
-        pub fn ime_query(&self, root: NodeId) -> Option<ImeQuery> = {
+        /// Returns the focused editor's candidate area using the current layout.
+        pub fn ime_query(&self, root: NodeId, text: &mut TextLayoutCache) -> Option<ImeQuery> = {
             let node = self.focused()?;
             if !self.can_interact_in(root, node, Interaction::Edit) { return None; }
             let edit = self.active_text_edit(node)?;
+            text.refresh_editor(self, node)?;
             let marked = edit.marked_range();
             let caret = edit.caret();
             let (content, style) = self.text_layout_inputs(node);
@@ -111,9 +112,10 @@ impl UiTree {
             let edit = self.text_edit(id)?;
             edit.draft.get(edit.utf16_byte_range(range)?)
         };
-        /// Returns a UTF-16 caret index at a surface-space point after text extraction.
-        pub fn char_index_for_point_utf16(&self, id: NodeId, point: [f32; 2]) -> Option<usize> = {
+        /// Returns a UTF-16 caret index at a surface-space point using the current layout.
+        pub fn char_index_for_point_utf16(&self, id: NodeId, point: [f32; 2], text: &mut TextLayoutCache) -> Option<usize> = {
             let edit = self.text_edit(id)?;
+            text.refresh_editor(self, id)?;
             Some(edit.utf16_offset(self.text_byte_at(id, edit, point)?))
         };
         /// Sets the anchor and focus in UTF-16 order, including backwards selections.
@@ -133,10 +135,12 @@ impl UiTree {
             });
             range.is_some_and(|range| self.replace_draft(root, id, range, text, source))
         };
-        /// Returns surface-space geometry for IME candidate placement after text extraction.
-        pub fn bounds_for_range_utf16(&self, id: NodeId, range: Utf16Range) -> Option<Rect> = {
+        /// Returns surface-space geometry for a UTF-16 range using the current layout.
+        pub fn bounds_for_range_utf16(&self, id: NodeId, range: Utf16Range, text: &mut TextLayoutCache) -> Option<Rect> = {
             let edit = self.text_edit(id)?;
-            let area = edit.range_bounds(edit.utf16_byte_range(range)?)?;
+            let bytes = edit.utf16_byte_range(range)?;
+            text.refresh_editor(self, id)?;
+            let area = edit.range_bounds(bytes)?;
             Some(self.node_to_surface(id)?.bounds(area))
         };
     }

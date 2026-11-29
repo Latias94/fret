@@ -268,17 +268,27 @@ pub(super) fn run(repository: &Path) -> Result<()> {
         .hud
         .store
         .find_path("hud.status")
-        .and_then(|id| live.hud.store.get(id));
-    if live.hud.tree.focused() != Some(focus)
-        || live.hud.node("shield") != Some(focus)
-        || status.and_then(UiValue::as_str) != Some("Repair engaged")
-        || cooldown_progress(&live.hud) != Some(0.5)
+        .and_then(|id| live.hud.store.get(id))
+        .and_then(UiValue::as_str);
+    let focused = live.hud.tree.focused();
+    let shield = live.hud.node("shield");
+    let cooldown = cooldown_progress(&live.hud);
+    if focused != Some(focus)
+        || shield != Some(focus)
+        || status != Some("Repair engaged")
+        || cooldown != Some(0.5)
     {
-        return Err("reload lost skill focus, status, or cooldown progress".into());
+        return Err(format!(
+            "reload expected shield {focus:?}, status Repair engaged, and cooldown 0.5; \
+             got focus {focused:?}, shield {shield:?}, status {status:?}, cooldown {cooldown:?}"
+        )
+        .into());
     }
 
     press_named(&mut live.hud, NamedKey::F2, now)?;
-    if value(&live.hud, "$accent") != Some(&UiValue::Color(Color::from_srgb8(255, 223, 144, 255))) {
+    if live.hud.mounted_value("$accent")
+        != Some(&UiValue::Color(Color::from_srgb8(255, 223, 144, 255)))
+    {
         return Err("F2 did not activate the amber theme".into());
     }
     output.draw(&mut live, now)?;
@@ -357,7 +367,11 @@ pub(super) fn run(repository: &Path) -> Result<()> {
             .filter(|edit| edit.is_editing())
             .map(|edit| (edit.draft(), edit.caret_utf16()))
             != Some(("Unsent crew note", 16))
-        || value(&live.hud, "crew_note").and_then(UiValue::as_str) != Some("Crew note")
+        || live
+            .hud
+            .mounted_value("crew_note")
+            .and_then(UiValue::as_str)
+            != Some("Crew note")
         || value(&live.hud, "hud.status").and_then(UiValue::as_str) != Some("Repair engaged")
         || cooldown_progress(&live.hud) != Some(0.5)
     {

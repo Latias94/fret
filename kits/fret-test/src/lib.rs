@@ -9,13 +9,14 @@ use std::{
 use fret_core::{
     InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiAction, UiTree,
     input::{PointerPhase, UiCue},
-    layout::{Size, ViewportMetrics, layout_tree},
+    layout::{ViewportMetrics, layout_tree_with_text},
     observe::{CoreFrameStats, SnapshotMode, UiObserver, UiSnapshot},
-    paint::{extract_draw_list, extract_draw_list_unobserved},
+    paint::extract_draw_list_unobserved,
     text::{Blob, GenericFamily, TextLayoutCache},
 };
 use fret_data::{
     BlueprintError, DataStore, UiBlueprint,
+    frame::{SurfaceFrame, SurfaceFrameInput},
     patch::{
         CustomTagSpec, MountDelta, MountedBlueprint, mount_blueprint_with_tags, patch_blueprint,
     },
@@ -185,6 +186,15 @@ impl FretTester {
         let delta = mounted.take_delta(&mut self.store);
         Ok(sync(&mut self.tree, &self.store, mounted, delta))
     }
+    pub fn ime_query(&mut self) -> Option<fret_core::ImeQuery> {
+        self.tree.ime_query(self.root, &mut self.text)
+    }
+
+    /// Resolves geometry without advancing time or reporting a frame.
+    pub fn layout(&mut self) {
+        layout_tree_with_text(&mut self.tree, self.viewport, &mut self.text, 1.0);
+    }
+
     pub fn text_cache(&mut self) -> &mut TextLayoutCache {
         self.needs_paint = true;
         &mut self.text
@@ -335,41 +345,30 @@ impl FretTester {
     /// Applies pending updates, advances virtual time, and presents the retained draw list.
     pub fn pump(&mut self, dt: Duration) -> Result<Frame, TestError> {
         self.collect_output();
-        if let Some(mounted) = &mut self.mounted {
-            mounted.flush(&mut self.tree, &mut self.store)?;
-        } else {
-            self.store.flush(&mut self.tree);
-        }
         self.elapsed = self.elapsed.saturating_add(dt);
-        let motion_busy = self.tree.tick_animations(dt.as_secs_f32());
-        layout_tree(
-            &mut self.tree,
-            self.viewport,
-            |id, kind, style, known, space| {
-                let (width, height) = kind.text_content().map_or((0.0, 0.0), |content| {
-                    self.text
-                        .measure_intrinsic(id, content, style, space.width, 1.0)
-                });
-                Size {
-                    width: known.width.unwrap_or(width),
-                    height: known.height.unwrap_or(height),
-                }
-            },
-        );
-        let repainted = self.needs_paint || self.tree.has_dirty_visuals();
-        if repainted {
-            extract_draw_list(&self.tree, self.root, &mut self.text, 1.0, &mut self.list);
-            self.needs_paint = false;
-        } else {
-            self.tree.observe_frame(&self.list);
+        let mut input = SurfaceFrameInput::new(self.root, self.viewport, 1.0, dt.as_secs_f32());
+        input.force_extract = self.needs_paint;
+        let frame = SurfaceFrame {
+            tree: &mut self.tree,
+            store: &mut self.store,
+            text: &mut self.text,
+            draw_list: &mut self.list,
+        };
+        #[cfg(feature = "widgets")]
+        let result = fret_widgets::UiSurfaceRuntime {
+            frame,
+            widgets: &mut self.widgets,
         }
-        self.tree.clear_dirty();
+        .step(input, self.mounted.iter_mut())?;
+        #[cfg(not(feature = "widgets"))]
+        let result = frame.step(input, self.mounted.iter_mut(), |_| {})?;
+        self.needs_paint = false;
         let stats = *self.observed.lock().expect("test observer");
         Ok(Frame {
             elapsed: self.elapsed,
             stats,
-            repainted,
-            motion_busy,
+            repainted: result.repainted,
+            motion_busy: result.motion_busy,
         })
     }
 

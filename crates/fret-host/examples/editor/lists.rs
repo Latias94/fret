@@ -2,7 +2,7 @@ use std::{iter::successors, ops::Range};
 
 use fret_core::behaviors::SelectionMode;
 use fret_core::layout::{AlignItems, Display, EdgeInsets, Length, Position};
-use fret_core::text::{TextLayoutCache, TextStyle};
+use fret_core::text::TextStyle;
 use fret_core::{InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PseudoState, UiTree};
 use fret_data::patch::MountedBlueprint;
 use fret_host::session::HostedSurface;
@@ -78,7 +78,6 @@ impl VirtualRows {
         if self.window != plan.window {
             let panel = self.panel;
             let widgets = &mut ui.widgets;
-            let text = &mut ui.text;
             self.pool
                 .reconcile(&mut ui.tree, plan.window.clone(), |tree, change| {
                     let (node, key) = match change {
@@ -87,14 +86,11 @@ impl VirtualRows {
                     };
                     // Hierarchy slots own one registered TreeView subtree.
                     if let Some(&child) = tree.children(node).first() {
-                        forget_text(tree, text, child);
                         let _ = widgets.remove(tree, child);
                     }
                     if let Some(key) = key {
                         tree.append_child(panel, node).expect("virtual row parent");
                         bind(tree, widgets, node, key);
-                    } else {
-                        text.remove(node);
                     }
                 });
             self.window = plan.window;
@@ -120,13 +116,6 @@ impl VirtualRows {
                 ui.tree.set_style(node, style).expect("pooled row layout");
             }
         }
-    }
-}
-
-fn forget_text(tree: &UiTree, cache: &mut TextLayoutCache, node: NodeId) {
-    cache.remove(node);
-    for &child in tree.children(node) {
-        forget_text(tree, cache, child);
     }
 }
 

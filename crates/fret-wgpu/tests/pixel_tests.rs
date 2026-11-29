@@ -1,5 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+use fret_render::{FontSource, font_resolver};
 use std::sync::Arc;
 
 use bytemuck::Pod;
@@ -16,7 +17,6 @@ use fret_render::{
 use fret_wgpu::{
     AlphaMode, BatchBreak, BatchBreakReason, ColorTransfer, ExternalTextureDesc, FrameStats,
     GammaParams, MaterialDesc, PassTargetKey, RenderError, UiPassState, WgpuUiRenderer,
-    atlas::FontSource,
     ortho_projection,
     renderer::{InstanceUpload, QUAD_SHADER_PRELUDE},
 };
@@ -96,7 +96,7 @@ fn render_pixels(
     let mut encoder = device.create_command_encoder(&Default::default());
     let readback = record_pixels(device, &mut encoder, target, depth, |pass| {
         for projection in projections {
-            renderer.render(state, pass, projection);
+            renderer.render_with_projection(state, pass, projection);
         }
     });
     let submission = queue.submit([encoder.finish()]);
@@ -512,9 +512,14 @@ fn prepare_reuses_pixels_on_view_replacement_and_uploads_after_list_changes() {
         )
     };
     let first = renderer
-        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
-            Some(regular_font(font))
-        })
+        .prepare_with_resolver(
+            &mut state,
+            &queue,
+            &list,
+            TARGET,
+            SURFACE,
+            &font_resolver(|_| Some(regular_font(font))),
+        )
         .unwrap();
     assert!(first.instance_upload_bytes > 0);
     assert!(first.atlas_upload_bytes > 0);
@@ -711,15 +716,20 @@ fn uniform_only_settings_reuse_geometry_and_change_rendered_pixels() {
     list.push_glyph_run(&[positioned_glyph(font, 'S', 22, 90.0, 42.0)], Color::WHITE);
     let prepare = |renderer: &mut WgpuUiRenderer, state: &mut UiPassState, surface| {
         renderer
-            .prepare_with_fonts(state, &queue, &list, target, surface, |_| {
-                Some(regular_font(font))
-            })
+            .prepare_with_resolver(
+                state,
+                &queue,
+                &list,
+                target,
+                surface,
+                &font_resolver(|_| Some(regular_font(font))),
+            )
             .unwrap()
     };
     let capture = |renderer: &WgpuUiRenderer, state: &UiPassState| -> Vec<[u16; 4]> {
         let mut encoder = device.create_command_encoder(&Default::default());
         let recorded = record_pixels(&device, &mut encoder, target, None, |pass| {
-            renderer.render(state, pass, projection());
+            renderer.render_with_projection(state, pass, projection());
         });
         read_pixels(&device, queue.submit([encoder.finish()]), &recorded)
     };
@@ -790,7 +800,7 @@ fn only_submitted_staging_uploads_can_be_reused() {
                 &list,
                 TARGET,
                 SURFACE,
-                |_| None,
+                &font_resolver(|_| None),
                 InstanceUpload {
                     queue: &queue,
                     encoder: &mut encoder,
@@ -804,7 +814,7 @@ fn only_submitted_staging_uploads_can_be_reused() {
         if submit {
             assert_eq!(uploaded, Some(bytes));
             let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-                renderer.render(frame.pass_state(), pass, projection())
+                renderer.render_with_projection(frame.pass_state(), pass, projection())
             });
             let submission = queue.submit([encoder.finish()]);
             frame.submitted(&submission);
@@ -833,6 +843,49 @@ fn only_submitted_staging_uploads_can_be_reused() {
 }
 
 #[test]
+fn screen_render_uses_prepared_logical_extent_and_rejects_world_space() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let (width, height) = SURFACE.logical_size();
+    list.push(quad(
+        Rect::new(width * 0.25, height * 0.25, width * 0.25, height * 0.25),
+        RED,
+    ));
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
+        renderer.render_screen(&state, pass).unwrap()
+    });
+    let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
+    assert_eq!(
+        at(&pixels, (width * 0.375) as u32, (height * 0.375) as u32),
+        [255, 0, 0, 255]
+    );
+    assert_eq!(at(&pixels, 0, 0), [0; 4]);
+
+    let world = UiSurface::WorldSpace3D {
+        width,
+        height,
+        pixels_per_unit: 1.0,
+        model_matrix: IDENTITY,
+    };
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, world)
+        .unwrap();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let _ = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
+        assert!(matches!(
+            renderer.render_screen(&state, pass),
+            Err(RenderError::ProjectionRequired)
+        ));
+    });
+}
+
+#[test]
 fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission() {
     let (device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device);
@@ -851,9 +904,14 @@ fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission
     ));
     list.push_glyph_run(&[glyph], BLUE);
     let first = renderer
-        .prepare_with_fonts(&mut screen, &queue, &list, screen_target, SURFACE, |_| {
-            Some(regular_font(font_test_data::AHEM))
-        })
+        .prepare_with_resolver(
+            &mut screen,
+            &queue,
+            &list,
+            screen_target,
+            SURFACE,
+            &font_resolver(|_| Some(regular_font(font_test_data::AHEM))),
+        )
         .unwrap();
     list.clear();
     list.push(quad(Rect::new(48.0, 8.0, 24.0, 24.0), GREEN));
@@ -882,13 +940,13 @@ fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission
 
     let mut encoder = device.create_command_encoder(&Default::default());
     let a = record_pixels(&device, &mut encoder, screen_target, None, |pass| {
-        renderer.render(&screen, pass, projection())
+        renderer.render_with_projection(&screen, pass, projection())
     });
     let b = record_pixels(&device, &mut encoder, msaa_target, Some(1.0), |pass| {
-        renderer.render(&msaa, pass, projection())
+        renderer.render_with_projection(&msaa, pass, projection())
     });
     let c = record_pixels(&device, &mut encoder, hdr_target, None, |pass| {
-        renderer.render(&hdr, pass, projection())
+        renderer.render_with_projection(&hdr, pass, projection())
     });
     let submission = queue.submit([encoder.finish()]);
     let a = read_pixels(&device, submission.clone(), &a);
@@ -968,15 +1026,7 @@ fn shared_atlas_isolates_font_namespaces_and_revisions() {
                    list: &DrawList,
                    text: &TextLayoutCache| {
         renderer
-            .prepare_with_fonts(state, &queue, list, TARGET, SURFACE, |id| {
-                text.font(id).map(|font| FontSource {
-                    data: font.face.data.data(),
-                    index: font.face.index,
-                    normalized_coords: &font.normalized_coords,
-                    embolden: font.synthesis.embolden(),
-                    skew_degrees: font.synthesis.skew(),
-                })
-            })
+            .prepare_with_resolver(state, &queue, list, TARGET, SURFACE, text)
             .unwrap()
     };
     let render = |renderer: &WgpuUiRenderer, state: &UiPassState| {
@@ -1045,9 +1095,14 @@ fn manual_font_scope_revision_rebuilds_the_same_local_font_and_glyph() {
     let capture =
         |renderer: &mut WgpuUiRenderer, state: &mut UiPassState, list: &DrawList, font: &[u8]| {
             let stats = renderer
-                .prepare_with_fonts(state, &queue, list, TARGET, SURFACE, |_| {
-                    Some(regular_font(font))
-                })
+                .prepare_with_resolver(
+                    state,
+                    &queue,
+                    list,
+                    TARGET,
+                    SURFACE,
+                    &font_resolver(|_| Some(regular_font(font))),
+                )
                 .unwrap();
             assert_eq!(stats.glyph_instances, 1);
             assert!(stats.atlas_upload_bytes > 0);
@@ -1095,7 +1150,7 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
         list
     };
     let initial = run(0, 8.0, Color::WHITE);
-    let resolve = |_| Some(regular_font(font));
+    let resolve = font_resolver(|_| Some(regular_font(font)));
     let mut panel = renderer.create_pass_state();
     let panel_list = static_panel(GREEN);
     let panel_stats = |renderer: &mut WgpuUiRenderer, panel: &mut UiPassState| {
@@ -1107,18 +1162,18 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
     assert_eq!(first.quad_instances, 1_000);
     assert!(first.instance_upload_bytes > 0);
     renderer
-        .prepare_with_fonts(&mut a, &queue, &initial, TARGET, SURFACE, resolve)
+        .prepare_with_resolver(&mut a, &queue, &initial, TARGET, SURFACE, &resolve)
         .unwrap();
 
     // Four capped square Ahem masks fit on each of the eight pages.
     let prepare_other = |renderer: &mut WgpuUiRenderer, state: &mut UiPassState, font_id| {
-        renderer.prepare_with_fonts(
+        renderer.prepare_with_resolver(
             state,
             &queue,
             &run(font_id, 0.0, RED),
             TARGET,
             SURFACE,
-            resolve,
+            &resolve,
         )
     };
     let mut pinned: Vec<_> = (1..32)
@@ -1174,7 +1229,7 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
     whitespace.set_font_scope(fret_render::FontScope::new(namespace, 0));
     whitespace.push_glyph_run(&[space], Color::WHITE);
     renderer
-        .prepare_with_fonts(&mut b, &queue, &whitespace, TARGET, SURFACE, resolve)
+        .prepare_with_resolver(&mut b, &queue, &whitespace, TARGET, SURFACE, &resolve)
         .unwrap();
     let unique: Vec<_> = (257..=513)
         .map(|size_px_q4| PositionedGlyph {
@@ -1190,7 +1245,7 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
     batch.push_glyph_run(&unique, Color::WHITE);
     assert_no_upload(
         renderer
-            .prepare_with_fonts(&mut b, &queue, &batch, TARGET, SURFACE, resolve)
+            .prepare_with_resolver(&mut b, &queue, &batch, TARGET, SURFACE, &resolve)
             .unwrap(),
     );
     assert!(matches!(
@@ -1210,7 +1265,7 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
     }
     let mut encoder = device.create_command_encoder(&Default::default());
     let pixels = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render(&a, pass, projection())
+        renderer.render_with_projection(&a, pass, projection())
     });
     drop(a);
     for font_id in 65..97 {
@@ -1312,10 +1367,17 @@ fn zoomed_glyphs_use_the_explicit_high_resolution_tile_and_reuse_the_zoom_bin() 
     list.push_glyph_run(&[positioned_glyph(font, 'O', 32, 80.0, 80.0)], Color::WHITE);
     let misses = Cell::new(0);
     let stats = renderer
-        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
-            misses.set(misses.get() + 1);
-            Some(regular_font(font))
-        })
+        .prepare_with_resolver(
+            &mut state,
+            &queue,
+            &list,
+            TARGET,
+            SURFACE,
+            &font_resolver(|_| {
+                misses.set(misses.get() + 1);
+                Some(regular_font(font))
+            }),
+        )
         .unwrap();
     assert_eq!(stats.glyph_instances, 2);
     assert_eq!(stats.draw_calls, 2);
@@ -1355,9 +1417,14 @@ fn zoomed_glyphs_use_the_explicit_high_resolution_tile_and_reuse_the_zoom_bin() 
 
     list.commands_mut()[0] = zoom(2.30);
     let stats = renderer
-        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
-            Some(regular_font(font))
-        })
+        .prepare_with_resolver(
+            &mut state,
+            &queue,
+            &list,
+            TARGET,
+            SURFACE,
+            &font_resolver(|_| Some(regular_font(font))),
+        )
         .unwrap();
     assert_eq!(stats.glyph_instances, 2);
     assert!(stats.atlas_upload_bytes > 0);
@@ -1379,9 +1446,14 @@ fn huge_glyphs_share_a_bounded_raster_without_shrinking_the_draw() {
     list.push_glyph_run(&[glyph], Color::WHITE);
     list.push(DrawCmd::PopTransform);
     let stats = renderer
-        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
-            Some(regular_font(font))
-        })
+        .prepare_with_resolver(
+            &mut state,
+            &queue,
+            &list,
+            TARGET,
+            SURFACE,
+            &font_resolver(|_| Some(regular_font(font))),
+        )
         .unwrap();
     assert_eq!(stats.glyph_instances, 1);
     assert!((1..=512 * 512).contains(&stats.atlas_upload_bytes));
@@ -1419,9 +1491,14 @@ fn one_atlas_page_packs_four_maximum_size_square_glyphs() {
     let mut list = DrawList::new();
     list.push_glyph_run(&glyphs, Color::WHITE);
     let stats = renderer
-        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
-            Some(regular_font(font))
-        })
+        .prepare_with_resolver(
+            &mut state,
+            &queue,
+            &list,
+            TARGET,
+            SURFACE,
+            &font_resolver(|_| Some(regular_font(font))),
+        )
         .unwrap();
     assert_eq!(stats.glyph_instances, 4);
     assert_eq!(renderer.glyph_atlas_page_count(), 1);
@@ -1450,9 +1527,14 @@ fn glyph_culling_skips_uncached_work_and_keeps_ink_crossing_the_clip() {
 
     list.glyphs_mut()[0] = positioned_glyph(font, ' ', 16, 8.0, 30.0);
     renderer
-        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
-            Some(regular_font(font))
-        })
+        .prepare_with_resolver(
+            &mut state,
+            &queue,
+            &list,
+            TARGET,
+            SURFACE,
+            &font_resolver(|_| Some(regular_font(font))),
+        )
         .unwrap();
     list.commands_mut()[1] = DrawCmd::PushTransform(IDENTITY);
     // A rasterized space would have populated the empty-variant cache.
@@ -1462,9 +1544,14 @@ fn glyph_culling_skips_uncached_work_and_keeps_ink_crossing_the_clip() {
     ));
     list.glyphs_mut()[0] = glyph;
     let stats = renderer
-        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
-            Some(regular_font(font))
-        })
+        .prepare_with_resolver(
+            &mut state,
+            &queue,
+            &list,
+            TARGET,
+            SURFACE,
+            &font_resolver(|_| Some(regular_font(font))),
+        )
         .unwrap();
     assert_eq!(stats.glyph_instances, 1);
     assert!(stats.atlas_upload_bytes > 0);
@@ -1501,12 +1588,19 @@ fn a_wide_skewed_glyph_overhangs_the_clip_after_raster_downscaling() {
         .unwrap();
     assert_eq!(unresolved.glyph_instances, 0);
     let stats = renderer
-        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
-            Some(FontSource {
-                skew_degrees: Some(-85.0),
-                ..regular_font(font)
-            })
-        })
+        .prepare_with_resolver(
+            &mut state,
+            &queue,
+            &list,
+            TARGET,
+            SURFACE,
+            &font_resolver(|_| {
+                Some(FontSource {
+                    skew_degrees: Some(-85.0),
+                    ..regular_font(font)
+                })
+            }),
+        )
         .unwrap();
     assert_eq!(stats.glyph_instances, 1);
     assert!((1..=512 * 64).contains(&stats.atlas_upload_bytes));
@@ -1536,9 +1630,14 @@ fn a_wide_skewed_glyph_overhangs_the_clip_after_raster_downscaling() {
         pixels,
     );
     let rebound = renderer
-        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
-            Some(regular_font(font))
-        })
+        .prepare_with_resolver(
+            &mut state,
+            &queue,
+            &list,
+            TARGET,
+            SURFACE,
+            &font_resolver(|_| Some(regular_font(font))),
+        )
         .unwrap();
     assert_eq!(rebound.glyph_instances, 0);
 }
@@ -1552,9 +1651,9 @@ fn empty_glyph_variants_reuse_recent_misses_without_growing_the_atlas() {
     let mut space = positioned_glyph(font, ' ', 16, 8.0, 24.0);
     let mut list = DrawList::new();
     list.push_glyph_run(&[space], Color::WHITE);
-    let resolve = |_| Some(regular_font(font));
+    let resolve = font_resolver(|_| Some(regular_font(font)));
     renderer
-        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, resolve)
+        .prepare_with_resolver(&mut state, &queue, &list, TARGET, SURFACE, &resolve)
         .unwrap();
     renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
@@ -1570,7 +1669,7 @@ fn empty_glyph_variants_reuse_recent_misses_without_growing_the_atlas() {
         .collect();
     batch.push_glyph_run(&spaces, Color::WHITE);
     let stats = renderer
-        .prepare_with_fonts(&mut state, &queue, &batch, TARGET, SURFACE, resolve)
+        .prepare_with_resolver(&mut state, &queue, &batch, TARGET, SURFACE, &resolve)
         .unwrap();
     assert_eq!((stats.glyph_instances, stats.atlas_upload_bytes), (0, 0));
     assert_eq!(renderer.glyph_atlas_page_count(), 0);
@@ -1597,9 +1696,14 @@ fn clearing_the_atlas_revalidates_invisible_glyphs_but_reuses_quad_only_instance
     text.push_glyph_run(&[positioned_glyph(font, ' ', 16, 8.0, 24.0)], Color::WHITE);
     let quads = static_panel(GREEN);
     let stats = renderer
-        .prepare_with_fonts(&mut with_space, &queue, &text, TARGET, SURFACE, |_| {
-            Some(regular_font(font))
-        })
+        .prepare_with_resolver(
+            &mut with_space,
+            &queue,
+            &text,
+            TARGET,
+            SURFACE,
+            &font_resolver(|_| Some(regular_font(font))),
+        )
         .unwrap();
     assert_eq!(stats.glyph_instances, 0);
     assert_eq!(renderer.glyph_atlas_page_count(), 0);
@@ -1753,9 +1857,14 @@ fn target_encoding_is_per_state_and_preserves_premultiplied_alpha() {
         Color::from_linear(0.25, 0.001, 0.0, 1.0),
     ));
     renderer
-        .prepare_with_fonts(&mut linear, &queue, &list, target, SURFACE, |_| {
-            Some(regular_font(font))
-        })
+        .prepare_with_resolver(
+            &mut linear,
+            &queue,
+            &list,
+            target,
+            SURFACE,
+            &font_resolver(|_| Some(regular_font(font))),
+        )
         .unwrap();
     renderer
         .prepare(&mut software, &queue, &list, target, SURFACE)
@@ -1772,7 +1881,7 @@ fn target_encoding_is_per_state_and_preserves_premultiplied_alpha() {
     ]
     .map(|(state, target)| {
         record_pixels(&device, &mut encoder, target, None, |pass| {
-            renderer.render(state, pass, projection())
+            renderer.render_with_projection(state, pass, projection())
         })
     });
     let submission = queue.submit([encoder.finish()]);
@@ -2143,21 +2252,28 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
     list.push(quad(Rect::new(110.0, 82.0, 12.0, 12.0), red));
     list.push(DrawCmd::PopTransform);
     let stats = renderer
-        .prepare_with_fonts(&mut state, &queue, &list, TARGET, surface, |id| {
-            [
-                font_test_data::AHEM,
-                font_test_data::CBDT,
-                ttf_noto_sans::REGULAR,
-            ]
-            .get(id as usize)
-            .map(|&data| FontSource {
-                data,
-                index: 0,
-                normalized_coords: &[],
-                embolden: false,
-                skew_degrees: None,
-            })
-        })
+        .prepare_with_resolver(
+            &mut state,
+            &queue,
+            &list,
+            TARGET,
+            surface,
+            &font_resolver(|id| {
+                [
+                    font_test_data::AHEM,
+                    font_test_data::CBDT,
+                    ttf_noto_sans::REGULAR,
+                ]
+                .get(id as usize)
+                .map(|&data| FontSource {
+                    data,
+                    index: 0,
+                    normalized_coords: &[],
+                    embolden: false,
+                    skew_degrees: None,
+                })
+            }),
+        )
         .unwrap();
     assert_eq!(stats.glyph_instances, 3);
     assert_eq!(stats.sprite_instances, 1);
@@ -2453,13 +2569,13 @@ fn texture_view_update_reuses_geometry_and_leases_follow_the_recorded_pass() {
 
     let mut encoder = device.create_command_encoder(&Default::default());
     let before = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render(&state, pass, projection())
+        renderer.render_with_projection(&state, pass, projection())
     });
     assert!(renderer.update_external_texture(id, texture_desc(&green)));
     assert_eq!(renderer.external_texture_count(), 1);
     assert!(red_lease.upgrade().is_some());
     let after = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render(&state, pass, projection())
+        renderer.render_with_projection(&state, pass, projection())
     });
     assert_eq!(state.last_stats(), stats);
     let submission = queue.submit([encoder.finish()]);
@@ -2474,7 +2590,7 @@ fn texture_view_update_reuses_geometry_and_leases_follow_the_recorded_pass() {
     assert!(renderer.update_external_texture(id, texture_desc(&red).with_owner(owner)));
     let mut encoder = device.create_command_encoder(&Default::default());
     record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render(&state, pass, projection())
+        renderer.render_with_projection(&state, pass, projection())
     });
     assert!(renderer.update_external_texture(id, texture_desc(&green)));
     assert!(discarded_lease.upgrade().is_some());
@@ -2517,10 +2633,10 @@ fn texture_mode_changes_keep_previous_and_new_prepared_descriptors_coherent() {
         .unwrap();
     let mut encoder = device.create_command_encoder(&Default::default());
     let old = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render(&older, pass, projection())
+        renderer.render_with_projection(&older, pass, projection())
     });
     let new = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render(&newer, pass, projection())
+        renderer.render_with_projection(&newer, pass, projection())
     });
     let submission = queue.submit([encoder.finish()]);
     let old = read_pixels(&device, submission.clone(), &old);
@@ -2863,7 +2979,14 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
     list.push(DrawCmd::PopClip);
 
     let (stats, trace) = renderer
-        .prepare_with_trace(&mut state, &queue, &list, TARGET, SURFACE, |_| None)
+        .prepare_with_trace(
+            &mut state,
+            &queue,
+            &list,
+            TARGET,
+            SURFACE,
+            &font_resolver(|_| None),
+        )
         .unwrap();
     let trace: Vec<_> = trace.collect();
     assert_eq!(stats.draw_calls, 8);

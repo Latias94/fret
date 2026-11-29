@@ -1,5 +1,5 @@
 use fret_core::EventKind;
-use std::{iter::successors, sync::Arc};
+use std::{collections::BTreeSet, iter::successors, sync::Arc};
 
 use fret_core::behaviors::KeepLifecycle;
 use fret_core::input::{CursorIcon, DragPayload, DropAllowed, KeyCode, Modifiers};
@@ -91,6 +91,7 @@ impl Widgets {
         }
         let id = spawn(tree, parent, kind, style)?;
         self.tree_id = Some(tree.id());
+        self.removals.get_or_insert_with(|| tree.removal_cursor());
         self.kinds.insert(id, widget);
         if let Err(error) = self.configure(tree, id, primitive) {
             let _ = self.remove(tree, id);
@@ -180,14 +181,9 @@ impl Widgets {
             return false;
         }
         self.suspend(tree, id);
-        let mut nodes = vec![id];
-        while let Some(node) = nodes.pop() {
-            nodes.extend_from_slice(tree.children(node));
-            self.kinds.remove(&node);
-            self.controls.remove(&node);
-            self.targets.remove(&node);
-        }
-        tree.remove_subtree(id)
+        let removed = tree.remove_subtree(id);
+        self.prune(tree);
+        removed
     }
 
     /// Drops controller state for nodes retired outside the widget registry.
@@ -195,11 +191,24 @@ impl Widgets {
         if !self.owns_tree(tree) {
             return;
         }
-        let live = |id, tree: &UiTree| tree.kind(id).is_some();
         self.cancel_interrupted_number(tree);
-        self.kinds.retain(|&id, _| live(id, tree));
-        self.controls.retain(|&id, _| live(id, tree));
-        self.targets.retain(|&id, _| live(id, tree));
+        if let Some(cursor) = &mut self.removals {
+            let mut outlines = BTreeSet::new();
+            for id in tree.drain_removals(cursor) {
+                self.kinds.remove(&id);
+                self.controls.remove(&id);
+                if let Some(Target::Row(branch)) = self.targets.remove(&id)
+                    && tree.kind(branch.tree).is_some()
+                {
+                    outlines.insert(branch.tree);
+                }
+            }
+            for id in outlines {
+                if let Some(Control::Outline(outline)) = self.controls.get_mut(&id) {
+                    outline.rows.retain(|_, row| tree.kind(*row).is_some());
+                }
+            }
+        }
     }
 
     /// Suspends popup and pointer routing and ends edits before hiding a subtree.

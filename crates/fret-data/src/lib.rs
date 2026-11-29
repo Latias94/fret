@@ -3,6 +3,7 @@
 pub mod asset;
 pub mod blueprint;
 pub mod expr;
+pub mod frame;
 pub mod i18n;
 mod macros;
 mod motion;

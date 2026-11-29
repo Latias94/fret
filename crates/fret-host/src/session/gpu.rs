@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use fret_render::UiSurface;
-use fret_wgpu::{FontSource, PassTargetKey, WgpuUiRenderer};
+use fret_wgpu::{PassTargetKey, WgpuUiRenderer};
 use winit::event_loop::EventLoopProxy;
 
 use super::window::NativeWindow;
@@ -57,19 +57,13 @@ impl SharedGpuContext {
         }
 
         pub(super) fn prepare(&mut self, ui: &mut HostedSurface, window: &mut NativeWindow, screen: UiSurface) -> Result<(), HostError> {
-            ui.frame_stats = self.renderer.prepare_with_fonts(
+            ui.frame_stats = self.renderer.prepare_with_resolver(
                 &mut window.pass,
                 &self.queue,
                 &ui.list,
                 PassTargetKey::new(window.config.format, None, 1),
                 screen,
-                |id| {
-                    ui.text.font(id).map(|font| FontSource {
-                        data: font.face.data.data(), index: font.face.index,
-                        normalized_coords: &font.normalized_coords, embolden: font.synthesis.embolden(),
-                        skew_degrees: font.synthesis.skew(),
-                    })
-                },
+                &ui.text,
             )?;
             Ok(())
         }

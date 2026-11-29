@@ -3,11 +3,9 @@ use std::time::Instant;
 
 use fret_host::hot_reload::{AtlasPage, FsAssetProvider};
 use fret_render::{AlphaMode, ColorTransfer, MaterialId, TextureId, UiSurface};
-use fret_wgpu::atlas::FontSource;
 use fret_wgpu::renderer::QUAD_SHADER_PRELUDE;
 use fret_wgpu::{
     ExternalTextureDesc, FrameStats, MaterialDesc, PassTargetKey, UiPassState, WgpuUiRenderer,
-    ortho_projection,
 };
 use wgpu::naga;
 
@@ -268,21 +266,13 @@ impl Gpu {
         now: Instant,
     ) -> Result<FrameStats> {
         hud.extract(surface, now)?;
-        let stats = self.renderer.prepare_with_fonts(
+        let stats = self.renderer.prepare_with_resolver(
             &mut self.pass,
             &self.queue,
             &hud.list,
             self.target,
             surface,
-            |id| {
-                hud.text.font(id).map(|font| FontSource {
-                    data: font.face.data.data(),
-                    index: font.face.index,
-                    normalized_coords: &font.normalized_coords,
-                    embolden: font.synthesis.embolden(),
-                    skew_degrees: font.synthesis.skew(),
-                })
-            },
+            &hud.text,
         )?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -303,9 +293,7 @@ impl Gpu {
                 })],
                 ..Default::default()
             });
-            let (width, height) = surface.logical_size();
-            self.renderer
-                .render(&self.pass, &mut pass, ortho_projection(width, height));
+            self.renderer.render_screen(&self.pass, &mut pass)?;
         }
         self.queue.submit([encoder.finish()]);
         hud.report_frame(stats.batch_breaks);

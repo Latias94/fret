@@ -19,9 +19,8 @@ mod native {
     use fret_data::store::DataStore;
     use fret_data::value::{PathOrigin, UiValue};
     use fret_render::{Color, DrawList, UiSurface};
-    use fret_wgpu::atlas::FontSource;
     use fret_wgpu::renderer::InstanceUpload;
-    use fret_wgpu::{FrameStats, PassTargetKey, WgpuUiRenderer, ortho_projection};
+    use fret_wgpu::{FrameStats, PassTargetKey, WgpuUiRenderer};
 
     const SIDE: u32 = 100;
     const TILE_SIZE: u32 = 20;
@@ -244,15 +243,7 @@ mod native {
                         &list,
                         target_key,
                         surface,
-                        |id| {
-                            text_cache.font(id).map(|font| FontSource {
-                                data: font.face.data.data(),
-                                index: font.face.index,
-                                normalized_coords: &font.normalized_coords,
-                                embolden: font.synthesis.embolden(),
-                                skew_degrees: font.synthesis.skew(),
-                            })
-                        },
+                        &text_cache,
                         InstanceUpload {
                             queue: &queue,
                             encoder: &mut encoder,
@@ -276,11 +267,9 @@ mod native {
                     color_attachments: &[Some(color_attachment(wgpu::LoadOp::Load))],
                     ..Default::default()
                 });
-                renderer.render(
-                    uploaded.pass_state(),
-                    &mut pass,
-                    ortho_projection(logical, logical),
-                );
+                renderer
+                    .render_screen(uploaded.pass_state(), &mut pass)
+                    .unwrap();
             }
             let submission = queue.submit([encoder.finish()]);
             uploaded.submitted(&submission);

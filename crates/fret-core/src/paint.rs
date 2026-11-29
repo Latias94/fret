@@ -126,7 +126,7 @@ pub fn extract_draw_list_unobserved(
     out: &mut DrawList,
 ) {
     out.clear();
-    text_cache.bind_tree(tree.id());
+    text_cache.bind_tree(tree, scale_factor);
     out.set_font_scope(text_cache.font_scope());
     if tree.kind(root).is_none() {
         return;
@@ -223,7 +223,7 @@ pub fn extract_draw_list_unobserved(
         }
     }
     if pruned_clip {
-        text_cache.refresh_clipped_editor(tree, root, scale_factor);
+        text_cache.refresh_focused_editor(tree, root);
     }
 }
 
@@ -279,7 +279,10 @@ fn paint_node(
             uv,
             tint: tint(),
         },
-        NodeKind::Custom { material } => {
+        NodeKind::Custom {
+            material,
+            vertex_count,
+        } => {
             let params = tree.material_parameters.get(id);
             DrawCmd::CustomMaterial {
                 bounds,
@@ -287,7 +290,7 @@ fn paint_node(
                 uniform_bytes: params.map_or([0; 64], |p| p.bytes),
                 uniform_len: params.map_or(0, |p| p.len),
                 opacity,
-                vertex_count: 4,
+                vertex_count,
             }
         }
     };

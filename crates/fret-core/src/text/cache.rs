@@ -1,6 +1,6 @@
 use std::{fmt, ops::Range, sync::Arc};
 
-use fret_render::{DrawList, FontScope, GlyphKey, PositionedGlyph, Rect};
+use fret_render::{DrawList, FontResolver, FontScope, FontSource, GlyphKey, PositionedGlyph, Rect};
 use parley::fontique::{Collection, CollectionOptions, Synthesis};
 use parley::style::BaselineShift;
 use parley::{
@@ -12,11 +12,12 @@ use smallvec::SmallVec;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
-    Alignment, Brush, FontData, GlyphRunPaint, InlineBoxKind, ResolvedTextStyle, RichText,
-    TextContent, TextDirection, TextLayout, TextStyle, logical_rect, paint_mark,
+    Alignment, Blob, Brush, FontData, GenericFamily, GlyphRunPaint, InlineBoxKind,
+    ResolvedTextStyle, RichText, TextContent, TextDirection, TextLayout, TextStyle, logical_rect,
+    paint_mark, positive_or,
 };
 use crate::{
-    NodeId, NodeKind, TreeId, UiTree,
+    NodeId, NodeKind, RemovalCursor, TreeId, UiTree,
     behaviors::Interaction,
     layout::{AvailableSpace, DEFAULT_ROOT_FONT_SIZE, Length},
     tree::{accessors, records},
@@ -37,7 +38,7 @@ records! {
     #[derive(Default)]
     pub(super) struct CachedTextLayout {
         font_rev: Option<u64>, text: String, pub(super) style: TextStyle, pub(super) layout: Arc<TextLayout>,
-        rich: Option<Arc<RichText>>, runs: Vec<GlyphRunPaint>, inline: Vec<(u64, Rect)>,
+        rich: Option<Arc<RichText>>, runs: Vec<GlyphRunPaint>,
         content_widths: Option<ContentWidths>,
         intrinsic_sizes: [Option<(f32, f32)>; 2], line_width: Option<WidthKey>,
         glyph_width: Option<WidthKey>, glyphs: Vec<PositionedGlyph>,
@@ -235,6 +236,8 @@ pub struct TextLayoutCache {
     shaper: TextShaper,
     entries: FxHashMap<NodeId, CachedTextLayout>,
     tree: Option<TreeId>,
+    removals: Option<RemovalCursor>,
+    scale: f32,
     font_namespace: u64,
 }
 
@@ -267,34 +270,131 @@ impl TextLayoutCache {
             shaper: TextShaper::new(system_fonts),
             entries: FxHashMap::default(),
             tree: None,
+            removals: None,
+            scale: 1.0,
             font_namespace: fret_render::next_font_namespace(),
         }
     }
 
-    pub(crate) fn bind_tree(&mut self, tree: TreeId) {
+    pub(crate) fn bind_tree(&mut self, tree: &UiTree, scale: f32) {
         if self
             .tree
-            .replace(tree)
-            .is_some_and(|previous| previous != tree)
+            .replace(tree.id())
+            .is_some_and(|previous| previous != tree.id())
         {
             self.entries.clear();
+            self.removals = None;
+        }
+        self.scale = positive_or(scale, 1.0);
+        self.prune_removed(tree);
+        self.removals.get_or_insert_with(|| tree.removal_cursor());
+    }
+
+    /// Releases cached layouts for nodes retired since the previous frame.
+    pub fn prune_removed(&mut self, tree: &UiTree) {
+        if let Some(cursor) = &mut self.removals {
+            for node in tree.drain_removals(cursor) {
+                self.entries.remove(&node);
+            }
         }
     }
 
-    accessors! {
-        /// Shaped line ranges and bounds relative to the layout box, after extraction.
-        pub fn semantic_lines(&self, tree: &UiTree, id: NodeId) -> impl Iterator<Item = (Range<usize>, Rect)> = self.entries.get(&id)
-            .filter(|_| self.tree == Some(tree.id()) && tree.kind(id).is_some_and(|kind| kind.text_content().is_some())).into_iter().flat_map(move |entry| {
-            let (content, _) = tree.text_layout_inputs(id);
-            let outer = tree.bounds[id];
-            let origin = content.translated([-outer.x, -outer.y]);
-            entry.layout.lines().map(move |line| {
-                let m = line.metrics();
-                let [x0, y0, x1, y1] = [m.inline_min_coord, m.block_min_coord, m.inline_max_coord, m.block_max_coord].map(f64::from);
-                let bounds = logical_rect(&entry.layout, origin, BoundingBox::new(x0, y0, x1, y1));
-                (line.text_range(), bounds)
+    /// Registers bundled fonts as sans-serif fallbacks and returns the number of accepted faces.
+    pub fn register_font_bytes(&mut self, bytes: &[u8]) -> usize {
+        let fonts = self.font_collection_mut();
+        let registered = fonts.register_fonts(Blob::new(Arc::new(bytes.to_vec())), None);
+        let families: SmallVec<[_; 4]> = registered
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| {
+                !fonts
+                    .generic_families(GenericFamily::SansSerif)
+                    .any(|known| known == *id)
             })
-        });
+            .collect();
+        fonts.append_generic_families(GenericFamily::SansSerif, families.into_iter());
+        registered.iter().map(|(_, faces)| faces.len()).sum()
+    }
+
+    fn geometry(&mut self, tree: &UiTree, id: NodeId) -> Option<(&CachedTextLayout, Rect)> {
+        let content = tree.kind(id)?.text_content()?;
+        match self.tree {
+            Some(owner) if owner != tree.id() => return None,
+            None => self.bind_tree(tree, 1.0),
+            _ => {}
+        }
+        let (bounds, style) = tree.text_layout_inputs(id);
+        let entry = self.entries.entry(id).or_default();
+        self.shaper.prepare(entry, content, style, self.scale);
+        entry.break_lines(entry.width_key(Some(bounds.width), entry.layout.scale()));
+        Some((entry, bounds))
+    }
+
+    pub(super) fn refresh_editor(&mut self, tree: &UiTree, id: NodeId) -> Option<()> {
+        let edit = tree.text_edit(id)?;
+        let (entry, bounds) = self.geometry(tree, id)?;
+        edit.set_geometry(entry, bounds);
+        Some(())
+    }
+
+    /// Shaped line byte ranges and bounds relative to the node's layout box.
+    pub fn semantic_lines(
+        &mut self,
+        tree: &UiTree,
+        id: NodeId,
+    ) -> impl Iterator<Item = (Range<usize>, Rect)> + '_ {
+        let outer = tree.bounds(id).unwrap_or_default();
+        self.geometry(tree, id)
+            .into_iter()
+            .flat_map(move |(entry, content)| {
+                let origin = content.translated([-outer.x, -outer.y]);
+                entry.layout.lines().map(move |line| {
+                    let m = line.metrics();
+                    let [x0, y0, x1, y1] = [
+                        m.inline_min_coord,
+                        m.block_min_coord,
+                        m.inline_max_coord,
+                        m.block_max_coord,
+                    ]
+                    .map(f64::from);
+                    let bounds =
+                        logical_rect(&entry.layout, origin, BoundingBox::new(x0, y0, x1, y1));
+                    (line.text_range(), bounds)
+                })
+            })
+    }
+
+    /// Inline box positions relative to the text content origin, in logical pixels.
+    pub fn inline_boxes(
+        &mut self,
+        tree: &UiTree,
+        id: NodeId,
+    ) -> impl Iterator<Item = (u64, Rect)> + '_ {
+        self.geometry(tree, id)
+            .filter(|(entry, _)| entry.rich.is_some())
+            .into_iter()
+            .flat_map(|(entry, _)| {
+                let scale = entry.layout.scale();
+                entry
+                    .layout
+                    .lines()
+                    .flat_map(|line| line.items())
+                    .filter_map(move |item| match item {
+                        PositionedLayoutItem::InlineBox(slot) => Some((
+                            slot.id,
+                            Rect::new(
+                                slot.x / scale,
+                                slot.y / scale,
+                                slot.width / scale,
+                                slot.height / scale,
+                            ),
+                        )),
+                        _ => None,
+                    })
+            })
+    }
+
+    accessors! {
         pub fn new() -> Self = Self::default();
         /// Process-unique namespace for the local font IDs issued by this cache.
         pub fn font_namespace(&self) -> u64 = self.font_namespace;
@@ -331,9 +431,6 @@ impl TextLayoutCache {
             &mut self, node: NodeId, text: &str, style: ResolvedTextStyle<'_>,
             max_width: Option<f32>, scale: f32,
         ) -> &[PositionedGlyph] = &self.shape(node, text.into(), style, max_width, scale).glyphs;
-        /// Inline boxes in text-local logical pixels, from the last extraction.
-        pub fn inline_boxes(&self, node: NodeId) -> impl Iterator<Item = (u64, Rect)> + '_ =
-            self.entries.get(&node).into_iter().flat_map(|entry| entry.inline.iter().copied());
         pub(crate) fn may_paint(&self, tree: &UiTree, id: NodeId, offset: [f32; 2], clip: Rect, scale: f32) -> bool = {
             let NodeKind::Text(value) = &tree.kinds[id] else { return true; };
             let (bounds, style) = tree.text_layout_inputs(id);
@@ -347,13 +444,11 @@ impl TextLayoutCache {
                     && entry.line_width == Some(entry.width_key(Some(bounds.width), scale))
             }).is_none_or(|entry| y + entry.layout.height() / scale + margin > clip.y)
         };
-        pub(crate) fn refresh_clipped_editor(&mut self, tree: &UiTree, root: NodeId, scale: f32) -> () = {
-            if let Some(id) = tree.focused() && let Some(edit) = tree.selection_edit(id)
+        pub(crate) fn refresh_focused_editor(&mut self, tree: &UiTree, root: NodeId) -> () = {
+            if let Some(id) = tree.focused() && tree.selection_edit(id).is_some()
                 && tree.can_interact_in(root, id, Interaction::Read)
-                && let Some(content) = tree.kinds[id].text_content()
             {
-                let (bounds, style) = tree.text_layout_inputs(id);
-                edit.set_geometry(self.shape(id, content, style, Some(bounds.width), scale), bounds);
+                let _ = self.refresh_editor(tree, id);
             }
         };
     }
@@ -390,16 +485,10 @@ impl TextLayoutCache {
         }
         entry.glyphs.clear();
         entry.runs.clear();
-        entry.inline.clear();
         for item in entry.layout.lines().flat_map(|line| line.items()) {
             let glyph_run = match item {
                 PositionedLayoutItem::GlyphRun(run) => run,
-                PositionedLayoutItem::InlineBox(slot) => {
-                    let [x, y, width, height] =
-                        [slot.x, slot.y, slot.width, slot.height].map(|v| v / scale);
-                    entry.inline.push((slot.id, Rect::new(x, y, width, height)));
-                    continue;
-                }
+                PositionedLayoutItem::InlineBox(_) => continue,
             };
             let run = glyph_run.run();
             let font_id = self.shaper.intern(run);
@@ -471,6 +560,19 @@ impl TextLayoutCache {
                 paint_mark(out, line, color);
             }
         }
+    }
+}
+
+impl FontResolver for TextLayoutCache {
+    fn resolve_font(&self, id: u32) -> Option<FontSource<'_>> {
+        let font = self.font(id)?;
+        Some(FontSource {
+            data: font.face.data.data(),
+            index: font.face.index,
+            normalized_coords: &font.normalized_coords,
+            embolden: font.synthesis.embolden(),
+            skew_degrees: font.synthesis.skew(),
+        })
     }
 }
 

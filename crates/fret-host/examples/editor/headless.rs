@@ -4,21 +4,21 @@ use std::{
 };
 
 use fret_core::input::Modifiers;
+use fret_core::layout::ViewportMetrics;
 use fret_core::observe::SnapshotMode;
-use fret_core::paint::extract_draw_list;
 use fret_core::semantics::SemanticsFlags;
 use fret_core::{
     InputEvent, InputResponse, NodeId, PointerButton, PointerId, PseudoState, UiValue,
 };
+use fret_data::frame::SurfaceFrameInput;
 use fret_host::dock::SurfaceId;
 #[cfg(feature = "vello")]
 use fret_host::session::VectorFrame;
 use fret_host::session::{HostApp, HostedSurface, NativeKey};
-use fret_render::{DrawList, Rect, UiSurface};
-use fret_wgpu::atlas::FontSource;
+use fret_render::{Rect, UiSurface};
 #[cfg(feature = "vello")]
 use fret_wgpu::vello_layer::VelloLayerRenderer;
-use fret_wgpu::{FrameStats, PassTargetKey, UiPassState, WgpuUiRenderer, ortho_projection};
+use fret_wgpu::{FrameStats, PassTargetKey, UiPassState, WgpuUiRenderer};
 use winit::{
     event::ElementState,
     keyboard::{Key, NamedKey},
@@ -41,7 +41,6 @@ struct Gpu {
     queue: wgpu::Queue,
     renderer: WgpuUiRenderer,
     pass: UiPassState,
-    list: DrawList,
     output: wgpu::Texture,
     view: wgpu::TextureView,
     #[cfg(feature = "vello")]
@@ -68,7 +67,6 @@ impl Gpu {
             queue,
             renderer,
             pass,
-            list: DrawList::with_capacity(256, 1024),
             output,
             view,
         })
@@ -105,24 +103,22 @@ impl Gpu {
                 screen: SURFACE,
             },
         )?;
-        ui.layout(SURFACE);
-        extract_draw_list(&ui.tree, ui.root, &mut ui.text, 1.0, &mut self.list);
-        ui.tree.clear_dirty();
-        let stats = self.renderer.prepare_with_fonts(
+        ui.step(
+            SurfaceFrameInput::new(
+                ui.root,
+                ViewportMetrics::new(SURFACE.logical_size()),
+                1.0,
+                0.0,
+            ),
+            editor.frame_mounts(id),
+        )?;
+        let stats = self.renderer.prepare_with_resolver(
             &mut self.pass,
             &self.queue,
-            &self.list,
+            ui.draw_list(),
             TARGET,
             SURFACE,
-            |id| {
-                ui.text.font(id).map(|font| FontSource {
-                    data: font.face.data.data(),
-                    index: font.face.index,
-                    normalized_coords: &font.normalized_coords,
-                    embolden: font.synthesis.embolden(),
-                    skew_degrees: font.synthesis.skew(),
-                })
-            },
+            &ui.text,
         )?;
         ui.frame_stats = stats;
         {
@@ -138,9 +134,7 @@ impl Gpu {
                 })],
                 ..Default::default()
             });
-            let (width, height) = SURFACE.logical_size();
-            self.renderer
-                .render(&self.pass, &mut pass, ortho_projection(width, height));
+            self.renderer.render_screen(&self.pass, &mut pass)?;
         }
         let submission = self.queue.submit([encoder.finish()]);
         #[cfg(feature = "vello")]

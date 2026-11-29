@@ -231,9 +231,6 @@ impl Workspace {
 
     fn prepare(&mut self, ui: &mut HostedSurface, screen: UiSurface) -> bool {
         self.hierarchy.sync(ui, &self.objects, self.selected);
-        self.mount
-            .flush(&mut ui.tree, &mut ui.store)
-            .expect("editor workspace bindings");
         self.visual.as_mut().is_some_and(|(panel, observation)| {
             ui.layout(screen);
             let core = *observation.0.lock().expect("editor frame stats");
@@ -441,9 +438,6 @@ impl Editor {
             },
         );
         self.console.sync(ui);
-        self.console_mount
-            .flush(&mut ui.tree, &mut ui.store)
-            .expect("editor console bindings");
     }
 
     fn drag_smoke(&self) -> bool {
@@ -527,6 +521,15 @@ impl Editor {
 }
 
 impl HostApp for Editor {
+    fn frame_mounts(&mut self, id: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
+        match id {
+            SCENE => Some(&mut self.workspace.mount),
+            CONSOLE => Some(&mut self.console_mount),
+            _ => None,
+        }
+        .into_iter()
+    }
+
     fn ready(&mut self, proxy: EventLoopProxy<HostEvent>) {
         self.proxy = Some(proxy.clone());
         if let Some(smoke) = &self.smoke {

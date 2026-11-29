@@ -360,13 +360,10 @@ impl Windowed {
         self.live
             .gpu
             .draw(&mut self.live.hud, &view, surface, Instant::now())?;
-        let tree = &self.live.hud.tree;
-        let editing = tree.focused().filter(|&id| tree.is_text_editing(id));
-        self.window.set_ime_allowed(editing.is_some());
-        if let Some(bounds) = editing.and_then(|id| {
-            let caret = tree.text_edit(id)?.caret_utf16();
-            tree.bounds_for_range_utf16(id, fret_core::Utf16Range::new(caret, caret))
-        }) {
+        let query = self.live.hud.ime_query();
+        self.window.set_ime_allowed(query.is_some());
+        if let Some(query) = query {
+            let bounds = query.cursor_area;
             self.window.set_ime_cursor_area(
                 LogicalPosition::new(bounds.x, bounds.y),
                 LogicalSize::new(bounds.width, bounds.height),

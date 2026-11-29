@@ -1060,7 +1060,10 @@ fn detaching_an_editor_retires_its_focus_clipboard_ime_and_capture() {
     assert!(!tree.can_interact_in(root, editor, Interaction::Edit));
     // Even explicit focus on a separate layout root must not route input from this root.
     tree.set_focus(Some(editor));
-    assert!(tree.ime_query(root).is_none());
+    assert!(
+        tree.ime_query(root, &mut fret_core::text::TextLayoutCache::new())
+            .is_none()
+    );
     assert!(tree.copy_selection(root).is_none());
     for event in [
         InputEvent::TextCommit("lost".into()),

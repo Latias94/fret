@@ -9,10 +9,7 @@ use fret_core::{
 };
 use fret_data::{DataStore, UiValue, expr::CompiledExpr};
 use fret_render::{Color, DrawList, UiSurface};
-use fret_wgpu::{
-    FrameStats, PassTargetKey, WgpuUiRenderer, atlas::FontSource, ortho_projection,
-    renderer::InstanceUpload,
-};
+use fret_wgpu::{FrameStats, PassTargetKey, WgpuUiRenderer, renderer::InstanceUpload};
 
 use super::{layout_with_text, spawn_child, text_cache};
 
@@ -176,7 +173,6 @@ fn local_update(
         height: size,
         scale_factor: 1.0,
     };
-    let projection = ortho_projection(size, size);
     let (mut tree, root) = scene();
     let mut store = DataStore::new();
     let labels = ["A", "AA"].map(Arc::<str>::from);
@@ -220,15 +216,7 @@ fn local_update(
                     &list,
                     TARGET,
                     surface,
-                    |id| {
-                        text.font(id).map(|font| FontSource {
-                            data: font.face.data.data(),
-                            index: font.face.index,
-                            normalized_coords: &font.normalized_coords,
-                            embolden: font.synthesis.embolden(),
-                            skew_degrees: font.synthesis.skew(),
-                        })
-                    },
+                    &text,
                     InstanceUpload {
                         queue,
                         encoder: &mut encoder,
@@ -247,7 +235,9 @@ fn local_update(
                 color_attachments: &[Some(attachment(wgpu::LoadOp::Load))],
                 ..Default::default()
             });
-            renderer.render(uploaded.pass_state(), &mut pass, projection);
+            renderer
+                .render_screen(uploaded.pass_state(), &mut pass)
+                .unwrap();
         }
         let submission = queue.submit([encoder.finish()]);
         uploaded.submitted(&submission);
@@ -348,10 +338,9 @@ impl ScrollTarget {
                 ))],
                 ..Default::default()
             });
-            let projection = ortho_projection(width, height);
             for (index, state) in self.states.iter().enumerate() {
                 pass.set_viewport(index as f32 * width, 0.0, width, height, 0.0, 1.0);
-                self.renderer.render(state, &mut pass, projection);
+                self.renderer.render_screen(state, &mut pass).unwrap();
             }
         }
         let submission = self.queue.submit([encoder.finish()]);

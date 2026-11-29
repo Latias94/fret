@@ -40,7 +40,7 @@ to Fret while it wants the keyboard, and always forward raw key releases to the 
 tracker. Dispatch shortcuts and editing commands before offering native printable text. A
 `TextCommit` from the window system carries committed IME text. On adapters with separate key
 and text events, avoid generating a second commit for active preedit. The native host uses
-`InputResponse::accepts_text` for this decision. Query `UiTree::ime_query(root)` after layout to
+`InputResponse::accepts_text` for this decision. Query `UiTree::ime_query(root, &mut text)` after layout to
 publish OS IME enablement, `ImePurpose` (`Normal` / `Password`), and logical candidate rectangle,
 and pass the same surface root to `copy_selection`, `cut_selection`, and `paste_text`. These
 helpers enforce active modal and focus scopes, read-only edits, secret redaction, and preedit
@@ -104,31 +104,27 @@ automation suppress feedback while still exercising the same UI actions.
 
 ### 3. Step gameplay or the editor model
 
-Apply actions at the start of your deterministic game or editor step. Update changed store paths
-from the resulting model and flush the mounted blueprint. Use stable `id` and `key` values for
+Apply actions at the start of your deterministic game or editor step. Write changed store paths
+from the resulting model. Use stable `id` and `key` values for
 authored nodes so a reload can preserve compatible focus, scroll, and drafts. `state`, `computed`,
 and authored tokens are local to their mount. Use `extern` to declare shared host path kinds and
-read-only UI bindings. Feed elapsed UI time to
-`UiTree::tick_animations(dt)` (declarative `.fret` transitions and keyframes lower directly onto
-`UiTree`). Keep events and `EditPhase` attached to the originating surface when multiple windows
-share a model.
+read-only UI bindings. Keep events and `EditPhase` attached to the originating surface when
+multiple windows share a model.
 
 ### 4. Sync and render
 
-1. Call `layout_tree` with `ViewportMetrics` and the target's logical dimensions. Use the same
-   text cache for measurement and extraction. DPI or zoom changes both geometry and glyph scale.
-2. Call `extract_draw_list` into the surface's reusable draw list when layout or paint changed.
-3. Call `WgpuUiRenderer::prepare_with_fonts` with the target key and the logical `UiSurface`.
-   Resolve each requested font through the `TextLayoutCache` and return a `FontSource` with its
-   face index, variation coordinates, and synthesis settings. `DrawList` carries its cache's
-   `(font_namespace, font_db_rev)` so local IDs can repeat across surfaces. A manual list has a
-   unique default namespace. To share a manual font database across lists, allocate a namespace
-   once with `fret_render::next_font_namespace()` and stamp each list with `set_font_scope`.
-   Advance the revision after changing the faces or synthesis for those local IDs.
-4. Record `renderer.render(&pass_state, &mut pass, projection)` into an engine pass. Use
-   `ortho_projection(width, height)` for an overlay. Pass the camera view-projection matrix for
-   `WorldSpace3D` where Fret also applies the surface model matrix. Submit and present through
-   the engine.
+1. Run `UiSurfaceRuntime::step` with the logical `ViewportMetrics`, physical scale, elapsed time,
+   and mounted blueprints. It flushes the mounts and Rust bindings, advances motion, calls
+   `layout_tree_with_text`, and extracts a draw list when the frame changes. Use
+   `layout_tree_with_text_and_measure` to supply intrinsic sizes for custom non-text leaves.
+2. Call `WgpuUiRenderer::prepare_with_resolver` with the target key, logical `UiSurface`, and
+   the `TextLayoutCache` as the `FontResolver`. The list carries a `FontScope` containing the
+   cache namespace and revision. To share a manual font database across lists, allocate a
+   namespace once with `fret_render::next_font_namespace()` and stamp each list with
+   `set_font_scope`. Advance the revision after changing the faces or synthesis for those IDs.
+3. Record with `renderer.render_screen(&pass_state, &mut pass)` for an overlay or offscreen
+   surface. Pass the camera view-projection matrix to `render_with_projection` for `WorldSpace3D`,
+   where Fret also applies the surface model matrix. Submit and present through the engine.
 
 Record the scene and every texture producer before the consumer UI pass. Load an existing scene
 color attachment for an overlay. For world-space UI, use the scene depth attachment and a compatible
@@ -143,8 +139,8 @@ render with a new camera projection directly. Pass a new `WorldSpace3D` model ma
 pixels-per-unit to prepare to update only uniforms. Gamma, HDR white scale, and target encoding
 are read at render time and also preserve prepared geometry. Call
 `StagingUploadToken::submitted` with the submission of the encoder used by `prepare_with_staging`
-to make the uploaded frame eligible for reuse. On WebGPU (`wasm32`), register a bundled font into `TextLayoutCache::font_collection_mut()`
-because browsers do not expose OS font directories. Instrument incremental work with
+to make the uploaded frame eligible for reuse. On WebGPU (`wasm32`), use
+`TextLayoutCache::register_font_bytes` to register a bundled font. Instrument incremental work with
 `CoreFrameStats`, `UiSnapshot`, and renderer `FrameStats` before adding a cache.
 [Performance rules](adr/0010-performance-registries-and-non-goals.md)
 

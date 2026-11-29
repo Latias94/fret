@@ -3,7 +3,7 @@
 use std::{fmt, sync::Arc};
 
 use etagere::{AllocId, Allocation, BucketedAtlasAllocator, Rectangle, Size, point2, size2};
-use fret_render::{FontScope, GlyphKey, PositionedGlyph, Rect};
+use fret_render::{FontScope, FontSource, GlyphKey, PositionedGlyph, Rect};
 use rustc_hash::{FxHashMap, FxHashSet};
 use swash::FontRef;
 use swash::scale::{
@@ -18,16 +18,6 @@ const PAGE_SIZE: u32 = 512;
 const PAGES_PER_FORMAT: usize = 8;
 pub(crate) const MAX_GLYPH_Q4: u16 = 254 * 16;
 const MAX_EMPTY_GLYPHS: usize = 256;
-
-/// Borrowed font face and variation instance for resolving draw-list glyph IDs.
-#[derive(Debug, Clone, Copy)]
-pub struct FontSource<'a> {
-    pub data: &'a [u8],
-    pub index: u32,
-    pub normalized_coords: &'a [i16],
-    pub embolden: bool,
-    pub skew_degrees: Option<f32>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Variant {

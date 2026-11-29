@@ -12,13 +12,13 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 use fret_render::{
-    BatchBreakCounts, ColorTransfer, DrawCmd, DrawList, DrawListCacheKey, MaterialId, Rect,
-    TextureId, UiSurface,
+    BatchBreakCounts, ColorTransfer, DrawCmd, DrawList, DrawListCacheKey, FontResolver, FontSource,
+    MaterialId, Rect, TextureId, UiSurface, font_resolver,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
-use crate::atlas::{FontSource, GlyphAtlas, GlyphRaster, MAX_GLYPH_Q4};
+use crate::atlas::{GlyphAtlas, GlyphRaster, MAX_GLYPH_Q4};
 use crate::batch::{BatchBreak, BatchKey, Batcher, Bounds, Pipeline};
 
 pub(crate) use resources::texture_binding;
@@ -193,6 +193,8 @@ pub enum RenderError {
     InvalidSurface,
     #[error("pass state belongs to a different renderer")]
     ForeignPassState,
+    #[error("a world-space surface requires an explicit projection")]
+    ProjectionRequired,
 }
 
 /// Statistics for a successfully prepared frame.
@@ -635,20 +637,27 @@ impl WgpuUiRenderer {
         target: PassTargetKey,
         surface: UiSurface,
     ) -> Result<FrameStats, RenderError> {
-        self.prepare_with_fonts(state, queue, draw_list, target, surface, |_| None)
+        self.prepare_with_resolver(
+            state,
+            queue,
+            draw_list,
+            target,
+            surface,
+            &font_resolver(|_| None),
+        )
     }
 
     /// Prepares a frame, querying the caller's font cache on glyph atlas misses.
     /// Each local font ID identifies a face, variations, and synthesis within the draw list's
     /// [`DrawList::font_scope`]. Re-extract the list after changing its font database.
-    pub fn prepare_with_fonts<'a>(
+    pub fn prepare_with_resolver(
         &mut self,
         state: &mut UiPassState,
         queue: &wgpu::Queue,
         draw_list: &DrawList,
         target: PassTargetKey,
         surface: UiSurface,
-        fonts: impl Fn(u32) -> Option<FontSource<'a>>,
+        fonts: &impl FontResolver,
     ) -> Result<FrameStats, RenderError> {
         self.prepare_frame(
             state,
@@ -667,28 +676,28 @@ impl WgpuUiRenderer {
     }
 
     /// Prepares a frame and returns the draw boundaries in recording order.
-    pub fn prepare_with_trace<'fonts, 'state>(
+    pub fn prepare_with_trace<'state>(
         &mut self,
         state: &'state mut UiPassState,
         queue: &wgpu::Queue,
         draw_list: &DrawList,
         target: PassTargetKey,
         surface: UiSurface,
-        fonts: impl Fn(u32) -> Option<FontSource<'fonts>>,
+        fonts: &impl FontResolver,
     ) -> Result<(FrameStats, impl Iterator<Item = BatchBreak> + 'state), RenderError> {
-        let stats = self.prepare_with_fonts(state, queue, draw_list, target, surface, fonts)?;
+        let stats = self.prepare_with_resolver(state, queue, draw_list, target, surface, fonts)?;
         Ok((stats, state.geometry.batcher.trace()))
     }
 
     /// Records the instance upload into the caller's encoder before the UI pass.
     /// Acknowledge submission with [`StagingUploadToken::submitted`] to enable reuse.
-    pub fn prepare_with_staging<'state, 'fonts>(
+    pub fn prepare_with_staging<'state>(
         &mut self,
         state: &'state mut UiPassState,
         draw_list: &DrawList,
         target: PassTargetKey,
         surface: UiSurface,
-        fonts: impl Fn(u32) -> Option<FontSource<'fonts>>,
+        fonts: &impl FontResolver,
         upload: InstanceUpload<'_>,
     ) -> Result<StagingUploadToken<'state>, RenderError> {
         self.prepare_frame(
@@ -706,13 +715,13 @@ impl WgpuUiRenderer {
         Ok(StagingUploadToken { state })
     }
 
-    fn prepare_frame<'a>(
+    fn prepare_frame(
         &mut self,
         state: &mut UiPassState,
         queue: &wgpu::Queue,
         list: &DrawList,
         (target, surface): (PassTargetKey, UiSurface),
-        fonts: impl Fn(u32) -> Option<FontSource<'a>>,
+        fonts: &impl FontResolver,
         upload: impl FnOnce(
             &wgpu::Buffer,
             NonZeroU64,
@@ -786,7 +795,7 @@ impl WgpuUiRenderer {
         pins.clear();
         let unresolved_font = Cell::new(false);
         let resolve = |id| {
-            let source = fonts(id);
+            let source = fonts.resolve_font(id);
             if source.is_none() {
                 unresolved_font.set(true);
             }
@@ -1165,11 +1174,35 @@ impl WgpuUiRenderer {
         Ok(slot.flags as f32)
     }
 
-    /// Records this state inside the caller's active pass. Use [`ortho_projection`] for a
-    /// screen-aligned surface, or the camera projection times view for a centered world panel.
+    /// Records a screen overlay or offscreen surface using its prepared logical extent.
+    pub fn render_screen(
+        &self,
+        state: &UiPassState,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<(), RenderError> {
+        if !Arc::ptr_eq(&self.id, &state.renderer_id) {
+            return Err(RenderError::ForeignPassState);
+        }
+        if let Some(frame) = &state.prepared {
+            if frame.signature.world_space {
+                return Err(RenderError::ProjectionRequired);
+            }
+            let (width, height) = frame.signature.logical_size;
+            self.render_with_projection(state, pass, ortho_projection(width, height));
+        }
+        Ok(())
+    }
+
+    /// Records this state inside the caller's active pass with a caller-provided projection.
+    /// For world panels pass the camera projection times view matrix.
     /// A prepared state can be drawn with several projections in the same submission.
     /// Custom hardware scissors use a full-sized, orthographic 2D viewport and reset to its extent.
-    pub fn render(&self, state: &UiPassState, pass: &mut wgpu::RenderPass<'_>, projection: Matrix) {
+    pub fn render_with_projection(
+        &self,
+        state: &UiPassState,
+        pass: &mut wgpu::RenderPass<'_>,
+        projection: Matrix,
+    ) {
         let Some(frame) = state
             .prepared
             .as_ref()

@@ -6,7 +6,7 @@ use fret_core::{
         CueTrigger, DragKindId, DragPayload, DropTarget, KeyCode, KeyStroke, PointerCapture,
         PointerPhase,
     },
-    layout::{Length, Position, Size, ViewportMetrics, layout_tree},
+    layout::{Length, Position, ViewportMetrics},
     semantics::SemanticsRole,
 };
 use fret_data::parse_blueprint;
@@ -259,17 +259,11 @@ fn paint_check_preserves_pending_observer_counters_for_the_next_pump() {
         NodeKind::Box,
         NodeStyle::default().with(|style| {
             style.position = Position::Absolute;
+            style.height = Length::Px(24.0);
         }),
     );
     ui.tree.append_child(root, empty).unwrap();
-    layout_tree(
-        &mut ui.tree,
-        ViewportMetrics::new((96.0, 64.0)),
-        |_, _, _, _, _| Size {
-            width: 0.0,
-            height: 24.0,
-        },
-    );
+    ui.layout();
     ui.dispatch(InputEvent::PointerLeave {
         id: PointerId::Mouse,
     });

@@ -410,6 +410,84 @@ fn text_input(tree: &mut UiTree, text: &str) -> NodeId {
 }
 
 #[test]
+fn canonical_layout_remeasures_with_new_fonts_and_exposes_prepaint_geometry() {
+    use fret_core::layout::{layout_tree_with_text, layout_tree_with_text_and_measure};
+    use fret_render::FontResolver;
+
+    let mut tree = UiTree::new();
+    let mut cache = TextLayoutCache::new();
+    let root = text_input(&mut tree, "AA AA AA");
+    tree.style_mut(root, |style| style.width = Length::Px(40.0))
+        .unwrap();
+    let metrics = ViewportMetrics::new((180.0, 140.0));
+    layout_tree_with_text(&mut tree, metrics, &mut cache, 1.25);
+    let empty_font_height = tree.bounds(root).unwrap().height;
+    tree.clear_dirty();
+
+    assert_eq!(cache.register_font_bytes(AHEM), 1);
+    let custom_probes = std::cell::Cell::new(0);
+    layout_tree_with_text_and_measure(&mut tree, metrics, &mut cache, 1.25, |_, _, _, _, _| {
+        custom_probes.set(custom_probes.get() + 1);
+        Size {
+            width: 100.0,
+            height: 100.0,
+        }
+    });
+    let bounds = tree.bounds(root).unwrap();
+    assert_eq!(bounds.width, 40.0);
+    assert!(bounds.height > empty_font_height);
+    assert_eq!(custom_probes.get(), 0);
+    assert_eq!(cache.semantic_lines(&tree, root).count(), 3);
+    assert!(
+        cache.resolve_font(0).is_none(),
+        "geometry alone should not extract glyphs"
+    );
+
+    let range = fret_core::Utf16Range::new(6, 7);
+    let selection = tree
+        .bounds_for_range_utf16(root, range, &mut cache)
+        .unwrap();
+    assert!(selection.y > 20.0);
+    assert_eq!(
+        tree.char_index_for_point_utf16(root, [selection.x + 1.0, selection.y + 1.0], &mut cache),
+        Some(6)
+    );
+    assert!(tree.ime_query(root, &mut cache).unwrap().cursor_area.y > 20.0);
+
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, &mut cache, 1.25, &mut list);
+    assert!(!list.glyphs().is_empty());
+    let source = cache.resolve_font(list.glyphs()[0].key.font_id).unwrap();
+    assert_eq!(source.data, AHEM);
+}
+
+#[test]
+fn caller_measure_runs_for_non_text_geometry_and_keeps_known_dimensions() {
+    use fret_core::layout::layout_tree_with_text_and_measure;
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.width = Length::Px(70.0)),
+    );
+    let mut text = TextLayoutCache::new();
+    layout_tree_with_text_and_measure(
+        &mut tree,
+        ViewportMetrics::new((120.0, 100.0)),
+        &mut text,
+        1.0,
+        |id, _, _, known, _| {
+            assert_eq!(id, root);
+            assert!(known.width.is_none_or(|width| width == 70.0));
+            Size {
+                width: 999.0,
+                height: 34.0,
+            }
+        },
+    );
+    assert_eq!(tree.bounds(root), Some(Rect::new(0.0, 0.0, 70.0, 34.0)));
+}
+
+#[test]
 fn empty_editor_caret_and_ime_bounds_use_the_resolved_font_size() {
     let mut tree = UiTree::new();
     let id = text_input(&mut tree, "");
@@ -422,21 +500,21 @@ fn empty_editor_caret_and_ime_bounds_use_the_resolved_font_size() {
         |_, _, _, _, _| Size::ZERO,
     );
     tree.set_bounds(id, Rect::new(10.0, 15.0, 120.0, 64.0));
-    let query = tree.ime_query(id).unwrap();
+    let mut cache = TextLayoutCache::new();
+    let query = tree.ime_query(id, &mut cache).unwrap();
     assert_eq!(query.node, id);
     assert_eq!(query.purpose, ImePurpose::Normal);
     assert_eq!(query.marked_range_utf16, None);
     assert_eq!(query.cursor_area, Rect::new(13.0, 19.0, 1.0, 22.0));
 
-    let mut cache = TextLayoutCache::new();
     let mut out = DrawList::new();
     extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
     let rect = tree
-        .bounds_for_range_utf16(id, fret_core::Utf16Range::new(0, 0))
+        .bounds_for_range_utf16(id, fret_core::Utf16Range::new(0, 0), &mut cache)
         .unwrap();
     assert_eq!((rect.x, rect.y, rect.height), (13.0, 19.0, 22.0));
     assert!(rect.width > 0.0);
-    assert_eq!(tree.ime_query(id).unwrap().cursor_area, rect);
+    assert_eq!(tree.ime_query(id, &mut cache).unwrap().cursor_area, rect);
     assert!(
         out.commands()
             .iter()
@@ -471,7 +549,7 @@ fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
     let mut out = DrawList::new();
     extract_draw_list(&tree, root, &mut cache, 2.0, &mut out);
     assert_eq!(
-        tree.ime_query(root).unwrap().cursor_area,
+        tree.ime_query(root, &mut cache).unwrap().cursor_area,
         Rect::new(31.0, 12.0, 1.0, 6.0)
     );
 
@@ -483,7 +561,7 @@ fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
         },
     );
     extract_draw_list(&tree, root, &mut cache, 2.0, &mut out);
-    let query = tree.ime_query(root).unwrap();
+    let query = tree.ime_query(root, &mut cache).unwrap();
     assert_eq!(
         query.marked_range_utf16,
         Some(fret_core::Utf16Range::new(1, 3))
@@ -496,7 +574,7 @@ fn ime_and_clipboard_require_focus_and_active_editing() {
     let mut tree = UiTree::new();
     let id = text_input(&mut tree, "abc");
     let assert_blocked = |tree: &mut UiTree| {
-        assert!(tree.ime_query(id).is_none());
+        assert!(tree.ime_query(id, &mut TextLayoutCache::new()).is_none());
         assert_eq!(tree.copy_selection(id), None);
         assert_eq!(tree.cut_selection(id, ChangeSource::Keyboard), None);
         assert!(!tree.paste_text(id, "changed", ChangeSource::Keyboard));
@@ -567,7 +645,12 @@ fn secret_editor_uses_password_ime_and_only_accepts_clipboard_input() {
             node.flags = SemanticsFlags::SECRET;
         })),
     );
-    assert_eq!(tree.ime_query(id).unwrap().purpose, ImePurpose::Password);
+    assert_eq!(
+        tree.ime_query(id, &mut TextLayoutCache::new())
+            .unwrap()
+            .purpose,
+        ImePurpose::Password
+    );
     assert!(tree.set_text_selection_utf16(id, [0, 6]));
     assert_eq!(tree.copy_selection(id), None);
     assert_eq!(tree.cut_selection(id, ChangeSource::Keyboard), None);
@@ -624,7 +707,9 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
         Some(fret_core::Utf16Range::new(1, 5))
     );
     assert_eq!(
-        tree.ime_query(id).unwrap().marked_range_utf16,
+        tree.ime_query(id, &mut TextLayoutCache::new())
+            .unwrap()
+            .marked_range_utf16,
         Some(fret_core::Utf16Range::new(1, 5))
     );
     assert_eq!(
@@ -737,11 +822,11 @@ fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
         Some(fret_core::Utf16Range::new(5, 5))
     );
     let rect = tree
-        .bounds_for_range_utf16(id, fret_core::Utf16Range::new(5, 6))
+        .bounds_for_range_utf16(id, fret_core::Utf16Range::new(5, 6), &mut cache)
         .unwrap();
     assert!((rect.x - 15.0).abs() < 0.01 && rect.y > 25.0 && rect.width > 0.0 && rect.height > 0.0);
     assert_eq!(
-        tree.char_index_for_point_utf16(id, [rect.x + 1.0, rect.y + 1.0]),
+        tree.char_index_for_point_utf16(id, [rect.x + 1.0, rect.y + 1.0], &mut cache),
         Some(5)
     );
 
@@ -836,15 +921,17 @@ fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
         },
     );
     assert_eq!(tree.bounds(id).unwrap().width, 24.0 + 30.0 + 16.0);
+    {
+        let mut inline = cache.inline_boxes(&tree, id);
+        let (slot, bounds) = inline.next().unwrap();
+        assert_eq!(
+            (slot, bounds.x, bounds.width, bounds.height),
+            (42, 24.0, 30.0, 12.0)
+        );
+        assert!(inline.next().is_none());
+    }
     let mut list = DrawList::new();
     extract_draw_list(&tree, id, &mut cache, 2.0, &mut list);
-    let mut inline = cache.inline_boxes(id);
-    let (slot, bounds) = inline.next().unwrap();
-    assert_eq!(
-        (slot, bounds.x, bounds.width, bounds.height),
-        (42, 24.0, 30.0, 12.0)
-    );
-    assert!(inline.next().is_none());
     let runs: Vec<_> = list
         .commands()
         .iter()
@@ -887,7 +974,7 @@ fn read_only_text_allows_selection_and_copy_without_any_edit_path() {
         "X",
         source
     ));
-    assert!(tree.ime_query(field).is_none());
+    assert!(tree.ime_query(field, &mut TextLayoutCache::new()).is_none());
     let _ = tree.dispatch_input(
         field,
         InputEvent::ImePreedit {
@@ -970,7 +1057,10 @@ fn read_only_editor_paints_focus_and_ignores_pointer_selection_when_unfocused_or
             );
         }
     };
-    assert_eq!(tree.char_index_for_point_utf16(field, [2.0, 2.0]), Some(0));
+    assert_eq!(
+        tree.char_index_for_point_utf16(field, [2.0, 2.0], &mut cache),
+        Some(0)
+    );
     click(&mut tree);
     assert_eq!(tree.focused(), Some(trapped));
     assert_eq!(
@@ -1040,7 +1130,7 @@ fn reparenting_under_read_only_cancels_the_edit_without_blur_commit() {
         assert!(!tree.is_text_editing(id));
         assert_eq!(tree.kind(id), Some(&NodeKind::Text("original".into())));
     }
-    assert!(tree.ime_query(root).is_none());
+    assert!(tree.ime_query(root, &mut TextLayoutCache::new()).is_none());
     assert!(tree.pending_actions().is_empty());
 }
 

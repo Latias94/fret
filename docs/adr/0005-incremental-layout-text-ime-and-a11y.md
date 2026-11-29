@@ -32,13 +32,13 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 - **RTL width-key invariant**: Omitting `max_width` on unwrapped `Alignment::Start` text is valid ONLY when `!layout.is_rtl()` (in RTL, `Start` right-aligns against the container width).
 - **Pure-Data Rich Text Boundary (M4)**: Expose a compact data-only `RichText` (`Vec<TextSpan>` for per-range color/weight/size/underline + `parley::InlineBox` slots for inline game button/currency icons) directly over `parley::RangedBuilder`. Markup parsers (Markdown, BBCode, game dialogue tags) and syntax highlighters (`tree-sitter`/`syntect`) stay strictly outside core and feed `Vec<TextSpan>` into Fret.
 - Separate lightweight intrinsic metric measurement (`min_content` / `max_content`) from glyph emission so Taffy probe passes never construct glyph run vectors.
-- After a font database change, invalidate text measurements before the next layout. Extraction stamps the text cache's namespace and font revision on the `DrawList`. [ADR-0004](./0004-drawlist-and-lean-wgpu-pipeline.md)
+- `layout_tree_with_text` invalidates measurements when the font scope or scale changes. Editor geometry, inline boxes, and semantic lines resolve on demand at the computed content width. Extraction stamps the text cache's namespace and font revision on the `DrawList`. [ADR-0004](./0004-drawlist-and-lean-wgpu-pipeline.md)
 - Forward `parley/complex-scripts` through an opt-in Cargo feature `complex-scripts` on `fret-core` (re-exported by `fret-data`/`fret-widgets`/`fret-host`, default OFF) so CJK/SEA hosts enable ICU4X dictionary segmentation through Fret's dependency surface without depending on `parley` directly.
 
 ### 3. UTF-16 IME, Host Query & Clipboard Helpers (`fret-core::text`)
 - Implement compact UTF-8/grapheme/word-boundary navigation (~400–500 LOC) directly in `fret-core::text`.
 - Store editing state in a sparse `SecondaryMap<NodeId, TextEditState>` column. The platform IME methods (`selected_range_utf16`, `marked_range_utf16`, `text_for_range_utf16`, `bounds_for_range_utf16`, `char_index_for_point_utf16`, `replace_text_in_range_utf16`) use UTF-16 indices and `Utf16Range` for half-open ranges.
-  - `UiTree::ime_query(root)` returns `ImeQuery { node, purpose, cursor_area, marked_range_utf16 }` in surface-local logical pixels. Secret editors use `ImePurpose::Password`.
+  - `UiTree::ime_query(root, &mut text)` returns `ImeQuery { node, purpose, cursor_area, marked_range_utf16 }` in surface-local logical pixels. Secret editors use `ImePurpose::Password`.
   - `copy_selection`, `cut_selection`, and `paste_text` take the surface root and enforce the current interaction scope, editing eligibility, and active preedit rules. Secret fields suppress clipboard export.
 - Reject conflicting accessibility text edits while IME preedit composition is active so CJK composition is never dropped or double-committed.
 

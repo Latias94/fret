@@ -1,3 +1,4 @@
+use fret_render::{FontSource, font_resolver};
 use std::{
     env,
     error::Error,
@@ -12,7 +13,7 @@ use std::{
 
 use fret_core::text::GlyphFont;
 use fret_render::{DrawList, UiSurface};
-use fret_wgpu::{PassTargetKey, WgpuUiRenderer, atlas::FontSource, ortho_projection};
+use fret_wgpu::{PassTargetKey, WgpuUiRenderer, ortho_projection};
 
 type GoldenResult<T> = Result<T, Box<dyn Error>>;
 
@@ -104,15 +105,22 @@ pub(super) fn render_offscreen<'a>(
     let mut renderer = WgpuUiRenderer::new(&device);
     let mut state = renderer.create_pass_state();
     renderer
-        .prepare_with_fonts(&mut state, &queue, list, key, surface, |id| {
-            font(id).map(|font| FontSource {
-                data: font.face.data.data(),
-                index: font.face.index,
-                normalized_coords: &font.normalized_coords,
-                embolden: font.synthesis.embolden(),
-                skew_degrees: font.synthesis.skew(),
-            })
-        })
+        .prepare_with_resolver(
+            &mut state,
+            &queue,
+            list,
+            key,
+            surface,
+            &font_resolver(|id| {
+                font(id).map(|font| FontSource {
+                    data: font.face.data.data(),
+                    index: font.face.index,
+                    normalized_coords: &font.normalized_coords,
+                    embolden: font.synthesis.embolden(),
+                    skew_degrees: font.synthesis.skew(),
+                })
+            }),
+        )
         .expect("prepare golden frame");
 
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -129,7 +137,7 @@ pub(super) fn render_offscreen<'a>(
             })],
             ..Default::default()
         });
-        renderer.render(
+        renderer.render_with_projection(
             &state,
             &mut pass,
             ortho_projection(width as f32, height as f32),

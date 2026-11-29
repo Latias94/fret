@@ -3,10 +3,8 @@ use std::time::{Duration, Instant};
 use accesskit_winit::WindowEvent as AccessEventKind;
 use fret_core::behaviors::KeepLifecycle;
 use fret_core::input::{DragKindId, DragSession, PointerPhase as Mouse};
-use fret_core::paint::extract_draw_list;
 use fret_core::{InputEvent, InputResponse, PointerButton, PointerId};
 use fret_render::DrawList;
-use fret_wgpu::ortho_projection;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{
@@ -338,20 +336,14 @@ impl<A: HostApp> Driver<A> {
             self.app.vector_frame(surface, ui, VectorFrame {
                 renderer: &mut gpu.renderer, prepass: &mut prepass, encoder: &mut encoder, screen,
             })?;
-            let _ = ui.tree.tick_animations(dt);
-            ui.store.flush(&mut ui.tree);
-            let fonts_changed = ui.list.font_scope() != ui.text.font_scope();
-            if window.extracted != Some(surface) || ui.tree.has_dirty_visuals() || fonts_changed {
-                window.layout_ui(ui);
-                extract_draw_list(&ui.tree, ui.root, &mut ui.text, screen.scale_factor(), &mut ui.list);
-                window.extracted = Some(surface);
-                ui.tree.clear_dirty();
-            }
+            let mut input = window.frame_input(ui, dt);
+            input.force_extract = window.extracted != Some(surface);
+            ui.step(input, self.app.frame_mounts(surface))?;
+            window.extracted = Some(surface);
             window.set_ui_cursor(ui.tree.cursor_icon());
             gpu.prepare(ui, window, screen)?;
             let view = frame.texture.create_view(&Default::default());
             {
-                let (width, height) = screen.logical_size();
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &view, resolve_target: None, depth_slice: None,
@@ -361,7 +353,7 @@ impl<A: HostApp> Driver<A> {
                     })],
                     ..Default::default()
                 });
-                gpu.renderer.render(&window.pass, &mut pass, ortho_projection(width, height));
+                gpu.renderer.render_screen(&window.pass, &mut pass)?;
             }
             let _submission = gpu.queue.submit([encoder.finish()]);
             // A rejected command buffer can still return a submission index.
@@ -402,7 +394,7 @@ impl<A: HostApp> Driver<A> {
             if let Some((window, _, ui)) = self.session.active_mut(id) {
                 window.update_ime(ui);
                 let target = GraftTarget { tree_id: ui.tree_id, scale: window.coordinates.scale() };
-                window.a11y.update_if_active(&mut ui.tree, ui.root, &ui.text, target,
+                window.a11y.update_if_active(&mut ui.tree, ui.root, &mut ui.text, target,
                     |update| window.accesskit.update_if_active(update));
             }
         }
@@ -438,7 +430,10 @@ impl<A: HostApp> Driver<A> {
         ) -> InputResponse {
             let Some((window, surface, ui)) = self.session.active_mut(id)
             else { return InputResponse::default(); };
-            refresh_input_layout(ui, &event, |ui| window.layout_ui(ui));
+            if let Err(error) = refresh_input_layout(ui, &event, self.app.frame_mounts(surface), |ui| window.layout_ui(ui)) {
+                self.app.on_error(id, &error.to_string());
+                return InputResponse::default();
+            }
             if self.app.intercept_input(surface, ui, &event) {
                 window.window.request_redraw();
                 return InputResponse { consumed: true, ..Default::default() };

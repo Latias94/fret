@@ -8,9 +8,7 @@ use fret_core::{
     NodeStyle, PointerButton, PointerEvents, PointerId, Ray3, UiAction, UiTree, WorldUiHit,
     WorldUiQuad,
     input::{CueTrigger, HapticKind, PointerPhase, UiCue},
-    layout::{
-        AvailableSpace, Direction, EdgeInsets, Length, Position, Size, ViewportMetrics, layout_tree,
-    },
+    layout::{Direction, EdgeInsets, Length, Position, ViewportMetrics, layout_tree_with_text},
     paint::extract_draw_list,
     ray_plane_to_ui_point,
     text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
@@ -24,8 +22,7 @@ use fret_data::{
 use fret_render::{Color, Corners, DrawCmd, DrawList, MaterialId, TextureId, UiSurface};
 use fret_wgpu::{
     AlphaMode, ColorTransfer, ExternalTextureDesc, FrameStats, MaterialDesc, PassTargetKey,
-    UiPassState, WgpuUiRenderer, atlas::FontSource, ortho_projection,
-    renderer::QUAD_SHADER_PRELUDE,
+    UiPassState, WgpuUiRenderer, renderer::QUAD_SHADER_PRELUDE,
 };
 use glam::{Mat4, Vec3, camera::rh::proj::directx::perspective, vec3};
 use wgpu::util::DeviceExt;
@@ -92,21 +89,11 @@ impl Layer {
 
     fn extract(&mut self, surface: UiSurface) {
         let scale = surface.scale_factor();
-        layout_tree(
+        layout_tree_with_text(
             &mut self.tree,
             ViewportMetrics::new(surface.logical_size()),
-            |id, kind, style, known, available| {
-                let Some(content) = kind.text_content() else {
-                    return Size::ZERO;
-                };
-                let width = known
-                    .width
-                    .map_or(available.width, AvailableSpace::Definite);
-                let (width, height) = self
-                    .text
-                    .measure_intrinsic(id, content, style, width, scale);
-                Size { width, height }
-            },
+            &mut self.text,
+            scale,
         );
         extract_draw_list(&self.tree, self.root, &mut self.text, scale, &mut self.list);
         self.tree.clear_dirty();
@@ -120,15 +107,14 @@ impl Layer {
         surface: UiSurface,
     ) -> FrameStats {
         renderer
-            .prepare_with_fonts(&mut self.pass, queue, &self.list, target, surface, |id| {
-                self.text.font(id).map(|font| FontSource {
-                    data: font.face.data.data(),
-                    index: font.face.index,
-                    normalized_coords: &font.normalized_coords,
-                    embolden: font.synthesis.embolden(),
-                    skew_degrees: font.synthesis.skew(),
-                })
-            })
+            .prepare_with_resolver(
+                &mut self.pass,
+                queue,
+                &self.list,
+                target,
+                surface,
+                &self.text,
+            )
             .expect("prepare UI layer")
     }
 
@@ -253,7 +239,9 @@ impl Hud {
                 .ok_or("missing cooldown node")?,
             particle_node: find_node(&layer.tree, root, "particles")
                 .ok_or("missing particles node")?,
-            accent_path: store.find_path("$accent").ok_or("missing accent token")?,
+            accent_path: store
+                .find_path(&mounted.namespace().qualify("$accent"))
+                .ok_or("missing accent token")?,
             layer,
             store,
             mounted,
@@ -307,22 +295,16 @@ impl Hud {
             Some(bytemuck::bytes_of(&particle_params)),
         )
         .expect("particle payload");
+        tree.set_custom_vertex_count(
+            self.particle_node,
+            if self.burst_age < BURST {
+                6 * PARTICLES
+            } else {
+                0
+            },
+        )
+        .expect("particle geometry");
         self.layer.extract(surface);
-        for cmd in self.layer.list.commands_mut() {
-            if let DrawCmd::CustomMaterial {
-                material,
-                vertex_count,
-                ..
-            } = cmd
-                && *material == self.particle_material
-            {
-                *vertex_count = if self.burst_age < BURST {
-                    6 * PARTICLES
-                } else {
-                    0
-                };
-            }
-        }
     }
 }
 
@@ -1001,16 +983,17 @@ impl Sandbox {
                 wgpu::LoadOp::Clear(BACKGROUND),
             );
             self.cube.render(&mut pass, 1);
-            self.renderer
-                .render(&self.panel.pass, &mut pass, projection.to_cols_array_2d());
+            self.renderer.render_with_projection(
+                &self.panel.pass,
+                &mut pass,
+                projection.to_cols_array_2d(),
+            );
         }
         {
             let mut pass = render_pass(&mut encoder, output, None, wgpu::LoadOp::Load);
-            self.renderer.render(
-                &self.hud.layer.pass,
-                &mut pass,
-                ortho_projection(width, height),
-            );
+            self.renderer
+                .render_screen(&self.hud.layer.pass, &mut pass)
+                .expect("screen overlay pass");
         }
         self.queue.submit([encoder.finish()]);
         [overlay, panel]

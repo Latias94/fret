@@ -123,7 +123,7 @@ impl Accessibility {
         &mut self,
         tree: &mut UiTree,
         root: NodeId,
-        text: &TextLayoutCache,
+        text: &mut TextLayoutCache,
         target: GraftTarget,
         mut deliver: impl FnMut(&mut dyn FnMut() -> TreeUpdate),
     ) {
@@ -175,7 +175,7 @@ impl Accessibility {
         &mut self,
         tree: &mut UiTree,
         root: NodeId,
-        text: &TextLayoutCache,
+        text: &mut TextLayoutCache,
         target: GraftTarget,
     ) -> Vec<TreeUpdate> {
         if !self.needs_update(tree, root, target) {
@@ -253,7 +253,7 @@ impl Accessibility {
         &mut self,
         tree: &UiTree,
         roots: &[NodeId],
-        text: &TextLayoutCache,
+        text: &mut TextLayoutCache,
         initial: bool,
     ) -> Nodes {
         let mut work = ProjectionWork::default();
@@ -465,7 +465,7 @@ impl Accessibility {
         &mut self,
         tree: &UiTree,
         id: NodeId,
-        cache: &TextLayoutCache,
+        cache: &mut TextLayoutCache,
         semantic: &SemanticsNode,
         old: Option<PublishedText>,
     ) -> Option<(PublishedText, Nodes)> {

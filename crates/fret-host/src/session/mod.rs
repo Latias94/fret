@@ -21,14 +21,16 @@ use accesskit::TreeId;
 use accesskit_winit::Event as AccessEvent;
 use fret_core::behaviors::{KeepLifecycle, Placement};
 use fret_core::input::{DragKindId, DragPayload};
-use fret_core::layout::{Size, ViewportMetrics, layout_popup_tree, layout_tree};
+use fret_core::layout::ViewportMetrics;
 use fret_core::semantics::SemanticActionRequest;
 use fret_core::text::TextLayoutCache;
 use fret_core::{InputEvent, InputResponse, NodeId, UiAction, UiCue, UiTree};
 use fret_data::DataStore;
+use fret_data::frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult};
+use fret_data::patch::MountedBlueprint;
 use fret_render::{DrawList, UiSurface};
 use fret_wgpu::FrameStats;
-use fret_widgets::Widgets;
+use fret_widgets::{UiSurfaceRuntime, Widgets};
 use thiserror::Error;
 use winit::event_loop::{EventLoop, EventLoopProxy};
 use winit::window::WindowId;
@@ -77,6 +79,8 @@ records! {
         Gpu(String),
         #[error(transparent)]
         Render(#[from] fret_wgpu::RenderError),
+        #[error(transparent)]
+        Blueprint(#[from] fret_data::BlueprintError),
         #[cfg(feature = "vello")]
         #[error(transparent)]
         Vello(#[from] fret_wgpu::VelloLayerError),
@@ -93,7 +97,7 @@ records! {
     pub struct HostedSurface {
         pub tree: UiTree, pub store: DataStore, pub widgets: Widgets, pub root: NodeId,
         pub text: TextLayoutCache, pub frame_stats: FrameStats, list: DrawList,
-        focused: Option<NodeId>, tree_id: TreeId, layout_fonts: Option<fret_render::FontScope>,
+        focused: Option<NodeId>, tree_id: TreeId,
     }
 }
 
@@ -103,7 +107,7 @@ impl HostedSurface {
             tree, store, widgets, root,
             text: TextLayoutCache::new(), frame_stats: FrameStats::default(),
             list: DrawList::with_capacity(256, 1024),
-            focused: None, tree_id: TreeId(uuid::Uuid::new_v4()), layout_fonts: None,
+            focused: None, tree_id: TreeId(uuid::Uuid::new_v4()),
         };
         /// Routes a native request through the published tree, host, and built-in controls.
         #[must_use]
@@ -123,35 +127,52 @@ impl HostedSurface {
     }
 
     fn layout_with_placement(&mut self, surface: UiSurface, popup: Option<Placement>) {
-        let scope = self.text.font_scope();
-        if self
-            .layout_fonts
-            .replace(scope)
-            .is_some_and(|old| old != scope)
-        {
-            self.tree.invalidate_text_measurements();
-        }
-        let scale = surface.scale_factor();
-        let metrics = ViewportMetrics::new(surface.logical_size());
-        let measure = |id,
-                       kind: &fret_core::NodeKind,
-                       style: fret_core::text::ResolvedTextStyle<'_>,
-                       known: Size<Option<f32>>,
-                       space: Size<fret_core::layout::AvailableSpace>| {
-            let (width, height) = kind.text_content().map_or((0.0, 0.0), |content| {
-                self.text
-                    .measure_intrinsic(id, content, style, space.width, scale)
-            });
-            Size {
-                width: known.width.unwrap_or(width),
-                height: known.height.unwrap_or(height),
-            }
+        let mut input = frame_input(self.root, surface, 0.0);
+        input.popup = popup;
+        input.layout(&mut self.tree, &mut self.text);
+    }
+
+    pub fn draw_list(&self) -> &DrawList {
+        &self.list
+    }
+
+    /// Runs the same retained frame step as the window driver.
+    pub fn step<'mount>(
+        &mut self,
+        mut input: SurfaceFrameInput,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+    ) -> Result<SurfaceFrameResult, HostError> {
+        input.root = self.root;
+        let Self {
+            tree,
+            store,
+            text,
+            widgets,
+            list,
+            ..
+        } = self;
+        let frame = SurfaceFrame {
+            tree,
+            store,
+            text,
+            draw_list: list,
         };
-        if let Some(placement) = popup {
-            layout_popup_tree(&mut self.tree, metrics, self.root, placement, measure);
-        } else {
-            layout_tree(&mut self.tree, metrics, measure);
+        Ok(UiSurfaceRuntime { frame, widgets }.step(input, mounts)?)
+    }
+
+    fn flush_mounts<'mount>(
+        &mut self,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+    ) -> Result<(), HostError> {
+        SurfaceFrame {
+            tree: &mut self.tree,
+            store: &mut self.store,
+            text: &mut self.text,
+            draw_list: &mut self.list,
         }
+        .flush(mounts)?;
+        self.widgets.prune(&mut self.tree);
+        Ok(())
     }
 
     fn suspend(&mut self) {
@@ -165,6 +186,15 @@ impl HostedSurface {
         pub fn set_dock_drag_handle(&mut self, node: NodeId, surface: SurfaceId) -> () =
             self.tree.set_drag_source(node, Some(DragPayload { kind: DragKindId::DOCK, handle: surface.0, text: None }));
     }
+}
+
+fn frame_input(root: NodeId, surface: UiSurface, dt: f32) -> SurfaceFrameInput {
+    SurfaceFrameInput::new(
+        root,
+        ViewportMetrics::new(surface.logical_size()),
+        surface.scale_factor(),
+        dt,
+    )
 }
 
 records! {
@@ -201,6 +231,11 @@ impl From<AccessEvent> for HostEvent {
 }
 
 pub trait HostApp {
+    /// Mounts whose bindings the host resolves before input and during a surface frame.
+    fn frame_mounts(&mut self, _id: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
+        std::iter::empty()
+    }
+
     accessors! {
         fn ready(&mut self, _proxy: EventLoopProxy<HostEvent>) -> () = ();
         /// Returns true to consume an event before the surface handles it.

@@ -125,7 +125,7 @@ fn a_shortcut_blocking_layer_prevents_native_clipboard_and_ime_on_background_foc
     )
     .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
-    assert!(ui.tree.ime_query(root).is_none());
+    assert!(ui.tree.ime_query(root, &mut ui.text).is_none());
     assert!(ui.tree.copy_selection(root).is_none());
     for key in ["c", "x", "v"] {
         let event = InputEvent::KeyDown {
@@ -252,7 +252,7 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
     };
     surface_input(&mut ui, &down, |_| None);
     assert_eq!(ui.tree.focused(), Some(editor));
-    assert!(ui.tree.ime_query(root).is_some());
+    assert!(ui.tree.ime_query(root, &mut ui.text).is_some());
     assert!(ui.tree.set_text_selection_utf16(editor, [0, 4]));
     let key = |key: &str| InputEvent::KeyDown {
         stroke: KeyStroke {

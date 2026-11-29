@@ -129,7 +129,7 @@ fn resized_surface_routes_pointer_to_new_bounds_before_the_next_render() {
     assert_eq!(ui.tree.hit_test(root, point[0], point[1]), None);
     let resized = SurfaceCoordinates::new([200, 100], 1.0, 1.0);
     let down = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point);
-    refresh_input_layout(&mut ui, &down, |ui| ui.layout(resized.surface()));
+    refresh_input_layout(&mut ui, &down, [], |ui| ui.layout(resized.surface())).unwrap();
     assert_eq!(surface_input(&mut ui, &down, |_| None).target, Some(button));
     assert_eq!(ui.tree.bounds(button).unwrap().width, 100.0);
     let up = PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point);
@@ -137,7 +137,7 @@ fn resized_surface_routes_pointer_to_new_bounds_before_the_next_render() {
     ui.tree
         .style_mut(button, |style| style.width = Length::Px(40.0))
         .unwrap();
-    refresh_input_layout(&mut ui, &down, |ui| ui.layout(resized.surface()));
+    refresh_input_layout(&mut ui, &down, [], |ui| ui.layout(resized.surface())).unwrap();
     let response: fret_core::InputResponse = surface_input(&mut ui, &down, |_| None);
     assert!(!response.consumed);
 }

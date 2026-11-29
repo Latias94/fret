@@ -59,8 +59,10 @@ pub(super) struct PopupWindow {
 }
 
 impl PopupWindow {
-    pub(super) fn layout(&self, ui: &mut HostedSurface) {
-        ui.layout_with_placement(self.target.screen(), Some(self.request.placement));
+    pub(super) fn frame_input(&self, root: NodeId, dt: f32) -> fret_data::frame::SurfaceFrameInput {
+        let mut input = super::frame_input(root, self.target.screen(), dt);
+        input.popup = Some(self.request.placement);
+        input
     }
 }
 

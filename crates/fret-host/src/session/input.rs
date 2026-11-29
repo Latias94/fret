@@ -7,8 +7,10 @@ use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, Ime, MouseButton, Touch, TouchPhase};
 use winit::window::CursorIcon as WinitCursor;
 
+use super::HostError;
 use super::{HostedSurface, SurfaceCoordinates};
 use crate::dock::{accessors, records};
+use fret_data::patch::MountedBlueprint;
 
 accessors! {
     pub(super) fn cursor_icon(icon: CursorIcon) -> WinitCursor = match icon {
@@ -84,13 +86,15 @@ impl TouchPositions {
 }
 
 records! {
-    pub(super) fn refresh_input_layout(ui: &mut HostedSurface, event: &InputEvent, layout: impl FnOnce(&mut HostedSurface)) {
+    pub(super) fn refresh_input_layout<'mount>(ui: &mut HostedSurface, event: &InputEvent,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>, layout: impl FnOnce(&mut HostedSurface)) -> Result<(), HostError> {
         use InputEvent::*;
         if matches!(event, PointerDown { .. } | PointerUp { .. } | PointerMove { .. } | Wheel { .. }
             | KeyDown { .. } | Navigate { .. }) {
-            ui.store.flush(&mut ui.tree);
+            ui.flush_mounts(mounts)?;
             layout(ui);
         }
+        Ok(())
     }
     pub(super) fn surface_input(ui: &mut HostedSurface, event: &InputEvent, clipboard: impl FnOnce(Option<&str>) -> Option<String>) -> InputResponse {
         if clipboard_key(ui, event, clipboard) { InputResponse { consumed: true, ..Default::default() } }

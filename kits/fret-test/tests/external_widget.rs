@@ -209,7 +209,7 @@ fn double_click_and_enter_use_inline_core_text_editing() {
     assert!(!ui.tree.is_text_editing(field));
     ui.pump(Duration::from_millis(90)).unwrap();
     number_click(&mut ui, &mut number);
-    assert_eq!(ui.tree.ime_query(ui.root()).unwrap().node, field);
+    assert_eq!(ui.ime_query().unwrap().node, field);
     assert_eq!(ui.tree.copy_selection(ui.root()), Some("10"));
     number_input(&mut ui, &mut number, InputEvent::TextCommit("22.5".into()));
     number_input(&mut ui, &mut number, key(KeyCode::Enter));
@@ -292,7 +292,7 @@ fn numeric_semantic_requests_require_the_exact_enabled_target() {
     }
     assert_eq!(ui.tree.focused(), None);
     assert!(number.semantic_action(&mut ui.tree, root, request(field, A::ACTIVATE, None)));
-    assert_eq!(ui.tree.ime_query(ui.root()).unwrap().node, field);
+    assert_eq!(ui.ime_query().unwrap().node, field);
     assert!(ui.take_output().actions.is_empty());
     check_a11y_invariants(&ui.snapshot()).unwrap();
 }

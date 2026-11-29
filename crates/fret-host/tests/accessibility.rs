@@ -47,7 +47,7 @@ fn update(
     bridge: &mut Accessibility,
     tree: &mut UiTree,
     root: NodeId,
-    text: &TextLayoutCache,
+    text: &mut TextLayoutCache,
 ) -> TreeUpdate {
     let updates = bridge.update(
         tree,
@@ -170,7 +170,7 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
     let mut ui = HostedSurface::new(tree, Default::default(), Widgets::default(), root);
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    update(&mut bridge, &mut ui.tree, root, &ui.text);
+    update(&mut bridge, &mut ui.tree, root, &mut ui.text);
     let mut app = SemanticHost::default();
     for (native, action, numeric, trigger) in [
         (Action::Click, A::ACTIVATE, None, Some(ActionId(1))),
@@ -276,7 +276,7 @@ fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
     let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    update(&mut bridge, &mut ui.tree, root, &ui.text);
+    update(&mut bridge, &mut ui.tree, root, &mut ui.text);
     let mut app = SemanticHost::default();
     let click = |id| request(id, Action::Click, None);
     assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
@@ -284,7 +284,7 @@ fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
         ui.tree.layers().top_overlay(ui.root).unwrap().kind,
         LayerKind::Menu
     );
-    update(&mut bridge, &mut ui.tree, root, &ui.text);
+    update(&mut bridge, &mut ui.tree, root, &mut ui.text);
     assert!(!ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(peer)));
     assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
     assert!(ui.tree.layers().top_overlay(ui.root).is_none());
@@ -319,7 +319,7 @@ fn modal_and_focus_scope_block_every_background_semantic_request() {
     let mut ui = HostedSurface::new(tree, Default::default(), Widgets::default(), root);
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let first = update(&mut bridge, &mut ui.tree, root, &ui.text);
+    let first = update(&mut bridge, &mut ui.tree, root, &mut ui.text);
     let selection = *node(&first, access_id(field)).text_selection().unwrap();
     let mut app = SemanticHost {
         claim: true,

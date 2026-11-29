@@ -104,7 +104,7 @@ records! {
         RichText(Arc<RichText>),
         Sprite { texture: TextureId, uv: UvRect, nine_slice: Option<NineSliceInsets> },
         Viewport { texture: TextureId, uv: UvRect, interactive: bool },
-        Custom { material: MaterialId },
+        Custom { material: MaterialId, vertex_count: u32 },
     }
 }
 
@@ -118,6 +118,14 @@ macro_rules! typed_value {
 }
 
 impl NodeKind {
+    /// Creates a custom material node with the instanced-quad vertex count.
+    pub const fn custom(material: MaterialId) -> Self {
+        Self::Custom {
+            material,
+            vertex_count: 4,
+        }
+    }
+
     accessors! {
         /// Applies a property to a compatible primitive.
         #[must_use]
@@ -160,7 +168,15 @@ impl NodeKind {
             }
             ("material", kind) => {
                 let material = MaterialId(typed_value!(value, I64)?.try_into().ok()?);
-                update(kind, Self::Custom { material })
+                match kind {
+                    Self::Custom {
+                        material: current, ..
+                    } => update(current, material),
+                    _ => update(kind, Self::custom(material)),
+                }
+            }
+            ("vertex-count", Self::Custom { vertex_count, .. }) => {
+                update(vertex_count, typed_value!(value, I64)?.try_into().ok()?)
             }
             _ => return None,
         })
@@ -329,6 +345,7 @@ records! {
         #[error("cannot reparent a node beneath itself or its descendant")] CycleDetected,
         #[error("children must be a permutation of the existing child list")] InvalidChildOrder,
         #[error("material parameters exceed 64 bytes")] MaterialParametersTooLarge,
+        #[error("node does not use a custom material")] NotCustomMaterial,
         #[error("text is composing")] TextComposing,
     }
 }
@@ -507,6 +524,14 @@ impl UiTree {
                 Some(MaterialParameters { bytes, len: payload.len() as u8 })
             } else { None };
             if set_sparse(&mut self.material_parameters, id, parameters) { self.mark_dirty(id, Dirty::PAINT); }
+            Ok(())
+        };
+        /// Sets the number of vertices emitted by a custom material. Zero skips the draw.
+        pub fn set_custom_vertex_count(&mut self, id: NodeId, count: u32) -> Result<(), TreeError> = {
+            let NodeKind::Custom { vertex_count, .. } = self.kinds.get_mut(id).ok_or(TreeError::MissingNode)? else {
+                return Err(TreeError::NotCustomMaterial);
+            };
+            if update(vertex_count, count) { self.mark_dirty(id, Dirty::PAINT); }
             Ok(())
         };
         /// Applies a style edit with the same invalidation as [`Self::set_style`].

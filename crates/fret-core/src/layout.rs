@@ -3,7 +3,7 @@
 use std::cell::Cell;
 
 use bitflags::bitflags;
-use fret_render::Rect;
+use fret_render::{FontScope, Rect};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use slotmap::SecondaryMap;
@@ -19,7 +19,7 @@ pub use taffy::prelude::{
 pub use taffy::style::{Direction, Overflow};
 
 use crate::behaviors::Placement;
-use crate::text::{ResolvedTextStyle, TextStyle};
+use crate::text::{ResolvedTextStyle, TextLayoutCache, TextStyle};
 use crate::tree::{DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree, accessors, records};
 use crate::value::update;
 
@@ -264,6 +264,7 @@ pub(crate) struct LayoutState {
     // True means the pending node also needs a style sync.
     pending: FxHashMap<NodeId, bool>,
     viewport: Option<ViewportMetrics>,
+    text_input: Option<(FontScope, f32)>,
     popup: Option<(NodeId, Placement)>,
     relative: FxHashMap<NodeId, UnitFlags>,
     root_direction: Direction,
@@ -463,15 +464,28 @@ pub fn layout_tree(
         Size<AvailableSpace>,
     ) -> Size<f32>,
 ) {
+    if tree.layout.text_input.take().is_some() {
+        tree.invalidate_text_measurements();
+    }
     layout_surface(tree, metrics, None, measure);
 }
 
-/// Measures a native popup root against the monitor's logical working area.
-pub fn layout_popup_tree(
+/// Lays out dirty branches using native text measurement and current font metrics.
+pub fn layout_tree_with_text(
     tree: &mut UiTree,
     metrics: ViewportMetrics,
-    root: NodeId,
-    placement: Placement,
+    text: &mut TextLayoutCache,
+    scale: f32,
+) {
+    layout_tree_with_text_and_measure(tree, metrics, text, scale, |_, _, _, _, _| Size::ZERO);
+}
+
+/// Uses native text for text leaves and a caller measure for other leaf kinds.
+pub fn layout_tree_with_text_and_measure(
+    tree: &mut UiTree,
+    metrics: ViewportMetrics,
+    text: &mut TextLayoutCache,
+    scale: f32,
     measure: impl FnMut(
         NodeId,
         &NodeKind,
@@ -480,7 +494,72 @@ pub fn layout_popup_tree(
         Size<AvailableSpace>,
     ) -> Size<f32>,
 ) {
-    layout_surface(tree, metrics, Some((root, placement)), measure);
+    layout_with_text(tree, metrics, None, text, scale, measure);
+}
+
+/// Measures a native popup root against the monitor's logical working area.
+pub fn layout_popup_tree_with_text(
+    tree: &mut UiTree,
+    metrics: ViewportMetrics,
+    root: NodeId,
+    placement: Placement,
+    text: &mut TextLayoutCache,
+    scale: f32,
+) {
+    layout_with_text(
+        tree,
+        metrics,
+        Some((root, placement)),
+        text,
+        scale,
+        |_, _, _, _, _| Size::ZERO,
+    );
+}
+
+fn layout_with_text(
+    tree: &mut UiTree,
+    metrics: ViewportMetrics,
+    popup: Option<(NodeId, Placement)>,
+    text: &mut TextLayoutCache,
+    scale: f32,
+    mut measure: impl FnMut(
+        NodeId,
+        &NodeKind,
+        ResolvedTextStyle<'_>,
+        Size<Option<f32>>,
+        Size<AvailableSpace>,
+    ) -> Size<f32>,
+) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    text.bind_tree(tree, scale);
+    let stamp = (text.font_scope(), scale);
+    if tree.layout.text_input.replace(stamp) != Some(stamp) && tree.layout.viewport.is_some() {
+        tree.invalidate_text_measurements();
+    }
+    layout_surface(tree, metrics, popup, |id, kind, style, known, available| {
+        if let (Some(width), Some(height)) = (known.width, known.height) {
+            return Size { width, height };
+        }
+        let measured = if let Some(content) = kind.text_content() {
+            // Taffy derives this content width from the known border box and its insets.
+            let (width, height) =
+                text.measure_intrinsic(id, content, style, available.width, scale);
+            Size { width, height }
+        } else {
+            measure(id, kind, style, known, available)
+        };
+        Size {
+            width: known.width.unwrap_or(measured.width),
+            height: known.height.unwrap_or(measured.height),
+        }
+    });
+    if let Some(id) = tree.focused() {
+        text.refresh_focused_editor(tree, tree.interaction_root(id));
+    }
 }
 
 fn layout_surface(
@@ -497,6 +576,7 @@ fn layout_surface(
 ) {
     let metrics = metrics.normalized();
     let layout = &mut tree.layout;
+    let popup = popup.filter(|(id, _)| layout.nodes.contains_key(*id));
     if layout.popup != popup {
         for (id, _) in layout.popup.into_iter().chain(popup) {
             if layout.nodes.contains_key(id) {

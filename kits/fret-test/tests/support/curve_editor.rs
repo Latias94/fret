@@ -27,7 +27,7 @@ pub(super) struct CurveEditor {
 impl CurveEditor {
     pub(super) fn mount(tree: &mut UiTree, parent: NodeId, material: MaterialId) -> Self {
         let node = tree.spawn(
-            NodeKind::Custom { material },
+            NodeKind::custom(material),
             NodeStyle::default().with(|style| {
                 style.width = Length::Percent(100.0);
                 style.height = Length::Percent(100.0);

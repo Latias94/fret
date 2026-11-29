@@ -46,6 +46,47 @@ fn semantic_lines_reject_retired_nodes_and_overlapping_keys_from_another_tree() 
 }
 
 #[test]
+fn custom_material_vertex_count_survives_payload_and_material_updates() {
+    let mut tree = UiTree::new();
+    let id = tree.spawn(NodeKind::custom(MaterialId(1)), NodeStyle::default());
+    tree.set_bounds(id, Rect::new(0.0, 0.0, 20.0, 20.0));
+    let mut text = TextLayoutCache::new();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, id, &mut text, 1.0, &mut list);
+    assert!(matches!(
+        list.commands(),
+        [DrawCmd::CustomMaterial {
+            vertex_count: 4,
+            ..
+        }]
+    ));
+    tree.set_custom_vertex_count(id, 48).unwrap();
+    tree.set_material_parameters(id, Some(&[3, 2, 1])).unwrap();
+    assert!(tree.apply_property(id, "material", &2_i32.into()));
+    extract_draw_list(&tree, id, &mut text, 1.0, &mut list);
+    assert!(matches!(
+        list.commands(),
+        [DrawCmd::CustomMaterial {
+            material: MaterialId(2),
+            vertex_count: 48,
+            uniform_len: 3,
+            ..
+        }]
+    ));
+    tree.set_material_parameters(id, None).unwrap();
+    tree.set_custom_vertex_count(id, 0).unwrap();
+    extract_draw_list(&tree, id, &mut text, 1.0, &mut list);
+    assert!(matches!(
+        list.commands(),
+        [DrawCmd::CustomMaterial {
+            vertex_count: 0,
+            uniform_len: 0,
+            ..
+        }]
+    ));
+}
+
+#[test]
 fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
@@ -76,12 +117,7 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
         },
         NodeStyle::default(),
     );
-    let custom = tree.spawn(
-        NodeKind::Custom {
-            material: MaterialId(3),
-        },
-        NodeStyle::default(),
-    );
+    let custom = tree.spawn(NodeKind::custom(MaterialId(3)), NodeStyle::default());
     tree.set_material_parameters(custom, Some(&[1, 2, 3]))
         .unwrap();
     let hidden = tree.spawn(
@@ -443,13 +479,14 @@ fn clipped_branches_preserve_visible_glyph_overflow_and_focused_editor_geometry(
     tree.set_text_input(editor, true);
     tree.set_focus(Some(editor));
     let _ = tree.dispatch_input(root, InputEvent::TextCommit("\nA".into()));
-    assert!(
-        tree.bounds_for_range_utf16(editor, fret_core::Utf16Range::new(2, 3))
-            .is_none()
-    );
-
+    let mut cache = ahem();
+    let range = fret_core::Utf16Range::new(2, 3);
+    let before = tree
+        .bounds_for_range_utf16(editor, range, &mut cache)
+        .unwrap();
+    assert!(before.y > 90.0);
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut ahem(), 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
         [
@@ -459,9 +496,9 @@ fn clipped_branches_preserve_visible_glyph_overflow_and_focused_editor_geometry(
         ]
     ));
     assert!(list.glyphs().iter().any(|glyph| glyph.x >= 0.0));
-    assert!(
-        tree.bounds_for_range_utf16(editor, fret_core::Utf16Range::new(2, 3))
-            .is_some()
+    assert_eq!(
+        tree.bounds_for_range_utf16(editor, range, &mut cache),
+        Some(before)
     );
 }
 
@@ -493,22 +530,17 @@ fn a_clipped_focused_read_only_editor_refreshes_selection_geometry() {
         })),
     );
     tree.set_focus(Some(editor));
-    assert!(
-        tree.bounds_for_range_utf16(editor, fret_core::Utf16Range::new(0, 1))
-            .is_none()
-    );
-
     let mut cache = ahem();
+    let range = fret_core::Utf16Range::new(0, 1);
+    let old = tree
+        .bounds_for_range_utf16(editor, range, &mut cache)
+        .unwrap();
     let mut list = DrawList::new();
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
     assert!(list.glyphs().is_empty());
-    let old = tree
-        .bounds_for_range_utf16(editor, fret_core::Utf16Range::new(0, 1))
-        .unwrap();
     tree.set_bounds(editor, Rect::new(0.0, 240.0, 60.0, 30.0));
-    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
     assert_eq!(
-        tree.bounds_for_range_utf16(editor, fret_core::Utf16Range::new(0, 1)),
+        tree.bounds_for_range_utf16(editor, range, &mut cache),
         Some(old.translated([0.0, 40.0]))
     );
 }
@@ -589,9 +621,7 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
         }),
     );
     let effect = tree.spawn(
-        NodeKind::Custom {
-            material: MaterialId(9),
-        },
+        NodeKind::custom(MaterialId(9)),
         NodeStyle::default().with(|style| {
             style.opacity = 0.5;
         }),
