@@ -1,0 +1,340 @@
+use fret_core::{
+    InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiTree,
+    input::{KeyCode, KeyStroke, Modifiers, PointerPhase},
+    layout::{Size, ViewportMetrics, layout_tree},
+};
+use fret_data::{
+    DataStore, parse_blueprint,
+    patch::{MountedBlueprint, mount_blueprint_with_tags, patch_blueprint},
+};
+use fret_table::{
+    CellKey, ColumnDef, ColumnPin, DATA_TABLE_TAG, DEFAULT_ROW_HEIGHT, PoolChange, Row,
+    TableNodeChange, TableRowKey, Tables, WindowRequest,
+};
+
+const SOURCE: &str = r#"
+    template Main {
+        data_table id=orders width=120 height=120 row-height="{row_height}" {
+            box id=divider width=8 height=20
+        }
+    }
+"#;
+
+struct Fixture {
+    tree: UiTree,
+    store: DataStore,
+    mounted: MountedBlueprint,
+    tables: Tables,
+    id: NodeId,
+    divider: NodeId,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let height = store.key::<f64>("row_height");
+        store.set_typed(height, 10.5);
+        let mut mounted = mount_blueprint_with_tags(
+            &mut tree,
+            &mut store,
+            parse_blueprint(SOURCE).unwrap(),
+            "Main",
+            None,
+            &[DATA_TABLE_TAG],
+        )
+        .unwrap();
+        let id = tree.children(mounted.root())[0];
+        let divider = tree.children(id)[0];
+        let mut tables = Tables::default();
+        let delta = mounted.take_delta();
+        tables.apply_delta(&mut tree, Some(&mounted), &delta);
+        Self {
+            tree,
+            store,
+            mounted,
+            tables,
+            id,
+            divider,
+        }
+    }
+
+    fn deliver_delta(&mut self) {
+        let delta = self.mounted.take_delta();
+        self.tables
+            .apply_delta(&mut self.tree, Some(&self.mounted), &delta);
+    }
+
+    fn patch(&mut self, source: &str) {
+        patch_blueprint(
+            &mut self.tree,
+            &mut self.store,
+            &mut self.mounted,
+            parse_blueprint(source).unwrap(),
+        )
+        .unwrap();
+        self.deliver_delta();
+    }
+
+    fn resize_input(&mut self, event: InputEvent, start: bool) -> InputResponse {
+        let mut response = self.tree.dispatch_input(self.mounted.root(), event.clone());
+        let table = self.tables.get_mut(self.id).unwrap();
+        let divider = start.then_some((self.divider, "name"));
+        table.handle_resize_input(&mut self.tree, divider, &event, &mut response);
+        response
+    }
+}
+
+fn row(key: &str) -> TableRowKey {
+    TableRowKey::Data(key.into())
+}
+
+fn cell(row: &str, column: &str) -> CellKey {
+    CellKey {
+        row: row.into(),
+        column: column.into(),
+    }
+}
+
+#[test]
+fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nodes() {
+    let mut ui = Fixture::new();
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    assert_eq!(table.table.row_height(), 10.5);
+    table
+        .table
+        .set_rows(vec![Row::new("one"), Row::new("two")])
+        .unwrap();
+    table
+        .table
+        .set_columns(vec![ColumnDef::new("name", 40.0)])
+        .unwrap();
+    assert!(table.table.set_column_size("name", 45.25));
+    assert!(table.table.select_row("one", false, false));
+    assert!(table.table.select_cell("one", "name", false, false));
+    let request = WindowRequest {
+        viewport: [80.0, 80.0],
+        ..WindowRequest::default()
+    };
+    let window = table.table.window(request);
+    table
+        .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
+        .unwrap();
+    let row = table.row_node(&row("one")).unwrap();
+    let cell = table.cell_node(&cell("one", "name")).unwrap();
+    assert_eq!(ui.tree.parent(row), Some(ui.id));
+    assert_eq!(ui.tree.parent(cell), Some(row));
+
+    let height = ui.store.key::<f64>("row_height");
+    ui.store.set_typed(height, 18.75);
+    ui.mounted.flush(&mut ui.tree, &mut ui.store).unwrap();
+    ui.deliver_delta();
+    assert_eq!(ui.tables.get(ui.id).unwrap().table.row_height(), 18.75);
+    ui.store.set_typed(height, -1.0);
+    ui.mounted.flush(&mut ui.tree, &mut ui.store).unwrap();
+    ui.deliver_delta();
+    assert_eq!(
+        ui.tables.get(ui.id).unwrap().table.row_height(),
+        DEFAULT_ROW_HEIGHT
+    );
+
+    ui.patch(&SOURCE.replace("\"{row_height}\"", "31.5"));
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    assert_eq!(table.table.row_height(), 31.5);
+    assert_eq!(table.table.column("name").unwrap().size, 45.25);
+    assert!(table.table.row_selection().contains("one"));
+    assert!(table.table.cell_selected("one", "name"));
+    assert_eq!(table.table.window(request).content_size[1], 63.0);
+    assert_eq!(
+        table.cell_node(&CellKey {
+            row: "one".into(),
+            column: "name".into()
+        }),
+        Some(cell)
+    );
+    assert_eq!(ui.tree.parent(cell), Some(row));
+
+    let bad_source = SOURCE.replace("\"{row_height}\"", "#false");
+    let err = patch_blueprint(
+        &mut ui.tree,
+        &mut ui.store,
+        &mut ui.mounted,
+        parse_blueprint(&bad_source).unwrap(),
+    )
+    .unwrap_err();
+    assert!(err.message.contains("row-height"));
+    assert_eq!(ui.mounted.tag(ui.id), Some("data_table"));
+    ui.patch(&SOURCE.replace(" row-height=\"{row_height}\"", ""));
+    assert_eq!(
+        ui.tables.get(ui.id).unwrap().table.row_height(),
+        DEFAULT_ROW_HEIGHT
+    );
+
+    ui.patch(
+        &SOURCE
+            .replace("data_table", "box")
+            .replace(" row-height=\"{row_height}\"", ""),
+    );
+    assert_eq!(ui.mounted.tag(ui.id), Some("box"));
+    assert!(ui.tables.get(ui.id).is_none());
+    assert!(ui.tree.kind(row).is_none() && ui.tree.kind(cell).is_none());
+    assert_eq!(ui.tree.children(ui.id), [ui.divider]);
+
+    ui.patch(SOURCE);
+    assert!(ui.tables.get(ui.id).is_some());
+    let final_delta = ui.mounted.unmount(&mut ui.tree, &mut ui.store);
+    ui.tables.apply_delta(&mut ui.tree, None, &final_delta);
+    assert!(ui.tables.get(ui.id).is_none());
+    assert!(ui.tree.is_empty());
+}
+
+#[test]
+fn virtual_nodes_preserve_surviving_keys_and_rebind_reused_cells() {
+    let mut ui = Fixture::new();
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table
+        .table
+        .set_rows(vec![Row::new("one"), Row::new("two"), Row::new("three")])
+        .unwrap();
+    table
+        .table
+        .set_columns(vec![
+            ColumnDef::new("name", 40.0),
+            ColumnDef::new("value", 40.0),
+        ])
+        .unwrap();
+    let request = WindowRequest {
+        viewport: [40.0, 21.0],
+        ..WindowRequest::default()
+    };
+    let first = table.table.window(request);
+    table
+        .reconcile_nodes(&mut ui.tree, &first, |_, _| {})
+        .unwrap();
+    let stable_row = table.row_node(&row("two")).unwrap();
+    let stable_cell = table.cell_node(&cell("two", "name")).unwrap();
+    let reused_cell = table.cell_node(&cell("one", "name")).unwrap();
+    let live_count = ui.tree.len();
+    let second = table.table.window(WindowRequest {
+        scroll: [0.0, 10.5],
+        ..request
+    });
+    let mut rebinds = 0;
+    table
+        .reconcile_nodes(&mut ui.tree, &second, |_, event| {
+            if let TableNodeChange::Cell(PoolChange::Bind {
+                key,
+                node,
+                previous,
+            }) = event
+            {
+                assert_eq!(previous, Some(&cell("one", "name")));
+                assert_eq!(key, &cell("three", "name"));
+                assert_eq!(node, reused_cell);
+                rebinds += 1;
+            }
+        })
+        .unwrap();
+    assert_eq!(rebinds, 1);
+    assert_eq!(ui.tree.len(), live_count);
+    assert_eq!(table.row_node(&row("two")), Some(stable_row));
+    assert_eq!(table.cell_node(&cell("two", "name")), Some(stable_cell));
+
+    let moved = table.table.window(WindowRequest {
+        scroll: [40.0, 10.5],
+        ..request
+    });
+    table
+        .reconcile_nodes(&mut ui.tree, &moved, |_, _| {})
+        .unwrap();
+    assert_eq!(ui.tree.len(), live_count);
+    assert!(table.cell_node(&cell("two", "name")).is_none());
+    let current = table.cell_node(&cell("two", "value")).unwrap();
+    assert_eq!(ui.tree.parent(current), Some(stable_row));
+}
+
+#[test]
+fn divider_captures_outside_the_hit_area_clamps_and_cancels() {
+    let mut ui = Fixture::new();
+    let mut column = ColumnDef::new("name", 40.0);
+    column.min_size = 20.0;
+    column.max_size = 80.0;
+    ui.tables
+        .get_mut(ui.id)
+        .unwrap()
+        .table
+        .set_columns(vec![column])
+        .unwrap();
+    layout_tree(
+        &mut ui.tree,
+        ViewportMetrics::new((120.0, 120.0)),
+        |_, _, _, _, _| Size {
+            width: 0.0,
+            height: 0.0,
+        },
+    );
+    let bounds = ui.tree.visual_bounds(ui.divider).unwrap();
+    let [x, y] = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ];
+    let mouse = PointerId::Mouse;
+    let down = || PointerPhase::Down(PointerButton::Primary).at(mouse, [x, y]);
+    let movement = |x| PointerPhase::Move([0.0; 2]).at(mouse, [x, y]);
+    let width = |ui: &Fixture| {
+        ui.tables
+            .get(ui.id)
+            .unwrap()
+            .table
+            .column("name")
+            .unwrap()
+            .size
+    };
+
+    assert!(ui.resize_input(down(), true).consumed);
+    let capture = ui.tree.pointer_capture(mouse).unwrap();
+    assert_eq!(capture.target, ui.divider);
+    assert!(capture.cancel_on_escape);
+    let other = PointerPhase::Move([200.0, 0.0]).at(PointerId::Touch(1), [x + 200.0, y]);
+    ui.resize_input(other, false);
+    assert_eq!(width(&ui), 40.0);
+    let outside = ui.resize_input(movement(x + 200.0), false);
+    assert!(outside.consumed);
+    assert_eq!(outside.target, Some(ui.divider));
+    assert_eq!(width(&ui), 80.0);
+    ui.resize_input(movement(x - 200.0), false);
+    assert_eq!(width(&ui), 20.0);
+    let release = PointerPhase::Up(PointerButton::Primary).at(mouse, [x + 25.5, y]);
+    assert!(ui.resize_input(release, false).consumed);
+    assert_eq!(width(&ui), 65.5);
+    assert!(ui.tree.pointer_capture(mouse).is_none());
+
+    ui.tables
+        .get_mut(ui.id)
+        .unwrap()
+        .table
+        .set_column_pin("name", ColumnPin::Right);
+    assert!(ui.resize_input(down(), true).consumed);
+    ui.resize_input(movement(x - 100.0), false);
+    assert_eq!(width(&ui), 80.0);
+    let escape = InputEvent::KeyDown {
+        stroke: KeyStroke {
+            key: KeyCode::Escape,
+            modifiers: Modifiers::default(),
+        },
+        repeat: false,
+    };
+    ui.resize_input(escape, false);
+    assert_eq!(width(&ui), 65.5);
+    assert!(ui.tree.pointer_capture(mouse).is_none());
+    ui.resize_input(down(), true);
+    assert!(ui.tree.pointer_capture(mouse).is_some());
+    ui.patch(
+        &SOURCE
+            .replace("data_table", "box")
+            .replace(" row-height=\"{row_height}\"", ""),
+    );
+    assert!(ui.tables.get(ui.id).is_none());
+    assert!(ui.tree.pointer_capture(mouse).is_none());
+    assert!(ui.tree.kind(ui.divider).is_some());
+}

@@ -1,0 +1,283 @@
+use fret_core::{
+    InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, UiAction, UiTree, UiValue,
+    input::{DropZone, PointerPhase},
+    layout::{Length, Overflow, Size, ViewportMetrics, layout_tree},
+};
+use fret_grid::{Cell, Grid, GridItem, GridLayout, GridSection, GridSlot};
+use fret_render::Rect;
+
+const POINTER: PointerId = PointerId::Mouse;
+const PRIMARY: PointerButton = PointerButton::Primary;
+
+fn item(key: u32) -> GridItem {
+    GridItem {
+        key,
+        value: UiValue::Str(format!("Item {key}").into()),
+    }
+}
+
+fn responsive(keys: &[u32]) -> Grid {
+    let mut grid = Grid::new(GridLayout::Responsive {
+        tile_width: 40.0,
+        tile_height: 20.0,
+        header_height: 8.0,
+    })
+    .unwrap();
+    grid.set_sections(vec![GridSection {
+        items: keys.iter().copied().map(item).collect(),
+        ..Default::default()
+    }])
+    .unwrap();
+    grid
+}
+
+fn keys(grid: &Grid) -> Vec<u32> {
+    grid.sections().unwrap()[0]
+        .items
+        .iter()
+        .map(|item| item.key)
+        .collect()
+}
+
+fn surface(grid: &mut Grid) -> (UiTree, NodeId) {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            overflow: Overflow::Clip,
+            width: Length::Px(80.0),
+            height: Length::Px(60.0),
+            ..Default::default()
+        },
+    );
+    grid.set_viewport([80.0, 60.0]).unwrap();
+    layout(grid, &mut tree, root);
+    (tree, root)
+}
+
+fn layout(grid: &mut Grid, tree: &mut UiTree, root: NodeId) {
+    grid.sync_nodes(tree, root, &[], |_, _| {}).unwrap();
+    layout_tree(tree, ViewportMetrics::new((80.0, 60.0)), |_, _, _, _, _| {
+        Size::ZERO
+    });
+}
+
+fn start_drag(tree: &mut UiTree, root: NodeId, start: [f32; 2]) {
+    assert!(
+        tree.dispatch_input(root, PointerPhase::Down(PRIMARY).at(POINTER, start))
+            .consumed
+    );
+    tree.dispatch_input(
+        root,
+        PointerPhase::Move([8.0, 0.0]).at(POINTER, [start[0] + 8.0, start[1]]),
+    );
+    assert!(tree.drag_session().is_some());
+}
+
+fn route(tree: &mut UiTree, root: NodeId, destination: &Grid, source: &Grid, event: InputEvent) {
+    tree.dispatch_input_with_drop(root, event, &|_, _, target, payload, zone| {
+        destination.allows_drop_from(source, target, payload, zone)
+    });
+}
+
+fn take_drop(tree: &mut UiTree) -> UiAction {
+    let mut actions = tree.drain_actions();
+    let action = actions.next().expect("successful drop");
+    assert!(matches!(action, UiAction::DragDrop { .. }));
+    assert!(actions.next().is_none());
+    action
+}
+
+#[test]
+fn responsive_reorder_applies_after_release_and_survives_cancel_and_veto() {
+    let mut grid = responsive(&[10, 20, 30]);
+    let (mut tree, root) = surface(&mut grid);
+    let source = grid.node(GridSlot::Item(10)).unwrap();
+    let target = grid.node(GridSlot::Item(30)).unwrap();
+    assert_eq!(tree.bounds(target), Some(Rect::new(0.0, 20.0, 40.0, 20.0)));
+    let at = [5.0, 37.0];
+
+    for cancel in [true, false] {
+        start_drag(&mut tree, root, [5.0, 5.0]);
+        route(
+            &mut tree,
+            root,
+            &grid,
+            &grid,
+            PointerPhase::Move([0.0, 32.0]).at(POINTER, at),
+        );
+        assert_eq!(tree.drag_over(), Some((target, DropZone::After)));
+        assert_eq!(
+            grid.drag_item(tree.drag_session().unwrap()),
+            Some(&item(10))
+        );
+        assert_eq!(keys(&grid), [10, 20, 30]);
+        if cancel {
+            tree.dispatch_input(root, InputEvent::PointerCancel { id: POINTER });
+        } else {
+            tree.dispatch_input_with_drop(
+                root,
+                PointerPhase::Up(PRIMARY).at(POINTER, at),
+                &|_, _, _, _, _| false,
+            );
+        }
+        assert!(tree.drain_actions().next().is_none());
+        assert_eq!(keys(&grid), [10, 20, 30]);
+    }
+
+    start_drag(&mut tree, root, [5.0, 5.0]);
+    route(
+        &mut tree,
+        root,
+        &grid,
+        &grid,
+        PointerPhase::Up(PRIMARY).at(POINTER, at),
+    );
+    let action = take_drop(&mut tree);
+    assert!(grid.apply_drop(&tree, &action, None).unwrap());
+    assert_eq!(keys(&grid), [20, 30, 10]);
+    assert!(!grid.apply_drop(&tree, &action, None).unwrap());
+    layout(&mut grid, &mut tree, root);
+    assert_eq!(grid.node(GridSlot::Item(10)), Some(source));
+    assert_eq!(tree.bounds(source), Some(Rect::new(0.0, 20.0, 40.0, 20.0)));
+}
+
+fn start_transfer(origin: &Grid, tree: &mut UiTree, root: NodeId, destination: &mut UiTree) {
+    start_drag(tree, root, [5.0, 5.0]);
+    let session = tree.take_drag_session().unwrap();
+    assert_eq!(origin.drag_item(&session), Some(&item(1)));
+    destination
+        .resume_drag_session(session, [5.0, 5.0])
+        .unwrap();
+    tree.dispatch_input(root, PointerPhase::Up(PRIMARY).at(POINTER, [5.0, 5.0]));
+}
+
+#[test]
+fn detached_drag_moves_the_original_item_only_to_a_legal_cell() {
+    let mut origin = responsive(&[1, 2]);
+    origin.select_marquee([0.0, 0.0], [10.0, 10.0], false);
+    let (mut origin_tree, origin_root) = surface(&mut origin);
+    let mut destination = Grid::new(GridLayout::Matrix {
+        row_heights: vec![20.0; 3],
+        column_widths: vec![40.0; 2],
+    })
+    .unwrap();
+    let occupied = Cell::new(0, 0);
+    let stale = Cell::new(0, 1);
+    let empty = Cell::new(1, 1);
+    destination.insert_cell(occupied, item(9)).unwrap();
+    let (mut destination_tree, destination_root) = surface(&mut destination);
+
+    start_transfer(
+        &origin,
+        &mut origin_tree,
+        origin_root,
+        &mut destination_tree,
+    );
+    route(
+        &mut destination_tree,
+        destination_root,
+        &destination,
+        &origin,
+        PointerPhase::Up(PRIMARY).at(POINTER, [5.0, 5.0]),
+    );
+    assert!(destination_tree.drain_actions().next().is_none());
+    assert_eq!(keys(&origin), [1, 2]);
+    assert_eq!(destination.item_at(occupied), Some(&item(9)));
+
+    start_transfer(
+        &origin,
+        &mut origin_tree,
+        origin_root,
+        &mut destination_tree,
+    );
+    route(
+        &mut destination_tree,
+        destination_root,
+        &destination,
+        &origin,
+        PointerPhase::Up(PRIMARY).at(POINTER, [45.0, 5.0]),
+    );
+    let action = take_drop(&mut destination_tree);
+    destination.insert_cell(stale, item(90)).unwrap();
+    assert!(
+        !destination
+            .apply_drop(&destination_tree, &action, Some(&mut origin))
+            .unwrap()
+    );
+    assert_eq!(keys(&origin), [1, 2]);
+    assert_eq!(destination.item_at(stale), Some(&item(90)));
+
+    start_transfer(
+        &origin,
+        &mut origin_tree,
+        origin_root,
+        &mut destination_tree,
+    );
+    route(
+        &mut destination_tree,
+        destination_root,
+        &destination,
+        &origin,
+        PointerPhase::Up(PRIMARY).at(POINTER, [45.0, 25.0]),
+    );
+    let action = take_drop(&mut destination_tree);
+    assert!(matches!(action, UiAction::DragDrop { source: None, .. }));
+    assert!(
+        destination
+            .apply_drop(&destination_tree, &action, Some(&mut origin))
+            .unwrap()
+    );
+    assert_eq!(keys(&origin), [2]);
+    assert_eq!(destination.item_at(empty), Some(&item(1)));
+    assert!(origin.selected().is_empty());
+    assert!(destination.selected().contains(&1));
+    assert!(
+        !destination
+            .apply_drop(&destination_tree, &action, Some(&mut origin))
+            .unwrap()
+    );
+
+    layout(&mut destination, &mut destination_tree, destination_root);
+    start_drag(&mut destination_tree, destination_root, [45.0, 25.0]);
+    route(
+        &mut destination_tree,
+        destination_root,
+        &destination,
+        &destination,
+        PointerPhase::Up(PRIMARY).at(POINTER, [5.0, 5.0]),
+    );
+    let action = take_drop(&mut destination_tree);
+    assert!(
+        destination
+            .apply_drop(&destination_tree, &action, None)
+            .unwrap()
+    );
+    assert_eq!(destination.item_at(occupied), Some(&item(1)));
+    assert_eq!(destination.item_at(empty), Some(&item(9)));
+}
+
+#[test]
+fn empty_responsive_target_accepts_a_detached_drag_on_its_root() {
+    let mut origin = responsive(&[1]);
+    let (mut origin_tree, origin_root) = surface(&mut origin);
+    let mut target = responsive(&[]);
+    let (mut target_tree, target_root) = surface(&mut target);
+    start_transfer(&origin, &mut origin_tree, origin_root, &mut target_tree);
+    route(
+        &mut target_tree,
+        target_root,
+        &target,
+        &origin,
+        PointerPhase::Up(PRIMARY).at(POINTER, [5.0, 5.0]),
+    );
+    let action = take_drop(&mut target_tree);
+    assert!(
+        target
+            .apply_drop(&target_tree, &action, Some(&mut origin))
+            .unwrap()
+    );
+    assert!(keys(&origin).is_empty());
+    assert_eq!(keys(&target), [1]);
+    assert_eq!((origin.row_count(), target.row_count()), (0, 1));
+}

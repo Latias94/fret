@@ -1,0 +1,422 @@
+//! Deterministic input, semantics, output, and frame budgets for testing retained Fret UIs.
+
+use std::{
+    iter::successors,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use fret_core::{
+    DirtyFlags, InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiAction, UiTree,
+    input::{PointerPhase, UiCue},
+    layout::{Size, ViewportMetrics, layout_tree},
+    observe::{CoreFrameStats, SnapshotMode, UiObserver, UiSnapshot},
+    paint::extract_draw_list,
+    text::{Blob, GenericFamily, TextLayoutCache},
+};
+use fret_data::{
+    BlueprintError, DataStore, UiBlueprint,
+    patch::{
+        CustomTagSpec, MountDelta, MountedBlueprint, mount_blueprint_with_tags, patch_blueprint,
+    },
+};
+use fret_render::DrawList;
+use fret_widgets::primitives::Widgets;
+use thiserror::Error;
+
+#[cfg(feature = "golden")]
+pub mod golden;
+mod semantics;
+
+pub use semantics::{Finder, check_a11y_invariants};
+
+#[derive(Debug, Error)]
+pub enum TestError {
+    #[error(transparent)]
+    Blueprint(#[from] BlueprintError),
+    #[error("{finder} matched {matches} nodes, expected one")]
+    Ambiguous { finder: String, matches: usize },
+    #[error("{node:?} missed at {point:?}, hit {hit:?}")]
+    Missed {
+        node: NodeId,
+        point: [f32; 2],
+        hit: Option<NodeId>,
+    },
+    #[error("mount a blueprint before reloading")]
+    Unmounted,
+    #[error("the test clock needs a positive step and frame limit")]
+    Clock,
+    #[error("UI motion did not settle within {0} frames")]
+    Unsettled(usize),
+    #[error("retained and freshly extracted draw lists differ")]
+    StalePaint,
+    #[error("{metric} used {actual} with a limit of {limit}")]
+    Budget {
+        metric: &'static str,
+        actual: u64,
+        limit: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Frame {
+    pub elapsed: Duration,
+    pub stats: CoreFrameStats,
+    pub repainted: bool,
+    pub motion_busy: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Output {
+    pub actions: Vec<UiAction>,
+    pub cues: Vec<UiCue>,
+}
+
+#[derive(Debug)]
+struct Observer(Arc<Mutex<CoreFrameStats>>);
+
+impl UiObserver for Observer {
+    fn on_frame(&mut self, stats: CoreFrameStats) {
+        *self.0.lock().expect("test observer") = stats;
+    }
+}
+
+/// Owns a retained tree and routes native-independent events through the ordinary widget path.
+#[derive(Debug)]
+pub struct FretTester {
+    pub tree: UiTree,
+    pub store: DataStore,
+    pub widgets: Widgets,
+    root: NodeId,
+    viewport: ViewportMetrics,
+    elapsed: Duration,
+    text: TextLayoutCache,
+    list: DrawList,
+    observed: Arc<Mutex<CoreFrameStats>>,
+    mounted: Option<MountedBlueprint>,
+    output: Output,
+    needs_paint: bool,
+}
+
+impl FretTester {
+    pub fn new(mut tree: UiTree, store: DataStore, root: NodeId, size: (f32, f32)) -> Self {
+        let observed = Arc::new(Mutex::new(CoreFrameStats::default()));
+        tree.set_observer(Some(Box::new(Observer(Arc::clone(&observed)))));
+        let mut text = TextLayoutCache::new();
+        let fonts = text.font_collection_mut();
+        let registered = fonts.register_fonts(Blob::new(Arc::new(ttf_noto_sans::REGULAR)), None);
+        for family in [GenericFamily::SansSerif, GenericFamily::Monospace] {
+            fonts.set_generic_families(family, registered.iter().map(|(id, _)| *id));
+        }
+        Self {
+            tree,
+            store,
+            widgets: Widgets::default(),
+            root,
+            viewport: ViewportMetrics::new(size),
+            elapsed: Duration::ZERO,
+            text,
+            list: DrawList::new(),
+            observed,
+            mounted: None,
+            output: Output::default(),
+            needs_paint: true,
+        }
+    }
+
+    pub fn mount(
+        blueprint: UiBlueprint,
+        template: &str,
+        size: (f32, f32),
+        tags: &[CustomTagSpec],
+    ) -> Result<Self, TestError> {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mounted =
+            mount_blueprint_with_tags(&mut tree, &mut store, blueprint, template, None, tags)?;
+        let mut tester = Self::new(tree, store, mounted.root(), size);
+        tester.mounted = Some(mounted);
+        Ok(tester)
+    }
+
+    pub fn reload(&mut self, blueprint: UiBlueprint) -> Result<(), TestError> {
+        let mounted = self.mounted.as_mut().ok_or(TestError::Unmounted)?;
+        patch_blueprint(&mut self.tree, &mut self.store, mounted, blueprint)?;
+        self.root = mounted.root();
+        Ok(())
+    }
+
+    pub fn root(&self) -> NodeId {
+        self.root
+    }
+    pub fn mounted(&self) -> Option<&MountedBlueprint> {
+        self.mounted.as_ref()
+    }
+    pub fn take_delta(&mut self) -> Option<MountDelta> {
+        self.mounted.as_mut().map(MountedBlueprint::take_delta)
+    }
+    pub fn text_cache(&mut self) -> &mut TextLayoutCache {
+        self.needs_paint = true;
+        &mut self.text
+    }
+    pub fn set_viewport(&mut self, viewport: ViewportMetrics) {
+        self.viewport = viewport;
+    }
+    pub fn snapshot(&self) -> UiSnapshot {
+        self.tree.snapshot(SnapshotMode::Public)
+    }
+    pub fn draw_list(&self) -> &DrawList {
+        &self.list
+    }
+
+    pub fn take_output(&mut self) -> Output {
+        self.collect_output();
+        std::mem::take(&mut self.output)
+    }
+
+    fn collect_output(&mut self) {
+        for action in self.tree.drain_actions() {
+            self.store.route_action(action.clone());
+            self.output.actions.push(action);
+        }
+        self.output.cues.extend(self.tree.drain_cues());
+    }
+
+    /// Feeds any core input including mouse, touch, gamepad, IME, or projected 3D ray coordinates.
+    pub fn dispatch(&mut self, event: InputEvent) -> InputResponse {
+        let response = self
+            .widgets
+            .dispatch_input(&mut self.tree, self.root, event);
+        self.collect_output();
+        response
+    }
+
+    pub fn click(&mut self, finder: &Finder<'_>, warn_if_missed: bool) -> Result<(), TestError> {
+        self.gesture(finder, None, warn_if_missed)
+    }
+
+    pub fn drag(
+        &mut self,
+        finder: &Finder<'_>,
+        delta: [f32; 2],
+        warn_if_missed: bool,
+    ) -> Result<(), TestError> {
+        self.gesture(finder, Some(delta), warn_if_missed)
+    }
+
+    fn gesture(
+        &mut self,
+        finder: &Finder<'_>,
+        delta: Option<[f32; 2]>,
+        check: bool,
+    ) -> Result<(), TestError> {
+        let matches = finder.find(&self.snapshot());
+        let [target] = matches.as_slice() else {
+            return Err(TestError::Ambiguous {
+                finder: format!("{finder:?}"),
+                matches: matches.len(),
+            });
+        };
+        let bounds = self.tree.visual_bounds(*target).unwrap_or_default();
+        let [x, y] = [
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ];
+        let start = [x, y];
+        if check {
+            let (width, height) = self.viewport.size;
+            let hit = ((0.0..width).contains(&x) && (0.0..height).contains(&y))
+                .then(|| self.tree.hit_test(self.root, x, y))
+                .flatten();
+            let hits_target = successors(hit, |&id| {
+                self.tree
+                    .parent(id)
+                    .filter(|_| id != self.root && !self.tree.layers().is_layer_root(id))
+            })
+            .any(|id| id == *target);
+            if bounds.width <= 0.0 || bounds.height <= 0.0 || !hits_target {
+                return Err(TestError::Missed {
+                    node: *target,
+                    point: start,
+                    hit,
+                });
+            }
+        }
+        let button = PointerButton::Primary;
+        self.dispatch(PointerPhase::Down(button).at(PointerId::Mouse, start));
+        let end = delta.map_or(start, |delta| {
+            let end = [x + delta[0], y + delta[1]];
+            self.dispatch(PointerPhase::Move(delta).at(PointerId::Mouse, end));
+            end
+        });
+        self.dispatch(PointerPhase::Up(button).at(PointerId::Mouse, end));
+        Ok(())
+    }
+
+    /// Applies pending updates, advances virtual time, and presents the retained draw list.
+    pub fn pump(&mut self, dt: Duration) -> Result<Frame, TestError> {
+        self.collect_output();
+        if let Some(mounted) = &mut self.mounted {
+            mounted.flush(&mut self.tree, &mut self.store)?;
+        } else {
+            self.store.flush(&mut self.tree);
+        }
+        self.elapsed = self.elapsed.saturating_add(dt);
+        let motion_busy = self.tree.tick_animations(dt.as_secs_f32());
+        layout_tree(
+            &mut self.tree,
+            self.viewport,
+            |id, kind, style, known, space| {
+                let (width, height) = kind.text_content().map_or((0.0, 0.0), |content| {
+                    self.text
+                        .measure_intrinsic(id, content, style, space.width, 1.0)
+                });
+                Size {
+                    width: known.width.unwrap_or(width),
+                    height: known.height.unwrap_or(height),
+                }
+            },
+        );
+        let repainted = self.needs_paint
+            || self.tree.dirty_nodes().iter().any(|&id| {
+                self.tree
+                    .dirty_flags(id)
+                    .intersects(DirtyFlags::LAYOUT | DirtyFlags::PAINT)
+            })
+            || (self.tree.kind(self.root).is_none() && !self.list.commands.is_empty());
+        if repainted {
+            extract_draw_list(&self.tree, self.root, &mut self.text, 1.0, &mut self.list);
+            self.needs_paint = false;
+        } else {
+            self.tree.observe_frame(&self.list);
+        }
+        self.tree.clear_dirty();
+        let stats = *self.observed.lock().expect("test observer");
+        Ok(Frame {
+            elapsed: self.elapsed,
+            stats,
+            repainted,
+            motion_busy,
+        })
+    }
+
+    /// Advances at 60 Hz for up to ten seconds of virtual time.
+    pub fn pump_until_settled(&mut self) -> Result<Frame, TestError> {
+        self.settle(Duration::from_secs_f64(1.0 / 60.0), 600)
+    }
+
+    pub fn settle(&mut self, step: Duration, max_frames: usize) -> Result<Frame, TestError> {
+        if step.is_zero() || max_frames == 0 {
+            return Err(TestError::Clock);
+        }
+        for _ in 0..max_frames {
+            let frame = self.pump(step)?;
+            if !frame.motion_busy {
+                return Ok(frame);
+            }
+        }
+        Err(TestError::Unsettled(max_frames))
+    }
+
+    /// Re-extracts the current UI to catch a stale retained paint stream after a pump.
+    pub fn check_retained_paint(&mut self) -> Result<(), TestError> {
+        let mut fresh = DrawList::new();
+        extract_draw_list(&self.tree, self.root, &mut self.text, 1.0, &mut fresh);
+        (fresh.fingerprint() == self.list.fingerprint())
+            .then_some(())
+            .ok_or(TestError::StalePaint)
+    }
+}
+
+/// Checks a measured phase, including CPU-only work and independently captured GPU counters.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Budget {
+    pub spawned: Option<usize>,
+    pub layout_passes: Option<usize>,
+    pub allocations: Option<u64>,
+    pub draw_calls: Option<u32>,
+    pub uploaded_bytes: Option<u64>,
+}
+
+impl Budget {
+    pub fn check(
+        self,
+        frame: Frame,
+        allocations: u64,
+        draws: u32,
+        uploaded: u64,
+    ) -> Result<(), TestError> {
+        for (metric, actual, limit) in [
+            (
+                "spawned nodes",
+                frame.stats.spawned as u64,
+                self.spawned.map(|n| n as u64),
+            ),
+            (
+                "layout passes",
+                frame.stats.layout_passes as u64,
+                self.layout_passes.map(|n| n as u64),
+            ),
+            ("heap allocations", allocations, self.allocations),
+            (
+                "GPU draw calls",
+                u64::from(draws),
+                self.draw_calls.map(u64::from),
+            ),
+            ("uploaded bytes", uploaded, self.uploaded_bytes),
+        ] {
+            if let Some(limit) = limit.filter(|&limit| actual > limit) {
+                return Err(TestError::Budget {
+                    metric,
+                    actual,
+                    limit,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Counts Rust allocations on the current thread, using the optional instrumented allocator.
+#[cfg(feature = "allocations")]
+pub fn measure_allocations<T>(operation: impl FnOnce() -> T) -> (T, u64) {
+    let mut output = None;
+    let allocation = allocation_counter::measure(|| output = Some(operation()));
+    (
+        output.expect("the allocator measurement ran its operation"),
+        allocation.count_total,
+    )
+}
+
+/// Minimizes a failing operation sequence using deterministic contiguous removals.
+pub fn ddmin<T: Clone>(input: &[T], mut fails: impl FnMut(&[T]) -> bool) -> Option<Vec<T>> {
+    if !fails(input) {
+        return None;
+    }
+    if fails(&[]) {
+        return Some(Vec::new());
+    }
+    let mut current = input.to_vec();
+    let mut granularity = 2;
+    while current.len() > 1 {
+        let chunk = current.len().div_ceil(granularity);
+        let reduced = (0..current.len()).step_by(chunk).find_map(|start| {
+            let end = (start + chunk).min(current.len());
+            let candidate: Vec<_> = current[..start]
+                .iter()
+                .chain(&current[end..])
+                .cloned()
+                .collect();
+            fails(&candidate).then_some(candidate)
+        });
+        if let Some(candidate) = reduced {
+            current = candidate;
+            granularity = granularity.saturating_sub(1).max(2);
+        } else if granularity >= current.len() {
+            break;
+        } else {
+            granularity = granularity.saturating_mul(2).min(current.len());
+        }
+    }
+    Some(current)
+}

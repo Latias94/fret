@@ -1,0 +1,182 @@
+use std::collections::HashMap;
+
+use fret_core::{NodeId, UiTree, UiValue, layout::Length};
+use fret_data::{
+    patch::{CustomPropSpec, CustomTagSpec, MountDelta, MountedBlueprint},
+    value::ValueKind,
+};
+
+use crate::{Grid, GridError, GridLayout, GridOptions, ScrollAnchor};
+
+/// Register this spec with `mount_blueprint_with_tags` for the `data_grid` skin tag.
+pub const DATA_GRID_TAG: CustomTagSpec = CustomTagSpec {
+    tag: "data_grid",
+    props: &[
+        prop("tile-width", ValueKind::Length),
+        prop("tile-height", ValueKind::Length),
+        prop("header-height", ValueKind::Length),
+        prop("row-heights", ValueKind::List),
+        prop("column-widths", ValueKind::List),
+        prop("overscan", ValueKind::I64),
+        prop("sticky-headers", ValueKind::Bool),
+        prop("anchor-end", ValueKind::Bool),
+    ],
+};
+
+const fn prop(name: &'static str, kind: ValueKind) -> CustomPropSpec {
+    CustomPropSpec {
+        name,
+        kind,
+        required: false,
+    }
+}
+
+/// Owns the runtime grids for a single mounted blueprint and its tree.
+#[derive(Debug, Default)]
+pub struct GridMounts {
+    entries: HashMap<NodeId, Entry>,
+}
+
+#[derive(Debug)]
+struct Entry {
+    grid: Grid,
+    authored_layout: GridLayout,
+}
+
+impl GridMounts {
+    pub fn get(&self, node: NodeId) -> Option<&Grid> {
+        self.entries.get(&node).map(|entry| &entry.grid)
+    }
+
+    pub fn get_mut(&mut self, node: NodeId) -> Option<&mut Grid> {
+        self.entries.get_mut(&node).map(|entry| &mut entry.grid)
+    }
+
+    /// Apply a delta after a mount, patch, or binding flush. This can share the delta with
+    /// other tag consumers. Invalid runtime props leave the previous grid in effect.
+    pub fn apply_delta(
+        &mut self,
+        tree: &mut UiTree,
+        mounted: &MountedBlueprint,
+        delta: &MountDelta,
+    ) -> Vec<(NodeId, GridError)> {
+        for &node in &delta.removed {
+            self.remove(tree, node);
+        }
+        let mut errors = Vec::new();
+        for &node in delta.spawned.iter().chain(&delta.props_changed) {
+            if mounted.tag(node) == Some(DATA_GRID_TAG.tag) {
+                if let Err(error) = self.update(mounted, node) {
+                    errors.push((node, error));
+                }
+            } else {
+                self.remove(tree, node);
+            }
+        }
+        errors
+    }
+
+    /// Drops grid state for the final delta returned by `MountedBlueprint::unmount`.
+    pub fn unmount(&mut self, tree: &mut UiTree, delta: &MountDelta) {
+        for &node in &delta.removed {
+            self.remove(tree, node);
+        }
+    }
+
+    fn update(&mut self, mounted: &MountedBlueprint, node: NodeId) -> Result<(), GridError> {
+        let (layout, options) = read_props(mounted, node)?;
+        if let Some(entry) = self.entries.get_mut(&node) {
+            let previous_options = entry.grid.options();
+            entry.grid.set_options(options);
+            if entry.authored_layout != layout {
+                if let Err(error) = entry.grid.set_layout(layout.clone()) {
+                    entry.grid.set_options(previous_options);
+                    return Err(error);
+                }
+                entry.authored_layout = layout;
+            }
+        } else {
+            let mut grid = Grid::new(layout.clone())?;
+            grid.set_options(options);
+            self.entries.insert(
+                node,
+                Entry {
+                    grid,
+                    authored_layout: layout,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, tree: &mut UiTree, node: NodeId) {
+        if let Some(mut entry) = self.entries.remove(&node) {
+            entry.grid.detach_nodes(tree);
+        }
+    }
+}
+
+fn read_props(
+    mounted: &MountedBlueprint,
+    node: NodeId,
+) -> Result<(GridLayout, GridOptions), GridError> {
+    let read = |name| mounted.active_prop(node, name);
+    let tile_size = |name| {
+        positive_size(&read(name).ok_or(GridError::InvalidProp(name))?)
+            .ok_or(GridError::InvalidProp(name))
+    };
+    let layout = match (read("row-heights"), read("column-widths")) {
+        (None, None) => {
+            let tile_height = tile_size("tile-height")?;
+            GridLayout::Responsive {
+                tile_width: tile_size("tile-width")?,
+                tile_height,
+                header_height: read("header-height").map_or(Ok(tile_height), |value| {
+                    positive_size(&value).ok_or(GridError::InvalidProp("header-height"))
+                })?,
+            }
+        }
+        (rows, columns) => GridLayout::Matrix {
+            row_heights: size_list(rows, "row-heights")?,
+            column_widths: size_list(columns, "column-widths")?,
+        },
+    };
+    let bool_prop = |name, default| match read(name) {
+        None => Ok(default),
+        Some(UiValue::Bool(value)) => Ok(value),
+        _ => Err(GridError::InvalidProp(name)),
+    };
+    let mut options = GridOptions::default();
+    options.overscan = match read("overscan") {
+        Some(UiValue::I64(value)) => {
+            usize::try_from(value).map_err(|_| GridError::InvalidProp("overscan"))?
+        }
+        None => options.overscan,
+        _ => return Err(GridError::InvalidProp("overscan")),
+    };
+    options.sticky_headers = bool_prop("sticky-headers", options.sticky_headers)?;
+    if bool_prop("anchor-end", false)? {
+        options.anchors[1] = ScrollAnchor::End;
+    }
+    Ok((layout, options))
+}
+
+fn size_list(value: Option<UiValue>, name: &'static str) -> Result<Vec<f64>, GridError> {
+    let Some(UiValue::List(sizes)) = value else {
+        return Err(GridError::InvalidProp(name));
+    };
+    sizes
+        .iter()
+        .map(|size| positive_size(size).ok_or(GridError::InvalidProp(name)))
+        .collect()
+}
+
+fn positive_size(value: &UiValue) -> Option<f64> {
+    let size = match value {
+        UiValue::I64(size) => *size as f64,
+        UiValue::F64(size) => *size,
+        UiValue::Length(Length::Px(size)) => f64::from(*size),
+        _ => return None,
+    };
+    (size > 0.0 && size.is_finite()).then_some(size)
+}

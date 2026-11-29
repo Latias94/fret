@@ -1,0 +1,19 @@
+[package]
+name = "fret-grid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless responsive and two-axis virtual grids for Fret"
+
+[dependencies]
+fret-core.workspace = true
+fret-data.workspace = true
+fret-render.workspace = true
+fret-widgets.workspace = true
+thiserror.workspace = true
+virtualizer.workspace = true
+virtualizer-adapter.workspace = true
+
+[lints]
+workspace = true

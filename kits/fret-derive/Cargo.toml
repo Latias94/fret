@@ -1,0 +1,24 @@
+[package]
+name = "fret-derive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "README.md"
+description = "Derive Fret reflection schemas and field accessors for host models."
+
+[lints]
+workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
+syn = { workspace = true }
+
+[dev-dependencies]
+fret-data = { workspace = true }
+fret-render = { workspace = true }
+smol_str = { workspace = true }

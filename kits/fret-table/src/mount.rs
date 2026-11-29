@@ -1,0 +1,331 @@
+use std::{collections::HashMap, iter::successors};
+
+use fret_core::{
+    InputEvent, InputResponse, NodeId, PointerButton, PointerId, TreeError, UiTree,
+    input::PointerCapture, layout::Length,
+};
+use fret_data::{
+    ValueKind,
+    patch::{CustomPropSpec, CustomTagSpec, MountDelta, MountedBlueprint},
+};
+use fret_widgets::virtual_list::{NodePool, PoolChange};
+
+use crate::{CellKey, ColumnKey, ColumnPin, DEFAULT_ROW_HEIGHT, Table, TableRowKey, TableWindow};
+
+const ROW_HEIGHT_PROP: &str = "row-height";
+
+/// Register this spec with `fret_data::patch::mount_blueprint_with_tags`.
+/// `row-height` accepts a positive logical pixel length and defaults to 24.
+pub const DATA_TABLE_TAG: CustomTagSpec = CustomTagSpec {
+    tag: "data_table",
+    props: &[CustomPropSpec {
+        name: ROW_HEIGHT_PROP,
+        kind: ValueKind::Length,
+        required: false,
+    }],
+};
+
+/// Dispatch the same delta to every kit that owns nodes in this tree.
+#[derive(Debug, Default)]
+pub struct Tables {
+    tables: HashMap<NodeId, MountedTable>,
+}
+
+impl Tables {
+    /// Applies `MountedBlueprint::take_delta()` after a mount, flush, or hot reload.
+    /// Pass `None` for `mounted` with the final delta returned by `unmount`.
+    pub fn apply_delta(
+        &mut self,
+        tree: &mut UiTree,
+        mounted: Option<&MountedBlueprint>,
+        delta: &MountDelta,
+    ) {
+        for &id in &delta.removed {
+            self.remove(tree, id);
+        }
+        let Some(mounted) = mounted else { return };
+        for &id in delta.spawned.iter().chain(&delta.props_changed) {
+            if mounted.tag(id) != Some(DATA_TABLE_TAG.tag) || tree.kind(id).is_none() {
+                self.remove(tree, id);
+                continue;
+            }
+            let state = self
+                .tables
+                .entry(id)
+                .or_insert_with(|| MountedTable::new(id));
+            let height = mounted
+                .active_prop(id, ROW_HEIGHT_PROP)
+                .and_then(|value| value.length());
+            let height = match height {
+                Some(Length::Px(px)) if px.is_finite() && px > 0.0 => px,
+                _ => DEFAULT_ROW_HEIGHT,
+            };
+            if state.authored_row_height != height {
+                state.authored_row_height = height;
+                state.table.set_row_height(height);
+            }
+        }
+    }
+
+    pub fn get(&self, id: NodeId) -> Option<&MountedTable> {
+        self.tables.get(&id)
+    }
+
+    pub fn get_mut(&mut self, id: NodeId) -> Option<&mut MountedTable> {
+        self.tables.get_mut(&id)
+    }
+
+    fn remove(&mut self, tree: &mut UiTree, root: NodeId) {
+        if let Some(mut table) = self.tables.remove(&root) {
+            table.release_resize(tree);
+            table.clear_nodes(tree);
+        }
+    }
+}
+
+/// The skin can replace node content and subscriptions when a key changes.
+#[derive(Debug)]
+pub enum TableNodeChange<'a> {
+    Row(PoolChange<'a, TableRowKey>),
+    Cell(PoolChange<'a, CellKey>),
+}
+
+#[derive(Debug)]
+struct Resize {
+    pointer: PointerId,
+    divider: NodeId,
+    column: ColumnKey,
+    x: f32,
+    width: f32,
+    direction: f64,
+}
+
+impl Resize {
+    fn capture(&self) -> PointerCapture {
+        PointerCapture {
+            id: self.pointer,
+            button: PointerButton::Primary,
+            target: self.divider,
+            pointer_lock: false,
+            cancel_on_escape: true,
+        }
+    }
+
+    fn captured(&self, tree: &UiTree) -> bool {
+        tree.pointer_capture(self.pointer) == Some(self.capture())
+    }
+
+    fn apply(&self, table: &mut Table, x: f32) {
+        let size = f64::from(self.width) + (f64::from(x) - f64::from(self.x)) * self.direction;
+        table.set_column_size(&self.column, size);
+    }
+}
+
+/// The table model, retained node slots, and active resize gesture for one custom tag.
+#[derive(Debug)]
+pub struct MountedTable {
+    pub table: Table,
+    root: NodeId,
+    authored_row_height: f32,
+    rows: NodePool<TableRowKey>,
+    cells: NodePool<CellKey>,
+    resize: Option<Resize>,
+}
+
+impl MountedTable {
+    fn new(root: NodeId) -> Self {
+        Self {
+            table: Table::default(),
+            root,
+            authored_row_height: DEFAULT_ROW_HEIGHT,
+            rows: NodePool::default(),
+            cells: NodePool::default(),
+            resize: None,
+        }
+    }
+
+    pub fn row_node(&self, key: &TableRowKey) -> Option<NodeId> {
+        self.rows.get(key)
+    }
+
+    pub fn cell_node(&self, key: &CellKey) -> Option<NodeId> {
+        self.cells.get(key)
+    }
+
+    /// Reconciles the window's row nodes under the custom tag and its cells under each data row.
+    /// Group headers are full-width row slots. The callback may bind content and subscriptions.
+    /// The skin positions all slots from `window`, including rows and cells whose keys survived.
+    pub fn reconcile_nodes(
+        &mut self,
+        tree: &mut UiTree,
+        window: &TableWindow,
+        mut change: impl FnMut(&mut UiTree, TableNodeChange<'_>),
+    ) -> Result<(), TreeError> {
+        let root = self.root;
+        if tree.kind(root).is_none() {
+            return Err(TreeError::MissingNode);
+        }
+        let mut error = None;
+        self.rows.reconcile(
+            tree,
+            window.rows.iter().map(|row| row.row.key.clone()),
+            |tree, event| {
+                if let PoolChange::Bind { node, .. } = event
+                    && let Err(err) = tree.append_child(root, node)
+                {
+                    error = Some(err);
+                }
+                change(tree, TableNodeChange::Row(event));
+            },
+        );
+        if let Some(error) = error {
+            self.clear_nodes(tree);
+            return Err(error);
+        }
+        let rows = &self.rows;
+        let cells = window
+            .rows
+            .iter()
+            .filter_map(|row| match &row.row.key {
+                TableRowKey::Data(row) => Some(row),
+                TableRowKey::Group { .. } => None,
+            })
+            .flat_map(|row| {
+                window.columns.iter().map(move |column| CellKey {
+                    row: row.clone(),
+                    column: column.key.clone(),
+                })
+            });
+        self.cells.reconcile(tree, cells, |tree, event| {
+            if let PoolChange::Bind { key, node, .. } = event
+                && let Err(err) = rows
+                    .get(&TableRowKey::Data(key.row.clone()))
+                    .ok_or(TreeError::MissingNode)
+                    .and_then(|parent| tree.append_child(parent, node))
+            {
+                error = Some(err);
+            }
+            change(tree, TableNodeChange::Cell(event));
+        });
+        if let Some(error) = error {
+            self.clear_nodes(tree);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Call after `UiTree::dispatch_input`. On primary down, supply the skin's divider node and
+    /// its column key. Subsequent events use the captured divider, even outside its bounds.
+    /// Right-pinned columns resize from their left edge. Primary up commits the gesture.
+    /// Cancellation restores the starting width while the column remains present.
+    pub fn handle_resize_input(
+        &mut self,
+        tree: &mut UiTree,
+        divider: Option<(NodeId, &str)>,
+        event: &InputEvent,
+        response: &mut InputResponse,
+    ) -> bool {
+        if let Some(resize) = &self.resize {
+            let live_column = self
+                .table
+                .column(&resize.column)
+                .is_some_and(|col| col.visible);
+            if !live_column || !within(tree, resize.divider, self.root) {
+                if live_column {
+                    self.table
+                        .set_column_size(&resize.column, f64::from(resize.width));
+                }
+                self.release_resize(tree);
+            } else if resize.captured(tree) {
+                if let InputEvent::PointerMove { id, x, .. } = *event
+                    && id == resize.pointer
+                {
+                    resize.apply(&mut self.table, x);
+                    response.consumed = true;
+                    return true;
+                }
+                return false;
+            } else {
+                let commit = matches!(*event, InputEvent::PointerUp {
+                    id, button: PointerButton::Primary, ..
+                } if id == resize.pointer && response.target == Some(resize.divider)
+                    && tree.pointer_capture(id).is_none());
+                if commit && let InputEvent::PointerUp { x, .. } = *event {
+                    resize.apply(&mut self.table, x);
+                } else {
+                    self.table
+                        .set_column_size(&resize.column, f64::from(resize.width));
+                }
+                let cancelled =
+                    matches!(*event, InputEvent::PointerCancel { id } if id == resize.pointer);
+                self.resize = None;
+                if commit || cancelled {
+                    response.consumed = true;
+                    return true;
+                }
+            }
+        }
+        let InputEvent::PointerDown {
+            id,
+            x,
+            button: PointerButton::Primary,
+            ..
+        } = *event
+        else {
+            return false;
+        };
+        let (Some((divider, column)), Some(target)) = (divider, response.target) else {
+            return false;
+        };
+        let Some(col) = self.table.column(column).filter(|col| col.visible) else {
+            return false;
+        };
+        if !x.is_finite()
+            || !within(tree, target, divider)
+            || !within(tree, divider, self.root)
+            || tree.pointer_capture(id).is_some_and(|capture| {
+                capture.target != target
+                    || capture.button != PointerButton::Primary
+                    || capture.cancel_on_escape
+                    || capture.pointer_lock
+            })
+        {
+            return false;
+        }
+        let resize = Resize {
+            pointer: id,
+            divider,
+            column: col.key.clone(),
+            x,
+            width: col.size,
+            direction: if col.pin == ColumnPin::Right {
+                -1.0
+            } else {
+                1.0
+            },
+        };
+        if !tree.capture_pointer(resize.capture()) {
+            return false;
+        }
+        self.resize = Some(resize);
+        response.consumed = true;
+        true
+    }
+
+    fn release_resize(&mut self, tree: &mut UiTree) {
+        if let Some(resize) = self.resize.take()
+            && resize.captured(tree)
+        {
+            tree.dispatch_input(self.root, InputEvent::PointerCancel { id: resize.pointer });
+        }
+    }
+
+    fn clear_nodes(&mut self, tree: &mut UiTree) {
+        self.cells.reconcile(tree, [], |_, _| {});
+        self.rows.reconcile(tree, [], |_, _| {});
+    }
+}
+
+fn within(tree: &UiTree, node: NodeId, root: NodeId) -> bool {
+    successors(Some(node), |&node| tree.parent(node)).any(|node| node == root)
+}

@@ -1,0 +1,322 @@
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap, HashSet},
+};
+
+use fret_core::UiValue;
+use fret_data::ValueKey;
+
+use crate::{ColumnKey, RowKey, TableError};
+
+/// A record in source order. Parent keys refer to other records in the same dataset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub key: RowKey,
+    pub parent: Option<RowKey>,
+    pub cells: BTreeMap<ColumnKey, UiValue>,
+}
+
+impl Row {
+    pub fn new(key: impl Into<RowKey>) -> Self {
+        Self {
+            key: key.into(),
+            parent: None,
+            cells: BTreeMap::new(),
+        }
+    }
+
+    pub fn cell(&self, column: &str) -> Option<&UiValue> {
+        self.cells.get(column)
+    }
+}
+
+/// All configured filters must match. Substring matching is case-sensitive.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Filter {
+    Equals { column: ColumnKey, value: UiValue },
+    Contains { column: ColumnKey, text: RowKey },
+}
+
+impl Filter {
+    fn matches(&self, row: &Row) -> bool {
+        match self {
+            Self::Equals { column, value } => row.cell(column).unwrap_or(&UiValue::Null) == value,
+            Self::Contains { column, text } => row
+                .cell(column)
+                .and_then(UiValue::as_str)
+                .is_some_and(|value| value.contains(text.as_str())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+/// Earlier entries have higher priority. Ties preserve source order among siblings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortColumn {
+    pub column: ColumnKey,
+    pub direction: SortDirection,
+}
+
+/// Stable group identity. Values supported by Fret's selector keys use `Key`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GroupValue {
+    Key(ValueKey),
+    /// IEEE 754 bits for finite floats that do not fit an integer selector key.
+    Float(u64),
+}
+
+impl GroupValue {
+    fn of(value: &UiValue) -> Self {
+        match ValueKey::try_from(value) {
+            Ok(key) => Self::Key(key),
+            Err(_) => match value {
+                UiValue::F64(value) if value.is_finite() => Self::Float(value.to_bits()),
+                _ => Self::Key(ValueKey::Null),
+            },
+        }
+    }
+}
+
+/// A synthetic group header has a separate identity from every application row.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TableRowKey {
+    Data(RowKey),
+    Group {
+        column: ColumnKey,
+        value: GroupValue,
+    },
+}
+
+/// A row in the filtered, sorted, and expanded order before virtualization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRow {
+    pub key: TableRowKey,
+    pub depth: usize,
+    pub has_children: bool,
+    pub expanded: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RawRows {
+    rows: Vec<Row>,
+    keys: HashMap<RowKey, usize>,
+    parents: Vec<Option<usize>>,
+    parent_first: Vec<usize>,
+}
+
+impl RawRows {
+    pub fn new(rows: Vec<Row>) -> Result<Self, TableError> {
+        let mut keys = HashMap::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            if keys.insert(row.key.clone(), index).is_some() {
+                return Err(TableError::DuplicateRow(row.key.clone()));
+            }
+        }
+
+        let mut children = vec![Vec::new(); rows.len()];
+        let mut parents = Vec::with_capacity(rows.len());
+        let mut parent_first = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            let parent = if let Some(parent) = &row.parent {
+                let Some(&parent_index) = keys.get(parent) else {
+                    return Err(TableError::MissingParent {
+                        row: row.key.clone(),
+                        parent: parent.clone(),
+                    });
+                };
+                children[parent_index].push(index);
+                Some(parent_index)
+            } else {
+                parent_first.push(index);
+                None
+            };
+            parents.push(parent);
+        }
+        let mut cursor = 0;
+        while let Some(&index) = parent_first.get(cursor) {
+            parent_first.extend_from_slice(&children[index]);
+            cursor += 1;
+        }
+        if parent_first.len() != rows.len() {
+            return Err(TableError::ParentCycle);
+        }
+        Ok(Self {
+            rows,
+            keys,
+            parents,
+            parent_first,
+        })
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Row> {
+        self.keys.get(key).map(|&index| &self.rows[index])
+    }
+
+    pub fn project(
+        &self,
+        filters: &[Filter],
+        sort: &[SortColumn],
+        group_by: Option<&ColumnKey>,
+        toggled: &HashSet<TableRowKey>,
+    ) -> RowOrder {
+        let mut keep: Vec<_> = self
+            .rows
+            .iter()
+            .map(|row| filters.iter().all(|filter| filter.matches(row)))
+            .collect();
+        if !filters.is_empty() {
+            for &index in self.parent_first.iter().rev() {
+                if keep[index]
+                    && let Some(parent) = self.parents[index]
+                {
+                    keep[parent] = true;
+                }
+            }
+        }
+        let mut sorted: Vec<_> = (0..self.rows.len()).filter(|&index| keep[index]).collect();
+        if !sort.is_empty() {
+            sorted.sort_by(|&a, &b| compare_rows(&self.rows[a], &self.rows[b], sort));
+        }
+
+        let mut roots = Vec::new();
+        let mut children = vec![Vec::new(); self.rows.len()];
+        for index in sorted {
+            match self.parents[index] {
+                Some(parent) => children[parent].push(index),
+                None => roots.push(index),
+            }
+        }
+
+        let mut order = RowOrder::default();
+        let mut pending = Vec::new();
+        if let Some(column) = group_by {
+            let mut groups = Vec::<(_, Vec<_>)>::new();
+            let mut lookup = HashMap::new();
+            for index in roots {
+                let value = self.rows[index].cell(column).unwrap_or(&UiValue::Null);
+                let value = GroupValue::of(value);
+                let slot = *lookup.entry(value.clone()).or_insert_with(|| {
+                    groups.push((value, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[slot].1.push(index);
+            }
+            for (value, roots) in groups {
+                let key = TableRowKey::Group {
+                    column: column.clone(),
+                    value,
+                };
+                let expanded = !toggled.contains(&key);
+                order.groups.push(order.rows.len());
+                order.rows.push(TableRow {
+                    key,
+                    depth: 0,
+                    has_children: true,
+                    expanded,
+                });
+                if expanded {
+                    pending.extend(roots.into_iter().rev().map(|index| (index, 1)));
+                    self.flatten(&children, toggled, &mut order, &mut pending);
+                }
+            }
+        } else {
+            pending.extend(roots.into_iter().rev().map(|index| (index, 0)));
+            self.flatten(&children, toggled, &mut order, &mut pending);
+        }
+        order
+    }
+
+    fn flatten(
+        &self,
+        children: &[Vec<usize>],
+        toggled: &HashSet<TableRowKey>,
+        order: &mut RowOrder,
+        pending: &mut Vec<(usize, usize)>,
+    ) {
+        while let Some((index, depth)) = pending.pop() {
+            let key = self.rows[index].key.clone();
+            order
+                .positions
+                .insert(key.clone(), (order.rows.len(), order.selectable.len()));
+            order.selectable.push(key.clone());
+            let key = TableRowKey::Data(key);
+            let children = &children[index];
+            let has_children = !children.is_empty();
+            let expanded = has_children && toggled.contains(&key);
+            order.rows.push(TableRow {
+                key,
+                depth,
+                has_children,
+                expanded,
+            });
+            if expanded {
+                pending.extend(children.iter().rev().map(|&child| (child, depth + 1)));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RowOrder {
+    pub rows: Vec<TableRow>,
+    pub groups: Vec<usize>,
+    pub selectable: Vec<RowKey>,
+    // Projection index followed by the data-only selection index.
+    pub positions: HashMap<RowKey, (usize, usize)>,
+}
+
+fn compare_rows(a: &Row, b: &Row, sort: &[SortColumn]) -> Ordering {
+    for spec in sort {
+        let a = a.cell(&spec.column).and_then(sortable);
+        let b = b.cell(&spec.column).and_then(sortable);
+        let order = match (a, b) {
+            (Some(a), Some(b)) => match spec.direction {
+                SortDirection::Ascending => compare_cells(a, b),
+                SortDirection::Descending => compare_cells(b, a),
+            },
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
+fn sortable(value: &UiValue) -> Option<&UiValue> {
+    match value {
+        UiValue::Bool(_) | UiValue::I64(_) | UiValue::Str(_) => Some(value),
+        UiValue::F64(n) if n.is_finite() => Some(value),
+        _ => None,
+    }
+}
+
+fn compare_cells(a: &UiValue, b: &UiValue) -> Ordering {
+    use UiValue::{Bool, F64, I64, Str};
+    match (a, b) {
+        (Bool(a), Bool(b)) => a.cmp(b),
+        (I64(a), I64(b)) => a.cmp(b),
+        (F64(a), F64(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+        (I64(a), F64(b)) => compare_int_float(*a, *b),
+        (F64(a), I64(b)) => compare_int_float(*b, *a).reverse(),
+        (Str(a), Str(b)) => a.cmp(b),
+        (Bool(_), _) | (_, Str(_)) => Ordering::Less,
+        _ => Ordering::Greater,
+    }
+}
+
+fn compare_int_float(a: i64, b: f64) -> Ordering {
+    // Resolve rounded equality in integer space, including the exclusive upper bound.
+    match (a as f64).partial_cmp(&b) {
+        Some(Ordering::Equal) if b >= -(i64::MIN as f64) => Ordering::Less,
+        Some(Ordering::Equal) => a.cmp(&(b as i64)),
+        order => order.unwrap_or(Ordering::Equal),
+    }
+}

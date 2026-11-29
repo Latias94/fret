@@ -1,0 +1,23 @@
+extern "player.health" f64 read-only=#true
+extern "player.level" int
+extern "player.score" i32
+extern "player.name" string
+extern "player.items" list
+extern "camera.offset" vec2
+extern "camera.position" vec3
+extern "camera.rotation" vec4
+extern "card.icon" texture
+extern "card.tint" color
+extern "card.width" length
+extern "hud.zoom" f32
+extern "ready" bool
+action "type"
+action "hud.cast"
+action "gen"
+state "draft" "Draft"
+
+template Hud {
+    text "{host.message}"
+    text_input bind:value="{host.message}"
+    button "Cast" on-click="hud.cast"
+}

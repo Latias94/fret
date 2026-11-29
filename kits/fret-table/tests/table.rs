@@ -1,0 +1,368 @@
+use std::collections::HashSet;
+
+use fret_core::UiValue;
+use fret_data::ValueKey;
+use fret_table::{
+    ColumnDef, ColumnPin, Filter, GroupValue, Row, RowKey, ScrollAnchor, SelectionMode, SortColumn,
+    SortDirection, Table, TableError, TableRowKey, TableWindow, WindowRequest,
+};
+
+fn record(key: &str, cells: &[(&str, UiValue)]) -> Row {
+    let mut row = Row::new(key);
+    row.cells = cells
+        .iter()
+        .map(|(col, value)| ((*col).into(), value.clone()))
+        .collect();
+    row
+}
+
+fn text(value: &str) -> UiValue {
+    UiValue::Str(value.into())
+}
+
+fn data_keys(table: &mut Table) -> Vec<&str> {
+    table
+        .row_order()
+        .iter()
+        .filter_map(|row| match &row.key {
+            TableRowKey::Data(key) => Some(key.as_str()),
+            TableRowKey::Group { .. } => None,
+        })
+        .collect()
+}
+
+fn group(bucket: &str) -> TableRowKey {
+    TableRowKey::Group {
+        column: "group".into(),
+        value: GroupValue::Key(ValueKey::Str(bucket.into())),
+    }
+}
+
+#[test]
+fn filters_stable_multi_sort_and_grouping_compose_with_tree_expansion() {
+    let make = |key, bucket, rank, score, label, enabled| {
+        record(
+            key,
+            &[
+                ("group", text(bucket)),
+                ("rank", UiValue::I64(rank)),
+                ("score", UiValue::I64(score)),
+                ("label", text(label)),
+                ("enabled", UiValue::Bool(enabled)),
+            ],
+        )
+    };
+    let mut child = make("leaf", "other", 1, 20, "keep", true);
+    child.parent = Some("east".into());
+    let mut table = Table::default();
+    table
+        .set_rows(vec![
+            child,
+            make("west-b", "west", 2, 4, "keep", true),
+            make("east", "east", 3, 7, "parent", true),
+            make("west-a", "west", 2, 4, "keep", true),
+            make("west-high", "west", 2, 5, "keep", true),
+            make("removed", "east", 9, 15, "keep", false),
+        ])
+        .unwrap();
+    table.set_filters(vec![
+        Filter::Contains {
+            column: "label".into(),
+            text: "keep".into(),
+        },
+        Filter::Equals {
+            column: "enabled".into(),
+            value: UiValue::Bool(true),
+        },
+    ]);
+    table.set_sort(vec![
+        SortColumn {
+            column: "rank".into(),
+            direction: SortDirection::Descending,
+        },
+        SortColumn {
+            column: "score".into(),
+            direction: SortDirection::Descending,
+        },
+    ]);
+    table.set_group_by(Some("group".into()));
+
+    assert_eq!(
+        data_keys(&mut table),
+        ["east", "west-high", "west-b", "west-a"]
+    );
+    assert_eq!(table.row_order()[0].key, group("east"));
+    let east = &table.row_order()[1];
+    assert!(east.has_children && !east.expanded);
+    assert!(table.set_expanded(TableRowKey::Data("east".into()), true));
+    assert_eq!(
+        data_keys(&mut table),
+        ["east", "leaf", "west-high", "west-b", "west-a"]
+    );
+    assert_eq!(table.row_order()[2].depth, 2);
+    assert!(table.set_expanded(group("east"), false));
+    assert_eq!(data_keys(&mut table), ["west-high", "west-b", "west-a"]);
+    assert!(table.set_expanded(group("east"), true));
+    assert_eq!(table.row_order()[2].key, TableRowKey::Data("leaf".into()));
+}
+
+#[test]
+fn sorting_mixed_numbers_does_not_round_large_integer_keys_to_ties() {
+    let mut table = Table::default();
+    table
+        .set_rows(vec![
+            record("float", &[("n", UiValue::F64((1_u64 << 53) as f64))]),
+            record("higher", &[("n", UiValue::I64((1_i64 << 53) + 1))]),
+            record("equal", &[("n", UiValue::I64(1_i64 << 53))]),
+            Row::new("missing"),
+            record("lowest", &[("n", UiValue::F64(0.25))]),
+        ])
+        .unwrap();
+    let sort = |direction| {
+        vec![SortColumn {
+            column: "n".into(),
+            direction,
+        }]
+    };
+    table.set_sort(sort(SortDirection::Ascending));
+    assert_eq!(
+        data_keys(&mut table),
+        ["lowest", "float", "equal", "higher", "missing"]
+    );
+    table.set_sort(sort(SortDirection::Descending));
+    assert_eq!(
+        data_keys(&mut table),
+        ["higher", "float", "equal", "lowest", "missing"]
+    );
+    table.set_group_by(Some("n".into()));
+    assert_eq!(
+        table
+            .row_order()
+            .iter()
+            .filter(|row| matches!(row.key, TableRowKey::Group { .. }))
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn invalid_replacements_preserve_the_active_dataset_and_columns() {
+    let mut table = Table::new(vec![ColumnDef::new("value", 50.0)]).unwrap();
+    table.set_rows(vec![Row::new("good")]).unwrap();
+    assert_eq!(
+        table.set_rows(vec![Row::new("duplicate"), Row::new("duplicate")]),
+        Err(TableError::DuplicateRow("duplicate".into()))
+    );
+    let mut a = Row::new("a");
+    a.parent = Some("b".into());
+    assert_eq!(
+        table.set_rows(vec![a.clone()]),
+        Err(TableError::MissingParent {
+            row: "a".into(),
+            parent: "b".into(),
+        })
+    );
+    let mut b = Row::new("b");
+    b.parent = Some("a".into());
+    assert_eq!(table.set_rows(vec![a, b]), Err(TableError::ParentCycle));
+    assert_eq!(data_keys(&mut table), ["good"]);
+    let mut invalid = ColumnDef::new("bad", 1.0);
+    invalid.min_size = 0.0;
+    assert_eq!(
+        table.set_columns(vec![invalid]),
+        Err(TableError::InvalidColumnSize("bad".into()))
+    );
+    assert_eq!(
+        table.set_columns(vec![ColumnDef::new("x", 10.0), ColumnDef::new("x", 20.0)]),
+        Err(TableError::DuplicateColumn("x".into()))
+    );
+    assert_eq!(table.column("value").unwrap().size, 50.0);
+}
+
+fn column_keys(window: &TableWindow) -> Vec<&str> {
+    window.columns.iter().map(|col| col.key.as_str()).collect()
+}
+
+#[test]
+fn both_axes_virtualize_large_data_with_pins_fractional_scroll_and_visibility() {
+    let mut left = ColumnDef::new("left", 20.0);
+    left.pin = ColumnPin::Left;
+    let mut right = ColumnDef::new("right", 15.0);
+    right.pin = ColumnPin::Right;
+    let mut columns = vec![right, left];
+    columns.extend((0..1_000).map(|i| ColumnDef::new(format!("c{i}"), 40.0)));
+    let mut table = Table::new(columns).unwrap();
+    table
+        .set_rows((0..100_000).map(|i| Row::new(i.to_string())).collect())
+        .unwrap();
+    assert!(table.set_row_height(10.5));
+    let request = WindowRequest {
+        viewport: [115.0, 30.0],
+        scroll: [60.5, 2100.0],
+        overscan: [1, 1],
+        ..WindowRequest::default()
+    };
+    let window = table.window(request);
+    assert_eq!(window.content_size, [40_035.0, 1_050_000.0]);
+    assert_eq!(window.column_clip(ColumnPin::None), 20.0..100.0);
+    assert_eq!(
+        column_keys(&window),
+        ["left", "c0", "c1", "c2", "c3", "c4", "right"]
+    );
+    assert_eq!(window.columns[2].x, -0.5);
+    assert_eq!(window.columns[6].x, 100.0);
+    assert!(!window.columns[1].visible && window.columns[2].visible);
+    assert_eq!(window.rows.len(), 5);
+    assert_eq!(window.rows[1].row.key, TableRowKey::Data("200".into()));
+    assert_eq!(window.rows[1].y, 0.0);
+    assert!(window.rows[1].visible && !window.rows[0].visible);
+
+    assert!(table.set_column_size("c0", 40.25));
+    assert!(table.set_column_visible("c2", false));
+    assert!(table.set_column_pin("c3", ColumnPin::Right));
+    let window = table.window(request);
+    assert_eq!(window.column_clip(ColumnPin::None), 20.0..60.0);
+    assert_eq!(
+        column_keys(&window),
+        ["left", "c0", "c1", "c4", "c5", "right", "c3"]
+    );
+    assert_eq!(window.columns[2].x, -0.25);
+    assert_eq!(window.columns[6].x, 75.0);
+    assert_eq!(window.content_size[0], 39_995.25);
+
+    let window = table.window(WindowRequest {
+        viewport: [10.0, 10.0],
+        ..request
+    });
+    assert_eq!(window.column_clip(ColumnPin::None), 10.0..10.0);
+    assert_eq!(column_keys(&window), ["left", "right", "c3"]);
+    assert!(window.columns[0].visible);
+    assert!(!window.columns[1].visible && !window.columns[2].visible);
+}
+
+#[test]
+fn point_resize_preserves_prefixes_and_clamps_to_the_column_bounds() {
+    let mut first = ColumnDef::new("a", 4.0);
+    first.min_size = 5.0;
+    first.max_size = 90.0;
+    let mut table = Table::new(vec![
+        first,
+        ColumnDef::new("b", 15.5),
+        ColumnDef::new("c", 10.0),
+    ])
+    .unwrap();
+    for i in 0..80 {
+        let (request, expected) = match i % 3 {
+            0 => (1.0, 5.0),
+            1 => (70.25, 70.25),
+            _ => (100.0, 90.0),
+        };
+        table.set_column_size("a", request);
+        assert_eq!(table.column("a").unwrap().size, expected);
+        let window = table.window(WindowRequest {
+            viewport: [10.0, 0.0],
+            scroll: [f64::from(expected) + 15.5, 0.0],
+            ..WindowRequest::default()
+        });
+        assert_eq!(column_keys(&window), ["c"]);
+        assert_eq!(window.columns[0].x, 0.0);
+    }
+    assert!(!table.set_column_size("a", f64::NAN));
+    assert!(table.set_column_size("b", 15.0));
+    assert!(table.set_column_size("a", 50.0));
+    assert!(table.set_column_size("a", 80.0));
+    let window = table.window(WindowRequest {
+        viewport: [10.0, 0.0],
+        scroll: [95.0, 0.0],
+        ..WindowRequest::default()
+    });
+    assert_eq!(column_keys(&window), ["c"]);
+    assert_eq!(window.columns[0].x, 0.0);
+}
+
+#[test]
+fn sticky_groups_push_off_and_scroll_end_follows_growth_and_resize() {
+    let dataset = |more| {
+        let mut rows: Vec<_> = ["a0", "a1", "a2", "b0", "b1"]
+            .into_iter()
+            .map(|key| record(key, &[("group", text(&key[..1]))]))
+            .collect();
+        if more {
+            rows.push(record("b2", &[("group", text("b"))]));
+        }
+        rows
+    };
+    let mut table = Table::default();
+    table.set_row_height(10.25);
+    table.set_rows(dataset(false)).unwrap();
+    table.set_group_by(Some("group".into()));
+    let pins: [RowKey; 3] = ["a0".into(), "a0".into(), "missing".into()];
+    let request = WindowRequest {
+        viewport: [100.0, 20.5],
+        scroll: [0.0, 35.875],
+        sticky_groups: true,
+        pinned_rows: &pins,
+        ..WindowRequest::default()
+    };
+    let window = table.window(request);
+    let sticky = window.rows.iter().find(|row| row.sticky).unwrap();
+    assert_eq!(sticky.row.key, group("a"));
+    assert_eq!(sticky.y, -5.125);
+    assert!(sticky.visible);
+    let offscreen: Vec<_> = window.rows.iter().filter(|row| !row.visible).collect();
+    assert_eq!(offscreen.len(), 1);
+    assert_eq!(offscreen[0].row.key, TableRowKey::Data("a0".into()));
+
+    let at_end = WindowRequest {
+        scroll: [0.0, 51.25],
+        row_anchor: ScrollAnchor::End,
+        ..request
+    };
+    assert_eq!(table.window(at_end).scroll[1], 51.25);
+    table.set_rows(dataset(true)).unwrap();
+    let grown = table.window(at_end);
+    assert_eq!((grown.scroll[1], grown.scroll_delta[1]), (61.5, 10.25));
+    table.set_row_height(24.5);
+    let resized = table.window(WindowRequest {
+        scroll: grown.scroll,
+        ..at_end
+    });
+    assert_eq!((resized.scroll[1], resized.scroll_delta[1]), (175.5, 114.0));
+}
+
+#[test]
+fn row_and_cell_selection_follow_keys_in_current_display_order() {
+    let mut left = ColumnDef::new("b:c", 40.0);
+    left.pin = ColumnPin::Left;
+    let mut table = Table::new(vec![ColumnDef::new("c", 40.0), left]).unwrap();
+    table
+        .set_rows(vec![Row::new("a:b"), Row::new("a"), Row::new("末尾")])
+        .unwrap();
+    assert!(table.select_row("a:b", false, false));
+    assert!(table.select_row("a", true, true));
+    assert_eq!(table.row_selection().len(), 1);
+    assert!(table.row_selection().contains("a"));
+    table.set_selection_mode(SelectionMode::Multiple, SelectionMode::Multiple);
+    assert!(table.select_row("a:b", false, false));
+    assert!(table.select_row("末尾", true, false));
+    assert_eq!(table.row_selection().len(), 3);
+    assert!(table.select_row("a", false, true));
+    assert!(!table.row_selection().contains("a"));
+
+    assert!(table.select_cell("a:b", "c", false, false));
+    assert!(!table.cell_selected("a", "b:c"));
+    assert!(table.select_cell("a", "b:c", true, false));
+    assert_eq!(
+        table.selected_cells().collect::<HashSet<_>>(),
+        HashSet::from([("a:b", "b:c"), ("a:b", "c"), ("a", "b:c"), ("a", "c"),])
+    );
+    assert!(table.set_column_visible("c", false));
+    table
+        .set_rows(vec![Row::new("末尾"), Row::new("a"), Row::new("a:b")])
+        .unwrap();
+    assert!(table.cell_selected("a:b", "c"));
+    assert!(table.row_selection().contains("末尾"));
+    assert!(!table.select_cell("a:b", "c", false, false));
+    assert!(table.select_cell("a", "b:c", false, true));
+    assert!(!table.cell_selected("a", "b:c"));
+}

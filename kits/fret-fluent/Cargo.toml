@@ -1,0 +1,24 @@
+[package]
+name = "fret-fluent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Fluent localization for Fret bindings with allocation-free common patterns."
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+fluent-bundle = "0.16"
+fluent-langneg = "0.13"
+fluent-syntax = "0.12"
+fret-core = { workspace = true }
+fret-data = { workspace = true }
+intl_pluralrules = "7"
+thiserror = { workspace = true }
+unic-langid = "0.9"
+
+[dev-dependencies]
+allocation-counter = { workspace = true }

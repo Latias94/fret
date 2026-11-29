@@ -1,0 +1,17 @@
+[package]
+name = "fret-table"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless data tables and tree tables for Fret."
+
+[lints]
+workspace = true
+
+[dependencies]
+fret-core = { workspace = true }
+fret-data = { workspace = true }
+fret-widgets = { workspace = true }
+thiserror = { workspace = true }
+virtualizer = { workspace = true }
