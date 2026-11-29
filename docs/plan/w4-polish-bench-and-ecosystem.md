@@ -1,6 +1,6 @@
 # Plan `W4` (`W3-Polish + P1–P3`): `v0.2.0` Final Polish, Cross-Framework Benchmarks, `virtualizer` + Headless `Table`/`Grid`/DX & Official `.fret` Registries
 
-- **Status**: `[NEXT]`
+- **Status**: `[DONE]`
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md)
 
 > [!IMPORTANT]
@@ -128,3 +128,15 @@ Follow the 3-layer separation from [ADR-0010](../adr/0010-performance-registries
    - `cargo test --manifest-path kits/Cargo.toml --workspace` & `cargo clippy --manifest-path kits/Cargo.toml --workspace --all-targets -- -D warnings`
    - Reproducible benchmark run in `benches/fret-bench/` with saved `benches/fret-bench/RESULTS.md`.
 3. Update `docs/development-plan.md` marking `W4` `[DONE]`.
+
+### Verification record
+
+The seven core gates passed on Apple M4 with Metal and Rust 1.100.0. The publish dry run used a
+fresh `CARGO_TARGET_DIR` after Cargo reused artifacts for older archives with the same version.
+All six resulting `.crate` archives contain byte-identical copies of `LICENSE-MIT`,
+`LICENSE-APACHE`, and the workspace `README.md`. The kits passed tests and Clippy, including
+seven sRGB golden comparisons. `fret-table` and `fret-grid` also passed the wasm32 check.
+
+The dedicated 10k paint gate passed three consecutive runs at 0.324–0.468 ms p95 with two draws
+and zero Rust allocations through instance preparation. The separate four-framework report uses
+its own scenes and timing phases. [Benchmark results](../../benches/fret-bench/RESULTS.md)
