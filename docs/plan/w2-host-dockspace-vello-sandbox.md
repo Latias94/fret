@@ -1,18 +1,31 @@
 # Plan `W2` (`M5 + M6`): Multi-Window `winit` Host, Incremental `accesskit`, Full `dockspace` Protocol, `vello_gpu` Vector Seam, Self-Hosted Visual Inspector & Sandboxed `PatchOp`
 
-- **Status**: `[PENDING]` (starts after `W1`)
+- **Status**: `[NEXT]`
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0003](../adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
 - **Target Files**:
-  - `crates/fret-core/src/{semantics.rs,observe.rs,tree.rs}`
+  - `crates/fret-core/src/{semantics.rs,observe.rs,tree.rs,input.rs,behaviors.rs,text.rs}`
+  - `crates/fret-widgets/src/{primitives.rs,virtual_list.rs,inspector.rs}`
+  - `crates/fret-wgpu/Cargo.toml`, `crates/fret-wgpu/src/{atlas.rs,renderer.rs,renderer/resources.rs,vello_layer.rs}`
   - `crates/fret-host/src/{session.rs,dock.rs,a11y.rs}`
-  - `crates/fret-wgpu/Cargo.toml`, `crates/fret-wgpu/src/vello_layer.rs`
   - `crates/fret-data/src/patch.rs` (or `crates/fret-data/src/sandbox.rs`)
-  - `crates/fret-widgets/src/inspector.rs`
   - `examples/editor.fret`
 
 ---
 
 ## Deliverables
+
+### Part 0: `W1` Review Hardening (2 `[P0]` + `[P1]` Fixes Before `M5`/`M6`)
+
+- **Fix 2 `[P0]` bugs**:
+  1. **Re-entrant `UiTree::close_layers_in` OOB panic (`crates/fret-core/src/behaviors.rs:335-342`)**: Replace fixed-range `for index in (0..len).rev()` with `while let Some(index) = self.layers.open.iter().rposition(...)` so closing a `Persistent` layer that cancels a drag preview never indexes out of bounds.
+  2. **Monotonic variable-size prefix tree (`crates/fret-widgets/src/virtual_list.rs:69-82, 259`)**: Replace subtractive `FenwickTree::resize` (`(sums[i] - old) + size`, which suffers IEEE-754 cancellation and breaks monotonicity after large→small resizes) with a compact iterative binary segment tree (`tree[p] = tree[2*p] + tree[2*p+1]`, `O(log N)` update/prefix/lookup, zero subtraction, zero cumulative drift) and clamp `scroll` with `.clamp(0.0, limit)`.
+- **Fix `[P1]` multi-window, editor, IME & atlas issues**:
+  1. **Cross-window `take_drag_session()` (`fret-core/src/input.rs:603, 665-675, 1240-1245`)**: Transition non-touch detached drags to `ButtonState::AwaitRelease` (and drop touch entries) instead of `ButtonState::Suppressed` so returning to the origin OS window never wedges `PointerMove`/`Wheel`.
+  2. **Interactive `Viewport` inside draggable pane (`fret-core/src/input.rs:974-976, 1186-1201`)**: Stop `draggable()`/`begin_drag` at interactive `Viewport` nodes unless the viewport itself is a drag source.
+  3. **Drop-target safety (`fret-core/src/input.rs:95-100, 988-1009`, `fret-widgets/src/primitives.rs`)**: Reject own-descendant drops (`source.is_some_and(|s| self.is_within(id, s))`), support multi-kind `accepts` and host `drop_allowed` veto so `TreeView` never lights up `DRAG_OVER` or emits cyclic `DragDrop` on descendants; set `direction: LayoutDirection::Ltr` on drag preview (`input.rs:635-664`) so RTL trees don't offset previews off-screen.
+  4. **Empty-text caret & IME candidate rect (`fret-core/src/text.rs:638-644, 897-910`)**: Extract the cached `font_size` instead of `text.style.resolved(0.0).font_size` (which is always `0.0`), giving accurate font-height carets and non-zero IME `bounds_for_range(id, 0..0)` on empty inputs. Also scale `InlineBox::vertical_align` by `scale` and avoid erasing earlier `TextSpan::underline` when an overlapping span only changes color.
+  5. **`Dropdown`, `NodePool`, `VirtualAxis` & `BuiltInspector` polish (`fret-widgets`)**: Reset `menu.layer` to `Display::None` when a `Dropdown` closes (eliminating phantom scroll overflow in Inspector `ScrollView`) and subtract parent `border_width` in `Menu::open` + bind `menu.layer` theme tokens; add `epsilon` tolerance (`1e-3`) to `ScrollAnchor::End` `follow_end` for `f32` `scroll_offset` stability + `O(log N)` `VirtualAxis::append` for 100k streaming log console; call `tree.suspend_input(node)` on recycled `NodePool` slots; guard stale `Widgets::number` on external `UiTree` mutations; surface re-enqueued `Cancel`/`Commit` actions and `pointer_lock = Some(false)` cleanly when collapsing an Inspector category.
+  6. **Atlas zoomed glyph ceiling (`fret-wgpu/src/atlas.rs:17-19, 423`)**: Lower `MAX_GLYPH_Q4` from `256 * 16` (`258×258` with `+2` border = 1 glyph/page) to `126 * 16` (`128×128` = 16 tiles/page = 128 glyphs/frame) or `254 * 16` (`256×256` = 4 tiles/page); clamp `straight` in software-sRGB `target_color` (`resources.rs:399`) and use positive floor in `srgb_to_linear` (`resources.rs:409`); skip `raster.offset` subpixel bins when zoom is octave-binned/clamped (`renderer.rs:1127`).
 
 ### Part A: `M5` — Incremental `accesskit`, Multi-Window `winit` Host, Full `dockspace` & 3D Editor Slice
 
@@ -50,7 +63,8 @@
 `repo-ref/dockspace/`, `repo-ref/accesskit/`, `repo-ref/nara/`, `repo-ref/vello/vello_gpu/`, `repo-ref/RmlUi/Source/Debugger/`, `repo-ref/json-render/`, `repo-ref/flutter/packages/flutter_test/`.
 
 ## Acceptance Gate
-1. Incremental `accesskit::TreeUpdate` & synthetic `TextRun` unit tests + multi-window `dockspace` tear-out smoke verification + smooth 120fps editor slice.
-2. Headless `vello_gpu` vector composite test (2D + 3D), default-feature zero-`vello` dependency verification, self-hosted Visual Inspector round-trip test, streaming `PatchOp` sandbox/rollback fuzz tests, and L4 golden pixel test.
-3. All 4 required checks (`fmt`, `test`, `clippy -D warnings`, `check_boundaries.py`) + `wasm32-unknown-unknown` (5 non-host crates) pass cleanly within all 6 crate LOC caps.
-4. Mark `W2` (`M5 + M6`) `[DONE]` in `docs/development-plan.md` when finished.
+1. Dedicated regression tests for Part 0 fixes (re-entrant `close_layers_in` drag preview, wide-range segment-tree `resize` monotonicity + `append` + `f32` `ScrollAnchor::End`, cross-window `take_drag_session` return hover, interactive `Viewport` inside draggable pane, `TreeView` descendant drop veto, empty-text caret & IME `bounds_for_range`, closed `Dropdown` `Display::None`, `MAX_GLYPH_Q4` packing >= 4 glyphs/page).
+2. Incremental `accesskit::TreeUpdate` & synthetic `TextRun` unit tests + multi-window `dockspace` tear-out smoke verification + smooth 120fps editor slice.
+3. Headless `vello_gpu` vector composite test (2D + 3D), default-feature zero-`vello` dependency verification, self-hosted Visual Inspector round-trip test, streaming `PatchOp` sandbox/rollback fuzz tests, and L4 golden pixel test.
+4. All 4 required checks (`fmt`, `test`, `clippy -D warnings`, `check_boundaries.py`) + `wasm32-unknown-unknown` (5 non-host crates) pass cleanly within all 6 crate LOC caps (`fret-core <= 6,000` by unifying `semantics.rs` with `observe.rs`).
+5. Mark `W2` `[DONE]` in `docs/development-plan.md` when finished.
