@@ -1,6 +1,7 @@
 //! Native windows, a shared GPU, and per-window input and presentation state.
 
 mod driver;
+mod files;
 mod gpu;
 mod input;
 mod key;
@@ -271,6 +272,8 @@ records! {
     pub struct HostSession {
         config: HostConfig, surfaces: Surfaces, windows: Windows, native: HashMap<WindowId, HostWindowId>,
         dock: Dockspace, drag: MouseDrag,
+        #[cfg(target_os = "linux")]
+        file_pointer_connection: Option<x11rb::rust_connection::RustConnection>,
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         cursor_window: Option<HostWindowId>,
         instance: wgpu::Instance, gpu: Option<SharedGpuContext>,
@@ -308,6 +311,8 @@ impl HostSession {
             config, surfaces: HashMap::from([(SurfaceId::ROOT, (primary, KeepLifecycle::Keep))]),
             windows: HashMap::new(), native: HashMap::new(), dock: Dockspace::default(),
             drag: MouseDrag::default(),
+            #[cfg(target_os = "linux")]
+            file_pointer_connection: None,
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             cursor_window: None,
             instance: wgpu::Instance::default(), gpu: None, proxy: None,

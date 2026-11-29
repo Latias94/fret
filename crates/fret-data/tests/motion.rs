@@ -28,7 +28,10 @@ fn tree_tokens_are_mirrored_before_expansion_and_binding_flush() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let root = tree.spawn(NodeKind::Box, Default::default());
-    let confirm = |device| InputEvent::Confirm { device };
+    let confirm = |device| InputEvent::Confirm {
+        seat: fret_core::SeatId::PRIMARY,
+        device,
+    };
     let _ = tree.dispatch_input(root, confirm(ActiveInputDevice::Gamepad));
     tree.set_reduced_motion(true);
     let mut mounted = mount_blueprint(
@@ -128,6 +131,7 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
     );
     tree.set_focus(Some(target));
     let confirm = InputEvent::Confirm {
+        seat: fret_core::SeatId::PRIMARY,
         device: ActiveInputDevice::Gamepad,
     };
     let _ = tree.dispatch_input(root, confirm.clone());
@@ -389,6 +393,7 @@ fn authored_null_cue_clears_a_runtime_cue_on_a_retained_button() {
         }),
     );
     let confirm = InputEvent::Confirm {
+        seat: fret_core::SeatId::PRIMARY,
         device: ActiveInputDevice::Keyboard,
     };
     let _ = tree.dispatch_input(root, confirm.clone());

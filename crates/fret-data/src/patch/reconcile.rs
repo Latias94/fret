@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use fret_core::semantics::SemanticsFlags;
-use fret_core::{ActionId, NodeId, NodeKind, NodeStyle, PseudoState, TreeId, UiTree};
+use fret_core::{ActionId, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeId, UiTree};
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::SparseSecondaryMap;
 use smallvec::{SmallVec, smallvec};
@@ -46,7 +46,7 @@ use crate::value::{MountId, PathId, UiValue};
 data_records! {
     [PartialEq, Eq] enum Change { Spawned, Properties, Removed, }
     [PartialEq, Eq] enum SessionCompatibility { Preserve, Reset, }
-    [Default] struct SessionResets { nodes: FxHashSet<NodeId>, focus: Option<NodeId>, reload: bool }
+    [Default] struct SessionResets { nodes: FxHashSet<NodeId>, focus: SmallVec<[(SeatId, NodeId); 1]>, reload: bool }
 }
 
 impl MountedNode {
@@ -371,8 +371,8 @@ impl MountedBlueprint {
             let mut resets = SessionResets { reload: replacement.is_some(), ..Default::default() };
             self.reconcile(tree, store, self.root, desired, false, &mut resets)?;
             let stats = self.flush_changes(tree, store, derived);
-            if let Some(id) = resets.focus {
-                tree.recover_reset_focus(id, |id| resets.nodes.contains(&id)
+            for (seat, id) in resets.focus {
+                tree.recover_reset_focus(seat, id, |id| resets.nodes.contains(&id)
                     || resets.reload && self.nodes.get(id).is_some_and(|node| node.identity.ordinal.is_some()));
             }
             let changes = store.mount_changes_mut(self.token);
@@ -433,10 +433,16 @@ impl MountedBlueprint {
                     resets.reload,
                 ) == SessionCompatibility::Reset;
                 if reset {
-                    if tree.focused() == Some(id) {
+                    let focused: SmallVec<[_; 1]> = tree
+                        .focused_seats()
+                        .filter(|&(_, focus)| focus == id)
+                        .collect();
+                    if !focused.is_empty() {
                         let _ = tree.cancel_text_editing(id);
-                        tree.set_focus(None);
-                        resets.focus = Some(id);
+                        for (seat, id) in focused {
+                            tree.clear_focus_for_seat(seat);
+                            resets.focus.push((seat, id));
+                        }
                     }
                     tree.reset_interactive_state(id);
                     resets.nodes.insert(id);

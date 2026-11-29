@@ -90,6 +90,7 @@ records! {
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>, layout: impl FnOnce(&mut HostedSurface)) -> Result<(), HostError> {
         use InputEvent::*;
         if matches!(event, PointerDown { .. } | PointerUp { .. } | PointerMove { .. } | Wheel { .. }
+            | ExternalFileHover { .. } | ExternalFileDrop { .. }
             | KeyDown { .. } | Navigate { .. }) {
             ui.flush_mounts(mounts)?;
             layout(ui);

@@ -7,7 +7,7 @@ use super::{
     take_by,
 };
 use crate::{
-    NodeId, PseudoState, UiTree,
+    NodeId, PseudoState, SeatId, UiTree,
     behaviors::{FocusCause, Interaction, accepts_focus},
     layout::Overflow,
     tree::accessors,
@@ -234,6 +234,7 @@ impl UiTree {
             self.set_drag_over(None);
         }
         self.cancel_captures(|tree, c| matches(tree, c.spec.target), false);
+        self.clear_file_hover_in(matches);
         self.clear_hovers(Some(root));
     }
     pub(super) fn pointer(
@@ -311,7 +312,7 @@ impl UiTree {
             && capture.is_none()
             && hit.is_none_or(|hit| !self.layer_contains_hit(layer, hit))
         {
-            self.dismiss_layer(layer, source, true);
+            self.dismiss_layer(layer, source, SeatId::PRIMARY, true);
             if let Down(button) = phase {
                 if !layer.click_through_dismiss {
                     self.suppress(id, button);
@@ -349,7 +350,13 @@ impl UiTree {
         self.route(root, target, path);
         if let Some(disabled) = self.disabled_in(path) {
             if matches!(phase, Down(PointerButton::Primary)) {
-                let _ = self.emit_cue(disabled, CueTrigger::Disabled, source, point);
+                let _ = self.emit_cue(
+                    disabled,
+                    CueTrigger::Disabled,
+                    source,
+                    SeatId::PRIMARY,
+                    point,
+                );
             }
             return response;
         }
@@ -400,7 +407,7 @@ impl UiTree {
                     .find(|&id| accepts_focus(&self.styles[id]))
             });
             if let Some(focus) = focus {
-                self.focus_in(root, Some(focus), FocusCause::Pointer);
+                self.focus_in(root, SeatId::PRIMARY, Some(focus), FocusCause::Pointer);
             } else {
                 self.blur_pointer_focus(root);
             }
@@ -439,7 +446,7 @@ impl UiTree {
             self.route(root, hit, path);
             self.stop_pointer_bubble(path);
             if self.activation_owner(path).unwrap_or(hit) == press.owner {
-                self.activate(root, path, source, point);
+                self.activate(root, path, source, SeatId::PRIMARY, point);
             }
         }
         response
@@ -461,7 +468,7 @@ impl UiTree {
                     return old.is_some_and(|(_, state)| state != ButtonState::Held);
                 }
                 buttons.push((press, ButtonState::Held));
-                self.switch_device(id.device());
+                self.switch_device(SeatId::PRIMARY, id.device());
             }
             _ if self.input.buttons.iter().any(|&((pointer, _), state)| {
                 pointer == id && state == ButtonState::Suppressed
@@ -477,16 +484,16 @@ impl UiTree {
                 }
                 let [dx, dy] = self.input.mouse_drift;
                 if dx * dx + dy * dy > 16.0 {
-                    self.switch_device(id.device());
+                    self.switch_device(SeatId::PRIMARY, id.device());
                 }
             }
             Move(delta)
-                if id.device() != self.input.device
+                if id.device() != self.active_input_device()
                     || delta
                         .into_iter()
                         .any(|value| value.is_finite() && value != 0.0) =>
             {
-                self.switch_device(id.device());
+                self.switch_device(SeatId::PRIMARY, id.device());
             }
             _ => {}
         }

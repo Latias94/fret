@@ -115,7 +115,7 @@ Selectors match tag (`text`, `button`), class (`.skill`), or combined pseudo-sta
 - **Transition**: `transition bg "160ms" ease-out` or `transition opacity duration="200ms" curve=linear`
   - Supported curves: `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`, `cubic-bezier x1 y1 x2 y2`, `spring response damping`, `steps count start|end`.
 - **Animation**: `animation pulse "1s" linear loop=#true essential=#false` (clear with `animation #null`).
-- **Sensory cues**: `cue-hover`, `cue-focus`, `cue-click`, `cue-disabled` taking an asset URI (or `#null`) and optional `haptic="none|light|medium|heavy"`. Drained separately via `UiTree::drain_cues()` without polluting Undo stacks.
+- **Sensory cues** use an asset URI or `#null` and optional `haptic="none|light|medium|heavy"`. Configure `cue-hover`, `cue-focus`, `cue-click`, `cue-disabled`, `cue-value-change`, `cue-open`, `cue-close`, `cue-drag-start`, `cue-drop`, or `cue-boundary`. `UiTree::drain_cues()` includes the originating `SeatId` and keeps cues separate from Undo.
 
 ---
 

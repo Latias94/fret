@@ -35,7 +35,9 @@ named_values! {
     pub(crate) const TRANSFORM_PROPERTIES: MotionProperty = "translate-x" => TranslateX,
         "translate-y" => TranslateY, "scale-x" => ScaleX, "scale-y" => ScaleY, "rotation" => Rotation;
     const CUES: CueTrigger = "cue-hover" => Hover, "cue-focus" => Focus,
-        "cue-click" => Click, "cue-disabled" => Disabled;
+        "cue-click" => Click, "cue-disabled" => Disabled, "cue-value-change" => ValueChange,
+        "cue-open" => Open, "cue-close" => Close, "cue-drag-start" => DragStart,
+        "cue-drop" => Drop, "cue-boundary" => Boundary;
 }
 
 pub(crate) fn keyframes(source: &UiBlueprint) -> Result<Keyframes> {

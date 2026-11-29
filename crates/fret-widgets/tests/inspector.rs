@@ -185,6 +185,7 @@ impl Fixture {
         self.tree.set_focus(Some(node));
         assert!(
             self.send(InputEvent::Confirm {
+                seat: fret_core::SeatId::PRIMARY,
                 device: ActiveInputDevice::Gamepad,
             })
             .consumed

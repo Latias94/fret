@@ -3,11 +3,12 @@ use std::sync::{Arc, Weak};
 use fret_render::{Color, Rect};
 
 use super::{
-    ButtonState, Capture, CursorIcon, DragPayload, DropHit, DropTarget, DropZone, InputFilters,
-    InputResponse, PointerButton, PointerId, PointerInput, PointerPhase, UiAction, take_by,
+    ButtonState, Capture, CueTrigger, CursorIcon, DragKindId, DragPayload, DropHit, DropTarget,
+    DropZone, HitFilter, InputFilters, InputResponse, PointerButton, PointerId, PointerInput,
+    PointerPhase, SeatId, UiAction, take_by,
 };
 use crate::{
-    NodeId, NodeKind, NodeStyle, PointerEvents, PseudoState, Transform2d, TreeId, UiTree,
+    NodeId, NodeKind, NodeStyle, PointerEvents, Transform2d, TreeId, UiTree,
     behaviors::{Interaction, Layer, LayerKind},
     layout::{LayoutDirection, Length},
     semantics::{SemanticsFlags, SemanticsNode},
@@ -77,7 +78,9 @@ impl UiTree {
         Some(drag)
     }
     pub fn set_drag_source(&mut self, id: NodeId, payload: Option<DragPayload>) {
-        if let Some(payload) = payload.filter(|_| self.kind(id).is_some()) {
+        if let Some(payload) = payload
+            .filter(|payload| payload.kind != DragKindId::EXTERNAL_FILES && self.kind(id).is_some())
+        {
             self.input
                 .drag_sources
                 .entry(id)
@@ -112,6 +115,10 @@ impl UiTree {
         };
         if self.drag_over().is_some_and(|(over, _)| over == id) {
             self.set_drag_over(None);
+        }
+        if self.input.file_hover.is_some() {
+            self.invalidate_pointer_geometry();
+            self.reconcile_active_pointer_hover();
         }
     }
     /// Attaches a detached drag at the receiver's surface-local position.
@@ -181,13 +188,7 @@ impl UiTree {
     }
     pub(super) fn set_drag_over(&mut self, over: Option<DropHit>) {
         let old = std::mem::replace(&mut self.input.drag_over, over);
-        if old.map(|over| over.0) != over.map(|over| over.0) {
-            for (hit, enabled) in [(old, false), (over, true)] {
-                if let Some((id, _)) = hit {
-                    self.set_pseudo_state(id, PseudoState::DRAG_OVER, enabled);
-                }
-            }
-        }
+        self.update_drop_highlight(old.map(|hit| hit.0), over.map(|hit| hit.0));
     }
     pub(super) fn begin_drag(
         &mut self,
@@ -220,25 +221,31 @@ impl UiTree {
             origin: self.id(),
             lifetime,
         };
-        self.resume_drag_session(root, drag, point).ok()
+        self.resume_drag_session(root, drag, point).ok()?;
+        let _ = self.emit_cue(
+            source,
+            CueTrigger::DragStart,
+            pointer.source(),
+            SeatId::PRIMARY,
+            point,
+        );
+        Some(())
     }
-    fn drop_at(
+    pub(super) fn drop_target_at(
         &self,
         root: NodeId,
         point: [f32; 2],
-        source: Option<NodeId>,
-        payload: &DragPayload,
-        filters: InputFilters<'_>,
+        kind: DragKindId,
+        filter: Option<&HitFilter<'_>>,
+        allowed: impl Fn(NodeId, DropZone) -> bool,
     ) -> Option<DropHit> {
-        let hit = self.layer_hit::<false>(root, point, filters.hit).0?;
+        let hit = self.layer_hit::<false>(root, point, filter).0?;
         if !self.can_interact_in(root, hit, Interaction::Pointer) {
             return None;
         }
         self.routed_ancestors(root, hit).find_map(|id| {
             let target = self.input.drop_targets.get(&id)?;
-            if !target.accepts.contains(&payload.kind)
-                || source.is_some_and(|s| self.is_within(id, s))
-            {
+            if !target.accepts.contains(&kind) {
                 return None;
             }
             let [x, y] = self.node_inverse(id)?.point(point);
@@ -249,11 +256,8 @@ impl UiTree {
                 true if third >= 2.0 => DropZone::After,
                 _ => DropZone::Inside,
             };
-            (rect.width > 0.0
-                && rect.height > 0.0
-                && rect.contains(x, y)
-                && (filters.drop)(self, source, id, payload, zone))
-            .then_some((id, zone))
+            (rect.width > 0.0 && rect.height > 0.0 && rect.contains(x, y) && allowed(id, zone))
+                .then_some((id, zone))
         })
     }
     pub(super) fn route_drag(
@@ -268,7 +272,16 @@ impl UiTree {
         let over = match phase {
             Move(_) | Up(PointerButton::Primary) => {
                 let source = self.local_drag_source(drag);
-                let hit = self.drop_at(root, point, source, &drag.payload, filters);
+                let hit = self.drop_target_at(
+                    root,
+                    point,
+                    drag.payload.kind,
+                    filters.hit,
+                    |target, zone| {
+                        !source.is_some_and(|source| self.is_within(target, source))
+                            && (filters.drop)(self, source, target, &drag.payload, zone)
+                    },
+                );
                 if matches!(phase, Up(_)) {
                     let payload = self.end_drag(false)?.payload;
                     if let Some((target, zone)) = hit {
@@ -279,6 +292,13 @@ impl UiTree {
                             zone,
                             source_kind: id.source(),
                         });
+                        let _ = self.emit_cue(
+                            target,
+                            CueTrigger::Drop,
+                            id.source(),
+                            SeatId::PRIMARY,
+                            point,
+                        );
                     }
                 } else {
                     self.move_drag_preview(point);

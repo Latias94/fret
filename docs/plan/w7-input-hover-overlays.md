@@ -1,8 +1,8 @@
 # Plan `W7`: Production Input Physics, Stationary Hover Pass, International Keyboard, OS File DnD, Multi-Seat & Full Overlay / Tooltip Stack
 
-- **Status**: `[PLANNED]`
+- **Status**: `[DONE]`
 - **Prerequisite**: `W7-Prep` (`[DONE]`)
-- **Owning ADRs**: [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
+- **Owning ADRs**: [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0011](../adr/0011-design-system-ui-state-and-composability.md)
 - **Reference Patterns**: `repo-ref/godot` (`viewport.cpp`, `control.cpp`, `popup_menu.cpp`), `repo-ref/RmlUi` (`Context.cpp`, `Element.cpp`), `repo-ref/xilem/masonry_core` (`passes/update.rs`), `repo-ref/Avalonia` (`EventRoute.cs`, `ManagedPopupPositioner.cs`), `repo-ref/zed/crates/gpui` (`keystroke.rs`, `anchored.rs`), `repo-ref/bevy` (`bevy_window/src/event.rs`)
 
 > [!IMPORTANT]
@@ -46,10 +46,11 @@
    - Add a lightweight, data-driven **Capture (root -> target)** phase before Target/Bubble in `input/`:
      - Nodes can register declarative capture flags / filters (e.g., `CaptureIntercept::Pointer`, `CaptureIntercept::Key`, `CaptureIntercept::Wheel`, or delay-for-slop touch-scroll disambiguation) and emit capture-phase `UiAction`s or intercept before descendants consume the event.
      - Keep `UiTree` 100% pure SoA data (zero closures) while giving parent dock panes, pannable canvases, touch `ScrollView`s, and shortcut scopes first claim before children.
-2. **Rounded-rect SDF & custom hit-test hook**:
+2. **Rounded-rect SDF, `hit_slop` & custom hit-test hook**:
+   - Add **`NodeStyle::hit_slop: EdgeInsets`** (per [ADR-0011](../adr/0011-design-system-ui-state-and-composability.md)) expanding pointer hit bounds without affecting Taffy layout or visual paint — enabling `1px` visual / `6px` hit splitters, `6px` visual / `12px` hit scrollbars, and `24×24px` minimum hit targets on compact icons and graph ports!
    - Respect `style.corners` radii inside `hit_branch` so transparent outer corners of circular/pill buttons do not register false hits.
    - Add `UiTree::hit_test_with` / `dispatch_input_with_hit_filter` accepting an optional caller predicate `Fn(NodeId, [f32; 2]) -> bool` (local coordinates) for radial HUD menus, Bezier wires, and alpha-masked sprites.
-3. **Tests**: Parent capture intercepts pointer/key before child; touch slop disambiguates scroll vs child button click; clicking outside the corner radius of a circular `radius=50` button misses while clicking inside hits; custom hit-filter shapes a triangle/ring node accurately.
+3. **Tests**: Parent capture intercepts pointer/key before child; touch slop disambiguates scroll vs child button click; a `1px` visual divider with `hit_slop: 2.5px` hits cleanly across a `6px` band without changing layout bounds; clicking outside the corner radius of a circular `radius=50` button misses while clicking inside hits; custom hit-filter shapes a triangle/ring node accurately.
 
 ---
 

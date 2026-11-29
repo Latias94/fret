@@ -14,6 +14,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, ImePurpose as WinitIme, Window, WindowAttributes};
 
+use super::files::FileDrag;
 use super::gpu::gpu_error;
 use super::input::{TouchPositions, cursor_icon};
 use super::popup::PopupWindow;
@@ -68,6 +69,7 @@ records! {
         pub(super) cursor: Option<PhysicalPosition<f64>>, pub(super) lock: LockOwner, pub(super) frame: Option<Instant>,
         ui_cursor: CursorIcon,
         pub(super) touches: TouchPositions,
+        pub(super) files: FileDrag,
         pub(super) popup: Option<PopupWindow>,
         pub(super) extracted: Option<SurfaceId>, pub(super) retiring: bool, pub(super) active: Option<SurfaceId>,
         pub(super) pending: Option<(SurfaceId, Option<PresentationTicket>)>,
@@ -90,6 +92,7 @@ impl NativeWindow {
                 clipboard: None, modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
                 ui_cursor: CursorIcon::Default,
                 touches: TouchPositions::default(),
+                files: FileDrag::default(),
                 popup: None,
                 frame: None, extracted: None, retiring: false, active: None, pending: None,
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -103,6 +106,7 @@ impl NativeWindow {
     pub(super) fn show(&mut self, surface: Option<SurfaceId>) -> Option<SurfaceId> {
         self.a11y.reset();
         self.touches.clear();
+        self.files = FileDrag::default();
         self.window.set_ime_allowed(false);
         self.set_lock(LockOwner::None);
         std::mem::replace(&mut self.active, surface)

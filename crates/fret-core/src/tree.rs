@@ -17,7 +17,7 @@ use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 
 use crate::behaviors::{FocusState, Interaction, LayerStack, MotionProperty, MotionState};
-use crate::input::InputState;
+use crate::input::{InputState, SeatId};
 use crate::layout::{
     AlignItems, AlignSelf, Direction, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack,
     JustifyContent, LayoutDirection, LayoutState, Length, Overflow, Position,
@@ -490,7 +490,7 @@ impl UiTree {
         /// Cancels a reused node's interaction before its authored identity or binding changes.
         pub fn reset_interactive_state(&mut self, id: NodeId) -> () = {
             let _ = self.cancel_text_editing(id);
-            if self.focused() == Some(id) { self.recover_focus(id); }
+            self.recover_focus_where(id, |_, focused| focused == id);
             self.cancel_target_input(id, false);
             self.reset_scroll(id);
         };
@@ -640,9 +640,12 @@ impl UiTree {
                 .map_or(child, |parent| self.routed_root(parent));
             let leaves_branch = old.is_some() && previous != next;
             if leaves_branch { self.close_layers_in(child); }
-            let focused = self.focused().filter(|&id| old.is_some() && self.is_within(id, child));
-            let surface = self.interaction_root(child);
-            let trap = focused.and_then(|_| self.focus_trap(surface));
+            let focused: SmallVec<[_; 1]> = if old.is_some() {
+                self.focused_seats().filter(|&(_, id)| self.is_within(id, child)).map(|(seat, id)| {
+                    let surface = self.focus_surface(seat).unwrap_or_else(|| self.interaction_root(child));
+                    (seat, id, surface, self.focus_trap(surface, seat))
+                }).collect()
+            } else { SmallVec::new() };
             if leaves_branch {
                 self.cancel_text_edits_in(child);
                 self.remove_subtree_input(child);
@@ -662,13 +665,13 @@ impl UiTree {
             if self.ancestors(child).skip(1).any(|id| self.availability_flags(id).intersects(blocked)) {
                 self.cancel_text_edits_in(child);
             }
-            if let Some(id) = focused {
+            for (seat, id, surface, trap) in focused {
                 let loses_focus = leaves_branch || trap.is_some_and(|scope| !self.is_within(id, scope))
-                    || !self.can_interact_in(surface, id, Interaction::Focus);
+                    || !self.can_interact_for_seat(surface, seat, id, Interaction::Focus);
                 if loses_focus {
-                    let _ = self.cancel_text_editing(id);
-                    self.set_focus(None);
-                    if let Some(scope) = trap { self.focus_layer(surface, scope, |_| true); }
+                    if seat == SeatId::PRIMARY { let _ = self.cancel_text_editing(id); }
+                    self.clear_focus_for_seat(seat);
+                    if let Some(scope) = trap { self.focus_layer(surface, scope, seat, |_| true); }
                 }
             }
         };

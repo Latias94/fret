@@ -1917,13 +1917,25 @@ fn input_and_motion_tokens_follow_activity_across_shared_trees() {
     let mut hud_mount = mount(&mut store, &mut hud);
     let root = hud_mount.root();
     let input = hud.children(root)[0];
-    let _ = hud.dispatch_input(root, InputEvent::Confirm { device: Keyboard });
+    let _ = hud.dispatch_input(
+        root,
+        InputEvent::Confirm {
+            seat: fret_core::SeatId::PRIMARY,
+            device: Keyboard,
+        },
+    );
     hud_mount.flush(&mut hud, &mut store).unwrap();
 
     let mut world = UiTree::new();
     let mut world_mount = mount(&mut store, &mut world);
     world.set_reduced_motion(true);
-    let _ = world.dispatch_input(world_mount.root(), InputEvent::Confirm { device: Gamepad });
+    let _ = world.dispatch_input(
+        world_mount.root(),
+        InputEvent::Confirm {
+            seat: fret_core::SeatId::PRIMARY,
+            device: Gamepad,
+        },
+    );
     world_mount.flush(&mut world, &mut store).unwrap();
     let mut idle = UiTree::new();
     let _idle_mount = mount(&mut store, &mut idle);
@@ -2206,6 +2218,8 @@ fn a_positional_ancestor_resets_even_keyed_descendant_sessions() {
         let input = tree.children(branch).first().copied().unwrap_or(branch);
         mount.take_delta(&mut store);
         tree.set_focus(Some(input));
+        let other_seat = fret_core::SeatId(1);
+        assert!(tree.set_focus_for_seat(root, other_seat, input));
         let _ = tree.dispatch_input(
             root,
             InputEvent::ImePreedit {
@@ -2223,6 +2237,8 @@ fn a_positional_ancestor_resets_even_keyed_descendant_sessions() {
         .unwrap();
         assert_eq!(tree.children(root)[0], branch);
         assert!(mount.take_delta(&mut store).sessions_reset.contains(&input));
+        assert_ne!(tree.focused_for_seat(other_seat), Some(input));
+        assert!(!tree.pseudo_state(input).contains(PseudoState::FOCUSED));
         assert!(tree.marked_range_utf16(input).is_none());
         assert_eq!(tree.kind(input), Some(&NodeKind::Text("original".into())));
     }

@@ -7,11 +7,14 @@ use smol_str::SmolStr;
 
 use super::{LayerKind, axis_overflow, rect_axes};
 use crate::{
-    NodeId, NodeStyle, PseudoState, UiTree,
+    ActiveInputDevice, NodeId, NodeStyle, PseudoState, SeatId, UiTree,
     input::{ChangeSource, CommitPolicy, CueTrigger, NavDirection},
     layout::Overflow,
     tree::{accessors, records},
 };
+
+mod seats;
+use seats::FocusSeats;
 
 records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,8 +35,7 @@ records! {
     struct FocusRules { scope: Option<FocusScope>, recovery: Option<NodeId>, neighbors: Option<NavNeighbors> }
     #[derive(Default)]
     pub(crate) struct FocusState {
-        pub id: Option<NodeId>, cause: FocusCause, candidates: FxHashSet<NodeId>,
-        rules: FxHashMap<NodeId, FocusRules>, history: SmallVec<[NodeId; 8]>,
+        seats: FocusSeats, candidates: FxHashSet<NodeId>, rules: FxHashMap<NodeId, FocusRules>,
     }
 }
 
@@ -110,23 +112,39 @@ impl UiTree {
             let root = self.routed_root(id);
             self.layers.surface(root).unwrap_or(root)
         });
-        pub fn focused(&self) -> Option<NodeId> = self.focus.id;
-        pub fn focus_cause(&self) -> FocusCause = self.focus.cause;
-        pub fn focus_visible(&self) -> bool = self.focused().is_some_and(|id| self.pseudo_state(id).contains(PseudoState::FOCUS_VISIBLE));
+        /// Returns the system keyboard and accessibility focus.
+        pub fn focused(&self) -> Option<NodeId> = self.focused_for_seat(SeatId::PRIMARY);
+        pub fn focused_for_seat(&self, seat: SeatId) -> Option<NodeId> = self.focus.seats.get(seat)?.target;
+        pub fn focused_seats(&self) -> impl Iterator<Item = (SeatId, NodeId)> + '_ =
+            self.focus.seats.iter().filter_map(|(seat, focus)| Some((seat, focus.target?)));
+        pub(crate) fn focus_seats(&self) -> impl Iterator<Item = SeatId> + '_ = self.focus.seats.iter().map(|(seat, _)| seat);
+        pub(crate) fn focus_surface(&self, seat: SeatId) -> Option<NodeId> = self.focus.seats.get(seat)?.surface;
+        pub fn focus_cause(&self) -> FocusCause = self.focus.seats.primary.cause;
+        pub fn focus_visible(&self) -> bool = self.focus_visible_for_seat(SeatId::PRIMARY);
+        pub fn focus_visible_for_seat(&self, seat: SeatId) -> bool =
+            self.focus.seats.get(seat).is_some_and(|focus| focus.target.is_some() && focus.visible);
+        pub fn active_input_device(&self) -> ActiveInputDevice = self.active_input_device_for_seat(SeatId::PRIMARY);
+        pub fn active_input_device_for_seat(&self, seat: SeatId) -> ActiveInputDevice =
+            self.focus.seats.get(seat).map_or(ActiveInputDevice::default(), |focus| focus.device);
         pub fn set_focus(&mut self, id: Option<NodeId>) -> () = {
-            let root = id.map(|id| self.interaction_root(id)).unwrap_or_default();
-            self.focus_in(root, id, FocusCause::Programmatic);
+            if let Some(id) = id { let _ = self.set_focus_for_seat(self.interaction_root(id), SeatId::PRIMARY, id); }
+            else { self.clear_focus_for_seat(SeatId::PRIMARY); }
         };
-        pub(crate) fn focus_layer(&mut self, surface: NodeId, scope: NodeId, allowed: impl Fn(NodeId) -> bool) -> () = {
-            let eligible = |id| allowed(id) && self.can_interact_in(surface, id, Interaction::Restore);
-            let remembered = self.focus_scope(scope).and_then(|scope| scope.last_focused);
-            let next = remembered.filter(|&id| self.is_focusable(id, scope, surface) && eligible(id))
+        pub(crate) fn focus_layer(&mut self, surface: NodeId, scope: NodeId, seat: SeatId, allowed: impl Fn(NodeId) -> bool) -> () = {
+            let eligible = |id| allowed(id) && self.can_interact_for_seat(surface, seat, id, Interaction::Restore);
+            let remembered = self.focus_scope(scope).and_then(|rule| {
+                if seat == SeatId::PRIMARY { rule.last_focused }
+                else { self.focus.seats.get(seat)?.remembered.get(&scope).copied().filter(|_| rule.remember_last) }
+            });
+            let next = remembered.filter(|&id| self.is_focusable(id, scope, surface, seat) && eligible(id))
                 .or_else(|| self.tab_candidate(scope, None, false, true, eligible));
-            self.focus_in(surface, next, FocusCause::Restored);
+            self.focus_in(surface, seat, next, FocusCause::Restored);
         };
         pub fn set_focus_scope(&mut self, id: NodeId, mut scope: Option<FocusScope>) -> () = {
             if let Some(scope) = scope.as_mut().filter(|scope| scope.remember_last) {
-                scope.last_focused = self.focused_in(id).or(scope.last_focused);
+                scope.last_focused = self.focused_in(id, SeatId::PRIMARY).or(scope.last_focused);
+            } else {
+                self.focus.seats.forget_scope(id);
             }
             if let Some(rules) = self.focus_rules_mut(id) { rules.scope = scope; }
         };
@@ -153,54 +171,117 @@ impl UiTree {
     /// Focuses a target within the given surface and begins editing there when allowed.
     #[must_use]
     pub fn set_focus_in(&mut self, root: NodeId, id: NodeId) -> bool {
-        self.focus_in(root, Some(id), FocusCause::Programmatic)
+        self.set_focus_for_seat(root, SeatId::PRIMARY, id)
     }
-    pub(crate) fn focus_in(&mut self, root: NodeId, id: Option<NodeId>, cause: FocusCause) -> bool {
+
+    /// Focuses a node for one seat using the given surface's keyboard scopes.
+    #[must_use]
+    pub fn set_focus_for_seat(&mut self, root: NodeId, seat: SeatId, id: NodeId) -> bool {
+        self.focus_in(root, seat, Some(id), FocusCause::Programmatic)
+    }
+
+    pub fn clear_focus_for_seat(&mut self, seat: SeatId) {
+        if let Some(surface) = self.focus_surface(seat) {
+            self.focus_in(surface, seat, None, FocusCause::Programmatic);
+        }
+    }
+
+    pub(crate) fn sync_focus_surface(&mut self, root: NodeId, seat: SeatId) {
+        if let Some(id) = self.focused_for_seat(seat)
+            && self.focus_surface(seat) != Some(root)
+            && (self.is_within(id, root) || self.layers.surface(self.routed_root(id)) == Some(root))
+        {
+            self.focus.seats.get_mut(seat).surface = Some(root);
+        }
+    }
+
+    pub(crate) fn set_seat_device(&mut self, seat: SeatId, device: ActiveInputDevice) -> bool {
+        let focus = self.focus.seats.get_mut(seat);
+        if !crate::value::update(&mut focus.device, device) {
+            return false;
+        }
+        focus.visible = device.focus_visible();
+        if let Some(id) = focus.target {
+            self.refresh_focus_pseudo(id);
+        }
+        true
+    }
+
+    pub(crate) fn focus_in(
+        &mut self,
+        root: NodeId,
+        seat: SeatId,
+        id: Option<NodeId>,
+        cause: FocusCause,
+    ) -> bool {
         let intent = if cause == FocusCause::Restored {
             Interaction::Restore
         } else {
             Interaction::Focus
         };
-        if id.is_some_and(|id| !self.can_interact_in(root, id, intent)) {
+        if id.is_some_and(|id| !self.can_interact_for_seat(root, seat, id, intent)) {
             return false;
         }
-        let old = std::mem::replace(&mut self.focus.id, id);
-        self.focus.cause = cause;
-        let device = self.active_input_device();
-        let visible = cause != FocusCause::Pointer && device.focus_visible();
+        let primary = seat == SeatId::PRIMARY;
+        let live_root = self.kind(root).is_some();
+        let focus = self.focus.seats.get_mut(seat);
+        let old = std::mem::replace(&mut focus.target, id);
+        focus.surface = live_root.then_some(root);
+        focus.cause = cause;
+        focus.visible = cause != FocusCause::Pointer && focus.device.focus_visible();
         let source = if matches!(cause, FocusCause::Pointer | FocusCause::Navigated) {
-            device.source()
+            focus.device.source()
         } else {
             ChangeSource::Programmatic
         };
         let changed = old != id;
         if changed {
-            self.reset_key_chord();
+            if primary {
+                self.reset_key_chord();
+            }
             if let Some(old) = old {
-                let focus = PseudoState::FOCUSED | PseudoState::FOCUS_VISIBLE;
-                self.set_pseudo_state(old, focus, false);
-                self.finish_text(old, Some(CommitPolicy::Blur), source);
-                self.focus.history.retain(|id| *id != old);
-                if self.focus.history.len() == 8 {
-                    self.focus.history.remove(0);
+                self.refresh_focus_pseudo(old);
+                if primary {
+                    self.finish_text(old, Some(CommitPolicy::Blur), source);
                 }
-                self.focus.history.push(old);
+                let history = &mut self.focus.seats.get_mut(seat).history;
+                history.retain(|id| *id != old);
+                if history.len() == history.inline_size() {
+                    history.remove(0);
+                }
+                history.push(old);
             }
         }
         if let Some(id) = id {
+            self.refresh_focus_pseudo(id);
             if changed {
-                self.set_pseudo_state(id, PseudoState::FOCUSED, true);
-                self.remember_focus(id);
-                let _ = self.emit_cue(id, CueTrigger::Focus, source, self.center(id));
+                self.remember_focus(seat, id);
+                let _ = self.emit_cue(id, CueTrigger::Focus, source, seat, self.center(id));
             }
-            if changed || cause == FocusCause::Pointer {
+            if primary && (changed || cause == FocusCause::Pointer) {
                 self.focus_text(root, id);
             }
-            self.set_pseudo_state(id, PseudoState::FOCUS_VISIBLE, visible);
         }
         true
     }
-    fn remember_focus(&mut self, id: NodeId) {
+
+    fn refresh_focus_pseudo(&mut self, id: NodeId) {
+        let mut focused = false;
+        let mut visible = false;
+        for (_, seat) in self
+            .focus
+            .seats
+            .iter()
+            .filter(|(_, seat)| seat.target == Some(id))
+        {
+            focused = true;
+            visible |= seat.visible;
+        }
+        self.set_pseudo_state(id, PseudoState::FOCUSED, focused);
+        self.set_pseudo_state(id, PseudoState::FOCUS_VISIBLE, visible);
+    }
+
+    fn remember_focus(&mut self, seat: SeatId, id: NodeId) {
         let mut next = Some(id);
         while let Some(root) = next {
             next = self.route_parent(root);
@@ -209,19 +290,26 @@ impl UiTree {
             }) = self.focus.rules.get_mut(&root)
                 && scope.remember_last
             {
-                scope.last_focused = Some(id);
+                if seat == SeatId::PRIMARY {
+                    scope.last_focused = Some(id);
+                } else {
+                    self.focus.seats.get_mut(seat).remembered.insert(root, id);
+                }
             }
         }
     }
 
     accessors! {
         /// Checks routed ancestry, active scopes, and edit permissions for an interaction.
-        pub fn can_interact_in(&self, root: NodeId, id: NodeId, intent: Interaction) -> bool = {
+        pub fn can_interact_in(&self, root: NodeId, id: NodeId, intent: Interaction) -> bool =
+            self.can_interact_for_seat(root, SeatId::PRIMARY, id, intent);
+        /// Checks interaction using the specified seat's focus trap.
+        pub fn can_interact_for_seat(&self, root: NodeId, seat: SeatId, id: NodeId, intent: Interaction) -> bool = {
             use crate::semantics::SemanticsFlags as F;
             let scope = match intent {
                 Interaction::Pointer => None,
                 Interaction::Restore => self.keyboard_layer(root, Some(id)),
-                _ => self.focus_trap_in(root, self.keyboard_layer(root, Some(id))),
+                _ => self.focus_trap_in(root, self.keyboard_layer(root, Some(id)), seat),
             };
             if intent == Interaction::Pointer && !self.pointer_layer_allows(root, id) { return false; }
             let anchor = intent == Interaction::Activate && self.layers.top_overlay(root)
@@ -245,7 +333,8 @@ impl UiTree {
                 && (layer.kind.traps_focus() || self.is_within(id, layer.root)));
             overlay.is_none_or(|layer| self.layer_contains_hit(layer, id))
         };
-        pub(crate) fn focus_trap(&self, root: NodeId) -> Option<NodeId> = self.focus_trap_in(root, self.keyboard_layer(root, self.focused()));
+        pub(crate) fn focus_trap(&self, root: NodeId, seat: SeatId) -> Option<NodeId> =
+            self.focus_trap_in(root, self.keyboard_layer(root, self.focused_for_seat(seat)), seat);
         fn top_popover(&self, root: NodeId, target: Option<NodeId>) -> Option<NodeId> = self.layers.top_overlay(root)
             .filter(|l| l.kind == LayerKind::Popover && !l.block_shortcuts
                 && target.is_some_and(|id| self.is_within(id, l.root))).map(|l| l.root);
@@ -253,8 +342,8 @@ impl UiTree {
             let blocking = self.layers.input_scope(root)?;
             Some(self.top_popover(root, target).unwrap_or(blocking))
         };
-        fn focus_trap_in(&self, root: NodeId, layer: Option<NodeId>) -> Option<NodeId> = {
-            self.focused().filter(|&id| self.is_within(id, root) || self.layers.surface(self.routed_root(id)) == Some(root))
+        fn focus_trap_in(&self, root: NodeId, layer: Option<NodeId>, seat: SeatId) -> Option<NodeId> = {
+            self.focused_for_seat(seat).filter(|&id| self.is_within(id, root) || self.layers.surface(self.routed_root(id)) == Some(root))
                 .filter(|&id| layer.is_none_or(|scope| self.is_within(id, scope)) || self.top_popover(root, Some(id)).is_some())
                 .filter(|&id| self.ancestors(id).all(|node| self.available_style(node).is_some()))
                 .and_then(|id| self.scopes(id).find(|(_, scope)| scope.trap)).map(|(id, _)| id).or(layer)
@@ -262,17 +351,17 @@ impl UiTree {
         fn available_style(&self, id: NodeId) -> Option<&NodeStyle> = self.style(id).filter(|_| {
             !self.availability_flags(id).intersects(crate::semantics::SemanticsFlags::HIDDEN | crate::semantics::SemanticsFlags::DISABLED)
         });
-        fn is_focusable(&self, id: NodeId, scope: NodeId, surface: NodeId) -> bool = self.style(id).is_some_and(can_focus)
-            && self.is_within(id, scope) && self.can_interact_in(surface, id, Interaction::Focus);
-        pub(super) fn focused_in(&self, root: NodeId) -> Option<NodeId> = self.focused().filter(|&id| self.is_within(id, root));
-        fn navigation(&self, root: NodeId) -> (NodeId, Option<NodeId>, bool) = {
-            let trap = self.focus_trap(root);
+        fn is_focusable(&self, id: NodeId, scope: NodeId, surface: NodeId, seat: SeatId) -> bool = self.style(id).is_some_and(can_focus)
+            && self.is_within(id, scope) && self.can_interact_for_seat(surface, seat, id, Interaction::Focus);
+        pub(super) fn focused_in(&self, root: NodeId, seat: SeatId) -> Option<NodeId> = self.focused_for_seat(seat).filter(|&id| self.is_within(id, root));
+        fn navigation(&self, root: NodeId, seat: SeatId) -> (NodeId, Option<NodeId>, bool) = {
+            let trap = self.focus_trap(root, seat);
             let scope = trap.unwrap_or(root);
-            (scope, self.focused_in(scope), trap.is_some())
+            (scope, self.focused_in(scope, seat), trap.is_some())
         };
         pub(crate) fn tab_focus(&mut self, root: NodeId, backwards: bool) -> bool = {
-            let (scope, current, trap) = self.navigation(root);
-            self.navigate_to(root, self.tab_candidate(scope, current, backwards, trap, |id| self.can_interact_in(root, id, Interaction::Focus))) || trap
+            let (scope, current, trap) = self.navigation(root, SeatId::PRIMARY);
+            self.navigate_to(root, SeatId::PRIMARY, self.tab_candidate(scope, current, backwards, trap, |id| self.can_interact_in(root, id, Interaction::Focus))) || trap
         };
         fn scroll_parent(&self, node: NodeId, scope: Option<NodeId>) -> Option<NodeId> = self.ancestors(node)
             .skip(1).take_while(|&id| Some(id) != scope).find(|&id| self.styles[id].overflow == Overflow::Scroll);
@@ -292,19 +381,43 @@ impl UiTree {
             .map(|(_, id)| id)
     }
     pub(crate) fn recover_focus(&mut self, unavailable: NodeId) {
-        if let Some(old) = self.focused_in(unavailable) {
-            self.restore_focus(self.interaction_root(old), old, unavailable, |_| false);
+        self.recover_focus_where(unavailable, |tree, id| tree.is_within(id, unavailable));
+    }
+
+    pub(crate) fn recover_focus_where(
+        &mut self,
+        unavailable: NodeId,
+        matches: impl Fn(&Self, NodeId) -> bool,
+    ) {
+        let focused: SmallVec<[_; 1]> = self
+            .focused_seats()
+            .filter(|&(_, id)| matches(self, id))
+            .collect();
+        for (seat, old) in focused {
+            let root = self
+                .focus_surface(seat)
+                .unwrap_or_else(|| self.interaction_root(old));
+            self.restore_focus(root, seat, old, unavailable, |_| false);
         }
     }
     /// Restores focus after a batch of interaction resets, skipping the reset targets.
-    pub fn recover_reset_focus(&mut self, old: NodeId, reset: impl Fn(NodeId) -> bool) {
-        if self.focused().is_none() {
-            self.restore_focus(self.interaction_root(old), old, old, reset);
+    pub fn recover_reset_focus(
+        &mut self,
+        seat: SeatId,
+        old: NodeId,
+        reset: impl Fn(NodeId) -> bool,
+    ) {
+        if self.focused_for_seat(seat).is_none() {
+            let root = self
+                .focus_surface(seat)
+                .unwrap_or_else(|| self.interaction_root(old));
+            self.restore_focus(root, seat, old, old, reset);
         }
     }
     pub(super) fn restore_focus(
         &mut self,
         root: NodeId,
+        seat: SeatId,
         old: NodeId,
         unavailable: NodeId,
         reset: impl Fn(NodeId) -> bool,
@@ -319,10 +432,11 @@ impl UiTree {
             .or(layer)
             .unwrap_or(root);
         let allowed = |id| {
-            !reset(id)
+            self.kind(id).is_some()
+                && !reset(id)
                 && !self.is_within(id, unavailable)
                 && self.is_within(id, scope)
-                && self.can_interact_in(root, id, Interaction::Restore)
+                && self.can_interact_for_seat(root, seat, id, Interaction::Restore)
         };
         let explicit = self.focus.rules.get(&old).and_then(|r| r.recovery);
         let [x, y] = self.center(old);
@@ -335,19 +449,21 @@ impl UiTree {
             .or_else(|| self.nearest_focus(allowed, distance))
             .or_else(|| {
                 self.focus
+                    .seats
+                    .get(seat)?
                     .history
                     .iter()
                     .rev()
                     .copied()
                     .find(|&id| allowed(id))
             });
-        self.focus_in(root, next, FocusCause::Restored);
+        self.focus_in(root, seat, next, FocusCause::Restored);
     }
     pub(crate) fn remove_focus_node(&mut self, id: NodeId) {
         self.layers.roots.remove(&id);
         self.focus.candidates.remove(&id);
         self.focus.rules.remove(&id);
-        self.focus.history.retain(|old| *old != id);
+        self.focus.seats.remove_node(id);
     }
     fn walk_tab(&self, id: NodeId, visit: &mut impl FnMut(NodeId, i32, bool)) {
         let Some(style) = self.available_style(id) else {
@@ -401,13 +517,18 @@ impl UiTree {
         });
         best.map(|(_, id)| id)
     }
-    pub(crate) fn spatial_focus(&mut self, root: NodeId, direction: NavDirection) -> bool {
-        let (scope, current, trap) = self.navigation(root);
+    pub(crate) fn spatial_focus(
+        &mut self,
+        root: NodeId,
+        seat: SeatId,
+        direction: NavDirection,
+    ) -> bool {
+        let (scope, current, trap) = self.navigation(root, seat);
         let Some(from) = current else {
             let next = self.tab_candidate(scope, None, false, true, |id| {
-                self.can_interact_in(root, id, Interaction::Focus)
+                self.can_interact_for_seat(root, seat, id, Interaction::Focus)
             });
-            return self.navigate_to(root, next) || trap;
+            return self.navigate_to(root, seat, next) || trap;
         };
         if self.interactive_viewport(from) {
             return false;
@@ -443,16 +564,17 @@ impl UiTree {
             let Some(target) = target.filter(|&id| id != from && self.is_within(id, scope)) else {
                 break;
             };
-            if self.is_focusable(target, scope, root) && self.spatial_bounds(target, from).is_some()
+            if self.is_focusable(target, scope, root, seat)
+                && self.spatial_bounds(target, from).is_some()
             {
-                return self.navigate_to(root, Some(target));
+                return self.navigate_to(root, seat, Some(target));
             }
             cursor = target;
         }
         let from_bounds = self.visual_bounds(from).unwrap_or_default();
         let search = |scope| {
             self.nearest_focus(
-                |id| id != from && self.is_focusable(id, scope, root),
+                |id| id != from && self.is_focusable(id, scope, root, seat),
                 |id| SpatialNav::score(from_bounds, self.spatial_bounds(id, from)?, direction),
             )
         };
@@ -460,7 +582,7 @@ impl UiTree {
             .scroll_parent(from, Some(scope))
             .and_then(search)
             .or_else(|| search(scope));
-        self.navigate_to(root, next) || trap
+        self.navigate_to(root, seat, next) || trap
     }
 
     fn spatial_bounds(&self, node: NodeId, from: NodeId) -> Option<Rect> {
@@ -475,9 +597,9 @@ impl UiTree {
         }
         (bounds.width > 0.0 && bounds.height > 0.0).then_some(bounds)
     }
-    fn navigate_to(&mut self, root: NodeId, next: Option<NodeId>) -> bool {
+    fn navigate_to(&mut self, root: NodeId, seat: SeatId, next: Option<NodeId>) -> bool {
         let Some(next) = next else { return false };
-        if !self.focus_in(root, Some(next), FocusCause::Navigated) {
+        if !self.focus_in(root, seat, Some(next), FocusCause::Navigated) {
             return false;
         }
         let mut node = next;

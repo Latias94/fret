@@ -2,7 +2,7 @@ use fret_core::behaviors::{FocusDirection, FocusStep, Layer, LayerKind, Placemen
 use fret_core::input::CursorIcon;
 use fret_core::layout::{Display, Length, Overflow};
 use fret_core::semantics::SemanticsRole;
-use fret_core::{NodeId, NodeKind, PathId, PseudoState, TreeError, UiTree};
+use fret_core::{NodeId, NodeKind, PathId, PseudoState, SeatId, TreeError, UiTree};
 use smol_str::SmolStr;
 
 use super::{
@@ -91,7 +91,7 @@ impl Menu {
         }
     }
 
-    pub(super) fn open(&self, tree: &mut UiTree, root: NodeId, id: NodeId) -> bool {
+    pub(super) fn open(&self, tree: &mut UiTree, root: NodeId, id: NodeId, seat: SeatId) -> bool {
         if tree.layers().contains(self.layer) {
             return tree.close_layer(self.layer);
         }
@@ -140,12 +140,14 @@ impl Menu {
                 wrap: true,
             },
         );
-        tree.set_focus(
-            self.config
-                .selected
-                .map(|index| self.options[index])
-                .or(first),
-        );
+        if let Some(option) = self
+            .config
+            .selected
+            .and_then(|index| self.options.get(index).copied())
+            .or(first)
+        {
+            let _ = tree.set_focus_for_seat(root, seat, option);
+        }
         true
     }
 }

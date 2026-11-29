@@ -241,8 +241,11 @@ impl UiTree {
             let changed = previous != text;
             edit.replace(range, text);
             self.sync_text_draft(id);
-            if changed && let Some(binding) = self.write_binding(id, "value") {
-                self.publish_text_draft(id, binding, source);
+            if changed {
+                if let Some(binding) = self.write_binding(id, "value") {
+                    self.publish_text_draft(id, binding, source);
+                }
+                let _ = self.emit_cue(id, crate::CueTrigger::ValueChange, source, crate::SeatId::PRIMARY, self.center(id));
             }
             true
         };

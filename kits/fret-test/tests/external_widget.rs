@@ -85,7 +85,6 @@ fn drag_number_locks_on_press_and_coalesces_outside_updates_into_one_undo() {
     let (mut ui, mut number, path) = number_fixture(NUMBER_SOURCE);
     let field = number.field();
     let point = center(&ui.tree, field);
-    ui.tree.set_input_seat(3);
     let press = number_input(&mut ui, &mut number, DOWN.at(MOUSE, point));
     assert!(press.consumed);
     assert_eq!(press.target, Some(field));
@@ -134,7 +133,10 @@ fn drag_number_locks_on_press_and_coalesces_outside_updates_into_one_undo() {
     assert_eq!(cue.cue, CueId("editor/number".into()));
     assert_eq!(cue.haptic, HapticKind::Light);
     assert_eq!(cue.source_kind, ChangeSource::Mouse);
-    assert_eq!((cue.seat, cue.screen_pos), (3, OUTSIDE));
+    assert_eq!(
+        (cue.seat, cue.screen_pos),
+        (fret_core::SeatId::PRIMARY, OUTSIDE)
+    );
 
     let mut before = None;
     let mut undo = Vec::new();

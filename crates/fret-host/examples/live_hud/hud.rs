@@ -133,8 +133,15 @@ impl Hud {
         now: Instant,
     ) -> Result<Option<UiAction>> {
         let event = match input {
-            Pad::Move(direction) => InputEvent::Navigate { direction, device },
-            Pad::Confirm => InputEvent::Confirm { device },
+            Pad::Move(direction) => InputEvent::Navigate {
+                seat: fret_core::SeatId::PRIMARY,
+                direction,
+                device,
+            },
+            Pad::Confirm => InputEvent::Confirm {
+                seat: fret_core::SeatId::PRIMARY,
+                device,
+            },
         };
         self.dispatch(event, now).map(|(_, action)| action)
     }

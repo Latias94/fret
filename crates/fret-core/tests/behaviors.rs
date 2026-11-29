@@ -28,6 +28,7 @@ fn navigate(tree: &mut UiTree, root: NodeId, direction: NavDirection) {
     let _ = tree.dispatch_input(
         root,
         InputEvent::Navigate {
+            seat: fret_core::SeatId::PRIMARY,
             direction,
             device: ActiveInputDevice::Gamepad,
         },

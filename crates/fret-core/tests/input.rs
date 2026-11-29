@@ -477,6 +477,7 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
     let _ = tree.dispatch_input(
         root,
         InputEvent::Navigate {
+            seat: fret_core::SeatId::PRIMARY,
             direction: NavDirection::Right,
             device: ActiveInputDevice::Gamepad,
         },
@@ -502,6 +503,7 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
     let _ = tree.dispatch_input(
         root,
         InputEvent::Navigate {
+            seat: fret_core::SeatId::PRIMARY,
             direction: NavDirection::Right,
             device: ActiveInputDevice::Gamepad,
         },
@@ -612,7 +614,6 @@ fn transformed_viewport_hit_uses_fitted_content_and_cues_are_separate() {
         },
     );
     let _ = tree.dispatch_input(root, down(PointerId::Mouse, 5.0, 5.0));
-    tree.set_input_seat(3);
     let _ = tree.dispatch_input(root, up(PointerId::Mouse, 5.0, 5.0));
     tree.set_pseudo_state(button, PseudoState::DISABLED, true);
     let _ = tree.dispatch_input(root, down(PointerId::Mouse, 5.0, 5.0));
@@ -627,7 +628,10 @@ fn transformed_viewport_hit_uses_fitted_content_and_cues_are_separate() {
             CueTrigger::Disabled
         ]
     );
-    assert_eq!((cues[0].seat, cues[1].seat, cues[2].seat), (0, 0, 3));
+    assert!(
+        cues.iter()
+            .all(|cue| cue.seat == fret_core::SeatId::PRIMARY)
+    );
     assert_eq!(cues[2].screen_pos, [5.0, 5.0]);
 }
 
@@ -1072,6 +1076,7 @@ fn detaching_an_editor_retires_its_focus_clipboard_ime_and_capture() {
             selection_utf16: None,
         },
         InputEvent::Confirm {
+            seat: fret_core::SeatId::PRIMARY,
             device: ActiveInputDevice::Gamepad,
         },
     ] {
@@ -1196,6 +1201,7 @@ fn menu_over_modal_receives_keys_and_blurs_its_editor_on_background_click() {
         tree.dispatch_input(
             root,
             InputEvent::Confirm {
+                seat: fret_core::SeatId::PRIMARY,
                 device: ActiveInputDevice::Gamepad
             }
         )

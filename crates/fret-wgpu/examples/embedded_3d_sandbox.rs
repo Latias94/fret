@@ -875,8 +875,15 @@ impl Sandbox {
 
     fn pad(&mut self, input: Pad, device: ActiveInputDevice) -> bool {
         let event = match input {
-            Pad::Move(direction) => InputEvent::Navigate { direction, device },
-            Pad::Confirm => InputEvent::Confirm { device },
+            Pad::Move(direction) => InputEvent::Navigate {
+                seat: fret_core::SeatId::PRIMARY,
+                direction,
+                device,
+            },
+            Pad::Confirm => InputEvent::Confirm {
+                seat: fret_core::SeatId::PRIMARY,
+                device,
+            },
         };
         let layer = &mut self.hud.layer;
         let consumed = layer.tree.dispatch_input(layer.root, event).consumed;

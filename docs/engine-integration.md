@@ -49,11 +49,10 @@ segmentation, enable the opt-in `complex-scripts` feature on `fret-core` (or `fr
 [Host adapter](../crates/fret-host/src/session/mod.rs)
 
 Send `InputEvent::PointerLeave { id }` when a cursor leaves a window or a 3D ray leaves a
-`WorldSpace3D` panel so `:hover` clears without fake off-screen coordinates. For multi-controller
-games, tag the active controller via `UiTree::set_input_seat(seat)` before dispatching input so
-emitted `UiCue::seat` routes rumble to the exact controller. Standalone desktop/WebGPU/mobile
-hosts can check `UiTree::has_dirty_visuals()` and `UiTree::has_active_animations()` to sleep at
-0% GPU when idle.
+`WorldSpace3D` panel so `:hover` clears. For multiple controllers, pass a `SeatId` on `Navigate`,
+`Confirm`, and `Cancel`. Seed each player's panel with `UiTree::set_focus_for_seat` and route
+rumble through `UiCue::seat`. Standalone desktop, WebGPU, and mobile hosts can check
+`UiTree::has_dirty_visuals()` and `UiTree::has_active_animations()` to sleep at 0% GPU when idle.
 
 Hit-test the 2D HUD with surface-local logical coordinates first. Honor `InputResponse::consumed`
 through button-up, including when capture has just ended. A viewport can report

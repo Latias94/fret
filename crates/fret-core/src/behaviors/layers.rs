@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 
 use super::{FocusCause, Placement};
 use crate::{
-    ChangeSource, DirtyFlags, NodeId, TreeError, UiTree,
+    ChangeSource, CueTrigger, DirtyFlags, NodeId, SeatId, TreeError, UiTree,
     layout::Display,
     observe::InvalidationCause,
     tree::{accessors, records},
@@ -23,8 +23,6 @@ records! {
         pub light_dismiss: bool, pub click_through_dismiss: bool,
         pub block_shortcuts: bool, pub hide_on_close: bool,
     }
-    #[derive(Clone, Copy)]
-    struct OpenLayer { layer: Layer, surface: NodeId, return_focus: Option<NodeId>, menu_group: NodeId }
     #[derive(Default)]
     pub struct LayerStack {
         // Persistent layers follow overlays in paint order.
@@ -33,6 +31,28 @@ records! {
         pub(super) roots: FxHashMap<NodeId, Option<NodeId>>,
     }
 }
+
+#[derive(Debug)]
+struct OpenLayer {
+    layer: Layer,
+    surface: NodeId,
+    return_focus: SmallVec<[ReturnFocus; 1]>,
+    menu_group: NodeId,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReturnFocus {
+    seat: SeatId,
+    target: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LayerRecovery {
+    surface: NodeId,
+    focus: ReturnFocus,
+}
+
+type LayerRecoveries = SmallVec<[LayerRecovery; 1]>;
 
 impl Layer {
     pub fn new(root: NodeId, kind: LayerKind) -> Self {
@@ -140,12 +160,26 @@ impl UiTree {
         } else {
             id
         };
+        let seats: SmallVec<[_; 1]> = self
+            .focus_seats()
+            .filter(|&seat| {
+                self.focus_surface(seat) == Some(surface)
+                    || seat == SeatId::PRIMARY && self.focused().is_none()
+            })
+            .collect();
+        let return_focus = seats
+            .iter()
+            .map(|&seat| ReturnFocus {
+                seat,
+                target: self.focused_for_seat(seat),
+            })
+            .collect();
         self.cancel_presses_in(id);
         self.layers.roots.insert(id, Some(surface));
         let entry = OpenLayer {
             layer,
             surface,
-            return_focus: self.focused(),
+            return_focus,
             menu_group,
         };
         let stack = &mut self.layers.open;
@@ -157,7 +191,9 @@ impl UiTree {
         }
         self.layers_changed(id);
         if layer.kind.traps_focus() {
-            self.focus_layer(surface, id, |_| true);
+            for seat in seats {
+                self.focus_layer(surface, id, seat, |_| true);
+            }
         }
         self.reconcile_pointer_hover(surface);
         Ok(())
@@ -167,41 +203,69 @@ impl UiTree {
         if !self.layers.contains(root) {
             return false;
         }
-        let recovery = self.close_layers_where(|_, id| id == root);
-        self.restore_layer_focus(recovery, |_| true);
+        let recoveries = self.close_layers_where(|_, id| id == root);
+        self.restore_layer_focus(recoveries, |_| true);
         self.reconcile_active_pointer_hover();
         true
     }
-    fn close_layer_at(&mut self, index: usize) -> Option<OpenLayer> {
-        let entry = self.layers.open[index];
+    fn close_layer_at(&mut self, index: usize, recoveries: &mut LayerRecoveries) {
+        let root = self.layers.open[index].layer.root;
+        let surface = self.layers.open[index].surface;
+        let blocking = self.layers.input_scope(surface) == Some(root);
+        let affected: SmallVec<[_; 1]> = self
+            .focus_seats()
+            .filter_map(|seat| {
+                let focused = self.focused_in(root, seat).is_some();
+                let idle_in_scope = blocking
+                    && self.focused_for_seat(seat).is_none()
+                    && self.focus_surface(seat) == Some(surface);
+                (focused || idle_in_scope).then_some((seat, focused))
+            })
+            .collect();
         let OpenLayer {
             layer,
-            surface,
             return_focus,
             ..
-        } = entry;
-        let root = layer.root;
-        let focused = self.focused_in(root).is_some();
-        let restore =
-            focused || self.focused().is_none() && self.layers.input_scope(surface) == Some(root);
-        self.layers.open.remove(index);
+        } = self.layers.open.remove(index);
         self.layers.roots.insert(root, None);
         if layer.placement.is_some() {
             self.set_layer_offset(root, [0.0; 2]);
             self.reparent_layer_layout(root, self.parent(root));
         }
+        let return_target = |seat| {
+            return_focus
+                .iter()
+                .find(|focus| focus.seat == seat)
+                .and_then(|focus| focus.target)
+        };
         for index in 0..self.layers.open.len() {
-            if self.layers.open[index].surface == surface
-                && self.layers.open[index]
-                    .return_focus
-                    .is_some_and(|id| self.is_within(id, root))
-            {
-                self.layers.open[index].return_focus = return_focus;
+            if self.layers.open[index].surface != surface {
+                continue;
+            }
+            for slot in 0..self.layers.open[index].return_focus.len() {
+                let focus = self.layers.open[index].return_focus[slot];
+                if focus.target.is_some_and(|id| self.is_within(id, root)) {
+                    self.layers.open[index].return_focus[slot].target = return_target(focus.seat);
+                }
             }
         }
         self.cancel_text_edits_in(root);
-        if focused {
-            self.set_focus(None);
+        for (seat, focused) in affected {
+            if focused {
+                self.clear_focus_for_seat(seat);
+            }
+            let recovery = LayerRecovery {
+                surface,
+                focus: ReturnFocus {
+                    seat,
+                    target: return_target(seat),
+                },
+            };
+            if let Some(previous) = recoveries.iter_mut().find(|old| old.focus.seat == seat) {
+                *previous = recovery;
+            } else {
+                recoveries.push(recovery);
+            }
         }
         self.remove_subtree_input(root);
         self.layers_changed(root);
@@ -211,28 +275,25 @@ impl UiTree {
             style.display = Display::None;
             let _ = self.set_style(root, style);
         }
-        restore.then_some(entry)
     }
     fn restore_layer_focus(
         &mut self,
-        recovery: Option<OpenLayer>,
+        recoveries: LayerRecoveries,
         allowed: impl Fn(NodeId) -> bool,
     ) {
-        let Some(OpenLayer {
+        for LayerRecovery {
             surface,
-            return_focus,
-            ..
-        }) = recovery
-        else {
-            return;
-        };
-        if let Some(id) = return_focus.filter(|&id| allowed(id))
-            && self.focus_in(surface, Some(id), FocusCause::Restored)
+            focus: ReturnFocus { seat, target },
+        } in recoveries
         {
-            return;
-        }
-        if let Some(scope) = self.layers.input_scope(surface) {
-            self.focus_layer(surface, scope, allowed);
+            if let Some(id) = target.filter(|&id| allowed(id))
+                && self.focus_in(surface, seat, Some(id), FocusCause::Restored)
+            {
+                continue;
+            }
+            if let Some(scope) = self.layers.input_scope(surface) {
+                self.focus_layer(surface, scope, seat, &allowed);
+            }
         }
     }
     fn layers_changed(&mut self, root: NodeId) {
@@ -245,17 +306,11 @@ impl UiTree {
     pub(crate) fn close_layers_in(&mut self, root: NodeId) {
         let inside =
             |tree: &Self, id| successors(Some(id), |&id| tree.parent(id)).any(|id| id == root);
-        let recovery = self.close_layers_where(inside);
-        if let Some(entry) = recovery {
-            let target = entry.return_focus.filter(|&id| !inside(self, id));
-            self.restore_layer_focus(
-                Some(OpenLayer {
-                    return_focus: target,
-                    ..entry
-                }),
-                |_| true,
-            );
+        let mut recoveries = self.close_layers_where(inside);
+        for recovery in &mut recoveries {
+            recovery.focus.target = recovery.focus.target.filter(|&id| !inside(self, id));
         }
+        self.restore_layer_focus(recoveries, |_| true);
     }
     pub(crate) fn layer_contains_hit(&self, layer: Layer, hit: NodeId) -> bool {
         self.is_within(hit, layer.root)
@@ -271,6 +326,7 @@ impl UiTree {
         &mut self,
         layer: Layer,
         source: ChangeSource,
+        seat: SeatId,
         group: bool,
     ) -> bool {
         let root = if group {
@@ -285,10 +341,18 @@ impl UiTree {
             .filter(|entry| {
                 entry.root == root || group && self.layers.menu_group(entry.root) == Some(root)
             })
-            .map(|entry| entry.root)
             .collect();
         for target in targets {
-            let _ = self.trigger(target, &EventKind::Dismiss, source);
+            let _ = self.trigger(target.root, &EventKind::Dismiss, source);
+            let _ = self.emit_cue(
+                target.root,
+                CueTrigger::Close,
+                source,
+                seat,
+                self.center(target.root),
+            ) || target.anchor.is_some_and(|anchor| {
+                self.emit_cue(anchor, CueTrigger::Close, source, seat, self.center(anchor))
+            });
         }
         self.close_layer(root)
     }
@@ -296,12 +360,12 @@ impl UiTree {
     pub(crate) fn dismiss_blurred_layers(&mut self, surface: NodeId, source: ChangeSource) -> bool {
         let mut changed = false;
         while let Some(layer) = self.layers.overlay(surface, |layer| layer.light_dismiss) {
-            changed |= self.dismiss_layer(layer, source, true);
+            changed |= self.dismiss_layer(layer, source, SeatId::PRIMARY, true);
         }
         changed
     }
 
-    fn close_layers_where(&mut self, matches: impl Fn(&Self, NodeId) -> bool) -> Option<OpenLayer> {
+    fn close_layers_where(&mut self, matches: impl Fn(&Self, NodeId) -> bool) -> LayerRecoveries {
         let mut closing = SmallVec::<[NodeId; 4]>::new();
         loop {
             let count = closing.len();
@@ -324,16 +388,16 @@ impl UiTree {
                 break;
             }
         }
-        let mut recovery = None;
+        let mut recoveries = LayerRecoveries::new();
         while let Some(index) = self
             .layers
             .open
             .iter()
             .rposition(|entry| closing.contains(&entry.layer.root))
         {
-            recovery = self.close_layer_at(index).or(recovery);
+            self.close_layer_at(index, &mut recoveries);
         }
-        recovery
+        recoveries
     }
 
     /// Cancels sessions in recycled subtrees and recovers focus once, outside the entire batch.
@@ -365,28 +429,44 @@ impl UiTree {
                 break;
             }
         }
-        let focused = self.focused().filter(|id| reset.contains(id));
+        let focused: SmallVec<[_; 1]> = self
+            .focused_seats()
+            .filter(|(_, id)| reset.contains(id))
+            .map(|(seat, id)| {
+                (
+                    seat,
+                    id,
+                    self.focus_surface(seat)
+                        .unwrap_or_else(|| self.interaction_root(id)),
+                )
+            })
+            .collect();
         for &id in &reset {
             let _ = self.cancel_text_editing(id);
             self.reset_scroll(id);
         }
-        let recovery = self.close_layers_where(|_, id| reset.contains(&id));
-        if self.focused().is_some_and(|id| reset.contains(&id)) {
-            self.set_focus(None);
+        let recoveries = self.close_layers_where(|_, id| reset.contains(&id));
+        for &(seat, _, _) in &focused {
+            if self
+                .focused_for_seat(seat)
+                .is_some_and(|id| reset.contains(&id))
+            {
+                self.clear_focus_for_seat(seat);
+            }
         }
         for root in roots {
             self.remove_subtree_input(root);
         }
-        if recovery.is_some() {
-            self.restore_layer_focus(recovery, |id| !reset.contains(&id));
-        }
-        if let Some(id) = focused.filter(|_| self.focused().is_none()) {
+        self.restore_layer_focus(recoveries, |id| !reset.contains(&id));
+        for (seat, id, surface) in focused {
+            if self.focused_for_seat(seat).is_some() {
+                continue;
+            }
             let unavailable = successors(Some(id), |&id| self.parent(id))
                 .take_while(|id| reset.contains(id))
                 .last()
                 .unwrap_or(id);
-            let surface = recovery.map_or_else(|| self.interaction_root(id), |entry| entry.surface);
-            self.restore_focus(surface, id, unavailable, |id| reset.contains(&id));
+            self.restore_focus(surface, seat, id, unavailable, |id| reset.contains(&id));
         }
     }
 }

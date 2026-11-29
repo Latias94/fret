@@ -1,12 +1,12 @@
 use fret_core::input::{CursorIcon, PointerCapture};
 use fret_core::semantics::{SemanticsActions as SemanticAction, SemanticsNumeric};
 use fret_core::{
-    ChangeSource, EditPhase, InputEvent, InputResponse, NavDirection, NodeId, NodeKind, PathId,
-    PointerButton, PointerId, UiTree, UiValue,
+    ChangeSource, CueTrigger, EditPhase, InputEvent, InputResponse, NavDirection, NodeId, NodeKind,
+    PathId, PointerButton, PointerId, SeatId, UiTree, UiValue,
 };
 use smol_str::{SmolStr, format_smolstr};
 
-use super::controls::{event_source, is_cancel};
+use super::controls::{control_cue, event_source, is_cancel};
 use super::{Control, Widgets, emit};
 
 #[derive(Debug, Clone, Copy)]
@@ -442,6 +442,7 @@ fn number_live(
         number.semantics(tree, id);
         let _ = tree.set_text(id, number.label());
         emit(tree, id, number.path, value, EditPhase::Live, source);
+        control_cue(tree, id, CueTrigger::ValueChange, source, SeatId::PRIMARY);
     }
 }
 
@@ -459,9 +460,13 @@ fn finish_number(
     } else {
         EditPhase::Cancel
     };
+    let changed = value.as_ref().is_some_and(|value| *value != number.value);
     number.value = value.unwrap_or(base);
     number.semantics(tree, id);
     let _ = tree.set_text(id, number.label());
     tree.set_cursor(id, Some(CursorIcon::Grab));
     emit(tree, id, number.path, number.value.clone(), phase, source);
+    if changed {
+        control_cue(tree, id, CueTrigger::ValueChange, source, SeatId::PRIMARY);
+    }
 }

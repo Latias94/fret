@@ -1,10 +1,11 @@
 use fret_core::behaviors::{Layer, LayerKind};
 use fret_core::input::{
-    CursorIcon, DragKindId, DragPayload, DropTarget, DropZone, KeyCode, KeyStroke, PointerPhase,
+    CueSpec, CursorIcon, DragKindId, DragPayload, DropTarget, DropZone, KeyCode, KeyStroke,
+    PointerPhase,
 };
 use fret_core::{
-    ActionId, ChangeSource, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PointerButton,
-    PointerEvents, PointerId, PseudoState, UiAction, UiTree,
+    ActionId, ChangeSource, CueId, CueTrigger, InputEvent, InputResponse, NodeId, NodeKind,
+    NodeStyle, PointerButton, PointerEvents, PointerId, PseudoState, SeatId, UiAction, UiTree,
 };
 use fret_render::{Rect, TextureId, UvRect};
 
@@ -147,6 +148,19 @@ fn pointer_drag_routes_through_the_preview_and_emits_a_reparent_command() {
     let label = child(&mut tree, target, 70.0);
     tree.set_click_action(source, Some(ActionId(1)));
     tree.set_click_action(label, Some(ActionId(2)));
+    for (node, trigger, sound) in [
+        (source, CueTrigger::DragStart, "pick"),
+        (target, CueTrigger::Drop, "place"),
+    ] {
+        tree.set_cue(
+            node,
+            trigger,
+            Some(CueSpec {
+                cue: CueId(sound.into()),
+                haptic: Default::default(),
+            }),
+        );
+    }
     down(&mut tree, root);
     motion(&mut tree, root, 9.0, 5.0);
     assert!(tree.drag_session().is_none());
@@ -159,6 +173,7 @@ fn pointer_drag_routes_through_the_preview_and_emits_a_reparent_command() {
             source_kind: ChangeSource::Pen,
         }]
     );
+    assert!(tree.drain_cues().is_empty());
 
     tree.set_drop_target(
         label,
@@ -197,6 +212,16 @@ fn pointer_drag_routes_through_the_preview_and_emits_a_reparent_command() {
             zone: DropZone::After,
             source_kind: ChangeSource::Pen,
         }]
+    );
+    let cues = tree.drain_cues();
+    assert_eq!(
+        cues.iter()
+            .map(|cue| (cue.source, cue.trigger, cue.seat, cue.screen_pos))
+            .collect::<Vec<_>>(),
+        [
+            (source, CueTrigger::DragStart, SeatId::PRIMARY, [75.0, 5.0]),
+            (target, CueTrigger::Drop, SeatId::PRIMARY, [75.0, 85.0]),
+        ]
     );
     tree.append_child(target, source).unwrap();
     assert_eq!(tree.parent(source), Some(target));

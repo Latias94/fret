@@ -8,8 +8,8 @@ use fret_core::semantics::{
     SemanticActionRequest, SemanticsActions as SemanticAction, SemanticsRole,
 };
 use fret_core::{
-    ChangeSource, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PseudoState,
-    TreeError, UiTree, UiValue,
+    ChangeSource, CueTrigger, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle,
+    PseudoState, SeatId, TreeError, UiTree, UiValue,
 };
 use smol_str::SmolStr;
 
@@ -308,7 +308,8 @@ impl Widgets {
             return InputResponse::default();
         }
         self.cancel_interrupted_number(tree);
-        let focus = tree.focused();
+        let seat = event.seat();
+        let focus = tree.focused_for_seat(seat);
         let composing = focus.is_some_and(|id| tree.marked_range_utf16(id).is_some());
         if let KeyDown { stroke, .. } | KeyUp { stroke } = &event {
             self.modifiers = stroke.modifiers;
@@ -329,28 +330,31 @@ impl Widgets {
         let mut response = tree.dispatch_input_with_drop(root, event.clone(), &allowed);
         let source = event_source(tree, &event);
         let activation = tree.input_activation();
-        self.update_number(
-            tree,
-            &event,
-            response.target,
-            activation,
-            composing,
-            &mut response,
-        );
+        if seat == SeatId::PRIMARY {
+            self.update_number(
+                tree,
+                &event,
+                response.target,
+                activation,
+                composing,
+                &mut response,
+            );
+        }
         if let Some(id) =
             activation.filter(|id| !matches!(self.controls.get(id), Some(Control::Number(_))))
         {
-            response.consumed |= self.activate(tree, root, id, source);
+            response.consumed |= self.activate(tree, root, id, source, seat);
         }
         if let Some(direction) = tree.input_navigation() {
-            if let Some(id) = focus.filter(|id| Some(*id) == tree.focused()) {
+            let focused = tree.focused_for_seat(seat);
+            if let Some(id) = focus.filter(|id| Some(*id) == focused) {
                 response.consumed |= self.fold_key(tree, id, direction);
             } else if let Some(&Target::Tab(tabs, index)) =
-                tree.focused().and_then(|id| self.targets.get(&id))
+                focused.and_then(|id| self.targets.get(&id))
                 && let Some(old) = focus.and_then(|id| self.targets.get(&id))
                 && matches!(old, Target::Tab(group, _) if *group == tabs)
             {
-                self.activate_tab(tree, tabs, index, source);
+                self.activate_tab(tree, tabs, index, source, seat);
             }
         }
         response.pointer_lock = tree.take_pointer_lock_request().or(response.pointer_lock);
@@ -363,15 +367,18 @@ impl Widgets {
         root: NodeId,
         id: NodeId,
         source: ChangeSource,
+        seat: SeatId,
     ) -> bool {
         match self.targets.get(&id).copied() {
             Some(Target::Option(owner, index)) => {
                 let Some(Control::Menu(menu)) = self.controls.get_mut(&owner) else {
                     return false;
                 };
-                menu.config.selected = Some(index);
+                let changed = menu.config.selected.replace(index) != Some(index);
                 menu.show(tree, owner);
-                let _ = tree.close_layer(menu.layer);
+                if tree.close_layer(menu.layer) {
+                    control_cue(tree, owner, CueTrigger::Close, source, seat);
+                }
                 emit(
                     tree,
                     owner,
@@ -380,9 +387,12 @@ impl Widgets {
                     EditPhase::Commit,
                     source,
                 );
+                if changed {
+                    control_cue(tree, owner, CueTrigger::ValueChange, source, seat);
+                }
                 true
             }
-            Some(Target::Tab(owner, index)) => self.activate_tab(tree, owner, index, source),
+            Some(Target::Tab(owner, index)) => self.activate_tab(tree, owner, index, source, seat),
             Some(Target::Fold(row)) => self.toggle_row(tree, row, None),
             Some(Target::Row(branch)) => {
                 let Some(key) = tree.key(id).map(SmolStr::new) else {
@@ -391,7 +401,7 @@ impl Widgets {
                 let Some(Control::Outline(outline)) = self.controls.get_mut(&branch.tree) else {
                     return false;
                 };
-                let extend = self.modifiers.shift;
+                let extend = seat == SeatId::PRIMARY && self.modifiers.shift;
                 let order = if extend {
                     visible_rows(tree, branch.tree)
                 } else {
@@ -403,7 +413,7 @@ impl Widgets {
                     &order,
                     if extend {
                         fret_core::behaviors::SelectionOp::Extend
-                    } else if self.modifiers.primary() {
+                    } else if seat == SeatId::PRIMARY && self.modifiers.primary() {
                         fret_core::behaviors::SelectionOp::Toggle
                     } else {
                         fret_core::behaviors::SelectionOp::Replace
@@ -432,9 +442,21 @@ impl Widgets {
                         EditPhase::Commit,
                         source,
                     );
+                    control_cue(tree, id, CueTrigger::ValueChange, source, seat);
                     true
                 }
-                Some(Control::Menu(menu)) => menu.open(tree, root, id),
+                Some(Control::Menu(menu)) => {
+                    if !menu.open(tree, root, id, seat) {
+                        return false;
+                    }
+                    let trigger = if tree.layers().contains(menu.layer) {
+                        CueTrigger::Open
+                    } else {
+                        CueTrigger::Close
+                    };
+                    control_cue(tree, id, trigger, source, seat);
+                    true
+                }
                 _ => false,
             },
         }
@@ -463,7 +485,7 @@ impl Widgets {
         match action {
             SemanticAction::ACTIVATE => {
                 let triggered = tree.activate_semantic(root, id);
-                self.activate(tree, root, id, source) || triggered
+                self.activate(tree, root, id, source, SeatId::PRIMARY) || triggered
             }
             SemanticAction::EXPAND | SemanticAction::COLLAPSE => {
                 let expand = action == SemanticAction::EXPAND;
@@ -515,6 +537,7 @@ impl Widgets {
                     EditPhase::Commit,
                     source,
                 );
+                control_cue(tree, id, CueTrigger::ValueChange, source, SeatId::PRIMARY);
                 true
             }
             _ => false,
@@ -650,6 +673,7 @@ impl Widgets {
         root: NodeId,
         index: usize,
         source: ChangeSource,
+        seat: SeatId,
     ) -> bool {
         if self.select_tab(tree, root, index)
             && let Some(Control::Tabs(tabs)) = self.controls.get(&root)
@@ -662,6 +686,7 @@ impl Widgets {
                 EditPhase::Commit,
                 source,
             );
+            control_cue(tree, root, CueTrigger::ValueChange, source, seat);
         }
         true
     }
@@ -674,7 +699,23 @@ pub(super) fn event_source(tree: &UiTree, event: &InputEvent) -> ChangeSource {
         | InputEvent::PointerMove { id, .. }
         | InputEvent::PointerCancel { id }
         | InputEvent::Wheel { id, .. } => id.source(),
-        _ => tree.active_input_device().source(),
+        _ => tree.active_input_device_for_seat(event.seat()).source(),
+    }
+}
+
+pub(super) fn control_cue(
+    tree: &mut UiTree,
+    node: NodeId,
+    trigger: CueTrigger,
+    source: ChangeSource,
+    seat: SeatId,
+) {
+    if let Some(bounds) = tree.visual_bounds(node) {
+        let point = [
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ];
+        let _ = tree.emit_cue(node, trigger, source, seat, point);
     }
 }
 

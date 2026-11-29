@@ -1,0 +1,277 @@
+use fret_core::behaviors::{FocusRecovery, FocusScope, Layer, LayerKind};
+use fret_core::input::{CueSpec, PointerCapture, PointerPhase};
+use fret_core::{
+    ActionId, ActiveInputDevice, ChangeSource, CueId, CueTrigger, EventKind, HapticKind,
+    InputEvent, NavDirection, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, PseudoState,
+    SeatId, UiAction, UiTree,
+};
+use fret_render::Rect;
+
+const P1: SeatId = SeatId::PRIMARY;
+const P2: SeatId = SeatId(1);
+
+fn child(tree: &mut UiTree, root: NodeId, x: f32) -> NodeId {
+    let node = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.focusable = true;
+            }),
+        )
+        .unwrap();
+    tree.set_bounds(node, Rect::new(x, 0.0, 10.0, 10.0));
+    node
+}
+
+fn navigate(seat: SeatId, direction: NavDirection) -> InputEvent {
+    InputEvent::Navigate {
+        seat,
+        direction,
+        device: ActiveInputDevice::Gamepad,
+    }
+}
+
+fn confirm(seat: SeatId) -> InputEvent {
+    InputEvent::Confirm {
+        seat,
+        device: ActiveInputDevice::Gamepad,
+    }
+}
+
+fn cancel(seat: SeatId) -> InputEvent {
+    InputEvent::Cancel {
+        seat,
+        device: ActiveInputDevice::Gamepad,
+    }
+}
+
+fn set_cue(tree: &mut UiTree, node: NodeId, trigger: CueTrigger) {
+    tree.set_cue(
+        node,
+        trigger,
+        Some(CueSpec {
+            cue: CueId(format!("gamepad/{trigger:?}").into()),
+            haptic: HapticKind::Medium,
+        }),
+    );
+}
+
+#[test]
+fn two_gamepads_navigate_and_activate_independent_traps_in_one_tree() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let left = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let right = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    for panel in [left, right] {
+        tree.set_focus_scope(
+            panel,
+            Some(FocusScope {
+                trap: true,
+                ..Default::default()
+            }),
+        );
+    }
+    let a = child(&mut tree, left, 0.0);
+    let b = child(&mut tree, left, 40.0);
+    let c = child(&mut tree, right, 20.0);
+    let d = child(&mut tree, right, 70.0);
+    assert!(tree.set_focus_for_seat(root, P1, a));
+    assert!(tree.set_focus_for_seat(root, P2, c));
+    for (target, action) in [(b, ActionId(10)), (d, ActionId(11))] {
+        tree.set_click_action(target, Some(action));
+        for trigger in [CueTrigger::Focus, CueTrigger::Click, CueTrigger::Boundary] {
+            set_cue(&mut tree, target, trigger);
+        }
+    }
+
+    assert_eq!(
+        tree.dispatch_input(root, navigate(P2, NavDirection::Right))
+            .target,
+        Some(d)
+    );
+    assert_eq!(tree.focused(), Some(a));
+    assert_eq!(tree.active_input_device(), ActiveInputDevice::Mouse);
+    assert_eq!(
+        tree.active_input_device_for_seat(P2),
+        ActiveInputDevice::Gamepad
+    );
+    assert!(!tree.focus_visible());
+    assert!(tree.focus_visible_for_seat(P2));
+    assert_eq!(
+        tree.dispatch_input(root, navigate(P1, NavDirection::Right))
+            .target,
+        Some(b)
+    );
+    assert_eq!(tree.focused_seats().collect::<Vec<_>>(), [(P1, b), (P2, d)]);
+    assert!(tree.pseudo_state(b).contains(PseudoState::FOCUS_VISIBLE));
+    assert!(tree.pseudo_state(d).contains(PseudoState::FOCUS_VISIBLE));
+    assert!(!tree.pseudo_state(c).contains(PseudoState::FOCUSED));
+    assert_eq!(
+        tree.dispatch_input(root, navigate(P1, NavDirection::Right))
+            .target,
+        Some(b)
+    );
+    assert_eq!(tree.dispatch_input(root, confirm(P2)).target, Some(d));
+    assert_eq!(tree.dispatch_input(root, confirm(P1)).target, Some(b));
+    assert_eq!(
+        tree.take_actions(),
+        [
+            UiAction::Trigger {
+                source: d,
+                action: ActionId(11),
+                source_kind: ChangeSource::Gamepad
+            },
+            UiAction::Trigger {
+                source: b,
+                action: ActionId(10),
+                source_kind: ChangeSource::Gamepad
+            },
+        ]
+    );
+    let cues = tree.drain_cues();
+    assert_eq!(
+        cues.iter()
+            .map(|cue| (cue.seat, cue.source, cue.trigger, cue.source_kind))
+            .collect::<Vec<_>>(),
+        [
+            (P2, d, CueTrigger::Focus, ChangeSource::Gamepad),
+            (P1, b, CueTrigger::Focus, ChangeSource::Gamepad),
+            (P1, b, CueTrigger::Boundary, ChangeSource::Gamepad),
+            (P2, d, CueTrigger::Click, ChangeSource::Gamepad),
+            (P1, b, CueTrigger::Click, ChangeSource::Gamepad),
+        ]
+    );
+}
+
+#[test]
+fn shared_focus_keeps_the_other_seats_visibility_and_primary_cursor() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let button = child(&mut tree, root, 0.0);
+    tree.set_click_action(button, Some(ActionId(4)));
+    let point = [5.0, 5.0];
+    let _ = tree.dispatch_input(
+        root,
+        PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point),
+    );
+    let _ = tree.dispatch_input(
+        root,
+        PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point),
+    );
+    assert!(tree.set_focus_for_seat(root, P2, button));
+    assert!(tree.dispatch_input(root, confirm(P2)).consumed);
+    let state = tree.pseudo_state(button);
+    assert!(
+        state.contains(PseudoState::FOCUSED | PseudoState::FOCUS_VISIBLE | PseudoState::HOVERED)
+    );
+    assert!(!tree.focus_visible());
+    assert!(tree.focus_visible_for_seat(P2));
+    tree.clear_focus_for_seat(P2);
+    assert_eq!(tree.focused(), Some(button));
+    let state = tree.pseudo_state(button);
+    assert!(state.contains(PseudoState::FOCUSED | PseudoState::HOVERED));
+    assert!(!state.contains(PseudoState::FOCUS_VISIBLE));
+}
+
+#[test]
+fn cancel_routes_to_the_requesting_seat_without_cancelling_primary_ime_or_capture() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let editor = tree
+        .spawn_child(root, NodeKind::Text("input".into()), NodeStyle::default())
+        .unwrap();
+    tree.set_text_input(editor, true);
+    let controller = child(&mut tree, root, 20.0);
+    tree.set_event_actions(controller, &[(EventKind::Cancel, ActionId(9))]);
+    assert!(tree.set_focus_in(root, editor));
+    assert!(tree.set_focus_for_seat(root, P2, controller));
+    assert!(
+        tree.dispatch_input(
+            root,
+            InputEvent::ImePreedit {
+                text: "中文".into(),
+                selection_utf16: None
+            }
+        )
+        .consumed
+    );
+    let capture = PointerCapture {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        target: editor,
+        pointer_lock: true,
+        cancel_on_escape: true,
+    };
+    assert!(tree.capture_pointer(capture));
+    assert_eq!(tree.take_pointer_lock_request(), Some(true));
+    let response = tree.dispatch_input(root, cancel(P2));
+    assert!(response.consumed);
+    assert_eq!(response.target, Some(controller));
+    assert!(tree.marked_range_utf16(editor).is_some());
+    assert_eq!(tree.pointer_capture(PointerId::Mouse), Some(capture));
+    assert_eq!(
+        tree.take_actions(),
+        [UiAction::Trigger {
+            source: controller,
+            action: ActionId(9),
+            source_kind: ChangeSource::Gamepad,
+        }]
+    );
+}
+
+#[test]
+fn modal_stack_restores_each_seat_and_removal_recovers_only_the_affected_focus() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let a = child(&mut tree, root, 0.0);
+    let b = child(&mut tree, root, 40.0);
+    let fallback = child(&mut tree, root, 80.0);
+    tree.set_focus_recovery(
+        b,
+        FocusRecovery {
+            target: Some(fallback),
+        },
+    );
+    assert!(tree.set_focus_for_seat(root, P1, a));
+    assert!(tree.set_focus_for_seat(root, P2, b));
+    let lower = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let c = child(&mut tree, lower, 0.0);
+    let d = child(&mut tree, lower, 20.0);
+    tree.open_layer(root, Layer::new(lower, LayerKind::Modal))
+        .unwrap();
+    assert_eq!(tree.focused(), Some(c));
+    assert!(tree.set_focus_for_seat(root, P2, d));
+    let upper = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.open_layer(root, Layer::new(upper, LayerKind::Modal))
+        .unwrap();
+    assert!(tree.focused_seats().next().is_none());
+    assert!(tree.close_layer(upper));
+    assert_eq!(tree.focused_seats().collect::<Vec<_>>(), [(P1, c), (P2, d)]);
+    assert!(tree.close_layer(lower));
+    assert_eq!(tree.focused_seats().collect::<Vec<_>>(), [(P1, a), (P2, b)]);
+    assert!(tree.remove_subtree(b));
+    assert_eq!(
+        tree.focused_seats().collect::<Vec<_>>(),
+        [(P1, a), (P2, fallback)]
+    );
+}
+
+#[test]
+fn dispatch_from_the_outer_surface_expands_focus_recovery_to_its_siblings() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let panel = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let item = child(&mut tree, panel, 0.0);
+    let other = child(&mut tree, root, 40.0);
+    assert!(tree.set_focus_for_seat(panel, P2, item));
+    assert_eq!(tree.dispatch_input(root, confirm(P2)).target, Some(item));
+    assert!(tree.remove_subtree(panel));
+    assert_eq!(tree.focused_for_seat(P2), Some(other));
+}

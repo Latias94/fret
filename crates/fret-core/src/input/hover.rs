@@ -1,6 +1,6 @@
 use super::{CueTrigger, CursorIcon, HitFilter, InputPath, PointerId, PointerPosition, take_by};
 use crate::EventKind;
-use crate::{NodeId, PseudoState, UiTree, behaviors::Interaction};
+use crate::{NodeId, PseudoState, SeatId, UiTree, behaviors::Interaction};
 
 impl UiTree {
     pub fn set_cursor(&mut self, id: NodeId, cursor: Option<CursorIcon>) {
@@ -48,6 +48,7 @@ impl UiTree {
         self.cancel_occluded_input();
         let positions = self.input.pointer_positions.clone();
         self.refresh_affines();
+        self.reconcile_file_hover(root, filter);
         for position in positions.into_iter().filter(|p| p.root == root) {
             let PointerPosition { id, point, .. } = position;
             if position.filtered && filter.is_none() {
@@ -119,7 +120,7 @@ impl UiTree {
         hit: Option<NodeId>,
     ) {
         let target = hit.filter(|&hit| {
-            self.input.device == id.device()
+            self.active_input_device() == id.device()
                 && self.can_interact_in(root, hit, Interaction::Pointer)
         });
         let mut path = std::mem::take(&mut self.input.hover_path);
@@ -232,7 +233,8 @@ impl UiTree {
                 if !self.pseudo_state(node).contains(PseudoState::HOVERED) {
                     self.set_pseudo_state(node, PseudoState::HOVERED, true);
                     let _ = self.trigger(node, &EventKind::PointerEnter, id.source());
-                    let _ = self.emit_cue(node, CueTrigger::Hover, id.source(), point);
+                    let _ =
+                        self.emit_cue(node, CueTrigger::Hover, id.source(), SeatId::PRIMARY, point);
                 }
             }
         }

@@ -560,6 +560,37 @@ impl<A: HostApp> Driver<A> {
             self.actions(event_loop, id, Some(&MOUSE_CANCEL), response);
         }
     }
+
+    fn dispatch_file_batch(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let windows: Vec<_> = self
+            .session
+            .windows
+            .iter()
+            .filter(|(_, window)| {
+                !window.retiring && window.active.is_some() && window.files.pending()
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in windows {
+            let Some(window) = live_window(&mut self.session.windows, id) else {
+                continue;
+            };
+            let point = window
+                .files
+                .is_hovering()
+                .then(|| self.session.file_pointer(id))
+                .flatten();
+            if let Some(window) = live_window(&mut self.session.windows, id)
+                && let Some(event) = window.files.drain(point)
+            {
+                self.dispatch(event_loop, id, event);
+            }
+        }
+        self.session
+            .windows
+            .values()
+            .any(|window| !window.retiring && window.active.is_some() && window.files.is_hovering())
+    }
 }
 
 const MOUSE_CANCEL: InputEvent = InputEvent::PointerCancel {
@@ -716,6 +747,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     if !focused {
                         window.modifiers = NativeModifiers::default();
                         window.touches.clear();
+                        window.files.leave();
                         window.set_lock(LockOwner::None);
                         self.leave_drag_window(event_loop, id);
                     }
@@ -775,6 +807,14 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                         self.mouse(event_loop, id, Mouse::Wheel(delta));
                     }
                 }
+                WindowEvent::HoveredFile(path) => window.files.hover(path),
+                WindowEvent::HoveredFileCancelled => window.files.leave(),
+                WindowEvent::DroppedFile(path) => {
+                    let point = window.files.needs_drop_point().then(|| self.session.file_pointer(id)).flatten();
+                    if let Some(window) = live_window(&mut self.session.windows, id) {
+                        window.files.drop_file(path, point);
+                    }
+                }
                 WindowEvent::Touch(touch) => {
                     if let Some(event) = window.touches.route(window.coordinates, touch) {
                         self.dispatch(event_loop, id, event);
@@ -826,6 +866,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
             }
         }
         fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+            let hovering_files = self.dispatch_file_batch(event_loop);
             let host = &self.session;
             if host.drag.released && let Some((source, Drag::Floating(surface))) = host.drag.active {
                 self.drop_floating(event_loop, source, surface, native_drop_target(host, source));
@@ -842,9 +883,10 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 let _ = gpu.device.poll(wgpu::PollType::Poll);
             }
             let draining = self.session.windows.values().any(|window| window.retiring);
-            event_loop.set_control_flow(if draining {
-                ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(4))
-            } else { ControlFlow::Wait });
+            let interval = if draining { Some(4) } else if hovering_files { Some(16) } else { None };
+            event_loop.set_control_flow(interval.map_or(ControlFlow::Wait, |ms| {
+                ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(ms))
+            }));
         }
     }
 }

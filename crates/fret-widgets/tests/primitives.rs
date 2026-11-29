@@ -188,6 +188,7 @@ impl Ui {
     fn confirm(&mut self) {
         assert!(
             self.send(InputEvent::Confirm {
+                seat: fret_core::SeatId::PRIMARY,
                 device: ActiveInputDevice::Gamepad
             })
             .consumed
@@ -197,6 +198,7 @@ impl Ui {
     fn navigate(&mut self, direction: NavDirection) {
         assert!(
             self.send(InputEvent::Navigate {
+                seat: fret_core::SeatId::PRIMARY,
                 direction,
                 device: ActiveInputDevice::Gamepad
             })
@@ -528,6 +530,81 @@ fn dropdown_roves_gamepad_focus_flips_and_returns_focus_to_its_trigger() {
     assert!(!ui.tree.layers().contains(menu));
     assert_eq!(ui.tree.style(menu).unwrap().display, Display::None);
     assert!(ui.tree.pending_actions().is_empty());
+}
+
+#[test]
+fn second_seat_selects_dropdown_and_receives_open_close_and_value_cues() {
+    use fret_core::{HapticKind, SeatId};
+
+    let mut ui = Ui::new();
+    let primary = ui.spawn(
+        Primitive::Button {
+            label: "Player one".into(),
+            action: Some(ActionId(13)),
+        },
+        fixed(100.0, 25.0),
+    );
+    let dropdown = ui.spawn(
+        Primitive::Dropdown(Dropdown {
+            options: vec!["A".into(), "B".into()],
+            selected: Some(0),
+            path: None,
+        }),
+        fixed(100.0, 25.0),
+    );
+    ui.layout();
+    let menu = ui.widgets.dropdown_layer(dropdown).unwrap();
+    let options = ui.tree.children(menu).to_vec();
+    let player_two = SeatId(1);
+    assert!(ui.tree.set_focus_in(ui.root, primary));
+    assert!(ui.tree.set_focus_for_seat(ui.root, player_two, dropdown));
+    for trigger in [CueTrigger::Open, CueTrigger::Close, CueTrigger::ValueChange] {
+        ui.tree.set_cue(
+            dropdown,
+            trigger,
+            Some(CueSpec {
+                cue: CueId("controls/menu".into()),
+                haptic: HapticKind::Light,
+            }),
+        );
+    }
+    let confirm = || InputEvent::Confirm {
+        device: ActiveInputDevice::Gamepad,
+        seat: player_two,
+    };
+    assert!(ui.send(confirm()).consumed);
+    assert!(ui.tree.layers().contains(menu));
+    assert_eq!(ui.tree.focused_for_seat(player_two), Some(options[0]));
+    assert_eq!(ui.tree.active_input_device(), ActiveInputDevice::Mouse);
+    ui.layout();
+    assert_eq!(
+        ui.send(InputEvent::Navigate {
+            direction: NavDirection::Down,
+            device: ActiveInputDevice::Gamepad,
+            seat: player_two
+        })
+        .target,
+        Some(options[1])
+    );
+    assert!(ui.send(confirm()).consumed);
+    assert!(!ui.tree.layers().contains(menu));
+    assert_eq!(ui.tree.focused(), Some(primary));
+    assert_eq!(ui.tree.focused_for_seat(player_two), Some(dropdown));
+    assert_eq!(
+        ui.tree.semantic_node(dropdown).unwrap().value.as_deref(),
+        Some("B")
+    );
+    let cues = ui.tree.drain_cues();
+    assert_eq!(
+        cues.iter()
+            .map(|cue| (cue.source, cue.trigger, cue.seat))
+            .collect::<Vec<_>>(),
+        [
+            (dropdown, CueTrigger::Open, player_two),
+            (dropdown, CueTrigger::Close, player_two),
+            (dropdown, CueTrigger::ValueChange, player_two),
+        ]
+    );
 }
 
 #[test]

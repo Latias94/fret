@@ -1,6 +1,7 @@
 use super::{
     ActionId, ActiveInputDevice, CaptureIntercept, ChangeSource, CommitPolicy, ContextTag,
-    InputEvent, InputPath, InputResponse, KeyBinding, KeyChord, KeyCode, KeyStroke, NavDirection,
+    CueTrigger, InputEvent, InputPath, InputResponse, KeyBinding, KeyChord, KeyCode, KeyStroke,
+    NavDirection, SeatId,
 };
 use crate::EventKind;
 use crate::{
@@ -86,19 +87,23 @@ impl UiTree {
     ) -> InputResponse {
         use InputEvent::*;
         use KeyCode::{Arrow, Enter, Escape, Modifier, Space, Tab};
+        let seat = event.seat();
+        let primary = seat == SeatId::PRIMARY;
         let device = match &event {
-            Navigate { device, .. } | Confirm { device } | Cancel { device } => Some(*device),
+            Navigate { device, .. } | Confirm { device, .. } | Cancel { device, .. } => {
+                Some(*device)
+            }
             KeyDown { stroke, .. } if stroke.key != Modifier => Some(ActiveInputDevice::Keyboard),
             ImePreedit { .. } | TextCommit(_) => Some(ActiveInputDevice::Keyboard),
             _ => None,
         };
         if let Some(device) = device {
-            self.switch_device(device);
+            self.switch_device(seat, device);
         }
-        let source = self.input.device.source();
-        let scope = self.focus_trap(root);
-        let allowed = |id| self.can_interact_in(root, id, Interaction::Focus);
-        let target = self.focused().filter(|&id| allowed(id));
+        let source = self.active_input_device_for_seat(seat).source();
+        let scope = self.focus_trap(root, seat);
+        let allowed = |id| self.can_interact_for_seat(root, seat, id, Interaction::Focus);
+        let target = self.focused_for_seat(seat).filter(|&id| allowed(id));
         if let Some(id) = target.or(scope).or(Some(root)).filter(|&id| allowed(id)) {
             self.route(root, id, path);
         }
@@ -106,7 +111,9 @@ impl UiTree {
             .layers()
             .paint_order_in(root)
             .any(|layer| layer.block_shortcuts);
-        let editor = target.and_then(|id| self.selection_edit(id));
+        let editor = target
+            .filter(|_| primary)
+            .and_then(|id| self.selection_edit(id));
         let composing = editor.is_some_and(|edit| edit.composing());
         let editing = target.filter(|_| editor.is_some());
         if !composing
@@ -119,7 +126,7 @@ impl UiTree {
             || matches!(&event,
             KeyDown { stroke, repeat: false } if stroke.key == Escape && !stroke.modifiers.shortcut());
         let activate = |tree: &mut Self| {
-            target.is_some_and(|id| tree.activate(root, path, source, tree.center(id)))
+            target.is_some_and(|id| tree.activate(root, path, source, seat, tree.center(id)))
         };
         let mut accepts_text = false;
         let consumed = match event {
@@ -129,6 +136,7 @@ impl UiTree {
                     .is_some_and(|id| self.finish_text(id, Some(CommitPolicy::Blur), source))
                     | self.end_drag(true).is_some()
                     | self.clear_pointers(false)
+                    | self.leave_external_files(root).consumed
                     | self.dismiss_blurred_layers(root, source)
             }
             WindowFocus(true) => target.is_some_and(|id| self.focus_text(root, id)),
@@ -144,26 +152,34 @@ impl UiTree {
             }),
             TextCommit(text) => editing.is_some_and(|id| self.commit_text(root, id, &text, source)),
             _ if cancel => {
-                self.end_drag(true).is_some()
-                    || self.input.keymap.pending.take().is_some()
-                    || editing
-                        .filter(|_| composing)
-                        .is_some_and(|id| self.preedit_text(root, id, "", None))
-                    || self.clear_pointers(true)
-                    || editing.is_some_and(|id| self.finish_text(id, None, source))
+                primary
+                    && (self.end_drag(true).is_some()
+                        || self.input.keymap.pending.take().is_some()
+                        || editing
+                            .filter(|_| composing)
+                            .is_some_and(|id| self.preedit_text(root, id, "", None))
+                        || self.clear_pointers(true)
+                        || editing.is_some_and(|id| self.finish_text(id, None, source)))
                     || self
                         .layers()
                         .top_overlay(root)
-                        .filter(|layer| layer.light_dismiss)
-                        .is_some_and(|layer| self.dismiss_layer(layer, source, false))
+                        .filter(|layer| {
+                            layer.light_dismiss
+                                && (primary
+                                    || scope == Some(layer.root)
+                                    || target.is_some_and(|id| self.is_within(id, layer.root)))
+                        })
+                        .is_some_and(|layer| self.dismiss_layer(layer, source, seat, false))
                     || self.bubble(path, &EventKind::Cancel, source)
                     || (target.is_some_and(|id| self.interactive_viewport(id))
-                        && self.focus_in(root, None, crate::behaviors::FocusCause::Navigated))
+                        && self.focus_in(root, seat, None, crate::behaviors::FocusCause::Navigated))
             }
             KeyDown { .. } | KeyUp { .. } | Confirm { .. } | Navigate { .. } if composing => true,
             _ if path.is_empty() => false,
             Confirm { .. } => activate(self),
-            Navigate { direction, .. } => self.navigate_input(root, direction, editing.is_some()),
+            Navigate { direction, .. } => {
+                self.navigate_input(root, seat, direction, editing.is_some())
+            }
             KeyDown { stroke, repeat } if stroke.key != Modifier => {
                 let input = &mut self.input;
                 let depth = |tag: &ContextTag| {
@@ -193,7 +209,7 @@ impl UiTree {
                         {
                             self.bubble(path, &EventKind::KeyDown, source)
                         }
-                        (Arrow(dir), true, None) => self.navigate_input(root, *dir, false),
+                        (Arrow(dir), true, None) => self.navigate_input(root, seat, *dir, false),
                         (Enter | Space, true, None) if !repeat => activate(self),
                         _ => {
                             let handled = self.bubble(path, &EventKind::KeyDown, source)
@@ -212,18 +228,37 @@ impl UiTree {
             consumed: consumed || scope.is_some(),
             accepts_text,
             target: self
-                .focused()
-                .filter(|&id| self.can_interact_in(root, id, Interaction::Focus)),
+                .focused_for_seat(seat)
+                .filter(|&id| self.can_interact_for_seat(root, seat, id, Interaction::Focus)),
             ..Default::default()
         }
     }
-    fn navigate_input(&mut self, root: NodeId, direction: NavDirection, editing: bool) -> bool {
-        if self.focused().is_some_and(|id| {
-            self.interactive_viewport(id) && self.can_interact_in(root, id, Interaction::Focus)
+    fn navigate_input(
+        &mut self,
+        root: NodeId,
+        seat: SeatId,
+        direction: NavDirection,
+        editing: bool,
+    ) -> bool {
+        let focused = self.focused_for_seat(seat);
+        if focused.is_some_and(|id| {
+            self.interactive_viewport(id)
+                && self.can_interact_for_seat(root, seat, id, Interaction::Focus)
         }) {
             return false;
         }
         self.input.navigation = Some(direction);
-        editing || self.spatial_focus(root, direction)
+        if editing {
+            return true;
+        }
+        let navigated = self.spatial_focus(root, seat, direction);
+        if let Some(id) = focused.filter(|&id| {
+            self.focused_for_seat(seat) == Some(id)
+                && self.can_interact_for_seat(root, seat, id, Interaction::Focus)
+        }) {
+            let source = self.active_input_device_for_seat(seat).source();
+            let _ = self.emit_cue(id, CueTrigger::Boundary, source, seat, self.center(id));
+        }
+        navigated
     }
 }

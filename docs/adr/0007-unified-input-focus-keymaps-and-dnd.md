@@ -51,6 +51,7 @@ allow semantic activation of its own anchor to close it.
   - Auto-release captures on `PointerUp`, `PointerCancel`, `WindowBlur`, `Escape` (emitting `EditPhase::Cancel` if `cancel_on_escape`), and `UiTree::remove_subtree`.
 
 ### 3. Seamless Multi-Device Modality, `FocusScope` & `SpatialNav`
+- `Navigate`, `Confirm`, and `Cancel` carry a `SeatId`. Each seat keeps its own focus, history, and active device. `SeatId::PRIMARY` uses inline state and owns native keyboard, pointer, IME, and accessibility focus. `set_focus_for_seat` can initialize focus inside each player's panel. Focus scopes and overlay return targets are resolved per seat. A node's `:focus` and `:focus-visible` reflect all seats currently focused there.
 - **`ActiveInputDevice::{Mouse, Touch, Keyboard, Gamepad, Ray3D}`** + `focus_visible: bool` + `FocusCause::{Pointer, Navigated, Programmatic, Restored}`:
   - Switch to `Mouse` only on pointer press or pointer motion > `4.0 px` logical deadzone (prevents desk bumps from flickering console `[A]` prompts back to `[E]`); modifier-only keys never flip modality.
   - Mirror active device into `DataStore` path `"ui.input.device"` (`PathOrigin::Token`) so `.fret` HUDs reactively swap button prompts.
@@ -72,8 +73,10 @@ allow semantic activation of its own anchor to close it.
   - `DragPayload { kind: DragKindId, handle: u64, text: Option<SmolStr> }`, `DropZone::{Inside, Before, After}`, sparse drag sources and drop targets, and an optional `DragPreview` configuration that follows the session. The preview layer passes pointer input through.
   - Detachable via `take_drag_session` / `resume_drag_session` so `fret-host` can hand an active drag seamlessly across `dockspace` tear-out OS windows.
   - The source tree keeps the drag's lifetime. Removing its source or resetting an incompatible reused source invalidates the transferred session and suppresses its pending drop.
+- **OS file drag-and-drop.** A `DropTarget` accepts file paths by including `DragKindId::EXTERNAL_FILES`. `ExternalFileHover` updates `:drag-over` at the local coordinates and `ExternalFileLeave` clears it. `ExternalFileDrop` picks the current eligible target and queues one `UiAction::ExternalFileDrop` with the complete path list. The application owns file IO. The desktop host groups winit notifications at the event batch boundary and converts the sampled client coordinates using the surface scale and zoom.
+  Winit 0.30 supplies native file drag notifications on macOS, Windows, and X11. An embedding host can also translate platform file drag events directly into the hostless input API.
 - **Hostless Audio & Haptic Cues (`UiCue`)**:
-  - Separate `UiTree::drain_cues() -> Vec<UiCue>` (`source`, `trigger: CueTrigger`, `cue: CueId`, `haptic: HapticKind`, `source_kind: ChangeSource`, `seat: u32`, `screen_pos: [f32; 2]`), populated from `.fret` `style` / element `cue-*` rules with caller-tagged `UiTree::set_input_seat(seat: u32)` (default `0`) so multi-controller games route rumble to the exact activating seat without audio deps in Fret or Undo pollution.
+  - `UiTree::drain_cues()` publishes `UiCue` separately from editing and Undo. Its `seat: SeatId` identifies the controller that caused a focus, activation, boundary, or other cue. `.fret` style and element `cue-*` rules configure sound and haptics. Controllers handling their own interactions pass the event's seat to `emit_cue`.
 
 ### 5. Anchored Layers and Tooltips
 
