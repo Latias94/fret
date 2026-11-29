@@ -387,6 +387,9 @@ impl UiTree {
             });
             return self.navigate_to(root, next) || trap;
         };
+        if self.interactive_viewport(from) {
+            return false;
+        }
         let mut cursor = from;
         for _ in 0..4 {
             let Some(links) = self
@@ -418,7 +421,8 @@ impl UiTree {
             let Some(target) = target.filter(|&id| id != from && self.is_within(id, scope)) else {
                 break;
             };
-            if self.is_focusable(target, scope, root) {
+            if self.is_focusable(target, scope, root) && self.spatial_bounds(target, from).is_some()
+            {
                 return self.navigate_to(root, Some(target));
             }
             cursor = target;
@@ -427,7 +431,7 @@ impl UiTree {
         let search = |scope| {
             self.nearest_focus(
                 |id| id != from && self.is_focusable(id, scope, root),
-                |id| SpatialNav::score(from_bounds, self.visual_bounds(id)?, direction),
+                |id| SpatialNav::score(from_bounds, self.spatial_bounds(id, from)?, direction),
             )
         };
         let next = self
@@ -435,6 +439,19 @@ impl UiTree {
             .and_then(search)
             .or_else(|| search(scope));
         self.navigate_to(root, next) || trap
+    }
+
+    fn spatial_bounds(&self, node: NodeId, from: NodeId) -> Option<Rect> {
+        let mut bounds = self.visual_bounds(node)?;
+        for parent in self.ancestors(node).skip(1) {
+            let style = &self.styles[parent];
+            let shared_scroller =
+                style.overflow == Overflow::Scroll && self.is_within(from, parent);
+            if style.clips_children() && !shared_scroller {
+                bounds = bounds.intersection(self.visual_bounds(parent)?)?;
+            }
+        }
+        (bounds.width > 0.0 && bounds.height > 0.0).then_some(bounds)
     }
     fn navigate_to(&mut self, root: NodeId, next: Option<NodeId>) -> bool {
         let Some(next) = next else { return false };

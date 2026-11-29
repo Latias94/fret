@@ -755,3 +755,64 @@ fn recycling_a_row_aborts_its_number_before_rebinding() {
         })
     ));
 }
+
+#[test]
+fn secondary_press_reverts_drag_number_and_releases_pointer_lock() {
+    use fret_core::input::PointerPhase;
+    let mut ui = Ui::new();
+    let path = fret_core::PathId(7);
+    let id = ui.spawn(
+        Primitive::DragNumber(DragNumber {
+            value: UiValue::F64(10.0),
+            range: NumberRange::Float {
+                min: 0.0,
+                max: 100.0,
+            },
+            speed: 1.0,
+            path: Some(path),
+        }),
+        fixed(100.0, 28.0),
+    );
+    ui.layout();
+    let point = center(ui.tree.bounds(id).unwrap());
+    ui.press(point);
+    let mouse = PointerId::Mouse;
+    let moved = [point[0] + 5.0, point[1]];
+    assert_eq!(
+        ui.send(PointerPhase::Move([5.0, 0.0]).at(mouse, moved))
+            .pointer_lock,
+        Some(true)
+    );
+    assert_eq!(
+        ui.tree.semantic_node(id).unwrap().numeric.unwrap().value,
+        15.0
+    );
+    let canceled = ui.send(PointerPhase::Down(PointerButton::Secondary).at(mouse, moved));
+    assert!(canceled.consumed);
+    assert_eq!(canceled.pointer_lock, Some(false));
+    assert!(ui.tree.pointer_capture(mouse).is_none());
+    ui.release(moved);
+    assert_eq!(
+        ui.tree.semantic_node(id).unwrap().numeric.unwrap().value,
+        10.0
+    );
+    let actions: Vec<_> = ui.tree.drain_actions().collect();
+    assert!(matches!(
+        actions.as_slice(),
+        [
+            UiAction::SetPath {
+                phase: EditPhase::Begin,
+                ..
+            },
+            UiAction::SetPath {
+                phase: EditPhase::Live,
+                ..
+            },
+            UiAction::SetPath {
+                phase: EditPhase::Cancel,
+                value: UiValue::F64(10.0),
+                ..
+            }
+        ]
+    ));
+}

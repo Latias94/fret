@@ -12,7 +12,7 @@ In-game HUDs, 3D diegetic panels, and multi-viewport GPU editors (`nara` + `dock
 
 ### 1. Hit-Testing, `PointerEvents` & 3D Pass-Through (`InputResponse`)
 - **`NodeStyle::pointer_events: PointerEvents`** (3 variants):
-  - `Auto` (default): Node and descendants hit-test; hits consume pointer input (blocking lower siblings and 3D world). `Wheel` still bubbles to the nearest `ScrollView`.
+  - `Auto` (default): Node and descendants hit-test. Primary presses consume hits. Non-primary presses and wheel events consume only when a handler, capture, scroll movement, or overlay shield claims them.
   - `BoxNone`: Node's own rect is transparent to hits, while children still hit-test (essential for full-screen HUD overlays passing empty-space clicks through to the 3D scene).
   - `None`: O(1) subtree skip (essential for drag previews, VFX overlays, exiting animations).
 - **Single Visual/Hit Order + Unclipped Overflow + Transforms**:
@@ -26,6 +26,7 @@ In-game HUDs, 3D diegetic panels, and multi-viewport GPU editors (`nara` + `dock
     layer changes reconcile hover and the cursor at those positions. `pointer-enter` and
     `pointer-leave` actions fire on changed nodes without synthesizing pointer movement or clicks.
   - **On-demand scheduling queries**: `UiTree::has_dirty_visuals(&self) -> bool` and `UiTree::has_active_animations(&self) -> bool` let standalone desktop/WebGPU/mobile hosts sleep cleanly at 0% GPU when idle.
+  - A composite press marks its activation chain `:active`. Release over a different child of the same activation owner still clicks. Secondary press cancels drags and cancellable captures. Drag and scrub travel defaults to 4 logical pixels for mouse and 8 for touch.
   - **Capture-release non-leakage**: On `PointerUp`, compute `consumed = was_captured || target.is_some()` BEFORE clearing capture so releasing a UI drag never leaks a stray click into the 3D scene.
   - **Fail-closed occlusion**: When a modal/popover/menu is open, clicks outside its subtree return `consumed = true` (`Blocked` for `dockspace` `PointerClearance` and engine 3D gizmos).
   - **Interactive `Viewport` handoff**: Hitting `NodeKind::Viewport { interactive: true, uv, .. }` focuses the pane and returns content-local `(x, y)` (excluding letterbox margins) so the host engine routes orbit/picking cleanly.
@@ -56,7 +57,7 @@ allow semantic activation of its own anchor to close it.
   - Deterministic recovery on `remove_subtree` / `Display::None` / `DISABLED`: explicit recovery target → nearest live focusable node to `last_focus_rect` inside the active `FocusScope` → `focus_history` → `None`.
 - **Scoped `SpatialNav`**:
   - Sparse `nav_links: SecondaryMap<NodeId, NavNeighbors { up, down, left, right }>` (`NavTarget::{Auto, Block, Node(NodeId), Key(SmolStr)}`).
-  - Resolution: explicit override first (`Block` halts fallback; chain up to depth 4 through disabled nodes) → strictly scoped to active `FocusScope` / trapping `LayerStack` (searching enclosing `ScrollView` first before widening) → geometric edge-distance + perpendicular band-overlap projection + auto-scroll into view.
+  - Resolution: explicit override first (`Block` halts fallback; chain up to depth 4 through disabled nodes) → strictly scoped to active `FocusScope` / trapping `LayerStack` (searching enclosing `ScrollView` first before widening) → geometric edge-distance + perpendicular band-overlap projection + reveal through each enclosing scroller. Candidates clipped by unrelated viewports are skipped. Focused interactive viewports retain focus during directional navigation.
 
 ### 4. Pure-Data Context `Keymap`, Typed `DragSession` & Separate `UiCue` Queue
 - **`Keymap` (~250–350 LOC, zero `Box<dyn Action>`)**:

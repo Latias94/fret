@@ -2436,3 +2436,71 @@ fn local_if_toggles_and_computed_lifetimes_allocate_independently_of_other_paths
         "computed mount/unmount: {mount} -> {large_mount}"
     );
 }
+
+#[test]
+fn authored_hud_can_pass_through_and_style_a_composite_press() {
+    use fret_core::input::{PointerButton, PointerId, PointerPhase};
+    use fret_core::layout::{Size, ViewportMetrics, layout_tree};
+    use fret_render::{Color, Rect};
+    let doc = |stop| {
+        parse_blueprint(&format!(r##"
+        style ".trigger:active" {{ background "#336699"; }}
+        template Main {{
+            box id=hud width=100 height=60 pointer-events="box-none" on-wheel="hud.wheel" {{
+                box id=trigger class="trigger" width=45 height=20 stop-propagation=#{stop} on-click="hud.activate" {{
+                    box id=icon width=15 height=20
+                    text id=label width=30 height=20 value="Run"
+                }}
+            }}
+        }}
+    "##)).unwrap()
+    };
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = mount_blueprint(&mut tree, &mut store, doc(true), "Main", None).unwrap();
+    let root = mount.root();
+    let trigger = tree.children(tree.children(root)[0])[0];
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((100.0, 60.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    assert_eq!(tree.bounds(trigger), Some(Rect::new(0.0, 0.0, 45.0, 20.0)));
+    let pointer = PointerId::Mouse;
+    let down = PointerPhase::Down(PointerButton::Primary);
+    let up = PointerPhase::Up(PointerButton::Primary);
+    let wheel = PointerPhase::Wheel([0.0, 16.0]);
+    assert!(
+        !tree
+            .dispatch_input(root, down.at(pointer, [70.0, 15.0]))
+            .consumed
+    );
+    assert!(
+        !tree
+            .dispatch_input(root, up.at(pointer, [70.0, 15.0]))
+            .consumed
+    );
+    assert!(
+        !tree
+            .dispatch_input(root, wheel.at(pointer, [9.0, 10.0]))
+            .consumed
+    );
+    tree.dispatch_input(root, down.at(pointer, [9.0, 10.0]));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(
+        tree.style(trigger).unwrap().background,
+        Color::from_srgb8(51, 102, 153, 255)
+    );
+    tree.dispatch_input(root, up.at(pointer, [24.0, 10.0]));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(trigger).unwrap().background, Color::TRANSPARENT);
+    let actions = store.drain_actions(&mut tree);
+    assert!(
+        matches!(actions.as_slice(), [fret_core::UiAction::Trigger { source, .. }] if *source == trigger)
+    );
+    patch_blueprint(&mut tree, &mut store, &mut mount, doc(false)).unwrap();
+    assert!(
+        tree.dispatch_input(root, wheel.at(pointer, [9.0, 10.0]))
+            .consumed
+    );
+}

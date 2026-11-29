@@ -607,3 +607,37 @@ fn curve_shader_renders_the_bezier_and_its_control_handles() {
     assert_eq!(pixel(16), [0; 4]);
     assert!(pixel(44)[3] > 240, "moved control handle");
 }
+
+#[test]
+fn secondary_press_cancels_an_external_scrub_without_widget_dependencies() {
+    let (mut ui, mut number, path) = number_fixture(NUMBER_SOURCE);
+    let field = number.field();
+    let [x, y] = center(&ui.tree, field);
+    number_input(&mut ui, &mut number, DOWN.at(MOUSE, [x, y]));
+    let moved = [x + 8.0, y];
+    number_input(
+        &mut ui,
+        &mut number,
+        PointerPhase::Move([8.0, 0.0]).at(MOUSE, moved),
+    );
+    assert_eq!(numeric(&ui, field).value, 14.0);
+    let cancel = number_input(
+        &mut ui,
+        &mut number,
+        PointerPhase::Down(PointerButton::Secondary).at(MOUSE, moved),
+    );
+    assert!(cancel.consumed);
+    assert_eq!(cancel.pointer_lock, Some(false));
+    assert!(ui.tree.pointer_capture(MOUSE).is_none());
+    number_input(&mut ui, &mut number, UP.at(MOUSE, moved));
+    assert_eq!(numeric(&ui, field).value, 10.0);
+    let output = ui.take_output();
+    assert_eq!(
+        number_edits(&output.actions, field, path.id(), ChangeSource::Mouse),
+        [
+            (EditPhase::Begin, 10.0),
+            (EditPhase::Live, 14.0),
+            (EditPhase::Cancel, 10.0)
+        ]
+    );
+}

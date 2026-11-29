@@ -259,6 +259,9 @@ node_style! {
             parse_enum!(v, PointerEvents, "auto" => Auto, "box-none" => BoxNone, "none" => None),
         z_index: i32 = 0 => "z-index" => v.pixel_scalar()? as i32,
     }
+    Dirty::HIT => {
+        stop_propagation: bool = false => "stop-propagation" => typed_value!(v, Bool)?,
+    }
     Dirty::PAINT => {
         background: Color = Color::TRANSPARENT => "background" | "bg" => typed_value!(v, Color)?,
         border_color: Color = Color::TRANSPARENT => "border-color" => typed_value!(v, Color)?,
@@ -575,6 +578,7 @@ impl UiTree {
                 self.cancel_text_edits_in(child);
                 self.remove_subtree_input(child);
             } else if old.is_some() {
+                self.cancel_presses_in(child);
                 self.clear_hovers(Some(child));
             }
             self.unlink(child, old);

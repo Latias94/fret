@@ -76,7 +76,7 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
 ### One-Way & Two-Way Bindings
 - **One-way**: `value="{player.name}"`, `bg="{is_ready ? '#16a34a' : '#334155'}"`, `text="HP: {player.hp}/{player.max_hp}"`
 - **Two-way**: `bind:value="{crew_note}" commit="change"` (`commit` accepts `"change"`, `"blur"`, or `"enter"`). Emits `UiAction::SetPath { source, path, value, phase, source_kind }`.
-- **Events**: `on-click="hud.cast"`, `on-change="..."`, `on-submit="..."`, `on-key-down="..."` (use `<pkg>.<action>` namespacing in reusable packages).
+- **Events**: `on-click="hud.cast"`, `on-change="..."`, `on-submit="..."`, `on-key-down="..."` (use `<pkg>.<action>` namespacing in reusable packages). A container with `pointer-events="box-none"` passes empty space through while its children can receive hits. `stop-propagation=#true` ends pointer bubbling at that container, including wheel events. `on-context-menu` handles a secondary press.
 
 ### Expression Grammar (`CompiledExpr` Static DAG)
 - **Operators** (lowest to highest precedence):
@@ -103,7 +103,7 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
 
 ### Supported Style & Text Properties
 - **Layout (`taffy 0.16`)**: `display` (`none|flex|grid`), `overflow` (`visible|clip|hidden|scroll`), `clip-children` (`#true|#false`), `width`, `height`, `direction` (`ltr|rtl|inherit`), `flex-direction` (`row|column|row-reverse|column-reverse`), `flex-wrap` (`wrap|no-wrap|wrap-reverse`), `flex-grow`, `flex-shrink`, `align-items` (`start|center|end|stretch`), `justify-content` (`start|center|end|space-between|space-around|space-evenly`), `position` (`relative|absolute`), `gap`, `border-width`, and edge groups `padding`, `margin`, `inset` with `-start`, `-end`, `-top`, `-bottom`, `-left`, `-right`.
-- **Visual & Hit-Test**: `background` (`bg`), `border-color`, `radius`, `shadow-blur`, `text-color` (`color`), `tint`, `opacity` (`0.0..=1.0`), `pointer-events` (`auto|box-none|none`), `z-index`, `focusable` (`#true|#false`), `tab-index`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, `rotation`.
+- **Visual & Hit-Test**: `background` (`bg`), `border-color`, `radius`, `shadow-blur`, `text-color` (`color`), `tint`, `opacity` (`0.0..=1.0`), `pointer-events` (`auto|box-none|none`), `stop-propagation` (`#true|#false`), `z-index`, `focusable` (`#true|#false`), `tab-index`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, `rotation`.
 - **Typography (`parley 0.13`)**: `font-family`, `font-size`, `font-weight`, `text-align`, `text-direction` (`auto|inherit|ltr|rtl`), `locale` (BCP-47, e.g. `"he-IL"`, `"zh-Hans"`).
 
 ### Selectors & Pseudo-States

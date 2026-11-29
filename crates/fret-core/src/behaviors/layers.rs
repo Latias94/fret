@@ -101,6 +101,7 @@ impl UiTree {
         if self.layers.contains(id) {
             return Ok(());
         }
+        self.cancel_presses_in(id);
         self.layers.roots.insert(id, Some(surface));
         let entry = OpenLayer {
             layer,

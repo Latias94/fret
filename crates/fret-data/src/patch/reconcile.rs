@@ -324,7 +324,9 @@ impl MountedBlueprint {
                 false
             });
             if tree.kind(self.root).is_none() {
-                self.root = tree.spawn(NodeKind::Box, NodeStyle::default());
+                self.root = tree.spawn(NodeKind::Box, NodeStyle {
+                    pointer_events: fret_core::PointerEvents::BoxNone, ..NodeStyle::default()
+                });
             }
             let mut resets = SessionResets { reload: replacement.is_some(), ..Default::default() };
             self.reconcile(tree, store, self.root, desired, false, &mut resets);

@@ -151,10 +151,11 @@ impl UiTree {
         point: [f32; 2],
         capture: Capture,
     ) -> Option<()> {
-        let [x, y] = capture.press?;
+        let [x, y] = capture.press?.point;
         let [dx, dy] = [point[0] - x, point[1] - y];
         let distance = dx * dx + dy * dy;
-        if !distance.is_finite() || distance <= 16.0 || capture.spec.pointer_lock {
+        let slop = self.gesture_slop(capture.spec.id);
+        if !distance.is_finite() || distance <= slop * slop || capture.spec.pointer_lock {
             return None;
         }
         let source = self

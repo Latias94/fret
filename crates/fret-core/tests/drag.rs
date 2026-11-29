@@ -407,3 +407,56 @@ fn moving_a_drag_source_into_an_off_surface_container_cancels_the_drop() {
     assert!(released.consumed);
     assert!(tree.drain_actions().next().is_none());
 }
+
+#[test]
+fn secondary_press_cancels_drag_and_consumes_its_primary_release() {
+    let (mut tree, root, _, _) = fixture();
+    down(&mut tree, root);
+    motion(&mut tree, root, 75.0, 5.0);
+    let ghost = preview(&tree);
+    let at = [75.0, 5.0];
+    let secondary = PointerButton::Secondary;
+    assert!(
+        tree.dispatch_input(root, PointerPhase::Down(secondary).at(POINTER, at))
+            .consumed
+    );
+    assert!(tree.drag_session().is_none() && tree.drag_over().is_none());
+    assert!(tree.kind(ghost).is_none());
+    for button in [secondary, PointerButton::Primary] {
+        assert!(
+            tree.dispatch_input(root, PointerPhase::Up(button).at(POINTER, at))
+                .consumed
+        );
+    }
+    assert!(tree.pending_actions().is_empty());
+}
+
+#[test]
+fn touch_drag_requires_more_travel_and_uses_the_configured_slop() {
+    use fret_core::input::GestureSlop;
+    for (id, slop, starts_at_five) in [
+        (PointerId::Mouse, None, true),
+        (PointerId::Touch(1), None, false),
+        (
+            PointerId::Touch(2),
+            Some(GestureSlop {
+                mouse: 4.0,
+                touch: 3.0,
+            }),
+            true,
+        ),
+    ] {
+        let (mut tree, root, _, _) = fixture();
+        if let Some(slop) = slop {
+            tree.set_gesture_slop(slop);
+        }
+        tree.dispatch_input(
+            root,
+            PointerPhase::Down(PointerButton::Primary).at(id, [5.0, 5.0]),
+        );
+        tree.dispatch_input(root, PointerPhase::Move([5.0, 0.0]).at(id, [10.0, 5.0]));
+        assert_eq!(tree.drag_session().is_some(), starts_at_five);
+        tree.dispatch_input(root, PointerPhase::Move([4.0, 0.0]).at(id, [14.0, 5.0]));
+        assert!(tree.drag_session().is_some());
+    }
+}

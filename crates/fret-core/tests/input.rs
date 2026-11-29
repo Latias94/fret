@@ -1522,3 +1522,179 @@ fn active_popover_editor_wants_keys_above_an_unavailable_modal_and_keeps_its_tra
         assert_eq!(tree.focused(), Some(expected));
     }
 }
+
+#[test]
+fn passive_hud_wheel_and_non_primary_buttons_pass_through_without_blurring() {
+    use fret_core::input::PointerPhase;
+    use fret_core::layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree};
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            flex_direction: FlexDirection::Column,
+            ..Default::default()
+        },
+    );
+    let text = tree.spawn(
+        NodeKind::Text("HUD".into()),
+        NodeStyle {
+            width: Length::Px(90.0),
+            height: Length::Px(20.0),
+            ..Default::default()
+        },
+    );
+    let editor = tree.spawn(
+        NodeKind::Text("edit".into()),
+        NodeStyle {
+            height: Length::Px(20.0),
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    let scroll = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            width: Length::Px(90.0),
+            height: Length::Px(20.0),
+            overflow: Overflow::Scroll,
+            flex_direction: FlexDirection::Column,
+            ..Default::default()
+        },
+    );
+    let rows = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            height: Length::Px(40.0),
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+    );
+    for id in [text, editor, scroll] {
+        tree.append_child(root, id).unwrap();
+    }
+    tree.append_child(scroll, rows).unwrap();
+    tree.set_text_input(editor, true);
+    tree.set_focus(Some(editor));
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((120.0, 90.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    let mouse = PointerId::Mouse;
+    let wheel = |y| PointerPhase::Wheel([0.0, 20.0]).at(mouse, [5.0, y]);
+    let passive = tree.dispatch_input(root, wheel(5.0));
+    assert_eq!(passive.target, Some(text));
+    assert!(!passive.consumed);
+    for button in [PointerButton::Secondary, PointerButton::Middle] {
+        for phase in [PointerPhase::Down(button), PointerPhase::Up(button)] {
+            assert!(
+                !tree
+                    .dispatch_input(root, phase.at(mouse, [5.0, 5.0]))
+                    .consumed
+            );
+            assert_eq!(tree.focused(), Some(editor));
+        }
+    }
+    assert!(tree.dispatch_input(root, wheel(45.0)).consumed);
+    assert_eq!(tree.scroll_offset(scroll), [0.0, 20.0]);
+    assert!(!tree.dispatch_input(root, wheel(45.0)).consumed);
+    tree.set_event_actions(
+        text,
+        &[
+            ("wheel".into(), ActionId(1)),
+            ("context-menu".into(), ActionId(2)),
+        ],
+    );
+    assert!(tree.dispatch_input(root, wheel(5.0)).consumed);
+    assert!(
+        tree.dispatch_input(
+            root,
+            PointerPhase::Down(PointerButton::Secondary).at(mouse, [5.0, 5.0])
+        )
+        .consumed
+    );
+    assert!(matches!(
+        tree.pending_actions(),
+        [
+            UiAction::Trigger {
+                action: ActionId(1),
+                ..
+            },
+            UiAction::Trigger {
+                action: ActionId(2),
+                ..
+            }
+        ]
+    ));
+    assert_eq!(tree.focused(), Some(editor));
+    tree.set_text_editing(editor, false);
+    tree.dispatch_input(
+        root,
+        PointerPhase::Down(PointerButton::Primary).at(mouse, [5.0, 5.0]),
+    );
+    assert_eq!(tree.focused(), None);
+}
+
+#[test]
+fn composite_press_can_release_on_a_sibling_with_the_same_activation_owner() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let button = child(&mut tree, root, Rect::new(0.0, 0.0, 60.0, 20.0));
+    let icon = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let label = tree.spawn(NodeKind::Text("label".into()), NodeStyle::default());
+    tree.append_child(button, icon).unwrap();
+    tree.append_child(button, label).unwrap();
+    tree.set_bounds(icon, Rect::new(0.0, 0.0, 20.0, 20.0));
+    tree.set_bounds(label, Rect::new(25.0, 0.0, 30.0, 20.0));
+    tree.set_click_action(button, ActionId(35));
+    let active = |tree: &UiTree, id| tree.pseudo_state(id).contains(PseudoState::ACTIVE);
+    let mouse = PointerId::Mouse;
+    tree.dispatch_input(root, down(mouse, 9.0, 5.0));
+    assert!(active(&tree, icon) && active(&tree, button));
+    assert!(!active(&tree, root) && !active(&tree, label));
+    let released = tree.dispatch_input(root, up(mouse, 35.0, 5.0));
+    assert!(released.consumed);
+    assert!(
+        matches!(tree.pending_actions(), [UiAction::Trigger { source, action: ActionId(35), .. }] if *source == button)
+    );
+    assert!(!active(&tree, icon) && !active(&tree, button));
+}
+
+#[test]
+fn arrows_in_interactive_viewports_preserve_focus_until_explicit_navigation() {
+    use fret_render::UvRect;
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let viewport = tree.spawn(
+        NodeKind::Viewport {
+            texture: TextureId(8),
+            uv: UvRect::FULL,
+            interactive: true,
+        },
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.append_child(root, viewport).unwrap();
+    tree.set_bounds(viewport, Rect::new(0.0, 0.0, 20.0, 20.0));
+    let button = child(&mut tree, root, Rect::new(40.0, 0.0, 20.0, 20.0));
+    let key = |key| InputEvent::KeyDown {
+        stroke: KeyStroke {
+            key,
+            modifiers: Modifiers::default(),
+        },
+        repeat: false,
+    };
+    tree.dispatch_input(root, down(PointerId::Mouse, 5.0, 5.0));
+    assert!(tree.wants_keyboard(root));
+    let arrow = tree.dispatch_input(root, key(KeyCode::Arrow(NavDirection::Right)));
+    assert!(!arrow.consumed);
+    assert_eq!(arrow.target, Some(viewport));
+    assert_eq!(tree.input_navigation(), None);
+    assert!(tree.dispatch_input(root, key(KeyCode::Tab)).consumed);
+    assert_eq!(tree.focused(), Some(button));
+    assert!(tree.set_focus_in(root, viewport));
+    assert!(tree.dispatch_input(root, key(KeyCode::Escape)).consumed);
+    assert_eq!(tree.focused(), None);
+}

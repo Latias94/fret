@@ -594,3 +594,38 @@ fn resetting_anchors_restores_saved_focus_or_focuses_the_exposed_modal() {
     assert!(!tree.layers().contains(empty_modal));
     assert_eq!(tree.focused(), Some(first));
 }
+
+#[test]
+fn spatial_navigation_skips_clipped_sibling_rows_and_reveals_in_nested_scrollers() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let from = child(&mut tree, root, Rect::new(0.0, 0.0, 10.0, 10.0));
+    let scroll_style = NodeStyle {
+        overflow: Overflow::Scroll,
+        ..Default::default()
+    };
+    let sibling = tree.spawn(NodeKind::Box, scroll_style.clone());
+    tree.append_child(root, sibling).unwrap();
+    tree.set_bounds(sibling, Rect::new(15.0, 0.0, 10.0, 20.0));
+    let offscreen = child(&mut tree, sibling, Rect::new(26.0, 0.0, 10.0, 10.0));
+    let visible = child(&mut tree, root, Rect::new(70.0, 0.0, 10.0, 10.0));
+    tree.set_focus(Some(from));
+    navigate(&mut tree, root, NavDirection::Right);
+    assert_eq!(tree.focused(), Some(visible));
+    assert!(!tree.pseudo_state(offscreen).contains(PseudoState::FOCUSED));
+
+    let outer = tree.spawn(NodeKind::Box, scroll_style.clone());
+    let inner = tree.spawn(NodeKind::Box, scroll_style);
+    tree.append_child(root, outer).unwrap();
+    tree.append_child(outer, inner).unwrap();
+    tree.set_bounds(outer, Rect::new(0.0, 0.0, 50.0, 40.0));
+    tree.set_bounds(inner, Rect::new(0.0, 60.0, 50.0, 30.0));
+    let current = child(&mut tree, inner, Rect::new(0.0, 65.0, 20.0, 10.0));
+    let next = child(&mut tree, inner, Rect::new(0.0, 110.0, 20.0, 10.0));
+    tree.set_focus(Some(current));
+    navigate(&mut tree, root, NavDirection::Down);
+    assert_eq!(tree.focused(), Some(next));
+    assert_eq!(tree.scroll_offset(inner), [0.0, 30.0]);
+    assert_eq!(tree.scroll_offset(outer), [0.0, 50.0]);
+    assert_eq!(tree.visual_bounds(next).unwrap().y, 30.0);
+}

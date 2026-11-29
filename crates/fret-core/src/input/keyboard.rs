@@ -64,7 +64,7 @@ impl UiTree {
     accessors! {
         pub fn keymap_mut(&mut self) -> &mut Keymap = &mut self.input.keymap;
         pub fn wants_keyboard(&self, root: NodeId) -> bool = [self.layers().input_scope(root),
-            self.focused().filter(|&id| self.is_text_editing(id))]
+            self.focused().filter(|&id| self.is_text_editing(id) || self.interactive_viewport(id))]
             .into_iter().flatten().any(|id| self.can_interact_in(root, id, Interaction::Restore));
         pub fn set_key_context(&mut self, id: NodeId, context: Option<ContextTag>) -> () = {
             if let Some(node) = self.input_node(id, context.is_some()) { node.context = context; }
@@ -141,6 +141,8 @@ impl UiTree {
                     || editing.is_some_and(|id| self.finish_text(id, None, source))
                     || (!path.is_empty() && self.dismiss_layer(root, source))
                     || self.bubble(path, "cancel", source)
+                    || (target.is_some_and(|id| self.interactive_viewport(id))
+                        && self.focus_in(root, None, crate::behaviors::FocusCause::Navigated))
             }
             KeyDown { .. } | KeyUp { .. } | Confirm { .. } | Navigate { .. } if composing => true,
             _ if path.is_empty() => false,
@@ -170,6 +172,11 @@ impl UiTree {
                     let plain = !stroke.modifiers.shortcut();
                     match (&stroke.key, plain, editing) {
                         (Tab, true, _) => self.tab_focus(root, stroke.modifiers.shift),
+                        (Arrow(_), true, None)
+                            if target.is_some_and(|id| self.interactive_viewport(id)) =>
+                        {
+                            self.bubble(path, "key-down", source)
+                        }
                         (Arrow(dir), true, None) => self.navigate_input(root, *dir, false),
                         (Enter | Space, true, None) if !repeat => activate(self),
                         _ => {
@@ -195,6 +202,11 @@ impl UiTree {
         }
     }
     fn navigate_input(&mut self, root: NodeId, direction: NavDirection, editing: bool) -> bool {
+        if self.focused().is_some_and(|id| {
+            self.interactive_viewport(id) && self.can_interact_in(root, id, Interaction::Focus)
+        }) {
+            return false;
+        }
         self.input.navigation = Some(direction);
         editing || self.spatial_focus(root, direction)
     }

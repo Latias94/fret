@@ -129,7 +129,9 @@ impl Widgets {
                                 *acc += f64::from(*step);
                             }
                         }
-                        let locked = delta[0].hypot(delta[1]) >= 4.0
+                        let distance = delta[0].hypot(delta[1]);
+                        let locked = distance > 0.0
+                            && distance >= f64::from(tree.gesture_slop(pointer))
                             && tree.capture_pointer(PointerCapture {
                                 id: pointer,
                                 button: PointerButton::Primary,

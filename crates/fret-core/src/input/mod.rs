@@ -112,8 +112,12 @@ records! {
     #[derive(Clone, PartialEq, Copy, Eq)]
     pub struct PointerCapture {
         pub id: PointerId, pub button: PointerButton, pub target: NodeId,
-        pub pointer_lock: bool, pub cancel_on_escape: bool,
+        pub pointer_lock: bool,
+        /// Escape and a secondary press cancel an edit or gesture with this flag.
+        pub cancel_on_escape: bool,
     }
+    #[derive(Clone, Copy, PartialEq)]
+    pub struct GestureSlop { pub mouse: f32, pub touch: f32 }
     #[derive(Clone, PartialEq, Copy, Eq)]
     pub enum CueTrigger { Hover, Focus, Click, Disabled, }
     #[derive(Clone, PartialEq, Eq, Hash)]
@@ -132,6 +136,15 @@ records! {
     #[derive(Clone, Default)]
     /// Interns action names into stable identifiers.
     pub struct ActionInterner { ids: FxHashMap<SmolStr, ActionId>, names: Vec<SmolStr> }
+}
+
+impl Default for GestureSlop {
+    fn default() -> Self {
+        Self {
+            mouse: 4.0,
+            touch: 8.0,
+        }
+    }
 }
 
 impl ActionInterner {
@@ -269,7 +282,9 @@ records! {
         owns_activation: bool, action_string_limit: Option<usize>,
     }
     #[derive(Clone, Copy)]
-    struct Capture { spec: PointerCapture, press: Option<[f32; 2]> }
+    struct Press { point: [f32; 2], owner: NodeId }
+    #[derive(Clone, Copy)]
+    struct Capture { spec: PointerCapture, press: Option<Press> }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ButtonState { Held, Suppressed, AwaitRelease, }
     #[derive(Clone, Copy)]
@@ -280,6 +295,7 @@ records! {
     pub(crate) struct InputState {
         captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(PointerId, InputPath); 4]>, hover_path: InputPath,
         pointer_positions: SmallVec<[PointerPosition; 4]>, hover_dirty: bool, cursor: CursorIcon,
+        gesture_slop: GestureSlop,
         buttons: SmallVec<[((PointerId, PointerButton), ButtonState); 4]>, ancestor_path: InputPath,
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
         drag_sources: FxHashMap<NodeId, DragPayload>, drag_lifetimes: FxHashMap<NodeId, Arc<()>>,
@@ -457,14 +473,15 @@ impl UiTree {
             path.iter().any(|&id| self.trigger(id, event, source));
         fn disabled_in(&self, path: &[NodeId]) -> Option<NodeId> =
             path.iter().copied().find(|&id| self.pseudo_state(id).contains(PseudoState::DISABLED));
-        fn interactive_viewport(&self, id: NodeId) -> bool =
+        pub(crate) fn interactive_viewport(&self, id: NodeId) -> bool =
             matches!(self.kind(id), Some(NodeKind::Viewport { interactive: true, .. }));
-        fn blur_text_pointer(&mut self, root: NodeId) -> () = {
-            if self.focused().is_some_and(|id| self.is_text_editing(id)
-                && self.can_interact_in(root, id, Interaction::Pointer)) {
+        fn blur_pointer_focus(&mut self, root: NodeId) -> () = {
+            if self.focused().is_some_and(|id| self.can_interact_in(root, id, Interaction::Pointer)) {
                 self.focus_in(root, None, FocusCause::Pointer);
             }
         };
+        fn activation_owner(&self, path: &[NodeId]) -> Option<NodeId> = path.iter().copied()
+            .find(|&id| self.owns_activation(id) || self.event_action(id, "click").is_some());
     }
     fn activate(
         &mut self,
@@ -473,10 +490,7 @@ impl UiTree {
         source: ChangeSource,
         point: [f32; 2],
     ) -> bool {
-        let owner = path
-            .iter()
-            .copied()
-            .find(|&id| self.owns_activation(id) || self.event_action(id, "click").is_some());
+        let owner = self.activation_owner(path);
         self.input.activation = owner.or(path.first().copied());
         let editing = self
             .input
