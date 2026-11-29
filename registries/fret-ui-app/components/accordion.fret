@@ -70,7 +70,7 @@ template "Accordion" {
                             bg="{section.id == expanded ? $accent.subtle : $surface.raised}" \
                             on-click="fret-ui-app.accordion.toggle"
                         text id="accordion-mark" class="app-accordion-mark" \
-                            value="{section.id == expanded ? '−' : '+'}"
+                            value="{section.id == expanded ? '-' : '+'}"
                     }
                     if "{section.id == expanded}" id="accordion-expanded" {
                         box id="accordion-body" class="app-accordion-body" {

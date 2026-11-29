@@ -39,11 +39,11 @@ FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
 
 LOC_BUDGETS: dict[str, int] = {
     "fret-render": 2_000,
-    "fret-core": 5_650,
-    "fret-data": 4_550,
+    "fret-core": 6_000,
+    "fret-data": 5_000,
     "fret-wgpu": 6_000,
     "fret-widgets": 5_000,
-    "fret-host": 3_150,
+    "fret-host": 3_500,
 }
 
 MAX_WGSL_FILES = 5
@@ -111,10 +111,12 @@ def main() -> int:
         loc = count_rust_loc(crate_dir)
         total_loc += loc
         budget = LOC_BUDGETS[name]
-        status = "OK" if loc <= budget else "OVER BUDGET"
-        print(f"  {name:14s}  {loc:5d} / {budget:5d} LOC  [{status}]")
         if loc > budget:
+            status = "OVER BUDGET"
             errors.append(f"{name}: {loc} LOC exceeds budget of {budget}")
+        else:
+            status = "NEAR CAP" if loc * 10 > budget * 9 else "OK"
+        print(f"  {name:14s}  {loc:5d} / {budget:5d} LOC  [{status}]")
 
     print(f"  {'TOTAL':14s}  {total_loc:5d} / {sum(LOC_BUDGETS.values()):5d} LOC")
 

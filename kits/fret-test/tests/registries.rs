@@ -1,5 +1,3 @@
-#![cfg(feature = "golden")]
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -9,24 +7,27 @@ use std::{
 };
 
 use fret_core::{
-    InputEvent, NodeId, PseudoState, UiAction,
-    input::{CueTrigger, KeyCode, KeyStroke},
+    CueId, CueTrigger, HapticKind, InputEvent, KeyCode, KeyStroke, NodeId, PointerButton,
+    PointerId, PseudoState, UiAction, UiTree,
+    behaviors::{Layer, LayerKind},
+    input::PointerPhase,
     layout::Direction,
-    semantics::{SemanticsActions, SemanticsRole},
+    semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
     text::{Blob, GenericFamily},
 };
 use fret_data::{
-    BlueprintNode, DataStore, PathOrigin, PropExpr, UiBlueprint, UiValue,
+    BlueprintDraft, BlueprintNode, DataStore, MountId, PathOrigin, PropExpr, SandboxPolicy,
+    UiBlueprint, UiValue,
     asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, load_blueprint},
     parse_blueprint,
     patch::CustomTagSpec,
 };
-use fret_grid::{DATA_GRID_TAG, GridMounts};
+use fret_grid::{Cell, DATA_GRID_TAG, GridItem, GridMounts, GridSlot};
+use fret_render::Color;
 use fret_table::{DATA_TABLE_TAG, Tables};
-use fret_test::{
-    Finder, FretTester, check_a11y_invariants,
-    golden::{GoldenRenderer, GoldenTolerance, match_golden},
-};
+#[cfg(feature = "golden")]
+use fret_test::golden::{GoldenRenderer, GoldenTolerance, match_golden};
+use fret_test::{Finder, FretTester, check_a11y_invariants};
 
 const TAGS: [CustomTagSpec; 2] = [DATA_TABLE_TAG, DATA_GRID_TAG];
 const MONO: &[u8] = include_bytes!("fixtures/FiraMono-subset.ttf");
@@ -362,8 +363,67 @@ impl AssetProvider for Pack {
     }
 }
 
-fn check_references<'a>(node: &'a BlueprintNode, used: &mut BTreeSet<&'a str>) {
+fn is_hex_color(value: &str) -> bool {
+    value.match_indices('#').any(|(start, _)| {
+        let len = value[start + 1..]
+            .bytes()
+            .take_while(u8::is_ascii_hexdigit)
+            .count();
+        matches!(len, 3 | 4 | 6 | 8)
+            && value
+                .as_bytes()
+                .get(start + 1 + len)
+                .is_none_or(|byte| !byte.is_ascii_alphanumeric())
+    })
+}
+
+fn tokenized_metric(value: &PropExpr, group: &str) -> bool {
+    let token = |value: &str| {
+        value
+            .strip_prefix('$')
+            .is_some_and(|name| name.starts_with(group) && TOKENS.contains(&name))
+    };
+    match value {
+        PropExpr::Token(value) => token(value),
+        PropExpr::Literal(UiValue::I64(0)) if group == "space." => true,
+        PropExpr::Binding(value) | PropExpr::Expression(value) if group != "font." => {
+            let expr = value
+                .trim()
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+                .trim();
+            if let Some((name, factor)) = expr.split_once(['*', '/']) {
+                token(name.trim()) && factor.trim().parse::<f64>().is_ok_and(f64::is_finite)
+            } else {
+                token(expr)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn check_references<'a>(node: &'a BlueprintNode, used: &mut BTreeSet<&'a str>, in_style: bool) {
     for entry in node.entries.iter() {
+        let field = entry
+            .name
+            .as_deref()
+            .or(in_style.then_some(node.tag.as_str()));
+        if let Some(field) = field {
+            let group = match field.split('-').next().unwrap() {
+                "padding" | "margin" | "gap" => Some("space."),
+                "radius" => Some("radius."),
+                _ if field == "font-family" => Some("font."),
+                _ if field == "font-size" => Some("font.size-"),
+                _ => None,
+            };
+            if let Some(group) = group {
+                assert!(
+                    tokenized_metric(&entry.value, group),
+                    "{field} must use a {group} token at {:?}",
+                    entry.span
+                );
+            }
+        }
         match &entry.value {
             PropExpr::Token(token) => {
                 let name = token.trim_start_matches('$');
@@ -377,21 +437,21 @@ fn check_references<'a>(node: &'a BlueprintNode, used: &mut BTreeSet<&'a str>) {
             PropExpr::Literal(UiValue::Color(_)) => {
                 panic!("visual color must come from a token: {:?}", entry.span)
             }
-            PropExpr::Literal(UiValue::Str(text))
-                if text.starts_with('#')
-                    && matches!(text.len(), 4 | 5 | 7 | 9)
-                    && text[1..].bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-            {
-                panic!(
-                    "literal visual color must come from a token: {:?}",
-                    entry.span
-                )
-            }
+            PropExpr::Binding(source) | PropExpr::Expression(source) => assert!(
+                !is_hex_color(source),
+                "visual color in an expression must come from a token at {:?}",
+                entry.span
+            ),
+            PropExpr::Literal(UiValue::Str(text)) => assert!(
+                !is_hex_color(text),
+                "literal visual color must come from a token at {:?}",
+                entry.span
+            ),
             _ => {}
         }
     }
     for child in &node.children {
-        check_references(child, used);
+        check_references(child, used, node.tag == "style");
     }
 }
 
@@ -413,8 +473,13 @@ fn catalogs_parse_every_file_and_declare_exact_canonical_tokens() {
         let mut pack = Pack::read(kind);
         assert_eq!(pack.assets.len(), 2 + files.len() + themes.len());
         for (file, (bytes, _)) in &pack.assets {
-            let blueprint = parse_blueprint(std::str::from_utf8(bytes).unwrap())
-                .unwrap_or_else(|error| panic!("{kind}/{file}: {error}"));
+            let source = std::str::from_utf8(bytes).unwrap();
+            assert!(
+                !source.contains("fret-app-"),
+                "{kind}/{file} uses the old class prefix"
+            );
+            let blueprint =
+                parse_blueprint(source).unwrap_or_else(|error| panic!("{kind}/{file}: {error}"));
             if file.starts_with("themes/") {
                 let [decl] = blueprint.declarations.as_slice() else {
                     panic!("one tokens block in {file}")
@@ -430,7 +495,7 @@ fn catalogs_parse_every_file_and_declare_exact_canonical_tokens() {
             } else {
                 let mut used = BTreeSet::new();
                 for node in &blueprint.declarations {
-                    check_references(node, &mut used);
+                    check_references(node, &mut used, false);
                 }
                 if file.starts_with("components/") {
                     assert!(!used.is_empty(), "{kind}/{file}");
@@ -455,10 +520,10 @@ fn catalogs_parse_every_file_and_declare_exact_canonical_tokens() {
     }
 }
 
-fn tab(tester: &mut FretTester) {
+fn key(tester: &mut FretTester, key: KeyCode) {
     tester.dispatch(InputEvent::KeyDown {
         stroke: KeyStroke {
-            key: KeyCode::Tab,
+            key,
             modifiers: Default::default(),
         },
         repeat: false,
@@ -534,21 +599,27 @@ fn validate_actions(tester: &mut FretTester, scope: NodeId) {
     assert!(count > 0, "{scope:?} is missing an interactive component");
 }
 
-fn check_pointer_cue(tester: &mut FretTester, label: &str, expected_action: &str) {
+fn assert_trigger(tester: &FretTester, actions: &[UiAction], node: NodeId, name: &str) {
+    assert!(
+        matches!(actions, [UiAction::Trigger { source, action, .. }]
+        if *source == node && tester.store.action_interner().resolve(*action) == Some(name)),
+        "expected {name} from {node:?}, received {actions:?}"
+    );
+}
+
+fn check_pointer_cue(tester: &mut FretTester, label: &str, action: &str, uri: &str) -> NodeId {
     let finder = Finder::Label(label).and(Finder::Role(SemanticsRole::Button));
     let [node] = finder.find(&tester.snapshot()).try_into().unwrap();
     tester.click(&finder, true).unwrap();
     let output = tester.take_output();
-    assert!(
-        matches!(output.actions.as_slice(), [UiAction::Trigger { source, action, .. }]
-        if *source == node && tester.store.action_interner().resolve(*action) == Some(expected_action))
-    );
-    assert!(
-        output
-            .cues
-            .iter()
-            .any(|cue| cue.source == node && cue.trigger == CueTrigger::Click)
-    );
+    assert_trigger(tester, &output.actions, node, action);
+    let [cue] = output.cues.as_slice() else {
+        panic!("unexpected cues: {:?}", output.cues)
+    };
+    assert_eq!((cue.source, cue.trigger), (node, CueTrigger::Click));
+    assert_eq!(cue.cue, CueId(uri.into()));
+    assert_eq!(cue.haptic, HapticKind::Light);
+    node
 }
 
 fn register_mono(tester: &mut FretTester) {
@@ -569,19 +640,25 @@ fn keyed(tester: &FretTester, key: &str) -> NodeId {
     node
 }
 
-fn revision(pack: &mut Pack, theme: &str, width: u32, height: u32, package: bool) -> UiBlueprint {
-    let prefix = if package {
-        format!("@fret-ui/{}/", pack.kind)
+fn revision(
+    pack: &mut Pack,
+    theme: &str,
+    [width, height]: [u32; 2],
+    prefix: &str,
+    aliased: bool,
+) -> UiBlueprint {
+    let (alias, namespace) = if aliased {
+        (r#" as="ui""#, "ui::")
     } else {
-        String::new()
+        ("", "")
     };
     let source = format!(
         r#"
-import "{prefix}themes/{theme}.fret"
-import "{prefix}gallery.fret"
+import "{prefix}themes/{theme}.fret"{alias}
+import "{prefix}gallery.fret"{alias}
 template "Fixture" {{
-    box id="viewport" width={width} height={height} bg=$surface.base padding=$space.lg {{
-        use "Gallery"
+    box id="viewport" width={width} height={height} bg=${namespace}surface.base padding=${namespace}space.lg {{
+        use "{namespace}Gallery"
     }}
 }}
 "#
@@ -614,192 +691,578 @@ fn all_components_are_live(pack: &Pack, tester: &FretTester, blueprint: &UiBluep
     }
 }
 
+fn mount_gallery(blueprint: UiBlueprint, size: [u32; 2], rtl: bool) -> FretTester {
+    let mut tester = FretTester::mount_with_store(
+        blueprint,
+        "Fixture",
+        (size[0] as f32, size[1] as f32),
+        &TAGS,
+        gallery_data(),
+    )
+    .unwrap();
+    register_mono(&mut tester);
+    if rtl {
+        tester
+            .tree
+            .set_root_language(Direction::Rtl, Some("ar".into()));
+    }
+    tester.pump(Duration::ZERO).unwrap();
+    associate_text_fields(&mut tester);
+    check_a11y_invariants(&tester.snapshot()).unwrap();
+    tester
+}
+
+const APP_SIZE: [u32; 2] = [1024, 900];
+const STUDIO_SIZE: [u32; 2] = [672, 560];
+const MENU_CUE: &str = "@fret-ui/app/cues/menu-select";
+
 #[test]
-fn app_and_studio_render_and_reload_under_light_dark_and_rtl() {
-    let mut renderer = GoldenRenderer::new().unwrap();
-    for kind in ["app", "studio"] {
+fn slider_and_select_scoped_styles_pass_sandbox_and_binding_generation() {
+    let mut pack = Pack::read("app");
+    pack.replace(
+        "controls.fret",
+        r#"
+        import "@fret-ui/app/themes/light.fret"
+        import "@fret-ui/app/components/slider.fret"
+        import "@fret-ui/app/components/select.fret"
+        template Main {
+            use "Slider" label="Level" stops="{levels}" value="{level}"
+            use "Select" label="Mode" open=#true options="{modes}" value="{mode}"
+        }
+    "#
+        .into(),
+    );
+    let source = pack.load("controls.fret");
+    let manifest = source.extract_manifest().unwrap();
+    let expected = ["level", "levels", "mode", "modes"];
+    let reads: BTreeSet<_> = manifest
+        .read_paths
+        .iter()
+        .filter(|entry| !entry.name.starts_with('$'))
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(reads, BTreeSet::from(expected));
+    let bindings = fret_bindgen::generate(&source, &Default::default()).unwrap();
+    assert!(
+        expected
+            .iter()
+            .all(|path| bindings.contains(&format!("\"{path}\"")))
+    );
+    assert!(
+        ["stop", "option", "value"]
+            .into_iter()
+            .all(|name| !bindings.contains(&format!("\"{name}\"")))
+    );
+
+    let id = MountId("mod.controls".into());
+    let mut policy = SandboxPolicy::for_mount(id.clone());
+    policy.readable_host_paths.extend(expected.map(Into::into));
+    policy.allowed_assets.extend(
+        [
+            "@fret-ui/app/themes/light.fret",
+            "@fret-ui/app/components/slider.fret",
+            "@fret-ui/app/components/select.fret",
+            "@fret-ui/app/cues/click",
+        ]
+        .map(Into::into),
+    );
+    // The sandbox requires the caller's action namespace when a registry is vendored into a mod.
+    for component in ["slider", "select"] {
+        let name = format!("components/{component}.fret");
+        let source = std::str::from_utf8(&pack.assets[&name].0).unwrap();
+        pack.replace(&name, source.replace("fret-ui-app.", "mod.controls."));
+    }
+    for action in [
+        "mod.controls.slider.set",
+        "mod.controls.select.toggle",
+        "mod.controls.select.choose",
+    ] {
+        policy
+            .allowed_actions
+            .insert(action.into(), Default::default());
+    }
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let level = store.key::<i64>("level");
+    store.set_typed(level, 2);
+    set_list(&mut store, "levels", [1, 2, 3].map(UiValue::I64));
+    let mode = store.path("mode");
+    store.set(mode, text("B"));
+    set_list(&mut store, "modes", ["A", "B"].map(text));
+    BlueprintDraft::new(pack.load("controls.fret"))
+        .mount(&mut tree, &mut store, "Main", Some(id), &policy)
+        .unwrap();
+}
+
+#[test]
+fn registries_preserve_live_nodes_and_focus_on_reload() {
+    for (kind, size) in [("app", APP_SIZE), ("studio", STUDIO_SIZE)] {
         let mut pack = Pack::read(kind);
-        let size = if kind == "app" {
-            [1024, 900]
+        let prefix = format!("@fret-ui/{kind}/");
+        let blueprint = revision(&mut pack, "light", size, &prefix, false);
+        let mut tester = mount_gallery(blueprint.clone(), size, false);
+        all_components_are_live(&pack, &tester, &blueprint);
+        let root = keyed(&tester, "viewport");
+        let mut tables = Tables::default();
+        let mut grids = GridMounts::default();
+        tester
+            .sync_mount(|tree, mount, delta| {
+                tables.apply_delta(tree, Some(mount), &delta, |_, _| {});
+                assert!(grids.apply_delta(tree, mount, &delta, |_, _| {}).is_empty());
+            })
+            .unwrap();
+        if kind == "app" {
+            assert!(tables.get(keyed(&tester, "data-table-viewport")).is_some());
+        }
+        let grid = if kind == "app" {
+            "data-grid-viewport"
         } else {
-            [672, 560]
+            "grid"
         };
-        let cases = if kind == "app" { 4 } else { 3 };
-        for (case, theme, rtl) in [
+        assert!(grids.get(keyed(&tester, grid)).is_some());
+
+        key(&mut tester, KeyCode::Tab);
+        let focus = tester.tree.focused().unwrap();
+        assert!(
+            tester
+                .tree
+                .pseudo_state(focus)
+                .contains(PseudoState::FOCUS_VISIBLE)
+        );
+        validate_actions(&mut tester, root);
+        let active_spans: Vec<_> = tester
+            .snapshot()
+            .nodes
+            .into_iter()
+            .filter_map(|node| {
+                let span = tester.mounted()?.source_span(node.id)?;
+                let asset = blueprint.dependencies.get(span.file_id as usize)?;
+                pack.relative(asset.uri.as_str())?
+                    .starts_with("components/")
+                    .then_some((node.id, span))
+            })
+            .collect();
+        let edited_files: Vec<_> = pack
+            .assets
+            .iter()
+            .filter(|(file, _)| file.starts_with("components/"))
+            .map(|(file, (bytes, _))| {
+                (
+                    file.clone(),
+                    format!("// Reloaded\n{}", std::str::from_utf8(bytes).unwrap()),
+                )
+            })
+            .collect();
+        for (file, updated) in edited_files {
+            pack.replace(&file, updated);
+        }
+        let theme_file = "themes/light.fret".to_owned();
+        let theme_source = std::str::from_utf8(&pack.assets[&theme_file].0)
+            .unwrap()
+            .to_owned();
+        let old_background = tester.tree.style(root).unwrap().background;
+        pack.replace(
+            &theme_file,
+            theme_source
+                .lines()
+                .map(|line| {
+                    if line.trim_start().starts_with("surface.base ") {
+                        r##"    surface.base "#010203""##.to_owned()
+                    } else {
+                        line.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let updated = revision(&mut pack, "light", size, &prefix, false);
+        tester
+            .reload(updated)
+            .unwrap_or_else(|error| panic!("{kind} reload: {error}"));
+        tester.pump(Duration::ZERO).unwrap();
+        assert_eq!(keyed(&tester, "viewport"), root);
+        assert_eq!(tester.tree.focused(), Some(focus));
+        assert_ne!(tester.tree.style(root).unwrap().background, old_background);
+        for (id, before) in active_spans {
+            let after = tester
+                .mounted()
+                .unwrap()
+                .source_span(id)
+                .expect("component node survived reload");
+            assert_eq!(after.file_id, before.file_id);
+            assert_eq!(after.start, before.start + "// Reloaded\n".len());
+        }
+        assert!(tester.take_output().actions.is_empty());
+        check_a11y_invariants(&tester.snapshot()).unwrap();
+        tester.check_retained_paint().unwrap();
+    }
+}
+
+fn token(tester: &FretTester, name: &str) -> Color {
+    let path = tester.store.find_path(name).unwrap();
+    let Some(UiValue::Color(color)) = tester.store.get(path) else {
+        panic!("missing color token {name}")
+    };
+    *color
+}
+
+#[test]
+fn app_bindings_focus_dismissal_and_cues_keep_their_contracts() {
+    let mut pack = Pack::read("app");
+    let source = revision(&mut pack, "light", APP_SIZE, "@fret-ui/app/", false);
+    let manifest = source.extract_manifest().unwrap();
+    for name in ["stop", "option", "value"] {
+        assert!(
+            !manifest.read_paths.iter().any(|entry| entry.name == name),
+            "leaked {name}"
+        );
+    }
+    let mut tester = mount_gallery(source, APP_SIZE, false);
+    let apply = check_pointer_cue(
+        &mut tester,
+        "Apply settings",
+        "fret-ui-app.button.activate",
+        "@fret-ui/app/cues/click",
+    );
+    tester
+        .tree
+        .set_pseudo_state(apply, PseudoState::DISABLED, true);
+    tester.pump(Duration::ZERO).unwrap();
+    assert_eq!(
+        tester.tree.style(apply).unwrap().background,
+        token(&tester, "$surface.elevated")
+    );
+    assert!(!tester.tree.activate_semantic(apply));
+
+    let field = Finder::Key("input").and(Finder::Role(SemanticsRole::TextInput));
+    tester.click(&field, true).unwrap();
+    let path = tester.store.find_path("project_name").unwrap();
+    let input = tester.tree.focused().unwrap();
+    tester.dispatch(InputEvent::TextCommit("X".into()));
+    let output = tester.take_output();
+    assert!(output.actions.iter().any(|action| matches!(action, UiAction::SetPath { source, path: write, value, .. }
+        if *source == input && *write == path && value.as_str().is_some_and(|text| text.contains('X')))));
+    assert!(output.cues.is_empty());
+    tester.pump(Duration::ZERO).unwrap();
+
+    let archive = keyed(&tester, "menu-option-disabled");
+    let disabled = tester.tree.semantic_node(archive).unwrap();
+    assert_eq!(disabled.label.as_deref(), Some("Archive"));
+    assert!(disabled.flags.contains(SemanticsFlags::DISABLED));
+    assert!(disabled.actions.is_empty());
+    let duplicate = check_pointer_cue(
+        &mut tester,
+        "Duplicate",
+        "fret-ui-app.menu.select",
+        MENU_CUE,
+    );
+    assert_eq!(
+        tester.mounted().unwrap().active_prop(duplicate, "app-key"),
+        Some(text("duplicate"))
+    );
+
+    let panel = keyed(&tester, "menu-panel");
+    let mut layer = Layer {
+        root: panel,
+        kind: LayerKind::Menu,
+        light_dismiss: false,
+        block_shortcuts: true,
+        hide_on_close: false,
+    };
+    tester.tree.open_layer(layer).unwrap();
+    assert_eq!(tester.tree.focused(), Some(duplicate));
+    for expected in ["Export", "Duplicate", "Export"] {
+        key(&mut tester, KeyCode::Tab);
+        let focused = tester.tree.focused().unwrap();
+        let semantics = tester.tree.semantic_node(focused).unwrap();
+        assert_eq!(semantics.label.as_deref(), Some(expected));
+        assert!(
+            tester
+                .tree
+                .pseudo_state(focused)
+                .contains(PseudoState::FOCUS_VISIBLE)
+        );
+    }
+    tester.take_output();
+    key(&mut tester, KeyCode::Escape);
+    let output = tester.take_output();
+    assert_trigger(&tester, &output.actions, panel, "fret-ui-app.menu.dismiss");
+    assert!(tester.tree.layers().contains(panel));
+    assert!(tester.tree.close_layer(panel));
+    layer.light_dismiss = true;
+    tester.tree.open_layer(layer).unwrap();
+    tester.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, [1.0, 1.0]));
+    let output = tester.take_output();
+    assert_trigger(&tester, &output.actions, panel, "fret-ui-app.menu.dismiss");
+    assert!(output.cues.is_empty());
+    assert!(!tester.tree.layers().contains(panel));
+}
+
+#[test]
+fn studio_scrub_routes_the_pointer_and_marks_pointer_focus() {
+    let mut pack = Pack::read("studio");
+    let source = revision(&mut pack, "light", STUDIO_SIZE, "@fret-ui/studio/", false);
+    let mut tester = mount_gallery(source, STUDIO_SIZE, false);
+    check_pointer_cue(
+        &mut tester,
+        "−  Inspector",
+        "fret-ui-studio.inspector.toggle",
+        "@fret-ui/studio/cues/click",
+    );
+    let handle = Finder::Key("handle").and(Finder::Label("EV"));
+    let [node] = handle.find(&tester.snapshot()).try_into().unwrap();
+    tester.click(&handle, true).unwrap();
+    let output = tester.take_output();
+    assert_trigger(&tester, &output.actions, node, "fret-ui-studio.scrub.begin");
+    let exposed_key = |id| tester.mounted().unwrap().active_prop(id, "studio-key");
+    assert_eq!(exposed_key(node), Some(text("exposure")));
+    let field = tester
+        .snapshot()
+        .nodes
+        .into_iter()
+        .find(|node| {
+            node.semantics.role == SemanticsRole::TextInput
+                && exposed_key(node.id) == Some(text("exposure"))
+        })
+        .unwrap()
+        .id;
+    let bounds = tester.tree.visual_bounds(field).unwrap();
+    let point = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ];
+    for event in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        assert_eq!(
+            tester.dispatch(event.at(PointerId::Mouse, point)).target,
+            Some(field)
+        );
+    }
+    tester.pump(Duration::ZERO).unwrap();
+    assert_eq!(tester.tree.focused(), Some(field));
+    assert!(
+        !tester
+            .tree
+            .pseudo_state(field)
+            .contains(PseudoState::FOCUS_VISIBLE)
+    );
+    assert_eq!(
+        tester.tree.style(field).unwrap().border_color,
+        token(&tester, "$border.focus")
+    );
+    tester.dispatch(InputEvent::TextCommit("7".into()));
+    key(&mut tester, KeyCode::Enter);
+    let exposure = tester.store.find_path("studio_exposure").unwrap();
+    let output = tester.take_output();
+    assert!(output.actions.iter().any(
+        |action| matches!(action, UiAction::SetPath { source, path, .. }
+        if *source == field && *path == exposure)
+    ));
+}
+
+#[test]
+fn app_matrix_skin_mounts_typed_bands_and_reconciles_live_cells() {
+    let mut pack = Pack::read("app");
+    pack.replace(
+        "matrix.fret",
+        r#"
+        import "@fret-ui/app/themes/light.fret"
+        import "@fret-ui/app/components/data_grid.fret"
+        template Main {
+            use "DataGrid" viewport_height=40 row_heights="{rows}" column_widths="{columns}"
+        }
+    "#
+        .into(),
+    );
+    let mut store = DataStore::new();
+    set_list(&mut store, "rows", [12, 18].map(UiValue::I64));
+    set_list(&mut store, "columns", [24, 32, 40].map(UiValue::I64));
+    let mut tester = FretTester::mount_with_store(
+        pack.load("matrix.fret"),
+        "Main",
+        (120.0, 48.0),
+        &TAGS,
+        store,
+    )
+    .unwrap();
+    tester.pump(Duration::ZERO).unwrap();
+    let mut grids = GridMounts::default();
+    tester
+        .sync_mount(|tree, mount, delta| {
+            assert!(grids.apply_delta(tree, mount, &delta, |_, _| {}).is_empty());
+        })
+        .unwrap();
+    let viewport = keyed(&tester, "data-grid-viewport");
+    let grid = grids.get_mut(viewport).unwrap();
+    assert_eq!(grid.content_size(), [96.0, 30.0]);
+    grid.set_viewport([120.0, 40.0]).unwrap();
+    grid.insert_cell(
+        Cell::new(1, 2),
+        GridItem {
+            key: 7,
+            value: text("Preview"),
+        },
+    )
+    .unwrap();
+    let plan = grid
+        .sync_nodes(&mut tester.tree, viewport, &[], |_, _| {})
+        .unwrap();
+    assert_eq!(plan.tiles.len(), 6);
+    let cell = grid.node(GridSlot::Item(7)).unwrap();
+    assert_eq!(tester.tree.parent(cell), Some(viewport));
+}
+
+#[test]
+fn copied_subdirectory_and_namespaced_imports_match_package_imports() {
+    for (kind, size) in [("app", APP_SIZE), ("studio", STUDIO_SIZE)] {
+        let prefix = format!("@fret-ui/{kind}/");
+        let mut baseline = None;
+        for (folder, alias) in [
+            (prefix.as_str(), false),
+            ("ui/", false),
+            (prefix.as_str(), true),
+            ("ui/", true),
+        ] {
+            let mut pack = Pack::read(kind);
+            if folder == "ui/" {
+                pack.assets = pack
+                    .assets
+                    .into_iter()
+                    .map(|(file, asset)| (format!("ui/{file}"), asset))
+                    .collect();
+            }
+            let source = revision(&mut pack, "light", size, folder, alias);
+            assert!(source.dependencies.iter().all(|dep| {
+                dep.uri.as_str() == "fixture.fret" || dep.uri.as_str().starts_with(folder)
+            }));
+            let manifest = source.extract_manifest().unwrap();
+            let templates: Vec<_> = manifest
+                .templates
+                .iter()
+                .map(|entry| {
+                    entry
+                        .name
+                        .strip_prefix("ui::")
+                        .unwrap_or(&entry.name)
+                        .to_owned()
+                })
+                .collect();
+            let cues: BTreeSet<_> = manifest
+                .assets
+                .iter()
+                .filter(|entry| entry.name.contains("/cues/") || entry.name.starts_with("cues/"))
+                .map(|entry| entry.name.clone())
+                .collect();
+            let mut tester = mount_gallery(source, size, false);
+            let fingerprint = tester.draw_list().fingerprint();
+            if kind == "app" {
+                assert!(cues.contains(MENU_CUE));
+                check_pointer_cue(
+                    &mut tester,
+                    "Duplicate",
+                    "fret-ui-app.menu.select",
+                    MENU_CUE,
+                );
+            }
+            let result = (templates, cues, fingerprint);
+            if let Some(expected) = &baseline {
+                assert_eq!(&result, expected, "{folder}, alias={alias}");
+            } else {
+                baseline = Some(result);
+            }
+        }
+    }
+}
+
+#[test]
+fn studio_outliner_indentation_follows_the_theme_spacing() {
+    let mut pack = Pack::read("studio");
+    let mut tester = mount_gallery(
+        revision(&mut pack, "light", STUDIO_SIZE, "", false),
+        STUDIO_SIZE,
+        false,
+    );
+    let labels = ["Scene root", "Camera Rig"];
+    let buttons = labels.map(|label| {
+        let [node] = Finder::Label(label)
+            .and(Finder::Role(SemanticsRole::Button))
+            .find(&tester.snapshot())
+            .try_into()
+            .unwrap();
+        node
+    });
+    let indent = |tester: &FretTester| {
+        let [root, child] = buttons.map(|id| tester.tree.visual_bounds(id).unwrap().x);
+        child - root
+    };
+    assert_eq!(indent(&tester), 12.0);
+    let theme = "themes/light.fret";
+    let source = std::str::from_utf8(&pack.assets[theme].0).unwrap();
+    pack.replace(theme, source.replace("space.xl 12", "space.xl 19"));
+    tester
+        .reload(revision(&mut pack, "light", STUDIO_SIZE, "", false))
+        .unwrap();
+    tester.pump(Duration::ZERO).unwrap();
+    assert_eq!(indent(&tester), 19.0);
+}
+
+#[cfg(feature = "golden")]
+fn compare_goldens(kind: &'static str, size: [u32; 2], cases: &[(&str, &str, bool)]) {
+    let mut renderer = GoldenRenderer::new().unwrap();
+    let mut pack = Pack::read(kind);
+    let prefix = format!("@fret-ui/{kind}/");
+    for &(case, theme, rtl) in cases {
+        let source = revision(&mut pack, theme, size, &prefix, false);
+        let tester = mount_gallery(source, size, rtl);
+        if kind == "app" {
+            let glyphs = tester.draw_list().glyphs();
+            assert!(!glyphs.is_empty());
+            assert!(
+                glyphs.iter().all(|glyph| glyph.key.glyph_id != 0),
+                "{kind}/{case} contains a .notdef glyph"
+            );
+        }
+        let capture = renderer.capture(&tester, size).unwrap();
+        assert!(capture.stats.draw_calls > 0 && capture.stats.glyph_instances > 0);
+        match_golden(
+            &path(&format!("tests/goldens/{kind}-{case}.png")),
+            &capture.image,
+            GoldenTolerance {
+                max_channel_delta: 2,
+                max_differing_pixels: 32,
+            },
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(feature = "golden")]
+#[test]
+fn app_goldens_use_srgb_without_missing_glyphs() {
+    compare_goldens(
+        "app",
+        APP_SIZE,
+        &[
             ("light", "light", false),
             ("dark", "dark", false),
             ("rtl", "light", true),
             ("high-contrast", "high-contrast", false),
-        ]
-        .into_iter()
-        .take(cases)
-        {
-            let blueprint = revision(&mut pack, theme, size[0], size[1], true);
-            let mut tester = FretTester::mount_with_store(
-                blueprint.clone(),
-                "Fixture",
-                (size[0] as f32, size[1] as f32),
-                &TAGS,
-                gallery_data(),
-            )
-            .unwrap_or_else(|error| panic!("{kind}/{case}: {error}"));
-            register_mono(&mut tester);
-            if rtl {
-                tester
-                    .tree
-                    .set_root_language(Direction::Rtl, Some("ar".into()));
-            }
-            tester.pump(Duration::ZERO).unwrap();
-            associate_text_fields(&mut tester);
-            all_components_are_live(&pack, &tester, &blueprint);
-            let root = keyed(&tester, "viewport");
-            let mut tables = Tables::default();
-            let mut grids = GridMounts::default();
-            tester
-                .sync_mount(|tree, mounted, delta| {
-                    tables.apply_delta(tree, Some(mounted), &delta, |_, _| {});
-                    assert!(
-                        grids
-                            .apply_delta(tree, mounted, &delta, |_, _| {})
-                            .is_empty()
-                    );
-                })
-                .unwrap();
-            if kind == "app" {
-                assert!(tables.get(keyed(&tester, "data-table-viewport")).is_some());
-            }
-            let grid = if kind == "app" {
-                "data-grid-viewport"
-            } else {
-                "grid"
-            };
-            assert!(grids.get(keyed(&tester, grid)).is_some());
-            tester.pump(Duration::ZERO).unwrap();
-            check_a11y_invariants(&tester.snapshot())
-                .unwrap_or_else(|failed| panic!("{kind}/{case}: {failed:#?}"));
-            let capture = renderer.capture(&tester, size).unwrap();
-            assert!(capture.stats.draw_calls > 0 && capture.stats.glyph_instances > 0);
-            match_golden(
-                &path(&format!("tests/goldens/{kind}-{case}.png")),
-                &capture.image,
-                GoldenTolerance {
-                    max_channel_delta: 2,
-                    max_differing_pixels: 32,
-                },
-            )
-            .unwrap();
+        ],
+    );
+}
 
-            if kind == "app" {
-                check_pointer_cue(&mut tester, "Apply settings", "fret-ui-app.button.activate");
-            } else {
-                check_pointer_cue(
-                    &mut tester,
-                    "−  Inspector",
-                    "fret-ui-studio.inspector.toggle",
-                );
-            }
-            tab(&mut tester);
-            let focus = tester.tree.focused().unwrap();
-            tester.pump(Duration::ZERO).unwrap();
-            assert!(
-                tester
-                    .tree
-                    .pseudo_state(focus)
-                    .contains(PseudoState::FOCUS_VISIBLE)
-            );
-            validate_actions(&mut tester, root);
-            let active_spans: Vec<_> = tester
-                .snapshot()
-                .nodes
-                .into_iter()
-                .filter_map(|node| {
-                    let span = tester.mounted()?.source_span(node.id)?;
-                    let asset = blueprint.dependencies.get(span.file_id as usize)?;
-                    pack.relative(asset.uri.as_str())?
-                        .starts_with("components/")
-                        .then_some((node.id, span))
-                })
-                .collect();
-            let edited_files: Vec<_> = pack
-                .assets
-                .iter()
-                .filter(|(file, _)| file.starts_with("components/"))
-                .map(|(file, (bytes, _))| {
-                    (
-                        file.clone(),
-                        format!("// Reloaded\n{}", std::str::from_utf8(bytes).unwrap()),
-                    )
-                })
-                .collect();
-            for (file, updated) in edited_files {
-                pack.replace(&file, updated);
-            }
-            let theme_file = format!("themes/{theme}.fret");
-            let theme_source = std::str::from_utf8(&pack.assets[&theme_file].0)
-                .unwrap()
-                .to_owned();
-            let old_background = tester.tree.style(root).unwrap().background;
-            pack.replace(
-                &theme_file,
-                theme_source
-                    .lines()
-                    .map(|line| {
-                        if line.trim_start().starts_with("surface.base ") {
-                            r##"    surface.base "#010203""##.to_owned()
-                        } else {
-                            line.to_owned()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
-            let updated = revision(&mut pack, theme, size[0], size[1], true);
-            tester
-                .reload(updated)
-                .unwrap_or_else(|error| panic!("{kind}/{case} reload: {error}"));
-            tester.pump(Duration::ZERO).unwrap();
-            assert_eq!(keyed(&tester, "viewport"), root);
-            assert_eq!(tester.tree.focused(), Some(focus));
-            assert_ne!(tester.tree.style(root).unwrap().background, old_background);
-            for (id, before) in active_spans {
-                let after = tester
-                    .mounted()
-                    .unwrap()
-                    .source_span(id)
-                    .expect("component node survived reload");
-                assert_eq!(after.file_id, before.file_id);
-                assert_eq!(after.start, before.start + "// Reloaded\n".len());
-            }
-            assert!(tester.take_output().actions.is_empty());
-            check_a11y_invariants(&tester.snapshot()).unwrap();
-            tester.check_retained_paint().unwrap();
-            pack.replace(&theme_file, theme_source);
-        }
-        let package = revision(&mut pack, "light", 672, 560, true);
-        let copied = revision(&mut pack, "light", 672, 560, false);
-        let template_names = |blueprint: &UiBlueprint| {
-            blueprint
-                .extract_manifest()
-                .unwrap()
-                .templates
-                .into_iter()
-                .map(|entry| entry.name)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(template_names(&package), template_names(&copied));
-        let mut package =
-            FretTester::mount_with_store(package, "Fixture", (672.0, 560.0), &TAGS, gallery_data())
-                .unwrap();
-        let mut copied =
-            FretTester::mount_with_store(copied, "Fixture", (672.0, 560.0), &TAGS, gallery_data())
-                .unwrap();
-        register_mono(&mut package);
-        register_mono(&mut copied);
-        package.pump(Duration::ZERO).unwrap();
-        copied.pump(Duration::ZERO).unwrap();
-        assert_eq!(
-            package.draw_list().fingerprint(),
-            copied.draw_list().fingerprint()
-        );
-    }
+#[cfg(feature = "golden")]
+#[test]
+fn studio_goldens_use_srgb() {
+    compare_goldens(
+        "studio",
+        STUDIO_SIZE,
+        &[
+            ("light", "light", false),
+            ("dark", "dark", false),
+            ("rtl", "light", true),
+        ],
+    );
 }

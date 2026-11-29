@@ -287,6 +287,9 @@ impl Grid {
         {
             *target_index -= 1;
         }
+        if local && from == to {
+            return None;
+        }
         let swap = matches!(to, Place::Matrix(cell) if local && self.item_at(cell).is_some());
         Some(ItemMove {
             key,
@@ -339,7 +342,7 @@ impl Grid {
         }
     }
 
-    fn take_item(&mut self, place: Place) -> Option<GridItem> {
+    pub(super) fn take_item(&mut self, place: Place) -> Option<GridItem> {
         let item = match (&mut self.data, place) {
             (Data::Matrix(cells), Place::Matrix(cell)) => cells.remove(&cell)?,
             (Data::Flow { sections, .. }, Place::Flow { section, index }) => {

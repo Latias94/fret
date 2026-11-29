@@ -1061,6 +1061,14 @@ impl MountedBlueprint {
             self.apply(tree, store, None, None)?;
         }
         self.store_revision = store.change_revision();
+        self.refresh_pseudo(tree, store);
+        let stats = store.flush_bindings(tree, derived);
+        // A binding such as `disabled` can change the active selector in this flush.
+        self.refresh_pseudo(tree, store);
+        Ok(stats)
+    }
+
+    fn refresh_pseudo(&mut self, tree: &mut UiTree, store: &mut DataStore) {
         let changed: SmallVec<[_; 8]> = tree
             .drain_pseudo_dirty(|id| self.nodes.contains_key(*id))
             .collect();
@@ -1070,7 +1078,6 @@ impl MountedBlueprint {
                 refresh_node(tree, store, id, node, &self.changes, false, &mut []);
             }
         }
-        Ok(store.flush_bindings(tree, derived))
     }
     accessors! {
         /// Previews a cascade state while preserving the tree's actual input state.
@@ -1436,6 +1443,10 @@ fn refresh_node(
         tree.set_text_input(id, matches!(tag, "text_input" | "text-input"));
     }
     let active = changes.borrow();
+    let disabled = find_prop(&values, "disabled");
+    if disabled.is_some() || find_prop(active.props(id), "disabled").is_some() {
+        tree.apply_property(id, "disabled", disabled.unwrap_or(&Null));
+    }
     for &(name, property) in TRANSFORM_PROPERTIES {
         if !animation_changed && effects.animates(property) {
             continue;

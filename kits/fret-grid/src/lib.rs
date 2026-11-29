@@ -289,7 +289,7 @@ impl Grid {
         self.options
     }
 
-    /// Uses `max(1, floor(viewport_width / tile_width))` columns in responsive mode.
+    /// Fits whole tiles across the viewport in responsive mode, with at least one column.
     pub fn lanes(&self) -> usize {
         self.geometry.axes[0].len()
     }
@@ -373,6 +373,13 @@ impl Grid {
         self.locations.insert(item.key, Place::Matrix(cell));
         cells.insert(cell, item);
         Ok(())
+    }
+
+    /// Removes a matrix item and its selection. Empty cells and responsive grids return `None`.
+    pub fn remove_cell(&mut self, cell: Cell) -> Option<GridItem> {
+        let item = self.take_item(Place::Matrix(cell))?;
+        self.selected.remove(&item.key);
+        Some(item)
     }
 
     pub fn item(&self, key: u32) -> Option<&GridItem> {
@@ -497,6 +504,10 @@ impl Grid {
 
     pub fn selected(&self) -> &BTreeSet<u32> {
         &self.selected
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
     }
 
     /// Selects items intersecting the rectangle between two content-space points.
@@ -819,7 +830,9 @@ impl Geometry {
 }
 
 fn lanes(width: f64, tile_width: f64) -> usize {
-    ((width / tile_width).floor() as usize).max(1)
+    // Keep column indices within exact f64 integer precision and below usize saturation.
+    let upper = (1_u64 << 53).min(usize::MAX as u64 - 1) as usize;
+    ((width / tile_width).floor() as usize).clamp(1, upper)
 }
 
 fn section_sizes(sections: &[GridSection]) -> impl ExactSizeIterator<Item = (usize, bool)> + '_ {

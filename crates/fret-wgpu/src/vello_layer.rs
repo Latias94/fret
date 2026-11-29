@@ -1,7 +1,7 @@
 //! Rasterize Vello scenes before a Fret UI pass, then composite them with
 //! [`DrawCmd::ExternalTexture`](fret_render::DrawCmd::ExternalTexture).
 //!
-//! Reserve a [`TextureId`] for each layer. Register its descriptor with
+//! Reserve a [`VelloLayerId`] for each layer. Register its descriptor with
 //! [`WgpuUiRenderer::register_external_texture`](crate::WgpuUiRenderer::register_external_texture)
 //! on first use and whenever the view changes. Record all dirty layers and then the UI pass in
 //! the same encoder. Call [`VelloPrepass::submitted`] after submitting that encoder to the queue.
@@ -9,11 +9,13 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
-use fret_render::{AlphaMode, ColorTransfer, TextureId};
+use fret_render::{AlphaMode, ColorTransfer};
 use rustc_hash::FxHashMap;
 
 use crate::ExternalTextureDesc;
 
+/// The reserved texture ID used to composite this layer in the UI pass.
+pub use fret_render::TextureId as VelloLayerId;
 pub use vello_gpu;
 
 // Vello writes premultiplied sRGB values. A UNORM view lets Fret decode them after unpremultiplying.
@@ -42,7 +44,7 @@ pub struct VelloLayerRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     backend: Option<Box<VelloBackend>>,
-    layers: FxHashMap<TextureId, CachedLayer>,
+    layers: FxHashMap<VelloLayerId, CachedLayer>,
 }
 
 impl VelloLayerRenderer {
@@ -66,14 +68,14 @@ impl VelloLayerRenderer {
     }
 
     /// Returns the descriptor for the last submitted revision of a layer.
-    pub fn external_texture(&self, id: TextureId) -> Option<&ExternalTextureDesc> {
+    pub fn external_texture(&self, id: VelloLayerId) -> Option<&ExternalTextureDesc> {
         self.layers.get(&id).map(|layer| &layer.texture)
     }
 
     /// Evicts a layer. Remove its registration with
     /// [`WgpuUiRenderer::unregister_external_texture`](crate::WgpuUiRenderer::unregister_external_texture)
     /// when retiring the ID from the UI. Existing views and leases keep the texture alive.
-    pub fn remove(&mut self, id: TextureId) -> bool {
+    pub fn remove(&mut self, id: VelloLayerId) -> bool {
         self.layers.remove(&id).is_some()
     }
 }
@@ -89,7 +91,7 @@ impl VelloLayerRenderer {
 pub struct VelloPrepass<'a> {
     renderer: &'a mut VelloLayerRenderer,
     backend: Option<Box<VelloBackend>>,
-    pending: FxHashMap<TextureId, CachedLayer>,
+    pending: FxHashMap<VelloLayerId, CachedLayer>,
 }
 
 impl VelloPrepass<'_> {
@@ -105,7 +107,7 @@ impl VelloPrepass<'_> {
     pub fn render(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        id: TextureId,
+        id: VelloLayerId,
         revision: u64,
         scene: &vello_gpu::Scene,
         texture_bindings: &vello_gpu::TextureBindings,
@@ -173,7 +175,7 @@ impl VelloPrepass<'_> {
 
     /// Returns the pending descriptor or the last submitted descriptor for a clean layer.
     /// Register the view and its lease before recording the UI pass.
-    pub fn external_texture(&self, id: TextureId) -> Option<&ExternalTextureDesc> {
+    pub fn external_texture(&self, id: VelloLayerId) -> Option<&ExternalTextureDesc> {
         self.layer(id).map(|layer| &layer.texture)
     }
 
@@ -186,7 +188,7 @@ impl VelloPrepass<'_> {
         self.renderer.layers.extend(self.pending);
     }
 
-    fn layer(&self, id: TextureId) -> Option<&CachedLayer> {
+    fn layer(&self, id: VelloLayerId) -> Option<&CachedLayer> {
         self.pending
             .get(&id)
             .or_else(|| self.renderer.layers.get(&id))

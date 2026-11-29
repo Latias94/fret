@@ -5,11 +5,12 @@ use std::{
     fmt::Write,
     path::PathBuf,
     rc::{Rc, Weak},
+    sync::Arc,
 };
 
 use fret_bench::{
-    B4_X_STEP, B4_Y_STEP, B6_DIAMONDS, B6_SEEDS, Report, WORKLOADS, measure, print_reports, sample,
-    scroll_offset, wanted,
+    B4_X_STEP, B4_Y_STEP, B5_WIDTHS, B6_DIAMONDS, B6_SEEDS, Report, WORKLOADS, measure,
+    print_reports, sample, scroll_offset, wanted,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter, set_platform, update_timers_and_animations};
@@ -109,7 +110,8 @@ const SCROLL: &str = r#"
 const RESIZE: &str = r#"
     component WrappedLabel inherits Text {
         text: "AAAAA AAAAAA";
-        font-size: 16px;
+        font-family: "Ahem";
+        font-size: 8px;
         color: #ffffff;
         wrap: word-wrap;
         vertical-alignment: top;
@@ -138,7 +140,7 @@ const RESIZE: &str = r#"
                         padding: 0px;
                         spacing: 2px;
                         Row {
-                            WrappedLabel {}
+                            WrappedLabel { color: i == 0 ? #ff00ff : #ffffff; }
                             WrappedLabel {}
                         }
                         Row {
@@ -301,20 +303,44 @@ fn scroll(platform: &HeadlessPlatform) -> Report {
 }
 
 fn resize(platform: &HeadlessPlatform) -> Report {
+    use slint::fontique_07::{fontique::Blob, shared_collection};
+
+    let fonts = shared_collection().register_fonts(Blob::new(Arc::new(font_test_data::AHEM)), None);
+    assert!(!fonts.is_empty(), "registered the B5 test font");
     let _ui = instantiate(&Compiler::new(), RESIZE.into(), "ResizeView");
-    let mut target = Offscreen::new(platform, 992, 768);
-    target.resize(960, 768);
+    let mut target = Offscreen::new(platform, B5_WIDTHS[1], 768);
+    target.resize(B5_WIDTHS[1], 768);
     target.draw();
 
     sample(
         "B5",
-        "960/992 x 768 resize; 500 interpreter box-layout, grid and system-font wrapped text nodes; software raster",
+        "960/992 × 768 resize; 500 interpreter box-layout, grid and Ahem wrapped text nodes; software raster",
         |frame| {
-            measure(|| {
-                target.resize([992, 960][frame % 2], 768);
+            let width = B5_WIDTHS[frame % 2];
+            let lines = [2, 1][frame % 2];
+            let measurement = measure(|| {
+                target.resize(width, 768);
                 target.draw();
                 None
-            })
+            });
+            // The first label is magenta so its ink can be counted separately from other rows.
+            let mut ink_above = false;
+            let painted_lines = target
+                .pixels
+                .chunks_exact(target.stride)
+                .take(32)
+                .map(|row| {
+                    row[..94]
+                        .iter()
+                        .any(|pixel| pixel.r > 200 && pixel.b > 200 && pixel.g < 50)
+                })
+                .filter(|&ink| {
+                    let was_ink = std::mem::replace(&mut ink_above, ink);
+                    ink && !was_ink
+                })
+                .count();
+            assert_eq!(painted_lines, lines, "wrapped lines at {width}px");
+            measurement
         },
     )
 }

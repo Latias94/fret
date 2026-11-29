@@ -135,7 +135,8 @@ The seven core gates passed on Apple M4 with Metal and Rust 1.100.0. The publish
 fresh `CARGO_TARGET_DIR` after Cargo reused artifacts for older archives with the same version.
 All six resulting `.crate` archives contain byte-identical copies of `LICENSE-MIT`,
 `LICENSE-APACHE`, and the workspace `README.md`. The kits passed tests and Clippy, including
-seven sRGB golden comparisons. `fret-table` and `fret-grid` also passed the wasm32 check.
+eight sRGB golden comparisons (seven registry fixtures and one tile). `fret-table` and
+`fret-grid` also passed the wasm32 check.
 
 The dedicated 10k paint gate passed three consecutive runs at 0.324–0.468 ms p95 with two draws
 and zero Rust allocations through instance preparation. The separate four-framework report uses

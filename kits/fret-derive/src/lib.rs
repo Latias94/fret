@@ -212,10 +212,24 @@ enum Kind {
 }
 
 fn segment(ty: &Type) -> Option<&PathSegment> {
-    match ty {
+    match ungroup_type(ty) {
         Type::Path(path) if path.qself.is_none() => path.path.segments.last(),
         _ => None,
     }
+}
+
+fn ungroup_type(mut ty: &Type) -> &Type {
+    while let Type::Group(group) = ty {
+        ty = &group.elem;
+    }
+    ty
+}
+
+fn ungroup_expr(mut expr: &Expr) -> &Expr {
+    while let Expr::Group(group) = expr {
+        expr = &group.expr;
+    }
+    expr
 }
 
 fn is_type(ty: &Type, name: &str) -> bool {
@@ -223,11 +237,11 @@ fn is_type(ty: &Type, name: &str) -> bool {
 }
 
 fn infer_type(ty: &Type) -> Result<Kind> {
-    if let Type::Array(array) = ty
+    if let Type::Array(array) = ungroup_type(ty)
         && is_type(&array.elem, "f32")
         && let Expr::Lit(ExprLit {
             lit: Lit::Int(len), ..
-        }) = &array.len
+        }) = ungroup_expr(&array.len)
         && let Ok(len @ 2..=4) = len.base10_parse::<usize>()
     {
         return Ok(Kind::Vector(format_ident!("Vec{len}")));
@@ -331,14 +345,14 @@ fn field_access(
             )
         }
         Kind::Vector(variant) => {
-            guard = quote!(if next.iter().all(|channel| channel.is_finite()));
+            guard = quote!(if ::core::iter::IntoIterator::into_iter(next).all(::core::primitive::f32::is_finite));
             (
                 quote!(#field_kind::#variant { drag_speed: #speed }),
                 variant,
             )
         }
         Kind::Color => {
-            guard = quote!(if next.to_array().iter().all(|channel| channel.is_finite()));
+            guard = quote!(if ::core::iter::IntoIterator::into_iter(next.to_array()).all(::core::primitive::f32::is_finite));
             (quote!(#field_kind::Color), format_ident!("Color"))
         }
         Kind::String => {

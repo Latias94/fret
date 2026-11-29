@@ -76,6 +76,45 @@ fn responsive_lanes_reflow_without_changing_item_keys() {
 }
 
 #[test]
+fn extreme_responsive_viewport_keeps_finite_column_geometry() {
+    let mut grid = responsive();
+    grid.set_sections(vec![GridSection {
+        items: vec![item(7)],
+        ..Default::default()
+    }])
+    .unwrap();
+    grid.set_viewport([f64::MAX, 20.0]).unwrap();
+    assert!(grid.lanes() < usize::MAX);
+    assert_eq!(grid.cell_of(7), Some(Cell::new(0, 0)));
+    let plan = grid.plan(&[]);
+    assert_eq!(plan.tiles.len(), 1);
+    assert!(plan.content_size[0].is_finite());
+}
+
+#[test]
+fn removing_a_matrix_cell_drops_its_key_and_selection() {
+    let mut grid = Grid::new(GridLayout::Matrix {
+        row_heights: vec![10.0],
+        column_widths: vec![10.0; 2],
+    })
+    .unwrap();
+    let left = Cell::new(0, 0);
+    let right = Cell::new(0, 1);
+    grid.insert_cell(left, item(1)).unwrap();
+    grid.insert_cell(right, item(2)).unwrap();
+    grid.select_marquee([0.0, 0.0], [20.0, 10.0], false);
+    assert_eq!(grid.remove_cell(left), Some(item(1)));
+    assert_eq!(grid.remove_cell(left), None);
+    assert_eq!(grid.item(1), None);
+    assert_eq!(grid.cell_of(1), None);
+    assert_eq!(grid.selected().iter().copied().collect::<Vec<_>>(), [2]);
+    grid.insert_cell(left, item(1)).unwrap();
+    grid.clear_selection();
+    assert!(grid.selected().is_empty());
+    assert_eq!(grid.item_at(left), Some(&item(1)));
+}
+
+#[test]
 fn sparse_matrix_virtualizes_both_axes_and_keeps_only_the_pinned_cell() {
     let mut grid = Grid::new(GridLayout::Matrix {
         row_heights: vec![10.0; 100_000],

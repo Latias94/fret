@@ -7,5 +7,6 @@ pub mod inspector;
 pub mod primitives;
 pub mod virtual_list;
 
-pub use inspector::{BuiltInspector, build_inspector};
-pub use primitives::WidgetKind;
+pub use inspector::{BuiltInspector, VisualInspector, build_inspector};
+pub use primitives::{WidgetKind, Widgets};
+pub use virtual_list::{NodePool, VirtualAxis};

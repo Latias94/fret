@@ -211,7 +211,9 @@ fn transitions_retarget_both_axes_and_honor_reduced_motion() {
     let mut mounted = mount(source, &mut tree, &mut store);
     let target = tree.children(mounted.root())[0];
     tree.set_pseudo_state(target, PseudoState::HOVERED, true);
+    assert!(!tree.tick_animations(0.0));
     mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.has_active_animations());
     assert!(tree.transform(target).is_none());
     tree.clear_dirty();
     assert!(tree.tick_animations(0.1));
@@ -232,6 +234,30 @@ fn transitions_retarget_both_axes_and_honor_reduced_motion() {
     assert_eq!(tree.style(target).unwrap().opacity, 0.5);
     tree.tick_animations(0.05);
     assert_eq!(tree.style(target).unwrap().opacity, 1.0);
+}
+
+#[test]
+fn a_store_flush_starts_a_transition_after_an_idle_tick() {
+    let source = r#"
+        style box { transition opacity "200ms" linear; }
+        template Main { box opacity="{alpha}"; }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let alpha = store.key::<f64>("alpha");
+    store.set_typed(alpha, 1.0);
+    let mounted = mount(source, &mut tree, &mut store);
+    let node = tree.children(mounted.root())[0];
+
+    store.set_typed(alpha, 0.0);
+    assert!(!tree.tick_animations(0.0));
+    assert_eq!(store.flush(&mut tree).bindings_patched, 1);
+    assert!(tree.has_active_animations());
+    tree.tick_animations(0.1);
+    assert_eq!(tree.style(node).unwrap().opacity, 0.5);
+    tree.tick_animations(0.1);
+    assert_eq!(tree.style(node).unwrap().opacity, 0.0);
+    assert!(!tree.has_active_animations());
 }
 
 #[test]

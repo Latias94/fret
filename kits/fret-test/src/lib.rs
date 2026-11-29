@@ -11,7 +11,7 @@ use fret_core::{
     input::{PointerPhase, UiCue},
     layout::{Size, ViewportMetrics, layout_tree},
     observe::{CoreFrameStats, SnapshotMode, UiObserver, UiSnapshot},
-    paint::extract_draw_list,
+    paint::{extract_draw_list, extract_draw_list_unobserved},
     text::{Blob, GenericFamily, TextLayoutCache},
 };
 use fret_data::{
@@ -359,7 +359,7 @@ impl FretTester {
     /// Re-extracts the current UI to catch a stale retained paint stream after a pump.
     pub fn check_retained_paint(&mut self) -> Result<(), TestError> {
         let mut fresh = DrawList::new();
-        extract_draw_list(&self.tree, self.root, &mut self.text, 1.0, &mut fresh);
+        extract_draw_list_unobserved(&self.tree, self.root, &mut self.text, 1.0, &mut fresh);
         (fresh.fingerprint() == self.list.fingerprint())
             .then_some(())
             .ok_or(TestError::StalePaint)

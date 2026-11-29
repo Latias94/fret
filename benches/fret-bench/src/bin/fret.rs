@@ -1,13 +1,13 @@
 use std::{fmt::Write as _, sync::Arc};
 
 use fret_bench::{
-    B6_DIAMONDS, B6_SEEDS, Report, ResizeProbe, measure, print_reports, sample, wanted,
+    B5_WIDTHS, B6_DIAMONDS, B6_SEEDS, Report, ResizeProbe, measure, print_reports, sample, wanted,
 };
 use fret_core::{
     InputEvent, NodeId, NodeKind, NodeStyle, PointerId, UiTree,
     layout::{
-        AvailableSpace, Direction, Display, FlexDirection, Length, Size, ViewportMetrics, fr,
-        layout_tree,
+        AvailableSpace, Direction, Display, FlexDirection, Length, Overflow, Size, ViewportMetrics,
+        fr, layout_tree,
     },
     paint::extract_draw_list,
     text::{Blob, GenericFamily, ResolvedTextStyle, TextContent, TextLayoutCache, TextStyle},
@@ -88,48 +88,85 @@ fn measure_label(
 
 fn selection() -> Report {
     const ROWS: usize = 10_000;
+    const VIEWPORT: (f32, f32) = (960.0, 768.0);
+    const ROW_HEIGHT: usize = 20;
+    let fill = Color::from_srgb8(34, 68, 102, 255);
+    let highlight = Color::from_srgb8(68, 102, 153, 255);
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let selected = store.key::<i64>("selected");
+    let fill_key = store.key::<Color>("fill");
+    let highlight_key = store.key::<Color>("highlight");
+    store.set_typed(fill_key, fill);
+    store.set_typed(highlight_key, highlight);
     let root = tree.spawn(
         NodeKind::Box,
         NodeStyle {
+            width: Length::Px(VIEWPORT.0),
+            height: Length::Px(VIEWPORT.1),
             flex_direction: FlexDirection::Column,
+            overflow: Overflow::Scroll,
             ..NodeStyle::default()
         },
     );
     let rows: Vec<_> = (0..ROWS)
         .map(|index| {
-            let node = spawn_child(&mut tree, root, NodeKind::Box, NodeStyle::default());
-            let expr =
-                CompiledExpr::compile_expr(&format!("selected == {index} ? 1 : 0.5"), |_| {
-                    selected.id()
-                })
-                .expect("row selector expression");
-            store.replace_bindings(node, [("opacity".into(), Arc::new(expr), None)]);
+            let node = spawn_child(
+                &mut tree,
+                root,
+                NodeKind::Box,
+                NodeStyle {
+                    height: Length::Px(ROW_HEIGHT as f32),
+                    flex_shrink: 0.0,
+                    ..NodeStyle::default()
+                },
+            );
+            let expr = CompiledExpr::compile_expr(
+                &format!("selected == {index} ? highlight : fill"),
+                |path| match path {
+                    "selected" => selected.id(),
+                    "highlight" => highlight_key.id(),
+                    "fill" => fill_key.id(),
+                    _ => unreachable!("unknown benchmark path {path}"),
+                },
+            )
+            .expect("row selector expression");
+            store.replace_bindings(node, [("bg".into(), Arc::new(expr), None)]);
             node
         })
         .collect();
-    let mut previous = 0;
-    store.set_typed(selected, 0);
+    let mut previous = 11;
+    store.set_typed(selected, previous as i64);
     assert_eq!(store.flush(&mut tree).bindings_evaluated, ROWS);
+    let mut text = TextLayoutCache::new();
+    let mut list = DrawList::new();
+    let viewport = ViewportMetrics::new(VIEWPORT);
+    let layout = |tree: &mut UiTree| layout_tree(tree, viewport, |_, _, _, _, _| Size::ZERO);
+    layout(&mut tree);
+    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
     tree.clear_dirty();
 
     sample(
         "B3",
-        "Selection write and selector flush over 10,000 retained rows",
+        "Two visible fill updates in a 960 × 768 clipped ScrollView with 10,000 fixed-height rows; selector flush, layout and visible draw extraction",
         |_| {
-            let next = (previous + 1) % ROWS;
+            let next = if previous == 11 { 12 } else { 11 };
             let mut counts = (0, 0);
             let measurement = measure(|| {
                 store.set_typed(selected, next as i64);
                 let stats = store.flush(&mut tree);
                 counts = (stats.bindings_evaluated, stats.bindings_patched);
+                layout(&mut tree);
+                extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
                 None
             });
             assert_eq!(counts, (2, 2));
-            assert_eq!(tree.style(rows[previous]).unwrap().opacity, 0.5);
-            assert_eq!(tree.style(rows[next]).unwrap().opacity, 1.0);
+            assert_eq!(tree.style(rows[previous]).unwrap().background, fill);
+            assert_eq!(tree.style(rows[next]).unwrap().background, highlight);
+            assert_eq!(
+                list.commands().len(),
+                (VIEWPORT.1 as usize).div_ceil(ROW_HEIGHT) + 2
+            );
             tree.clear_dirty();
             previous = next;
             measurement
@@ -195,7 +232,8 @@ fn resize() -> Report {
         "B5",
         "Taffy layout and draw extraction with Parley text wraps across 500 nested Flex/Grid nodes",
         |frame| {
-            let (width, lines) = [(960.0, 2), (992.0, 1)][frame % 2];
+            let width = B5_WIDTHS[frame % 2] as f32;
+            let lines = [2, 1][frame % 2];
             let measurement = measure(|| {
                 layout_with_text(&mut tree, &mut text, (width, 768.0));
                 extract_draw_list(&tree, root, &mut text, 1.0, &mut list);

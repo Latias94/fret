@@ -1,4 +1,4 @@
-style ".fret-app-card" {
+style ".app-card" {
     flex-direction "column"
     align-items "stretch"
     gap $space.sm
@@ -12,23 +12,23 @@ style ".fret-app-card" {
     radius $radius.lg
     pointer-events "box-none"
 }
-style ".fret-app-card-title" {
+style ".app-card-title" {
     color $text.primary
     font-family $font.ui
     font-size $font.size-lg
     font-weight 650
 }
-style ".fret-app-card-description" {
+style ".app-card-description" {
     color $text.secondary
     font-family $font.ui
     font-size $font.size-md
 }
 
 template "Card" {
-    box id="card" class="fret-app-card" {
-        text id="card-title" class="fret-app-card-title" value="{title == null ? 'Workspace' : title}" pointer-events="none"
+    box id="card" class="app-card" {
+        text id="card-title" class="app-card-title" value="{title == null ? 'Workspace' : title}" pointer-events="none"
         if "{description != null && description != ''}" id="card-has-description" {
-            text id="card-description" class="fret-app-card-description" value="{description}" pointer-events="none"
+            text id="card-description" class="app-card-description" value="{description}" pointer-events="none"
         }
         slot "default"
     }

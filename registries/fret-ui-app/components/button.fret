@@ -1,4 +1,4 @@
-style ".fret-app-button" {
+style ".app-button" {
     padding-start $space.lg
     padding-end $space.lg
     padding-top $space.sm
@@ -14,25 +14,25 @@ style ".fret-app-button" {
     text-align "center"
     cue-click "@fret-ui/app/cues/click" haptic="light"
 }
-style ".fret-app-button:hover" {
+style ".app-button:hover" {
     bg $accent.hover
     border-color $accent.hover
 }
-style ".fret-app-button:active" {
+style ".app-button:active" {
     bg $accent.active
     border-color $accent.active
 }
-style ".fret-app-button:focus-visible" {
+style ".app-button:focus-visible" {
     bg $accent.subtle
     color $text.primary
     border-color $border.focus
 }
-style ".fret-app-button:disabled" {
+style ".app-button:disabled" {
     bg $surface.elevated
     color $text.disabled
     border-color $border.default
 }
 
 template "Button" {
-    button id="button" class="fret-app-button" label="{label == null ? 'Apply' : label}" on-click="fret-ui-app.button.activate"
+    button id="button" class="app-button" label="{label == null ? 'Apply' : label}" on-click="fret-ui-app.button.activate"
 }

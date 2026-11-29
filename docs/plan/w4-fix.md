@@ -82,5 +82,7 @@ Run and verify ALL pass cleanly with zero warnings:
 6. `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
 7. `cargo publish --workspace --dry-run` (verifying `LICENSE-MIT`, `LICENSE-APACHE`, and `README.md` in all 6 `.crate` tarballs)
 8. `cargo test --manifest-path kits/Cargo.toml --workspace && cargo test --manifest-path kits/Cargo.toml --no-default-features -p fret-test && cargo clippy --manifest-path kits/Cargo.toml --workspace --all-targets -- -D warnings && cargo check --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-table -p fret-grid -p fret-fluent`
-9. Re-run `benches/fret-bench/run.py` and verify `RESULTS.json` & `RESULTS.md` match byte-for-byte.
+9. Re-run `benches/fret-bench/run.py` to sample the matrix. Replay the saved samples to a separate
+   output path with `--replay RESULTS.json` and compare each report byte for byte. Fresh wall-clock
+   and RSS measurements vary across runs.
 10. Mark `W4-Fix` `[DONE]` in `docs/development-plan.md`.

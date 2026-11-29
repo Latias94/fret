@@ -844,6 +844,40 @@ impl Localizer for Locale {
 }
 
 #[test]
+fn disabled_binding_updates_input_semantics_and_cascade_in_one_flush() {
+    let source = r##"
+        style "button:disabled" { bg "#112233"; }
+        template Main { button id=target label="Apply" on-click="apply" disabled="{locked}"; }
+    "##;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let locked = store.key::<bool>("locked");
+    store.set_typed(locked, false);
+    let mut mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let node = tree.children(mounted.root())[0];
+    for (locked_out, background) in [
+        (true, Color::from_srgb8(17, 34, 51, 255)),
+        (false, Color::TRANSPARENT),
+    ] {
+        store.set_typed(locked, locked_out);
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(tree.style(node).unwrap().background, background);
+        assert_eq!(
+            tree.pseudo_state(node).contains(PseudoState::DISABLED),
+            locked_out
+        );
+        assert_eq!(tree.activate_semantic(node), !locked_out);
+    }
+}
+
+#[test]
 fn themes_locale_and_transitions_update_only_their_cascade_targets() {
     let source = r##"
         tokens { accent "#ff0000"; }

@@ -457,6 +457,15 @@ impl TextLayoutCache {
         /// Inline boxes in text-local logical pixels, from the last extraction.
         pub fn inline_boxes(&self, node: NodeId) -> impl Iterator<Item = (u64, Rect)> + '_ =
             self.entries.get(&node).into_iter().flat_map(|entry| entry.inline.iter().copied());
+        pub(crate) fn refresh_clipped_editor(&mut self, tree: &UiTree, root: NodeId, scale: f32) -> () = {
+            if let Some(id) = tree.focused() && let Some(edit) = tree.active_text_edit(id)
+                && tree.ancestors(id).any(|node| node == root || tree.layers().contains(node))
+                && let Some(content) = tree.kinds[id].text_content()
+            {
+                let (bounds, style) = tree.text_layout_inputs(id);
+                edit.set_geometry(self.shape(id, content, style, Some(bounds.width), scale), bounds);
+            }
+        };
     }
 
     /// Measures a Taffy probe in logical pixels at `scale` physical pixels per logical pixel.
@@ -628,12 +637,16 @@ impl TextEditState {
         self.selection = mark.selection;
         true
     }
-    fn paint(&self, text: &CachedTextLayout, bounds: Rect, color: Color, out: &mut DrawList) {
+    fn set_geometry(&self, text: &CachedTextLayout, bounds: Rect) -> f32 {
         let Length::Px(font_size) = text.style.font_size else {
             unreachable!("cached font size is resolved")
         };
         *self.geometry.lock().expect("text geometry") =
             Some((text.layout.clone(), bounds, font_size));
+        font_size
+    }
+    fn paint(&self, text: &CachedTextLayout, bounds: Rect, color: Color, out: &mut DrawList) {
+        let font_size = self.set_geometry(text, bounds);
         if !self.is_editing() || color.a <= 0.0 {
             return;
         }

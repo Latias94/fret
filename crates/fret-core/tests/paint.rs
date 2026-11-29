@@ -2,12 +2,24 @@ use std::sync::Arc;
 
 use font_test_data::AHEM;
 use fret_core::layout::{
-    Display, EdgeInsets, Length, Overflow, Position, Size, ViewportMetrics, layout_tree,
+    Display, EdgeInsets, FlexDirection, Length, Overflow, Position, Size, ViewportMetrics,
+    layout_tree,
 };
 use fret_core::paint::extract_draw_list;
-use fret_core::text::{Blob, GenericFamily, TextLayoutCache};
-use fret_core::{DirtyFlags, NodeKind, NodeStyle, UiTree, UiValue};
+use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
+use fret_core::{DirtyFlags, InputEvent, NodeKind, NodeStyle, PointerId, UiTree, UiValue};
 use fret_render::{Color, DrawCmd, DrawList, MaterialId, NineSliceInsets, Rect, TextureId, UvRect};
+
+fn ahem() -> TextLayoutCache {
+    let mut cache = TextLayoutCache::new();
+    let fonts = cache.font_collection_mut();
+    let families = fonts.register_fonts(Blob::new(Arc::new(AHEM)), None);
+    fonts.set_generic_families(
+        GenericFamily::SansSerif,
+        families.into_iter().map(|(id, _)| id),
+    );
+    cache
+}
 
 #[test]
 fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
@@ -104,13 +116,7 @@ fn translates_cached_glyph_origins_after_a_local_bounds_change() {
         },
     );
     tree.set_bounds(text, Rect::new(10.0, 15.0, 50.0, 24.0));
-    let mut cache = TextLayoutCache::new();
-    let fonts = cache.font_collection_mut();
-    let families = fonts.register_fonts(Blob::new(Arc::new(AHEM)), None);
-    fonts.set_generic_families(
-        GenericFamily::SansSerif,
-        families.into_iter().map(|(id, _)| id),
-    );
+    let mut cache = ahem();
     let mut list = DrawList::new();
     extract_draw_list(&tree, text, &mut cache, 1.0, &mut list);
     assert!(matches!(
@@ -188,13 +194,7 @@ fn opacity_compounds_through_cached_scopes_and_restores_siblings() {
     for node in [root, branch, glyph, sprite, viewport] {
         tree.set_bounds(node, rect);
     }
-    let mut cache = TextLayoutCache::new();
-    let fonts = cache.font_collection_mut();
-    let families = fonts.register_fonts(Blob::new(Arc::new(AHEM)), None);
-    fonts.set_generic_families(
-        GenericFamily::SansSerif,
-        families.into_iter().map(|(id, _)| id),
-    );
+    let mut cache = ahem();
     let mut list = DrawList::new();
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
     assert!(matches!(list.commands(), [
@@ -294,6 +294,217 @@ fn overflow_modes_update_cached_paint_clips_and_hit_testing() {
 }
 
 #[test]
+fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            width: Length::Px(160.0),
+            height: Length::Px(80.0),
+            flex_direction: FlexDirection::Column,
+            overflow: Overflow::Scroll,
+            ..Default::default()
+        },
+    );
+    let rows: Vec<_> = (0..10_000)
+        .map(|index| {
+            let kind = if index == 90 {
+                NodeKind::Text("Offscreen".into())
+            } else {
+                NodeKind::Box
+            };
+            let row = tree.spawn(
+                kind,
+                NodeStyle {
+                    height: Length::Px(20.0),
+                    flex_shrink: 0.0,
+                    clip_children: index == 50,
+                    background: Color::WHITE,
+                    ..Default::default()
+                },
+            );
+            tree.append_child(root, row).unwrap();
+            row
+        })
+        .collect();
+    let additions = [
+        (rows[50], 4.0, Color::BLACK, 0.0, 0.0),
+        (rows[51], 8.0, Color::BLACK, 0.0, 0.0),
+        (root, 84.0, Color::BLACK, 2.0, 0.0),
+        (root, 82.0, Color::BLACK, 0.0, 3.0),
+        (root, 88.0, Color::BLACK, -3.0, 0.0),
+    ];
+    let badges = additions.map(|(parent, y, background, shadow_blur, border_width)| {
+        let id = tree.spawn(
+            NodeKind::Box,
+            NodeStyle {
+                position: Position::Absolute,
+                background,
+                shadow_blur,
+                border_width,
+                border_color: Color::BLACK,
+                ..Default::default()
+            },
+        );
+        tree.append_child(parent, id).unwrap();
+        (id, y)
+    });
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((160.0, 80.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    for (id, y) in badges {
+        tree.set_bounds(id, Rect::new(8.0, y, 10.0, 10.0));
+    }
+
+    let mut cache = TextLayoutCache::new();
+    let mut list = DrawList::new();
+    for (scroll, expected) in [
+        (0.0, &[0.0, 20.0, 40.0, 60.0, 8.0, 84.0, 82.0][..]),
+        (200.0, &[200.0, 220.0, 240.0, 260.0][..]),
+    ] {
+        if scroll > 0.0 {
+            tree.dispatch_input(
+                root,
+                InputEvent::Wheel {
+                    id: PointerId::Mouse,
+                    x: 5.0,
+                    y: 5.0,
+                    delta: [0.0, scroll],
+                },
+            );
+        }
+        assert_eq!(tree.scroll_offset(root), [0.0, scroll]);
+        extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+        assert!(list.is_balanced());
+        let painted: Vec<_> = list
+            .commands()
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCmd::SdfQuad { bounds, .. } => Some(bounds.y),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(painted, expected);
+    }
+}
+
+#[test]
+fn clipped_branches_preserve_visible_glyph_overflow_and_focused_editor_geometry() {
+    let mut tree = UiTree::new();
+    let clip = NodeStyle {
+        clip_children: true,
+        ..Default::default()
+    };
+    let root = tree.spawn(NodeKind::Box, clip.clone());
+    let hidden = tree.spawn(NodeKind::Box, clip);
+    let label = tree.spawn(
+        NodeKind::Text("AAAAA".into()),
+        NodeStyle {
+            background: Color::WHITE,
+            ..Default::default()
+        },
+    );
+    let editor = tree.spawn(
+        NodeKind::Text("A".into()),
+        NodeStyle {
+            focusable: true,
+            ..Default::default()
+        },
+    );
+    tree.set_text_style(
+        label,
+        TextStyle {
+            wrap: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tree.append_child(root, label).unwrap();
+    tree.append_child(root, hidden).unwrap();
+    tree.append_child(hidden, editor).unwrap();
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 80.0, 80.0));
+    tree.set_bounds(label, Rect::new(-32.0, 0.0, 16.0, 20.0));
+    tree.set_bounds(hidden, Rect::new(0.0, 90.0, 60.0, 40.0));
+    tree.set_bounds(editor, Rect::new(0.0, 90.0, 60.0, 40.0));
+    tree.set_text_input(editor, true);
+    tree.set_focus(Some(editor));
+    tree.dispatch_input(root, InputEvent::TextCommit("\nA".into()));
+    assert!(tree.bounds_for_range(editor, 2..3).is_none());
+
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, &mut ahem(), 1.0, &mut list);
+    assert!(matches!(
+        list.commands(),
+        [
+            DrawCmd::PushClip(_),
+            DrawCmd::GlyphRun { glyph_count: 5, .. },
+            DrawCmd::PopClip
+        ]
+    ));
+    assert!(list.glyphs().iter().any(|glyph| glyph.x >= 0.0));
+    assert!(tree.bounds_for_range(editor, 2..3).is_some());
+}
+
+#[test]
+fn a_narrow_clip_survives_a_large_scroll_translation() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            width: Length::Px(8.0),
+            height: Length::Px(1.0),
+            overflow: Overflow::Scroll,
+            ..Default::default()
+        },
+    );
+    let y = 16_777_216.0;
+    let child = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            width: Length::Px(8.0),
+            height: Length::Px(2.0),
+            position: Position::Absolute,
+            inset: EdgeInsets {
+                top: Length::Px(y),
+                ..Default::default()
+            },
+            background: Color::WHITE,
+            ..Default::default()
+        },
+    );
+    tree.append_child(root, child).unwrap();
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((8.0, 1.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    tree.dispatch_input(
+        root,
+        InputEvent::Wheel {
+            id: PointerId::Mouse,
+            x: 0.5,
+            y: 0.5,
+            delta: [0.0, y],
+        },
+    );
+    assert_eq!(tree.scroll_offset(root), [0.0, y]);
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, &mut TextLayoutCache::new(), 1.0, &mut list);
+    assert!(matches!(
+        list.commands(),
+        [
+            DrawCmd::PushClip(_),
+            DrawCmd::PushTransform(_),
+            DrawCmd::SdfQuad { .. },
+            DrawCmd::PopTransform,
+            DrawCmd::PopClip
+        ]
+    ));
+}
+
+#[test]
 fn transformed_clips_layers_and_opacity_share_the_paint_order() {
     use fret_core::Transform2d;
     use fret_core::behaviors::{Layer, LayerKind};
@@ -303,6 +514,7 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
         NodeKind::Box,
         NodeStyle {
             opacity: 0.5,
+            clip_children: true,
             ..Default::default()
         },
     );
@@ -345,12 +557,12 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
     for id in [root, bad_shadow, overlay] {
         tree.set_bounds(id, Rect::new(0.0, 0.0, 200.0, 100.0));
     }
-    tree.set_bounds(panel, Rect::new(0.0, 0.0, 20.0, 20.0));
-    tree.set_bounds(effect, Rect::new(10.0, 0.0, 20.0, 20.0));
+    tree.set_bounds(panel, Rect::new(-100.0, 0.0, 20.0, 20.0));
+    tree.set_bounds(effect, Rect::new(-90.0, 0.0, 20.0, 20.0));
     tree.set_transform(
         panel,
         Transform2d {
-            translate: [100.0, 0.0],
+            translate: [200.0, 0.0],
             ..Default::default()
         },
     )
@@ -370,6 +582,7 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
     assert!(matches!(
         list.commands(),
         [
+            DrawCmd::PushClip(_),
             DrawCmd::PushTransform(_),
             DrawCmd::SdfQuad {
                 shadow_blur: 2.0,
@@ -384,6 +597,7 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
             },
             DrawCmd::PopClip,
             DrawCmd::PopTransform,
+            DrawCmd::PopClip,
             DrawCmd::SdfQuad {
                 fill: Color::WHITE,
                 opacity: 1.0,
@@ -396,5 +610,5 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
     assert_eq!(tree.hit_test(root, 115.0, 5.0), Some(effect));
     assert_ne!(tree.hit_test(root, 125.0, 5.0), Some(effect));
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
-    assert_eq!(list.commands().len(), 6);
+    assert_eq!(list.commands().len(), 8);
 }

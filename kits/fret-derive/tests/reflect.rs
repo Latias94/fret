@@ -212,3 +212,27 @@ fn all_read_only_fields_expand_with_an_aliased_data_crate() {
     assert!(!entity.set_field("active", UiValue::Bool(false)));
     assert_eq!(entity.get_field("active"), Some(UiValue::Bool(true)));
 }
+
+#[test]
+fn reflect_supports_types_and_array_lengths_forwarded_by_macros() {
+    macro_rules! model {
+        ($scalar:ty, $length:expr, $vector:ty, $plain:ty, $shared:ty) => {
+            #[derive(Debug, Default, UiReflect)]
+            struct Model {
+                offset: [$scalar; $length],
+                vector: $vector,
+                active: $plain,
+                name: Arc<$shared>,
+            }
+        };
+    }
+    model!(f32, 2, [f32; 3], bool, str);
+    let mut model = Model::default();
+    let offset = UiValue::Vec2([3.0, 5.0]);
+    assert!(model.set_field("offset", offset.clone()));
+    assert!(!model.set_field("offset", UiValue::Vec2([f32::NAN, 0.0])));
+    assert_eq!(model.get_field("offset"), Some(offset));
+    assert!(model.set_field("vector", UiValue::Vec3([1.0; 3])));
+    assert!(model.set_field("active", UiValue::Bool(true)));
+    assert!(model.set_field("name", UiValue::Str("macro".into())));
+}

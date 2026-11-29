@@ -14,10 +14,12 @@ pub mod tree;
 pub mod value;
 
 pub use input::{
-    ActionId, ActionInterner, ActiveInputDevice, ChangeSource, CommitPolicy, EditPhase, InputEvent,
-    InputResponse, NavDirection, PointerButton, PointerId, Ray3, UiAction, ValueEdit, WorldUiHit,
-    WorldUiQuad, WriteBinding, ray_plane_to_ui_point,
+    ActionId, ActionInterner, ActiveInputDevice, ChangeSource, CommitPolicy, CueId, CueTrigger,
+    CursorIcon, EditPhase, HapticKind, InputEvent, InputResponse, KeyBinding, KeyCode, KeyStroke,
+    Keymap, Modifiers, NavDirection, PointerButton, PointerId, Ray3, UiAction, UiCue, ValueEdit,
+    WorldUiHit, WorldUiQuad, WriteBinding, ray_plane_to_ui_point,
 };
+pub use text::{ImePurpose, ImeQuery};
 pub use tree::{
     DirtyFlags, NodeId, NodeKind, NodeStyle, PointerEvents, PseudoState, Transform2d, TreeError,
     UiTree,

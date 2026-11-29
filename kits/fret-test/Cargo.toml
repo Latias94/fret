@@ -28,5 +28,6 @@ ttf-noto-sans.workspace = true
 wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
+fret-bindgen = { path = "../fret-bindgen" }
 fret-grid = { path = "../fret-grid" }
 fret-table = { path = "../fret-table" }

@@ -7,7 +7,10 @@ use std::{
     io::{BufReader, BufWriter},
     path::{Path, PathBuf},
     process,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -16,6 +19,13 @@ use fret_wgpu::{FrameStats, PassTargetKey, WgpuUiRenderer, atlas::FontSource, or
 use thiserror::Error;
 
 use crate::FretTester;
+
+static ARTIFACT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn artifact_id() -> String {
+    let sequence = ARTIFACT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{sequence}", process::id())
+}
 
 #[derive(Debug, Error)]
 pub enum GoldenError {
@@ -44,7 +54,7 @@ pub enum GoldenError {
     #[error("expected an 8-bit sRGB RGBA PNG fixture")]
     Format,
     #[error(
-        "fixture {fixture:?} differs from the capture ({expected:?} vs {actual:?}, {pixels} differing pixels). See {diagnostics:?}"
+        "fixture {fixture:?} differs from the capture ({expected:?} vs {actual:?}, {pixels} differing or missing pixels). See {diagnostics:?}"
     )]
     Difference {
         fixture: PathBuf,
@@ -272,8 +282,13 @@ pub fn match_golden(
         {
             fs::create_dir_all(parent)?;
         }
-        let draft = path.with_extension(format!("png.{}.tmp", process::id()));
-        let output = File::create_new(&draft)?;
+        let (draft, output) = loop {
+            let draft = path.with_extension(format!("png.{}.tmp", artifact_id()));
+            match File::create_new(&draft) {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                result => break (draft, result?),
+            }
+        };
         let result = actual
             .write_png(output)
             .and_then(|()| Ok(fs::rename(&draft, path)?));
@@ -282,37 +297,62 @@ pub fn match_golden(
         }
         return result;
     }
+    compare_golden(path, actual, tolerance)
+}
+
+fn compare_golden(
+    path: &Path,
+    actual: &RgbaImage,
+    tolerance: GoldenTolerance,
+) -> Result<(), GoldenError> {
     let expected = RgbaImage::read_png(path)?;
-    let (expected_pixels, _) = expected.bytes.as_chunks::<4>();
-    let (actual_pixels, _) = actual.bytes.as_chunks::<4>();
-    let pairs = expected_pixels.iter().zip(actual_pixels);
-    let pixels = pairs
+    let overlap = [
+        expected.size[0].min(actual.size[0]),
+        expected.size[1].min(actual.size[1]),
+    ];
+    let area = |[width, height]: [u32; 2]| width as usize * height as usize;
+    let mut pixels = area(expected.size) - area(overlap) + (area(actual.size) - area(overlap));
+    let expected_rows = expected
+        .bytes
+        .as_chunks::<4>()
+        .0
+        .chunks_exact(expected.size[0] as usize);
+    let actual_rows = actual
+        .bytes
+        .as_chunks::<4>()
+        .0
+        .chunks_exact(actual.size[0] as usize);
+    let pairs = expected_rows
+        .zip(actual_rows)
+        .flat_map(|(a, b)| a.iter().zip(b));
+    let deltas = pairs
+        .map(|(a, b)| std::array::from_fn::<_, 4, _>(|channel| a[channel].abs_diff(b[channel])));
+    pixels += deltas
         .clone()
-        .filter(|(a, b)| {
-            a.iter()
-                .zip(b.iter())
-                .any(|(a, b)| a.abs_diff(*b) > tolerance.max_channel_delta)
+        .filter(|delta| {
+            delta
+                .iter()
+                .any(|&channel| channel > tolerance.max_channel_delta)
         })
         .count();
     if expected.size == actual.size && pixels <= tolerance.max_differing_pixels {
         return Ok(());
     }
-    let diagnostics = env::temp_dir()
-        .join(format!("fret-test-{}", process::id()))
-        .join(path.file_stem().unwrap_or_default());
-    fs::create_dir_all(&diagnostics)?;
+    let diagnostics = loop {
+        let dir = env::temp_dir().join(format!("fret-test-{}", artifact_id()));
+        match fs::create_dir(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            result => {
+                result?;
+                break dir;
+            }
+        }
+    };
     expected.write_png(File::create(diagnostics.join("expected.png"))?)?;
     actual.write_png(File::create(diagnostics.join("actual.png"))?)?;
     if expected.size == actual.size {
-        let bytes = pairs
-            .flat_map(|(a, b)| {
-                [
-                    a[0].abs_diff(b[0]),
-                    a[1].abs_diff(b[1]),
-                    a[2].abs_diff(b[2]),
-                    255,
-                ]
-            })
+        let bytes = deltas
+            .flat_map(|[r, g, b, a]| [r.max(a), g.max(a), b.max(a), 255])
             .collect();
         RgbaImage {
             size: actual.size,
@@ -327,4 +367,55 @@ pub fn match_golden(
         pixels,
         diagnostics,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_include_alpha_and_count_missing_coordinates() {
+        let dir = env::temp_dir().join(format!("fret-test-fixture-{}", artifact_id()));
+        fs::create_dir(&dir).unwrap();
+        let fixture = dir.join("shape.png");
+        let mut image = RgbaImage {
+            size: [2, 1],
+            bytes: vec![10, 20, 30, 255, 50, 60, 70, 255],
+        };
+        image
+            .write_png(File::create_new(&fixture).unwrap())
+            .unwrap();
+
+        image.bytes[3] = 0;
+        let GoldenError::Difference {
+            pixels,
+            diagnostics: alpha_dir,
+            ..
+        } = compare_golden(&fixture, &image, Default::default()).unwrap_err()
+        else {
+            panic!("expected alpha difference")
+        };
+        assert_eq!(pixels, 1);
+        let diff = RgbaImage::read_png(&alpha_dir.join("diff.png")).unwrap();
+        assert_eq!(diff.pixel(0, 0), Some([255; 4]));
+        assert_eq!(diff.pixel(1, 0), Some([0, 0, 0, 255]));
+
+        image.bytes[3] = 255;
+        image.size = [1, 2];
+        let GoldenError::Difference {
+            pixels,
+            expected,
+            actual,
+            diagnostics: size_dir,
+            ..
+        } = compare_golden(&fixture, &image, Default::default()).unwrap_err()
+        else {
+            panic!("expected size difference")
+        };
+        assert_eq!((pixels, expected, actual), (2, [2, 1], [1, 2]));
+        assert_ne!(alpha_dir, size_dir);
+        for dir in [dir, alpha_dir, size_dir] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
 }

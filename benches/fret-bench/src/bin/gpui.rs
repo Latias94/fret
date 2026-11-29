@@ -346,13 +346,17 @@ impl Render for NestedLayout {
 }
 
 fn resize() -> Report {
-    let (app, window) = test_window(VIEWPORT_WIDTH, VIEWPORT_HEIGHT, |_| NestedLayout::default());
+    use fret_bench::B5_WIDTHS;
+
+    let (app, window) = test_window(B5_WIDTHS[1] as f32, VIEWPORT_HEIGHT, |_| {
+        NestedLayout::default()
+    });
     sample(
         "B5",
         "Simulated 960/992 by 768 resize through the GPUI window callback; 500 nested Flex/Grid nodes and mock-metric wrapped text. CPU layout and scene construction.",
         |frame| {
-            let narrow = !frame.is_multiple_of(2);
-            let width = if narrow { VIEWPORT_WIDTH } else { 992.0 };
+            let width = B5_WIDTHS[frame % 2] as f32;
+            let narrow = width == B5_WIDTHS[0] as f32;
             let measurement = measure(|| {
                 app.simulate_window_resize(window.into(), size(px(width), px(VIEWPORT_HEIGHT)));
                 None

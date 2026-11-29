@@ -1,6 +1,6 @@
-style ".fret-app-switch" {
+style ".app-switch" {
     padding-start $space.md
-    padding-end 54
+    padding-end "{$space.md * 4.5}"
     padding-top $space.sm
     padding-bottom $space.sm
     bg $surface.raised
@@ -12,17 +12,17 @@ style ".fret-app-switch" {
     font-size $font.size-md
     cue-click "@fret-ui/app/cues/click" haptic="light"
 }
-style ".fret-app-switch:hover" { bg $surface.elevated; }
-style ".fret-app-switch:active" { bg $accent.subtle; }
-style ".fret-app-switch:focus-visible" { border-color $border.focus; }
-style ".fret-app-switch-track" {
+style ".app-switch:hover" { bg $surface.elevated; }
+style ".app-switch:active" { bg $accent.subtle; }
+style ".app-switch:focus-visible" { border-color $border.focus; }
+style ".app-switch-track" {
     position "absolute"
     inset-end $space.md
     inset-top "50%"
     translate-y -10
     width 34
     height 20
-    padding 2
+    padding "{$space.xs / 2}"
     align-items "center"
     border-width 1
     radius $radius.pill
@@ -31,9 +31,9 @@ style ".fret-app-switch-track" {
 
 template "Switch" {
     box id="switch-row" flex-direction="column" align-items="stretch" pointer-events="box-none" {
-        button id="switch" class="fret-app-switch" \
+        button id="switch" class="app-switch" \
             label="{label == null ? 'Auto-save' : label}: {checked == true ? 'On' : 'Off'}" on-click="fret-ui-app.switch.toggle"
-        box id="switch-track" class="fret-app-switch-track" bg="{checked == true ? $accent.primary : $surface.input}" \
+        box id="switch-track" class="app-switch-track" bg="{checked == true ? $accent.primary : $surface.input}" \
             border-color="{checked == true ? $accent.primary : $border.strong}" justify-content="{checked == true ? 'end' : 'start'}" {
             box id="switch-thumb" width=14 height=14 radius=$radius.pill bg="{checked == true ? $text.on-accent : $border.strong}"
         }

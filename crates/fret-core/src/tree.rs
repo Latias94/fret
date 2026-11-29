@@ -255,6 +255,7 @@ node_style! {
 impl NodeStyle {
     accessors! {
         pub fn clips_children(&self) -> bool = self.clip_children || self.overflow != Overflow::Visible;
+        pub(crate) fn painted_border(&self) -> NineSliceInsets = self.paint_border.unwrap_or(NineSliceInsets::all(self.border_width));
         fn paint_order_key(&self) -> (Display, i32, bool) = (self.display, self.z_index, self.clips_children());
         /// Applies a named style property shared by declarative and runtime updates.
         pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool = self.update_property(name, value).is_some();
@@ -480,17 +481,29 @@ impl UiTree {
         if successors(Some(parent), |&id| self.parent(id)).any(|id| id == child) {
             return Err(TreeError::CycleDetected);
         }
-        if old == Some(parent) {
-            return Ok(());
+        if old != Some(parent) {
+            self.reparent(child, old, Some(parent));
         }
-        self.unlink(child, old);
-        self.links[child].parent = Some(parent);
-        self.links[parent].children.push(child);
-        self.layout.append_child(parent, child);
-        self.invalidate_affines();
-        self.children_changed(old.into_iter().chain([parent]));
-        self.mark_dirty(child, Dirty::ALL);
         Ok(())
+    }
+    /// Makes the subtree a layout root and preserves its node IDs and content.
+    pub fn detach_subtree(&mut self, id: NodeId) -> Result<(), TreeError> {
+        let parent = self.links.get(id).ok_or(TreeError::MissingNode)?.parent;
+        if parent.is_some() {
+            self.reparent(id, parent, None);
+        }
+        Ok(())
+    }
+    fn reparent(&mut self, child: NodeId, old: Option<NodeId>, parent: Option<NodeId>) {
+        self.unlink(child, old);
+        self.links[child].parent = parent;
+        if let Some(parent) = parent {
+            self.links[parent].children.push(child);
+        }
+        self.layout.reparent(child, parent);
+        self.invalidate_affines();
+        self.children_changed(old.into_iter().chain(parent));
+        self.mark_dirty(child, Dirty::ALL);
     }
     pub fn remove_subtree(&mut self, id: NodeId) -> bool {
         if !self.links.contains_key(id) {
@@ -629,6 +642,12 @@ impl UiTree {
             Ok(Some(changed)) => return changed,
             Ok(None) => {}
             Err(_) => return false,
+        }
+        if prop == "disabled" {
+            let disabled = *value == UiValue::Bool(true);
+            let changed = self.pseudo_state(id).contains(PseudoState::DISABLED) != disabled;
+            self.set_pseudo_state(id, PseudoState::DISABLED, disabled);
+            return changed;
         }
         if let Some(property) = MotionProperty::from_name(prop) {
             let changed = self.animate_property(id, property, value);

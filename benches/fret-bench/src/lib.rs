@@ -7,6 +7,7 @@ pub const BUILD_REVISION: u32 = 0;
 pub const WORKLOADS: [&str; 7] = ["B1", "B2", "B3", "B4", "B5", "B6", "B7"];
 pub const B4_X_STEP: f64 = 37.0;
 pub const B4_Y_STEP: f64 = 29.0;
+pub const B5_WIDTHS: [u32; 2] = [960, 992];
 pub const B6_DIAMONDS: usize = 333;
 pub const B6_SEEDS: [i32; 2] = [1, 0];
 

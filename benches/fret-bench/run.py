@@ -64,9 +64,10 @@ def run(framework, args):
         manifest = source / "Cargo.toml"
         crates = ROOT.parents[1] / "crates"
         manifest.write_text(manifest.read_text().replace('"../../crates/', f'"{crates.as_posix()}/'))
-        binary, cold = build(source, scratch / "target", framework, args.jobs, incremental=True)
+        binary, cold = build(source, scratch / "target", framework, args.jobs, incremental=False)
         size = binary.stat().st_size
         reports = workloads(binary, framework, args)
+        build(source, scratch / "target", framework, args.jobs, incremental=True)
         entry = source / "src/lib.rs"
         contents = entry.read_text()
         before = "pub const BUILD_REVISION: u32 = 0;"
@@ -119,6 +120,9 @@ def markdown(data):
     for framework, suite in data["frameworks"].items():
         if measured := suite["build"]:
             lines.append(f"| {framework} | {measured['cold_seconds']:.2f} | {measured['edit_seconds']:.2f} | {measured['stripped_bytes']:,} |")
+    lines += ["", "Binary sizes cover these benchmark executables and their selected backends. "
+              "Fret includes native wgpu, egui stops at CPU tessellation, Slint includes the "
+              "software renderer and runtime interpreter, and GPUI uses its headless test platform."]
     if resize_probes:
         lines += ["", "## Fret B5 cache probes", "",
                   "| Untimed probe | Text leaf measurements requested by layout | Positioned glyph cache hits |",
@@ -132,13 +136,19 @@ def markdown(data):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--replay", type=Path, metavar="RESULTS.json",
+                      help="regenerate both reports from saved measurements")
+    mode.add_argument("--reuse", action="store_true", help="use the existing release target and omit build timings")
     parser.add_argument("--framework", action="append", choices=FRAMEWORKS)
     parser.add_argument("--samples", default=128, type=int)
     parser.add_argument("--warmup", default=16, type=int)
     parser.add_argument("--jobs", default=4, type=int)
-    parser.add_argument("--reuse", action="store_true", help="use the existing release target and omit build timings")
     parser.add_argument("--output", type=Path, default=ROOT / "RESULTS", help="output filename before its extension")
     args = parser.parse_args()
+    if args.replay is not None:
+        write_reports(args.output, json.loads(args.replay.read_text(encoding="utf-8")))
+        return
     if args.samples < 1 or args.warmup < 2 or args.jobs < 1:
         parser.error("provide positive samples/jobs and at least two warmup frames")
     cpu = platform.processor()
@@ -154,9 +164,13 @@ def main():
         "versions": versions,
         "frameworks": {framework: run(framework, args) for framework in args.framework or FRAMEWORKS},
     }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.with_suffix(".json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    args.output.with_suffix(".md").write_text(markdown(data), encoding="utf-8")
+    write_reports(args.output, data)
+
+
+def write_reports(output, data):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.with_suffix(".json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
+    output.with_suffix(".md").write_text(markdown(data), encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ use fret_core::{
         CueTrigger, DragKindId, DragPayload, DropTarget, KeyCode, KeyStroke, PointerCapture,
         PointerPhase,
     },
-    layout::{Length, Position, ViewportMetrics},
+    layout::{Length, Position, Size, ViewportMetrics, layout_tree},
     semantics::SemanticsRole,
 };
 use fret_data::parse_blueprint;
@@ -248,6 +248,48 @@ style ".save" {
         })
     ));
     ui.check_retained_paint().unwrap();
+}
+
+#[test]
+fn paint_check_preserves_pending_observer_counters_for_the_next_pump() {
+    let mut ui = tester();
+    ui.pump(Duration::ZERO).unwrap();
+    let root = ui.tree.children(ui.root())[0];
+    let empty = ui.tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            position: Position::Absolute,
+            ..Default::default()
+        },
+    );
+    ui.tree.append_child(root, empty).unwrap();
+    layout_tree(
+        &mut ui.tree,
+        ViewportMetrics::new((96.0, 64.0)),
+        |_, _, _, _, _| Size {
+            width: 0.0,
+            height: 24.0,
+        },
+    );
+    ui.dispatch(InputEvent::PointerLeave {
+        id: PointerId::Mouse,
+    });
+    ui.check_retained_paint().unwrap();
+    let frame = ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(frame.stats.spawned, 1);
+    assert_eq!(frame.stats.layout_passes, 1);
+    assert_eq!(frame.stats.input_events, 1);
+    assert!(matches!(
+        Budget {
+            spawned: Some(0),
+            ..Budget::default()
+        }
+        .check(frame, 0, 0, 0),
+        Err(TestError::Budget {
+            metric: "spawned nodes",
+            ..
+        })
+    ));
 }
 
 #[test]

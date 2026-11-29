@@ -98,6 +98,7 @@ External crates (`fret-table`, `fret-grid`, `fret-nodes`, etc.) register `Custom
 
 ### Selectors & Pseudo-States
 Selectors match tag (`text`, `button`), class (`.skill`), or combined pseudo-states: `:hover`, `:active`, `:focus`, `:focus-visible`, `:disabled`, `:drag-over`.
+`disabled=#true` sets the disabled state for input, focus, and accessibility. It also accepts a boolean binding.
 
 ### Motion & Sensory Cues (Inside `style` Blocks; `cue-*` Also Allowed Inline)
 - **Animatable properties (`MotionProperty`)**: `opacity`, `background`/`bg`, `border-color`, `color`/`text-color`, `tint`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, `rotation` (never layout properties — keeps animations strictly in paint!).

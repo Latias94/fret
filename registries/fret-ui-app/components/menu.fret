@@ -1,7 +1,7 @@
 // Args: open, selected, items [{ id, label, shortcut?, disabled? }], title, trigger_label.
 // Slots: trigger, items. Default selection actions identify an item by its source row
 // under `menu-items`, in the order of the supplied items. Cues are separate and optional
-// for the host to play. `cues/menu-select` is a cue identifier, not a bundled sound.
+// for the host to resolve `@fret-ui/app/cues/menu-select`.
 // For an overlay, position `menu-panel` with floating=#true and logical offset_start /
 // offset_top. Register it as LayerKind::Menu with light_dismiss and block_shortcuts.
 
@@ -72,7 +72,7 @@ style ".app-menu-option" {
     text-align "start"
 }
 
-style "button.app-menu-option" { cue-click "cues/menu-select" haptic=light; }
+style "button.app-menu-option" { cue-click "@fret-ui/app/cues/menu-select" haptic=light; }
 style "button.app-menu-option:hover" { border-color $border.default; }
 style "button.app-menu-option:active" { border-color $border.strong; }
 style "button.app-menu-option:focus-visible" { border-color $border.focus; }
@@ -112,7 +112,8 @@ template "Menu" {
                                         label="{option.label}" app-key="{option.id}" on-click="fret-ui-app.menu.select"
                                 }
                                 if "{option.disabled == true}" id="menu-option-kind" {
-                                    text id="menu-option-disabled" class="app-menu-option app-menu-disabled" value="{option.label}"
+                                    text id="menu-option-disabled" class="app-menu-option app-menu-disabled" \
+                                        value="{option.label}" app-key="{option.id}" disabled=#true
                                 }
                                 if "{option.id == selected || option.shortcut != null}" {
                                     text id="menu-mark" class="app-menu-mark" \

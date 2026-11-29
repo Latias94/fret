@@ -257,14 +257,18 @@ impl LayoutState {
         };
     }
 
-    pub(crate) fn append_child(&mut self, parent: NodeId, child: NodeId) {
+    pub(crate) fn reparent(&mut self, child: NodeId, parent: Option<NodeId>) {
         let taffy = &mut self.taffy;
         let node = self.ids[child];
         if let Some(old_parent) = taffy.parent(node) {
             mirrored(taffy.remove_child(old_parent, node));
         }
-        mirrored(taffy.add_child(self.ids[parent], node));
-        self.roots.remove(&node);
+        if let Some(parent) = parent {
+            mirrored(taffy.add_child(self.ids[parent], node));
+            self.roots.remove(&node);
+        } else {
+            self.roots.insert(node);
+        }
     }
 
     fn sync(

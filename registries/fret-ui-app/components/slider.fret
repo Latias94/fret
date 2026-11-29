@@ -1,30 +1,39 @@
-style ".fret-app-slider" {
+style ".app-slider" {
     flex-direction "column"
     align-items "stretch"
     gap $space.xs
     pointer-events "box-none"
 }
-style ".fret-app-slider-label" {
+style ".app-slider-label" {
     color $text.secondary
     font-family $font.ui
     font-size $font.size-sm
     font-weight 650
 }
-style ".fret-app-slider-value" {
+style ".app-slider-value" {
     color $text.primary
     font-family $font.mono
     font-size $font.size-md
     flex-shrink 0
 }
-style ".fret-app-slider-stop" {
+style ".app-slider-cell" {
     width 0
     flex-grow 1
+    flex-direction "column"
+    pointer-events "box-none"
+}
+style ".app-slider-stop-fill" {
+    position "absolute"
+    inset 0
+    border-width 1
+    radius $radius.sm
+    pointer-events "none"
+}
+style ".app-slider-stop" {
     padding-top $space.sm
     padding-bottom $space.sm
-    bg "{stop <= value ? $accent.subtle : $surface.input}"
     color $text.primary
     border-width 1
-    border-color "{stop == value ? $accent.primary : $border.default}"
     radius $radius.sm
     font-family $font.mono
     font-size $font.size-sm
@@ -32,22 +41,26 @@ style ".fret-app-slider-stop" {
     text-align "center"
     cue-click "@fret-ui/app/cues/click" haptic="light"
 }
-style ".fret-app-slider-stop:hover" { border-color $border.strong; }
-style ".fret-app-slider-stop:active" {
+style ".app-slider-stop:hover" { border-color $border.strong; }
+style ".app-slider-stop:active" {
     bg $accent.active
     color $text.on-accent
 }
-style ".fret-app-slider-stop:focus-visible" { border-color $border.focus; }
+style ".app-slider-stop:focus-visible" { border-color $border.focus; }
 
 template "Slider" {
-    box id="slider" class="fret-app-slider" {
+    box id="slider" class="app-slider" {
         box id="slider-heading" align-items="center" justify-content="space-between" gap=$space.sm pointer-events="none" {
-            text id="slider-label" class="fret-app-slider-label" value="{label == null ? 'Level' : label}"
-            text id="slider-value" class="fret-app-slider-value" value="{value}"
+            text id="slider-label" class="app-slider-label" value="{label == null ? 'Level' : label}"
+            text id="slider-value" class="app-slider-value" value="{value}"
         }
         box id="slider-track" align-items="stretch" gap=$space.xs pointer-events="box-none" {
             for id="slider-stops" item="stop" in="{stops}" key="self" {
-                button id="slider-stop" class="fret-app-slider-stop" label="{stop}" app-key="{stop}" on-click="fret-ui-app.slider.set"
+                box id="slider-cell" class="app-slider-cell" {
+                    box class="app-slider-stop-fill" bg="{stop <= value ? $accent.subtle : $surface.input}" \
+                        border-color="{stop == value ? $accent.primary : $border.default}"
+                    button id="slider-stop" class="app-slider-stop" label="{stop}" app-key="{stop}" on-click="fret-ui-app.slider.set"
+                }
             }
         }
     }

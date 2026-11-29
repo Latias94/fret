@@ -142,6 +142,7 @@ pub struct MountedTable {
     authored_row_height: f32,
     rows: NodePool<TableRowKey>,
     cells: NodePool<CellKey>,
+    pending_cells: Vec<(CellKey, NodeId, Option<CellKey>)>,
     resize: Option<Resize>,
 }
 
@@ -153,6 +154,7 @@ impl MountedTable {
             authored_row_height: DEFAULT_ROW_HEIGHT,
             rows: NodePool::default(),
             cells: NodePool::default(),
+            pending_cells: Vec::new(),
             resize: None,
         }
     }
@@ -167,6 +169,7 @@ impl MountedTable {
 
     /// Reconciles the window's row nodes under the custom tag and its cells under each data row.
     /// Group headers are full-width row slots. The callback may bind content and subscriptions.
+    /// Recycled cells move to their new row before they receive a bind notification.
     /// The skin positions all slots from `window`, including rows and cells whose keys survived.
     pub fn reconcile_nodes(
         &mut self,
@@ -179,23 +182,6 @@ impl MountedTable {
             return Err(TreeError::MissingNode);
         }
         let mut error = None;
-        self.rows.reconcile(
-            tree,
-            window.rows.iter().map(|row| row.row.key.clone()),
-            |tree, event| {
-                if let PoolChange::Bind { node, previous, .. } = event
-                    && let Err(err) = attach_slot(tree, root, node, previous.is_some())
-                {
-                    error = Some(err);
-                }
-                change(tree, TableNodeChange::Row(event));
-            },
-        );
-        if let Some(error) = error {
-            self.clear_nodes(tree, change);
-            return Err(error);
-        }
-        let rows = &self.rows;
         let cells = window
             .rows
             .iter()
@@ -209,21 +195,60 @@ impl MountedTable {
                     column: column.key.clone(),
                 })
             });
-        self.cells.reconcile(tree, cells, |tree, event| {
-            if let PoolChange::Bind {
-                key,
-                node,
-                previous,
-            } = event
-                && let Err(err) = rows
+        let pending = &mut self.pending_cells;
+        self.cells
+            .reconcile(tree, cells, |tree, event| match event {
+                PoolChange::Bind {
+                    key,
+                    node,
+                    previous,
+                } => {
+                    if previous.is_some() {
+                        end_slot_edit(tree, node);
+                        if let Err(err) = tree.detach_subtree(node) {
+                            error = Some(err);
+                        }
+                    }
+                    pending.push((key.clone(), node, previous.cloned()));
+                }
+                PoolChange::Remove { .. } => change(tree, TableNodeChange::Cell(event)),
+            });
+        if error.is_none() {
+            self.rows.reconcile(
+                tree,
+                window.rows.iter().map(|row| row.row.key.clone()),
+                |tree, event| {
+                    if let PoolChange::Bind { node, previous, .. } = event
+                        && let Err(err) = attach_slot(tree, root, node, previous.is_some())
+                    {
+                        error = Some(err);
+                    }
+                    change(tree, TableNodeChange::Row(event));
+                },
+            );
+        }
+        if error.is_none() {
+            for (key, node, previous) in pending.drain(..) {
+                let result = self
+                    .rows
                     .get(&TableRowKey::Data(key.row.clone()))
                     .ok_or(TreeError::MissingNode)
-                    .and_then(|parent| attach_slot(tree, parent, node, previous.is_some()))
-            {
-                error = Some(err);
+                    .and_then(|parent| attach_slot(tree, parent, node, previous.is_some()));
+                if let Err(err) = result {
+                    error = Some(err);
+                    break;
+                }
+                change(
+                    tree,
+                    TableNodeChange::Cell(PoolChange::Bind {
+                        key: &key,
+                        node,
+                        previous: previous.as_ref(),
+                    }),
+                );
             }
-            change(tree, TableNodeChange::Cell(event));
-        });
+        }
+        pending.clear();
         if let Some(error) = error {
             self.clear_nodes(tree, change);
             return Err(error);
@@ -355,15 +380,20 @@ fn attach_slot(
     node: NodeId,
     recycled: bool,
 ) -> Result<(), TreeError> {
-    if recycled
-        && tree
-            .focused()
-            .is_some_and(|focused| within(tree, focused, node))
+    if recycled {
+        end_slot_edit(tree, node);
+    }
+    tree.append_child(parent, node)
+}
+
+fn end_slot_edit(tree: &mut UiTree, node: NodeId) {
+    if tree
+        .focused()
+        .is_some_and(|focused| within(tree, focused, node))
     {
         // Resolve blur while the old slot's bindings are still installed.
         tree.set_focus(None);
     }
-    tree.append_child(parent, node)
 }
 
 fn within(tree: &UiTree, node: NodeId, root: NodeId) -> bool {

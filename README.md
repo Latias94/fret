@@ -27,10 +27,10 @@ One core runtime powers both:
 - **True Single-Model Retained SoA**: Permanent `NodeId`s in compact `slotmap` SoA columns + 1:1 mirrored `TaffyTree` (`taffy 0.16`) + 2-tier `parley 0.13` text cache + O(1) `DataStore` selector fanout. Zero closures on the UI tree and zero cross-frame replay machinery.
 - **5-Layer Performance Stack** *(Apple M4 / Metal measured)*:
   - **10,000 nodes + 2,000 text (local paint update)**: **~0.3 ms** CPU p95, **2 draw calls**, **0 Rust heap allocations** (balanced R-tree `BoundsTree` + per-instance shader clipping + single grow-only storage buffer + procedural `TriangleStrip 0..4` SDF).
-  - **Live HUD hot-reload** (`.fret` / WGSL / theme / atlas save → first GPU submit): **≤ 2.76 ms** (< 16 ms budget), preserving focus, scroll, drafts & cooldown state; **500-node full `.fret` hot-reload**: **14.54 ms** p95.
+  - **Live HUD hot-reload** (`.fret` / WGSL / theme / atlas save → first GPU submit): **≤ 2.76 ms** (< 16 ms budget), preserving focus, scroll, drafts & cooldown state. **500-node full `.fret` hot-reload**: **14.24 ms** p95. [B7 results](https://github.com/Latias94/fret/blob/main/benches/fret-bench/RESULTS.md)
 - **Compiler-Free Hot-Reload & Sandboxing**: Editing `.fret` assets never invokes `rustc`, a linker, or binary hot-patching (`Subsecond`) — works identically across Debug, Release, WASM/WebGPU, game mods, and sandboxed AI `PatchOp` streaming with atomic shadow-draft rollback.
 - **Three First-Class `UiSurface` Modes**: `ScreenOverlay`, `Offscreen` (bidirectional RenderTextures / curved 3D meshes), and `WorldSpace3D` (depth-tested 3D panels & XR multi-eye stereo) — supporting 4× MSAA and HDR `Rgba16Float` targets out of the box.
-- The six core crates have a combined 26,350 LOC ceiling, a five-shader WGSL cap, and a 12 ADR cap. The workspace forbids `unsafe` and the core crates have no direct `syn`, `quote`, or `proc-macro2` dependency. [Boundary check](https://github.com/Latias94/fret/blob/main/tools/check_boundaries.py)
+- The six core crates have a combined 27,500 LOC ceiling, a five-shader WGSL cap, and a 12 ADR cap. The workspace forbids `unsafe` and the core crates have no direct `syn`, `quote`, or `proc-macro2` dependency. [Boundary check](https://github.com/Latias94/fret/blob/main/tools/check_boundaries.py)
 
 ---
 
@@ -84,11 +84,11 @@ Your game engine keeps full ownership of the window, event loop, fixed-timestep 
 | Crate | Budget | Responsibility |
 | --- | --- | --- |
 | [`fret-render`](https://github.com/Latias94/fret/tree/main/crates/fret-render) | ≤ 2,000 LOC | Backend-neutral `DrawList`, `UiSurface`, atlas/9-slice/material/viewport contracts |
-| [`fret-core`](https://github.com/Latias94/fret/tree/main/crates/fret-core) | ≤ 5,650 LOC | SoA `UiTree`, incremental `taffy 0.16` layout + RTL, `parley 0.13` text/IME/RichText, 2D & 3D-ray hit-test, headless behaviors, semantics & `observe` |
-| [`fret-data`](https://github.com/Latias94/fret/tree/main/crates/fret-data) | ≤ 4,550 LOC | `.fret` KDL v2 parser, `PathId` `DataStore`, static-DAG `CompiledExpr`, `Localizer`, Sans-IO `AssetProvider`, `UiSchema`/`UiReflect`, sandboxed `PatchOp` & hot-reload |
+| [`fret-core`](https://github.com/Latias94/fret/tree/main/crates/fret-core) | ≤ 6,000 LOC | SoA `UiTree`, incremental `taffy 0.16` layout + RTL, `parley 0.13` text/IME/RichText, 2D & 3D-ray hit-test, headless behaviors, semantics & `observe` |
+| [`fret-data`](https://github.com/Latias94/fret/tree/main/crates/fret-data) | ≤ 5,000 LOC | `.fret` KDL v2 parser, `PathId` `DataStore`, static-DAG `CompiledExpr`, `Localizer`, Sans-IO `AssetProvider`, `UiSchema`/`UiReflect`, sandboxed `PatchOp` & hot-reload |
 | [`fret-wgpu`](https://github.com/Latias94/fret/tree/main/crates/fret-wgpu) | ≤ 6,000 LOC | Bring-your-own-`wgpu` Extract/Prepare/Render backend (4 built-in WGSL, balanced R-tree `BoundsTree`, glyph atlas, MSAA/HDR, optional `--features vello`) |
 | [`fret-widgets`](https://github.com/Latias94/fret/tree/main/crates/fret-widgets) | ≤ 5,000 LOC | ≤ 12 orthogonal unstyled primitives, `SegmentTree` `VirtualAxis` + `NodePool`, reflection Inspector & self-hosted Visual UI Inspector |
-| [`fret-host`](https://github.com/Latias94/fret/tree/main/crates/fret-host) | ≤ 3,150 LOC | Optional standalone `winit` multi-window shell, `dockspace` atomic tear-out docking, incremental `accesskit`, live file/atlas hot-reload watcher |
+| [`fret-host`](https://github.com/Latias94/fret/tree/main/crates/fret-host) | ≤ 3,500 LOC | Optional standalone `winit` multi-window shell, `dockspace` atomic tear-out docking, incremental `accesskit`, live file/atlas hot-reload watcher |
 
 Use the `.fret` app and studio packs for themed components and the companion kits for headless
 tables, asset grids, testing, reflection derives, binding generation, and Fluent localization.

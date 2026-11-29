@@ -39,7 +39,7 @@ style ".studio-scrub-input" {
     wrap #false
 }
 
-style ".studio-scrub-input:focus-visible" { border-color $border.focus; }
+style ".studio-scrub-input:focus" { border-color $border.focus; }
 
 template "ScrubNumber" {
     box id="scrub" class="studio-scrub-number" {

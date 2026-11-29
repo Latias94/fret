@@ -64,7 +64,7 @@ template "TreeOutliner" {
                     bg="{item.id == selected_key ? $accent.subtle : $surface.raised}" {
                     box position="absolute" inset-start=0 inset-top=0 inset-bottom=0 width=1 \
                         bg=$accent.primary opacity="{item.id == selected_key ? 1 : 0}" pointer-events="none"
-                    box width="{clamp(item.depth, 0, 8) * 12}" flex-shrink=0 pointer-events="none"
+                    box width="{clamp(item.depth, 0, 8) * $space.xl}" flex-shrink=0 pointer-events="none"
                     box width=22 flex-shrink=0 {
                         if "{item.expandable == true}" id="disclosure" {
                             button id="toggle" class="studio-outliner-button" text-align="center" \

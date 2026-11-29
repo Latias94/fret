@@ -2,8 +2,8 @@
 
 use fret_render::{Color, DrawCmd, DrawList, Rect, TextureId, UiSurface, UvRect};
 use fret_wgpu::{
-    AlphaMode, ColorTransfer, PassTargetKey, UiPassState, WgpuUiRenderer, ortho_projection,
-    vello_layer::{VelloLayerError, VelloLayerRenderer, vello_gpu},
+    AlphaMode, ColorTransfer, PassTargetKey, UiPassState, VelloLayerError, VelloLayerId,
+    VelloLayerRenderer, WgpuUiRenderer, ortho_projection, vello_layer::vello_gpu,
 };
 use vello_gpu::{
     Scene, TextureBindings,
@@ -15,7 +15,7 @@ use vello_gpu::{
 const SIDE: u32 = 64;
 const ROW_BYTES: u32 = SIDE * 4;
 const SIZE: f32 = SIDE as f32;
-const ID: TextureId = TextureId(1);
+const ID: VelloLayerId = VelloLayerId(1);
 const TARGET: PassTargetKey = PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm, None, 1);
 const WORLD_TARGET: PassTargetKey = PassTargetKey::new(
     TARGET.color_format,

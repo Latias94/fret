@@ -6,11 +6,11 @@ use std::{hint::black_box, sync::Arc};
 use egui::scroll_area::ScrollBarVisibility;
 use egui::{
     Color32, Context, FontId, Grid, Label, Margin, Pos2, RawInput, Rect, RichText, ScrollArea,
-    Sense, TextEdit, Ui, Vec2,
+    TextEdit, Ui, Vec2,
 };
 use fret_bench::{
-    B4_X_STEP, B4_Y_STEP, Gpu, Report, WORKLOADS, measure, print_reports, sample, scroll_offset,
-    wanted,
+    B4_X_STEP, B4_Y_STEP, B5_WIDTHS, Gpu, Report, WORKLOADS, measure, print_reports, sample,
+    scroll_offset, wanted,
 };
 
 const GRID_SIDE: usize = 100;
@@ -130,7 +130,7 @@ fn selection() -> Report {
                 let selected = (frame + 1) % 2;
                 let size = egui::vec2(ui.available_width(), 20.0);
                 for row in 0..10_000 {
-                    let (rect, _) = ui.allocate_exact_size(size, Sense::click());
+                    let (_, rect) = ui.allocate_space(size);
                     if ui.is_rect_visible(rect) {
                         let color = if row == selected { ACCENT } else { FILL };
                         ui.painter().rect_filled(rect, 0.0, color);
@@ -242,7 +242,7 @@ fn resizing() -> Report {
         "B5",
         "960/992 × 768 resize through 500 nested grid, column and label elements. Native text wrap and CPU tessellation",
         |context, frame| {
-            let width = VIEWPORT_WIDTH + (frame % 2) as f32 * 32.0;
+            let width = B5_WIDTHS[frame % 2] as f32;
             run_frame(context, egui::vec2(width, VIEWPORT_HEIGHT), resize_view);
         },
     )

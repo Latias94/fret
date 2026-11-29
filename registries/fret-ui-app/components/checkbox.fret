@@ -1,5 +1,5 @@
-style ".fret-app-checkbox" {
-    padding-start 36
+style ".app-checkbox" {
+    padding-start "{$space.md * 3}"
     padding-end $space.md
     padding-top $space.sm
     padding-bottom $space.sm
@@ -12,10 +12,10 @@ style ".fret-app-checkbox" {
     font-size $font.size-md
     cue-click "@fret-ui/app/cues/click" haptic="light"
 }
-style ".fret-app-checkbox:hover" { bg $surface.elevated; }
-style ".fret-app-checkbox:active" { bg $accent.subtle; }
-style ".fret-app-checkbox:focus-visible" { border-color $border.focus; }
-style ".fret-app-checkbox-mark" {
+style ".app-checkbox:hover" { bg $surface.elevated; }
+style ".app-checkbox:active" { bg $accent.subtle; }
+style ".app-checkbox:focus-visible" { border-color $border.focus; }
+style ".app-checkbox-mark" {
     position "absolute"
     inset-start $space.md
     inset-top "50%"
@@ -31,9 +31,9 @@ style ".fret-app-checkbox-mark" {
 
 template "Checkbox" {
     box id="checkbox-row" flex-direction="column" align-items="stretch" pointer-events="box-none" {
-        button id="checkbox" class="fret-app-checkbox" \
+        button id="checkbox" class="app-checkbox" \
             label="{label == null ? 'Show grid' : label}: {checked == true ? 'Checked' : 'Unchecked'}" on-click="fret-ui-app.checkbox.toggle"
-        box id="checkbox-mark" class="fret-app-checkbox-mark" bg="{checked == true ? $accent.primary : $surface.input}" \
+        box id="checkbox-mark" class="app-checkbox-mark" bg="{checked == true ? $accent.primary : $surface.input}" \
             border-color="{checked == true ? $accent.primary : $border.strong}" {
             box id="checkbox-fill" width=6 height=6 radius=$radius.pill bg=$text.on-accent opacity="{checked == true ? 1 : 0}"
         }

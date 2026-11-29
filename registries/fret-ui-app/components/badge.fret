@@ -1,4 +1,4 @@
-style ".fret-app-badge" {
+style ".app-badge" {
     padding-start $space.sm
     padding-end $space.sm
     padding-top $space.xs
@@ -15,6 +15,6 @@ style ".fret-app-badge" {
 
 template "Badge" {
     box id="badge" align-items="start" pointer-events="none" {
-        text id="badge-label" class="fret-app-badge" value="{label == null ? 'Ready' : label}" color="{tone == null ? $status.info : tone}"
+        text id="badge-label" class="app-badge" value="{label == null ? 'Ready' : label}" color="{tone == null ? $status.info : tone}"
     }
 }

@@ -9,22 +9,20 @@ use std::{
 use accesskit::TreeId;
 use accesskit_winit::{Adapter, Event as AccessEvent, WindowEvent as AccessEventKind};
 use fret_core::{
-    InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiAction, UiTree,
+    CursorIcon, ImePurpose, InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, NodeId,
+    PointerButton, PointerId, UiAction, UiTree,
     behaviors::KeepLifecycle,
-    input::{
-        CursorIcon, DragKindId, DragPayload, DragSession, KeyCode, KeyStroke, Modifiers,
-        PointerPhase as Mouse,
-    },
+    input::{DragKindId, DragPayload, DragSession, PointerPhase as Mouse},
     layout::{Size, ViewportMetrics, layout_tree},
     paint::extract_draw_list,
-    text::{GlyphFont, ImePurpose, TextLayoutCache},
+    text::{GlyphFont, TextLayoutCache},
 };
 use fret_data::DataStore;
 use fret_render::{DrawList, UiSurface};
 use fret_wgpu::{
-    FrameStats, PassTargetKey, UiPassState, WgpuUiRenderer, atlas::FontSource, ortho_projection,
+    FontSource, FrameStats, PassTargetKey, UiPassState, WgpuUiRenderer, ortho_projection,
 };
-use fret_widgets::primitives::Widgets;
+use fret_widgets::Widgets;
 use thiserror::Error;
 use winit::{
     application::ApplicationHandler,
@@ -74,7 +72,7 @@ records! {
         Render(#[from] fret_wgpu::RenderError),
         #[cfg(feature = "vello")]
         #[error(transparent)]
-        Vello(#[from] fret_wgpu::vello_layer::VelloLayerError),
+        Vello(#[from] fret_wgpu::VelloLayerError),
         #[error("dock transaction was rejected")]
         Dock,
     }
@@ -299,7 +297,7 @@ records! {
     #[derive(Debug)]
     pub struct VectorFrame<'a, 'r> {
         pub renderer: &'a mut WgpuUiRenderer,
-        pub prepass: &'a mut fret_wgpu::vello_layer::VelloPrepass<'r>,
+        pub prepass: &'a mut fret_wgpu::VelloPrepass<'r>,
         pub encoder: &'a mut wgpu::CommandEncoder, pub screen: UiSurface,
     }
     struct NativeWindow {
@@ -417,7 +415,7 @@ records! {
         cursor_window: Option<HostWindowId>,
         instance: wgpu::Instance, gpu: Option<SharedGpuContext>,
         #[cfg(feature = "vello")]
-        vectors: Option<fret_wgpu::vello_layer::VelloLayerRenderer>,
+        vectors: Option<fret_wgpu::VelloLayerRenderer>,
         proxy: Option<EventLoopProxy<HostEvent>>, next_window: u64, fatal: Option<HostError>,
         exiting: bool,
     }
@@ -866,13 +864,13 @@ impl<A: HostApp> Driver<A> {
             let continuous = self.app.before_frame(surface, ui, gpu, &mut encoder, screen, dt);
             #[cfg(feature = "vello")]
             let mut prepass = host.vectors.get_or_insert_with(|| {
-                fret_wgpu::vello_layer::VelloLayerRenderer::new(&gpu.device, &gpu.queue)
+                fret_wgpu::VelloLayerRenderer::new(&gpu.device, &gpu.queue)
             }).begin_prepass();
             #[cfg(feature = "vello")]
             self.app.vector_frame(surface, ui, VectorFrame {
                 renderer: &mut gpu.renderer, prepass: &mut prepass, encoder: &mut encoder, screen,
             })?;
-            let animated = ui.tree.tick_animations(dt);
+            ui.tree.tick_animations(dt);
             ui.store.flush(&mut ui.tree);
             let font_revision = ui.text.font_db_rev();
             if ui.font_revision != font_revision {
@@ -915,7 +913,7 @@ impl<A: HostApp> Driver<A> {
             if suboptimal {
                 window.resize(&gpu.device);
             }
-            if continuous || animated {
+            if continuous || ui.tree.has_active_animations() {
                 window.window.request_redraw();
             }
             self.settle_frame(event_loop, id, surface);
@@ -998,9 +996,6 @@ impl<A: HostApp> Driver<A> {
         fn leave_drag_window(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
             if matches!(self.session.drag.active, Some((owner, Drag::Attached { .. })) if owner == id) {
                 self.detach_drag(event_loop, id);
-            } else if matches!(self.session.drag.active, Some((owner, Drag::Floating(_))) if owner == id)
-                && matches!(self.session.windows[&id].window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_))) {
-                self.session.clear_drag(event_loop, Some(id));
             }
         }
         fn detach_drag(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
@@ -1048,6 +1043,11 @@ impl<A: HostApp> Driver<A> {
             let Some(window) = self.session.windows.get(&id) else { return; };
             if let Some((source, Drag::Floating(surface))) = self.session.drag.active {
                 if released {
+                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                    if source == id {
+                        self.session.drag.note_release();
+                        return;
+                    }
                     let hit = if source == id { native_drop_target(&self.session, source) }
                         else { window.cursor.map(|cursor| (id, cursor)) };
                     self.drop_floating(event_loop, source, surface, hit);
@@ -1098,10 +1098,24 @@ const MOUSE_CANCEL: InputEvent = InputEvent::PointerCancel {
 
 impl HostSession {
     records! {
+        fn drag_has_window(&self) -> bool {
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            if let Some((id, Drag::Floating(_))) = self.drag.active
+                && let Some(window) = self.windows.get(&id)
+                && matches!(window.window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)))
+            {
+                // A peer window can receive CursorEntered later in the current event batch.
+                return self.windows.values().any(|w| !w.retiring && w.cursor_entered);
+            }
+            self.windows.values().any(|w| !w.retiring && w.window.has_focus())
+        }
+
         fn clear_drag(&mut self, event_loop: &ActiveEventLoop, window: Option<HostWindowId>) -> Option<(HostWindowId, InputResponse)> {
             let (id, drag) = self.drag.take(window)?;
             event_loop.listen_device_events(DeviceEvents::WhenFocused);
-            if matches!(drag, Drag::Floating(_)) { self.passthrough(id, false); }
+            if matches!(drag, Drag::Floating(_)) {
+                self.passthrough(id, false);
+            }
             let (window, _, ui) = self.active_mut(id)?;
             let response = ui.widgets.dispatch_input(&mut ui.tree, ui.root, MOUSE_CANCEL);
             if response.pointer_lock == Some(false) { window.pointer_lock(false); }
@@ -1240,7 +1254,10 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     self.dispatch(event_loop, id, InputEvent::WindowFocus(focused));
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                WindowEvent::CursorEntered { .. } => window.cursor_entered = true,
+                WindowEvent::CursorEntered { .. } => {
+                    window.cursor_entered = true;
+                    self.session.cursor_window = Some(id);
+                }
                 WindowEvent::CursorMoved { position, .. } => {
                     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                     { self.session.cursor_window = Some(id); }
@@ -1256,13 +1273,17 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     if window.lock != LockOwner::None {
                         return;
                     }
+                    let dragging = matches!(self.session.drag.active, Some((owner, Drag::Attached { .. })) if owner == id);
+                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                    let preserve_cursor = matches!(self.session.drag.active, Some((_, Drag::Floating(_))));
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    let preserve_cursor = false;
                     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                     {
                         window.cursor_entered = false;
-                        if self.session.cursor_window == Some(id) { self.session.cursor_window = None; }
+                        if !preserve_cursor && self.session.cursor_window == Some(id) { self.session.cursor_window = None; }
                     }
-                    let dragging = matches!(self.session.drag.active, Some((owner, Drag::Attached { .. })) if owner == id);
-                    if dragging || window
+                    if preserve_cursor || dragging || window
                         .active
                         .and_then(|surface| self.session.surfaces.get(&surface))
                         .is_none_or(|(ui, _)| ui.tree.pointer_capture(PointerId::Mouse).is_none())
@@ -1339,7 +1360,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
             let host = &self.session;
             if host.drag.released && let Some((source, Drag::Floating(surface))) = host.drag.active {
                 self.drop_floating(event_loop, source, surface, native_drop_target(host, source));
-            } else if host.drag.active.is_some() && (host.drag.released || !host.windows.values().any(|w| !w.retiring && w.window.has_focus())
+            } else if host.drag.active.is_some() && (host.drag.released || !host.drag_has_window()
                 || matches!(host.drag.active, Some((id, Drag::Attached { .. })) if host.windows.get(&id).and_then(|w| w.active)
                     .and_then(|surface| host.surfaces.get(&surface)).is_none_or(|(ui, _)| ui.tree.drag_session().is_none()))) {
                 self.cancel_drag(event_loop);

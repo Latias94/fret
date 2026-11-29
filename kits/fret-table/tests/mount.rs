@@ -276,6 +276,150 @@ fn virtual_nodes_preserve_surviving_keys_and_rebind_reused_cells() {
 }
 
 #[test]
+fn virtual_cells_survive_reshapes_and_are_removed_before_their_rows() {
+    let mut ui = Fixture::new();
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table
+        .table
+        .set_rows(["one", "two", "three"].map(Row::new).into())
+        .unwrap();
+    table
+        .table
+        .set_columns(
+            ["name", "value", "unit"]
+                .map(|key| ColumnDef::new(key, 40.0))
+                .into(),
+        )
+        .unwrap();
+    let window = |viewport| WindowRequest {
+        viewport,
+        ..Default::default()
+    };
+    let before = table.table.window(window([40.0, 31.5]));
+    let mut old = Vec::new();
+    table
+        .reconcile_nodes(&mut ui.tree, &before, |tree, change| {
+            if let TableNodeChange::Cell(PoolChange::Bind { node, .. }) = change {
+                let child = tree.spawn(NodeKind::Box, Default::default());
+                tree.append_child(node, child).unwrap();
+                old.push((node, child));
+            }
+        })
+        .unwrap();
+    assert_eq!(old.len(), 3);
+    let remaining_row = table.row_node(&row("one")).unwrap();
+    let after = table.table.window(window([120.0, 10.5]));
+    let mut rebound = 0;
+    table
+        .reconcile_nodes(&mut ui.tree, &after, |tree, change| match change {
+            TableNodeChange::Cell(PoolChange::Bind {
+                node,
+                previous: Some(_),
+                ..
+            }) => {
+                assert!(
+                    old.iter()
+                        .any(|&(cell, child)| cell == node && tree.parent(child) == Some(node))
+                );
+                assert_eq!(tree.parent(node), Some(remaining_row));
+                rebound += 1;
+            }
+            TableNodeChange::Cell(
+                PoolChange::Bind { previous: None, .. } | PoolChange::Remove { .. },
+            ) => {
+                panic!("a 3×1 to 1×3 window should reuse all cells");
+            }
+            _ => {}
+        })
+        .unwrap();
+    assert_eq!(rebound, 2);
+    for column in ["name", "value", "unit"] {
+        let node = table.cell_node(&cell("one", column)).unwrap();
+        assert_eq!(ui.tree.parent(node), Some(remaining_row));
+    }
+    let empty = table.table.window(window([0.0, 0.0]));
+    let mut removed = 0;
+    table
+        .reconcile_nodes(&mut ui.tree, &empty, |tree, change| match change {
+            TableNodeChange::Cell(PoolChange::Remove { node, .. }) => {
+                assert!(
+                    old.iter()
+                        .any(|&(cell, child)| cell == node && tree.parent(child) == Some(node))
+                );
+                removed += 1;
+            }
+            TableNodeChange::Row(PoolChange::Remove { .. }) => assert_eq!(removed, 3),
+            _ => {}
+        })
+        .unwrap();
+    assert_eq!(removed, 3);
+    assert!(
+        old.iter()
+            .all(|&(node, child)| ui.tree.kind(node).is_none() && ui.tree.kind(child).is_none())
+    );
+}
+
+#[test]
+fn recycling_a_data_row_for_a_group_does_not_delete_a_recycled_cell() {
+    let mut ui = Fixture::new();
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table
+        .table
+        .set_columns([ColumnDef::new("name", 40.0)].into())
+        .unwrap();
+    let request = WindowRequest {
+        viewport: [40.0, 21.0],
+        ..Default::default()
+    };
+    table.table.set_rows([Row::new("one")].into()).unwrap();
+    let before = table.table.window(request);
+    table
+        .reconcile_nodes(&mut ui.tree, &before, |_, _| {})
+        .unwrap();
+    let old_row = table.row_node(&row("one")).unwrap();
+    let old_cell = table.cell_node(&cell("one", "name")).unwrap();
+    let child = ui.tree.spawn(NodeKind::Box, Default::default());
+    ui.tree.append_child(old_cell, child).unwrap();
+    ui.tree.set_text(old_cell, "Old").unwrap();
+    ui.tree.set_text_input(old_cell, true);
+
+    table.table.set_rows([Row::new("two")].into()).unwrap();
+    table.table.set_group_by(Some("group".into()));
+    let after = table.table.window(request);
+    assert_eq!(after.rows.len(), 2);
+    table
+        .reconcile_nodes(&mut ui.tree, &after, |tree, change| match change {
+            TableNodeChange::Row(PoolChange::Bind {
+                key: TableRowKey::Group { .. },
+                node,
+                previous: Some(_),
+            }) => {
+                assert_eq!(node, old_row);
+                while let Some(&child) = tree.children(node).first() {
+                    tree.remove_subtree(child);
+                }
+                tree.set_focus(Some(old_cell));
+                assert!(tree.is_text_editing(old_cell));
+            }
+            TableNodeChange::Cell(PoolChange::Bind {
+                node,
+                previous: Some(_),
+                ..
+            }) => {
+                assert_eq!(node, old_cell);
+                assert!(!tree.is_text_editing(node));
+                assert!(tree.apply_property(node, "value", &UiValue::Str("New".into())));
+            }
+            _ => {}
+        })
+        .unwrap();
+    assert_eq!(table.cell_node(&cell("two", "name")), Some(old_cell));
+    assert_eq!(ui.tree.parent(child), Some(old_cell));
+    assert_eq!(ui.tree.parent(old_cell), table.row_node(&row("two")));
+    assert_eq!(ui.tree.kind(old_cell), Some(&NodeKind::Text("New".into())));
+}
+
+#[test]
 fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
     let mut ui = Fixture::new();
     let name = ui.store.path("name");

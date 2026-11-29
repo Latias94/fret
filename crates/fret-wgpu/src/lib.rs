@@ -9,9 +9,12 @@ pub mod renderer;
 #[cfg(feature = "vello")]
 pub mod vello_layer;
 
+pub use atlas::FontSource;
 pub use batch::{BatchBreak, BatchBreakReason};
 pub use fret_render::{AlphaMode, ColorTransfer};
 pub use renderer::{
     ExternalTextureDesc, FrameStats, GammaParams, MaterialDesc, PassTargetKey, QuadInstance,
     RenderError, UiPassState, WgpuUiRenderer, ortho_projection,
 };
+#[cfg(feature = "vello")]
+pub use vello_layer::{VelloLayerError, VelloLayerId, VelloLayerRenderer, VelloPrepass};

@@ -3,7 +3,7 @@
 Run from the repository root with Python 3.11 or newer and a Rust toolchain compatible with the
 bench lockfile. egui 0.37 requires Rust 1.95 or newer. Fret uses a native wgpu adapter. GPUI uses
 `test-support` and needs Xcode with the Metal toolchain installed on macOS. Slint uses the runtime
-interpreter and software renderer. The isolated lockfile pins the measured versions.
+interpreter for B1–B7 and rasterizes B1–B5 in software. The isolated lockfile pins the measured versions.
 
 ```bash
 python3 benches/fret-bench/run.py --samples 128 --warmup 16 --jobs 4
@@ -21,7 +21,7 @@ python3 benches/fret-bench/run.py --reuse --framework egui --samples 4 --output 
 | --- | --- |
 | B1 | Update one tile's fill in a 100 × 100 grid with a label on every fifth tile. |
 | B2 | Alternate `A` / `AA` in one contained cell of the same grid. |
-| B3 | Move one selection in a list of 10,000 rows. |
+| B3 | Move selection between two visible rows in a 960 × 768 clipped list of 10,000 filled 20 px rows. |
 | B4 | Scroll a 100,000-row variable-height list and grid vertically by 29 px per step. Advance the grid horizontally by 37 px per step, reflecting at the horizontal limits. |
 | B5 | Alternate viewport width between 960 and 992 with 500 nested Flex/Grid nodes and wrapped text. |
 | B6 | Change the input of a 1,000-node reactive diamond graph and evaluate the changed terminal value. |
@@ -45,10 +45,20 @@ and a repeated-width probe count layout's text leaf measurements and check the p
 cache at the paint width before extraction. The probe uses Fret's public cache lookup and leaves
 internal Taffy cache traffic and Parley shaping time outside the counts.
 
-Build metrics use a fresh target directory per framework, warmed dependency downloads, release
-optimization, symbol stripping, and Cargo incremental compilation enabled in both builds. The
-second build changes the same one-line revision constant used by each executable's JSON output.
+Build metrics use a fresh target directory per framework and warmed dependency downloads.
+The cold build, runtime samples and stripped binary sizes use the standard release profile
+with incremental compilation disabled. A separate untimed build enables Cargo incremental
+compilation before timing an edit to the one-line revision constant in each executable's JSON output.
 B7 measures runtime authoring and UI update latency independently of the Rust build timings.
+
+The runner writes both reports from one measurement set. Replay the saved measurements to
+check that both reports regenerate byte for byte. Fresh samples reflect timing and RSS variation.
+
+```bash
+python3 benches/fret-bench/run.py --replay benches/fret-bench/RESULTS.json --output target/fret-bench-replay
+cmp benches/fret-bench/RESULTS.json target/fret-bench-replay.json
+cmp benches/fret-bench/RESULTS.md target/fret-bench-replay.md
+```
 
 B6 uses the same 333 chained diamonds and alternates seeds `1` and `0` for Fret and Slint. Each
 sample changes the value at every derived node. Fret verifies 999 evaluations per sample, and

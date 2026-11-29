@@ -1,17 +1,17 @@
-style ".fret-app-field" {
+style ".app-field" {
     flex-direction "column"
     align-items "stretch"
     gap $space.xs
     pointer-events "box-none"
 }
-style ".fret-app-field-label" {
+style ".app-field-label" {
     color $text.secondary
     font-family $font.ui
     font-size $font.size-sm
     font-weight 650
     pointer-events "none"
 }
-style ".fret-app-field-control" {
+style ".app-field-control" {
     padding-start $space.sm
     padding-end $space.sm
     padding-top $space.sm
@@ -24,9 +24,9 @@ style ".fret-app-field-control" {
     font-family $font.ui
     font-size $font.size-md
 }
-style ".fret-app-field-control:hover" { border-color $border.strong; }
-style ".fret-app-field-control:focus" { border-color $border.focus; }
-style ".fret-app-number-step" {
+style ".app-field-control:hover" { border-color $border.strong; }
+style ".app-field-control:focus" { border-color $border.focus; }
+style ".app-number-step" {
     width 0
     flex-grow 1
     font-size $font.size-sm
@@ -34,9 +34,9 @@ style ".fret-app-number-step" {
     text-align "center"
     cue-click "@fret-ui/app/cues/click" haptic="light"
 }
-style ".fret-app-number-step:hover" { bg $surface.elevated; }
-style ".fret-app-number-step:active" { bg $accent.subtle; }
-style ".fret-app-number-value" {
+style ".app-number-step:hover" { bg $surface.elevated; }
+style ".app-number-step:active" { bg $accent.subtle; }
+style ".app-number-value" {
     color $text.primary
     font-family $font.mono
     font-size $font.size-md
@@ -45,22 +45,22 @@ style ".fret-app-number-value" {
 }
 
 template "Input" {
-    box id="input-field" class="fret-app-field" {
-        text id="input-label" class="fret-app-field-label" value="{label == null ? 'Text' : label}"
-        text_input id="input" class="fret-app-field-control" height=36 wrap=#false overflow="clip" bind:value="{value}" commit="change"
+    box id="input-field" class="app-field" {
+        text id="input-label" class="app-field-label" value="{label == null ? 'Text' : label}"
+        text_input id="input" class="app-field-control" height=36 wrap=#false overflow="clip" bind:value="{value}" commit="change"
     }
 }
 
 template "NumberField" {
-    box id="number-field" class="fret-app-field" {
+    box id="number-field" class="app-field" {
         box id="number-heading" align-items="center" justify-content="space-between" gap=$space.sm pointer-events="none" {
-            text id="number-label" class="fret-app-field-label" value="{label == null ? 'Amount' : label}"
-            text id="number-value" class="fret-app-number-value" value="{value == null ? 0 : value}"
+            text id="number-label" class="app-field-label" value="{label == null ? 'Amount' : label}"
+            text id="number-value" class="app-number-value" value="{value == null ? 0 : value}"
         }
         box id="number-controls" align-items="stretch" gap=$space.xs pointer-events="box-none" {
-            button id="number-decrease" class="fret-app-field-control fret-app-number-step" \
+            button id="number-decrease" class="app-field-control app-number-step" \
                 label="Decrease {label == null ? 'Amount' : label}" on-click="fret-ui-app.number.decrease"
-            button id="number-increase" class="fret-app-field-control fret-app-number-step" \
+            button id="number-increase" class="app-field-control app-number-step" \
                 label="Increase {label == null ? 'Amount' : label}" on-click="fret-ui-app.number.increase"
         }
     }

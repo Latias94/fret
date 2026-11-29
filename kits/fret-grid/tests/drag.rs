@@ -145,6 +145,17 @@ fn responsive_reorder_applies_after_release_and_survives_cancel_and_veto() {
     assert_eq!(tree.bounds(source), Some(Rect::new(0.0, 20.0, 40.0, 20.0)));
 }
 
+#[test]
+fn adjacent_local_drop_that_keeps_order_is_not_offered() {
+    let mut grid = responsive(&[10, 20, 30]);
+    let (mut tree, root) = surface(&mut grid);
+    start_drag(&mut tree, root, [5.0, 10.0]);
+    let target = grid.node(GridSlot::Item(20)).unwrap();
+    let session = tree.drag_session().unwrap();
+    assert!(!grid.allows_drop_from(&grid, target, session.payload(), DropZone::Before));
+    assert!(grid.allows_drop_from(&grid, target, session.payload(), DropZone::After));
+}
+
 fn start_transfer(origin: &Grid, tree: &mut UiTree, root: NodeId, destination: &mut UiTree) {
     start_drag(tree, root, [5.0, 5.0]);
     let session = tree.take_drag_session().unwrap();

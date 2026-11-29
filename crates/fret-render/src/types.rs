@@ -75,6 +75,32 @@ impl Rect {
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
     }
+
+    /// The shared area of two rectangles, excluding edge-only contact.
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let width = (self.x + self.width).min(other.x + other.width) - x;
+        let height = (self.y + self.height).min(other.y + other.height) - y;
+        (width > 0.0 && height > 0.0).then_some(Self::new(x, y, width, height))
+    }
+
+    #[inline]
+    pub fn translated(self, [x, y]: [f32; 2]) -> Self {
+        Self::new(self.x + x, self.y + y, self.width, self.height)
+    }
+
+    /// Extends each edge by its outset and the shared padding.
+    pub fn outset(self, insets: NineSliceInsets, pad: f32) -> Self {
+        let [left, right, top, bottom] =
+            [insets.left, insets.right, insets.top, insets.bottom].map(|edge| edge.max(0.0) + pad);
+        Self::new(
+            self.x - left,
+            self.y - top,
+            self.width + left + right,
+            self.height + top + bottom,
+        )
+    }
 }
 
 /// Per-corner border radii (`top_left`, `top_right`, `bottom_right`, `bottom_left`).

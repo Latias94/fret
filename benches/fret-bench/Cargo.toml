@@ -21,7 +21,7 @@ strip = "symbols"
 [features]
 fret = ["dep:fret-core", "dep:fret-data", "dep:fret-render", "dep:fret-wgpu", "dep:fret-widgets", "dep:font-test-data", "dep:pollster", "dep:wgpu"]
 egui = ["dep:egui"]
-slint = ["dep:slint", "dep:slint-interpreter", "dep:pollster"]
+slint = ["dep:slint", "dep:slint-interpreter", "dep:font-test-data", "dep:pollster"]
 gpui = ["dep:gpui"]
 
 [dependencies]
@@ -38,7 +38,7 @@ fret-widgets = { path = "../../crates/fret-widgets", optional = true }
 pollster = { version = "1", optional = true }
 wgpu = { version = "=30.0.2", optional = true }
 egui = { version = "=0.37.0", features = ["default_fonts"], optional = true }
-slint = { version = "=1.15.1", default-features = false, features = ["std", "compat-1-2", "renderer-software"], optional = true }
+slint = { version = "=1.15.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "unstable-fontique-07"], optional = true }
 slint-interpreter = { version = "=1.15.1", default-features = false, features = ["std", "compat-1-2"], optional = true }
 gpui = { version = "=0.2.2", default-features = false, features = ["test-support"], optional = true }
 

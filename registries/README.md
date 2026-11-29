@@ -41,10 +41,11 @@ arguments and slots. Their sample host paths are initialized in the
 The registry suite parses all assets with Fret, validates tokens, exercises template reload and
 input, and compares offscreen sRGB fixtures. The fixtures embed Noto Sans and a Fira Mono subset
 for repeatable font selection. The subset is distributed under the SIL Open Font License in the
-[test fixtures](../kits/fret-test/tests/fixtures/FiraMono-LICENSE). Run the suite with a native
-`wgpu` adapter:
+[test fixtures](../kits/fret-test/tests/fixtures/FiraMono-LICENSE). Run the CPU checks with
+`--no-default-features`. The default suite uses a native `wgpu` adapter for the golden comparisons.
 
 ```bash
 cargo test --manifest-path kits/Cargo.toml -p fret-test --test registries
-FRET_UPDATE_GOLDENS=1 cargo test --manifest-path kits/Cargo.toml -p fret-test --test registries
+cargo test --manifest-path kits/Cargo.toml -p fret-test --no-default-features --test registries
+FRET_UPDATE_GOLDENS=1 cargo test --manifest-path kits/Cargo.toml -p fret-test --test registries app_goldens
 ```
