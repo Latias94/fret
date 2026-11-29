@@ -129,6 +129,35 @@ impl EdgeInsets {
     }
 }
 
+impl UiTree {
+    pub(crate) fn resolve_hit_slop(&self, id: NodeId, slop: EdgeInsets, size: Rect) -> Edges<f32> {
+        let direction = self.styles[id].direction.resolve(self.layout.direction(id));
+        let viewport = self
+            .layout
+            .viewport
+            .unwrap_or_else(|| ViewportMetrics::new((0.0, 0.0)));
+        let units = Cell::default();
+        let resolve = |edge: Length, extent| {
+            edge.to_taffy((viewport, direction, &units), LengthPercentageAuto::auto())
+                .resolve_to_option(extent, |_, _| 0.0)
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(0.0)
+        };
+        let Edges {
+            left,
+            right,
+            top,
+            bottom,
+        } = slop.physical(direction);
+        Edges {
+            left: resolve(left, size.width),
+            right: resolve(right, size.width),
+            top: resolve(top, size.height),
+            bottom: resolve(bottom, size.height),
+        }
+    }
+}
+
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     struct UnitFlags: u8 {
@@ -592,7 +621,8 @@ fn layout_surface(
         tree.reconcile_active_pointer_hover();
         return;
     }
-    tree.dirty_visuals |= layout.viewport != Some(metrics);
+    let viewport_changed = layout.viewport != Some(metrics);
+    tree.dirty_visuals |= viewport_changed;
     let direction = tree.root_direction;
     let resize = layout.sync(&tree.styles, &tree.text_styles, metrics, direction);
     let (width, height) = metrics.size;
@@ -695,6 +725,8 @@ fn layout_surface(
     layout.pending.clear();
     if bounds_changed {
         tree.invalidate_affines();
+    }
+    if bounds_changed || viewport_changed {
         tree.invalidate_pointer_geometry();
     }
     tree.reconcile_active_pointer_hover();

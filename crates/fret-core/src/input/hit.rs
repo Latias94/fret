@@ -1,7 +1,7 @@
 use crate::{
     NodeId, PointerEvents, UiTree,
     behaviors::LayerKind,
-    layout::Display,
+    layout::{Display, EdgeInsets},
     semantics::SemanticsFlags,
     tree::{accessors, records},
 };
@@ -138,6 +138,9 @@ impl UiTree {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> (Option<NodeId>, bool) {
+        if !point.into_iter().all(f32::is_finite) {
+            return (None, false);
+        }
         let hit = |id| self.hit_branch::<INSPECT>(id, point, self.node_inverse(id)?, filter);
         let mut shield = None;
         for layer in self.layers().paint_order_in(root).rev() {
@@ -195,30 +198,53 @@ impl UiTree {
         let drawable = bounds.width > 0.0 && bounds.height > 0.0;
         let [x, y] = inverse.point(point);
         let inside = drawable && bounds.contains(x, y);
-        if style.clips_children() && !inside {
-            return None;
-        }
-        let scroll = self.scroll_offset(root);
-        let child_inverse = Affine2d::translation(scroll).compose(inverse);
         let mut best = None;
-        for child in self.inline_children(root).rev() {
-            let z = self.styles[child].z_index;
-            if best.is_none_or(|(top, _)| z > top)
-                && let Some(inv) = self.world_inverse(child, child_inverse)
-                && let Some(hit) = self.hit_branch::<INSPECT>(child, point, inv, filter)
-            {
-                best = Some((z, hit));
+        if inside || !style.clips_children() {
+            let scroll = self.scroll_offset(root);
+            let child_inverse = Affine2d::translation(scroll).compose(inverse);
+            for child in self.inline_children(root).rev() {
+                let z = self.styles[child].z_index;
+                if best.is_none_or(|(top, _)| z > top)
+                    && let Some(inv) = self.world_inverse(child, child_inverse)
+                    && let Some(hit) = self.hit_branch::<INSPECT>(child, point, inv, filter)
+                {
+                    best = Some((z, hit));
+                }
             }
         }
         best.map(|(_, hit)| hit).or_else(|| {
+            if INSPECT {
+                return inside.then_some(root);
+            }
+            if !drawable || style.pointer_events != PointerEvents::Auto {
+                return None;
+            }
             let local = [x - bounds.x, y - bounds.y];
-            (inside
-                && (INSPECT
-                    || style.pointer_events == PointerEvents::Auto
-                        && rounded_hit(style.corners, [bounds.width, bounds.height], local)
-                        && filter.is_none_or(|filter| filter(root, local))))
-            .then_some(root)
+            let size = [bounds.width, bounds.height];
+            let hit = if style.hit_slop == EdgeInsets::ZERO {
+                inside && rounded_hit(style.corners, size, local)
+            } else {
+                let slop = self.resolve_hit_slop(root, style.hit_slop, bounds);
+                let [hit_x, hit_y] = [
+                    slop_coordinate(local[0], size[0], slop.left, slop.right),
+                    slop_coordinate(local[1], size[1], slop.top, slop.bottom),
+                ];
+                (0.0..=size[0]).contains(&hit_x)
+                    && (0.0..=size[1]).contains(&hit_y)
+                    && rounded_hit(style.corners, size, [hit_x, hit_y])
+            };
+            (hit && filter.is_none_or(|filter| filter(root, local))).then_some(root)
         })
+    }
+}
+
+// Find the nearest point to the shape's center reachable within the slop on this axis.
+fn slop_coordinate(point: f32, extent: f32, before: f32, after: f32) -> f32 {
+    let center = extent * 0.5;
+    if point < center {
+        (point + before).min(center)
+    } else {
+        (point - after).max(center)
     }
 }
 

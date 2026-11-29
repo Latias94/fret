@@ -38,7 +38,7 @@ Using a reusable `ancestor_path: SmallVec<[NodeId; 16]>` (zero closures, zero he
 3. **Target phase.** Run built-in primitive interaction. Hover reconciliation tracks the visual route independently.
 4. **Bubble phase.** Walk toward the root for focus acquisition, scroll, and actions until handled, stopped by `stop-propagation`, or reaching a layer boundary.
 
-Hit-testing respects each corner radius. `hit_test_with` and `dispatch_input_with_hit_filter` borrow a caller predicate that receives node-local coordinates. Hosts supplying custom shapes can refresh them with `reconcile_pointer_hover_with_hit_filter` after geometry changes.
+Hit-testing respects each corner radius. `NodeStyle::hit_slop` expands the local hit shape inside ancestor clips. It resolves percentages against the corresponding box dimension and leaves layout, paint, and visual inspection bounds unchanged. `hit_test_with` and `dispatch_input_with_hit_filter` borrow a caller predicate that receives the original node-local coordinates. Hosts supplying custom shapes can refresh them with `reconcile_pointer_hover_with_hit_filter` after geometry changes.
 
 `UiTree::can_interact_in(root, id, intent)` is the shared eligibility check for dispatched input,
 capture, clipboard, IME, and semantic actions. It checks routed reachability, hidden and disabled

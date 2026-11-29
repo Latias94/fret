@@ -279,14 +279,16 @@ node_style! {
         pointer_events: PointerEvents = PointerEvents::Auto => "pointer-events" =>
             parse_enum!(v, PointerEvents, "auto" => Auto, "box-none" => BoxNone, "none" => None),
         z_index: i32 = 0 => "z-index" => v.pixel_scalar()? as i32,
+        corners: Corners = Corners::default() => "radius" => Corners::all(v.pixel_scalar()?.max(0.0)),
     }
     Dirty::HIT => {
         stop_propagation: bool = false => "stop-propagation" => typed_value!(v, Bool)?,
+        /// Expands the node's pointer target in local coordinates without affecting layout or paint.
+        hit_slop: EdgeInsets = EdgeInsets::ZERO,
     }
     Dirty::PAINT => {
         background: Color = Color::TRANSPARENT => "background" | "bg" => typed_value!(v, Color)?,
         border_color: Color = Color::TRANSPARENT => "border-color" => typed_value!(v, Color)?,
-        corners: Corners = Corners::default() => "radius" => Corners::all(v.pixel_scalar()?.max(0.0)),
         /// Per-side visual border widths. Layout uses `border_width`.
         paint_border: Option<NineSliceInsets> = None,
         /// Signed shadow sigma in logical pixels (positive for drop, negative for inset).
@@ -302,6 +304,7 @@ impl NodeStyle {
         pub fn clips_children(&self) -> bool = self.clip_children || self.overflow != Overflow::Visible;
         pub(crate) fn painted_border(&self) -> NineSliceInsets = self.paint_border.unwrap_or(NineSliceInsets::all(self.border_width));
         fn paint_order_key(&self) -> (Display, i32, bool) = (self.display, self.z_index, self.clips_children());
+        fn hit_shape_key(&self) -> (PointerEvents, Corners, EdgeInsets) = (self.pointer_events, self.corners, self.hit_slop);
         /// Applies a named style property shared by declarative and runtime updates.
         #[must_use]
         pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool = self.update_property(name, value).is_some();
@@ -812,9 +815,9 @@ impl UiTree {
         let flags = old.changed_flags(&style);
         if !flags.is_empty() {
             let order_changed = old.paint_order_key() != style.paint_order_key();
-            let pointer_changed = old.pointer_events != style.pointer_events;
+            let hit_shape_changed = old.hit_shape_key() != style.hit_shape_key();
             *old = style;
-            self.style_changed(id, flags, order_changed, pointer_changed);
+            self.style_changed(id, flags, order_changed, hit_shape_changed);
         }
         Ok(())
     }
@@ -846,11 +849,11 @@ impl UiTree {
         }
         let style = &mut self.styles[id];
         let order = style.paint_order_key();
-        let pointer_events = style.pointer_events;
+        let hit_shape = style.hit_shape_key();
         if let Some(flags) = style.update_property(prop, value) {
             let order_changed = order != style.paint_order_key();
-            let pointer_changed = pointer_events != style.pointer_events;
-            return self.style_changed(id, flags, order_changed, pointer_changed);
+            let hit_shape_changed = hit_shape != style.hit_shape_key();
+            return self.style_changed(id, flags, order_changed, hit_shape_changed);
         }
         if self.kinds[id].text_content().is_none() {
             return false;
@@ -872,7 +875,7 @@ impl UiTree {
         id: NodeId,
         flags: DirtyFlags,
         order_changed: bool,
-        pointer_changed: bool,
+        hit_shape_changed: bool,
     ) -> bool {
         if order_changed {
             self.invalidate_paint_order();
@@ -884,7 +887,7 @@ impl UiTree {
             }
         }
         self.invalidate(id, flags, InvalidationCause::Property);
-        if (order_changed || pointer_changed) && !self.layers.is_closed(id) {
+        if (order_changed || hit_shape_changed) && !self.layers.is_closed(id) {
             self.reconcile_active_pointer_hover();
         }
         !flags.is_empty()
