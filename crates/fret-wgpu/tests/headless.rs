@@ -556,7 +556,7 @@ fn offscreen_ui_matches_golden() {
         ("Ahem", font_test_data::AHEM),
     ] {
         assert!(
-            ui.draw_list().glyphs.iter().any(|glyph| {
+            ui.draw_list().glyphs().iter().any(|glyph| {
                 ui.font(glyph.key.font_id)
                     .is_some_and(|font| font.face.data.data() == bytes)
             }),

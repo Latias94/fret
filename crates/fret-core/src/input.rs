@@ -91,7 +91,9 @@ records! {
     #[derive(Clone, PartialEq, Copy, Eq, Hash)]
     pub enum PointerButton { Primary, Secondary, Middle, Other(u16), }
     #[derive(Clone, PartialEq, Copy, Eq, Default)]
-    pub enum CursorIcon { #[default] Default, Pointer, Text, Crosshair, Grab, Grabbing, }
+    pub enum CursorIcon { #[default] Default, Pointer, Text, Crosshair, Grab, Grabbing,
+        EwResize, NsResize, NeswResize, NwseResize, ColResize, RowResize, Move,
+        NotAllowed, Wait, Progress, Help, Copy, ZoomIn, ZoomOut, }
     #[derive(Clone, PartialEq, Copy, Default)]
     pub struct InputResponse {
         pub consumed: bool,
@@ -117,7 +119,7 @@ records! {
     #[derive(Clone, PartialEq)]
     pub struct UiCue {
         pub source: NodeId, pub trigger: CueTrigger, pub cue: CueId, pub haptic: HapticKind,
-        pub source_kind: ChangeSource, pub screen_pos: [f32; 2],
+        pub source_kind: ChangeSource, pub seat: u32, pub screen_pos: [f32; 2],
     }
 
     #[derive(Clone, PartialEq, Copy)]
@@ -248,6 +250,7 @@ input_events! {
         Wheel => Wheel(delta: [f32; 2]) = "wheel",
     }
     other {
+        PointerLeave { id: PointerId },
         PointerCancel { id: PointerId },
         WindowFocus(bool),
         KeyDown { stroke: KeyStroke, repeat: bool },
@@ -386,7 +389,7 @@ records! {
         drag_origin: Option<Arc<()>>, drag: Option<DragSession>,
         drag_preview: Option<NodeId>, drag_over: Option<DropHit>,
         cues: Vec<UiCue>, actions: Vec<UiAction>, keymap: Keymap,
-        device: ActiveInputDevice, mouse_drift: [f32; 2],
+        device: ActiveInputDevice, seat: u32, mouse_drift: [f32; 2],
         activation: Option<NodeId>, navigation: Option<NavDirection>, pointer_lock: Option<bool>,
     }
 }
@@ -430,6 +433,8 @@ impl UiTree {
         }
     }
     accessors! {
+        /// Tags subsequent cues with the caller's active controller or player.
+        pub fn set_input_seat(&mut self, seat: u32) -> () = self.input.seat = seat;
         pub fn set_cue(&mut self, id: NodeId, trigger: CueTrigger, cue: Option<CueSpec>) -> () = {
             if let Some(node) = self.input_node(id, cue.is_some()) {
                 node.cues.retain(|(kind, _)| *kind != trigger);
@@ -439,7 +444,7 @@ impl UiTree {
         pub(crate) fn emit_cue(&mut self, source: NodeId, trigger: CueTrigger, source_kind: ChangeSource, screen_pos: [f32; 2]) -> bool = {
             let cue = self.input.nodes.get(source).and_then(|node| node.cues.iter().find(|(kind, _)| *kind == trigger));
             let Some((_, cue)) = cue else { return false };
-            self.input.cues.push(UiCue { source, trigger, cue: cue.cue.clone(), haptic: cue.haptic, source_kind, screen_pos });
+            self.input.cues.push(UiCue { source, trigger, cue: cue.cue.clone(), haptic: cue.haptic, source_kind, seat: self.input.seat, screen_pos });
             true
         };
         pub fn drain_cues(&mut self) -> Vec<UiCue> = std::mem::take(&mut self.input.cues);
@@ -644,6 +649,7 @@ impl UiTree {
             }
         }
     }
+    /// Claims the pointer for a gesture without inheriting an implicit click or drag.
     pub fn capture_pointer(&mut self, spec: PointerCapture) -> bool {
         if self
             .drag_session()
@@ -673,13 +679,7 @@ impl UiTree {
     ) -> Option<Capture> {
         let captures = &mut self.input.captures;
         let old = take_by(captures, |c| c.spec.id == id);
-        captures.extend(spec.map(|spec| Capture {
-            spec,
-            press: press.or_else(|| {
-                old.filter(|c| (c.spec.target, c.spec.button) == (spec.target, spec.button))
-                    .and_then(|c| c.press)
-            }),
-        }));
+        captures.extend(spec.map(|spec| Capture { spec, press }));
         if spec.is_some_and(|c| c.pointer_lock) {
             self.input.pointer_lock = Some(true);
         } else if old.is_some_and(|c| c.spec.pointer_lock)
@@ -1076,6 +1076,12 @@ impl UiTree {
             let response = self.cancel_pointer(id, false);
             self.release_buttons(Some(id));
             response
+        } else if let InputEvent::PointerLeave { id } = event {
+            self.update_hover(id, None, [0.0; 2]);
+            if self.pointer_drag(id).is_some() {
+                self.set_drag_over(None);
+            }
+            InputResponse::default()
         } else {
             self.dispatch_keys(root, event, &mut path)
         };
@@ -1172,7 +1178,7 @@ impl UiTree {
                 .contains(x, y)
                 .then_some((target, [x - rect.x, y - rect.y]));
         }
-        use CursorIcon::*;
+        use CursorIcon::{Crosshair, Default, Grabbing, Pointer, Text};
         let clickable = || {
             path.iter()
                 .any(|&id| self.event_action(id, "click").is_some())

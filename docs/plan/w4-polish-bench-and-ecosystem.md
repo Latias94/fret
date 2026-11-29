@@ -5,7 +5,7 @@
 
 > [!IMPORTANT]
 > **Hard Core Isolation & Budget Rules (Enforced by `tools/check_boundaries.py`)**:
-> 1. **Core 6 crates stay frozen**: Never add a 7th crate to root `Cargo.toml`'s `[workspace].members`. Keep core LOC under tight ceilings (`fret-core <= 5,750`, `fret-data <= 4,550`, `fret-host <= 3,150`, `WGSL <= 5`, `ADRs <= 12`, `unsafe_code = "forbid"`, zero direct `syn`/`quote`/`proc-macro2` in core).
+> 1. **Core 6 crates stay frozen**: Never add a 7th crate to root `Cargo.toml`'s `[workspace].members`. Keep core LOC under tight ceilings (`fret-core <= 5,650`, `fret-data <= 4,550`, `fret-host <= 3,150`, `WGSL <= 5`, `ADRs <= 12`, `unsafe_code = "forbid"`, zero direct `syn`/`quote`/`proc-macro2` in core).
 > 2. **Isolated sibling workspaces inside the repo**: Place peer benchmarks in `benches/fret-bench/` (its own `[workspace]`) and external ecosystem crates in `kits/` (its own `[workspace]`), and add `exclude = ["benches/fret-bench", "kits"]` to root `Cargo.toml` so peer frameworks (`egui`, `gpui`, `slint`) and proc-macro/test kits never enter the 6-crate core dependency graph.
 > 3. **Recommended commit cadence**: Execute cleanly in order `Part 0 → Part A → Part B → Part C` directly on `main` (landing separate clean commits per part is encouraged so each phase is independently verifiable).
 
@@ -118,9 +118,10 @@ Follow the 3-layer separation from [ADR-0010](../adr/0010-performance-registries
    - `cargo fmt --all -- --check`
    - `cargo test --workspace && cargo test -p fret-wgpu --features vello && cargo test -p fret-host --features vello`
    - `cargo clippy --workspace --all-targets -- -D warnings && cargo clippy -p fret-wgpu --all-targets --features vello -- -D warnings && cargo clippy -p fret-host --all-targets --features vello -- -D warnings`
-   - `python3 tools/check_boundaries.py` (`fret-core <= 5,750`, `fret-data <= 4,550`, `fret-host <= 3,150`, `WGSL <= 5`, `ADRs <= 12`)
-   - `cargo check -p fret-core --features complex-scripts && cargo check -p fret-host --features complex-scripts`
-   - `cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets && cargo check --target wasm32-unknown-unknown -p fret-wgpu --features vello && cargo check --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox`
+   - `python3 tools/check_boundaries.py` (`fret-core <= 5,650`, `fret-data <= 4,550`, `fret-host <= 3,150`, `WGSL <= 5`, `ADRs <= 12`)
+   - Compilation:
+     - `cargo check -p fret-core --features complex-scripts && cargo check -p fret-host --features complex-scripts`
+     - `cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets && cargo check --target wasm32-unknown-unknown -p fret-wgpu --features vello && cargo check --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox`
    - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
    - `cargo publish --workspace --dry-run` (verifying `LICENSE-MIT`, `LICENSE-APACHE`, and `README.md` inside every `.crate` archive)
 2. **Isolated workspaces**:

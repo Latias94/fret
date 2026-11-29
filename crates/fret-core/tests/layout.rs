@@ -2,7 +2,7 @@ use fret_core::layout::{
     AlignItems, AvailableSpace, Direction, Display, EdgeInsets, FlexDirection, JustifyContent,
     Length, Overflow, Position, SafeEdge, Size, ViewportMetrics, fr, layout_tree, length,
 };
-use fret_core::text::ResolvedTextStyle;
+use fret_core::text::{ResolvedTextStyle, TextStyle};
 use fret_core::{DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree, UiValue};
 use fret_render::Rect;
 
@@ -315,12 +315,14 @@ fn viewport_resize_and_external_measure_revision_update_a_clean_root() {
     );
     assert_eq!(tree.bounds(root).unwrap().width, 100.0);
     tree.clear_dirty();
+    assert!(!tree.has_dirty_visuals());
     layout_tree(
         &mut tree,
         ViewportMetrics::new((120.0, 100.0)),
         measure(0.5),
     );
     assert_eq!(tree.bounds(root).unwrap().width, 60.0);
+    assert!(tree.has_dirty_visuals());
     tree.mark_dirty(root, DirtyFlags::LAYOUT);
     layout_tree(
         &mut tree,
@@ -328,4 +330,52 @@ fn viewport_resize_and_external_measure_revision_update_a_clean_root() {
         measure(0.25),
     );
     assert_eq!(tree.bounds(root).unwrap().width, 30.0);
+    tree.clear_dirty();
+    tree.remove_subtree(root);
+    assert!(tree.dirty_nodes().is_empty());
+    assert!(tree.has_dirty_visuals());
+}
+
+#[test]
+fn negative_leaf_measurements_collapse_without_inverting_overflow() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Text("Label".into()), NodeStyle::default());
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((100.0, 40.0)),
+        |_, _, _, _, _| Size {
+            width: -5.0,
+            height: -2.0,
+        },
+    );
+    assert_eq!(tree.bounds(root), Some(Rect::new(0.0, 0.0, 0.0, 0.0)));
+}
+
+#[test]
+fn viewport_font_scale_can_dirty_paint_without_changing_bounds() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Text("Label".into()),
+        NodeStyle {
+            width: Length::Px(100.0),
+            height: Length::Px(40.0),
+            ..NodeStyle::default()
+        },
+    );
+    tree.set_text_style(
+        root,
+        TextStyle {
+            font_size: Length::Rem(1.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut metrics = ViewportMetrics::new((100.0, 40.0));
+    layout_tree(&mut tree, metrics, |_, _, _, _, _| Size::ZERO);
+    let bounds = tree.bounds(root);
+    tree.clear_dirty();
+    metrics.root_font_size = 20.0;
+    layout_tree(&mut tree, metrics, |_, _, _, _, _| Size::ZERO);
+    assert_eq!(tree.bounds(root), bounds);
+    assert!(tree.has_dirty_visuals());
 }

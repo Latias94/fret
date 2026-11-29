@@ -79,11 +79,7 @@ pub(super) fn render_offscreen<'a>(
         .expect("headless golden adapter");
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
         .expect("headless golden device");
-    let key = PassTargetKey {
-        color_format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        depth_format: None,
-        sample_count: 1,
-    };
+    let key = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb, None, 1);
     let surface = UiSurface::Offscreen {
         width: width as f32,
         height: height as f32,

@@ -3,6 +3,8 @@
 mod resources;
 
 use std::{
+    cell::Cell,
+    hash::{Hash, Hasher},
     mem::size_of,
     num::NonZeroU64,
     sync::{Arc, Mutex},
@@ -59,12 +61,78 @@ impl Default for GammaParams {
     }
 }
 
-/// Attachment formats and sample count of the caller's render pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Attachment formats, depth comparison, and sample count of the caller's render pass.
+#[derive(Debug, Clone, Copy)]
 pub struct PassTargetKey {
     pub color_format: wgpu::TextureFormat,
     pub depth_format: Option<wgpu::TextureFormat>,
+    /// Defaults to `LessEqual` with a depth attachment and is ignored without one.
+    pub depth_compare: Option<wgpu::CompareFunction>,
     pub sample_count: u32,
+}
+
+impl PassTargetKey {
+    pub const fn new(
+        color_format: wgpu::TextureFormat,
+        depth_format: Option<wgpu::TextureFormat>,
+        sample_count: u32,
+    ) -> Self {
+        Self {
+            color_format,
+            depth_format,
+            depth_compare: None,
+            sample_count,
+        }
+        .with_depth_compare(wgpu::CompareFunction::LessEqual)
+    }
+
+    pub const fn with_depth_compare(mut self, compare: wgpu::CompareFunction) -> Self {
+        self.depth_compare = if self.depth_format.is_some() {
+            Some(compare)
+        } else {
+            None
+        };
+        self
+    }
+
+    /// Returns the comparison used by pipelines, including defaults for struct literals.
+    pub const fn effective_depth_compare(self) -> Option<wgpu::CompareFunction> {
+        match (self.depth_format, self.depth_compare) {
+            (None, _) => None,
+            (Some(_), None) => Some(wgpu::CompareFunction::LessEqual),
+            (Some(_), compare) => compare,
+        }
+    }
+
+    fn pipeline_key(
+        self,
+    ) -> (
+        wgpu::TextureFormat,
+        Option<wgpu::TextureFormat>,
+        Option<wgpu::CompareFunction>,
+        u32,
+    ) {
+        (
+            self.color_format,
+            self.depth_format,
+            self.effective_depth_compare(),
+            self.sample_count,
+        )
+    }
+}
+
+impl PartialEq for PassTargetKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.pipeline_key() == other.pipeline_key()
+    }
+}
+
+impl Eq for PassTargetKey {}
+
+impl Hash for PassTargetKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.pipeline_key().hash(state);
+    }
 }
 
 /// Pipeline and batching contract for one target of a named custom material.
@@ -175,24 +243,39 @@ struct Geometry {
     instances: Vec<QuadInstance>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PrepareSignature {
+    draw_list: (u64, u64),
+    surface: UiSurface,
+    target: PassTargetKey,
+    atlas_revision: u64,
+    resource_revision: u64,
+    gamma: GammaParams,
+    hdr_white_scale: f32,
+    target_encoding: ColorTransfer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrepareReuse {
+    Ready,
+    PendingSubmission,
+    UnresolvedFont,
+}
+
 #[derive(Debug)]
 struct PreparedPass {
     queue: wgpu::Queue,
-    target: PassTargetKey,
+    signature: PrepareSignature,
+    reuse: PrepareReuse,
     viewport_size: [f32; 2],
     pixel_extent: [u32; 2],
     scale: f32,
-    gamma: GammaParams,
     world_from_pixels: Option<Matrix>,
 }
 
 impl PreparedPass {
-    fn new(
-        queue: &wgpu::Queue,
-        target: PassTargetKey,
-        surface: UiSurface,
-        gamma: GammaParams,
-    ) -> Result<Self, RenderError> {
+    fn new(queue: &wgpu::Queue, signature: PrepareSignature) -> Result<Self, RenderError> {
+        let surface = signature.surface;
         let (width, height) = surface.logical_size();
         let scale = surface.scale_factor();
         let viewport_size = [width * scale, height * scale];
@@ -224,11 +307,11 @@ impl PreparedPass {
         };
         Ok(Self {
             queue: queue.clone(),
-            target,
+            signature,
+            reuse: PrepareReuse::Ready,
             viewport_size,
             pixel_extent: viewport_size.map(|size| size.floor() as u32),
             scale,
-            gamma,
             world_from_pixels,
         })
     }
@@ -268,6 +351,16 @@ impl UiPassState {
     pub fn set_target_encoding(&mut self, encoding: ColorTransfer) {
         self.target_encoding = encoding;
     }
+
+    /// Makes the latest staged instance upload reusable after its encoder is submitted.
+    /// Pass the submission of that encoder before preparing this state again.
+    pub fn staging_submitted(&mut self, _submission: &wgpu::SubmissionIndex) {
+        if let Some(frame) = &mut self.prepared
+            && frame.reuse == PrepareReuse::PendingSubmission
+        {
+            frame.reuse = PrepareReuse::Ready;
+        }
+    }
 }
 
 /// Device-shared pipelines, glyph atlas, textures, and custom materials.
@@ -286,6 +379,7 @@ pub struct WgpuUiRenderer {
     material_names: FxHashMap<Box<str>, MaterialId>,
     materials: FxHashMap<(MaterialId, PassTargetKey), Material>,
     atlas: GlyphAtlas,
+    resource_revision: u64,
 }
 
 impl WgpuUiRenderer {
@@ -328,6 +422,7 @@ impl WgpuUiRenderer {
             material_names: FxHashMap::default(),
             materials: FxHashMap::default(),
             atlas,
+            resource_revision: 0,
         }
     }
 
@@ -379,6 +474,7 @@ impl WgpuUiRenderer {
                 }),
             );
         }
+        self.resource_revision += 1;
     }
 
     /// Replaces a registered view. A view or filter update reaches prepared states that share
@@ -394,7 +490,9 @@ impl WgpuUiRenderer {
 
     /// Removes the registry entry. Previously prepared states may still draw it.
     pub fn unregister_external_texture(&mut self, id: TextureId) -> bool {
-        self.textures.remove(&id).is_some()
+        let removed = self.textures.remove(&id).is_some();
+        self.resource_revision += u64::from(removed);
+        removed
     }
 
     pub fn external_texture_count(&self) -> usize {
@@ -434,6 +532,7 @@ impl WgpuUiRenderer {
                 extra_group,
             },
         );
+        self.resource_revision += 1;
         id
     }
 
@@ -452,6 +551,7 @@ impl WgpuUiRenderer {
             return false;
         };
         material.extra_group = Some(bind_group);
+        self.resource_revision += 1;
         true
     }
 
@@ -459,10 +559,13 @@ impl WgpuUiRenderer {
         let count = self.materials.len();
         self.materials
             .retain(|(registered, _), _| *registered != id);
-        self.materials.len() != count
+        let removed = self.materials.len() != count;
+        self.resource_revision += u64::from(removed);
+        removed
     }
 
-    /// Clears cached glyph IDs when changing font namespaces. Prepared states keep their pages.
+    /// Invalidates glyphs and prepare signatures before reusing font IDs for different sources.
+    /// Previously prepared and recorded passes keep their pages.
     pub fn clear_glyph_atlas(&mut self) {
         self.atlas.clear();
     }
@@ -484,7 +587,8 @@ impl WgpuUiRenderer {
     }
 
     /// Prepares a frame, querying the caller's font cache on glyph atlas misses.
-    /// All states use one font ID namespace until [`Self::clear_glyph_atlas`] is called.
+    /// A font ID must identify the same face, variations, and synthesis across all surfaces
+    /// until [`Self::clear_glyph_atlas`] is called.
     pub fn prepare_with_fonts<'a>(
         &mut self,
         state: &mut UiPassState,
@@ -505,7 +609,7 @@ impl WgpuUiRenderer {
                     .write_buffer_with(buffer, 0, size)
                     .ok_or(RenderError::InstanceUploadFailed)?;
                 write_instances(upload.slice(..), instances, permutation);
-                Ok(())
+                Ok(PrepareReuse::Ready)
             },
         )
     }
@@ -525,6 +629,8 @@ impl WgpuUiRenderer {
     }
 
     /// Records the instance upload into the caller's encoder before the UI pass.
+    /// To reuse a staged upload on later prepares, call [`UiPassState::staging_submitted`]
+    /// after submitting that encoder.
     pub fn prepare_with_staging<'a>(
         &mut self,
         state: &mut UiPassState,
@@ -543,7 +649,7 @@ impl WgpuUiRenderer {
             |buffer, size, instances, permutation| {
                 let mut view = upload.belt.write_buffer(upload.encoder, buffer, 0, size);
                 write_instances(view.slice(..), instances, permutation);
-                Ok(())
+                Ok(PrepareReuse::PendingSubmission)
             },
         )
     }
@@ -560,10 +666,30 @@ impl WgpuUiRenderer {
             NonZeroU64,
             &[QuadInstance],
             &[u32],
-        ) -> Result<(), RenderError>,
+        ) -> Result<PrepareReuse, RenderError>,
     ) -> Result<FrameStats, RenderError> {
         if !Arc::ptr_eq(&state.renderer_id, &self.id) {
             return Err(RenderError::ForeignPassState);
+        }
+        let signature = PrepareSignature {
+            draw_list: list.cache_key(),
+            surface,
+            target,
+            atlas_revision: self.atlas.revision(),
+            resource_revision: self.resource_revision,
+            gamma: self.gamma,
+            hdr_white_scale: state.hdr_white_scale,
+            target_encoding: state.target_encoding,
+        };
+        self.atlas.begin_frame();
+        if state.prepared.as_ref().is_some_and(|frame| {
+            frame.reuse == PrepareReuse::Ready
+                && frame.queue == *queue
+                && frame.signature == signature
+        }) {
+            state.last_stats.instance_upload_bytes = 0;
+            state.last_stats.atlas_upload_bytes = 0;
+            return Ok(state.last_stats);
         }
         state.prepared = None;
         state.last_stats = FrameStats::default();
@@ -574,10 +700,18 @@ impl WgpuUiRenderer {
         }
         let pins = Arc::get_mut(&mut state.glyph_pins).expect("unique frame glyph pins");
         pins.clear();
-        let pass = PreparedPass::new(queue, target, surface, self.gamma)?;
+        let mut pass = PreparedPass::new(queue, signature)?;
+        let unresolved_font = Cell::new(false);
+        let resolve = |id| {
+            let source = fonts(id);
+            if source.is_none() {
+                unresolved_font.set(true);
+            }
+            source
+        };
         let geometry = &mut state.geometry;
         let mut stats = self
-            .collect(geometry, list, surface, &pass, &fonts, pins)
+            .collect(geometry, list, surface, &pass, &resolve, pins)
             .inspect_err(|_| {
                 geometry.batcher.invalidate();
                 pins.clear();
@@ -602,7 +736,7 @@ impl WgpuUiRenderer {
             );
         }
         if let Some(size) = NonZeroU64::new(size) {
-            upload(
+            pass.reuse = upload(
                 &state.instances_buffer,
                 size,
                 &geometry.instances,
@@ -610,8 +744,12 @@ impl WgpuUiRenderer {
             )
             .inspect_err(|_| pins.clear())?;
         }
+        if unresolved_font.get() {
+            pass.reuse = PrepareReuse::UnresolvedFont;
+        }
         stats.instance_upload_bytes = size;
         stats.atlas_upload_bytes = self.atlas.flush(queue);
+        pass.signature.atlas_revision = self.atlas.revision();
         self.pipelines
             .entry(target)
             .or_insert_with(|| self.shaders.pipelines(&self.device, target));
@@ -661,8 +799,7 @@ impl WgpuUiRenderer {
         let mut transform = 0;
         let mut clip = Bounds::from_rect(Rect::new(0.0, 0.0, width, height));
         let mut raster = glyph_raster(pass.scale, IDENTITY);
-        self.atlas.begin_frame();
-        for cmd in &list.commands {
+        for cmd in list.commands() {
             match *cmd {
                 DrawCmd::SdfQuad {
                     bounds,
@@ -769,7 +906,7 @@ impl WgpuUiRenderer {
                     let start = glyph_start as usize;
                     let count = glyph_count as usize;
                     let glyphs = list
-                        .glyphs
+                        .glyphs()
                         .get(start..start.saturating_add(count))
                         .ok_or(RenderError::InvalidGlyphRange)?;
                     if clip.is_empty() {
@@ -816,7 +953,7 @@ impl WgpuUiRenderer {
                 } => {
                     let registered = self
                         .materials
-                        .get(&(material, pass.target))
+                        .get(&(material, pass.signature.target))
                         .ok_or(RenderError::MissingMaterial(material))?;
                     if registered.extra_layout.is_some() && registered.extra_group.is_none() {
                         return Err(RenderError::MissingMaterialBindGroup(material));
@@ -920,7 +1057,8 @@ impl WgpuUiRenderer {
         let view_proj = frame
             .world_from_pixels
             .map_or(projection, |world| mul(projection, world));
-        let hdr_white_scale = if frame.target.color_format == wgpu::TextureFormat::Rgba16Float {
+        let target = frame.signature.target;
+        let hdr_white_scale = if target.color_format == wgpu::TextureFormat::Rgba16Float {
             state.hdr_white_scale
         } else {
             1.0
@@ -929,15 +1067,15 @@ impl WgpuUiRenderer {
             view_proj,
             viewport_size: frame.viewport_size,
             scale_factor: frame.scale,
-            target_encoding: if frame.target.color_format.is_srgb() {
+            target_encoding: if target.color_format.is_srgb() {
                 1
             } else if state.target_encoding == ColorTransfer::Srgb {
                 2
             } else {
                 0
             },
-            gamma: frame.gamma.gamma,
-            contrast: frame.gamma.contrast,
+            gamma: frame.signature.gamma.gamma,
+            contrast: frame.signature.gamma.contrast,
             hdr_white_scale,
             padding: 0.0,
             local_transform: IDENTITY,
@@ -947,7 +1085,7 @@ impl WgpuUiRenderer {
         let mut active_transform = None;
         let mut active_pipeline = None;
         let mut active_scissor = None;
-        let pipelines = &self.pipelines[&frame.target];
+        let pipelines = &self.pipelines[&target];
         if !state.glyph_pins.is_empty() {
             let pins = Arc::clone(&state.glyph_pins);
             pass.on_submitted_work_done(move || drop(pins));

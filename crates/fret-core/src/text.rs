@@ -27,6 +27,7 @@ use crate::{
     DirtyFlags, NodeId, NodeKind, UiTree,
     input::{ChangeSource, CommitPolicy, EditPhase, KeyCode, KeyStroke, NavDirection},
     layout::{AvailableSpace, DEFAULT_ROOT_FONT_SIZE, Direction, Length},
+    semantics::SemanticsFlags,
     tree::{accessors, parse_enum, records},
     value::{UiValue, update, update_str},
 };
@@ -43,6 +44,15 @@ records! {
     #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     /// Paragraph direction used for shaping and logical alignment.
     pub enum TextDirection { #[default] Auto, Inherit, Ltr, Rtl, }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    /// Host input method purpose for the focused editor.
+    pub enum ImePurpose { Normal, Password }
+    #[derive(Clone, PartialEq)]
+    /// Host IME state with a candidate area in surface-local logical pixels.
+    pub struct ImeQuery {
+        pub node: NodeId, pub purpose: ImePurpose, pub cursor_area: Rect,
+        pub marked_range_utf16: Option<Range<usize>>,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -562,11 +572,6 @@ impl TextLayoutCache {
     }
 }
 
-accessors! {
-    fn positive_or(value: f32, fallback: f32) -> f32 =
-        if value.is_finite() && value > 0.0 { value } else { fallback };
-}
-
 records! {
     #[derive()]
     struct Composition { marked: Range<usize>, replaced: String, selection: [usize; 2] }
@@ -590,6 +595,7 @@ impl TextEditState {
         pub fn caret_utf16(&self) -> usize = self.utf16_offset(self.caret());
         pub fn selection(&self) -> Range<usize> = self.selection[0].min(self.caret())..self.selection[0].max(self.caret());
         pub(crate) fn composing(&self) -> bool = self.composition.is_some();
+        fn marked_range(&self) -> Option<Range<usize>> = Some(self.composition.as_ref()?.marked.clone());
         fn utf16_byte_range(&self, range: Range<usize>) -> Option<Range<usize>> = byte_range(&self.draft, range);
         fn utf16_offset(&self, byte: usize) -> usize = self.draft[..byte].encode_utf16().count();
         fn to_utf16(&self, range: Range<usize>) -> Range<usize> = self.utf16_offset(range.start)..self.utf16_offset(range.end);
@@ -598,6 +604,14 @@ impl TextEditState {
             let (layout, bounds, font_size) = geometry.as_ref()?;
             Some(f(layout, *bounds, *font_size))
         };
+        fn range_bounds(&self, range: Range<usize>) -> Option<Rect> = self.geometry(|layout, bounds, font_size| {
+            let selection = selection_at(layout, [range.start, range.end]);
+            let mut rect = None;
+            selection.geometry_with(layout, |r, _| {
+                rect = Some(rect.map_or(r, |prev: BoundingBox| prev.union(r)));
+            });
+            rect.map_or_else(|| caret_rect(layout, bounds, selection, font_size), |r| logical_rect(layout, bounds, r))
+        });
     }
     fn replace(&mut self, range: Range<usize>, text: &str) {
         let end = range.start + text.len();
@@ -729,8 +743,6 @@ impl UiTree {
         true
     }
     accessors! {
-        fn editing_text(&mut self, id: NodeId) -> Option<&mut TextEditState> =
-            self.text_edits.get_mut(id).filter(|edit| edit.is_editing());
         fn text_action(&mut self, id: NodeId, binding: crate::WriteBinding, phase: EditPhase, source: ChangeSource, text: SmolStr) -> () =
             self.emit_action(binding.action(id, UiValue::Str(text.into()), phase, source));
         fn publish_text_draft(&mut self, id: NodeId, binding: crate::WriteBinding, source: ChangeSource) -> () = {
@@ -763,7 +775,7 @@ impl UiTree {
         text: &str,
         selected: Option<Range<usize>>,
     ) -> bool {
-        let Some(edit) = self.editing_text(id) else {
+        let Some(edit) = self.text_edits.get_mut(id).filter(|edit| edit.is_editing()) else {
             return false;
         };
         if text.is_empty() {
@@ -791,44 +803,72 @@ impl UiTree {
         self.sync_text_draft(id);
         true
     }
-    pub(crate) fn commit_text(&mut self, id: NodeId, text: &str, source: ChangeSource) -> bool {
-        let Some(edit) = self.editing_text(id) else {
-            return false;
-        };
-        let range = edit
-            .composition
-            .as_ref()
-            .map_or_else(|| edit.selection(), |mark| mark.marked.clone());
-        self.replace_draft(id, range, text, source)
-    }
-    fn replace_draft(
-        &mut self,
-        id: NodeId,
-        range: Range<usize>,
-        text: &str,
-        source: ChangeSource,
-    ) -> bool {
-        let edit = &mut self.text_edits[id];
-        let base = edit.composition.take();
-        let previous = base
-            .as_ref()
-            .map_or(&edit.draft[range.clone()], |mark| &mark.replaced);
-        let changed = previous != text;
-        edit.replace(range, text);
-        self.sync_text_draft(id);
-        if changed && let Some(binding) = self.write_binding(id, "value") {
-            self.publish_text_draft(id, binding, source);
-        }
-        true
-    }
     accessors! {
+        fn active_text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edit(id).filter(|edit| edit.is_editing());
+        fn non_composing_edit(&self, id: NodeId) -> Option<&TextEditState> = self.active_text_edit(id).filter(|edit| !edit.composing());
+        fn secret_text(&self, id: NodeId) -> bool = self.semantic_flags(id).contains(SemanticsFlags::SECRET);
+        fn replace_draft(&mut self, id: NodeId, range: Range<usize>, text: &str, source: ChangeSource) -> bool = {
+            let edit = &mut self.text_edits[id];
+            let base = edit.composition.take();
+            let previous = base.as_ref().map_or(&edit.draft[range.clone()], |mark| &mark.replaced);
+            let changed = previous != text;
+            edit.replace(range, text);
+            self.sync_text_draft(id);
+            if changed && let Some(binding) = self.write_binding(id, "value") {
+                self.publish_text_draft(id, binding, source);
+            }
+            true
+        };
+        pub(crate) fn commit_text(&mut self, id: NodeId, text: &str, source: ChangeSource) -> bool =
+            self.active_text_edit(id).map(|edit| edit.marked_range().unwrap_or_else(|| edit.selection()))
+                .is_some_and(|range| self.replace_draft(id, range, text, source));
+        /// Returns IME state for the focused editor. Geometry uses the latest text extraction.
+        pub fn ime_query(&self) -> Option<ImeQuery> = {
+            let node = self.focused()?;
+            let edit = self.active_text_edit(node)?;
+            let marked = edit.marked_range();
+            let caret = edit.caret();
+            let (content, style) = self.text_layout_inputs(node);
+            let world = self.node_to_surface(node)?;
+            let candidate = edit.range_bounds(marked.clone().unwrap_or(caret..caret))
+                .unwrap_or_else(|| first_line_caret(content, style.font_size));
+            let mut cursor_area = clip_cursor_area(world.bounds(candidate), world.bounds(content));
+            let transformed = self.has_visual_transforms();
+            for parent in self.ancestors(node).skip(1).filter(|&id| self.styles[id].clips_children()) {
+                let clip = if transformed { self.visual_bounds(parent)? } else { self.bounds[parent] };
+                cursor_area = clip_cursor_area(cursor_area, clip);
+            }
+            let purpose = if self.secret_text(node) { ImePurpose::Password } else { ImePurpose::Normal };
+            Some(ImeQuery { node, purpose, cursor_area, marked_range_utf16: marked.map(|range| edit.to_utf16(range)) })
+        };
+        fn clipboard_selection(&self) -> Option<(NodeId, Range<usize>, &str)> = {
+            let id = self.focused()?;
+            let edit = self.non_composing_edit(id)?;
+            let range = edit.selection();
+            if range.is_empty() || self.secret_text(id) { return None; }
+            Some((id, range.clone(), edit.draft.get(range)?))
+        };
+        /// Borrows selected text without exporting secrets or active preedit.
+        pub fn copy_selection(&self) -> Option<&str> = self.clipboard_selection().map(|(_, _, text)| text);
+        /// Cuts the selection through the binding commit path when copying is allowed.
+        pub fn cut_selection(&mut self, source: ChangeSource) -> Option<String> = {
+            let (id, range, text) = self.clipboard_selection()?;
+            let text = text.to_owned();
+            self.replace_draft(id, range, "", source).then_some(text)
+        };
+        /// Replaces the focused selection, including in password editors, outside preedit.
+        pub fn paste_text(&mut self, text: &str, source: ChangeSource) -> bool = {
+            let Some(id) = self.focused() else { return false; };
+            let Some(range) = self.non_composing_edit(id).map(TextEditState::selection) else { return false; };
+            self.replace_draft(id, range, text, source)
+        };
         pub fn selected_range_utf16(&self, id: NodeId) -> Option<Range<usize>> = {
             let edit = self.text_edit(id)?;
             Some(edit.to_utf16(edit.selection()))
         };
         pub fn marked_range_utf16(&self, id: NodeId) -> Option<Range<usize>> = {
             let edit = self.text_edit(id)?;
-            Some(edit.to_utf16(edit.composition.as_ref()?.marked.clone()))
+            Some(edit.to_utf16(edit.marked_range()?))
         };
         pub fn text_for_range(&self, id: NodeId, range: Range<usize>) -> Option<&str> = {
             let edit = self.text_edit(id)?;
@@ -851,6 +891,19 @@ impl UiTree {
             if update(&mut self.text_edits[id].selection, selection) {
                 self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
             }
+        };
+        pub fn replace_text_in_range_utf16(&mut self, id: NodeId, range: Range<usize>, text: &str, source: ChangeSource) -> bool = {
+            let range = self.active_text_edit(id).and_then(|edit| {
+                edit.utf16_byte_range(range).filter(|range| edit.marked_range()
+                    .is_none_or(|marked| source == ChangeSource::Keyboard && marked == *range))
+            });
+            range.is_some_and(|range| self.replace_draft(id, range, text, source))
+        };
+        /// Returns surface-space geometry for IME candidate placement after text extraction.
+        pub fn bounds_for_range(&self, id: NodeId, range: Range<usize>) -> Option<Rect> = {
+            let edit = self.text_edit(id)?;
+            let area = edit.range_bounds(edit.utf16_byte_range(range)?)?;
+            Some(self.node_to_surface(id)?.bounds(area))
         };
     }
     /// Applies a native accessibility text edit through the same binding commit path as IME.
@@ -883,39 +936,6 @@ impl UiTree {
         }
         true
     }
-    pub fn replace_text_in_range_utf16(
-        &mut self,
-        id: NodeId,
-        range: Range<usize>,
-        text: &str,
-        source: ChangeSource,
-    ) -> bool {
-        let range = self.editing_text(id).and_then(|edit| {
-            edit.utf16_byte_range(range).filter(|range| {
-                edit.composition
-                    .as_ref()
-                    .is_none_or(|mark| source == ChangeSource::Keyboard && mark.marked == *range)
-            })
-        });
-        range.is_some_and(|range| self.replace_draft(id, range, text, source))
-    }
-    /// Returns surface-space geometry for IME candidate placement after text extraction.
-    pub fn bounds_for_range(&self, id: NodeId, range: Range<usize>) -> Option<Rect> {
-        let edit = self.text_edit(id)?;
-        let range = edit.utf16_byte_range(range)?;
-        let transform = self.node_to_surface(id)?;
-        edit.geometry(|layout, bounds, font_size| {
-            let selection = selection_at(layout, [range.start, range.end]);
-            let mut rect = None;
-            selection.geometry_with(layout, |r, _| {
-                rect = Some(rect.map_or(r, |prev: BoundingBox| prev.union(r)))
-            });
-            transform.bounds(rect.map_or_else(
-                || caret_rect(layout, bounds, selection, font_size),
-                |rect| logical_rect(layout, bounds, rect),
-            ))
-        })
-    }
     fn text_byte_at(&self, id: NodeId, edit: &TextEditState, point: [f32; 2]) -> Option<usize> {
         let [x, y] = self.node_inverse(id)?.point(point);
         edit.geometry(|layout, bounds, _| {
@@ -925,10 +945,7 @@ impl UiTree {
         })
     }
     pub(crate) fn select_text_at(&mut self, id: NodeId, point: [f32; 2], extend: bool) -> bool {
-        let Some(edit) = self
-            .text_edit(id)
-            .filter(|edit| edit.is_editing() && !edit.composing())
-        else {
+        let Some(edit) = self.non_composing_edit(id) else {
             return false;
         };
         let caret = self.text_byte_at(id, edit, point).unwrap_or(edit.caret());
@@ -938,7 +955,7 @@ impl UiTree {
     pub(crate) fn edit_text_key(&mut self, id: NodeId, stroke: &KeyStroke) -> bool {
         use KeyCode::{Arrow, Backspace, Character, Delete, End, Enter, Home};
         use NavDirection::{Left, Right, Up};
-        let Some(edit) = self.text_edit(id).filter(|edit| edit.is_editing()) else {
+        let Some(edit) = self.active_text_edit(id) else {
             return false;
         };
         let text = edit.draft();
@@ -1038,6 +1055,24 @@ fn step_text(text: &str, caret: usize, backwards: bool, word: bool) -> usize {
     next.unwrap_or(if backwards { 0 } else { text.len() })
 }
 accessors! {
+    fn positive_or(value: f32, fallback: f32) -> f32 =
+        if value.is_finite() && value > 0.0 { value } else { fallback };
+    fn first_line_caret(bounds: Rect, font_size: f32) -> Rect = Rect::new(bounds.x, bounds.y, 1.0, font_size);
+    fn caret_rect(layout: &TextLayout, bounds: Rect, selection: Selection, font_size: f32) -> Rect = {
+        let caret = selection.focus().geometry(layout, layout.scale());
+        let rect = logical_rect(layout, bounds, caret);
+        if rect.width > 0.0 { Rect { height: positive_or(rect.height, font_size), ..rect } }
+        else { first_line_caret(bounds, font_size) }
+    };
+    fn clip_cursor_area(rect: Rect, clip: Rect) -> Rect = {
+        let axis = |start: f32, length: f32, lower: f32, upper: f32| {
+            let clipped_start = start.max(lower).min(upper);
+            (clipped_start, ((start + length).min(upper) - clipped_start).max(0.0))
+        };
+        let (x, width) = axis(rect.x, rect.width, clip.x, clip.x + clip.width);
+        let (y, height) = axis(rect.y, rect.height, clip.y, clip.y + clip.height);
+        Rect::new(x, y, width, height)
+    };
     fn selection_at(layout: &TextLayout, [anchor, focus]: [usize; 2]) -> Selection = {
         let cursor = |index| Cursor::from_byte_index(layout, index, Affinity::Downstream);
         Selection::new(cursor(anchor), cursor(focus))
@@ -1053,14 +1088,6 @@ accessors! {
         bounds, fill, border_color: Color::TRANSPARENT, border_width: Default::default(),
         corners: Default::default(), shadow_blur: 0.0, opacity: 1.0,
     });
-}
-fn caret_rect(layout: &TextLayout, bounds: Rect, selection: Selection, font_size: f32) -> Rect {
-    let caret = selection.focus().geometry(layout, layout.scale());
-    let mut rect = logical_rect(layout, bounds, caret);
-    if rect.height <= 0.0 {
-        rect.height = font_size;
-    }
-    rect
 }
 records! {
     #[derive()]

@@ -17,6 +17,7 @@ workspace = true
 
 [features]
 vello = ["fret-wgpu/vello"]
+complex-scripts = ["fret-widgets/complex-scripts"]
 
 [dependencies]
 accesskit = { workspace = true }

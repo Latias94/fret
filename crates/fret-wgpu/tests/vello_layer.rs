@@ -16,15 +16,12 @@ const SIDE: u32 = 64;
 const ROW_BYTES: u32 = SIDE * 4;
 const SIZE: f32 = SIDE as f32;
 const ID: TextureId = TextureId(1);
-const TARGET: PassTargetKey = PassTargetKey {
-    color_format: wgpu::TextureFormat::Rgba8Unorm,
-    depth_format: None,
-    sample_count: 1,
-};
-const WORLD_TARGET: PassTargetKey = PassTargetKey {
-    depth_format: Some(wgpu::TextureFormat::Depth32Float),
-    ..TARGET
-};
+const TARGET: PassTargetKey = PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm, None, 1);
+const WORLD_TARGET: PassTargetKey = PassTargetKey::new(
+    TARGET.color_format,
+    Some(wgpu::TextureFormat::Depth32Float),
+    1,
+);
 const BLUE: [u8; 4] = [0, 0, 255, 255];
 // Half-alpha sRGB red (128) contributes about 27 linear red over opaque blue.
 const BLENDED_RED: [u8; 4] = [27, 0, 127, 255];

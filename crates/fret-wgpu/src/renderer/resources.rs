@@ -280,7 +280,7 @@ fn pipeline(
         depth_stencil: target.depth_format.map(|format| wgpu::DepthStencilState {
             format,
             depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            depth_compare: target.effective_depth_compare(),
             stencil: Default::default(),
             bias: Default::default(),
         }),

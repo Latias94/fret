@@ -1,10 +1,26 @@
 //! Flat, capacity-reusing frame [`DrawList`] and [`DrawCmd`] definitions.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use crate::types::{
     Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph, Rect, TextureId, UvRect,
 };
+
+static DRAW_LIST_IDS: AtomicU64 = AtomicU64::new(0);
+
+fn next_draw_list_id() -> u64 {
+    let mut id = DRAW_LIST_IDS.load(Ordering::Relaxed);
+    loop {
+        let next = id.checked_add(1).expect("DrawList identities exhausted");
+        match DRAW_LIST_IDS.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return id,
+            Err(current) => id = current,
+        }
+    }
+}
 
 /// Single command inside a flat [`DrawList`].
 #[derive(Debug, Clone, PartialEq)]
@@ -66,10 +82,29 @@ pub enum DrawCmd {
 
 /// Flat, reusable frame draw list. Calling [`DrawList::clear`] preserves heap capacity
 /// so steady-state frames incur zero heap allocations.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug)]
 pub struct DrawList {
-    pub commands: Vec<DrawCmd>,
-    pub glyphs: Vec<PositionedGlyph>,
+    commands: Vec<DrawCmd>,
+    glyphs: Vec<PositionedGlyph>,
+    id: u64,
+    revision_base: u64,
+}
+
+impl Default for DrawList {
+    fn default() -> Self {
+        Self::with_capacity(0, 0)
+    }
+}
+
+impl Clone for DrawList {
+    fn clone(&self) -> Self {
+        Self {
+            commands: self.commands.clone(),
+            glyphs: self.glyphs.clone(),
+            id: next_draw_list_id(),
+            revision_base: self.revision_base,
+        }
+    }
 }
 
 impl DrawList {
@@ -81,11 +116,67 @@ impl DrawList {
         Self {
             commands: Vec::with_capacity(commands),
             glyphs: Vec::with_capacity(glyphs),
+            id: next_draw_list_id(),
+            revision_base: 0,
         }
+    }
+
+    /// Returns the command stream in paint order.
+    #[inline]
+    pub fn commands(&self) -> &[DrawCmd] {
+        &self.commands
+    }
+
+    /// Returns the positioned glyph storage referenced by glyph-run commands.
+    #[inline]
+    pub fn glyphs(&self) -> &[PositionedGlyph] {
+        &self.glyphs
+    }
+
+    /// Borrows the commands for in-place edits and invalidates the current revision.
+    pub fn commands_mut(&mut self) -> &mut [DrawCmd] {
+        self.bump_revision();
+        &mut self.commands
+    }
+
+    /// Borrows the glyphs for in-place edits and invalidates the current revision.
+    pub fn glyphs_mut(&mut self) -> &mut [PositionedGlyph] {
+        self.bump_revision();
+        &mut self.glyphs
+    }
+
+    /// Returns the allocated command and glyph capacities, in that order.
+    pub fn capacities(&self) -> (usize, usize) {
+        (self.commands.capacity(), self.glyphs.capacity())
+    }
+
+    /// Returns the revision within this list. Distinct lists can share a revision.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        // Appending advances the revision with the existing length write.
+        self.revision_base
+            .checked_add(self.commands.len() as u64)
+            .expect("DrawList revisions exhausted")
+    }
+
+    /// Returns the list identity and revision for renderer caches.
+    #[inline]
+    pub fn cache_key(&self) -> (u64, u64) {
+        (self.id, self.revision())
+    }
+
+    #[inline]
+    fn bump_revision(&mut self) {
+        self.revision_base = self
+            .revision_base
+            .checked_add(1)
+            .expect("DrawList revisions exhausted");
     }
 
     /// Clears recorded frame data while retaining allocated capacities for zero-alloc reuse.
     pub fn clear(&mut self) {
+        self.revision_base = self.revision();
+        self.bump_revision();
         self.commands.clear();
         self.glyphs.clear();
     }
@@ -177,6 +268,11 @@ impl DrawList {
     #[inline]
     pub fn push(&mut self, cmd: DrawCmd) {
         self.commands.push(cmd);
+    }
+
+    /// Appends commands in paint order and invalidates the revision if any were appended.
+    pub fn extend_commands(&mut self, commands: impl IntoIterator<Item = DrawCmd>) {
+        self.commands.extend(commands);
     }
 
     pub fn push_glyph_run(&mut self, glyphs: &[PositionedGlyph], color: Color) {
@@ -278,14 +374,50 @@ mod tests {
         list.push(DrawCmd::PopClip);
 
         assert!(list.is_balanced());
-        let cmd_cap = list.commands.capacity();
-        let glyph_cap = list.glyphs.capacity();
+        let capacities = list.capacities();
 
         list.clear();
-        assert!(list.commands.is_empty());
-        assert!(list.glyphs.is_empty());
-        assert_eq!(list.commands.capacity(), cmd_cap);
-        assert_eq!(list.glyphs.capacity(), glyph_cap);
+        assert!(list.commands().is_empty());
+        assert!(list.glyphs().is_empty());
+        assert_eq!(list.capacities(), capacities);
+    }
+
+    #[test]
+    fn mutations_advance_only_the_receiving_lists_revision() {
+        let mut list = DrawList::new();
+        let mut other = DrawList::new();
+        list.push(DrawCmd::PopClip);
+        other.extend_commands([DrawCmd::PopTransform]);
+        assert_eq!(list.revision(), other.revision());
+        assert_ne!(list.cache_key(), other.cache_key());
+        let snapshot = list.clone();
+        assert_eq!(snapshot.revision(), list.revision());
+        assert_ne!(snapshot.cache_key(), list.cache_key());
+
+        let initial = list.revision();
+        list.extend_commands([]);
+        assert_eq!(list.revision(), initial);
+        list.commands_mut()[0] = DrawCmd::PopTransform;
+        assert_eq!(list.revision(), initial + 1);
+        list.push_glyph_run(
+            &[PositionedGlyph {
+                key: GlyphKey {
+                    font_id: 1,
+                    glyph_id: 2,
+                    size_px_q4: 16,
+                },
+                x: 0.0,
+                y: 0.0,
+            }],
+            Color::WHITE,
+        );
+        assert_eq!(list.revision(), initial + 2);
+        list.glyphs_mut()[0].x = 2.0;
+        assert_eq!(list.revision(), initial + 3);
+        list.clear();
+        assert_eq!(list.revision(), initial + 4);
+        assert_eq!(snapshot.commands(), [DrawCmd::PopClip]);
+        assert_eq!(other.revision(), initial);
     }
 
     #[test]
@@ -322,26 +454,26 @@ mod tests {
         let hash = original.fingerprint();
         assert_eq!(list.fingerprint(), hash);
 
-        list.commands.swap(0, 1);
+        list.commands_mut().swap(0, 1);
         assert_ne!(list.fingerprint(), hash);
-        list.commands.swap(0, 1);
-        list.glyphs[0].x = -0.0;
+        list.commands_mut().swap(0, 1);
+        list.glyphs_mut()[0].x = -0.0;
         assert_ne!(list.fingerprint(), hash);
-        list.glyphs[0] = original.glyphs[0];
-        list.glyphs[0].key.size_px_q4 += 1;
+        list.glyphs_mut()[0] = original.glyphs()[0];
+        list.glyphs_mut()[0].key.size_px_q4 += 1;
         assert_ne!(list.fingerprint(), hash);
-        list.glyphs[0] = original.glyphs[0];
+        list.glyphs_mut()[0] = original.glyphs()[0];
 
-        if let DrawCmd::CustomMaterial { uniform_bytes, .. } = &mut list.commands[0] {
+        if let DrawCmd::CustomMaterial { uniform_bytes, .. } = &mut list.commands_mut()[0] {
             uniform_bytes[3] = 9;
         }
         assert_eq!(list.fingerprint(), hash);
-        if let DrawCmd::CustomMaterial { opacity, .. } = &mut list.commands[0] {
+        if let DrawCmd::CustomMaterial { opacity, .. } = &mut list.commands_mut()[0] {
             *opacity = 0.25;
         }
         assert_ne!(list.fingerprint(), hash);
-        list.commands[0] = original.commands[0].clone();
-        if let DrawCmd::CustomMaterial { vertex_count, .. } = &mut list.commands[0] {
+        list.commands_mut()[0] = original.commands()[0].clone();
+        if let DrawCmd::CustomMaterial { vertex_count, .. } = &mut list.commands_mut()[0] {
             *vertex_count = 6;
         }
         assert_ne!(list.fingerprint(), hash);

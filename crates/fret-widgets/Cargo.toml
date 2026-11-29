@@ -15,6 +15,9 @@ description = "12 orthogonal UI primitives, pooled VirtualList, and UiReflect In
 [lints]
 workspace = true
 
+[features]
+complex-scripts = ["fret-data/complex-scripts"]
+
 [dependencies]
 fret-core = { workspace = true }
 fret-data = { workspace = true }

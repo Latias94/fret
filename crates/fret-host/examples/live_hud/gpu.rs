@@ -86,11 +86,7 @@ impl Gpu {
             queue,
             renderer,
             pass,
-            target: PassTargetKey {
-                color_format,
-                depth_format: None,
-                sample_count: 1,
-            },
+            target: PassTargetKey::new(color_format, None, 1),
             material_layout,
             reusable_shader: None,
         })

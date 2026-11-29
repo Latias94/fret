@@ -286,10 +286,10 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
         1.0,
         &mut draw,
     );
-    assert!(draw.commands.iter().any(
+    assert!(draw.commands().iter().any(
         |op| matches!(op, DrawCmd::Sprite { nine_slice: Some(actual), .. } if *actual == insets)
     ));
-    assert!(draw.commands.iter().any(|op| matches!(op, DrawCmd::ExternalTexture { uv: actual, bounds: area, .. } if *actual == uv && *area == ui.tree.viewport_content_rect(viewport))));
+    assert!(draw.commands().iter().any(|op| matches!(op, DrawCmd::ExternalTexture { uv: actual, bounds: area, .. } if *actual == uv && *area == ui.tree.viewport_content_rect(viewport))));
 }
 
 #[test]

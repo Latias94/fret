@@ -17,7 +17,7 @@ use fret_core::{
     },
     layout::{Size, ViewportMetrics, layout_tree},
     paint::extract_draw_list,
-    text::{GlyphFont, TextLayoutCache},
+    text::{GlyphFont, ImePurpose, TextLayoutCache},
 };
 use fret_data::DataStore;
 use fret_render::{DrawList, UiSurface};
@@ -36,7 +36,7 @@ use winit::{
     event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop, EventLoopProxy},
     keyboard::{Key, NamedKey},
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
-    window::{CursorGrabMode, CursorIcon as WinitCursor, Window, WindowId},
+    window::{CursorGrabMode, CursorIcon as WinitCursor, ImePurpose as WinitIme, Window, WindowId},
 };
 
 use crate::{
@@ -125,13 +125,9 @@ impl SharedGpuContext {
                 fonts: Vec::new(),
             })
         }
-    }
 
-    records! {
-        fn prepare(
-            &mut self, ui: &mut HostedSurface, window: &mut NativeWindow,
-        ) -> Result<(), HostError> {
-            for glyph in &mut ui.list.glyphs {
+        fn remap_fonts(&mut self, ui: &mut HostedSurface) -> Result<(), HostError> {
+            for glyph in ui.list.glyphs_mut() {
                 let local = glyph.key.font_id;
                 let index = local as usize;
                 if index >= ui.font_ids.len() {
@@ -153,14 +149,16 @@ impl SharedGpuContext {
                 }
                 glyph.key.font_id = ui.font_ids[index].expect("registered font");
             }
+            Ok(())
+        }
+
+        fn prepare(&mut self, ui: &mut HostedSurface, window: &mut NativeWindow, screen: UiSurface) -> Result<(), HostError> {
             ui.frame_stats = self.renderer.prepare_with_fonts(
                 &mut window.pass,
                 &self.queue,
                 &ui.list,
-                PassTargetKey {
-                    color_format: window.config.format, depth_format: None, sample_count: 1,
-                },
-                window.coordinates.surface(),
+                PassTargetKey::new(window.config.format, None, 1),
+                screen,
                 |id| {
                     self.fonts.get(id as usize).map(|font| FontSource {
                         data: font.face.data.data(), index: font.face.index,
@@ -309,10 +307,12 @@ records! {
         pass: UiPassState, coordinates: SurfaceCoordinates, accesskit: Adapter,
         a11y: Accessibility, clipboard: Option<arboard::Clipboard>, modifiers: NativeModifiers,
         cursor: Option<PhysicalPosition<f64>>, lock: LockOwner, frame: Option<Instant>,
-        prepared: Option<SurfaceId>, retiring: bool, active: Option<SurfaceId>,
+        extracted: Option<SurfaceId>, retiring: bool, active: Option<SurfaceId>,
         pending: Option<(SurfaceId, Option<PresentationTicket>)>,
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         focused_at: Option<Instant>,
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        cursor_entered: bool,
     }
 }
 
@@ -326,9 +326,11 @@ impl NativeWindow {
                 window, surface, config, coordinates, accesskit,
                 a11y: Accessibility::default(), pass: gpu.renderer.create_pass_state(),
                 clipboard: None, modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
-                frame: None, prepared: None, retiring: false, active: None, pending: None,
+                frame: None, extracted: None, retiring: false, active: None, pending: None,
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 focused_at: None,
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                cursor_entered: false,
             }
         };
     }
@@ -344,7 +346,7 @@ impl NativeWindow {
         let size = self.window.inner_size();
         self.coordinates.pixels = [size.width, size.height];
         self.coordinates.dpi = self.window.scale_factor();
-        self.prepared = None;
+        self.extracted = None;
         if size.width > 0 && size.height > 0 {
             self.config.width = size.width;
             self.config.height = size.height;
@@ -394,16 +396,15 @@ impl NativeWindow {
 
     records! {
         fn update_ime(&self, ui: &HostedSurface) {
-            let focused = ui.tree.focused().filter(|&id| ui.tree.is_text_editing(id));
-            self.window.set_ime_allowed(focused.is_some());
-            if let Some(rect) = focused.and_then(|id| {
-                let caret = ui.tree.text_edit(id)?.caret_utf16();
-                ui.tree.bounds_for_range(id, caret..caret)
-            }) {
-                let [x, y, width, height] = [rect.x, rect.y, rect.width, rect.height]
-                    .map(|value| f64::from(value) * self.coordinates.zoom);
-                self.window.set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(width, height));
-            }
+            let Some(query) = ui.tree.ime_query() else { self.window.set_ime_allowed(false); return; };
+            self.window.set_ime_purpose(match query.purpose {
+                ImePurpose::Normal => WinitIme::Normal, ImePurpose::Password => WinitIme::Password,
+            });
+            self.window.set_ime_allowed(true);
+            let rect = query.cursor_area;
+            let [x, y, width, height] = [rect.x, rect.y, rect.width, rect.height]
+                .map(|value| f64::from(value) * self.coordinates.zoom);
+            self.window.set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(width, height));
         }
     }
 }
@@ -411,7 +412,7 @@ impl NativeWindow {
 records! {
     pub struct HostSession {
         config: HostConfig, surfaces: Surfaces, windows: Windows, native: HashMap<WindowId, HostWindowId>,
-        dock: Dockspace, drag: Option<(HostWindowId, Drag)>, released_drag: bool,
+        dock: Dockspace, drag: MouseDrag,
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         cursor_window: Option<HostWindowId>,
         instance: wgpu::Instance, gpu: Option<SharedGpuContext>,
@@ -435,7 +436,23 @@ const PRIMARY: HostWindowId = HostWindowId(1);
 const ROOT: SurfaceId = SurfaceId(1);
 const DOCK_DRAG: DragKindId = DragKindId(u32::MAX);
 const PRIMARY_DEVICE_BUTTON: u32 = if cfg!(target_os = "linux") { 1 } else { 0 };
-records! { enum Drag { Attached, Transfer(DragSession), Floating(SurfaceId) } }
+records! {
+    enum Drag { Attached { transferable: bool }, Transfer(DragSession), Floating(SurfaceId) }
+    #[derive(Default)]
+    struct MouseDrag { active: Option<(HostWindowId, Drag)>, released: bool }
+    impl MouseDrag {
+        fn rebind(&mut self, from: HostWindowId, to: HostWindowId) {
+            if let Some((owner, Drag::Attached { transferable: true } | Drag::Transfer(_))) = &mut self.active
+                && *owner == from { *owner = to; }
+        }
+        fn note_release(&mut self) { self.released = self.active.is_some(); }
+        fn take(&mut self, window: Option<HostWindowId>) -> Option<(HostWindowId, Drag)> {
+            let drag = self.active.take_if(|(id, _)| window.is_none_or(|window| window == *id))?;
+            self.released = false;
+            Some(drag)
+        }
+    }
+}
 
 type Windows = HashMap<HostWindowId, NativeWindow>;
 type Surfaces = HashMap<SurfaceId, (HostedSurface, KeepLifecycle)>;
@@ -479,9 +496,16 @@ records! {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     fn native_drop_target(host: &HostSession, source: HostWindowId) -> Option<(HostWindowId, PhysicalPosition<f64>)> {
-        let origin = |window: &Window| window.inner_position().or_else(|_| window.outer_position()).ok();
-        let window = host.windows.get(&host.cursor_window?)?;
+        let observed = host.cursor_window?;
+        let window = host.windows.get(&observed).filter(|w| !w.retiring && w.window.is_minimized() != Some(true))?;
         let cursor = window.cursor?;
+        // X11 focus changes also generate CursorMoved. Prefer a client the pointer entered.
+        if observed != source && window.cursor_entered && in_client(cursor, window.coordinates.pixels) {
+            return Some((observed, cursor));
+        }
+        let origin = |window: &Window| window.inner_position().or_else(|error| {
+            if window.is_decorated() { Err(error) } else { window.outer_position() }
+        }).ok();
         let from = origin(&window.window)?;
         host.windows.iter().filter_map(|(&id, window)| {
             if id == source || window.retiring || !host.dock.is_admitted(id) { return None; }
@@ -491,7 +515,8 @@ records! {
                 cursor.y + f64::from(from.y) - f64::from(to.y),
             );
             let size = window.window.inner_size();
-            in_client(point, [size.width, size.height]).then_some((id, point, window.focused_at))
+            (in_client(point, [size.width, size.height]) && window.window.is_minimized() != Some(true))
+                .then_some((id, point, window.focused_at))
         }).max_by_key(|(id, _, focused_at)| (*focused_at, id.0)).map(|(id, point, _)| (id, point))
     }
     fn in_client(cursor: PhysicalPosition<f64>, [width, height]: [u32; 2]) -> bool {
@@ -514,7 +539,7 @@ impl HostSession {
         pub fn new(config: HostConfig, primary: HostedSurface) -> Self = Self {
             config, surfaces: HashMap::from([(ROOT, (primary, KeepLifecycle::Keep))]),
             windows: HashMap::new(), native: HashMap::new(), dock: Dockspace::default(),
-            drag: None, released_drag: false,
+            drag: MouseDrag::default(),
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             cursor_window: None,
             instance: wgpu::Instance::default(), gpu: None, proxy: None,
@@ -527,9 +552,6 @@ impl HostSession {
             let surface = window.active?;
             Some((window, surface, &mut self.surfaces.get_mut(&surface)?.0))
         };
-    }
-
-    accessors! {
         pub fn add_tab(&mut self, id: SurfaceId, ui: HostedSurface, lifecycle: KeepLifecycle) -> bool = {
             use std::collections::hash_map::Entry;
             let Entry::Vacant(entry) = self.surfaces.entry(id) else { return false; };
@@ -572,9 +594,7 @@ impl HostSession {
             );
             Ok(())
         }
-    }
 
-    records! {
         fn retire(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
             self.clear_drag(event_loop, Some(id));
             let Some(window) = live_window(&mut self.windows, id) else { return; };
@@ -649,7 +669,7 @@ impl<A: HostApp> Driver<A> {
                         && factor.is_finite()
                     {
                         window.coordinates.zoom = factor.clamp(0.25, 4.0);
-                        window.prepared = None;
+                        window.extracted = None;
                         window.window.request_redraw();
                     }
                     Ok(())
@@ -723,9 +743,6 @@ impl<A: HostApp> Driver<A> {
             window.window.request_redraw();
             Ok(())
         }
-    }
-
-    records! {
         fn close(&mut self, event_loop: &ActiveEventLoop, plan: ClosePlan, approve: bool) {
             let decision = if approve { CloseDecision::Approve } else { CloseDecision::Reject };
             let Some(CloseOutcome::Approved(surfaces)) = self.session.dock.resolve_close(&plan, decision)
@@ -748,9 +765,7 @@ impl<A: HostApp> Driver<A> {
                 self.commands(event_loop, commands);
             }
         }
-    }
 
-    records! {
         fn settle_frame(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId, surface: SurfaceId) {
             let pending = self.session.windows.get_mut(&id).and_then(|w| w.pending.take());
             let Some((_, ticket)) = pending else { return; };
@@ -770,9 +785,11 @@ impl<A: HostApp> Driver<A> {
                 for binding in bindings {
                     let Some(source) = binding.source else { continue; };
                     if host.windows.get(&source).is_some_and(|window| window.active == Some(binding.surface)) {
+                        if binding.surface == surface { host.drag.rebind(source, id); }
                         host.clear_drag(event_loop, Some(source));
                         let window = host.windows.get_mut(&source).expect("presented source");
                         window.show(None);
+                        window.extracted = None;
                         let next = host.dock.surfaces(source).find(|&next| restore_surface(&mut self.app, &mut host.surfaces, next));
                         window.pending = next.map(|next| (next, None));
                         if next.is_some() {
@@ -790,9 +807,7 @@ impl<A: HostApp> Driver<A> {
                 ui.tree.set_focus(Some(focus));
             }
         }
-    }
 
-    records! {
         fn drop_frame(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
             let host = &mut self.session;
             let Some((surface, ticket)) = host.windows.get_mut(&id).and_then(|w| w.pending.take())
@@ -802,15 +817,13 @@ impl<A: HostApp> Driver<A> {
             }
             for (&key, window) in &mut host.windows {
                 if !window.retiring && (key == id || window.active == Some(surface)) {
-                    window.prepared = None;
+                    window.extracted = None;
                     if window.active.is_some() { window.window.request_redraw(); }
                 }
             }
             if !host.dock.is_admitted(id) { host.retire(event_loop, id); }
         }
-    }
 
-    records! {
         fn redraw(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) -> Result<(), HostError> {
             use wgpu::CurrentSurfaceTexture as Acquire;
             let host = &mut self.session;
@@ -847,7 +860,7 @@ impl<A: HostApp> Driver<A> {
             let dt = window.frame.replace(now).map_or(0.0, |then| (now - then).as_secs_f32().min(0.1));
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             let screen = window.coordinates.surface();
-            if window.prepared != Some(surface) {
+            if window.extracted != Some(surface) {
                 ui.layout(screen);
             }
             let continuous = self.app.before_frame(surface, ui, gpu, &mut encoder, screen, dt);
@@ -865,19 +878,16 @@ impl<A: HostApp> Driver<A> {
             if ui.font_revision != font_revision {
                 ui.font_ids.clear();
                 ui.font_revision = font_revision;
-                window.prepared = None;
+                window.extracted = None;
             }
-            let paint_dirty = fret_core::DirtyFlags::PAINT | fret_core::DirtyFlags::LAYOUT;
-            if window.prepared != Some(surface)
-                || ui.tree.dirty_nodes().iter().any(|&id| ui.tree.dirty_flags(id).intersects(paint_dirty))
-            {
+            if window.extracted != Some(surface) || ui.tree.has_dirty_visuals() {
                 ui.layout(screen);
                 extract_draw_list(&ui.tree, ui.root, &mut ui.text, screen.scale_factor(), &mut ui.list);
-                // The same logical surface may render in a staged destination before it commits.
-                gpu.prepare(ui, window)?;
-                window.prepared = Some(surface);
+                gpu.remap_fonts(ui)?;
+                window.extracted = Some(surface);
                 ui.tree.clear_dirty();
             }
+            gpu.prepare(ui, window, screen)?;
             let view = frame.texture.create_view(&Default::default());
             {
                 let (width, height) = screen.logical_size();
@@ -893,13 +903,12 @@ impl<A: HostApp> Driver<A> {
                 gpu.renderer.render(&window.pass, &mut pass, ortho_projection(width, height));
             }
             let _submission = gpu.queue.submit([encoder.finish()]);
-            #[cfg(feature = "vello")]
-            prepass.submitted(&_submission);
-            if let Some(scope) = validation
-                && let Some(error) = pollster::block_on(scope.pop())
-            {
+            // A rejected command buffer can still return a submission index.
+            if let Some(error) = validation.and_then(|scope| pollster::block_on(scope.pop())) {
                 return Err(gpu_error(error));
             }
+            #[cfg(feature = "vello")]
+            prepass.submitted(&_submission);
             window.window.pre_present_notify();
             gpu.queue.present(frame);
             let stats = ui.frame_stats;
@@ -915,9 +924,7 @@ impl<A: HostApp> Driver<A> {
             self.commands(event_loop, commands);
             Ok(())
         }
-    }
 
-    records! {
         fn refresh_native(&mut self, id: HostWindowId) {
             if let Some((window, _, ui)) = self.session.active_mut(id) {
                 window.update_ime(ui);
@@ -927,9 +934,7 @@ impl<A: HostApp> Driver<A> {
                 );
             }
         }
-    }
 
-    records! {
         fn actions(
             &mut self, event_loop: &ActiveEventLoop, id: HostWindowId, event: Option<&InputEvent>,
             mut response: InputResponse,
@@ -946,14 +951,8 @@ impl<A: HostApp> Driver<A> {
                     &mut self.app, surface, ui, None, &mut response,
                 ));
             }
-            if matches!(
-                event,
-                Some(
-                    InputEvent::PointerMove { .. }
-                        | InputEvent::PointerDown { .. }
-                        | InputEvent::PointerUp { .. }
-                )
-            ) {
+            if matches!(event, Some(InputEvent::PointerMove { .. } | InputEvent::PointerDown { .. }
+                | InputEvent::PointerUp { .. } | InputEvent::PointerLeave { .. })) {
                 window.window.set_cursor(cursor_icon(response.cursor));
             }
             window.window.request_redraw();
@@ -961,9 +960,7 @@ impl<A: HostApp> Driver<A> {
             self.commands(event_loop, commands);
             response
         }
-    }
 
-    records! {
         fn dispatch(
             &mut self, event_loop: &ActiveEventLoop, id: HostWindowId, event: InputEvent,
         ) -> InputResponse {
@@ -984,39 +981,38 @@ impl<A: HostApp> Driver<A> {
             if let Some(drag) = ui
                 .tree.drag_session().filter(|drag| drag.pointer() == PointerId::Mouse)
             {
-                let floating = id != PRIMARY
-                    && drag.payload().kind == DOCK_DRAG
-                    && drag.payload().handle == surface.0;
-                if self.session.drag.replace((id, Drag::Attached)).is_none() {
+                let transferable = drag.payload().kind != DOCK_DRAG;
+                let floating = !transferable && id != PRIMARY && drag.payload().handle == surface.0;
+                if self.session.drag.active.replace((id, Drag::Attached { transferable })).is_none() {
                     event_loop.listen_device_events(DeviceEvents::Always);
                 }
                 if floating {
                     self.detach_drag(event_loop, id);
                 }
-            } else if matches!(self.session.drag, Some((owner, Drag::Attached)) if owner == id) {
+            } else if matches!(self.session.drag.active, Some((owner, Drag::Attached { .. })) if owner == id) {
                 self.session.clear_drag(event_loop, Some(id));
             }
             self.actions(event_loop, id, Some(&event), response)
         }
-    }
 
-    records! {
         fn leave_drag_window(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
-            let handle = self.session.windows[&id].window.window_handle();
-            if matches!(handle.map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_))) {
-                self.session.clear_drag(event_loop, Some(id));
-            } else if matches!(self.session.drag, Some((owner, Drag::Attached)) if owner == id) {
+            if matches!(self.session.drag.active, Some((owner, Drag::Attached { .. })) if owner == id) {
                 self.detach_drag(event_loop, id);
+            } else if matches!(self.session.drag.active, Some((owner, Drag::Floating(_))) if owner == id)
+                && matches!(self.session.windows[&id].window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_))) {
+                self.session.clear_drag(event_loop, Some(id));
             }
         }
         fn detach_drag(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
             let host = &mut self.session;
-            let Some((_, surface, ui)) = host.active_mut(id) else { return; };
+            let Some((window, surface, ui)) = host.active_mut(id) else { return; };
             let Some(drag) = ui.tree.take_drag_session() else { host.clear_drag(event_loop, Some(id)); return; };
+            window.extracted = None;
+            window.window.request_redraw();
             if drag.payload().kind != DOCK_DRAG {
-                host.drag = Some((id, Drag::Transfer(drag)));
+                host.drag.active = Some((id, Drag::Transfer(drag)));
             } else if id != PRIMARY && drag.payload().handle == surface.0 {
-                host.drag = Some((id, Drag::Floating(surface)));
+                host.drag.active = Some((id, Drag::Floating(surface)));
                 if !host.passthrough(id, true) {
                     host.clear_drag(event_loop, Some(id));
                 }
@@ -1024,7 +1020,7 @@ impl<A: HostApp> Driver<A> {
                 host.clear_drag(event_loop, Some(id));
             }
         }
-        // Native hit proof and in-client bounds are both required during a transfer.
+        // Check the candidate against the client bounds and UI drop policy.
         fn drag_destination(&mut self, id: HostWindowId, cursor: PhysicalPosition<f64>) -> Option<[f32; 2]> {
             let host = &self.session;
             let window = host.windows.get(&id)?;
@@ -1033,23 +1029,24 @@ impl<A: HostApp> Driver<A> {
             let (ui, _) = host.surfaces.get(&surface)?;
             if ui.tree.layers().top_overlay().is_some() || window.lock != LockOwner::None { return None; }
             let clearance = self.app.pointer_clearance(surface, ui, point);
-            let destination = match host.drag {
+            let destination = match host.drag.active {
                 Some((source, Drag::Floating(_))) => host.dock.destination_through(source, surface, clearance),
                 _ => host.dock.destination(surface, clearance),
             };
             (destination == Some(id)).then_some(point)
         }
-    }
 
-    records! {
         fn mouse(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId, event: Mouse) {
-            let moving = matches!(event, Mouse::Move(_) | Mouse::Up(PointerButton::Primary));
-            if moving && let Some((owner, Drag::Attached)) = self.session.drag && owner != id {
+            if matches!(event, Mouse::Down(PointerButton::Primary)) {
+                self.cancel_drag(event_loop);
+            }
+            let released = matches!(event, Mouse::Up(PointerButton::Primary));
+            let moving = released || matches!(event, Mouse::Move(_));
+            if moving && let Some((owner, Drag::Attached { .. })) = self.session.drag.active && owner != id {
                 self.detach_drag(event_loop, owner);
             }
             let Some(window) = self.session.windows.get(&id) else { return; };
-            let released = matches!(event, Mouse::Up(PointerButton::Primary));
-            if let Some((source, Drag::Floating(surface))) = self.session.drag {
+            if let Some((source, Drag::Floating(surface))) = self.session.drag.active {
                 if released {
                     let hit = if source == id { native_drop_target(&self.session, source) }
                         else { window.cursor.map(|cursor| (id, cursor)) };
@@ -1059,16 +1056,16 @@ impl<A: HostApp> Driver<A> {
             }
             if let Some(cursor) = window.cursor {
                 let point = window.coordinates.logical([cursor.x, cursor.y]);
-                if moving && matches!(self.session.drag, Some((_, Drag::Transfer(_)))) {
+                if moving && matches!(self.session.drag.active, Some((_, Drag::Transfer(_)))) {
                     if let Some(hit) = self.drag_destination(id, cursor) {
-                        let Some((source, Drag::Transfer(drag))) = self.session.drag.take() else { unreachable!() };
+                        let Some((source, Drag::Transfer(drag))) = self.session.drag.active.take() else { unreachable!() };
                         let (_, _, ui) = self.session.active_mut(id).expect("admitted drag destination");
                         match ui.tree.resume_drag_session(drag, hit) {
                             Ok(()) => {
-                                self.session.drag = Some((id, Drag::Attached));
+                                self.session.drag.active = Some((id, Drag::Attached { transferable: true }));
                                 self.dispatch(event_loop, id, event.at(PointerId::Mouse, hit));
                             }
-                            Err(drag) => self.session.drag = Some((source, Drag::Transfer(drag))),
+                            Err(drag) => self.session.drag.active = Some((source, Drag::Transfer(drag))),
                         }
                     }
                 } else {
@@ -1077,9 +1074,7 @@ impl<A: HostApp> Driver<A> {
             }
             if released { self.cancel_drag(event_loop); }
         }
-    }
 
-    records! {
         fn drop_floating(&mut self, event_loop: &ActiveEventLoop, source: HostWindowId, surface: SurfaceId,
             hit: Option<(HostWindowId, PhysicalPosition<f64>)>) {
             let hit = hit.filter(|&(id, cursor)| source != id && self.drag_destination(id, cursor).is_some());
@@ -1104,13 +1099,13 @@ const MOUSE_CANCEL: InputEvent = InputEvent::PointerCancel {
 impl HostSession {
     records! {
         fn clear_drag(&mut self, event_loop: &ActiveEventLoop, window: Option<HostWindowId>) -> Option<(HostWindowId, InputResponse)> {
-            let (id, drag) = self.drag.take_if(|(id, _)| window.is_none_or(|window| window == *id))?;
-            self.released_drag = false;
+            let (id, drag) = self.drag.take(window)?;
             event_loop.listen_device_events(DeviceEvents::WhenFocused);
             if matches!(drag, Drag::Floating(_)) { self.passthrough(id, false); }
             let (window, _, ui) = self.active_mut(id)?;
             let response = ui.widgets.dispatch_input(&mut ui.tree, ui.root, MOUSE_CANCEL);
             if response.pointer_lock == Some(false) { window.pointer_lock(false); }
+            window.extracted = None;
             window.window.request_redraw();
             Some((id, response))
         }
@@ -1244,6 +1239,8 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     }
                     self.dispatch(event_loop, id, InputEvent::WindowFocus(focused));
                 }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                WindowEvent::CursorEntered { .. } => window.cursor_entered = true,
                 WindowEvent::CursorMoved { position, .. } => {
                     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                     { self.session.cursor_window = Some(id); }
@@ -1260,18 +1257,19 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                         return;
                     }
                     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                    if self.session.cursor_window == Some(id) { self.session.cursor_window = None; }
-                    let dragging = matches!(self.session.drag, Some((owner, Drag::Attached)) if owner == id);
+                    {
+                        window.cursor_entered = false;
+                        if self.session.cursor_window == Some(id) { self.session.cursor_window = None; }
+                    }
+                    let dragging = matches!(self.session.drag.active, Some((owner, Drag::Attached { .. })) if owner == id);
                     if dragging || window
                         .active
                         .and_then(|surface| self.session.surfaces.get(&surface))
                         .is_none_or(|(ui, _)| ui.tree.pointer_capture(PointerId::Mouse).is_none())
                     {
                         window.cursor = None;
-                        if !dragging {
-                            self.dispatch(event_loop, id, Mouse::Move([0.0; 2]).at(PointerId::Mouse, [-f32::MAX; 2]));
-                        }
                     }
+                    self.dispatch(event_loop, id, InputEvent::PointerLeave { id: PointerId::Mouse });
                     self.leave_drag_window(event_loop, id);
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
@@ -1322,7 +1320,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
         fn device_event(&mut self, event_loop: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
             if let DeviceEvent::Button { button: PRIMARY_DEVICE_BUTTON, state: ElementState::Released } = event {
                 // A native window can receive the same release later in this event batch.
-                self.session.released_drag = true;
+                self.session.drag.note_release();
             }
             let DeviceEvent::MouseMotion { delta: (x, y) } = event else { return; };
             let Some((&id, window)) = self.session.windows.iter().find(|(_, w)| w.lock != LockOwner::None)
@@ -1339,23 +1337,21 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
         }
         fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
             let host = &self.session;
-            if host.released_drag && let Some((source, Drag::Floating(surface))) = host.drag {
+            if host.drag.released && let Some((source, Drag::Floating(surface))) = host.drag.active {
                 self.drop_floating(event_loop, source, surface, native_drop_target(host, source));
-            } else if host.drag.is_some() && (host.released_drag || !host.windows.values().any(|w| !w.retiring && w.window.has_focus())
-                || matches!(host.drag, Some((id, Drag::Attached)) if host.windows.get(&id).and_then(|w| w.active)
+            } else if host.drag.active.is_some() && (host.drag.released || !host.windows.values().any(|w| !w.retiring && w.window.has_focus())
+                || matches!(host.drag.active, Some((id, Drag::Attached { .. })) if host.windows.get(&id).and_then(|w| w.active)
                     .and_then(|surface| host.surfaces.get(&surface)).is_none_or(|(ui, _)| ui.tree.drag_session().is_none()))) {
                 self.cancel_drag(event_loop);
             }
-            let host = &mut self.session;
-            host.released_drag = false;
-            if host.exiting && host.windows.is_empty() {
+            if self.session.exiting && self.session.windows.is_empty() {
                 event_loop.exit();
                 return;
             }
-            if let Some(gpu) = &host.gpu {
+            if let Some(gpu) = &self.session.gpu {
                 let _ = gpu.device.poll(wgpu::PollType::Poll);
             }
-            let draining = host.windows.values().any(|window| window.retiring);
+            let draining = self.session.windows.values().any(|window| window.retiring);
             event_loop.set_control_flow(if draining {
                 ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(4))
             } else { ControlFlow::Wait });
@@ -1368,6 +1364,13 @@ accessors! {
         CursorIcon::Default => WinitCursor::Default, CursorIcon::Pointer => WinitCursor::Pointer,
         CursorIcon::Text => WinitCursor::Text, CursorIcon::Crosshair => WinitCursor::Crosshair,
         CursorIcon::Grab => WinitCursor::Grab, CursorIcon::Grabbing => WinitCursor::Grabbing,
+        CursorIcon::EwResize => WinitCursor::EwResize, CursorIcon::NsResize => WinitCursor::NsResize,
+        CursorIcon::NeswResize => WinitCursor::NeswResize, CursorIcon::NwseResize => WinitCursor::NwseResize,
+        CursorIcon::ColResize => WinitCursor::ColResize, CursorIcon::RowResize => WinitCursor::RowResize,
+        CursorIcon::Move => WinitCursor::Move, CursorIcon::NotAllowed => WinitCursor::NotAllowed,
+        CursorIcon::Wait => WinitCursor::Wait, CursorIcon::Progress => WinitCursor::Progress,
+        CursorIcon::Help => WinitCursor::Help, CursorIcon::Copy => WinitCursor::Copy,
+        CursorIcon::ZoomIn => WinitCursor::ZoomIn, CursorIcon::ZoomOut => WinitCursor::ZoomOut,
     };
     fn mouse_button(button: MouseButton, state: ElementState) -> Mouse = {
         let button = match button {
@@ -1406,26 +1409,21 @@ records! {
         else { ui.widgets.dispatch_input(&mut ui.tree, ui.root, event.clone()) }
     }
     fn clipboard_key(ui: &mut HostedSurface, event: &InputEvent, clipboard: impl FnOnce(Option<&str>) -> Option<String>) -> bool {
-        use fret_core::{ChangeSource, semantics::SemanticsFlags};
+        use fret_core::ChangeSource::Keyboard;
         let InputEvent::KeyDown { stroke: KeyStroke { key: KeyCode::Character(key), modifiers }, repeat: false } = event
         else { return false; };
         if !(modifiers.ctrl || modifiers.meta) || modifiers.alt { return false; }
         let Some(id) = ui.tree.focused().filter(|&id| ui.tree.is_text_editing(id))
         else { return false; };
-        if ui.tree.marked_range_utf16(id).is_some() { return true; }
         let cut = key.eq_ignore_ascii_case("x");
         let paste = key.eq_ignore_ascii_case("v");
         if !cut && !paste && !key.eq_ignore_ascii_case("c") { return false; }
-        let Some(range) = ui.tree.selected_range_utf16(id) else { return true; };
-        let replacement = if paste {
-            clipboard(None)
-        } else if !ui.tree.semantic_flags(id).contains(SemanticsFlags::SECRET)
-            && let Some(text) = ui.tree.text_for_range(id, range.clone()).filter(|text| !text.is_empty())
-        {
-            (clipboard(Some(text)).is_some() && cut).then(String::new)
-        } else { None };
-        if let Some(text) = replacement {
-            ui.tree.replace_text_in_range_utf16(id, range, &text, ChangeSource::Keyboard);
+        if ui.tree.marked_range_utf16(id).is_some() { return true; }
+        if paste {
+            if let Some(text) = clipboard(None) { ui.tree.paste_text(&text, Keyboard); }
+        } else if let Some(text) = ui.tree.copy_selection()
+            && clipboard(Some(text)).is_some() && cut {
+            ui.tree.cut_selection(Keyboard);
         }
         true
     }
@@ -1512,3 +1510,6 @@ records! {
 #[cfg(test)]
 #[path = "../tests/support/native_clipboard.rs"]
 mod native_clipboard;
+#[cfg(test)]
+#[path = "../tests/support/native_drag.rs"]
+mod native_drag;

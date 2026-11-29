@@ -8,24 +8,20 @@ use fret_render::{
     Rect, TextureId, UiSurface, UvRect,
 };
 use fret_wgpu::{
-    AlphaMode, BatchBreak, BatchBreakReason, ColorTransfer, ExternalTextureDesc, GammaParams,
-    MaterialDesc, PassTargetKey, RenderError, UiPassState, WgpuUiRenderer, atlas::FontSource,
-    ortho_projection, renderer::QUAD_SHADER_PRELUDE,
+    AlphaMode, BatchBreak, BatchBreakReason, ColorTransfer, ExternalTextureDesc, FrameStats,
+    GammaParams, MaterialDesc, PassTargetKey, RenderError, UiPassState, WgpuUiRenderer,
+    atlas::FontSource,
+    ortho_projection,
+    renderer::{InstanceUpload, QUAD_SHADER_PRELUDE},
 };
 
 type Matrix = [[f32; 4]; 4];
 const IDENTITY: Matrix = glam::Mat4::IDENTITY.to_cols_array_2d();
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const TARGET: PassTargetKey = PassTargetKey {
-    color_format: FORMAT,
-    depth_format: None,
-    sample_count: 1,
-};
-const WORLD_TARGET: PassTargetKey = PassTargetKey {
-    depth_format: Some(wgpu::TextureFormat::Depth32Float),
-    ..TARGET
-};
+const TARGET: PassTargetKey = PassTargetKey::new(FORMAT, None, 1);
+const WORLD_TARGET: PassTargetKey =
+    PassTargetKey::new(FORMAT, Some(wgpu::TextureFormat::Depth32Float), 1);
 const SIDE: u32 = 128;
 const SURFACE: UiSurface = UiSurface::Offscreen {
     width: SIDE as f32,
@@ -251,7 +247,7 @@ fn pipeline(
         depth_stencil: target.depth_format.map(|format| wgpu::DepthStencilState {
             format,
             depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            depth_compare: target.effective_depth_compare(),
             stencil: Default::default(),
             bias: Default::default(),
         }),
@@ -416,6 +412,232 @@ fn positioned_glyph(data: &[u8], character: char, size: u16, x: f32, y: f32) -> 
 }
 
 #[test]
+fn reverse_z_world_panel_compares_against_scene_depth() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let reverse = WORLD_TARGET.with_depth_compare(wgpu::CompareFunction::GreaterEqual);
+    let world = UiSurface::WorldSpace3D {
+        width: 128.0,
+        height: 128.0,
+        pixels_per_unit: 64.0,
+        model_matrix: glam::Mat4::from_translation(glam::vec3(0.0, 0.0, 0.75)).to_cols_array_2d(),
+    };
+    let mut list = DrawList::new();
+    list.push(quad(Rect::new(0.0, 0.0, 64.0, 128.0), GREEN));
+    let mut farther = IDENTITY;
+    farther[3][2] = -32.0;
+    list.push(DrawCmd::PushTransform(farther));
+    list.push(quad(Rect::new(64.0, 0.0, 64.0, 128.0), RED));
+    list.push(DrawCmd::PopTransform);
+
+    for (target, depth, left, right) in [
+        (WORLD_TARGET, 0.5, [0; 4], [255, 0, 0, 255]),
+        (reverse, 0.5, [0, 255, 0, 255], [0; 4]),
+        (reverse, 0.75, [0, 255, 0, 255], [0; 4]),
+    ] {
+        renderer
+            .prepare(&mut state, &queue, &list, target, world)
+            .unwrap();
+        let pixels = render_pixels(
+            &device,
+            &queue,
+            &renderer,
+            &state,
+            [IDENTITY],
+            (target, Some(depth)),
+        );
+        assert_eq!(at(&pixels, 32, 64), left);
+        assert_eq!(at(&pixels, 96, 64), right);
+    }
+}
+
+#[test]
+fn prepare_reuses_pixels_and_uploads_again_after_list_or_texture_changes() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+    let green = texture(&device, 1, 1, FORMAT, usage);
+    let blue = texture(&device, 1, 1, FORMAT, usage);
+    put(&queue, &green, &[0, 255, 0, 255]);
+    put(&queue, &blue, &[0, 0, 255, 255]);
+    let id = TextureId(1);
+    renderer.register_external_texture(id, texture_desc(&green));
+
+    let font = font_test_data::AHEM;
+    let bounds = Rect::new(4.0, 4.0, 16.0, 16.0);
+    let draw = |color| {
+        let mut list = DrawList::new();
+        list.push(quad(bounds, color));
+        list.push(external(1, Rect::new(24.0, 4.0, 16.0, 16.0), Color::WHITE));
+        list.push_glyph_run(&[positioned_glyph(font, 'A', 16, 44.0, 20.0)], Color::WHITE);
+        list
+    };
+    let list = draw(RED);
+    let mut unrelated = draw(BLUE);
+    assert_eq!(list.revision(), unrelated.revision());
+    let pixels = |renderer: &WgpuUiRenderer, state: &UiPassState| {
+        render_pixels(
+            &device,
+            &queue,
+            renderer,
+            state,
+            [projection()],
+            (TARGET, None),
+        )
+    };
+    let first = renderer
+        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
+            Some(regular_font(font))
+        })
+        .unwrap();
+    assert!(first.instance_upload_bytes > 0);
+    assert!(first.atlas_upload_bytes > 0);
+    let initial = pixels(&renderer, &state);
+    assert_eq!(at(&initial, 8, 8), [255, 0, 0, 255]);
+    assert_eq!(at(&initial, 28, 8), [0, 255, 0, 255]);
+
+    let depthless = PassTargetKey {
+        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+        ..TARGET
+    };
+    let hit = renderer
+        .prepare(&mut state, &queue, &list, depthless, SURFACE)
+        .unwrap();
+    assert_eq!(
+        hit,
+        FrameStats {
+            instance_upload_bytes: 0,
+            atlas_upload_bytes: 0,
+            ..first
+        }
+    );
+    assert_eq!(state.last_stats(), hit);
+    assert_eq!(pixels(&renderer, &state), initial);
+
+    let stats = renderer
+        .prepare(&mut state, &queue, &unrelated, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(stats.instance_upload_bytes, first.instance_upload_bytes);
+    assert_eq!(at(&pixels(&renderer, &state), 8, 8), [0, 0, 255, 255]);
+
+    unrelated.commands_mut()[0] = quad(bounds, GREEN);
+    let stats = renderer
+        .prepare(&mut state, &queue, &unrelated, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(stats.instance_upload_bytes, first.instance_upload_bytes);
+    assert_eq!(at(&pixels(&renderer, &state), 8, 8), [0, 255, 0, 255]);
+
+    assert!(renderer.update_external_texture(id, texture_desc(&blue)));
+    let stats = renderer
+        .prepare(&mut state, &queue, &unrelated, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(stats.instance_upload_bytes, first.instance_upload_bytes);
+    assert_eq!(at(&pixels(&renderer, &state), 28, 8), [0, 0, 255, 255]);
+
+    assert!(renderer.unregister_external_texture(id));
+    for _ in 0..2 {
+        assert!(matches!(
+            renderer.prepare(&mut state, &queue, &unrelated, TARGET, SURFACE),
+            Err(RenderError::MissingTexture(missing)) if missing == id
+        ));
+        assert_eq!(state.last_stats(), FrameStats::default());
+    }
+}
+
+#[test]
+fn prepare_rebuilds_when_surface_or_color_settings_change() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let target = PassTargetKey::new(wgpu::TextureFormat::Rgba16Float, None, 1);
+    let mut list = DrawList::new();
+    list.push(quad(Rect::new(4.0, 4.0, 16.0, 16.0), RED));
+    let prepare_bytes = |renderer: &mut WgpuUiRenderer, state: &mut UiPassState, surface| {
+        renderer
+            .prepare(state, &queue, &list, target, surface)
+            .unwrap()
+            .instance_upload_bytes
+    };
+
+    let first = prepare_bytes(&mut renderer, &mut state, SURFACE);
+    assert!(first > 0);
+    assert_eq!(prepare_bytes(&mut renderer, &mut state, SURFACE), 0);
+    renderer.set_gamma(GammaParams {
+        gamma: 1.8,
+        contrast: 0.1,
+    });
+    assert_eq!(prepare_bytes(&mut renderer, &mut state, SURFACE), first);
+    state.set_target_encoding(ColorTransfer::Srgb);
+    assert_eq!(prepare_bytes(&mut renderer, &mut state, SURFACE), first);
+    state.set_hdr_white_scale(2.0);
+    assert_eq!(prepare_bytes(&mut renderer, &mut state, SURFACE), first);
+    let resized = UiSurface::Offscreen {
+        width: 96.0,
+        height: 96.0,
+        scale_factor: 1.0,
+    };
+    assert_eq!(prepare_bytes(&mut renderer, &mut state, resized), first);
+    assert_eq!(prepare_bytes(&mut renderer, &mut state, resized), 0);
+}
+
+#[test]
+fn only_submitted_staging_uploads_can_be_reused() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let mut belt = wgpu::util::StagingBelt::new(device.clone(), 1024);
+    let mut list = DrawList::new();
+    list.push(quad(Rect::new(4.0, 4.0, 16.0, 16.0), RED));
+    let mut stage = |renderer: &mut WgpuUiRenderer, state: &mut UiPassState| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let stats = renderer
+            .prepare_with_staging(
+                state,
+                &list,
+                TARGET,
+                SURFACE,
+                |_| None,
+                InstanceUpload {
+                    queue: &queue,
+                    encoder: &mut encoder,
+                    belt: &mut belt,
+                },
+            )
+            .unwrap();
+        belt.finish();
+        (encoder, stats)
+    };
+    let (discarded, first) = stage(&mut renderer, &mut state);
+    assert!(first.instance_upload_bytes > 0);
+    drop(discarded);
+    let (mut encoder, retry) = stage(&mut renderer, &mut state);
+    assert_eq!(retry.instance_upload_bytes, first.instance_upload_bytes);
+    let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
+        renderer.render(&state, pass, projection())
+    });
+    let submission = queue.submit([encoder.finish()]);
+    state.staging_submitted(&submission);
+    let initial = read_pixels(&device, submission, &readback);
+    assert_eq!(at(&initial, 8, 8), [255, 0, 0, 255]);
+
+    let (_, hit) = stage(&mut renderer, &mut state);
+    assert_eq!(hit.instance_upload_bytes, 0);
+    assert_eq!(
+        render_pixels(
+            &device,
+            &queue,
+            &renderer,
+            &state,
+            [projection()],
+            (TARGET, None)
+        ),
+        initial,
+    );
+}
+
+#[test]
 fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission() {
     let (device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device);
@@ -426,11 +648,7 @@ fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission
         color_format: wgpu::TextureFormat::Bgra8UnormSrgb,
         ..TARGET
     };
-    let msaa_target = PassTargetKey {
-        depth_format: Some(wgpu::TextureFormat::Depth24Plus),
-        sample_count: 4,
-        ..TARGET
-    };
+    let msaa_target = PassTargetKey::new(FORMAT, Some(wgpu::TextureFormat::Depth24Plus), 4);
     let hdr_target = PassTargetKey {
         color_format: wgpu::TextureFormat::Rgba16Float,
         ..TARGET
@@ -543,6 +761,17 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
         })
         .collect();
     assert_eq!(renderer.glyph_atlas_page_count(), 8);
+    let hit = renderer
+        .prepare(&mut a, &queue, &initial, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(
+        (
+            hit.glyph_instances,
+            hit.instance_upload_bytes,
+            hit.atlas_upload_bytes
+        ),
+        (1, 0, 0)
+    );
     assert!(matches!(
         prepare_other(&mut renderer, &mut b, 32),
         Err(RenderError::GlyphAtlasFull)
@@ -550,6 +779,14 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
     // Reclaim a whole bucket. The first one also holds the initial surface's pinned tile.
     pinned.drain(1..3);
     prepare_other(&mut renderer, &mut b, 32).unwrap();
+    let rebuilt = renderer
+        .prepare(&mut a, &queue, &initial, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(
+        (rebuilt.glyph_instances, rebuilt.atlas_upload_bytes),
+        (1, 0)
+    );
+    assert!(rebuilt.instance_upload_bytes > 0);
     assert!(matches!(
         renderer.prepare(&mut b, &queue, &run(2, 0.0, RED), TARGET, SURFACE),
         Err(RenderError::MissingFont(2))
@@ -685,14 +922,14 @@ fn zoomed_glyphs_use_the_explicit_high_resolution_tile_and_reuse_the_zoom_bin() 
     }
     assert!(covered > 100);
 
-    list.commands[0] = zoom(2.12);
+    list.commands_mut()[0] = zoom(2.12);
     let stats = renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
     assert_eq!(stats.glyph_instances, 2);
     assert_eq!(stats.atlas_upload_bytes, 0);
 
-    list.commands[0] = zoom(2.30);
+    list.commands_mut()[0] = zoom(2.30);
     let stats = renderer
         .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
             Some(regular_font(font))
@@ -787,19 +1024,19 @@ fn glyph_culling_skips_uncached_work_and_keeps_ink_crossing_the_clip() {
     assert_eq!((stats.glyph_instances, stats.atlas_upload_bytes), (0, 0));
     assert_eq!(renderer.glyph_atlas_page_count(), 0);
 
-    list.glyphs[0] = positioned_glyph(font, ' ', 16, 8.0, 30.0);
+    list.glyphs_mut()[0] = positioned_glyph(font, ' ', 16, 8.0, 30.0);
     renderer
         .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
             Some(regular_font(font))
         })
         .unwrap();
-    list.commands[1] = DrawCmd::PushTransform(IDENTITY);
+    list.commands_mut()[1] = DrawCmd::PushTransform(IDENTITY);
     // A rasterized space would have populated the empty-variant cache.
     assert!(matches!(
         renderer.prepare(&mut state, &queue, &list, TARGET, SURFACE),
         Err(RenderError::MissingFont(0))
     ));
-    list.glyphs[0] = glyph;
+    list.glyphs_mut()[0] = glyph;
     let stats = renderer
         .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
             Some(regular_font(font))
@@ -835,6 +1072,10 @@ fn a_wide_skewed_glyph_overhangs_the_clip_after_raster_downscaling() {
     );
     list.push(DrawCmd::PopTransform);
     list.push(DrawCmd::PopClip);
+    let unresolved = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(unresolved.glyph_instances, 0);
     let stats = renderer
         .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
             Some(FontSource {
@@ -856,6 +1097,26 @@ fn a_wide_skewed_glyph_overhangs_the_clip_after_raster_downscaling() {
     assert!(at(&pixels, 16, 16)[3] > 200);
     assert_eq!(at(&pixels, 34, 16), [0; 4]);
     assert_eq!(at(&pixels, 16, 48), [0; 4]);
+
+    renderer.clear_glyph_atlas();
+    assert_eq!(renderer.glyph_atlas_page_count(), 0);
+    assert_eq!(
+        render_pixels(
+            &device,
+            &queue,
+            &renderer,
+            &state,
+            [projection()],
+            (TARGET, None)
+        ),
+        pixels,
+    );
+    let rebound = renderer
+        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
+            Some(regular_font(font))
+        })
+        .unwrap();
+    assert_eq!(rebound.glyph_instances, 0);
 }
 
 #[test]
@@ -1785,6 +2046,27 @@ fn a_hundred_shader_clipped_material_quads_share_one_draw_and_apply_opacity() {
     assert_eq!(at(&pixels, 96, 13), [0; 4]);
     assert_eq!(at(&pixels, 6, 20), [0, 0, 128, 128]);
     assert_eq!(at(&pixels, 96, 100), [0, 0, 128, 128]);
+
+    let depthless = PassTargetKey {
+        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+        ..TARGET
+    };
+    assert_eq!(
+        register_solid_material(
+            &device,
+            &mut renderer,
+            "@test/batch",
+            depthless,
+            true,
+            false
+        ),
+        material,
+    );
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(stats.draw_calls, 100);
+
     renderer
         .prepare(&mut state, &queue, &list, WORLD_TARGET, SURFACE)
         .unwrap();
@@ -1975,6 +2257,7 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
     let trace: Vec<_> = trace.collect();
     assert_eq!(stats.draw_calls, 8);
     assert_eq!(stats.batch_breaks, [1, 1, 1, 1, 2, 1]);
+    assert!(stats.instance_upload_bytes > 0);
     let expected = [
         PipelineKind,
         TextureOrAtlasPage,
@@ -1998,7 +2281,14 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
     let reused = renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
-    assert_eq!(reused, stats);
+    assert_eq!(
+        reused,
+        FrameStats {
+            instance_upload_bytes: 0,
+            atlas_upload_bytes: 0,
+            ..stats
+        }
+    );
     let pixels = render_pixels(
         &device,
         &queue,

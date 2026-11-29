@@ -77,6 +77,9 @@ impl UiTree {
             self.children(id).iter().copied().filter(|&child| !self.layers().is_layer_root(child));
         fn observation_mut(&mut self) -> Option<&mut Observation> =
             self.observation.as_mut().map(|observer| observer.get_mut().expect("observer lock poisoned"));
+        pub(crate) fn track_observation(&mut self, update: impl FnOnce(&mut CoreFrameStats)) -> () = {
+            if let Some(observation) = self.observation_mut() { update(&mut observation.pending); }
+        };
         pub fn set_observer(&mut self, observer: Option<Box<dyn UiObserver>>) -> () = {
             let pending = CoreFrameStats::default();
             self.observation = observer.map(|observer| Mutex::new(Observation { observer, pending }));
@@ -131,12 +134,6 @@ impl UiTree {
         snapshot
     }
 
-    pub(crate) fn track_observation(&mut self, update: impl FnOnce(&mut CoreFrameStats)) {
-        if let Some(observation) = self.observation_mut() {
-            update(&mut observation.pending);
-        }
-    }
-
     pub(crate) fn observe_invalidation(
         &mut self,
         id: NodeId,
@@ -156,8 +153,8 @@ impl UiTree {
             let mut observation = observation.lock().expect("observer lock poisoned");
             let mut stats = std::mem::take(&mut observation.pending);
             stats.live_nodes = self.len();
-            stats.draw_commands = list.commands.len();
-            stats.glyphs = list.glyphs.len();
+            stats.draw_commands = list.commands().len();
+            stats.glyphs = list.glyphs().len();
             stats.semantics_fingerprint = self.snapshot(SnapshotMode::Public).fingerprint();
             stats.draw_list_fingerprint = list.fingerprint();
             observation.observer.on_frame(stats);

@@ -193,6 +193,7 @@ pub(crate) struct GlyphAtlas {
     empty: FxHashSet<Variant>,
     pages: Vec<Page>,
     serial: u64,
+    revision: u64,
     scaler: ScaleContext,
     scratch: Image,
     layout: wgpu::BindGroupLayout,
@@ -216,6 +217,7 @@ impl GlyphAtlas {
             empty: FxHashSet::default(),
             pages: Vec::new(),
             serial: 0,
+            revision: 0,
             scaler: ScaleContext::new(),
             scratch: Image::new(),
             layout: layout.clone(),
@@ -228,10 +230,15 @@ impl GlyphAtlas {
     }
 
     pub fn clear(&mut self) {
+        self.revision += 1;
         self.entries.clear();
         self.empty.clear();
         self.scaler = ScaleContext::new();
         self.pages.clear();
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn page_count(&self) -> usize {
@@ -379,6 +386,7 @@ impl GlyphAtlas {
             if !rendered || p.width == 0 || p.height == 0 {
                 if self.empty.len() >= MAX_EMPTY_GLYPHS {
                     self.empty.clear();
+                    self.revision += 1;
                 }
                 self.empty.insert(variant);
                 return Ok(None);
@@ -490,6 +498,7 @@ impl GlyphAtlas {
             };
             let (page, id) = (entry.tile.page as usize, entry.allocation);
             self.entries.remove(&variant);
+            self.revision += 1;
             self.pages[page].allocator.deallocate(id);
             if let Some(allocation) = self.pages[page].allocator.allocate(size) {
                 return Ok((page, allocation));

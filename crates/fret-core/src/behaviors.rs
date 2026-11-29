@@ -441,6 +441,17 @@ impl UiTree {
         pub(crate) fn recover_unavailable_focus(&mut self) -> () = {
             if let Some(id) = self.focused().filter(|&id| !self.node_available(id)) { self.recover_focus(id); }
         };
+        fn navigation(&self, root: NodeId) -> (NodeId, Option<NodeId>, bool) = {
+            let trap = self.focus_trap();
+            let scope = trap.unwrap_or(root);
+            (scope, self.focused_in(scope), trap.is_some())
+        };
+        pub(crate) fn tab_focus(&mut self, root: NodeId, backwards: bool) -> bool = {
+            let (scope, current, trap) = self.navigation(root);
+            self.navigate_to(self.tab_candidate(scope, current, backwards, trap)) || trap
+        };
+        fn scroll_parent(&self, node: NodeId, scope: Option<NodeId>) -> Option<NodeId> = self.ancestors(node)
+            .skip(1).take_while(|&id| Some(id) != scope).find(|&id| self.styles[id].overflow == Overflow::Scroll);
     }
     fn nearest_focus(
         &self,
@@ -547,15 +558,6 @@ impl UiTree {
         });
         best.map(|(_, id)| id)
     }
-    fn navigation(&self, root: NodeId) -> (NodeId, Option<NodeId>, bool) {
-        let trap = self.focus_trap();
-        let scope = trap.unwrap_or(root);
-        (scope, self.focused_in(scope), trap.is_some())
-    }
-    pub(crate) fn tab_focus(&mut self, root: NodeId, backwards: bool) -> bool {
-        let (scope, current, trap) = self.navigation(root);
-        self.navigate_to(self.tab_candidate(scope, current, backwards, trap)) || trap
-    }
     pub(crate) fn spatial_focus(&mut self, root: NodeId, direction: NavDirection) -> bool {
         let (scope, current, trap) = self.navigation(root);
         let Some(from) = current else {
@@ -609,12 +611,6 @@ impl UiTree {
             .and_then(search)
             .or_else(|| search(scope));
         self.navigate_to(next) || trap
-    }
-    fn scroll_parent(&self, node: NodeId, scope: Option<NodeId>) -> Option<NodeId> {
-        self.ancestors(node)
-            .skip(1)
-            .take_while(|&id| Some(id) != scope)
-            .find(|&id| self.styles[id].overflow == Overflow::Scroll)
     }
     fn navigate_to(&mut self, next: Option<NodeId>) -> bool {
         let Some(next) = next else { return false };
@@ -826,6 +822,11 @@ impl TransitionTrack {
 }
 
 impl AnimationPlayer {
+    accessors! {
+        fn running(&self, reduced: bool) -> bool = if self.animation.looping {
+            !reduced || self.animation.essential
+        } else { self.elapsed < self.animation.duration };
+    }
     fn tick(&mut self, tree: &mut UiTree, id: NodeId, dt: f32) -> bool {
         let a = &self.animation;
         let reduced = tree.motion.reduced && !a.essential;
@@ -836,7 +837,7 @@ impl AnimationPlayer {
             _ => (self.elapsed + dt).min(a.duration),
         };
         let at = if held { 0.0 } else { self.elapsed / a.duration };
-        let mut busy = !held && (a.looping || self.elapsed < a.duration);
+        let mut busy = self.running(tree.motion.reduced);
         if self.sampled.replace((at, reduced)) != Some((at, reduced)) {
             for track in &a.tracks {
                 let t = if reduced && !a.looping && track.property.spatial() {
@@ -901,6 +902,12 @@ impl MotionState {
 impl UiTree {
     accessors! {
         pub fn reduced_motion(&self) -> bool = self.motion.reduced;
+        /// Reports motion that still needs frame ticks under the current motion preference.
+        pub fn has_active_animations(&self) -> bool = self.motion.active.iter().any(|id| {
+            let node = &self.motion.nodes[id];
+            node.transitions.iter().any(|track| track.running.is_some())
+                || node.player.as_ref().is_some_and(|player| player.running(self.motion.reduced))
+        });
         pub fn set_reduced_motion(&mut self, reduced: bool) -> () = {
             if update(&mut self.motion.reduced, reduced) { self.tick_animations(0.0); }
         };

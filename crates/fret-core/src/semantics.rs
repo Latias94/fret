@@ -104,32 +104,33 @@ impl UiTree {
             self.trigger(id, "click", ChangeSource::Programmatic);
             true
         };
-    }
-
-    pub fn set_semantics(&mut self, id: NodeId, semantics: Option<SemanticsNode>) {
-        let current = self.authored_semantics(id);
-        if self.kind(id).is_none() || current == semantics.as_ref() {
-            return;
-        }
-        let overlay =
-            |node: Option<&SemanticsNode>| node.is_some_and(|n| n.flags.contains(F::DEBUG_OVERLAY));
-        let overlay_changed = overlay(current) != overlay(semantics.as_ref());
-        match semantics {
-            Some(node) => self.semantics.insert(id, node),
-            None => self.semantics.remove(id),
+        pub fn set_semantics(&mut self, id: NodeId, semantics: Option<SemanticsNode>) -> () = {
+            let current = self.authored_semantics(id);
+            if self.kind(id).is_none() || current == semantics.as_ref() { return; }
+            let overlay = |node: Option<&SemanticsNode>| node.is_some_and(|n| n.flags.contains(F::DEBUG_OVERLAY));
+            let overlay_changed = overlay(current) != overlay(semantics.as_ref());
+            match semantics {
+                Some(node) => self.semantics.insert(id, node),
+                None => self.semantics.remove(id),
+            };
+            self.invalidate(id, DirtyFlags::A11Y, InvalidationCause::Semantics);
+            if overlay_changed && let Some(parent) = self.parent(id) { self.a11y_dirty.insert(parent); }
         };
-        self.invalidate(id, DirtyFlags::A11Y, InvalidationCause::Semantics);
-        if overlay_changed && let Some(parent) = self.parent(id) {
-            self.a11y_dirty.insert(parent);
-        }
-    }
-
-    pub fn semantic_flags(&self, id: NodeId) -> SemanticsFlags {
-        let inherited = F::DISABLED | F::SECRET | F::AGENT_HIDDEN | F::DEBUG_OVERLAY | F::HIDDEN;
-        successors(self.parent(id), |&id| self.parent(id))
-            .fold(self.own_semantic_flags(id), |flags, parent| {
+        pub fn semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
+            let inherited = F::DISABLED | F::SECRET | F::AGENT_HIDDEN | F::DEBUG_OVERLAY | F::HIDDEN;
+            successors(self.parent(id), |&id| self.parent(id)).fold(self.own_semantic_flags(id), |flags, parent| {
                 flags | self.own_semantic_flags(parent).intersection(inherited)
             })
+        };
+        pub fn edit_semantic_value(&mut self, id: NodeId, value: UiValue) -> bool = {
+            if !self.semantic_action_allowed(id, A::SET_VALUE) || self.text_edit(id).is_some_and(TextEditState::composing) {
+                return false;
+            }
+            self.write_binding(id, "value").is_some_and(|binding| {
+                self.emit_action(binding.action(id, value, EditPhase::Commit, ChangeSource::Programmatic));
+                true
+            })
+        };
     }
 
     fn own_semantic_flags(&self, id: NodeId) -> SemanticsFlags {
@@ -138,8 +139,8 @@ impl UiTree {
         };
         let mut flags = self.semantics.get(id).map_or(F::empty(), |node| node.flags);
         let state = self.pseudo_state(id);
-        let layers = self.layers();
-        let modal = layers
+        let modal = self
+            .layers()
             .top_overlay()
             .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
         for (enabled, flag) in [
@@ -148,7 +149,7 @@ impl UiTree {
             (state.contains(PseudoState::SELECTED), F::SELECTED),
             (accepts_focus(style), F::FOCUSABLE),
             (
-                style.display == Display::None || layers.is_closed(id),
+                style.display == Display::None || self.layers().is_closed(id),
                 F::HIDDEN,
             ),
             (modal, F::MODAL),
@@ -213,22 +214,5 @@ impl UiTree {
             }
         }
         Some(node)
-    }
-
-    pub fn edit_semantic_value(&mut self, id: NodeId, value: UiValue) -> bool {
-        if !self.semantic_action_allowed(id, A::SET_VALUE)
-            || self.text_edit(id).is_some_and(TextEditState::composing)
-        {
-            return false;
-        }
-        self.write_binding(id, "value").is_some_and(|binding| {
-            self.emit_action(binding.action(
-                id,
-                value,
-                EditPhase::Commit,
-                ChangeSource::Programmatic,
-            ));
-            true
-        })
     }
 }

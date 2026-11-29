@@ -184,7 +184,7 @@ impl Headless {
                     .dirty_flags(id)
                     .intersects(DirtyFlags::LAYOUT | DirtyFlags::PAINT)
             })
-            || (self.tree.kind(self.root).is_none() && !self.draw_list.commands.is_empty());
+            || (self.tree.kind(self.root).is_none() && !self.draw_list.commands().is_empty());
         let stats = if repainted {
             extract_draw_list(
                 &self.tree,

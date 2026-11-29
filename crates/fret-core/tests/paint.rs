@@ -73,7 +73,7 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
     let mut list = DrawList::new();
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
     assert!(list.is_balanced());
-    assert!(matches!(list.commands.as_slice(), [
+    assert!(matches!(list.commands(), [
         DrawCmd::PushClip(bounds),
         DrawCmd::ExternalTexture { texture: TextureId(2), .. },
         DrawCmd::CustomMaterial { material: MaterialId(3), uniform_len: 3, uniform_bytes, .. },
@@ -87,7 +87,7 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
     assert!(tree.remove_subtree(viewport));
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
     assert!(matches!(
-        list.commands.as_slice(),
+        list.commands(),
         [DrawCmd::Sprite { .. }, DrawCmd::CustomMaterial { .. }]
     ));
     assert_eq!(tree.hit_test(root, 10.0, 10.0), Some(custom));
@@ -114,25 +114,22 @@ fn translates_cached_glyph_origins_after_a_local_bounds_change() {
     let mut list = DrawList::new();
     extract_draw_list(&tree, text, &mut cache, 1.0, &mut list);
     assert!(matches!(
-        list.commands.as_slice(),
+        list.commands(),
         [
             DrawCmd::SdfQuad { .. },
             DrawCmd::GlyphRun { glyph_count: 1, .. }
         ]
     ));
-    let glyph = list.glyphs[0];
+    let glyph = list.glyphs()[0];
     assert_eq!(glyph.x, 10.0);
     assert!(glyph.y > 15.0);
-    let capacities = (list.commands.capacity(), list.glyphs.capacity());
+    let capacities = list.capacities();
     tree.set_bounds(text, Rect::new(25.0, 22.0, 50.0, 24.0));
     extract_draw_list(&tree, text, &mut cache, 1.0, &mut list);
-    assert_eq!(list.glyphs[0].key, glyph.key);
-    assert_eq!(list.glyphs[0].x, glyph.x + 15.0);
-    assert_eq!(list.glyphs[0].y, glyph.y + 7.0);
-    assert_eq!(
-        (list.commands.capacity(), list.glyphs.capacity()),
-        capacities
-    );
+    assert_eq!(list.glyphs()[0].key, glyph.key);
+    assert_eq!(list.glyphs()[0].x, glyph.x + 15.0);
+    assert_eq!(list.glyphs()[0].y, glyph.y + 7.0);
+    assert_eq!(list.capacities(), capacities);
 }
 
 #[test]
@@ -200,7 +197,7 @@ fn opacity_compounds_through_cached_scopes_and_restores_siblings() {
     );
     let mut list = DrawList::new();
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
-    assert!(matches!(list.commands.as_slice(), [
+    assert!(matches!(list.commands(), [
         DrawCmd::SdfQuad { fill: root_fill, .. },
         DrawCmd::SdfQuad { fill, border_color, .. },
         DrawCmd::PushClip(clip),
@@ -210,8 +207,8 @@ fn opacity_compounds_through_cached_scopes_and_restores_siblings() {
         DrawCmd::ExternalTexture { tint, .. },
     ] if root_fill.a == 0.5 && fill.a == 0.25 && border_color.a == 0.25 && *clip == rect
         && color.a == 0.125 && sprite_tint.a == 0.25 && tint.a == 0.5));
-    let commands = list.commands.clone();
-    let capacity = list.commands.capacity();
+    let commands = list.commands().to_vec();
+    let capacity = list.capacities().0;
 
     tree.clear_dirty();
     assert!(tree.apply_property(branch, "opacity", &UiValue::F64(0.0)));
@@ -222,14 +219,14 @@ fn opacity_compounds_through_cached_scopes_and_restores_siblings() {
         tree.set_style(branch, style.clone()).unwrap();
         extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
         assert!(list.is_balanced());
-        assert!(list.glyphs.is_empty());
-        assert_eq!(list.commands, [commands[0].clone(), commands[6].clone()]);
+        assert!(list.glyphs().is_empty());
+        assert_eq!(list.commands(), [commands[0].clone(), commands[6].clone()]);
     }
 
     assert!(tree.apply_property(branch, "opacity", &UiValue::F64(0.5)));
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
-    assert_eq!(list.commands, commands);
-    assert_eq!(list.commands.capacity(), capacity);
+    assert_eq!(list.commands(), commands);
+    assert_eq!(list.capacities().0, capacity);
 }
 
 #[test]
@@ -276,13 +273,10 @@ fn overflow_modes_update_cached_paint_clips_and_hit_testing() {
         assert_eq!(tree.hit_test(root, 24.0, 5.0), Some(child));
         if overflow == Overflow::Visible {
             assert_eq!(tree.hit_test(root, 40.0, 5.0), Some(child));
-            assert!(matches!(
-                list.commands.as_slice(),
-                [DrawCmd::SdfQuad { .. }]
-            ));
+            assert!(matches!(list.commands(), [DrawCmd::SdfQuad { .. }]));
         } else {
             assert_eq!(tree.hit_test(root, 40.0, 5.0), None);
-            assert!(matches!(list.commands.as_slice(), [
+            assert!(matches!(list.commands(), [
                 DrawCmd::PushClip(bounds), DrawCmd::SdfQuad { .. }, DrawCmd::PopClip,
             ] if Some(*bounds) == tree.bounds(root)));
         }
@@ -291,14 +285,11 @@ fn overflow_modes_update_cached_paint_clips_and_hit_testing() {
     assert!(tree.apply_property(root, "clip-children", &UiValue::Bool(true)));
     tree.set_bounds(root, Rect::default());
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
-    assert!(list.commands.is_empty());
+    assert!(list.commands().is_empty());
     assert_eq!(tree.hit_test(root, 24.0, 5.0), None);
     assert!(tree.apply_property(root, "clip-children", &UiValue::Bool(false)));
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
-    assert!(matches!(
-        list.commands.as_slice(),
-        [DrawCmd::SdfQuad { .. }]
-    ));
+    assert!(matches!(list.commands(), [DrawCmd::SdfQuad { .. }]));
     assert_eq!(tree.hit_test(root, 24.0, 5.0), Some(child));
 }
 
@@ -377,7 +368,7 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
     assert!(list.is_balanced());
     assert!(matches!(
-        list.commands.as_slice(),
+        list.commands(),
         [
             DrawCmd::PushTransform(_),
             DrawCmd::SdfQuad {
@@ -405,5 +396,5 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
     assert_eq!(tree.hit_test(root, 115.0, 5.0), Some(effect));
     assert_ne!(tree.hit_test(root, 125.0, 5.0), Some(effect));
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
-    assert_eq!(list.commands.len(), 6);
+    assert_eq!(list.commands().len(), 6);
 }

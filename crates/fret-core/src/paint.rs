@@ -108,8 +108,7 @@ pub fn extract_draw_list(
         while let Some((_, opacity, pops)) = scopes.pop_if(|scope| scope.0 == index) {
             parent_opacity = opacity;
             let commands = [PopTransform, PopClip, PopTransform].into_iter().zip(pops);
-            out.commands
-                .extend(commands.filter_map(|(cmd, pop)| pop.then_some(cmd)));
+            out.extend_commands(commands.filter_map(|(cmd, pop)| pop.then_some(cmd)));
         }
         let Some(&(id, end, children_clip)) = order.get(index) else {
             break;

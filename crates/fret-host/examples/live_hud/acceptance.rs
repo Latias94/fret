@@ -320,7 +320,7 @@ pub(super) fn run(repository: &Path) -> Result<()> {
         return Err("headless acceptance needs the original nine-slice insets".into());
     }
     apply(&mut live, &atlas_file, edited_atlas.as_bytes(), None)?;
-    if !live.hud.list.commands.iter().any(|cmd| {
+    if !live.hud.list.commands().iter().any(|cmd| {
         matches!(cmd, DrawCmd::Sprite { nine_slice: Some(insets), .. } if insets.left == 14.0)
     }) {
         return Err("atlas JSON reload did not update the drawn nine-slice".into());
@@ -441,7 +441,7 @@ fn verify_inspector(
         .eq(boxes.map(Some))
         || hud
             .list
-            .commands
+            .commands()
             .iter()
             .filter(
                 |cmd| matches!(cmd, DrawCmd::SdfQuad { fill, .. } if (fill.a - 0.08).abs() < 0.001),
@@ -486,7 +486,7 @@ fn verify_inspector(
         || hud.tree.style(target).map(|style| style.background) != Some(color)
         || !hud
             .list
-            .commands
+            .commands()
             .iter()
             .any(|cmd| matches!(cmd, DrawCmd::SdfQuad { fill, .. } if *fill == color))
     {
@@ -522,7 +522,7 @@ fn value<'a>(hud: &'a Hud, path: &str) -> Option<&'a UiValue> {
 }
 
 fn cooldown_progress(hud: &Hud) -> Option<f32> {
-    hud.list.commands.iter().find_map(|cmd| match cmd {
+    hud.list.commands().iter().find_map(|cmd| match cmd {
         DrawCmd::CustomMaterial {
             uniform_bytes,
             uniform_len: 4 | 20,

@@ -201,7 +201,7 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
     let mut text = TextLayoutCache::new();
     extract_draw_list(&scene.tree, root, &mut text, 1.0, &mut list);
     assert_eq!(
-        list.commands
+        list.commands()
             .iter()
             .filter(
                 |cmd| matches!(cmd, DrawCmd::SdfQuad { fill, .. } if (fill.a - 0.08).abs() < 0.001)

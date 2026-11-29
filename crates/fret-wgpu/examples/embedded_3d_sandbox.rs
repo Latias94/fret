@@ -113,7 +113,7 @@ impl Layer {
         extract_draw_list(&self.tree, self.root, &mut self.text, scale, &mut self.list);
         self.tree.clear_dirty();
         // Each layer has a separate text cache with its own local font IDs.
-        for glyph in &mut self.list.glyphs {
+        for glyph in self.list.glyphs_mut() {
             glyph.key.font_id = 2 * glyph.key.font_id + self.font_namespace;
         }
     }
@@ -312,7 +312,7 @@ impl Hud {
         tree.set_material_parameters(self.particle_node, bytemuck::bytes_of(&particle_params))
             .expect("particle payload");
         self.layer.extract(surface);
-        for cmd in &mut self.layer.list.commands {
+        for cmd in self.layer.list.commands_mut() {
             if let DrawCmd::CustomMaterial {
                 material,
                 vertex_count,
@@ -791,11 +791,7 @@ impl Sandbox {
         let mut renderer = WgpuUiRenderer::new(&device);
         renderer.register_external_texture(VIEWPORT, sampled(scene_view.clone()));
         renderer.register_external_texture(HUD_ATLAS, sampled(hud_atlas(&device, &queue)));
-        let target = PassTargetKey {
-            color_format: format,
-            depth_format: None,
-            sample_count: 1,
-        };
+        let target = PassTargetKey::new(format, None, 1);
         let materials = hud_materials(&device, &mut renderer, target, &assets);
         let hud = Hud::new(&renderer, assets, materials)?;
         let (panel, button) = panel(&renderer);
@@ -969,11 +965,7 @@ impl Sandbox {
             pixels_per_unit: PIXELS_PER_UNIT,
             model_matrix: self.model.to_cols_array_2d(),
         };
-        let target = PassTargetKey {
-            color_format: self.format,
-            depth_format: None,
-            sample_count: 1,
-        };
+        let target = PassTargetKey::new(self.format, None, 1);
         self.hud.extract(screen, dt);
         self.panel.extract(world);
         let overlay = self
@@ -983,10 +975,7 @@ impl Sandbox {
         let panel = self.panel.prepare(
             &mut self.renderer,
             &self.queue,
-            PassTargetKey {
-                depth_format: Some(DEPTH),
-                ..target
-            },
+            PassTargetKey::new(self.format, Some(DEPTH), 1),
             world,
         );
         self.cube.update(
@@ -1524,7 +1513,7 @@ mod native {
 
         let [hud, _] = sandbox.draw(view, 0.24);
         assert_eq!(hud.custom_materials, 2);
-        let count = sandbox.hud.layer.list.commands.iter().filter(|cmd| matches!(cmd,
+        let count = sandbox.hud.layer.list.commands().iter().filter(|cmd| matches!(cmd,
             DrawCmd::CustomMaterial { material, vertex_count, .. }
                 if *material == sandbox.hud.particle_material && *vertex_count == 6 * PARTICLES
         )).count();
@@ -1578,11 +1567,15 @@ mod native {
         assert!(hud_bounds(sandbox, "pulse").x > hud_bounds(sandbox, "theme").x);
         assert!(
             rtl.glyph_instances > 20
-                && layer.list.glyphs.iter().any(|glyph| glyph.key.glyph_id != 0
-                    && layer
-                        .text
-                        .font(glyph.key.font_id / 2)
-                        .is_some_and(|font| font.face.data.data() != ttf_noto_sans::REGULAR))
+                && layer
+                    .list
+                    .glyphs()
+                    .iter()
+                    .any(|glyph| glyph.key.glyph_id != 0
+                        && layer
+                            .text
+                            .font(glyph.key.font_id / 2)
+                            .is_some_and(|font| font.face.data.data() != ttf_noto_sans::REGULAR))
         );
 
         assert!(sandbox.pad(Pad::Move(NavDirection::Up), gamepad));

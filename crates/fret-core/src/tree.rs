@@ -41,11 +41,7 @@ bitflags! {
         const PAINT  = 1 << 2;
         const HIT    = 1 << 3;
         const A11Y   = 1 << 4;
-        const ALL    = Self::STYLE.bits()
-                     | Self::LAYOUT.bits()
-                     | Self::PAINT.bits()
-                     | Self::HIT.bits()
-                     | Self::A11Y.bits();
+        const ALL    = Self::STYLE.bits() | Self::LAYOUT.bits() | Self::PAINT.bits() | Self::HIT.bits() | Self::A11Y.bits();
     }
 }
 
@@ -380,6 +376,7 @@ tree_columns! {
         pub(crate) motion: MotionState,
         pub(crate) observation: Option<Mutex<Observation>>,
         affines_dirty: bool,
+        pub(crate) dirty_visuals: bool,
     }
 }
 
@@ -406,6 +403,8 @@ impl UiTree {
         pub fn root_locale(&self) -> Option<&str> = self.root_locale.as_deref();
         pub fn dirty_nodes(&self) -> &[NodeId] = &self.dirty_queue;
         pub fn dirty_flags(&self, id: NodeId) -> DirtyFlags = self.dirty.get(id).map_or(Dirty::empty(), |entry| entry.0);
+        /// Reports whether the draw list needs rebuilding since the last `clear_dirty`.
+        pub fn has_dirty_visuals(&self) -> bool = self.dirty_visuals;
         pub fn a11y_dirty(&self) -> &FxHashSet<NodeId> = &self.a11y_dirty;
         pub fn clear_a11y_dirty(&mut self) -> () = self.a11y_dirty.clear();
         pub fn text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edits.get(id);
@@ -418,6 +417,43 @@ impl UiTree {
         pub fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> = self.set_kind(id, NodeKind::Text(text.into()));
         pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty();
         pub(crate) fn invalidate_affines(&mut self) -> () = self.affines_dirty = !self.transforms.is_empty();
+        pub(crate) fn invalidate_paint_order(&mut self) -> () = {
+            self.dirty_visuals = true;
+            self.paint_scratch.get_mut().expect("paint scratch lock poisoned").invalidate_order();
+        };
+        /// Overrides the default shaping properties for a text node.
+        pub fn set_text_style(&mut self, id: NodeId, style: TextStyle) -> Result<(), TreeError> = {
+            self.kind(id).ok_or(TreeError::MissingNode)?;
+            if set_sparse(&mut self.text_styles, id, Some(style)) { self.mark_dirty(id, TEXT_LAYOUT); }
+            Ok(())
+        };
+        /// Updates the inline payload used when extracting a custom material.
+        pub fn set_material_parameters(&mut self, id: NodeId, payload: &[u8]) -> Result<(), TreeError> = {
+            self.kind(id).ok_or(TreeError::MissingNode)?;
+            let mut bytes = [0; 64];
+            bytes.get_mut(..payload.len()).ok_or(TreeError::MaterialParametersTooLarge)?.copy_from_slice(payload);
+            self.material_parameters.insert(id, MaterialParameters { bytes, len: payload.len() as u8 });
+            self.mark_dirty(id, Dirty::PAINT);
+            Ok(())
+        };
+        /// Updates the fill color with paint-only invalidation.
+        pub fn set_background(&mut self, id: NodeId, background: Color) -> Result<(), TreeError> = {
+            self.style(id).ok_or(TreeError::MissingNode)?;
+            self.apply_property(id, "background", &UiValue::Color(background));
+            Ok(())
+        };
+        pub fn set_bounds(&mut self, id: NodeId, rect: Rect) -> () = {
+            if let Some(slot) = self.bounds.get_mut(id) && update(slot, rect) {
+                self.a11y_dirty.insert(id);
+                self.dirty_visuals = true;
+                if self.transforms.contains_key(id) { self.invalidate_affines(); }
+            }
+        };
+        /// Clears dirty flags without freeing capacity. Pending layout solves are retained.
+        pub fn clear_dirty(&mut self) -> () = {
+            self.dirty_visuals = false;
+            for id in self.dirty_queue.drain(..) { self.dirty[id].0 = Dirty::empty(); }
+        };
     }
     pub fn spawn(&mut self, kind: NodeKind, style: NodeStyle) -> NodeId {
         let id = self.links.insert(NodeLinks::default());
@@ -569,30 +605,6 @@ impl UiTree {
         }
     }
 
-    /// Overrides the default shaping properties for a text node.
-    pub fn set_text_style(&mut self, id: NodeId, style: TextStyle) -> Result<(), TreeError> {
-        self.kind(id).ok_or(TreeError::MissingNode)?;
-        if set_sparse(&mut self.text_styles, id, Some(style)) {
-            self.mark_dirty(id, TEXT_LAYOUT);
-        }
-        Ok(())
-    }
-
-    /// Updates the inline payload used when extracting a custom material.
-    pub fn set_material_parameters(&mut self, id: NodeId, payload: &[u8]) -> Result<(), TreeError> {
-        self.kind(id).ok_or(TreeError::MissingNode)?;
-        let mut bytes = [0; 64];
-        bytes
-            .get_mut(..payload.len())
-            .ok_or(TreeError::MaterialParametersTooLarge)?
-            .copy_from_slice(payload);
-        let len = payload.len() as u8;
-        self.material_parameters
-            .insert(id, MaterialParameters { bytes, len });
-        self.mark_dirty(id, Dirty::PAINT);
-        Ok(())
-    }
-
     /// Compares the retained style to determine which subsystems need an update.
     pub fn set_style(&mut self, id: NodeId, mut style: NodeStyle) -> Result<(), TreeError> {
         let old = self.styles.get_mut(id).ok_or(TreeError::MissingNode)?;
@@ -666,22 +678,6 @@ impl UiTree {
         self.styles.get_mut(id)
     }
 
-    /// Updates the fill color with paint-only invalidation.
-    pub fn set_background(&mut self, id: NodeId, background: Color) -> Result<(), TreeError> {
-        self.style(id).ok_or(TreeError::MissingNode)?;
-        self.apply_property(id, "background", &UiValue::Color(background));
-        Ok(())
-    }
-    pub fn set_bounds(&mut self, id: NodeId, rect: Rect) {
-        if let Some(slot) = self.bounds.get_mut(id)
-            && update(slot, rect)
-        {
-            self.a11y_dirty.insert(id);
-            if self.transforms.contains_key(id) {
-                self.invalidate_affines();
-            }
-        }
-    }
     pub fn set_pseudo_state(&mut self, id: NodeId, flag: PseudoState, enabled: bool) {
         let previous = self.pseudo_state(id);
         let mut state = previous;
@@ -706,6 +702,7 @@ impl UiTree {
                 self.dirty_queue.push(id);
             }
             entry.insert(flags);
+            self.dirty_visuals |= flags.intersects(TEXT_LAYOUT);
             if flags.contains(DirtyFlags::A11Y)
                 || flags.contains(TEXT_LAYOUT) && self.kinds[id].text_content().is_some()
             {
@@ -714,20 +711,6 @@ impl UiTree {
             self.layout.invalidate(id, flags);
             self.observe_invalidation(id, flags, cause);
         }
-    }
-
-    /// Clears the pending dirty set after layout/paint synchronization without freeing capacity.
-    /// Queued layout invalidations are retained until the layout pass consumes them.
-    pub fn clear_dirty(&mut self) {
-        for id in self.dirty_queue.drain(..) {
-            self.dirty[id].0 = Dirty::empty();
-        }
-    }
-    pub(crate) fn invalidate_paint_order(&mut self) {
-        self.paint_scratch
-            .get_mut()
-            .expect("paint scratch lock poisoned")
-            .invalidate_order();
     }
 }
 

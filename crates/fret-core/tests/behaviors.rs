@@ -5,6 +5,7 @@ use fret_core::behaviors::{
 };
 use fret_core::input::{KeyCode, KeyStroke, Modifiers};
 use fret_core::layout::{Display, Overflow};
+use fret_core::semantics::SemanticsNode;
 use fret_core::{
     ActiveInputDevice, DirtyFlags, InputEvent, NavDirection, NodeId, NodeKind, NodeStyle,
     PseudoState, Transform2d, UiTree, UiValue,
@@ -157,6 +158,11 @@ fn animations_stay_in_paint_and_obey_reduced_motion() {
         ],
     );
     tree.clear_dirty();
+    assert!(!tree.has_dirty_visuals());
+    assert!(!tree.has_active_animations());
+    tree.set_semantics(node, Some(SemanticsNode::default()));
+    assert!(!tree.has_dirty_visuals());
+    tree.clear_dirty();
     tree.apply_property(node, "opacity", &UiValue::F64(0.0));
     tree.set_transform(
         node,
@@ -166,7 +172,9 @@ fn animations_stay_in_paint_and_obey_reduced_motion() {
         },
     )
     .unwrap();
+    assert!(tree.has_active_animations());
     assert!(tree.tick_animations(0.05));
+    assert!(tree.has_dirty_visuals());
     assert!((tree.style(node).unwrap().opacity - 0.9).abs() < 1e-6);
     assert!((tree.transform(node).unwrap().translate[0] - 1.2).abs() < 1e-6);
     tree.set_reduced_motion(true);
@@ -175,6 +183,7 @@ fn animations_stay_in_paint_and_obey_reduced_motion() {
     assert_eq!(tree.style(node).unwrap().opacity, 0.0);
     assert_eq!(tree.dirty_flags(node), DirtyFlags::PAINT | DirtyFlags::HIT);
     assert!(!tree.tick_animations(0.1));
+    assert!(!tree.has_active_animations());
 
     tree.set_animation(
         node,
@@ -195,7 +204,9 @@ fn animations_stay_in_paint_and_obey_reduced_motion() {
     tree.tick_animations(0.125);
     assert_eq!(tree.style(node).unwrap().background, Color::BLACK);
     assert!(!tree.tick_animations(0.125));
+    assert!(!tree.has_active_animations());
     tree.set_reduced_motion(false);
+    assert!(tree.has_active_animations());
     assert!(tree.tick_animations(0.125));
     assert_eq!(
         tree.style(node).unwrap().background,

@@ -62,11 +62,8 @@ impl ViewportMetrics {
 
 impl LayoutDirection {
     accessors! {
-        pub(crate) fn resolve(self, inherited: Direction) -> Direction = match self {
-            Self::Inherit => inherited,
-            Self::Ltr => Direction::Ltr,
-            Self::Rtl => Direction::Rtl,
-        };
+        pub(crate) fn resolve(self, inherited: Direction) -> Direction =
+            match self { Self::Inherit => inherited, Self::Ltr => Direction::Ltr, Self::Rtl => Direction::Rtl };
     }
 }
 
@@ -416,6 +413,7 @@ pub fn layout_tree(
     {
         return;
     }
+    tree.dirty_visuals |= layout.viewport != Some(metrics);
     let direction = tree.root_direction;
     let resize = layout.sync(&tree.styles, &tree.text_styles, metrics, direction);
     let (width, height) = metrics.size;
@@ -446,7 +444,7 @@ pub fn layout_tree(
                 *measures.entry(key).or_insert_with(|| {
                     let authored = TextStyle::defaulted(tree.text_styles.get(id));
                     let style = authored.resolve(style.direction, locale, font_size);
-                    measure(id, &tree.kinds[id], style, known, space)
+                    measure(id, &tree.kinds[id], style, known, space).map(|extent| extent.max(0.0))
                 })
             };
             compute_leaf_layout(input, style, |_, _| 0.0, intrinsic)
@@ -468,6 +466,7 @@ pub fn layout_tree(
             let bounds = Rect::new(position.x, position.y, width, height);
             if update(&mut tree.bounds[id], bounds) {
                 tree.a11y_dirty.insert(id);
+                tree.dirty_visuals = true;
             }
             stack.extend(taffy.child_ids(node).map(|child| (child, position)));
         }

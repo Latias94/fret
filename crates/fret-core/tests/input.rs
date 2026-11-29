@@ -511,6 +511,7 @@ fn transformed_viewport_hit_uses_fitted_content_and_cues_are_separate() {
         },
     );
     tree.dispatch_input(root, down(PointerId::Mouse, 5.0, 5.0));
+    tree.set_input_seat(3);
     tree.dispatch_input(root, up(PointerId::Mouse, 5.0, 5.0));
     tree.set_pseudo_state(button, PseudoState::DISABLED, true);
     tree.dispatch_input(root, down(PointerId::Mouse, 5.0, 5.0));
@@ -525,6 +526,7 @@ fn transformed_viewport_hit_uses_fitted_content_and_cues_are_separate() {
             CueTrigger::Disabled
         ]
     );
+    assert_eq!((cues[0].seat, cues[1].seat, cues[2].seat), (0, 0, 3));
     assert_eq!(cues[2].screen_pos, [5.0, 5.0]);
 }
 
@@ -886,4 +888,42 @@ fn releasing_a_capture_rehits_non_touch_hover_without_activating_either_node() {
         );
         assert!(tree.pending_actions().is_empty());
     }
+}
+
+#[test]
+fn pointer_leave_clears_only_that_pointer_without_releasing_capture() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let first = child(&mut tree, root, Rect::new(0.0, 0.0, 20.0, 20.0));
+    let second = child(&mut tree, root, Rect::new(20.0, 0.0, 20.0, 20.0));
+    let pen = PointerId::Pen(1);
+    let touch = PointerId::Touch(2);
+    tree.dispatch_input(root, down(pen, 10.0, 5.0));
+    for (id, x) in [(pen, 10.0), (touch, 30.0)] {
+        tree.dispatch_input(
+            root,
+            InputEvent::PointerMove {
+                id,
+                x,
+                y: 5.0,
+                delta: [3.0, 0.0],
+            },
+        );
+    }
+    let hovered = |tree: &UiTree, id| tree.pseudo_state(id).contains(PseudoState::HOVERED);
+    assert!(hovered(&tree, first));
+    assert!(hovered(&tree, second));
+    tree.dispatch_input(root, InputEvent::PointerLeave { id: pen });
+    assert!(!hovered(&tree, first));
+    assert!(hovered(&tree, second));
+    assert!(hovered(&tree, root));
+    assert_eq!(tree.pointer_capture(pen).unwrap().target, first);
+    assert_eq!(
+        tree.dispatch_input(root, up(pen, 30.0, 5.0)).target,
+        Some(first)
+    );
+    tree.dispatch_input(root, InputEvent::PointerLeave { id: pen });
+    tree.dispatch_input(root, InputEvent::PointerLeave { id: touch });
+    assert!(!hovered(&tree, second));
+    assert!(!hovered(&tree, root));
 }

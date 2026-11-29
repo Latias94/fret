@@ -15,10 +15,9 @@ This guide targets Fret `0.2.0` and `wgpu 30`. An engine can use `fret-render`, 
 
 The logical surface can outlive the window or camera that presents it. Keep a reusable `DrawList`
 per surface and retain the `UiPassState` for each concurrently prepared target. Target pipeline
-selection uses `PassTargetKey { color_format, depth_format, depth_compare, sample_count }`, which
-must match the consumer's render pass (default `LessEqual` when depth is present; pass
-`Some(wgpu::CompareFunction::GreaterEqual)` for Reverse-Z 3D view passes). For an MSAA pass, use
-its attachment sample count before resolve.
+selection uses `PassTargetKey::new(color_format, depth_format, sample_count)`. Match the consumer's
+attachments and use the sample count before resolve. A depth attachment defaults to `LessEqual`.
+For Reverse-Z world panels, use `.with_depth_compare(wgpu::CompareFunction::GreaterEqual)`.
 [Renderer ADR](adr/0004-drawlist-and-lean-wgpu-pipeline.md)
 
 ## The four-stage frame loop
@@ -124,13 +123,14 @@ target key so opaque scene geometry can occlude the panel. Set `UiPassState::set
 when the engine places SDR UI white above or below `1.0` in a linear HDR pass. Use explicit
 `Color::from_srgb8` for author colors and `Color::from_linear` for already linear values.
 
-Dirty layout, paint, and presentation are distinct. Camera movement can render a static UI with
-the same prepared state and a new projection. Both host-side skip (`!tree.has_dirty_visuals()`)
-and `UiPassState`'s internal unchanged-`DrawList` revision signature avoid re-uploading instance
-buffers on steady frames (0 upload bytes on DX12/Vulkan/Metal). On WebGPU (`wasm32`), always
-register at least one bundled font into `TextLayoutCache::font_collection_mut()` because browsers
-do not expose OS font directories. Instrument incremental work with `CoreFrameStats`, `UiSnapshot`,
-and renderer `FrameStats` before adding a cache.
+Use `tree.has_dirty_visuals()` to skip draw-list extraction when the tree is unchanged. Prepare
+the retained list for each rendered frame so renderer resource changes are picked up. A signature
+match reuses the prepared instances and reports zero instance and atlas upload bytes. Camera
+movement can render a static UI with the same prepared instances and a new projection. Call
+`UiPassState::staging_submitted` after submitting a `prepare_with_staging` upload to make it eligible
+for reuse. On WebGPU (`wasm32`), register a bundled font into `TextLayoutCache::font_collection_mut()`
+because browsers do not expose OS font directories. Instrument incremental work with
+`CoreFrameStats`, `UiSnapshot`, and renderer `FrameStats` before adding a cache.
 [Performance rules](adr/0010-performance-registries-and-non-goals.md)
 
 ## Zero-copy texture producers and consumers

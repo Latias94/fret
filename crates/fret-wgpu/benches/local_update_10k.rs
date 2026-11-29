@@ -134,11 +134,7 @@ mod native {
         let target = target.create_view(&Default::default());
         let mut renderer = WgpuUiRenderer::new(&device);
         let mut ui_pass = renderer.create_pass_state();
-        let target_key = PassTargetKey {
-            color_format: format,
-            depth_format: None,
-            sample_count: 1,
-        };
+        let target_key = PassTargetKey::new(format, None, 1);
         let mut belt = wgpu::util::StagingBelt::new(device.clone(), 2 * 1024 * 1024);
         let logical = EXTENT as f32;
         let surface = UiSurface::Offscreen {

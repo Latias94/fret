@@ -6,10 +6,12 @@ use fret_core::layout::{
     AvailableSpace, Direction, LayoutDirection, Length, Size, ViewportMetrics, layout_tree,
 };
 use fret_core::paint::extract_draw_list;
+use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 use fret_core::text::{
-    Alignment, Blob, GenericFamily, ResolvedTextStyle, TextDirection, TextLayoutCache, TextStyle,
+    Alignment, Blob, FontWeight, GenericFamily, ImePurpose, InlineBox, InlineBoxKind,
+    ResolvedTextStyle, RichText, TextDirection, TextLayoutCache, TextSpan, TextStyle,
+    VerticalAlign,
 };
-use fret_core::text::{FontWeight, InlineBox, InlineBoxKind, RichText, TextSpan, VerticalAlign};
 use fret_core::{
     ChangeSource, CommitPolicy, DirtyFlags, EditPhase, InputEvent, NavDirection, NodeId, NodeKind,
     NodeStyle, PathId, PointerButton, PointerId, Transform2d, TreeError, UiAction, UiTree, UiValue,
@@ -321,7 +323,7 @@ fn rem_font_tracks_the_viewport_root_font_in_layout_and_paint() {
         assert_eq!(tree.bounds(rem).unwrap().width, 2.0 * f32::from(font_size));
         assert_eq!(tree.bounds(pixels).unwrap().width, 18.0);
         extract_draw_list(&tree, rem, &mut cache, 1.0, &mut list);
-        assert_eq!(list.glyphs[0].key.size_px_q4, font_size * 16);
+        assert_eq!(list.glyphs()[0].key.size_px_q4, font_size * 16);
         tree.clear_dirty();
     }
 }
@@ -365,7 +367,7 @@ fn text_measure_and_paint_resolve_layout_direction_and_inherited_locale() {
             Size { width, height }
         });
         extract_draw_list(&tree, node, &mut cache, 1.0, &mut list);
-        assert_eq!(list.glyphs[0].x, tree.bounds(node).unwrap().x + 44.0);
+        assert_eq!(list.glyphs()[0].x, tree.bounds(node).unwrap().x + 44.0);
         tree.clear_dirty();
     }
     assert_eq!(tree.text_style(node).unwrap().locale, None);
@@ -412,18 +414,160 @@ fn empty_editor_caret_and_ime_bounds_use_the_resolved_font_size() {
     let mut tree = UiTree::new();
     let id = text_input(&mut tree, "");
     tree.apply_property(id, "font-size", &UiValue::F64(22.0));
+    tree.apply_property(id, "padding-left", &UiValue::I64(3));
+    tree.apply_property(id, "padding-top", &UiValue::I64(4));
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((160.0, 100.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
     tree.set_bounds(id, Rect::new(10.0, 15.0, 120.0, 64.0));
+    let query = tree.ime_query().unwrap();
+    assert_eq!(query.node, id);
+    assert_eq!(query.purpose, ImePurpose::Normal);
+    assert_eq!(query.marked_range_utf16, None);
+    assert_eq!(query.cursor_area, Rect::new(13.0, 19.0, 1.0, 22.0));
+
     let mut cache = TextLayoutCache::new();
     let mut out = DrawList::new();
     extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
     let rect = tree.bounds_for_range(id, 0..0).unwrap();
-    assert_eq!((rect.x, rect.y, rect.height), (10.0, 15.0, 22.0));
+    assert_eq!((rect.x, rect.y, rect.height), (13.0, 19.0, 22.0));
     assert!(rect.width > 0.0);
+    assert_eq!(tree.ime_query().unwrap().cursor_area, rect);
     assert!(
-        out.commands
+        out.commands()
             .iter()
             .any(|cmd| { matches!(cmd, DrawCmd::SdfQuad { bounds, .. } if bounds.height == 22.0) })
     );
+}
+
+#[test]
+fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            clip_children: true,
+            ..Default::default()
+        },
+    );
+    let id = text_input(&mut tree, "A");
+    tree.append_child(root, id).unwrap();
+    tree.apply_property(id, "wrap", &UiValue::Bool(false));
+    tree.set_bounds(root, Rect::new(0.0, 12.0, 80.0, 6.0));
+    tree.set_bounds(id, Rect::new(10.0, 4.0, 32.0, 60.0));
+    tree.set_transform(
+        id,
+        Transform2d {
+            translate: [5.0, 6.0],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut cache = TextLayoutCache::new();
+    register_ahem(&mut cache);
+    let mut out = DrawList::new();
+    extract_draw_list(&tree, root, &mut cache, 2.0, &mut out);
+    assert_eq!(
+        tree.ime_query().unwrap().cursor_area,
+        Rect::new(31.0, 12.0, 1.0, 6.0)
+    );
+
+    tree.dispatch_input(
+        root,
+        InputEvent::ImePreedit {
+            text: "BC".into(),
+            selection_utf16: Some(0..0),
+        },
+    );
+    extract_draw_list(&tree, root, &mut cache, 2.0, &mut out);
+    let query = tree.ime_query().unwrap();
+    assert_eq!(query.marked_range_utf16, Some(1..3));
+    assert_eq!(query.cursor_area, Rect::new(31.0, 12.0, 16.0, 6.0));
+}
+
+#[test]
+fn ime_and_clipboard_require_focus_and_active_editing() {
+    let mut tree = UiTree::new();
+    let id = text_input(&mut tree, "abc");
+    let assert_blocked = |tree: &mut UiTree| {
+        assert!(tree.ime_query().is_none());
+        assert_eq!(tree.copy_selection(), None);
+        assert_eq!(tree.cut_selection(ChangeSource::Keyboard), None);
+        assert!(!tree.paste_text("changed", ChangeSource::Keyboard));
+    };
+
+    tree.set_text_editing(id, false);
+    assert_eq!(tree.focused(), Some(id));
+    assert!(tree.set_text_selection_utf16(id, [0, 3]));
+    assert_blocked(&mut tree);
+
+    tree.set_focus(None);
+    tree.set_text_editing(id, true);
+    assert!(tree.is_text_editing(id));
+    assert_blocked(&mut tree);
+    assert_eq!(tree.text_edit(id).unwrap().draft(), "abc");
+}
+
+#[test]
+fn clipboard_replaces_selection_through_the_binding_with_the_given_source() {
+    use ChangeSource::{Keyboard, Programmatic};
+
+    let mut tree = UiTree::new();
+    let id = text_input(&mut tree, "A😀B");
+    let path = PathId(7);
+    tree.set_write_bindings(
+        id,
+        &[(
+            "value".into(),
+            WriteBinding {
+                path,
+                commit: CommitPolicy::Change,
+            },
+        )],
+    );
+    assert_eq!(tree.copy_selection(), None);
+    assert_eq!(tree.cut_selection(Keyboard), None);
+    assert!(tree.set_text_selection_utf16(id, [3, 1]));
+    assert_eq!(tree.copy_selection(), Some("😀"));
+    assert!(tree.drain_actions().next().is_none());
+    assert_eq!(tree.cut_selection(Keyboard).as_deref(), Some("😀"));
+    assert_eq!(tree.text_edit(id).unwrap().draft(), "AB");
+    assert_eq!(tree.selected_range_utf16(id), Some(1..1));
+    assert!(tree.set_text_selection_utf16(id, [1, 2]));
+    assert!(tree.paste_text("界", Programmatic));
+    assert_eq!(tree.text_edit(id).unwrap().draft(), "A界");
+    assert_eq!(
+        tree.drain_actions().collect::<Vec<_>>(),
+        [("AB", Keyboard), ("A界", Programmatic)].map(|(text, source_kind)| UiAction::SetPath {
+            source: id,
+            path,
+            value: UiValue::Str(text.into()),
+            phase: EditPhase::Commit,
+            source_kind,
+        })
+    );
+}
+
+#[test]
+fn secret_editor_uses_password_ime_and_only_accepts_clipboard_input() {
+    let mut tree = UiTree::new();
+    let id = text_input(&mut tree, "secret");
+    tree.set_semantics(
+        id,
+        Some(SemanticsNode {
+            flags: SemanticsFlags::SECRET,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(tree.ime_query().unwrap().purpose, ImePurpose::Password);
+    assert!(tree.set_text_selection_utf16(id, [0, 6]));
+    assert_eq!(tree.copy_selection(), None);
+    assert_eq!(tree.cut_selection(ChangeSource::Keyboard), None);
+    assert_eq!(tree.text_edit(id).unwrap().draft(), "secret");
+    assert!(tree.paste_text("new", ChangeSource::Keyboard));
+    assert_eq!(tree.text_edit(id).unwrap().draft(), "new");
 }
 
 fn key(tree: &mut UiTree, id: NodeId, key: KeyCode, modifiers: Modifiers) {
@@ -457,10 +601,14 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
         text: text.into(),
         selection_utf16,
     };
-    tree.dispatch_input(id, preedit("ni", Some(2..2)));
+    tree.dispatch_input(id, preedit("ni", Some(0..2)));
+    assert!(!tree.paste_text("external", ChangeSource::Keyboard));
     tree.dispatch_input(id, preedit("你好😀", Some(2..4)));
     assert_eq!(tree.marked_range_utf16(id), Some(1..5));
+    assert_eq!(tree.ime_query().unwrap().marked_range_utf16, Some(1..5));
     assert_eq!(tree.selected_range_utf16(id), Some(3..5));
+    assert_eq!(tree.copy_selection(), None);
+    assert_eq!(tree.cut_selection(ChangeSource::Keyboard), None);
     assert_eq!(tree.text_for_range(id, 0..6), Some("漢你好😀字"));
     assert_eq!(tree.set_text(id, "external"), Err(TreeError::TextComposing));
     assert!(!tree.replace_text_in_range_utf16(id, 1..5, "external", ChangeSource::Programmatic));
@@ -470,6 +618,7 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
     key(&mut tree, id, KeyCode::Escape, Modifiers::default());
     assert_eq!(tree.marked_range_utf16(id), None);
     assert_eq!(tree.selected_range_utf16(id), Some(1..3));
+    assert_eq!(tree.copy_selection(), Some("😀"));
     assert_eq!(tree.text_edit(id).unwrap().draft(), "漢😀字");
     assert!(tree.wants_keyboard());
     assert!(tree.drain_actions().next().is_none());
@@ -571,7 +720,7 @@ fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
     assert_eq!(tree.selected_range_utf16(id), Some(5..7));
     extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
     assert!(
-        out.commands
+        out.commands()
             .iter()
             .any(|op| matches!(op, DrawCmd::SdfQuad { fill, .. } if fill.a == 0.25))
     );
@@ -647,7 +796,7 @@ fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
     );
     assert!(inline.next().is_none());
     let runs: Vec<_> = list
-        .commands
+        .commands()
         .iter()
         .filter_map(|cmd| match cmd {
             DrawCmd::GlyphRun { color, .. } => Some(*color),
@@ -655,10 +804,10 @@ fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
         })
         .collect();
     assert_eq!(runs, [blue, red]);
-    assert_eq!(list.glyphs[0].key.size_px_q4, 24 * 2 * 16);
-    assert_eq!(list.glyphs[1].x, 54.0);
+    assert_eq!(list.glyphs()[0].key.size_px_q4, 24 * 2 * 16);
+    assert_eq!(list.glyphs()[1].x, 54.0);
     assert!(
-        list.commands
+        list.commands()
             .iter()
             .any(|cmd| matches!(cmd, DrawCmd::SdfQuad { fill, .. } if *fill == blue))
     );

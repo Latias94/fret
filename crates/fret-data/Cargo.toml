@@ -15,6 +15,9 @@ description = "Declarative .fret KDL asset parser, PathId reactive DataStore, Co
 [lints]
 workspace = true
 
+[features]
+complex-scripts = ["fret-core/complex-scripts"]
+
 [dependencies]
 fret-core = { workspace = true }
 fret-render = { workspace = true }

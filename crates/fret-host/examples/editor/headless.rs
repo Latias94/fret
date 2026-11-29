@@ -28,11 +28,7 @@ use super::lists::LOG_COUNT;
 use super::scene::{COLOR_FORMAT, texture};
 use super::{CONSOLE, Editor, Result, SCENE, SCENE_TEXTURES, SIZE, find, model};
 
-const TARGET: PassTargetKey = PassTargetKey {
-    color_format: COLOR_FORMAT,
-    depth_format: None,
-    sample_count: 1,
-};
+const TARGET: PassTargetKey = PassTargetKey::new(COLOR_FORMAT, None, 1);
 const SURFACE: UiSurface = UiSurface::Offscreen {
     width: SIZE[0] as f32,
     height: SIZE[1] as f32,
@@ -114,7 +110,7 @@ impl Gpu {
         ui.tree.clear_dirty();
         // Give the two local text caches distinct IDs in the one shared renderer.
         let namespace = u32::from(id == CONSOLE);
-        for glyph in &mut self.list.glyphs {
+        for glyph in self.list.glyphs_mut() {
             glyph.key.font_id = 2 * glyph.key.font_id + namespace;
         }
         let stats = self.renderer.prepare_with_fonts(
