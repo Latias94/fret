@@ -20,7 +20,7 @@ records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum LayerKind { Persistent, Popover, Menu, Modal, }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub struct Layer { pub root: NodeId, pub kind: LayerKind, pub light_dismiss: bool, pub block_shortcuts: bool, }
+    pub struct Layer { pub root: NodeId, pub kind: LayerKind, pub light_dismiss: bool, pub block_shortcuts: bool, pub hide_on_close: bool, }
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum PlacementSide { Above, Below, Left, Right, }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -296,7 +296,7 @@ impl UiTree {
         let root = self.layers.open[index].0.root;
         let restore = self.focused_in(root).is_some() || self.layers.trap() == Some(root);
         self.clear_pointer_hovers();
-        let (_, target) = self.layers.open.remove(index);
+        let (layer, target) = self.layers.open.remove(index);
         self.layers.roots.insert(root, false);
         for index in 0..self.layers.open.len() {
             if self.layers.open[index]
@@ -308,16 +308,21 @@ impl UiTree {
         }
         self.remove_subtree_input(root);
         self.layers_changed(root);
-        if !restore {
-            return;
+        if restore {
+            let target = target.filter(|&id| self.focus_allowed(id));
+            if target.is_none()
+                && let Some(scope) = self.layers.trap()
+            {
+                self.focus_layer(scope);
+            } else {
+                self.focus_with_cause(target, FocusCause::Restored);
+            }
         }
-        let target = target.filter(|&id| self.focus_allowed(id));
-        if target.is_none()
-            && let Some(scope) = self.layers.trap()
+        if layer.hide_on_close
+            && let Some(mut style) = self.style(root).cloned()
         {
-            self.focus_layer(scope);
-        } else {
-            self.focus_with_cause(target, FocusCause::Restored);
+            style.display = Display::None;
+            let _ = self.set_style(root, style);
         }
     }
     fn layers_changed(&mut self, root: NodeId) {
@@ -333,11 +338,10 @@ impl UiTree {
         self.remove_subtree_input(root);
     }
     pub(crate) fn close_layers_in(&mut self, root: NodeId) {
-        for index in (0..self.layers.open.len()).rev() {
-            let layer = self.layers.open[index].0.root;
-            if successors(Some(layer), |&id| self.parent(id)).any(|id| id == root) {
-                self.close_layer_at(index);
-            }
+        while let Some(index) = self.layers.open.iter().rposition(|(layer, _)| {
+            successors(Some(layer.root), |&id| self.parent(id)).any(|id| id == root)
+        }) {
+            self.close_layer_at(index);
         }
     }
     fn focus_layer(&mut self, root: NodeId) {

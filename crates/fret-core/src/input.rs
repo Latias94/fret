@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::behaviors::{FocusCause, Layer, LayerKind, can_focus};
-use crate::layout::{Display, Length, Overflow};
+use crate::layout::{Display, LayoutDirection, Length, Overflow};
 use crate::tree::{Affine2, accessors, records};
 use crate::{
     NodeId, NodeKind, NodeStyle, PathId, PointerEvents, PseudoState, Transform2d, UiTree, UiValue,
@@ -92,9 +92,9 @@ records! {
     pub struct DragPayload { pub kind: DragKindId, pub handle: u64, pub text: Option<SmolStr>, }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
     pub enum DropZone { Inside, Before, After, }
-    #[derive(Clone, PartialEq, Copy, Eq)]
+    #[derive(Clone, PartialEq, Eq)]
     pub struct DropTarget {
-        pub kind: DragKindId,
+        pub accepts: SmallVec<[DragKindId; 2]>,
         /// Divide the local height into Before, Inside, and After thirds.
         pub vertical_zones: bool,
     }
@@ -390,6 +390,8 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 
 type InputPath = SmallVec<[NodeId; 16]>;
 type DropHit = (NodeId, DropZone);
+pub type DropAllowed<'a> =
+    dyn Fn(&UiTree, Option<NodeId>, NodeId, &DragPayload, DropZone) -> bool + 'a;
 
 records! {
     #[derive()]
@@ -599,10 +601,18 @@ impl UiTree {
         pub fn drag_session(&self) -> Option<&DragSession> = self.input.drag.as_ref();
         pub fn drag_over(&self) -> Option<(NodeId, DropZone)> = self.input.drag_over;
         fn pointer_drag(&self, id: PointerId) -> Option<&DragSession> = self.drag_session().filter(|drag| drag.pointer == id);
-        /// Detaches the drag and removes its preview and highlight from this tree.
-        pub fn take_drag_session(&mut self) -> Option<DragSession> = self.end_drag(true);
         fn local_drag_source(&self, drag: &DragSession) -> Option<NodeId> = self.input.drag_origin.as_ref()
             .filter(|origin| Arc::ptr_eq(origin, &drag.origin) && self.kind(drag.source).is_some()).map(|_| drag.source);
+    }
+    /// Detaches the drag for transfer. Hover can resume before the originating window sees release.
+    pub fn take_drag_session(&mut self) -> Option<DragSession> {
+        let drag = self.end_drag(false)?;
+        let key = (drag.pointer, PointerButton::Primary);
+        take_by(&mut self.input.buttons, |entry| entry.0 == key);
+        if !matches!(drag.pointer, PointerId::Touch(_)) {
+            self.input.buttons.push((key, ButtonState::AwaitRelease));
+        }
+        Some(drag)
     }
     pub fn set_drag_source(&mut self, id: NodeId, payload: Option<DragPayload>) {
         let payload = payload.filter(|_| self.kind(id).is_some());
@@ -610,8 +620,11 @@ impl UiTree {
     }
     pub fn set_drop_target(&mut self, id: NodeId, target: Option<DropTarget>) {
         let target = target.filter(|_| self.kind(id).is_some());
-        let old = register(&mut self.input.drop_targets, id, target);
-        if old != target && self.drag_over().is_some_and(|(over, _)| over == id) {
+        if self.input.drop_targets.get(&id) == target.as_ref() {
+            return;
+        }
+        register(&mut self.input.drop_targets, id, target);
+        if self.drag_over().is_some_and(|(over, _)| over == id) {
             self.set_drag_over(None);
         }
     }
@@ -635,6 +648,7 @@ impl UiTree {
         let style = NodeStyle {
             background: Color::from_linear(1.0, 1.0, 1.0, 0.85),
             pointer_events: PointerEvents::None,
+            direction: LayoutDirection::Ltr,
             width: Length::Px(96.0),
             height: Length::Px(24.0),
             ..Default::default()
@@ -646,6 +660,7 @@ impl UiTree {
             kind: LayerKind::Persistent,
             light_dismiss: false,
             block_shortcuts: false,
+            hide_on_close: false,
         })
         .expect("fresh drag preview");
         self.input.drag_preview = Some(preview);
@@ -751,7 +766,7 @@ impl UiTree {
     }
     fn cancel_pointer(&mut self, id: PointerId, escape: bool) -> InputResponse {
         self.update_hover(id, None, [0.0; 2]);
-        let drag = self.pointer_drag(id).is_some() && self.take_drag_session().is_some();
+        let drag = self.pointer_drag(id).is_some() && self.end_drag(true).is_some();
         let target = self.set_capture(id, None, None).map(|c| {
             self.suppress(id, c.spec.button);
             if !escape || c.spec.cancel_on_escape {
@@ -803,7 +818,7 @@ impl UiTree {
             .and_then(|drag| self.local_drag_source(drag))
             .is_some_and(|id| self.is_within(id, root))
         {
-            self.take_drag_session();
+            self.end_drag(true);
         } else if self
             .drag_over()
             .is_some_and(|(id, _)| self.is_within(id, root))
@@ -973,7 +988,11 @@ impl UiTree {
         }
         let source = self
             .routed_ancestors(root, capture.spec.target)
-            .find(|id| self.input.drag_sources.contains_key(id) || self.owns_activation(*id))?;
+            .find(|id| {
+                self.input.drag_sources.contains_key(id)
+                    || self.owns_activation(*id)
+                    || self.interactive_viewport(*id)
+            })?;
         let payload = self.input.drag_sources.get(&source)?.clone();
         let origin = Arc::clone(self.input.drag_origin.get_or_insert_with(Arc::default));
         let pointer = capture.spec.id;
@@ -985,7 +1004,13 @@ impl UiTree {
         };
         self.resume_drag_session(drag, point).ok()
     }
-    fn drop_at(&self, root: NodeId, point: [f32; 2], drag: &DragSession) -> Option<DropHit> {
+    fn drop_at(
+        &self,
+        root: NodeId,
+        point: [f32; 2],
+        drag: &DragSession,
+        allowed: &DropAllowed<'_>,
+    ) -> Option<DropHit> {
         let hit = self.layer_hit(root, point).0?;
         if !self.node_available(hit) {
             return None;
@@ -993,7 +1018,9 @@ impl UiTree {
         let source = self.local_drag_source(drag);
         self.routed_ancestors(root, hit).find_map(|id| {
             let target = self.input.drop_targets.get(&id)?;
-            if target.kind != drag.payload.kind || Some(id) == source {
+            if !target.accepts.contains(&drag.payload.kind)
+                || source.is_some_and(|s| self.is_within(id, s))
+            {
                 return None;
             }
             let [x, y] = self.node_inverse(id)?.point(point);
@@ -1004,17 +1031,26 @@ impl UiTree {
                 true if third >= 2.0 => DropZone::After,
                 _ => DropZone::Inside,
             };
-            (rect.width > 0.0 && rect.height > 0.0 && rect.contains(x, y)).then_some((id, zone))
+            (rect.width > 0.0
+                && rect.height > 0.0
+                && rect.contains(x, y)
+                && allowed(self, source, id, &drag.payload, zone))
+            .then_some((id, zone))
         })
     }
-    fn route_drag(&mut self, root: NodeId, event: PointerInput) -> Option<InputResponse> {
+    fn route_drag(
+        &mut self,
+        root: NodeId,
+        event: PointerInput,
+        allowed: &DropAllowed<'_>,
+    ) -> Option<InputResponse> {
         use PointerPhase::{Move, Up};
         let PointerInput { id, point, phase } = event;
         let drag = self.pointer_drag(id)?;
         let source = self.local_drag_source(drag);
         let over = match phase {
             Up(PointerButton::Primary) => {
-                let hit = self.drop_at(root, point, drag);
+                let hit = self.drop_at(root, point, drag, allowed);
                 let payload = self.end_drag(false)?.payload;
                 if let Some((target, zone)) = hit {
                     self.emit_action(UiAction::DragDrop {
@@ -1028,7 +1064,7 @@ impl UiTree {
                 hit
             }
             Move(_) => {
-                let hit = self.drop_at(root, point, drag);
+                let hit = self.drop_at(root, point, drag, allowed);
                 self.move_drag_preview(point);
                 self.set_drag_over(hit);
                 hit
@@ -1041,6 +1077,15 @@ impl UiTree {
         })
     }
     pub fn dispatch_input(&mut self, root: NodeId, event: InputEvent) -> InputResponse {
+        self.dispatch_input_with_drop(root, event, &|_, _, _, _, _| true)
+    }
+    /// Rechecks the host's drop policy before highlighting a target and before emitting a drop.
+    pub fn dispatch_input_with_drop(
+        &mut self,
+        root: NodeId,
+        event: InputEvent,
+        drop_allowed: &DropAllowed<'_>,
+    ) -> InputResponse {
         self.track_observation(|stats| stats.input_events += 1);
         self.input.activation = None;
         self.input.navigation = None;
@@ -1049,7 +1094,7 @@ impl UiTree {
         let mut path = std::mem::take(&mut self.input.ancestor_path);
         path.clear();
         let mut response = if let Some(pointer) = event.pointer() {
-            self.pointer(root, pointer, &mut path)
+            self.pointer(root, pointer, &mut path, drop_allowed)
         } else if let InputEvent::PointerCancel { id } = event {
             let response = self.cancel_pointer(id, false);
             self.release_buttons(Some(id));
@@ -1061,13 +1106,22 @@ impl UiTree {
         response.pointer_lock = self.take_pointer_lock_request();
         response
     }
+    fn interactive_viewport(&self, id: NodeId) -> bool {
+        matches!(
+            self.kind(id),
+            Some(NodeKind::Viewport {
+                interactive: true,
+                ..
+            })
+        )
+    }
     fn pointer(
         &mut self,
         root: NodeId,
         event: PointerInput,
         path: &mut InputPath,
+        drop_allowed: &DropAllowed<'_>,
     ) -> InputResponse {
-        use NodeKind::Viewport;
         use PointerPhase::*;
         let PointerInput { id, point, phase } = event;
         if self.track_button(id, phase) {
@@ -1099,7 +1153,7 @@ impl UiTree {
         {
             self.begin_drag(root, point, capture);
         }
-        if let Some(response) = self.route_drag(root, event) {
+        if let Some(response) = self.route_drag(root, event, drop_allowed) {
             return response;
         }
         let source = id.source();
@@ -1142,13 +1196,7 @@ impl UiTree {
             }
             return response;
         }
-        let viewport = matches!(
-            self.kind(target),
-            Some(Viewport {
-                interactive: true,
-                ..
-            })
-        );
+        let viewport = self.interactive_viewport(target);
         if viewport && let Some(inverse) = self.node_inverse(target) {
             let [x, y] = inverse.point(point);
             let rect = self.viewport_content_rect(target);
@@ -1183,11 +1231,10 @@ impl UiTree {
             } else if button == PointerButton::Primary {
                 self.blur_text_pointer();
             }
-            let draggable = || {
-                path.iter()
-                    .any(|id| self.input.drag_sources.contains_key(id))
-            };
-            if button == PointerButton::Primary && capture.is_none() && (!viewport || draggable()) {
+            if button == PointerButton::Primary
+                && capture.is_none()
+                && (!viewport || self.input.drag_sources.contains_key(&target))
+            {
                 let spec = PointerCapture {
                     id,
                     button,
@@ -1288,7 +1335,7 @@ impl UiTree {
                 self.reset_key_chord();
                 self.focused()
                     .is_some_and(|id| self.finish_text(id, Some(CommitPolicy::Blur), source))
-                    | self.take_drag_session().is_some()
+                    | self.end_drag(true).is_some()
                     | self.clear_pointers(false)
             }
             WindowFocus(true) => target.is_some_and(|id| self.focus_text(id)),
@@ -1304,7 +1351,7 @@ impl UiTree {
             }),
             TextCommit(text) => editing.is_some_and(|id| self.commit_text(id, &text, source)),
             _ if cancel => {
-                self.take_drag_session().is_some()
+                self.end_drag(true).is_some()
                     || self.input.keymap.pending.take().is_some()
                     || editing
                         .filter(|_| composing)

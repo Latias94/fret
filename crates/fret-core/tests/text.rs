@@ -386,6 +386,25 @@ fn text_input(tree: &mut UiTree, text: &str) -> NodeId {
     id
 }
 
+#[test]
+fn empty_editor_caret_and_ime_bounds_use_the_resolved_font_size() {
+    let mut tree = UiTree::new();
+    let id = text_input(&mut tree, "");
+    tree.apply_property(id, "font-size", &UiValue::F64(22.0));
+    tree.set_bounds(id, Rect::new(10.0, 15.0, 120.0, 64.0));
+    let mut cache = TextLayoutCache::new();
+    let mut out = DrawList::new();
+    extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
+    let rect = tree.bounds_for_range(id, 0..0).unwrap();
+    assert_eq!((rect.x, rect.y, rect.height), (10.0, 15.0, 22.0));
+    assert!(rect.width > 0.0);
+    assert!(
+        out.commands
+            .iter()
+            .any(|cmd| { matches!(cmd, DrawCmd::SdfQuad { bounds, .. } if bounds.height == 22.0) })
+    );
+}
+
 fn key(tree: &mut UiTree, id: NodeId, key: KeyCode, modifiers: Modifiers) {
     assert!(
         tree.dispatch_input(
@@ -554,8 +573,15 @@ fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
                     underline: true,
                 },
                 TextSpan {
-                    range: 4..5,
+                    range: 0..1,
                     color: Some(blue),
+                    weight: None,
+                    size: None,
+                    underline: false,
+                },
+                TextSpan {
+                    range: 4..5,
+                    color: Some(red),
                     weight: None,
                     size: None,
                     underline: false,
@@ -607,12 +633,12 @@ fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
             _ => None,
         })
         .collect();
-    assert_eq!(runs, [red, blue]);
+    assert_eq!(runs, [blue, red]);
     assert_eq!(list.glyphs[0].key.size_px_q4, 24 * 2 * 16);
     assert_eq!(list.glyphs[1].x, 54.0);
     assert!(
         list.commands
             .iter()
-            .any(|cmd| matches!(cmd, DrawCmd::SdfQuad { fill, .. } if *fill == red))
+            .any(|cmd| matches!(cmd, DrawCmd::SdfQuad { fill, .. } if *fill == blue))
     );
 }

@@ -120,18 +120,14 @@ impl Fixture {
 
     fn drain(&mut self) -> Vec<InspectorAction> {
         let mut routed = Vec::new();
-        while !self.tree.pending_actions().is_empty() {
-            let actions: Vec<_> = self.tree.drain_actions().collect();
-            routed.extend(actions.into_iter().filter_map(|action| {
-                self.inspector.handle_action(
-                    &mut self.tree,
-                    &mut self.store,
-                    &mut self.widgets,
-                    &mut self.object,
-                    action,
-                )
-            }));
-        }
+        self.inspector.drain_actions(
+            &mut self.tree,
+            &mut self.store,
+            &mut self.widgets,
+            &mut self.object,
+            &mut InputResponse::default(),
+            |action| routed.push(action),
+        );
         routed
     }
 
@@ -543,20 +539,58 @@ fn collapsing_a_category_cancels_its_number_transaction() {
     let (node, path, original, _) = fixture.scrub_position();
     let (header, content) = fixture.inspector.category_nodes("Transform").unwrap();
     assert!(fixture.tree.trigger(header, "click", ChangeSource::Mouse));
-    let [before] = fixture.assert_edits(
-        node,
-        path,
-        ChangeSource::Programmatic,
-        [(EditPhase::Cancel, original.clone())],
+    let mut response = InputResponse::default();
+    let mut edits = Vec::new();
+    fixture.inspector.drain_actions(
+        &mut fixture.tree,
+        &mut fixture.store,
+        &mut fixture.widgets,
+        &mut fixture.object,
+        &mut response,
+        |action| edits.push(action),
     );
-    assert_eq!(before, original);
+    assert_eq!(
+        edits,
+        [InspectorAction::Applied {
+            action: UiAction::SetPath {
+                source: node,
+                path,
+                value: original.clone(),
+                phase: EditPhase::Cancel,
+                source_kind: ChangeSource::Programmatic,
+            },
+            before: original.clone(),
+        }]
+    );
+    assert_eq!(response.pointer_lock, Some(false));
     fixture.assert_value("position", &original);
     assert_eq!(fixture.tree.style(content).unwrap().display, Display::None);
     assert!(fixture.tree.pointer_capture(PointerId::Mouse).is_none());
     let release = fixture.release_scrub();
-    assert_eq!(release.pointer_lock, Some(false));
+    assert_eq!(release.pointer_lock, None);
     assert!(release.consumed);
     assert!(fixture.drain().is_empty());
+}
+
+#[test]
+fn externally_replacing_a_number_cancels_its_edit_without_replacing_the_new_kind() {
+    let mut fixture = Fixture::new();
+    let (node, path, original, _) = fixture.scrub_position();
+    fixture.tree.set_kind(node, NodeKind::Box).unwrap();
+    let response = fixture.send(InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        x: 65.0,
+        y: 10.0,
+        delta: [5.0, 0.0],
+    });
+    assert_eq!(response.pointer_lock, Some(false));
+    fixture.assert_edits(
+        node,
+        path,
+        ChangeSource::Programmatic,
+        [(EditPhase::Cancel, original)],
+    );
+    assert_eq!(fixture.tree.kind(node), Some(&NodeKind::Box));
 }
 
 #[test]

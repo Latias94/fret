@@ -16,7 +16,7 @@ use crate::renderer::RenderError;
 
 const PAGE_SIZE: u32 = 512;
 const PAGES_PER_FORMAT: usize = 8;
-pub(crate) const MAX_GLYPH_Q4: u16 = 256 * 16;
+pub(crate) const MAX_GLYPH_Q4: u16 = 254 * 16;
 const MAX_EMPTY_GLYPHS: usize = 256;
 
 /// Borrowed font face and variation instance for resolving draw-list glyph IDs.
@@ -256,16 +256,24 @@ impl GlyphAtlas {
             return Ok(None);
         }
         let mut scale = raster.scale;
-        if raster.zoom != 1.0 || key.size_px_q4 > MAX_GLYPH_Q4 {
+        let resampled = raster.zoom != 1.0 || key.size_px_q4 > MAX_GLYPH_Q4;
+        if resampled {
             let base = f32::from(key.size_px_q4);
             key.size_px_q4 = (base * raster.zoom)
                 .round()
                 .clamp(1.0, f32::from(MAX_GLYPH_Q4)) as u16;
             scale *= f32::from(key.size_px_q4) / base;
         }
-        let [dx, dy] = raster.offset;
-        let (x, sub_x) = subpixel(glyph.x * scale + dx);
-        let (y, sub_y) = subpixel(glyph.y * scale + dy);
+        let [dx, dy] = if resampled { [0.0; 2] } else { raster.offset };
+        let position = |p, offset| {
+            if resampled {
+                (p * scale, 0)
+            } else {
+                subpixel(p * scale + offset)
+            }
+        };
+        let (x, sub_x) = position(glyph.x, dx);
+        let (y, sub_y) = position(glyph.y, dy);
         let variant = Variant {
             glyph: key,
             subpixel: [sub_x, sub_y],

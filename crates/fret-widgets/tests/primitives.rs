@@ -411,7 +411,10 @@ fn dropdown_roves_gamepad_focus_flips_and_returns_focus_to_its_trigger() {
             selected: Some(0),
             path: Some(path),
         }),
-        fixed(110.0, 30.0),
+        NodeStyle {
+            border_width: 2.0,
+            ..fixed(110.0, 30.0)
+        },
     );
     ui.layout();
     assert_eq!(ui.widgets.kind(dropdown), Some(WidgetKind::Dropdown));
@@ -430,6 +433,7 @@ fn dropdown_roves_gamepad_focus_flips_and_returns_focus_to_its_trigger() {
     assert_eq!(ui.tree.focused(), Some(options[2]));
     ui.confirm();
     assert!(!ui.tree.layers().contains(menu));
+    assert_eq!(ui.tree.style(menu).unwrap().display, Display::None);
     assert_eq!(ui.tree.focused(), Some(dropdown));
     assert!(
         matches!(ui.tree.pending_actions(), [UiAction::SetPath { source, value, source_kind: ChangeSource::Gamepad, .. }] if *source == dropdown && value.as_str() == Some("C"))
@@ -439,6 +443,7 @@ fn dropdown_roves_gamepad_focus_flips_and_returns_focus_to_its_trigger() {
     assert!(ui.press([180.0, 20.0]).consumed);
     assert!(ui.release([180.0, 20.0]).consumed);
     assert!(!ui.tree.layers().contains(menu));
+    assert_eq!(ui.tree.style(menu).unwrap().display, Display::None);
     assert!(ui.tree.pending_actions().is_empty());
 }
 
@@ -486,6 +491,19 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     ui.confirm();
     assert!(ui.widgets.tree_selection(outline).unwrap().contains("A"));
     ui.layout();
+    let from = center(ui.tree.bounds(a).unwrap());
+    let to = center(ui.tree.bounds(b).unwrap());
+    ui.press(from);
+    ui.send(InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        x: to[0],
+        y: to[1],
+        delta: [to[0] - from[0], to[1] - from[1]],
+    });
+    assert!(ui.tree.drag_session().is_some());
+    assert!(!ui.tree.pseudo_state(b).contains(PseudoState::DRAG_OVER));
+    ui.release(to);
+    assert!(ui.tree.drain_actions().next().is_none());
     let from = center(ui.tree.bounds(b).unwrap());
     let to = center(ui.tree.bounds(c).unwrap());
     ui.press(from);

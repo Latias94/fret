@@ -8,6 +8,7 @@ use std::{
 
 use fret_render::{Color, DrawCmd, DrawList, GlyphKey, PositionedGlyph, Rect};
 use parley::fontique::{Collection, Synthesis};
+use parley::style::BaselineShift;
 use parley::{
     Affinity, BaseDirection, BoundingBox, ContentWidths, Cursor, FontContext, Layout,
     LayoutContext, PositionedLayoutItem, Run, Selection, StyleProperty, TextWrapMode,
@@ -328,7 +329,9 @@ impl TextShaper {
                 if let Some(weight) = span.weight {
                     builder.push(weight, span.range.clone());
                 }
-                builder.push(StyleProperty::Underline(span.underline), span.range.clone());
+                if span.underline {
+                    builder.push(StyleProperty::Underline(true), span.range.clone());
+                }
             }
             let mut inserted = SmallVec::<[usize; 4]>::new();
             for slot in &rich.inline_boxes {
@@ -346,6 +349,9 @@ impl TextShaper {
                     slot.width *= scale;
                     slot.height *= scale;
                     slot.baseline = slot.baseline.map(|v| v * scale);
+                    if let BaselineShift::Length(shift) = &mut slot.vertical_align.shift {
+                        *shift *= scale;
+                    }
                     builder.push_inline_box(slot);
                 }
             }
@@ -574,7 +580,7 @@ records! {
     /// Sparse editor state. Offsets in the draft are UTF-8 byte indices.
     pub struct TextEditState {
         enabled: bool, draft: SmolStr, original: Option<SmolStr>, selection: [usize; 2],
-        composition: Option<Composition>, published: bool, geometry: Mutex<Option<(Arc<TextLayout>, Rect)>>,
+        composition: Option<Composition>, published: bool, geometry: Mutex<Option<(Arc<TextLayout>, Rect, f32)>>,
     }
 }
 impl TextEditState {
@@ -592,10 +598,10 @@ impl TextEditState {
         fn utf16_byte_range(&self, range: Range<usize>) -> Option<Range<usize>> = byte_range(&self.draft, range);
         fn to_utf16(&self, range: Range<usize>) -> Range<usize> =
             self.draft[..range.start].encode_utf16().count()..self.draft[..range.end].encode_utf16().count();
-        fn geometry<T>(&self, f: impl FnOnce(&TextLayout, Rect) -> T) -> Option<T> = {
+        fn geometry<T>(&self, f: impl FnOnce(&TextLayout, Rect, f32) -> T) -> Option<T> = {
             let geometry = self.geometry.lock().ok()?;
-            let (layout, bounds) = geometry.as_ref()?;
-            Some(f(layout, *bounds))
+            let (layout, bounds, font_size) = geometry.as_ref()?;
+            Some(f(layout, *bounds, *font_size))
         };
     }
     fn replace(&mut self, range: Range<usize>, text: &str) {
@@ -614,7 +620,11 @@ impl TextEditState {
         true
     }
     fn paint(&self, text: &CachedTextLayout, bounds: Rect, color: Color, out: &mut DrawList) {
-        *self.geometry.lock().expect("text geometry") = Some((text.layout.clone(), bounds));
+        let Length::Px(font_size) = text.style.font_size else {
+            unreachable!("cached font size is resolved")
+        };
+        *self.geometry.lock().expect("text geometry") =
+            Some((text.layout.clone(), bounds, font_size));
         if !self.is_editing() || color.a <= 0.0 {
             return;
         }
@@ -636,11 +646,7 @@ impl TextEditState {
             );
         }
         if selection.is_collapsed() {
-            let mut caret = rect(selection.focus().geometry(layout, layout.scale()));
-            if caret.height <= 0.0 {
-                caret.height = text.style.resolved(0.0).font_size.max(bounds.height);
-            }
-            paint_mark(out, caret, color);
+            paint_mark(out, caret_rect(layout, bounds, selection, font_size), color);
         }
     }
 }
@@ -898,14 +904,16 @@ impl UiTree {
         let edit = self.text_edit(id)?;
         let range = edit.utf16_byte_range(range)?;
         let transform = self.node_inverse(id)?.inverse(0.0)?;
-        edit.geometry(|layout, bounds| {
+        edit.geometry(|layout, bounds, font_size| {
             let selection = selection_at(layout, [range.start, range.end]);
             let mut rect = None;
             selection.geometry_with(layout, |r, _| {
                 rect = Some(rect.map_or(r, |prev: BoundingBox| prev.union(r)))
             });
-            let rect = rect.unwrap_or_else(|| selection.focus().geometry(layout, layout.scale()));
-            transform.bounds(logical_rect(layout, bounds, rect))
+            transform.bounds(rect.map_or_else(
+                || caret_rect(layout, bounds, selection, font_size),
+                |rect| logical_rect(layout, bounds, rect),
+            ))
         })
     }
     /// Returns a UTF-16 caret index at a surface-space point after text extraction.
@@ -916,7 +924,7 @@ impl UiTree {
     }
     fn text_byte_at(&self, id: NodeId, edit: &TextEditState, point: [f32; 2]) -> Option<usize> {
         let [x, y] = self.node_inverse(id)?.point(point);
-        edit.geometry(|layout, bounds| {
+        edit.geometry(|layout, bounds, _| {
             let scale = layout.scale();
             let cursor = Cursor::from_point(layout, (x - bounds.x) * scale, (y - bounds.y) * scale);
             grapheme_floor(&edit.draft, cursor.index())
@@ -980,7 +988,7 @@ impl UiTree {
                 }
             }
             Home | End | Arrow(_) => edit
-                .geometry(|layout, _| {
+                .geometry(|layout, _, _| {
                     let selection = selection_at(layout, edit.selection);
                     match stroke.key {
                         Home | Arrow(Left) => selection.line_start(layout, mods.shift),
@@ -1057,6 +1065,17 @@ fn logical_rect(layout: &TextLayout, bounds: Rect, r: BoundingBox) -> Rect {
         (r.x1 - r.x0) as f32 / scale,
         (r.y1 - r.y0) as f32 / scale,
     )
+}
+fn caret_rect(layout: &TextLayout, bounds: Rect, selection: Selection, font_size: f32) -> Rect {
+    let mut rect = logical_rect(
+        layout,
+        bounds,
+        selection.focus().geometry(layout, layout.scale()),
+    );
+    if rect.height <= 0.0 {
+        rect.height = font_size;
+    }
+    rect
 }
 fn paint_mark(out: &mut DrawList, bounds: Rect, fill: Color) {
     out.push(DrawCmd::SdfQuad {

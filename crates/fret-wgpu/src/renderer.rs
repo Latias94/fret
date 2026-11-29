@@ -1124,7 +1124,7 @@ fn glyph_raster(scale: f32, transform: Matrix) -> GlyphRaster {
             let octave = zoom.clamp(0.25, f32::from(MAX_GLYPH_Q4)).log2();
             raster.zoom = ((octave * 4.0).round() * 0.25).exp2();
         }
-        if x[0] > 0.0 && x[0] == y[1] && x[1] == 0.0 && y[0] == 0.0 {
+        if x[0] == 1.0 && x[0] == y[1] && x[1] == 0.0 && y[0] == 0.0 {
             raster.offset = [translate[0] * scale, translate[1] * scale];
         }
     }

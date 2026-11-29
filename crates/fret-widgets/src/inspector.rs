@@ -2,8 +2,8 @@
 
 use crate::primitives::{DragNumber, Dropdown, NumberRange, Primitive, Widgets};
 use fret_core::{
-    ActionId, CommitPolicy, EditPhase, NodeId, NodeStyle, PathId, TreeError, UiAction, UiTree,
-    WriteBinding,
+    ActionId, CommitPolicy, EditPhase, InputResponse, NodeId, NodeStyle, PathId, TreeError,
+    UiAction, UiTree, WriteBinding,
     layout::{Display, FlexDirection, Length},
 };
 use fret_data::{
@@ -204,10 +204,31 @@ impl BuiltInspector {
             .map(|category| (category.header, category.content))
     }
 
-    /// Routes one raw tree action. Apply actions in queue order before processing local store writes.
+    /// Routes the queue to completion, including edits generated while closing categories.
+    /// Pass the input response on to the host after this returns so it can release pointer lock.
+    pub fn drain_actions(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        widgets: &mut Widgets,
+        object: &mut dyn UiReflect,
+        response: &mut InputResponse,
+        mut emit: impl FnMut(InspectorAction),
+    ) {
+        while !tree.pending_actions().is_empty() {
+            let actions: Vec<_> = tree.drain_actions().collect();
+            for action in actions {
+                if let Some(action) = self.handle_action(tree, store, widgets, object, action) {
+                    emit(action);
+                }
+            }
+        }
+        response.pointer_lock = tree.take_pointer_lock_request().or(response.pointer_lock);
+    }
+
     /// Record `Applied` in the host's Undo stack using `before` and the canonical value in `action`.
     /// Route `Forward` through the store or the host in the usual way.
-    pub fn handle_action(
+    fn handle_action(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,

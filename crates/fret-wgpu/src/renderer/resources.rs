@@ -396,7 +396,7 @@ fn target_color(color: vec4<f32>) -> vec4<f32> {
     let rgb = color.rgb * globals.hdr_white_scale;
     if globals.target_encoding == 2u {
         if color.a <= 0.0 { return vec4<f32>(0.0); }
-        let straight = rgb / color.a;
+        let straight = clamp(rgb / color.a, vec3<f32>(0.0), vec3<f32>(1.0));
         let cutoff = vec3<f32>(0.0031308);
         let srgb = select(1.055 * pow(max(straight, cutoff), vec3<f32>(1.0 / 2.4)) - 0.055,
                           12.92 * straight, straight <= cutoff);
@@ -406,7 +406,7 @@ fn target_color(color: vec4<f32>) -> vec4<f32> {
 }
 
 fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
-    let base = max((rgb + 0.055) / 1.055, vec3<f32>(0.0));
+    let base = max((rgb + 0.055) / 1.055, vec3<f32>(0.04045 / 12.92));
     return select(pow(base, vec3<f32>(2.4)), rgb / 12.92, rgb <= vec3<f32>(0.04045));
 }
 

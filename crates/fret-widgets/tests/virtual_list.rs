@@ -1,13 +1,75 @@
 use fret_core::behaviors::{RowKey, SelectionMode, SelectionModel};
-use fret_core::{NodeKind, NodeStyle, UiTree};
+use fret_core::{NodeKind, NodeStyle, PointerButton, PointerId, UiTree, input::PointerCapture};
 use fret_widgets::virtual_list::{
-    FenwickTree, NodePool, PoolChange, ScrollAnchor, SizeModel, VirtualAxis,
+    NodePool, PoolChange, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis,
 };
+
+#[test]
+fn shrinking_a_dominant_band_never_loses_its_siblings() {
+    let mut tree = SegmentTree::new(vec![3.0, 1e30, 1.0, 7.0, 2.0]).unwrap();
+    for _ in 0..50 {
+        tree.resize(1, 1.0).unwrap();
+        for (band, prefix) in [0.0, 3.0, 4.0, 5.0, 12.0, 14.0].into_iter().enumerate() {
+            assert_eq!(tree.prefix(band), prefix);
+            assert_eq!(tree.lookup(prefix), band);
+        }
+        tree.resize(1, 1e30).unwrap();
+        assert!(tree.prefix(1) <= tree.prefix(2));
+    }
+}
+
+#[test]
+fn appending_at_a_rounded_f32_scroll_end_keeps_following_it() {
+    let mut axis =
+        VirtualAxis::new(0, 1, SizeModel::Variable(SegmentTree::new(vec![]).unwrap())).unwrap();
+    for count in 1..=100_000 {
+        axis.append(1, &[0.125]).unwrap();
+        assert_eq!(axis.total_size(), f64::from(count) * 0.125);
+    }
+    let viewport = 201.15;
+    let offset = (axis.total_size() - viewport) as f32;
+    assert!(f64::from(offset) < axis.total_size() - viewport);
+    let frame = axis.begin_frame(f64::from(offset), viewport, ScrollAnchor::End);
+    axis.append(2, &[0.125, 0.25]).unwrap();
+    let end = axis.total_size();
+    assert_eq!(axis.plan(&frame, 0, &[], &[]).visible.end, 100_002);
+    assert_eq!(axis.plan(&frame, 0, &[], &[]).scroll_offset, end - viewport);
+    assert!(axis.append(2, &[1.0, f64::INFINITY]).is_none());
+    assert_eq!(axis.total_size(), end);
+}
+
+#[test]
+fn recycling_suspends_input_before_binding_the_next_key() {
+    let mut tree = UiTree::new();
+    let mut pool = NodePool::default();
+    pool.reconcile(&mut tree, [1], |_, _| {});
+    let node = pool.get(&1).unwrap();
+    assert!(tree.capture_pointer(PointerCapture {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        target: node,
+        cancel_on_escape: true,
+        pointer_lock: true,
+    }));
+    assert_eq!(tree.take_pointer_lock_request(), Some(true));
+    pool.reconcile(&mut tree, [2], |tree, change| {
+        assert!(matches!(
+            change,
+            PoolChange::Bind {
+                previous: Some(&1),
+                ..
+            }
+        ));
+        assert!(tree.pointer_capture(PointerId::Mouse).is_none());
+        assert_eq!(tree.take_pointer_lock_request(), Some(false));
+    });
+    assert_eq!(pool.get(&2), Some(node));
+}
 
 #[test]
 fn uniform_and_variable_bands_use_half_open_boundaries() {
     let uniform = VirtualAxis::new(13, 3, SizeModel::Uniform(10.0)).unwrap();
-    let mut tree = FenwickTree::new(vec![10.0; 5]).unwrap();
+    let mut tree = SegmentTree::new(vec![10.0; 5]).unwrap();
     for (offset, band) in [(-1.0, 0), (10.0, 1), (49.5, 4), (50.0, 5)] {
         assert_eq!(uniform.lookup(offset), band);
         assert_eq!(tree.lookup(offset), band);
@@ -54,7 +116,7 @@ fn lanes_sticky_push_off_and_pins_share_a_bounded_window() {
 
 #[test]
 fn end_anchor_compensates_prepend_and_resize_in_the_same_frame() {
-    let sizes = SizeModel::Variable(FenwickTree::new(vec![10.0; 4]).unwrap());
+    let sizes = SizeModel::Variable(SegmentTree::new(vec![10.0; 4]).unwrap());
     let mut axis = VirtualAxis::new(4, 1, sizes).unwrap();
     let mut frame = axis.begin_frame(20.0, 20.0, ScrollAnchor::End);
     axis.prepend(2, &[5.0, 7.0], &mut frame).unwrap();
@@ -76,7 +138,7 @@ fn end_anchor_compensates_prepend_and_resize_in_the_same_frame() {
 
 #[test]
 fn hundred_thousand_rows_keep_only_the_window_resident() {
-    let sizes = SizeModel::Variable(FenwickTree::new(vec![10.0; 100_000]).unwrap());
+    let sizes = SizeModel::Variable(SegmentTree::new(vec![10.0; 100_000]).unwrap());
     let mut axis = VirtualAxis::new(100_000, 1, sizes).unwrap();
     axis.resize(42_000, 18.0).unwrap();
     assert_eq!(axis.prefix(42_001), 420_018.0);

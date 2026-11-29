@@ -369,6 +369,7 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
         kind: LayerKind::Persistent,
         light_dismiss: false,
         block_shortcuts: false,
+        hide_on_close: false,
     })
     .unwrap();
     let mut cache = TextLayoutCache::new();

@@ -11,7 +11,7 @@ use fret_core::{
         RovingFocus, RowKey, SelectionMode, SelectionModel, compute_placement,
     },
     input::{
-        CursorIcon, DragKindId, DragPayload, DropTarget, DropZone, KeyCode, Modifiers,
+        CursorIcon, DragKindId, DragPayload, DropAllowed, DropTarget, DropZone, KeyCode, Modifiers,
         PointerCapture,
     },
     layout::{Display, EdgeInsets, FlexDirection, Length, Overflow, Position},
@@ -387,7 +387,19 @@ impl Widgets {
                 NumberMode::Scrub { base, .. } | NumberMode::Type { base } => base,
             };
             if let Some(Control::Number(number)) = self.controls.get_mut(&id) {
-                finish_number(tree, id, number, None, base, ChangeSource::Programmatic);
+                if matches!(tree.kind(id), Some(NodeKind::Text(_))) {
+                    finish_number(tree, id, number, None, base, ChangeSource::Programmatic);
+                } else {
+                    number.value = base;
+                    emit(
+                        tree,
+                        id,
+                        number.path,
+                        number.value.clone(),
+                        EditPhase::Cancel,
+                        ChangeSource::Programmatic,
+                    );
+                }
             }
         }
     }
@@ -399,9 +411,12 @@ impl Widgets {
     /// Binds the widget subtree to the canonical theme paths. Call when mounting a themed subtree.
     /// These are the style bindings for these nodes. Values continue to update via `DataStore::flush`.
     pub fn bind_theme(&self, tree: &UiTree, store: &mut DataStore, root: NodeId) {
-        let mut nodes = vec![root];
-        while let Some(id) = nodes.pop() {
-            nodes.extend_from_slice(tree.children(id));
+        let mut nodes = vec![(root, false)];
+        while let Some((id, popup)) = nodes.pop() {
+            for &child in tree.children(id) {
+                let popup = self.dropdown_layer(id) == Some(child);
+                nodes.push((child, popup));
+            }
             let surface = match (self.kind(id), self.targets.get(&id)) {
                 (
                     Some(
@@ -416,7 +431,7 @@ impl Widgets {
                 (Some(WidgetKind::Button), _) | (_, Some(Target::Option(..) | Target::Tab(..))) => {
                     Some("$surface.raised")
                 }
-                _ => None,
+                _ => popup.then_some("$surface.overlay"),
             };
             let text = tree.kind(id).and_then(NodeKind::text_content).is_some();
             let mut tokens = Vec::new();
@@ -459,7 +474,7 @@ impl Widgets {
             return false;
         }
         match self.controls.get_mut(&id) {
-            Some(Control::Number(number)) => {
+            Some(Control::Number(number)) if matches!(tree.kind(id), Some(NodeKind::Text(_))) => {
                 let Some(value) = number.coerce(&value) else {
                     return false;
                 };
@@ -504,7 +519,23 @@ impl Widgets {
         root: NodeId,
         event: InputEvent,
     ) -> InputResponse {
+        self.dispatch_input_with_drop(tree, root, event, &|_, _, _, _, _| true)
+    }
+
+    pub fn dispatch_input_with_drop(
+        &mut self,
+        tree: &mut UiTree,
+        root: NodeId,
+        event: InputEvent,
+        drop_allowed: &DropAllowed<'_>,
+    ) -> InputResponse {
         use InputEvent::*;
+        if let Some((id, _)) = self.number.as_ref()
+            && !matches!(tree.kind(*id), Some(NodeKind::Text(_)))
+        {
+            tree.suspend_input(*id);
+            self.cancel_number(tree, *id);
+        }
         let focus = tree.focused();
         let composing = focus.is_some_and(|id| tree.marked_range_utf16(id).is_some());
         if let KeyDown { stroke, .. } | KeyUp { stroke } = &event {
@@ -513,7 +544,17 @@ impl Widgets {
         if matches!(event, WindowFocus(false)) {
             self.modifiers = Modifiers::default();
         }
-        let mut response = tree.dispatch_input(root, event.clone());
+        let allowed =
+            |tree: &UiTree, source: Option<NodeId>, target, payload: &DragPayload, zone| {
+                let branch = source.and_then(|id| match self.targets.get(&id) {
+                    Some(Target::Row(branch)) => Some(branch.group),
+                    _ => None,
+                });
+                !branch.is_some_and(|group| {
+                    successors(Some(target), |&id| tree.parent(id)).any(|id| id == group)
+                }) && drop_allowed(tree, source, target, payload, zone)
+            };
+        let mut response = tree.dispatch_input_with_drop(root, event.clone(), &allowed);
         let source = event_source(tree, &event);
         let activation = tree.input_activation();
         self.update_number(
@@ -749,7 +790,7 @@ impl Widgets {
                 tree.set_drop_target(
                     row,
                     Some(DropTarget {
-                        kind,
+                        accepts: [kind].into_iter().collect(),
                         vertical_zones: true,
                     }),
                 );
@@ -1213,6 +1254,7 @@ impl Widgets {
         } = event
             && let Some(id) = target
             && matches!(self.controls.get(&id), Some(Control::Number(_)))
+            && matches!(tree.kind(id), Some(NodeKind::Text(_)))
             && tree
                 .pointer_capture(*pointer)
                 .is_some_and(|capture| capture.target == id)
@@ -1226,6 +1268,7 @@ impl Widgets {
             ));
         } else if let Some(id) = activation.filter(|&id| Some(id) != finished)
             && let Some(Control::Number(number)) = self.controls.get(&id)
+            && matches!(tree.kind(id), Some(NodeKind::Text(_)))
         {
             self.number = Some((id, start_number_typing(tree, id, number, source)));
             response.consumed = true;
@@ -1269,6 +1312,7 @@ impl Menu {
         ];
         let (place, _) = compute_placement(anchor, size, viewport, PlacementSide::Below, 0.0);
         let origin = tree.bounds(id).unwrap_or_default();
+        let border = tree.style(id).map_or(0.0, |style| style.border_width);
         let Some(mut style) = tree.style(self.layer).cloned() else {
             return false;
         };
@@ -1276,8 +1320,8 @@ impl Menu {
         style.width = Length::Px(place.width);
         style.height = Length::Px(place.height);
         style.inset = EdgeInsets {
-            left: Some(Length::Px(place.x - origin.x)),
-            top: Length::Px(place.y - origin.y),
+            left: Some(Length::Px(place.x - origin.x - border)),
+            top: Length::Px(place.y - origin.y - border),
             ..Default::default()
         };
         let _ = tree.set_style(self.layer, style);
@@ -1294,6 +1338,7 @@ impl Menu {
                 kind: LayerKind::Menu,
                 light_dismiss: true,
                 block_shortcuts: true,
+                hide_on_close: true,
             })
             .is_err()
         {

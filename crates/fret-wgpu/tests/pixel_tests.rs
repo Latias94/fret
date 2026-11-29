@@ -524,7 +524,7 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
         .prepare_with_fonts(&mut a, &queue, &initial, TARGET, SURFACE, resolve)
         .unwrap();
 
-    // Each 256px Ahem mask plus its padding uses more than half a page in both dimensions.
+    // Four capped square Ahem masks fit on each of the eight pages.
     let prepare_other = |renderer: &mut WgpuUiRenderer, state: &mut UiPassState, font_id| {
         renderer.prepare_with_fonts(
             state,
@@ -535,7 +535,7 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
             resolve,
         )
     };
-    let mut pinned: Vec<_> = (1..8)
+    let mut pinned: Vec<_> = (1..32)
         .map(|font_id| {
             let mut state = renderer.create_pass_state();
             prepare_other(&mut renderer, &mut state, font_id).unwrap();
@@ -544,17 +544,18 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
         .collect();
     assert_eq!(renderer.glyph_atlas_page_count(), 8);
     assert!(matches!(
-        prepare_other(&mut renderer, &mut b, 8),
+        prepare_other(&mut renderer, &mut b, 32),
         Err(RenderError::GlyphAtlasFull)
     ));
-    drop(pinned.remove(0));
-    prepare_other(&mut renderer, &mut b, 8).unwrap();
+    // Reclaim a whole bucket. The first one also holds the initial surface's pinned tile.
+    pinned.drain(1..3);
+    prepare_other(&mut renderer, &mut b, 32).unwrap();
     assert!(matches!(
-        renderer.prepare(&mut b, &queue, &run(1, 0.0, RED), TARGET, SURFACE),
-        Err(RenderError::MissingFont(1))
+        renderer.prepare(&mut b, &queue, &run(2, 0.0, RED), TARGET, SURFACE),
+        Err(RenderError::MissingFont(2))
     ));
     drop(pinned);
-    for font_id in 9..17 {
+    for font_id in 33..65 {
         prepare_other(&mut renderer, &mut b, font_id).unwrap();
     }
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -562,7 +563,7 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
         renderer.render(&a, pass, projection())
     });
     drop(a);
-    for font_id in 17..25 {
+    for font_id in 65..97 {
         prepare_other(&mut renderer, &mut b, font_id).unwrap();
     }
     let cached = renderer
@@ -573,7 +574,7 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
     let pixels = read_pixels(&device, submission, &pixels);
     assert_eq!(at(&pixels, 32, 32), [255; 4]);
     assert_eq!(at(&pixels, 4, 32), [0; 4]);
-    for font_id in 25..33 {
+    for font_id in 97..129 {
         prepare_other(&mut renderer, &mut b, font_id).unwrap();
     }
     assert!(matches!(
@@ -745,6 +746,24 @@ fn huge_glyphs_share_a_bounded_raster_without_shrinking_the_draw() {
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
     assert_eq!((stats.glyph_instances, stats.atlas_upload_bytes), (1, 0));
+}
+
+#[test]
+fn one_atlas_page_packs_four_maximum_size_square_glyphs() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let font = font_test_data::AHEM;
+    let glyphs = ['A', 'B', 'C', 'D'].map(|ch| positioned_glyph(font, ch, 512, 8.0, 100.0));
+    let mut list = DrawList::new();
+    list.push_glyph_run(&glyphs, Color::WHITE);
+    let stats = renderer
+        .prepare_with_fonts(&mut state, &queue, &list, TARGET, SURFACE, |_| {
+            Some(regular_font(font))
+        })
+        .unwrap();
+    assert_eq!(stats.glyph_instances, 4);
+    assert_eq!(renderer.glyph_atlas_page_count(), 1);
 }
 
 #[test]

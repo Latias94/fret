@@ -306,6 +306,7 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
         kind: LayerKind::Modal,
         light_dismiss: true,
         block_shortcuts: true,
+        hide_on_close: false,
     })
     .unwrap();
     assert_eq!(tree.focused(), Some(a));
@@ -491,6 +492,7 @@ fn layer_changes_clear_old_hover_chains_and_suppress_closed_capture_releases() {
         kind: LayerKind::Menu,
         light_dismiss: true,
         block_shortcuts: false,
+        hide_on_close: false,
     })
     .unwrap();
     assert!(!tree.pseudo_state(root).contains(PseudoState::HOVERED));
@@ -516,6 +518,7 @@ fn layer_changes_clear_old_hover_chains_and_suppress_closed_capture_releases() {
         kind: LayerKind::Modal,
         light_dismiss: false,
         block_shortcuts: true,
+        hide_on_close: false,
     })
     .unwrap();
     tree.dispatch_input(
@@ -603,6 +606,7 @@ fn modal_shield_cancels_capture_without_routing_to_overlay() {
         kind: LayerKind::Modal,
         light_dismiss: false,
         block_shortcuts: true,
+        hide_on_close: false,
     })
     .unwrap();
     let wheel = InputEvent::Wheel {
@@ -684,6 +688,7 @@ fn empty_preedit_and_aborted_chord_allow_edit_keys_inside_modal() {
         kind: LayerKind::Modal,
         light_dismiss: false,
         block_shortcuts: true,
+        hide_on_close: false,
     })
     .unwrap();
     tree.set_text_editing(input, true);
@@ -709,6 +714,7 @@ fn empty_preedit_and_aborted_chord_allow_edit_keys_inside_modal() {
         kind: LayerKind::Popover,
         light_dismiss: true,
         block_shortcuts: false,
+        hide_on_close: false,
     })
     .unwrap();
     tree.dispatch_input(

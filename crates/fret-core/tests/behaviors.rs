@@ -366,6 +366,7 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
         kind: LayerKind::Menu,
         light_dismiss: true,
         block_shortcuts: false,
+        hide_on_close: false,
     })
     .unwrap();
     tree.remove_subtree(owner);
@@ -377,6 +378,7 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
         kind: LayerKind::Popover,
         light_dismiss: true,
         block_shortcuts: false,
+        hide_on_close: false,
     })
     .unwrap();
     tree.set_focus(Some(option));
@@ -399,6 +401,7 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
         kind: LayerKind::Modal,
         light_dismiss: false,
         block_shortcuts: true,
+        hide_on_close: false,
     })
     .unwrap();
     assert_eq!(tree.focused(), Some(a));

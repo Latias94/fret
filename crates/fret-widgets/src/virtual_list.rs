@@ -8,82 +8,128 @@ use std::{
 
 use fret_core::{NodeId, NodeKind, NodeStyle, UiTree};
 
-/// Positive band sizes and their prefix sums, in logical pixels.
+/// Positive band sizes and their prefix sums, stored bottom-up by segment length.
 #[derive(Debug, Clone)]
-pub struct FenwickTree {
-    sizes: Vec<f64>,
-    sums: Vec<f64>,
+pub struct SegmentTree {
+    levels: Vec<Vec<f64>>,
 }
 
-impl FenwickTree {
-    /// Builds in O(n). Sizes must be positive and the total must be finite.
+impl SegmentTree {
+    /// Builds in O(n). A missing right child contributes zero.
     pub fn new(sizes: Vec<f64>) -> Option<Self> {
-        let mut sums = vec![0.0; sizes.len() + 1];
-        for (index, &size) in sizes.iter().enumerate() {
-            if !valid_size(size) {
-                return None;
-            }
-            let i = index + 1;
-            sums[i] += size;
-            let parent = i + low_bit(i);
-            if parent < sums.len() {
-                sums[parent] += sums[i];
-            }
+        if !sizes.iter().copied().all(valid_size) {
+            return None;
         }
-        let tree = Self { sizes, sums };
-        tree.prefix(tree.sizes.len()).is_finite().then_some(tree)
+        let mut levels = vec![sizes];
+        while let Some(level) = levels.last().filter(|level| level.len() > 1) {
+            levels.push(level.chunks(2).map(|pair| pair.iter().sum()).collect());
+        }
+        let tree = Self { levels };
+        tree.total().is_finite().then_some(tree)
+    }
+
+    fn len(&self) -> usize {
+        self.levels[0].len()
+    }
+
+    fn total(&self) -> f64 {
+        self.levels
+            .last()
+            .and_then(|level| level.first())
+            .copied()
+            .unwrap_or(0.0)
     }
 
     /// Sum of sizes before `end`, clamped to the length of the axis.
     pub fn prefix(&self, end: usize) -> f64 {
-        // Accumulate blocks in lookup order so both methods agree at band boundaries.
-        let (mut index, mut sum) = (0, 0.0);
-        let mut remaining = end.min(self.sizes.len());
-        while remaining != 0 {
-            let step = 1 << remaining.ilog2();
-            index += step;
-            sum += self.sums[index];
-            remaining -= step;
+        if end >= self.len() {
+            return self.total();
         }
-        sum
+        self.descend(|index, _| index <= end).1
     }
 
     /// Band containing `offset`, or the length of the axis at or past the end.
     pub fn lookup(&self, offset: f64) -> usize {
         let offset = offset.max(0.0);
-        let len = self.sizes.len();
-        let (mut index, mut prefix) = (0, 0.0);
-        let mut step = len.next_power_of_two();
-        while step != 0 {
-            let next = index + step;
-            if next <= len && prefix + self.sums[next] <= offset {
-                index = next;
-                prefix += self.sums[next];
-            }
-            step >>= 1;
+        if offset >= self.total() {
+            return self.len();
         }
-        index
+        self.descend(|_, boundary| boundary <= offset).0
+    }
+
+    fn descend(&self, go_right: impl Fn(usize, f64) -> bool) -> (usize, f64) {
+        let (mut index, mut prefix, mut upper) = (0, 0.0, self.total());
+        for (height, level) in self.levels.iter().enumerate().rev().skip(1) {
+            index *= 2;
+            if index + 1 == level.len() {
+                continue;
+            }
+            // A rounded sum inside a segment cannot pass the segment's established end.
+            let boundary = (prefix + level[index]).min(upper);
+            if go_right((index + 1) << height, boundary) {
+                prefix = boundary;
+                index += 1;
+            } else {
+                upper = boundary;
+            }
+        }
+        (index, prefix)
     }
 
     /// Replaces one size in O(log n), returning the change in total size.
     pub fn resize(&mut self, band: usize, size: f64) -> Option<f64> {
-        let old = *self.sizes.get(band)?;
-        let delta = size - old;
-        if !valid_size(size) || !(self.prefix(self.sizes.len()) + delta).is_finite() {
+        let old = *self.levels[0].get(band)?;
+        self.write(band, size)?;
+        Some(size - old)
+    }
+
+    fn write(&mut self, band: usize, size: f64) -> Option<()> {
+        if !valid_size(size) {
             return None;
         }
-        self.sizes[band] = size;
-        let mut i = band + 1;
-        while i < self.sums.len() {
-            self.sums[i] = (self.sums[i] - old) + size;
-            i += low_bit(i);
+        let new_len = self.len().max(band.checked_add(1)?);
+        let height = (usize::BITS - (new_len - 1).leading_zeros()) as usize;
+        let mut sums = [0.0; usize::BITS as usize];
+        sums[0] = size;
+        for level in 0..height {
+            let sibling = (band >> level) ^ 1;
+            sums[level + 1] = sums[level] + self.levels[level].get(sibling).copied().unwrap_or(0.0);
         }
-        Some(delta)
+        if !sums[height].is_finite() {
+            return None;
+        }
+        for (level, sum) in sums.into_iter().take(height + 1).enumerate() {
+            if level == self.levels.len() {
+                self.levels.push(Vec::new());
+            }
+            let entries = &mut self.levels[level];
+            let index = band >> level;
+            if index == entries.len() {
+                entries.push(sum);
+            } else {
+                entries[index] = sum;
+            }
+        }
+        Some(())
     }
-}
 
-fn low_bit(i: usize) -> usize {
-    i & i.wrapping_neg()
+    fn append(&mut self, sizes: &[f64]) -> Option<()> {
+        let len = self.len();
+        for &size in sizes {
+            if self.write(self.len(), size).is_none() {
+                let height = usize::BITS - len.saturating_sub(1).leading_zeros();
+                self.levels.truncate(height as usize + 1);
+                for (level, entries) in self.levels.iter_mut().enumerate() {
+                    entries.truncate(len.div_ceil(1 << level));
+                }
+                if let Some(&last) = self.levels[0].last() {
+                    self.write(len - 1, last)?;
+                }
+                return None;
+            }
+        }
+        Some(())
+    }
 }
 
 fn valid_size(size: f64) -> bool {
@@ -93,7 +139,7 @@ fn valid_size(size: f64) -> bool {
 #[derive(Debug, Clone)]
 pub enum SizeModel {
     Uniform(f64),
-    Variable(FenwickTree),
+    Variable(SegmentTree),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -159,7 +205,7 @@ impl VirtualAxis {
         let bands = items.div_ceil(lanes);
         let valid = match &sizes {
             SizeModel::Uniform(size) => valid_size(*size) && (bands as f64 * size).is_finite(),
-            SizeModel::Variable(tree) => tree.sizes.len() == bands,
+            SizeModel::Variable(tree) => tree.len() == bands,
         };
         valid.then_some(Self {
             items,
@@ -208,7 +254,7 @@ impl VirtualAxis {
             viewport,
             band,
             within: (offset - self.prefix(band.unwrap_or(0))).max(0.0),
-            follow_end: anchor == ScrollAnchor::End && offset == limit,
+            follow_end: anchor == ScrollAnchor::End && limit - offset <= 1e-3,
         }
     }
 
@@ -220,6 +266,20 @@ impl VirtualAxis {
         tree.resize(band, size)
     }
 
+    /// Appends complete bands. Uniform axes take no sizes; variable axes take one size
+    /// per new band and take amortized O(log n) time per band.
+    pub fn append(&mut self, bands: usize, sizes: &[f64]) -> Option<()> {
+        let items = bands.checked_mul(self.lanes)?.checked_add(self.items)?;
+        match &mut self.sizes {
+            SizeModel::Uniform(size)
+                if sizes.is_empty() && (items.div_ceil(self.lanes) as f64 * *size).is_finite() => {}
+            SizeModel::Variable(tree) if sizes.len() == bands => tree.append(sizes)?,
+            _ => return None,
+        }
+        self.items = items;
+        Some(())
+    }
+
     /// Prepends complete bands to preserve lane membership. Uniform axes take an empty `sizes`
     /// slice in O(1). Variable axes rebuild in linear time using one size per new band.
     pub fn prepend(&mut self, bands: usize, sizes: &[f64], frame: &mut ScrollFrame) -> Option<()> {
@@ -229,7 +289,8 @@ impl VirtualAxis {
                 if sizes.is_empty() && (items.div_ceil(self.lanes) as f64 * *size).is_finite() => {}
             SizeModel::Variable(tree) if sizes.len() == bands => {
                 if bands != 0 {
-                    *tree = FenwickTree::new(sizes.iter().chain(&tree.sizes).copied().collect())?;
+                    *tree =
+                        SegmentTree::new(sizes.iter().chain(&tree.levels[0]).copied().collect())?;
                 }
             }
             _ => return None,
@@ -256,7 +317,7 @@ impl VirtualAxis {
             Some(band) => {
                 let start = self.prefix(band);
                 let size = self.prefix(band.saturating_add(1)) - start;
-                (start + frame.within.min(size)).min(limit)
+                (start + frame.within.min(size)).clamp(0.0, limit)
             }
             None => 0.0,
         };
@@ -387,7 +448,10 @@ impl<K: Eq + Hash> NodePool<K> {
         }
         for key in self.ordered.drain(..).flatten() {
             let (previous, node) = match self.spare.pop() {
-                Some((old, node)) => (Some(old), node),
+                Some((old, node)) => {
+                    tree.suspend_input(node);
+                    (Some(old), node)
+                }
                 None => (None, tree.spawn(NodeKind::Box, NodeStyle::default())),
             };
             change(
