@@ -1,0 +1,86 @@
+// Args: items [{ id, label, content }], expanded (an item id or null).
+// Slots: sections, content. Resolve the toggle action's source within
+// `accordion-sections` and clear `expanded` when the current item is activated.
+
+style ".app-accordion" {
+    width "100%"
+    flex-direction "column"
+    gap $space.xs
+}
+
+style ".app-accordion-section" {
+    flex-direction "column"
+    bg $surface.raised
+    border-width 1
+    border-color $border.subtle
+    radius $radius.md
+}
+
+style ".app-accordion-header" { width "100%"; }
+
+style ".app-accordion-toggle" {
+    width "100%"
+    padding $space.sm
+    padding-start $space.md
+    padding-end $space.xl
+    border-width 1
+    radius $radius.sm
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    font-weight 600
+    text-align "start"
+}
+
+style ".app-accordion-toggle:hover" { border-color $border.default; }
+style ".app-accordion-toggle:focus-visible" { border-color $border.focus; }
+
+style ".app-accordion-mark" {
+    position "absolute"
+    inset-top $space.sm
+    inset-end $space.md
+    pointer-events "none"
+    color $text.secondary
+    font-family $font.mono
+    font-size $font.size-md
+}
+
+style ".app-accordion-body" {
+    flex-direction "column"
+    gap $space.xs
+    padding-start $space.md
+    padding-end $space.md
+    padding-top $space.xs
+    padding-bottom $space.md
+}
+
+style ".app-accordion-copy" {
+    color $text.secondary
+    font-family $font.ui
+    font-size $font.size-md
+}
+
+template "Accordion" {
+    box id="accordion-sections" class="app-accordion" {
+        slot "sections" {
+            for item="section" in="{items}" key="id" {
+                box id="accordion-section" class="app-accordion-section" {
+                    box id="accordion-header" class="app-accordion-header" {
+                        button id="accordion-toggle" class="app-accordion-toggle" label="{section.label}" app-key="{section.id}" \
+                            bg="{section.id == expanded ? $accent.subtle : $surface.raised}" \
+                            on-click="fret-ui-app.accordion.toggle"
+                        text id="accordion-mark" class="app-accordion-mark" \
+                            value="{section.id == expanded ? '−' : '+'}"
+                    }
+                    if "{section.id == expanded}" id="accordion-expanded" {
+                        box id="accordion-body" class="app-accordion-body" {
+                            slot "content" {
+                                text id="accordion-content" class="app-accordion-copy" value="{section.content}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

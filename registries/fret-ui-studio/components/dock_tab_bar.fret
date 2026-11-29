@@ -1,0 +1,69 @@
+style ".studio-dock-tab-bar" {
+    width "100%"
+    height 26
+    flex-shrink 0
+    flex-direction "column"
+    bg $surface.raised
+}
+
+style ".studio-dock-line" {
+    height 25
+    align-items "center"
+    padding-end $space.sm
+    gap $space.sm
+    overflow "clip"
+}
+
+style ".studio-dock-tab" {
+    height 25
+    flex-shrink 0
+    align-items "stretch"
+}
+
+style ".studio-dock-button" {
+    flex-shrink 0
+    padding-start $space.md
+    padding-end $space.md
+    padding-top $space.sm
+    border-width 1
+    font-family $font.ui
+    font-size $font.size-md
+    color $text.primary
+    wrap #false
+}
+
+style ".studio-dock-close" {
+    width 22
+    padding-start 0
+    padding-end 0
+    font-size $font.size-lg
+    text-align "center"
+    color $text.secondary
+}
+
+style ".studio-dock-button:hover" { bg $surface.elevated; }
+style ".studio-dock-button:focus-visible" { border-color $border.focus; }
+
+template "DockTabBar" {
+    box id="dock-tab-bar" class="studio-dock-tab-bar" {
+        box class="studio-dock-line" {
+            scroll_view id="tabs" width="0%" height=25 flex-grow=1 padding-start=$space.sm gap=1 {
+                for id="tab-items" item="tab" in="{tabs}" key="id" {
+                    box id="tab" class="studio-dock-tab" \
+                        bg="{tab.id == active_key ? $accent.subtle : $surface.raised}" {
+                        button id="activate" class="studio-dock-button" label="{tab.label}" \
+                            studio-key="{tab.id}" on-click="fret-ui-studio.dock.activate"
+                        if "{tab.closable == true}" id="close-control" {
+                            button id="close" class="studio-dock-button studio-dock-close" label="×" \
+                                studio-key="{tab.id}" studio-label="{tab.close_label}" on-click="fret-ui-studio.dock.close"
+                        }
+                        box position="absolute" inset-start=0 inset-end=0 inset-bottom=0 height=1 \
+                            bg=$accent.primary opacity="{tab.id == active_key ? 1 : 0}" pointer-events="none"
+                    }
+                }
+            }
+            slot "tools"
+        }
+        box height=1 flex-shrink=0 bg=$border.default pointer-events="none"
+    }
+}

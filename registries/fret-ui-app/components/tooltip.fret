@@ -1,0 +1,65 @@
+// Args: open, message, trigger_label. Slots: trigger, body. Body content is not interactive.
+// The host may drive `open` from trigger hover/focus. Use floating=#true and logical
+// offset_start / offset_top for anchor placement. If needed, use a Persistent layer
+// for paint order so the tooltip never shields the trigger.
+
+style ".app-tooltip" {
+    width "100%"
+    flex-direction "column"
+    align-items "start"
+    gap $space.xs
+}
+
+style ".app-tooltip-trigger" {
+    padding $space.xs
+    padding-start $space.sm
+    padding-end $space.sm
+    bg $surface.raised
+    border-width 1
+    border-color $border.subtle
+    radius $radius.sm
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 600
+}
+
+style ".app-tooltip-trigger:hover" { border-color $border.strong; }
+style ".app-tooltip-trigger:focus-visible" { border-color $border.focus; }
+
+style ".app-tooltip-panel" {
+    flex-direction "column"
+    padding $space.xs
+    padding-start $space.sm
+    padding-end $space.sm
+    bg $surface.overlay
+    border-width 1
+    border-color $border.strong
+    radius $radius.sm
+    pointer-events "none"
+}
+
+style ".app-tooltip-message" {
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+}
+
+template "Tooltip" {
+    box id="tooltip" class="app-tooltip" {
+        slot "trigger" {
+            button id="tooltip-trigger" class="app-tooltip-trigger" \
+                label="{trigger_label == null ? 'Help' : trigger_label}" on-click="fret-ui-app.tooltip.toggle"
+        }
+        if "{open}" id="tooltip-open" {
+            box id="tooltip-panel" class="app-tooltip-panel" \
+                position="{floating == true ? 'absolute' : 'relative'}" \
+                inset-start="{floating == true && offset_start != null ? offset_start : 0}" \
+                inset-top="{floating == true && offset_top != null ? offset_top : 0}" {
+                slot "body" {
+                    text id="tooltip-message" class="app-tooltip-message" value="{message}"
+                }
+            }
+        }
+    }
+}

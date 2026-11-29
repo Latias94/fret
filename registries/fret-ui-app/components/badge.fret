@@ -1,0 +1,20 @@
+style ".fret-app-badge" {
+    padding-start $space.sm
+    padding-end $space.sm
+    padding-top $space.xs
+    padding-bottom $space.xs
+    bg $surface.elevated
+    border-width 1
+    border-color $border.subtle
+    radius $radius.pill
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 650
+    text-align "center"
+}
+
+template "Badge" {
+    box id="badge" align-items="start" pointer-events="none" {
+        text id="badge-label" class="fret-app-badge" value="{label == null ? 'Ready' : label}" color="{tone == null ? $status.info : tone}"
+    }
+}

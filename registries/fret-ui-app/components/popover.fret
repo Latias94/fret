@@ -1,0 +1,79 @@
+// Args: open, title, description, trigger_label. Slots: trigger, body, footer.
+// For an anchored overlay, use floating=#true and feed logical offset_start / offset_top
+// from compute_placement relative to the containing block. Register `popover-panel` as
+// LayerKind::Popover with light_dismiss=true. The dismiss action clears `open`.
+
+style ".app-popover" {
+    width "100%"
+    flex-direction "column"
+    align-items "start"
+    gap $space.xs
+}
+
+style ".app-popover-trigger" {
+    padding $space.xs
+    padding-start $space.md
+    padding-end $space.md
+    bg $surface.raised
+    border-width 1
+    border-color $border.default
+    radius $radius.md
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    font-weight 600
+}
+
+style ".app-popover-trigger:hover" { bg $accent.subtle; }
+style ".app-popover-trigger:focus-visible" { border-color $border.focus; }
+
+style ".app-popover-panel" {
+    width "100%"
+    flex-direction "column"
+    gap $space.xs
+    padding $space.md
+    bg $surface.overlay
+    border-width 1
+    border-color $border.default
+    radius $radius.md
+    shadow-blur 8
+}
+
+style ".app-popover-title" {
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    font-weight 700
+}
+
+style ".app-popover-description" {
+    color $text.secondary
+    font-family $font.ui
+    font-size $font.size-sm
+}
+
+template "Popover" {
+    box id="popover" class="app-popover" {
+        slot "trigger" {
+            button id="popover-trigger" class="app-popover-trigger" \
+                label="{trigger_label == null ? 'Show details' : trigger_label}" on-click="fret-ui-app.popover.toggle"
+        }
+        if "{open}" id="popover-open" {
+            box id="popover-panel" class="app-popover-panel" \
+                position="{floating == true ? 'absolute' : 'relative'}" \
+                inset-start="{floating == true && offset_start != null ? offset_start : 0}" \
+                inset-top="{floating == true && offset_top != null ? offset_top : 0}" \
+                on-dismiss="fret-ui-app.popover.dismiss" on-cancel="fret-ui-app.popover.dismiss" {
+                if "{title != null}" {
+                    text id="popover-title" class="app-popover-title" value="{title}"
+                }
+                slot "body" {
+                    if "{description != null}" {
+                        text id="popover-description" class="app-popover-description" value="{description}"
+                    }
+                }
+                slot "footer"
+            }
+        }
+    }
+}

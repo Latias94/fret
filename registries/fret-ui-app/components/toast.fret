@@ -1,0 +1,97 @@
+// Args: open, title, message, tone (info/success/warning/danger), dismiss_label.
+// Slots: body, actions. For a floating notification, use floating=#true with logical
+// offset_start / offset_top and register `toast-panel` as LayerKind::Persistent.
+// The host owns any timeout and clears `open` on dismiss.
+
+style ".app-toast" { width "100%"; }
+
+style ".app-toast-panel" {
+    width "100%"
+    align-items "start"
+    gap $space.sm
+    padding $space.md
+    bg $surface.elevated
+    border-width 1
+    border-color $border.default
+    radius $radius.lg
+}
+
+style ".app-toast-dot" {
+    width $space.sm
+    height $space.sm
+    flex-shrink 0
+    margin-top $space.xs
+    radius $radius.pill
+    pointer-events "none"
+}
+
+style ".app-toast-content" {
+    width 0
+    flex-grow 1
+    flex-direction "column"
+    gap $space.xs
+}
+
+style ".app-toast-status" {
+    color $text.muted
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 700
+}
+
+style ".app-toast-title" {
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    font-weight 700
+}
+
+style ".app-toast-message" {
+    color $text.secondary
+    font-family $font.ui
+    font-size $font.size-sm
+}
+
+style ".app-toast-dismiss" {
+    flex-shrink 0
+    padding $space.xs
+    padding-start $space.sm
+    padding-end $space.sm
+    border-width 1
+    border-color $border.subtle
+    radius $radius.sm
+    color $text.secondary
+    font-family $font.ui
+    font-size $font.size-sm
+}
+
+style ".app-toast-dismiss:hover" { bg $accent.subtle; }
+style ".app-toast-dismiss:focus-visible" { border-color $border.focus; }
+
+template "Toast" {
+    box id="toast" class="app-toast" {
+        if "{open}" id="toast-open" {
+            box id="toast-panel" class="app-toast-panel" \
+                position="{floating == true ? 'absolute' : 'relative'}" \
+                inset-start="{floating == true && offset_start != null ? offset_start : 0}" \
+                inset-top="{floating == true && offset_top != null ? offset_top : 0}" {
+                box id="toast-dot" class="app-toast-dot" \
+                    bg="{tone == 'success' ? $status.success : tone == 'warning' ? $status.warning : tone == 'danger' ? $status.danger : $status.info}"
+                box id="toast-content" class="app-toast-content" {
+                    text id="toast-status" class="app-toast-status" \
+                        value="{tone == 'success' ? 'Success' : tone == 'warning' ? 'Warning' : tone == 'danger' ? 'Error' : 'Info'}"
+                    text id="toast-title" class="app-toast-title" value="{title == null ? 'Notification' : title}"
+                    slot "body" {
+                        if "{message != null}" {
+                            text id="toast-message" class="app-toast-message" value="{message}"
+                        }
+                    }
+                }
+                slot "actions" {
+                    button id="toast-dismiss" class="app-toast-dismiss" \
+                        label="{dismiss_label == null ? 'Dismiss' : dismiss_label}" on-click="fret-ui-app.toast.dismiss"
+                }
+            }
+        }
+    }
+}

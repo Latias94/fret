@@ -26,3 +26,7 @@ pollster = { workspace = true, optional = true }
 thiserror.workspace = true
 ttf-noto-sans.workspace = true
 wgpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+fret-grid = { path = "../fret-grid" }
+fret-table = { path = "../fret-table" }

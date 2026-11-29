@@ -1,0 +1,54 @@
+style ".studio-tool-strip" {
+    width "100%"
+    height 26
+    flex-shrink 0
+    flex-direction "column"
+    bg $surface.elevated
+}
+
+style ".studio-tool-line" {
+    height 25
+    align-items "center"
+    gap $space.sm
+    padding-end $space.sm
+    overflow "clip"
+}
+
+style ".studio-tool-chip" {
+    height 22
+    flex-shrink 0
+    radius $radius.sm
+    overflow "clip"
+}
+
+style ".studio-tool-button" {
+    padding-start $space.md
+    padding-end $space.md
+    padding-top $space.sm
+    border-width 1
+    radius $radius.sm
+    font-family $font.ui
+    font-size $font.size-md
+    wrap #false
+}
+
+style ".studio-tool-button:hover" { bg $accent.subtle; }
+style ".studio-tool-button:focus-visible" { border-color $border.focus; }
+
+template "ToolStrip" {
+    box id="tool-strip" class="studio-tool-strip" {
+        box class="studio-tool-line" {
+            scroll_view id="tools" width="0%" height=25 flex-grow=1 align-items="center" padding-start=$space.sm gap=$space.xs {
+                for id="tool-items" item="tool" in="{tools}" key="id" {
+                    box id="tool" class="studio-tool-chip" bg="{tool.id == active_key ? $accent.subtle : $surface.elevated}" {
+                        button id="activate" class="studio-tool-button" label="{tool.label}" \
+                            color="{tool.id == active_key ? $accent.primary : $text.primary}" \
+                            studio-key="{tool.id}" on-click="fret-ui-studio.tools.activate"
+                    }
+                }
+            }
+            slot "trailing"
+        }
+        box height=1 flex-shrink=0 bg=$border.default pointer-events="none"
+    }
+}

@@ -1,0 +1,52 @@
+style ".studio-scrub-number" {
+    width "100%"
+    height 22
+    align-items "stretch"
+    overflow "clip"
+    radius $radius.sm
+    bg $surface.input
+}
+
+style ".studio-scrub-handle" {
+    width 22
+    flex-shrink 0
+    padding-top $space.sm
+    text-align "center"
+    overflow "clip"
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 600
+    color $text.secondary
+    bg $surface.elevated
+    wrap #false
+}
+
+style ".studio-scrub-handle:hover" { bg $accent.subtle; color $text.primary; }
+style ".studio-scrub-handle:active" { bg $accent.active; color $text.on-accent; }
+
+style ".studio-scrub-input" {
+    width 0
+    flex-grow 1
+    border-width 1
+    padding-top $space.sm
+    padding-start $space.xs
+    padding-end $space.sm
+    font-family $font.mono
+    font-size $font.size-md
+    text-direction "ltr"
+    text-align "end"
+    color $text.primary
+    wrap #false
+}
+
+style ".studio-scrub-input:focus-visible" { border-color $border.focus; }
+
+template "ScrubNumber" {
+    box id="scrub" class="studio-scrub-number" {
+        text id="handle" class="studio-scrub-handle" value="{label}" studio-key="{field_key}" \
+            on-pointer-down="fret-ui-studio.scrub.begin"
+        box width=1 flex-shrink=0 bg=$border.default pointer-events="none"
+        text_input id="input" class="studio-scrub-input" bind:value="{target}" commit="enter" \
+            studio-key="{field_key}"
+    }
+}

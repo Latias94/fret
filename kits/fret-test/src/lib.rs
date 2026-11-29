@@ -105,9 +105,10 @@ impl FretTester {
         let mut text = TextLayoutCache::new();
         let fonts = text.font_collection_mut();
         let registered = fonts.register_fonts(Blob::new(Arc::new(ttf_noto_sans::REGULAR)), None);
-        for family in [GenericFamily::SansSerif, GenericFamily::Monospace] {
-            fonts.set_generic_families(family, registered.iter().map(|(id, _)| *id));
-        }
+        fonts.set_generic_families(
+            GenericFamily::SansSerif,
+            registered.into_iter().map(|(id, _)| id),
+        );
         Self {
             tree,
             store,
@@ -130,8 +131,18 @@ impl FretTester {
         size: (f32, f32),
         tags: &[CustomTagSpec],
     ) -> Result<Self, TestError> {
+        Self::mount_with_store(blueprint, template, size, tags, DataStore::new())
+    }
+
+    /// Mounts with preconfigured host paths, asset handles, and locale metadata.
+    pub fn mount_with_store(
+        blueprint: UiBlueprint,
+        template: &str,
+        size: (f32, f32),
+        tags: &[CustomTagSpec],
+        mut store: DataStore,
+    ) -> Result<Self, TestError> {
         let mut tree = UiTree::new();
-        let mut store = DataStore::new();
         let mounted =
             mount_blueprint_with_tags(&mut tree, &mut store, blueprint, template, None, tags)?;
         let mut tester = Self::new(tree, store, mounted.root(), size);
@@ -154,6 +165,16 @@ impl FretTester {
     }
     pub fn take_delta(&mut self) -> Option<MountDelta> {
         self.mounted.as_mut().map(MountedBlueprint::take_delta)
+    }
+
+    /// Passes current mount changes to an external widget without exposing the harness internals.
+    pub fn sync_mount<R>(
+        &mut self,
+        sync: impl FnOnce(&mut UiTree, &MountedBlueprint, MountDelta) -> R,
+    ) -> Result<R, TestError> {
+        let mounted = self.mounted.as_mut().ok_or(TestError::Unmounted)?;
+        let delta = mounted.take_delta();
+        Ok(sync(&mut self.tree, mounted, delta))
     }
     pub fn text_cache(&mut self) -> &mut TextLayoutCache {
         self.needs_paint = true;

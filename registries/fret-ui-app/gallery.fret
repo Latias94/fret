@@ -1,0 +1,90 @@
+import "index.fret"
+
+state "project_name" "Atlas"
+state "samples" 8
+state "show_grid" #false
+state "autosave" #true
+state "preview_scale" 50
+state "quality" "Balanced"
+state "quality_open" #true
+state "command_query" "Export"
+
+style ".app-gallery" { width "100%"; flex-direction "column"; gap $space.lg; }
+style ".app-gallery-columns" { width "100%"; gap $space.lg; align-items "start"; }
+style ".app-gallery-column" { width 0; flex-grow 1; flex-direction "column"; gap $space.md; }
+style ".app-gallery-section" { flex-direction "column"; gap $space.sm; }
+style ".app-gallery-title" { font-family $font.ui; font-size $font.size-lg; font-weight 700; color $text.primary; }
+style ".app-gallery-subtitle" { font-family $font.ui; font-size $font.size-md; color $text.secondary; }
+style ".app-gallery-kicker" { font-family $font.mono; font-size $font.size-sm; color $text.muted; }
+style ".app-gallery-tile" {
+    width 92
+    height 54
+    justify-content "center"
+    align-items "center"
+    bg $surface.elevated
+    border-width 1
+    border-color $border.default
+    radius $radius.md
+}
+
+template "Gallery" {
+    box id="app-gallery" class="app-gallery" {
+        text id="gallery-kicker" class="app-gallery-kicker" value="FRET / APP"
+        text id="gallery-title" class="app-gallery-title" value="Project workspace"
+        box id="workspace-columns" class="app-gallery-columns" {
+            box id="settings-column" class="app-gallery-column" {
+                use "Card" id="workspace-card" title="Project settings" description="Set up the Atlas preview workspace." {
+                    slot "default" {
+                        use "Badge" id="workspace-badge" label="Ready" tone=$status.success
+                        use "Input" id="project-name" label="Project name" value="{project_name}"
+                        use "NumberField" id="sample-count" label="Samples" value="{samples}"
+                        use "Checkbox" id="grid-toggle" label="Show grid" checked="{show_grid}"
+                        use "Switch" id="autosave-toggle" label="Auto-save" checked="{autosave}"
+                        use "Slider" id="preview-slider" label="Preview scale" value="{preview_scale}" stops="{gallery.scale_stops}"
+                        use "Select" id="quality-select" label="Quality" value="{quality}" open="{quality_open}" options="{gallery.quality_options}"
+                        use "Button" id="apply-settings" label="Apply settings"
+                    }
+                }
+                use "Tabs" id="workspace-tabs" items="{gallery.tabs}" selected="overview"
+            }
+            box id="navigation-column" class="app-gallery-column" {
+                use "CommandPalette" id="workspace-commands" open=#true query="{command_query}" results_height=72 {
+                    slot "results" {
+                        button id="export-png" class="app-command-result" label="Export PNG" on-click="fret-ui-app.command.execute"
+                        button id="export-jpeg" class="app-command-result" label="Export JPEG" on-click="fret-ui-app.command.execute"
+                    }
+                }
+                use "Menu" id="workspace-menu" open=#true title="Workspace actions" trigger_label="Actions" \
+                    items="{gallery.menu_items}" selected="export"
+                use "Accordion" id="export-options" items="{gallery.accordion}" expanded="preview"
+                use "Tooltip" id="preview-help" open=#true trigger_label="Preview help" \
+                    message="Changes appear in the next preview."
+            }
+            box id="output-column" class="app-gallery-column" {
+                use "Dialog" id="export-dialog" open=#true title="Export project" trigger_label="Export project…" \
+                    description="Create a snapshot for review." confirm_label="Export" cancel_label="Cancel"
+                use "Popover" id="draft-popover" open=#true title="Live draft" trigger_label="Draft details" \
+                    description="Edits stay in this workspace until you export."
+                use "Toast" id="saved-toast" open=#true title="Version saved" message="Atlas was saved locally." tone="success"
+                use "DataTable" id="exports-table" row_height=28 viewport_height=60 rows="{gallery.exports}" selected="review" {
+                    slot "header" {
+                        text id="exports-title" class="app-gallery-subtitle" value="Recent exports"
+                    }
+                }
+                use "DataGrid" id="preview-grid" tile_width=92 tile_height=54 viewport_height=64 {
+                    slot "header" {
+                        text id="previews-title" class="app-gallery-subtitle" value="Preview assets"
+                    }
+                    slot "tile" {
+                        box id="hero-preview" class="app-gallery-tile" {
+                            text class="app-gallery-kicker" value="HERO"
+                        }
+                        box id="detail-preview" class="app-gallery-tile" {
+                            text class="app-gallery-kicker" value="DETAIL"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

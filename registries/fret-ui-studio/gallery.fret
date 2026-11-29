@@ -1,0 +1,61 @@
+import "index.fret"
+
+state "studio_x" "1.25"
+state "studio_y" "0.00"
+state "studio_z" "-4.50"
+state "studio_exposure" "0.80"
+
+style ".studio-gallery" { width "100%"; flex-direction "column"; gap $space.lg; }
+style ".studio-gallery-columns" { width "100%"; gap $space.lg; align-items "start"; }
+style ".studio-gallery-column" { width 0; flex-grow 1; flex-direction "column"; gap $space.lg; }
+style ".studio-gallery-title" { font-family $font.ui; font-size $font.size-lg; font-weight 700; color $text.primary; }
+style ".studio-gallery-kicker" { font-family $font.mono; font-size $font.size-sm; color $text.muted; }
+style ".studio-gallery-value" { font-family $font.mono; font-size $font.size-md; color $text.secondary; }
+
+template "Gallery" {
+    box id="studio-gallery" class="studio-gallery" {
+        text id="gallery-kicker" class="studio-gallery-kicker" value="FRET / STUDIO"
+        text id="gallery-title" class="studio-gallery-title" value="Scene workspace"
+        use "DockTabBar" id="scene-tabs" tabs="{gallery.dock_tabs}" active_key="scene"
+        use "ToolStrip" id="scene-tools" tools="{gallery.tools}" active_key="move"
+        box id="workspace-columns" class="studio-gallery-columns" {
+            box id="details-column" class="studio-gallery-column" {
+                use "InspectorSection" id="scene-details" label="Inspector" section_key="inspector" expanded=#true {
+                    slot "default" {
+                        use "PropertyRow" id="entity-name" label="Entity" {
+                            slot "control" {
+                                text id="name" class="studio-gallery-value" value="Camera Rig"
+                            }
+                        }
+                        use "PropertyRow" id="exposure-prop" label="Lens" {
+                            slot "control" {
+                                use "ScrubNumber" id="exposure-control" label="EV" field_key="exposure" target="{studio_exposure}"
+                            }
+                        }
+                        use "Vec3Row" id="position-prop" label="Position" field_key="position" x="{studio_x}" y="{studio_y}" z="{studio_z}"
+                    }
+                }
+                use "TreeOutliner" id="scene-objects" label="Scene objects" \
+                    rows="{gallery.outliner}" selected_key="camera" view_height=112
+            }
+            box id="assets-column" class="studio-gallery-column" {
+                use "AssetGrid" id="assets" label="Assets" tile_width=96 tile_height=72 view_height=154 {
+                    slot "default" {
+                        box id="optics-tile" width=96 height=72 {
+                            use "AssetTile" id="frame-asset" asset_key="frame" label="Optics" kind_label="Material" selected=#true
+                        }
+                        box id="light-tile" width=96 height=72 {
+                            use "AssetTile" id="light-asset" asset_key="light" label="Key light" kind_label="Prefab"
+                        }
+                        box id="stage-tile" width=96 height=72 {
+                            use "AssetTile" id="stage-asset" asset_key="stage" label="Stage" kind_label="Mesh"
+                        }
+                    }
+                }
+                use "LogConsole" id="scene-log" label="Diagnostics" count="003" \
+                    clear_label="Clear" rows="{gallery.log}" view_height=80
+            }
+        }
+        use "StatusBar" id="scene-status" label="Scene ready" metric="120 FPS  /  4.2 ms" tone="success"
+    }
+}

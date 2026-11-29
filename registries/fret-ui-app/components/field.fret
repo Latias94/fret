@@ -1,0 +1,67 @@
+style ".fret-app-field" {
+    flex-direction "column"
+    align-items "stretch"
+    gap $space.xs
+    pointer-events "box-none"
+}
+style ".fret-app-field-label" {
+    color $text.secondary
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 650
+    pointer-events "none"
+}
+style ".fret-app-field-control" {
+    padding-start $space.sm
+    padding-end $space.sm
+    padding-top $space.sm
+    padding-bottom $space.sm
+    bg $surface.input
+    color $text.primary
+    border-width 1
+    border-color $border.default
+    radius $radius.md
+    font-family $font.ui
+    font-size $font.size-md
+}
+style ".fret-app-field-control:hover" { border-color $border.strong; }
+style ".fret-app-field-control:focus" { border-color $border.focus; }
+style ".fret-app-number-step" {
+    width 0
+    flex-grow 1
+    font-size $font.size-sm
+    font-weight 650
+    text-align "center"
+    cue-click "@fret-ui/app/cues/click" haptic="light"
+}
+style ".fret-app-number-step:hover" { bg $surface.elevated; }
+style ".fret-app-number-step:active" { bg $accent.subtle; }
+style ".fret-app-number-value" {
+    color $text.primary
+    font-family $font.mono
+    font-size $font.size-md
+    flex-shrink 0
+    pointer-events "none"
+}
+
+template "Input" {
+    box id="input-field" class="fret-app-field" {
+        text id="input-label" class="fret-app-field-label" value="{label == null ? 'Text' : label}"
+        text_input id="input" class="fret-app-field-control" height=36 wrap=#false overflow="clip" bind:value="{value}" commit="change"
+    }
+}
+
+template "NumberField" {
+    box id="number-field" class="fret-app-field" {
+        box id="number-heading" align-items="center" justify-content="space-between" gap=$space.sm pointer-events="none" {
+            text id="number-label" class="fret-app-field-label" value="{label == null ? 'Amount' : label}"
+            text id="number-value" class="fret-app-number-value" value="{value == null ? 0 : value}"
+        }
+        box id="number-controls" align-items="stretch" gap=$space.xs pointer-events="box-none" {
+            button id="number-decrease" class="fret-app-field-control fret-app-number-step" \
+                label="Decrease {label == null ? 'Amount' : label}" on-click="fret-ui-app.number.decrease"
+            button id="number-increase" class="fret-app-field-control fret-app-number-step" \
+                label="Increase {label == null ? 'Amount' : label}" on-click="fret-ui-app.number.increase"
+        }
+    }
+}

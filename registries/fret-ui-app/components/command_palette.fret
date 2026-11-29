@@ -1,0 +1,131 @@
+// `query` must be a writable path. Slots: trigger, results, footer.
+// Connect `command-palette-search` to `command-palette-search-label` via
+// SemanticsNode.labelled_by. The host owns filtering, shortcut and focus policy.
+// In modal use, place the panel with floating=#true and logical offset_start / offset_top,
+// open it as LayerKind::Modal with block_shortcuts=true, then focus the search input.
+
+style ".app-command-palette" {
+    width "100%"
+    flex-direction "column"
+    align-items "start"
+    gap $space.sm
+}
+
+style ".app-command-panel" {
+    width "100%"
+    flex-direction "column"
+    gap $space.xs
+    padding $space.md
+    bg $surface.elevated
+    border-width 1
+    border-color $border.default
+    radius $radius.lg
+}
+
+style ".app-command-header" {
+    align-items "center"
+    justify-content "space-between"
+    gap $space.sm
+}
+
+style ".app-command-title" {
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-lg
+    font-weight 700
+}
+
+style ".app-command-label" {
+    color $text.secondary
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 600
+}
+
+style ".app-command-button" {
+    padding $space.xs
+    padding-start $space.sm
+    padding-end $space.sm
+    bg $surface.raised
+    border-width 1
+    border-color $border.default
+    radius $radius.sm
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 600
+}
+
+style ".app-command-button:hover" { bg $accent.subtle; }
+style ".app-command-button:focus-visible" { border-color $border.focus; }
+
+style ".app-command-search" {
+    width "100%"
+    padding $space.sm
+    bg $surface.input
+    border-width 1
+    border-color $border.strong
+    radius $radius.md
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+}
+
+style ".app-command-search:focus" { border-color $border.focus; }
+
+style ".app-command-results" {
+    flex-direction "column"
+    gap $space.xs
+    margin-top $space.xs
+}
+
+style ".app-command-result" {
+    flex-shrink 0
+    padding $space.xs
+    padding-start $space.sm
+    padding-end $space.sm
+    bg $surface.raised
+    border-width 1
+    border-color $border.subtle
+    radius $radius.sm
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    text-align "start"
+}
+
+style ".app-command-result:hover" { bg $accent.subtle; }
+style ".app-command-result:focus-visible" { border-color $border.focus; }
+
+template "CommandPalette" {
+    box id="command-palette" class="app-command-palette" {
+        slot "trigger" {
+            button id="command-palette-trigger" class="app-command-button" \
+                label="{trigger_label == null ? 'Open command palette' : trigger_label}" on-click="fret-ui-app.command.open"
+        }
+        if "{open}" id="command-palette-open" {
+            box id="command-palette-panel" class="app-command-panel" \
+                position="{floating == true ? 'absolute' : 'relative'}" \
+                inset-start="{floating == true && offset_start != null ? offset_start : 0}" \
+                inset-top="{floating == true && offset_top != null ? offset_top : 0}" \
+                on-dismiss="fret-ui-app.command.dismiss" on-cancel="fret-ui-app.command.dismiss" {
+                box id="command-palette-header" class="app-command-header" {
+                    text id="command-palette-title" class="app-command-title" \
+                        value="{title == null ? 'Command palette' : title}"
+                    button id="command-palette-close" class="app-command-button" \
+                        label="{close_label == null ? 'Close' : close_label}" on-click="fret-ui-app.command.dismiss"
+                }
+                text id="command-palette-search-label" class="app-command-label" \
+                    value="{search_label == null ? 'Search commands' : search_label}"
+                text_input id="command-palette-search" class="app-command-search" bind:value="{query}" commit="change"
+                scroll_view id="command-palette-results" class="app-command-results" \
+                    height="{results_height == null ? 96 : results_height}" {
+                    slot "results" {
+                        text id="command-palette-empty" class="app-command-label" value="No matching commands"
+                    }
+                }
+                slot "footer"
+            }
+        }
+    }
+}

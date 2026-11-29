@@ -1,0 +1,49 @@
+style ".studio-inspector-section" {
+    width "100%"
+    flex-direction "column"
+    overflow "clip"
+    bg $surface.raised
+}
+
+style ".studio-inspector-header" {
+    height 24
+    flex-shrink 0
+    align-items "center"
+    padding-end $space.sm
+    gap $space.sm
+    overflow "clip"
+    bg $surface.elevated
+}
+
+style ".studio-inspector-toggle" {
+    width 0
+    height 24
+    flex-grow 1
+    padding-start $space.md
+    padding-end $space.sm
+    padding-top $space.sm
+    border-width 1
+    font-family $font.ui
+    font-size $font.size-lg
+    font-weight 600
+    color $text.primary
+    wrap #false
+    cue-click "@fret-ui/studio/cues/click" haptic="light"
+}
+
+style ".studio-inspector-toggle:hover" { bg $accent.subtle; }
+style ".studio-inspector-toggle:focus-visible" { border-color $border.focus; }
+
+template "InspectorSection" {
+    box id="section" class="studio-inspector-section" {
+        box id="header" class="studio-inspector-header" {
+            button id="toggle" class="studio-inspector-toggle" studio-key="{section_key}" \
+                label="{expanded == false ? '+' : '−'}  {label}" on-click="fret-ui-studio.inspector.toggle"
+            slot "tools"
+        }
+        box height=1 flex-shrink=0 bg=$border.default pointer-events="none"
+        box id="body" display="{expanded == false ? 'none' : 'flex'}" flex-direction="column" {
+            slot "default"
+        }
+    }
+}

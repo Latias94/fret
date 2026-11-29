@@ -1,0 +1,129 @@
+// Args: open, selected, items [{ id, label, shortcut?, disabled? }], title, trigger_label.
+// Slots: trigger, items. Default selection actions identify an item by its source row
+// under `menu-items`, in the order of the supplied items. Cues are separate and optional
+// for the host to play. `cues/menu-select` is a cue identifier, not a bundled sound.
+// For an overlay, position `menu-panel` with floating=#true and logical offset_start /
+// offset_top. Register it as LayerKind::Menu with light_dismiss and block_shortcuts.
+
+style ".app-menu" {
+    width "100%"
+    flex-direction "column"
+    align-items "start"
+    gap $space.xs
+}
+
+style ".app-menu-trigger" {
+    padding $space.xs
+    padding-start $space.md
+    padding-end $space.md
+    bg $surface.raised
+    border-width 1
+    border-color $border.default
+    radius $radius.md
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    font-weight 600
+}
+
+style ".app-menu-trigger:hover" { bg $accent.subtle; }
+style ".app-menu-trigger:focus-visible" { border-color $border.focus; }
+
+style ".app-menu-panel" {
+    width "100%"
+    flex-direction "column"
+    padding $space.xs
+    gap $space.xs
+    bg $surface.overlay
+    border-width 1
+    border-color $border.default
+    radius $radius.md
+    shadow-blur 8
+}
+
+style ".app-menu-title" {
+    padding-top $space.xs
+    padding-start $space.sm
+    padding-end $space.sm
+    color $text.muted
+    font-family $font.ui
+    font-size $font.size-sm
+    font-weight 700
+}
+
+style ".app-menu-items" { flex-direction "column"; gap $space.xs; }
+
+style ".app-menu-row" {
+    width "100%"
+    radius $radius.sm
+    pointer-events "box-none"
+}
+
+style ".app-menu-option" {
+    width "100%"
+    padding $space.xs
+    padding-start $space.sm
+    padding-end $space.xl
+    border-width 1
+    radius $radius.sm
+    color $text.primary
+    font-family $font.ui
+    font-size $font.size-md
+    text-align "start"
+}
+
+style "button.app-menu-option" { cue-click "cues/menu-select" haptic=light; }
+style "button.app-menu-option:hover" { border-color $border.default; }
+style "button.app-menu-option:active" { border-color $border.strong; }
+style "button.app-menu-option:focus-visible" { border-color $border.focus; }
+style ".app-menu-disabled" { color $text.disabled; pointer-events "none"; }
+
+style ".app-menu-mark" {
+    position "absolute"
+    inset-top $space.xs
+    inset-end $space.sm
+    pointer-events "none"
+    font-family $font.mono
+    font-size $font.size-sm
+}
+
+template "Menu" {
+    box id="menu" class="app-menu" {
+        slot "trigger" {
+            button id="menu-trigger" class="app-menu-trigger" \
+                label="{trigger_label == null ? 'Open menu' : trigger_label}" on-click="fret-ui-app.menu.toggle"
+        }
+        if "{open}" id="menu-open" {
+            box id="menu-panel" class="app-menu-panel" \
+                position="{floating == true ? 'absolute' : 'relative'}" \
+                inset-start="{floating == true && offset_start != null ? offset_start : 0}" \
+                inset-top="{floating == true && offset_top != null ? offset_top : 0}" \
+                on-dismiss="fret-ui-app.menu.dismiss" on-cancel="fret-ui-app.menu.dismiss" {
+                if "{title != null}" {
+                    text id="menu-title" class="app-menu-title" value="{title}"
+                }
+                box id="menu-items" class="app-menu-items" {
+                    slot "items" {
+                        for item="option" in="{items}" key="id" {
+                            box id="menu-row" class="app-menu-row" \
+                                bg="{option.id == selected ? $accent.subtle : $surface.overlay}" {
+                                if "{option.disabled != true}" id="menu-option-kind" {
+                                    button id="menu-option" class="app-menu-option" \
+                                        label="{option.label}" app-key="{option.id}" on-click="fret-ui-app.menu.select"
+                                }
+                                if "{option.disabled == true}" id="menu-option-kind" {
+                                    text id="menu-option-disabled" class="app-menu-option app-menu-disabled" value="{option.label}"
+                                }
+                                if "{option.id == selected || option.shortcut != null}" {
+                                    text id="menu-mark" class="app-menu-mark" \
+                                        value="{option.id == selected ? 'Selected' : option.shortcut}" \
+                                        color="{option.id == selected ? $accent.primary : $text.muted}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

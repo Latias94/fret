@@ -1,0 +1,32 @@
+import "property_row.fret"
+import "scrub_number.fret"
+
+style ".studio-vec3-axes" {
+    width "100%"
+    gap $space.xs
+    align-items "center"
+}
+
+style ".studio-vec3-axis" {
+    width 0
+    flex-grow 1
+    overflow "clip"
+}
+
+template "Vec3Row" {
+    use "PropertyRow" id="property-row" label="{label}" {
+        slot "control" {
+            box id="axes" class="studio-vec3-axes" {
+                box id="x" class="studio-vec3-axis" {
+                    use "ScrubNumber" id="scrub-x" label="X" field_key="{field_key}.x" target="{x}"
+                }
+                box id="y" class="studio-vec3-axis" {
+                    use "ScrubNumber" id="scrub-y" label="Y" field_key="{field_key}.y" target="{y}"
+                }
+                box id="z" class="studio-vec3-axis" {
+                    use "ScrubNumber" id="scrub-z" label="Z" field_key="{field_key}.z" target="{z}"
+                }
+            }
+        }
+    }
+}
