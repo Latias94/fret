@@ -896,24 +896,51 @@ impl UiTree {
         }
     }
 
-    /// Hit-tests the tree and its layers in reverse paint order.
-    pub fn hit_test(&self, root: NodeId, x: f32, y: f32) -> Option<NodeId> {
-        self.layer_hit(root, [x, y]).0
+    accessors! {
+        /// Hit-tests the tree and its layers in reverse paint order.
+        pub fn hit_test(&self, root: NodeId, x: f32, y: f32) -> Option<NodeId> = self.layer_hit::<false>(root, [x, y]).0;
+        /// Picks the frontmost visible node, including visual-only nodes.
+        pub fn inspect_hit_test(&self, root: NodeId, point: [f32; 2]) -> Option<NodeId> = self.layer_hit::<true>(root, point).0;
     }
-    fn layer_hit(&self, root: NodeId, point: [f32; 2]) -> (Option<NodeId>, bool) {
-        let hit = |id| self.hit_branch(id, point, self.node_inverse(id)?);
+    fn layer_hit<const INSPECT: bool>(
+        &self,
+        root: NodeId,
+        point: [f32; 2],
+    ) -> (Option<NodeId>, bool) {
+        let hit = |id| self.hit_branch::<INSPECT>(id, point, self.node_inverse(id)?);
         for layer in self.layers().paint_order().rev() {
+            if INSPECT
+                && self
+                    .semantic_flags(layer.root)
+                    .intersects(SemanticsFlags::DEBUG_OVERLAY | SemanticsFlags::HIDDEN)
+            {
+                continue;
+            }
             let target = hit(layer.root);
-            let blocked = layer.kind != LayerKind::Persistent;
+            let blocked = !INSPECT && layer.kind != LayerKind::Persistent;
             if target.is_some() || blocked {
                 return (target, target.is_none());
             }
         }
         (hit(root), false)
     }
-    fn hit_branch(&self, root: NodeId, point: [f32; 2], inverse: Affine2) -> Option<NodeId> {
+    fn hit_branch<const INSPECT: bool>(
+        &self,
+        root: NodeId,
+        point: [f32; 2],
+        inverse: Affine2,
+    ) -> Option<NodeId> {
         let style = self.styles.get(root)?;
-        if style.display == Display::None || style.pointer_events == PointerEvents::None {
+        if style.display == Display::None
+            || if INSPECT {
+                self.authored_semantics(root).is_some_and(|node| {
+                    node.flags
+                        .intersects(SemanticsFlags::DEBUG_OVERLAY | SemanticsFlags::HIDDEN)
+                })
+            } else {
+                style.pointer_events == PointerEvents::None
+            }
+        {
             return None;
         }
         let bounds = self.bounds[root];
@@ -934,15 +961,17 @@ impl UiTree {
             let z = self.styles[child].z_index;
             if best.is_none_or(|(top, _)| z > top)
                 && let Some(inv) = self.world_inverse(child, child_inverse)
-                && let Some(hit) = self.hit_branch(child, point, inv)
+                && let Some(hit) = self.hit_branch::<INSPECT>(child, point, inv)
             {
                 best = Some((z, hit));
             }
         }
         best.map(|(_, hit)| hit).or_else(|| {
             let [x, y] = inverse.point(point);
-            (drawable && style.pointer_events == PointerEvents::Auto && bounds.contains(x, y))
-                .then_some(root)
+            (drawable
+                && (INSPECT || style.pointer_events == PointerEvents::Auto)
+                && bounds.contains(x, y))
+            .then_some(root)
         })
     }
     accessors! {
@@ -1027,7 +1056,7 @@ impl UiTree {
         drag: &DragSession,
         allowed: &DropAllowed<'_>,
     ) -> Option<DropHit> {
-        let hit = self.layer_hit(root, point).0?;
+        let hit = self.layer_hit::<false>(root, point).0?;
         if !self.node_available(hit) {
             return None;
         }
@@ -1174,7 +1203,7 @@ impl UiTree {
         }
         let source = id.source();
         let (hit, shield) = if capture.is_none() || releases {
-            self.layer_hit(root, point)
+            self.layer_hit::<false>(root, point)
         } else {
             (None, false)
         };

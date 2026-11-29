@@ -28,7 +28,7 @@ winit = { workspace = true }
 notify = { version = "9", default-features = false, features = ["macos_kqueue"] }
 accesskit_winit = "0.34.2"
 arboard = { version = "3.7", default-features = false }
-pollster = "0.4"
+pollster = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 wgpu = { workspace = true }
 

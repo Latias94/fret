@@ -1,6 +1,6 @@
 # Plan `W2` (`M5 + M6`): Multi-Window `winit` Host, Incremental `accesskit`, Full `dockspace` Protocol, `vello_gpu` Vector Seam, Self-Hosted Visual Inspector & Sandboxed `PatchOp`
 
-- **Status**: `[NEXT]`
+- **Status**: `[DONE]`
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0003](../adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0006](../adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0008](../adr/0008-theming-i18n-assets-and-sandbox.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
 - **Target Files**:
   - `crates/fret-core/src/{semantics.rs,observe.rs,tree.rs,input.rs,behaviors.rs,text.rs}`

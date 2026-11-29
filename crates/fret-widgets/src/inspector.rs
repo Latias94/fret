@@ -1,16 +1,27 @@
-//! Reflection-driven property inspectors built from the canonical primitives.
+//! Reflection-driven property editors and the live `.fret` visual inspector.
 
 use crate::primitives::{DragNumber, Dropdown, NumberRange, Primitive, Widgets};
 use fret_core::{
-    ActionId, CommitPolicy, EditPhase, InputResponse, NodeId, NodeStyle, PathId, TreeError,
-    UiAction, UiTree, WriteBinding,
+    ActionId, CommitPolicy, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle,
+    PathId, PointerButton, PointerEvents, PointerId, PseudoState, Transform2d, TreeError, UiAction,
+    UiTree, WriteBinding,
+    behaviors::{Layer, LayerKind},
+    input::{KeyCode, KeyStroke},
     layout::{Display, FlexDirection, Length},
+    observe::{CoreFrameStats, SnapshotMode, UiSnapshot},
+    semantics::{SemanticsFlags, SemanticsNode, SourceSpan},
+    text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore, FieldKind, FieldMeta, PathOrigin, UiReflect, UiSchema, UiValue as Value,
+    BlueprintDraft, DataStore, FieldKind, FieldMeta, MountId, NodeAddress, PatchOp, PathOrigin,
+    SandboxPolicy, UiReflect, UiSchema, UiValue as Value, ValidationIssue,
+    asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, load_blueprint},
+    blueprint::{BlueprintEntry, BlueprintError, PropExpr, parse_blueprint},
+    patch::{MountedBlueprint, mount_blueprint},
 };
+use fret_render::{Color, Rect};
 use smol_str::{SmolStr, format_smolstr};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -608,4 +619,610 @@ fn number(path: PathId, value: Value, speed: f32, range: NumberRange) -> Primiti
         speed,
         path: Some(path),
     })
+}
+
+const VISUAL_URI: &str = "@fret/visual_inspector.fret";
+const VISUAL_MOUNT: &str = "fret.visual";
+
+struct VisualAssets;
+
+impl AssetProvider for VisualAssets {
+    fn fetch(&mut self, uri: &str) -> AssetStatus {
+        if uri == VISUAL_URI {
+            AssetStatus::Ready {
+                bytes: AssetBytes::Static(include_bytes!("visual_inspector.fret")),
+                rev: 1,
+            }
+        } else {
+            AssetStatus::NotFound
+        }
+    }
+
+    fn revision(&self, uri: &str) -> Option<u64> {
+        (uri == VISUAL_URI).then_some(1)
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum VisualInspectorError {
+    #[error(transparent)]
+    Source(#[from] BlueprintError),
+    #[error(transparent)]
+    Tree(#[from] TreeError),
+    #[error("no authored node is selected")]
+    NoSelection,
+    #[error("expected one CSS-style property name and one KDL literal")]
+    Property,
+    #[error("patch rejected: {0:?}")]
+    Patch(Vec<ValidationIssue>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualAction {
+    Handled,
+    Forward,
+    Close,
+}
+
+#[derive(Debug, Default)]
+struct PropertyDiff {
+    tag: SmolStr,
+    key: Option<SmolStr>,
+    new_values: Vec<(SmolStr, String)>,
+}
+
+/// A `.fret` overlay for picking, inspecting, and editing the live tree.
+#[derive(Debug)]
+pub struct VisualInspector {
+    panel: MountedBlueprint,
+    selected: Option<NodeId>,
+    outline: [NodeId; 4],
+    outline_rects: Option<[Rect; 4]>,
+    picking: bool,
+    picked_pointer: Option<PointerId>,
+    forced: Option<(NodeId, PseudoState)>,
+    changes: BTreeMap<(u32, usize), PropertyDiff>,
+    layout_pending: bool,
+}
+
+impl VisualInspector {
+    pub fn mount(tree: &mut UiTree, store: &mut DataStore) -> Result<Self, VisualInspectorError> {
+        let uri = AssetUri::new(VISUAL_URI).expect("embedded inspector asset URI");
+        let blueprint = load_blueprint(&mut VisualAssets, &uri)?.expect("embedded asset is ready");
+        let panel = mount_blueprint(
+            tree,
+            store,
+            blueprint,
+            "VisualInspector",
+            Some(MountId(VISUAL_MOUNT.into())),
+        )?;
+        let root = panel.root();
+        tree.set_semantics(root, Some(debug_semantics()));
+        let mut style = tree.style(root).cloned().unwrap_or_default();
+        style.width = Length::Px(318.0);
+        style.flex_direction = FlexDirection::Column;
+        tree.set_style(root, style)?;
+        tree.set_transform(
+            root,
+            Transform2d {
+                translate: [16.0, 54.0],
+                ..Default::default()
+            },
+        )?;
+        let colors = [
+            [230, 176, 99],
+            [241, 220, 139],
+            [112, 201, 146],
+            [100, 173, 231],
+        ];
+        let outline = colors.map(|[r, g, b]| {
+            let color = Color::from_srgb8(r, g, b, 255);
+            let node = tree.spawn(
+                NodeKind::Box,
+                NodeStyle {
+                    display: Display::None,
+                    pointer_events: PointerEvents::None,
+                    background: color.modulate_alpha(0.08),
+                    border_color: color,
+                    border_width: 1.0,
+                    ..Default::default()
+                },
+            );
+            tree.set_semantics(node, Some(debug_semantics()));
+            tree.open_layer(visual_layer(node))
+                .expect("fresh outline node");
+            node
+        });
+        tree.open_layer(visual_layer(root))?;
+        Ok(Self {
+            panel,
+            selected: None,
+            outline,
+            outline_rects: None,
+            picking: false,
+            picked_pointer: None,
+            forced: None,
+            changes: BTreeMap::new(),
+            layout_pending: true,
+        })
+    }
+
+    pub fn root(&self) -> NodeId {
+        self.panel.root()
+    }
+
+    pub fn selected(&self) -> Option<NodeId> {
+        self.selected
+    }
+
+    /// Intercepts a pick before dispatch. Escape or window blur restores the panel.
+    pub fn pick_input(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounted: &mut MountedBlueprint,
+        root: NodeId,
+        event: &InputEvent,
+    ) -> bool {
+        use InputEvent::*;
+        match *event {
+            PointerUp {
+                id,
+                button: PointerButton::Primary,
+                ..
+            }
+            | PointerCancel { id }
+                if self.picked_pointer == Some(id) =>
+            {
+                self.picked_pointer = None;
+                true
+            }
+            PointerDown {
+                x,
+                y,
+                button: PointerButton::Primary,
+                id,
+            } if self.picking => {
+                self.clear_preview(tree, store, mounted);
+                self.selected = tree.inspect_hit_test(root, [x, y]);
+                self.set_picking(tree, false);
+                self.picked_pointer = Some(id);
+                self.describe(tree, store, mounted);
+                true
+            }
+            KeyDown {
+                stroke:
+                    KeyStroke {
+                        key: KeyCode::Escape,
+                        ..
+                    },
+                ..
+            }
+            | Cancel { .. }
+                if self.picking =>
+            {
+                self.set_picking(tree, false);
+                true
+            }
+            WindowFocus(false) => {
+                self.picked_pointer = None;
+                self.set_picking(tree, false);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn set_picking(&mut self, tree: &mut UiTree, enabled: bool) {
+        if self.picking == enabled {
+            return;
+        }
+        self.picking = enabled;
+        let display = if enabled { "none" } else { "flex" };
+        tree.apply_property(self.root(), "display", &Value::Str(display.into()));
+        self.sync_outline(tree);
+    }
+
+    /// Captures the inspected UI with debug overlays removed and secret content redacted.
+    pub fn snapshot(&self, tree: &UiTree) -> UiSnapshot {
+        let mut snapshot = tree.snapshot(SnapshotMode::Inspector);
+        snapshot
+            .nodes
+            .retain(|node| !node.semantics.flags.contains(SemanticsFlags::DEBUG_OVERLAY));
+        snapshot.focused = snapshot.focused.filter(|&id| {
+            !tree
+                .semantic_flags(id)
+                .contains(SemanticsFlags::DEBUG_OVERLAY)
+        });
+        snapshot
+    }
+
+    /// Refreshes the retained outline after layout and reports whether it changed.
+    pub fn sync_outline(&mut self, tree: &mut UiTree) -> bool {
+        let rects = self
+            .selected
+            .filter(|&id| {
+                !self.picking
+                    && !tree
+                        .semantic_flags(id)
+                        .intersects(SemanticsFlags::DEBUG_OVERLAY | SemanticsFlags::HIDDEN)
+            })
+            .and_then(|id| tree.box_model(id));
+        if rects == self.outline_rects {
+            return false;
+        }
+        self.outline_rects = rects;
+        for (index, id) in self.outline.into_iter().enumerate() {
+            let Some(mut style) = tree.style(id).cloned() else {
+                continue;
+            };
+            if let Some(rect) = rects.map(|boxes| boxes[index]) {
+                style.display = Display::Flex;
+                style.width = Length::Px(rect.width);
+                style.height = Length::Px(rect.height);
+                let _ = tree.set_transform(
+                    id,
+                    Transform2d {
+                        translate: [rect.x, rect.y],
+                        ..Default::default()
+                    },
+                );
+            } else {
+                style.display = Display::None;
+            }
+            let _ = tree.set_style(id, style);
+        }
+        true
+    }
+
+    /// Receives both the observer counters and the renderer histogram without a GPU dependency.
+    pub fn set_stats(&self, store: &mut DataStore, core: CoreFrameStats, batch_breaks: [u32; 6]) {
+        let [pipeline, texture, order, transform, barrier, scissor] = batch_breaks;
+        set_visual(
+            store,
+            "stats",
+            format!(
+                "{} nodes · {} layouts · {} draws · {} glyphs\nBatch breaks  pipeline {pipeline} · texture {texture} · order {order} · transform {transform} · barrier {barrier} · scissor {scissor}",
+                core.live_nodes, core.layout_passes, core.draw_commands, core.glyphs
+            ),
+        );
+    }
+
+    pub fn flush(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+    ) -> Result<(), BlueprintError> {
+        self.panel.flush(tree, store).map(drop)
+    }
+
+    /// Refreshes the outline and requests a follow-up frame after mounting or editing.
+    pub fn sync(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+    ) -> Result<bool, BlueprintError> {
+        self.flush(tree, store)?;
+        Ok(self.sync_outline(tree) | std::mem::take(&mut self.layout_pending))
+    }
+
+    pub fn close(
+        mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounted: &mut MountedBlueprint,
+        text: &mut TextLayoutCache,
+    ) {
+        self.clear_preview(tree, store, mounted);
+        for node in self.outline {
+            tree.remove_subtree(node);
+        }
+        // Newly mounted nodes may already have been shaped before the first delta was read.
+        self.panel.take_delta();
+        for id in self.panel.unmount(tree, store).removed {
+            text.remove(id);
+        }
+    }
+
+    pub fn edit(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounted: &mut MountedBlueprint,
+        name: &str,
+        literal: &str,
+    ) -> Result<(), VisualInspectorError> {
+        let id = self
+            .selected
+            .filter(|&id| {
+                !tree.semantic_flags(id).intersects(
+                    SemanticsFlags::SECRET | SemanticsFlags::HIDDEN | SemanticsFlags::DEBUG_OVERLAY,
+                )
+            })
+            .ok_or(VisualInspectorError::NoSelection)?;
+        let span = mounted
+            .source_span(id)
+            .ok_or(VisualInspectorError::NoSelection)?;
+        let tag = mounted
+            .tag(id)
+            .ok_or(VisualInspectorError::NoSelection)?
+            .into();
+        let key = tree.key(id).map(SmolStr::new);
+        let mut entry = visual_property(name, literal)?;
+        entry.span = mounted.property_source(id, name).unwrap_or(span);
+        let op = PatchOp::UpdateProps {
+            target: NodeAddress::SourceSpan(span),
+            props: vec![entry],
+        };
+        BlueprintDraft::from_mounted(mounted)
+            .apply(tree, store, mounted, &SandboxPolicy::trusted(), [op])
+            .map_err(VisualInspectorError::Patch)?;
+        let diff = self
+            .changes
+            .entry((span.file_id, span.start))
+            .or_insert_with(|| PropertyDiff {
+                tag,
+                key,
+                ..Default::default()
+            });
+        diff.new_values.retain(|(property, _)| property != name);
+        diff.new_values.push((name.into(), literal.into()));
+        self.layout_pending = true;
+        self.describe(tree, store, mounted);
+        Ok(())
+    }
+
+    /// Exports the revised KDL entries with the source node's file and byte offset.
+    pub fn export_diff(&self) -> String {
+        use std::fmt::Write as _;
+        let mut diff = String::new();
+        for (&(file, byte), node) in &self.changes {
+            let _ = writeln!(diff, "// Source file {file}, byte {byte}");
+            let _ = write!(diff, "{}", node.tag);
+            if let Some(key) = &node.key {
+                let _ = write!(diff, " id={:?}", key.as_str());
+            }
+            for (name, literal) in &node.new_values {
+                let _ = write!(diff, " {name}={literal}");
+            }
+            diff.push('\n');
+        }
+        diff
+    }
+
+    /// Routes only actions originating in the inspector. Pass other actions to the application.
+    pub fn handle_action(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounted: &mut MountedBlueprint,
+        action: &UiAction,
+    ) -> VisualAction {
+        let UiAction::Trigger {
+            source, action: id, ..
+        } = action
+        else {
+            if let UiAction::SetPath { source, .. } = action
+                && self.owns(tree, *source)
+            {
+                store.route_action(action.clone());
+                return VisualAction::Handled;
+            }
+            return VisualAction::Forward;
+        };
+        if !self.owns(tree, *source) {
+            return VisualAction::Forward;
+        }
+        match store.action_interner().resolve(*id) {
+            Some("fret.visual.close") => return VisualAction::Close,
+            Some("fret.visual.pick") => self.set_picking(tree, true),
+            Some("fret.visual.snapshot") => self.write_snapshot(tree, store),
+            Some("fret.visual.export") => set_visual(store, "export", self.export_diff()),
+            Some("fret.visual.apply") => {
+                let name = visual_text(store, "property").to_owned();
+                let literal = visual_text(store, "literal").to_owned();
+                let report = match self.edit(tree, store, mounted, &name, &literal) {
+                    Ok(()) => format!("Applied {name}"),
+                    Err(error) => error.to_string(),
+                };
+                set_visual(store, "report", report);
+            }
+            Some("fret.visual.hover") => {
+                self.toggle_preview(tree, store, mounted, PseudoState::HOVERED)
+            }
+            Some("fret.visual.active") => {
+                self.toggle_preview(tree, store, mounted, PseudoState::ACTIVE)
+            }
+            Some("fret.visual.focus") => {
+                self.toggle_preview(tree, store, mounted, PseudoState::FOCUS_VISIBLE)
+            }
+            Some("fret.visual.reset") => {
+                self.clear_preview(tree, store, mounted);
+                self.describe(tree, store, mounted);
+            }
+            _ => return VisualAction::Forward,
+        }
+        VisualAction::Handled
+    }
+
+    fn owns(&self, tree: &UiTree, id: NodeId) -> bool {
+        std::iter::successors(Some(id), |&node| tree.parent(node)).any(|node| node == self.root())
+    }
+
+    fn describe(&self, tree: &UiTree, store: &mut DataStore, mounted: &MountedBlueprint) {
+        let Some((id, node)) = self
+            .selected
+            .and_then(|id| Some((id, tree.semantic_node(id)?)))
+        else {
+            set_visual(store, "selection", "Pick a node");
+            set_visual(store, "source", "");
+            return;
+        };
+        set_visual(
+            store,
+            "selection",
+            format!(
+                "{:?} · {:?} {}",
+                id,
+                node.role,
+                node.label.as_deref().unwrap_or_default()
+            ),
+        );
+        let authored = visual_text(store, "property");
+        let span = mounted.property_source(id, authored).or(node.source_span);
+        let location = span.map_or_else(|| "Rust node".to_owned(), format_span);
+        set_visual(store, "source", location);
+    }
+
+    fn write_snapshot(&self, tree: &UiTree, store: &mut DataStore) {
+        use std::fmt::Write as _;
+        let snapshot = self.snapshot(tree);
+        let mut text = format!(
+            "{} semantic nodes, focus {:?}",
+            snapshot.nodes.len(),
+            snapshot.focused
+        );
+        if let Some(node) = snapshot
+            .nodes
+            .iter()
+            .find(|node| Some(node.id) == self.selected)
+        {
+            let _ = write!(
+                text,
+                "\n{:?} · {:?} · {:?}",
+                node.semantics.role, node.bounds, node.state
+            );
+        }
+        for (_, key, value) in store.inspect_paths(DataStore::INSPECT_COLLECTION_LIMIT) {
+            let preview =
+                value.map_or_else(|| "[redacted]".to_owned(), |value| visual_value(value, 0));
+            let _ = write!(text, "\n{key} = {preview}");
+        }
+        set_visual(store, "report", text);
+    }
+
+    fn toggle_preview(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounted: &mut MountedBlueprint,
+        flag: PseudoState,
+    ) {
+        if let Some(id) = self.selected {
+            let mut state = self
+                .forced
+                .filter(|(node, _)| *node == id)
+                .map_or(tree.pseudo_state(id), |(_, state)| state);
+            state.toggle(flag);
+            if mounted.force_pseudo(tree, store, id, Some(state)) {
+                self.forced = Some((id, state));
+                self.describe(tree, store, mounted);
+            }
+        }
+    }
+
+    fn clear_preview(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounted: &mut MountedBlueprint,
+    ) {
+        if let Some((id, _)) = self.forced.take() {
+            mounted.force_pseudo(tree, store, id, None);
+        }
+    }
+}
+
+fn format_span(
+    SourceSpan {
+        file_id,
+        start,
+        len,
+    }: SourceSpan,
+) -> String {
+    format!(
+        "Source {file_id} · bytes {start}–{}",
+        start.saturating_add(len)
+    )
+}
+
+fn visual_value(value: &Value, depth: u8) -> String {
+    let limit = DataStore::INSPECT_COLLECTION_LIMIT;
+    match value {
+        Value::List(items) if depth < 2 => items
+            .iter()
+            .take(limit)
+            .map(|item| visual_value(item, depth + 1))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Object(fields) if depth < 2 => fields
+            .iter()
+            .take(limit)
+            .map(|(name, item)| format!("{name}: {}", visual_value(item, depth + 1)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::List(items) => format!("{} items", items.len()),
+        Value::Object(fields) => format!("{} fields", fields.len()),
+        Value::Str(text) => text.chars().take(160).collect(),
+        _ => display(value).to_string(),
+    }
+}
+
+fn debug_semantics() -> SemanticsNode {
+    SemanticsNode {
+        flags: SemanticsFlags::DEBUG_OVERLAY,
+        ..Default::default()
+    }
+}
+
+fn visual_layer(root: NodeId) -> Layer {
+    Layer {
+        root,
+        kind: LayerKind::Persistent,
+        light_dismiss: false,
+        block_shortcuts: false,
+        hide_on_close: false,
+    }
+}
+
+fn set_visual(store: &mut DataStore, name: &str, value: impl Into<std::sync::Arc<str>>) {
+    if let Some(path) = store.find_path(&format!("{VISUAL_MOUNT}.{name}")) {
+        store.set(path, Value::Str(value.into()));
+    }
+}
+
+fn visual_text<'a>(store: &'a DataStore, name: &str) -> &'a str {
+    store
+        .find_path(&format!("{VISUAL_MOUNT}.{name}"))
+        .and_then(|id| store.get(id))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn visual_property(name: &str, literal: &str) -> Result<BlueprintEntry, VisualInspectorError> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-' || byte.is_ascii_digit())
+    {
+        return Err(VisualInspectorError::Property);
+    }
+    let source = format!("template \"Edit\" {{ box {name}={literal}; }}");
+    let document = parse_blueprint(&source)?;
+    let [template] = document.declarations.as_slice() else {
+        return Err(VisualInspectorError::Property);
+    };
+    let [node] = template.children.as_slice() else {
+        return Err(VisualInspectorError::Property);
+    };
+    let [entry] = node.entries.as_ref() else {
+        return Err(VisualInspectorError::Property);
+    };
+    if entry.name.as_deref() != Some(name)
+        || !node.children.is_empty()
+        || !matches!(entry.value, PropExpr::Literal(_))
+    {
+        return Err(VisualInspectorError::Property);
+    }
+    Ok(entry.clone())
 }

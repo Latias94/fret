@@ -392,6 +392,32 @@ impl LayoutState {
     }
 }
 
+impl UiTree {
+    /// Margin, border, padding, and content boxes in surface coordinates.
+    pub fn box_model(&self, id: NodeId) -> Option<[Rect; 4]> {
+        let state = &self.layout;
+        let layout = state.taffy.unrounded_layout(*state.ids.get(id)?);
+        let inset = |r: Rect, e: Edges<f32>| {
+            Rect::new(
+                r.x + e.left,
+                r.y + e.top,
+                (r.width - e.left - e.right).max(0.0),
+                (r.height - e.top - e.bottom).max(0.0),
+            )
+        };
+        let border = self.bounds(id)?;
+        let padding = inset(border, layout.border);
+        let boxes = [
+            inset(border, layout.margin.map(|v| -v)),
+            border,
+            padding,
+            inset(padding, layout.padding),
+        ];
+        let world = self.node_to_surface(id)?;
+        Some(boxes.map(|rect| world.bounds(rect)))
+    }
+}
+
 /// Lays out the pending branches in surface-local logical pixels.
 ///
 /// The viewport supplies available space for parentless nodes. `measure` returns the

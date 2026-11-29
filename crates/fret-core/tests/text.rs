@@ -427,8 +427,8 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
         commit: CommitPolicy::Change,
     };
     tree.set_write_bindings(id, &[("value".into(), binding)]);
-    assert!(!tree.set_selected_range_utf16(id, 2..3));
-    assert!(tree.set_selected_range_utf16(id, 1..3));
+    assert!(!tree.set_text_selection_utf16(id, [2, 3]));
+    assert!(tree.set_text_selection_utf16(id, [1, 3]));
     assert_eq!(tree.text_for_range(id, 1..3), Some("😀"));
     assert_eq!(tree.text_for_range(id, 2..3), None);
 
@@ -487,7 +487,7 @@ fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
     let mut out = DrawList::new();
     extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
 
-    tree.set_selected_range_utf16(id, 7..7);
+    tree.set_text_selection_utf16(id, [7, 7]);
     key(
         &mut tree,
         id,

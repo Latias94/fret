@@ -942,7 +942,7 @@ fn hot_reload_of_500_nodes_keeps_focus_and_state() {
         source_kind: ChangeSource::Keyboard,
     };
     assert!(!tree.edit_bound_value(focused, "value", edit(CommitPolicy::Change)));
-    assert!(tree.set_selected_range_utf16(focused, 0..7));
+    assert!(tree.set_text_selection_utf16(focused, [0, 7]));
     tree.dispatch_input(mounted.root(), InputEvent::TextCommit("saved".into()));
     tree.dispatch_input(
         mounted.root(),
@@ -958,7 +958,7 @@ fn hot_reload_of_500_nodes_keeps_focus_and_state() {
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.kind(focused), Some(&NodeKind::Text("saved".into())));
     tree.set_text_editing(focused, true);
-    assert!(tree.set_selected_range_utf16(focused, 0..5));
+    assert!(tree.set_text_selection_utf16(focused, [0, 5]));
     tree.dispatch_input(mounted.root(), InputEvent::TextCommit("draft".into()));
     let tab = store.find_path("tab").unwrap();
     let mut samples = Vec::new();

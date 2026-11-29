@@ -56,12 +56,23 @@ pub enum PathOrigin {
     Local,
     Token,
 }
+/// Visibility in declarative expressions and data inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PathPrivacy {
+    #[default]
+    Public,
+    Secret,
+}
 /// Namespace prefix for local paths in a mount, such as `mod.inventory`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MountId(pub SmolStr);
 impl MountId {
     pub fn qualify(&self, path: &str) -> SmolStr {
         format_smolstr!("{}.{path}", self.0)
+    }
+    pub(crate) fn contains(&self, path: &str) -> bool {
+        path.strip_prefix(self.0.as_str())
+            .is_some_and(|suffix| suffix.starts_with('.'))
     }
 }
 

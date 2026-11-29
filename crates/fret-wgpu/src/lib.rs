@@ -6,6 +6,8 @@
 pub mod atlas;
 pub mod batch;
 pub mod renderer;
+#[cfg(feature = "vello")]
+pub mod vello_layer;
 
 pub use batch::{BatchBreak, BatchBreakReason};
 pub use fret_render::{AlphaMode, ColorTransfer};

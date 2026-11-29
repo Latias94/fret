@@ -14,7 +14,7 @@ use crate::{
     behaviors::LayerKind,
     layout::{Display, Overflow},
     observe::InvalidationCause,
-    tree::records,
+    tree::{accessors, records},
 };
 
 records! {
@@ -102,26 +102,26 @@ impl UiTree {
             .find(|&id| id.semantics_id() == raw && self.kind(id).is_some())
     }
 
-    pub fn authored_semantics(&self, id: NodeId) -> Option<&SemanticsNode> {
-        self.semantics.get(id)
+    accessors! {
+        pub fn authored_semantics(&self, id: NodeId) -> Option<&SemanticsNode> = self.semantics.get(id);
+        pub(crate) fn semantic_action_allowed(&self, id: NodeId, action: SemanticsActions) -> bool =
+            self.node_available(id) && self.semantic_node(id).is_some_and(|node| node.actions.contains(action));
     }
 
     pub fn set_semantics(&mut self, id: NodeId, semantics: Option<SemanticsNode>) {
-        if self.kind(id).is_none() || self.semantics.get(id) == semantics.as_ref() {
+        let current = self.authored_semantics(id);
+        if self.kind(id).is_none() || current == semantics.as_ref() {
             return;
         }
-        let old = self
-            .semantics
-            .remove(id)
-            .map_or(SemanticsFlags::empty(), |node| node.flags);
-        let new = semantics
-            .as_ref()
-            .map_or(SemanticsFlags::empty(), |node| node.flags);
-        if let Some(node) = semantics {
-            self.semantics.insert(id, node);
-        }
+        let flags =
+            |node: Option<&SemanticsNode>| node.map_or(SemanticsFlags::empty(), |n| n.flags);
+        let changed = flags(current) ^ flags(semantics.as_ref());
+        match semantics {
+            Some(node) => self.semantics.insert(id, node),
+            None => self.semantics.remove(id),
+        };
         self.invalidate(id, DirtyFlags::A11Y, InvalidationCause::Semantics);
-        if (old ^ new).contains(SemanticsFlags::DEBUG_OVERLAY)
+        if changed.contains(SemanticsFlags::DEBUG_OVERLAY)
             && let Some(parent) = self.parent(id)
         {
             self.a11y_dirty.insert(parent);
@@ -203,19 +203,20 @@ impl UiTree {
         if node.flags.intersects(F::DISABLED | F::HIDDEN) {
             node.actions = A::empty();
         }
-        if node.flags.contains(F::READ_ONLY) {
+        if node.flags.intersects(F::READ_ONLY | F::SECRET) {
             node.actions
                 .remove(A::EDIT_TEXT | A::SET_VALUE | A::INCREMENT | A::DECREMENT);
         }
         if node.flags.contains(F::SECRET) {
-            node.label = None;
-            node.value = None;
-            node.description = None;
-            node.test_id = None;
-            node.numeric = None;
-            node.labelled_by = None;
-            node.actions.remove(A::EDIT_TEXT | A::SET_VALUE);
-        } else if let Some(text) = kind.text_content() {
+            return Some(SemanticsNode {
+                actions: node.actions,
+                role: node.role,
+                flags: node.flags,
+                source_span: node.source_span,
+                ..Default::default()
+            });
+        }
+        if let Some(text) = kind.text_content() {
             let text = || match text {
                 crate::text::TextContent::Plain(text) => SmolStr::new(text),
                 crate::text::TextContent::Rich(rich) => rich.text.clone(),
@@ -230,11 +231,7 @@ impl UiTree {
     }
 
     pub fn activate_semantic(&mut self, id: NodeId) -> bool {
-        if !self
-            .semantic_node(id)
-            .is_some_and(|node| node.actions.contains(SemanticsActions::ACTIVATE))
-            || !self.node_available(id)
-        {
+        if !self.semantic_action_allowed(id, SemanticsActions::ACTIVATE) {
             return false;
         }
         self.trigger(id, "click", ChangeSource::Programmatic);
@@ -242,11 +239,8 @@ impl UiTree {
     }
 
     pub fn edit_semantic_value(&mut self, id: NodeId, value: crate::UiValue) -> bool {
-        if !self
-            .semantic_node(id)
-            .is_some_and(|node| node.actions.contains(SemanticsActions::SET_VALUE))
+        if !self.semantic_action_allowed(id, SemanticsActions::SET_VALUE)
             || self.marked_range_utf16(id).is_some()
-            || !self.node_available(id)
         {
             return false;
         }

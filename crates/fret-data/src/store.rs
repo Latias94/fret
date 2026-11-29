@@ -8,7 +8,8 @@ use crate::{
     value::{
         INPUT_DEVICE_PATH, PathId, PathInterner, PathKey, PathOrigin,
         PathOrigin::{Host, Local, Token},
-        REDUCED_MOTION_PATH, UiValue, UiValueCodec, ValueKey, is_system_token, token_path,
+        PathPrivacy, REDUCED_MOTION_PATH, UiValue, UiValueCodec, ValueKey, is_system_token,
+        token_path,
     },
 };
 use UiValue::{Bool, I64, Null, Str};
@@ -46,7 +47,7 @@ data_records! {
     }
     [Clone, Default] struct PathState {
         expr: Option<Arc<Expr>>, revision: u64, rank: u32, origin: PathOrigin,
-        initialized: bool, queued: bool,
+        initialized: bool, queued: bool, secret: Option<UiValue>,
     }
     [] struct Binding {
         node: NodeId, prop: SmolStr, expr: Arc<Expr>, selector: Option<(PathId, ValueKey)>,
@@ -218,6 +219,49 @@ impl fmt::Debug for DataStore {
     }
 }
 impl DataStore {
+    pub const INSPECT_COLLECTION_LIMIT: usize = 50;
+
+    /// Walks paths in interning order. Secret values are represented by `None`.
+    pub fn inspect_paths(
+        &self,
+        limit: usize,
+    ) -> impl Iterator<Item = (PathId, &str, Option<&UiValue>)> {
+        (0..self
+            .state
+            .values
+            .len()
+            .min(limit)
+            .min(Self::INSPECT_COLLECTION_LIMIT))
+            .filter_map(|index| {
+                let id = PathId(index as u32);
+                let value = self.state.paths[index]
+                    .secret
+                    .is_none()
+                    .then(|| &self.state.values[index]);
+                Some((id, self.resolve_path(id)?, value))
+            })
+    }
+
+    /// Updates visibility and invalidates readers of the previous public value.
+    pub fn set_privacy(&mut self, path: PathId, privacy: PathPrivacy) -> bool {
+        let index = path.0 as usize;
+        let Some(slot) = self.state.paths.get_mut(index) else {
+            return false;
+        };
+        match (privacy, slot.secret.as_ref()) {
+            (PathPrivacy::Secret, None) => {
+                let value = self.state.values[index].clone();
+                self.write(path, Null);
+                self.state.paths[index].secret = Some(value);
+            }
+            (PathPrivacy::Public, Some(_)) => {
+                let value = slot.secret.take().unwrap_or_default();
+                self.write(path, value);
+            }
+            _ => return false,
+        }
+        true
+    }
     accessors! {
         pub fn new() -> Self = Self::default();
         pub fn action_interner(&self) -> &ActionInterner = &self.state.actions;
@@ -227,13 +271,18 @@ impl DataStore {
         pub fn origin(&self, path: PathId) -> Option<PathOrigin> = Some(self.slot(path)?.origin);
         /// Whether edits may write directly to an interned host path.
         pub fn is_host_source(&self, path: PathId) -> bool = self.origin(path) == Some(Host) && self.is_writable(path);
-        pub fn get(&self, path: PathId) -> Option<&UiValue> = self.state.values.get(path.0 as usize);
+        /// Reads the value through the trusted host API.
+        pub fn get(&self, path: PathId) -> Option<&UiValue> =
+            self.slot(path)?.secret.as_ref().or_else(|| self.state.values.get(path.0 as usize));
+        pub fn privacy(&self, path: PathId) -> Option<PathPrivacy> = Some(match self.slot(path)?.secret {
+            Some(_) => PathPrivacy::Secret, None => PathPrivacy::Public,
+        });
         pub fn revision(&self, path: PathId) -> Option<u64> = Some(self.slot(path)?.revision);
         pub(crate) fn change_revision(&self) -> u64 = self.state.change_revision;
         fn slot(&self, path: PathId) -> Option<&PathState> = self.state.paths.get(path.0 as usize);
         pub(crate) fn is_initialized(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot| slot.initialized);
         pub(crate) fn is_writable(&self, path: PathId) -> bool =
-            matches!(self.slot(path), Some(slot) if slot.origin != Token && slot.expr.is_none());
+            matches!(self.slot(path), Some(slot) if slot.origin != Token && slot.expr.is_none() && slot.secret.is_none());
         pub(crate) fn evaluate(&mut self, expr: &Expr) -> UiValue = self.state.eval(expr, &mut self.scratch, None);
         pub fn path(&mut self, path: &str) -> PathId = self.find_path(path).unwrap_or_else(|| self.path_with_origin(path, Host));
         pub fn key<T: UiValueCodec>(&mut self, path: &str) -> PathKey<T> = PathKey::new(self.path(path));
@@ -422,6 +471,7 @@ impl DataStore {
             tree.drain_actions().filter_map(|action| self.route_action(action)).collect();
         /// Routes one action after any host-owned action consumers have inspected it.
         pub fn route_action(&mut self, action: UiAction) -> Option<UiAction> = match action {
+            UiAction::SetPath { path, .. } if self.privacy(path) == Some(PathPrivacy::Secret) => None,
             UiAction::SetPath { path, value, phase, .. } if self.origin(path) != Some(Host) => {
                 if self.origin(path) == Some(Local) && (phase != EditPhase::Cancel || value != Null) {
                     self.set(path, value);
@@ -529,6 +579,12 @@ impl DataStore {
     fn write(&mut self, path: PathId, value: UiValue) -> bool {
         let idx = path.0 as usize;
         let state = &mut self.state;
+        if let Some(secret) = &mut state.paths[idx].secret {
+            return *secret != value && {
+                *secret = value;
+                true
+            };
+        }
         if state.values[idx] == value {
             return false;
         }

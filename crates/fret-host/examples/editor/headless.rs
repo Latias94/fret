@@ -4,7 +4,9 @@ use std::{
 };
 
 use fret_core::input::{KeyCode, KeyStroke, Modifiers};
+use fret_core::observe::SnapshotMode;
 use fret_core::paint::extract_draw_list;
+use fret_core::semantics::SemanticsFlags;
 use fret_core::{
     InputEvent, InputResponse, NodeId, PointerButton, PointerId, PseudoState, UiValue,
 };
@@ -72,7 +74,7 @@ impl Gpu {
     ) -> Result<(FrameStats, wgpu::SubmissionIndex)> {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         if id == SCENE {
-            editor.workspace.prepare(ui);
+            editor.workspace.prepare(ui, SURFACE);
             editor.workspace.draw_scene(
                 &self.device,
                 &self.queue,
@@ -106,6 +108,7 @@ impl Gpu {
                 })
             },
         )?;
+        ui.frame_stats = stats;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -178,6 +181,12 @@ fn dispatch(
     ui: &mut HostedSurface,
     event: InputEvent,
 ) -> InputResponse {
+    if editor.intercept_input(id, ui, &event) {
+        return InputResponse {
+            consumed: true,
+            ..Default::default()
+        };
+    }
     let mut response = ui
         .widgets
         .dispatch_input(&mut ui.tree, ui.root, event.clone());
@@ -482,6 +491,67 @@ fn console(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Result
     Ok(())
 }
 
+fn visual_inspector(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Result<()> {
+    let toggle = find(ui, "visual_inspector")?;
+    click(editor, SCENE, ui, toggle);
+    gpu.frame(editor, SCENE, ui)?;
+    gpu.frame(editor, SCENE, ui)?;
+    let find_control = |ui: &HostedSurface, label| {
+        ui.tree
+            .snapshot(SnapshotMode::Inspector)
+            .nodes
+            .into_iter()
+            .find(|node| {
+                node.semantics.flags.contains(SemanticsFlags::DEBUG_OVERLAY)
+                    && node.semantics.label.as_deref() == Some(label)
+            })
+            .expect("visual inspector control")
+            .id
+    };
+    let read = |ui: &HostedSurface, path| {
+        ui.store
+            .find_path(path)
+            .and_then(|id| ui.store.get(id))
+            .cloned()
+            .expect("visual inspector state")
+    };
+    assert!(
+        read(ui, "fret.visual.stats")
+            .as_str()
+            .unwrap()
+            .contains("Batch breaks")
+    );
+    let pick = find_control(ui, "Pick");
+    click(editor, SCENE, ui, pick);
+    let viewport = editor.workspace.viewport;
+    let point = center(ui, viewport);
+    assert!(press(editor, SCENE, ui, point).consumed);
+    release(editor, SCENE, ui, point);
+    assert_eq!(
+        editor.workspace.visual.as_ref().unwrap().0.selected(),
+        Some(viewport)
+    );
+    gpu.frame(editor, SCENE, ui)?;
+    let action = find_control(ui, "Apply");
+    click(editor, SCENE, ui, action);
+    assert_eq!(
+        read(ui, "fret.visual.report").as_str(),
+        Some("Applied background")
+    );
+    assert_eq!(
+        ui.tree.style(viewport).unwrap().background,
+        fret_render::Color::from_srgb8(57, 90, 145, 255)
+    );
+    assert!(ui.tree.parent(editor.workspace.inspector.root).is_some());
+    let close = find_control(ui, "Close");
+    assert!(ui.text.semantic_lines(&ui.tree, close).next().is_some());
+    click(editor, SCENE, ui, close);
+    assert!(editor.workspace.visual.is_none());
+    assert!(ui.text.semantic_lines(&ui.tree, close).next().is_none());
+    gpu.frame(editor, SCENE, ui)?;
+    Ok(())
+}
+
 fn benchmark(
     editor: &mut Editor,
     id: SurfaceId,
@@ -557,6 +627,9 @@ pub(super) fn run(
     console(&mut editor, &mut logs, &mut gpu)?;
     benchmark(&mut editor, SCENE, &mut scene, &mut gpu)?;
     benchmark(&mut editor, CONSOLE, &mut logs, &mut gpu)?;
-    println!("EDITOR_HEADLESS_OK (viewport pixels, virtual hierarchy and console, coalesced Undo)");
+    visual_inspector(&mut editor, &mut scene, &mut gpu)?;
+    println!(
+        "EDITOR_HEADLESS_OK (viewport pixels, virtual hierarchy and console, coalesced Undo, Visual Inspector)"
+    );
     Ok(())
 }

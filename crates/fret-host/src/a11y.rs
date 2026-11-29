@@ -423,7 +423,7 @@ impl Accessibility {
                     .filter(|text| edit.draft() == text.value.as_ref())?;
                 let anchor = text.utf16(selection.anchor)?;
                 let focus = text.utf16(selection.focus)?;
-                tree.set_selected_range_utf16(id, anchor.min(focus)..anchor.max(focus))
+                tree.set_text_selection_utf16(id, [anchor, focus])
             }
             (Action::ReplaceSelectedText, Some(ActionData::Value(value))) => {
                 tree.edit_semantic_text(id, tree.selected_range_utf16(id)?, &value)

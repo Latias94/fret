@@ -150,7 +150,7 @@ impl SharedGpuContext {
                     .text
                     .font(local)
                     .ok_or(fret_wgpu::RenderError::MissingFont(local))?;
-                let index = self
+                let font_index = self
                     .fonts
                     .iter()
                     .position(|known| {
@@ -163,8 +163,8 @@ impl SharedGpuContext {
                         self.fonts.push(font.clone());
                         self.fonts.len() - 1
                     });
-                let id = u32::try_from(index).map_err(gpu_error)?;
-                ui.font_ids[local as usize] = Some(id);
+                let id = u32::try_from(font_index).map_err(gpu_error)?;
+                ui.font_ids[index] = Some(id);
                 id
             };
             glyph.key.font_id = global;
@@ -325,12 +325,22 @@ impl From<AccessEvent> for HostEvent {
 
 pub trait HostApp {
     fn ready(&mut self, _proxy: EventLoopProxy<HostEvent>) {}
+    /// Returns true to consume an event before the surface handles it.
+    fn intercept_input(
+        &mut self,
+        _id: SurfaceId,
+        _ui: &mut HostedSurface,
+        _event: &InputEvent,
+    ) -> bool {
+        false
+    }
     fn before_frame(
         &mut self,
         _id: SurfaceId,
         _ui: &mut HostedSurface,
         _gpu: &mut SharedGpuContext,
         _encoder: &mut wgpu::CommandEncoder,
+        _screen: UiSurface,
         _dt: f32,
     ) -> bool {
         false
@@ -444,14 +454,13 @@ impl NativeWindow {
         } else {
             CursorGrabMode::None
         };
-        let result = self.window.set_cursor_grab(mode).or_else(|error| {
-            if request {
-                self.window.set_cursor_grab(CursorGrabMode::Confined)
-            } else {
-                Err(error)
-            }
-        });
-        if result.is_err() {
+        if self.window.set_cursor_grab(mode).is_err()
+            && (!request
+                || self
+                    .window
+                    .set_cursor_grab(CursorGrabMode::Confined)
+                    .is_err())
+        {
             return false;
         }
         self.window.set_cursor_visible(!request);
@@ -463,9 +472,8 @@ impl NativeWindow {
         let focused = ui.tree.focused().filter(|&id| ui.tree.is_text_editing(id));
         self.window.set_ime_allowed(focused.is_some());
         if let Some(rect) = focused.and_then(|id| {
-            ui.tree
-                .selected_range_utf16(id)
-                .and_then(|range| ui.tree.bounds_for_range(id, range.end..range.end))
+            let caret = ui.tree.text_edit(id)?.caret_utf16();
+            ui.tree.bounds_for_range(id, caret..caret)
         }) {
             let scale = self.coordinates.zoom;
             self.window.set_ime_cursor_area(
@@ -737,10 +745,7 @@ impl<A: HostApp> Driver<A> {
         create: Option<&HostConfig>,
     ) -> Result<(), HostError> {
         let host = &mut self.session;
-        if host.exiting {
-            return Err(HostError::Dock);
-        }
-        if create.is_none() && !host.windows.contains_key(&id) {
+        if host.exiting || create.is_none() && !host.windows.contains_key(&id) {
             return Err(HostError::Dock);
         }
         if !host.surfaces.contains_key(&surface) {
@@ -819,10 +824,9 @@ impl<A: HostApp> Driver<A> {
     fn suspend(&mut self, event_loop: &ActiveEventLoop, surface: SurfaceId, hide: bool) {
         if let Some((ui, lifecycle)) = self.session.surfaces.get_mut(&surface) {
             ui.suspend();
-            let lifecycle = *lifecycle;
             let mut response = InputResponse::default();
             let commands = drain_actions(&mut self.app, surface, ui, None, &mut response);
-            match (hide, lifecycle) {
+            match (hide, *lifecycle) {
                 (true, KeepLifecycle::Release) => ui.list = DrawList::new(),
                 (true, KeepLifecycle::Destroy) => {
                     self.session.surfaces.remove(&surface);
@@ -952,7 +956,9 @@ impl<A: HostApp> Driver<A> {
         if window.prepared != Some(surface) {
             ui.layout(screen);
         }
-        let continuous = self.app.before_frame(surface, ui, gpu, &mut encoder, dt);
+        let continuous = self
+            .app
+            .before_frame(surface, ui, gpu, &mut encoder, screen, dt);
         let animated = ui.tree.tick_animations(dt);
         ui.store.flush(&mut ui.tree);
         let font_revision = ui.text.font_db_rev();
@@ -981,9 +987,9 @@ impl<A: HostApp> Driver<A> {
             window.prepared = Some(surface);
             ui.tree.clear_dirty();
         }
-        let (width, height) = screen.logical_size();
         let view = frame.texture.create_view(&Default::default());
         {
+            let (width, height) = screen.logical_size();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
@@ -1022,15 +1028,10 @@ impl<A: HostApp> Driver<A> {
     }
 
     fn refresh_native(&mut self, id: HostWindowId) {
-        let host = &mut self.session;
-        let Some(window) = host.windows.get_mut(&id) else {
-            return;
-        };
-        let Some((ui, _)) = window.active.and_then(|id| host.surfaces.get_mut(&id)) else {
+        let Some((window, _, ui)) = self.session.active_mut(id) else {
             return;
         };
         window.update_ime(ui);
-        // AccessKit initializes lazily and only calls the updater once the adapter is active.
         window.a11y.publish(
             &mut window.accesskit,
             &mut ui.tree,
@@ -1040,9 +1041,7 @@ impl<A: HostApp> Driver<A> {
             ui.tree_id,
         );
     }
-}
 
-impl<A: HostApp> Driver<A> {
     fn actions(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -1093,10 +1092,13 @@ impl<A: HostApp> Driver<A> {
     }
 
     fn dispatch(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId, event: InputEvent) {
-        let host = &mut self.session;
-        let Some((window, _, ui)) = host.active_mut(id) else {
+        let Some((window, surface, ui)) = self.session.active_mut(id) else {
             return;
         };
+        if self.app.intercept_input(surface, ui, &event) {
+            window.window.request_redraw();
+            return;
+        }
         let response = if clipboard(window, ui, &event) {
             InputResponse {
                 consumed: true,
@@ -1111,9 +1113,9 @@ impl<A: HostApp> Driver<A> {
             .drag_session()
             .is_some_and(|drag| drag.pointer() == PointerId::Mouse)
         {
-            host.drag_window = Some(id);
-        } else if host.drag_window == Some(id) {
-            host.drag_window = None;
+            self.session.drag_window = Some(id);
+        } else if self.session.drag_window == Some(id) {
+            self.session.drag_window = None;
         }
         self.actions(event_loop, id, Some(&event), response);
     }
@@ -1541,19 +1543,17 @@ fn clipboard(window: &mut NativeWindow, ui: &mut HostedSurface, event: &InputEve
     if ui.tree.marked_range_utf16(id).is_some() {
         return true;
     }
-    let copy = key.eq_ignore_ascii_case("c");
     let cut = key.eq_ignore_ascii_case("x");
     let paste = key.eq_ignore_ascii_case("v");
-    if !copy && !cut && !paste {
+    if !cut && !paste && !key.eq_ignore_ascii_case("c") {
         return false;
     }
     if window.clipboard.is_none() {
         window.clipboard = arboard::Clipboard::new().ok();
     }
-    let Some(clipboard) = window.clipboard.as_mut() else {
-        return true;
-    };
-    if let Some(range) = ui.tree.selected_range_utf16(id) {
+    if let (Some(clipboard), Some(range)) =
+        (&mut window.clipboard, ui.tree.selected_range_utf16(id))
+    {
         if paste {
             if let Ok(text) = clipboard.get_text() {
                 ui.tree.replace_text_in_range_utf16(

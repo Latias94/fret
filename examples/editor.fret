@@ -112,6 +112,7 @@ template "EditorWorkspace" {
             text class="title" value="Fret Editor"
             box class="spacer"
             button id="undo" class="button" label="{editor.undo_label}" on-click="editor.undo"
+            button id="visual_inspector" class="button" label="Inspect UI" on-click="editor.visual_inspector"
             button class="button" label="Console" on-click="editor.show_console"
         }
         box class="workspace" {

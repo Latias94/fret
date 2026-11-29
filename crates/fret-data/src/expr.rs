@@ -119,6 +119,20 @@ impl CompiledExpr {
     pub fn dependencies(&self) -> impl Iterator<Item = PathId> + '_ {
         self.paths().iter().copied()
     }
+    pub(crate) fn op_count(&self, path_cost: &mut impl FnMut(PathId) -> usize) -> usize {
+        let (ops, base) = match self {
+            Direct(path) => return path_cost(*path),
+            Format(code) | StackOps(code) => (&code.ops, 0usize),
+            Localize { args, .. } => (&args.ops, 1),
+        };
+        ops.iter().fold(base, |sum, op| {
+            sum.saturating_add(match op {
+                Path(path) => path_cost(*path),
+                Nested(expr) => expr.op_count(path_cost),
+                _ => 1,
+            })
+        })
+    }
     pub(crate) fn substitute(&self, map: &mut impl FnMut(PathId) -> CompiledExpr) -> CompiledExpr {
         match self {
             Direct(path) => map(*path),

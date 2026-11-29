@@ -1572,7 +1572,7 @@ fn start_number_typing(
 ) -> NumberMode {
     tree.set_text_editing(id, true);
     let units = number.label().encode_utf16().count();
-    tree.set_selected_range_utf16(id, 0..units);
+    tree.set_text_selection_utf16(id, [0, units]);
     tree.set_cursor(id, CursorIcon::Text);
     let base = number.value.clone();
     emit(

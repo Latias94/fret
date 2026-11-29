@@ -443,7 +443,7 @@ fn text_input_publishes_one_session_until_enter_blur_or_escape() {
         let last = Value::Str("终点😀".into());
 
         fixture.tree.set_focus(Some(node));
-        assert!(fixture.tree.set_selected_range_utf16(node, 0..2));
+        assert!(fixture.tree.set_text_selection_utf16(node, [0, 2]));
         assert!(
             fixture
                 .send(InputEvent::ImePreedit {

@@ -24,6 +24,7 @@ bytemuck = { version = "1", features = ["derive"] }
 etagere = "0.3"
 kdl = "6"
 parley = { version = "0.13", default-features = false, features = ["std"] }
+pollster = "1"
 rustc-hash = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 slotmap = "1"

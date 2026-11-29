@@ -273,7 +273,7 @@ fn splits_visual_lines_into_grapheme_runs_and_round_trips_selection() {
     tree.set_bounds(input, Rect::new(10.0, 15.0, 16_000.0, 300.0));
     tree.set_focus(Some(input));
     let end = value[..value.find('\r').unwrap()].encode_utf16().count();
-    assert!(tree.set_selected_range_utf16(input, 252..end));
+    assert!(tree.set_text_selection_utf16(input, [252, end]));
     extract_draw_list(&tree, root, &mut text, 1.0, &mut DrawList::new());
 
     let mut bridge = Accessibility::default();
@@ -325,27 +325,26 @@ fn splits_visual_lines_into_grapheme_runs_and_round_trips_selection() {
         node: last,
         character_index: 1,
     };
+    let reversed = TextSelection {
+        anchor: position,
+        focus: selection.anchor,
+    };
     let action = request(
         input,
         Action::SetTextSelection,
-        Some(ActionData::SetTextSelection(TextSelection {
-            anchor: selection.anchor,
-            focus: position,
-        })),
+        Some(ActionData::SetTextSelection(reversed)),
     );
     assert_eq!(bridge.action(&mut tree, action), ActionResult::Handled);
     assert_eq!(
         tree.selected_range_utf16(input),
         Some(252..value.encode_utf16().count())
     );
+    assert_eq!(tree.text_edit(input).unwrap().caret_utf16(), 252);
     let delta = update(&mut bridge, &mut tree, root, &text);
     assert_eq!(delta.nodes.len(), 1);
     assert_eq!(
-        node(&delta, access_id(input))
-            .text_selection()
-            .unwrap()
-            .focus,
-        position
+        node(&delta, access_id(input)).text_selection(),
+        Some(&reversed)
     );
 }
 

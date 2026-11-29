@@ -3,10 +3,16 @@ mod lists;
 mod model;
 mod scene;
 
-use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use fret_core::behaviors::KeepLifecycle;
 use fret_core::input::{KeyBinding, KeyCode, KeyStroke, Modifiers};
+use fret_core::observe::{CoreFrameStats, UiObserver};
 use fret_core::text::{Blob, GenericFamily};
 use fret_core::{
     ActionId, EditPhase, InputEvent, InputResponse, NodeId, PointerId, UiAction, UiTree, UiValue,
@@ -20,7 +26,7 @@ use fret_host::session::{
 use fret_render::{Color, UiSurface};
 use fret_wgpu::{FrameStats, WgpuUiRenderer};
 use fret_widgets::BuiltInspector;
-use fret_widgets::inspector::InspectorAction;
+use fret_widgets::inspector::{InspectorAction, VisualAction, VisualInspector};
 use fret_widgets::primitives::Widgets;
 use winit::event_loop::EventLoopProxy;
 
@@ -49,6 +55,16 @@ struct Workspace {
     camera: Camera,
     scene_dirty: bool,
     gpu: Option<SceneGpu>,
+    visual: Option<(VisualInspector, VisualObservation)>,
+}
+
+#[derive(Clone, Default)]
+struct VisualObservation(Arc<Mutex<CoreFrameStats>>);
+
+impl UiObserver for VisualObservation {
+    fn on_frame(&mut self, stats: CoreFrameStats) {
+        *self.0.lock().expect("editor frame stats") = stats;
+    }
 }
 
 impl Workspace {
@@ -85,6 +101,7 @@ impl Workspace {
         let undo_size = self.undo.len();
         for action in actions {
             match action {
+                InspectorAction::Forward(ref action) if self.visual_action(ui, action) => {}
                 InspectorAction::Applied {
                     action:
                         UiAction::SetPath {
@@ -135,6 +152,37 @@ impl Workspace {
         commands
     }
 
+    fn visual_action(&mut self, ui: &mut HostedSurface, action: &UiAction) -> bool {
+        let toggle = matches!(action, UiAction::Trigger { action, .. }
+            if ui.store.action_interner().resolve(*action) == Some("editor.visual_inspector"));
+        if toggle && self.visual.is_none() {
+            match VisualInspector::mount(&mut ui.tree, &mut ui.store) {
+                Ok(panel) => {
+                    let observation = VisualObservation::default();
+                    ui.tree.set_observer(Some(Box::new(observation.clone())));
+                    self.visual = Some((panel, observation));
+                }
+                Err(error) => eprintln!("Visual Inspector: {error}"),
+            }
+            return true;
+        }
+        let Some((panel, _)) = &mut self.visual else {
+            return false;
+        };
+        let response = if toggle {
+            VisualAction::Close
+        } else {
+            panel.handle_action(&mut ui.tree, &mut ui.store, &mut self.mount, action)
+        };
+        if response == VisualAction::Close
+            && let Some((panel, _)) = self.visual.take()
+        {
+            ui.tree.set_observer(None);
+            panel.close(&mut ui.tree, &mut ui.store, &mut self.mount, &mut ui.text);
+        }
+        response != VisualAction::Forward
+    }
+
     fn undo(&mut self, ui: &mut HostedSurface) {
         if let Some(Undo {
             object,
@@ -160,11 +208,19 @@ impl Workspace {
         );
     }
 
-    fn prepare(&mut self, ui: &mut HostedSurface) {
+    fn prepare(&mut self, ui: &mut HostedSurface, screen: UiSurface) -> bool {
         self.hierarchy.sync(ui, &self.objects, self.selected);
         self.mount
             .flush(&mut ui.tree, &mut ui.store)
             .expect("embedded workspace bindings");
+        self.visual.as_mut().is_some_and(|(panel, observation)| {
+            ui.layout(screen);
+            let core = *observation.0.lock().expect("editor frame stats");
+            panel.set_stats(&mut ui.store, core, ui.frame_stats.batch_breaks);
+            panel
+                .sync(&mut ui.tree, &mut ui.store)
+                .expect("embedded inspector bindings")
+        })
     }
 
     fn draw_scene(
@@ -266,6 +322,7 @@ impl Editor {
             camera: Camera::default(),
             scene_dirty: true,
             gpu: None,
+            visual: None,
         };
 
         let mut store = DataStore::new();
@@ -416,16 +473,36 @@ impl HostApp for Editor {
         ui: &mut HostedSurface,
         gpu: &mut SharedGpuContext,
         encoder: &mut wgpu::CommandEncoder,
+        screen: UiSurface,
         _dt: f32,
     ) -> bool {
         if id == SCENE {
-            self.workspace.prepare(ui);
+            let redraw = self.workspace.prepare(ui, screen);
             self.workspace
                 .draw_scene(&gpu.device, &gpu.queue, &mut gpu.renderer, encoder);
+            return redraw;
         } else if id == CONSOLE {
             self.prepare_console(ui);
         }
         false
+    }
+
+    fn intercept_input(
+        &mut self,
+        id: SurfaceId,
+        ui: &mut HostedSurface,
+        event: &InputEvent,
+    ) -> bool {
+        id == SCENE
+            && self.workspace.visual.as_mut().is_some_and(|(panel, _)| {
+                panel.pick_input(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    &mut self.workspace.mount,
+                    ui.root,
+                    event,
+                )
+            })
     }
 
     fn on_actions(

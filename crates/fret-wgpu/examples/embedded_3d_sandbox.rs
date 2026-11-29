@@ -18,7 +18,7 @@ mod native {
         AlphaMode, ColorTransfer, ExternalTextureDesc, FrameStats, PassTargetKey, UiPassState,
         WgpuUiRenderer, ortho_projection,
     };
-    use glam::{Mat4, Vec3, vec3};
+    use glam::{Mat4, Vec3, camera::rh::proj::directx::perspective, vec3};
     use winit::application::ApplicationHandler;
     use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
     use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -287,7 +287,7 @@ mod native {
     }
 
     fn camera([width, height]: [u32; 2]) -> Mat4 {
-        Mat4::perspective_rh(48_f32.to_radians(), width as f32 / height as f32, 0.1, 50.0)
+        perspective(48_f32.to_radians(), width as f32 / height as f32, 0.1, 50.0)
     }
 
     struct Cube {

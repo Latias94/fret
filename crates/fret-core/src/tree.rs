@@ -878,8 +878,9 @@ impl UiTree {
             (!self.affines_dirty).then(|| self.world_inv_affine.get(id).copied()).flatten();
         pub(crate) fn world_inverse(&self, id: NodeId, parent: Affine2) -> Option<Affine2> =
             self.cached_inverse(id).unwrap_or_else(|| Some(self.local_inverse(id)?.compose(parent)));
+        pub(crate) fn node_to_surface(&self, id: NodeId) -> Option<Affine2> = self.node_inverse(id)?.inverse(0.0);
         pub fn visual_bounds(&self, id: NodeId) -> Option<Rect> =
-            Some(self.node_inverse(id)?.inverse(0.0)?.bounds(self.bounds(id)?));
+            Some(self.node_to_surface(id)?.bounds(self.bounds(id)?));
         pub(crate) fn center(&self, id: NodeId) -> [f32; 2] = {
             let r = self.visual_bounds(id).unwrap_or_default();
             [r.x + r.width * 0.5, r.y + r.height * 0.5]

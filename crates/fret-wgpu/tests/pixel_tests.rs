@@ -1420,7 +1420,8 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         .prepare(&mut state, &queue, &list, WORLD_TARGET, world)
         .unwrap();
     let perspective =
-        glam::Mat4::perspective_rh(60_f32.to_radians(), 1.0, 0.1, 10.0).to_cols_array_2d();
+        glam::camera::rh::proj::directx::perspective(60_f32.to_radians(), 1.0, 0.1, 10.0)
+            .to_cols_array_2d();
     let pixels = render_pixels(
         &device,
         &queue,

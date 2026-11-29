@@ -400,21 +400,17 @@ impl TextLayoutCache {
     ) -> impl Iterator<Item = (Range<usize>, Rect)> + 'a {
         self.entries.get(&id).into_iter().flat_map(move |entry| {
             let (bounds, _) = tree.text_layout_inputs(id);
-            let transform = tree
-                .node_inverse(id)
-                .and_then(|inverse| inverse.inverse(0.0));
+            let transform = tree.node_to_surface(id);
+            let scale = entry.layout.scale();
             entry.layout.lines().filter_map(move |line| {
                 let m = line.metrics();
-                let rect = BoundingBox {
-                    x0: m.inline_min_coord as f64,
-                    x1: m.inline_max_coord as f64,
-                    y0: m.block_min_coord as f64,
-                    y1: m.block_max_coord as f64,
-                };
-                Some((
-                    line.text_range(),
-                    transform?.bounds(logical_rect(&entry.layout, bounds, rect)),
-                ))
+                let rect = Rect::new(
+                    bounds.x + m.inline_min_coord / scale,
+                    bounds.y + m.block_min_coord / scale,
+                    (m.inline_max_coord - m.inline_min_coord) / scale,
+                    (m.block_max_coord - m.block_min_coord) / scale,
+                );
+                Some((line.text_range(), transform?.bounds(rect)))
             })
         })
     }
@@ -620,11 +616,12 @@ impl TextEditState {
         pub fn draft(&self) -> &str = self.draft.as_str();
         pub fn is_editing(&self) -> bool = self.original.is_some();
         pub fn caret(&self) -> usize = self.selection[1];
+        pub fn caret_utf16(&self) -> usize = self.utf16_offset(self.caret());
         pub fn selection(&self) -> Range<usize> = self.selection[0].min(self.caret())..self.selection[0].max(self.caret());
         pub(crate) fn composing(&self) -> bool = self.composition.is_some();
         fn utf16_byte_range(&self, range: Range<usize>) -> Option<Range<usize>> = byte_range(&self.draft, range);
-        fn to_utf16(&self, range: Range<usize>) -> Range<usize> =
-            self.draft[..range.start].encode_utf16().count()..self.draft[..range.end].encode_utf16().count();
+        fn utf16_offset(&self, byte: usize) -> usize = self.draft[..byte].encode_utf16().count();
+        fn to_utf16(&self, range: Range<usize>) -> Range<usize> = self.utf16_offset(range.start)..self.utf16_offset(range.end);
         fn geometry<T>(&self, f: impl FnOnce(&TextLayout, Rect, f32) -> T) -> Option<T> = {
             let geometry = self.geometry.lock().ok()?;
             let (layout, bounds, font_size) = geometry.as_ref()?;
@@ -894,16 +891,14 @@ impl UiTree {
             let edit = self.text_edit(id)?;
             edit.draft.get(edit.utf16_byte_range(range)?)
         };
-    }
-    pub fn set_selected_range_utf16(&mut self, id: NodeId, range: Range<usize>) -> bool {
-        let Some(range) = self
-            .text_edit(id)
-            .and_then(|edit| edit.utf16_byte_range(range))
-        else {
-            return false;
+        /// Sets the anchor and focus in UTF-16 order, including backwards selections.
+        pub fn set_text_selection_utf16(&mut self, id: NodeId, [anchor, focus]: [usize; 2]) -> bool = {
+            let range = anchor.min(focus)..anchor.max(focus);
+            let Some(bytes) = self.text_edit(id).and_then(|edit| edit.utf16_byte_range(range)) else { return false; };
+            let selection = if anchor <= focus { [bytes.start, bytes.end] } else { [bytes.end, bytes.start] };
+            self.set_text_selection(id, selection);
+            true
         };
-        self.set_text_selection(id, [range.start, range.end]);
-        true
     }
     /// Applies a native accessibility text edit through the same binding commit path as IME.
     pub fn edit_semantic_text(
@@ -913,9 +908,7 @@ impl UiTree {
         replacement: &str,
     ) -> bool {
         use crate::semantics::SemanticsActions as A;
-        if !self
-            .semantic_node(id)
-            .is_some_and(|node| node.actions.contains(A::EDIT_TEXT))
+        if !self.semantic_action_allowed(id, A::EDIT_TEXT)
             || self.marked_range_utf16(id).is_some()
             || self.text_for_range(id, range.clone()).is_none()
         {
@@ -961,7 +954,7 @@ impl UiTree {
     pub fn bounds_for_range(&self, id: NodeId, range: Range<usize>) -> Option<Rect> {
         let edit = self.text_edit(id)?;
         let range = edit.utf16_byte_range(range)?;
-        let transform = self.node_inverse(id)?.inverse(0.0)?;
+        let transform = self.node_to_surface(id)?;
         edit.geometry(|layout, bounds, font_size| {
             let selection = selection_at(layout, [range.start, range.end]);
             let mut rect = None;
@@ -978,7 +971,7 @@ impl UiTree {
     pub fn char_index_for_point(&self, id: NodeId, point: [f32; 2]) -> Option<usize> {
         let edit = self.text_edit(id)?;
         let index = self.text_byte_at(id, edit, point)?;
-        Some(edit.to_utf16(index..index).start)
+        Some(edit.utf16_offset(index))
     }
     fn text_byte_at(&self, id: NodeId, edit: &TextEditState, point: [f32; 2]) -> Option<usize> {
         let [x, y] = self.node_inverse(id)?.point(point);

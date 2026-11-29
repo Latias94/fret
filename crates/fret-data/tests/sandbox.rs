@@ -1,0 +1,581 @@
+use std::cell::Cell;
+
+use fret_core::{ActionId, ChangeSource, NodeKind, NodeStyle, PseudoState, UiAction, UiTree};
+use fret_data::{
+    ActionPermission, BlueprintDraft, BlueprintEntry, DataStore, MountId, NodeAddress, PatchOp,
+    PathOrigin, PathPrivacy, PropExpr, SandboxLimit, SandboxLimits, SandboxPolicy, SourceSpan,
+    UiValue, ValidationKind, parse_blueprint,
+    patch::{MountDelta, MountedBlueprint, patch_blueprint},
+};
+
+fn namespace() -> MountId {
+    MountId("mod.editor".into())
+}
+
+fn policy() -> SandboxPolicy {
+    SandboxPolicy::for_mount(namespace())
+}
+
+fn mount(
+    source: &str,
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    policy: &SandboxPolicy,
+) -> MountedBlueprint {
+    BlueprintDraft::new(parse_blueprint(source).unwrap())
+        .mount(tree, store, "Main", Some(namespace()), policy)
+        .unwrap()
+}
+
+fn key(value: &str) -> NodeAddress {
+    NodeAddress::Key(value.into())
+}
+
+fn state(path: &str, value: UiValue) -> PatchOp {
+    PatchOp::SetLocalState {
+        path: path.into(),
+        value,
+    }
+}
+
+fn computed(path: &str, expression: &str) -> PatchOp {
+    PatchOp::SetComputed {
+        path: path.into(),
+        expression: expression.into(),
+    }
+}
+
+fn rows(count: i64) -> UiValue {
+    UiValue::List((0..count).map(UiValue::I64).collect())
+}
+
+#[test]
+fn full_batch_rolls_back_derived_values_topology_focus_and_action_interning() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    policy
+        .allowed_actions
+        .insert("mod.editor.confirm".into(), ActionPermission::default());
+    let mut mounted = mount(
+        r#"
+        state count 2
+        state rows #null
+        computed total "count * 2"
+        template Main {
+            button id=stable value="{total}"
+            box id=container
+            for item=row in="{rows}" key=self { text value="{row}"; }
+        }
+        "#,
+        &mut tree,
+        &mut store,
+        &policy,
+    );
+    let mut draft = BlueprintDraft::from_mounted(&mounted);
+    let before = draft.source().clone();
+    let ids = tree.children(mounted.root()).to_vec();
+    let count = store.find_path("mod.editor.count").unwrap();
+    let revision = store.revision(count);
+    tree.set_focus(Some(ids[0]));
+    mounted.take_delta();
+    let node = parse_blueprint("template Main { button id=added on-click=confirm; }")
+        .unwrap()
+        .declarations
+        .remove(0)
+        .children
+        .remove(0);
+    let failed = [
+        state("count", UiValue::I64(5)),
+        state("new_local", UiValue::I64(9)),
+        PatchOp::UpsertNode {
+            parent: key("container"),
+            node,
+        },
+        PatchOp::RemoveNode {
+            target: key("stable"),
+        },
+        state(
+            "rows",
+            UiValue::List([UiValue::I64(7), UiValue::I64(7)].into()),
+        ),
+    ];
+    for _ in 0..2 {
+        let errors = draft
+            .apply(&mut tree, &mut store, &mut mounted, &policy, failed.clone())
+            .unwrap_err();
+        assert_eq!(errors[0].kind, ValidationKind::Blueprint);
+        assert!(errors[0].message.contains("duplicate row key"));
+        assert_eq!(draft.source(), &before);
+        assert_eq!(tree.children(mounted.root()), ids);
+        assert!(tree.children(ids[1]).is_empty());
+        assert_eq!(tree.focused(), Some(ids[0]));
+        assert_eq!(tree.kind(ids[0]), Some(&NodeKind::Text("4".into())));
+        assert_eq!(store.revision(count), revision);
+        assert_eq!(store.get(count), Some(&UiValue::I64(2)));
+        assert!(store.find_path("mod.editor.new_local").is_none());
+        assert!(store.action_interner().resolve(ActionId(0)).is_none());
+        assert_eq!(mounted.take_delta(), MountDelta::default());
+    }
+    draft
+        .apply(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            &policy,
+            [
+                state("count", UiValue::I64(5)),
+                computed("total", "count * 3"),
+                state("rows", rows(2)),
+                failed[2].clone(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(tree.children(mounted.root()).len(), 4);
+    assert_eq!(tree.children(ids[1]).len(), 1);
+    assert_eq!(tree.children(mounted.root())[0], ids[0]);
+    assert_eq!(tree.kind(ids[0]), Some(&NodeKind::Text("15".into())));
+    assert_eq!(tree.focused(), Some(ids[0]));
+}
+
+#[test]
+fn sealed_capabilities_cover_action_scopes_and_material_cascade() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    let foreign = store.path_with_origin("mod.other.value", PathOrigin::Local);
+    store.set(foreign, UiValue::I64(13));
+    policy.readable_host_paths.insert("mod.other.value".into());
+    let host = store.path("host.title");
+    store.set(host, UiValue::Str("public".into()));
+    policy.readable_host_paths.insert("host.title".into());
+    policy.allowed_actions.insert(
+        "mod.editor.accept".into(),
+        ActionPermission {
+            confirmation: Some("Apply changes?".into()),
+        },
+    );
+    for (source, kind) in [
+        ("template Main { viewport; }", ValidationKind::Tag),
+        ("template Main { custom; }", ValidationKind::Tag),
+        ("template Main { unknown_tag; }", ValidationKind::Tag),
+        ("template Main { box material=3; }", ValidationKind::Tag),
+        (
+            r#"theme Dark { style "*:hover" { material 3; }; }; template Main { box; }"#,
+            ValidationKind::Tag,
+        ),
+        (
+            r#"template Main { if "false" { text value="{mod.other.value}"; }; }"#,
+            ValidationKind::ReadPath,
+        ),
+        (
+            r#"template Main { text_input bind:value="{host.title}"; }"#,
+            ValidationKind::WritePath,
+        ),
+        (
+            "template Main { button on-click=mod.other.accept; }",
+            ValidationKind::Action,
+        ),
+    ] {
+        let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
+        let error = draft
+            .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+            .unwrap_err();
+        assert_eq!(error[0].kind, kind, "{source}");
+    }
+
+    policy.writable_host_paths.insert("host.title".into());
+    let source =
+        r#"template Main { text_input bind:value="{host.title}"; button on-click=accept; }"#;
+    let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
+    assert_eq!(
+        draft
+            .mount(
+                &mut tree,
+                &mut store,
+                "Main",
+                Some(MountId("mod.other".into())),
+                &policy,
+            )
+            .unwrap_err()[0]
+            .kind,
+        ValidationKind::Namespace
+    );
+    let mut mounted = mount(source, &mut tree, &mut store, &policy);
+    let ids = tree.children(mounted.root()).to_vec();
+    assert!(tree.trigger(ids[1], "click", ChangeSource::Programmatic));
+    let [UiAction::Trigger { action, .. }] = store.drain_actions(&mut tree)[..] else {
+        panic!("expected one trigger");
+    };
+    assert_eq!(
+        store.action_interner().resolve(action),
+        Some("mod.editor.accept")
+    );
+    assert_eq!(
+        mounted.action_confirmation(&store, action),
+        Some("Apply changes?")
+    );
+
+    assert!(
+        patch_blueprint(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            parse_blueprint("template Main { viewport; }").unwrap(),
+        )
+        .is_err()
+    );
+    let style = parse_blueprint(r#"style "*" { material 7; }"#)
+        .unwrap()
+        .declarations
+        .remove(0);
+    assert_eq!(
+        BlueprintDraft::from_mounted(&mounted)
+            .apply(
+                &mut tree,
+                &mut store,
+                &mut mounted,
+                &SandboxPolicy::trusted(),
+                [PatchOp::UpsertStyle { style }],
+            )
+            .unwrap_err()[0]
+            .kind,
+        ValidationKind::Tag
+    );
+    assert_eq!(tree.children(mounted.root()), ids);
+}
+
+#[test]
+fn secret_values_are_redacted_and_lose_live_declarative_visibility() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    let path = store.path("host.secret");
+    store.set(path, UiValue::Str("initial".into()));
+    policy.readable_host_paths.insert("host.secret".into());
+    let source = r#"template Main { text value="{host.secret}"; }"#;
+    let mut mounted = mount(source, &mut tree, &mut store, &policy);
+    let id = tree.children(mounted.root())[0];
+    assert_eq!(tree.kind(id), Some(&NodeKind::Text("initial".into())));
+    assert!(store.set_privacy(path, PathPrivacy::Secret));
+    assert!(store.set(path, UiValue::Str("private value".into())));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.kind(id), Some(&NodeKind::Text("".into())));
+    assert_eq!(
+        store.get(path).and_then(UiValue::as_str),
+        Some("private value")
+    );
+    assert!(!format!("{store:?}").contains("private value"));
+    assert_eq!(
+        store.inspect_paths(50).find(|(id, _, _)| *id == path),
+        Some((path, "host.secret", None))
+    );
+    let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
+    assert_eq!(
+        draft
+            .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+            .unwrap_err()[0]
+            .kind,
+        ValidationKind::ReadPath
+    );
+    for index in 0..100 {
+        store.path(&format!("entry.{index}"));
+    }
+    assert_eq!(store.inspect_paths(6).count(), 6);
+    assert_eq!(store.inspect_paths(usize::MAX).count(), 50);
+}
+
+#[test]
+fn all_source_limits_and_stream_budget_reject_at_boundary() {
+    type LimitCase = (SandboxLimit, fn(&mut SandboxLimits), &'static str);
+    let cases: [LimitCase; 6] = [
+        (
+            SandboxLimit::Nodes,
+            |l| l.max_nodes = 2,
+            "template Main { box { text; }; }",
+        ),
+        (
+            SandboxLimit::Depth,
+            |l| l.max_depth = 2,
+            "template Main { box { text; }; }",
+        ),
+        (
+            SandboxLimit::Bindings,
+            |l| l.max_bindings = 0,
+            r#"template Main { text value="{1}"; }"#,
+        ),
+        (
+            SandboxLimit::Computed,
+            |l| l.max_computed = 0,
+            "computed total \"2\"; template Main { text; }",
+        ),
+        (
+            SandboxLimit::ExprOps,
+            |l| l.max_expr_ops = 2,
+            r#"template Main { text value="{1+2}"; }"#,
+        ),
+        (
+            SandboxLimit::StringBytes,
+            |l| l.max_string_bytes = 8,
+            r#"template Main { text value="123456789"; }"#,
+        ),
+    ];
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    for (kind, configure, source) in cases {
+        let mut policy = policy();
+        configure(&mut policy.limits);
+        let errors = BlueprintDraft::new(parse_blueprint(source).unwrap())
+            .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+            .unwrap_err();
+        assert_eq!(errors[0].kind, ValidationKind::Limit(kind));
+    }
+    let mut policy = policy();
+    policy.limits.max_patch_ops_per_batch = 2;
+    let mut mounted = mount("template Main { box; }", &mut tree, &mut store, &policy);
+    let consumed = Cell::new(0);
+    let stream = (0..20).map(|value| {
+        consumed.set(consumed.get() + 1);
+        state("counter", UiValue::I64(value))
+    });
+    let mut draft = BlueprintDraft::from_mounted(&mounted);
+    let before = draft.source().clone();
+    let errors = draft
+        .apply(&mut tree, &mut store, &mut mounted, &policy, stream)
+        .unwrap_err();
+    assert_eq!(
+        errors[0].kind,
+        ValidationKind::Limit(SandboxLimit::PatchOpsPerBatch)
+    );
+    assert_eq!(consumed.get(), 3);
+    assert_eq!(draft.source(), &before);
+    assert!(store.find_path("mod.editor.counter").is_none());
+}
+
+#[test]
+fn host_updates_enforce_loop_size_expansion_and_binding_limits() {
+    for limit in [
+        SandboxLimit::ForItems,
+        SandboxLimit::Nodes,
+        SandboxLimit::Bindings,
+    ] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut policy = policy();
+        policy.readable_host_paths.insert("host.rows".into());
+        match limit {
+            SandboxLimit::ForItems => policy.limits.max_for_items = 2,
+            SandboxLimit::Nodes => policy.limits.max_nodes = 4,
+            SandboxLimit::Bindings => policy.limits.max_bindings = 3,
+            _ => unreachable!(),
+        }
+        let path = store.path("host.rows");
+        store.set(path, rows(1));
+        let mut mounted = mount(
+            r#"template Main { for item=row in="{host.rows}" key=self { text value="{row}"; }; }"#,
+            &mut tree,
+            &mut store,
+            &policy,
+        );
+        let id = tree.children(mounted.root())[0];
+        mounted.take_delta();
+        store.set(path, rows(5));
+        let error = mounted.flush(&mut tree, &mut store).unwrap_err();
+        assert!(error.message.starts_with(&format!("{limit:?} limit")));
+        assert_eq!(tree.children(mounted.root()), &[id]);
+        assert_eq!(mounted.take_delta(), MountDelta::default());
+        store.set(path, rows(2));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(tree.children(mounted.root()).len(), 2);
+        assert_eq!(tree.children(mounted.root())[0], id);
+    }
+}
+
+#[test]
+fn source_span_edits_preserve_pseudo_preview_and_native_children() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let policy = policy();
+    let source = r#"
+        style text { width 10; }
+        style "text:hover" { width 20; }
+        template Main { box id=shell { text value=initial; }; }
+    "#;
+    let mut mounted = mount(source, &mut tree, &mut store, &policy);
+    let shell = tree.children(mounted.root())[0];
+    let id = tree.children(shell)[0];
+    let span = mounted.source_span(id).unwrap();
+    let native = [
+        tree.spawn(NodeKind::Box, NodeStyle::default()),
+        tree.spawn(NodeKind::Box, NodeStyle::default()),
+    ];
+    for child in native {
+        tree.append_child(shell, child).unwrap();
+    }
+    let mut draft = BlueprintDraft::from_mounted(&mounted);
+    let mut stale = draft.clone();
+    let authored: Vec<_> = draft
+        .source()
+        .declarations("style")
+        .map(|rule| rule.children[0].span)
+        .collect();
+    assert_eq!(mounted.property_source(id, "width"), Some(authored[0]));
+    assert!(mounted.force_pseudo(&mut tree, &mut store, id, Some(PseudoState::HOVERED)));
+    assert_eq!(mounted.property_source(id, "width"), Some(authored[1]));
+    assert!(!tree.pseudo_state(id).contains(PseudoState::HOVERED));
+    let prop_span = SourceSpan { len: 2, ..span };
+    draft
+        .apply(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            &policy,
+            [PatchOp::UpdateProps {
+                target: NodeAddress::SourceSpan(span),
+                props: vec![BlueprintEntry {
+                    name: Some("value".into()),
+                    value: PropExpr::Literal(UiValue::Str("edited".into())),
+                    annotation: None,
+                    span: prop_span,
+                }],
+            }],
+        )
+        .unwrap();
+    assert_eq!(tree.children(shell), &[id, native[0], native[1]]);
+    assert_eq!(tree.kind(id), Some(&NodeKind::Text("edited".into())));
+    assert_eq!(mounted.property_source(id, "value"), Some(prop_span));
+    assert_eq!(mounted.property_source(id, "width"), Some(authored[1]));
+    assert!(mounted.force_pseudo(&mut tree, &mut store, id, None));
+    assert_eq!(mounted.property_source(id, "width"), Some(authored[0]));
+    let remove = PatchOp::RemoveNode {
+        target: key("shell"),
+    };
+    assert_eq!(
+        stale
+            .apply(
+                &mut tree,
+                &mut store,
+                &mut mounted,
+                &policy,
+                [remove.clone()]
+            )
+            .unwrap_err()[0]
+            .kind,
+        ValidationKind::StaleDraft
+    );
+    draft
+        .apply(&mut tree, &mut store, &mut mounted, &policy, [remove])
+        .unwrap();
+    assert!(tree.children(mounted.root()).is_empty());
+    for child in native {
+        assert!(tree.kind(child).is_none());
+    }
+}
+
+#[test]
+fn successful_style_and_state_edits_stay_within_their_mount() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    let peer = MountId("ai.peer".into());
+    policy.allowed_namespaces.insert(peer.clone());
+    let source = parse_blueprint(
+        r#"
+        state count 1
+        style text { width 10; }
+        template Main { text id=stable value="{count}"; }
+    "#,
+    )
+    .unwrap();
+    let mut draft = BlueprintDraft::new(source);
+    let mut left = draft
+        .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+        .unwrap();
+    let right = draft
+        .mount(&mut tree, &mut store, "Main", Some(peer), &policy)
+        .unwrap();
+    let [left_node, right_node] = [left.root(), right.root()].map(|root| tree.children(root)[0]);
+    let style = parse_blueprint("style text { width 24; }")
+        .unwrap()
+        .declarations
+        .remove(0);
+    draft
+        .apply(
+            &mut tree,
+            &mut store,
+            &mut left,
+            &policy,
+            [
+                state("count", UiValue::I64(8)),
+                PatchOp::UpsertStyle { style },
+            ],
+        )
+        .unwrap();
+    assert_eq!(left.active_prop(left_node, "width"), Some(UiValue::I64(24)));
+    assert_eq!(
+        right.active_prop(right_node, "width"),
+        Some(UiValue::I64(10))
+    );
+    assert_eq!(tree.kind(left_node), Some(&NodeKind::Text("8".into())));
+    assert_eq!(tree.kind(right_node), Some(&NodeKind::Text("1".into())));
+}
+
+#[test]
+fn deterministic_random_stream_matches_state_model_after_each_batch() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let policy = policy();
+    let mut mounted = mount(
+        r#"state value 0; computed total "value*2"; template Main { text id=stable value="{total}" width=0; }"#,
+        &mut tree,
+        &mut store,
+        &policy,
+    );
+    let id = tree.children(mounted.root())[0];
+    let span = mounted.source_span(id).unwrap();
+    let path = store.find_path("mod.editor.value").unwrap();
+    let mut draft = BlueprintDraft::from_mounted(&mounted);
+    let mut seed = 369_u64;
+    let mut model = 0;
+    for _ in 0..160 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let value = ((seed >> 32) % 10_000) as i64;
+        let cycle = seed.is_multiple_of(5);
+        let before = draft.source().clone();
+        let revision = store.revision(path);
+        let result = draft.apply(
+            &mut tree,
+            &mut store,
+            &mut mounted,
+            &policy,
+            [
+                state("value", UiValue::I64(value)),
+                PatchOp::UpdateProps {
+                    target: NodeAddress::SourceSpan(span),
+                    props: vec![BlueprintEntry {
+                        name: Some("width".into()),
+                        value: PropExpr::Literal(UiValue::I64(value)),
+                        annotation: None,
+                        span,
+                    }],
+                },
+                computed("total", if cycle { "total+1" } else { "value*2" }),
+            ],
+        );
+        if cycle {
+            assert_eq!(result.unwrap_err()[0].kind, ValidationKind::Blueprint);
+            assert_eq!(draft.source(), &before);
+            assert_eq!(store.revision(path), revision);
+        } else {
+            result.unwrap();
+            model = value;
+        }
+        assert_eq!(store.get(path), Some(&UiValue::I64(model)));
+        assert_eq!(mounted.active_prop(id, "width"), Some(UiValue::I64(model)));
+        assert_eq!(tree.children(mounted.root()), &[id]);
+        assert_eq!(
+            tree.kind(id),
+            Some(&NodeKind::Text((model * 2).to_string().into()))
+        );
+    }
+}
