@@ -46,6 +46,7 @@ flowchart LR
 
 ## Navigate
 
+- [Why Fret? Philosophy, Performance Stack & Framework Comparison](./why-fret.md)
 - [Architecture Decision Records (ADRs)](./adr/README.md)
 - [Frozen Core Contracts](./contracts.md)
 - [Codex-Executable Development Plan](./development-plan.md)

@@ -4,32 +4,39 @@
   <img src="assets/fret-icon.svg" width="112" height="112" alt="Fret icon" />
 </p>
 
-**Fret** is a pure-Rust, **hostless (`wgpu`-embeddable), data-driven retained UI framework** — inspired by Unity UI Toolkit, NoesisGUI, and RmlUi.
+<p align="center">
+  <strong>Hostless, data-driven retained UI in pure safe Rust for <code>wgpu</code> game engines and zero-copy 3D editors.</strong>
+</p>
+
+<p align="center">
+  <code>~21.7k LOC</code> | <code>0 unsafe</code> | <code>0 core proc-macros</code> | <code>4 built-in WGSL</code> | <code>Desktop + WASM/WebGPU</code>
+</p>
+
+**Fret** brings the **Unity UI Toolkit / NoesisGUI / RmlUi** paradigm to pure Rust: a single persistent SoA scene graph (`UiTree`), declarative `.fret` (KDL v2) assets, static-DAG reactive bindings (`DataStore`), and a lean `wgpu` instanced renderer that plugs straight into your engine's existing `wgpu::RenderPass` — or runs standalone with multi-window `dockspace` via optional `fret-host`.
 
 One core runtime powers both:
-- **In-engine / in-game UI**: HUDs, menus, 9-slice sprite atlases (`tex-packer`), custom WGSL UI materials, 3D world-space / diegetic UI, gamepad spatial navigation, and WASM/WebGPU.
-- **Zero-copy `wgpu` editors & GPU tools**: reflection-driven inspectors, `SegmentTree`-backed virtualized trees/consoles, embedded zero-copy 3D/2D `wgpu::TextureView` viewports, optional `--features vello` vector layers, and multi-viewport docking (`dockspace`).
+- **In-engine / in-game UI**: HUDs, complex inventories, 9-slice sprite atlases (`tex-packer`), batchable custom WGSL materials & vertex-pulled UI particles, `WorldSpace3D` diegetic panels with depth-sorted raycast arbitration, gamepad `SpatialNav`, separate `UiCue` audio/haptic queues, and WASM/WebGPU.
+- **Zero-copy `wgpu` editors & GPU tools**: reflection-driven inspectors (`UiReflect`) with single-step Undo coalescing, `SegmentTree`-backed 100k virtualized trees/consoles, zero-copy `ExternalTextureDesc` 3D/2D viewports, optional `--features vello` vector pre-passes, incremental `accesskit`, self-hosted Visual UI Inspector, and multi-viewport docking (`dockspace`).
 
-## Design Principles
+---
 
-1. **Hostless First**: `fret-core`, `fret-data`, `fret-render`, and `fret-widgets` never own the event loop or GPU device. Standalone multi-window hosting lives strictly in optional `fret-host`.
-2. **Data-First, Zero Generic Explosion**: Retained state lives in compact SoA arenas (`slotmap`), declarative `.fret` KDL v2 assets, interned `PathId(u32)` bindings with static-DAG expressions and O(1) selector fanout, and serializable `UiAction` queues.
-3. **0ms In-Place Hot-Reload**: Editing `.fret` templates/styles or custom WGSL shaders updates live UI in place while preserving focus, scroll offsets, text drafts, and local state — no binary hot-patching and no JS VM.
-4. **One Pipeline for Runtime & Editor**: `ScreenOverlay`, `Offscreen`, and `WorldSpace3D` share one layout (`taffy`), text (`parley`), hit-test (2D + 3D raycast), and single-storage-buffer `wgpu` pipeline.
-5. **Strict Complexity Budgets**: Enforced by [`tools/check_boundaries.py`](./tools/check_boundaries.py) (6 core crates, ≤ 27.5k total LOC cap, ≤ 5 built-in WGSL files, ≤ 12 ADRs, `unsafe_code = "forbid"`).
+## Why Fret? (Measured Highlights)
 
-## Workspace Topology
+> Deep dive on design philosophy, the 5-layer performance stack, and honest comparisons with `egui`, `gpui`, `slint`, `iced`, `bevy_ui`, Godot, Unreal, and Blender: **[Read `docs/why-fret.md`](./docs/why-fret.md)**.
 
-| Crate | Budget | Responsibility |
-| --- | --- | --- |
-| [`fret-render`](./crates/fret-render) | ≤ 2,000 LOC | Backend-neutral `DrawList`, `UiSurface`, atlas/9-slice/material/viewport contracts |
-| [`fret-core`](./crates/fret-core) | ≤ 6,000 LOC | SoA `UiTree`, incremental `taffy` layout, `parley` text/IME, 2D & 3D-ray hit-test, headless behaviors, semantics |
-| [`fret-data`](./crates/fret-data) | ≤ 5,000 LOC | `.fret` KDL v2 parser, `PathId` `DataStore`, static-DAG `CompiledExpr`, `UiSchema`/`UiReflect`, in-place live patch |
-| [`fret-wgpu`](./crates/fret-wgpu) | ≤ 6,000 LOC | Bring-your-own-`wgpu` Extract/Prepare/Render backend (≤ 5 WGSL, `BoundsTree` batching, glyph atlas, optional `vello_gpu`) |
-| [`fret-widgets`](./crates/fret-widgets) | ≤ 5,000 LOC | ≤ 12 orthogonal primitives, pooled `VirtualList`, reflection-driven Inspector builder |
-| [`fret-host`](./crates/fret-host) | ≤ 3,500 LOC | Optional standalone `winit` multi-window shell, `dockspace` port, incremental `accesskit`, hot-reload watcher |
+- **True Single-Model Retained SoA**: Permanent `NodeId`s in compact `slotmap` SoA columns + 1:1 mirrored `TaffyTree` (`taffy 0.16`) + 2-tier `parley 0.13` text cache + O(1) `DataStore` selector fanout. Zero closures on the UI tree and zero cross-frame replay machinery.
+- **5-Layer Performance Stack** *(Apple M4 / Metal measured)*:
+  - **10,000 nodes + 2,000 text (local paint update)**: **~0.3 ms** CPU p95, **2 draw calls**, **0 Rust heap allocations** (balanced R-tree `BoundsTree` + per-instance shader clipping + single grow-only storage buffer + procedural `TriangleStrip 0..4` SDF).
+  - **Live HUD hot-reload** (`.fret` / WGSL save → first GPU submit): **≤ 2.43 ms** across 40 saves, preserving focus & cooldown state; **500-node full `.fret` hot-reload**: **14.54 ms** p95.
+- **Compiler-Free Hot-Reload & Sandboxing**: Editing `.fret` assets never invokes `rustc`, a linker, or binary hot-patching (`Subsecond`) — works identically across Debug, Release, WASM/WebGPU, game mods, and sandboxed AI `PatchOp` streaming with atomic shadow-draft rollback.
+- **Three First-Class `UiSurface` Modes**: `ScreenOverlay`, `Offscreen` (bidirectional RenderTextures / curved 3D meshes), and `WorldSpace3D` (depth-tested 3D panels & XR multi-eye stereo) — supporting 4× MSAA and HDR `Rgba16Float` targets out of the box.
+- **Mechanically Enforced Simplicity**: [`tools/check_boundaries.py`](./tools/check_boundaries.py) enforces 6 fixed core crates, ≤ 27.5k LOC cap, ≤ 5 built-in WGSL shaders, ≤ 12 ADRs, `unsafe_code = "forbid"`, and zero direct `syn`/`quote`/`proc-macro2` in core.
 
-## Declarative `.fret` Preview
+---
+
+## Declarative `.fret` & Hostless Embedding
+
+### 1. Declarative `.fret` (KDL v2)
 
 See [`examples/hud.fret`](./examples/hud.fret) and [`examples/editor.fret`](./examples/editor.fret):
 
@@ -51,34 +58,77 @@ template "PlayerHud" {
 }
 ```
 
+### 2. Hostless `wgpu::RenderPass` Integration (No `fret-host` Required)
+
+```mermaid
+flowchart LR
+  Input["InputEvent / 3D Ray"] --> Tree["UiTree + DataStore"]
+  Tree -->|"layout_tree + extract_draw_list"| DrawList["Reusable DrawList"]
+  DrawList -->|"renderer.prepare_with_fonts"| PassState["Per-Surface UiPassState"]
+  PassState -->|"renderer.render(&mut pass)"| Pass["Engine wgpu::RenderPass"]
+```
+
+Your game engine keeps full ownership of the window, event loop, fixed-timestep simulation, MSAA/HDR render graph, and 3D picking arbitration (`PointerEvents` / `WorldUiHit`).
+
+---
+
+## Workspace Topology
+
+| Crate | Budget | Responsibility |
+| --- | --- | --- |
+| [`fret-render`](./crates/fret-render) | ≤ 2,000 LOC | Backend-neutral `DrawList`, `UiSurface`, atlas/9-slice/material/viewport contracts |
+| [`fret-core`](./crates/fret-core) | ≤ 6,000 LOC | SoA `UiTree`, incremental `taffy 0.16` layout + RTL, `parley 0.13` text/IME/RichText, 2D & 3D-ray hit-test, headless behaviors, semantics & `observe` |
+| [`fret-data`](./crates/fret-data) | ≤ 5,000 LOC | `.fret` KDL v2 parser, `PathId` `DataStore`, static-DAG `CompiledExpr`, `Localizer`, Sans-IO `AssetProvider`, `UiSchema`/`UiReflect`, sandboxed `PatchOp` & hot-reload |
+| [`fret-wgpu`](./crates/fret-wgpu) | ≤ 6,000 LOC | Bring-your-own-`wgpu` Extract/Prepare/Render backend (4 built-in WGSL, balanced R-tree `BoundsTree`, glyph atlas, MSAA/HDR, optional `--features vello`) |
+| [`fret-widgets`](./crates/fret-widgets) | ≤ 5,000 LOC | ≤ 12 orthogonal unstyled primitives, `SegmentTree` `VirtualAxis` + `NodePool`, reflection Inspector & self-hosted Visual UI Inspector |
+| [`fret-host`](./crates/fret-host) | ≤ 3,500 LOC | Optional standalone `winit` multi-window shell, `dockspace` atomic tear-out docking, incremental `accesskit`, live file/atlas hot-reload watcher |
+
+Styled component registries (`fret-ui-app`, `fret-ui-studio`) and headless data engines (`fret-table`, `fret-grid`) live strictly outside the 6 core crates on top of the frozen ≤ 12 primitives and 36 Canonical Semantic Tokens ([ADR-0010](./docs/adr/0010-performance-registries-and-non-goals.md)).
+
+---
+
 ## When to Use Fret (and When Not To)
 
-| Use Case | Fit | Notes |
+| Use Case | Recommendation | Why |
 | --- | --- | --- |
-| Custom `wgpu` game HUDs, inventories, 3D diegetic UI, gamepad menus | **Ideal** | Hostless `RenderPass` guest, MSAA/HDR/3D, custom WGSL particles, 2 ms `.fret` artist hot-reload, sandboxed mods |
-| 3D scene editors, DCCs, engine tooling with live viewports & 100k lists | **Ideal** | One stack for editor + runtime: `UiReflect` inspector, `dockspace` tear-out, O(changed) retained updates |
-| AI-assisted / plugin-extensible native UI with atomic rollback | **Strong** | Declarative `.fret` + `PatchOp` shadow drafts + `SandboxPolicy` with zero JS VM |
+| Custom `wgpu` game HUDs, inventories, 3D diegetic UI, gamepad menus | **Use Fret** | Hostless `RenderPass` guest, MSAA/HDR/3D, custom WGSL particles, 2 ms `.fret` artist hot-reload, sandboxed mods |
+| 3D scene editors, DCCs, engine tooling with live viewports & 100k lists | **Use Fret** | One stack for editor + runtime: `UiReflect` inspector, `dockspace` tear-out, O(changed) retained updates |
+| AI-assisted / plugin-extensible native UI with atomic rollback | **Use Fret** | Declarative `.fret` + `PatchOp` shadow drafts + `SandboxPolicy` with zero JS VM |
 | 10-line throwaway debug overlay or quick algorithm slider window | **Use `egui`** | Immediate mode has lower boilerplate for ad-hoc scratch panels |
 | Conventional SaaS CRUD desktop apps relying on Web/JS widgets | **Use Tauri / Web** | Existing browser ecosystem beats rebuilding web widgets natively |
 | GPU-less / low-RAM embedded MCU displays | **Use `Slint` / LVGL** | Fret targets modern `wgpu` (Metal, Vulkan, DX12, WebGPU) |
 
-See [ADR-0010](./docs/adr/0010-performance-registries-and-non-goals.md) for the full cache discipline, component registry strategy, and trade-offs.
+---
 
-## Verify Locally
+## Try It & Verify Locally
 
 ```bash
+# Run examples (see examples/README.md for headless acceptance flags)
+cargo run --release -p fret-host --example live_hud
+cargo run -p fret-wgpu --example embedded_3d_sandbox
+cargo run --release -p fret-host --example editor
+
+# Run the 10k-node local update benchmark
+cargo bench -p fret-wgpu --bench local_update_10k
+
+# Full quality, WASM & boundary gates
 cargo fmt --all -- --check
 cargo test --workspace
+cargo test -p fret-wgpu --features vello
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p fret-wgpu --all-targets --features vello -- -D warnings
+cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets
 python3 tools/check_boundaries.py
 ```
 
 ## Documentation
 
+- **[Why Fret? Philosophy, Performance Stack & Framework Comparison](./docs/why-fret.md)**
 - [Architecture Overview](./docs/architecture.md)
 - [Frozen Core Contracts](./docs/contracts.md)
 - [Architecture Decision Records (ADRs)](./docs/adr/README.md)
-- [Development Plan (Work Units)](./docs/development-plan.md)
+- [Development Plan & Roadmap](./docs/development-plan.md)
+- [Examples & Validation Guide](./examples/README.md)
 
 ## License
 
