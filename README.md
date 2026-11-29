@@ -101,8 +101,8 @@ Your game engine keeps full ownership of the window, event loop, fixed-timestep 
 | --- | --- | --- |
 | [`fret-render`](https://github.com/Latias94/fret/tree/main/crates/fret-render) | ≤ 2,000 LOC | Backend-neutral `DrawList`, `UiSurface`, atlas/9-slice/material/viewport contracts |
 | [`fret-core`](https://github.com/Latias94/fret/tree/main/crates/fret-core) | ≤ 6,000 LOC | SoA `UiTree`, incremental `taffy 0.16` layout + RTL, `parley 0.13` text/IME/RichText, 2D & 3D-ray hit-test, headless behaviors, semantics & `observe` |
-| [`fret-data`](https://github.com/Latias94/fret/tree/main/crates/fret-data) | ≤ 5,000 LOC | `.fret` KDL v2 parser, `PathId` `DataStore`, static-DAG `CompiledExpr`, `Localizer`, Sans-IO `AssetProvider`, `UiSchema`/`UiReflect`, sandboxed `PatchOp` & hot-reload |
-| [`fret-wgpu`](https://github.com/Latias94/fret/tree/main/crates/fret-wgpu) | ≤ 6,000 LOC | Bring-your-own-`wgpu` Extract/Prepare/Render backend (4 built-in WGSL, balanced R-tree `BoundsTree`, glyph atlas, MSAA/HDR, optional `--features vello`) |
+| [`fret-data`](https://github.com/Latias94/fret/tree/main/crates/fret-data) | ≤ 5,000 LOC | `.fret` KDL v2 parser, mount-scoped `DataStore` declarations, static-DAG bindings, localization, assets, reflection, sandboxed patches and hot-reload |
+| [`fret-wgpu`](https://github.com/Latias94/fret/tree/main/crates/fret-wgpu) | ≤ 6,000 LOC | Hostless `wgpu` backend with per-surface instance reuse, four built-in shaders, overlap-aware batching, shared glyph atlas, MSAA/HDR, and optional `vello` |
 | [`fret-widgets`](https://github.com/Latias94/fret/tree/main/crates/fret-widgets) | ≤ 5,000 LOC | ≤ 12 orthogonal unstyled primitives, `SegmentTree` `VirtualAxis` + `NodePool`, reflection Inspector & self-hosted Visual UI Inspector |
 | [`fret-host`](https://github.com/Latias94/fret/tree/main/crates/fret-host) | ≤ 3,500 LOC | Optional standalone `winit` multi-window shell, `dockspace` atomic tear-out docking, incremental `accesskit`, live file/atlas hot-reload watcher |
 
@@ -149,6 +149,7 @@ cargo fmt --manifest-path kits/Cargo.toml --all -- --check
 cargo test --workspace
 cargo test -p fret-wgpu --features vello
 cargo test -p fret-host --features vello
+cargo test -p fret-core --features complex-scripts
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p fret-wgpu --all-targets --features vello -- -D warnings
 cargo clippy -p fret-host --all-targets --features vello -- -D warnings
@@ -156,10 +157,12 @@ python3 tools/check_boundaries.py
 cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-data -p fret-wgpu -p fret-widgets
 cargo check --target wasm32-unknown-unknown -p fret-wgpu --features vello
 cargo check --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
-cargo check -p fret-core --features complex-scripts
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo test --manifest-path kits/Cargo.toml --workspace
+cargo test --manifest-path kits/Cargo.toml --no-default-features -p fret-test
+cargo test --manifest-path kits/Cargo.toml --no-default-features --features golden -p fret-test
 cargo clippy --manifest-path kits/Cargo.toml --workspace --all-targets -- -D warnings
+cargo check --manifest-path benches/fret-bench/Cargo.toml --features fret --bin fret
 cargo publish --workspace --dry-run
 ```
 

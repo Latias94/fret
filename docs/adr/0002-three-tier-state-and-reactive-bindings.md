@@ -13,8 +13,8 @@ Closure-heavy reactive models (`Rc<dyn Fn>`, generic `Entity<V>` callback trees,
 ### 1. Three-Tier State Split (Zero Separate Signal Runtime)
 1. **Host / Domain State (`DataStore`, `PathOrigin::Host`)**: Dense `Vec<UiValue>` indexed by interned `PathId(u32)`. `DataStore::set` suppresses no-op writes via `PartialEq`.
 2. **UI-Local & Token State (`DataStore`, `PathOrigin::Local` & `PathOrigin::Token`)**:
-   - `.fret` templates declare `state "tab" "scene"` compiled into scoped `PathId`s (`PathOrigin::Local`, prefixed by `MountId` when supplied). Local state survives compiler-free in-place hot-reload. Use distinct mount namespaces for independent local, computed, and token declarations in a shared store.
-   - Design tokens (`tokens` / `theme`), responsive environment variables (`$env.vw`, `$env.vh`, `$env.safe-*`, `$env.bp`, `$env.reduced-motion`), locale revision (`$locale.rev`), and active input device (`ui.input.device`) live in `PathOrigin::Token` (excluded from host Undo drains).
+   - Every mount has a distinct `MountId`. `state` and `computed` compile into mount-local paths. Authored `tokens` and theme overrides also belong to the mount. Reload preserves compatible state and unmount resets its values. The origin and privacy of an existing path are respected when resolving a declaration.
+   - Design tokens and shared system tokens such as `$env.bp`, `$locale.rev`, and `ui.input.device` use `PathOrigin::Token` and stay out of host Undo drains.
 3. **Transient Widget State (`UiTree` SoA `SecondaryMap` columns)**: Hover, press, focus, scroll offsets, `TextEditState` (draft text, caret, IME preedit, `is_editing`), `PseudoState`, sparse `Transform2d`, and fold flags live exclusively in `UiTree`, never in `DataStore`.
    - Style precedence stack (4 compact tiers): `BaseStyle < PseudoState (:hover/:active/:focus/:disabled/:drag-over) < Inline/BoundProp < ActiveTransition`.
    - Visual-only transient updates (`hovered`, `opacity`, `transform`, active drag offsets) set only `DirtyFlags::PAINT` (plus `HIT` for transforms) and skip `taffy` layout (inspired by `vercel-ui`'s `live` vs structural split).
@@ -22,6 +22,7 @@ Closure-heavy reactive models (`Rc<dyn Fn>`, generic `Entity<V>` callback trees,
 ### 2. Zero-Bloat Typed Rust Ergonomics (`PathKey<T>`, `UiValueCodec`, `ActionInterner`)
 - `#[repr(transparent)] pub struct PathKey<T>(PathId, PhantomData<fn() -> T>)` provides compile-time type safety over `PathId(u32)` with zero runtime cost and zero proc-macro dependencies in core.
 - A closed `UiValueCodec` trait + `ValueKind` discriminant maps Rust primitives (`bool`, `i32`/`i64`, `f32`/`f64`, `[f32; 2..=4]`, `Color`, `Length`, `SmolStr`/`Arc<str>`, `TextureId`) cleanly to `UiValue` via `DataStore::key<T>`, `set_typed`, and `get_typed`.
+- `extern` contracts apply to shared host paths. A mount rejects conflicting declarations and retains a reference to each active contract through unmount. `try_key`, `set`, and `set_typed` enforce the declared kind. `bind:*` and action routing enforce `read-only` across mounts.
 - `ActionInterner` interns action names into `ActionId(u32)` cleanly; `UiBlueprint::extract_manifest()` exports every read/write path, action, template, and asset reference with `SourceSpan` so mismatches fail fast at mount/reload/test time (and optionally power a thin downstream `fret-bindgen` handle generator without AOT UI-tree codegen).
 
 ### 3. Static-DAG `CompiledExpr` & Glitch-Free Frame Flush
@@ -35,8 +36,9 @@ Because `.fret` templates and `UiSchema` rows are declarative, binding dependenc
 - Before layout, `DataStore::flush(&mut UiTree)`:
   1. Evaluates dirty `Derived` paths in ascending `rank` order (strictly topological, zero diamond glitches) with equality cutoff (no downstream propagation when recomputed value equals old).
   2. Drains binding work and marks exact `DirtyFlags` for `tree.id()` only. The first flush settles shared derived writes and queues their changed readers in every subscribed tree. Each tree retains its own pending selector changes until it flushes.
-- **Tree partitioning**. `TreeId` is process-unique and identifies the owner of a `NodeId`. Each partition owns node reverse links, binding slots, readers, and work queues. Path values, both interners, the DAG, and the localizer are shared. Unmounting releases the mount's subscriptions and declarations. Shared computed and token declarations retain their values while another mount uses them. `remove_tree` releases a retired tree's subscription partition.
-- Shared `ui.input.device` and `$env.reduced-motion` values reflect each tree's first sync and later changes to its device or motion preference. Repeatedly flushing idle trees does not republish their settings.
+- **Tree and mount partitioning.** Each `TreeId` owns its node reverse links, binding slots, readers, and work queues. A mounted flush drains only its entries in that tree. A mount requires the `StoreId` that created its paths. `remove_tree` releases a retired tree's subscription partition.
+- **Local structural work.** Write notifications mark structural readers by path. Runtime flow refreshes and token updates work against live store values with a touched-path journal. Hot-reload validates before publishing subscription changes and restores touched store state on failure. Replacing computed definitions sorts only the computed subgraph.
+- Shared `ui.input.device` and `$env.reduced-motion` values follow the latest input activity and motion preference revision. A newly mounted idle tree preserves the last active settings.
 - **Selector costs**. A write checks the path index once per subscribed tree. Each affected tree looks up the previous and current `ValueKey` buckets in `O(1)` and visits their `k` readers in `O(k)`. Subsequent stages pay for the affected Taffy layout, clip-culled draw extraction, and GPU uploads independently.
 - **Reverse unsubscribe**. Per-node reverse indices support swap-removal in time proportional to the node's subscriptions and expression dependencies.
 

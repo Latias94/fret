@@ -5,7 +5,7 @@ Toolkit / NoesisGUI / RmlUi paradigm).
 
 Start here before editing code:
 - Architecture: `docs/architecture.md`
-- Frozen Contracts: `docs/contracts.md`
+- Core Contracts (0.x — Pre-1.0): `docs/contracts.md`
 - ADRs (hard cap ≤ 12): `docs/adr/README.md`
 - Execution Roadmap & Work Units: `docs/development-plan.md`
 

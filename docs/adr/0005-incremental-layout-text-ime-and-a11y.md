@@ -20,6 +20,7 @@ UI frameworks frequently degrade in both latency and maintainability when they w
   - `NodeStyle::direction: LayoutDirection` (`Inherit | Ltr | Rtl`) resolves down from `UiTree::root_direction` and passes directly into `taffy::Style::direction` (`taffy 0.16` natively mirrors Flex Row, Grid alignment, and scroll gutters).
   - Store logical-aware 4-sided `EdgeInsets` (`start`, `end`, `top`, `bottom` + optional physical overrides `left`, `right` for non-mirroring HUD elements like minimaps/compasses) and resolve to physical `taffy::Rect` inside `to_taffy(resolved_dir, viewport)`.
 - On `DirtyFlags::LAYOUT`, sync only dirty Taffy styles/children and re-solve from the nearest layout containment boundary (viewport or fixed-size scroll/clip container) rather than invalidating the whole window.
+- Invalidate sparse input affines after layout only when bounds change. Paint culls off-screen plain text in clipped containers using font overhang and available layout metrics, preserving visible glyph overflow and focused IME geometry.
 - Cache leaf text measurements per solve keyed by `(NodeId, known_size_bits, avail_space_key)` invalidated by a node content+font-revision fingerprint.
 - **Explicit ban**: No custom fallback layout solver outside `taffy`.
 
@@ -36,16 +37,17 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 ### 3. UTF-16 IME, Host Query & Clipboard Helpers (`fret-core::text`)
 - Implement compact UTF-8/grapheme/word-boundary navigation (~400–500 LOC) directly in `fret-core::text`.
 - Store editing state in a sparse `SecondaryMap<NodeId, TextEditState>` column exposing the standard platform IME contract (`selected_range_utf16`, `marked_range_utf16`, `text_for_range`, `bounds_for_range`, `char_index_for_point`, `replace_text_in_range_utf16`), plus:
-  - **`UiTree::ime_query(&self) -> Option<ImeQuery>`** returning `{ node, purpose: ImePurpose::{Normal, Password}, cursor_area: Rect, marked_range_utf16 }` in surface-local logical pixels (mapping `SemanticsFlags::SECRET` to `Password` and falling back to the editor content rect when empty) so `fret-host` and every embedded engine bridge share one calculation;
-  - **Hostless clipboard helpers** (`copy_selection`, `cut_selection`, `paste_text`) honoring `is_text_editing`, active IME preedit guards, and `SemanticsFlags::SECRET` redaction.
+  - `UiTree::ime_query(root)` returns `ImeQuery { node, purpose, cursor_area, marked_range_utf16 }` in surface-local logical pixels. Secret editors use `ImePurpose::Password`.
+  - `copy_selection`, `cut_selection`, and `paste_text` take the surface root and enforce the current interaction scope, editing eligibility, and active preedit rules. Secret fields suppress clipboard export.
 - Reject conflicting accessibility text edits while IME preedit composition is active so CJK composition is never dropped or double-committed.
 
 ### 4. Host-Neutral Incremental Semantics & AccessKit (`fret-core::semantics` + `fret-host::a11y`)
 - `fret-core` NEVER depends on `accesskit`. It stores a sparse `SemanticsNode` column (`SemanticsRole`, `label`, `value`, `description`, `test_id`, `SemanticsFlags` including `FOCUSABLE | DISABLED | READ_ONLY | CHECKED | MIXED | EXPANDED | SELECTED | MODAL | HIDDEN | SECRET | AGENT_HIDDEN | CONFIRM_REQUIRED | DEBUG_OVERLAY`, `SemanticsActions`, `numeric`, `labelled_by`, `source_span`).
 - **Incremental A11y Invariants**:
   - Structural mutations (`append_child`, `remove_subtree`) MUST mark `DirtyFlags::A11Y` on the modified `parent` so AccessKit always receives updated child lists.
-  - Track `a11y_dirty: FxHashSet<NodeId>` separately from per-frame paint `clear_dirty()` so lazy `accesskit` activation (`update_if_active`) never loses updates between frames and pays 0 cost when no screen reader is active.
-  - Map `NodeId` to `u64` via `slotmap::Key::data().as_ffi()` with bit-63 = `0` for real UI nodes and bit-63 = `1` reserved for synthetic `Role::TextRun` child nodes (chunked at **`255` graphemes (`u8::MAX`)**, never `256`, so `character_index` values in `accesskit`'s `u8` `word_starts` never wrap to `0`).
+- Track `a11y_dirty` separately from per-frame paint. `A11yChange::Transform` records scroll and transform changes. Full updates include topology, bounds, and semantic properties. The adapter projects only while active.
+- Publish parent-local bounds and compose each scroll or local transform through AccessKit. A scroll viewport keeps its clipping bounds and owns a fixed-size transform node above its child list. Scrolling updates that transform without rebuilding descendant nodes or text runs.
+- Use bit 63 for synthetic projection nodes and `Role::TextRun` IDs. Chunk text runs at 255 graphemes so AccessKit's `u8` word starts remain valid.
 - `fret-host::a11y` consumes `a11y_dirty` nodes to emit incremental `accesskit::TreeUpdate` patches. It validates `ActionRequest`s against the current modal scope and node capabilities, then routes native edits or hands `SemanticActionRequest` to the host's controllers. [ADR-0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md)
 
 ## Consequences

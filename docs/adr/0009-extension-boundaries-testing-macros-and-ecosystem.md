@@ -21,7 +21,7 @@ Heavy-UI games and professional 3D engine editors demand extensible VFX (UI part
   - **UI → Engine/Curved 3D Meshes**: `UiSurface::Offscreen` renders any `UiTree` onto a caller RenderTexture (mapped onto curved cockpit glass, CRT screens, or holographic materials); callers raycast their 3D mesh UV `(u, v) -> (u * width, v * height)` and feed standard `InputEvent` (`PointerId::Ray`) into Fret.
 - **All Spatial Modes Covered by 3 `UiSurface` Primitives** (zero enum bloat):
   - `ScreenOverlay` (HUD & screen-anchored world markers/nameplates);
-  - `WorldSpace3D` (static/moving diegetic panels, camera-relative 2.5D tilted HUDs, caller-computed cylindrical/spherical Billboards, and multi-eye VR/XR stereo or split-screen via 1 `prepare` + multiple `render(pass, view_proj)` calls);
+  - `WorldSpace3D` supports diegetic panels, tilted HUDs, caller-computed billboards, and stereo or split-screen draws. Prepare one state and call `render(&state, pass, projection)` with each camera's projection.
   - `Offscreen` (arbitrary RenderTexture & curved 3D mesh projections).
 - **Explicit Prohibitions**: No `DrawCmd::CustomMesh` vertex-buffer cache and no closures inside `DrawList`.
 

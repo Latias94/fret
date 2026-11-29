@@ -37,11 +37,11 @@ flowchart LR
 ### 4. Unified Input, Semantics & Extensible Ecosystem ([ADR-0005](./adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0006](./adr/0006-headless-behaviors-widgets-and-reflection.md), [ADR-0007](./adr/0007-unified-input-focus-keymaps-and-dnd.md))
 - One zero-closure input pipeline handles `PointerEvents` 3D click pass-through, `PointerCapture`, multi-touch, `ActiveInputDevice` modality switching, scoped `SpatialNav`, context `Keymap`s, and cross-window `DragSession`s.
 - One sparse `SemanticsNode` + `UiSnapshot` + opt-in `UiObserver` spine powers incremental `accesskit`, the self-hosted Visual UI Inspector, and headless semantic testing/AI automation with zero duplication.
-- Heavy domain kits (node graphs, curve editors, `fret-bindgen`, `fret-derive`, `fret-fluent`, `fret-mcp`) live outside the 6 core crates on top of frozen seams (`MaterialDesc`, `ExternalTextureDesc`, `Localizer`, `AssetProvider`, `SandboxPolicy`).
+- Domain kits such as node graphs and curve editors live outside the six core crates. They use `MaterialDesc`, `ExternalTextureDesc`, `Localizer`, `AssetProvider`, and `SandboxPolicy`. [Core Contracts (0.x — Pre-1.0)](contracts.md)
 
 ### 5. Architectural Positioning, Cache Discipline & Explicit Non-Goals ([ADR-0010](./adr/0010-performance-registries-and-non-goals.md))
 - **Retained SoA**. Fret keeps permanent `NodeId`s in compact SoA columns with a 1:1 `TaffyTree` mirror and static-DAG `DataStore` bindings. The same in-place reconciler serves native builds, WASM, game mods, and streamed patches. [ADR-0010](./adr/0010-performance-registries-and-non-goals.md)
-- **3-Layer Official `.fret` Component Registries**: Styled UI packs (`fret-ui-app`, `fret-ui-studio`, future `fret-ui-hud`) and headless data engines (`fret-table`, `fret-grid`) live strictly outside the 6 core crates on top of the frozen ≤ 12 primitives and 36 Canonical Semantic Tokens.
+- **Official `.fret` component registries.** Styled UI packs (`fret-ui-app`, `fret-ui-studio`) and headless data engines (`fret-table`, `fret-grid`) compose the core's unstyled primitives and 36 semantic tokens. [Core Contracts (0.x — Pre-1.0)](contracts.md)
 - **Explicit Non-Goals**: Fret does not try to replace `egui` for 10-line ad-hoc debug windows, Tauri/WebView for Web-ecosystem SaaS apps, full Word/CSS document engines, or `Slint` MCU / LVGL for GPU-less microcontrollers.
 
 ## Navigate

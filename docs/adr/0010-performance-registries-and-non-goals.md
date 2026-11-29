@@ -23,14 +23,15 @@ As Fret approaches `0.2.0` and enters post-`0.2.0` cross-framework benchmarking 
   4. Non-subtractive monotonic `SegmentTree<f64>` `VirtualAxis` + keyed `NodePool`.
 - **Forbidden Caches (Unless Proven Necessary by Isolated `B1`–`B7` Profiles)**:
   - No cross-frame hit/listener/focus/paint replay machinery (`reuse_prepaint`/`reuse_paint`, `PathHash` node revival/eviction, tombstone slot arrays);
-  - No speculative GPU chunk allocators or persistent vertex-buffer caches without a frozen benchmark proving storage-buffer upload bandwidth is the bottleneck.
+  - Require a reproducible benchmark showing storage-buffer upload bandwidth is the bottleneck before adding a GPU chunk allocator or persistent vertex-buffer cache.
 - **Cross-Framework Benchmark Contract (`B1`–`B7`)**:
   - Head-to-head comparisons against Rust peers (`egui`, `gpui`, `slint`, optionally `floem`/`iced`/`RmlUi`) run exclusively in an isolated sibling workspace (`fret-bench`) so peer crates never enter Fret's workspace graph.
   - Every workload reports identical metrics: median/p95 CPU frame time, Rust heap allocations, GPU draw calls, uploaded bytes, resident RSS, plus cold/incremental compile time and binary size.
 
 ### 2. Three-Layer Official `.fret` Component Registries
-Official styled UI packs live **outside** the 6 frozen core crates and strictly follow a 3-layer separation:
-1. **Layer 1 — Frozen Unstyled Core**: `fret-core::behaviors` + `fret-core::semantics` + `≤ 12` orthogonal primitives in `fret-widgets`. Never hardcode visual design systems in Rust.
+Official styled UI packs live outside the six core crates and follow a three-layer structure.
+
+1. **Layer 1 — Unstyled Core.** `fret-core::behaviors`, `fret-core::semantics`, and up to 12 primitives in `fret-widgets` provide the building blocks. [Core Contracts (0.x — Pre-1.0)](../contracts.md)
 2. **Layer 2 — Official Pure-`.fret` Component Registries**. Declarative `.fret` particle templates and theme tokens follow the 36 Canonical Semantic Tokens. Both adoption paths support compiler-free in-place hot-reload. [ADR-0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md)
    - **Package import** (`@fret-ui/...`) for fast upgrades; or
    - **Copy-into-project ownership** so design teams and AI tools can customize `.fret` templates directly without forking Rust crates.

@@ -18,7 +18,7 @@ In-game HUDs, 3D diegetic panels, and multi-viewport GPU editors (`nara` + `dock
 - **Single Visual/Hit Order + Unclipped Overflow + Transforms**:
   - Hit-testing follows reverse paint order across `LayerStack`: **Persistent layers (toasts)** → **Active overlays/modals (top-to-bottom)** → **Main root tree**.
   - A parent skips child descent ONLY if it clips (`clip_children || overflow != Overflow::Visible`) AND the point lies outside its rect; unclipped containers always test children first (supporting floating badges/popups).
-  - Nodes inside transformed subtrees use a sparse `world_inv_affine: SecondaryMap<NodeId, Affine2>` cache (testing surface-space clip first, then inverse-transformed local bounds).
+  - Transformed nodes use a `SparseSecondaryMap` for local transforms and cached inverse affines. Test each clip in its inverse-transformed local bounds.
 - **`UiTree::dispatch_input(&mut self, root: NodeId, event: InputEvent) -> InputResponse`**:
   - `InputResponse { consumed: bool, accepts_text: bool, target: Option<NodeId>, viewport_hit: Option<(NodeId, [f32; 2])>, cursor: CursorIcon, pointer_lock: Option<bool> }`, where `CursorIcon` covers standard pointer, resize (`EwResize`, `NsResize`, `NeswResize`, `NwseResize`, `ColResize`, `RowResize`, `Move`), and status (`NotAllowed`, `Wait`, `Progress`, `Help`, `Copy`, `ZoomIn`, `ZoomOut`) cursors.
   - **`InputEvent::PointerLeave { id: PointerId }`**: cleanly clears hover chains when a pointer exits a window or a 3D ray leaves a `WorldSpace3D` panel without faking off-screen coordinates.
@@ -32,6 +32,11 @@ Using a reusable `ancestor_path: SmallVec<[NodeId; 16]>` (zero closures, zero he
 1. **Framework Intercept**: `LayerStack` modal shield/light-dismiss → active `DragSession` → active `PointerCapture` (bypasses hit-test!) → `Keymap` / `FocusScope` (for keyboard/gamepad).
 2. **Target Phase**: Diff old/new hover chains to toggle `PseudoState::HOVERED` (`DirtyFlags::PAINT` only), then run built-in primitive interaction.
 3. **Bubble Phase**: Walk `parent` upward for focus acquisition (`PointerDown`), scroll (`Wheel`), actions, and `RovingFocus`/`FocusScope` behaviors until consumed or hitting a `LayerStack` boundary.
+
+`UiTree::can_interact_in(root, id, intent)` is the shared eligibility check for dispatched input,
+capture, clipboard, IME, and semantic actions. It checks routed reachability, hidden and disabled
+ancestors, active modal and focus scopes, and read-only restrictions for edits. An open menu can
+allow semantic activation of its own anchor to close it.
 - **Multi-Touch & `PointerCapture`**:
   - `PointerId::{Mouse, Touch(u64), Pen(u64), Ray(u32)}` + `SmallVec<[PointerCapture; 4]>` and `pointer_hovers` stored directly on `UiTree`.
   - `PointerMove` carries both `(x, y)` and relative `delta: [f32; 2]` (enabling pointer-locked infinite `DragNumber` scrubbing and 3D viewport orbit).

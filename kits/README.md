@@ -50,4 +50,14 @@ thread-local allocation counter that installs a process-global allocator.
 The default `golden` feature uses a native offscreen `wgpu` adapter. Tests with this feature need a
 hardware or software adapter. `FRET_UPDATE_GOLDENS=1` recaptures PNG fixtures explicitly. On a
 pixel mismatch, `match_golden` saves the expected, actual, and difference images to a diagnostics
-directory. Disable default features for a CPU-only tester.
+directory. Enable `widgets` to include the optional built-in widget driver.
+
+The standalone DragNumber and CurveEditor tests use the same public input, semantic, and
+material APIs available to external widget authors. The `golden`-only build renders CurveEditor
+without a `fret-widgets` dependency. The CPU-only build exercises the external controllers and
+their session behavior.
+
+```bash
+cargo test --manifest-path kits/Cargo.toml --no-default-features -p fret-test
+cargo test --manifest-path kits/Cargo.toml --no-default-features --features golden -p fret-test
+```

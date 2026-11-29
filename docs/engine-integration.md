@@ -40,10 +40,11 @@ to Fret while it wants the keyboard, and always forward raw key releases to the 
 tracker. Dispatch shortcuts and editing commands before offering native printable text. A
 `TextCommit` from the window system carries committed IME text. On adapters with separate key
 and text events, avoid generating a second commit for active preedit. The native host uses
-`InputResponse::accepts_text` for this decision. Query `UiTree::ime_query()` after layout to
+`InputResponse::accepts_text` for this decision. Query `UiTree::ime_query(root)` after layout to
 publish OS IME enablement, `ImePurpose` (`Normal` / `Password`), and logical candidate rectangle,
-and use `UiTree::{copy_selection, cut_selection, paste_text}` for hostless clipboard wiring
-(automatically respecting `SemanticsFlags::SECRET` and active IME preedit). For CJK/SEA dictionary
+and pass the same surface root to `copy_selection`, `cut_selection`, and `paste_text`. These
+helpers enforce active modal and focus scopes, read-only edits, secret redaction, and preedit
+guards. For CJK/SEA dictionary
 segmentation, enable the opt-in `complex-scripts` feature on `fret-core` (or `fret-host`).
 [Host adapter](../crates/fret-host/src/session.rs)
 
@@ -84,6 +85,13 @@ consumes this queue, applies data binding actions, and returns actions for the a
 Resolve `UiAction::Trigger` through the action interner. Route a typed `DragDrop` through its
 payload kind and handle. Route `UiAction::SetPath` to the data or ECS attribute that owns the value.
 
+External widget controllers can advertise actions on `SemanticsNode`. The native bridge
+validates each request against the active interaction scope and node capabilities. Implement
+`HostApp::handle_semantic_action` to claim a `SemanticActionRequest { target, action, numeric }`
+for activation, numeric editing, expansion, or collapse. Return `true` after handling it.
+Returning `false` lets the built-in controller try the request. Native string edits go to the
+core text editor. [External widget tests](../kits/fret-test/tests/external_widget.rs)
+
 For engine Undo, start a transaction on `EditPhase::Begin`, apply `Live` updates without growing
 the undo stack, and commit one original/final value pair on `Commit`. On `Cancel`, restore the
 original value and discard that transaction. A standalone commit can record one operation
@@ -98,7 +106,9 @@ automation suppress feedback while still exercising the same UI actions.
 
 Apply actions at the start of your deterministic game or editor step. Update changed store paths
 from the resulting model and flush the mounted blueprint. Use stable `id` and `key` values for
-authored nodes so a reload preserves local focus, scroll, and drafts. Feed elapsed UI time to
+authored nodes so a reload can preserve compatible focus, scroll, and drafts. `state`, `computed`,
+and authored tokens are local to their mount. Use `extern` to declare shared host path kinds and
+read-only UI bindings. Feed elapsed UI time to
 `UiTree::tick_animations(dt)` (declarative `.fret` transitions and keyframes lower directly onto
 `UiTree`). Keep events and `EditPhase` attached to the originating surface when multiple windows
 share a model.
@@ -110,8 +120,11 @@ share a model.
 2. Call `extract_draw_list` into the surface's reusable draw list when layout or paint changed.
 3. Call `WgpuUiRenderer::prepare_with_fonts` with the target key and the logical `UiSurface`.
    Resolve each requested font through the `TextLayoutCache` and return a `FontSource` with its
-   face index, variation coordinates, and synthesis settings. Keep face IDs unique across
-   surfaces sharing one atlas.
+   face index, variation coordinates, and synthesis settings. `DrawList` carries its cache's
+   `(font_namespace, font_db_rev)` so local IDs can repeat across surfaces. A manual list has a
+   unique default namespace. To share a manual font database across lists, allocate a namespace
+   once with `fret_render::next_font_namespace()` and stamp each list with `set_font_scope`.
+   Advance the revision after changing the faces or synthesis for those local IDs.
 4. Record `renderer.render(&pass_state, &mut pass, projection)` into an engine pass. Use
    `ortho_projection(width, height)` for an overlay. Pass the camera view-projection matrix for
    `WorldSpace3D` where Fret also applies the surface model matrix. Submit and present through
@@ -124,9 +137,11 @@ when the engine places SDR UI white above or below `1.0` in a linear HDR pass. U
 `Color::from_srgb8` for author colors and `Color::from_linear` for already linear values.
 
 Use `tree.has_dirty_visuals()` to skip draw-list extraction when the tree is unchanged. Prepare
-the retained list for each rendered frame so renderer resource changes are picked up. A signature
-match reuses the prepared instances and reports zero instance and atlas upload bytes. Camera
-movement can render a static UI with the same prepared instances and a new projection. Call
+the retained list for each rendered frame to pick up changes to referenced resource registrations.
+On a cache hit, prepare reports zero instance and atlas upload bytes. A static world panel can
+render with a new camera projection directly. Pass a new `WorldSpace3D` model matrix or
+pixels-per-unit to prepare to update only uniforms. Gamma, HDR white scale, and target encoding
+are read at render time and also preserve prepared geometry. Call
 `UiPassState::staging_submitted` after submitting a `prepare_with_staging` upload to make it eligible
 for reuse. On WebGPU (`wasm32`), register a bundled font into `TextLayoutCache::font_collection_mut()`
 because browsers do not expose OS font directories. Instrument incremental work with
@@ -156,8 +171,10 @@ The `transfer` describes the samples returned by the view. A hardware-decoding s
 linear samples. An UNORM view of encoded pixels needs `ColorTransfer::Srgb`. Set `alpha` to the
 producer's convention. `owner` can hold an `Arc` to a native pool lease so prepared and submitted
 work keeps the backing allocation alive. On WebGPU, the view itself can hold the texture handle.
-When a producer resizes, update the registered view with `update_external_texture` and refresh
-prepared states if sampling metadata changes. Returning a frame to a native pool also requires
+When a producer resizes, call `update_external_texture`. A view or filter replacement with the
+same alpha and transfer modes takes effect on every prepared draw with zero instance uploads.
+Changing those modes or unregistering the texture affects only states using its `TextureId` on
+their next prepare. Returning a frame to a native pool also requires
 completion of the producer's engine work. [Texture contract](contracts.md#contract-1-drawlist--hostless-wgpu-rendering-fret-render--fret-wgpu)
 
 Render in the opposite direction by preparing a tree for `UiSurface::Offscreen`. Let an engine
@@ -229,12 +246,13 @@ constructing its format result.
 | `fret-nodes` | Apply `MountDelta` to maintain ports and graph handles. Draw connection segments at their UI order using a batchable `MaterialDesc`. |
 | `RadialMenu` | Compose focus, sectors, and a modal or dismissible overlay. Map a hit angle to an action, including gamepad navigation. |
 
-These are external extension designs. Register optional `CustomTagSpec`s for schema validation,
-then call `MountedBlueprint::take_delta` with each reconciliation. Use `tag` and `active_prop`
-to initialize spawned nodes, update changed properties, and release resources associated with
-removed nodes. Keep durable state in `DataStore` or a stable row or graph model. Keep transient,
-unpooled UI state in a `SecondaryMap<NodeId, _>` keyed by live nodes. Destroy and Release tab
-policies may require restoring the mount or presentation resources.
+Attach Rust-owned children to a trusted `host_slot id="..."` or a container registered through
+`CustomTagSpec`. Use `MountedBlueprint::check_ownership` to find attachments to ordinary blueprint
+nodes. After a reconciliation, use `take_delta`, `tag`, and `active_prop` to initialize and update
+controllers. Cancel transient edits, drags, scroll, and capture for `sessions_reset` before
+rebinding those nodes, including any affected Rust-owned controls. Release resources for `removed`
+nodes, which includes a host slot retagged as an ordinary node. Keep durable state in `DataStore`
+or a row or graph model keyed by stable identity. Keep controller sessions keyed by live `NodeId`.
 
 The official external registry namespaces are `fret-ui-app` for general applications and
 `fret-ui-studio` for dense editor surfaces. Resolve `@<pkg>/<path>` through your `AssetProvider`.
@@ -259,9 +277,12 @@ publish only a successful validation and patch transaction. [Sandbox ADR](adr/00
 
 ## Custom GPU passes
 
-Use `MaterialDesc` with the renderer's globals and instance layouts in groups 0 and 1. Prefix
-your WGSL source with the renderer's `QUAD_SHADER_PRELUDE`. Group 2 can carry
-caller textures, storage buffers, or animation data. For many four-vertex quads, use a batchable
+Register `MaterialDesc { target, pipeline, shader_clipped, batchable, extra_layout }` with the
+renderer. Use its globals and instance layouts in groups 0 and 1 and prefix your WGSL with
+`QUAD_SHADER_PRELUDE`. Group 2 can carry caller textures, storage buffers, or animation data.
+Update this group with `set_material_bind_group` to reuse the instances already prepared for
+that material. Pipeline replacement or removal affects only states using its registration.
+For many four-vertex quads, use a batchable
 pipeline and preserve the shader clip. For particles, set the custom draw's `vertex_count` to six
 vertices per particle and pull attributes with `vertex_index` in one additive draw. The renderer
 preserves paint order for this draw. Use premultiplied blend inputs where the pipeline requires

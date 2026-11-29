@@ -33,8 +33,15 @@ without recompiling Rust. Invalid reloads leave the live UI intact.
 | `computed` | `computed "hp_pct" "{clamp(player.hp / player.max_hp, 0, 1)}"` | Glitch-free static-DAG derived paths evaluated in topological `rank` order |
 | `keyframes` | `keyframes "pulse" { at 0.0 { opacity 0.4; }; at 1.0 { opacity 1; }; }` | Timeline animations (`offset` in `0.0..=1.0`, paint/transform properties only) |
 | `template` | `template "PlayerHud" { ... }` | Reusable UI subtree with optional `slot "name"` projection points |
-| `extern` *(opt)* | `extern "player.hp" f64 read-only=#true` | Optional host path contract recorded in `UiBlueprint::extract_manifest()` |
+| `extern` *(opt)* | `extern "player.hp" f64 read-only=#true` | Shared host path kind and UI write policy, also recorded in `UiBlueprint::extract_manifest()` |
 | `action` *(opt)* | `action "hud.cast"` | Optional action contract recorded in `UiBlueprint::extract_manifest()` |
+
+Each mount owns its `state`, `computed`, and authored token declarations in a unique `MountId`.
+Trusted mounts can let Fret allocate that namespace. Theme switches affect that mount's tokens.
+Compatible local state survives reload and resets on unmount. Host paths and system tokens are
+shared. Conflicting `extern` declarations are rejected, including conflicts across imports or
+with another active mount. The declared kind constrains host and UI writes until the final mount
+releases the contract. `read-only=#true` blocks UI writes while allowing host updates.
 
 ---
 
@@ -53,14 +60,14 @@ without recompiling Rust. Invalid reloads leave the live UI intact.
 - `if "{cond}" { ... }` — conditional subtree mounting/unmounting
 - `for item="row" in="{items}" key="id" { ... }` — keyed list reconciliation (always provide a stable `key`!)
 - `use "TemplateName" prop=val { ... }` / `use "ui::Button" { ... }` — template instantiation with optional `slot "<name>"`
-- Give interactive nodes an explicit `id="..."`. A row key also identifies a single root when its loop has an `id` or a distinct direct source path among siblings. Focus, scroll, IME drafts, and gestures migrate only when the explicit identity, tag, and write bindings match.
+- Give interactive nodes an explicit `id="..."`. A row key also identifies a single root when its loop has an `id` or a distinct direct source path among siblings. On source reload, focus, scroll, IME drafts, and gestures migrate when the explicit identity, tag, and write bindings match and the enclosing scope survives. Runtime flow or theme refreshes can also preserve unchanged unkeyed sessions.
 
 ### Third-Party Extension Tags (`CustomTagSpec`)
 External crates register `CustomTagSpec { tag, props }` at mount time to validate custom tags with `SourceSpan` diagnostics and receive incremental `MountDelta` updates.
 
 ### Attaching Rust Subtrees
 
-Use `host_slot id="viewport_tools"` for a plain host container, or register a custom tag when the controller needs authored props. Rust children in either container retain their sibling order while the container survives a reload. `slot "name"` projects template content and remains blueprint-owned. `MountedBlueprint::check_ownership` reports Rust attachments to ordinary blueprint nodes. Write blueprint-bound values through `DataStore`. [Tree ownership](./adr/0003-fret-kdl-grammar-and-hot-reload.md#3-tree-ownership)
+Use `host_slot id="viewport_tools"` for a plain host container in a trusted mount, or register a custom tag when the controller needs authored props. Rust children retain their sibling order while the container survives a reload. Removing or retagging a `host_slot` as an ordinary node removes its attached subtree and reports the old slot in `MountDelta::removed`. `slot "name"` projects template content and belongs to the blueprint. `MountedBlueprint::check_ownership` reports Rust attachments to ordinary blueprint nodes. Write blueprint-bound values through `DataStore`. [Tree ownership](./adr/0003-fret-kdl-grammar-and-hot-reload.md#3-tree-ownership)
 
 ---
 
@@ -132,7 +139,9 @@ Official `.fret` registries (`fret-ui-app`, `fret-ui-studio`) and portable third
 ## 7. Sandbox & Security Invariants
 
 Untrusted `.fret` files (game mods, plugins, AI streaming `PatchOp`s) run under `SandboxPolicy` + `SandboxLimits`:
+- Sandbox mounts accept only the granted primitive categories. `host_slot` is disallowed.
 - Raw `UiValue::Texture(_)` literals are rejected; textures must come from allowlisted `readable_host_paths` or `allowed_assets`.
+- Limits cover expanded edge shorthand bindings and operations as well as authored entries. Theme overrides intern only the token paths the mount uses.
 - Every `Format`/`Localize`/`state` output enforces `max_string_bytes` before allocation.
 - `AssetUri`s use `@<pkg>/<rel-path>` or relative paths and reject `:` / path traversal.
 - `BlueprintDraft::apply` validates into a shadow copy first — any syntax, limit, or policy failure rolls back atomically without touching the live UI.

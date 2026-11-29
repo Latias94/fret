@@ -1,6 +1,6 @@
 # Plan `W6`: `W5-Fix` + Runtime Invariants, Sandbox Hardening, True `O(1)` Local Scaling & Fine-Grained GPU Invalidation
 
-- **Status**: `[NEXT]`
+- **Status**: `[DONE]`
 - **Base Commit**: `b073973` (`W5`)
 - **Owning ADRs**: [ADR-0002](../adr/0002-three-tier-state-and-reactive-bindings.md), [ADR-0003](../adr/0003-fret-kdl-grammar-and-hot-reload.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md)
 
