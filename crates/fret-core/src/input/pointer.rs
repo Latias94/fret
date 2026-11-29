@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use super::{
-    ButtonState, Capture, CueTrigger, CursorIcon, DropAllowed, InputPath, InputResponse,
-    PointerButton, PointerCapture, PointerId, PointerInput, PointerPhase, take_by,
+    ButtonState, Capture, CueTrigger, DropAllowed, InputPath, InputResponse, PointerButton,
+    PointerCapture, PointerId, PointerInput, PointerPhase, take_by,
 };
 use crate::{
     NodeId, PseudoState, UiTree,
@@ -13,11 +13,6 @@ use crate::{
 
 impl UiTree {
     accessors! {
-        pub fn set_cursor(&mut self, id: NodeId, cursor: CursorIcon) -> () = {
-            if let Some(node) = self.input_node(id, true) {
-                node.cursor = Some(cursor);
-            }
-        };
         fn capture(&self, id: PointerId) -> Option<Capture> = self.input.captures.iter().find(|c| c.spec.id == id).copied();
         pub fn pointer_capture(&self, id: PointerId) -> Option<PointerCapture> = Some(self.capture(id)?.spec);
     }
@@ -89,7 +84,6 @@ impl UiTree {
         ));
     }
     pub(super) fn cancel_pointer(&mut self, id: PointerId, escape: bool) -> InputResponse {
-        self.update_hover(id, None, [0.0; 2]);
         let drag = self.pointer_drag(id).is_some() && self.end_drag(true).is_some();
         let target = self.set_capture(id, None, None).map(|c| {
             self.suppress(id, c.spec.button);
@@ -120,6 +114,7 @@ impl UiTree {
     pub(super) fn clear_pointers(&mut self, escape: bool) -> bool {
         let released = self.cancel_captures(|_, _| true, escape);
         if !escape {
+            self.input.pointer_positions.clear();
             self.clear_pointer_hovers();
             self.release_buttons(None);
         }
@@ -179,45 +174,6 @@ impl UiTree {
         self.cancel_captures(matches, false);
         self.clear_hovers(Some(root));
     }
-    pub(crate) fn clear_hovers(&mut self, root: Option<NodeId>) {
-        while let Some(&(id, _)) = self
-            .input
-            .hovers
-            .iter()
-            .find(|&&(_, hit)| root.is_none_or(|root| self.is_within(hit, root)))
-        {
-            self.update_hover(id, None, [0.0; 2]);
-        }
-    }
-    pub(super) fn update_hover(&mut self, id: PointerId, target: Option<NodeId>, point: [f32; 2]) {
-        let hovers = &mut self.input.hovers;
-        let old = take_by(hovers, |p| p.0 == id).map(|p| p.1);
-        hovers.extend(target.map(|target| (id, target)));
-        if old == target {
-            return;
-        }
-        for (mut node, enter) in [(old, false), (target, true)] {
-            while let Some(ancestor) = node {
-                let keep = if enter {
-                    self.pseudo_state(ancestor).contains(PseudoState::HOVERED)
-                } else {
-                    self.input
-                        .hovers
-                        .iter()
-                        .any(|&(_, hit)| self.is_within(hit, ancestor))
-                };
-                if keep {
-                    break;
-                }
-                self.set_pseudo_state(ancestor, PseudoState::HOVERED, enter);
-                if enter {
-                    self.emit_cue(ancestor, CueTrigger::Hover, id.source(), point);
-                }
-                node = self.route_parent(ancestor);
-            }
-        }
-    }
-
     pub(super) fn pointer(
         &mut self,
         root: NodeId,
@@ -227,6 +183,7 @@ impl UiTree {
     ) -> InputResponse {
         use PointerPhase::*;
         let PointerInput { id, point, phase } = event;
+        self.remember_pointer(root, id, point);
         if self
             .pointer_drag(id)
             .is_some_and(|drag| drag.lifetime.strong_count() == 0)
@@ -266,28 +223,21 @@ impl UiTree {
             return response;
         }
         let source = id.source();
-        let (hit, shield) = if capture.is_none() || releases {
-            self.layer_hit::<false>(root, point)
-        } else {
-            (None, false)
-        };
+        let (hit, shield) = self.layer_hit::<false>(root, point);
         let target = capture.map(|c| c.target).or(hit);
         let mut response = InputResponse::routed(target, shield);
         let press = releases.then(|| self.set_capture(id, None, None)).flatten();
-        if releases || matches!(phase, Move(_)) && self.input.device == id.device() {
+        let touch = matches!(id, PointerId::Touch(_));
+        if !touch || matches!(phase, Move(_)) || releases {
             let hover = if releases {
-                hit.filter(|_| !matches!(id, PointerId::Touch(_)))
+                hit.filter(|_| !touch)
             } else {
                 target
             };
-            self.update_hover(
-                id,
-                hover.filter(|&hit| {
-                    self.input.device == id.device()
-                        && self.can_interact_in(root, hit, Interaction::Pointer)
-                }),
-                point,
-            );
+            self.hover_at(root, id, point, hover);
+        }
+        if id != PointerId::Mouse {
+            response.cursor = self.pointer_cursor(root, id, hit);
         }
         let Some(target) = target else {
             if shield
@@ -319,21 +269,6 @@ impl UiTree {
                 .contains(x, y)
                 .then_some((target, [x - rect.x, y - rect.y]));
         }
-        use CursorIcon::{Crosshair, Default, Grabbing, Pointer, Text};
-        let clickable = || {
-            path.iter()
-                .any(|&id| self.event_action(id, "click").is_some())
-        };
-        response.cursor = path
-            .iter()
-            .find_map(|&id| self.input.nodes.get(id)?.cursor)
-            .unwrap_or_else(|| match () {
-                _ if capture.is_some_and(|c| c.pointer_lock) => Grabbing,
-                _ if self.is_text_editing(target) => Text,
-                _ if viewport => Crosshair,
-                _ if clickable() => Pointer,
-                _ => Default,
-            });
         if let Down(button) = phase {
             let focus = viewport.then_some(target).or_else(|| {
                 path.iter()

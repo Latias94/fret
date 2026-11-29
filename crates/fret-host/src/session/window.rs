@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use accesskit_winit::Adapter;
-use fret_core::ImePurpose;
+use fret_core::{CursorIcon, ImePurpose};
 use fret_render::UiSurface;
 use fret_wgpu::UiPassState;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
@@ -14,6 +14,7 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, ImePurpose as WinitIme, Window};
 
 use super::gpu::gpu_error;
+use super::input::cursor_icon;
 use super::{HostConfig, HostError, HostEvent, HostSession, HostedSurface, SharedGpuContext};
 use crate::a11y::Accessibility;
 use crate::dock::{
@@ -46,6 +47,7 @@ records! {
         pub(super) pass: UiPassState, pub(super) coordinates: SurfaceCoordinates, pub(super) accesskit: Adapter,
         pub(super) a11y: Accessibility, pub(super) clipboard: Option<arboard::Clipboard>, pub(super) modifiers: NativeModifiers,
         pub(super) cursor: Option<PhysicalPosition<f64>>, pub(super) lock: LockOwner, pub(super) frame: Option<Instant>,
+        ui_cursor: CursorIcon,
         pub(super) extracted: Option<SurfaceId>, pub(super) retiring: bool, pub(super) active: Option<SurfaceId>,
         pub(super) pending: Option<(SurfaceId, Option<PresentationTicket>)>,
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -65,6 +67,7 @@ impl NativeWindow {
                 window, surface, config, coordinates, accesskit,
                 a11y: Accessibility::default(), pass: gpu.renderer.create_pass_state(),
                 clipboard: None, modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
+                ui_cursor: CursorIcon::Default,
                 frame: None, extracted: None, retiring: false, active: None, pending: None,
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 focused_at: None,
@@ -97,6 +100,13 @@ impl NativeWindow {
     pub(super) fn point(&self, cursor: PhysicalPosition<f64>) -> Option<[f32; 2]> {
         in_client(cursor, self.coordinates.pixels)
             .then(|| self.coordinates.logical([cursor.x, cursor.y]))
+    }
+
+    pub(super) fn set_ui_cursor(&mut self, icon: CursorIcon) {
+        if self.ui_cursor != icon {
+            self.window.set_cursor(cursor_icon(icon));
+            self.ui_cursor = icon;
+        }
     }
 
     pub(super) fn pointer_lock(&mut self, request: bool) -> bool {

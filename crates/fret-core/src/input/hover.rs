@@ -1,0 +1,187 @@
+use super::{CueTrigger, CursorIcon, InputPath, PointerId, PointerPosition, take_by};
+use crate::{NodeId, PseudoState, UiTree, behaviors::Interaction};
+
+impl UiTree {
+    pub fn set_cursor(&mut self, id: NodeId, cursor: CursorIcon) {
+        if let Some(node) = self.input_node(id, true)
+            && node.cursor.replace(cursor) != Some(cursor)
+        {
+            self.invalidate_pointer_geometry();
+        }
+    }
+
+    /// Current mouse cursor after dispatch or synthetic hover reconciliation.
+    pub fn cursor_icon(&self) -> CursorIcon {
+        self.input.cursor
+    }
+
+    pub(crate) fn invalidate_pointer_geometry(&mut self) {
+        self.input.hover_dirty = true;
+    }
+
+    pub(crate) fn reconcile_active_pointer_hover(&mut self) {
+        if self.input.hover_dirty
+            && let Some(root) = self.input.root
+        {
+            self.reconcile_pointer_hover(root);
+        }
+    }
+
+    /// Re-hit-tests stationary pointers without dispatching movement or press events.
+    pub fn reconcile_pointer_hover(&mut self, root: NodeId) {
+        self.input.hover_dirty = false;
+        self.cancel_occluded_input();
+        let positions = self.input.pointer_positions.clone();
+        self.refresh_affines();
+        for position in positions.into_iter().filter(|p| p.root == root) {
+            let PointerPosition { id, point, .. } = position;
+            let hit = self.layer_hit::<false>(root, point).0;
+            if let Some(capture) = self.pointer_capture(id)
+                && self
+                    .input
+                    .hovers
+                    .iter()
+                    .any(|(pointer, path)| *pointer == id && path.contains(&capture.target))
+                && hit.is_some_and(|hit| !self.is_within(hit, capture.target))
+                && self
+                    .node_inverse(capture.target)
+                    .zip(self.bounds(capture.target))
+                    .is_some_and(|(inverse, bounds)| {
+                        let [x, y] = inverse.point(point);
+                        bounds.contains(x, y)
+                    })
+            {
+                self.cancel_pointer(id, false);
+            }
+            self.hover_at(root, id, point, hit);
+        }
+        self.refresh_mouse_cursor(root);
+    }
+
+    pub(super) fn remember_pointer(&mut self, root: NodeId, id: PointerId, point: [f32; 2]) {
+        if matches!(id, PointerId::Touch(_)) || !point.into_iter().all(f32::is_finite) {
+            return;
+        }
+        let value = PointerPosition { root, id, point };
+        if let Some(previous) = self.input.pointer_positions.iter_mut().find(|p| p.id == id) {
+            *previous = value;
+        } else {
+            self.input.pointer_positions.push(value);
+        }
+    }
+
+    pub(super) fn forget_pointer(&mut self, id: PointerId) {
+        self.input.pointer_positions.retain(|p| p.id != id);
+        self.update_hover(id, InputPath::new(), [0.0; 2]);
+    }
+
+    pub(super) fn hover_at(
+        &mut self,
+        root: NodeId,
+        id: PointerId,
+        point: [f32; 2],
+        hit: Option<NodeId>,
+    ) {
+        let target = hit.filter(|&hit| {
+            self.input.device == id.device()
+                && self.can_interact_in(root, hit, Interaction::Pointer)
+        });
+        let mut path = std::mem::take(&mut self.input.hover_path);
+        path.clear();
+        if let Some(target) = target {
+            self.route(root, target, &mut path);
+        }
+        self.update_hover(id, path, point);
+    }
+
+    pub(super) fn refresh_mouse_cursor(&mut self, root: NodeId) {
+        let id = PointerId::Mouse;
+        let hit = self
+            .input
+            .hovers
+            .iter()
+            .find(|(pointer, _)| *pointer == id)
+            .and_then(|(_, path)| path.first().copied());
+        self.input.cursor = self.pointer_cursor(root, id, hit);
+    }
+
+    pub(super) fn pointer_cursor(
+        &self,
+        root: NodeId,
+        id: PointerId,
+        hit: Option<NodeId>,
+    ) -> CursorIcon {
+        use CursorIcon::{Crosshair, Default, Grabbing, Pointer, Text};
+        if self.pointer_drag(id).is_some() {
+            return Grabbing;
+        }
+        if self
+            .pointer_capture(id)
+            .is_some_and(|capture| capture.pointer_lock)
+        {
+            return Grabbing;
+        }
+        let Some(target) = hit.filter(|&hit| self.can_interact_in(root, hit, Interaction::Pointer))
+        else {
+            return Default;
+        };
+        self.routed_ancestors(root, target)
+            .find_map(|id| self.input.nodes.get(id)?.cursor)
+            .unwrap_or_else(|| {
+                if self.is_text_editing(target) {
+                    Text
+                } else if self.interactive_viewport(target) {
+                    Crosshair
+                } else if self
+                    .routed_ancestors(root, target)
+                    .any(|id| self.event_action(id, "click").is_some())
+                {
+                    Pointer
+                } else {
+                    Default
+                }
+            })
+    }
+
+    pub(crate) fn clear_hovers(&mut self, root: Option<NodeId>) {
+        while let Some(id) = self
+            .input
+            .hovers
+            .iter()
+            .find(|(_, path)| root.is_none_or(|root| path.contains(&root)))
+            .map(|(id, _)| *id)
+        {
+            self.update_hover(id, InputPath::new(), [0.0; 2]);
+        }
+    }
+
+    fn update_hover(&mut self, id: PointerId, path: InputPath, point: [f32; 2]) {
+        let old = take_by(&mut self.input.hovers, |(pointer, _)| *pointer == id)
+            .map_or_else(InputPath::new, |(_, path)| path);
+        if old != path {
+            for &node in &old {
+                if !path.contains(&node)
+                    && !self
+                        .input
+                        .hovers
+                        .iter()
+                        .any(|(_, other)| other.contains(&node))
+                {
+                    self.set_pseudo_state(node, PseudoState::HOVERED, false);
+                    self.trigger(node, "pointer-leave", id.source());
+                }
+            }
+            for &node in &path {
+                if !self.pseudo_state(node).contains(PseudoState::HOVERED) {
+                    self.set_pseudo_state(node, PseudoState::HOVERED, true);
+                    self.trigger(node, "pointer-enter", id.source());
+                    self.emit_cue(node, CueTrigger::Hover, id.source(), point);
+                }
+            }
+        }
+        if !path.is_empty() {
+            self.input.hovers.push((id, path));
+        }
+        self.input.hover_path = old;
+    }
+}

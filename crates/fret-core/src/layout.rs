@@ -415,6 +415,7 @@ pub fn layout_tree(
         && layout.pending.is_empty()
         && tree.root_direction == layout.root_direction
     {
+        tree.reconcile_active_pointer_hover();
         return;
     }
     tree.dirty_visuals |= layout.viewport != Some(metrics);
@@ -482,7 +483,9 @@ pub fn layout_tree(
     layout.pending.clear();
     if bounds_changed {
         tree.invalidate_affines();
+        tree.invalidate_pointer_geometry();
     }
+    tree.reconcile_active_pointer_hover();
     tree.track_observation(|stats| stats.layout_passes += 1);
 }
 

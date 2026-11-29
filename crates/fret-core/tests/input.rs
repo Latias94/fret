@@ -811,7 +811,7 @@ fn modal_shield_cancels_capture_without_routing_to_overlay() {
     for event in [motion.clone(), wheel, motion.clone(), up(id, 5.0, 5.0)] {
         let response = tree.dispatch_input(root, event);
         assert!(response.consumed && response.target.is_none());
-        assert!(!tree.pseudo_state(button).contains(PseudoState::HOVERED));
+        assert!(tree.pseudo_state(button).contains(PseudoState::HOVERED));
     }
     assert!(tree.drain_actions().next().is_none());
     assert_eq!(

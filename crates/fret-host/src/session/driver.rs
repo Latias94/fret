@@ -22,7 +22,7 @@ use winit::window::WindowId;
 #[cfg(feature = "vello")]
 use super::gpu::VectorFrame;
 use super::gpu::gpu_error;
-use super::input::{NativeKey, cursor_icon, ime_input, mouse_button, surface_input, touch_input};
+use super::input::{NativeKey, ime_input, mouse_button, surface_input, touch_input};
 use super::window::{live_window, native_drop_target};
 use super::{
     DOCK_DRAG, HostApp, HostCommand, HostConfig, HostError, HostEvent, HostSession, HostedSurface,
@@ -330,6 +330,7 @@ impl<A: HostApp> Driver<A> {
                 window.extracted = Some(surface);
                 ui.tree.clear_dirty();
             }
+            window.set_ui_cursor(ui.tree.cursor_icon());
             gpu.prepare(ui, window, screen)?;
             let view = frame.texture.create_view(&Default::default());
             {
@@ -370,6 +371,9 @@ impl<A: HostApp> Driver<A> {
                 },
                 |driver, response| { driver.actions(event_loop, id, None, response); },
             );
+            if self.session.active_mut(id).is_some_and(|(_, _, ui)| !ui.tree.pending_actions().is_empty()) {
+                self.actions(event_loop, id, None, InputResponse::default());
+            }
             self.refresh_native(id);
             let commands = self.app.presented(surface, id, stats);
             self.commands(event_loop, commands);
@@ -402,8 +406,8 @@ impl<A: HostApp> Driver<A> {
                 if response.pointer_lock == Some(false) { window.pointer_lock(false); }
             }
             if matches!(event, Some(InputEvent::PointerMove { .. } | InputEvent::PointerDown { .. }
-                | InputEvent::PointerUp { .. } | InputEvent::PointerLeave { .. })) {
-                window.window.set_cursor(cursor_icon(response.cursor));
+                | InputEvent::PointerUp { .. } | InputEvent::PointerLeave { .. } | InputEvent::Wheel { .. })) {
+                window.set_ui_cursor(response.cursor);
             }
             window.window.request_redraw();
             response.accepts_text &= response.target == ui.tree.focused();

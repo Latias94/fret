@@ -313,7 +313,11 @@ impl UiTree {
             }
         };
         pub(crate) fn animate_property(&mut self, id: NodeId, prop: MotionProperty, value: &UiValue) -> bool =
-            prop.value(value).is_some_and(|value| self.apply_motion(id, prop, value, true));
+            {
+                let changed = prop.value(value).is_some_and(|value| self.apply_motion(id, prop, value, true));
+                if changed && prop.spatial() { self.reconcile_active_pointer_hover(); }
+                changed
+            };
     }
     pub fn set_transitions(&mut self, id: NodeId, specs: &[(MotionProperty, TransitionSpec)]) {
         if self.kind(id).is_none() || specs.is_empty() && !self.motion.nodes.contains_key(&id) {
@@ -386,6 +390,7 @@ impl UiTree {
         });
         self.motion.nodes = nodes;
         self.motion.active = active;
+        self.reconcile_active_pointer_hover();
         busy
     }
     fn apply_motion(

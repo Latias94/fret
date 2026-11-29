@@ -122,6 +122,10 @@ impl UiTree {
             self.invalidate(id, DirtyFlags::A11Y, InvalidationCause::Semantics);
             if next.intersects(changed & (F::HIDDEN | F::DISABLED)) { self.suspend_input(id); }
             if next.intersects(changed & F::READ_ONLY) { self.cancel_text_edits_in(id); }
+            if changed.intersects(F::HIDDEN | F::DISABLED | F::READ_ONLY) {
+                self.invalidate_pointer_geometry();
+                self.reconcile_active_pointer_hover();
+            }
             if changed.intersects(F::DEBUG_OVERLAY | F::HIDDEN) && let Some(parent) = self.parent(id) { self.mark_semantics(parent); }
         };
         pub fn semantic_flags(&self, id: NodeId) -> SemanticsFlags = {

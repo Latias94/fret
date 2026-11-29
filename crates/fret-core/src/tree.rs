@@ -514,6 +514,7 @@ impl UiTree {
             if let Some(slot) = self.bounds.get_mut(id) && update(slot, rect) {
                 self.mark_semantics(id);
                 self.dirty_visuals = true;
+                self.invalidate_pointer_geometry();
                 if self.transforms.contains_key(id) { self.invalidate_affines(); }
             }
         };
@@ -719,8 +720,9 @@ impl UiTree {
         let flags = old.changed_flags(&style);
         if !flags.is_empty() {
             let order_changed = old.paint_order_key() != style.paint_order_key();
+            let pointer_changed = old.pointer_events != style.pointer_events;
             *old = style;
-            self.style_changed(id, flags, order_changed);
+            self.style_changed(id, flags, order_changed, pointer_changed);
         }
         Ok(())
     }
@@ -751,9 +753,11 @@ impl UiTree {
         }
         let style = &mut self.styles[id];
         let order = style.paint_order_key();
+        let pointer_events = style.pointer_events;
         if let Some(flags) = style.update_property(prop, value) {
             let order_changed = order != style.paint_order_key();
-            return self.style_changed(id, flags, order_changed);
+            let pointer_changed = pointer_events != style.pointer_events;
+            return self.style_changed(id, flags, order_changed, pointer_changed);
         }
         if self.kinds[id].text_content().is_none() {
             return false;
@@ -770,7 +774,13 @@ impl UiTree {
         self.mark_dirty(id, TEXT_LAYOUT);
         true
     }
-    fn style_changed(&mut self, id: NodeId, flags: DirtyFlags, order_changed: bool) -> bool {
+    fn style_changed(
+        &mut self,
+        id: NodeId,
+        flags: DirtyFlags,
+        order_changed: bool,
+        pointer_changed: bool,
+    ) -> bool {
         if order_changed {
             self.invalidate_paint_order();
         }
@@ -781,6 +791,9 @@ impl UiTree {
             }
         }
         self.invalidate(id, flags, InvalidationCause::Property);
+        if (order_changed || pointer_changed) && !self.layers.is_closed(id) {
+            self.reconcile_active_pointer_hover();
+        }
         !flags.is_empty()
     }
     pub fn set_pseudo_state(&mut self, id: NodeId, flag: PseudoState, enabled: bool) {
@@ -796,8 +809,12 @@ impl UiTree {
         let mut flags = Dirty::PAINT;
         flags.set(Dirty::A11Y, changed.intersects(SEMANTIC_PSEUDO));
         self.invalidate(id, flags, InvalidationCause::Interaction);
-        if enabled && changed.contains(PseudoState::DISABLED) {
-            self.suspend_input(id);
+        if changed.contains(PseudoState::DISABLED) {
+            if enabled {
+                self.suspend_input(id);
+            }
+            self.invalidate_pointer_geometry();
+            self.reconcile_active_pointer_hover();
         }
     }
     pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags, cause: InvalidationCause) {
@@ -814,6 +831,9 @@ impl UiTree {
                 self.mark_semantics(id);
             }
             self.layout.invalidate(id, flags);
+            if flags.contains(DirtyFlags::HIT) {
+                self.invalidate_pointer_geometry();
+            }
             self.observe_invalidation(id, flags, cause);
         }
     }
@@ -912,7 +932,9 @@ impl UiTree {
             self.kind(id).ok_or(TreeError::MissingNode)?;
             let old = self.transform(id).unwrap_or_default();
             self.motion.retarget_transform(id, old, &mut transform);
-            Ok(self.write_transform(id, transform))
+            let changed = self.write_transform(id, transform);
+            self.reconcile_active_pointer_hover();
+            Ok(changed)
         };
         fn local_inverse(&self, id: NodeId) -> Option<Affine2> = self.transform(id)
             .map_or(Some(Affine2::IDENTITY), |t| t.affine(self.bounds[id]).inverse(1e-6));

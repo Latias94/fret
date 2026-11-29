@@ -22,6 +22,9 @@ In-game HUDs, 3D diegetic panels, and multi-viewport GPU editors (`nara` + `dock
 - **`UiTree::dispatch_input(&mut self, root: NodeId, event: InputEvent) -> InputResponse`**:
   - `InputResponse { consumed: bool, accepts_text: bool, target: Option<NodeId>, viewport_hit: Option<(NodeId, [f32; 2])>, cursor: CursorIcon, pointer_lock: Option<bool> }`, where `CursorIcon` covers standard pointer, resize (`EwResize`, `NsResize`, `NeswResize`, `NwseResize`, `ColResize`, `RowResize`, `Move`), and status (`NotAllowed`, `Wait`, `Progress`, `Help`, `Copy`, `ZoomIn`, `ZoomOut`) cursors.
   - **`InputEvent::PointerLeave { id: PointerId }`**: cleanly clears hover chains when a pointer exits a window or a 3D ray leaves a `WorldSpace3D` panel without faking off-screen coordinates.
+  - Non-touch pointers retain their last surface-local positions until leave or cancel. Geometry and
+    layer changes reconcile hover and the cursor at those positions. `pointer-enter` and
+    `pointer-leave` actions fire on changed nodes without synthesizing pointer movement or clicks.
   - **On-demand scheduling queries**: `UiTree::has_dirty_visuals(&self) -> bool` and `UiTree::has_active_animations(&self) -> bool` let standalone desktop/WebGPU/mobile hosts sleep cleanly at 0% GPU when idle.
   - **Capture-release non-leakage**: On `PointerUp`, compute `consumed = was_captured || target.is_some()` BEFORE clearing capture so releasing a UI drag never leaks a stray click into the 3D scene.
   - **Fail-closed occlusion**: When a modal/popover/menu is open, clicks outside its subtree return `consumed = true` (`Blocked` for `dockspace` `PointerClearance` and engine 3D gizmos).

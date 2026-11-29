@@ -2,6 +2,7 @@
 
 mod drag;
 mod hit;
+mod hover;
 mod keyboard;
 mod pointer;
 
@@ -273,9 +274,12 @@ records! {
     enum ButtonState { Held, Suppressed, AwaitRelease, }
     #[derive(Clone, Copy)]
     struct PointerInput { id: PointerId, point: [f32; 2], phase: PointerPhase }
+    #[derive(Clone, Copy)]
+    struct PointerPosition { root: NodeId, id: PointerId, point: [f32; 2] }
     #[derive(Default)]
     pub(crate) struct InputState {
-        captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(PointerId, NodeId); 4]>,
+        captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(PointerId, InputPath); 4]>, hover_path: InputPath,
+        pointer_positions: SmallVec<[PointerPosition; 4]>, hover_dirty: bool, cursor: CursorIcon,
         buttons: SmallVec<[((PointerId, PointerButton), ButtonState); 4]>, ancestor_path: InputPath,
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
         drag_sources: FxHashMap<NodeId, DragPayload>, drag_lifetimes: FxHashMap<NodeId, Arc<()>>,
@@ -423,6 +427,7 @@ impl UiTree {
             || self.input.nodes.get(id).is_some_and(|node| node.owns_activation);
         pub(crate) fn remove_input_node(&mut self, id: NodeId) -> () = {
             if self.input.root == Some(id) { self.input.root = None; }
+            self.input.pointer_positions.retain(|pointer| pointer.root != id);
             self.input.nodes.remove(id);
             self.input.drag_sources.remove(&id);
             self.input.drag_lifetimes.remove(&id);
@@ -506,17 +511,20 @@ impl UiTree {
         self.input.root = self.kind(root).is_some().then_some(root);
         self.input.activation = None;
         self.input.navigation = None;
+        self.reconcile_active_pointer_hover();
         self.refresh_affines();
         let mut path = std::mem::take(&mut self.input.ancestor_path);
         path.clear();
-        let mut response = if let Some(pointer) = event.pointer() {
+        let pointer = event.pointer();
+        let mut response = if let Some(pointer) = pointer {
             self.pointer(root, pointer, &mut path, drop_allowed)
         } else if let InputEvent::PointerCancel { id } = event {
+            self.forget_pointer(id);
             let response = self.cancel_pointer(id, false);
             self.release_buttons(Some(id));
             response
         } else if let InputEvent::PointerLeave { id } = event {
-            self.update_hover(id, None, [0.0; 2]);
+            self.forget_pointer(id);
             if self.pointer_drag(id).is_some() {
                 self.set_drag_over(None);
             }
@@ -525,6 +533,11 @@ impl UiTree {
             self.dispatch_keys(root, event, &mut path)
         };
         self.input.ancestor_path = path;
+        self.reconcile_active_pointer_hover();
+        self.refresh_mouse_cursor(root);
+        if pointer.is_some_and(|pointer| pointer.id == PointerId::Mouse) {
+            response.cursor = self.cursor_icon();
+        }
         response.pointer_lock = self.take_pointer_lock_request();
         response
     }

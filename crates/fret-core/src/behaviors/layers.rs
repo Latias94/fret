@@ -101,7 +101,6 @@ impl UiTree {
         if self.layers.contains(id) {
             return Ok(());
         }
-        self.clear_pointer_hovers();
         self.layers.roots.insert(id, Some(surface));
         let entry = OpenLayer {
             layer,
@@ -119,7 +118,7 @@ impl UiTree {
         if layer.kind.traps_focus() {
             self.focus_layer(surface, id, |_| true);
         }
-        self.cancel_occluded_input();
+        self.reconcile_pointer_hover(surface);
         Ok(())
     }
     pub fn close_layer(&mut self, root: NodeId) -> bool {
@@ -128,6 +127,7 @@ impl UiTree {
         };
         let recovery = self.close_layer_at(index);
         self.restore_layer_focus(recovery, |_| true);
+        self.reconcile_active_pointer_hover();
         true
     }
     fn close_layer_at(&mut self, index: usize) -> Option<OpenLayer> {
@@ -141,7 +141,6 @@ impl UiTree {
         let focused = self.focused_in(root).is_some();
         let restore =
             focused || self.focused().is_none() && self.layers.input_scope(surface) == Some(root);
-        self.clear_pointer_hovers();
         self.layers.open.remove(index);
         self.layers.roots.insert(root, None);
         for index in 0..self.layers.open.len() {

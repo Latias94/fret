@@ -111,6 +111,9 @@ impl UiTree {
     ) -> Option<NodeId> {
         let style = self.styles.get(root)?;
         if style.display == Display::None
+            || self
+                .authored_semantics(root)
+                .is_some_and(|node| node.flags.contains(SemanticsFlags::HIDDEN))
             || if INSPECT {
                 self.authored_semantics(root).is_some_and(|node| {
                     node.flags

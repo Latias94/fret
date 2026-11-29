@@ -220,6 +220,7 @@ impl UiTree {
                 reachable |= node == root || self.layers.surface(node) == Some(root);
                 scoped |= scope == Some(node);
                 !self.availability_flags(node).intersects(blocked)
+                    && (intent != Interaction::Pointer || self.styles[node].pointer_events != crate::PointerEvents::None)
             }) && reachable && scoped
         };
         pub(crate) fn focus_trap(&self, root: NodeId) -> Option<NodeId> = self.focus_trap_in(root, self.keyboard_layer(root, self.focused()));
