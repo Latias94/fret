@@ -36,6 +36,7 @@ fn focus_find_and_reload_preserve_identity_and_separate_cues() {
     let [button] = finder.find(&ui.snapshot()).try_into().unwrap();
     ui.dispatch(InputEvent::KeyDown {
         stroke: KeyStroke {
+            physical_key: None,
             key: KeyCode::Tab,
             modifiers: Default::default(),
         },

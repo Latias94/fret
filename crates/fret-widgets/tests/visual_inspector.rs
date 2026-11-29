@@ -305,6 +305,7 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
     assert_eq!(scene.click("Pick"), VisualAction::Handled);
     assert!(scene.send(InputEvent::KeyDown {
         stroke: KeyStroke {
+            physical_key: None,
             key: KeyCode::Escape,
             modifiers: Modifiers::default()
         },

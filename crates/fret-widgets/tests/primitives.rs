@@ -98,6 +98,7 @@ impl Ui {
     fn key(&mut self, key: KeyCode) -> InputResponse {
         self.send(InputEvent::KeyDown {
             stroke: KeyStroke {
+                physical_key: None,
                 key,
                 modifiers: Modifiers::default(),
             },

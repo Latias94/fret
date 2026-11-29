@@ -825,6 +825,7 @@ impl VisualInspector {
             KeyDown {
                 stroke:
                     KeyStroke {
+                        physical_key: None,
                         key: KeyCode::Escape,
                         ..
                     },

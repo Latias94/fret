@@ -315,30 +315,19 @@ impl Editor {
         primary.tree.append_child(fields, inspector.root)?;
         style_inspector(&mut primary, &inspector, mount.namespace());
         let undo_action = primary.store.action_interner_mut().intern("editor.undo");
-        for modifiers in [
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                meta: true,
-                ..Modifiers::default()
-            },
-        ] {
-            primary.tree.keymap_mut().bind(KeyBinding {
-                chord: [KeyStroke {
-                    key: KeyCode::Character("z".into()),
-                    modifiers,
-                }]
-                .into_iter()
-                .collect(),
-                context: None,
-                action: undo_action,
-                layer: 0,
-                allow_in_text_input: false,
-                repeat: false,
-            });
-        }
+        primary.tree.keymap_mut().bind(KeyBinding {
+            chord: [KeyStroke::logical(
+                KeyCode::Character("z".into()),
+                Modifiers::PRIMARY,
+            )]
+            .into_iter()
+            .collect(),
+            context: None,
+            action: undo_action,
+            layer: 0,
+            allow_in_text_input: false,
+            repeat: false,
+        });
         let workspace = Workspace {
             mount,
             hierarchy,

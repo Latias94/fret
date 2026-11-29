@@ -224,6 +224,9 @@ fn native_key(
 ) {
     for state in [ElementState::Pressed, ElementState::Released] {
         NativeKey {
+            key_without_modifiers: None,
+            physical_key: None,
+            right_alt: false,
             key: &key,
             state,
             repeat: false,
@@ -486,11 +489,7 @@ fn hierarchy_and_undo(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu
         "reflected size changed the rendered mesh"
     );
 
-    let undo = Modifiers {
-        ctrl: !cfg!(target_os = "macos"),
-        meta: cfg!(target_os = "macos"),
-        ..Modifiers::default()
-    };
+    let undo = Modifiers::PRIMARY;
     native_key(editor, ui, Key::Character("z".into()), Some("z"), undo);
     assert!(editor.workspace.undo.is_empty());
     assert_eq!(editor.workspace.objects[last_id].size, value);

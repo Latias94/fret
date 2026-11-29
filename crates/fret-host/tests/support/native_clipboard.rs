@@ -18,12 +18,10 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
     tree.set_text_input(root, true);
     tree.set_focus(Some(root));
     tree.set_text_selection_utf16(root, [0, 2]);
-    let command = Modifiers {
-        ctrl: true,
-        ..Default::default()
-    };
+    let command = Modifiers::PRIMARY;
     tree.keymap_mut().bind(KeyBinding {
         chord: [KeyStroke {
+            physical_key: None,
             key: KeyCode::Character("v".into()),
             modifiers: command,
         }]
@@ -39,6 +37,9 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
     let mut buffer = String::new();
     let mut press = |ui: &mut HostedSurface, key: &str, modifiers| {
         NativeKey {
+            key_without_modifiers: None,
+            physical_key: None,
+            right_alt: false,
             key: &Key::Character(key.into()),
             state: ElementState::Pressed,
             repeat: false,
@@ -137,11 +138,9 @@ fn a_shortcut_blocking_layer_prevents_native_clipboard_and_ime_on_background_foc
     for key in ["c", "x", "v"] {
         let event = InputEvent::KeyDown {
             stroke: KeyStroke {
+                physical_key: None,
                 key: KeyCode::Character(key.into()),
-                modifiers: Modifiers {
-                    ctrl: true,
-                    ..Default::default()
-                },
+                modifiers: Modifiers::PRIMARY,
             },
             repeat: false,
         };
@@ -169,6 +168,7 @@ fn escaped_text_input_passes_copy_cut_and_paste_shortcuts_to_the_keymap() {
         root,
         InputEvent::KeyDown {
             stroke: KeyStroke {
+                physical_key: None,
                 key: KeyCode::Escape,
                 modifiers: Modifiers::default(),
             },
@@ -181,11 +181,9 @@ fn escaped_text_input_passes_copy_cut_and_paste_shortcuts_to_the_keymap() {
     for (index, key) in ["c", "x", "v"].into_iter().enumerate() {
         let action = ActionId(index as u32 + 1);
         let stroke = KeyStroke {
+            physical_key: None,
             key: KeyCode::Character(key.into()),
-            modifiers: Modifiers {
-                ctrl: true,
-                ..Default::default()
-            },
+            modifiers: Modifiers::PRIMARY,
         };
         ui.tree.keymap_mut().bind(KeyBinding {
             chord: [stroke.clone()].into_iter().collect(),
@@ -279,11 +277,9 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
     assert!(ui.tree.set_text_selection_utf16(editor, [0, 4]));
     let key = |key: &str| InputEvent::KeyDown {
         stroke: KeyStroke {
+            physical_key: None,
             key: KeyCode::Character(key.into()),
-            modifiers: Modifiers {
-                ctrl: true,
-                ..Default::default()
-            },
+            modifiers: Modifiers::PRIMARY,
         },
         repeat: false,
     };
@@ -312,4 +308,53 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
     assert_eq!(ui.tree.marked_range_utf16(editor), Some(5..7));
     assert!(surface_input(&mut ui, &InputEvent::TextCommit("你".into()), |_| None).consumed);
     assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "paste你");
+}
+
+#[test]
+fn primary_clipboard_and_select_all_accept_physical_keys_without_accepting_the_other_modifier() {
+    use fret_core::PhysicalKey;
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Text("sample".into()), NodeStyle::default());
+    tree.set_text_input(root, true);
+    tree.set_focus(Some(root));
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let key = |letter, modifiers| InputEvent::KeyDown {
+        stroke: KeyStroke {
+            key: KeyCode::Character("ф".into()),
+            modifiers,
+            physical_key: PhysicalKey::from_ascii(letter),
+        },
+        repeat: false,
+    };
+    let primary = Modifiers::PRIMARY;
+    let other = Modifiers {
+        ctrl: !primary.ctrl,
+        meta: !primary.meta,
+        ..Default::default()
+    };
+    surface_input(&mut ui, &key(b'a', other), |_| {
+        panic!("clipboard touched by select all")
+    });
+    assert_eq!(ui.tree.selected_range_utf16(root), Some(6..6));
+    surface_input(&mut ui, &key(b'a', primary), |_| {
+        panic!("clipboard touched by select all")
+    });
+    assert_eq!(ui.tree.selected_range_utf16(root), Some(0..6));
+    for letter in *b"cv" {
+        surface_input(&mut ui, &key(letter, other), |_| {
+            panic!("clipboard touched by the other modifier")
+        });
+    }
+    let mut read = false;
+    surface_input(&mut ui, &key(b'c', primary), |value| {
+        assert_eq!(value, Some("sample"));
+        read = true;
+        Some(String::new())
+    });
+    assert!(read);
+    surface_input(&mut ui, &key(b'v', primary), |value| {
+        assert_eq!(value, None);
+        Some("changed".into())
+    });
+    assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "changed");
 }

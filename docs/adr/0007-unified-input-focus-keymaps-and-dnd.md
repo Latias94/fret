@@ -65,6 +65,8 @@ allow semantic activation of its own anchor to close it.
 ### 4. Pure-Data Context `Keymap`, Typed `DragSession` & Separate `UiCue` Queue
 - **`Keymap` (~250–350 LOC, zero `Box<dyn Action>`)**:
   - Sparse `key_contexts: SecondaryMap<NodeId, ContextTag>` + serializable `KeyBinding { chord: SmallVec<[KeyStroke; 2]>, context, action, layer, allow_in_text_input, repeat }`.
+  - Logical character bindings compare case-insensitively. Use `KeyStroke::physical` for a USB HID key position and `Modifiers::PRIMARY` for Command on macOS or Control on Windows and Linux.
+  - Native keyboard routing offers AltGr text to the editor and preserves modified dead keys for shortcuts. Native touch moves carry per-contact logical deltas. The host resolves pending layout before picking.
   - Automatically bypassed during active IME preedit (`marked_range.is_some()`), suppressed below modal `block_shortcuts` layers, and gated during `TextEditState::is_editing` for unmodified keys; scored by `(layer, context_depth, registration_index)`.
 - **Host-Neutral Transfer Drag-and-Drop (`DragSession`, M4/M5)**:
   - Compact POD `DragPayload { kind: DragKindId, handle: u64, text: Option<SmolStr> }`, `DropZone::{Inside, Before, After}`, sparse `drag_sources` / `drop_targets`, top-layer `PointerEvents::None` drag preview.

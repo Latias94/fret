@@ -432,12 +432,9 @@ impl Widgets {
                     Vec::new()
                 };
                 let prior: Vec<_> = outline.selection.iter().cloned().collect();
-                outline.selection.select(
-                    key,
-                    &order,
-                    extend,
-                    self.modifiers.ctrl || self.modifiers.meta,
-                );
+                outline
+                    .selection
+                    .select(key, &order, extend, self.modifiers.primary());
                 for key in prior.iter().chain(outline.selection.iter()) {
                     if let Some(&row) = outline.rows.get(key) {
                         tree.set_pseudo_state(
@@ -704,6 +701,7 @@ pub(super) fn is_cancel(event: &InputEvent) -> bool {
         InputEvent::Cancel { .. }
             | InputEvent::KeyDown {
                 stroke: fret_core::input::KeyStroke {
+                    physical_key: None,
                     key: KeyCode::Escape,
                     ..
                 },

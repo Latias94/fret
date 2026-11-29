@@ -19,10 +19,11 @@ use winit::keyboard::{Key, NamedKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::WindowId;
 
+use super::NativeKey;
 #[cfg(feature = "vello")]
 use super::gpu::VectorFrame;
 use super::gpu::gpu_error;
-use super::input::{NativeKey, ime_input, mouse_button, surface_input, touch_input};
+use super::input::{ime_input, mouse_button, refresh_input_layout, surface_input};
 use super::window::{live_window, native_drop_target};
 use super::{
     DOCK_DRAG, HostApp, HostCommand, HostConfig, HostError, HostEvent, HostSession, HostedSurface,
@@ -298,7 +299,7 @@ impl<A: HostApp> Driver<A> {
                     if matches!(status, Acquire::Lost) {
                         window.surface = host.instance.create_surface(window.window.clone()).map_err(gpu_error)?;
                     }
-                    window.resize(&gpu.device);
+                    window.resize(&gpu.device, window.window.inner_size());
                     return Ok(());
                 }
                 Acquire::Validation => return Err(gpu_error("invalid surface configuration")),
@@ -357,7 +358,7 @@ impl<A: HostApp> Driver<A> {
             gpu.queue.present(frame);
             let stats = ui.frame_stats;
             if suboptimal {
-                window.resize(&gpu.device);
+                window.resize(&gpu.device, window.window.inner_size());
             }
             if continuous || ui.tree.has_active_animations() {
                 window.window.request_redraw();
@@ -420,6 +421,7 @@ impl<A: HostApp> Driver<A> {
         ) -> InputResponse {
             let Some((window, surface, ui)) = self.session.active_mut(id)
             else { return InputResponse::default(); };
+            refresh_input_layout(ui, window.coordinates.surface(), &event);
             if self.app.intercept_input(surface, ui, &event) {
                 window.window.request_redraw();
                 return InputResponse { consumed: true, ..Default::default() };
@@ -674,8 +676,12 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                         self.app.on_error(id, &error.to_string());
                     }
                 }
-                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                    window.resize(&self.session.gpu.as_ref().expect("window GPU").device);
+                WindowEvent::Resized(size) => {
+                    window.resize(&self.session.gpu.as_ref().expect("window GPU").device, size);
+                }
+                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                    window.coordinates.dpi = scale_factor;
+                    window.resize(&self.session.gpu.as_ref().expect("window GPU").device, window.window.inner_size());
                 }
                 WindowEvent::Occluded(false) => window.window.request_redraw(),
                 WindowEvent::CloseRequested => match self.session.dock.request_close(id) {
@@ -690,6 +696,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     if focused { window.focused_at = Some(Instant::now()); }
                     if !focused {
                         window.modifiers = NativeModifiers::default();
+                        window.touches.clear();
                         window.set_lock(LockOwner::None);
                         self.leave_drag_window(event_loop, id);
                     }
@@ -750,8 +757,9 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     }
                 }
                 WindowEvent::Touch(touch) => {
-                    let event = touch_input(window.coordinates, touch);
-                    self.dispatch(event_loop, id, event);
+                    if let Some(event) = window.touches.route(window.coordinates, touch) {
+                        self.dispatch(event_loop, id, event);
+                    }
                 }
                 WindowEvent::ModifiersChanged(modifiers) => window.modifiers = modifiers,
                 WindowEvent::KeyboardInput {

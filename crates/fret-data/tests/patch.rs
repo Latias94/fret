@@ -307,6 +307,7 @@ fn mouse_motion_retakes_the_shared_device_token_after_keyboard_input_in_another_
         right_root,
         InputEvent::KeyDown {
             stroke: KeyStroke {
+                physical_key: None,
                 key: KeyCode::Character("a".into()),
                 modifiers: Modifiers::default(),
             },
@@ -1212,6 +1213,7 @@ fn hot_reload_of_500_nodes_keeps_focus_and_state() {
         mounted.root(),
         InputEvent::KeyDown {
             stroke: KeyStroke {
+                physical_key: None,
                 key: KeyCode::Enter,
                 modifiers: Modifiers::default(),
             },
@@ -1374,6 +1376,7 @@ fn mounted_text_input_gates_reads_and_applies_each_commit_policy() {
             root,
             InputEvent::KeyDown {
                 stroke: KeyStroke {
+                    physical_key: None,
                     key: KeyCode::Enter,
                     modifiers: Modifiers::default(),
                 },
@@ -1385,6 +1388,7 @@ fn mounted_text_input_gates_reads_and_applies_each_commit_policy() {
             root,
             InputEvent::KeyDown {
                 stroke: KeyStroke {
+                    physical_key: None,
                     key: KeyCode::Tab,
                     modifiers: Modifiers::default(),
                 },

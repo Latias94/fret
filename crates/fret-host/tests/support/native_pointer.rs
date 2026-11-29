@@ -1,0 +1,144 @@
+use super::{
+    HostedSurface, SurfaceCoordinates, TouchPositions, refresh_input_layout, surface_input,
+};
+use fret_core::input::PointerPhase;
+use fret_core::layout::Length;
+use fret_core::{NodeKind, NodeStyle, PointerButton, PointerId, UiTree, UiValue};
+use fret_widgets::primitives::{DragNumber, NumberRange, Primitive, Widgets};
+use winit::dpi::PhysicalPosition;
+use winit::event::{DeviceId, Touch, TouchPhase};
+
+#[test]
+fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut widgets = Widgets::default();
+    let number = widgets
+        .spawn(
+            &mut tree,
+            Some(root),
+            Primitive::DragNumber(DragNumber {
+                value: UiValue::F64(4.0),
+                range: NumberRange::Float {
+                    min: 0.0,
+                    max: 100.0,
+                },
+                speed: 1.0,
+                path: None,
+            }),
+            NodeStyle {
+                width: Length::Px(60.0),
+                height: Length::Px(30.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
+    let coordinates = SurfaceCoordinates {
+        pixels: [200, 200],
+        dpi: 2.0,
+        zoom: 1.0,
+    };
+    ui.layout(coordinates.surface());
+    let touch = |id, phase, x, y| Touch {
+        device_id: DeviceId::dummy(),
+        phase,
+        location: PhysicalPosition::new(x, y),
+        force: None,
+        id,
+    };
+    let mut positions = TouchPositions::default();
+    let start = positions
+        .route(coordinates, touch(1, TouchPhase::Started, 20.0, 20.0))
+        .unwrap();
+    assert_eq!(
+        surface_input(&mut ui, &start, |_| None).target,
+        Some(number)
+    );
+    positions.route(coordinates, touch(2, TouchPhase::Started, 100.0, 100.0));
+    let moved = positions
+        .route(coordinates, touch(1, TouchPhase::Moved, 38.0, 22.0))
+        .unwrap();
+    assert_eq!(
+        moved,
+        PointerPhase::Move([9.0, 1.0]).at(PointerId::Touch(1), [19.0, 11.0])
+    );
+    let response = surface_input(&mut ui, &moved, |_| None);
+    assert!(response.consumed);
+    assert_eq!(response.pointer_lock, None);
+    assert_eq!(
+        ui.tree
+            .semantic_node(number)
+            .unwrap()
+            .numeric
+            .unwrap()
+            .value,
+        13.0
+    );
+    let other = positions
+        .route(coordinates, touch(2, TouchPhase::Moved, 96.0, 104.0))
+        .unwrap();
+    assert_eq!(
+        other,
+        PointerPhase::Move([-2.0, 2.0]).at(PointerId::Touch(2), [48.0, 52.0])
+    );
+    for (id, phase) in [(1, TouchPhase::Ended), (2, TouchPhase::Cancelled)] {
+        assert!(
+            positions
+                .route(coordinates, touch(id, phase, 38.0, 22.0))
+                .is_some()
+        );
+        assert!(
+            positions
+                .route(coordinates, touch(id, TouchPhase::Moved, 39.0, 22.0))
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn resized_surface_routes_pointer_to_new_bounds_before_the_next_render() {
+    use fret_core::PointerEvents;
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            pointer_events: PointerEvents::BoxNone,
+            ..Default::default()
+        },
+    );
+    let button = tree.spawn(
+        NodeKind::Box,
+        NodeStyle {
+            width: Length::Vw(50.0),
+            height: Length::Px(20.0),
+            ..Default::default()
+        },
+    );
+    tree.append_child(root, button).unwrap();
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let old = SurfaceCoordinates {
+        pixels: [100, 100],
+        dpi: 1.0,
+        zoom: 1.0,
+    };
+    ui.layout(old.surface());
+    let point = [90.0, 10.0];
+    assert_eq!(ui.tree.hit_test(root, point[0], point[1]), None);
+    let resized = SurfaceCoordinates {
+        pixels: [200, 100],
+        ..old
+    };
+    let down = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point);
+    refresh_input_layout(&mut ui, resized.surface(), &down);
+    assert_eq!(surface_input(&mut ui, &down, |_| None).target, Some(button));
+    assert_eq!(ui.tree.bounds(button).unwrap().width, 100.0);
+    let up = PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point);
+    surface_input(&mut ui, &up, |_| None);
+    ui.tree
+        .style_mut(button, |style| style.width = Length::Px(40.0))
+        .unwrap();
+    refresh_input_layout(&mut ui, resized.surface(), &down);
+    let response: fret_core::InputResponse = surface_input(&mut ui, &down, |_| None);
+    assert!(!response.consumed);
+}

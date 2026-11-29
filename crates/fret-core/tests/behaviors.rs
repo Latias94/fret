@@ -86,6 +86,7 @@ fn navigation_prefers_scrollers_and_obeys_links_scopes_and_focus_recovery() {
         root,
         InputEvent::KeyDown {
             stroke: KeyStroke {
+                physical_key: None,
                 key: KeyCode::Tab,
                 modifiers: Modifiers::default(),
             },
@@ -346,6 +347,7 @@ fn non_trapping_scopes_apply_local_tab_order_and_allow_exit() {
     tree.set_focus(Some(b));
     let tab = InputEvent::KeyDown {
         stroke: KeyStroke {
+            physical_key: None,
             key: KeyCode::Tab,
             modifiers: Modifiers::default(),
         },

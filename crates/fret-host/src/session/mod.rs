@@ -3,12 +3,13 @@
 mod driver;
 mod gpu;
 mod input;
+mod key;
 mod window;
 
 #[cfg(feature = "vello")]
 pub use gpu::VectorFrame;
 pub use gpu::{DeviceErrorState, SharedGpuContext};
-pub use input::NativeKey;
+pub use key::NativeKey;
 pub use window::{LockOwner, SurfaceCoordinates};
 
 use std::collections::HashMap;

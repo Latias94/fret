@@ -170,6 +170,7 @@ fn cancel_events_remove_drag_state_and_consume_the_release() {
     for event in [
         InputEvent::KeyDown {
             stroke: KeyStroke {
+                physical_key: None,
                 key: KeyCode::Escape,
                 modifiers: Default::default(),
             },

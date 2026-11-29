@@ -575,7 +575,7 @@ fn key(tree: &mut UiTree, id: NodeId, key: KeyCode, modifiers: Modifiers) {
         tree.dispatch_input(
             id,
             InputEvent::KeyDown {
-                stroke: KeyStroke { key, modifiers },
+                stroke: KeyStroke::logical(key, modifiers),
                 repeat: false
             }
         )
@@ -680,10 +680,7 @@ fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
         &mut tree,
         id,
         KeyCode::Arrow(NavDirection::Right),
-        Modifiers {
-            ctrl: true,
-            ..Default::default()
-        },
+        Modifiers::PRIMARY,
     );
     assert_eq!(tree.selected_range_utf16(id), Some(4..4));
 

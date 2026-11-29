@@ -5,12 +5,14 @@ mod drag;
 mod hit;
 mod hover;
 mod keyboard;
+mod keys;
 mod pointer;
 
 pub use capture::{CaptureIntercept, CaptureRule};
 pub use drag::DragSession;
 pub use hit::{HitFilter, Ray3, WorldUiHit, WorldUiQuad, ray_plane_to_ui_point};
 pub use keyboard::Keymap;
+pub use keys::PhysicalKey;
 
 use std::{iter::successors, ops::Range, sync::Arc};
 
@@ -62,10 +64,10 @@ records! {
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
     pub enum KeyCode {
         Character(SmolStr), Arrow(NavDirection), Tab, Enter, Escape, Space, Backspace, Delete,
-        Home, End, PageUp, PageDown, Function(u8), Modifier,
+        Home, End, PageUp, PageDown, Function(u8), Modifier, Dead(Option<char>), Unidentified,
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
-    pub struct KeyStroke { pub key: KeyCode, pub modifiers: Modifiers }
+    pub struct KeyStroke { pub key: KeyCode, pub modifiers: Modifiers, pub physical_key: Option<PhysicalKey> }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq, Hash)]
     pub struct ContextTag(pub SmolStr);
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq)]
@@ -180,10 +182,6 @@ impl PointerId {
             _ => self.device().source(),
         };
     }
-}
-
-impl Modifiers {
-    accessors! { pub fn shortcut(self) -> bool = self.ctrl || self.alt || self.meta; }
 }
 
 impl WriteBinding {

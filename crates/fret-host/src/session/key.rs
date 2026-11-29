@@ -1,0 +1,343 @@
+use fret_core::{InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, PhysicalKey};
+use winit::event::{ElementState, KeyEvent, Modifiers as NativeModifiers};
+use winit::keyboard::{Key, NamedKey};
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+
+use crate::dock::records;
+
+/// Winit's logical and physical key state, also usable by headless drivers.
+#[derive(Debug)]
+pub struct NativeKey<'a> {
+    pub key: &'a Key,
+    pub key_without_modifiers: Option<Key>,
+    pub physical_key: Option<PhysicalKey>,
+    pub state: ElementState,
+    pub repeat: bool,
+    pub text: Option<&'a str>,
+    pub modifiers: Modifiers,
+    pub right_alt: bool,
+    pub is_synthetic: bool,
+}
+
+impl NativeKey<'_> {
+    pub fn from_winit(
+        event: &KeyEvent,
+        modifiers: NativeModifiers,
+        is_synthetic: bool,
+    ) -> NativeKey<'_> {
+        let state = modifiers.state();
+        NativeKey {
+            key: &event.logical_key,
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            key_without_modifiers: Some(event.key_without_modifiers()),
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+            key_without_modifiers: None,
+            physical_key: native_physical_key(event.physical_key),
+            state: event.state,
+            repeat: event.repeat,
+            text: event.text.as_deref(),
+            modifiers: Modifiers {
+                shift: state.shift_key(),
+                ctrl: state.control_key(),
+                alt: state.alt_key(),
+                meta: state.super_key(),
+            },
+            right_alt: modifiers.ralt_state() == winit::keyboard::ModifiersKeyState::Pressed,
+            is_synthetic,
+        }
+    }
+
+    /// Routes the key command before offering printable text to the editor.
+    pub fn dispatch(self, send: impl FnMut(InputEvent) -> InputResponse) {
+        self.dispatch_on(cfg!(target_os = "macos"), send);
+    }
+
+    fn dispatch_on(self, macos: bool, mut send: impl FnMut(InputEvent) -> InputResponse) {
+        if self.is_synthetic {
+            return;
+        }
+        let plain = self
+            .key_without_modifiers
+            .as_ref()
+            .and_then(|key| match key {
+                Key::Character(text) if text.is_ascii() && !text.is_empty() => Some(text.as_str()),
+                _ => None,
+            });
+        let printable = self
+            .text
+            .filter(|text| text.chars().any(|ch| !ch.is_control()));
+        let mods = self.modifiers;
+        let alt_graph = !macos
+            && mods.alt
+            && !mods.meta
+            && !matches!(self.key, Key::Dead(_))
+            && printable.is_some_and(|text| {
+                mods.ctrl
+                    || self.right_alt
+                    || plain.is_none_or(|base| !base.eq_ignore_ascii_case(text))
+            });
+        let modifiers = if alt_graph {
+            Modifiers {
+                shift: mods.shift,
+                ..Modifiers::default()
+            }
+        } else {
+            mods
+        };
+        let key = match self.key {
+            Key::Dead(mark) if mods.shortcut() && !alt_graph => {
+                let mark = plain
+                    .filter(|text| text.len() == 1)
+                    .and_then(|text| text.chars().next())
+                    .or(*mark);
+                KeyCode::Dead(mark)
+            }
+            Key::Dead(_) => return,
+            _ => {
+                let logical = key(self.key);
+                if modifiers.shortcut()
+                    && let Some(base) = plain
+                {
+                    KeyCode::Character(base.into())
+                } else if let Some(logical) = logical {
+                    logical
+                } else if let Some(text) = printable {
+                    KeyCode::Character(text.into())
+                } else if self.physical_key.is_some() {
+                    KeyCode::Unidentified
+                } else {
+                    return;
+                }
+            }
+        };
+        let stroke = KeyStroke {
+            key,
+            modifiers,
+            physical_key: self.physical_key,
+        };
+        if self.state == ElementState::Released {
+            send(InputEvent::KeyUp { stroke });
+            return;
+        }
+        let response = send(InputEvent::KeyDown {
+            stroke,
+            repeat: self.repeat,
+        });
+        if response.accepts_text
+            && (alt_graph || !mods.ctrl && !mods.meta && (macos || !mods.alt))
+            && let Some(text) = printable
+        {
+            let text = if text.chars().any(char::is_control) {
+                text.chars()
+                    .filter(|ch| !ch.is_control())
+                    .collect::<String>()
+                    .into()
+            } else {
+                text.into()
+            };
+            send(InputEvent::TextCommit(text));
+        }
+    }
+}
+
+fn native_physical_key(key: winit::keyboard::PhysicalKey) -> Option<PhysicalKey> {
+    use winit::keyboard::{KeyCode as K, PhysicalKey as W};
+    let W::Code(code) = key else {
+        return None;
+    };
+    let usage = match code {
+        K::KeyA => 0x04,
+        K::KeyB => 0x05,
+        K::KeyC => 0x06,
+        K::KeyD => 0x07,
+        K::KeyE => 0x08,
+        K::KeyF => 0x09,
+        K::KeyG => 0x0a,
+        K::KeyH => 0x0b,
+        K::KeyI => 0x0c,
+        K::KeyJ => 0x0d,
+        K::KeyK => 0x0e,
+        K::KeyL => 0x0f,
+        K::KeyM => 0x10,
+        K::KeyN => 0x11,
+        K::KeyO => 0x12,
+        K::KeyP => 0x13,
+        K::KeyQ => 0x14,
+        K::KeyR => 0x15,
+        K::KeyS => 0x16,
+        K::KeyT => 0x17,
+        K::KeyU => 0x18,
+        K::KeyV => 0x19,
+        K::KeyW => 0x1a,
+        K::KeyX => 0x1b,
+        K::KeyY => 0x1c,
+        K::KeyZ => 0x1d,
+        K::Digit1 => 0x1e,
+        K::Digit2 => 0x1f,
+        K::Digit3 => 0x20,
+        K::Digit4 => 0x21,
+        K::Digit5 => 0x22,
+        K::Digit6 => 0x23,
+        K::Digit7 => 0x24,
+        K::Digit8 => 0x25,
+        K::Digit9 => 0x26,
+        K::Digit0 => 0x27,
+        K::Enter => 0x28,
+        K::Escape => 0x29,
+        K::Backspace => 0x2a,
+        K::Tab => 0x2b,
+        K::Space => 0x2c,
+        K::Minus => 0x2d,
+        K::Equal => 0x2e,
+        K::BracketLeft => 0x2f,
+        K::BracketRight => 0x30,
+        K::Backslash => 0x31,
+        K::Semicolon => 0x33,
+        K::Quote => 0x34,
+        K::Backquote => 0x35,
+        K::Comma => 0x36,
+        K::Period => 0x37,
+        K::Slash => 0x38,
+        K::CapsLock => 0x39,
+        K::F1 => 0x3a,
+        K::F2 => 0x3b,
+        K::F3 => 0x3c,
+        K::F4 => 0x3d,
+        K::F5 => 0x3e,
+        K::F6 => 0x3f,
+        K::F7 => 0x40,
+        K::F8 => 0x41,
+        K::F9 => 0x42,
+        K::F10 => 0x43,
+        K::F11 => 0x44,
+        K::F12 => 0x45,
+        K::PrintScreen => 0x46,
+        K::ScrollLock => 0x47,
+        K::Pause => 0x48,
+        K::Insert => 0x49,
+        K::Home => 0x4a,
+        K::PageUp => 0x4b,
+        K::Delete => 0x4c,
+        K::End => 0x4d,
+        K::PageDown => 0x4e,
+        K::ArrowRight => 0x4f,
+        K::ArrowLeft => 0x50,
+        K::ArrowDown => 0x51,
+        K::ArrowUp => 0x52,
+        K::NumLock => 0x53,
+        K::NumpadDivide => 0x54,
+        K::NumpadMultiply => 0x55,
+        K::NumpadSubtract => 0x56,
+        K::NumpadAdd => 0x57,
+        K::NumpadEnter => 0x58,
+        K::Numpad1 => 0x59,
+        K::Numpad2 => 0x5a,
+        K::Numpad3 => 0x5b,
+        K::Numpad4 => 0x5c,
+        K::Numpad5 => 0x5d,
+        K::Numpad6 => 0x5e,
+        K::Numpad7 => 0x5f,
+        K::Numpad8 => 0x60,
+        K::Numpad9 => 0x61,
+        K::Numpad0 => 0x62,
+        K::NumpadDecimal => 0x63,
+        K::IntlBackslash => 0x64,
+        K::ContextMenu => 0x65,
+        K::NumpadEqual => 0x67,
+        K::F13 => 0x68,
+        K::F14 => 0x69,
+        K::F15 => 0x6a,
+        K::F16 => 0x6b,
+        K::F17 => 0x6c,
+        K::F18 => 0x6d,
+        K::F19 => 0x6e,
+        K::F20 => 0x6f,
+        K::F21 => 0x70,
+        K::F22 => 0x71,
+        K::F23 => 0x72,
+        K::F24 => 0x73,
+        K::IntlRo => 0x87,
+        K::KanaMode => 0x88,
+        K::IntlYen => 0x89,
+        K::Convert => 0x8a,
+        K::NonConvert => 0x8b,
+        K::ControlLeft => 0xe0,
+        K::ShiftLeft => 0xe1,
+        K::AltLeft => 0xe2,
+        K::SuperLeft => 0xe3,
+        K::ControlRight => 0xe4,
+        K::ShiftRight => 0xe5,
+        K::AltRight => 0xe6,
+        K::SuperRight => 0xe7,
+        _ => return None,
+    };
+    Some(PhysicalKey(usage))
+}
+
+records! {
+    fn key(key: &Key) -> Option<KeyCode> {
+        use fret_core::NavDirection::*;
+        use KeyCode as K;
+        let key = match key {
+            Key::Character(text) => return (!text.is_empty()).then(|| K::Character(text.as_str().into())),
+            Key::Named(key) => key,
+            _ => return None,
+        };
+        Some(match key {
+            NamedKey::Enter => K::Enter, NamedKey::Escape => K::Escape, NamedKey::Tab => K::Tab,
+            NamedKey::Space => K::Space, NamedKey::Backspace => K::Backspace, NamedKey::Delete => K::Delete,
+            NamedKey::Home => K::Home, NamedKey::End => K::End,
+            NamedKey::PageUp => K::PageUp, NamedKey::PageDown => K::PageDown,
+            NamedKey::ArrowUp => K::Arrow(Up), NamedKey::ArrowDown => K::Arrow(Down),
+            NamedKey::ArrowLeft => K::Arrow(Left), NamedKey::ArrowRight => K::Arrow(Right),
+            NamedKey::F1 => K::Function(1), NamedKey::F2 => K::Function(2), NamedKey::F3 => K::Function(3),
+            NamedKey::F4 => K::Function(4), NamedKey::F5 => K::Function(5), NamedKey::F6 => K::Function(6),
+            NamedKey::F7 => K::Function(7), NamedKey::F8 => K::Function(8), NamedKey::F9 => K::Function(9),
+            NamedKey::F10 => K::Function(10), NamedKey::F11 => K::Function(11), NamedKey::F12 => K::Function(12),
+            NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super | NamedKey::Meta => K::Modifier,
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fret_core::{NodeKind, NodeStyle, UiTree};
+    use winit::keyboard::{KeyCode as K, PhysicalKey as W};
+
+    #[test]
+    fn windows_and_linux_altgr_forms_insert_characters_into_the_editor() {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+        tree.set_text_input(node, true);
+        tree.set_focus(Some(node));
+        for (text, base, ctrl, right_alt, physical) in [
+            ("@", "q", true, false, K::KeyQ),
+            ("€", "e", false, true, K::KeyE),
+            ("{", "7", false, false, K::Digit7),
+            ("}[]\\|~", "0", true, true, K::Digit0),
+        ] {
+            let physical_key = native_physical_key(W::Code(physical));
+            assert_eq!(physical_key, PhysicalKey::from_ascii(base.as_bytes()[0]));
+            NativeKey {
+                key: &Key::Character(text.into()),
+                key_without_modifiers: Some(Key::Character(base.into())),
+                physical_key,
+                state: ElementState::Pressed,
+                repeat: false,
+                text: Some(text),
+                modifiers: Modifiers {
+                    ctrl,
+                    alt: true,
+                    ..Default::default()
+                },
+                right_alt,
+                is_synthetic: false,
+            }
+            .dispatch_on(false, |event| tree.dispatch_input(node, event));
+        }
+        assert_eq!(tree.text_edit(node).unwrap().draft(), "@€{}[]\\|~");
+    }
+}

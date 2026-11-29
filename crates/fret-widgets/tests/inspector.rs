@@ -265,6 +265,7 @@ impl Fixture {
 fn key(key: KeyCode) -> InputEvent {
     InputEvent::KeyDown {
         stroke: KeyStroke {
+            physical_key: None,
             key,
             modifiers: Modifiers::default(),
         },
@@ -421,6 +422,7 @@ fn aggregates_numeric_phases_on_the_original_path_and_refreshes_after_host_undo(
 fn text_input_publishes_one_session_until_enter_blur_or_escape() {
     let blur_field = InputEvent::KeyDown {
         stroke: KeyStroke {
+            physical_key: None,
             key: KeyCode::Tab,
             modifiers: Modifiers {
                 shift: true,

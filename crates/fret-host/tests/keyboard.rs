@@ -25,6 +25,7 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
     let shortcut = ActionId(1);
     tree.keymap_mut().bind(KeyBinding {
         chord: [KeyStroke {
+            physical_key: None,
             key: KeyCode::Character("k".into()),
             modifiers: Modifiers::default(),
         }]
@@ -40,6 +41,9 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
     let plain = Modifiers::default();
     let mut route = |tree: &mut UiTree, key: Key, text: &str, modifiers, is_synthetic, state| {
         NativeKey {
+            key_without_modifiers: None,
+            physical_key: None,
+            right_alt: false,
             key: &key,
             state,
             repeat: false,
@@ -94,13 +98,9 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
         "é",
         Modifiers { alt: true, ..plain },
     );
-    // Winit clears Ctrl+Alt for the AltGr character event.
+    // Some layouts report AltGr text with no shortcut modifiers.
     press(&mut tree, Key::Character("@".into()), "@", plain);
-    let prefix = if cfg!(target_os = "macos") {
-        "a7!? é@"
-    } else {
-        "a7!? @"
-    };
+    let prefix = "a7!? é@";
     assert_eq!(tree.text_edit(root).unwrap().draft(), prefix);
 
     route(
@@ -159,6 +159,9 @@ fn synthetic_and_dead_keys_never_enter_the_host_dispatcher() {
     ] {
         for state in [ElementState::Pressed, ElementState::Released] {
             NativeKey {
+                key_without_modifiers: None,
+                physical_key: None,
+                right_alt: false,
                 key: &key,
                 state,
                 repeat: false,
@@ -169,4 +172,105 @@ fn synthetic_and_dead_keys_never_enter_the_host_dispatcher() {
             .dispatch(|event| -> InputResponse { panic!("unexpected {event:?}") });
         }
     }
+}
+
+#[test]
+fn physical_primary_shortcuts_work_on_non_latin_layouts_and_shift_case_matches() {
+    use fret_core::PhysicalKey;
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut bind = |key, action| {
+        assert!(tree.keymap_mut().bind(KeyBinding {
+            chord: [key].into_iter().collect(),
+            context: None,
+            action: ActionId(action),
+            layer: 0,
+            allow_in_text_input: false,
+            repeat: false,
+        }));
+    };
+    let ctrl_shift = Modifiers {
+        ctrl: true,
+        shift: true,
+        ..Default::default()
+    };
+    bind(
+        KeyStroke::logical(KeyCode::Character("z".into()), ctrl_shift),
+        1,
+    );
+    for (letter, action) in [(b'c', 2), (b'v', 3), (b'a', 4), (b'z', 5)] {
+        bind(
+            KeyStroke::physical(PhysicalKey::from_ascii(letter).unwrap(), Modifiers::PRIMARY),
+            action,
+        );
+    }
+    let mut press = |text: &str, physical_key, modifiers| {
+        NativeKey {
+            key: &Key::Character(text.into()),
+            key_without_modifiers: None,
+            physical_key,
+            state: ElementState::Pressed,
+            repeat: false,
+            text: Some(text),
+            modifiers,
+            right_alt: false,
+            is_synthetic: false,
+        }
+        .dispatch(|event| tree.dispatch_input(root, event));
+    };
+    press("Z", None, ctrl_shift);
+    for (logical, letter) in [("с", b'c'), ("м", b'v'), ("ф", b'a'), ("я", b'z')] {
+        press(logical, PhysicalKey::from_ascii(letter), Modifiers::PRIMARY);
+    }
+    assert_eq!(
+        tree.drain_actions()
+            .map(|action| match action {
+                UiAction::Trigger { action, .. } => action.0,
+                other => panic!("unexpected action {other:?}"),
+            })
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5]
+    );
+}
+
+#[test]
+fn modified_dead_key_uses_unmodified_ascii_for_shortcuts_without_committing() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Text("typed".into()), NodeStyle::default());
+    tree.set_text_input(root, true);
+    tree.set_focus(Some(root));
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    tree.keymap_mut().bind(KeyBinding {
+        chord: [KeyStroke::logical(KeyCode::Character("`".into()), ctrl)]
+            .into_iter()
+            .collect(),
+        context: None,
+        action: ActionId(7),
+        layer: 0,
+        allow_in_text_input: false,
+        repeat: false,
+    });
+    NativeKey {
+        key: &Key::Dead(Some('ˋ')),
+        key_without_modifiers: Some(Key::Character("`".into())),
+        physical_key: fret_core::PhysicalKey::from_ascii(b'`'),
+        state: ElementState::Pressed,
+        repeat: false,
+        text: Some("ˋ"),
+        modifiers: ctrl,
+        right_alt: false,
+        is_synthetic: false,
+    }
+    .dispatch(|event| tree.dispatch_input(root, event));
+    assert!(matches!(
+        tree.pending_actions(),
+        [UiAction::Trigger {
+            action: ActionId(7),
+            ..
+        }]
+    ));
+    assert_eq!(tree.text_edit(root).unwrap().draft(), "typed");
 }

@@ -302,7 +302,7 @@ impl UiTree {
         true
     }
     pub(crate) fn edit_text_key(&mut self, root: NodeId, id: NodeId, stroke: &KeyStroke) -> bool {
-        use KeyCode::{Arrow, Backspace, Character, Delete, End, Enter, Home};
+        use KeyCode::{Arrow, Backspace, Delete, End, Enter, Home};
         use NavDirection::{Left, Right, Up};
         let Some(edit) = self.selection_edit(id) else {
             return false;
@@ -310,10 +310,14 @@ impl UiTree {
         let text = edit.draft();
         let caret = edit.caret();
         let mods = stroke.modifiers;
-        let word = mods.ctrl || mods.alt;
+        let word = if cfg!(target_os = "macos") {
+            mods.alt && !mods.meta && !mods.ctrl
+        } else {
+            mods.ctrl && !mods.alt && !mods.meta
+        };
         let source = ChangeSource::Keyboard;
         let next = match &stroke.key {
-            Character(a) if (mods.ctrl || mods.meta) && a.eq_ignore_ascii_case("a") => {
+            _ if stroke.primary_letter(b'a') => {
                 self.set_text_selection(id, [0, text.len()]);
                 return true;
             }
@@ -331,7 +335,7 @@ impl UiTree {
                 }
                 return self.replace_draft(root, id, range, "", source);
             }
-            Arrow(dir @ (Left | Right)) if !mods.meta => {
+            Arrow(dir @ (Left | Right)) if !cfg!(target_os = "macos") || !mods.primary() => {
                 let reversed = *dir == Left;
                 let range = edit.selection();
                 if !word && !mods.shift && !range.is_empty() {

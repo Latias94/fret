@@ -522,6 +522,7 @@ fn catalogs_parse_every_file_and_declare_exact_canonical_tokens() {
 fn key(tester: &mut FretTester, key: KeyCode) {
     tester.dispatch(InputEvent::KeyDown {
         stroke: KeyStroke {
+            physical_key: None,
             key,
             modifiers: Default::default(),
         },

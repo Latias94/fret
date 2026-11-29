@@ -38,9 +38,16 @@ impl Keymap {
                 return None;
             }
             let (followed, complete) = match binding.chord.as_slice() {
-                [first, next] if Some(first) == pending.as_ref() && next == stroke => (true, true),
-                [first] if first == stroke => (false, true),
-                [first, _] if first == stroke && !repeat => (false, false),
+                [first, next]
+                    if pending
+                        .as_ref()
+                        .is_some_and(|pending| first.matches(pending))
+                        && next.matches(stroke) =>
+                {
+                    (true, true)
+                }
+                [first] if first.matches(stroke) => (false, true),
+                [first, _] if first.matches(stroke) && !repeat => (false, false),
                 _ => return None,
             };
             let depth = binding

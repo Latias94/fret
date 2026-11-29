@@ -638,6 +638,7 @@ fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
         root,
         InputEvent::KeyDown {
             stroke: KeyStroke {
+                physical_key: None,
                 key: KeyCode::Enter,
                 modifiers: Modifiers::default(),
             },
@@ -713,6 +714,7 @@ fn divider_captures_outside_the_hit_area_clamps_and_cancels() {
     assert_eq!(width(&ui), 80.0);
     let escape = InputEvent::KeyDown {
         stroke: KeyStroke {
+            physical_key: None,
             key: KeyCode::Escape,
             modifiers: Modifiers::default(),
         },

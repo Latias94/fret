@@ -24,6 +24,7 @@ pub(super) fn center(tree: &UiTree, node: NodeId) -> [f32; 2] {
 pub(super) fn key(key: KeyCode) -> InputEvent {
     InputEvent::KeyDown {
         stroke: KeyStroke {
+            physical_key: None,
             key,
             modifiers: Default::default(),
         },

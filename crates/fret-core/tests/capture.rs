@@ -73,6 +73,7 @@ fn capture_runs_outer_first_then_intercepts_pointer_key_and_wheel_before_the_tar
     tree.set_focus(Some(button));
     let key = InputEvent::KeyDown {
         stroke: KeyStroke {
+            physical_key: None,
             key: KeyCode::Character("x".into()),
             modifiers: Modifiers::default(),
         },

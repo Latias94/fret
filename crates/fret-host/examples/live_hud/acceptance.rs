@@ -654,6 +654,9 @@ fn press(
 ) -> Result<()> {
     hud.key(
         NativeKey {
+            key_without_modifiers: None,
+            physical_key: None,
+            right_alt: false,
             key: &key,
             state: ElementState::Pressed,
             repeat: false,
@@ -672,10 +675,7 @@ fn replace_text(hud: &mut Hud, input: NodeId, text: &str, now: Instant) -> Resul
         hud,
         Key::Character("a".into()),
         Some("a"),
-        Modifiers {
-            ctrl: true,
-            ..Default::default()
-        },
+        Modifiers::PRIMARY,
         now,
     )?;
     for ch in text.chars() {

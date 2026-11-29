@@ -301,13 +301,14 @@ fn capture_release_cancel_and_removal_never_leak_a_click() {
 
 fn key(key: KeyCode, modifiers: Modifiers) -> InputEvent {
     InputEvent::KeyDown {
-        stroke: KeyStroke { key, modifiers },
+        stroke: KeyStroke::logical(key, modifiers),
         repeat: false,
     }
 }
 
 fn character(key: &str) -> KeyStroke {
     KeyStroke {
+        physical_key: None,
         key: KeyCode::Character(key.into()),
         modifiers: Modifiers {
             ctrl: true,
@@ -414,6 +415,7 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
     }
     assert!(tree.keymap_mut().bind(KeyBinding {
         chord: smallvec::smallvec![KeyStroke {
+            physical_key: None,
             key: KeyCode::Character("x".into()),
             modifiers: Modifiers::default()
         }],
@@ -1513,6 +1515,7 @@ fn active_popover_editor_wants_keys_above_an_unavailable_modal_and_keeps_its_tra
             root,
             InputEvent::KeyDown {
                 stroke: KeyStroke {
+                    physical_key: None,
                     key: KeyCode::Tab,
                     modifiers: Modifiers::default(),
                 },
@@ -1681,6 +1684,7 @@ fn arrows_in_interactive_viewports_preserve_focus_until_explicit_navigation() {
     let button = child(&mut tree, root, Rect::new(40.0, 0.0, 20.0, 20.0));
     let key = |key| InputEvent::KeyDown {
         stroke: KeyStroke {
+            physical_key: None,
             key,
             modifiers: Modifiers::default(),
         },

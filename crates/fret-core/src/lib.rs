@@ -17,8 +17,8 @@ pub use input::{
     ActionId, ActionInterner, ActiveInputDevice, CaptureIntercept, CaptureRule, ChangeSource,
     CommitPolicy, CueId, CueTrigger, CursorIcon, EditPhase, GestureSlop, HapticKind, HitFilter,
     InputEvent, InputResponse, KeyBinding, KeyCode, KeyStroke, Keymap, Modifiers, NavDirection,
-    PointerButton, PointerId, Ray3, UiAction, UiCue, ValueEdit, WorldUiHit, WorldUiQuad,
-    WriteBinding, ray_plane_to_ui_point,
+    PhysicalKey, PointerButton, PointerId, Ray3, UiAction, UiCue, ValueEdit, WorldUiHit,
+    WorldUiQuad, WriteBinding, ray_plane_to_ui_point,
 };
 pub use text::{ImePurpose, ImeQuery};
 pub use tree::{
