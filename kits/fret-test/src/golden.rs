@@ -158,12 +158,12 @@ impl GoldenRenderer {
     /// Registers a shader-clipped quad with premultiplied alpha for offscreen capture.
     /// The shader defines `vs_main` and `fs_main` using Fret's quad prelude.
     pub fn register_quad_material(&mut self, name: &str, shader: &str) -> MaterialId {
-        let [globals, instances] = self.renderer.material_layouts();
+        let frame = self.renderer.material_layout();
         let layout = self
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(name),
-                bind_group_layouts: &[Some(globals), Some(instances)],
+                bind_group_layouts: &[Some(frame)],
                 immediate_size: 0,
             });
         let module = self
@@ -209,7 +209,7 @@ impl GoldenRenderer {
                 pipeline,
                 shader_clipped: true,
                 batchable: true,
-                extra_layout: None,
+                extra_layouts: [None; 3],
             },
         )
     }

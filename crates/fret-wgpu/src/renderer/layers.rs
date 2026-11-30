@@ -2,13 +2,14 @@
 
 use std::ops::Range;
 
-use fret_render::{BlendMode, ColorTransfer, Rect};
+use fret_render::{BlendMode, Color as UiColor, ColorTransfer, Rect, UvRect};
 use wgpu::{Color, LoadOp, TextureUsages as Usage};
 
+use super::instances::ImageInstance;
 use super::{
     BackdropSource, BatchKey, BatchResources, Bounds, ClipState, Geometry, IDENTITY, Matrix,
-    PassTargetKey, Pipeline, PreparedPass, QuadInstance, RenderError, TextureSamplerDesc,
-    UiPassState, WgpuUiRenderer, mul, ortho_projection, texture_binding,
+    PassTargetKey, Pipeline, PreparedPass, RenderError, TextureSamplerDesc, UiPassState,
+    WgpuUiRenderer, mul, ortho_projection, texture_binding,
 };
 use crate::batch::Batch;
 
@@ -247,17 +248,14 @@ impl Geometry {
             batches: 0..0,
         });
         self.layers.scope = index + 1;
-        self.instances.push(QuadInstance {
-            clip_rect: clip.rect.as_array(),
-            params: [
-                [1.0, 1.0, 1.0, opacity],
-                [0.0, 0.0, 1.0, 1.0],
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0; 4],
-                [0.0; 4],
-            ],
-            ..QuadInstance::default()
-        });
+        let chain = self.materialize_clip(clip.chain);
+        self.instances.push(&ImageInstance::new(
+            Rect::default(),
+            UiColor::WHITE.modulate_alpha(opacity),
+            UvRect::FULL,
+            chain,
+            1,
+        ));
     }
 
     pub(super) fn pop_layer(&mut self, frame: &PreparedPass) -> Result<(), RenderError> {
@@ -280,7 +278,7 @@ impl Geometry {
         if let Some(pixels) = layer.pixels {
             self.layers.active_count += 1;
             let rect = pixels.logical(frame.signature.scale);
-            self.instances[layer.instance].bounds = bytemuck::cast(rect);
+            self.instances.set_bounds(layer.instance, rect);
             if layer.scene {
                 self.layers.include_backdrop(Bounds::from_rect(rect));
             } else {

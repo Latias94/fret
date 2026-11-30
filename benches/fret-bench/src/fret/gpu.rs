@@ -266,6 +266,12 @@ fn local_update(
                 "{} draw calls",
                 frame_stats.draw_calls
             );
+            // B1 has one clipped label, 64-byte quads, and 48-byte glyphs.
+            let budget = u64::from(64 * TILES + 48 * LABELS + 112 + 32);
+            assert!(
+                frame_stats.instance_upload_bytes <= budget,
+                "{frame_stats:?}"
+            );
         }
         if check_allocations {
             assert_eq!(

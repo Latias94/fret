@@ -1,6 +1,6 @@
 //! Screen-space snapping, transform bounds, and glyph raster coordinates.
 
-use fret_render::{NineSliceInsets, Rect};
+use fret_render::{BorderWidths, Rect};
 
 use crate::atlas::{GlyphRaster, MAX_GLYPH_Q4};
 
@@ -71,7 +71,7 @@ impl ScreenSnapContext {
         Rect::new(x, y, width, height)
     }
 
-    pub(super) fn border(self, mut border: NineSliceInsets) -> NineSliceInsets {
+    pub(super) fn border(self, mut border: BorderWidths) -> BorderWidths {
         let hairline = |width: f32, scale: f64| {
             let scale = scale.abs();
             if width.is_finite() && width > 0.0 {
@@ -81,8 +81,9 @@ impl ScreenSnapContext {
             }
         };
         let [x, y] = self.scale;
-        [border.left, border.right] = [border.left, border.right].map(|v| hairline(v, x));
-        [border.top, border.bottom] = [border.top, border.bottom].map(|v| hairline(v, y));
+        for (width, scale) in border.0.iter_mut().zip([x, x, y, y]) {
+            *width = hairline(*width, scale);
+        }
         border
     }
 }

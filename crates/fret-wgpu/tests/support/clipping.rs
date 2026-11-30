@@ -27,7 +27,7 @@ fn shaped_clip_bounds_cull_quads_and_keep_disjoint_draws_batchable() {
     ] {
         let outside = Rect::new(80.0, 16.0, 24.0, 24.0);
         let mut list = DrawList::new();
-        list.push(DrawCmd::PushTransform(matrix));
+        list.push_transform(matrix);
         list.push(DrawCmd::PushClip(shape));
         list.push(DrawCmd::PopTransform);
         list.push(sprite(
@@ -91,7 +91,7 @@ fn rounded_textures_cull_in_surface_space_and_upload_only_live_clips() {
 
     let mut clip_transform = IDENTITY;
     clip_transform[3] = [32.0, 8.0, 0.0, 1.0];
-    list.push(DrawCmd::PushTransform(clip_transform));
+    list.push_transform(clip_transform);
     list.push(DrawCmd::PushClip(ClipShape::new(
         Rect::new(4.0, 4.0, 34.0, 46.0),
         corners,
@@ -107,25 +107,21 @@ fn rounded_textures_cull_in_surface_space_and_upload_only_live_clips() {
         // Local z affects surface x for the inverse clip, but the draw lies on z=0.
         transform[2][0] = 0.5;
         transform[3] = [x, y, 0.0, 1.0];
-        list.push(DrawCmd::PushTransform(transform));
-        list.push(if is_external {
-            DrawCmd::ExternalTexture {
-                bounds,
-                texture,
-                uv: UvRect::FULL,
-                tint: BLUE,
-                corners,
-            }
+        list.push_transform(transform);
+        if is_external {
+            list.push_external_texture(bounds, texture, UvRect::FULL, BLUE, corners);
         } else {
-            DrawCmd::Sprite {
+            list.push_sprite(
                 bounds,
                 texture,
-                uv: UvRect::FULL,
-                tint: GREEN,
-                corners,
-                nine_slice: None,
-            }
-        });
+                UvRect::FULL,
+                GREEN,
+                fret_render::TexturePaint {
+                    corners,
+                    nine_slice: None,
+                },
+            );
+        }
         list.push(DrawCmd::PopTransform);
     }
     list.push(DrawCmd::PopClip);
@@ -135,10 +131,7 @@ fn rounded_textures_cull_in_surface_space_and_upload_only_live_clips() {
         .unwrap();
     assert_eq!((stats.sprite_instances, stats.external_textures), (1, 1));
     // Two drawables, their shared parent clip, and each drawable's own corners.
-    assert_eq!(
-        stats.instance_upload_bytes,
-        5 * size_of::<fret_wgpu::QuadInstance>() as u64
-    );
+    assert_eq!(stats.instance_upload_bytes, 2 * 64 + 3 * 112);
     let pixels = render_pixels(
         &device,
         &queue,
@@ -329,24 +322,20 @@ fn rounded_sprite_and_external_texture_corners_intersect_parent_clips() {
                 ..Corners::default()
             },
         )));
-        list.push(if external {
-            DrawCmd::ExternalTexture {
-                bounds,
-                texture,
-                uv,
-                tint,
-                corners,
-            }
+        if external {
+            list.push_external_texture(bounds, texture, uv, tint, corners);
         } else {
-            DrawCmd::Sprite {
+            list.push_sprite(
                 bounds,
                 texture,
                 uv,
                 tint,
-                corners,
-                nine_slice: None,
-            }
-        });
+                fret_render::TexturePaint {
+                    corners,
+                    nine_slice: None,
+                },
+            );
+        }
         list.push(DrawCmd::PopClip);
     }
     renderer
@@ -389,7 +378,7 @@ fn oriented_and_projective_clips_keep_their_own_transform_and_one_batch() {
     let mut list = DrawList::new();
     let cover = Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32);
     let push_transformed_clip = |list: &mut DrawList, matrix, rect| {
-        list.push(DrawCmd::PushTransform(matrix));
+        list.push_transform(matrix);
         list.push(DrawCmd::PushClip(ClipShape::rect(rect)));
         list.push(DrawCmd::PopTransform);
     };
@@ -409,10 +398,7 @@ fn oriented_and_projective_clips_keep_their_own_transform_and_one_batch() {
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
     assert_eq!((stats.quad_instances, stats.draw_calls), (3, 1));
-    assert_eq!(
-        stats.instance_upload_bytes,
-        6 * size_of::<fret_wgpu::QuadInstance>() as u64
-    );
+    assert_eq!(stats.instance_upload_bytes, 3 * 64 + 3 * 112);
     let pixels = render_pixels(
         &device,
         &queue,

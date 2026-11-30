@@ -1,7 +1,7 @@
 //! Built-in pipeline creation and layer blend states.
 
-use super::PassTargetKey;
-use fret_render::{BlendMode, QUAD_SHADER_PRELUDE};
+use super::{PassTargetKey, primitive_shader::PRIMITIVE_SHADER_PRELUDE};
+use fret_render::{BlendMode, FRAME_SHADER_PRELUDE};
 
 pub(super) type PipelineSet = [wgpu::RenderPipeline; 4];
 
@@ -27,17 +27,23 @@ impl BuiltinShaders {
         ),
     ];
 
-    pub(super) fn new(device: &wgpu::Device, layouts: [&wgpu::BindGroupLayout; 3]) -> Self {
-        let layouts = layouts.map(Some);
+    pub(super) fn new(
+        device: &wgpu::Device,
+        frame: &wgpu::BindGroupLayout,
+        textures: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let layouts = [Some(frame), Some(textures)];
         let shaders = std::array::from_fn(|index| {
             let (label, source) = Self::SOURCES[index];
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(format!("{QUAD_SHADER_PRELUDE}\n{source}").into()),
+                source: wgpu::ShaderSource::Wgsl(
+                    format!("{FRAME_SHADER_PRELUDE}\n{PRIMITIVE_SHADER_PRELUDE}\n{source}").into(),
+                ),
             });
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &layouts[..if index == 0 { 2 } else { 3 }],
+                bind_group_layouts: &layouts[..if index == 0 { 1 } else { 2 }],
                 immediate_size: 0,
             });
             (module, layout)

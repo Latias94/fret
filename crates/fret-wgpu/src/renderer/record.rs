@@ -110,21 +110,18 @@ impl WgpuUiRenderer {
         let encoding = target.encoding();
         let srgb_display = frame.signature.target.color_format.is_srgb()
             || state.target_encoding == ColorTransfer::Srgb;
+        let glyph_srgb = encoding == 1 || (encoding == 0 && target.is_layer && srgb_display);
         let mut globals = Globals {
             view_proj: target.view_proj,
-            viewport_size: frame.viewport_size,
-            scale_factor: frame.signature.scale,
-            target_encoding: encoding,
-            gamma: self.gamma.gamma,
-            contrast: self.gamma.contrast,
-            hdr_white_scale: target.white_scale(),
-            // Isolated layers use linear attachments but retain the final screen's glyph weight.
-            glyph_display_srgb: u32::from(
-                encoding == 1 || (encoding == 0 && target.is_layer && srgb_display),
-            ),
-            attachment_size: target.pixels.size.map(|size| size as f32),
-            attachment_padding: [0.0; 2],
             local_transform: IDENTITY,
+            viewport_size: frame.viewport_size,
+            attachment_size: target.pixels.size.map(|size| size as f32),
+            scale_factor: frame.signature.scale,
+            hdr_white_scale: target.white_scale(),
+            flags: u32::from(encoding == 2) | (u32::from(glyph_srgb) << 1),
+            primitive_aux_start: state.geometry.instances.extra_start(),
+            glyph_tuning: [self.gamma.gamma, self.gamma.contrast],
+            reserved: [0; 2],
         };
         let [width, height] = target.pixels.size;
         let mut uniforms = state
@@ -139,9 +136,9 @@ impl WgpuUiRenderer {
             let pins = Arc::clone(&state.glyph_pins);
             pass.on_submitted_work_done(move || drop(pins));
         }
-        pass.set_bind_group(1, &state.instances_binding, &[]);
         let mut index = batches.start;
         while index < batches.end {
+            let batch_index = index;
             let batch = &state.geometry.batcher.batches[index];
             let resources = &state.resources[index];
             index = self.next_batch(state, index);
@@ -184,7 +181,7 @@ impl WgpuUiRenderer {
                 uniforms.bind(
                     &self.device,
                     &frame.queue,
-                    &self.uniform_layout,
+                    (&self.frame_layout, &state.frame_buffers),
                     pass,
                     transform,
                     globals,
@@ -202,7 +199,7 @@ impl WgpuUiRenderer {
                     }
                     BatchResources::Glyph(binding) => {
                         pass.set_pipeline(&pipelines[2]);
-                        pass.set_bind_group(2, binding, &[]);
+                        pass.set_bind_group(1, binding, &[]);
                     }
                     BatchResources::External(texture) => {
                         if !texture.bind(pass) {
@@ -218,7 +215,7 @@ impl WgpuUiRenderer {
                                 .composite(target.key),
                         );
                         let backdrop = state.backdrop.as_ref().expect("backdrop state");
-                        pass.set_bind_group(2, backdrop.binding(*index), &[]);
+                        pass.set_bind_group(1, backdrop.binding(*index), &[]);
                     }
                     BatchResources::Layer(id) => {
                         let layer = state.layers.as_ref().expect("layer state").textures[*id]
@@ -243,25 +240,39 @@ impl WgpuUiRenderer {
                                 layer_blend.map_or(&pipelines[3], |blend| &blend.first),
                             );
                         }
-                        pass.set_bind_group(2, &layer.binding, &[]);
+                        pass.set_bind_group(1, &layer.binding, &[]);
                     }
                     BatchResources::Custom(material) => {
                         pass.set_pipeline(&material.pipeline);
-                        let group = material
-                            .extra_group
+                        let groups = material
+                            .extra_groups
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner);
-                        if let Some(group) = group.as_ref() {
-                            pass.set_bind_group(2, group, &[]);
+                        for (index, group) in groups.iter().enumerate() {
+                            if let Some(group) = group {
+                                pass.set_bind_group(index as u32 + 1, group, &[]);
+                            }
                         }
                     }
                 }
                 active_pipeline = Some(pipeline);
             }
-            pass.draw(0..vertex_count, batch.start..batch.end);
+            pass.draw(
+                0..vertex_count,
+                state
+                    .geometry
+                    .instances
+                    .range(batch_index, batch.end - batch.start),
+            );
             if let Some(second) = layer_blend.and_then(|blend| blend.second.as_ref()) {
                 pass.set_pipeline(second);
-                pass.draw(0..vertex_count, batch.start..batch.end);
+                pass.draw(
+                    0..vertex_count,
+                    state
+                        .geometry
+                        .instances
+                        .range(batch_index, batch.end - batch.start),
+                );
             }
         }
         if active_scissor.is_some() {

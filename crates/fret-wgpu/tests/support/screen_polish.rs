@@ -1,6 +1,6 @@
 use fret_render::{
     ClipShape, Color, Corners, DrawCmd, DrawList, Icon, IconPath, IconStyle, LinearGradient,
-    NineSliceInsets, QuadDecoration, Rect, TextureId, UiSurface, UvRect,
+    QuadDecoration, Rect, TextureId, UiSurface, UvRect,
 };
 use fret_wgpu::{BackdropSource, RenderError, WgpuUiRenderer};
 
@@ -29,21 +29,23 @@ fn fractional_dpi_keeps_shared_panel_edges_and_hairlines_on_the_same_pixels() {
         let mut commands = DrawList::new();
         commands.push(quad(Rect::new(left, 0.0, left_width, extent), RED));
         commands.push(quad(Rect::new(split, 0.0, extent - split, extent), BLUE));
-        commands.push(DrawCmd::SdfQuad {
-            bounds: Rect::new(
+        commands.push_quad(
+            Rect::new(
                 10.2 / scale_factor,
                 22.6 / scale_factor,
                 20.0 / scale_factor,
                 10.0 / scale_factor,
             ),
-            fill: GREEN,
-            border_color: Color::WHITE,
-            border_width: NineSliceInsets::all(1.0),
-            corners: Corners::default(),
-            shadow_blur: 0.0,
-            decoration: None,
-            opacity: 1.0,
-        });
+            GREEN,
+            fret_render::BorderWidths::all(1.0),
+            1.0,
+            fret_render::QuadPaint {
+                border_color: Color::WHITE,
+                corners: Corners::default(),
+                shadow_blur: 0.0,
+                decoration: None,
+            },
+        );
         commands.push(quad(
             Rect::new(59.6 / scale_factor, 18.0 / scale_factor, 0.5, 8.0),
             Color::WHITE,
@@ -60,16 +62,18 @@ fn fractional_dpi_keeps_shared_panel_edges_and_hairlines_on_the_same_pixels() {
             }),
             ..Default::default()
         });
-        commands.push(DrawCmd::SdfQuad {
-            bounds: Rect::new(negative_x, 78.0 / scale_factor, 16.0, 12.0),
-            fill: Color::BLACK,
-            border_color: Color::TRANSPARENT,
-            border_width: NineSliceInsets::default(),
-            corners: Corners::default(),
-            shadow_blur: 0.0,
-            decoration: Some(gradient),
-            opacity: 1.0,
-        });
+        commands.push_quad(
+            Rect::new(negative_x, 78.0 / scale_factor, 16.0, 12.0),
+            Color::BLACK,
+            fret_render::BorderWidths::default(),
+            1.0,
+            fret_render::QuadPaint {
+                border_color: Color::TRANSPARENT,
+                corners: Corners::default(),
+                shadow_blur: 0.0,
+                decoration: Some(gradient),
+            },
+        );
         let stats = renderer
             .prepare(&mut state, &queue, &commands, TARGET, surface)
             .unwrap();
@@ -141,21 +145,23 @@ fn fractional_dpi_snaps_clip_texture_icon_and_backdrop_bounds_together() {
         list.push(DrawCmd::PushClip(ClipShape::new(bounds, corners)));
         list.push(quad(bounds, RED));
         list.push(DrawCmd::PopClip);
-        list.push(DrawCmd::Sprite {
-            bounds: rect(40.0, 8.0, 24.0, 24.0),
+        list.push_sprite(
+            rect(40.0, 8.0, 24.0, 24.0),
             texture,
-            uv: UvRect::FULL,
-            tint: GREEN,
-            corners,
-            nine_slice: None,
-        });
-        list.push(DrawCmd::ExternalTexture {
-            bounds: rect(72.0, 8.0, 24.0, 24.0),
+            UvRect::FULL,
+            GREEN,
+            fret_render::TexturePaint {
+                corners,
+                nine_slice: None,
+            },
+        );
+        list.push_external_texture(
+            rect(72.0, 8.0, 24.0, 24.0),
             texture,
-            uv: UvRect::FULL,
-            tint: BLUE,
+            UvRect::FULL,
+            BLUE,
             corners,
-        });
+        );
         list.push_icon(&icon, rect(8.0, 40.0, 24.0, 24.0), Color::WHITE);
         list.push(quad(
             Rect::new(0.0, 72.0 / scale_factor, 64.0 / scale_factor, extent),

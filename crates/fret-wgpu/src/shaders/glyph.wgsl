@@ -1,14 +1,14 @@
-// GlyphMaskKind encoded in QuadInstance.params[2].x.
+// Glyph mask kind encoded in the final word of each glyph instance.
 const MONOCHROME_TEXT: u32 = 0u;
 const COLOR_BITMAP: u32 = 1u;
 const LINEAR_ICON: u32 = 2u;
 
-@group(2) @binding(0) var atlas: texture_2d<f32>;
-@group(2) @binding(1) var atlas_sampler: sampler;
+@group(1) @binding(0) var atlas: texture_2d<f32>;
+@group(1) @binding(1) var atlas_sampler: sampler;
 
 @vertex
-fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
-    return quad_vertex(vertex, instance, 0.0);
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> FretVertex {
+    return fret_primitive_vertex(vertex, instance * 3u);
 }
 
 fn linear_to_srgb(linear: f32) -> f32 {
@@ -21,37 +21,40 @@ fn glyph_coverage(mask: f32, color: vec3<f32>) -> f32 {
     if mask == 0.0 || mask == 1.0 { return mask; }
     let luminance = clamp(dot(color, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
     let lightness = linear_to_srgb(luminance);
-    let contrast = globals.contrast * (1.0 - lightness);
+    let contrast = fret_globals.glyph_tuning.y * (1.0 - lightness);
     var coverage = clamp(mask + contrast * mask * (1.0 - mask), 0.0, 1.0);
     if coverage == 0.0 || coverage == 1.0 { return coverage; }
-    if globals.gamma != 1.0 {
-        coverage = pow(coverage, 1.0 / max(globals.gamma, 0.00001));
+    if fret_globals.glyph_tuning.x != 1.0 {
+        coverage = pow(coverage, 1.0 / max(fret_globals.glyph_tuning.x, 0.00001));
     }
-    if globals.glyph_display_srgb != 0u {
+    if (fret_globals.flags & FRET_GLYPH_SRGB) != 0u {
         // Hardware sRGB and its isolated layers blend in linear light. Interpolate
         // the display-space edge weight between dark-on-white and light-on-black.
-        let linear = srgb_to_linear(vec3<f32>(coverage, 1.0 - coverage, 0.0));
+        let linear = fret_srgb_to_linear(vec3<f32>(coverage, 1.0 - coverage, 0.0));
         coverage = mix(1.0 - linear.y, linear.x, lightness);
     }
     return coverage;
 }
 
 @fragment
-fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
-    let item = instances[input.instance];
-    let uv = item.params[1];
-    let texel = textureSample(atlas, atlas_sampler, mix(uv.xy, uv.zw, input.unit));
-    let clip = clip_coverage(input, item);
+fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
+    let word = input.instance;
+    let refs = fret_instances[word + 2u];
+    let texel_min = vec2<f32>(vec2<u32>(refs.y & 0xffffu, refs.y >> 16u));
+    let texel_max = vec2<f32>(vec2<u32>(refs.z & 0xffffu, refs.z >> 16u));
+    let uv = mix(texel_min, texel_max, input.unit) / vec2<f32>(textureDimensions(atlas));
+    let texel = textureSample(atlas, atlas_sampler, uv);
+    let clip = fret_clip_coverage(input, refs.x);
     if clip == 0.0 { discard; }
-    let color = item.params[0];
+    let color = fret_float_word(word + 1u);
     var coverage: f32;
-    switch u32(item.params[2].x) {
+    switch refs.w {
         case MONOCHROME_TEXT: { coverage = glyph_coverage(texel.r, color.rgb); }
-        case COLOR_BITMAP: { return target_color(texel * (color.a * clip)); }
+        case COLOR_BITMAP: { return fret_target_color(texel * (color.a * clip)); }
         case LINEAR_ICON: { coverage = texel.r; }
         default: { return vec4<f32>(0.0); }
     }
     if coverage == 0.0 { return vec4<f32>(0.0); }
     let alpha = color.a * coverage * clip;
-    return target_color(vec4<f32>(color.rgb * alpha, alpha));
+    return fret_target_color(vec4<f32>(color.rgb * alpha, alpha));
 }

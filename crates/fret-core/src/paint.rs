@@ -2,8 +2,11 @@
 
 use std::cmp::Reverse;
 
-use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer, PushTransform};
-use fret_render::{Affine2d, BlendMode, ClipShape, Corners, DrawCmd, DrawList, Isolation, Rect};
+use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer};
+use fret_render::{
+    Affine2d, BlendMode, ClipShape, Corners, DrawCmd, DrawList, Isolation, QuadPaint, Rect,
+    TexturePaint,
+};
 
 use crate::behaviors::LayerKind;
 use crate::semantics::SemanticsFlags;
@@ -213,7 +216,7 @@ pub fn extract_draw_list_unobserved(
                 );
 
         if let Some(local) = local {
-            out.push(PushTransform(local.matrix()));
+            out.push_transform(local.matrix());
         }
         let opacity = if isolated {
             out.push(PushLayer {
@@ -253,7 +256,7 @@ pub fn extract_draw_list_unobserved(
         }
         if let Some(scroll) = scroll {
             let translation = Affine2d::translation(scroll.map(|v| -v));
-            out.push(PushTransform(translation.matrix()));
+            out.push_transform(translation.matrix());
         }
         let pops = [
             scroll.is_some(),
@@ -365,16 +368,18 @@ fn paint_node(
             .decoration
             .as_deref()
             .map(|&data| out.push_decoration(data));
-        out.push(DrawCmd::SdfQuad {
+        out.push_quad(
             bounds,
-            fill: style.background,
-            border_color: style.border_color,
-            border_width: style.painted_border().sanitized(),
-            corners: style.corners,
-            shadow_blur: blur,
-            decoration,
+            style.background,
+            style.painted_border().sanitized(),
             opacity,
-        });
+            QuadPaint {
+                border_color: style.border_color,
+                corners: style.corners,
+                shadow_blur: blur,
+                decoration,
+            },
+        );
     }
     let tint = || style.tint.modulate_alpha(opacity);
     let kind = &tree.kinds[id];
@@ -382,8 +387,8 @@ fn paint_node(
         text_cache.paint(tree, root, id, (content, scale), opacity, out);
         return;
     }
-    let command = match *kind {
-        NodeKind::Box | NodeKind::Text(_) | NodeKind::RichText(_) => return,
+    match *kind {
+        NodeKind::Box | NodeKind::Text(_) | NodeKind::RichText(_) => {}
         NodeKind::Icon(ref icon) => {
             let color = style.text_color.modulate_alpha(opacity);
             if color.a > 0.0
@@ -393,43 +398,39 @@ fn paint_node(
             {
                 out.push_icon(icon, content, color);
             }
-            return;
         }
         NodeKind::Sprite {
             texture,
             uv,
             nine_slice,
-        } => DrawCmd::Sprite {
+        } => out.push_sprite(
             bounds,
             texture,
             uv,
-            tint: tint(),
-            corners: style.corners,
-            nine_slice,
-        },
-        NodeKind::Viewport { texture, uv, .. } => DrawCmd::ExternalTexture {
-            bounds: tree.viewport_content_rect(id).unwrap_or(bounds),
+            tint(),
+            TexturePaint {
+                corners: style.corners,
+                nine_slice,
+            },
+        ),
+        NodeKind::Viewport { texture, uv, .. } => out.push_external_texture(
+            tree.viewport_content_rect(id).unwrap_or(bounds),
             texture,
             uv,
-            tint: tint(),
-            corners: style.corners,
-        },
+            tint(),
+            style.corners,
+        ),
         NodeKind::Custom {
             material,
             vertex_count,
         } => {
-            let params = tree.material_parameters.get(id);
-            DrawCmd::CustomMaterial {
-                bounds,
-                material,
-                uniform_bytes: params.map_or([0; 64], |p| p.bytes),
-                uniform_len: params.map_or(0, |p| p.len),
-                opacity,
-                vertex_count,
-            }
+            let payload = tree
+                .material_parameters
+                .get(id)
+                .map_or(&[][..], |p| &p.bytes[..usize::from(p.len)]);
+            out.push_material(bounds, material, payload, opacity, vertex_count);
         }
-    };
-    out.push(command);
+    }
 }
 
 #[cfg(test)]

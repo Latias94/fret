@@ -1,6 +1,6 @@
 @vertex fn vs_main(@builtin(vertex_index) vertex: u32,
-                   @builtin(instance_index) instance: u32) -> QuadVertex {
-    return quad_vertex(vertex, instance, 0.0);
+                   @builtin(instance_index) instance: u32) -> FretVertex {
+    return fret_quad_vertex(vertex, instance, 0.0);
 }
 
 fn pixel_point(point: vec2<f32>, size: vec2<f32>) -> vec2<f32> {
@@ -13,15 +13,15 @@ fn distance_to_segment(point: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return distance(point, a + t * segment);
 }
 
-@fragment fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
-    let item = instances[input.instance];
-    let clip = clip_coverage(input, item);
+@fragment fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
+    let item = fret_instances[input.instance];
+    let clip = fret_clip_coverage(input, item.clip);
     if clip == 0.0 { discard; }
     let size = item.bounds.zw;
     let point = input.unit * size;
-    let a = pixel_point(item.params[0].xy, size);
-    let b = pixel_point(item.params[0].zw, size);
-    let c = pixel_point(item.params[1].xy, size);
+    let a = pixel_point(fret_material_payload_vec4(item, 0u).xy, size);
+    let b = pixel_point(fret_material_payload_vec4(item, 0u).zw, size);
+    let c = pixel_point(fret_material_payload_vec4(item, 1u).xy, size);
 
     var previous = a;
     var curve_distance = distance(point, a);
@@ -35,7 +35,7 @@ fn distance_to_segment(point: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     var color = vec3<f32>(0.18, 0.63, 1.0);
 
     let handles = array(a, b, c);
-    let selected = u32(item.params[1].z);
+    let selected = u32(fret_material_payload_vec4(item, 1u).z);
     for (var i = 0u; i < 3u; i += 1u) {
         let handle = 1.0 - smoothstep(4.0, 5.0, distance(point, handles[i]));
         if handle > 0.0 {
@@ -43,5 +43,5 @@ fn distance_to_segment(point: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
             coverage = max(coverage, handle);
         }
     }
-    return target_color(premultiply(vec4<f32>(color, coverage * item.params[4].y * clip)));
+    return fret_target_color(fret_premultiply(vec4<f32>(color, coverage * fret_material_opacity(item) * clip)));
 }

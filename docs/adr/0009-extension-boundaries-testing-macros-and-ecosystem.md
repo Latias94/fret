@@ -13,9 +13,9 @@ Heavy-UI games and professional 3D engine editors demand extensible VFX (UI part
 ### 1. Visual & Spatial Extension Boundaries (Particles, Spine2D, RenderTexture, Multi-Space)
 - **Single-Pass Z-Interleaved VFX & Vertex-Pulled Meshes (`CustomMaterial`)**:
   - `DrawCmd::CustomMaterial` adds one POD field: `vertex_count: u32` (default `4`).
-  - Callers supply `wgpu::RenderPipeline` per `PassTargetKey` with any `wgpu::BlendState` (**Additive**, **Multiply**, **Screen**, **Subtractive**) + optional `@group(2)` storage buffer/atlas via `MaterialDesc`.
+  - Callers supply `wgpu::RenderPipeline` per `PassTargetKey` with any `wgpu::BlendState` (**Additive**, **Multiply**, **Screen**, **Subtractive**) + optional storage or atlas bindings in groups 1–3 via `MaterialDesc`.
   - When `vertex_count == 4` and `batchable == true`, `BoundsTree` batches identical `MaterialId`s into 1 draw call (thousands of Bezier wires, radial cooldowns, chart bars).
-  - When `vertex_count != 4` (e.g., `6 * active_particles` or `spine_vertex_count`), `fret-wgpu` invokes `pass.draw(0..vertex_count, batch.start..batch.start + 1)` — letting caller vertex shaders pull GPU-simulated particles or Spine2D vertices from `@group(2)` while inheriting Fret's `@group(0)` transform and `@group(1)` `clip_rect` in exact UI Z-order (2D and `WorldSpace3D`).
+  - When `vertex_count != 4` (e.g., `6 * active_particles` or `spine_vertex_count`), the caller’s vertex shader pulls GPU-simulated particles or Spine2D vertices using `vertex_index`. Fret supplies the transform, instances, and clip chains in group 0 and preserves UI paint order in 2D and `WorldSpace3D`.
 - **Bidirectional RenderTexture & Pre-Pass Extensions (`ExternalTexture` + `UiSurface::Offscreen`)**:
   - **Engine/Third-Party → UI**: 3D character/weapon previews, multi-pass Bloom/blur/refraction, complex multi-slot Spine2D/Live2D/Rive, video frames, and `vello_gpu` vector layers render on `&mut CommandEncoder` before the UI pass and inject zero-copy via `update_external_texture(id, ExternalTextureDesc)`.
   - **UI → Engine/Curved 3D Meshes**: `UiSurface::Offscreen` renders any `UiTree` onto a caller RenderTexture (mapped onto curved cockpit glass, CRT screens, or holographic materials); callers raycast their 3D mesh UV `(u, v) -> (u * width, v * height)` and feed standard `InputEvent` (`PointerId::Ray`) into Fret.

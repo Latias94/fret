@@ -2,13 +2,14 @@
 
 use std::sync::{Arc, PoisonError};
 
-use fret_render::{DrawCmd, DrawList, FontSource, Rect, TextureId};
+use fret_render::{Color, DrawCmd, DrawList, FontSource, Rect, TextureId, UvRect};
 
+use super::instances::{GlyphInstance, ImageInstance, MaterialInstance, QuadInstance};
 use super::snap::{ScreenSnapContext, glyph_raster, material_scissor};
 use super::{
     BackdropDraw, BatchKey, Bounds, ClipState, FrameStats, Geometry, IDENTITY, Matrix, Pipeline,
-    PreparedPass, QuadInstance, RenderError, ResourceRevisions, WgpuUiRenderer, layers, mul,
-    quad_style, transformed_bounds,
+    PreparedPass, RenderError, ResourceRevisions, WgpuUiRenderer, layers, mul, quad_style,
+    transformed_bounds,
 };
 
 impl WgpuUiRenderer {
@@ -26,7 +27,7 @@ impl WgpuUiRenderer {
         let mut stats = FrameStats::default();
         geometry.batcher.begin();
         geometry.instances.clear();
-        geometry.auxiliary.clear();
+        geometry.gpu_clips.clear();
         geometry.clips.clear();
         geometry.clip_records.clear();
         geometry.transforms.clear();
@@ -66,11 +67,8 @@ impl WgpuUiRenderer {
                 DrawCmd::SdfQuad {
                     mut bounds,
                     fill,
-                    border_color,
                     mut border_width,
-                    corners,
-                    shadow_blur,
-                    decoration,
+                    paint,
                     opacity,
                 } => {
                     if let Some(snap) = snap {
@@ -79,17 +77,25 @@ impl WgpuUiRenderer {
                     }
                     let projected = transform != 0 || pass.signature.world_space;
                     let key = BatchKey::quad(Pipeline::Quad, transform);
-                    if !projected
-                        && decoration.is_none()
-                        && shadow_blur == 0.0
-                        && corners == Default::default()
-                        && border_width == Default::default()
-                    {
-                        let params = quad_style::plain_quad_style(fill, opacity);
-                        stats.quad_instances += u32::from(geometry.push(key, bounds, params, clip));
+                    if !projected && paint.is_none() && border_width == Default::default() {
+                        stats.quad_instances +=
+                            u32::from(geometry.push(key, bounds, clip, |_, clip| QuadInstance {
+                                bounds,
+                                fill: fill.to_array(),
+                                effects: quad_style::plain_quad_style(opacity),
+                                meta: [clip, 0, 0, 0],
+                            }));
                         continue;
                     }
-                    let decoration = if let Some(id) = decoration {
+                    let paint = paint
+                        .map(|id| {
+                            list.quad_paint(id)
+                                .copied()
+                                .ok_or(RenderError::InvalidDrawPayload)
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    let decoration = if let Some(id) = paint.decoration {
                         let data = list.decoration(id).ok_or(RenderError::InvalidDecoration)?;
                         let ring_visible = data.ring_width > 0.0
                             && data.ring_color.a > 0.0
@@ -101,10 +107,10 @@ impl WgpuUiRenderer {
                         None
                     };
                     let style = quad_style::pack_quad_style(
-                        [fill, border_color],
+                        paint.border_color,
                         border_width,
-                        corners,
-                        shadow_blur,
+                        paint.corners,
+                        paint.shadow_blur,
                         opacity,
                         decoration,
                         projected,
@@ -114,10 +120,22 @@ impl WgpuUiRenderer {
                         .padded_bounds(bounds, scale, &geometry.transforms[transform])
                         .and_then(|visual| geometry.clipped_bounds(visual, cull_clip, transform))
                     {
-                        geometry.push_visible(key, bounds, style.params, clip, visible);
-                        if let Some(decoration) = style.decoration {
-                            geometry.decorate(decoration);
-                        }
+                        geometry.push_visible(key, clip, visible, |geometry, clip| {
+                            let contour = style
+                                .contour
+                                .as_ref()
+                                .map_or(0, |record| geometry.instances.extra(record));
+                            let decoration = style
+                                .decoration
+                                .as_ref()
+                                .map_or(0, |record| geometry.instances.extra(record));
+                            QuadInstance {
+                                bounds,
+                                fill: fill.to_array(),
+                                effects: style.effects,
+                                meta: [clip, contour, decoration, 0],
+                            }
+                        });
                         stats.quad_instances += 1;
                     }
                 }
@@ -146,9 +164,15 @@ impl WgpuUiRenderer {
                             );
                             geometry.backdrops.push(draw);
                             geometry.layers.include_backdrop(draw.sample_bounds);
-                            let mut params = [[0.0; 4]; 5];
-                            params[0][3] = opacity.min(1.0);
-                            geometry.push_visible(key, bounds, params, clip, visible);
+                            geometry.push_visible(key, clip, visible, |_, clip| {
+                                ImageInstance::new(
+                                    bounds,
+                                    Color::WHITE.modulate_alpha(opacity.min(1.0)),
+                                    UvRect::FULL,
+                                    clip,
+                                    1,
+                                )
+                            });
                         }
                     }
                 }
@@ -157,54 +181,56 @@ impl WgpuUiRenderer {
                     texture,
                     uv,
                     tint,
-                    corners,
-                    nine_slice,
-                } => {
-                    if let Some(snap) = snap {
-                        bounds = snap.rect(bounds);
-                    }
-                    let flags = self.texture_flags(texture, revisions)?;
-                    let insets = nine_slice.unwrap_or_default().sanitized();
-                    let params = [
-                        tint.to_array(),
-                        [uv.u0, uv.v0, uv.u1, uv.v1],
-                        [insets.left, insets.right, insets.top, insets.bottom],
-                        [flags, insets.inset_scale, 0.0, 0.0],
-                        [0.0; 4],
-                    ];
-                    let clip = geometry.texture_clip(clip, bounds, corners, transform);
-                    stats.sprite_instances += u32::from(geometry.push(
-                        BatchKey::quad(Pipeline::Sprite(texture.0), transform),
-                        bounds,
-                        params,
-                        clip,
-                    ));
+                    paint,
                 }
-                DrawCmd::ExternalTexture {
+                | DrawCmd::ExternalTexture {
                     mut bounds,
                     texture,
                     uv,
                     tint,
-                    corners,
+                    paint,
                 } => {
                     if let Some(snap) = snap {
                         bounds = snap.rect(bounds);
                     }
+                    let sprite = matches!(cmd, DrawCmd::Sprite { .. });
                     let flags = self.texture_flags(texture, revisions)?;
-                    let params = [
-                        tint.to_array(),
-                        [uv.u0, uv.v0, uv.u1, uv.v1],
-                        [flags, 0.0, 0.0, 0.0],
-                        [0.0; 4],
-                        [0.0; 4],
-                    ];
-                    let clip = geometry.texture_clip(clip, bounds, corners, transform);
-                    stats.external_textures += u32::from(geometry.push(
-                        BatchKey::quad(Pipeline::External(texture.0), transform),
+                    let paint = paint
+                        .map(|id| {
+                            list.texture_paint(id)
+                                .copied()
+                                .ok_or(RenderError::InvalidDrawPayload)
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    let clip = geometry.texture_clip(clip, bounds, paint.corners, transform);
+                    let pipeline = if sprite {
+                        Pipeline::Sprite(texture.0)
+                    } else {
+                        Pipeline::External(texture.0)
+                    };
+                    let pushed = geometry.push(
+                        BatchKey::quad(pipeline, transform),
                         bounds,
-                        params,
                         clip,
-                    ));
+                        |geometry, clip| {
+                            let mut image = ImageInstance::new(bounds, tint, uv, clip, flags);
+                            if sprite && let Some(insets) = paint.nine_slice {
+                                let insets = insets.sanitized();
+                                let widths = [insets.left, insets.right, insets.top, insets.bottom];
+                                if widths != [0.0; 4] {
+                                    image.meta[2] = geometry.instances.extra(&widths);
+                                    image.meta[3] = insets.inset_scale.to_bits();
+                                }
+                            }
+                            image
+                        },
+                    );
+                    if sprite {
+                        stats.sprite_instances += u32::from(pushed);
+                    } else {
+                        stats.external_textures += u32::from(pushed);
+                    }
                 }
                 DrawCmd::GlyphRun { source, color } => {
                     let color = color.to_array();
@@ -215,19 +241,20 @@ impl WgpuUiRenderer {
                                     tile: Option<crate::atlas::Tile>,
                                     clipped: Option<Bounds>| {
                         if let (Some(tile), Some(clipped)) = (tile, clipped) {
-                            let params = [
-                                color,
-                                tile.uv,
-                                [f32::from(tile.mask_kind as u8), 0.0, 0.0, 0.0],
-                                [0.0; 4],
-                                [0.0; 4],
-                            ];
                             geometry.push_visible(
                                 BatchKey::quad(Pipeline::Glyph(tile.page), transform),
-                                tile.bounds,
-                                params,
                                 clip,
                                 clipped,
+                                |_, clip| GlyphInstance {
+                                    bounds: tile.bounds,
+                                    color,
+                                    meta: [
+                                        clip,
+                                        tile.texels[0],
+                                        tile.texels[1],
+                                        u32::from(tile.mask_kind as u8),
+                                    ],
+                                },
                             );
                             stats.glyph_instances += 1;
                         }
@@ -290,8 +317,7 @@ impl WgpuUiRenderer {
                 DrawCmd::CustomMaterial {
                     bounds,
                     material,
-                    uniform_bytes,
-                    uniform_len,
+                    payload,
                     opacity,
                     vertex_count,
                 } => {
@@ -304,14 +330,20 @@ impl WgpuUiRenderer {
                     revisions
                         .materials
                         .insert((material, target, registered.revision));
-                    if registered.extra_layout.is_some()
-                        && registered
-                            .extra_group
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .is_none()
+                    let groups = registered
+                        .extra_groups
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(missing) = registered
+                        .extra_layouts
+                        .iter()
+                        .zip(groups.iter())
+                        .position(|(layout, group)| layout.is_some() && group.is_none())
                     {
-                        return Err(RenderError::MissingMaterialBindGroup(material));
+                        return Err(RenderError::MissingMaterialBindGroup(
+                            material,
+                            missing as u32 + 1,
+                        ));
                     }
                     if !registered.shader_clipped && pass.signature.world_space {
                         return Err(RenderError::WorldMaterialRequiresShaderClip(material));
@@ -322,7 +354,7 @@ impl WgpuUiRenderer {
                     let scissor = if registered.shader_clipped {
                         None
                     } else {
-                        if clip.chain != 0 {
+                        if clip.shaped {
                             return Err(RenderError::ShapedMaterialRequiresShaderClip(material));
                         }
                         let Some(scissor) = material_scissor(clip.rect, scale, pass.pixel_extent)
@@ -331,11 +363,11 @@ impl WgpuUiRenderer {
                         };
                         Some(scissor)
                     };
-                    let len = uniform_len.min(64);
-                    let mut bytes = uniform_bytes;
-                    bytes[usize::from(len)..].fill(0);
-                    let [a, b, c, d] = bytemuck::cast::<_, [[f32; 4]; 4]>(bytes);
-                    let params = [a, b, c, d, [f32::from(len), opacity, 0.0, 0.0]];
+                    let data = list
+                        .material_payload(payload)
+                        .ok_or(RenderError::InvalidDrawPayload)?;
+                    let mut bytes = [0; 64];
+                    bytes[..data.len()].copy_from_slice(data);
                     let key = BatchKey {
                         pipeline: Pipeline::Custom(material.0),
                         scope: geometry.layers.scope(),
@@ -344,7 +376,17 @@ impl WgpuUiRenderer {
                         vertex_count,
                         barrier: vertex_count != 4 || !registered.batchable,
                     };
-                    stats.custom_materials += u32::from(geometry.push(key, bounds, params, clip));
+                    stats.custom_materials +=
+                        u32::from(
+                            geometry.push(key, bounds, clip, |_, clip| MaterialInstance {
+                                bounds,
+                                payload: bytemuck::cast(bytes),
+                                clip,
+                                payload_len: data.len() as u32,
+                                opacity,
+                                reserved: 0,
+                            }),
+                        );
                 }
                 DrawCmd::PushClip(mut shape) => {
                     if let Some(snap) = snap {
@@ -368,7 +410,8 @@ impl WgpuUiRenderer {
                         .ok_or(RenderError::UnbalancedDrawList)?;
                     stats.clip_changes += 1;
                 }
-                DrawCmd::PushTransform(local) => {
+                DrawCmd::PushTransform(id) => {
+                    let local = *list.transform(id).ok_or(RenderError::InvalidDrawPayload)?;
                     geometry.transform_stack.push(transform);
                     if local != IDENTITY {
                         let world = mul(geometry.transforms[transform], local);
@@ -420,13 +463,13 @@ impl WgpuUiRenderer {
         &self,
         id: TextureId,
         revisions: &mut ResourceRevisions,
-    ) -> Result<f32, RenderError> {
+    ) -> Result<u32, RenderError> {
         let slot = self
             .textures
             .get(&id)
             .ok_or(RenderError::MissingTexture(id))?;
         revisions.textures.insert((id, slot.revision));
-        Ok(slot.flags as f32)
+        Ok(slot.flags)
     }
 }
 
@@ -447,38 +490,6 @@ impl Geometry {
             self.transforms.push(world);
             id
         })
-    }
-
-    /// Returns a one-based index within the auxiliary tail until the upload is assembled.
-    pub(super) fn register_auxiliary(&mut self, record: QuadInstance) -> u32 {
-        self.auxiliary.push(record);
-        self.auxiliary.len() as u32
-    }
-
-    /// Attaches a decoration record to the instance just accepted by `push`.
-    fn decorate(&mut self, record: QuadInstance) {
-        let slot = self.register_auxiliary(record);
-        self.instances.last_mut().expect("accepted quad").meta[1] = slot;
-    }
-
-    pub(super) fn append_auxiliary(&mut self) {
-        if self.instances.is_empty() || self.auxiliary.is_empty() {
-            return;
-        }
-        let base = self.instances.len() as u32 - 1;
-        let rebase = |index: &mut u32| {
-            if *index != 0 {
-                *index += base;
-            }
-        };
-        for item in &mut self.instances {
-            rebase(&mut item.meta[0]);
-            rebase(&mut item.meta[1]);
-        }
-        for record in &mut self.auxiliary {
-            rebase(&mut record.meta[0]);
-        }
-        self.instances.append(&mut self.auxiliary);
     }
 
     #[inline]
@@ -507,12 +518,12 @@ impl Geometry {
     }
 
     #[inline]
-    fn push(
+    fn push<T: bytemuck::Pod>(
         &mut self,
         key: BatchKey,
         bounds: Rect,
-        params: [[f32; 4]; 5],
         clip: ClipState,
+        make: impl FnOnce(&mut Self, u32) -> T,
     ) -> bool {
         if bounds.width <= 0.0
             || bounds.height <= 0.0
@@ -526,30 +537,25 @@ impl Geometry {
         else {
             return false;
         };
-        self.push_visible(key, bounds, params, clip, visible);
+        self.push_visible(key, clip, visible, make);
         true
     }
 
     #[inline]
-    fn push_visible(
+    fn push_visible<T: bytemuck::Pod>(
         &mut self,
         mut key: BatchKey,
-        bounds: Rect,
-        params: [[f32; 4]; 5],
         clip: ClipState,
         visible: Bounds,
+        make: impl FnOnce(&mut Self, u32) -> T,
     ) {
         if self.layers.scope() != 0 {
             key.scope = self.layers.scope();
             self.layers.include(visible);
         }
         self.batcher.push(key, visible);
-        let chain = self.materialize_clip(clip.chain);
-        self.instances.push(QuadInstance {
-            bounds: bytemuck::cast(bounds),
-            clip_rect: clip.rect.as_array(),
-            params,
-            meta: [chain, 0, 0, 0],
-        });
+        let clip = self.materialize_clip(clip.chain);
+        let instance = make(self, clip);
+        self.instances.push(&instance);
     }
 }

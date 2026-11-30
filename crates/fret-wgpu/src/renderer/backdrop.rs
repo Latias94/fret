@@ -295,7 +295,7 @@ impl BackdropPipelines {
         });
         let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Fret backdrop filter layout"),
-            bind_group_layouts: &[None, None, Some(&layout)],
+            bind_group_layouts: &[None, Some(&layout)],
             immediate_size: 0,
         });
         let post = |entry| {
@@ -348,11 +348,7 @@ impl WgpuUiRenderer {
                     .device
                     .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("Fret backdrop composite layout"),
-                        bind_group_layouts: &[
-                            Some(&self.uniform_layout),
-                            Some(&self.instance_layout),
-                            Some(&pipelines.layout),
-                        ],
+                        bind_group_layouts: &[Some(&self.frame_layout), Some(&pipelines.layout)],
                         immediate_size: 0,
                     });
                 pipeline(
@@ -540,6 +536,6 @@ fn record_filter(
         ..Default::default()
     });
     pass.set_pipeline(pipeline);
-    pass.set_bind_group(2, binding, &[]);
+    pass.set_bind_group(1, binding, &[]);
     pass.draw(0..4, 0..1);
 }

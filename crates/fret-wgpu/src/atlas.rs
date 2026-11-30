@@ -57,7 +57,7 @@ struct Variant {
     subpixel_x: u8,
 }
 
-/// Encoded as an f32 in `QuadInstance::params[2][0]`. The values match `glyph.wgsl`.
+/// Encoded in the final word of `GlyphInstance`. The values match `glyph.wgsl`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GlyphMaskKind {
@@ -76,7 +76,7 @@ impl GlyphMaskKind {
 pub(crate) struct Tile {
     pub page: u32,
     pub mask_kind: GlyphMaskKind,
-    pub uv: [f32; 4],
+    pub texels: [u32; 2],
     pub bounds: Rect,
 }
 
@@ -504,14 +504,14 @@ impl GlyphAtlas {
             .allocate(device, extent, size, mask_kind.is_color())
             .ok_or(RenderError::GlyphAtlasFull)?;
         let min = allocation.rectangle.min;
-        let uv = self.pages[page]
+        let texels = self.pages[page]
             .as_mut()
             .expect("allocated glyph page")
             .write((min.x as u32, min.y as u32), &self.scratch);
         Ok(Tile {
             page: page as u32,
             mask_kind,
-            uv,
+            texels,
             bounds,
         })
     }

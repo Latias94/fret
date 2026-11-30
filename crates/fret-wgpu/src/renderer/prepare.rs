@@ -2,20 +2,20 @@
 
 use std::{
     cell::Cell,
-    mem::size_of,
     num::NonZeroU64,
     sync::{Arc, PoisonError},
 };
 
+use super::resources::FrameBuffers;
 use crate::batch::BatchBreak;
 use fret_render::{
     BlendMode, DrawList, FontResolver, MaterialId, TextureId, UiSurface, font_resolver,
 };
 
 use super::{
-    BatchResources, FrameStats, ISOLATED_LAYER_TARGET, PassTargetKey, Pipeline, PrepareSignature,
-    PreparedPass, QuadInstance, RenderError, ResourceRevisions, UiPassState, WgpuUiRenderer,
-    instance_buffer, layers,
+    BatchResources, FrameStats, Geometry, ISOLATED_LAYER_TARGET, PassTargetKey, Pipeline,
+    PrepareSignature, PreparedPass, RenderError, ResourceRevisions, UiPassState, WgpuUiRenderer,
+    layers,
 };
 
 /// Reusable staging resources owned by the caller.
@@ -87,11 +87,14 @@ impl WgpuUiRenderer {
             draw_list,
             (target, surface),
             fonts,
-            |buffer, size, instances, permutation| {
+            |buffers, size, geometry, clips| {
                 let mut upload = queue
-                    .write_buffer_with(buffer, 0, size)
+                    .write_buffer_with(&buffers.instances, 0, size)
                     .ok_or(RenderError::InstanceUploadFailed)?;
-                write_instances(upload.slice(..), instances, permutation);
+                write_instances(upload.slice(..), geometry);
+                if !clips.is_empty() {
+                    queue.write_buffer(&buffers.clips, 0, clips);
+                }
                 Ok(())
             },
         )
@@ -128,9 +131,21 @@ impl WgpuUiRenderer {
             draw_list,
             (target, surface),
             fonts,
-            |buffer, size, instances, permutation| {
-                let mut view = upload.belt.write_buffer(upload.encoder, buffer, 0, size);
-                write_instances(view.slice(..), instances, permutation);
+            |buffers, size, geometry, clips| {
+                {
+                    let mut view =
+                        upload
+                            .belt
+                            .write_buffer(upload.encoder, &buffers.instances, 0, size);
+                    write_instances(view.slice(..), geometry);
+                }
+                if let Some(size) = NonZeroU64::new(clips.len() as u64) {
+                    let mut view =
+                        upload
+                            .belt
+                            .write_buffer(upload.encoder, &buffers.clips, 0, size);
+                    view.slice(..).copy_from_slice(clips);
+                }
                 Ok(())
             },
         )?;
@@ -147,12 +162,7 @@ impl WgpuUiRenderer {
         list: &DrawList,
         (target, surface): (PassTargetKey, UiSurface),
         fonts: &impl FontResolver,
-        upload: impl FnOnce(
-            &wgpu::Buffer,
-            NonZeroU64,
-            &[QuadInstance],
-            &[u32],
-        ) -> Result<(), RenderError>,
+        upload: impl FnOnce(&FrameBuffers, NonZeroU64, &Geometry, &[u8]) -> Result<(), RenderError>,
     ) -> Result<FrameStats, RenderError> {
         if !Arc::ptr_eq(&state.renderer_id, &self.id) {
             return Err(RenderError::ForeignPassState);
@@ -261,34 +271,31 @@ impl WgpuUiRenderer {
         geometry.batcher.finish();
         stats.draw_calls = geometry.batcher.batches.len() as u32;
         stats.batch_breaks = geometry.batcher.breaks;
-        geometry.append_auxiliary();
-        let size = (geometry.instances.len() * size_of::<QuadInstance>()) as u64;
+        let size = geometry.instances.pack(&geometry.batcher.batches);
+        let clips = bytemuck::cast_slice(&geometry.gpu_clips);
         let limits = self.device.limits();
         let limit = limits
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size);
-        if size > limit {
+        if size > limit || clips.len() as u64 > limit {
             pins.clear();
             return Err(RenderError::InstanceBufferFull);
         }
-        if size > state.instances_buffer.size() {
-            (state.instances_buffer, state.instances_binding) = instance_buffer(
-                &self.device,
-                &self.instance_layout,
-                size.next_power_of_two().min(limit),
-            );
+        if state
+            .frame_buffers
+            .grow(&self.device, size, clips.len() as u64, limit)
+        {
+            state
+                .uniforms
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .truncate(0);
         }
         if let Some(size) = NonZeroU64::new(size) {
-            upload(
-                &state.instances_buffer,
-                size,
-                &geometry.instances,
-                &geometry.batcher.permutation,
-            )
-            .inspect_err(|_| pins.clear())?;
+            upload(&state.frame_buffers, size, geometry, clips).inspect_err(|_| pins.clear())?;
         }
         pass.unresolved_font = unresolved_font.get();
-        stats.instance_upload_bytes = size;
+        stats.instance_upload_bytes = size + clips.len() as u64;
         stats.atlas_upload_bytes = self.atlas.flush(queue);
         self.pipelines
             .entry(target)
@@ -384,13 +391,10 @@ impl WgpuUiRenderer {
     }
 }
 
-fn write_instances(
-    target: wgpu::WriteOnly<'_, [u8]>,
-    instances: &[QuadInstance],
-    permutation: &[u32],
-) {
-    let (target, _) = target.into_chunks::<{ size_of::<QuadInstance>() }>();
-    let drawable = permutation.iter().map(|&index| instances[index as usize]);
-    let auxiliary = instances[permutation.len()..].iter().copied();
-    target.write_iter(drawable.chain(auxiliary).map(bytemuck::cast));
+fn write_instances(target: wgpu::WriteOnly<'_, [u8]>, geometry: &Geometry) {
+    geometry.instances.write(
+        target,
+        &geometry.batcher.batches,
+        &geometry.batcher.permutation,
+    );
 }

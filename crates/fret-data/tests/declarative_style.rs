@@ -228,8 +228,8 @@ fn authored_decorations_update_an_existing_quad_without_changing_layout() {
     let mut list = DrawList::new();
     extract_draw_list(&tree, mount.root(), &mut text, 1.0, &mut list);
     assert!(
-        matches!(list.commands(), [DrawCmd::SdfQuad { decoration: Some(id), shadow_blur: 3.0, .. }]
-        if list.decoration(*id).is_some_and(|data| data.border_style == BorderStyle::Dashed
+        matches!(list.commands(), [DrawCmd::SdfQuad { paint: Some(id), .. }]
+        if list.quad_paint(*id).filter(|paint| paint.shadow_blur == 3.0).and_then(|paint| paint.decoration).and_then(|id| list.decoration(id)).is_some_and(|data| data.border_style == BorderStyle::Dashed
             && data.ring_width == 0.0 && data.shadow_offset == [0.0, 2.0] && data.shadow_spread == 1.0
             && data.rim_color == Color::from_srgb8(255, 255, 255, 64)
             && data.gradient.is_some_and(|g| g.angle == 1.5 && g.end == Color::from_srgb8(64, 64, 64, 255))))
@@ -239,8 +239,8 @@ fn authored_decorations_update_an_existing_quad_without_changing_layout() {
     extract_draw_list(&tree, mount.root(), &mut text, 1.0, &mut list);
     assert_eq!(tree.bounds(id), Some(bounds));
     assert!(
-        matches!(list.commands(), [DrawCmd::SdfQuad { decoration: Some(id), .. }]
-        if list.decoration(*id).is_some_and(|data| data.ring_width == 2.0
+        matches!(list.commands(), [DrawCmd::SdfQuad { paint: Some(id), .. }]
+        if list.quad_paint(*id).and_then(|paint| paint.decoration).and_then(|id| list.decoration(id)).is_some_and(|data| data.ring_width == 2.0
             && data.ring_offset == 1.0 && data.ring_color == Color::from_srgb8(255, 0, 0, 255)))
     );
 }

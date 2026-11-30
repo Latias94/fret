@@ -10,8 +10,8 @@ use std::{
 
 use bitflags::bitflags;
 use fret_render::{
-    Affine2d, BlendMode, Color, Corners, Icon, Isolation, MaterialId, NineSliceInsets,
-    QuadDecoration, Rect, TextureId, UvRect,
+    Affine2d, BlendMode, BorderWidths, Color, Corners, Icon, Isolation, MaterialId,
+    NineSliceInsets, QuadDecoration, Rect, TextureId, UvRect,
 };
 use rustc_hash::FxHashSet;
 use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap, new_key_type};
@@ -310,7 +310,7 @@ node_style! {
         background: Color = Color::TRANSPARENT => "background" | "bg" => typed_value!(v, Color)?,
         border_color: Color = Color::TRANSPARENT => "border-color" => typed_value!(v, Color)?,
         /// Per-side visual border widths. Layout uses `border_width`.
-        paint_border: Option<NineSliceInsets> = None,
+        paint_border: Option<BorderWidths> = None,
         /// Signed shadow sigma in logical pixels (positive for drop, negative for inset).
         shadow_blur: f32 = 0.0 => "shadow-blur" => v.pixel_scalar()?,
         decoration: Option<Box<QuadDecoration>> = None,
@@ -333,7 +333,7 @@ impl NodeStyle {
         pub fn scrolls(&self) -> bool = self.scroll_axes().into_iter().any(|axis| axis);
         pub(crate) fn scroll_axes(&self) -> [bool; 2] = [self.overflow_x, self.overflow_y].map(|overflow| overflow == Overflow::Scroll);
         pub(crate) fn clip_axes(&self) -> [bool; 2] = [self.overflow_x, self.overflow_y].map(|overflow| self.clip_children || overflow != Overflow::Visible);
-        pub(crate) fn painted_border(&self) -> NineSliceInsets = self.paint_border.unwrap_or(NineSliceInsets::all(self.border_width));
+        pub(crate) fn painted_border(&self) -> BorderWidths = self.paint_border.unwrap_or(BorderWidths::all(self.border_width));
         fn paint_order_key(&self) -> (Display, i32, [bool; 2]) = (self.display, self.z_index, self.clip_axes());
         fn hit_shape_key(&self) -> (PointerEvents, Corners, EdgeInsets, Option<CursorIcon>) = (self.pointer_events, self.corners, self.hit_slop, self.cursor);
         /// Applies a named style property shared by declarative and runtime updates.

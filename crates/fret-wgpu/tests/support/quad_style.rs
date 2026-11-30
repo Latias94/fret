@@ -1,8 +1,8 @@
 use fret_render::{
-    BorderStyle, ClipShape, Color, Corners, DrawCmd, DrawList, LinearGradient, NineSliceInsets,
-    QuadDecoration, Rect, TextureId, UiSurface,
+    BorderStyle, ClipShape, Color, Corners, DrawCmd, DrawList, LinearGradient, QuadDecoration,
+    Rect, TextureId, UiSurface,
 };
-use fret_wgpu::{WgpuUiRenderer, ortho_projection, renderer::QuadInstance};
+use fret_wgpu::{WgpuUiRenderer, ortho_projection};
 
 use super::{
     BLUE, FORMAT, GREEN, RED, SIDE, SURFACE, TARGET, assert_no_upload, at, headless_gpu,
@@ -28,16 +28,18 @@ fn translucent_border_clears_the_fill_and_rim_is_one_physical_pixel() {
             rim_color: BLUE,
             ..QuadDecoration::default()
         });
-        list.push(DrawCmd::SdfQuad {
-            bounds: Rect::new(16.0 * pixel, 16.0 * pixel, 48.0 * pixel, 24.0 * pixel),
-            fill: GREEN,
-            border_color: Color::WHITE.modulate_alpha(0.10),
-            border_width: NineSliceInsets::all(pixel),
-            corners: Corners::all(4.0 * pixel),
-            shadow_blur: 0.0,
-            decoration: Some(decoration),
-            opacity: 0.5,
-        });
+        list.push_quad(
+            Rect::new(16.0 * pixel, 16.0 * pixel, 48.0 * pixel, 24.0 * pixel),
+            GREEN,
+            fret_render::BorderWidths::all(pixel),
+            0.5,
+            fret_render::QuadPaint {
+                border_color: Color::WHITE.modulate_alpha(0.10),
+                corners: Corners::all(4.0 * pixel),
+                shadow_blur: 0.0,
+                decoration: Some(decoration),
+            },
+        );
         let stats = renderer
             .prepare(&mut state, &queue, &list, TARGET, surface)
             .unwrap();
@@ -74,19 +76,18 @@ fn dashed_border_and_linear_gradient_share_the_solid_quad_batch() {
         }),
         ..QuadDecoration::default()
     });
-    list.push(DrawCmd::SdfQuad {
-        bounds: Rect::new(8.0, 8.0, 48.0, 32.0),
-        fill: GREEN,
-        border_color: Color::WHITE,
-        border_width: NineSliceInsets {
-            top: 1.0,
-            ..Default::default()
+    list.push_quad(
+        Rect::new(8.0, 8.0, 48.0, 32.0),
+        GREEN,
+        fret_render::BorderWidths([0.0, 0.0, 1.0, 0.0]),
+        0.5,
+        fret_render::QuadPaint {
+            border_color: Color::WHITE,
+            corners: Corners::all(4.0),
+            shadow_blur: 0.0,
+            decoration: Some(decoration),
         },
-        corners: Corners::all(4.0),
-        shadow_blur: 0.0,
-        decoration: Some(decoration),
-        opacity: 0.5,
-    });
+    );
     let decoration = list.push_decoration(QuadDecoration {
         gradient: Some(LinearGradient {
             angle: 0.0,
@@ -95,28 +96,24 @@ fn dashed_border_and_linear_gradient_share_the_solid_quad_batch() {
         }),
         ..QuadDecoration::default()
     });
-    list.push(DrawCmd::SdfQuad {
-        bounds: Rect::new(64.0, 8.0, 48.0, 32.0),
-        fill: RED,
-        border_color: Color::WHITE,
-        border_width: NineSliceInsets {
-            top: 1.0,
-            ..Default::default()
+    list.push_quad(
+        Rect::new(64.0, 8.0, 48.0, 32.0),
+        RED,
+        fret_render::BorderWidths([0.0, 0.0, 1.0, 0.0]),
+        1.0,
+        fret_render::QuadPaint {
+            border_color: Color::WHITE,
+            corners: Corners::all(4.0),
+            shadow_blur: 0.0,
+            decoration: Some(decoration),
         },
-        corners: Corners::all(4.0),
-        shadow_blur: 0.0,
-        decoration: Some(decoration),
-        opacity: 1.0,
-    });
+    );
     list.push(quad(Rect::new(8.0, 56.0, 16.0, 16.0), RED));
     let stats = renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
     assert_eq!((stats.quad_instances, stats.draw_calls), (3, 1));
-    assert_eq!(
-        stats.instance_upload_bytes,
-        (5 * size_of::<QuadInstance>()) as u64
-    );
+    assert_eq!(stats.instance_upload_bytes, 3 * 64 + 2 * (48 + 112));
     let pixels = render_pixels(
         &device,
         &queue,
@@ -167,17 +164,21 @@ fn focus_ring_clears_the_parent_clip_and_respects_surface_bounds_and_paint_order
         ring_color: BLUE,
         ..QuadDecoration::default()
     });
-    let focus = |bounds| DrawCmd::SdfQuad {
-        bounds,
-        fill: GREEN,
-        border_color: RED,
-        border_width: NineSliceInsets::all(1.0),
-        corners: Corners::default(),
-        shadow_blur: 0.0,
-        decoration: Some(decoration),
-        opacity: 1.0,
+    let focus = |list: &mut DrawList, bounds| {
+        list.push_quad(
+            bounds,
+            GREEN,
+            fret_render::BorderWidths::all(1.0),
+            1.0,
+            fret_render::QuadPaint {
+                border_color: RED,
+                corners: Corners::default(),
+                shadow_blur: 0.0,
+                decoration: Some(decoration),
+            },
+        )
     };
-    list.push(focus(Rect::new(80.0, 28.0, 15.0, 20.0)));
+    focus(&mut list, Rect::new(80.0, 28.0, 15.0, 20.0));
     list.push(DrawCmd::PopClip);
     list.push(DrawCmd::PopClip);
     // This quad is fully clipped even though its ring would intersect the clip.
@@ -185,7 +186,7 @@ fn focus_ring_clears_the_parent_clip_and_respects_surface_bounds_and_paint_order
         Rect::new(8.0, 8.0, 10.0, 10.0),
         Corners::all(2.0),
     )));
-    list.push(focus(Rect::new(19.0, 8.0, 10.0, 10.0)));
+    focus(&mut list, Rect::new(19.0, 8.0, 10.0, 10.0));
     list.push(DrawCmd::PopClip);
     let surface = UiSurface::Offscreen {
         width: 96.0,
@@ -260,16 +261,18 @@ fn abutting_ring_and_contact_shadow_keep_the_quads_edge_coverage() {
         ),
     ] {
         let decoration = list.push_decoration(decoration);
-        list.push(DrawCmd::SdfQuad {
-            bounds: Rect::new(x, 16.0, 16.0, 16.0),
-            fill: GREEN,
-            border_color: Color::TRANSPARENT,
-            border_width: NineSliceInsets::default(),
-            corners: Corners::default(),
-            shadow_blur: 0.0,
-            decoration: Some(decoration),
-            opacity: 1.0,
-        });
+        list.push_quad(
+            Rect::new(x, 16.0, 16.0, 16.0),
+            GREEN,
+            fret_render::BorderWidths::default(),
+            1.0,
+            fret_render::QuadPaint {
+                border_color: Color::TRANSPARENT,
+                corners: Corners::default(),
+                shadow_blur: 0.0,
+                decoration: Some(decoration),
+            },
+        );
     }
     renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
@@ -311,16 +314,18 @@ fn contact_shadow_is_continuous_across_alpha_and_caster_collapse() {
         (80.0, Some(thin)),
         (112.0, Some(collapsed)),
     ] {
-        list.push(DrawCmd::SdfQuad {
-            bounds: Rect::new(x, 16.0, 16.0, 16.0),
-            fill: GREEN,
-            border_color: Color::TRANSPARENT,
-            border_width: NineSliceInsets::default(),
-            corners: Corners::default(),
-            shadow_blur: 2.0,
-            decoration,
-            opacity: 1.0,
-        });
+        list.push_quad(
+            Rect::new(x, 16.0, 16.0, 16.0),
+            GREEN,
+            fret_render::BorderWidths::default(),
+            1.0,
+            fret_render::QuadPaint {
+                border_color: Color::TRANSPARENT,
+                corners: Corners::default(),
+                shadow_blur: 2.0,
+                decoration,
+            },
+        );
     }
     renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
@@ -354,25 +359,24 @@ fn inactive_rings_add_neither_upload_bytes_nor_pixels() {
             ring_color,
             ..QuadDecoration::default()
         });
-        list.push(DrawCmd::SdfQuad {
-            bounds: Rect::new(x, 16.0, 16.0, 16.0),
-            fill: GREEN,
-            border_color: Color::TRANSPARENT,
-            border_width: NineSliceInsets::default(),
-            corners: Corners::default(),
-            shadow_blur: 0.0,
-            decoration: Some(decoration),
-            opacity: 1.0,
-        });
+        list.push_quad(
+            Rect::new(x, 16.0, 16.0, 16.0),
+            GREEN,
+            fret_render::BorderWidths::default(),
+            1.0,
+            fret_render::QuadPaint {
+                border_color: Color::TRANSPARENT,
+                corners: Corners::default(),
+                shadow_blur: 0.0,
+                decoration: Some(decoration),
+            },
+        );
     }
     let stats = renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
     assert_eq!((stats.quad_instances, stats.draw_calls), (2, 1));
-    assert_eq!(
-        stats.instance_upload_bytes,
-        (2 * size_of::<QuadInstance>()) as u64
-    );
+    assert_eq!(stats.instance_upload_bytes, 2 * 64);
     let pixels = render_pixels(
         &device,
         &queue,
@@ -402,16 +406,18 @@ fn dual_shadow_draws_contact_and_offset_tint_and_preserves_the_last_clipped_pixe
             shadow_color: BLUE.modulate_alpha(0.5),
             ..QuadDecoration::default()
         });
-        list.push(DrawCmd::SdfQuad {
+        list.push_quad(
             bounds,
-            fill: Color::WHITE,
-            border_color: Color::TRANSPARENT,
-            border_width: NineSliceInsets::default(),
-            corners: Corners::default(),
-            shadow_blur,
-            decoration: Some(decoration),
-            opacity: 1.0,
-        });
+            Color::WHITE,
+            fret_render::BorderWidths::default(),
+            1.0,
+            fret_render::QuadPaint {
+                border_color: Color::TRANSPARENT,
+                corners: Corners::default(),
+                shadow_blur,
+                decoration: Some(decoration),
+            },
+        );
     };
     shadow(
         &mut list,

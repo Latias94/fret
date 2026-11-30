@@ -59,7 +59,7 @@ fn overlapping_children_fade_once_with_a_nested_layer_and_clipped_overflow() {
     let mut list = DrawList::new();
     let mut offset = IDENTITY;
     offset[3][0] = 8.0;
-    list.push(DrawCmd::PushTransform(offset));
+    list.push_transform(offset);
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         8.0, 8.0, 44.0, 40.0,
     ))));
@@ -392,7 +392,7 @@ fn layer_material_uses_the_offscreen_target_and_cropped_scissor() {
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         40.0, 46.0, 14.0, 12.0,
     ))));
-    list.push(solid_material(material, rect, BLUE, 1.0));
+    solid_material(&mut list, material, rect, BLUE, 1.0);
     list.push(DrawCmd::PopClip);
     list.push(DrawCmd::PopLayer);
     list.push(quad(Rect::new(10.0, 12.0, 12.0, 12.0), GREEN));
@@ -566,7 +566,7 @@ fn layer_scope_errors_leave_the_renderer_reusable() {
     for opacity in [1.0, 0.0] {
         list.clear();
         group(&mut list, opacity, BlendMode::SrcOver, rect);
-        list.push(DrawCmd::PushTransform(IDENTITY));
+        list.push_transform(IDENTITY);
         list.push(DrawCmd::PopLayer);
         list.push(DrawCmd::PopTransform);
         assert!(matches!(
@@ -612,7 +612,7 @@ fn fractional_dpi_scissor_reset_reaches_the_rightmost_and_bottom_pixels() {
             10.0,
             logical * 0.5,
         ))));
-        list.push(solid_material(material, full, GREEN, 1.0));
+        solid_material(&mut list, material, full, GREEN, 1.0);
         list.push(DrawCmd::PopClip);
         list.push(quad(Rect::new(logical - 8.0, logical - 8.0, 8.0, 8.0), RED));
         renderer
@@ -643,7 +643,7 @@ fn texture_batches_preserve_overlap_while_identity_and_equal_transforms_coalesce
     let cell = |x| Rect::new(x, 16.0, 12.0, 12.0);
     list.push(quad(cell(4.0), RED));
     list.push(external(1, cell(10.0), Color::WHITE));
-    list.push(DrawCmd::PushTransform(IDENTITY));
+    list.push_transform(IDENTITY);
     list.push(quad(cell(32.0), GREEN));
     list.push(external(1, cell(48.0), Color::WHITE));
     list.push(DrawCmd::PopTransform);
@@ -651,7 +651,7 @@ fn texture_batches_preserve_overlap_while_identity_and_equal_transforms_coalesce
     let mut wx = IDENTITY;
     wx[3][0] = 1.0;
     for x in [84.0, 104.0] {
-        list.push(DrawCmd::PushTransform(wx));
+        list.push_transform(wx);
         list.push(quad(cell(x), GREEN));
         list.push(DrawCmd::PopTransform);
     }

@@ -515,6 +515,7 @@ fn positioned_popover_uses_measured_content_and_follows_scroll_transform_and_res
             list.commands()
         );
     };
+    let matrix = list.transform(*matrix).unwrap();
     assert_eq!(
         (bounds.x + matrix[3][0], bounds.y + matrix[3][1]),
         (18.0, 35.0)

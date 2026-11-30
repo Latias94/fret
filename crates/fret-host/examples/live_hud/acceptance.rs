@@ -331,7 +331,7 @@ pub(super) fn run(repository: &Path) -> Result<()> {
     }
     apply(&mut live, &atlas_file, edited_atlas.as_bytes(), None)?;
     if !live.hud.list.commands().iter().any(|cmd| {
-        matches!(cmd, DrawCmd::Sprite { nine_slice: Some(insets), .. } if insets.left == 14.0)
+        matches!(cmd, DrawCmd::Sprite { paint: Some(id), .. } if live.hud.list.texture_paint(*id).and_then(|paint| paint.nine_slice).is_some_and(|insets| insets.left == 14.0))
     }) {
         return Err("atlas JSON reload did not update the drawn nine-slice".into());
     }
@@ -550,11 +550,14 @@ fn value<'a>(hud: &'a Hud, path: &str) -> Option<&'a UiValue> {
 
 fn cooldown_progress(hud: &Hud) -> Option<f32> {
     hud.list.commands().iter().find_map(|cmd| match cmd {
-        DrawCmd::CustomMaterial {
-            uniform_bytes,
-            uniform_len: 4 | 20,
-            ..
-        } => Some(f32::from_ne_bytes(uniform_bytes[..4].try_into().ok()?)),
+        DrawCmd::CustomMaterial { payload, .. } => {
+            let bytes = hud.list.material_payload(*payload)?;
+            if matches!(bytes.len(), 4 | 20) {
+                Some(f32::from_ne_bytes(bytes[..4].try_into().ok()?))
+            } else {
+                None
+            }
+        }
         _ => None,
     })
 }

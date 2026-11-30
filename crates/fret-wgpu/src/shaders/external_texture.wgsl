@@ -1,6 +1,6 @@
-@group(2) @binding(0) var image: texture_2d<f32>;
-@group(2) @binding(1) var image_sampler: sampler;
-@group(2) @binding(2) var filtered_image: texture_2d<f32>;
+@group(1) @binding(0) var image: texture_2d<f32>;
+@group(1) @binding(1) var image_sampler: sampler;
+@group(1) @binding(2) var filtered_image: texture_2d<f32>;
 
 struct FilterParams {
     offset: vec2<f32>,
@@ -10,11 +10,11 @@ struct FilterParams {
     sigma: f32,
     _padding: f32,
 }
-@group(2) @binding(3) var<uniform> blur_params: FilterParams;
+@group(1) @binding(3) var<uniform> blur_params: FilterParams;
 
 @vertex
-fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
-    return quad_vertex(vertex, instance, 0.0);
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> FretVertex {
+    return fret_primitive_vertex(vertex, instance * 4u);
 }
 
 @vertex
@@ -27,7 +27,7 @@ fn load_linear(pixel: vec2<i32>) -> vec4<f32> {
     let last = vec2<i32>(textureDimensions(image)) - 1;
     let texel = textureLoad(image, clamp(pixel, vec2<i32>(0), last), 0);
     if blur_params.decode_srgb != 0u && texel.a > 0.0 {
-        return vec4<f32>(srgb_to_linear(texel.rgb / texel.a) * texel.a, texel.a);
+        return vec4<f32>(fret_srgb_to_linear(texel.rgb / texel.a) * texel.a, texel.a);
     }
     return texel;
 }
@@ -62,50 +62,53 @@ fn fs_gaussian(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32>
 }
 
 @fragment
-fn fs_backdrop(input: QuadVertex) -> @location(0) vec4<f32> {
-    let item = instances[input.instance];
-    let coverage = clip_coverage(input, item) * item.params[0].a;
+fn fs_backdrop(input: FretVertex) -> @location(0) vec4<f32> {
+    let word = input.instance;
+    let refs = fret_instances[word + 3u];
+    let coverage = fret_clip_coverage(input, refs.x) * fret_float_word(word + 1u).a;
     if coverage == 0.0 { discard; }
     let pixel = input.position.xy - blur_params.offset;
     let sharp = load_linear(vec2<i32>(pixel));
     let uv = pixel / (blur_params.step.x * vec2<f32>(textureDimensions(filtered_image)));
     let blurred = textureSampleLevel(filtered_image, image_sampler, uv, 0.0);
     let composite = mix(sharp, blurred, coverage);
-    if globals.target_encoding == 2u {
-        return target_color(vec4<f32>(composite.rgb / globals.hdr_white_scale, composite.a));
+    if (fret_globals.flags & FRET_SOFTWARE_SRGB) != 0u {
+        return fret_target_color(vec4<f32>(composite.rgb / fret_globals.hdr_white_scale, composite.a));
     }
     return composite;
 }
 
-fn external_sample(input: QuadVertex) -> vec4<f32> {
-    let rect = instances[input.instance].params[1];
+fn external_sample(input: FretVertex) -> vec4<f32> {
+    let rect = fret_float_word(input.instance + 2u);
     let uv = mix(rect.xy, rect.zw, input.unit);
     return textureSampleGrad(image, image_sampler, uv, dpdx(uv), dpdy(uv));
 }
 
 @fragment
-fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
-    let item = instances[input.instance];
+fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
+    let word = input.instance;
+    let refs = fret_instances[word + 3u];
     let texel = external_sample(input);
-    let coverage = clip_coverage(input, item);
+    let coverage = fret_clip_coverage(input, refs.x);
     if coverage == 0.0 { discard; }
-    return sampled_color(texel, item.params[0], u32(item.params[2].x)) * coverage;
+    return fret_sampled_color(texel, fret_float_word(word + 1u), refs.y) * coverage;
 }
 
-fn layer_mask(input: QuadVertex) -> vec4<f32> {
+fn layer_mask(input: FretVertex) -> vec4<f32> {
     // Layer textures store premultiplied linear color at SDR white = 1.
-    let item = instances[input.instance];
-    let source = external_sample(input) * (clip_coverage(input, item) * item.params[0].a);
+    let word = input.instance;
+    let refs = fret_instances[word + 3u];
+    let source = external_sample(input) * (fret_clip_coverage(input, refs.x) * fret_float_word(word + 1u).a);
     return vec4<f32>(clamp(source.rgb, vec3<f32>(0.0), vec3<f32>(source.a)), source.a);
 }
 
 @fragment
-fn fs_screen_mask(input: QuadVertex) -> @location(0) vec4<f32> {
+fn fs_screen_mask(input: FretVertex) -> @location(0) vec4<f32> {
     return layer_mask(input);
 }
 
 @fragment
-fn fs_multiply_mask(input: QuadVertex) -> @location(0) vec4<f32> {
+fn fs_multiply_mask(input: FretVertex) -> @location(0) vec4<f32> {
     let source = layer_mask(input);
     return vec4<f32>(vec3<f32>(source.a) - source.rgb, source.a);
 }

@@ -10,7 +10,7 @@ use std::{
 use bytemuck::{Pod, Zeroable};
 use fret_render::{AlphaMode, ColorTransfer};
 
-use super::Matrix;
+use super::{Matrix, clip::GpuClip, instances::MaterialInstance};
 
 const CACHED_UNIFORMS_PER_TRANSFORM: usize = 4;
 
@@ -18,16 +18,15 @@ const CACHED_UNIFORMS_PER_TRANSFORM: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(super) struct Globals {
     pub view_proj: Matrix,
-    pub viewport_size: [f32; 2],
-    pub scale_factor: f32,
-    pub target_encoding: u32,
-    pub gamma: f32,
-    pub contrast: f32,
-    pub hdr_white_scale: f32,
-    pub glyph_display_srgb: u32,
-    pub attachment_size: [f32; 2],
-    pub attachment_padding: [f32; 2],
     pub local_transform: Matrix,
+    pub viewport_size: [f32; 2],
+    pub attachment_size: [f32; 2],
+    pub scale_factor: f32,
+    pub hdr_white_scale: f32,
+    pub flags: u32,
+    pub primitive_aux_start: u32,
+    pub glyph_tuning: [f32; 2],
+    pub reserved: [u32; 2],
 }
 
 #[derive(Debug)]
@@ -52,7 +51,7 @@ impl Uniforms {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layout: &wgpu::BindGroupLayout,
+        (layout, buffers): (&wgpu::BindGroupLayout, &FrameBuffers),
         pass: &mut wgpu::RenderPass<'_>,
         transform: usize,
         globals: Globals,
@@ -83,7 +82,7 @@ impl Uniforms {
             mapped_at_creation: false,
         });
         queue.write_buffer(&buffer, 0, bytemuck::bytes_of(&globals));
-        let binding = buffer_binding(device, layout, &buffer);
+        let binding = buffers.bind_group(device, layout, &buffer);
         if slots.len() < CACHED_UNIFORMS_PER_TRANSFORM {
             let slot = UniformSlot {
                 buffer,
@@ -95,68 +94,123 @@ impl Uniforms {
             slots.push(slot);
         } else {
             // The recorded pass owns this extra binding when all cached slots are in flight.
-            pass.set_bind_group(0, &binding, &[]);
+            pass.set_bind_group(0, &binding, &[0]);
         }
     }
 }
 
 impl UniformSlot {
     fn bind(&self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_bind_group(0, &self.binding, &[]);
+        pass.set_bind_group(0, &self.binding, &[0]);
         // Also releases the slot if the caller discards the command buffer before submission.
         let in_flight = Arc::clone(&self.in_flight);
         pass.on_submitted_work_done(move || drop(in_flight));
     }
 }
 
-pub(super) fn buffer_layout(
-    device: &wgpu::Device,
-    ty: wgpu::BufferBindingType,
-    size: usize,
-) -> wgpu::BindGroupLayout {
+pub(super) fn frame_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let entry = |binding, ty, size, has_dynamic_offset| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset,
+            min_binding_size: NonZeroU64::new(size as u64),
+        },
+        count: None,
+    };
+    let storage = wgpu::BufferBindingType::Storage { read_only: true };
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("Fret buffer layout"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: NonZeroU64::new(size as u64),
-            },
-            count: None,
-        }],
+        label: Some("Fret frame layout"),
+        entries: &[
+            entry(
+                0,
+                wgpu::BufferBindingType::Uniform,
+                size_of::<Globals>(),
+                true,
+            ),
+            entry(1, storage, size_of::<MaterialInstance>(), false),
+            entry(2, storage, size_of::<GpuClip>(), false),
+        ],
     })
 }
 
-fn buffer_binding(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    buffer: &wgpu::Buffer,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Fret buffer binding"),
-        layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: buffer.as_entire_binding(),
-        }],
-    })
+#[derive(Debug)]
+pub(super) struct FrameBuffers {
+    pub instances: wgpu::Buffer,
+    pub clips: wgpu::Buffer,
 }
 
-pub(super) fn instance_buffer(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    size: u64,
-) -> (wgpu::Buffer, wgpu::BindGroup) {
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Fret UI instances"),
+impl FrameBuffers {
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self {
+            instances: storage_buffer(
+                device,
+                size_of::<MaterialInstance>() as u64,
+                "Fret instances",
+            ),
+            clips: storage_buffer(device, size_of::<GpuClip>() as u64, "Fret clips"),
+        }
+    }
+
+    pub fn grow(
+        &mut self,
+        device: &wgpu::Device,
+        instance_bytes: u64,
+        clip_bytes: u64,
+        limit: u64,
+    ) -> bool {
+        let mut grew = false;
+        for (buffer, bytes, label) in [
+            (&mut self.instances, instance_bytes, "Fret instances"),
+            (&mut self.clips, clip_bytes, "Fret clips"),
+        ] {
+            if bytes > buffer.size() {
+                *buffer = storage_buffer(device, bytes.next_power_of_two().min(limit), label);
+                grew = true;
+            }
+        }
+        grew
+    }
+
+    pub fn bind_group(
+        &self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        globals: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Fret frame binding"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: globals,
+                        offset: 0,
+                        size: NonZeroU64::new(size_of::<Globals>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.instances.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.clips.as_entire_binding(),
+                },
+            ],
+        })
+    }
+}
+
+fn storage_buffer(device: &wgpu::Device, size: u64, label: &str) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
         size,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    });
-    let binding = buffer_binding(device, layout, &buffer);
-    (buffer, binding)
+    })
 }
 
 pub(super) fn texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -400,7 +454,7 @@ impl TextureSlot {
         let Some(binding) = self.current_binding() else {
             return false;
         };
-        pass.set_bind_group(2, &binding.group, &[]);
+        pass.set_bind_group(1, &binding.group, &[]);
         if let Some(owner) = binding.owner {
             #[cfg(target_arch = "wasm32")]
             let owner = web_lease::PendingLease::new(owner);

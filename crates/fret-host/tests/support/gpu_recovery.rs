@@ -2,9 +2,7 @@ use std::sync::mpsc;
 
 use fret_core::{NodeKind, NodeStyle, UiTree};
 use fret_data::DataStore;
-use fret_render::{
-    AlphaMode, Color, ColorTransfer, DrawCmd, DrawList, Rect, TextureId, UiSurface, UvRect,
-};
+use fret_render::{AlphaMode, Color, ColorTransfer, DrawList, Rect, TextureId, UiSurface, UvRect};
 use fret_wgpu::{ExternalTextureDesc, PassTargetKey};
 use fret_widgets::Widgets;
 use wgpu::util::{DeviceExt, TextureDataOrder};
@@ -233,13 +231,13 @@ impl HostApp for Engine {
 
 fn present_pixel(gpu: &mut SharedGpuContext) -> [u8; 4] {
     let mut list = DrawList::new();
-    list.push(DrawCmd::ExternalTexture {
-        bounds: Rect::new(0.0, 0.0, 1.0, 1.0),
-        texture: TILE,
-        uv: UvRect::FULL,
-        tint: Color::WHITE,
-        corners: Default::default(),
-    });
+    list.push_external_texture(
+        Rect::new(0.0, 0.0, 1.0, 1.0),
+        TILE,
+        UvRect::FULL,
+        Color::WHITE,
+        Default::default(),
+    );
     let mut state = gpu.renderer.create_pass_state();
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let size = wgpu::Extent3d {

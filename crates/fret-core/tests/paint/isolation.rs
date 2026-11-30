@@ -115,11 +115,11 @@ fn non_finite_decoration_does_not_cull_a_visible_shadow() {
         [
             DrawCmd::PushClip(_),
             DrawCmd::SdfQuad {
-                decoration: Some(_),
+                paint: Some(paint),
                 ..
             },
             DrawCmd::PopClip,
-        ]
+        ] if list.quad_paint(*paint).is_some_and(|record| record.decoration.is_some())
     ));
 }
 
@@ -386,7 +386,7 @@ fn nested_explicit_and_blend_layers_restore_their_parent_opacity() {
         DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 1.0, .. },
         DrawCmd::PopLayer,
         DrawCmd::PopTransform,
-    ] if *outer_hint == outer_bounds && *inner_hint == inner_bounds && transform[3][..2] == offset));
+    ] if *outer_hint == outer_bounds && *inner_hint == inner_bounds && list.transform(*transform).unwrap()[3][..2] == offset));
 }
 
 #[test]
@@ -452,8 +452,9 @@ fn pruning_a_layer_child_clip_preserves_the_scroll_scope_and_following_siblings(
         DrawCmd::PushLayer { opacity: 1.0, blend_mode: BlendMode::SrcOver, .. },
         DrawCmd::PushClip(_), DrawCmd::PushTransform(scroll),
         DrawCmd::PushLayer { bounds, opacity: 0.5, blend_mode: BlendMode::SrcOver },
-        DrawCmd::SdfQuad { shadow_blur: 4.0, opacity: 1.0, .. }, DrawCmd::PopLayer,
+        DrawCmd::SdfQuad { paint: Some(paint), opacity: 1.0, .. }, DrawCmd::PopLayer,
         DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 1.0, .. },
         DrawCmd::PopTransform, DrawCmd::PopClip, DrawCmd::PopLayer,
-    ] if *bounds == Rect::new(55.0, 20.0, 20.0, 20.0) && scroll[3][..2] == [0.0, -10.0]));
+    ] if *bounds == Rect::new(55.0, 20.0, 20.0, 20.0) && list.transform(*scroll).unwrap()[3][..2] == [0.0, -10.0]
+        && list.quad_paint(*paint).is_some_and(|record| record.shadow_blur == 4.0)));
 }

@@ -4,9 +4,7 @@ use fret_core::{
     paint::extract_draw_list,
     text::{TextEditConfig, TextLayoutCache, TextStyle},
 };
-use fret_render::{
-    ClipShape, Color, Corners, DrawCmd, DrawList, NineSliceInsets, QuadDecoration, Rect, UiSurface,
-};
+use fret_render::{ClipShape, Color, Corners, DrawCmd, DrawList, QuadDecoration, Rect, UiSurface};
 use fret_wgpu::{BackdropSource, WgpuUiRenderer, ortho_projection};
 use glam::Mat4;
 
@@ -22,16 +20,18 @@ fn quad_opacity_fades_opaque_fill_and_border_once() {
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     for (x, border_width) in [(16.0, 4.0), (56.0, 0.0)] {
-        list.push(DrawCmd::SdfQuad {
-            bounds: Rect::new(x, 16.0, 24.0, 24.0),
-            fill: Color::WHITE,
-            border_color: Color::BLACK,
-            border_width: NineSliceInsets::all(border_width),
-            corners: Corners::default(),
-            shadow_blur: 0.0,
-            decoration: None,
-            opacity: 0.5,
-        });
+        list.push_quad(
+            Rect::new(x, 16.0, 24.0, 24.0),
+            Color::WHITE,
+            fret_render::BorderWidths::all(border_width),
+            0.5,
+            fret_render::QuadPaint {
+                border_color: Color::BLACK,
+                corners: Corners::default(),
+                shadow_blur: 0.0,
+                decoration: None,
+            },
+        );
     }
     renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
@@ -133,16 +133,18 @@ fn translucent_quad_decorations_composite_before_opacity() {
         shadow_color: Color::WHITE.modulate_alpha(0.5),
         ..QuadDecoration::default()
     });
-    list.push(DrawCmd::SdfQuad {
-        bounds: Rect::new(32.0, 32.0, 32.0, 24.0),
-        fill: GREEN.modulate_alpha(0.5),
-        border_color: RED.modulate_alpha(0.5),
-        border_width: NineSliceInsets::all(4.0),
-        corners: Corners::default(),
-        shadow_blur: 0.0,
-        decoration: Some(decoration),
-        opacity: 0.5,
-    });
+    list.push_quad(
+        Rect::new(32.0, 32.0, 32.0, 24.0),
+        GREEN.modulate_alpha(0.5),
+        fret_render::BorderWidths::all(4.0),
+        0.5,
+        fret_render::QuadPaint {
+            border_color: RED.modulate_alpha(0.5),
+            corners: Corners::default(),
+            shadow_blur: 0.0,
+            decoration: Some(decoration),
+        },
+    );
     renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
@@ -175,7 +177,7 @@ fn rotated_quad_antialiases_both_sides_of_the_edge_at_one_sample() {
         * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_4)
         * Mat4::from_scale(glam::Vec3::splat(0.125));
     let mut list = DrawList::new();
-    list.push(DrawCmd::PushTransform(rotation.to_cols_array_2d()));
+    list.push_transform(rotation.to_cols_array_2d());
     list.push(quad(Rect::new(0.0, 0.0, 160.0, 160.0), Color::WHITE));
     list.push(DrawCmd::PopTransform);
     renderer
@@ -281,9 +283,9 @@ fn scrolled_hairline_keeps_coverage_and_clipped_input_loses_its_ring() {
         assert!(list.commands().iter().any(|cmd| matches!(
             cmd,
             DrawCmd::SdfQuad {
-                decoration: Some(_),
+                paint: Some(paint),
                 ..
-            }
+            } if list.quad_paint(*paint).is_some_and(|record| record.decoration.is_some())
         )));
         let surface = UiSurface::Offscreen {
             width: extent,
@@ -324,7 +326,7 @@ fn scaled_quad_keeps_its_antialiasing_fringe_inside_a_clip() {
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         96.0, 16.0, 4.53125, 32.0,
     ))));
-    list.push(DrawCmd::PushTransform(transform.to_cols_array_2d()));
+    list.push_transform(transform.to_cols_array_2d());
     list.push(quad(Rect::new(0.0, 0.0, 112.0, 160.0), Color::WHITE));
     list.push(DrawCmd::PopTransform);
     list.push(DrawCmd::PopClip);

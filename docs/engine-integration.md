@@ -306,12 +306,13 @@ publish only a successful validation and patch transaction. [Sandbox ADR](adr/00
 
 ## Custom GPU passes
 
-Register `MaterialDesc { target, pipeline, shader_clipped, batchable, extra_layout }` with the
-renderer. Use its globals and instance layouts in groups 0 and 1 and prefix your WGSL with
-`fret_render::QUAD_SHADER_PRELUDE` for offline validation and pipeline creation (also re-exported
-at `fret_wgpu::renderer::QUAD_SHADER_PRELUDE`). Group 2 can carry caller textures, storage
-buffers, or animation data. Update this group with `set_material_bind_group` to reuse the
-instances already prepared for that material. Pipeline replacement or removal affects only states
+Register `MaterialDesc { target, pipeline, shader_clipped, batchable, extra_layouts }` with the
+renderer. Use `renderer.material_layout()` at group 0 for globals, instances, and clips. Prefix
+your WGSL with `fret_render::QUAD_SHADER_PRELUDE` or the same constant re-exported by
+`fret_wgpu::renderer`. It defines `FretVertex`, `fret_quad_vertex`, and the `fret_material_*`
+payload helpers. Supply up to 64 bytes per custom draw with `DrawList::push_material`.
+Use groups 1–3 for caller textures, storage buffers, or animation data. Update them with
+`set_material_bind_group(id, target, group, binding)` to reuse prepared instances. Pipeline replacement or removal affects only states
 using its registration. For many four-vertex quads, use a batchable pipeline and preserve the
 shader clip. For particles, set the custom draw's `vertex_count` to six vertices per particle and
 pull attributes with `vertex_index` in one additive draw. The renderer preserves paint order for

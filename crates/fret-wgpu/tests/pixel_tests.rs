@@ -259,11 +259,8 @@ fn quad(bounds: Rect, fill: Color) -> DrawCmd {
     DrawCmd::SdfQuad {
         bounds,
         fill,
-        border_color: Color::TRANSPARENT,
-        border_width: NineSliceInsets::all(0.0),
-        corners: Corners::default(),
-        shadow_blur: 0.0,
-        decoration: None,
+        border_width: Default::default(),
+        paint: None,
         opacity: 1.0,
     }
 }
@@ -348,19 +345,19 @@ fn register_solid_material(
     batchable: bool,
 ) -> MaterialId {
     let clip = if shader_clipped {
-        "clip_coverage(input, item)"
+        "fret_clip_coverage(input, item.clip)"
     } else {
         "1.0"
     };
     let source = r"
-            @vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
-                return quad_vertex(vertex, instance, 0.0);
+            @vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> FretVertex {
+                return fret_quad_vertex(vertex, instance, 0.0);
             }
-            @fragment fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
-                    let item = instances[input.instance];
+            @fragment fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
+                    let item = fret_instances[input.instance];
                     let clip = CLIP;
-                    let color = item.params[0];
-                    return target_color(premultiply(vec4<f32>(color.rgb, color.a * item.params[4].y * clip)));
+                    let color = fret_material_payload_vec4(item, 0u);
+                    return fret_target_color(fret_premultiply(vec4<f32>(color.rgb, color.a * fret_material_opacity(item) * clip)));
                 }".replace("CLIP", clip);
     register_quad_material(
         device,
@@ -382,7 +379,7 @@ fn register_quad_material(
     batchable: bool,
     source: &str,
 ) -> MaterialId {
-    let layouts = renderer.material_layouts().map(Some);
+    let layouts = [Some(renderer.material_layout())];
     let material_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(name),
         bind_group_layouts: &layouts,
@@ -406,22 +403,19 @@ fn register_quad_material(
             ),
             shader_clipped,
             batchable,
-            extra_layout: None,
+            extra_layouts: [None; 3],
         },
     )
 }
 
-fn solid_material(material: MaterialId, bounds: Rect, color: Color, opacity: f32) -> DrawCmd {
-    let mut bytes = [0u8; 64];
-    bytes[..16].copy_from_slice(bytemuck::bytes_of(&color));
-    DrawCmd::CustomMaterial {
-        bounds,
-        material,
-        uniform_bytes: bytes,
-        uniform_len: 16,
-        opacity,
-        vertex_count: 4,
-    }
+fn solid_material(
+    list: &mut DrawList,
+    material: MaterialId,
+    bounds: Rect,
+    color: Color,
+    opacity: f32,
+) {
+    list.push_material(bounds, material, bytemuck::bytes_of(&color), opacity, 4);
 }
 
 fn texture_desc(texture: &wgpu::Texture) -> ExternalTextureDesc {
@@ -439,7 +433,7 @@ fn external(id: u32, bounds: Rect, tint: Color) -> DrawCmd {
         texture: TextureId(id),
         uv: UvRect::FULL,
         tint,
-        corners: Corners::default(),
+        paint: None,
     }
 }
 
@@ -449,8 +443,7 @@ fn sprite(id: u32, bounds: Rect, tint: Color) -> DrawCmd {
         texture: TextureId(id),
         uv: UvRect::FULL,
         tint,
-        nine_slice: None,
-        corners: Corners::default(),
+        paint: None,
     }
 }
 
@@ -497,7 +490,7 @@ fn reverse_z_world_panel_compares_against_scene_depth() {
     list.push(quad(Rect::new(0.0, 0.0, 64.0, 128.0), GREEN));
     let mut farther = IDENTITY;
     farther[3][2] = -32.0;
-    list.push(DrawCmd::PushTransform(farther));
+    list.push_transform(farther);
     list.push(quad(Rect::new(64.0, 0.0, 64.0, 128.0), RED));
     list.push(DrawCmd::PopTransform);
 
@@ -1031,10 +1024,7 @@ fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission
         (first.draw_calls, second.draw_calls, third.draw_calls),
         (2, 2, 1)
     );
-    assert_eq!(
-        first.instance_upload_bytes,
-        2 * size_of::<fret_wgpu::QuadInstance>() as u64
-    );
+    assert_eq!(first.instance_upload_bytes, 64 + 32 + 48);
     assert_eq!(second.instance_upload_bytes, first.instance_upload_bytes);
     assert!(first.atlas_upload_bytes > 0);
     assert_eq!(second.atlas_upload_bytes, 0);
@@ -1412,7 +1402,7 @@ fn right_angle_nested_clips_intersect_without_splitting_quads() {
         [80.0, 10.0, 0.0, 1.0],
     ];
     list.push(DrawCmd::PushClip(ClipShape::rect(parent)));
-    list.push(DrawCmd::PushTransform(rotate));
+    list.push_transform(rotate);
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         12.0, 20.0, 16.0, 24.0,
     ))));
@@ -1461,10 +1451,10 @@ fn zoomed_glyphs_use_the_explicit_high_resolution_tile_and_reuse_the_zoom_bin() 
         let mut transform = IDENTITY;
         transform[0][0] = scale;
         transform[1][1] = scale;
-        DrawCmd::PushTransform(transform)
+        transform
     };
     let mut list = DrawList::new();
-    list.push(zoom(2.0));
+    list.push_transform(zoom(2.0));
     list.push_glyph_run(&[glyph], Color::WHITE);
     list.push(DrawCmd::PopTransform);
     list.push_glyph_run(&[positioned_glyph(font, 'O', 32, 80.0, 80.0)], Color::WHITE);
@@ -1511,14 +1501,17 @@ fn zoomed_glyphs_use_the_explicit_high_resolution_tile_and_reuse_the_zoom_bin() 
     }
     assert!(covered > 100);
 
-    list.commands_mut()[0] = zoom(2.12);
+    let DrawCmd::PushTransform(transform) = list.commands()[0] else {
+        unreachable!()
+    };
+    *list.transform_mut(transform).unwrap() = zoom(2.12);
     let stats = renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
     assert_eq!(stats.glyph_instances, 2);
     assert_eq!(stats.atlas_upload_bytes, 0);
 
-    list.commands_mut()[0] = zoom(2.30);
+    *list.transform_mut(transform).unwrap() = zoom(2.30);
     let stats = renderer
         .prepare_with_resolver(
             &mut state,
@@ -1545,7 +1538,7 @@ fn huge_glyphs_share_a_bounded_raster_without_shrinking_the_draw() {
     zoom[1][1] = 1024.0;
     zoom[3][0] = 16.0;
     let mut list = DrawList::new();
-    list.push(DrawCmd::PushTransform(zoom));
+    list.push_transform(zoom);
     list.push_glyph_run(&[glyph], Color::WHITE);
     list.push(DrawCmd::PopTransform);
     let stats = renderer
@@ -1620,7 +1613,7 @@ fn glyph_culling_skips_uncached_work_and_keeps_ink_crossing_the_clip() {
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         0.0, 0.0, 32.0, 24.0,
     ))));
-    list.push(DrawCmd::PushTransform(shift));
+    list.push_transform(shift);
     list.push_glyph_run(&[glyph], Color::WHITE);
     list.push(DrawCmd::PopTransform);
     list.push(DrawCmd::PopClip);
@@ -1641,7 +1634,10 @@ fn glyph_culling_skips_uncached_work_and_keeps_ink_crossing_the_clip() {
             &font_resolver(|_| Some(regular_font(font))),
         )
         .unwrap();
-    list.commands_mut()[1] = DrawCmd::PushTransform(IDENTITY);
+    let DrawCmd::PushTransform(transform) = list.commands()[1] else {
+        unreachable!()
+    };
+    *list.transform_mut(transform).unwrap() = IDENTITY;
     // A rasterized space would have populated the empty-variant cache.
     assert!(matches!(
         renderer.prepare(&mut state, &queue, &list, TARGET, SURFACE),
@@ -1683,7 +1679,7 @@ fn a_wide_skewed_glyph_overhangs_the_clip_after_raster_downscaling() {
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         0.0, 0.0, 32.0, 128.0,
     ))));
-    list.push(DrawCmd::PushTransform(zoom));
+    list.push_transform(zoom);
     list.push_glyph_run(
         &[positioned_glyph(font, 'A', 16, 130.0, 16.0)],
         Color::WHITE,
@@ -1897,12 +1893,13 @@ fn culled_materials_are_revalidated_when_unregistered_or_incompatible_with_the_p
     let material = register_solid_material(&device, &mut renderer, name, WORLD_TARGET, true, true);
     let mut list = DrawList::new();
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::default())));
-    list.push(solid_material(
+    solid_material(
+        &mut list,
         material,
         Rect::new(4.0, 4.0, 8.0, 8.0),
         GREEN,
         1.0,
-    ));
+    );
     list.push(DrawCmd::PopClip);
     let stats = renderer
         .prepare(&mut state, &queue, &list, WORLD_TARGET, surface)
@@ -1931,14 +1928,7 @@ fn culled_materials_are_revalidated_when_unregistered_or_incompatible_with_the_p
     );
 
     list.clear();
-    list.push(DrawCmd::CustomMaterial {
-        bounds: Rect::new(4.0, 4.0, 8.0, 8.0),
-        material,
-        uniform_bytes: [0; 64],
-        uniform_len: 0,
-        opacity: 1.0,
-        vertex_count: 0,
-    });
+    list.push_material(Rect::new(4.0, 4.0, 8.0, 8.0), material, &[], 1.0, 0);
     assert!(
         matches!(renderer.prepare(&mut state, &queue, &list, WORLD_TARGET, surface), Err(RenderError::WorldMaterialRequiresShaderClip(id)) if id == material)
     );
@@ -2048,12 +2038,13 @@ fn hud_glow_encodes_color_and_keeps_the_dark_tick_regions_transparent() {
         &shader,
     );
     let mut list = DrawList::new();
-    list.push(solid_material(
+    solid_material(
+        &mut list,
         material,
         Rect::new(16.0, 16.0, 64.0, 64.0),
         Color::TRANSPARENT,
         1.0,
-    ));
+    );
     renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
@@ -2096,25 +2087,29 @@ fn invalid_quad_bounds_and_shadow_parameters_do_not_corrupt_the_frame() {
     ] {
         list.push(quad(bounds, RED));
     }
-    let shadow = |x, y, shadow_blur, opacity, fill| DrawCmd::SdfQuad {
-        bounds: Rect::new(x, y, 20.0, 20.0),
-        fill,
-        border_color: Color::TRANSPARENT,
-        border_width: NineSliceInsets::default(),
-        corners: Corners::all(2.0),
-        shadow_blur,
-        decoration: None,
-        opacity,
+    let shadow = |list: &mut DrawList, x, y, shadow_blur, opacity, fill| {
+        list.push_quad(
+            Rect::new(x, y, 20.0, 20.0),
+            fill,
+            fret_render::BorderWidths::default(),
+            opacity,
+            fret_render::QuadPaint {
+                border_color: Color::TRANSPARENT,
+                corners: Corners::all(2.0),
+                shadow_blur,
+                decoration: None,
+            },
+        )
     };
     for (x, blur) in [
         (12.0, f32::NAN),
         (44.0, f32::INFINITY),
         (76.0, f32::NEG_INFINITY),
     ] {
-        list.push(shadow(x, 12.0, blur, 1.0, BLUE));
+        shadow(&mut list, x, 12.0, blur, 1.0, BLUE);
     }
     for (x, opacity) in [(12.0, 1.0), (44.0, 4.0), (76.0, -1.0), (104.0, f32::NAN)] {
-        list.push(shadow(x, 68.0, 3.0, opacity, Color::TRANSPARENT));
+        shadow(&mut list, x, 68.0, 3.0, opacity, Color::TRANSPARENT);
     }
     let stats = renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
@@ -2156,13 +2151,13 @@ fn fractional_dpi_scissor_stays_within_the_attachment_and_skips_empty_draws() {
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         84.0, 84.0, 19.0, 19.0,
     ))));
-    list.push(solid_material(material, full, GREEN, 1.0));
+    solid_material(&mut list, material, full, GREEN, 1.0);
     list.push(DrawCmd::PopClip);
     list.push(quad(Rect::new(8.0, 8.0, 16.0, 16.0), Color::WHITE));
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         102.5, 0.0, 0.5, logical,
     ))));
-    list.push(solid_material(material, full, Color::WHITE, 1.0));
+    solid_material(&mut list, material, full, Color::WHITE, 1.0);
     list.push(DrawCmd::PopClip);
 
     let stats = renderer
@@ -2278,76 +2273,81 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         register_solid_material(&device, &mut renderer, "@test/solid", TARGET, true, true);
 
     let mut list = DrawList::default();
-    list.push(DrawCmd::SdfQuad {
-        bounds: Rect::new(8.0, 8.0, 24.0, 24.0),
-        fill: red,
-        border_color: green,
-        border_width: NineSliceInsets {
-            left: 3.0,
-            right: 1.0,
-            top: 2.0,
-            bottom: 4.0,
-            inset_scale: 1.0,
+    list.push_quad(
+        Rect::new(8.0, 8.0, 24.0, 24.0),
+        red,
+        fret_render::BorderWidths([3.0, 1.0, 2.0, 4.0]),
+        1.0,
+        fret_render::QuadPaint {
+            border_color: green,
+            corners: Corners::all(6.0),
+            shadow_blur: 3.0,
+            decoration: None,
         },
-        corners: Corners::all(6.0),
-        shadow_blur: 3.0,
-        decoration: None,
-        opacity: 1.0,
-    });
-    list.push(DrawCmd::SdfQuad {
-        bounds: Rect::new(44.0, 8.0, 24.0, 24.0),
-        fill: Color::WHITE,
-        border_color: Color::TRANSPARENT,
-        border_width: NineSliceInsets::default(),
-        corners: Corners::all(4.0),
-        shadow_blur: -3.0,
-        decoration: None,
-        opacity: 1.0,
-    });
-    let drop_shadow = |x, opacity| DrawCmd::SdfQuad {
-        bounds: Rect::new(x, 8.0, 24.0, 24.0),
-        fill: Color::TRANSPARENT,
-        border_color: Color::TRANSPARENT,
-        border_width: NineSliceInsets::default(),
-        corners: Corners::all(4.0),
-        shadow_blur: 3.0,
-        decoration: None,
-        opacity,
+    );
+    list.push_quad(
+        Rect::new(44.0, 8.0, 24.0, 24.0),
+        Color::WHITE,
+        fret_render::BorderWidths::default(),
+        1.0,
+        fret_render::QuadPaint {
+            border_color: Color::TRANSPARENT,
+            corners: Corners::all(4.0),
+            shadow_blur: -3.0,
+            decoration: None,
+        },
+    );
+    let drop_shadow = |list: &mut DrawList, x, opacity| {
+        list.push_quad(
+            Rect::new(x, 8.0, 24.0, 24.0),
+            Color::TRANSPARENT,
+            fret_render::BorderWidths::default(),
+            opacity,
+            fret_render::QuadPaint {
+                border_color: Color::TRANSPARENT,
+                corners: Corners::all(4.0),
+                shadow_blur: 3.0,
+                decoration: None,
+            },
+        )
     };
-    list.push(drop_shadow(84.0, 1.0));
-    list.push(drop_shadow(84.0, 0.5));
-    list.push(DrawCmd::Sprite {
-        bounds: Rect::new(8.0, 44.0, 32.0, 24.0),
-        texture: TextureId(1),
-        uv: UvRect::FULL,
-        tint: Color::WHITE,
-        nine_slice: Some(NineSliceInsets::all(2.0)),
-        corners: Corners::default(),
-    });
+    drop_shadow(&mut list, 84.0, 1.0);
+    drop_shadow(&mut list, 84.0, 0.5);
+    list.push_sprite(
+        Rect::new(8.0, 44.0, 32.0, 24.0),
+        TextureId(1),
+        UvRect::FULL,
+        Color::WHITE,
+        fret_render::TexturePaint {
+            corners: Corners::default(),
+            nine_slice: Some(NineSliceInsets::all(2.0)),
+        },
+    );
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         52.0, 46.0, 18.0, 18.0,
     ))));
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         55.0, 50.0, 20.0, 10.0,
     ))));
-    list.push(DrawCmd::ExternalTexture {
-        bounds: Rect::new(48.0, 44.0, 26.0, 24.0),
-        texture: TextureId(2),
-        uv: UvRect::FULL,
-        tint: Color::WHITE,
-        corners: Corners::default(),
-    });
+    list.push_external_texture(
+        Rect::new(48.0, 44.0, 26.0, 24.0),
+        TextureId(2),
+        UvRect::FULL,
+        Color::WHITE,
+        Corners::default(),
+    );
     list.push(DrawCmd::PopClip);
     list.push(DrawCmd::PopClip);
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         87.0, 44.0, 8.0, 10.0,
     ))));
-    list.push(solid_material(
+    solid_material(
+        &mut list,
         material,
         Rect::new(82.0, 44.0, 20.0, 24.0),
         green,
         1.0,
-    ));
+    );
     list.push(DrawCmd::PopClip);
     let ahem = swash::FontRef::from_index(font_test_data::AHEM, 0).unwrap();
     list.push_glyph_run(
@@ -2389,7 +2389,7 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
     );
     let mut shift = IDENTITY;
     shift[3][0] = -10.0;
-    list.push(DrawCmd::PushTransform(shift));
+    list.push_transform(shift);
     list.push(quad(Rect::new(110.0, 82.0, 12.0, 12.0), red));
     list.push(DrawCmd::PopTransform);
     let stats = renderer
@@ -2486,7 +2486,7 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
     list.push(quad(Rect::new(0.0, 0.0, 64.0, 64.0), red));
     let mut away = IDENTITY;
     away[3][2] = -16.0;
-    list.push(DrawCmd::PushTransform(away));
+    list.push_transform(away);
     list.push(quad(Rect::new(0.0, 0.0, 64.0, 64.0), blue));
     list.push(DrawCmd::PopTransform);
     let world = UiSurface::WorldSpace3D {
@@ -2826,12 +2826,13 @@ fn a_hundred_shader_clipped_material_quads_share_one_draw_and_apply_opacity() {
             6.0,
             6.0,
         );
-        list.push(solid_material(
+        solid_material(
+            &mut list,
             material,
             bounds,
             if i < 10 { RED } else { BLUE },
             0.5,
-        ));
+        );
     }
     let stats = renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
@@ -2893,7 +2894,7 @@ fn a_hundred_shader_clipped_material_quads_share_one_draw_and_apply_opacity() {
 }
 
 #[test]
-fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
+fn vertex_pulled_particles_use_three_material_groups_and_keep_paint_order() {
     use wgpu::util::DeviceExt;
 
     let (device, queue) = headless_gpu();
@@ -2912,25 +2913,41 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
             count: None,
         }],
     });
-    let [globals, instances] = renderer.material_layouts();
+    let gain_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let frame = renderer.material_layout();
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[Some(globals), Some(instances), Some(&extra)],
+        bind_group_layouts: &[Some(frame), Some(&extra), Some(&extra), Some(&gain_layout)],
         immediate_size: 0,
     });
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(format!("{QUAD_SHADER_PRELUDE}{}", r"
-            @group(2) @binding(0) var<storage, read> positions: array<vec2<f32>>;
-            @vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
-                let point = instances[instance].bounds.xy + positions[vertex];
-                let surface = globals.local_transform * vec4<f32>(point, 0.0, 1.0);
-                return QuadVertex(globals.view_proj * surface, point, vec2<f32>(0.0), surface, instance);
+            @group(1) @binding(0) var<storage, read> positions: array<vec2<f32>>;
+            @group(2) @binding(0) var<storage, read> offsets: array<vec2<f32>>;
+            @group(3) @binding(0) var<uniform> gain: f32;
+            @vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> FretVertex {
+                let point = fret_instances[instance].bounds.xy + positions[vertex] + offsets[0];
+                return fret_vertex(point, vec2<f32>(0.0), instance);
             }
-            @fragment fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
-                let item = instances[input.instance];
-                let clip = clip_coverage(input, item);
-                return vec4<f32>(item.params[0].rgb * item.params[4].y, item.params[4].y) * clip;
+            @fragment fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
+                let item = fret_instances[input.instance];
+                let clip = fret_clip_coverage(input, item.clip);
+                if fret_material_payload_len(item) != 16u { return vec4<f32>(0.0); }
+                let alpha = gain * fret_material_opacity(item) * clip;
+                return vec4<f32>(fret_material_payload_vec4(item, 0u).rgb * alpha, alpha);
             }
         ").into()),
     });
@@ -2956,7 +2973,7 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
                 ),
                 shader_clipped: true,
                 batchable: true,
-                extra_layout: Some(&extra),
+                extra_layouts: [Some(&extra), Some(&extra), Some(&gain_layout)],
             },
         )
     };
@@ -2996,16 +3013,39 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
         })
     };
     let bounds = Rect::new(8.0, 8.0, 24.0, 24.0);
-    let mut particles = solid_material(material, bounds, GREEN, 0.5);
-    if let DrawCmd::CustomMaterial { vertex_count, .. } = &mut particles {
-        *vertex_count = 6;
-    }
+    let particles = |list: &mut DrawList| {
+        list.push_material(bounds, material, bytemuck::bytes_of(&GREEN), 0.5, 6)
+    };
     let mut list = DrawList::new();
-    list.push(particles.clone());
+    particles(&mut list);
     assert!(
-        matches!(renderer.prepare(&mut state, &queue, &list, TARGET, SURFACE), Err(RenderError::MissingMaterialBindGroup(id)) if id == material)
+        matches!(renderer.prepare(&mut state, &queue, &list, TARGET, SURFACE), Err(RenderError::MissingMaterialBindGroup(id, 1)) if id == material)
     );
-    assert!(renderer.set_material_bind_group(material, TARGET, group(points)));
+    assert!(renderer.set_material_bind_group(material, TARGET, 1, group(points)));
+    for missing in [2, 3] {
+        assert!(matches!(
+            renderer.prepare(&mut state, &queue, &list, TARGET, SURFACE),
+            Err(RenderError::MissingMaterialBindGroup(id, index)) if id == material && index == missing
+        ));
+        if missing == 2 {
+            // Translate the authored vertex positions back onto the tested pixel bounds.
+            assert!(renderer.set_material_bind_group(material, TARGET, 2, group([[0.0, 0.0]; 6])));
+        }
+    }
+    let gain = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::bytes_of(&1.0_f32),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    let gain_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &gain_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: gain.as_entire_binding(),
+        }],
+    });
+    assert!(renderer.set_material_bind_group(material, TARGET, 3, gain_group));
     let stats = renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
@@ -3016,7 +3056,7 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         8.0, 8.0, 24.0, 20.0,
     ))));
-    list.push(particles);
+    particles(&mut list);
     list.push(DrawCmd::PopClip);
     list.push(quad(Rect::new(8.0, 8.0, 8.0, 8.0), BLUE));
     let stats = renderer
@@ -3048,8 +3088,10 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
     assert!(renderer.set_material_bind_group(
         material,
         TARGET,
+        1,
         group(points.map(|[x, y]| [x * 0.5, y]))
     ));
+    queue.write_buffer(&gain, 0, bytemuck::bytes_of(&0.5_f32));
     assert_no_upload(panel_stats(&mut renderer, &mut panel));
     assert_no_upload(
         renderer
@@ -3065,7 +3107,7 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
         (TARGET, None),
     );
     assert_eq!(at(&narrowed, 26, 24), [64, 0, 0, 255]);
-    assert_eq!(at(&narrowed, 16, 24), [64, 128, 0, 255]);
+    assert_eq!(at(&narrowed, 16, 24), [64, 64, 0, 255]);
     assert_eq!(register(&mut renderer, TARGET), material);
     assert_no_upload(panel_stats(&mut renderer, &mut panel));
     assert!(
@@ -3127,18 +3169,19 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
     list.push(sprite(2, at_x(48.0), RED));
     let mut transform = IDENTITY;
     transform[3][0] = 5.0;
-    list.push(DrawCmd::PushTransform(transform));
+    list.push_transform(transform);
     list.push(quad(at_x(60.0), BLUE));
     list.push(DrawCmd::PopTransform);
     list.push(external(1, at_x(76.0), RED));
     list.push(quad(at_x(88.0), GREEN));
     list.push(DrawCmd::PushClip(ClipShape::rect(at_x(100.0))));
-    list.push(solid_material(
+    solid_material(
+        &mut list,
         material,
         Rect::new(100.0, 4.0, 16.0, 8.0),
         BLUE,
         1.0,
-    ));
+    );
     list.push(DrawCmd::PopClip);
 
     let (stats, trace) = renderer

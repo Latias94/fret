@@ -428,7 +428,7 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
         &mut draw,
     );
     assert!(draw.commands().iter().any(
-        |op| matches!(op, DrawCmd::Sprite { nine_slice: Some(actual), .. } if *actual == insets)
+        |op| matches!(op, DrawCmd::Sprite { paint: Some(paint), .. } if draw.texture_paint(*paint).and_then(|record| record.nine_slice) == Some(insets))
     ));
     assert!(draw.commands().iter().any(|op| matches!(op, DrawCmd::ExternalTexture { uv: actual, bounds: area, .. } if *actual == uv && *area == ui.tree.viewport_content_rect(viewport).unwrap())));
 }

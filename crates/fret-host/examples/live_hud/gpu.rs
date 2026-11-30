@@ -15,7 +15,7 @@ use super::hud::{Hud, SHADER, read_asset};
 
 const MATERIAL_NAME: &str = "@hud/cooldown";
 const GLOW_NAME: &str = "HOT_GLOW";
-const GLOW_SELECT: &str = "select(HOT_GLOW, item.params[0].yzw, item.params[1].x > 0.5)";
+const GLOW_SELECT: &str = "select(HOT_GLOW, fret_material_payload_vec4(item, 0u).yzw, fret_material_payload_vec4(item, 1u).x > 0.5)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShaderChange {
@@ -84,7 +84,7 @@ impl Gpu {
         pass.set_target_encoding(encoding);
         let material_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("HUD material layout"),
-            bind_group_layouts: &renderer.material_layouts().map(Some),
+            bind_group_layouts: &[Some(renderer.material_layout())],
             immediate_size: 0,
         });
         Ok(Self {
@@ -181,7 +181,7 @@ impl Gpu {
                 target: self.target,
                 shader_clipped: true,
                 batchable: true,
-                extra_layout: None,
+                extra_layouts: [None; 3],
             },
         );
         match glow {

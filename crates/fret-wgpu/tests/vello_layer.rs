@@ -35,13 +35,13 @@ fn vello_layer_composites_and_tracks_submitted_revisions() {
     let mut ui = WgpuUiRenderer::new(&device);
     let bindings = TextureBindings::new();
     let mut list = DrawList::new();
-    list.push(DrawCmd::ExternalTexture {
-        bounds: Rect::new(0.0, 0.0, SIZE, SIZE),
-        texture: TEXTURE,
-        uv: UvRect::FULL,
-        tint: Color::WHITE,
-        corners: Default::default(),
-    });
+    list.push_external_texture(
+        Rect::new(0.0, 0.0, SIZE, SIZE),
+        TEXTURE,
+        UvRect::FULL,
+        Color::WHITE,
+        Default::default(),
+    );
 
     let mut scene = Scene::new(SIDE as u16, SIDE as u16);
     let mut triangle = BezPath::new();
@@ -335,13 +335,13 @@ fn vello_prepass_composites_distinct_layers_with_opacity_in_one_submit() {
                 .unwrap()
         );
         ui.register_external_texture(texture, prepass.external_texture(id).unwrap().clone());
-        list.push(DrawCmd::ExternalTexture {
-            bounds: Rect::new(x, 0.0, SIZE / 2.0, SIZE / 2.0),
+        list.push_external_texture(
+            Rect::new(x, 0.0, SIZE / 2.0, SIZE / 2.0),
             texture,
-            uv: UvRect::FULL,
-            tint: Color::WHITE,
-            corners: Default::default(),
-        });
+            UvRect::FULL,
+            Color::WHITE,
+            Default::default(),
+        );
     }
     assert_ne!(
         prepass.external_texture(ID).unwrap().view,
@@ -950,7 +950,7 @@ fn layer_draw(texture: TextureId, bounds: Rect, uv: UvRect) -> DrawCmd {
         texture,
         uv,
         tint: Color::WHITE,
-        corners: Default::default(),
+        paint: None,
     }
 }
 

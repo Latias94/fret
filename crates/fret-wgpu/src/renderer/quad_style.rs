@@ -1,6 +1,7 @@
-use fret_render::{BorderStyle, Color, Corners, NineSliceInsets, QuadDecoration, Rect};
+use fret_render::{BorderStyle, BorderWidths, Color, Corners, QuadDecoration, Rect};
 
-use super::{Bounds, Matrix, QuadInstance, affine_xy};
+use super::instances::{DecorationRecord, QuadContour};
+use super::{Bounds, Matrix, affine_xy};
 
 const SIMPLE_PRIMITIVE_FLAG: u32 = 1;
 const DECORATED_OUTSET_FLAG: u32 = 2;
@@ -11,14 +12,15 @@ const GRADIENT_FLAG: u8 = 2;
 const STYLED_SHADOW_FLAG: u8 = 4;
 
 pub(super) struct PackedQuadStyle {
-    pub(super) params: [[f32; 4]; 5],
-    pub(super) decoration: Option<QuadInstance>,
+    pub(super) effects: [f32; 4],
+    pub(super) contour: Option<QuadContour>,
+    pub(super) decoration: Option<DecorationRecord>,
 }
 
 impl PackedQuadStyle {
     #[inline]
     pub(super) fn has_ring(&self) -> bool {
-        self.params[4][1].to_bits() & RING_FLAG != 0
+        self.effects[1].to_bits() & RING_FLAG != 0
     }
 
     /// Bounds the local paint during prepare using the nominal screen scale.
@@ -32,7 +34,7 @@ impl PackedQuadStyle {
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
             return None;
         }
-        let [_, bits, _, mut pad] = self.params[4];
+        let [_, bits, _, mut pad] = self.effects;
         let flags = bits.to_bits();
         if flags & DECORATED_OUTSET_FLAG != 0 {
             // Allow for a one-pixel contact shadow and the edge coverage ramp.
@@ -78,26 +80,19 @@ fn projected_padding(scale: f32, transform: &Matrix) -> [f32; 2] {
 }
 
 #[inline]
-pub(super) fn plain_quad_style(fill: Color, opacity: f32) -> [[f32; 4]; 5] {
+pub(super) fn plain_quad_style(opacity: f32) -> [f32; 4] {
     [
-        fill.to_array(),
-        [0.0; 4],
-        [0.0; 4],
-        [0.0; 4],
-        [
-            0.0,
-            f32::from_bits(SIMPLE_PRIMITIVE_FLAG),
-            unit_alpha(opacity),
-            0.0,
-        ],
+        0.0,
+        f32::from_bits(SIMPLE_PRIMITIVE_FLAG),
+        unit_alpha(opacity),
+        0.0,
     ]
 }
 
-/// Packs the base instance and the optional storage record addressed by `meta.y`.
 #[inline]
 pub(super) fn pack_quad_style(
-    [fill, border_color]: [Color; 2],
-    border_width: NineSliceInsets,
+    border_color: Color,
+    border_width: BorderWidths,
     corners: Corners,
     shadow_blur: f32,
     opacity: f32,
@@ -106,13 +101,7 @@ pub(super) fn pack_quad_style(
 ) -> PackedQuadStyle {
     let mut blur = finite_length(shadow_blur);
     let opacity = unit_alpha(opacity);
-    let widths = [
-        border_width.left,
-        border_width.right,
-        border_width.top,
-        border_width.bottom,
-    ]
-    .map(|width| finite_length(width).max(0.0));
+    let widths = border_width.0.map(|width| finite_length(width).max(0.0));
     let radii = [
         corners.top_left,
         corners.top_right,
@@ -171,18 +160,14 @@ pub(super) fn pack_quad_style(
             end = premultiplied(gradient.end);
         }
         if features != 0 || rim[3] > 0.0 || ring_width > 0.0 {
-            extra = Some(QuadInstance {
-                // A decoration record is addressed directly, so these lanes hold colors.
-                bounds: rim,
-                clip_rect: ring,
-                params: [
-                    shadow,
-                    start,
-                    end,
-                    [direction[0], direction[1], ring_width, ring_offset],
-                    [offset[0], offset[1], spread, f32::from(features)],
-                ],
-                ..QuadInstance::default()
+            extra = Some(DecorationRecord {
+                rim,
+                ring,
+                shadow_color: shadow,
+                gradient_start: start,
+                gradient_end: end,
+                geometry: [direction[0], direction[1], ring_width, ring_offset],
+                shadow: [offset[0], offset[1], spread, f32::from(features)],
             });
         }
     }
@@ -193,13 +178,12 @@ pub(super) fn pack_quad_style(
         flags |= SIMPLE_PRIMITIVE_FLAG;
     }
     PackedQuadStyle {
-        params: [
-            fill.to_array(),
-            border_color.to_array(),
-            radii,
+        effects: [blur, f32::from_bits(flags), opacity, pad],
+        contour: (widths != [0.0; 4] || radii != [0.0; 4]).then_some(QuadContour {
+            border_color: border_color.to_array(),
             widths,
-            [blur, f32::from_bits(flags), opacity, pad],
-        ],
+            radii,
+        }),
         decoration: extra,
     }
 }

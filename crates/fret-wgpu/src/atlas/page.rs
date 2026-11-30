@@ -92,7 +92,7 @@ impl Page {
         self.uploads = Uploads::default();
     }
 
-    pub fn write(&mut self, (x, y): (u32, u32), image: &Image) -> [f32; 4] {
+    pub fn write(&mut self, (x, y): (u32, u32), image: &Image) -> [u32; 2] {
         let (width, height) = (image.placement.width, image.placement.height);
         let size = wgpu::Extent3d {
             width: width + 2 * PADDING,
@@ -122,14 +122,8 @@ impl Page {
             size,
             offset,
         });
-        let extent = self.extent as f32;
         let (x, y) = (x + PADDING, y + PADDING);
-        [
-            x as f32 / extent,
-            y as f32 / extent,
-            (x + width) as f32 / extent,
-            (y + height) as f32 / extent,
-        ]
+        [x | (y << 16), (x + width) | ((y + height) << 16)]
     }
 
     pub fn flush(&mut self, queue: &wgpu::Queue) -> u64 {

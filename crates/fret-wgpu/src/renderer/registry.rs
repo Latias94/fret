@@ -56,10 +56,10 @@ impl WgpuUiRenderer {
         self.textures.len()
     }
 
-    /// Returns the globals and instance layouts used by custom material pipelines.
-    /// Both layouts use binding zero. [`fret_render::QUAD_SHADER_PRELUDE`] provides the WGSL ABI.
-    pub fn material_layouts(&self) -> [&wgpu::BindGroupLayout; 2] {
-        [&self.uniform_layout, &self.instance_layout]
+    /// Returns Fret's group 0 layout for globals, instances, and clip chains.
+    /// [`fret_render::QUAD_SHADER_PRELUDE`] provides the WGSL ABI.
+    pub fn material_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.frame_layout
     }
 
     /// Looks up the stable ID assigned to a material name by this renderer.
@@ -78,18 +78,19 @@ impl WgpuUiRenderer {
             id
         };
         let key = (id, desc.target);
-        let extra_layout = desc.extra_layout.cloned();
-        let extra_group = self
-            .materials
-            .get(&key)
-            .filter(|material| material.extra_layout == extra_layout)
-            .and_then(|material| {
-                material
-                    .extra_group
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone()
-            });
+        let extra_layouts = desc.extra_layouts.map(|layout| layout.cloned());
+        let mut extra_groups = [None, None, None];
+        if let Some(material) = self.materials.get(&key) {
+            let old = material
+                .extra_groups
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for index in 0..extra_groups.len() {
+                if extra_layouts[index] == material.extra_layouts[index] {
+                    extra_groups[index] = old[index].clone();
+                }
+            }
+        }
         let revision = self.next_registration();
         self.materials.insert(
             key,
@@ -98,32 +99,40 @@ impl WgpuUiRenderer {
                 pipeline: desc.pipeline,
                 shader_clipped: desc.shader_clipped,
                 batchable: desc.batchable,
-                extra_layout,
-                extra_group: Mutex::new(extra_group),
+                extra_layouts,
+                extra_groups: Mutex::new(extra_groups),
             }),
         );
         id
     }
 
-    /// Sets the group 2 binding for a material target whose descriptor supplied an extra layout.
+    /// Sets a binding at a registered material group in `1..=3`.
     #[must_use]
     pub fn set_material_bind_group(
         &mut self,
         id: MaterialId,
         target: PassTargetKey,
+        group: u32,
         bind_group: wgpu::BindGroup,
     ) -> bool {
-        let Some(material) = self
-            .materials
-            .get(&(id, target))
-            .filter(|m| m.extra_layout.is_some())
+        let Some(index) = group
+            .checked_sub(1)
+            .filter(|&index| index < 3)
+            .map(|i| i as usize)
         else {
             return false;
         };
-        *material
-            .extra_group
+        let Some(material) = self
+            .materials
+            .get(&(id, target))
+            .filter(|m| m.extra_layouts[index].is_some())
+        else {
+            return false;
+        };
+        material
+            .extra_groups
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(bind_group);
+            .unwrap_or_else(PoisonError::into_inner)[index] = Some(bind_group);
         true
     }
 

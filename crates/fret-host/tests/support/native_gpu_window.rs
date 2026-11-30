@@ -1,7 +1,7 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use fret_render::{Color, DrawCmd, DrawList, Rect};
+use fret_render::{Color, DrawList, Rect};
 use fret_wgpu::{PassTargetKey, WgpuUiRenderer};
 use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb};
 use winit::dpi::PhysicalSize;
@@ -111,16 +111,18 @@ fn native_unorm_pass_matches_the_srgb_swapchain_pixel() {
     let size = PhysicalSize::new(4, 4);
     let screen = SurfaceCoordinates::new([size.width, size.height], 1.0, 1.0).surface();
     let mut list = DrawList::new();
-    list.push(DrawCmd::SdfQuad {
-        bounds: Rect::new(0.0, 0.0, 4.0, 4.0),
-        fill: Color::from_srgb8(golden[0], golden[1], golden[2], golden[3]),
-        border_color: Color::TRANSPARENT,
-        border_width: Default::default(),
-        corners: Default::default(),
-        shadow_blur: 0.0,
-        decoration: None,
-        opacity: 1.0,
-    });
+    list.push_quad(
+        Rect::new(0.0, 0.0, 4.0, 4.0),
+        Color::from_srgb8(golden[0], golden[1], golden[2], golden[3]),
+        Default::default(),
+        1.0,
+        fret_render::QuadPaint {
+            border_color: Color::TRANSPARENT,
+            corners: Default::default(),
+            shadow_blur: 0.0,
+            decoration: None,
+        },
+    );
 
     let [unorm, srgb] = [vec![Rgba8Unorm], vec![Rgba8Unorm, Rgba8UnormSrgb]].map(|formats| {
         let config = config_from_capabilities(

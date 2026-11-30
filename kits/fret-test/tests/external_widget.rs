@@ -465,18 +465,14 @@ fn curve_parameters(ui: &FretTester, material: MaterialId) -> [f32; 7] {
         .filter_map(|cmd| match cmd {
             DrawCmd::CustomMaterial {
                 material: id,
-                uniform_len,
-                uniform_bytes,
+                payload,
                 vertex_count,
                 ..
             } if *id == material => {
-                assert_eq!((*uniform_len, *vertex_count), (28, 4));
+                let bytes = ui.draw_list().material_payload(*payload).unwrap();
+                assert_eq!((bytes.len(), *vertex_count), (28, 4));
                 Some(std::array::from_fn(|index| {
-                    f32::from_ne_bytes(
-                        uniform_bytes[index * 4..(index + 1) * 4]
-                            .try_into()
-                            .unwrap(),
-                    )
+                    f32::from_ne_bytes(bytes[index * 4..(index + 1) * 4].try_into().unwrap())
                 }))
             }
             _ => None,

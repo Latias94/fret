@@ -1,18 +1,22 @@
-# Fret Built-In WGSL Shaders (Hard Cap: ≤ 5 Files)
+# Fret Built-In WGSL Shaders (Hard Cap ≤ 5 Files)
 
-Enforced by `tools/check_boundaries.py` (`ADR-0004`).
+Enforced by `tools/check_boundaries.py` and ADR-0004.
 
 ## Bind Group ABI
-- `@group(0)`: Projection, local transform, logical viewport and physical attachment dimensions, scale factor, glyph gamma and contrast, target encoding (`0` linear, `1` hardware sRGB, `2` shader sRGB), and HDR white scale.
-- `@group(1)`: Per-surface grow-only `STORAGE | COPY_DST` instance buffer. Built-in shaders use a procedural `TriangleStrip` with four vertices and zero vertex buffers.
-- `@group(2)`: Built-in texture and sampler or an optional caller-supplied material bind group.
 
-## Built-In Shaders
+Group 0 contains `FretGlobals` at binding 0 with a dynamic offset, `fret_instances` at binding 1,
+and `fret_clips` at binding 2. The built-in shaders use group 1 for textures and samplers. Their
+procedural quads share one packed instance stream and use four vertices per draw instance.
 
-1. `sdf_quad.wgsl` — analytical rounded rect, border, `SIMPLE_PRIMITIVE_FLAG` fast path, `erf7` single-pass shadow, shader `clip_rect`.
-2. `sprite.wgsl` — atlas sprite with fragment-shader 9-slice UV remapping (1 instance instead of 9 quads) and shader `clip_rect`.
-3. `glyph.wgsl` — `R8Unorm` gamma/contrast mask, `Rgba8UnormSrgb` color emoji, and shader `clip_rect`.
-4. `external_texture.wgsl` — zero-copy viewport, isolated layer compositing, and optional backdrop sampling.
-5. `vello_resolve.wgsl` — optional `vello` pre-pass conversion, padded-extent sampling, and mip reduction. This shader uses its own source texture and resolve parameters.
+1. `sdf_quad.wgsl` paints analytical rounded rectangles, borders, rings, and shadows.
+2. `sprite.wgsl` performs 9-slice UV mapping in one instance per sprite.
+3. `glyph.wgsl` samples monochrome and color glyph pages and linear icon masks.
+4. `external_texture.wgsl` samples zero-copy images and composites isolated layers and blurred backdrops.
+5. `vello_resolve.wgsl` converts optional Vello targets and reduces their mip levels.
 
-Custom materials can use `QUAD_SHADER_PRELUDE`. The first four `params` vectors hold the 64-byte payload. `params[4].x` is its length and `params[4].y` is the effective subtree opacity. With `shader_clipped`, call `clip_coverage(input, item)` before divergent control flow and multiply the premultiplied output by its return value. Vertex-pulled materials pass the full homogeneous `surface_position` to `QuadVertex`. Apply `target_color` to linear premultiplied output for the target's HDR white scale and encoding. Pipelines define their own blend state and can pull arbitrary vertex counts from group 2.
+Custom materials use `QUAD_SHADER_PRELUDE` and can supply groups 1–3. Read the payload and subtree
+opacity with `fret_material_payload_len`, `fret_material_payload_vec4`, and `fret_material_opacity`.
+Call `fret_clip_coverage(input, item.clip)` before divergent fragment control flow and apply the
+coverage to the premultiplied output. For vertex pulling, `fret_vertex` constructs `FretVertex`
+from a point and the active transform. Use `fret_target_color` for HDR white scaling and output
+transfer.

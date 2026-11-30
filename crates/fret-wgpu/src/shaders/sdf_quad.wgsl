@@ -7,27 +7,28 @@ const GRADIENT_FLAG: u32 = 2u;
 const STYLED_SHADOW_FLAG: u32 = 4u;
 
 @vertex
-fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
-    let style = instances[instance].params[4];
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> FretVertex {
+    let word = instance * 4u;
+    let style = fret_float_word(word + 2u);
     let flags = bitcast<u32>(style.y);
     var pad = style.w;
     if (flags & DECORATED_OUTSET_FLAG) != 0u {
-        pad += 1.5 / max(globals.scale_factor, 0.00001);
+        pad += 1.5 / max(fret_globals.scale_factor, 0.00001);
     }
-    let base = quad_vertex(vertex, instance, pad);
+    let base = fret_vertex_from_bounds(vertex, word, fret_float_word(word), vec2<f32>(pad));
     if (flags & PROJECTED_AA_FLAG) != 0u {
         return pad_projected_vertex(base);
     }
     return base;
 }
 
-fn pad_projected_vertex(base: QuadVertex) -> QuadVertex {
+fn pad_projected_vertex(base: FretVertex) -> FretVertex {
     let w = base.position.w;
     if w <= 0.0 { return base; }
-    let axis_x = globals.view_proj * globals.local_transform[0];
-    let axis_y = globals.view_proj * globals.local_transform[1];
+    let axis_x = fret_globals.view_proj * fret_globals.local_transform[0];
+    let axis_y = fret_globals.view_proj * fret_globals.local_transform[1];
     let ndc = base.position.xy / w;
-    let pixel_scale = globals.attachment_size * 0.5;
+    let pixel_scale = fret_globals.attachment_size * 0.5;
     // These are the screen-space Jacobian columns multiplied by clip w.
     let dx = (axis_x.xy - ndc * axis_x.w) * pixel_scale;
     let dy = (axis_y.xy - ndc * axis_y.w) * pixel_scale;
@@ -40,10 +41,10 @@ fn pad_projected_vertex(base: QuadVertex) -> QuadVertex {
     let factor = 1.0 - dot(step, vec2<f32>(axis_x.w, axis_y.w));
     if !(factor > 0.0) { return base; }
     let point = base.point + step * (w / factor);
-    let surface = globals.local_transform * vec4<f32>(point, 0.0, 1.0);
-    let position = globals.view_proj * surface;
+    let surface = fret_globals.local_transform * vec4<f32>(point, 0.0, 1.0);
+    let position = fret_globals.view_proj * surface;
     if position.w > 0.0 && all(abs(position) <= vec4<f32>(3.4e38)) {
-        return QuadVertex(position, point, base.unit, surface, base.instance);
+        return FretVertex(position, point, base.unit, surface, base.instance);
     }
     return base;
 }
@@ -167,31 +168,39 @@ fn styled_shadow_mask(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, blur: f32
 }
 
 @fragment
-fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
-    let item = instances[input.instance];
-    let style = item.params[4];
+fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
+    let word = input.instance;
+    let bounds = fret_float_word(word);
+    let style = fret_float_word(word + 2u);
+    let refs = fret_instances[word + 3u];
     let flags = bitcast<u32>(style.y);
     let simple = (flags & SIMPLE_PRIMITIVE_FLAG) != 0u;
-    let size = item.bounds.zw;
+    let size = bounds.zw;
     let half_size = size * 0.5;
-    let p = input.point - item.bounds.xy - half_size;
-    let radii = min(item.params[2], vec4<f32>(min(half_size.x, half_size.y)));
+    let p = input.point - bounds.xy - half_size;
     // Derivatives must run before the clip discard or simple-path return.
     // Taking them on the smooth coordinates keeps both sides of a thin quad from cancelling.
     let pixel_to_local = mat2x2<f32>(dpdx(p), dpdy(p));
-    let clip = clip_coverage(input, item);
+    let clip = fret_clip_coverage(input, refs.x);
     let has_ring = (flags & RING_FLAG) != 0u;
     if clip == 0.0 && !has_ring { discard; }
-    var fill = premultiply(item.params[0]);
+    var fill = fret_premultiply(fret_float_word(word + 1u));
     if simple {
-        return target_color(fill * (clip * style.z));
+        return fret_target_color(fill * (clip * style.z));
+    }
+    var border = vec4<f32>(0.0);
+    var radii = vec4<f32>(0.0);
+    var widths = vec4<f32>(0.0);
+    if refs.y != 0u {
+        let base = fret_aux_record(refs.y);
+        border = fret_premultiply(fret_float_word(base));
+        radii = min(fret_float_word(base + 1u), vec4<f32>(min(half_size.x, half_size.y)));
+        widths = fret_float_word(base + 2u);
     }
     let contour = rounded_rect_contour(p, half_size, radii, pixel_to_local);
     let distance = contour.x;
     let aa = contour.y;
     let coverage = sdf_coverage(distance, aa);
-    let border = premultiply(item.params[1]);
-    let widths = item.params[3];
     var inner_size = half_size;
     var inner_p = p;
     var inner_radii = radii;
@@ -216,41 +225,42 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     var shadow_extent = max(blur, 0.0);
     var contact_occluded = 0.0;
     var default_shadow = blur != 0.0;
-    let pixel = 1.0 / max(globals.scale_factor, 0.00001);
-    if item.auxiliary.y != 0u {
-        let decoration = instances[item.auxiliary.y];
-        let geometry = decoration.params[3];
-        let shadow = decoration.params[4];
+    let pixel = 1.0 / max(fret_globals.scale_factor, 0.00001);
+    if refs.z != 0u {
+        let base = fret_aux_record(refs.z);
+        let rim_color = fret_float_word(base);
+        let ring_color = fret_float_word(base + 1u);
+        let geometry = fret_float_word(base + 5u);
+        let shadow = fret_float_word(base + 6u);
         let features = u32(shadow.w);
         if (features & GRADIENT_FLAG) != 0u {
             let direction = geometry.xy;
             let span = max(dot(abs(direction), size), 0.00001);
             let amount = clamp(0.5 + dot(p, direction) / span, 0.0, 1.0);
-            fill = mix(decoration.params[1], decoration.params[2], amount);
+            fill = mix(fret_float_word(base + 3u), fret_float_word(base + 4u), amount);
         }
         if (features & DASHED_FLAG) != 0u && border_coverage > 0.0 {
             border_coverage *= dash_coverage(p, size, radii, widths, pixel, aa);
         }
-        if decoration.bounds.a > 0.0 && inner_coverage > 0.0 {
+        if rim_color.a > 0.0 && inner_coverage > 0.0 {
             // A copy shifted down by one pixel leaves the top inner contour uncovered.
             let shifted = inner_p - vec2<f32>(0.0, pixel);
             let contour = rounded_rect_contour(shifted, inner_size, inner_radii, pixel_to_local);
             let mask = sdf_coverage(contour.x, contour.y);
             let weight = max(inner_coverage - mask, 0.0);
-            let rim_color = decoration.bounds;
             rim = (rim_color - fill * rim_color.a) * weight;
         }
-        if has_ring && !outside_clip(input, vec4<f32>(vec2<f32>(0.0), globals.viewport_size / globals.scale_factor)) {
+        if has_ring && !fret_outside_clip(input, fret_viewport_clip()) {
             let outer_edge = geometry.w + geometry.z;
             let outer = sdf_coverage(distance - outer_edge, aa);
             let gap = sdf_coverage(distance - geometry.w, aa);
-            ring = decoration.clip_rect * (outer - gap);
+            ring = ring_color * (outer - gap);
             let contact_end = sdf_coverage(distance - min(pixel, outer_edge), aa);
-            contact_occluded = decoration.clip_rect.a * max(contact_end - gap, 0.0);
+            contact_occluded = ring_color.a * max(contact_end - gap, 0.0);
         }
         if (features & STYLED_SHADOW_FLAG) != 0u {
             default_shadow = false;
-            shadow_color = decoration.params[0];
+            shadow_color = fret_float_word(base + 2u);
             caster = styled_shadow_mask(p, size, radii, blur, shadow.xyz, pixel_to_local);
             shadow_extent = max(shadow_extent, max(max(abs(shadow.x), abs(shadow.y)), abs(shadow.z)));
         }
@@ -271,5 +281,5 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
         color += shadow_color * (caster * exposed);
     }
     // Fade the entire quad after blending its premultiplied paint layers.
-    return target_color((ring + color * clip) * style.z);
+    return fret_target_color((ring + color * clip) * style.z);
 }

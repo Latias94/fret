@@ -112,9 +112,8 @@ impl Rect {
 
     /// Extends each edge by its outset and the shared padding.
     #[must_use]
-    pub fn outset(self, insets: NineSliceInsets, pad: f32) -> Self {
-        let [left, right, top, bottom] =
-            [insets.left, insets.right, insets.top, insets.bottom].map(|edge| edge.max(0.0) + pad);
+    pub fn outset(self, insets: BorderWidths, pad: f32) -> Self {
+        let [left, right, top, bottom] = insets.0.map(|edge| edge.max(0.0) + pad);
         Self::new(
             self.x - left,
             self.y - top,
@@ -218,7 +217,30 @@ impl Corners {
     }
 }
 
-/// Four-sided insets (`left`, `right`, `top`, `bottom`), used for 9-slice sprites and borders.
+/// Visual border widths in logical pixels, ordered left, right, top, bottom.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable, Serialize, Deserialize)]
+pub struct BorderWidths(pub [f32; 4]);
+
+impl BorderWidths {
+    #[must_use]
+    pub const fn all(width: f32) -> Self {
+        Self([width; 4])
+    }
+
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self(self.0.map(|width| {
+            if width.is_finite() {
+                width.max(0.0)
+            } else {
+                0.0
+            }
+        }))
+    }
+}
+
+/// Four-sided source insets (`left`, `right`, `top`, `bottom`) for 9-slice sprites.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
 pub struct NineSliceInsets {

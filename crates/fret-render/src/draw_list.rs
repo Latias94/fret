@@ -10,7 +10,8 @@ use crate::{BlendMode, QuadDecoration};
 use crate::{
     Icon,
     types::{
-        Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph, Rect, TextureId, UvRect,
+        BorderWidths, Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph, Rect,
+        TextureId, UvRect,
     },
 };
 
@@ -31,6 +32,15 @@ pub(crate) fn next_id(counter: &AtomicU64) -> u64 {
 /// Allocates a process-unique namespace for the local IDs of one font database.
 pub fn next_font_namespace() -> u64 {
     next_id(&FONT_NAMESPACES)
+}
+
+fn push_side_record<T>(table: &mut Vec<T>, record: T) -> NonZeroU32 {
+    let id = u32::try_from(table.len() + 1)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .expect("draw list side table exhausted");
+    table.push(record);
+    id
 }
 
 /// A clip in the local coordinates of the transform active when it is pushed.
@@ -66,6 +76,41 @@ pub enum GlyphRunSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuadDecorationId(NonZeroU32);
 
+/// Additional paint for quads that use borders, rounded corners, shadows, or decorations.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct QuadPaint {
+    pub border_color: Color,
+    pub corners: Corners,
+    /// Positive sigma casts a drop shadow. Negative sigma casts an inset shadow.
+    pub shadow_blur: f32,
+    pub decoration: Option<QuadDecorationId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuadPaintId(NonZeroU32);
+
+/// Optional texture clipping and sprite source insets.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TexturePaint {
+    pub corners: Corners,
+    /// Source texel insets. Divide by `inset_scale` for destination logical borders.
+    pub nine_slice: Option<NineSliceInsets>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TexturePaintId(NonZeroU32);
+
+/// Byte range of the material payload inside its draw list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaterialPayload {
+    offset: u32,
+    len: u16,
+}
+
+/// Matrix index inside its draw list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransformId(u32);
+
 /// Single command inside a flat [`DrawList`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -74,13 +119,8 @@ pub enum DrawCmd {
     SdfQuad {
         bounds: Rect,
         fill: Color,
-        border_color: Color,
-        border_width: NineSliceInsets,
-        corners: Corners,
-        /// Positive sigma casts a drop shadow. Negative sigma casts an inset shadow.
-        shadow_blur: f32,
-        /// Optional paint data stored by [`DrawList::push_decoration`].
-        decoration: Option<QuadDecorationId>,
+        border_width: BorderWidths,
+        paint: Option<QuadPaintId>,
         /// Applied once to the composited fill, border, and decorations.
         opacity: f32,
     },
@@ -90,9 +130,7 @@ pub enum DrawCmd {
         texture: TextureId,
         uv: UvRect,
         tint: Color,
-        corners: Corners,
-        /// Source texel insets. Divide by `inset_scale` for destination logical borders.
-        nine_slice: Option<NineSliceInsets>,
+        paint: Option<TexturePaintId>,
     },
     /// Text or a vector icon batched in the shared glyph atlas pass.
     GlyphRun {
@@ -105,14 +143,13 @@ pub enum DrawCmd {
         texture: TextureId,
         uv: UvRect,
         tint: Color,
-        corners: Corners,
+        paint: Option<TexturePaintId>,
     },
-    /// Custom WGSL UI shader instance with compact inline uniform bytes.
+    /// Custom WGSL UI shader instance. The payload is stored by the draw list.
     CustomMaterial {
         bounds: Rect,
         material: MaterialId,
-        uniform_bytes: [u8; 64],
-        uniform_len: u8,
+        payload: MaterialPayload,
         /// Effective subtree opacity for the material shader.
         opacity: f32,
         /// Use 4 for procedural quads or the vertex count for a vertex-pulled draw.
@@ -132,7 +169,7 @@ pub enum DrawCmd {
     /// Pop the most recent clip shape.
     PopClip,
     /// Push a column-major 4x4 local transform. Each clip retains its own coordinate space.
-    PushTransform([[f32; 4]; 4]),
+    PushTransform(TransformId),
     /// Pop the most recent transform.
     PopTransform,
     /// Paint subsequent commands into an isolated layer. `bounds` is a sizing hint in the
@@ -146,6 +183,8 @@ pub enum DrawCmd {
     PopLayer,
 }
 
+const _: () = assert!(size_of::<DrawCmd>() <= 64);
+
 /// Flat, reusable frame draw list. Calling [`DrawList::clear`] preserves heap capacity
 /// so steady-state frames incur zero heap allocations.
 #[derive(Debug)]
@@ -154,6 +193,10 @@ pub struct DrawList {
     glyphs: Vec<PositionedGlyph>,
     icons: Vec<Icon>,
     decorations: Vec<QuadDecoration>,
+    quad_paint: Vec<QuadPaint>,
+    texture_paint: Vec<TexturePaint>,
+    material_bytes: Vec<u8>,
+    transforms: Vec<[[f32; 4]; 4]>,
     id: u64,
     revision_base: u64,
     font_scope: FontScope,
@@ -196,6 +239,10 @@ impl Clone for DrawList {
             glyphs: self.glyphs.clone(),
             icons: self.icons.clone(),
             decorations: self.decorations.clone(),
+            quad_paint: self.quad_paint.clone(),
+            texture_paint: self.texture_paint.clone(),
+            material_bytes: self.material_bytes.clone(),
+            transforms: self.transforms.clone(),
             id: next_id(&DRAW_LIST_IDS),
             revision_base: self.revision_base,
             font_scope: self.font_scope,
@@ -214,6 +261,10 @@ impl DrawList {
             glyphs: Vec::with_capacity(glyphs),
             icons: Vec::new(),
             decorations: Vec::new(),
+            quad_paint: Vec::new(),
+            texture_paint: Vec::new(),
+            material_bytes: Vec::new(),
+            transforms: Vec::new(),
             id: next_id(&DRAW_LIST_IDS),
             revision_base: 0,
             font_scope: FontScope::new(next_font_namespace(), 0),
@@ -244,13 +295,131 @@ impl DrawList {
 
     /// Stores optional paint data outside the flat commands, retaining capacity between frames.
     pub fn push_decoration(&mut self, decoration: QuadDecoration) -> QuadDecorationId {
-        let id = u32::try_from(self.decorations.len() + 1)
-            .ok()
-            .and_then(NonZeroU32::new)
-            .expect("too many quad decorations in one frame");
-        self.decorations.push(decoration);
+        let id = push_side_record(&mut self.decorations, decoration);
         self.bump_revision();
         QuadDecorationId(id)
+    }
+
+    pub fn quad_paint(&self, id: QuadPaintId) -> Option<&QuadPaint> {
+        self.quad_paint.get(id.0.get() as usize - 1)
+    }
+
+    pub fn texture_paint(&self, id: TexturePaintId) -> Option<&TexturePaint> {
+        self.texture_paint.get(id.0.get() as usize - 1)
+    }
+
+    pub fn material_payload(&self, payload: MaterialPayload) -> Option<&[u8]> {
+        let start = payload.offset as usize;
+        self.material_bytes
+            .get(start..start.checked_add(usize::from(payload.len))?)
+    }
+
+    pub fn transform(&self, id: TransformId) -> Option<&[[f32; 4]; 4]> {
+        self.transforms.get(id.0 as usize)
+    }
+
+    /// Borrows a frame-local matrix for editing and invalidates the current revision.
+    pub fn transform_mut(&mut self, id: TransformId) -> Option<&mut [[f32; 4]; 4]> {
+        self.bump_revision();
+        self.transforms.get_mut(id.0 as usize)
+    }
+
+    /// Records a quad and stores non-default paint in the frame's side table.
+    pub fn push_quad(
+        &mut self,
+        bounds: Rect,
+        fill: Color,
+        border_width: BorderWidths,
+        opacity: f32,
+        paint: QuadPaint,
+    ) {
+        let paint = (paint != QuadPaint::default())
+            .then(|| QuadPaintId(push_side_record(&mut self.quad_paint, paint)));
+        self.push(DrawCmd::SdfQuad {
+            bounds,
+            fill,
+            border_width,
+            paint,
+            opacity,
+        });
+    }
+
+    pub fn push_sprite(
+        &mut self,
+        bounds: Rect,
+        texture: TextureId,
+        uv: UvRect,
+        tint: Color,
+        paint: TexturePaint,
+    ) {
+        let paint = self.store_texture_paint(paint);
+        self.push(DrawCmd::Sprite {
+            bounds,
+            texture,
+            uv,
+            tint,
+            paint,
+        });
+    }
+
+    pub fn push_external_texture(
+        &mut self,
+        bounds: Rect,
+        texture: TextureId,
+        uv: UvRect,
+        tint: Color,
+        corners: Corners,
+    ) {
+        let paint = self.store_texture_paint(TexturePaint {
+            corners,
+            nine_slice: None,
+        });
+        self.push(DrawCmd::ExternalTexture {
+            bounds,
+            texture,
+            uv,
+            tint,
+            paint,
+        });
+    }
+
+    fn store_texture_paint(&mut self, paint: TexturePaint) -> Option<TexturePaintId> {
+        (paint != TexturePaint::default())
+            .then(|| TexturePaintId(push_side_record(&mut self.texture_paint, paint)))
+    }
+
+    /// Records a draw with up to 64 bytes of custom shader data.
+    pub fn push_material(
+        &mut self,
+        bounds: Rect,
+        material: MaterialId,
+        bytes: &[u8],
+        opacity: f32,
+        vertex_count: u32,
+    ) {
+        let len = bytes.len().min(64);
+        let offset =
+            u32::try_from(self.material_bytes.len()).expect("material payload space exhausted");
+        self.material_bytes.extend_from_slice(&bytes[..len]);
+        let payload = MaterialPayload {
+            offset,
+            len: len as u16,
+        };
+        self.push(DrawCmd::CustomMaterial {
+            bounds,
+            material,
+            payload,
+            opacity,
+            vertex_count,
+        });
+    }
+
+    /// Pushes a column-major transform for subsequent draws.
+    pub fn push_transform(&mut self, matrix: [[f32; 4]; 4]) {
+        let id =
+            TransformId(u32::try_from(self.transforms.len()).expect("transform space exhausted"));
+        self.transforms.push(matrix);
+        self.push(DrawCmd::PushTransform(id));
     }
 
     /// Borrows the commands for in-place edits and invalidates the current revision.
@@ -322,6 +491,10 @@ impl DrawList {
         self.glyphs.clear();
         self.icons.clear();
         self.decorations.clear();
+        self.quad_paint.clear();
+        self.texture_paint.clear();
+        self.material_bytes.clear();
+        self.transforms.clear();
     }
 
     /// Hashes the recorded commands, glyphs, and icon contents, including exact float bits.
@@ -335,23 +508,25 @@ impl DrawList {
                 DrawCmd::SdfQuad {
                     bounds,
                     fill,
-                    border_color,
                     border_width,
-                    corners,
-                    shadow_blur,
-                    decoration,
+                    paint,
                     opacity,
                 } => {
                     hash.write(bytemuck::bytes_of(bounds));
                     hash.write(bytemuck::bytes_of(fill));
-                    hash.write(bytemuck::bytes_of(border_color));
                     hash.write(bytemuck::bytes_of(border_width));
-                    hash.write(bytemuck::bytes_of(corners));
-                    shadow_blur.to_bits().hash(&mut hash);
                     opacity.to_bits().hash(&mut hash);
-                    decoration.is_some().hash(&mut hash);
-                    if let Some(decoration) = decoration.and_then(|id| self.decoration(id)) {
-                        hash_decoration(&mut hash, decoration);
+                    paint.is_some().hash(&mut hash);
+                    if let Some(paint) = paint.and_then(|id| self.quad_paint(id)) {
+                        hash.write(bytemuck::bytes_of(&paint.border_color));
+                        hash.write(bytemuck::bytes_of(&paint.corners));
+                        paint.shadow_blur.to_bits().hash(&mut hash);
+                        paint.decoration.is_some().hash(&mut hash);
+                        if let Some(decoration) =
+                            paint.decoration.and_then(|id| self.decoration(id))
+                        {
+                            hash_decoration(&mut hash, decoration);
+                        }
                     }
                 }
                 DrawCmd::Sprite {
@@ -359,25 +534,24 @@ impl DrawList {
                     texture,
                     uv,
                     tint,
-                    corners,
-                    nine_slice,
-                } => {
-                    hash_texture(&mut hash, bounds, *texture, uv, tint);
-                    hash.write(bytemuck::bytes_of(corners));
-                    nine_slice.is_some().hash(&mut hash);
-                    if let Some(insets) = nine_slice {
-                        hash.write(bytemuck::bytes_of(insets));
-                    }
+                    paint,
                 }
-                DrawCmd::ExternalTexture {
+                | DrawCmd::ExternalTexture {
                     bounds,
                     texture,
                     uv,
                     tint,
-                    corners,
+                    paint,
                 } => {
                     hash_texture(&mut hash, bounds, *texture, uv, tint);
-                    hash.write(bytemuck::bytes_of(corners));
+                    paint.is_some().hash(&mut hash);
+                    if let Some(paint) = paint.and_then(|id| self.texture_paint(id)) {
+                        hash.write(bytemuck::bytes_of(&paint.corners));
+                        paint.nine_slice.is_some().hash(&mut hash);
+                        if let Some(insets) = paint.nine_slice {
+                            hash.write(bytemuck::bytes_of(&insets));
+                        }
+                    }
                 }
                 DrawCmd::GlyphRun { source, color } => {
                     std::mem::discriminant(source).hash(&mut hash);
@@ -396,20 +570,22 @@ impl DrawList {
                 DrawCmd::CustomMaterial {
                     bounds,
                     material,
-                    uniform_bytes,
-                    uniform_len,
+                    payload,
                     opacity,
                     vertex_count,
                 } => {
                     hash.write(bytemuck::bytes_of(bounds));
                     material.hash(&mut hash);
-                    uniform_len.hash(&mut hash);
-                    hash.write(&uniform_bytes[..usize::from((*uniform_len).min(64))]);
+                    self.material_payload(*payload).hash(&mut hash);
                     opacity.to_bits().hash(&mut hash);
                     vertex_count.hash(&mut hash);
                 }
                 DrawCmd::PushClip(shape) => hash.write(bytemuck::bytes_of(shape)),
-                DrawCmd::PushTransform(matrix) => hash.write(bytemuck::bytes_of(matrix)),
+                DrawCmd::PushTransform(id) => {
+                    if let Some(matrix) = self.transform(*id) {
+                        hash.write(bytemuck::bytes_of(matrix));
+                    }
+                }
                 DrawCmd::BackdropBlur {
                     bounds,
                     corners,
@@ -568,16 +744,18 @@ mod tests {
         list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
             0.0, 0.0, 100.0, 50.0,
         ))));
-        list.push(DrawCmd::SdfQuad {
-            bounds: Rect::new(4.0, 4.0, 92.0, 42.0),
-            fill: Color::WHITE,
-            border_color: Color::BLACK,
-            border_width: NineSliceInsets::all(1.0),
-            corners: Corners::all(4.0),
-            shadow_blur: 0.0,
-            decoration: None,
-            opacity: 1.0,
-        });
+        list.push_quad(
+            Rect::new(4.0, 4.0, 92.0, 42.0),
+            Color::WHITE,
+            BorderWidths::all(1.0),
+            1.0,
+            QuadPaint {
+                border_color: Color::BLACK,
+                corners: Corners::all(4.0),
+                shadow_blur: 0.0,
+                decoration: None,
+            },
+        );
         list.push_glyph_run(
             &[PositionedGlyph {
                 key: GlyphKey {
@@ -604,22 +782,26 @@ mod tests {
     #[test]
     fn quad_decoration_payloads_are_frame_local_and_affect_fingerprints() {
         let mut list = DrawList::new();
-        let quad = |decoration| DrawCmd::SdfQuad {
-            bounds: Rect::new(0.0, 0.0, 8.0, 6.0),
-            fill: Color::WHITE,
-            border_color: Color::TRANSPARENT,
-            border_width: NineSliceInsets::default(),
-            corners: Corners::default(),
-            shadow_blur: 0.0,
-            decoration: Some(decoration),
-            opacity: 1.0,
+        let quad = |list: &mut DrawList, decoration| {
+            list.push_quad(
+                Rect::new(0.0, 0.0, 8.0, 6.0),
+                Color::WHITE,
+                BorderWidths::default(),
+                1.0,
+                QuadPaint {
+                    border_color: Color::TRANSPARENT,
+                    corners: Corners::default(),
+                    shadow_blur: 0.0,
+                    decoration: Some(decoration),
+                },
+            )
         };
         let rim = QuadDecoration {
             rim_color: Color::WHITE,
             ..QuadDecoration::default()
         };
         let id = list.push_decoration(rim);
-        list.push(quad(id));
+        quad(&mut list, id);
         let old = list.clone();
         list.clear();
         assert_eq!(list.decoration(id), None);
@@ -629,7 +811,7 @@ mod tests {
             ..rim
         });
         assert_eq!(id, now);
-        list.push(quad(now));
+        quad(&mut list, now);
         assert_eq!(old.commands(), list.commands());
         assert_ne!(old.fingerprint(), list.fingerprint());
     }
@@ -737,14 +919,13 @@ mod tests {
     #[test]
     fn fingerprint_tracks_order_glyph_positions_and_material_abi() {
         let mut list = DrawList::new();
-        list.push(DrawCmd::CustomMaterial {
-            bounds: Rect::new(1.0, 2.0, 3.0, 4.0),
-            material: MaterialId(3),
-            uniform_bytes: [7; 64],
-            uniform_len: 3,
-            opacity: 0.5,
-            vertex_count: 4,
-        });
+        list.push_material(
+            Rect::new(1.0, 2.0, 3.0, 4.0),
+            MaterialId(3),
+            &([7; 64])[..3],
+            0.5,
+            4,
+        );
         list.push_glyph_run(
             &[PositionedGlyph {
                 key: GlyphKey {
@@ -771,9 +952,13 @@ mod tests {
         assert_ne!(list.fingerprint(), hash);
         list.glyphs_mut()[0] = original.glyphs()[0];
 
-        if let DrawCmd::CustomMaterial { uniform_bytes, .. } = &mut list.commands_mut()[0] {
-            uniform_bytes[3] = 9;
-        }
+        let DrawCmd::CustomMaterial { payload, .. } = original.commands()[0] else {
+            unreachable!()
+        };
+        assert_eq!(list.material_payload(payload), Some(&[7, 7, 7][..]));
+        list.material_bytes[payload.offset as usize + 1] = 9;
+        assert_ne!(list.fingerprint(), hash);
+        list.material_bytes[payload.offset as usize + 1] = 7;
         assert_eq!(list.fingerprint(), hash);
         if let DrawCmd::CustomMaterial { opacity, .. } = &mut list.commands_mut()[0] {
             *opacity = 0.25;

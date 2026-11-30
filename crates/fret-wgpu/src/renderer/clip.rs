@@ -1,14 +1,15 @@
-//! Clip scopes share the instance buffer with drawable quads.
+//! Retain clip chains in their own storage buffer, materializing only referenced clips.
 
-use bytemuck::cast;
+use bytemuck::{Pod, Zeroable, cast};
 use fret_render::{ClipShape, Corners, Rect};
 
-use super::{Bounds, Geometry, IDENTITY, Matrix, QuadInstance, affine_xy, transformed_bounds};
+use super::{Bounds, Geometry, IDENTITY, Matrix, affine_xy, transformed_bounds};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ClipState {
     pub(super) rect: Bounds,
     pub(super) chain: u32,
+    pub(super) shaped: bool,
 }
 
 impl ClipState {
@@ -18,16 +19,29 @@ impl ClipState {
     });
 
     pub(super) const fn new(rect: Bounds) -> Self {
-        Self { rect, chain: 0 }
+        Self {
+            rect,
+            chain: 0,
+            shaped: false,
+        }
     }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+pub(crate) struct GpuClip {
+    rect: [f32; 4],
+    bounds: Rect,
+    inverse: [[f32; 4]; 3],
+    radii: [f32; 4],
+    // Parent index and whether the clip requires a local contour test.
+    meta: [u32; 4],
 }
 
 #[derive(Debug)]
 pub(super) struct ClipRecord {
-    bounds: Rect,
-    params: [[f32; 4]; 4],
-    parent: u32,
-    auxiliary: u32,
+    gpu: GpuClip,
+    packed: u32,
 }
 
 impl Geometry {
@@ -57,23 +71,30 @@ impl Geometry {
             return ClipState::EMPTY;
         }
         let radii = radii(shape.corners);
-        if radii == [0.0; 4] && transformed.is_some() && axis_aligned(matrix) {
-            return ClipState { rect, ..parent };
-        }
-
-        let Some([x, y, w]) = clip_inverse_rows(matrix) else {
-            return ClipState::EMPTY;
+        let shaped = radii != [0.0; 4] || transformed.is_none() || !axis_aligned(matrix);
+        let inverse = if shaped {
+            let Some(rows) = clip_inverse_rows(matrix) else {
+                return ClipState::EMPTY;
+            };
+            rows
+        } else {
+            [[0.0; 4]; 3]
         };
-        // The clip's coordinate system stays fixed across subsequent transform changes.
+        // The inverse is fixed when the scope is pushed, even if later draws transform again.
         self.clip_records.push(ClipRecord {
-            bounds: shape.bounds,
-            params: [x, y, w, radii],
-            parent: parent.chain,
-            auxiliary: 0,
+            gpu: GpuClip {
+                rect: rect.as_array(),
+                bounds: shape.bounds,
+                inverse,
+                radii,
+                meta: [parent.chain, u32::from(shaped), 0, 0],
+            },
+            packed: 0,
         });
         ClipState {
             rect,
             chain: self.clip_records.len() as u32,
+            shaped: parent.shaped || shaped,
         }
     }
 
@@ -90,35 +111,27 @@ impl Geometry {
         self.clip_shape(parent, ClipShape::new(bounds, corners), transform)
     }
 
-    /// Publishes only the shaped clip records referenced by an accepted draw.
     pub(super) fn materialize_clip(&mut self, chain: u32) -> u32 {
         if chain == 0 {
             return 0;
         }
-        let start = self.auxiliary.len();
+        let start = self.gpu_clips.len();
         let mut index = chain;
         while index != 0 {
             let record = &mut self.clip_records[(index - 1) as usize];
-            if record.auxiliary != 0 {
+            if record.packed != 0 {
                 break;
             }
-            let [x, y, w, radii] = record.params;
-            self.auxiliary.push(QuadInstance {
-                bounds: cast(record.bounds),
-                params: [x, y, w, radii, [0.0; 4]],
-                meta: [record.parent, 0, 0, 0],
-                ..QuadInstance::default()
-            });
-            record.auxiliary = self.auxiliary.len() as u32;
-            index = record.parent;
+            self.gpu_clips.push(record.gpu);
+            record.packed = self.gpu_clips.len() as u32;
+            index = record.gpu.meta[0];
         }
-        // The new records now have slots. Rewrite links from CPU handles to upload indices.
-        for record in &mut self.auxiliary[start..] {
-            if let Some(parent) = record.meta[0].checked_sub(1) {
-                record.meta[0] = self.clip_records[parent as usize].auxiliary;
+        for clip in &mut self.gpu_clips[start..] {
+            if let Some(parent) = clip.meta[0].checked_sub(1) {
+                clip.meta[0] = self.clip_records[parent as usize].packed;
             }
         }
-        self.clip_records[(chain - 1) as usize].auxiliary
+        self.clip_records[(chain - 1) as usize].packed
     }
 }
 

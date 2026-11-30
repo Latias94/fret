@@ -3,9 +3,11 @@
 mod backdrop;
 mod clip;
 mod geometry;
+mod instances;
 mod layers;
 mod pipeline;
 mod prepare;
+mod primitive_shader;
 mod quad_style;
 mod record;
 mod registry;
@@ -16,11 +18,9 @@ mod texture_transaction;
 
 use std::{
     hash::{Hash, Hasher},
-    mem::size_of,
     sync::{Arc, Mutex},
 };
 
-use bytemuck::{Pod, Zeroable};
 use fret_render::{
     BatchBreakCounts, BlendMode, ColorTransfer, DrawListCacheKey, MaterialId, TextureId, UiSurface,
 };
@@ -40,7 +40,7 @@ use pipeline::{BuiltinShaders, LayerBlendPipelines, PipelineSet};
 pub use prepare::{InstanceUpload, StagingUploadToken};
 pub(crate) use resources::texture_binding;
 pub use resources::{ExternalTextureDesc, TextureLease, TextureSamplerDesc};
-use resources::{Globals, TextureSlot, Uniforms, buffer_layout, instance_buffer, texture_layout};
+use resources::{FrameBuffers, TextureSlot, Uniforms, frame_layout, texture_layout};
 pub use snap::ortho_projection;
 use snap::{affine_xy, mul, transformed_bounds};
 #[cfg(feature = "vello")]
@@ -53,20 +53,6 @@ const IDENTITY: Matrix = [
     [0.0, 0.0, 0.0, 1.0],
 ];
 type Matrix = [[f32; 4]; 4];
-
-/// Storage-buffer ABI for procedural quad instances.
-/// Custom material bytes occupy the first four `params` vectors (64 bytes).
-#[repr(C, align(16))]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
-pub struct QuadInstance {
-    pub bounds: [f32; 4],
-    /// Min and max corners of the axis-aligned surface-local clip.
-    pub clip_rect: [f32; 4],
-    pub params: [[f32; 4]; 5],
-    /// Storage indices for the clip chain and the optional decoration, followed by reserved words.
-    /// An index of zero represents an absent record.
-    pub meta: [u32; 4],
-}
 
 /// Monochrome glyph coverage adjustment. Defaults preserve the rasterized mask.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -173,12 +159,12 @@ impl Hash for PassTargetKey {
 pub struct MaterialDesc<'a> {
     pub target: PassTargetKey,
     pub pipeline: wgpu::RenderPipeline,
-    /// The fragment shader applies `clip_coverage`. Required for shaped clips and world space.
+    /// The fragment shader applies `fret_clip_coverage`. Required for shaped clips and world space.
     pub shader_clipped: bool,
     /// Four-vertex draws can share a batch. Other vertex counts always preserve paint order.
     pub batchable: bool,
-    /// Optional caller layout at group 2. Set its binding with `set_material_bind_group`.
-    pub extra_layout: Option<&'a wgpu::BindGroupLayout>,
+    /// Caller layouts for groups 1, 2, and 3, in that order.
+    pub extra_layouts: [Option<&'a wgpu::BindGroupLayout>; 3],
 }
 
 /// Errors emitted by [`WgpuUiRenderer`].
@@ -193,8 +179,8 @@ pub enum RenderError {
     MissingTexture(TextureId),
     #[error("custom material {0:?} is not registered for this pass target")]
     MissingMaterial(MaterialId),
-    #[error("custom material {0:?} requires a bind group at group 2")]
-    MissingMaterialBindGroup(MaterialId),
+    #[error("custom material {0:?} requires a bind group at group {1}")]
+    MissingMaterialBindGroup(MaterialId, u32),
     #[error("world-space material {0:?} must apply shader clipping")]
     WorldMaterialRequiresShaderClip(MaterialId),
     #[error("material {0:?} must apply shader clipping inside a shaped clip")]
@@ -203,6 +189,8 @@ pub enum RenderError {
     InvalidGlyphRange,
     #[error("quad decoration is outside the draw list decoration buffer")]
     InvalidDecoration,
+    #[error("draw command references data outside its draw list side table")]
+    InvalidDrawPayload,
     #[error("font {0} could not be resolved for glyph rasterization")]
     MissingFont(u32),
     #[error("font {0} contains invalid face data")]
@@ -266,8 +254,8 @@ struct Material {
     pipeline: wgpu::RenderPipeline,
     shader_clipped: bool,
     batchable: bool,
-    extra_layout: Option<wgpu::BindGroupLayout>,
-    extra_group: Mutex<Option<wgpu::BindGroup>>,
+    extra_layouts: [Option<wgpu::BindGroupLayout>; 3],
+    extra_groups: Mutex<[Option<wgpu::BindGroup>; 3]>,
 }
 
 #[derive(Debug)]
@@ -297,8 +285,8 @@ struct Geometry {
     layers: LayerGeometry,
     backdrops: Vec<BackdropDraw>,
     batcher: Batcher,
-    instances: Vec<QuadInstance>,
-    auxiliary: Vec<QuadInstance>,
+    instances: instances::Instances,
+    gpu_clips: Vec<clip::GpuClip>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -351,8 +339,7 @@ impl PreparedPass {
 #[derive(Debug)]
 pub struct UiPassState {
     renderer_id: Arc<()>,
-    instances_buffer: wgpu::Buffer,
-    instances_binding: wgpu::BindGroup,
+    frame_buffers: FrameBuffers,
     uniforms: Mutex<Uniforms>,
     geometry: Geometry,
     resources: Vec<BatchResources>,
@@ -411,8 +398,7 @@ pub struct WgpuUiRenderer {
     device: wgpu::Device,
     id: Arc<()>,
     gamma: GammaParams,
-    uniform_layout: wgpu::BindGroupLayout,
-    instance_layout: wgpu::BindGroupLayout,
+    frame_layout: wgpu::BindGroupLayout,
     textures_layout: wgpu::BindGroupLayout,
     samplers: FxHashMap<TextureSamplerDesc, wgpu::Sampler>,
     shaders: BuiltinShaders,
@@ -428,22 +414,10 @@ pub struct WgpuUiRenderer {
 
 impl WgpuUiRenderer {
     pub fn new(device: &wgpu::Device) -> Self {
-        let uniform_layout = buffer_layout(
-            device,
-            wgpu::BufferBindingType::Uniform,
-            size_of::<Globals>(),
-        );
-        let instance_layout = buffer_layout(
-            device,
-            wgpu::BufferBindingType::Storage { read_only: true },
-            size_of::<QuadInstance>(),
-        );
+        let frame_layout = frame_layout(device);
         let textures_layout = texture_layout(device);
         let linear = TextureSamplerDesc::LINEAR.create(device);
-        let shaders = BuiltinShaders::new(
-            device,
-            [&uniform_layout, &instance_layout, &textures_layout],
-        );
+        let shaders = BuiltinShaders::new(device, &frame_layout, &textures_layout);
         let atlas = GlyphAtlas::new(&textures_layout, &linear);
         let mut samplers = FxHashMap::default();
         samplers.insert(TextureSamplerDesc::LINEAR, linear);
@@ -451,8 +425,7 @@ impl WgpuUiRenderer {
             device: device.clone(),
             id: Arc::new(()),
             gamma: GammaParams::default(),
-            uniform_layout,
-            instance_layout,
+            frame_layout,
             textures_layout,
             samplers,
             shaders,
@@ -468,15 +441,9 @@ impl WgpuUiRenderer {
     }
 
     pub fn create_pass_state(&self) -> UiPassState {
-        let (instances_buffer, instances_binding) = instance_buffer(
-            &self.device,
-            &self.instance_layout,
-            size_of::<QuadInstance>() as u64,
-        );
         UiPassState {
             renderer_id: Arc::clone(&self.id),
-            instances_buffer,
-            instances_binding,
+            frame_buffers: FrameBuffers::new(&self.device),
             uniforms: Mutex::default(),
             geometry: Geometry::default(),
             resources: Vec::new(),
@@ -534,11 +501,14 @@ mod tests {
 
     #[test]
     fn instance_layout_matches_wgsl_vec4_stride() {
-        assert_eq!(size_of::<QuadInstance>(), 128);
-        assert_eq!(std::mem::offset_of!(QuadInstance, params), 32);
-        assert_eq!(std::mem::offset_of!(QuadInstance, meta), 112);
+        use super::{clip::GpuClip, instances::MaterialInstance, resources::Globals};
+        assert_eq!(size_of::<MaterialInstance>(), 96);
+        assert_eq!(std::mem::offset_of!(MaterialInstance, payload), 16);
+        assert_eq!(std::mem::offset_of!(MaterialInstance, clip), 80);
+        assert_eq!(size_of::<GpuClip>(), 112);
         assert_eq!(size_of::<Globals>(), 176);
-        assert_eq!(std::mem::offset_of!(Globals, attachment_size), 96);
-        assert_eq!(std::mem::offset_of!(Globals, local_transform), 112);
+        assert_eq!(std::mem::offset_of!(Globals, attachment_size), 136);
+        assert_eq!(std::mem::offset_of!(Globals, local_transform), 64);
+        assert_eq!(std::mem::offset_of!(Globals, flags), 152);
     }
 }

@@ -74,9 +74,9 @@ fn custom_material_vertex_count_survives_payload_and_material_updates() {
         [DrawCmd::CustomMaterial {
             material: MaterialId(2),
             vertex_count: 48,
-            uniform_len: 3,
+            payload,
             ..
-        }]
+        }] if list.material_payload(*payload) == Some(&[3, 2, 1])
     ));
     tree.set_material_parameters(id, None).unwrap();
     tree.set_custom_vertex_count(id, 0).unwrap();
@@ -85,9 +85,9 @@ fn custom_material_vertex_count_survives_payload_and_material_updates() {
         list.commands(),
         [DrawCmd::CustomMaterial {
             vertex_count: 0,
-            uniform_len: 0,
+            payload,
             ..
-        }]
+        }] if list.material_payload(*payload) == Some(&[])
     ));
 }
 
@@ -150,10 +150,10 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
     assert!(matches!(list.commands(), [
         DrawCmd::PushClip(bounds),
         DrawCmd::ExternalTexture { texture: TextureId(2), .. },
-        DrawCmd::CustomMaterial { material: MaterialId(3), uniform_len: 3, uniform_bytes, .. },
-        DrawCmd::Sprite { nine_slice: Some(slices), tint, .. },
+        DrawCmd::CustomMaterial { material: MaterialId(3), payload, .. },
+        DrawCmd::Sprite { paint: Some(paint), tint, .. },
         DrawCmd::PopClip
-    ] if bounds.bounds == all && *slices == nine_slice && tint.a == 0.5 && uniform_bytes[..3] == [1, 2, 3]));
+    ] if bounds.bounds == all && list.texture_paint(*paint).and_then(|record| record.nine_slice) == Some(nine_slice) && tint.a == 0.5 && list.material_payload(*payload) == Some(&[1, 2, 3])));
     assert_eq!(tree.hit_test(root, 10.0, 10.0), Some(sprite));
 
     tree.style_mut(sprite, |style| style.z_index = -1).unwrap();
@@ -266,7 +266,7 @@ fn opacity_groups_reconcile_through_cached_scopes_and_restore_siblings() {
         DrawCmd::PushLayer { opacity: 0.5, .. },
         DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 1.0, .. },
         DrawCmd::PushLayer { opacity: 0.5, .. },
-        DrawCmd::SdfQuad { fill: Color::WHITE, border_color: Color::BLACK, opacity: 1.0, .. },
+        DrawCmd::SdfQuad { fill: Color::WHITE, paint: Some(paint), opacity: 1.0, .. },
         DrawCmd::PushClip(clip),
         DrawCmd::GlyphRun { color, .. },
         DrawCmd::Sprite { tint: sprite_tint, .. },
@@ -274,7 +274,7 @@ fn opacity_groups_reconcile_through_cached_scopes_and_restore_siblings() {
         DrawCmd::PopLayer,
         DrawCmd::ExternalTexture { tint, .. },
         DrawCmd::PopLayer,
-    ] if clip.bounds == rect && color.a == 0.5 && sprite_tint.a == 1.0 && tint.a == 1.0),
+    ] if list.quad_paint(*paint).is_some_and(|record| record.border_color == Color::BLACK) && clip.bounds == rect && color.a == 0.5 && sprite_tint.a == 1.0 && tint.a == 1.0),
         "{:?}",
         list.commands()
     );
@@ -699,7 +699,7 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
                 DrawCmd::PushTransform(_),
                 DrawCmd::PushLayer { opacity: 0.5, .. },
                 DrawCmd::SdfQuad {
-                    shadow_blur: 2.0,
+                    paint: Some(paint),
                     opacity: 1.0,
                     ..
                 },
@@ -718,7 +718,7 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
                     opacity: 1.0,
                     ..
                 },
-            ]
+            ] if list.quad_paint(*paint).is_some_and(|record| record.shadow_blur == 2.0)
         ),
         "{:?}",
         list.commands()

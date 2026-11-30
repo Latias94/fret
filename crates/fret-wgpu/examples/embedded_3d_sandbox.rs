@@ -480,11 +480,11 @@ fn register_effect(
     source: &str,
     storage: Option<&wgpu::BindGroupLayout>,
 ) -> MaterialId {
-    let [globals, instances] = renderer.material_layouts();
-    let layouts = [Some(globals), Some(instances), storage];
+    let frame = renderer.material_layout();
+    let layouts = [Some(frame), storage];
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(name),
-        bind_group_layouts: &layouts[..2 + usize::from(storage.is_some())],
+        bind_group_layouts: &layouts[..1 + usize::from(storage.is_some())],
         immediate_size: 0,
     });
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -548,7 +548,7 @@ fn register_effect(
             pipeline,
             shader_clipped: true,
             batchable: storage.is_none(),
-            extra_layout: storage,
+            extra_layouts: [storage, None, None],
         },
     )
 }
@@ -611,7 +611,7 @@ fn hud_materials(
             resource: buffer.as_entire_binding(),
         }],
     });
-    assert!(renderer.set_material_bind_group(particles, target, binding));
+    assert!(renderer.set_material_bind_group(particles, target, 1, binding));
     [glow, particles]
 }
 

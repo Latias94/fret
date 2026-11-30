@@ -66,7 +66,7 @@ fn glyph_baselines_snap_only_for_unresampled_screen_translations() {
     ] {
         let [first, second] = [32.0, 32.2].map(|y| {
             let mut list = DrawList::new();
-            list.push(DrawCmd::PushTransform(transform));
+            list.push_transform(transform);
             list.push_glyph_run(&[positioned_glyph(font, 'A', 12, 20.0, y)], Color::WHITE);
             list.push(DrawCmd::PopTransform);
             let stats = renderer

@@ -1,9 +1,9 @@
-@group(2) @binding(0) var atlas: texture_2d<f32>;
-@group(2) @binding(1) var atlas_sampler: sampler;
+@group(1) @binding(0) var atlas: texture_2d<f32>;
+@group(1) @binding(1) var atlas_sampler: sampler;
 
 @vertex
-fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
-    return quad_vertex(vertex, instance, 0.0);
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> FretVertex {
+    return fret_primitive_vertex(vertex, instance * 4u);
 }
 
 fn slice_axis(t: f32, dst_size: f32, src_size: f32, borders: vec2<f32>, inset_scale: f32) -> f32 {
@@ -33,16 +33,17 @@ fn atlas_coord(coord: f32, lo: f32, hi: f32, atlas_size: f32) -> f32 {
 }
 
 @fragment
-fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
-    let item = instances[input.instance];
-    let uv = item.params[1];
-    let insets = max(item.params[2], vec4<f32>(0.0));
+fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
+    let word = input.instance;
+    let refs = fret_instances[word + 3u];
+    let uv = fret_float_word(word + 2u);
     let atlas_size = vec2<f32>(textureDimensions(atlas));
     let image_size = abs(uv.zw - uv.xy) * atlas_size;
     var t = input.unit;
-    if any(insets > vec4<f32>(0.0)) {
-        let size = item.bounds.zw;
-        let inset_scale = item.params[3].y;
+    if refs.z != 0u {
+        let insets = fret_float_word(fret_aux_record(refs.z));
+        let size = fret_float_word(word).zw;
+        let inset_scale = bitcast<f32>(refs.w);
         t = vec2<f32>(slice_axis(t.x, size.x, image_size.x, insets.xy, inset_scale),
                       slice_axis(t.y, size.y, image_size.y, insets.zw, inset_scale)) / max(image_size, vec2<f32>(0.00001));
     }
@@ -52,7 +53,7 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     let coord = vec2<f32>(atlas_coord(raw_coord.x, lo.x, hi.x, atlas_size.x),
                           atlas_coord(raw_coord.y, lo.y, hi.y, atlas_size.y));
     let texel = textureSampleGrad(atlas, atlas_sampler, coord, dpdx(raw_coord), dpdy(raw_coord));
-    let coverage = clip_coverage(input, item);
+    let coverage = fret_clip_coverage(input, refs.x);
     if coverage == 0.0 { discard; }
-    return sampled_color(texel, item.params[0], u32(item.params[3].x)) * coverage;
+    return fret_sampled_color(texel, fret_float_word(word + 1u), refs.y) * coverage;
 }

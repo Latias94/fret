@@ -37,17 +37,13 @@ fn hidpi_atlas_keeps_asymmetric_nine_slice_borders_the_same_logical_width() {
         id,
         texture_desc(&atlas).with(|desc| desc.sampler = TextureSamplerDesc::default()),
     );
-    let mut command = sprite(id.0, Rect::new(8.0, 8.0, 24.0, 16.0), Color::WHITE);
-    let DrawCmd::Sprite { uv, nine_slice, .. } = &mut command else {
-        unreachable!();
-    };
-    *uv = UvRect {
+    let uv = UvRect {
         u0: 2.0 / 16.0,
         v0: 2.0 / 16.0,
         u1: 14.0 / 16.0,
         v1: 14.0 / 16.0,
     };
-    *nine_slice = Some(NineSliceInsets {
+    let nine_slice = Some(NineSliceInsets {
         left: 4.0,
         right: 2.0,
         top: 2.0,
@@ -55,7 +51,16 @@ fn hidpi_atlas_keeps_asymmetric_nine_slice_borders_the_same_logical_width() {
         inset_scale: 2.0,
     });
     let mut list = DrawList::new();
-    list.push(command);
+    list.push_sprite(
+        Rect::new(8.0, 8.0, 24.0, 16.0),
+        id,
+        uv,
+        Color::WHITE,
+        fret_render::TexturePaint {
+            corners: Default::default(),
+            nine_slice,
+        },
+    );
 
     for scale in [1, 2] {
         let logical_size = (SIDE / scale) as f32;
@@ -139,14 +144,16 @@ fn non_finite_nine_slice_fields_leave_valid_edges_sampling_the_atlas() {
             },
         ),
     ] {
-        list.push(DrawCmd::Sprite {
-            bounds: Rect::new(8.0, y, 16.0, 8.0),
+        list.push_sprite(
+            Rect::new(8.0, y, 16.0, 8.0),
             texture,
-            uv: UvRect::FULL,
-            tint: Color::WHITE,
-            corners: Default::default(),
-            nine_slice: Some(nine_slice),
-        });
+            UvRect::FULL,
+            Color::WHITE,
+            fret_render::TexturePaint {
+                corners: Default::default(),
+                nine_slice: Some(nine_slice),
+            },
+        );
     }
     renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
