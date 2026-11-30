@@ -58,6 +58,9 @@ pub(crate) struct ImageInstance {
 }
 
 impl ImageInstance {
+    // Premultiplied color with sampling clamped to the occupied layer texels.
+    pub(super) const ISOLATED_LAYER_FLAGS: u32 = 1 | 4;
+
     pub fn new(bounds: Rect, tint: Color, uv: UvRect, clip: u32, flags: u32) -> Self {
         Self {
             bounds,
@@ -65,6 +68,14 @@ impl ImageInstance {
             uv: [uv.u0, uv.v0, uv.u1, uv.v1],
             meta: [clip, flags, 0, 0],
         }
+    }
+}
+
+pub(super) fn unit_opacity(opacity: f32) -> f32 {
+    if opacity.is_nan() {
+        0.0
+    } else {
+        opacity.clamp(0.0, 1.0)
     }
 }
 

@@ -118,7 +118,7 @@ fn empty_and_hidden_layer_subtrees_need_no_prepass() {
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let panel = Rect::new(16.0, 16.0, 32.0, 32.0);
-    for opacity in [1.0, 0.0, -0.5] {
+    for opacity in [1.0, 0.0, -0.5, f32::NAN] {
         list.clear();
         group(&mut list, 1.0, BlendMode::SrcOver, panel);
         group(&mut list, 1.0, BlendMode::Screen, panel);
@@ -149,6 +149,7 @@ fn empty_and_hidden_layer_subtrees_need_no_prepass() {
         assert_eq!(state.backdrop_count(), 0);
         assert_eq!(state.layer_count(), 0);
         assert_eq!((stats.quad_instances, stats.draw_calls), (1, 1));
+        assert_eq!(stats.instance_upload_bytes, 64);
         let mut encoder = device.create_command_encoder(&Default::default());
         let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
             renderer
@@ -159,6 +160,71 @@ fn empty_and_hidden_layer_subtrees_need_no_prepass() {
         assert_eq!(at(&pixels, 32, 32), [0; 4]);
         assert_eq!(at(&pixels, 80, 24), [0, 255, 0, 255]);
     }
+}
+
+#[test]
+fn dead_layers_compact_without_splitting_live_batches() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let panel = Rect::new(16.0, 16.0, 48.0, 32.0);
+    let mut offset = IDENTITY;
+    offset[3][0] = 20.0;
+
+    list.push(quad(panel, RED));
+    group(&mut list, 0.0, BlendMode::SrcOver, panel);
+    list.push_transform(offset);
+    list.push(DrawCmd::PushClip(ClipShape::new(panel, Corners::all(8.0))));
+    group(&mut list, 1.0, BlendMode::SrcOver, panel);
+    list.push(external(u32::MAX, panel, Color::WHITE));
+    solid_material(&mut list, MaterialId(u32::MAX), panel, RED, 1.0);
+    list.push(DrawCmd::PopLayer);
+    list.push(DrawCmd::PopClip);
+    list.push(DrawCmd::PopTransform);
+    list.push(DrawCmd::PopLayer);
+
+    group(&mut list, 1.0, BlendMode::Screen, panel);
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        0.0, 0.0, 8.0, 8.0,
+    ))));
+    group(&mut list, 1.0, BlendMode::SrcOver, panel);
+    list.push(quad(panel, BLUE));
+    list.push(DrawCmd::PopLayer);
+    list.push(DrawCmd::PopClip);
+    list.push(DrawCmd::PopLayer);
+    list.push(quad(panel, GREEN));
+
+    group(&mut list, 0.5, BlendMode::SrcOver, panel);
+    group(&mut list, 1.0, BlendMode::SrcOver, panel);
+    list.push(quad(panel, BLUE));
+    list.push(DrawCmd::PopLayer);
+    list.push(DrawCmd::PopLayer);
+    list.push(quad(Rect::new(40.0, 16.0, 24.0, 32.0), RED));
+
+    let (stats, trace) = renderer
+        .prepare_with_trace(
+            &mut state,
+            &queue,
+            &list,
+            TARGET,
+            SURFACE,
+            &font_resolver(|_| None),
+        )
+        .unwrap();
+    assert_eq!(
+        trace.collect::<Vec<_>>(),
+        [2, 3, 4, 5].map(|instance_start| BatchBreak {
+            instance_start,
+            reason: BatchBreakReason::Barrier,
+        })
+    );
+    assert_eq!(state.layer_count(), 2);
+    assert_eq!((stats.quad_instances, stats.draw_calls), (4, 5));
+    assert_eq!(stats.instance_upload_bytes, 6 * 64);
+    let pixels = read_layers(&device, &queue, &renderer, &mut state, TARGET);
+    close_pixel(at(&pixels, 24, 24), [0, 128, 128, 255]);
+    assert_eq!(at(&pixels, 48, 24), [255, 0, 0, 255]);
 }
 
 #[test]
@@ -397,7 +463,7 @@ fn layer_material_uses_the_offscreen_target_and_cropped_scissor() {
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         40.0, 46.0, 14.0, 12.0,
     ))));
-    solid_material(&mut list, material, rect, BLUE, 1.0);
+    solid_material(&mut list, material, rect, BLUE.modulate_alpha(0.5), 2.0);
     list.push(DrawCmd::PopClip);
     list.push(DrawCmd::PopLayer);
     list.push(quad(Rect::new(10.0, 12.0, 12.0, 12.0), GREEN));
@@ -406,8 +472,8 @@ fn layer_material_uses_the_offscreen_target_and_cropped_scissor() {
         .unwrap();
     let pixels = read_layers(&device, &queue, &renderer, &mut state, TARGET);
     assert_eq!(at(&pixels, 39, 52), [0; 4]);
-    close_pixel(at(&pixels, 40, 52), [0, 0, 128, 128]);
-    close_pixel(at(&pixels, 53, 57), [0, 0, 128, 128]);
+    close_pixel(at(&pixels, 40, 52), [0, 0, 64, 64]);
+    close_pixel(at(&pixels, 53, 57), [0, 0, 64, 64]);
     assert_eq!(at(&pixels, 54, 52), [0; 4]);
     assert_eq!(at(&pixels, 16, 16), [0, 255, 0, 255]);
 }
@@ -581,6 +647,24 @@ fn layer_scope_errors_leave_the_renderer_reusable() {
             Err(RenderError::UnbalancedDrawList)
         ));
     }
+    list.clear();
+    group(&mut list, 0.0, BlendMode::SrcOver, rect);
+    assert!(matches!(
+        renderer.prepare(&mut state, &queue, &list, TARGET, SURFACE),
+        Err(RenderError::UnbalancedDrawList)
+    ));
+    let clip = ClipShape::rect(rect);
+    list.push(DrawCmd::PushClip(clip));
+    group(&mut list, 1.0, BlendMode::SrcOver, rect);
+    list.push(DrawCmd::PopClip);
+    list.push(DrawCmd::PushClip(clip));
+    list.push(DrawCmd::PopLayer);
+    list.push(DrawCmd::PopClip);
+    list.push(DrawCmd::PopLayer);
+    assert!(matches!(
+        renderer.prepare(&mut state, &queue, &list, TARGET, SURFACE),
+        Err(RenderError::UnbalancedDrawList)
+    ));
     list.clear();
     list.push(quad(rect, RED));
     renderer

@@ -4,7 +4,9 @@ use std::sync::{Arc, PoisonError};
 
 use fret_render::{Color, DrawCmd, DrawList, FontSource, Rect, TextureId, UvRect};
 
-use super::instances::{GlyphInstance, ImageInstance, MaterialInstance, QuadInstance};
+use super::instances::{
+    GlyphInstance, ImageInstance, MaterialInstance, QuadInstance, unit_opacity,
+};
 use super::snap::{ScreenSnapContext, glyph_raster, material_scissor};
 use super::{
     BackdropDraw, BatchKey, Bounds, ClipState, FrameStats, Geometry, IDENTITY, LayerState, Matrix,
@@ -50,7 +52,9 @@ impl WgpuUiRenderer {
         };
         let mut snap = screen_snap(IDENTITY);
         for cmd in list.commands() {
-            if geometry.layers.is_hidden()
+            let hidden = geometry.layers.is_hidden();
+            // Hidden scopes still validate clip and transform nesting.
+            if hidden
                 && !matches!(
                     cmd,
                     DrawCmd::PushLayer { .. }
@@ -354,7 +358,7 @@ impl WgpuUiRenderer {
                     let scissor = if registered.shader_clipped {
                         None
                     } else {
-                        if clip.shaped {
+                        if clip.shaped_chain != 0 {
                             return Err(RenderError::ShapedMaterialRequiresShaderClip(material));
                         }
                         let Some(scissor) = material_scissor(clip.rect, scale, pass.pixel_extent)
@@ -383,17 +387,19 @@ impl WgpuUiRenderer {
                                 payload: bytemuck::cast(bytes),
                                 clip,
                                 payload_len: data.len() as u32,
-                                opacity,
+                                opacity: unit_opacity(opacity),
                                 reserved: 0,
                             }),
                         );
                 }
                 DrawCmd::PushClip(mut shape) => {
-                    if let Some(snap) = snap {
-                        shape.bounds = snap.rect(shape.bounds);
-                    }
                     geometry.clips.push(clip);
-                    clip = geometry.clip_shape(clip, shape, transform);
+                    if !hidden {
+                        if let Some(snap) = snap {
+                            shape.bounds = snap.rect(shape.bounds);
+                        }
+                        clip = geometry.clip_shape(clip, shape, transform);
+                    }
                     stats.clip_changes += 1;
                 }
                 DrawCmd::PopClip => {
@@ -411,10 +417,10 @@ impl WgpuUiRenderer {
                     stats.clip_changes += 1;
                 }
                 DrawCmd::PushTransform(id) => {
-                    let local = *list.transform(id).ok_or(RenderError::InvalidDrawPayload)?;
+                    let local = list.transform(id).ok_or(RenderError::InvalidDrawPayload)?;
                     geometry.transform_stack.push(transform);
-                    if local != IDENTITY {
-                        let world = mul(geometry.transforms[transform], local);
+                    if !hidden && *local != IDENTITY {
+                        let world = mul(geometry.transforms[transform], *local);
                         transform = geometry.intern_transform(world);
                         raster = glyph_raster(scale, world, world_space);
                         snap = screen_snap(world);
@@ -432,17 +438,18 @@ impl WgpuUiRenderer {
                         .transform_stack
                         .pop()
                         .ok_or(RenderError::UnbalancedDrawList)?;
-                    let world = geometry.transforms[transform];
-                    raster = glyph_raster(scale, world, world_space);
-                    snap = screen_snap(world);
+                    if !hidden {
+                        let world = geometry.transforms[transform];
+                        raster = glyph_raster(scale, world, world_space);
+                        snap = screen_snap(world);
+                    }
                 }
                 DrawCmd::PushLayer {
                     opacity,
                     blend_mode,
                     bounds,
                 } => {
-                    let hint = geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform);
-                    geometry.push_layer(opacity, blend_mode, hint, surface_clip);
+                    geometry.push_layer(opacity, blend_mode, bounds, clip, transform);
                 }
                 DrawCmd::PopLayer => {
                     geometry.pop_layer(pass, previous_layers)?;
@@ -452,7 +459,7 @@ impl WgpuUiRenderer {
         }
         if !geometry.clips.is_empty()
             || !geometry.transform_stack.is_empty()
-            || geometry.layers.scope() != 0
+            || geometry.layers.depths().is_some()
         {
             return Err(RenderError::UnbalancedDrawList);
         }
@@ -493,7 +500,12 @@ impl Geometry {
     }
 
     #[inline]
-    fn clipped_bounds(&self, local: Bounds, clip: ClipState, transform: usize) -> Option<Bounds> {
+    pub(super) fn clipped_bounds(
+        &self,
+        local: Bounds,
+        clip: ClipState,
+        transform: usize,
+    ) -> Option<Bounds> {
         let clip = clip.rect;
         if local.is_empty() {
             return None;
@@ -549,8 +561,10 @@ impl Geometry {
         visible: Bounds,
         make: impl FnOnce(&mut Self, u32) -> T,
     ) {
-        if self.layers.scope() != 0 {
-            key.scope = self.layers.scope();
+        let scope = self.layers.scope();
+        if scope != 0 {
+            self.emit_pending_layer_composites();
+            key.scope = scope;
             self.layers.include(visible);
         }
         self.batcher.push(key, visible);

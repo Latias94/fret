@@ -81,17 +81,25 @@ fn fs_backdrop(input: FretVertex) -> @location(0) vec4<f32> {
     return composite;
 }
 
-fn external_sample(input: FretVertex) -> vec4<f32> {
+const FRET_LAYER_IMAGE: u32 = 4u;
+
+fn external_sample(input: FretVertex, flags: u32) -> vec4<f32> {
     let rect = fret_float_word(input.instance + 2u);
-    let uv = mix(rect.xy, rect.zw, input.unit);
-    return textureSampleGrad(image, image_sampler, uv, dpdx(uv), dpdy(uv));
+    var uv = mix(rect.xy, rect.zw, input.unit);
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    if (flags & FRET_LAYER_IMAGE) != 0u {
+        let half_texel = 0.5 / vec2<f32>(textureDimensions(image));
+        uv = clamp(uv, rect.xy + half_texel, rect.zw - half_texel);
+    }
+    return textureSampleGrad(image, image_sampler, uv, dx, dy);
 }
 
 @fragment
 fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     let word = input.instance;
     let refs = fret_instances[word + 3u];
-    let texel = external_sample(input);
+    let texel = external_sample(input, refs.y);
     let coverage = fret_clip_coverage(input, refs.x);
     if coverage == 0.0 { discard; }
     return fret_sampled_color(texel, fret_float_word(word + 1u), refs.y) * coverage;
@@ -101,7 +109,7 @@ fn layer_mask(input: FretVertex) -> vec4<f32> {
     // Layer textures store premultiplied linear color at SDR white = 1.
     let word = input.instance;
     let refs = fret_instances[word + 3u];
-    let source = external_sample(input) * (fret_clip_coverage(input, refs.x) * fret_float_word(word + 1u).a);
+    let source = external_sample(input, refs.y) * (fret_clip_coverage(input, refs.x) * fret_float_word(word + 1u).a);
     return vec4<f32>(clamp(source.rgb, vec3<f32>(0.0), vec3<f32>(source.a)), source.a);
 }
 

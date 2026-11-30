@@ -2,6 +2,7 @@
 const MONOCHROME_TEXT: u32 = 0u;
 const COLOR_BITMAP: u32 = 1u;
 const LINEAR_ICON: u32 = 2u;
+const FRET_GLYPH_SRGB: u32 = 2u;
 
 @group(1) @binding(0) var atlas: texture_2d<f32>;
 @group(1) @binding(1) var atlas_sampler: sampler;

@@ -9,7 +9,7 @@ use super::{Bounds, Geometry, IDENTITY, Matrix, affine_xy, transformed_bounds};
 pub(super) struct ClipState {
     pub(super) rect: Bounds,
     pub(super) chain: u32,
-    pub(super) shaped: bool,
+    pub(super) shaped_chain: u32,
 }
 
 impl ClipState {
@@ -22,7 +22,7 @@ impl ClipState {
         Self {
             rect,
             chain: 0,
-            shaped: false,
+            shaped_chain: 0,
         }
     }
 }
@@ -80,21 +80,22 @@ impl Geometry {
         } else {
             [[0.0; 4]; 3]
         };
-        // The inverse is fixed when the scope is pushed, even if later draws transform again.
+        // The head holds the cumulative rectangle. Ancestors contribute only contour tests.
         self.clip_records.push(ClipRecord {
             gpu: GpuClip {
                 rect: rect.as_array(),
                 bounds: shape.bounds,
                 inverse,
                 radii,
-                meta: [parent.chain, u32::from(shaped), 0, 0],
+                meta: [parent.shaped_chain, u32::from(shaped), 0, 0],
             },
             packed: 0,
         });
+        let chain = self.clip_records.len() as u32;
         ClipState {
             rect,
-            chain: self.clip_records.len() as u32,
-            shaped: parent.shaped || shaped,
+            chain,
+            shaped_chain: if shaped { chain } else { parent.shaped_chain },
         }
     }
 

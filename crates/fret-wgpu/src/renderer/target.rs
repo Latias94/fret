@@ -157,6 +157,22 @@ impl PassTargetKey {
         })
     }
 
+    pub(super) fn with_read_only_depth_stencil(mut self) -> Self {
+        if let Some(depth) = &mut self.depth {
+            depth.write = false;
+            depth.stencil_front = StencilFaceState {
+                compare: depth.stencil_front.compare,
+                ..StencilFaceState::IGNORE
+            };
+            depth.stencil_back = StencilFaceState {
+                compare: depth.stencil_back.compare,
+                ..StencilFaceState::IGNORE
+            };
+            depth.stencil_write = 0;
+        }
+        self
+    }
+
     pub(super) const fn screen_depth(self) -> f32 {
         match self.depth_compare() {
             Some(CompareFunction::Greater | CompareFunction::GreaterEqual) => 1.0,
@@ -218,14 +234,18 @@ fn enabled_format_features(
     device: &wgpu::Device,
     format: TextureFormat,
 ) -> wgpu::TextureFormatFeatures {
+    let enabled = device.features();
+    if !enabled.contains(format.required_features()) {
+        return wgpu::TextureFormatFeatures {
+            allowed_usages: wgpu::TextureUsages::empty(),
+            flags: wgpu::TextureFormatFeatureFlags::empty(),
+        };
+    }
     let supported = adapter.get_texture_format_features(format);
-    if device
-        .features()
-        .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-    {
+    if enabled.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
         supported
     } else {
-        let enabled = format.guaranteed_format_features(device.features());
+        let enabled = format.guaranteed_format_features(enabled);
         wgpu::TextureFormatFeatures {
             allowed_usages: enabled.allowed_usages & supported.allowed_usages,
             flags: enabled.flags & supported.flags,

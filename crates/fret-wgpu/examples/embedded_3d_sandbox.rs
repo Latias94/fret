@@ -1631,6 +1631,7 @@ mod browser {
     #[wasm_bindgen]
     pub struct BrowserSandbox {
         surface: wgpu::Surface<'static>,
+        canvas: HtmlCanvasElement,
         config: wgpu::SurfaceConfiguration,
         sandbox: Sandbox,
     }
@@ -1652,10 +1653,9 @@ mod browser {
             particles: String,
             hebrew: Vec<u8>,
         ) -> Result<BrowserSandbox, JsError> {
-            let size = [canvas.width().max(1), canvas.height().max(1)];
             let instance = wgpu::Instance::default();
             let surface = instance
-                .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+                .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
                 .map_err(js_error)?;
             let adapter = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
@@ -1676,7 +1676,7 @@ mod browser {
                 })
                 .await
                 .map_err(js_error)?;
-            let size = super::surface_extent(&device, size);
+            let size = super::surface_extent(&device, [canvas.width(), canvas.height()]);
             let mut config = surface
                 .get_default_config(&adapter, size[0], size[1])
                 .ok_or_else(|| JsError::new("No compatible WebGPU canvas configuration"))?;
@@ -1714,21 +1714,25 @@ mod browser {
             }
             Ok(Self {
                 surface,
+                canvas,
                 config,
                 sandbox: sandbox.map_err(js_error)?,
             })
         }
 
-        /// Resizes the backing buffer in physical pixels and records the CSS pixel scale.
+        /// Clamps the requested physical backing size to the device limit and updates the CSS pixel scale.
         pub fn resize(&mut self, width: u32, height: u32, scale: f32) {
             if width == 0 || height == 0 || !scale.is_finite() || scale <= 0.0 {
                 return;
             }
             let size @ [width, height] =
                 super::surface_extent(&self.sandbox.device, [width, height]);
-            if size != self.sandbox.size {
+            if size != [self.config.width, self.config.height]
+                || size != [self.canvas.width(), self.canvas.height()]
+            {
                 self.config.width = width;
                 self.config.height = height;
+                // Configuring a browser surface also resizes its canvas backing buffer.
                 self.surface.configure(&self.sandbox.device, &self.config);
             }
             self.sandbox.resize(size, scale);

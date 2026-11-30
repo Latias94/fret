@@ -5,7 +5,7 @@ use std::ops::Range;
 use fret_render::{BlendMode, Color as UiColor, ColorTransfer, Rect, UvRect};
 use wgpu::{Color, LoadOp, TextureUsages as Usage};
 
-use super::instances::ImageInstance;
+use super::instances::{ImageInstance, unit_opacity};
 use super::{
     BackdropSource, BatchKey, BatchResources, Bounds, ClipState, Geometry, IDENTITY, Matrix,
     PassTargetKey, Pipeline, PreparedPass, RenderError, TextureSamplerDesc, UiPassState,
@@ -147,6 +147,9 @@ pub(super) struct LayerDraw {
 #[derive(Debug, Default)]
 pub(super) struct LayerGeometry {
     scope: u32,
+    hidden_depths: Vec<[usize; 2]>,
+    // Open layers awaiting their first drawable form a suffix of draws.
+    pending_start: Option<usize>,
     pub(super) active_count: usize,
     pub(super) draws: Vec<LayerDraw>,
 }
@@ -154,6 +157,8 @@ pub(super) struct LayerGeometry {
 impl LayerGeometry {
     pub(super) fn clear(&mut self) {
         self.scope = 0;
+        self.hidden_depths.clear();
+        self.pending_start = None;
         self.active_count = 0;
         self.draws.clear();
     }
@@ -171,12 +176,14 @@ impl LayerGeometry {
     }
 
     pub(super) fn is_hidden(&self) -> bool {
-        self.current()
-            .is_some_and(|index| self.draws[index].opacity == 0.0)
+        !self.hidden_depths.is_empty()
     }
 
     pub(super) fn depths(&self) -> Option<[usize; 2]> {
-        self.current().map(|index| self.draws[index].depths)
+        self.hidden_depths
+            .last()
+            .copied()
+            .or_else(|| self.current().map(|index| self.draws[index].depths))
     }
 
     pub(super) fn include(&mut self, visible: Bounds) {
@@ -209,24 +216,23 @@ impl Geometry {
         &mut self,
         opacity: f32,
         blend_mode: BlendMode,
-        bounds: Option<Bounds>,
+        bounds: Rect,
         clip: ClipState,
+        transform: usize,
     ) {
-        let index = self.layers.count() as u32;
-        let opacity = if self.layers.is_hidden() {
-            0.0
-        } else {
-            0.0_f32.max(opacity).min(1.0)
-        };
-        let mut key = BatchKey::quad(Pipeline::Layer(index), 0);
-        key.scope = self.layers.scope;
-        // The composite is a paint-order barrier. Children accumulate its actual footprint as
-        // they are collected, including shadows and visible overflow beyond the sizing hint.
-        self.batcher.push(key, clip.rect);
+        let depths = [self.clips.len(), self.transform_stack.len()];
+        let opacity = unit_opacity(opacity);
+        if self.layers.is_hidden() || opacity == 0.0 {
+            self.layers.hidden_depths.push(depths);
+            return;
+        }
+        let bounds = self.clipped_bounds(Bounds::from_rect(bounds), clip, transform);
+        let index = self.layers.count();
+        self.layers.pending_start.get_or_insert(index);
         self.layers.draws.push(LayerDraw {
-            parent: key.scope,
-            depths: [self.clips.len(), self.transform_stack.len()],
-            instance: self.instances.len(),
+            parent: self.layers.scope,
+            depths,
+            instance: 0,
             end_instance: 0,
             bounds,
             has_content: false,
@@ -237,15 +243,30 @@ impl Geometry {
             pixels: None,
             batches: 0..0,
         });
-        self.layers.scope = index + 1;
-        let chain = self.materialize_clip(clip.chain);
-        self.instances.push(&ImageInstance::new(
-            Rect::default(),
-            UiColor::WHITE.modulate_alpha(opacity),
-            UvRect::FULL,
-            chain,
-            1,
-        ));
+        self.layers.scope = index as u32 + 1;
+    }
+
+    pub(super) fn emit_pending_layer_composites(&mut self) {
+        let Some(start) = self.layers.pending_start.take() else {
+            return;
+        };
+        let bounds = Rect::default();
+        // Emit each enclosing barrier before the first drawable in its layer.
+        for index in start..self.layers.count() {
+            let layer = &mut self.layers.draws[index];
+            layer.instance = self.instances.len();
+            let mut key = BatchKey::quad(Pipeline::Layer(index as u32), 0);
+            key.scope = layer.parent;
+            self.batcher.push(key, Bounds::from_rect(bounds));
+            // The children already apply inherited clips. The composite uses the viewport clip.
+            self.instances.push(&ImageInstance::new(
+                bounds,
+                UiColor::WHITE.modulate_alpha(layer.opacity),
+                UvRect::FULL,
+                0,
+                ImageInstance::ISOLATED_LAYER_FLAGS,
+            ));
+        }
     }
 
     pub(super) fn pop_layer(
@@ -253,17 +274,28 @@ impl Geometry {
         frame: &PreparedPass,
         previous: Option<&LayerState>,
     ) -> Result<(), RenderError> {
+        if self.layers.depths() != Some([self.clips.len(), self.transform_stack.len()]) {
+            return Err(RenderError::UnbalancedDrawList);
+        }
+        if self.layers.hidden_depths.pop().is_some() {
+            return Ok(());
+        }
         let index = self
             .layers
             .current()
             .ok_or(RenderError::UnbalancedDrawList)?;
-        let layer = &mut self.layers.draws[index];
-        if layer.depths != [self.clips.len(), self.transform_stack.len()] {
-            return Err(RenderError::UnbalancedDrawList);
+        self.layers.scope = self.layers.draws[index].parent;
+        if let Some(start) = self.layers.pending_start {
+            debug_assert_eq!(index + 1, self.layers.draws.len());
+            self.layers.draws.pop();
+            if index == start {
+                self.layers.pending_start = None;
+            }
+            return Ok(());
         }
+        let layer = &mut self.layers.draws[index];
         layer.end_instance = self.instances.len();
-        self.layers.scope = layer.parent;
-        if layer.opacity == 0.0 || !layer.has_content {
+        if !layer.has_content {
             return Ok(());
         }
         layer.pixels = layer

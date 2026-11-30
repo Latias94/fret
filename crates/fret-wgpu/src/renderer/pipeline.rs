@@ -79,7 +79,7 @@ impl BuiltinShaders {
         target: PassTargetKey,
     ) -> LayerBlendPipelines {
         let (module, layout) = &self.shaders[3];
-        let create = |entry, src_factor, dst_factor| {
+        let create = |key, entry, src_factor, dst_factor| {
             let weight = wgpu::BlendComponent {
                 src_factor,
                 dst_factor,
@@ -90,7 +90,7 @@ impl BuiltinShaders {
                 layout,
                 module,
                 "Fret scene-backed layer",
-                target,
+                key,
                 "vs_main",
                 (
                     entry,
@@ -103,11 +103,13 @@ impl BuiltinShaders {
         };
         LayerBlendPipelines {
             first: create(
+                target.with_read_only_depth_stencil(),
                 "fs_scene_mask",
                 wgpu::BlendFactor::Zero,
                 wgpu::BlendFactor::OneMinusSrcAlpha,
             ),
             second: Some(create(
+                target,
                 "fs_main",
                 wgpu::BlendFactor::One,
                 wgpu::BlendFactor::One,
@@ -128,13 +130,13 @@ impl BuiltinShaders {
             operation: BlendOperation::Add,
         };
         let (module, layout) = &self.shaders[3];
-        let create = |label, entry, color, alpha| {
+        let create = |key, label, entry, color, alpha| {
             pipeline(
                 device,
                 layout,
                 module,
                 label,
-                target,
+                key,
                 "vs_main",
                 (entry, Some(BlendState { color, alpha })),
             )
@@ -144,12 +146,14 @@ impl BuiltinShaders {
             BlendMode::SrcOver => unreachable!("SrcOver uses the external texture pipeline"),
             BlendMode::Screen => (
                 create(
+                    target.with_read_only_depth_stencil(),
                     "Fret screen mask",
                     "fs_screen_mask",
                     blend(F::Zero, F::OneMinusSrc),
                     blend(F::Zero, F::One),
                 ),
                 Some(create(
+                    target,
                     "Fret screen source",
                     "fs_main",
                     blend(F::One, F::One),
@@ -158,6 +162,7 @@ impl BuiltinShaders {
             ),
             BlendMode::Additive => (
                 create(
+                    target,
                     "Fret additive layer",
                     "fs_main",
                     blend(F::One, F::One),
@@ -169,12 +174,14 @@ impl BuiltinShaders {
             // D * (1 - Sa + S) + S * (1 - Da). Keep Da intact during the first draw.
             BlendMode::Multiply => (
                 create(
+                    target.with_read_only_depth_stencil(),
                     "Fret multiply mask",
                     "fs_multiply_mask",
                     blend(F::Zero, F::OneMinusSrc),
                     blend(F::Zero, F::One),
                 ),
                 Some(create(
+                    target,
                     "Fret multiply source",
                     "fs_main",
                     blend(F::OneMinusDstAlpha, F::One),

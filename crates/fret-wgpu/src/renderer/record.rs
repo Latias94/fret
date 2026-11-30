@@ -7,8 +7,8 @@ use fret_render::{BlendMode, ColorTransfer};
 use super::layers::RecordTarget;
 use super::uniforms::Globals;
 use super::{
-    BatchKey, BatchResources, IDENTITY, Matrix, RenderError, TextureLease, UiPassState,
-    WgpuUiRenderer, ortho_projection,
+    BatchKey, BatchResources, IDENTITY, Matrix, PassTargetKey, RenderError, TextureLease,
+    UiPassState, WgpuUiRenderer, ortho_projection,
 };
 use crate::atlas::GlyphPins;
 
@@ -84,6 +84,13 @@ fn intersect_scissor(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
     (right > x && bottom > y).then(|| [x, y, right - x, bottom - y])
 }
 
+pub(super) fn screen_projection((width, height): (f32, f32), target: PassTargetKey) -> Matrix {
+    let mut projection = ortho_projection(width, height);
+    projection[2] = [0.0; 4];
+    projection[3][2] = target.screen_depth();
+    projection
+}
+
 impl WgpuUiRenderer {
     /// Records a screen overlay or offscreen surface using its prepared logical extent.
     /// Returns [`RenderError::StagingUploadNotSubmitted`] while a staging submission is pending.
@@ -147,12 +154,7 @@ impl WgpuUiRenderer {
         let projection = match projection {
             Some(matrix) => matrix,
             None if frame.signature.world_space => return Err(RenderError::ProjectionRequired),
-            None => {
-                let (width, height) = frame.signature.logical_size;
-                let mut projection = ortho_projection(width, height);
-                projection[3][2] = frame.signature.target.screen_depth();
-                projection
-            }
+            None => screen_projection(frame.signature.logical_size, frame.signature.target),
         };
         if state.resources.is_empty() {
             return Ok(());
@@ -305,7 +307,9 @@ impl WgpuUiRenderer {
                                 .composite(target.key),
                         );
                         let backdrop = state.backdrop.as_ref().expect("backdrop state");
-                        pass.set_bind_group(1, backdrop.binding(*index), &[]);
+                        let binding = backdrop.binding(*index);
+                        retain(&mut retained.uniforms, Arc::clone(&binding.pin));
+                        pass.set_bind_group(1, &binding.group, &[]);
                     }
                     BatchResources::Layer(id) => {
                         let layer = state.layers.as_ref().expect("layer state").textures[*id]
@@ -364,7 +368,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{ExternalTextureDesc, PassTargetKey, TextureSamplerDesc};
+    use crate::{ExternalTextureDesc, TextureSamplerDesc};
 
     #[test]
     fn one_completion_fence_releases_all_draws_in_the_native_pass() {

@@ -532,6 +532,11 @@ fn reverse_z_screen_hud_stays_in_front_of_depth_and_cull_mode_is_part_of_the_key
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     list.push(quad(Rect::new(8.0, 8.0, 16.0, 16.0), GREEN));
+    list.push_transform(
+        glam::Mat4::from_translation(glam::vec3(24.0, 0.0, 100.0)).to_cols_array_2d(),
+    );
+    list.push(quad(Rect::new(8.0, 8.0, 16.0, 16.0), GREEN));
+    list.push(DrawCmd::PopTransform);
     for (compare, depth) in [
         (wgpu::CompareFunction::Less, 0.1),
         (wgpu::CompareFunction::LessEqual, 0.1),
@@ -550,12 +555,56 @@ fn reverse_z_screen_hud_stays_in_front_of_depth_and_cull_mode_is_part_of_the_key
                     .unwrap();
             });
             let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
-            at(&pixels, 12, 12)
+            [at(&pixels, 12, 12), at(&pixels, 36, 12)]
         };
-        assert_eq!(draw(target), [0, 255, 0, 255]);
-        let faces = [wgpu::Face::Front, wgpu::Face::Back]
-            .map(|face| draw(target.with_cull_mode(Some(face))));
-        assert!(faces.contains(&[0, 255, 0, 255]) && faces.contains(&[0; 4]));
+        assert_eq!(draw(target), [[0, 255, 0, 255]; 2]);
+        assert_eq!(
+            draw(target.with_cull_mode(Some(wgpu::Face::Back))),
+            [[0, 255, 0, 255]; 2]
+        );
+        assert_eq!(
+            draw(target.with_cull_mode(Some(wgpu::Face::Front))),
+            [[0; 4]; 2]
+        );
+    }
+}
+
+#[test]
+fn right_handed_world_panels_have_positive_z_front_faces() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    list.push(quad(Rect::new(0.0, 0.0, 128.0, 128.0), GREEN));
+    let camera = glam::camera::rh::proj::directx::orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
+    for (orientation, front) in [(0.0, true), (std::f32::consts::PI, false)] {
+        let model = glam::Mat4::from_translation(glam::vec3(0.0, 0.0, -2.0))
+            * glam::Mat4::from_rotation_y(orientation);
+        let world = UiSurface::WorldSpace3D {
+            width: 128.0,
+            height: 128.0,
+            pixels_per_unit: 64.0,
+            raster_scale: 1.0,
+            model_matrix: model.to_cols_array_2d(),
+        };
+        for (face, culled) in [(wgpu::Face::Front, front), (wgpu::Face::Back, !front)] {
+            let target = WORLD_TARGET.with_cull_mode(Some(face));
+            renderer
+                .prepare(&mut state, &queue, &list, target, world)
+                .unwrap();
+            let pixels = render_pixels(
+                &device,
+                &queue,
+                &renderer,
+                &state,
+                [camera.to_cols_array_2d()],
+                (target, Some(1.0)),
+            );
+            assert_eq!(
+                at(&pixels, 64, 64),
+                if culled { [0; 4] } else { [0, 255, 0, 255] }
+            );
+        }
     }
 }
 
@@ -609,7 +658,10 @@ fn depth_writes_and_stencil_reference_are_applied_by_builtin_pipelines() {
     };
     let stencil = wgpu::StencilState {
         front: face,
-        back: face,
+        back: wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::NotEqual,
+            ..face
+        },
         read_mask: 0xff,
         write_mask: 0,
     };
@@ -634,6 +686,156 @@ fn depth_writes_and_stencil_reference_are_applied_by_builtin_pipelines() {
         let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &pixels);
         assert_eq!(at(&pixels, 12, 12), expected);
     }
+}
+
+#[test]
+fn two_pass_blends_apply_depth_and_stencil_writes_on_the_source_draw() {
+    use fret_render::BlendMode;
+    use wgpu::{CompareFunction as Compare, StencilOperation as Op};
+
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut base = renderer.create_pass_state();
+    let mut isolated = renderer.create_pass_state();
+    let mut counter = renderer.create_pass_state();
+    let bounds = Rect::new(8.0, 8.0, 24.0, 24.0);
+    let target = TARGET.with_depth_format(wgpu::TextureFormat::Depth24PlusStencil8);
+    let stencil = |pass_op| {
+        let face = wgpu::StencilFaceState {
+            compare: Compare::Equal,
+            pass_op,
+            ..wgpu::StencilFaceState::IGNORE
+        };
+        wgpu::StencilState {
+            front: face,
+            back: face,
+            read_mask: 0xff,
+            write_mask: 0xff,
+        }
+    };
+    let projected = |z| {
+        let mut matrix = projection();
+        matrix[3][2] = z;
+        matrix
+    };
+    let mut list = DrawList::new();
+    list.push(quad(bounds, Color::from_linear(0.25, 0.25, 0.25, 1.0)));
+    renderer
+        .prepare(&mut base, &queue, &list, target, SURFACE)
+        .unwrap();
+    list.clear();
+    list.push(quad(Rect::new(16.0, 8.0, 16.0, 24.0), GREEN));
+    renderer
+        .prepare(
+            &mut counter,
+            &queue,
+            &list,
+            target
+                .with_depth_compare(Compare::Always)
+                .with_stencil(stencil(Op::Keep)),
+            SURFACE,
+        )
+        .unwrap();
+
+    for (compare, clear_depth) in [(Compare::Less, 1.0), (Compare::Greater, 0.0)] {
+        for (mode, value) in [(BlendMode::Screen, 159_u8), (BlendMode::Multiply, 32)] {
+            let blend_target = target
+                .with_depth_compare(compare)
+                .with_depth_write(true)
+                .with_stencil(stencil(Op::IncrementClamp));
+            list.clear();
+            list.push(DrawCmd::PushLayer {
+                opacity: 1.0,
+                blend_mode: mode,
+                bounds,
+            });
+            list.push(quad(bounds, Color::from_linear(0.5, 0.5, 0.5, 1.0)));
+            list.push(DrawCmd::PopLayer);
+            renderer
+                .prepare(&mut isolated, &queue, &list, blend_target, SURFACE)
+                .unwrap();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer
+                .prepare_layers(
+                    &mut isolated,
+                    &mut encoder,
+                    [SIDE; 2],
+                    fret_wgpu::BackdropSource::Clear(wgpu::Color::TRANSPARENT),
+                )
+                .unwrap();
+            let readback =
+                record_pixels(&device, &mut encoder, target, Some(clear_depth), |pass| {
+                    pass.set_stencil_reference(0);
+                    {
+                        let mut ui = fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]);
+                        renderer
+                            .render_with_projection(&base, &mut ui, projected(0.0))
+                            .unwrap();
+                        renderer
+                            .render_with_projection(&isolated, &mut ui, projected(0.5))
+                            .unwrap();
+                    }
+                    pass.set_stencil_reference(1);
+                    renderer
+                        .render_screen(&counter, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+                        .unwrap();
+                });
+            let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
+            let pixel = at(&pixels, 12, 12);
+            assert!(
+                pixel[..3].iter().all(|v| v.abs_diff(value) <= 1),
+                "{compare:?} {mode:?}: {pixel:?}"
+            );
+            assert_eq!(pixel[3], 255);
+            assert_eq!(
+                at(&pixels, 20, 12),
+                [0, 255, 0, 255],
+                "stencil must advance once"
+            );
+        }
+    }
+}
+
+#[test]
+fn enlarged_bucketed_layer_remains_opaque_at_its_content_edges() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let bounds = Rect::new(0.0, 0.0, 17.0, 17.0);
+    let mut list = DrawList::new();
+    list.push(DrawCmd::PushLayer {
+        opacity: 1.0,
+        blend_mode: fret_render::BlendMode::SrcOver,
+        bounds,
+    });
+    list.push(quad(bounds, GREEN));
+    list.push(DrawCmd::PopLayer);
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    renderer
+        .prepare_layers(
+            &mut state,
+            &mut encoder,
+            [SIDE; 2],
+            fret_wgpu::BackdropSource::Clear(wgpu::Color::TRANSPARENT),
+        )
+        .unwrap();
+    let _ = queue.submit([encoder.finish()]);
+    let camera = glam::Mat4::from_cols_array_2d(&projection())
+        * glam::Mat4::from_scale(glam::vec3(3.0, 3.0, 1.0));
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [camera.to_cols_array_2d()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 50, 25), [0, 255, 0, 255]);
+    assert_eq!(at(&pixels, 25, 50), [0, 255, 0, 255]);
+    assert_eq!(at(&pixels, 51, 51), [0; 4]);
 }
 
 #[test]
@@ -3651,4 +3853,30 @@ fn invalid_sample_counts_are_rejected_before_pipeline_creation() {
     }
     assert_eq!(key.with_sample_count(1).unwrap(), key);
     assert_eq!(key.with_sample_count(4).unwrap().sample_count(), 4);
+}
+
+#[test]
+fn depth_stencil_format_requires_the_enabled_device_feature() {
+    let (adapter, device, queue) = headless_gpu();
+    let format = wgpu::TextureFormat::Depth32FloatStencil8;
+    let target = TARGET.with_depth_format(format);
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    assert!(matches!(
+        renderer.prepare(&mut state, &queue, &static_panel(GREEN), target, SURFACE),
+        Err(RenderError::InvalidDepthStencil)
+    ));
+
+    if adapter.features().contains(format.required_features()) {
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: format.required_features(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+        let mut state = renderer.create_pass_state();
+        renderer
+            .prepare(&mut state, &queue, &static_panel(GREEN), target, SURFACE)
+            .unwrap();
+    }
 }

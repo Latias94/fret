@@ -48,17 +48,20 @@
     });
 
     let then = performance.now();
-    let scale = 0;
+    let requestedWidth = 0;
+    let requestedHeight = 0;
+    let requestedDpr = 0;
     function render(now) {
       try {
         const dpr = devicePixelRatio;
         const width = Math.max(1, Math.round(canvas.clientWidth * dpr));
         const height = Math.max(1, Math.round(canvas.clientHeight * dpr));
-        if (canvas.width !== width || canvas.height !== height || scale !== dpr) {
-          canvas.width = width;
-          canvas.height = height;
-          scale = dpr;
-          demo.resize(width, height, scale);
+        // The backing size can be smaller than the requested size.
+        if (width !== requestedWidth || height !== requestedHeight || dpr !== requestedDpr) {
+          demo.resize(width, height, dpr);
+          requestedWidth = width;
+          requestedHeight = height;
+          requestedDpr = dpr;
         }
         const pad = Array.from(navigator.getGamepads?.() ?? []).find((pad) => pad?.mapping === 'standard');
         for (const [index, name] of buttons) {

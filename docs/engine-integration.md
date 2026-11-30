@@ -15,9 +15,10 @@ This guide targets Fret `0.2.0` and `wgpu 30`. An engine can use `fret-render`, 
 
 The logical surface can outlive the window or camera that presents it. Keep a reusable `DrawList`
 per surface and retain the `UiPassState` for each concurrently prepared target. Target pipeline
-selection uses `PassTargetKey::new(color_format, depth_format, sample_count)`. Match the consumer's
-attachments and use the sample count before resolve. A depth attachment defaults to `LessEqual`.
-For Reverse-Z world panels, use `.with_depth_compare(wgpu::CompareFunction::GreaterEqual)`.
+selection uses `PassTargetKey::new(color_format)`. Add `.with_depth_format(depth_format)` for a
+depth attachment and use `.with_sample_count(sample_count)?` to match the sample count before
+resolve. The depth comparison defaults to `LessEqual`. For Reverse-Z world panels, chain
+`.with_depth_compare(wgpu::CompareFunction::GreaterEqual)` after setting the depth format.
 [Renderer ADR](adr/0004-drawlist-and-lean-wgpu-pipeline.md)
 
 ## The four-stage frame loop
@@ -176,7 +177,7 @@ renderer `FrameStats` before adding a cache.
 
 Reserve one `TextureId` for each producer. Create the texture with `RENDER_ATTACHMENT` and
 `TEXTURE_BINDING` usage and register its view. Use a sampleable resolve target if the producer
-uses MSAA. Bind that ID to a `Viewport` or emit a `DrawCmd::ExternalTexture`.
+uses MSAA. Bind that ID to a `Viewport` or add it to the draw list with `push_external_texture`.
 
 ```rust,ignore
 use fret_render::{AlphaMode, ColorTransfer, TextureId};
@@ -338,8 +339,8 @@ This example reserves matching UI texture IDs for the Vello layer IDs. The engin
 scene, image bindings, logical draw bounds, and the screen pass from the frame setup above.
 
 ```rust,ignore
-use fret_render::{Color, DrawCmd, DrawList, TextureId};
-use fret_wgpu::{TextureTransaction, VelloLayerOptions};
+use fret_render::{Color, DrawList, TextureId};
+use fret_wgpu::{TextureTransaction, UiRenderPass, VelloLayerOptions};
 
 // `layers` is a VelloLayerRenderer on the UI renderer's device and queue.
 let mut prepass = layers.begin_prepass();
@@ -347,24 +348,24 @@ prepass.render(
     &mut encoder, layer_id, revision, &scene, &bindings, VelloLayerOptions::default(),
 )?;
 let mut draw_list = DrawList::new();
-draw_list.push(DrawCmd::ExternalTexture {
+draw_list.push_external_texture(
     bounds,
-    texture: TextureId(layer_id.0),
+    TextureId(layer_id.0),
     // A resize within the same backing bucket can change the UVs.
-    uv: prepass.uv_rect(layer_id).expect("rendered layer"),
-    tint: Color::WHITE,
-    corners: Default::default(),
-});
+    prepass.uv_rect(layer_id).expect("rendered layer"),
+    Color::WHITE,
+    Default::default(),
+);
 let mut textures: TextureTransaction<'_> = renderer.texture_transaction();
-let prepass = prepass.stage_registry(|id, candidate| textures.stage(TextureId(id.0), candidate))?;
+let staged = prepass.stage_registry(|id, candidate| textures.stage(TextureId(id.0), candidate))?;
 textures.prepare(&mut pass_state, &queue, &draw_list, target, surface)?;
 {
     let mut pass = encoder.begin_render_pass(&ui_pass_descriptor);
-    let mut ui_pass = fret_wgpu::UiRenderPass::new(&mut pass, attachment_size);
+    let mut ui_pass = UiRenderPass::new(&mut pass, attachment_size);
     textures.render_screen(&pass_state, &mut ui_pass)?;
 }
 let submission = queue.submit([encoder.finish()]);
-prepass.submitted(&submission);
+staged.submitted(&submission);
 textures.submitted(&submission);
 ```
 

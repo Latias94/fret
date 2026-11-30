@@ -268,11 +268,13 @@ impl WgpuUiRenderer {
                 pins.clear();
             })?;
         if !self.capabilities.backdrop && !geometry.backdrops.is_empty() {
+            geometry.batcher.invalidate();
             pins.clear();
             return Err(RenderError::UnsupportedBackdropTarget);
         }
         let layer_target = if geometry.layers.active_count > 0 {
             let Some(target) = self.isolated_layer_target() else {
+                geometry.batcher.invalidate();
                 pins.clear();
                 return Err(RenderError::UnsupportedLayerTarget);
             };

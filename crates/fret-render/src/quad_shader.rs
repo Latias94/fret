@@ -1,6 +1,6 @@
 // Keep the frame layout shared by the public ABI and the backend's private primitive shaders.
 macro_rules! frame_prelude {
-    () => {
+    ($trailing_globals:literal) => { concat!(
         r"
 struct FretGlobals {
     view_proj: mat4x4<f32>,
@@ -10,13 +10,11 @@ struct FretGlobals {
     scale_factor: f32,
     hdr_white_scale: f32,
     flags: u32,
-    // Reserved for Fret's built-in primitive shaders.
-    primitive_aux_start: u32,
-    glyph_tuning: vec2<f32>,
-    reserved: vec2<u32>,
+",
+        $trailing_globals,
+        r"
 }
 const FRET_SOFTWARE_SRGB: u32 = 1u;
-const FRET_GLYPH_SRGB: u32 = 2u;
 
 struct FretClip {
     rect: vec4<f32>,
@@ -43,7 +41,7 @@ fn fret_vertex(point: vec2<f32>, unit: vec2<f32>, instance: u32) -> FretVertex {
 }
 
 fn fret_vertex_from_bounds(vertex: u32, instance: u32, bounds: vec4<f32>, pad: vec2<f32>) -> FretVertex {
-    let unit = vec2<f32>(f32(vertex & 1u), f32(vertex >> 1u));
+    let unit = vec2<f32>(f32(vertex >> 1u), f32(vertex & 1u));
     let point = bounds.xy - pad + unit * (bounds.zw + 2.0 * pad);
     return fret_vertex(point, unit, instance);
 }
@@ -126,19 +124,33 @@ fn fret_srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
 }
 
 "
+    )
     };
 }
 
 /// Shared frame layout used to compile Fret's private primitive shaders.
 #[doc(hidden)]
-pub const FRAME_SHADER_PRELUDE: &str = frame_prelude!();
+pub const FRAME_SHADER_PRELUDE: &str = frame_prelude!(
+    r"
+    primitive_aux_start: u32,
+    glyph_tuning: vec2<f32>,
+    reserved: vec2<u32>,
+"
+);
 
 /// WGSL ABI for custom materials. Prefix this to the shader or import its definitions with WESL.
-/// Fret owns group 0. The material may use groups 1 through 3.
+/// Fret owns group 0. The material may use groups 1 through 3. The trailing members of
+/// `FretGlobals` are reserved. `fret_quad_vertex` emits a counterclockwise triangle strip
+/// for screen overlays and for world-space panels viewed from their local positive Z side.
 /// Call `fret_clip_coverage(input, item.clip)` before divergent fragment control flow and multiply
 /// the premultiplied output by the coverage. `fret_target_color` applies HDR white and transfer.
 pub const QUAD_SHADER_PRELUDE: &str = concat!(
-    frame_prelude!(),
+    frame_prelude!(
+        r"
+    reserved0: u32,
+    reserved1: vec4<u32>,
+"
+    ),
     r"
 struct FretMaterialInstance {
     bounds: vec4<f32>,

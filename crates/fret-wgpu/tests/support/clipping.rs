@@ -148,6 +148,49 @@ fn rounded_textures_cull_in_surface_space_and_upload_only_live_clips() {
 }
 
 #[test]
+fn rectangular_clip_ancestors_fold_into_the_live_clip_head() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let side = SIDE as f32;
+    let shapes = [
+        ClipShape::rect(Rect::new(20.0, 0.0, side - 20.0, side)),
+        ClipShape::new(Rect::new(16.0, 16.0, 48.0, 48.0), Corners::all(20.0)),
+        ClipShape::rect(Rect::new(0.0, 0.0, 52.0, side)),
+        ClipShape::rect(Rect::new(0.0, 0.0, side, 56.0)),
+    ];
+    for shape in shapes {
+        list.push(DrawCmd::PushClip(shape));
+    }
+    list.push(quad(Rect::new(0.0, 0.0, side, side), RED));
+    for _ in shapes {
+        list.push(DrawCmd::PopClip);
+    }
+    list.push(quad(Rect::new(88.0, 80.0, 16.0, 16.0), BLUE));
+
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!((stats.quad_instances, stats.draw_calls), (2, 1));
+    // The cumulative rectangle and the rounded contour are the two live clip records.
+    assert_eq!(stats.instance_upload_bytes, 2 * 64 + 2 * 112);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 40, 40), [255, 0, 0, 255]);
+    for (x, y) in [(19, 40), (52, 40), (40, 56), (22, 18)] {
+        assert_eq!(at(&pixels, x, y), [0; 4], "pixel at {x}, {y}");
+    }
+    assert_eq!(at(&pixels, 92, 84), [0, 0, 255, 255]);
+}
+
+#[test]
 fn rounded_tree_clips_cover_child_quads_glyphs_sprites_and_external_textures() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
