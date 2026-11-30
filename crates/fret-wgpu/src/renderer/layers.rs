@@ -24,7 +24,7 @@ pub(super) fn batch_target(target: PassTargetKey, scope: u32) -> PassTargetKey {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PixelRegion {
     pub(super) origin: [u32; 2],
     pub(super) size: [u32; 2],
@@ -77,6 +77,7 @@ pub(super) struct RecordTarget {
     pub(super) pixels: PixelRegion,
     pub(super) hdr_white_scale: f32,
     pub(super) target_encoding: ColorTransfer,
+    pub(super) is_layer: bool,
 }
 
 impl RecordTarget {
@@ -94,6 +95,7 @@ impl RecordTarget {
             pixels: PixelRegion::attachment(size),
             hdr_white_scale: state.hdr_white_scale,
             target_encoding: state.target_encoding,
+            is_layer: false,
         }
     }
 
@@ -109,6 +111,30 @@ impl RecordTarget {
             pixels,
             hdr_white_scale: 1.0,
             target_encoding: ColorTransfer::Linear,
+            is_layer: true,
+        }
+    }
+
+    pub(super) fn encoding(self) -> u32 {
+        if self.key.color_format.is_srgb() {
+            1
+        } else if self.target_encoding == ColorTransfer::Srgb {
+            2
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn white_scale(self) -> f32 {
+        if matches!(
+            self.key.color_format,
+            wgpu::TextureFormat::Rgba16Float
+                | wgpu::TextureFormat::Rgba32Float
+                | wgpu::TextureFormat::Rgb10a2Unorm
+        ) {
+            self.hdr_white_scale
+        } else {
+            1.0
         }
     }
 }
@@ -120,6 +146,9 @@ pub(super) struct LayerDraw {
     instance: usize,
     end_instance: usize,
     bounds: Option<Bounds>,
+    has_content: bool,
+    pub(super) opacity: f32,
+    pub(super) scene: bool,
     pub(super) blend_mode: BlendMode,
     pub(super) pixels: Option<PixelRegion>,
     pub(super) batches: Range<usize>,
@@ -128,12 +157,14 @@ pub(super) struct LayerDraw {
 #[derive(Debug, Default)]
 pub(super) struct LayerGeometry {
     scope: u32,
+    pub(super) active_count: usize,
     pub(super) draws: Vec<LayerDraw>,
 }
 
 impl LayerGeometry {
     pub(super) fn clear(&mut self) {
         self.scope = 0;
+        self.active_count = 0;
         self.draws.clear();
     }
 
@@ -149,14 +180,27 @@ impl LayerGeometry {
         self.scope.checked_sub(1).map(|index| index as usize)
     }
 
+    pub(super) fn is_hidden(&self) -> bool {
+        self.current()
+            .is_some_and(|index| self.draws[index].opacity == 0.0)
+    }
+
     pub(super) fn depths(&self) -> Option<[usize; 2]> {
         self.current().map(|index| self.draws[index].depths)
     }
 
     pub(super) fn include(&mut self, visible: Bounds) {
         if let Some(index) = self.current() {
-            let bounds = &mut self.draws[index].bounds;
-            *bounds = Some(bounds.map_or(visible, |prior| prior.union(visible)));
+            let layer = &mut self.draws[index];
+            layer.has_content = true;
+            layer.bounds = Some(layer.bounds.map_or(visible, |prior| prior.union(visible)));
+        }
+    }
+
+    pub(super) fn include_backdrop(&mut self, sample_bounds: Bounds) {
+        if let Some(index) = self.current() {
+            self.draws[index].scene = true;
+            self.include(sample_bounds);
         }
     }
 
@@ -179,6 +223,11 @@ impl Geometry {
         clip: ClipState,
     ) {
         let index = self.layers.count() as u32;
+        let opacity = if self.layers.is_hidden() {
+            0.0
+        } else {
+            0.0_f32.max(opacity).min(1.0)
+        };
         let mut key = BatchKey::quad(Pipeline::Layer(index), 0);
         key.scope = self.layers.scope;
         // The composite is a paint-order barrier. Children accumulate its actual footprint as
@@ -190,12 +239,14 @@ impl Geometry {
             instance: self.instances.len(),
             end_instance: 0,
             bounds,
+            has_content: false,
+            opacity,
+            scene: false,
             blend_mode,
             pixels: None,
             batches: 0..0,
         });
         self.layers.scope = index + 1;
-        let opacity = 0.0_f32.max(opacity).min(1.0);
         self.instances.push(QuadInstance {
             clip_rect: clip.rect.as_array(),
             params: [
@@ -220,13 +271,21 @@ impl Geometry {
         }
         layer.end_instance = self.instances.len();
         self.layers.scope = layer.parent;
+        if layer.opacity == 0.0 || !layer.has_content {
+            return Ok(());
+        }
         layer.pixels = layer
             .bounds
             .and_then(|bounds| PixelRegion::crop(bounds, frame));
         if let Some(pixels) = layer.pixels {
+            self.layers.active_count += 1;
             let rect = pixels.logical(frame.signature.scale);
             self.instances[layer.instance].bounds = bytemuck::cast(rect);
-            self.layers.include(Bounds::from_rect(rect));
+            if layer.scene {
+                self.layers.include_backdrop(Bounds::from_rect(rect));
+            } else {
+                self.layers.include(Bounds::from_rect(rect));
+            }
         }
         Ok(())
     }
@@ -254,8 +313,8 @@ impl LayerState {
 impl WgpuUiRenderer {
     /// Records isolated-layer and optional backdrop pre-passes before the main UI pass.
     /// Supply the main attachment's physical size and submit the pre-pass and UI in order.
-    /// `source` is read only when a root backdrop needs the preceding scene. With no isolated
-    /// scopes or backdrop captures, this returns without encoding or allocating resources.
+    /// `source` supplies the preceding scene when any backdrop is visible. With no visible
+    /// isolated scopes or backdrop captures, this returns without encoding or allocating resources.
     pub fn prepare_layers(
         &self,
         state: &mut UiPassState,
@@ -271,16 +330,19 @@ impl WgpuUiRenderer {
             layers.ready = false;
         }
         if let Some(backdrop) = &mut state.backdrop {
-            backdrop.ready = false;
+            backdrop.invalidate();
         }
         let Some(frame) = &state.prepared else {
             return Ok(());
         };
         self.validate_attachment_size(attachment_size)?;
         let scale = frame.signature.scale;
-        for index in (0..state.geometry.layers.count()).rev() {
+        let layer_count = state
+            .layers
+            .as_ref()
+            .map_or(0, |layers| layers.textures.len());
+        for index in (0..layer_count).rev() {
             let layer = &state.geometry.layers.draws[index];
-            let batches = layer.batches.clone();
             let cache = &mut state.layers.as_mut().expect("layer state").textures[index];
             let Some(pixels) = layer.pixels else {
                 *cache = None;
@@ -307,34 +369,27 @@ impl WgpuUiRenderer {
                 );
                 *cache = Some(LayerTexture { texture, binding });
             }
-            let texture = cache
-                .as_ref()
-                .expect("allocated isolated layer")
-                .texture
-                .clone();
-            self.record_captures(
-                state,
-                encoder,
-                LayerPass {
-                    target: RecordTarget::layer(pixels, scale),
-                    texture: &texture,
-                    load: LoadOp::Clear(Color::TRANSPARENT),
-                    batches,
-                    isolated: true,
-                },
-            );
+            if !layer.scene {
+                let view = cache
+                    .as_ref()
+                    .expect("allocated isolated layer")
+                    .texture
+                    .create_view(&Default::default());
+                self.record_capture_pass(
+                    state,
+                    encoder,
+                    &view,
+                    RecordTarget::layer(pixels, scale),
+                    LoadOp::Clear(Color::TRANSPARENT),
+                    layer.batches.clone(),
+                );
+            }
         }
-        if self
-            .next_backdrop(state, 0..state.resources.len())
-            .is_some()
-        {
+        if state.backdrop.is_some() {
             self.prepare_root_backdrop(state, encoder, attachment_size, source)?;
         }
         if let Some(layers) = &mut state.layers {
             layers.ready = true;
-        }
-        if let Some(backdrop) = &mut state.backdrop {
-            backdrop.ready = true;
         }
         Ok(())
     }
@@ -346,54 +401,84 @@ impl WgpuUiRenderer {
         }
     }
 
-    fn next_backdrop(&self, state: &UiPassState, batches: Range<usize>) -> Option<(usize, usize)> {
-        state.backdrop.as_ref()?;
-        let mut index = batches.start;
-        while index < batches.end {
-            if let BatchResources::Backdrop(id) = state.resources[index] {
-                return Some((index, id));
-            }
-            index = self.next_batch(state, index);
-        }
-        None
-    }
-
     pub(super) fn record_captures(
         &self,
         state: &mut UiPassState,
         encoder: &mut wgpu::CommandEncoder,
-        scope: LayerPass<'_>,
+        mut scope: LayerPass,
     ) {
-        let LayerPass {
-            target,
-            texture,
-            mut load,
-            batches,
-            isolated,
-        } = scope;
-        let view = texture.create_view(&Default::default());
-        let mut start = batches.start;
-        let mut next = start;
-        while let Some((index, id)) = self.next_backdrop(state, next..batches.end) {
-            let snapshot = state.backdrop.as_mut().expect("backdrop state").snapshot(
-                self,
-                id,
-                texture.format(),
-                texture.size(),
-            );
-            self.record_capture_pass(state, encoder, &view, target, load, start..index);
-            encoder.copy_texture_to_texture(
-                texture.as_image_copy(),
-                snapshot.as_image_copy(),
-                texture.size(),
-            );
-            load = LoadOp::Load;
-            start = index;
-            next = index + 1;
+        let scale = state
+            .prepared
+            .as_ref()
+            .expect("prepared layers")
+            .signature
+            .scale;
+        let mut parents = Vec::new();
+        loop {
+            if scope.cursor >= scope.end {
+                let Some(parent) = parents.pop() else { break };
+                let end = scope.end;
+                self.record_scope_prefix(state, encoder, &mut scope, end);
+                scope = parent;
+                continue;
+            }
+            let index = scope.cursor;
+            scope.cursor = self.next_batch(state, index);
+            match state.resources[index] {
+                BatchResources::Backdrop(id) => {
+                    self.record_scope_prefix(state, encoder, &mut scope, index);
+                    state.backdrop.as_mut().expect("backdrop state").capture(
+                        self,
+                        encoder,
+                        &scope.texture,
+                        id,
+                        state.geometry.backdrops[id],
+                        (scope.target, scale),
+                    );
+                }
+                BatchResources::Layer(id) => {
+                    let layer = &state.geometry.layers.draws[id];
+                    if !layer.scene {
+                        continue;
+                    }
+                    let Some(pixels) = layer.pixels else { continue };
+                    let texture = &state.layers.as_ref().expect("isolated layers").textures[id]
+                        .as_ref()
+                        .expect("allocated layer")
+                        .texture;
+                    let child = LayerPass::new(
+                        RecordTarget::layer(pixels, scale),
+                        texture.clone(),
+                        LoadOp::Load,
+                        layer.batches.clone(),
+                    );
+                    self.record_scope_prefix(state, encoder, &mut scope, index);
+                    self.seed_layer(encoder, &scope, &child);
+                    parents.push(scope);
+                    scope = child;
+                }
+                _ => {}
+            }
         }
-        if isolated {
-            self.record_capture_pass(state, encoder, &view, target, load, start..batches.end);
-        }
+    }
+
+    fn record_scope_prefix(
+        &self,
+        state: &UiPassState,
+        encoder: &mut wgpu::CommandEncoder,
+        scope: &mut LayerPass,
+        end: usize,
+    ) {
+        self.record_capture_pass(
+            state,
+            encoder,
+            &scope.view,
+            scope.target,
+            scope.load,
+            scope.start..end,
+        );
+        scope.start = end;
+        scope.load = LoadOp::Load;
     }
 
     fn record_capture_pass(
@@ -422,12 +507,33 @@ impl WgpuUiRenderer {
     }
 }
 
-pub(super) struct LayerPass<'a> {
+pub(super) struct LayerPass {
     pub(super) target: RecordTarget,
-    pub(super) texture: &'a wgpu::Texture,
-    pub(super) load: LoadOp<Color>,
-    pub(super) batches: Range<usize>,
-    pub(super) isolated: bool,
+    pub(super) texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    load: LoadOp<Color>,
+    start: usize,
+    cursor: usize,
+    end: usize,
+}
+
+impl LayerPass {
+    pub(super) fn new(
+        target: RecordTarget,
+        texture: wgpu::Texture,
+        load: LoadOp<Color>,
+        batches: Range<usize>,
+    ) -> Self {
+        Self {
+            target,
+            view: texture.create_view(&Default::default()),
+            texture,
+            load,
+            start: batches.start,
+            cursor: batches.start,
+            end: batches.end,
+        }
+    }
 }
 
 pub(super) fn attachment_extent([width, height]: [u32; 2]) -> wgpu::Extent3d {

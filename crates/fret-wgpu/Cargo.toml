@@ -11,6 +11,7 @@ documentation = "https://docs.rs/fret-wgpu"
 keywords = ["ui", "wgpu", "webgpu", "rendering", "game"]
 categories = ["gui", "rendering", "game-development"]
 description = "Bring-your-own-wgpu embedded UI renderer for Fret (desktop and WASM/WebGPU)."
+exclude = ["tests/"]
 
 [lints]
 workspace = true

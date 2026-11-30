@@ -1,0 +1,215 @@
+//! Built-in pipeline creation and layer blend states.
+
+use super::PassTargetKey;
+use fret_render::{BlendMode, QUAD_SHADER_PRELUDE};
+
+pub(super) type PipelineSet = [wgpu::RenderPipeline; 4];
+
+#[derive(Debug)]
+pub(super) struct LayerBlendPipelines {
+    pub(super) first: wgpu::RenderPipeline,
+    pub(super) second: Option<wgpu::RenderPipeline>,
+}
+
+#[derive(Debug)]
+pub(super) struct BuiltinShaders {
+    shaders: [(wgpu::ShaderModule, wgpu::PipelineLayout); 4],
+}
+
+impl BuiltinShaders {
+    const SOURCES: [(&str, &str); 4] = [
+        ("Fret SDF quad", include_str!("../shaders/sdf_quad.wgsl")),
+        ("Fret sprite", include_str!("../shaders/sprite.wgsl")),
+        ("Fret glyph", include_str!("../shaders/glyph.wgsl")),
+        (
+            "Fret external texture",
+            include_str!("../shaders/external_texture.wgsl"),
+        ),
+    ];
+
+    pub(super) fn new(device: &wgpu::Device, layouts: [&wgpu::BindGroupLayout; 3]) -> Self {
+        let layouts = layouts.map(Some);
+        let shaders = std::array::from_fn(|index| {
+            let (label, source) = Self::SOURCES[index];
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(format!("{QUAD_SHADER_PRELUDE}\n{source}").into()),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &layouts[..if index == 0 { 2 } else { 3 }],
+                immediate_size: 0,
+            });
+            (module, layout)
+        });
+        Self { shaders }
+    }
+
+    pub(super) fn pipelines(&self, device: &wgpu::Device, target: PassTargetKey) -> PipelineSet {
+        std::array::from_fn(|index| {
+            let (module, layout) = &self.shaders[index];
+            pipeline(
+                device,
+                layout,
+                module,
+                Self::SOURCES[index].0,
+                target,
+                "vs_main",
+                (
+                    "fs_main",
+                    Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                ),
+            )
+        })
+    }
+
+    pub(super) fn external_shader(&self) -> &wgpu::ShaderModule {
+        &self.shaders[3].0
+    }
+
+    pub(super) fn scene_layer(
+        &self,
+        device: &wgpu::Device,
+        target: PassTargetKey,
+    ) -> wgpu::RenderPipeline {
+        let (module, layout) = &self.shaders[3];
+        let interpolate = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusConstant,
+            operation: wgpu::BlendOperation::Add,
+        };
+        pipeline(
+            device,
+            layout,
+            module,
+            "Fret scene-backed layer",
+            target,
+            "vs_main",
+            (
+                "fs_main",
+                Some(wgpu::BlendState {
+                    color: interpolate,
+                    alpha: interpolate,
+                }),
+            ),
+        )
+    }
+
+    pub(super) fn layer_blend(
+        &self,
+        device: &wgpu::Device,
+        target: PassTargetKey,
+        mode: BlendMode,
+    ) -> LayerBlendPipelines {
+        use wgpu::{BlendComponent, BlendFactor as F, BlendOperation, BlendState};
+        let blend = |src_factor, dst_factor| BlendComponent {
+            src_factor,
+            dst_factor,
+            operation: BlendOperation::Add,
+        };
+        let (module, layout) = &self.shaders[3];
+        let create = |label, entry, color, alpha| {
+            pipeline(
+                device,
+                layout,
+                module,
+                label,
+                target,
+                "vs_main",
+                (entry, Some(BlendState { color, alpha })),
+            )
+        };
+        let over_alpha = blend(F::One, F::OneMinusSrcAlpha);
+        let (first, second) = match mode {
+            BlendMode::SrcOver => unreachable!("SrcOver uses the external texture pipeline"),
+            BlendMode::Screen => (
+                create(
+                    "Fret screen mask",
+                    "fs_screen_mask",
+                    blend(F::Zero, F::OneMinusSrc),
+                    blend(F::Zero, F::One),
+                ),
+                Some(create(
+                    "Fret screen source",
+                    "fs_main",
+                    blend(F::One, F::One),
+                    over_alpha,
+                )),
+            ),
+            BlendMode::Additive => (
+                create(
+                    "Fret additive layer",
+                    "fs_main",
+                    blend(F::One, F::One),
+                    over_alpha,
+                ),
+                None,
+            ),
+            // With premultiplied colors S and D, multiply is
+            // D * (1 - Sa + S) + S * (1 - Da). Keep Da intact during the first draw.
+            BlendMode::Multiply => (
+                create(
+                    "Fret multiply mask",
+                    "fs_multiply_mask",
+                    blend(F::Zero, F::OneMinusSrc),
+                    blend(F::Zero, F::One),
+                ),
+                Some(create(
+                    "Fret multiply source",
+                    "fs_main",
+                    blend(F::OneMinusDstAlpha, F::One),
+                    over_alpha,
+                )),
+            ),
+        };
+        LayerBlendPipelines { first, second }
+    }
+}
+
+pub(super) fn pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    label: &str,
+    target: PassTargetKey,
+    vertex_entry: &str,
+    (fragment_entry, blend): (&str, Option<wgpu::BlendState>),
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(vertex_entry),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: target.depth_format.map(|format| wgpu::DepthStencilState {
+            format,
+            depth_write_enabled: Some(false),
+            depth_compare: target.effective_depth_compare(),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: target.sample_count,
+            ..Default::default()
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fragment_entry),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target.color_format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}

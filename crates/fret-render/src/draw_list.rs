@@ -126,6 +126,8 @@ pub enum DrawCmd {
         bounds: Rect,
         corners: Corners,
         radius: f32,
+        /// Fraction of the captured backdrop replaced by the blur.
+        opacity: f32,
     },
     /// Pop the most recent clip shape.
     PopClip,
@@ -412,10 +414,12 @@ impl DrawList {
                     bounds,
                     corners,
                     radius,
+                    opacity,
                 } => {
                     hash.write(bytemuck::bytes_of(bounds));
                     hash.write(bytemuck::bytes_of(corners));
                     radius.to_bits().hash(&mut hash);
+                    opacity.to_bits().hash(&mut hash);
                 }
                 DrawCmd::PushLayer {
                     opacity,

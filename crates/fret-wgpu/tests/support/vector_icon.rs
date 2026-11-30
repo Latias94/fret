@@ -5,47 +5,130 @@ use fret_core::{
     text::{TextLayoutCache, TextStyle},
 };
 use fret_render::{Color, DrawCmd, DrawList, GlyphRunSource, Icon, IconPath, IconStyle, UiSurface};
-use fret_wgpu::{UiPassState, WgpuUiRenderer, ortho_projection};
+use fret_wgpu::{GammaParams, UiPassState, WgpuUiRenderer, ortho_projection};
 
-use super::{SIDE, TARGET, assert_no_upload, at, headless_gpu, render_pixels};
+use super::{SIDE, SURFACE, TARGET, assert_no_upload, at, headless_gpu, projection, render_pixels};
+
+fn absolute_style(x: f32, y: f32, width: f32, height: f32, color: Color) -> NodeStyle {
+    NodeStyle::default().with(|style| {
+        style.position = Position::Absolute;
+        style.inset = EdgeInsets {
+            left: Some(Length::Px(x)),
+            top: Length::Px(y),
+            ..Default::default()
+        };
+        style.width = Length::Px(width);
+        style.height = Length::Px(height);
+        style.text_color = color;
+    })
+}
+
+#[test]
+fn icon_edges_keep_geometric_coverage_on_srgb_with_text_tuning() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let icon = Icon::new([IconPath::new("M3 5H21", IconStyle::Stroke { width: 1.0 })]);
+    let cases = [
+        (8, Color::WHITE),
+        (40, Color::BLACK),
+        (72, Color::from_srgb8(161, 161, 170, 255)),
+    ];
+    for (x, color) in cases {
+        tree.spawn_child(
+            root,
+            NodeKind::Icon(icon.clone()),
+            absolute_style(x as f32, 8.0, 24.0, 24.0, color),
+        )
+        .unwrap();
+    }
+    let mut text = TextLayoutCache::new();
+    layout_tree_with_text(
+        &mut tree,
+        ViewportMetrics::new(SURFACE.logical_size()),
+        &mut text,
+        SURFACE.scale_factor(),
+    );
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, &mut text, SURFACE.scale_factor(), &mut list);
+
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let capture = |renderer: &WgpuUiRenderer, state: &UiPassState, target| {
+        render_pixels(
+            &device,
+            &queue,
+            renderer,
+            state,
+            [projection()],
+            (target, None),
+        )
+    };
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(stats.glyph_instances as usize, cases.len());
+    assert_eq!(stats.draw_calls, 1);
+    let reference = capture(&renderer, &state, TARGET);
+
+    let srgb = TARGET.with_color_format(wgpu::TextureFormat::Bgra8UnormSrgb);
+    renderer
+        .prepare(&mut state, &queue, &list, srgb, SURFACE)
+        .unwrap();
+    let baseline = capture(&renderer, &state, srgb);
+    assert!(
+        baseline
+            .iter()
+            .zip(&reference)
+            .all(|(srgb, linear)| srgb[3] == linear[3])
+    );
+    for (left, tint) in cases {
+        let x = left + 12;
+        let [b, g, r, a] = at(&baseline, x, 12);
+        assert!((120..136).contains(&a), "{tint:?} edge alpha {a}");
+        let premultiplied = Color::from_srgb8(r, g, b, a);
+        let coverage = f32::from(at(&reference, x, 12)[3]) / 255.0;
+        assert!(
+            [premultiplied.r, premultiplied.g, premultiplied.b]
+                .into_iter()
+                .zip([tint.r, tint.g, tint.b])
+                .all(|(channel, original)| (channel - original * coverage).abs() <= 0.008),
+            "{tint:?} edge with coverage {coverage} decoded to {premultiplied:?}"
+        );
+    }
+
+    renderer.set_gamma(GammaParams {
+        gamma: 1.8,
+        contrast: 0.5,
+    });
+    assert_eq!(capture(&renderer, &state, srgb), baseline);
+}
 
 #[test]
 fn vector_icon_shares_text_batch_and_rasterizes_stroke_and_fill_at_each_dpi() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    let style = |x, y, width, height, color| {
-        NodeStyle::default().with(|style| {
-            style.position = Position::Absolute;
-            style.inset = EdgeInsets {
-                left: Some(Length::Px(x)),
-                top: Length::Px(y),
-                ..Default::default()
-            };
-            style.width = Length::Px(width);
-            style.height = Length::Px(height);
-            style.text_color = color;
-        })
-    };
     let icon = Icon::new([
-        IconPath::new("M3 5.5h18", IconStyle::Stroke { width: 1.0 }),
+        IconPath::new("M3e0 5.5a0 5 0 0 1 18 0", IconStyle::Stroke { width: 1.0 }),
         IconPath::new(
             "M12 10a6 6 0 1 1 0 12a6 6 0 1 1 0-12z M12 13a3 3 0 1 1 0 6a3 3 0 1 1 0-6z",
             IconStyle::EvenOddFill,
         ),
         IconPath::new("M19 1h3v3h-3z", IconStyle::Fill),
+        IconPath::new("M0 0H24V24H0Z L", IconStyle::Fill),
     ]);
     let icon_node = tree
         .spawn_child(
             root,
             NodeKind::Icon(icon),
-            style(4.0, 4.0, 32.0, 24.0, super::BLUE),
+            absolute_style(4.0, 4.0, 32.0, 24.0, super::BLUE),
         )
         .unwrap();
     let label = tree
         .spawn_child(
             root,
             NodeKind::Text("A".into()),
-            style(40.0, 4.0, 22.0, 24.0, super::RED),
+            absolute_style(40.0, 4.0, 22.0, 24.0, super::RED),
         )
         .unwrap();
     tree.set_text_style(

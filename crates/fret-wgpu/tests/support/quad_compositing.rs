@@ -1,12 +1,18 @@
+use fret_core::{
+    NodeKind, NodeStyle, UiTree,
+    layout::{Length, Overflow, Position, Size, ViewportMetrics, layout_tree},
+    paint::extract_draw_list,
+    text::{TextEditConfig, TextLayoutCache, TextStyle},
+};
 use fret_render::{
     ClipShape, Color, Corners, DrawCmd, DrawList, NineSliceInsets, QuadDecoration, Rect, UiSurface,
 };
-use fret_wgpu::WgpuUiRenderer;
+use fret_wgpu::{BackdropSource, WgpuUiRenderer, ortho_projection};
 use glam::Mat4;
 
 use super::{
-    BLUE, GREEN, RED, SURFACE, TARGET, WORLD_TARGET, at, headless_gpu, projection, quad,
-    render_pixels,
+    BLUE, GREEN, RED, SIDE, SURFACE, TARGET, WORLD_TARGET, at, headless_gpu, projection, quad,
+    read_pixels, record_pixels, render_pixels,
 };
 
 #[test]
@@ -41,6 +47,75 @@ fn quad_opacity_fades_opaque_fill_and_border_once() {
     assert_pixel_near(&pixels, 17, 28, [0, 0, 0, 128]);
     assert_pixel_near(&pixels, 28, 28, [128; 4]);
     assert_pixel_near(&pixels, 68, 28, [128; 4]);
+}
+
+#[test]
+fn auto_isolation_applies_background_and_text_opacity_once() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
+    let mut list = DrawList::new();
+    for background_on_text in [false, true] {
+        let mut tree = UiTree::new();
+        let faded = NodeStyle::default().with(|style| {
+            style.background = Color::from_srgb8(34, 34, 34, 255);
+            style.opacity = 0.5;
+            style.text_color = Color::WHITE;
+        });
+        let label = NodeKind::Text("Save".into());
+        let (root, label) = if background_on_text {
+            let id = tree.spawn(label, faded);
+            (id, id)
+        } else {
+            let root = tree.spawn(NodeKind::Box, faded);
+            let label = tree
+                .spawn_child(
+                    root,
+                    label,
+                    NodeStyle::default().with(|style| style.text_color = Color::WHITE),
+                )
+                .unwrap();
+            (root, label)
+        };
+        let bounds = Rect::new(8.0, 8.0, 96.0, 32.0);
+        tree.set_bounds(root, bounds);
+        tree.set_bounds(label, bounds);
+        tree.set_text_style(
+            label,
+            Some(TextStyle::default().with(|style| {
+                style.font_family = "Ahem".into();
+                style.font_size = Length::Px(16.0);
+            })),
+        )
+        .unwrap();
+        extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+
+        renderer
+            .prepare_with_resolver(&mut state, &queue, &list, TARGET, SURFACE, &text)
+            .unwrap();
+        assert_eq!(state.layer_count(), 1);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer
+            .prepare_layers(
+                &mut state,
+                &mut encoder,
+                [SIDE; 2],
+                BackdropSource::Clear(wgpu::Color::TRANSPARENT),
+            )
+            .unwrap();
+        let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
+            renderer.render_screen(&state, pass, [SIDE; 2]).unwrap();
+        });
+        let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
+        assert_pixel_near(&pixels, 100, 32, [2, 2, 2, 128]);
+        assert!(
+            pixels.contains(&[128; 4]),
+            "opaque text at half group opacity"
+        );
+        assert!(pixels.iter().all(|pixel| pixel[3] <= 128));
+    }
 }
 
 #[test]
@@ -119,6 +194,122 @@ fn rotated_quad_antialiases_both_sides_of_the_edge_at_one_sample() {
     assert_pixel_near(&pixels, 71, 40, [236; 4]);
     assert_eq!(at(&pixels, 71, 38), [0; 4]);
     assert_eq!(at(&pixels, 63, 46), [255; 4]);
+}
+
+#[test]
+fn scrolled_hairline_keeps_coverage_and_clipped_input_loses_its_ring() {
+    let mut tree = UiTree::new();
+    let viewport = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(SIDE as f32);
+            style.height = Length::Px(64.0);
+            style.overflow_x = Overflow::Clip;
+            style.overflow_y = Overflow::Scroll;
+            style.corners = Corners::all(6.0);
+        }),
+    );
+    let content = tree
+        .spawn_child(
+            viewport,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.height = Length::Px(96.0);
+                style.flex_shrink = 0.0;
+            }),
+        )
+        .unwrap();
+    let hairline = tree
+        .spawn_child(
+            content,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.position = Position::Absolute;
+                style.inset.left = Some(Length::Px(8.0));
+                style.inset.top = Length::Px(48.875);
+                style.width = Length::Px(64.0);
+                style.height = Length::Px(0.5);
+                style.background = Color::WHITE;
+            }),
+        )
+        .unwrap();
+    let input = tree
+        .spawn_child(
+            content,
+            NodeKind::Text("Edit".into()),
+            NodeStyle::default().with(|style| {
+                style.position = Position::Absolute;
+                style.inset.left = Some(Length::Px(8.0));
+                style.inset.top = Length::Px(84.0);
+                style.width = Length::Px(40.0);
+                style.height = Length::Px(12.0);
+                style.focusable = true;
+                style.text_color = Color::TRANSPARENT;
+                style.background = BLUE;
+                style.decoration = Some(Box::new(QuadDecoration {
+                    ring_color: RED,
+                    ring_width: 12.0,
+                    ..Default::default()
+                }));
+            }),
+        )
+        .unwrap();
+    tree.set_text_input(input, Some(TextEditConfig::default()));
+
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let mut text = TextLayoutCache::new();
+    for scale_factor in [1.0, 1.25, 1.5] {
+        let extent = SIDE as f32 / scale_factor;
+        tree.style_mut(hairline, |style| {
+            style.inset.top = Length::Px(33.0 / scale_factor - 0.25 + 16.125);
+        })
+        .unwrap();
+        layout_tree(
+            &mut tree,
+            ViewportMetrics::new((extent, 64.0)),
+            |_, _, _, _, _| Size::ZERO,
+        );
+        let _ = tree.set_scroll_offset(viewport, [0.0, 32.0]);
+        if tree.focused() != Some(input) {
+            assert!(tree.set_focus_in(viewport, input));
+        }
+        assert!(tree.set_scroll_offset(viewport, [0.0, 16.125]));
+        extract_draw_list(&tree, viewport, &mut text, scale_factor, &mut list);
+        assert!(list.commands().iter().any(|cmd| matches!(
+            cmd,
+            DrawCmd::SdfQuad {
+                decoration: Some(_),
+                ..
+            }
+        )));
+        let surface = UiSurface::Offscreen {
+            width: extent,
+            height: extent,
+            scale_factor,
+        };
+        let stats = renderer
+            .prepare(&mut state, &queue, &list, TARGET, surface)
+            .unwrap();
+        assert_eq!(stats.quad_instances, 1, "scale {scale_factor}");
+        let pixels = render_pixels(
+            &device,
+            &queue,
+            &renderer,
+            &state,
+            [ortho_projection(extent, extent)],
+            (TARGET, None),
+        );
+        // The 0.5 logical-pixel line straddles the boundary between rows 32 and 33.
+        let alpha = (255.0 * 0.25 * scale_factor).round() as u8;
+        assert_pixel_near(&pixels, 30, 32, [alpha; 4]);
+        assert_pixel_near(&pixels, 30, 33, [alpha; 4]);
+        assert_eq!(at(&pixels, 30, 31), [0; 4]);
+        assert_eq!(at(&pixels, 30, 34), [0; 4]);
+        assert_eq!(at(&pixels, 30, (62.0 * scale_factor) as u32), [0; 4]);
+    }
 }
 
 #[test]

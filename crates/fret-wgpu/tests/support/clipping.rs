@@ -1,6 +1,160 @@
 use super::*;
 
 #[test]
+fn shaped_clip_bounds_cull_quads_and_keep_disjoint_draws_batchable() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let white = texture(
+        &device,
+        1,
+        1,
+        FORMAT,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    put(&queue, &white, &[255; 4]);
+    renderer.register_external_texture(TextureId(1), texture_desc(&white));
+
+    let rotation = (glam::Mat4::from_translation(glam::vec3(32.0, 16.0, 0.0))
+        * glam::Mat4::from_rotation_z(std::f32::consts::FRAC_PI_4))
+    .to_cols_array_2d();
+    for (matrix, shape) in [
+        (
+            IDENTITY,
+            ClipShape::new(Rect::new(16.0, 16.0, 32.0, 32.0), Corners::all(8.0)),
+        ),
+        (rotation, ClipShape::rect(Rect::new(0.0, 0.0, 24.0, 24.0))),
+    ] {
+        let outside = Rect::new(80.0, 16.0, 24.0, 24.0);
+        let mut list = DrawList::new();
+        list.push(DrawCmd::PushTransform(matrix));
+        list.push(DrawCmd::PushClip(shape));
+        list.push(DrawCmd::PopTransform);
+        list.push(sprite(
+            1,
+            Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32),
+            RED,
+        ));
+        list.push(quad(outside, Color::WHITE));
+        list.push(DrawCmd::PopClip);
+        list.push(quad(outside, BLUE));
+        list.push(sprite(1, outside, GREEN));
+        let stats = renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap();
+        assert_eq!(
+            (
+                stats.quad_instances,
+                stats.sprite_instances,
+                stats.draw_calls
+            ),
+            (1, 2, 2)
+        );
+        let pixels = render_pixels(
+            &device,
+            &queue,
+            &renderer,
+            &state,
+            [projection()],
+            (TARGET, None),
+        );
+        assert_eq!(at(&pixels, 32, 32), [255, 0, 0, 255]);
+        assert_eq!(at(&pixels, 88, 24), [0, 255, 0, 255]);
+    }
+}
+
+#[test]
+fn rounded_textures_cull_in_surface_space_and_upload_only_live_clips() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let white = texture(
+        &device,
+        1,
+        1,
+        FORMAT,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    put(&queue, &white, &[255; 4]);
+    let texture = TextureId(1);
+    renderer.register_external_texture(texture, texture_desc(&white));
+
+    let mut list = DrawList::new();
+    let bounds = Rect::new(0.0, 0.0, 14.0, 14.0);
+    let corners = Corners::all(5.0);
+    list.push(DrawCmd::PushClip(ClipShape::new(
+        Rect::new(4.0, 60.0, 50.0, 40.0),
+        corners,
+    )));
+    list.push(sprite(texture.0, bounds, RED));
+    list.push(DrawCmd::PopClip);
+
+    let mut clip_transform = IDENTITY;
+    clip_transform[3] = [32.0, 8.0, 0.0, 1.0];
+    list.push(DrawCmd::PushTransform(clip_transform));
+    list.push(DrawCmd::PushClip(ClipShape::new(
+        Rect::new(4.0, 4.0, 34.0, 46.0),
+        corners,
+    )));
+    list.push(DrawCmd::PopTransform);
+    for (x, y, is_external) in [
+        (12.0, 18.0, false),
+        (40.0, 18.0, false),
+        (72.0, 38.0, true),
+        (50.0, 38.0, true),
+    ] {
+        let mut transform = IDENTITY;
+        // Local z affects surface x for the inverse clip, but the draw lies on z=0.
+        transform[2][0] = 0.5;
+        transform[3] = [x, y, 0.0, 1.0];
+        list.push(DrawCmd::PushTransform(transform));
+        list.push(if is_external {
+            DrawCmd::ExternalTexture {
+                bounds,
+                texture,
+                uv: UvRect::FULL,
+                tint: BLUE,
+                corners,
+            }
+        } else {
+            DrawCmd::Sprite {
+                bounds,
+                texture,
+                uv: UvRect::FULL,
+                tint: GREEN,
+                corners,
+                nine_slice: None,
+            }
+        });
+        list.push(DrawCmd::PopTransform);
+    }
+    list.push(DrawCmd::PopClip);
+
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!((stats.sprite_instances, stats.external_textures), (1, 1));
+    // Two drawables, their shared parent clip, and each drawable's own corners.
+    assert_eq!(
+        stats.instance_upload_bytes,
+        5 * size_of::<fret_wgpu::QuadInstance>() as u64
+    );
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 47, 25), [0, 255, 0, 255]);
+    assert_eq!(at(&pixels, 57, 45), [0, 0, 255, 255]);
+    for (x, y) in [(19, 25), (79, 45), (40, 18), (50, 38)] {
+        assert_eq!(at(&pixels, x, y), [0; 4]);
+    }
+}
+
+#[test]
 fn rounded_tree_clips_cover_child_quads_glyphs_sprites_and_external_textures() {
     let (device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device);

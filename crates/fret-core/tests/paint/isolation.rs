@@ -4,13 +4,123 @@ use fret_core::layout::{
 use fret_core::paint::extract_draw_list;
 use fret_core::text::TextLayoutCache;
 use fret_core::{NodeId, NodeKind, NodeStyle, Transform2d, UiTree, UiValue};
-use fret_render::{BlendMode, Color, DrawCmd, DrawList, MaterialId, Rect};
+use fret_render::{BlendMode, Color, DrawCmd, DrawList, MaterialId, QuadDecoration, Rect};
 
 fn child_box(tree: &mut UiTree, parent: NodeId, bounds: Rect, fill: Color) -> NodeId {
     let style = NodeStyle::default().with(|style| style.background = fill);
     let id = tree.spawn_child(parent, NodeKind::Box, style).unwrap();
     tree.set_bounds(id, bounds);
     id
+}
+
+#[test]
+fn auto_isolates_a_container_background_and_its_only_overlapping_child() {
+    let mut tree = UiTree::new();
+    let group = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.opacity = 0.5;
+            style.background = Color::from_srgb8(34, 34, 34, 255);
+        }),
+    );
+    let label = tree
+        .spawn_child(group, NodeKind::Text("Save".into()), NodeStyle::default())
+        .unwrap();
+    tree.set_bounds(group, Rect::new(0.0, 0.0, 100.0, 32.0));
+    tree.set_bounds(label, Rect::new(8.0, 4.0, 80.0, 24.0));
+    let mut text = super::ahem();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, group, &mut text, 1.0, &mut list);
+    assert!(matches!(list.commands(), [
+        DrawCmd::PushLayer { opacity: 0.5, blend_mode: BlendMode::SrcOver, .. },
+        DrawCmd::SdfQuad { opacity: 1.0, .. },
+        DrawCmd::GlyphRun { color, .. },
+        DrawCmd::PopLayer,
+    ] if color.a == 1.0));
+
+    tree.set_bounds(label, Rect::new(120.0, 4.0, 80.0, 24.0));
+    extract_draw_list(&tree, group, &mut text, 1.0, &mut list);
+    assert!(matches!(list.commands(), [
+        DrawCmd::SdfQuad { opacity: 0.5, .. },
+        DrawCmd::GlyphRun { color, .. },
+    ] if color.a == 0.5));
+}
+
+#[test]
+fn auto_isolates_overlapping_commands_from_a_single_node() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(
+        NodeKind::custom(MaterialId(7)),
+        NodeStyle::default().with(|style| {
+            style.opacity = 0.5;
+            style.background = Color::WHITE;
+        }),
+    );
+    tree.set_bounds(node, Rect::new(0.0, 0.0, 40.0, 40.0));
+    let mut text = TextLayoutCache::new();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, node, &mut text, 1.0, &mut list);
+    assert!(matches!(
+        list.commands(),
+        [
+            DrawCmd::PushLayer {
+                opacity: 0.5,
+                blend_mode: BlendMode::SrcOver,
+                ..
+            },
+            DrawCmd::SdfQuad { opacity: 1.0, .. },
+            DrawCmd::CustomMaterial { opacity: 1.0, .. },
+            DrawCmd::PopLayer,
+        ]
+    ));
+
+    tree.style_mut(node, |style| style.background = Color::TRANSPARENT)
+        .unwrap();
+    extract_draw_list(&tree, node, &mut text, 1.0, &mut list);
+    assert!(matches!(
+        list.commands(),
+        [DrawCmd::CustomMaterial { opacity: 0.5, .. }]
+    ));
+}
+
+#[test]
+fn non_finite_decoration_does_not_cull_a_visible_shadow() {
+    let mut tree = UiTree::new();
+    let clip = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.clip_children = true),
+    );
+    tree.set_bounds(clip, Rect::new(0.0, 0.0, 40.0, 40.0));
+    let child = child_box(
+        &mut tree,
+        clip,
+        Rect::new(48.0, 8.0, 16.0, 16.0),
+        Color::WHITE,
+    );
+    tree.style_mut(child, |style| {
+        style.decoration = Some(Box::new(QuadDecoration {
+            shadow_offset: [-16.0, f32::NAN],
+            shadow_spread: f32::INFINITY,
+            ring_width: f32::INFINITY,
+            ring_color: Color::WHITE,
+            ..Default::default()
+        }));
+    })
+    .unwrap();
+
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, clip, &mut TextLayoutCache::new(), 1.0, &mut list);
+    assert!(matches!(
+        list.commands(),
+        [
+            DrawCmd::PushClip(_),
+            DrawCmd::SdfQuad {
+                decoration: Some(_),
+                ..
+            },
+            DrawCmd::PopClip,
+        ]
+    ));
 }
 
 #[test]

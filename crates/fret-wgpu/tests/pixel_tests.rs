@@ -131,13 +131,37 @@ fn record_pixels(
     depth: Option<f32>,
     record: impl FnOnce(&mut wgpu::RenderPass<'_>),
 ) -> wgpu::Buffer {
+    record_pixels_from_scene(device, encoder, key, depth, None, record)
+}
+
+fn record_pixels_from_scene(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    key: PassTargetKey,
+    depth: Option<f32>,
+    scene: Option<&wgpu::Texture>,
+    record: impl FnOnce(&mut wgpu::RenderPass<'_>),
+) -> wgpu::Buffer {
     let target = texture(
         device,
         SIDE,
         SIDE,
         key.color_format,
-        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
     );
+    let load = if let Some(scene) = scene {
+        assert_eq!(key.sample_count(), 1);
+        encoder.copy_texture_to_texture(
+            scene.as_image_copy(),
+            target.as_image_copy(),
+            target.size(),
+        );
+        wgpu::LoadOp::Load
+    } else {
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+    };
     let view = target.create_view(&Default::default());
     let msaa = (key.sample_count() > 1).then(|| {
         sampled_texture(
@@ -175,7 +199,7 @@ fn record_pixels(
                 depth_slice: None,
                 resolve_target: msaa.as_ref().map(|_| &view),
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -716,7 +740,7 @@ fn world_panel_reuses_geometry_when_its_model_matrix_moves() {
     };
     let initial = pixels(&renderer, &panel);
     assert_eq!(at(&initial, 8, 8), [0, 255, 0, 255]);
-    assert_eq!(at(&initial, 100, 100), [0; 4]);
+    assert_eq!(at(&initial, 101, 101), [0; 4]);
     let transform = glam::Mat4::from_translation(glam::vec3(0.1, -0.1, 0.0))
         * glam::Mat4::from_rotation_z(std::f32::consts::PI);
     assert_no_upload(
@@ -726,7 +750,7 @@ fn world_panel_reuses_geometry_when_its_model_matrix_moves() {
     );
     let moved = pixels(&renderer, &panel);
     assert_eq!(at(&moved, 8, 8), [0; 4]);
-    assert_eq!(at(&moved, 100, 100), [0, 255, 0, 255]);
+    assert_eq!(at(&moved, 101, 101), [0, 255, 0, 255]);
 }
 
 #[test]
@@ -885,6 +909,35 @@ fn only_submitted_staging_uploads_can_be_drawn_or_reused() {
             .prepare(&mut state, &queue, &list, TARGET, SURFACE)
             .unwrap();
         assert_eq!(retry.instance_upload_bytes > 0, unresolved_font);
+        if !unresolved_font {
+            {
+                let mut unused_encoder = device.create_command_encoder(&Default::default());
+                let warm = renderer
+                    .prepare_with_staging(
+                        &mut state,
+                        &list,
+                        TARGET,
+                        SURFACE,
+                        &font_resolver(|_| None),
+                        InstanceUpload {
+                            queue: &queue,
+                            encoder: &mut unused_encoder,
+                            belt: &mut belt,
+                        },
+                    )
+                    .unwrap();
+                assert_no_upload(warm.stats());
+            }
+            let pixels = render_pixels(
+                &device,
+                &queue,
+                &renderer,
+                &state,
+                [projection()],
+                (TARGET, None),
+            );
+            assert_eq!(at(&pixels, 8, 8), [255, 0, 0, 255]);
+        }
     }
 }
 

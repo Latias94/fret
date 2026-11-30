@@ -93,7 +93,7 @@ impl LayerTarget {
 
 #[derive(Debug, Default)]
 pub(super) struct TargetConversion {
-    raster: Option<wgpu::TextureView>,
+    raster: FxHashMap<wgpu::Extent3d, wgpu::TextureView>,
     shader: Option<wgpu::ShaderModule>,
     pipelines: FxHashMap<(wgpu::TextureFormat, OutputPass), wgpu::RenderPipeline>,
 }
@@ -104,23 +104,19 @@ impl TargetConversion {
         device: &wgpu::Device,
         size: wgpu::Extent3d,
     ) -> wgpu::TextureView {
-        if let Some(raster) = self
-            .raster
-            .as_ref()
-            .filter(|view| view.texture().size() == size)
-        {
-            return raster.clone();
-        }
-        let raster = color_texture(
-            device,
-            "Fret Vello conversion source",
-            size,
-            wgpu::TextureFormat::Rgba16Float,
-            1,
-        )
-        .create_view(&Default::default());
-        self.raster = Some(raster.clone());
-        raster
+        self.raster
+            .entry(size)
+            .or_insert_with(|| {
+                color_texture(
+                    device,
+                    "Fret Vello conversion source",
+                    size,
+                    wgpu::TextureFormat::Rgba16Float,
+                    1,
+                )
+                .create_view(&Default::default())
+            })
+            .clone()
     }
 
     pub(super) fn write(
@@ -285,4 +281,56 @@ fn encode_pass(
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &group, &[]);
     pass.draw(0..3, 0..1);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::vello_layer::{VelloLayerId, VelloLayerRenderer, vello_gpu};
+
+    #[test]
+    fn conversion_reuses_dirty_layer_buckets_until_reset() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut layers = VelloLayerRenderer::new(&device, &queue);
+        let bindings = vello_gpu::TextureBindings::new();
+        let scenes = [
+            vello_gpu::Scene::new(48, 26),
+            vello_gpu::Scene::new(26, 48),
+            vello_gpu::Scene::new(60, 29),
+        ];
+        let render = |layers: &mut VelloLayerRenderer, revision, order: [usize; 3]| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut prepass = layers.begin_prepass();
+            for index in order {
+                prepass
+                    .render(
+                        &mut encoder,
+                        VelloLayerId(index as u32),
+                        revision,
+                        &scenes[index],
+                        &bindings,
+                        VelloLayerOptions::default(),
+                    )
+                    .unwrap();
+            }
+            prepass.submitted(&queue.submit([encoder.finish()]));
+        };
+        render(&mut layers, 1, [0, 1, 2]);
+        let original = layers.conversion.raster.clone();
+        assert_eq!(original.len(), 2, "wide and tall backing buckets");
+        render(&mut layers, 2, [2, 1, 0]);
+        assert_eq!(layers.conversion.raster, original);
+        assert_eq!(layers.clear().len(), 3);
+        assert_eq!(layers.conversion.raster, original);
+        assert!(layers.reset_and_shrink().is_empty());
+        assert!(layers.conversion.raster.is_empty());
+        render(&mut layers, 3, [0, 1, 2]);
+        assert_eq!(layers.conversion.raster.len(), original.len());
+        for (size, view) in original {
+            assert_ne!(layers.conversion.raster[&size], view);
+        }
+    }
 }

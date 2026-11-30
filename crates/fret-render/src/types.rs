@@ -253,6 +253,33 @@ impl NineSliceInsets {
             inset_scale: Self::unit_scale(),
         }
     }
+
+    /// Replaces invalid widths with zero and an invalid scale with one texel per logical pixel.
+    /// Clamps finite inputs to keep shader reciprocals in the normal floating-point range.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let max = f32::MIN_POSITIVE.recip();
+        let [left, right, top, bottom] =
+            [self.left, self.right, self.top, self.bottom].map(|width| {
+                if width.is_finite() {
+                    width.clamp(0.0, max)
+                } else {
+                    0.0
+                }
+            });
+        let inset_scale = if self.inset_scale.is_finite() && self.inset_scale > 0.0 {
+            self.inset_scale.clamp(f32::MIN_POSITIVE, max)
+        } else {
+            Self::unit_scale()
+        };
+        Self {
+            left,
+            right,
+            top,
+            bottom,
+            inset_scale,
+        }
+    }
 }
 
 /// Normalized UV sub-rectangle (`0.0..=1.0`), directly compatible with `tex-packer` atlas regions.

@@ -1,15 +1,202 @@
-use fret_render::{Color, DrawList, Rect, font_resolver};
-use fret_wgpu::{ColorTransfer, GammaParams, UiPassState, WgpuUiRenderer};
+use fret_render::{BlendMode, Color, DrawCmd, DrawList, Rect, UiSurface, font_resolver};
+use fret_wgpu::{BackdropSource, ColorTransfer, GammaParams, UiPassState, WgpuUiRenderer};
 
 use super::{
-    SIDE, SURFACE, TARGET, assert_no_upload, at, headless_gpu, positioned_glyph, projection, quad,
-    regular_font, render_pixels,
+    IDENTITY, SIDE, SURFACE, TARGET, assert_no_upload, at, headless_gpu, positioned_glyph,
+    projection, quad, read_pixels, record_pixels, regular_font, render_pixels,
 };
 
 const HALF: u32 = SIDE / 2;
 
 fn ink(pixels: &[[u8; 4]], x: u32, y: u32) -> [u8; 2] {
     [255 - at(pixels, x, y)[0], at(pixels, x + HALF, y)[0]]
+}
+
+fn linear_to_srgb(linear: f32) -> f32 {
+    if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn unorm_byte(value: f32) -> u8 {
+    (value * 255.0).round() as u8
+}
+
+#[test]
+fn glyph_baselines_snap_only_for_unresampled_screen_translations() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let font = font_test_data::AHEM;
+    let fonts = font_resolver(|_| Some(regular_font(font)));
+    let world_from_pixels = glam::Mat4::from_scale_rotation_translation(
+        glam::vec3(1.0, -1.0, 1.0),
+        glam::Quat::IDENTITY,
+        glam::vec3(HALF as f32, HALF as f32, 0.0),
+    );
+    let world = UiSurface::WorldSpace3D {
+        width: SIDE as f32,
+        height: SIDE as f32,
+        pixels_per_unit: 1.0,
+        model_matrix: world_from_pixels.to_cols_array_2d(),
+    };
+
+    for (name, surface, transform, snap) in [
+        (
+            "translation",
+            SURFACE,
+            glam::Mat4::from_translation(glam::vec3(0.0, 0.125, 0.0)).to_cols_array_2d(),
+            true,
+        ),
+        (
+            "rotation",
+            SURFACE,
+            glam::Mat4::from_rotation_z(0.125).to_cols_array_2d(),
+            false,
+        ),
+        (
+            "resampling",
+            SURFACE,
+            glam::Mat4::from_scale(glam::vec3(2.0, 2.0, 1.0)).to_cols_array_2d(),
+            false,
+        ),
+        ("world space", world, IDENTITY, false),
+    ] {
+        let [first, second] = [32.0, 32.2].map(|y| {
+            let mut list = DrawList::new();
+            list.push(DrawCmd::PushTransform(transform));
+            list.push_glyph_run(&[positioned_glyph(font, 'A', 12, 20.0, y)], Color::WHITE);
+            list.push(DrawCmd::PopTransform);
+            let stats = renderer
+                .prepare_with_resolver(&mut state, &queue, &list, TARGET, surface, &fonts)
+                .unwrap();
+            assert_eq!(stats.glyph_instances, 1);
+            render_pixels(
+                &device,
+                &queue,
+                &renderer,
+                &state,
+                [projection()],
+                (TARGET, None),
+            )
+        });
+        assert!(
+            first.iter().any(|pixel| pixel[3] == 255),
+            "{name} lost the glyph"
+        );
+        assert_eq!(
+            first == second,
+            snap,
+            "unexpected baseline placement in {name}"
+        );
+    }
+}
+
+#[test]
+fn dim_text_uses_perceptual_weight_at_both_srgb_layer_opacities() {
+    const ROW_HEIGHT: u32 = 32;
+    const FADED_OPACITY: f32 = 0.95;
+
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let font = ttf_noto_sans::REGULAR;
+    let fonts = font_resolver(|_| Some(regular_font(font)));
+    let glyph = positioned_glyph(font, 'O', 12, 12.25, 24.0);
+    let colors = [[0xa1, 0xa1, 0xaa], [0x60, 0xa5, 0xfa], [0xf8, 0x71, 0x71]];
+    let mut capture = |target, opacity| -> Vec<[u8; 4]> {
+        let mut list = DrawList::new();
+        for (row, [r, g, b]) in colors.into_iter().enumerate() {
+            let foreground = Color::from_srgb8(r, g, b, 255);
+            let y = row as f32 * ROW_HEIGHT as f32;
+            list.push_glyph_run_at(&[glyph], foreground, (0.0, y));
+            for opacity in [opacity, 1.0] {
+                list.push(DrawCmd::PushLayer {
+                    opacity,
+                    blend_mode: BlendMode::SrcOver,
+                    bounds: Rect::new(HALF as f32, y, ROW_HEIGHT as f32, ROW_HEIGHT as f32),
+                });
+            }
+            list.push_glyph_run_at(&[glyph], foreground, (HALF as f32, y));
+            list.push(DrawCmd::PopLayer);
+            list.push(DrawCmd::PopLayer);
+        }
+        let stats = renderer
+            .prepare_with_resolver(&mut state, &queue, &list, target, SURFACE, &fonts)
+            .unwrap();
+        assert_eq!(stats.glyph_instances as usize, 2 * colors.len());
+        assert_eq!(state.layer_count(), 2 * colors.len());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer
+            .prepare_layers(
+                &mut state,
+                &mut encoder,
+                [SIDE; 2],
+                BackdropSource::Clear(wgpu::Color::TRANSPARENT),
+            )
+            .unwrap();
+        let readback = record_pixels(&device, &mut encoder, target, None, |pass| {
+            renderer.render_screen(&state, pass, [SIDE; 2]).unwrap();
+        });
+        read_pixels(&device, queue.submit([encoder.finish()]), &readback)
+    };
+    let linear = capture(TARGET, 1.0);
+    let srgb = TARGET.with_color_format(wgpu::TextureFormat::Bgra8UnormSrgb);
+    let full = capture(srgb, 1.0);
+    let faded = capture(srgb, FADED_OPACITY);
+
+    for (row, [r, g, b]) in colors.into_iter().enumerate() {
+        let name = format!("#{r:02X}{g:02X}{b:02X}");
+        let color = Color::from_srgb8(r, g, b, 255);
+        let lightness = linear_to_srgb(0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b);
+        let mut has_mid_edge = false;
+        let top = row as u32 * ROW_HEIGHT;
+        for y in top..top + ROW_HEIGHT {
+            for x in 0..HALF {
+                let reference = at(&linear, x, y);
+                let direct = at(&full, x, y);
+                let mask = f32::from(reference[3]) / 255.0;
+                let endpoints = Color::from_srgb(mask, 1.0 - mask, 0.0, 1.0);
+                let expected_alpha =
+                    unorm_byte((1.0 - endpoints.g) * (1.0 - lightness) + endpoints.r * lightness);
+                assert!(
+                    direct[3].abs_diff(expected_alpha) <= 2,
+                    "{name} at ({x}, {y}): expected alpha {expected_alpha}, got {direct:?}"
+                );
+                if (112..144).contains(&reference[3]) {
+                    has_mid_edge = true;
+                    assert!(
+                        direct[3] < reference[3] - 8,
+                        "{name} at ({x}, {y}): {reference:?} to {direct:?}"
+                    );
+                }
+
+                // BGRA stores the premultiplied RGB channels in sRGB and alpha in linear light.
+                let [b, g, r, a] = direct;
+                let color = Color::from_srgb8(r, g, b, a);
+                let [b, g, r] = [color.b, color.g, color.r]
+                    .map(|channel| unorm_byte(linear_to_srgb(channel * FADED_OPACITY)));
+                let faded_pixel = [b, g, r, unorm_byte(color.a * FADED_OPACITY)];
+                for (case, actual, expected) in [
+                    ("linear layer", at(&linear, x + HALF, y), reference),
+                    ("opaque sRGB layer", at(&full, x + HALF, y), direct),
+                    ("faded sRGB layer", at(&faded, x + HALF, y), faded_pixel),
+                    ("direct sRGB", at(&faded, x, y), direct),
+                ] {
+                    assert!(
+                        actual
+                            .into_iter()
+                            .zip(expected)
+                            .all(|(a, b)| a.abs_diff(b) <= 2),
+                        "{name} {case} at ({x}, {y}): expected {expected:?}, got {actual:?}"
+                    );
+                }
+            }
+        }
+        assert!(has_mid_edge, "{name} glyph has no mid-coverage edge");
+    }
 }
 
 #[test]

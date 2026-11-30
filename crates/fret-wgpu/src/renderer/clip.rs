@@ -22,6 +22,14 @@ impl ClipState {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct ClipRecord {
+    bounds: Rect,
+    params: [[f32; 4]; 4],
+    parent: u32,
+    auxiliary: u32,
+}
+
 impl Geometry {
     pub(super) fn clip_shape(
         &mut self,
@@ -34,28 +42,39 @@ impl Geometry {
             return ClipState::EMPTY;
         }
         let matrix = self.transforms[transform];
+        let [_, _, z, _] = matrix;
+        // The inverse clip applies at every depth. Its planar rectangle bounds the
+        // covered surface only when the local z axis leaves surface xy/w unchanged.
+        let transformed = if transform == 0 {
+            Some(local)
+        } else if [z[0], z[1], z[3]] == [0.0; 3] {
+            transformed_bounds(local, matrix).filter(|&bounds| finite_bounds(bounds))
+        } else {
+            None
+        };
+        let rect = transformed.map_or(parent.rect, |bounds| parent.rect.intersection(bounds));
+        if rect.is_empty() {
+            return ClipState::EMPTY;
+        }
         let radii = radii(shape.corners);
-        if radii == [0.0; 4]
-            && axis_aligned(matrix)
-            && let Some(bounds) = transformed_bounds(local, matrix).filter(|&b| finite_bounds(b))
-        {
-            return ClipState {
-                rect: parent.rect.intersection(bounds),
-                ..parent
-            };
+        if radii == [0.0; 4] && transformed.is_some() && axis_aligned(matrix) {
+            return ClipState { rect, ..parent };
         }
 
         let Some([x, y, w]) = clip_inverse_rows(matrix) else {
             return ClipState::EMPTY;
         };
         // The clip's coordinate system stays fixed across subsequent transform changes.
-        let chain = self.register_auxiliary(QuadInstance {
-            bounds: cast(shape.bounds),
-            params: [x, y, w, radii, [0.0; 4]],
-            meta: [parent.chain, 0, 0, 0],
-            ..QuadInstance::default()
+        self.clip_records.push(ClipRecord {
+            bounds: shape.bounds,
+            params: [x, y, w, radii],
+            parent: parent.chain,
+            auxiliary: 0,
         });
-        ClipState { chain, ..parent }
+        ClipState {
+            rect,
+            chain: self.clip_records.len() as u32,
+        }
     }
 
     pub(super) fn texture_clip(
@@ -69,6 +88,37 @@ impl Geometry {
             return parent;
         }
         self.clip_shape(parent, ClipShape::new(bounds, corners), transform)
+    }
+
+    /// Publishes only the shaped clip records referenced by an accepted draw.
+    pub(super) fn materialize_clip(&mut self, chain: u32) -> u32 {
+        if chain == 0 {
+            return 0;
+        }
+        let start = self.auxiliary.len();
+        let mut index = chain;
+        while index != 0 {
+            let record = &mut self.clip_records[(index - 1) as usize];
+            if record.auxiliary != 0 {
+                break;
+            }
+            let [x, y, w, radii] = record.params;
+            self.auxiliary.push(QuadInstance {
+                bounds: cast(record.bounds),
+                params: [x, y, w, radii, [0.0; 4]],
+                meta: [record.parent, 0, 0, 0],
+                ..QuadInstance::default()
+            });
+            record.auxiliary = self.auxiliary.len() as u32;
+            index = record.parent;
+        }
+        // The new records now have slots. Rewrite links from CPU handles to upload indices.
+        for record in &mut self.auxiliary[start..] {
+            if let Some(parent) = record.meta[0].checked_sub(1) {
+                record.meta[0] = self.clip_records[parent as usize].auxiliary;
+            }
+        }
+        self.clip_records[(chain - 1) as usize].auxiliary
     }
 }
 
@@ -87,12 +137,8 @@ fn radii(corners: Corners) -> [f32; 4] {
 }
 
 fn axis_aligned(matrix: Matrix) -> bool {
-    let [x, y, z, _] = matrix;
-    affine_xy(matrix)
-        && z[0] == 0.0
-        && z[1] == 0.0
-        && z[3] == 0.0
-        && (x[1] == 0.0 && y[0] == 0.0 || x[0] == 0.0 && y[1] == 0.0)
+    let [x, y, ..] = matrix;
+    affine_xy(matrix) && (x[1] == 0.0 && y[0] == 0.0 || x[0] == 0.0 && y[1] == 0.0)
 }
 
 fn clip_inverse_rows(mut matrix: Matrix) -> Option<[[f32; 4]; 3]> {

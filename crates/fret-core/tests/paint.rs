@@ -204,7 +204,7 @@ fn translates_cached_glyph_origins_after_a_local_bounds_change() {
 }
 
 #[test]
-fn opacity_compounds_through_cached_scopes_and_restores_siblings() {
+fn opacity_groups_reconcile_through_cached_scopes_and_restore_siblings() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
@@ -261,15 +261,23 @@ fn opacity_compounds_through_cached_scopes_and_restores_siblings() {
     let mut cache = ahem();
     let mut list = DrawList::new();
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
-    assert!(matches!(list.commands(), [
-        DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 0.5, .. },
-        DrawCmd::SdfQuad { fill: Color::WHITE, border_color: Color::BLACK, opacity: 0.25, .. },
+    assert!(
+        matches!(list.commands(), [
+        DrawCmd::PushLayer { opacity: 0.5, .. },
+        DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 1.0, .. },
+        DrawCmd::PushLayer { opacity: 0.5, .. },
+        DrawCmd::SdfQuad { fill: Color::WHITE, border_color: Color::BLACK, opacity: 1.0, .. },
         DrawCmd::PushClip(clip),
         DrawCmd::GlyphRun { color, .. },
         DrawCmd::Sprite { tint: sprite_tint, .. },
         DrawCmd::PopClip,
+        DrawCmd::PopLayer,
         DrawCmd::ExternalTexture { tint, .. },
-    ] if clip.bounds == rect && color.a == 0.125 && sprite_tint.a == 0.25 && tint.a == 0.5));
+        DrawCmd::PopLayer,
+    ] if clip.bounds == rect && color.a == 0.5 && sprite_tint.a == 1.0 && tint.a == 1.0),
+        "{:?}",
+        list.commands()
+    );
     let commands = list.commands().to_vec();
     let capacity = list.capacities().0;
 
@@ -283,7 +291,10 @@ fn opacity_compounds_through_cached_scopes_and_restores_siblings() {
         extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
         assert!(list.is_balanced());
         assert!(list.glyphs().is_empty());
-        assert_eq!(list.commands(), [commands[0].clone(), commands[6].clone()]);
+        assert!(matches!(list.commands(), [
+            DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 0.5, .. },
+            DrawCmd::ExternalTexture { tint, .. },
+        ] if tint.a == 0.5));
     }
 
     assert!(tree.apply_property(branch, "opacity", &UiValue::F64(0.5)));
@@ -680,38 +691,45 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
     let mut list = DrawList::new();
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
     assert!(list.is_balanced());
-    assert!(matches!(
-        list.commands(),
-        [
-            DrawCmd::PushClip(_),
-            DrawCmd::PushTransform(_),
-            DrawCmd::SdfQuad {
-                shadow_blur: 2.0,
-                opacity: 0.5,
-                ..
-            },
-            DrawCmd::PushClip(_),
-            DrawCmd::CustomMaterial {
-                vertex_count: 4,
-                opacity: 0.25,
-                ..
-            },
-            DrawCmd::PopClip,
-            DrawCmd::PopTransform,
-            DrawCmd::PopClip,
-            DrawCmd::SdfQuad {
-                fill: Color::WHITE,
-                opacity: 1.0,
-                ..
-            },
-        ]
-    ));
+    assert!(
+        matches!(
+            list.commands(),
+            [
+                DrawCmd::PushClip(_),
+                DrawCmd::PushTransform(_),
+                DrawCmd::PushLayer { opacity: 0.5, .. },
+                DrawCmd::SdfQuad {
+                    shadow_blur: 2.0,
+                    opacity: 1.0,
+                    ..
+                },
+                DrawCmd::PushClip(_),
+                DrawCmd::CustomMaterial {
+                    vertex_count: 4,
+                    opacity: 0.5,
+                    ..
+                },
+                DrawCmd::PopClip,
+                DrawCmd::PopLayer,
+                DrawCmd::PopTransform,
+                DrawCmd::PopClip,
+                DrawCmd::SdfQuad {
+                    fill: Color::WHITE,
+                    opacity: 1.0,
+                    ..
+                },
+            ]
+        ),
+        "{:?}",
+        list.commands()
+    );
+    let with_overlay = list.commands().to_vec();
     assert_eq!(tree.hit_test(root, 115.0, 5.0), Some(overlay));
     assert!(tree.close_layer(overlay));
     assert_eq!(tree.hit_test(root, 115.0, 5.0), Some(effect));
     assert_ne!(tree.hit_test(root, 125.0, 5.0), Some(effect));
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
-    assert_eq!(list.commands().len(), 8);
+    assert_eq!(list.commands(), &with_overlay[..with_overlay.len() - 1]);
 }
 
 #[test]

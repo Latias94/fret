@@ -186,6 +186,9 @@ pub(super) fn pack_quad_style(
             });
         }
     }
+    if blur > 0.0 {
+        flags |= DECORATED_OUTSET_FLAG;
+    }
     if !projected && extra.is_none() && blur == 0.0 && widths == [0.0; 4] && radii == [0.0; 4] {
         flags |= SIMPLE_PRIMITIVE_FLAG;
     }
@@ -202,7 +205,8 @@ pub(super) fn pack_quad_style(
 }
 
 fn finite_length(value: f32) -> f32 {
-    if (6.0 * value).is_finite() {
+    // The padded span can include twice the sum of three blur lengths, offset and spread.
+    if (12.0 * value).is_finite() {
         value
     } else {
         0.0

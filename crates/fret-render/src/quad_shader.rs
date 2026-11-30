@@ -13,7 +13,8 @@ struct Globals {
     gamma: f32,
     contrast: f32,
     hdr_white_scale: f32,
-    padding: f32,
+    // Apply display-space glyph weighting when blending into a linear attachment.
+    glyph_display_srgb: u32,
     attachment_size: vec2<f32>,
     local_transform: mat4x4<f32>,
 }
@@ -43,7 +44,7 @@ fn quad_vertex(vertex: u32, instance: u32, padding: f32) -> QuadVertex {
 
 fn outside_clip(in_vertex: QuadVertex, rect: vec4<f32>) -> bool {
     let surface = in_vertex.surface_position;
-    if surface.w == 0.0 { return true; }
+    if surface.w <= 0.0 { return true; }
     let point = surface.xy / surface.w;
     return any(point < rect.xy) || any(point >= rect.zw);
 }

@@ -181,9 +181,10 @@ fn focus_ring_clears_the_parent_clip_and_respects_surface_bounds_and_paint_order
     list.push(DrawCmd::PopClip);
     list.push(DrawCmd::PopClip);
     // This quad is fully clipped even though its ring would intersect the clip.
-    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
-        8.0, 8.0, 10.0, 10.0,
-    ))));
+    list.push(DrawCmd::PushClip(ClipShape::new(
+        Rect::new(8.0, 8.0, 10.0, 10.0),
+        Corners::all(2.0),
+    )));
     list.push(focus(Rect::new(19.0, 8.0, 10.0, 10.0)));
     list.push(DrawCmd::PopClip);
     let surface = UiSurface::Offscreen {
@@ -214,7 +215,130 @@ fn focus_ring_clears_the_parent_clip_and_respects_surface_bounds_and_paint_order
     assert_eq!(at(&pixels, 96, 36), [0; 4]);
     assert_eq!(at(&pixels, 17, 13), [0; 4]);
     assert_eq!(at(&pixels, 31, 13), [0; 4]);
-    assert_eq!((stats.sprite_instances, stats.draw_calls), (1, 2));
+    assert_eq!(
+        (
+            stats.quad_instances,
+            stats.sprite_instances,
+            stats.draw_calls
+        ),
+        (1, 1, 2)
+    );
+}
+
+#[test]
+fn abutting_ring_and_contact_shadow_keep_the_quads_edge_coverage() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    for (x, decoration) in [
+        (
+            16.5,
+            QuadDecoration {
+                ring_color: BLUE,
+                ring_width: 2.0,
+                ..Default::default()
+            },
+        ),
+        (
+            48.5,
+            QuadDecoration {
+                shadow_color: BLUE,
+                shadow_offset: [12.0, 0.0],
+                ..Default::default()
+            },
+        ),
+        (
+            80.5,
+            QuadDecoration {
+                shadow_color: BLUE,
+                shadow_offset: [12.0, 0.0],
+                ring_color: BLUE,
+                ring_width: 1.0,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let decoration = list.push_decoration(decoration);
+        list.push(DrawCmd::SdfQuad {
+            bounds: Rect::new(x, 16.0, 16.0, 16.0),
+            fill: GREEN,
+            border_color: Color::TRANSPARENT,
+            border_width: NineSliceInsets::default(),
+            corners: Corners::default(),
+            shadow_blur: 0.0,
+            decoration: Some(decoration),
+            opacity: 1.0,
+        });
+    }
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_pixel_near(&pixels, 16, 24, [0, 128, 128, 255]);
+    assert_pixel_near(&pixels, 48, 24, [0, 128, 0, 255]);
+    assert_pixel_near(&pixels, 47, 24, [0, 0, 0, 128]);
+    assert_pixel_near(&pixels, 80, 24, [0, 128, 128, 255]);
+    assert_pixel_near(&pixels, 79, 24, [0, 0, 128, 128]);
+}
+
+#[test]
+fn contact_shadow_is_continuous_across_alpha_and_caster_collapse() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let lower_alpha = list.push_decoration(QuadDecoration {
+        shadow_color: Color::from_linear(0.0, 0.0, 0.0, 0.49),
+        ..Default::default()
+    });
+    let [thin, collapsed] = [-7.99, -8.01].map(|shadow_spread| {
+        list.push_decoration(QuadDecoration {
+            shadow_spread,
+            ..Default::default()
+        })
+    });
+    for (x, decoration) in [
+        (16.0, None),
+        (48.0, Some(lower_alpha)),
+        (80.0, Some(thin)),
+        (112.0, Some(collapsed)),
+    ] {
+        list.push(DrawCmd::SdfQuad {
+            bounds: Rect::new(x, 16.0, 16.0, 16.0),
+            fill: GREEN,
+            border_color: Color::TRANSPARENT,
+            border_width: NineSliceInsets::default(),
+            corners: Corners::default(),
+            shadow_blur: 2.0,
+            decoration,
+            opacity: 1.0,
+        });
+    }
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    let default = at(&pixels, 15, 24)[3];
+    let authored = at(&pixels, 47, 24)[3];
+    assert!((1..=5).contains(&default.saturating_sub(authored)));
+    assert_pixel_near(&pixels, 79, 24, [0, 0, 0, 128]);
+    assert_pixel_near(&pixels, 111, 24, [0, 0, 0, 128]);
+    assert_eq!(at(&pixels, 110, 24), [0; 4]);
 }
 
 #[test]

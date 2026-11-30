@@ -1,13 +1,16 @@
 use std::collections::HashSet;
 
 use fret_render::{
-    Color, DrawList, FontScope, GlyphKey, PositionedGlyph, UiSurface, font_resolver,
-    next_font_namespace,
+    Color, DrawList, FontScope, GlyphKey, Icon, IconPath, IconStyle, PositionedGlyph, Rect,
+    UiSurface, font_resolver, next_font_namespace,
 };
-use fret_wgpu::{UiPassState, WgpuUiRenderer};
+use fret_wgpu::{RenderError, UiPassState, WgpuUiRenderer, atlas::GlyphAtlasBudget};
 use swash::FontRef;
 
-use super::{TARGET, assert_no_upload, headless_gpu, read_pixels, regular_font, texture};
+use super::{
+    SIDE, TARGET, assert_no_upload, at, headless_gpu, read_pixels, record_pixels, regular_font,
+    texture,
+};
 
 // Noto Sans CJK SC 2.004 subset U+4E00–U+53FB. See the adjacent OFL notice.
 const CJK: &[u8] = include_bytes!("../fixtures/atlas_cjk.otf");
@@ -25,6 +28,135 @@ const SURFACE: UiSurface = UiSurface::Offscreen {
     height: HEIGHT as f32 / SCALE,
     scale_factor: SCALE,
 };
+
+fn filled_icon(side: f32, color: Color) -> DrawList {
+    let icon = Icon::new([IconPath::new("M0 0H24V24H0Z", IconStyle::Fill)]);
+    let mut list = DrawList::new();
+    list.push_icon(&icon, Rect::new(0.0, 0.0, side, side), color);
+    list
+}
+
+#[test]
+fn page_budget_counts_cleared_pages_until_recorded_draws_finish() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    renderer.set_glyph_atlas_budget(GlyphAtlasBudget {
+        max_pages: 1,
+        ..Default::default()
+    });
+    let mut old = renderer.create_pass_state();
+    let mut replacement = renderer.create_pass_state();
+    let first = filled_icon(48.0, super::BLUE);
+    let next = filled_icon(48.0, super::RED);
+    renderer
+        .prepare(&mut old, &queue, &first, TARGET, super::SURFACE)
+        .unwrap();
+
+    renderer.clear_glyph_atlas();
+    assert_eq!(renderer.glyph_atlas_page_count(), 0);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
+        renderer.render_screen(&old, pass, [SIDE; 2]).unwrap();
+    });
+    drop(old);
+    assert!(matches!(
+        renderer.prepare(&mut replacement, &queue, &next, TARGET, super::SURFACE),
+        Err(RenderError::GlyphAtlasFull)
+    ));
+
+    let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
+    assert_eq!(at(&pixels, 16, 16), [0, 0, 255, 255]);
+    let stats = renderer
+        .prepare(&mut replacement, &queue, &next, TARGET, super::SURFACE)
+        .unwrap();
+    assert_eq!(stats.glyph_instances, 1);
+    assert_eq!(renderer.glyph_atlas_page_count(), 1);
+}
+
+#[test]
+fn unsupported_color_format_releases_prepared_glyph_pages() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let list = filled_icon(24.0, super::BLUE);
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, super::SURFACE)
+        .unwrap();
+    assert_eq!(stats.glyph_instances, 1);
+    assert_eq!(renderer.reclaim_unused_glyph_pages(), 0);
+
+    let format = wgpu::TextureFormat::Rgba8Uint;
+    let rejected = TARGET.with_color_format(format);
+    assert!(matches!(
+        renderer.prepare(&mut state, &queue, &list, rejected, super::SURFACE),
+        Err(RenderError::UnsupportedColorFormat(actual)) if actual == format
+    ));
+    assert_eq!(renderer.reclaim_unused_glyph_pages(), 1);
+
+    let retry = renderer
+        .prepare(&mut state, &queue, &list, TARGET, super::SURFACE)
+        .unwrap();
+    assert_eq!(retry.glyph_instances, 1);
+    assert!(retry.atlas_upload_bytes > 0);
+}
+
+#[test]
+fn byte_budget_counts_color_pages_and_recycles_a_full_mask_page() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    renderer.set_glyph_atlas_budget(GlyphAtlasBudget {
+        max_pages: 8,
+        max_bytes: 64 * 64,
+    });
+    let mut state = renderer.create_pass_state();
+    let mut probe = renderer.create_pass_state();
+    let full_page = filled_icon(62.0, super::BLUE);
+    let stats = renderer
+        .prepare(&mut state, &queue, &full_page, TARGET, super::SURFACE)
+        .unwrap();
+    assert_eq!(stats.atlas_upload_bytes, 64 * 64);
+
+    let mut color = DrawList::new();
+    color.push_glyph_run(
+        &[super::positioned_glyph(EMOJI, '😀', 64, 8.0, 72.0)],
+        Color::WHITE,
+    );
+    let fonts = font_resolver(|_| Some(regular_font(EMOJI)));
+    assert!(matches!(
+        renderer.prepare_with_resolver(&mut probe, &queue, &color, TARGET, super::SURFACE, &fonts),
+        Err(RenderError::GlyphAtlasFull)
+    ));
+
+    let small = filled_icon(12.0, super::RED);
+    let stats = renderer
+        .prepare(&mut state, &queue, &small, TARGET, super::SURFACE)
+        .unwrap();
+    assert_eq!(stats.glyph_instances, 1);
+    assert_eq!(stats.atlas_upload_bytes, 14 * 14);
+    assert_eq!(renderer.glyph_atlas_page_count(), 1);
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &small, TARGET, super::SURFACE)
+            .unwrap(),
+    );
+
+    let stats = renderer
+        .prepare_with_resolver(&mut state, &queue, &color, TARGET, super::SURFACE, &fonts)
+        .unwrap();
+    assert_eq!(stats.glyph_instances, 1);
+    assert!((1..=64 * 64).contains(&stats.atlas_upload_bytes));
+    assert_eq!(renderer.glyph_atlas_page_count(), 1);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
+        renderer.render_screen(&state, pass, [SIDE; 2]).unwrap();
+    });
+    let pixels: Vec<[u8; 4]> = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
+    assert!(
+        pixels
+            .into_iter()
+            .any(|[r, g, b, a]| a > 128 && r.abs_diff(b).max(g.abs_diff(b)) >= 16)
+    );
+}
 
 #[test]
 fn shared_atlas_grows_and_reclaims_hidpi_cjk_and_emoji_pages() {

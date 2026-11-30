@@ -3,10 +3,11 @@ use std::sync::Arc;
 use fret_render::{Icon, IconStyle, Rect};
 use swash::{
     scale::image::Image,
-    zeno::{Cap, Command, Fill, Join, Mask, PathData, Point, Scratch, Stroke, Style, Transform},
+    zeno::{Cap, Command, Fill, Join, Mask, Point, Scratch, Stroke, Style, Transform},
 };
 
-use super::{GlyphAtlas, GlyphRaster, PAGE_SIZE, Tile, glyph_padding};
+use super::{GlyphAtlas, GlyphMaskKind, GlyphRaster, PADDING, Tile, svg};
+use crate::renderer::RenderError;
 
 impl GlyphAtlas {
     pub(crate) fn icon_tile(
@@ -17,12 +18,12 @@ impl GlyphAtlas {
         raster: GlyphRaster,
         pins: &mut Vec<Arc<()>>,
         visible: impl FnOnce(Rect) -> bool,
-    ) -> Option<Tile> {
+    ) -> Result<Option<Tile>, RenderError> {
         if ![bounds.x, bounds.y, bounds.width, bounds.height]
             .into_iter()
             .all(f32::is_finite)
         {
-            return None;
+            return Ok(None);
         }
         let side = bounds.width.min(bounds.height);
         let bounds = Rect::new(
@@ -32,28 +33,26 @@ impl GlyphAtlas {
             side,
         );
         if side <= 0.0 || icon.paths().is_empty() || !visible(bounds) {
-            return None;
+            return Ok(None);
         }
-        let extent = PAGE_SIZE.min(device.limits().max_texture_dimension_2d);
-        if extent == 0 {
-            return None;
-        }
-        let usable = extent - 2 * glyph_padding(extent);
+        let mask_kind = GlyphMaskKind::LinearIcon;
+        let extent = self.page_extent(device, mask_kind);
+        let usable = extent.saturating_sub(2 * PADDING).max(1);
         let pixels = ((side * raster.scale * raster.zoom).ceil() as u32).clamp(1, usable);
         let key = (icon.id(), pixels);
         let tile = match self.icons.get(&key).copied() {
             Some(tile) => tile,
             None => {
                 if !self.icon_rasterizer.render(icon, pixels, &mut self.scratch) {
-                    return None;
+                    return Ok(None);
                 }
-                let tile = self.store_image(device, extent, false, Rect::default())?;
+                let tile = self.store_image(device, extent, mask_kind, Rect::default())?;
                 self.icons.insert(key, tile);
                 tile
             }
         };
         self.pin(tile, pins);
-        Some(Tile { bounds, ..tile })
+        Ok(Some(Tile { bounds, ..tile }))
     }
 }
 
@@ -91,17 +90,13 @@ impl IconRasterizer {
                 ),
                 IconStyle::Stroke { .. } => continue,
             };
-            self.commands.clear();
-            let mut commands = path.data.as_ref().commands();
-            let valid = commands.by_ref().all(|command| {
-                if command_in_range(command, limit - radius) {
-                    self.commands.push(command);
-                    true
-                } else {
-                    false
-                }
-            });
-            if !valid || commands.error || !commands.done || self.commands.is_empty() {
+            if svg::parse(&path.data, &mut self.commands).is_none()
+                || self.commands.is_empty()
+                || !self
+                    .commands
+                    .iter()
+                    .all(|&command| command_in_range(command, limit - radius))
+            {
                 continue;
             }
             let target = if painted {

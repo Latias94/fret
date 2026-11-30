@@ -7,9 +7,13 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
 }
 
 fn slice_axis(t: f32, dst_size: f32, src_size: f32, borders: vec2<f32>, inset_scale: f32) -> f32 {
-    let total = borders.x + borders.y;
-    let dst = borders * min(1.0 / inset_scale, dst_size / max(total, 0.00001));
-    let src = borders * min(1.0, src_size / max(total, 0.00001));
+    let largest = max(borders.x, borders.y);
+    if largest == 0.0 { return t * src_size; }
+    // Normalize before adding so even oversized finite borders retain their weights.
+    let weights = borders / largest;
+    let total = weights.x + weights.y;
+    let dst = weights * min(largest / inset_scale, dst_size / total);
+    let src = weights * min(largest, src_size / total);
     let x = t * dst_size;
     if x < dst.x { return x / dst.x * src.x; }
     if x > dst_size - dst.y {

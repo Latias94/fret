@@ -6,10 +6,13 @@ use fret_render::Rect;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::{PaintNode, empty_clip, paint_opacity, paints_quad, quad_outset, quad_shadow};
-use crate::{NodeKind, UiTree, layout::scroll::clip_rect};
+use super::{
+    PaintNode, empty_clip, paint_opacity, paints_backdrop, paints_quad, quad_outset, quad_shadow,
+};
+use crate::{NodeId, NodeKind, UiTree, layout::scroll::clip_rect};
 
 const INLINE_SIBLINGS: usize = 8;
+type ClipSpace = (Option<Rect>, [f32; 2]);
 
 #[derive(Debug, Default)]
 pub(super) struct Footprints {
@@ -31,34 +34,51 @@ impl Footprints {
         &mut self,
         tree: &UiTree,
         order: &[PaintNode],
+        node: NodeId,
         children: Range<usize>,
         has_transforms: bool,
-        clip: Option<Rect>,
-        offset: [f32; 2],
+        [node_space, child_space]: [ClipSpace; 2],
     ) -> bool {
         self.siblings.clear();
+        // Self-paint precedes the child clip and scroll. Each command participates separately.
+        for rect in self_paint(tree, node)
+            .into_iter()
+            .filter_map(|rect| visible_in(rect, node_space))
+        {
+            if self.insert(rect) {
+                return true;
+            }
+        }
+        if self.siblings.is_empty()
+            && children.start < children.end
+            && order[children.start].1 == children.end
+        {
+            return false;
+        }
         let mut index = children.start;
         while index < children.end {
             let footprint = self.subtree(tree, order, index, has_transforms);
             index = order[index].1;
-            let Some(rect) = footprint
-                .map(|rect| rect.translated(offset))
-                .and_then(|rect| rect.intersection(clip.unwrap_or(rect)))
-                .filter(|&rect| has_area(rect))
-            else {
-                continue;
-            };
-            if self.siblings.len() < INLINE_SIBLINGS
-                && self
-                    .siblings
-                    .iter()
-                    .any(|other| other.intersection(rect).is_some())
+            if let Some(rect) = visible_in(footprint, child_space)
+                && self.insert(rect)
             {
                 return true;
             }
-            self.siblings.push(rect);
         }
         self.siblings.len() > INLINE_SIBLINGS && sweep_overlap(&mut self.siblings, &mut self.edges)
+    }
+
+    fn insert(&mut self, rect: Rect) -> bool {
+        if self.siblings.len() < INLINE_SIBLINGS
+            && self
+                .siblings
+                .iter()
+                .any(|other| other.intersection(rect).is_some())
+        {
+            return true;
+        }
+        self.siblings.push(rect);
+        false
     }
 
     fn subtree(
@@ -108,40 +128,51 @@ fn node_footprint(
     has_transforms: bool,
 ) -> Option<Rect> {
     let bounds = tree.bounds[id];
-    let style = &tree.styles[id];
     if has_transforms {
         children = children.map(|rect| rect.translated(tree.visual_scroll_offset(id).map(|v| -v)));
     }
     if let Some(axes) = clip_axes.filter(|axes| *axes != [false; 2]) {
         children = children.and_then(|rect| rect.intersection(clip_rect(bounds, axes)));
     }
-    let mut footprint = children;
-    if has_area(bounds) {
-        let quad = paints_quad(style, quad_shadow(style))
-            .then(|| bounds.outset(Default::default(), quad_outset(style)))
-            .filter(|&rect| has_area(rect));
-        // Text uses its layout box. The renderer accounts for rasterized glyph extents.
-        let content = match &tree.kinds[id] {
-            NodeKind::Text(text)
-                if style.text_color.a > 0.0
-                    && (!text.is_empty() || tree.text_edit(id).is_some()) =>
-            {
-                Some(bounds)
-            }
-            NodeKind::RichText(_) => Some(bounds),
-            NodeKind::Icon(_) if style.text_color.a > 0.0 => tree.content_bounds(id),
-            NodeKind::Sprite { .. } if style.tint.a > 0.0 => Some(bounds),
-            NodeKind::Viewport { .. } if style.tint.a > 0.0 => tree.viewport_content_rect(id),
-            NodeKind::Custom { vertex_count, .. } if *vertex_count > 0 => Some(bounds),
-            _ => None,
-        }
-        .filter(|&rect| has_area(rect));
-        footprint = union(footprint, union(quad, content));
-    }
+    let mut footprint = self_paint(tree, id).into_iter().fold(children, union);
     if has_transforms && let Some(local) = tree.local_affine(id) {
         footprint = footprint.map(|rect| local.bounds(rect));
     }
     footprint.filter(|&rect| has_area(rect))
+}
+
+fn self_paint(tree: &UiTree, id: NodeId) -> [Option<Rect>; 3] {
+    let bounds = tree.bounds[id];
+    if !has_area(bounds) {
+        return [None; 3];
+    }
+    let style = &tree.styles[id];
+    let quad = paints_quad(style, quad_shadow(style))
+        .then(|| bounds.outset(Default::default(), quad_outset(style)));
+    // Text uses its layout box. The renderer accounts for rasterized glyph extents.
+    let content = match &tree.kinds[id] {
+        NodeKind::Text(text)
+            if style.text_color.a > 0.0 && (!text.is_empty() || tree.text_edit(id).is_some()) =>
+        {
+            Some(bounds)
+        }
+        NodeKind::RichText(text) if !text.text.is_empty() => Some(bounds),
+        NodeKind::Icon(_) if style.text_color.a > 0.0 => tree.content_bounds(id),
+        NodeKind::Sprite { .. } if style.tint.a > 0.0 => Some(bounds),
+        NodeKind::Viewport { .. } if style.tint.a > 0.0 => {
+            Some(tree.viewport_content_rect(id).unwrap_or(bounds))
+        }
+        NodeKind::Custom { vertex_count, .. } if *vertex_count > 0 => Some(bounds),
+        _ => None,
+    };
+    let backdrop = paints_backdrop(tree, id, style.backdrop_blur);
+    [quad, content, backdrop.then_some(bounds)].map(|rect| rect.filter(|&rect| has_area(rect)))
+}
+
+fn visible_in(rect: Option<Rect>, (clip, offset): ClipSpace) -> Option<Rect> {
+    let rect = rect?.translated(offset);
+    clip.map_or(Some(rect), |clip| rect.intersection(clip))
+        .filter(|&rect| has_area(rect))
 }
 
 fn has_area(rect: Rect) -> bool {

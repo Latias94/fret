@@ -325,22 +325,42 @@ updates, and any effects owned by the engine renderer.
 
 Enable `fret-wgpu/vello` for vector layers. Give each layer its own texture ID and revision. Use
 one `VelloLayerRenderer` and record dirty vector layers into the encoder that will draw the UI.
+This example reserves matching UI texture IDs for the Vello layer IDs. The engine supplies the
+scene, image bindings, logical draw bounds, and the screen pass from the frame setup above.
 
 ```rust,ignore
+use fret_render::{Color, DrawCmd, DrawList, TextureId};
+use fret_wgpu::{TextureTransaction, VelloLayerOptions};
+
+// `layers` is a VelloLayerRenderer on the UI renderer's device and queue.
 let mut prepass = layers.begin_prepass();
-for layer in dirty_layers {
-    if prepass.render(&mut encoder, layer.id, layer.rev, &layer.scene, &bindings)? {
-        let view = prepass.external_texture(layer.id).expect("rendered layer");
-        renderer.register_external_texture(layer.id, view.clone());
-    }
+prepass.render(
+    &mut encoder, layer_id, revision, &scene, &bindings, VelloLayerOptions::default(),
+)?;
+let mut draw_list = DrawList::new();
+draw_list.push(DrawCmd::ExternalTexture {
+    bounds,
+    texture: TextureId(layer_id.0),
+    // A resize within the same backing bucket can change the UVs.
+    uv: prepass.uv_rect(layer_id).expect("rendered layer"),
+    tint: Color::WHITE,
+    corners: Default::default(),
+});
+let mut textures: TextureTransaction<'_> = renderer.texture_transaction();
+let prepass = prepass.stage_registry(|id, candidate| textures.stage(TextureId(id.0), candidate))?;
+textures.prepare(&mut pass_state, &queue, &draw_list, target, surface)?;
+{
+    let mut pass = encoder.begin_render_pass(&ui_pass_descriptor);
+    textures.render_screen(&pass_state, &mut pass, attachment_size)?;
 }
-// Prepare and record the UI pass with these TextureIds, then submit it with the pre-pass.
 let submission = queue.submit([encoder.finish()]);
 prepass.submitted(&submission);
+textures.submitted(&submission);
 ```
 
-The pre-pass caches by size and revision. Bump the revision after changing sampled inputs. Clean
-layers keep their registered descriptors. Group opacity is applied within the layer before the
-standard external texture composite. To abandon, discard the encoder and pre-pass together and
-restore any changed registrations to their last submitted descriptors. Keep the feature off for
-consumers that use only Fret quads, images, glyphs, and custom materials.
+The pre-pass caches by scene size, revision, and options. Bump the revision after changing sampled
+inputs. Clean layers keep their registered descriptors. Conversion scratch is reused by backing
+extent and released by `reset_and_shrink`. Group opacity is applied within the layer before the
+standard external texture composite. Dropping the unsubmitted encoder, pre-pass, and texture
+transaction together restores the last submitted registrations. The feature is optional for
+consumers using quads, images, glyphs, and custom materials.

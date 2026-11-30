@@ -89,6 +89,87 @@ fn hidpi_atlas_keeps_asymmetric_nine_slice_borders_the_same_logical_width() {
 }
 
 #[test]
+fn non_finite_nine_slice_fields_leave_valid_edges_sampling_the_atlas() {
+    let (device, queue) = headless_gpu();
+    let atlas = texture(
+        &device,
+        4,
+        1,
+        FORMAT,
+        wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    put(
+        &queue,
+        &atlas,
+        bytemuck::cast_slice(&[RED, GREEN, GREEN, BLUE]),
+    );
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let texture = TextureId(1);
+    renderer.register_external_texture(
+        texture,
+        texture_desc(&atlas).with(|desc| desc.sampler = TextureSamplerDesc::default()),
+    );
+    let mut list = DrawList::new();
+    for (y, nine_slice) in [
+        (
+            8.0,
+            NineSliceInsets {
+                left: 1.0,
+                right: f32::INFINITY,
+                top: f32::NAN,
+                bottom: f32::NEG_INFINITY,
+                inset_scale: f32::NAN,
+            },
+        ),
+        (
+            24.0,
+            NineSliceInsets {
+                left: 1.0,
+                ..Default::default()
+            },
+        ),
+        (
+            40.0,
+            NineSliceInsets {
+                left: f32::MAX,
+                right: f32::MAX,
+                inset_scale: f32::MAX,
+                ..Default::default()
+            },
+        ),
+    ] {
+        list.push(DrawCmd::Sprite {
+            bounds: Rect::new(8.0, y, 16.0, 8.0),
+            texture,
+            uv: UvRect::FULL,
+            tint: Color::WHITE,
+            corners: Default::default(),
+            nine_slice: Some(nine_slice),
+        });
+    }
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 8, 12), RED);
+    assert_eq!(at(&pixels, 15, 12), GREEN);
+    for x in 8..24 {
+        assert_eq!(at(&pixels, x, 12), at(&pixels, x, 28));
+    }
+    // The edges consume the source while leaving the destination center stretched.
+    assert_eq!(at(&pixels, 11, 44), GREEN);
+    assert_eq!(at(&pixels, 20, 44), GREEN);
+}
+
+#[test]
 fn sprites_and_external_views_repeat_and_blend_mips_without_reuploading_geometry() {
     let (device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device);

@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer, PushTransform};
 use fret_render::{Affine2d, BlendMode, ClipShape, Corners, DrawCmd, DrawList, Isolation, Rect};
 
+use crate::behaviors::LayerKind;
 use crate::semantics::SemanticsFlags;
 use crate::text::TextLayoutCache;
 use crate::tree::accessors;
@@ -202,15 +203,13 @@ pub fn extract_draw_list_unobserved(
         let isolated = style.isolation == Isolation::Isolate
             || style.blend_mode != BlendMode::SrcOver
             || opacity < 1.0
-                && index < end
-                && order[index].1 < end
                 && footprints.overlap(
                     tree,
                     order,
+                    id,
                     index..end,
                     has_transforms,
-                    descendant_clip,
-                    child_offset,
+                    [(active_clip, ctx.offset), (descendant_clip, child_offset)],
                 );
 
         if let Some(local) = local {
@@ -232,7 +231,9 @@ pub fn extract_draw_list_unobserved(
                 let surface = bounds.translated(ctx.offset);
                 clip.intersection(surface).is_some()
                     || clip
-                        .intersection(surface.outset(style.painted_border(), quad_outset(style)))
+                        .intersection(
+                            surface.outset(style.painted_border().sanitized(), quad_outset(style)),
+                        )
                         .is_some()
             });
         let hidden_text = !visible && drawable && tree.kinds[id].text_content().is_some();
@@ -311,22 +312,34 @@ fn paints_quad(style: &NodeStyle, blur: f32) -> bool {
             .is_some_and(|decoration| *decoration != Default::default())
 }
 
+fn paints_backdrop(tree: &UiTree, id: NodeId, radius: f32) -> bool {
+    radius.is_finite()
+        && radius > 0.0
+        && tree.layers().layer(id).is_some_and(|layer| {
+            matches!(
+                layer.kind,
+                LayerKind::Popover | LayerKind::Menu | LayerKind::Modal
+            )
+        })
+}
+
 fn quad_outset(style: &NodeStyle) -> f32 {
     let blur = quad_shadow(style);
-    let mut shadow = 3.0 * blur.max(0.0);
+    // Include the one-pixel contact band and the edge coverage of an outer shadow.
+    let mut shadow = if blur > 0.0 { 3.0 * blur + 3.0 } else { 0.0 };
     if let Some(decoration) = &style.decoration {
-        if blur > 0.0 || decoration.shadow_spread != 0.0 || decoration.shadow_offset != [0.0; 2] {
-            shadow += 3.0
-                + 0.0_f32.max(decoration.shadow_spread)
-                + decoration.shadow_offset[0]
-                    .abs()
-                    .max(decoration.shadow_offset[1].abs());
+        let finite = |value: f32| if value.is_finite() { value } else { 0.0 };
+        let spread = finite(decoration.shadow_spread);
+        let [x, y] = decoration.shadow_offset.map(finite);
+        if blur >= 0.0 && (spread != 0.0 || x != 0.0 || y != 0.0) {
+            shadow = shadow.max(3.0) + spread.max(0.0) + x.abs().max(y.abs());
         }
-        if decoration.ring_color.a > 0.0 && decoration.ring_width > 0.0 {
-            shadow = shadow.max(decoration.ring_offset.max(0.0) + decoration.ring_width + 1.0);
+        let ring_width = finite(decoration.ring_width);
+        if decoration.ring_color.a > 0.0 && ring_width > 0.0 {
+            shadow = shadow.max(finite(decoration.ring_offset).max(0.0) + ring_width + 1.0);
         }
     }
-    shadow
+    shadow.min(f32::MAX / 4.0)
 }
 
 #[inline]
@@ -338,21 +351,12 @@ fn paint_node(
     (text_cache, scale): (&mut TextLayoutCache, f32),
     out: &mut DrawList,
 ) {
-    use crate::behaviors::LayerKind;
-    if visible
-        && style.backdrop_blur.is_finite()
-        && style.backdrop_blur > 0.0
-        && tree.layers().layer(id).is_some_and(|layer| {
-            matches!(
-                layer.kind,
-                LayerKind::Popover | LayerKind::Menu | LayerKind::Modal
-            )
-        })
-    {
+    if visible && paints_backdrop(tree, id, style.backdrop_blur) {
         out.push(DrawCmd::BackdropBlur {
             bounds,
             corners: style.corners,
             radius: style.backdrop_blur,
+            opacity,
         });
     }
     let blur = quad_shadow(style);
@@ -365,7 +369,7 @@ fn paint_node(
             bounds,
             fill: style.background,
             border_color: style.border_color,
-            border_width: style.painted_border(),
+            border_width: style.painted_border().sanitized(),
             corners: style.corners,
             shadow_blur: blur,
             decoration,
@@ -426,4 +430,26 @@ fn paint_node(
         }
     };
     out.push(command);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fret_render::{Color, QuadDecoration};
+
+    #[test]
+    fn invalid_shadow_and_ring_components_leave_finite_paint_bounds() {
+        let style = NodeStyle::default().with(|style| {
+            style.shadow_blur = 2.0;
+            style.decoration = Some(Box::new(QuadDecoration {
+                shadow_offset: [f32::INFINITY, 4.0],
+                shadow_spread: f32::NAN,
+                ring_width: 2.0,
+                ring_offset: f32::INFINITY,
+                ring_color: Color::WHITE,
+                ..Default::default()
+            }));
+        });
+        assert_eq!(quad_outset(&style), 13.0);
+    }
 }

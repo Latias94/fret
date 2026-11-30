@@ -1,0 +1,396 @@
+//! Prepare signatures, uploads, and pipeline resource resolution.
+
+use std::{
+    cell::Cell,
+    mem::size_of,
+    num::NonZeroU64,
+    sync::{Arc, PoisonError},
+};
+
+use crate::batch::BatchBreak;
+use fret_render::{
+    BlendMode, DrawList, FontResolver, MaterialId, TextureId, UiSurface, font_resolver,
+};
+
+use super::{
+    BatchResources, FrameStats, ISOLATED_LAYER_TARGET, PassTargetKey, Pipeline, PrepareSignature,
+    PreparedPass, QuadInstance, RenderError, ResourceRevisions, UiPassState, WgpuUiRenderer,
+    instance_buffer, layers,
+};
+
+/// Reusable staging resources owned by the caller.
+/// Finish the belt before submitting the encoder and recall it after submission.
+#[derive(Debug)]
+pub struct InstanceUpload<'a> {
+    pub queue: &'a wgpu::Queue,
+    pub encoder: &'a mut wgpu::CommandEncoder,
+    pub belt: &'a mut wgpu::util::StagingBelt,
+}
+
+/// A prepared frame awaiting acknowledgement of its staging submission.
+/// To abandon the frame, drop the token and discard the upload encoder. The pass state
+/// must be prepared again before it can draw.
+#[derive(Debug)]
+#[must_use = "submit the upload encoder and acknowledge its submission"]
+pub struct StagingUploadToken<'a> {
+    state: &'a mut UiPassState,
+}
+
+impl StagingUploadToken<'_> {
+    pub fn stats(&self) -> FrameStats {
+        self.state.last_stats()
+    }
+
+    /// Acknowledges the caller's submission of the encoder containing the upload.
+    pub fn submitted(self, _submission: &wgpu::SubmissionIndex) {
+        if let Some(frame) = &mut self.state.prepared {
+            frame.awaiting_staging_submission = false;
+        }
+    }
+}
+
+impl WgpuUiRenderer {
+    /// Prepares one frame using already cached glyphs, if any.
+    pub fn prepare(
+        &mut self,
+        state: &mut UiPassState,
+        queue: &wgpu::Queue,
+        draw_list: &DrawList,
+        target: PassTargetKey,
+        surface: UiSurface,
+    ) -> Result<FrameStats, RenderError> {
+        self.prepare_with_resolver(
+            state,
+            queue,
+            draw_list,
+            target,
+            surface,
+            &font_resolver(|_| None),
+        )
+    }
+
+    /// Prepares a frame, querying the caller's font cache on glyph atlas misses.
+    /// Each local font ID identifies a face, variations, and synthesis within the draw list's
+    /// [`DrawList::font_scope`]. Re-extract the list after changing its font database.
+    pub fn prepare_with_resolver(
+        &mut self,
+        state: &mut UiPassState,
+        queue: &wgpu::Queue,
+        draw_list: &DrawList,
+        target: PassTargetKey,
+        surface: UiSurface,
+        fonts: &impl FontResolver,
+    ) -> Result<FrameStats, RenderError> {
+        self.prepare_frame(
+            state,
+            queue,
+            draw_list,
+            (target, surface),
+            fonts,
+            |buffer, size, instances, permutation| {
+                let mut upload = queue
+                    .write_buffer_with(buffer, 0, size)
+                    .ok_or(RenderError::InstanceUploadFailed)?;
+                write_instances(upload.slice(..), instances, permutation);
+                Ok(())
+            },
+        )
+    }
+
+    /// Prepares a frame and returns the draw boundaries in recording order.
+    pub fn prepare_with_trace<'state>(
+        &mut self,
+        state: &'state mut UiPassState,
+        queue: &wgpu::Queue,
+        draw_list: &DrawList,
+        target: PassTargetKey,
+        surface: UiSurface,
+        fonts: &impl FontResolver,
+    ) -> Result<(FrameStats, impl Iterator<Item = BatchBreak> + 'state), RenderError> {
+        let stats = self.prepare_with_resolver(state, queue, draw_list, target, surface, fonts)?;
+        Ok((stats, state.geometry.batcher.trace()))
+    }
+
+    /// Records the instance upload into the caller's encoder.
+    /// Submit that encoder and call [`StagingUploadToken::submitted`] before recording a draw.
+    pub fn prepare_with_staging<'state>(
+        &mut self,
+        state: &'state mut UiPassState,
+        draw_list: &DrawList,
+        target: PassTargetKey,
+        surface: UiSurface,
+        fonts: &impl FontResolver,
+        upload: InstanceUpload<'_>,
+    ) -> Result<StagingUploadToken<'state>, RenderError> {
+        let stats = self.prepare_frame(
+            state,
+            upload.queue,
+            draw_list,
+            (target, surface),
+            fonts,
+            |buffer, size, instances, permutation| {
+                let mut view = upload.belt.write_buffer(upload.encoder, buffer, 0, size);
+                write_instances(view.slice(..), instances, permutation);
+                Ok(())
+            },
+        )?;
+        if let Some(frame) = &mut state.prepared {
+            frame.awaiting_staging_submission = stats.instance_upload_bytes != 0;
+        }
+        Ok(StagingUploadToken { state })
+    }
+
+    fn prepare_frame(
+        &mut self,
+        state: &mut UiPassState,
+        queue: &wgpu::Queue,
+        list: &DrawList,
+        (target, surface): (PassTargetKey, UiSurface),
+        fonts: &impl FontResolver,
+        upload: impl FnOnce(
+            &wgpu::Buffer,
+            NonZeroU64,
+            &[QuadInstance],
+            &[u32],
+        ) -> Result<(), RenderError>,
+    ) -> Result<FrameStats, RenderError> {
+        if !Arc::ptr_eq(&state.renderer_id, &self.id) {
+            return Err(RenderError::ForeignPassState);
+        }
+        self.atlas.collect_retired_pages();
+        let signature = PrepareSignature {
+            draw_list: list.cache_key(),
+            logical_size: surface.logical_size(),
+            scale: surface.scale_factor(),
+            world_space: matches!(surface, UiSurface::WorldSpace3D { .. }),
+            snap_screen: matches!(surface, UiSurface::ScreenOverlay { .. }),
+            target,
+        };
+        let (width, height) = signature.logical_size;
+        let viewport_size = [width * signature.scale, height * signature.scale];
+        let atlas_revision = self.atlas.revision();
+        let world_scale = match surface {
+            UiSurface::WorldSpace3D {
+                pixels_per_unit, ..
+            } => pixels_per_unit,
+            _ => 1.0,
+        };
+        if !viewport_size
+            .into_iter()
+            .chain([signature.scale, world_scale])
+            .all(|value| value.is_finite() && value > 0.0)
+        {
+            state.prepared = None;
+            state.last_stats = FrameStats::default();
+            state.resources.clear();
+            state.glyph_pins.retire();
+            state.glyph_pins = self.atlas.empty_pins();
+            return Err(RenderError::InvalidSurface);
+        }
+        if let Some(frame) = state.prepared.as_mut().filter(|frame| {
+            !frame.awaiting_staging_submission
+                && !frame.unresolved_font
+                && frame.queue == *queue
+                && frame.signature == signature
+                && (!frame.consulted_atlas || frame.atlas_revision == atlas_revision)
+                && self.resources_current(&state.revisions)
+        }) {
+            frame.surface = surface;
+            state.last_stats.instance_upload_bytes = 0;
+            state.last_stats.atlas_upload_bytes = 0;
+            return Ok(state.last_stats);
+        }
+        state.prepared = None;
+        state.last_stats = FrameStats::default();
+        state.resources.clear();
+        state.revisions.textures.clear();
+        state.revisions.materials.clear();
+        if !target
+            .color_format
+            .guaranteed_format_features(self.device.features())
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
+        {
+            state.glyph_pins.retire();
+            state.glyph_pins = self.atlas.empty_pins();
+            return Err(RenderError::UnsupportedColorFormat(target.color_format));
+        }
+        self.atlas.begin_frame();
+        let mut pass = PreparedPass {
+            queue: queue.clone(),
+            signature,
+            surface,
+            atlas_revision,
+            consulted_atlas: false,
+            awaiting_staging_submission: false,
+            unresolved_font: false,
+            viewport_size,
+            pixel_extent: viewport_size.map(|size| size.ceil() as u32),
+        };
+        // Recorded passes keep the old pin set until their GPU work completes.
+        if Arc::get_mut(&mut state.glyph_pins).is_none() {
+            state.glyph_pins.retire();
+            state.glyph_pins = self.atlas.empty_pins();
+        }
+        let pins = &mut Arc::get_mut(&mut state.glyph_pins)
+            .expect("unique frame glyph pins")
+            .pages;
+        pins.clear();
+        let unresolved_font = Cell::new(false);
+        let resolve = |id| {
+            let source = fonts.resolve_font(id);
+            if source.is_none() {
+                unresolved_font.set(true);
+            }
+            source
+        };
+        let geometry = &mut state.geometry;
+        let mut stats = self
+            .collect(
+                geometry,
+                list,
+                &mut pass,
+                &mut state.revisions,
+                &resolve,
+                pins,
+            )
+            .inspect_err(|_| {
+                geometry.batcher.invalidate();
+                pins.clear();
+            })?;
+        geometry.batcher.finish();
+        stats.draw_calls = geometry.batcher.batches.len() as u32;
+        stats.batch_breaks = geometry.batcher.breaks;
+        geometry.append_auxiliary();
+        let size = (geometry.instances.len() * size_of::<QuadInstance>()) as u64;
+        let limits = self.device.limits();
+        let limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        if size > limit {
+            pins.clear();
+            return Err(RenderError::InstanceBufferFull);
+        }
+        if size > state.instances_buffer.size() {
+            (state.instances_buffer, state.instances_binding) = instance_buffer(
+                &self.device,
+                &self.instance_layout,
+                size.next_power_of_two().min(limit),
+            );
+        }
+        if let Some(size) = NonZeroU64::new(size) {
+            upload(
+                &state.instances_buffer,
+                size,
+                &geometry.instances,
+                &geometry.batcher.permutation,
+            )
+            .inspect_err(|_| pins.clear())?;
+        }
+        pass.unresolved_font = unresolved_font.get();
+        stats.instance_upload_bytes = size;
+        stats.atlas_upload_bytes = self.atlas.flush(queue);
+        self.pipelines
+            .entry(target)
+            .or_insert_with(|| self.shaders.pipelines(&self.device, target));
+        if geometry.layers.active_count > 0 {
+            self.pipelines
+                .entry(ISOLATED_LAYER_TARGET)
+                .or_insert_with(|| self.shaders.pipelines(&self.device, ISOLATED_LAYER_TARGET));
+        }
+        let mut backdrop_ct = 0;
+        for (index, batch) in geometry.batcher.batches.iter().enumerate() {
+            let batch_target = layers::batch_target(target, batch.key.scope);
+            let resources = match batch.key.pipeline {
+                Pipeline::Quad => BatchResources::Quad,
+                Pipeline::Glyph(page) => BatchResources::Glyph(self.atlas.binding(page).clone()),
+                Pipeline::Sprite(id) | Pipeline::External(id) => {
+                    let id = TextureId(id);
+                    let slot = Arc::clone(&self.textures[&id]);
+                    if matches!(batch.key.pipeline, Pipeline::Sprite(_)) {
+                        BatchResources::Sprite(slot)
+                    } else {
+                        BatchResources::External(slot)
+                    }
+                }
+                Pipeline::Backdrop(id) => {
+                    backdrop_ct += 1;
+                    BatchResources::Backdrop(id as usize)
+                }
+                Pipeline::Layer(id) => {
+                    let layer = geometry
+                        .layers
+                        .bind_batches(id, index, &geometry.batcher.batches);
+                    if layer.pixels.is_none() {
+                        stats.draw_calls -= 1;
+                    } else if !layer.scene && layer.blend_mode != BlendMode::SrcOver {
+                        let mode = layer.blend_mode;
+                        self.layer_pipelines
+                            .entry((batch_target, mode))
+                            .or_insert_with(|| {
+                                self.shaders.layer_blend(&self.device, batch_target, mode)
+                            });
+                        stats.draw_calls +=
+                            u32::from(matches!(mode, BlendMode::Screen | BlendMode::Multiply));
+                    }
+                    BatchResources::Layer(id as usize)
+                }
+                Pipeline::Custom(id) => {
+                    let id = MaterialId(id);
+                    let material = Arc::clone(&self.materials[&(id, batch_target)]);
+                    BatchResources::Custom(material)
+                }
+            };
+            state.resources.push(resources);
+        }
+        state
+            .uniforms
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .truncate(geometry.transforms.len());
+        if backdrop_ct == 0 {
+            state.backdrop = None;
+        } else {
+            self.ensure_backdrop_pipelines(
+                target,
+                geometry.layers.draws.iter().any(|layer| layer.scene),
+            );
+            let backdrop = state.backdrop.get_or_insert_with(Box::default);
+            backdrop.resize(backdrop_ct);
+        }
+        if geometry.layers.active_count == 0 {
+            state.layers = None;
+        } else {
+            state
+                .layers
+                .get_or_insert_with(Box::default)
+                .resize(geometry.layers.count());
+        }
+        state.prepared = Some(pass);
+        state.last_stats = stats;
+        Ok(stats)
+    }
+
+    fn resources_current(&self, revisions: &ResourceRevisions) -> bool {
+        revisions.textures.iter().all(|(id, revision)| {
+            self.textures
+                .get(id)
+                .is_some_and(|slot| slot.revision == *revision)
+        }) && revisions.materials.iter().all(|(id, target, revision)| {
+            self.materials
+                .get(&(*id, *target))
+                .is_some_and(|material| material.revision == *revision)
+        })
+    }
+}
+
+fn write_instances(
+    target: wgpu::WriteOnly<'_, [u8]>,
+    instances: &[QuadInstance],
+    permutation: &[u32],
+) {
+    let (target, _) = target.into_chunks::<{ size_of::<QuadInstance>() }>();
+    let drawable = permutation.iter().map(|&index| instances[index as usize]);
+    let auxiliary = instances[permutation.len()..].iter().copied();
+    target.write_iter(drawable.chain(auxiliary).map(bytemuck::cast));
+}
