@@ -1,6 +1,6 @@
 # Plan `W9`: High-Fidelity Rendering, Compositing (`SaveLayer`), Rotated/3D AA, Dynamic `GlyphAtlas`, `BoundsTree`/`Vello` & Host GPU Resilience
 
-- **Status**: `[NEXT]`
+- **Status**: `[DONE]`
 - **Prerequisite**: `W8` (`[DONE]`)
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md), [ADR-0011](../adr/0011-design-system-ui-state-and-composability.md)
 - **Reference Patterns**: `repo-ref/zed/crates/gpui_wgpu` (`wgpu_atlas.rs`, `wgpu_renderer.rs`, `shaders.wgsl`, `bounds_tree.rs`), `repo-ref/nara` (`ADR-003`, `examples/shared-viewport/`, `nara_render/src/gpu/`), `repo-ref/godot` (`control.cpp`), `repo-ref/RmlUi` (`Element.cpp`, `ComputeProperty.cpp`), `repo-ref/flutter` (`layer.dart`), `repo-ref/bevy` (`ui.wesl`, `gradient.rs`)

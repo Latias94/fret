@@ -1,25 +1,62 @@
-//! Rasterize Vello scenes before a Fret UI pass, then composite them with
+//! Rasterize Vello scenes and composite them with
 //! [`DrawCmd::ExternalTexture`](fret_render::DrawCmd::ExternalTexture).
 //!
-//! Reserve a [`VelloLayerId`] for each layer. Register its descriptor with
-//! [`WgpuUiRenderer::register_external_texture`](crate::WgpuUiRenderer::register_external_texture)
-//! on first use and whenever the view changes. Record all dirty layers and then the UI pass in
-//! the same encoder. Call [`VelloPrepass::submitted`] after submitting that encoder to the queue.
+//! Record the dirty layers and the UI pass in one encoder. Use [`VelloPrepass::uv_rect`] for
+//! each draw and [`VelloPrepass::stage_registry`] to make candidates visible to a scoped UI
+//! texture registry. Acknowledge a successful submission to publish the layer revisions.
 
-use fret_render::{AlphaMode, ColorTransfer};
+mod target;
+
+use fret_render::UvRect;
 use rustc_hash::FxHashMap;
 
-use crate::{ExternalTextureDesc, TextureSamplerDesc};
+use crate::ExternalTextureDesc;
+use target::{LayerTarget, TargetConversion};
+pub use vello_gpu;
 
-/// The reserved texture ID used to composite this layer in the UI pass.
 /// Identifier in a Vello layer cache. The caller assigns texture IDs for UI sampling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VelloLayerId(pub u32);
-pub use vello_gpu;
 
-// Vello writes premultiplied sRGB values. A UNORM view lets Fret decode them after unpremultiplying.
-const LAYER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-type VelloBackend = (vello_gpu::Renderer, vello_gpu::Resources);
+/// Format of a compositable Vello layer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VelloLayerFormat {
+    /// The native premultiplied sRGB output of Vello in an unorm texture.
+    #[default]
+    Rgba8Unorm,
+    /// Linear premultiplied samples exposed through an sRGB view.
+    Rgba8UnormSrgb,
+    /// Linear premultiplied samples in a floating-point texture for HDR compositing.
+    Rgba16Float,
+}
+
+impl VelloLayerFormat {
+    fn texture_format(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+            Self::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+            Self::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+        }
+    }
+}
+
+/// Allocation and sampling options for a Vello layer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VelloLayerOptions {
+    pub format: VelloLayerFormat,
+    /// Use an internal `Depth24Plus` attachment to reduce Vello's overdraw.
+    pub depth: bool,
+    /// Build and trilinearly sample a full mip chain in linear premultiplied color.
+    /// This also makes `Rgba8Unorm` layers expose linear samples.
+    pub mipmaps: bool,
+}
+
+impl VelloLayerOptions {
+    fn linear_output(self) -> bool {
+        self.mipmaps || self.format != VelloLayerFormat::Rgba8Unorm
+    }
+}
 
 /// Errors from encoding a Vello layer.
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +65,9 @@ pub enum VelloLayerError {
     /// The scene has a zero dimension or exceeds the device's 2D texture limit.
     #[error("invalid Vello layer size {width}x{height}, expected dimensions in 1..={limit}")]
     InvalidSize { width: u16, height: u16, limit: u32 },
+    /// The batch has already failed and its encoder must be discarded.
+    #[error("Vello prepass was aborted by a render error")]
+    Aborted,
     #[error(transparent)]
     Render(#[from] vello_gpu::RenderError),
 }
@@ -35,7 +75,30 @@ pub enum VelloLayerError {
 #[derive(Debug)]
 struct CachedLayer {
     revision: u64,
-    texture: ExternalTextureDesc,
+    size: [u16; 2],
+    options: VelloLayerOptions,
+    target: LayerTarget,
+}
+
+impl CachedLayer {
+    fn uv_rect(&self) -> UvRect {
+        let [width, height] = self.size.map(f32::from);
+        let backing = self.target.texture.view.texture();
+        UvRect {
+            u1: width / backing.width() as f32,
+            v1: height / backing.height() as f32,
+            ..UvRect::FULL
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Backend {
+    renderer: vello_gpu::Renderer,
+    // Keep this instance private. Even if Cargo unifies vello_gpu/text, its out-of-encoder
+    // atlas writes and submits stay dormant until glyph runs initialize these resources.
+    resources: vello_gpu::Resources,
+    needs_reset: bool,
 }
 
 /// A shared Vello renderer and its cached layer textures, all on one device and queue.
@@ -43,7 +106,8 @@ struct CachedLayer {
 pub struct VelloLayerRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    backend: Option<Box<VelloBackend>>,
+    backends: [Option<Box<Backend>>; 2],
+    conversion: TargetConversion,
     layers: FxHashMap<VelloLayerId, CachedLayer>,
 }
 
@@ -53,7 +117,8 @@ impl VelloLayerRenderer {
         Self {
             device: device.clone(),
             queue: queue.clone(),
-            backend: None,
+            backends: [None, None],
+            conversion: TargetConversion::default(),
             layers: FxHashMap::default(),
         }
     }
@@ -62,49 +127,72 @@ impl VelloLayerRenderer {
     pub fn begin_prepass(&mut self) -> VelloPrepass<'_> {
         VelloPrepass {
             renderer: self,
-            backend: None,
+            used_backends: [false; 2],
             pending: FxHashMap::default(),
+            aborted: false,
         }
     }
 
     /// Returns the descriptor for the last submitted revision of a layer.
     pub fn external_texture(&self, id: VelloLayerId) -> Option<&ExternalTextureDesc> {
-        self.layers.get(&id).map(|layer| &layer.texture)
+        self.layers.get(&id).map(|layer| &layer.target.texture)
     }
 
-    /// Evicts a layer. Remove its registration with
-    /// [`WgpuUiRenderer::unregister_external_texture`](crate::WgpuUiRenderer::unregister_external_texture)
-    /// when retiring the ID from the UI. Existing views and leases keep the texture alive.
+    /// Returns the sampling region for the last submitted revision of a layer.
+    pub fn uv_rect(&self, id: VelloLayerId) -> Option<UvRect> {
+        self.layers.get(&id).map(CachedLayer::uv_rect)
+    }
+
+    /// Evicts a layer immediately. Retire the corresponding UI registration as well.
+    /// Use [`VelloPrepass::remove`] to make an eviction part of a frame transaction.
     #[must_use]
     pub fn remove(&mut self, id: VelloLayerId) -> bool {
         self.layers.remove(&id).is_some()
+    }
+
+    /// Evicts all cached layers and returns their IDs for retirement from the UI registry.
+    /// Vello's shared rendering resources remain available for reuse.
+    pub fn clear(&mut self) -> Vec<VelloLayerId> {
+        self.layers.drain().map(|(id, _)| id).collect()
+    }
+
+    /// Evicts all layers and releases shared Vello and conversion resources.
+    /// The returned IDs identify the UI registrations to retire.
+    pub fn reset_and_shrink(&mut self) -> Vec<VelloLayerId> {
+        let ids = self.clear();
+        self.layers.shrink_to_fit();
+        self.backends = [None, None];
+        self.conversion = TargetConversion::default();
+        ids
     }
 }
 
 /// A batch of Vello layer updates awaiting one submission.
 ///
-/// Call [`Self::submitted`] after submitting the encoder. To abandon the batch, drop it and
-/// discard the encoder or command buffer. Each layer keeps its last submitted revision. If the
-/// UI registry was updated with a pending view, restore the committed descriptor or unregister
-/// the ID if it was new.
+/// Submit and acknowledge the encoder to commit the batch. To abandon the batch, drop the
+/// prepass and discard the encoder or command buffer. Keep any candidate texture registrations
+/// in a scoped transaction until the submission succeeds.
 #[derive(Debug)]
-#[must_use = "acknowledge submission of the encoder to cache the layer revisions"]
+#[must_use = "acknowledge submission of the encoder to publish the layer revisions"]
 pub struct VelloPrepass<'a> {
     renderer: &'a mut VelloLayerRenderer,
-    backend: Option<Box<VelloBackend>>,
-    pending: FxHashMap<VelloLayerId, CachedLayer>,
+    used_backends: [bool; 2],
+    pending: FxHashMap<VelloLayerId, Option<CachedLayer>>,
+    aborted: bool,
 }
 
-impl VelloPrepass<'_> {
-    /// Records a dirty layer into the batch's encoder, which must belong to the renderer's device.
+impl<'a> VelloPrepass<'a> {
+    /// Records a dirty scene in the batch's encoder on the renderer's device.
     ///
-    /// Scene dimensions are in texture pixels. A matching revision and size skips rendering.
-    /// Change `revision` when the scene or any inputs it samples change. A new revision at the
-    /// same size redraws the existing view. `Ok(true)` requests registration of a new or resized
-    /// view with the UI renderer. `Ok(false)` keeps the existing view.
+    /// A matching revision, scene size, and options skips rendering. Change `revision` when
+    /// the scene or sampled inputs change. The result is `true` when the sampled view changes.
+    /// Use [`Self::uv_rect`] even if the view is reused across a resize.
     ///
-    /// An invalid size leaves earlier work intact. After a Vello render error, discard the
-    /// encoder and drop the pre-pass.
+    /// Path-based glyphs and external images can be recorded in a scene. Atlas-backed glyphs
+    /// require Vello resources associated with their recorder and are unsupported by this cache.
+    ///
+    /// Invalid sizes leave the batch open. An upstream render error aborts the entire batch.
+    /// Discard its encoder so recorded updates to previously submitted views are rolled back.
     pub fn render(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -112,11 +200,17 @@ impl VelloPrepass<'_> {
         revision: u64,
         scene: &vello_gpu::Scene,
         texture_bindings: &vello_gpu::TextureBindings,
+        options: VelloLayerOptions,
     ) -> Result<bool, VelloLayerError> {
-        let (width, height) = (scene.width(), scene.height());
-        let (width_px, height_px) = (u32::from(width), u32::from(height));
+        if self.aborted {
+            return Err(VelloLayerError::Aborted);
+        }
+        let size @ [width, height] = [scene.width(), scene.height()];
         let limit = self.renderer.device.limits().max_texture_dimension_2d;
-        if width == 0 || height == 0 || width_px > limit || height_px > limit {
+        if size
+            .into_iter()
+            .any(|side| side == 0 || u32::from(side) > limit)
+        {
             return Err(VelloLayerError::InvalidSize {
                 width,
                 height,
@@ -124,97 +218,180 @@ impl VelloPrepass<'_> {
             });
         }
 
-        let reusable = self.layer(id).filter(|layer| {
-            let texture = layer.texture.view.texture();
-            texture.width() == width_px && texture.height() == height_px
-        });
-        if reusable.is_some_and(|layer| layer.revision == revision) {
+        let previous = self.layer(id);
+        if previous.is_some_and(|layer| {
+            layer.revision == revision && layer.size == size && layer.options == options
+        }) {
             return Ok(false);
         }
+        let old_backing = previous.map(|layer| layer.target.texture.view.texture().size());
+        let backing = target::backing_size(size, old_backing, limit);
+        let reusable =
+            previous.filter(|layer| layer.options == options && old_backing == Some(backing));
         let view_changed = reusable.is_none();
-        let texture = reusable.map_or_else(
-            || layer_texture(&self.renderer.device, width_px, height_px),
-            |layer| layer.texture.clone(),
+        let target = reusable.map_or_else(
+            || LayerTarget::new(&self.renderer.device, backing, options),
+            |layer| layer.target.clone(),
         );
 
-        // Vello's WGPU path without text stages uploads in the encoder. Scratch can be reused
-        // in command order, but the backend's upload state is valid only after submission.
-        let mut backend = self
-            .backend
-            .take()
-            .or_else(|| self.renderer.backend.take())
-            .unwrap_or_else(|| {
-                Box::new(vello_gpu::Renderer::new(
-                    &self.renderer.device,
-                    &self.renderer.queue,
-                    &vello_gpu::RenderTargetConfig {
-                        format: LAYER_FORMAT,
-                        width,
-                        height,
-                    },
-                ))
-            });
-        let (renderer, resources) = backend.as_mut();
-        if let Err(error) = renderer.render(
+        let renderer = &mut *self.renderer;
+        let padded = (u32::from(width), u32::from(height)) != (backing.width, backing.height);
+        let raster = (padded || options.linear_output())
+            .then(|| renderer.conversion.raster_view(&renderer.device, backing));
+        let raster_view = raster.as_ref().unwrap_or(&target.attachment);
+        let index = usize::from(raster.is_some());
+        let backend = renderer.backends[index].get_or_insert_with(|| {
+            let (renderer, resources) = vello_gpu::Renderer::new(
+                &renderer.device,
+                &renderer.queue,
+                &vello_gpu::RenderTargetConfig {
+                    format: raster_view.texture().format(),
+                    width,
+                    height,
+                },
+            );
+            Box::new(Backend {
+                renderer,
+                resources,
+                needs_reset: false,
+            })
+        });
+        // Vello marks staged uploads as synced while recording. A previous abandoned batch
+        // may have skipped those uploads. Reset the caches on reuse, preserving pipelines.
+        if !self.used_backends[index] && backend.needs_reset {
+            backend.renderer.reset_and_shrink(&mut backend.resources);
+        }
+        backend.needs_reset = true;
+        self.used_backends[index] = true;
+        if let Err(error) = backend.renderer.render(
             scene,
-            resources,
+            &mut backend.resources,
             encoder,
             vello_gpu::RenderTarget {
-                view: &texture.view,
-                depth_view: None,
+                view: raster_view,
+                depth_view: target.depth.as_ref(),
             },
             texture_bindings,
             vello_gpu::RenderOptions::default(),
         ) {
             self.pending.clear();
+            self.aborted = true;
             return Err(error.into());
         }
-        self.backend = Some(backend);
-        self.pending.insert(id, CachedLayer { revision, texture });
+        if let Some(source) = raster {
+            renderer.conversion.write(
+                &renderer.device,
+                encoder,
+                &source,
+                &target,
+                size.map(u32::from),
+            );
+        }
+        self.pending.insert(
+            id,
+            Some(CachedLayer {
+                revision,
+                size,
+                options,
+                target,
+            }),
+        );
         Ok(view_changed)
     }
 
-    /// Returns the pending descriptor or the last submitted descriptor for a clean layer.
-    /// Register the view and its lease before recording the UI pass.
-    pub fn external_texture(&self, id: VelloLayerId) -> Option<&ExternalTextureDesc> {
-        self.layer(id).map(|layer| &layer.texture)
+    /// Schedules an eviction and hides the layer from this prepass. Dropping the batch rolls
+    /// back the eviction. A later render of the same ID in this batch supersedes it.
+    #[must_use]
+    pub fn remove(&mut self, id: VelloLayerId) -> bool {
+        if self.aborted || self.layer(id).is_none() {
+            return false;
+        }
+        if self.renderer.layers.contains_key(&id) {
+            self.pending.insert(id, None);
+        } else {
+            self.pending.remove(&id);
+        }
+        true
     }
 
-    /// Commits the pending revisions after the caller submits this batch's encoder.
-    /// Pass the index returned by that submission. The next batch can encode immediately.
-    pub fn submitted(self, _submission: &wgpu::SubmissionIndex) {
-        if let Some(backend) = self.backend {
-            self.renderer.backend = Some(backend);
+    /// Returns the candidate descriptor or the last submitted descriptor for a clean layer.
+    pub fn external_texture(&self, id: VelloLayerId) -> Option<&ExternalTextureDesc> {
+        self.layer(id).map(|layer| &layer.target.texture)
+    }
+
+    /// Returns the candidate sampling region, including changes within the same backing bucket.
+    pub fn uv_rect(&self, id: VelloLayerId) -> Option<UvRect> {
+        self.layer(id).map(CachedLayer::uv_rect)
+    }
+
+    /// Passes each final view replacement (`Some`) or eviction (`None`) to a scoped UI texture
+    /// registry. The caller maps Vello IDs to UI texture IDs and publishes the registry after
+    /// successful submission. Dropping the registry guard must restore its prior bindings.
+    ///
+    /// Same-view redraws need no registry update. The returned batch can only be acknowledged
+    /// or dropped, so the staged entries cannot change while encoding the UI pass.
+    pub fn stage_registry(
+        self,
+        mut stage: impl FnMut(VelloLayerId, Option<ExternalTextureDesc>),
+    ) -> Result<VelloStagedPrepass<'a>, VelloLayerError> {
+        if self.aborted {
+            return Err(VelloLayerError::Aborted);
         }
-        self.renderer.layers.extend(self.pending);
+        for (&id, candidate) in &self.pending {
+            match candidate {
+                Some(layer) => {
+                    let desc = &layer.target.texture;
+                    if self
+                        .renderer
+                        .external_texture(id)
+                        .is_none_or(|old| old.view != desc.view)
+                    {
+                        stage(id, Some(desc.clone()));
+                    }
+                }
+                None => stage(id, None),
+            }
+        }
+        Ok(VelloStagedPrepass(self))
+    }
+
+    /// Commits this batch after successful submission. An aborted batch has nothing to commit.
+    /// Use [`Self::stage_registry`] first when a UI texture registry needs the candidate views
+    /// in the same encoder.
+    pub fn submitted(self, _submission: &wgpu::SubmissionIndex) {
+        if self.aborted {
+            return;
+        }
+        for (backend, used) in self.renderer.backends.iter_mut().zip(self.used_backends) {
+            if let Some(backend) = backend.as_mut().filter(|_| used) {
+                backend.needs_reset = false;
+            }
+        }
+        for (id, layer) in self.pending {
+            if let Some(layer) = layer {
+                self.renderer.layers.insert(id, layer);
+            } else {
+                self.renderer.layers.remove(&id);
+            }
+        }
     }
 
     fn layer(&self, id: VelloLayerId) -> Option<&CachedLayer> {
-        self.pending
-            .get(&id)
-            .or_else(|| self.renderer.layers.get(&id))
+        match self.pending.get(&id) {
+            Some(candidate) => candidate.as_ref(),
+            None => self.renderer.layers.get(&id),
+        }
     }
 }
 
-fn layer_texture(device: &wgpu::Device, width: u32, height: u32) -> ExternalTextureDesc {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Fret Vello layer"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: LAYER_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    ExternalTextureDesc::from_texture(
-        texture,
-        ColorTransfer::Srgb,
-        AlphaMode::Premultiplied,
-        TextureSamplerDesc::LINEAR,
-    )
+/// A Vello prepass with its final descriptor changes staged in the caller's registry guard.
+#[derive(Debug)]
+#[must_use = "acknowledge submission of the encoder to publish the layer revisions"]
+pub struct VelloStagedPrepass<'a>(VelloPrepass<'a>);
+
+impl VelloStagedPrepass<'_> {
+    /// Commits the layer revisions after successful submission of the caller's encoder.
+    pub fn submitted(self, submission: &wgpu::SubmissionIndex) {
+        self.0.submitted(submission);
+    }
 }

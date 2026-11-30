@@ -246,6 +246,8 @@ records! {
         ClosePopup(SurfaceId),
         Zoom { window: HostWindowId, factor: f64 },
         Redraw(SurfaceId),
+        #[cfg(feature = "vello")]
+        RemoveVelloLayer(fret_render::TextureId),
         SetPointerLock { window: HostWindowId, owner: LockOwner },
         Exit,
     }

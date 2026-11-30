@@ -5,6 +5,7 @@ use fret_core::behaviors::KeepLifecycle;
 use fret_core::input::{DragKindId, DragSession, PointerPhase as Mouse};
 use fret_core::{InputEvent, InputResponse, PointerButton, PointerId};
 use fret_render::DrawList;
+use fret_wgpu::PassTargetKey;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{
@@ -173,6 +174,11 @@ impl<A: HostApp> Driver<A> {
                     {
                         window.window.request_redraw();
                     }
+                    Ok(())
+                }
+                #[cfg(feature = "vello")]
+                RemoveVelloLayer(texture) => {
+                    let _ = host.remove_vello_layer(texture);
                     Ok(())
                 }
                 SetPointerLock { window, owner } => live_window(&mut host.windows, window)
@@ -385,14 +391,26 @@ impl<A: HostApp> Driver<A> {
                 fret_wgpu::VelloLayerRenderer::new(&gpu.device, &gpu.queue)
             }).begin_prepass();
             #[cfg(feature = "vello")]
-            self.app.vector_frame(surface, ui, VectorFrame {
-                renderer: &mut gpu.renderer, prepass: &mut prepass, encoder: &mut encoder, screen,
-            })?;
+            let validation = validation.or_else(|| Some(gpu.device.push_error_scope(wgpu::ErrorFilter::Validation)));
+            #[cfg(feature = "vello")]
+            self.app.vector_frame(surface, ui, VectorFrame::new(&mut prepass, &mut encoder, screen))?;
+            #[cfg(feature = "vello")]
+            let mut registry = gpu.renderer.texture_transaction();
+            #[cfg(feature = "vello")]
+            let prepass = prepass.stage_registry(|layer, desc| registry.stage(fret_render::TextureId(layer.0), desc))?;
+            #[cfg(feature = "vello")]
+            let renderer = &mut *registry;
+            #[cfg(not(feature = "vello"))]
+            let renderer = &mut gpu.renderer;
             ui.step_with_app(surface, input, &mut self.app)?;
             window.extracted = Some(surface);
             window.set_ui_cursor(ui.tree.cursor_icon());
-            gpu.prepare(ui, window, screen)?;
-            gpu.renderer.prepare_backdrop(&mut window.pass, &mut encoder, fret_wgpu::BackdropSource::Clear(wgpu::Color::BLACK))?;
+            ui.frame_stats = renderer.prepare_with_resolver(
+                &mut window.pass, &gpu.queue, &ui.list,
+                PassTargetKey::new(window.config.format, None, 1), screen, &ui.text,
+            )?;
+            let extent = [frame.texture.width(), frame.texture.height()];
+            renderer.prepare_layers(&mut window.pass, &mut encoder, extent, fret_wgpu::BackdropSource::Clear(wgpu::Color::BLACK))?;
             let view = frame.texture.create_view(&Default::default());
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -404,15 +422,19 @@ impl<A: HostApp> Driver<A> {
                     })],
                     ..Default::default()
                 });
-                gpu.renderer.render_screen(&window.pass, &mut pass)?;
+                renderer.render_screen(&window.pass, &mut pass, extent)?;
             }
             let _submission = gpu.queue.submit([encoder.finish()]);
             // A rejected command buffer can still return a submission index.
             if let Some(error) = validation.and_then(|scope| pollster::block_on(scope.pop())) {
                 return Err(gpu_error(error));
             }
+            if gpu.errors.is_lost() { return Ok(()); }
             #[cfg(feature = "vello")]
-            prepass.submitted(&_submission);
+            {
+                prepass.submitted(&_submission);
+                registry.submitted(&_submission);
+            }
             window.window.pre_present_notify();
             gpu.queue.present(frame);
             let stats = ui.frame_stats;

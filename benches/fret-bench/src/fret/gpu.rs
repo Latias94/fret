@@ -242,7 +242,9 @@ fn local_update(
                 color_attachments: &[Some(attachment(wgpu::LoadOp::Load))],
                 ..Default::default()
             });
-            renderer.render_screen(&state, &mut pass).unwrap();
+            renderer
+                .render_screen(&state, &mut pass, [EXTENT; 2])
+                .unwrap();
         }
         let submission = queue.submit([draw_encoder.finish()]);
         device
@@ -343,7 +345,13 @@ impl ScrollTarget {
             });
             for (index, state) in self.states.iter().enumerate() {
                 pass.set_viewport(index as f32 * width, 0.0, width, height, 0.0, 1.0);
-                self.renderer.render_screen(state, &mut pass).unwrap();
+                self.renderer
+                    .render_screen(
+                        state,
+                        &mut pass,
+                        [self.view.texture().width(), self.view.texture().height()],
+                    )
+                    .unwrap();
             }
         }
         let submission = self.queue.submit([encoder.finish()]);

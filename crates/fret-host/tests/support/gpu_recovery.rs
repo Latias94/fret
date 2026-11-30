@@ -2,13 +2,15 @@ use std::{sync::mpsc, time::Duration};
 
 use fret_core::{NodeKind, NodeStyle, UiTree};
 use fret_data::DataStore;
-use fret_render::{AlphaMode, Color, ColorTransfer, DrawCmd, DrawList, Rect, TextureId, UvRect};
-use fret_wgpu::ExternalTextureDesc;
+use fret_render::{
+    AlphaMode, Color, ColorTransfer, DrawCmd, DrawList, Rect, TextureId, UiSurface, UvRect,
+};
+use fret_wgpu::{ExternalTextureDesc, PassTargetKey};
 use fret_widgets::Widgets;
 use wgpu::util::{DeviceExt, TextureDataOrder};
 
 use super::*;
-use crate::session::HostConfig;
+use crate::session::{HostConfig, HostedSurface};
 
 const TILE: TextureId = TextureId(19);
 const INK: [u8; 4] = [37, 148, 205, 255];
@@ -41,6 +43,59 @@ fn hosted(config: SharedGpuConfig) -> Result<HostSession, HostError> {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let primary = HostedSurface::new(tree, DataStore::new(), Widgets::default(), root);
     HostSession::with_gpu(HostConfig::default(), primary, config)
+}
+
+#[cfg(feature = "vello")]
+#[test]
+fn host_vello_eviction_removes_the_layer_and_its_texture_registration() {
+    use crate::session::VectorFrame;
+    use fret_wgpu::{VelloLayerId, VelloLayerRenderer, vello_layer::vello_gpu};
+
+    let Some(config) = shared_device() else {
+        return;
+    };
+    let mut host = hosted(config).unwrap();
+    host.ensure_gpu(None, None).unwrap();
+    let gpu = host.gpu.as_mut().unwrap();
+    let layers = host
+        .vectors
+        .insert(VelloLayerRenderer::new(&gpu.device, &gpu.queue));
+    let scene = vello_gpu::Scene::new(17, 15);
+    let bindings = vello_gpu::TextureBindings::new();
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let screen = UiSurface::Offscreen {
+        width: 17.0,
+        height: 15.0,
+        scale_factor: 1.0,
+    };
+    let mut prepass = layers.begin_prepass();
+    let uv = VectorFrame::new(&mut prepass, &mut encoder, screen)
+        .render(TILE, 1, &scene, &bindings, Default::default())
+        .unwrap();
+    assert!(uv.u1 < 1.0);
+    let mut registry = gpu.renderer.texture_transaction();
+    let staged = prepass
+        .stage_registry(|id, desc| registry.stage(TextureId(id.0), desc))
+        .unwrap();
+    let submission = gpu.queue.submit([encoder.finish()]);
+    staged.submitted(&submission);
+    registry.submitted(&submission);
+    assert_eq!(gpu.renderer.external_texture_count(), 1);
+    assert!(layers.external_texture(VelloLayerId(TILE.0)).is_some());
+
+    assert!(host.remove_vello_layer(TILE));
+    assert!(!host.remove_vello_layer(TILE));
+    assert!(
+        host.vectors
+            .as_ref()
+            .unwrap()
+            .external_texture(VelloLayerId(TILE.0))
+            .is_none()
+    );
+    assert_eq!(
+        host.gpu.as_ref().unwrap().renderer.external_texture_count(),
+        0
+    );
 }
 
 struct Engine {
@@ -141,7 +196,9 @@ fn present_pixel(gpu: &mut SharedGpuContext) -> [u8; 4] {
             })],
             ..Default::default()
         });
-        gpu.renderer.render_screen(&state, &mut pass).unwrap();
+        gpu.renderer
+            .render_screen(&state, &mut pass, [size.width, size.height])
+            .unwrap();
     }
     commands.copy_texture_to_buffer(
         texture.as_image_copy(),
@@ -202,7 +259,8 @@ fn shared_device_recovery_rebuilds_engine_textures_and_renders_pixels() {
                     VelloLayerId(3),
                     0,
                     &Scene::new(8, 8),
-                    &TextureBindings::default()
+                    &TextureBindings::default(),
+                    Default::default(),
                 )
                 .unwrap()
         );

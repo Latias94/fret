@@ -356,7 +356,10 @@ impl Editor {
             gpu: None,
             visual: None,
             #[cfg(feature = "vello")]
-            curves: vector::CurveOverlay::default(),
+            curves: vector::CurveOverlay::new([
+                find(&primary, "curve_grid")?,
+                find(&primary, "curve_trace")?,
+            ]),
         };
 
         let mut store = DataStore::new();
@@ -581,12 +584,12 @@ impl HostApp for Editor {
     fn vector_frame(
         &mut self,
         id: SurfaceId,
-        _ui: &mut HostedSurface,
+        ui: &mut HostedSurface,
         frame: VectorFrame<'_, '_>,
     ) -> std::result::Result<(), HostError> {
         if id == SCENE {
             let size = self.workspace.objects[self.workspace.selected].size;
-            self.workspace.curves.record(frame, size)?;
+            self.workspace.curves.record(frame, &mut ui.tree, size)?;
         }
         Ok(())
     }

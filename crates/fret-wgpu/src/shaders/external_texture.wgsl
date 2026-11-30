@@ -23,8 +23,7 @@ fn blur_at(pixel: vec2<f32>, radius: f32) -> vec4<f32> {
     return color;
 }
 
-@fragment
-fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
+fn external_color(input: QuadVertex) -> vec4<f32> {
     let item = instances[input.instance];
     let uv = item.params[1];
     let sample_uv = mix(uv.xy, uv.zw, input.unit);
@@ -37,4 +36,15 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     }
     let texel = textureSampleGrad(image, image_sampler, sample_uv, dx, dy);
     return sampled_color(texel, item.params[0], u32(item.params[2].x)) * coverage;
+}
+
+@fragment
+fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
+    return external_color(input);
+}
+
+@fragment
+fn fs_multiply_mask(input: QuadVertex) -> @location(0) vec4<f32> {
+    let source = external_color(input);
+    return vec4<f32>(vec3<f32>(source.a) - source.rgb, source.a);
 }

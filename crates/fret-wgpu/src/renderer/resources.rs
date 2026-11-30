@@ -8,7 +8,7 @@ use std::{
 };
 
 use bytemuck::{Pod, Zeroable};
-use fret_render::{AlphaMode, ColorTransfer};
+use fret_render::{AlphaMode, BlendMode, ColorTransfer};
 
 use super::{Matrix, PassTargetKey};
 
@@ -25,6 +25,8 @@ pub(super) struct Globals {
     pub contrast: f32,
     pub hdr_white_scale: f32,
     pub padding: f32,
+    pub attachment_size: [f32; 2],
+    pub attachment_padding: [f32; 2],
     pub local_transform: Matrix,
 }
 
@@ -206,6 +208,12 @@ pub(crate) fn texture_binding(
 pub(super) type PipelineSet = [wgpu::RenderPipeline; 4];
 
 #[derive(Debug)]
+pub(super) struct LayerBlendPipelines {
+    pub(super) first: wgpu::RenderPipeline,
+    pub(super) second: Option<wgpu::RenderPipeline>,
+}
+
+#[derive(Debug)]
 pub(super) struct BuiltinShaders {
     shaders: [(wgpu::ShaderModule, wgpu::PipelineLayout); 4],
 }
@@ -249,9 +257,74 @@ impl BuiltinShaders {
                 Self::SOURCES[index].0,
                 target,
                 wgpu::PrimitiveTopology::TriangleStrip,
-                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+                ("fs_main", wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             )
         })
+    }
+
+    pub(super) fn layer_blend(
+        &self,
+        device: &wgpu::Device,
+        target: PassTargetKey,
+        mode: BlendMode,
+    ) -> LayerBlendPipelines {
+        use wgpu::{BlendComponent, BlendFactor as F, BlendOperation, BlendState};
+        let blend = |src_factor, dst_factor| BlendComponent {
+            src_factor,
+            dst_factor,
+            operation: BlendOperation::Add,
+        };
+        let (module, layout) = &self.shaders[3];
+        let create = |label, entry, color, alpha| {
+            pipeline(
+                device,
+                layout,
+                module,
+                label,
+                target,
+                wgpu::PrimitiveTopology::TriangleStrip,
+                (entry, BlendState { color, alpha }),
+            )
+        };
+        let over_alpha = blend(F::One, F::OneMinusSrcAlpha);
+        let (first, second) = match mode {
+            BlendMode::SrcOver => unreachable!("SrcOver uses the external texture pipeline"),
+            BlendMode::Screen => (
+                create(
+                    "Fret screen layer",
+                    "fs_main",
+                    blend(F::One, F::OneMinusSrc),
+                    over_alpha,
+                ),
+                None,
+            ),
+            BlendMode::Additive => (
+                create(
+                    "Fret additive layer",
+                    "fs_main",
+                    blend(F::One, F::One),
+                    over_alpha,
+                ),
+                None,
+            ),
+            // With premultiplied colors S and D, multiply is
+            // D * (1 - Sa + S) + S * (1 - Da). Keep Da intact during the first draw.
+            BlendMode::Multiply => (
+                create(
+                    "Fret multiply mask",
+                    "fs_multiply_mask",
+                    blend(F::Zero, F::OneMinusSrc),
+                    blend(F::Zero, F::One),
+                ),
+                Some(create(
+                    "Fret multiply source",
+                    "fs_main",
+                    blend(F::OneMinusDstAlpha, F::One),
+                    over_alpha,
+                )),
+            ),
+        };
+        LayerBlendPipelines { first, second }
     }
 }
 
@@ -262,7 +335,7 @@ fn pipeline(
     label: &str,
     target: PassTargetKey,
     topology: wgpu::PrimitiveTopology,
-    blend: wgpu::BlendState,
+    (fragment_entry, blend): (&str, wgpu::BlendState),
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -290,7 +363,7 @@ fn pipeline(
         },
         fragment: Some(wgpu::FragmentState {
             module,
-            entry_point: Some("fs_main"),
+            entry_point: Some(fragment_entry),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: target.color_format,
@@ -415,22 +488,96 @@ pub(super) struct TextureBinding {
 pub(super) struct TextureSlot {
     pub revision: u64,
     pub flags: u32,
-    pub binding: Mutex<TextureBinding>,
+    binding: Arc<Mutex<Option<TextureBinding>>>,
+    #[cfg(feature = "vello")]
+    staged: Option<Mutex<Option<TextureBinding>>>,
 }
 
 impl TextureSlot {
-    pub(super) fn bind(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let binding = self
+    pub(super) fn new(revision: u64, flags: u32, binding: TextureBinding) -> Self {
+        Self {
+            revision,
+            flags,
+            binding: Arc::new(Mutex::new(Some(binding))),
+            #[cfg(feature = "vello")]
+            staged: None,
+        }
+    }
+
+    pub(super) fn replace_binding(&self, binding: TextureBinding) {
+        #[cfg(feature = "vello")]
+        if let Some(staged) = &self.staged {
+            let mut pending = staged.lock().unwrap_or_else(PoisonError::into_inner);
+            if pending.is_some() {
+                let old = pending.replace(binding);
+                drop(pending);
+                drop(old);
+                return;
+            }
+        }
+        let old = self
             .binding
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+            .replace(binding);
+        drop(old);
+    }
+
+    #[cfg(feature = "vello")]
+    pub(super) fn staged(
+        revision: u64,
+        flags: u32,
+        binding: TextureBinding,
+        original: Option<&Self>,
+    ) -> Self {
+        Self {
+            revision,
+            flags,
+            binding: original.filter(|slot| slot.flags == flags).map_or_else(
+                || Arc::new(Mutex::new(None)),
+                |slot| Arc::clone(&slot.binding),
+            ),
+            staged: Some(Mutex::new(Some(binding))),
+        }
+    }
+
+    #[cfg(feature = "vello")]
+    pub(super) fn finish_staging(&self, publish: bool) {
+        if let Some(staged) = &self.staged {
+            let candidate = staged.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(binding) = candidate.filter(|_| publish) {
+                self.replace_binding(binding);
+            }
+        }
+    }
+
+    fn current_binding(&self) -> Option<TextureBinding> {
+        #[cfg(feature = "vello")]
+        if let Some(staged) = &self.staged
+            && let Some(binding) = staged
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        {
+            return Some(binding);
+        }
+        self.binding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn bind(&self, pass: &mut wgpu::RenderPass<'_>) -> bool {
+        let Some(binding) = self.current_binding() else {
+            return false;
+        };
         pass.set_bind_group(2, &binding.group, &[]);
         if let Some(owner) = binding.owner {
             #[cfg(target_arch = "wasm32")]
             let owner = web_lease::PendingLease::new(owner);
             pass.on_submitted_work_done(move || drop(owner));
         }
+        true
     }
 }
 
@@ -486,6 +633,7 @@ struct Globals {
     contrast: f32,
     hdr_white_scale: f32,
     padding: f32,
+    attachment_size: vec2<f32>,
     local_transform: mat4x4<f32>,
 }
 struct QuadInstance {

@@ -2,13 +2,16 @@
 
 use std::cmp::Reverse;
 
-use fret_render::DrawCmd::{PopClip, PopTransform, PushClip, PushTransform};
-use fret_render::{Affine2d, ClipShape, Corners, DrawCmd, DrawList, Rect};
+use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer, PushTransform};
+use fret_render::{Affine2d, BlendMode, ClipShape, Corners, DrawCmd, DrawList, Isolation, Rect};
 
 use crate::semantics::SemanticsFlags;
 use crate::text::TextLayoutCache;
 use crate::tree::accessors;
 use crate::{NodeId, NodeKind, NodeStyle, UiTree};
+
+mod isolation;
+use isolation::Footprints;
 
 #[derive(Debug)]
 enum Visit {
@@ -22,12 +25,13 @@ pub(crate) struct PaintScratch {
     stack: Vec<Visit>,
     order: Vec<PaintNode>,
     scopes: Vec<PaintScope>,
+    footprints: Footprints,
 }
 
 #[derive(Debug)]
 struct PaintScope {
     end: usize,
-    pops: [bool; 3],
+    pops: [bool; 4],
     parent: PaintContext,
 }
 
@@ -138,8 +142,14 @@ pub fn extract_draw_list_unobserved(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     scratch.scopes.clear();
+    scratch.footprints.clear();
     scratch.build_order(tree, root);
-    let PaintScratch { order, scopes, .. } = &mut *scratch;
+    let PaintScratch {
+        order,
+        scopes,
+        footprints,
+        ..
+    } = &mut *scratch;
     let has_transforms = tree.has_visual_transforms();
     let mut ctx = PaintContext {
         opacity: 1.0,
@@ -150,7 +160,7 @@ pub fn extract_draw_list_unobserved(
     loop {
         while let Some(scope) = scopes.pop_if(|scope| scope.end == index) {
             ctx = scope.parent;
-            let commands = [PopTransform, PopClip, PopTransform]
+            let commands = [PopTransform, PopClip, PopLayer, PopTransform]
                 .into_iter()
                 .zip(scope.pops);
             out.extend_commands(commands.filter_map(|(cmd, pop)| pop.then_some(cmd)));
@@ -160,34 +170,74 @@ pub fn extract_draw_list_unobserved(
         };
         index += 1;
         let style = &tree.styles[id];
-        let opacity = ctx.opacity * 0.0_f32.max(style.opacity).min(1.0);
+        let opacity = ctx.opacity * paint_opacity(style.opacity);
         let bounds = tree.bounds[id];
-        let drawable = bounds.width > 0.0 && bounds.height > 0.0;
         let clip_axes = children_clip.unwrap_or([false; 2]);
-        let clip = clip_axes.into_iter().any(|axis| axis);
-        let child_clip = overflow_clip(bounds, style.corners, clip_axes);
-        if opacity == 0.0
-            || clip_axes[0] && bounds.width <= 0.0
-            || clip_axes[1] && bounds.height <= 0.0
-        {
+        if opacity == 0.0 || empty_clip(bounds, clip_axes) {
             index = end;
             continue;
         }
         let local = has_transforms.then(|| tree.local_affine(id)).flatten();
         let active_clip = ctx.clip.filter(|_| !ctx.transformed && local.is_none());
-        let surface = bounds.translated(ctx.offset);
-        let intersection = active_clip.and_then(|clip| clip.intersection(surface));
+        let mut branch = children_clip.is_some();
+        let mut descendant_clip = active_clip;
+        let mut child_clip = None;
+        if clip_axes != [false; 2] {
+            let shape = overflow_clip(bounds, style.corners, clip_axes);
+            let scissor = shape.bounds.translated(ctx.offset);
+            descendant_clip = active_clip.map_or(Some(scissor), |clip| clip.intersection(scissor));
+            if descendant_clip.is_some() {
+                child_clip = Some(shape);
+            } else {
+                pruned_clip = true;
+                branch = false;
+                index = end;
+            }
+        }
+        let scroll = (has_transforms && branch)
+            .then(|| tree.visual_scroll_offset(id))
+            .filter(|v| *v != [0.0; 2]);
+        let [x, y] = scroll.unwrap_or_default();
+        let child_offset = [ctx.offset[0] - x, ctx.offset[1] - y];
+        let isolated = style.isolation == Isolation::Isolate
+            || style.blend_mode != BlendMode::SrcOver
+            || opacity < 1.0
+                && index < end
+                && order[index].1 < end
+                && footprints.overlap(
+                    tree,
+                    order,
+                    index..end,
+                    has_transforms,
+                    descendant_clip,
+                    child_offset,
+                );
+
         if let Some(local) = local {
             out.push(PushTransform(local.matrix()));
         }
+        let opacity = if isolated {
+            out.push(PushLayer {
+                opacity,
+                blend_mode: style.blend_mode,
+                bounds,
+            });
+            1.0
+        } else {
+            opacity
+        };
+        let drawable = bounds.width > 0.0 && bounds.height > 0.0;
         let visible = drawable
-            && (intersection.is_some()
-                || active_clip.is_none_or(|clip| {
-                    expanded_bounds(surface, style).intersection(clip).is_some()
-                }));
-        let text = drawable && tree.kinds[id].text_content().is_some();
+            && active_clip.is_none_or(|clip| {
+                let surface = bounds.translated(ctx.offset);
+                clip.intersection(surface).is_some()
+                    || clip
+                        .intersection(surface.outset(style.painted_border(), quad_outset(style)))
+                        .is_some()
+            });
+        let hidden_text = !visible && drawable && tree.kinds[id].text_content().is_some();
         if visible
-            || text
+            || hidden_text
                 && active_clip.is_none_or(|clip| {
                     text_cache.may_paint(tree, id, ctx.offset, clip, scale_factor)
                 })
@@ -195,42 +245,33 @@ pub fn extract_draw_list_unobserved(
             let text = (&mut *text_cache, scale_factor);
             paint_node(tree, root, id, (style, bounds, opacity, visible), text, out);
         } else {
-            pruned_clip |= text;
+            pruned_clip |= hidden_text;
         }
-        if clip {
-            let scissor = child_clip.bounds.translated(ctx.offset);
-            if active_clip.is_some_and(|current| current.intersection(scissor).is_none()) {
-                pruned_clip = true;
-                index = end;
-                continue;
-            }
+        if let Some(child_clip) = child_clip {
             out.push(PushClip(child_clip));
         }
-        let branch = children_clip.is_some();
-        let scroll = (has_transforms && branch)
-            .then(|| tree.visual_scroll_offset(id))
-            .filter(|v| *v != [0.0; 2]);
         if let Some(scroll) = scroll {
             let translation = Affine2d::translation(scroll.map(|v| -v));
             out.push(PushTransform(translation.matrix()));
         }
-        let pops = [scroll.is_some(), clip, local.is_some()];
-        if pops != [false; 3] || (branch && opacity != ctx.opacity) {
+        let pops = [
+            scroll.is_some(),
+            child_clip.is_some(),
+            isolated,
+            local.is_some(),
+        ];
+        if pops != [false; 4] || (branch && opacity != ctx.opacity) {
             scopes.push(PaintScope {
                 end,
                 pops,
                 parent: ctx,
             });
             ctx.opacity = opacity;
-            if clip {
-                let scissor = child_clip.bounds.translated(ctx.offset);
-                ctx.clip = active_clip
-                    .and_then(|parent| parent.intersection(scissor))
-                    .or(Some(scissor));
+            if child_clip.is_some() {
+                ctx.clip = descendant_clip;
             }
             ctx.transformed |= local.is_some();
-            let [x, y] = scroll.unwrap_or_default();
-            ctx.offset = [ctx.offset[0] - x, ctx.offset[1] - y];
+            ctx.offset = child_offset;
         }
     }
     if pruned_clip {
@@ -247,13 +288,34 @@ pub(crate) fn overflow_clip(bounds: Rect, corners: Corners, axes: [bool; 2]) -> 
     }
 }
 
-fn expanded_bounds(bounds: Rect, style: &NodeStyle) -> Rect {
-    let mut shadow = 3.0 * style.shadow_blur.max(0.0);
+fn paint_opacity(opacity: f32) -> f32 {
+    0.0_f32.max(opacity).min(1.0)
+}
+
+fn empty_clip(bounds: Rect, [x, y]: [bool; 2]) -> bool {
+    x && bounds.width <= 0.0 || y && bounds.height <= 0.0
+}
+
+fn quad_shadow(style: &NodeStyle) -> f32 {
+    let blur = style.shadow_blur;
+    if blur.is_finite() { blur } else { 0.0 }
+}
+
+fn paints_quad(style: &NodeStyle, blur: f32) -> bool {
+    style.background.a > 0.0
+        || style.border_color.a > 0.0
+        || blur != 0.0
+        || style
+            .decoration
+            .as_deref()
+            .is_some_and(|decoration| *decoration != Default::default())
+}
+
+fn quad_outset(style: &NodeStyle) -> f32 {
+    let blur = quad_shadow(style);
+    let mut shadow = 3.0 * blur.max(0.0);
     if let Some(decoration) = &style.decoration {
-        if style.shadow_blur > 0.0
-            || decoration.shadow_spread != 0.0
-            || decoration.shadow_offset != [0.0; 2]
-        {
+        if blur > 0.0 || decoration.shadow_spread != 0.0 || decoration.shadow_offset != [0.0; 2] {
             shadow += 3.0
                 + 0.0_f32.max(decoration.shadow_spread)
                 + decoration.shadow_offset[0]
@@ -264,7 +326,7 @@ fn expanded_bounds(bounds: Rect, style: &NodeStyle) -> Rect {
             shadow = shadow.max(decoration.ring_offset.max(0.0) + decoration.ring_width + 1.0);
         }
     }
-    bounds.outset(style.painted_border(), shadow)
+    shadow
 }
 
 #[inline]
@@ -293,22 +355,19 @@ fn paint_node(
             radius: style.backdrop_blur,
         });
     }
-    let decoration = style.decoration.as_deref().copied().unwrap_or_default();
-    let blur = style.shadow_blur;
-    let shadow = blur != 0.0 && blur.is_finite();
-    if visible
-        && (style.background.a > 0.0
-            || style.border_color.a > 0.0
-            || shadow
-            || decoration != Default::default())
-    {
+    let blur = quad_shadow(style);
+    if visible && paints_quad(style, blur) {
+        let decoration = style
+            .decoration
+            .as_deref()
+            .map(|&data| out.push_decoration(data));
         out.push(DrawCmd::SdfQuad {
             bounds,
-            fill: style.background.modulate_alpha(opacity),
-            border_color: style.border_color.modulate_alpha(opacity),
+            fill: style.background,
+            border_color: style.border_color,
             border_width: style.painted_border(),
             corners: style.corners,
-            shadow_blur: if shadow { blur } else { 0.0 },
+            shadow_blur: blur,
             decoration,
             opacity,
         });

@@ -12,6 +12,9 @@ use fret_render::{
     Color, DrawCmd, DrawList, GlyphRunSource, MaterialId, NineSliceInsets, Rect, TextureId, UvRect,
 };
 
+#[path = "paint/isolation.rs"]
+mod isolation;
+
 fn ahem() -> TextLayoutCache {
     let mut cache = TextLayoutCache::new();
     let fonts = cache.font_collection_mut();
@@ -249,22 +252,24 @@ fn opacity_compounds_through_cached_scopes_and_restores_siblings() {
     tree.append_child(branch, sprite).unwrap();
     tree.append_child(root, viewport).unwrap();
     let rect = Rect::new(0.0, 0.0, 64.0, 32.0);
-    for node in [root, branch, glyph, sprite, viewport] {
+    for node in [root, branch] {
         tree.set_bounds(node, rect);
     }
+    tree.set_bounds(glyph, Rect::new(0.0, 0.0, 24.0, 24.0));
+    tree.set_bounds(sprite, Rect::new(32.0, 0.0, 16.0, 16.0));
+    tree.set_bounds(viewport, Rect::new(96.0, 0.0, 24.0, 24.0));
     let mut cache = ahem();
     let mut list = DrawList::new();
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
     assert!(matches!(list.commands(), [
-        DrawCmd::SdfQuad { fill: root_fill, .. },
-        DrawCmd::SdfQuad { fill, border_color, .. },
+        DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 0.5, .. },
+        DrawCmd::SdfQuad { fill: Color::WHITE, border_color: Color::BLACK, opacity: 0.25, .. },
         DrawCmd::PushClip(clip),
         DrawCmd::GlyphRun { color, .. },
         DrawCmd::Sprite { tint: sprite_tint, .. },
         DrawCmd::PopClip,
         DrawCmd::ExternalTexture { tint, .. },
-    ] if root_fill.a == 0.5 && fill.a == 0.25 && border_color.a == 0.25 && clip.bounds == rect
-        && color.a == 0.125 && sprite_tint.a == 0.25 && tint.a == 0.5));
+    ] if clip.bounds == rect && color.a == 0.125 && sprite_tint.a == 0.25 && tint.a == 0.5));
     let commands = list.commands().to_vec();
     let capacity = list.capacities().0;
 

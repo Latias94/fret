@@ -96,13 +96,17 @@ impl Gpu {
         editor.vector_frame(
             id,
             ui,
-            VectorFrame {
-                renderer: &mut self.renderer,
-                prepass: &mut prepass,
-                encoder: &mut encoder,
-                screen: SURFACE,
-            },
+            VectorFrame::new(&mut prepass, &mut encoder, SURFACE),
         )?;
+        #[cfg(feature = "vello")]
+        let mut registry = self.renderer.texture_transaction();
+        #[cfg(feature = "vello")]
+        let prepass = prepass
+            .stage_registry(|layer, desc| registry.stage(fret_render::TextureId(layer.0), desc))?;
+        #[cfg(feature = "vello")]
+        let renderer = &mut *registry;
+        #[cfg(not(feature = "vello"))]
+        let renderer = &mut self.renderer;
         ui.step(
             SurfaceFrameInput::new(
                 ui.root,
@@ -112,7 +116,7 @@ impl Gpu {
             ),
             editor.frame_mounts(id),
         )?;
-        let stats = self.renderer.prepare_with_resolver(
+        let stats = renderer.prepare_with_resolver(
             &mut self.pass,
             &self.queue,
             ui.draw_list(),
@@ -121,6 +125,12 @@ impl Gpu {
             &ui.text,
         )?;
         ui.frame_stats = stats;
+        renderer.prepare_layers(
+            &mut self.pass,
+            &mut encoder,
+            SIZE,
+            fret_wgpu::BackdropSource::Clear(wgpu::Color::BLACK),
+        )?;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -134,11 +144,14 @@ impl Gpu {
                 })],
                 ..Default::default()
             });
-            self.renderer.render_screen(&self.pass, &mut pass)?;
+            renderer.render_screen(&self.pass, &mut pass, SIZE)?;
         }
         let submission = self.queue.submit([encoder.finish()]);
         #[cfg(feature = "vello")]
-        prepass.submitted(&submission);
+        {
+            prepass.submitted(&submission);
+            registry.submitted(&submission);
+        }
         Ok((stats, submission))
     }
 

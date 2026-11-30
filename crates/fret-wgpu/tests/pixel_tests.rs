@@ -6,6 +6,10 @@ mod atlas_pages;
 mod clipping;
 #[path = "support/glyph_weight.rs"]
 mod glyph_weight;
+#[path = "support/layers.rs"]
+mod layers;
+#[path = "support/quad_compositing.rs"]
+mod quad_compositing;
 #[path = "support/quad_style.rs"]
 mod quad_style;
 #[path = "support/screen_polish.rs"]
@@ -112,7 +116,7 @@ fn render_pixels(
     let readback = record_pixels(device, &mut encoder, target, depth, |pass| {
         for projection in projections {
             renderer
-                .render_with_projection(state, pass, projection)
+                .render_with_projection(state, pass, [SIDE; 2], projection)
                 .unwrap();
         }
     });
@@ -235,7 +239,7 @@ fn quad(bounds: Rect, fill: Color) -> DrawCmd {
         border_width: NineSliceInsets::all(0.0),
         corners: Corners::default(),
         shadow_blur: 0.0,
-        decoration: Default::default(),
+        decoration: None,
         opacity: 1.0,
     }
 }
@@ -750,7 +754,7 @@ fn uniform_only_settings_reuse_geometry_and_change_rendered_pixels() {
         let mut encoder = device.create_command_encoder(&Default::default());
         let recorded = record_pixels(&device, &mut encoder, target, None, |pass| {
             renderer
-                .render_with_projection(state, pass, projection())
+                .render_with_projection(state, pass, [SIDE; 2], projection())
                 .unwrap();
         });
         read_pixels(&device, queue.submit([encoder.finish()]), &recorded)
@@ -860,15 +864,15 @@ fn only_submitted_staging_uploads_can_be_drawn_or_reused() {
             let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
                 if submit {
                     renderer
-                        .render_with_projection(&state, pass, projection())
+                        .render_with_projection(&state, pass, [SIDE; 2], projection())
                         .unwrap();
                 } else {
                     assert!(matches!(
-                        renderer.render_screen(&state, pass),
+                        renderer.render_screen(&state, pass, [SIDE; 2]),
                         Err(RenderError::StagingUploadNotSubmitted)
                     ));
                     assert!(matches!(
-                        renderer.render_with_projection(&state, pass, projection()),
+                        renderer.render_with_projection(&state, pass, [SIDE; 2], projection()),
                         Err(RenderError::StagingUploadNotSubmitted)
                     ));
                 }
@@ -900,7 +904,7 @@ fn screen_render_uses_prepared_logical_extent_and_rejects_world_space() {
         .unwrap();
     let mut encoder = device.create_command_encoder(&Default::default());
     let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render_screen(&state, pass).unwrap()
+        renderer.render_screen(&state, pass, [SIDE; 2]).unwrap()
     });
     let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
     assert_eq!(
@@ -921,7 +925,7 @@ fn screen_render_uses_prepared_logical_extent_and_rejects_world_space() {
     let mut encoder = device.create_command_encoder(&Default::default());
     let _ = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         assert!(matches!(
-            renderer.render_screen(&state, pass),
+            renderer.render_screen(&state, pass, [SIDE; 2]),
             Err(RenderError::ProjectionRequired)
         ));
     });
@@ -986,17 +990,17 @@ fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission
     let mut encoder = device.create_command_encoder(&Default::default());
     let a = record_pixels(&device, &mut encoder, screen_target, None, |pass| {
         renderer
-            .render_with_projection(&screen, pass, projection())
+            .render_with_projection(&screen, pass, [SIDE; 2], projection())
             .unwrap()
     });
     let b = record_pixels(&device, &mut encoder, msaa_target, Some(1.0), |pass| {
         renderer
-            .render_with_projection(&msaa, pass, projection())
+            .render_with_projection(&msaa, pass, [SIDE; 2], projection())
             .unwrap()
     });
     let c = record_pixels(&device, &mut encoder, hdr_target, None, |pass| {
         renderer
-            .render_with_projection(&hdr, pass, projection())
+            .render_with_projection(&hdr, pass, [SIDE; 2], projection())
             .unwrap()
     });
     let submission = queue.submit([encoder.finish()]);
@@ -1252,7 +1256,7 @@ fn atlas_grows_past_the_old_page_cap_and_keeps_prepared_and_recorded_tiles() {
     let mut encoder = device.create_command_encoder(&Default::default());
     let pixels = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         renderer
-            .render_with_projection(&a, pass, projection())
+            .render_with_projection(&a, pass, [SIDE; 2], projection())
             .unwrap();
     });
     drop(a);
@@ -1945,7 +1949,7 @@ fn target_encoding_is_per_state_and_preserves_premultiplied_alpha() {
     .map(|(state, target)| {
         record_pixels(&device, &mut encoder, target, None, |pass| {
             renderer
-                .render_with_projection(state, pass, projection())
+                .render_with_projection(state, pass, [SIDE; 2], projection())
                 .unwrap()
         })
     });
@@ -2046,7 +2050,7 @@ fn invalid_quad_bounds_and_shadow_parameters_do_not_corrupt_the_frame() {
         border_width: NineSliceInsets::default(),
         corners: Corners::all(2.0),
         shadow_blur,
-        decoration: Default::default(),
+        decoration: None,
         opacity,
     };
     for (x, blur) in [
@@ -2116,11 +2120,13 @@ fn fractional_dpi_scissor_stays_within_the_attachment_and_skips_empty_draws() {
     assert_eq!(at(&pixels, SIDE - 1, SIDE - 1), [0, 255, 0, 255]);
     assert_eq!(at(&pixels, SIDE - 1, 16), [0; 4]);
     assert_eq!(at(&pixels, 16, 16), [255; 4]);
-    assert_eq!(stats.custom_materials, 1);
-    assert_eq!(stats.draw_calls, 2);
+    // The last material fits the estimated extent, but recording clamps it away when the
+    // actual attachment is one pixel smaller. Prepared statistics count candidate batches.
+    assert_eq!(stats.custom_materials, 2);
+    assert_eq!(stats.draw_calls, 3);
     assert_eq!(
         stats.batch_breaks.count(BatchBreakReason::HardwareScissor),
-        1
+        2
     );
 }
 
@@ -2232,7 +2238,7 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         },
         corners: Corners::all(6.0),
         shadow_blur: 3.0,
-        decoration: Default::default(),
+        decoration: None,
         opacity: 1.0,
     });
     list.push(DrawCmd::SdfQuad {
@@ -2242,7 +2248,7 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         border_width: NineSliceInsets::default(),
         corners: Corners::all(4.0),
         shadow_blur: -3.0,
-        decoration: Default::default(),
+        decoration: None,
         opacity: 1.0,
     });
     let drop_shadow = |x, opacity| DrawCmd::SdfQuad {
@@ -2252,7 +2258,7 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         border_width: NineSliceInsets::default(),
         corners: Corners::all(4.0),
         shadow_blur: 3.0,
-        decoration: Default::default(),
+        decoration: None,
         opacity,
     };
     list.push(drop_shadow(84.0, 1.0));
@@ -2650,7 +2656,7 @@ fn texture_view_update_reuses_geometry_and_leases_follow_the_recorded_pass() {
     let mut encoder = device.create_command_encoder(&Default::default());
     let before = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         renderer
-            .render_with_projection(&state, pass, projection())
+            .render_with_projection(&state, pass, [SIDE; 2], projection())
             .unwrap()
     });
     assert!(renderer.update_external_texture(id, texture_desc(&green)));
@@ -2658,7 +2664,7 @@ fn texture_view_update_reuses_geometry_and_leases_follow_the_recorded_pass() {
     assert!(red_lease.upgrade().is_some());
     let after = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         renderer
-            .render_with_projection(&state, pass, projection())
+            .render_with_projection(&state, pass, [SIDE; 2], projection())
             .unwrap()
     });
     assert_eq!(state.last_stats(), stats);
@@ -2675,7 +2681,7 @@ fn texture_view_update_reuses_geometry_and_leases_follow_the_recorded_pass() {
     let mut encoder = device.create_command_encoder(&Default::default());
     record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         renderer
-            .render_with_projection(&state, pass, projection())
+            .render_with_projection(&state, pass, [SIDE; 2], projection())
             .unwrap()
     });
     assert!(renderer.update_external_texture(id, texture_desc(&green)));
@@ -2720,12 +2726,12 @@ fn texture_mode_changes_keep_previous_and_new_prepared_descriptors_coherent() {
     let mut encoder = device.create_command_encoder(&Default::default());
     let old = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         renderer
-            .render_with_projection(&older, pass, projection())
+            .render_with_projection(&older, pass, [SIDE; 2], projection())
             .unwrap()
     });
     let new = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         renderer
-            .render_with_projection(&newer, pass, projection())
+            .render_with_projection(&newer, pass, [SIDE; 2], projection())
             .unwrap()
     });
     let submission = queue.submit([encoder.finish()]);
@@ -3094,7 +3100,7 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
             HardwareScissor
         ]
         .map(|reason| stats.batch_breaks.count(reason)),
-        [1, 1, 1, 1, 2, 1],
+        [2, 1, 1, 2, 0, 1],
     );
     assert!(stats.instance_upload_bytes > 0);
     let expected = [
@@ -3102,8 +3108,8 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
         TextureOrAtlasPage,
         OverlapOrder,
         TransformChange,
-        Barrier,
-        Barrier,
+        TransformChange,
+        PipelineKind,
         HardwareScissor,
     ];
     assert_eq!(

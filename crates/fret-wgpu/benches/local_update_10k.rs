@@ -258,7 +258,9 @@ mod native {
                     color_attachments: &[Some(color_attachment(wgpu::LoadOp::Load))],
                     ..Default::default()
                 });
-                renderer.render_screen(&ui_pass, &mut pass).unwrap();
+                renderer
+                    .render_screen(&ui_pass, &mut pass, [EXTENT; 2])
+                    .unwrap();
             }
             let submission = queue.submit([draw_encoder.finish()]);
             device

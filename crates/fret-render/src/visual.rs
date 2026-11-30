@@ -2,6 +2,24 @@
 
 use crate::Color;
 
+/// How an isolated group combines its premultiplied output with the destination.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlendMode {
+    #[default]
+    SrcOver,
+    Multiply,
+    Screen,
+    Additive,
+}
+
+/// Whether a node paints into an isolated group independent of its surroundings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Isolation {
+    #[default]
+    Auto,
+    Isolate,
+}
+
 /// Pattern painted within the quad's border area.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BorderStyle {

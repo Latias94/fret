@@ -1,6 +1,7 @@
 const SIMPLE_PRIMITIVE_FLAG: u32 = 1u;
 const DECORATED_OUTSET_FLAG: u32 = 2u;
 const RING_FLAG: u32 = 4u;
+const PROJECTED_AA_FLAG: u32 = 8u;
 const DASHED_FLAG: u32 = 1u;
 const GRADIENT_FLAG: u32 = 2u;
 const STYLED_SHADOW_FLAG: u32 = 4u;
@@ -8,12 +9,43 @@ const STYLED_SHADOW_FLAG: u32 = 4u;
 @vertex
 fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
     let style = instances[instance].params[4];
+    let flags = bitcast<u32>(style.y);
     var pad = style.w;
-    if (bitcast<u32>(style.y) & DECORATED_OUTSET_FLAG) != 0u {
-        // Keep in sync with PackedQuadStyle::padded_bounds.
+    if (flags & DECORATED_OUTSET_FLAG) != 0u {
         pad += 1.5 / max(globals.scale_factor, 0.00001);
     }
-    return quad_vertex(vertex, instance, pad);
+    let base = quad_vertex(vertex, instance, pad);
+    if (flags & PROJECTED_AA_FLAG) != 0u {
+        return pad_projected_vertex(base);
+    }
+    return base;
+}
+
+fn pad_projected_vertex(base: QuadVertex) -> QuadVertex {
+    let w = base.position.w;
+    if w <= 0.0 { return base; }
+    let axis_x = globals.view_proj * globals.local_transform[0];
+    let axis_y = globals.view_proj * globals.local_transform[1];
+    let ndc = base.position.xy / w;
+    let pixel_scale = globals.attachment_size * 0.5;
+    // These are the screen-space Jacobian columns multiplied by clip w.
+    let dx = (axis_x.xy - ndc * axis_x.w) * pixel_scale;
+    let dy = (axis_y.xy - ndc * axis_y.w) * pixel_scale;
+    let area = abs(dx.x * dy.y - dx.y * dy.x);
+    if !(area > 0.0) { return base; }
+    // Move to the intersection of the adjacent edges offset by 1.5 attachment pixels.
+    let outward = 2.0 * base.unit - 1.0;
+    let step = 1.5 * outward * vec2<f32>(length(dy), length(dx)) / area;
+    // Invert the perspective divide to recover the local displacement on the same plane.
+    let factor = 1.0 - dot(step, vec2<f32>(axis_x.w, axis_y.w));
+    if !(factor > 0.0) { return base; }
+    let point = base.point + step * (w / factor);
+    let surface = globals.local_transform * vec4<f32>(point, 0.0, 1.0);
+    let position = globals.view_proj * surface;
+    if position.w > 0.0 && all(abs(position) <= vec4<f32>(3.4e38)) {
+        return QuadVertex(position, point, base.unit, surface, base.instance);
+    }
+    return base;
 }
 
 fn corner_at(p: vec2<f32>, radii: vec4<f32>) -> f32 {
@@ -129,22 +161,27 @@ fn styled_shadow_mask(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, blur: f32
 @fragment
 fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     let item = instances[input.instance];
-    let dxy = fwidth(input.point);
-    let clip = clip_coverage(input, item);
     let style = item.params[4];
     let flags = bitcast<u32>(style.y);
-    let has_ring = (flags & RING_FLAG) != 0u;
-    if clip == 0.0 && !has_ring { discard; }
-    var fill = premultiply(item.params[0]);
-    if (flags & SIMPLE_PRIMITIVE_FLAG) != 0u {
-        return target_color(fill * clip);
-    }
+    let simple = (flags & SIMPLE_PRIMITIVE_FLAG) != 0u;
     let size = item.bounds.zw;
     let half_size = size * 0.5;
     let p = input.point - item.bounds.xy - half_size;
     let radii = min(item.params[2], vec4<f32>(min(half_size.x, half_size.y)));
-    let distance = rounded_rect_distance(p, half_size, radii);
-    let aa = max(max(dxy.x, dxy.y), 0.00001);
+    var distance = 0.0;
+    if !simple {
+        distance = rounded_rect_distance(p, half_size, radii);
+    }
+    // Derivatives must run before the clip discard or simple-path return.
+    let gradient = vec2<f32>(dpdx(distance), dpdy(distance));
+    let clip = clip_coverage(input, item);
+    let has_ring = (flags & RING_FLAG) != 0u;
+    if clip == 0.0 && !has_ring { discard; }
+    var fill = premultiply(item.params[0]);
+    if simple {
+        return target_color(fill * (clip * style.z));
+    }
+    let aa = max(length(gradient), 0.00001);
     let coverage = sdf_coverage(distance, aa);
     let border = premultiply(item.params[1]);
     let widths = item.params[3];
@@ -166,7 +203,7 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     var border_coverage = coverage - inner_coverage;
     var rim = vec4<f32>(0.0);
     var ring = vec4<f32>(0.0);
-    var shadow_color = vec4<f32>(0.0, 0.0, 0.0, 0.5 * style.z);
+    var shadow_color = vec4<f32>(0.0, 0.0, 0.0, 0.5);
     var shadow_mask = 0.0;
     var contact = vec4<f32>(0.0);
     var default_shadow = blur != 0.0;
@@ -191,9 +228,7 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
             let mask = sdf_coverage(rounded_rect_distance(shifted, inner_size, inner_radii), aa);
             let weight = max(inner_coverage - mask, 0.0);
             let rim_color = decoration.bounds;
-            // The fill and rim already include effective opacity. Use intrinsic rim alpha
-            // when replacing the covered portion of the fill.
-            rim = (rim_color - fill * (rim_color.a / style.z)) * weight;
+            rim = (rim_color - fill * rim_color.a) * weight;
         }
         if has_ring && !outside_clip(input, vec4<f32>(vec2<f32>(0.0), globals.viewport_size / globals.scale_factor)) {
             let outer = sdf_coverage(distance - geometry.w - geometry.z, aa);
@@ -225,5 +260,6 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
             color = over(color, over(contact, shadow));
         }
     }
-    return target_color(over(ring, color * clip));
+    // Fade the entire quad after blending its premultiplied paint layers.
+    return target_color(over(ring, color * clip) * style.z);
 }

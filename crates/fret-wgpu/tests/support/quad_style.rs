@@ -24,17 +24,18 @@ fn translucent_border_clears_the_fill_and_rim_is_one_physical_pixel() {
             scale_factor,
         };
         list.clear();
+        let decoration = list.push_decoration(QuadDecoration {
+            rim_color: BLUE,
+            ..QuadDecoration::default()
+        });
         list.push(DrawCmd::SdfQuad {
             bounds: Rect::new(16.0 * pixel, 16.0 * pixel, 48.0 * pixel, 24.0 * pixel),
-            fill: GREEN.modulate_alpha(0.5),
-            border_color: Color::WHITE.modulate_alpha(0.05),
+            fill: GREEN,
+            border_color: Color::WHITE.modulate_alpha(0.10),
             border_width: NineSliceInsets::all(pixel),
             corners: Corners::all(4.0 * pixel),
             shadow_blur: 0.0,
-            decoration: QuadDecoration {
-                rim_color: BLUE,
-                ..QuadDecoration::default()
-            },
+            decoration: Some(decoration),
             opacity: 0.5,
         });
         let stats = renderer
@@ -64,26 +65,35 @@ fn dashed_border_and_linear_gradient_share_the_solid_quad_batch() {
     let mut renderer = WgpuUiRenderer::new(&device);
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
+    let decoration = list.push_decoration(QuadDecoration {
+        border_style: BorderStyle::Dashed,
+        gradient: Some(LinearGradient {
+            angle: std::f32::consts::FRAC_PI_2,
+            start: RED.modulate_alpha(0.0),
+            end: BLUE,
+        }),
+        ..QuadDecoration::default()
+    });
     list.push(DrawCmd::SdfQuad {
         bounds: Rect::new(8.0, 8.0, 48.0, 32.0),
-        fill: GREEN.modulate_alpha(0.5),
-        border_color: Color::WHITE.modulate_alpha(0.5),
+        fill: GREEN,
+        border_color: Color::WHITE,
         border_width: NineSliceInsets {
             top: 1.0,
             ..Default::default()
         },
         corners: Corners::all(4.0),
         shadow_blur: 0.0,
-        decoration: QuadDecoration {
-            border_style: BorderStyle::Dashed,
-            gradient: Some(LinearGradient {
-                angle: std::f32::consts::FRAC_PI_2,
-                start: RED.modulate_alpha(0.0),
-                end: BLUE,
-            }),
-            ..QuadDecoration::default()
-        },
+        decoration: Some(decoration),
         opacity: 0.5,
+    });
+    let decoration = list.push_decoration(QuadDecoration {
+        gradient: Some(LinearGradient {
+            angle: 0.0,
+            start: GREEN,
+            end: BLUE,
+        }),
+        ..QuadDecoration::default()
     });
     list.push(DrawCmd::SdfQuad {
         bounds: Rect::new(64.0, 8.0, 48.0, 32.0),
@@ -95,14 +105,7 @@ fn dashed_border_and_linear_gradient_share_the_solid_quad_batch() {
         },
         corners: Corners::all(4.0),
         shadow_blur: 0.0,
-        decoration: QuadDecoration {
-            gradient: Some(LinearGradient {
-                angle: 0.0,
-                start: GREEN,
-                end: BLUE,
-            }),
-            ..QuadDecoration::default()
-        },
+        decoration: Some(decoration),
         opacity: 1.0,
     });
     list.push(quad(Rect::new(8.0, 56.0, 16.0, 16.0), RED));
@@ -158,6 +161,12 @@ fn focus_ring_clears_the_parent_clip_and_respects_surface_bounds_and_paint_order
     let panel = Rect::new(84.0, 27.0, 10.0, 22.0);
     list.push(DrawCmd::PushClip(ClipShape::rect(panel)));
     list.push(DrawCmd::PushClip(ClipShape::new(panel, Corners::all(2.0))));
+    let decoration = list.push_decoration(QuadDecoration {
+        ring_width: 2.25,
+        ring_offset: 1.0,
+        ring_color: BLUE,
+        ..QuadDecoration::default()
+    });
     let focus = |bounds| DrawCmd::SdfQuad {
         bounds,
         fill: GREEN,
@@ -165,12 +174,7 @@ fn focus_ring_clears_the_parent_clip_and_respects_surface_bounds_and_paint_order
         border_width: NineSliceInsets::all(1.0),
         corners: Corners::default(),
         shadow_blur: 0.0,
-        decoration: QuadDecoration {
-            ring_width: 2.25,
-            ring_offset: 1.0,
-            ring_color: BLUE,
-            ..QuadDecoration::default()
-        },
+        decoration: Some(decoration),
         opacity: 1.0,
     };
     list.push(focus(Rect::new(80.0, 28.0, 15.0, 20.0)));
@@ -220,6 +224,12 @@ fn inactive_rings_add_neither_upload_bytes_nor_pixels() {
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     for (x, ring_width, ring_color) in [(16.0, 0.0, BLUE), (48.0, 4.0, BLUE.modulate_alpha(0.0))] {
+        let decoration = list.push_decoration(QuadDecoration {
+            ring_width,
+            ring_offset: 2.0,
+            ring_color,
+            ..QuadDecoration::default()
+        });
         list.push(DrawCmd::SdfQuad {
             bounds: Rect::new(x, 16.0, 16.0, 16.0),
             fill: GREEN,
@@ -227,12 +237,7 @@ fn inactive_rings_add_neither_upload_bytes_nor_pixels() {
             border_width: NineSliceInsets::default(),
             corners: Corners::default(),
             shadow_blur: 0.0,
-            decoration: QuadDecoration {
-                ring_width,
-                ring_offset: 2.0,
-                ring_color,
-                ..QuadDecoration::default()
-            },
+            decoration: Some(decoration),
             opacity: 1.0,
         });
     }
@@ -266,43 +271,49 @@ fn dual_shadow_draws_contact_and_offset_tint_and_preserves_the_last_clipped_pixe
     let mut renderer = WgpuUiRenderer::new(&device);
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
-    let shadow = |bounds, shadow_blur, shadow_offset, shadow_spread| DrawCmd::SdfQuad {
-        bounds,
-        fill: Color::WHITE,
-        border_color: Color::TRANSPARENT,
-        border_width: NineSliceInsets::default(),
-        corners: Corners::default(),
-        shadow_blur,
-        decoration: QuadDecoration {
+    let shadow = |list: &mut DrawList, bounds, shadow_blur, shadow_offset, shadow_spread| {
+        let decoration = list.push_decoration(QuadDecoration {
             shadow_offset,
             shadow_spread,
             shadow_color: BLUE.modulate_alpha(0.5),
             ..QuadDecoration::default()
-        },
-        opacity: 1.0,
+        });
+        list.push(DrawCmd::SdfQuad {
+            bounds,
+            fill: Color::WHITE,
+            border_color: Color::TRANSPARENT,
+            border_width: NineSliceInsets::default(),
+            corners: Corners::default(),
+            shadow_blur,
+            decoration: Some(decoration),
+            opacity: 1.0,
+        });
     };
-    list.push(shadow(
+    shadow(
+        &mut list,
         Rect::new(16.0, 32.0, 16.0, 16.0),
         2.0,
         [10.0, 6.0],
         2.0,
-    ));
-    list.push(shadow(
+    );
+    shadow(
+        &mut list,
         Rect::new(64.0, 16.0, 24.0, 24.0),
         -2.0,
         [2.0, 1.0],
         3.0,
-    ));
+    );
     // The entire clip lies beyond the shifted caster's left edge at x = 73.75.
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         73.0, 90.0, 0.625, 12.0,
     ))));
-    list.push(shadow(
+    shadow(
+        &mut list,
         Rect::new(96.0, 88.0, 16.0, 16.0),
         0.0,
         [-22.0, 0.0],
         0.25,
-    ));
+    );
     list.push(DrawCmd::PopClip);
     let stats = renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)

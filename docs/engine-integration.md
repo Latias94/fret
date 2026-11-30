@@ -133,15 +133,22 @@ multiple windows share a model.
    cache namespace and revision. To share a manual font database across lists, allocate a
    namespace once with `fret_render::next_font_namespace()` and stamp each list with
    `set_font_scope`. Advance the revision after changing the faces or synthesis for those IDs.
-3. Record with `renderer.render_screen(&pass_state, &mut pass)` for an overlay or offscreen
-   surface. Pass the camera view-projection matrix to `render_with_projection` for `WorldSpace3D`,
-   where Fret also applies the surface model matrix. Both calls return `Result<(), RenderError>`.
+3. In the UI encoder call `prepare_layers(&mut pass_state, &mut encoder, attachment_size, source)`
+   before opening the main pass. It records isolated groups and any authored backdrop captures.
+   Provide a copyable scene texture or the main pass clear color as `BackdropSource`. With neither
+   effect the call returns without encoding work. Register a custom material drawn in an isolated
+   group for `ISOLATED_LAYER_TARGET`.
+4. Record with `renderer.render_screen(&pass_state, &mut pass, attachment_size)` for an overlay or
+   offscreen surface. `render_with_projection` also takes the camera view-projection matrix for
+   `WorldSpace3D`, where Fret applies the surface model matrix. Use the actual color attachment's
+   physical width and height. Both calls return `Result<(), RenderError>`.
    Submit and present through the engine after successful recording.
 
 Record the scene and every texture producer before the consumer UI pass. Load an existing scene
 color attachment for an overlay. For world-space UI, use the scene depth attachment and a compatible
 target key so opaque scene geometry can occlude the panel. Set `UiPassState::set_hdr_white_scale`
-when the engine places SDR UI white above or below `1.0` in a linear HDR pass. Use explicit
+when the engine places SDR UI white above or below `1.0` in a linear `Rgba16Float`, `Rgb10a2Unorm`,
+or `Rgba32Float` pass. Float32 blending requires the device's `FLOAT32_BLENDABLE` feature. Use
 `Color::from_srgb8` for author colors and `Color::from_linear` for already linear values.
 
 Use `tree.has_dirty_visuals()` to skip draw-list extraction when the tree is unchanged. Prepare
@@ -190,6 +197,14 @@ along that axis. Set `mipmap_filter` to `Linear` to blend the mip levels supplie
 Changing those modes or unregistering the texture affects only states using its `TextureId` on
 their next prepare. Returning a frame to a native pool also requires
 completion of the producer's engine work. [Texture contract](contracts.md#contract-1-drawlist--hostless-wgpu-rendering-fret-render--fret-wgpu)
+
+With `vello`, sample each layer using the `UvRect` returned by `VelloPrepass::uv_rect`. A layer can
+share its padded backing texture across resizes. Stage changed or evicted views with
+`VelloPrepass::stage_registry` and `WgpuUiRenderer::texture_transaction`. Prepare and record the UI
+through that transaction after the Vello producer commands. Acknowledge both with the successful
+submission index. On failure, drop the unsubmitted encoder and both guards to retain the last
+submitted views. The native host handles publication through `VectorFrame` and exposes
+`HostCommand::RemoveVelloLayer` for eviction.
 
 Render in the opposite direction by preparing a tree for `UiSurface::Offscreen`. Let an engine
 material sample its target, then raycast the mesh and map hit UVs to `[u * width, v * height]`

@@ -1,6 +1,7 @@
+use fret_core::{NodeId, NodeKind, UiTree};
 use fret_host::session::VectorFrame;
 use fret_render::TextureId;
-use fret_wgpu::vello_layer::{VelloLayerError, VelloLayerId, vello_gpu};
+use fret_wgpu::vello_layer::{VelloLayerError, vello_gpu};
 use vello_gpu::{
     Scene, TextureBindings,
     color::AlphaColor,
@@ -9,12 +10,10 @@ use vello_gpu::{
 
 pub(super) const GRID: TextureId = TextureId(2);
 pub(super) const TRACE: TextureId = TextureId(3);
-const GRID_LAYER: VelloLayerId = VelloLayerId(0);
-const TRACE_LAYER: VelloLayerId = VelloLayerId(1);
 const PLOT_SIZE: [u16; 2] = [208, 76];
 
-#[derive(Default)]
 pub(super) struct CurveOverlay {
+    nodes: [NodeId; 2],
     scenes: Option<CurveScenes>,
     bindings: TextureBindings,
 }
@@ -26,7 +25,20 @@ struct CurveScenes {
 }
 
 impl CurveOverlay {
-    pub fn record(&mut self, frame: VectorFrame<'_, '_>, size: f64) -> Result<(), VelloLayerError> {
+    pub fn new(nodes: [NodeId; 2]) -> Self {
+        Self {
+            nodes,
+            scenes: None,
+            bindings: TextureBindings::new(),
+        }
+    }
+
+    pub fn record(
+        &mut self,
+        mut frame: VectorFrame<'_, '_>,
+        tree: &mut UiTree,
+        size: f64,
+    ) -> Result<(), VelloLayerError> {
         let scale = frame.screen.scale_factor();
         let extent = PLOT_SIZE.map(|px| (f32::from(px) * scale).round().max(1.0) as u16);
         let scenes = self
@@ -40,29 +52,27 @@ impl CurveOverlay {
             scenes.size = size;
         }
 
-        let grid_changed =
-            frame
-                .prepass
-                .render(frame.encoder, GRID_LAYER, 0, &scenes.grid, &self.bindings)?;
-        let trace_changed = frame.prepass.render(
-            frame.encoder,
-            TRACE_LAYER,
-            size.to_bits(),
-            &scenes.trace,
-            &self.bindings,
-        )?;
-        for (id, texture, changed) in [
-            (GRID_LAYER, GRID, grid_changed),
-            (TRACE_LAYER, TRACE, trace_changed),
-        ] {
-            if changed {
-                let desc = frame
-                    .prepass
-                    .external_texture(id)
-                    .expect("encoded curve layer");
-                frame
-                    .renderer
-                    .register_external_texture(texture, desc.clone());
+        let grids = [
+            (GRID, &scenes.grid, 0),
+            (TRACE, &scenes.trace, size.to_bits()),
+        ];
+        for (node, (texture, scene, revision)) in self.nodes.into_iter().zip(grids) {
+            let uv = frame.render(texture, revision, scene, &self.bindings, Default::default())?;
+            if let Some(NodeKind::Viewport {
+                uv: previous,
+                interactive,
+                ..
+            }) = tree.kind(node)
+                && *previous != uv
+            {
+                let _ = tree.set_kind(
+                    node,
+                    NodeKind::Viewport {
+                        texture,
+                        uv,
+                        interactive: *interactive,
+                    },
+                );
             }
         }
         Ok(())

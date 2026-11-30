@@ -10,8 +10,8 @@ use std::{
 
 use bitflags::bitflags;
 use fret_render::{
-    Affine2d, Color, Corners, Icon, MaterialId, NineSliceInsets, QuadDecoration, Rect, TextureId,
-    UvRect,
+    Affine2d, BlendMode, Color, Corners, Icon, Isolation, MaterialId, NineSliceInsets,
+    QuadDecoration, Rect, TextureId, UvRect,
 };
 use rustc_hash::FxHashSet;
 use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap, new_key_type};
@@ -318,6 +318,12 @@ node_style! {
         text_color: Color = Color::BLACK => "color" | "text-color" => typed_value!(v, Color)?,
         tint: Color = Color::WHITE => "tint" => typed_value!(v, Color)?,
         opacity: f32 = 1.0 => "opacity" => v.pixel_scalar()?.clamp(0.0, 1.0),
+        /// Controls whether this node and its inline descendants paint into a separate layer.
+        isolation: Isolation = Isolation::Auto => "isolation" =>
+            parse_enum!(v, Isolation, "auto" => Auto, "isolate" => Isolate),
+        /// How this node's layer composites with earlier draws.
+        blend_mode: BlendMode = BlendMode::SrcOver => "blend-mode" =>
+            parse_enum!(v, BlendMode, "src-over" => SrcOver, "multiply" => Multiply, "screen" => Screen, "additive" => Additive),
     }
 }
 

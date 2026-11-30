@@ -275,6 +275,19 @@ impl Gpu {
             &hud.text,
         )?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let size = [view.texture().width(), view.texture().height()];
+        let clear = wgpu::Color {
+            r: 0.004,
+            g: 0.009,
+            b: 0.017,
+            a: 1.0,
+        };
+        self.renderer.prepare_layers(
+            &mut self.pass,
+            &mut encoder,
+            size,
+            fret_wgpu::BackdropSource::Clear(clear),
+        )?;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -282,18 +295,13 @@ impl Gpu {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.004,
-                            g: 0.009,
-                            b: 0.017,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
                 ..Default::default()
             });
-            self.renderer.render_screen(&self.pass, &mut pass)?;
+            self.renderer.render_screen(&self.pass, &mut pass, size)?;
         }
         self.queue.submit([encoder.finish()]);
         hud.report_frame(stats.batch_breaks);

@@ -1,0 +1,349 @@
+use fret_core::layout::{
+    EdgeInsets, Length, Overflow, Position, Size, ViewportMetrics, layout_tree,
+};
+use fret_core::paint::extract_draw_list;
+use fret_core::text::TextLayoutCache;
+use fret_core::{NodeId, NodeKind, NodeStyle, Transform2d, UiTree, UiValue};
+use fret_render::{BlendMode, Color, DrawCmd, DrawList, MaterialId, Rect};
+
+fn child_box(tree: &mut UiTree, parent: NodeId, bounds: Rect, fill: Color) -> NodeId {
+    let style = NodeStyle::default().with(|style| style.background = fill);
+    let id = tree.spawn_child(parent, NodeKind::Box, style).unwrap();
+    tree.set_bounds(id, bounds);
+    id
+}
+
+#[test]
+fn auto_isolates_overlapping_children_and_folds_opacity_when_they_only_touch() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|s| s.opacity = 0.5),
+    );
+    let group = Rect::new(4.0, 6.0, 80.0, 48.0);
+    tree.set_bounds(root, group);
+    let translucent = Color::from_linear(0.0, 1.0, 0.0, 0.75);
+    child_box(
+        &mut tree,
+        root,
+        Rect::new(4.0, 6.0, 20.0, 16.0),
+        Color::BLACK,
+    );
+    child_box(
+        &mut tree,
+        root,
+        Rect::new(4.0, 22.0, 20.0, 16.0),
+        Color::WHITE,
+    );
+    let moved = child_box(
+        &mut tree,
+        root,
+        Rect::new(24.0, 6.0, 20.0, 32.0),
+        translucent,
+    );
+    tree.set_opacity(moved, 0.75).unwrap();
+
+    let mut text = TextLayoutCache::new();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    assert!(matches!(list.commands(), [
+        DrawCmd::SdfQuad { fill: Color::BLACK, opacity: 0.5, .. },
+        DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 0.5, .. },
+        DrawCmd::SdfQuad { fill, opacity: 0.375, .. },
+    ] if *fill == translucent));
+
+    tree.set_bounds(moved, Rect::new(23.0, 6.0, 20.0, 12.0));
+    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    assert!(matches!(list.commands(), [
+        DrawCmd::PushLayer { bounds, opacity: 0.5, blend_mode: BlendMode::SrcOver },
+        DrawCmd::SdfQuad { fill: Color::BLACK, opacity: 1.0, .. },
+        DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 1.0, .. },
+        DrawCmd::SdfQuad { fill, opacity: 0.75, .. },
+        DrawCmd::PopLayer,
+    ] if *bounds == group && *fill == translucent));
+
+    tree.set_opacity(root, 1.0).unwrap();
+    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    assert!(matches!(
+        list.commands(),
+        [
+            DrawCmd::SdfQuad { opacity: 1.0, .. },
+            DrawCmd::SdfQuad { opacity: 1.0, .. },
+            DrawCmd::SdfQuad { opacity: 0.75, .. }
+        ]
+    ));
+}
+
+#[test]
+fn a_wide_branch_isolates_only_when_rows_overlap_under_inherited_opacity() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|s| s.opacity = 0.5),
+    );
+    let panel = Rect::new(1.0, 2.0, 40.0, 100.0);
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 50.0, 120.0));
+    let branch = child_box(&mut tree, root, panel, Color::TRANSPARENT);
+    let mut rows = Vec::new();
+    for row in 0..12 {
+        let bounds = Rect::new(2.0, 2.0 + row as f32 * 8.0, 16.0, 8.0);
+        rows.push(child_box(&mut tree, branch, bounds, Color::WHITE));
+    }
+
+    let mut text = TextLayoutCache::new();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    assert_eq!(list.commands().len(), 12);
+    assert!(
+        list.commands()
+            .iter()
+            .all(|draw| matches!(draw, DrawCmd::SdfQuad { opacity: 0.5, .. }))
+    );
+
+    tree.set_bounds(rows[11], Rect::new(2.0, 89.0, 16.0, 8.0));
+    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    assert!(matches!(list.commands(), [
+        DrawCmd::PushLayer { bounds, opacity: 0.5, blend_mode: BlendMode::SrcOver },
+        children @ ..,
+        DrawCmd::PopLayer,
+    ] if *bounds == panel && children.len() == 12
+        && children.iter().all(|draw| matches!(draw, DrawCmd::SdfQuad { opacity: 1.0, .. }))));
+}
+
+#[test]
+fn auto_isolation_accounts_for_transformed_overflow_and_child_clips() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|s| s.opacity = 0.5),
+    );
+    let group = Rect::new(0.0, 0.0, 25.0, 50.0);
+    tree.set_bounds(root, group);
+    let wrapper = child_box(
+        &mut tree,
+        root,
+        Rect::new(0.0, 0.0, 15.0, 50.0),
+        Color::TRANSPARENT,
+    );
+    let moved = child_box(
+        &mut tree,
+        wrapper,
+        Rect::new(0.0, 0.0, 20.0, 20.0),
+        Color::BLACK,
+    );
+    child_box(
+        &mut tree,
+        root,
+        Rect::new(30.0, 0.0, 20.0, 20.0),
+        Color::WHITE,
+    );
+    let mut text = TextLayoutCache::new();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    assert!(matches!(
+        list.commands(),
+        [
+            DrawCmd::SdfQuad { opacity: 0.5, .. },
+            DrawCmd::SdfQuad { opacity: 0.5, .. }
+        ]
+    ));
+
+    let transform = Transform2d {
+        translate: [22.0, 0.0],
+        ..Default::default()
+    };
+    tree.set_transform(moved, transform).unwrap();
+    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    assert!(matches!(
+        list.commands(),
+        [
+            DrawCmd::PushLayer { bounds, opacity: 0.5, .. },
+            DrawCmd::PushTransform(_),
+            DrawCmd::SdfQuad {
+                fill: Color::BLACK,
+                opacity: 1.0,
+                ..
+            },
+            DrawCmd::PopTransform,
+            DrawCmd::SdfQuad {
+                fill: Color::WHITE,
+                opacity: 1.0,
+                ..
+            },
+            DrawCmd::PopLayer,
+        ] if *bounds == group
+    ));
+
+    tree.set_opacity(wrapper, 0.0).unwrap();
+    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    assert!(matches!(
+        list.commands(),
+        [DrawCmd::SdfQuad {
+            fill: Color::WHITE,
+            opacity: 0.5,
+            ..
+        }]
+    ));
+    tree.set_opacity(wrapper, 1.0).unwrap();
+    tree.style_mut(wrapper, |style| style.clip_children = true)
+        .unwrap();
+    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    assert!(matches!(
+        list.commands(),
+        [
+            DrawCmd::PushClip(_),
+            DrawCmd::PushTransform(_),
+            DrawCmd::SdfQuad {
+                fill: Color::BLACK,
+                opacity: 0.5,
+                ..
+            },
+            DrawCmd::PopTransform,
+            DrawCmd::PopClip,
+            DrawCmd::SdfQuad {
+                fill: Color::WHITE,
+                opacity: 0.5,
+                ..
+            },
+        ]
+    ));
+}
+
+#[test]
+fn nested_explicit_and_blend_layers_restore_their_parent_opacity() {
+    let mut tree = UiTree::new();
+    let outer = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.opacity = 0.5;
+            style.background = Color::WHITE;
+        }),
+    );
+    assert!(tree.apply_property(outer, "isolation", &UiValue::Str("isolate".into())));
+    let outer_bounds = Rect::new(10.0, 12.0, 64.0, 48.0);
+    tree.set_bounds(outer, outer_bounds);
+    let offset = [100.0, -12.0];
+    tree.set_transform(
+        outer,
+        Transform2d {
+            translate: offset,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let branch = child_box(
+        &mut tree,
+        outer,
+        Rect::new(20.0, 22.0, 30.0, 25.0),
+        Color::TRANSPARENT,
+    );
+    tree.set_opacity(branch, 0.5).unwrap();
+    let inner_bounds = Rect::new(22.0, 24.0, 8.0, 8.0);
+    let inner = tree
+        .spawn_child(
+            branch,
+            NodeKind::custom(MaterialId(7)),
+            NodeStyle::default(),
+        )
+        .unwrap();
+    tree.set_bounds(inner, inner_bounds);
+    assert!(tree.apply_property(inner, "blend-mode", &UiValue::Str("screen".into())));
+    tree.set_opacity(inner, 0.5).unwrap();
+    child_box(
+        &mut tree,
+        branch,
+        Rect::new(32.0, 24.0, 8.0, 8.0),
+        Color::BLACK,
+    );
+    child_box(
+        &mut tree,
+        outer,
+        Rect::new(52.0, 44.0, 8.0, 8.0),
+        Color::WHITE,
+    );
+
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, outer, &mut TextLayoutCache::new(), 1.0, &mut list);
+    assert!(list.is_balanced());
+    assert!(matches!(list.commands(), [
+        DrawCmd::PushTransform(transform),
+        DrawCmd::PushLayer { bounds: outer_hint, opacity: 0.5, blend_mode: BlendMode::SrcOver },
+        DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 1.0, .. },
+        DrawCmd::PushLayer { bounds: inner_hint, opacity: 0.25, blend_mode: BlendMode::Screen },
+        DrawCmd::CustomMaterial { material: MaterialId(7), opacity: 1.0, .. },
+        DrawCmd::PopLayer,
+        DrawCmd::SdfQuad { fill: Color::BLACK, opacity: 0.5, .. },
+        DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 1.0, .. },
+        DrawCmd::PopLayer,
+        DrawCmd::PopTransform,
+    ] if *outer_hint == outer_bounds && *inner_hint == inner_bounds && transform[3][..2] == offset));
+}
+
+#[test]
+fn pruning_a_layer_child_clip_preserves_the_scroll_scope_and_following_siblings() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(50.0);
+            style.height = Length::Px(50.0);
+            style.clip_children = true;
+            style.overflow_y = Overflow::Scroll;
+        }),
+    );
+    assert!(tree.apply_property(root, "isolation", &UiValue::Str("isolate".into())));
+    let absolute = |left, top| {
+        NodeStyle::default().with(|style| {
+            style.position = Position::Absolute;
+            style.width = Length::Px(20.0);
+            style.height = Length::Px(20.0);
+            style.inset = EdgeInsets {
+                left: Some(Length::Px(left)),
+                top: Length::Px(top),
+                ..Default::default()
+            };
+        })
+    };
+    let panel = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            absolute(55.0, 20.0).with(|style| {
+                style.clip_children = true;
+                style.shadow_blur = 4.0;
+                style.opacity = 0.5;
+            }),
+        )
+        .unwrap();
+    assert!(tree.apply_property(panel, "isolation", &UiValue::Str("isolate".into())));
+    tree.spawn_child(
+        panel,
+        NodeKind::Box,
+        absolute(-30.0, 0.0).with(|style| style.background = Color::BLACK),
+    )
+    .unwrap();
+    tree.spawn_child(
+        root,
+        NodeKind::Box,
+        absolute(0.0, 40.0).with(|style| style.background = Color::WHITE),
+    )
+    .unwrap();
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((50.0, 50.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    assert!(tree.set_scroll_offset(root, [0.0, 10.0]));
+
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, &mut TextLayoutCache::new(), 1.0, &mut list);
+    assert!(list.is_balanced());
+    assert!(matches!(list.commands(), [
+        DrawCmd::PushLayer { opacity: 1.0, blend_mode: BlendMode::SrcOver, .. },
+        DrawCmd::PushClip(_), DrawCmd::PushTransform(scroll),
+        DrawCmd::PushLayer { bounds, opacity: 0.5, blend_mode: BlendMode::SrcOver },
+        DrawCmd::SdfQuad { shadow_blur: 4.0, opacity: 1.0, .. }, DrawCmd::PopLayer,
+        DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 1.0, .. },
+        DrawCmd::PopTransform, DrawCmd::PopClip, DrawCmd::PopLayer,
+    ] if *bounds == Rect::new(55.0, 20.0, 20.0, 20.0) && scroll[3][..2] == [0.0, -10.0]));
+}

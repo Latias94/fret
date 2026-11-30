@@ -219,7 +219,9 @@ fn render_atlas_surface(
             })],
             ..Default::default()
         });
-        renderer.render_screen(state, &mut pass).unwrap();
+        renderer
+            .render_screen(state, &mut pass, [WIDTH as u32, HEIGHT as u32])
+            .unwrap();
     }
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),

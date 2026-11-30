@@ -3,12 +3,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use fret_render::UiSurface;
-use fret_wgpu::{PassTargetKey, WgpuUiRenderer};
+#[cfg(feature = "vello")]
+use fret_render::{TextureId, UiSurface, UvRect};
+use fret_wgpu::WgpuUiRenderer;
 use winit::event_loop::EventLoopProxy;
 
-use super::window::{NativeWindow, surface_config};
-use super::{HostApp, HostError, HostEvent, HostSession, HostedSurface};
+use super::window::surface_config;
+use super::{HostApp, HostError, HostEvent, HostSession};
 use crate::dock::records;
 
 #[derive(Debug, Default)]
@@ -188,23 +189,27 @@ impl SharedGpuContext {
     pub fn adapter(&self) -> &wgpu::Adapter {
         &self.adapter
     }
-
-    records! {
-        pub(super) fn prepare(&mut self, ui: &mut HostedSurface, window: &mut NativeWindow, screen: UiSurface) -> Result<(), HostError> {
-            ui.frame_stats = self.renderer.prepare_with_resolver(
-                &mut window.pass,
-                &self.queue,
-                &ui.list,
-                PassTargetKey::new(window.config.format, None, 1),
-                screen,
-                &ui.text,
-            )?;
-            Ok(())
-        }
-    }
 }
 
 impl HostSession {
+    /// Evicts a host-owned vector layer and its texture registration. Remove UI references
+    /// to this ID before preparing that surface again.
+    #[cfg(feature = "vello")]
+    #[must_use]
+    pub fn remove_vello_layer(&mut self, texture: TextureId) -> bool {
+        if !self
+            .vectors
+            .as_mut()
+            .is_some_and(|layers| layers.remove(fret_wgpu::VelloLayerId(texture.0)))
+        {
+            return false;
+        }
+        if let Some(gpu) = &mut self.gpu {
+            let _ = gpu.renderer.unregister_external_texture(texture);
+        }
+        true
+    }
+
     pub(super) fn ensure_gpu(
         &mut self,
         surface: Option<&wgpu::Surface<'_>>,
@@ -281,9 +286,48 @@ records! {
     #[cfg(feature = "vello")]
     #[derive(Debug)]
     pub struct VectorFrame<'a, 'r> {
-        pub renderer: &'a mut WgpuUiRenderer,
-        pub prepass: &'a mut fret_wgpu::VelloPrepass<'r>,
-        pub encoder: &'a mut wgpu::CommandEncoder, pub screen: UiSurface,
+        prepass: &'a mut fret_wgpu::VelloPrepass<'r>,
+        encoder: &'a mut wgpu::CommandEncoder, pub screen: UiSurface,
+    }
+}
+
+#[cfg(feature = "vello")]
+impl<'a, 'r> VectorFrame<'a, 'r> {
+    pub fn new(
+        prepass: &'a mut fret_wgpu::VelloPrepass<'r>,
+        encoder: &'a mut wgpu::CommandEncoder,
+        screen: UiSurface,
+    ) -> Self {
+        Self {
+            prepass,
+            encoder,
+            screen,
+        }
+    }
+
+    /// Draws a cached layer directly into this frame's encoder. Use the returned sampling
+    /// rectangle on the `Viewport` or `ExternalTexture` that references `texture`.
+    pub fn render(
+        &mut self,
+        texture: TextureId,
+        revision: u64,
+        scene: &fret_wgpu::vello_layer::vello_gpu::Scene,
+        bindings: &fret_wgpu::vello_layer::vello_gpu::TextureBindings,
+        options: fret_wgpu::vello_layer::VelloLayerOptions,
+    ) -> Result<UvRect, fret_wgpu::VelloLayerError> {
+        let layer = fret_wgpu::VelloLayerId(texture.0);
+        self.prepass
+            .render(self.encoder, layer, revision, scene, bindings, options)?;
+        Ok(self
+            .prepass
+            .uv_rect(layer)
+            .expect("encoded layer has a sampling rectangle"))
+    }
+
+    /// Removes a layer and its UI registration when the current frame is submitted.
+    #[must_use]
+    pub fn remove(&mut self, texture: TextureId) -> bool {
+        self.prepass.remove(fret_wgpu::VelloLayerId(texture.0))
     }
 }
 

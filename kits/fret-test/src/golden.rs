@@ -262,6 +262,12 @@ impl GoldenRenderer {
             &tester.text,
         )?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.renderer.prepare_layers(
+            &mut state,
+            &mut encoder,
+            [width, height],
+            fret_wgpu::BackdropSource::Clear(wgpu::Color::TRANSPARENT),
+        )?;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -275,7 +281,8 @@ impl GoldenRenderer {
                 })],
                 ..Default::default()
             });
-            self.renderer.render_screen(&state, &mut pass)?;
+            self.renderer
+                .render_screen(&state, &mut pass, [width, height])?;
         }
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Fret golden readback"),

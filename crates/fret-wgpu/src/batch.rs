@@ -12,6 +12,11 @@ pub(crate) struct Bounds {
 }
 
 impl Bounds {
+    const EMPTY: Self = Self {
+        min: [0.0; 2],
+        max: [0.0; 2],
+    };
+
     pub fn from_rect(r: Rect) -> Self {
         Self {
             min: [r.x, r.y],
@@ -21,6 +26,9 @@ impl Bounds {
 
     #[inline]
     pub fn intersection(self, other: Self) -> Self {
+        if self.is_empty() || other.is_empty() {
+            return Self::EMPTY;
+        }
         Self {
             min: [self.min[0].max(other.min[0]), self.min[1].max(other.min[1])],
             max: [self.max[0].min(other.max[0]), self.max[1].min(other.max[1])],
@@ -36,32 +44,62 @@ impl Bounds {
     }
 
     fn overlaps(self, other: Self) -> bool {
+        // The tree only indexes and queries nonempty bounds.
         self.min[0] < other.max[0]
             && other.min[0] < self.max[0]
             && self.min[1] < other.max[1]
             && other.min[1] < self.max[1]
     }
 
-    fn union(self, other: Self) -> Self {
-        Self {
-            min: [self.min[0].min(other.min[0]), self.min[1].min(other.min[1])],
-            max: [self.max[0].max(other.max[0]), self.max[1].max(other.max[1])],
+    pub(crate) fn union(self, other: Self) -> Self {
+        match (self.is_empty(), other.is_empty()) {
+            (true, true) => Self::EMPTY,
+            (true, false) => other,
+            (false, true) => self,
+            (false, false) => Self {
+                min: [self.min[0].min(other.min[0]), self.min[1].min(other.min[1])],
+                max: [self.max[0].max(other.max[0]), self.max[1].max(other.max[1])],
+            },
         }
     }
 
-    fn half_perimeter(self) -> f32 {
-        (self.max[0] - self.min[0]) + (self.max[1] - self.min[1])
+    fn metric_edges(self, axis: usize) -> [f64; 2] {
+        // Saturate infinite edges for scoring while retaining them for coverage.
+        [
+            f64::from(self.min[axis].max(f32::MIN)),
+            f64::from(self.max[axis].min(f32::MAX)),
+        ]
     }
 
-    fn center(self, axis: usize) -> f32 {
-        self.min[axis].midpoint(self.max[axis])
+    fn span(self, axis: usize) -> f64 {
+        let [min, max] = self.metric_edges(axis);
+        max - min
     }
 
-    fn area(self) -> f32 {
+    fn half_perimeter(self) -> f64 {
+        self.span(0) + self.span(1)
+    }
+
+    fn enlargement(self, other: Self) -> f64 {
+        // Measuring each edge separately preserves growth along a short axis.
+        let growth = |axis| {
+            let [min, max] = self.metric_edges(axis);
+            let [other_min, other_max] = other.metric_edges(axis);
+            (min - other_min).max(0.0) + (other_max - max).max(0.0)
+        };
+        growth(0) + growth(1)
+    }
+
+    fn center(self, axis: usize) -> f64 {
+        let [min, max] = self.metric_edges(axis);
+        min.midpoint(max)
+    }
+
+    fn area(self) -> f64 {
         if self.is_empty() {
             0.0
         } else {
-            (self.max[0] - self.min[0]) * (self.max[1] - self.min[1])
+            self.span(0) * self.span(1)
         }
     }
 }
@@ -74,14 +112,15 @@ pub(crate) enum Pipeline {
     External(u32),
     Backdrop(u32),
     Custom(u32),
+    Layer(u32),
 }
 
 impl Pipeline {
     fn binding_change(self, next: Self) -> BatchBreakReason {
         match (self, next) {
-            (Self::Sprite(_), Self::Sprite(_)) | (Self::Glyph(_), Self::Glyph(_)) => {
-                BatchBreakReason::TextureOrAtlasPage
-            }
+            (Self::Sprite(_), Self::Sprite(_))
+            | (Self::Glyph(_), Self::Glyph(_))
+            | (Self::External(_), Self::External(_)) => BatchBreakReason::TextureOrAtlasPage,
             _ => BatchBreakReason::PipelineKind,
         }
     }
@@ -165,18 +204,26 @@ impl BoundsTree {
         if bounds.overlaps(max.bounds) {
             return Some(max.max_key);
         }
+        if !bounds.overlaps(self.nodes[root as usize].bounds) {
+            return None;
+        }
         self.search.clear();
         self.search.push(root);
         let mut best = None;
         while let Some(index) = self.search.pop() {
             let node = &self.nodes[index as usize];
-            if best.is_some_and(|best| node.max_key <= best) || !bounds.overlaps(node.bounds) {
+            if best.is_some_and(|best| node.max_key <= best) {
                 continue;
             }
             if node.is_leaf() {
                 best = Some(node.max_key);
             } else {
-                self.search.extend_from_slice(node.children());
+                self.search
+                    .extend(node.children().iter().copied().filter(|&index| {
+                        let child = &self.nodes[index as usize];
+                        best.is_none_or(|best| child.max_key > best)
+                            && bounds.overlaps(child.bounds)
+                    }));
             }
         }
         best
@@ -189,6 +236,9 @@ impl BoundsTree {
     }
 
     fn insert(&mut self, bounds: Bounds, pipeline: Pipeline) -> Key {
+        if bounds.is_empty() {
+            return Key { order: 0, pipeline };
+        }
         let order = self.max_overlap(bounds).map_or(0, |prior| {
             prior.order + u32::from(prior.pipeline > pipeline)
         });
@@ -258,9 +308,7 @@ impl BoundsTree {
             .enumerate()
             .map(|(position, &index)| {
                 let child = self.nodes[index as usize].bounds;
-                let perimeter = child.half_perimeter();
-                let enlargement = child.union(bounds).half_perimeter() - perimeter;
-                (position, enlargement, perimeter)
+                (position, child.enlargement(bounds), child.half_perimeter())
             })
             .min_by(|&(_, a_growth, a_size), &(_, b_growth, b_size)| {
                 a_growth
@@ -281,13 +329,7 @@ impl BoundsTree {
         let mut best_children = children;
         let mut best_cut = MIN_CHILDREN;
         let mut best_score = None;
-        for axis in 0..2 {
-            centers.sort_unstable_by(|&(_, a), &(_, b)| {
-                a[axis]
-                    .total_cmp(&b[axis])
-                    .then_with(|| a[1 - axis].total_cmp(&b[1 - axis]))
-            });
-            let sorted = centers.map(|(index, _)| index);
+        let mut consider = |sorted: [u32; MAX_CHILDREN + 1]| {
             for cut in MIN_CHILDREN..=sorted.len() - MIN_CHILDREN {
                 let (left, right) = sorted.split_at(cut);
                 let left = self.enclose(left);
@@ -303,6 +345,30 @@ impl BoundsTree {
                     best_score = Some((perimeter, overlap));
                     best_children = sorted;
                     best_cut = cut;
+                }
+            }
+        };
+        for axis in 0..2 {
+            centers.sort_unstable_by(|&(a_index, a), &(b_index, b)| {
+                a[axis]
+                    .total_cmp(&b[axis])
+                    .then_with(|| a[1 - axis].total_cmp(&b[1 - axis]))
+                    .then_with(|| a_index.cmp(&b_index))
+            });
+            consider(centers.map(|(index, _)| index));
+
+            // Edge order can separate different extents around a shared center.
+            if centers.windows(2).any(|pair| pair[0].1 == pair[1].1) {
+                for upper in [false, true] {
+                    let mut edges = children.map(|index| {
+                        let bounds = self.nodes[index as usize].bounds;
+                        let edge = if upper { bounds.max } else { bounds.min };
+                        (index, edge[axis])
+                    });
+                    edges.sort_unstable_by(|&(a_index, a), &(b_index, b)| {
+                        a.total_cmp(&b).then_with(|| a_index.cmp(&b_index))
+                    });
+                    consider(edges.map(|(index, _)| index));
                 }
             }
         }
@@ -336,6 +402,8 @@ struct Item {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BatchKey {
     pub pipeline: Pipeline,
+    /// Render target scope. Changes preserve paint order at the boundary.
+    pub scope: u32,
     pub transform: usize,
     pub scissor: Option<[u32; 4]>,
     pub vertex_count: u32,
@@ -346,17 +414,18 @@ impl BatchKey {
     pub fn quad(pipeline: Pipeline, transform: usize) -> Self {
         Self {
             pipeline,
+            scope: 0,
             transform,
             scissor: None,
             vertex_count: 4,
-            barrier: matches!(pipeline, Pipeline::External(_) | Pipeline::Backdrop(_)),
+            barrier: matches!(pipeline, Pipeline::Backdrop(_) | Pipeline::Layer(_)),
         }
     }
 
     fn segment_break(self, next: Self) -> Option<BatchBreakReason> {
         use BatchBreakReason::{Barrier, HardwareScissor, TransformChange};
 
-        if self.barrier || next.barrier {
+        if self.barrier || next.barrier || self.scope != next.scope {
             Some(Barrier)
         } else if self.transform != next.transform {
             Some(TransformChange)
@@ -403,7 +472,13 @@ impl Batcher {
     }
 
     #[inline]
-    pub fn push(&mut self, key: BatchKey, bounds: Bounds) {
+    pub fn push(&mut self, mut key: BatchKey, bounds: Bounds) {
+        key.barrier |= matches!(key.pipeline, Pipeline::Layer(_));
+        let bounds = if bounds.is_empty() {
+            Bounds::EMPTY
+        } else {
+            bounds
+        };
         let item = Item { key, bounds };
         if let Some(prior) = self.items.get_mut(self.len) {
             if *prior != item {
@@ -462,6 +537,7 @@ impl Batcher {
                     (start + offset) as u32,
                 )
             }));
+        // Original indices break equal-key ties in paint order.
         self.keys.sort_unstable();
         for offset in 0..self.keys.len() {
             let (order, index) = self.keys[offset];
@@ -520,14 +596,14 @@ mod tests {
     }
 
     #[test]
-    fn coalesces_disjoint_primitives_and_keeps_texture_and_material_barriers() {
+    fn coalesces_disjoint_primitives_and_keeps_backdrop_and_material_barriers() {
         let mut batcher = Batcher::default();
         batcher.begin();
         for (pipeline, x) in [
             (Pipeline::Quad, 0.0),
             (Pipeline::Sprite(7), 0.0),
             (Pipeline::Quad, 20.0),
-            (Pipeline::External(7), 120.0),
+            (Pipeline::Backdrop(7), 120.0),
             (Pipeline::Sprite(7), 30.0),
             (Pipeline::Quad, 30.0),
             (Pipeline::Custom(1), 120.0),
@@ -541,6 +617,230 @@ mod tests {
         assert_eq!(batcher.permutation, [0, 2, 1, 3, 4, 5, 6, 7]);
         assert_eq!(batcher.batches.len(), 7);
         assert_eq!(batcher.batches[0].end, 2);
+    }
+
+    #[test]
+    fn coalesces_disjoint_external_textures_and_quads() {
+        let mut batcher = Batcher::default();
+        batcher.begin();
+        for (pipeline, x) in [
+            (Pipeline::Quad, 0.0),
+            (Pipeline::External(7), 20.0),
+            (Pipeline::Quad, 40.0),
+            (Pipeline::External(7), 60.0),
+            (Pipeline::Quad, 80.0),
+            (Pipeline::External(9), 100.0),
+        ] {
+            batcher.push(BatchKey::quad(pipeline, 0), bounds(x));
+        }
+        batcher.finish();
+
+        assert_eq!(batcher.permutation, [0, 2, 4, 1, 3, 5]);
+        let batches: Vec<_> = batcher
+            .batches
+            .iter()
+            .map(|batch| (batch.key.pipeline, batch.start..batch.end))
+            .collect();
+        assert_eq!(
+            batches,
+            [
+                (Pipeline::Quad, 0..3),
+                (Pipeline::External(7), 3..5),
+                (Pipeline::External(9), 5..6),
+            ]
+        );
+        assert_eq!(batcher.breaks.count(BatchBreakReason::Barrier), 0);
+        assert_eq!(
+            batcher.breaks.count(BatchBreakReason::TextureOrAtlasPage),
+            1
+        );
+    }
+
+    #[test]
+    fn keeps_paint_order_where_external_textures_and_quads_overlap() {
+        let mut batcher = Batcher::default();
+        batcher.begin();
+        for (pipeline, x) in [
+            (Pipeline::External(7), 0.0),
+            (Pipeline::Quad, 0.0),
+            (Pipeline::External(7), 20.0),
+            (Pipeline::Quad, 40.0),
+            (Pipeline::External(7), 0.0),
+        ] {
+            batcher.push(BatchKey::quad(pipeline, 0), bounds(x));
+        }
+        batcher.finish();
+
+        assert_eq!(batcher.permutation, [3, 0, 2, 1, 4]);
+        assert_eq!(batcher.breaks.count(BatchBreakReason::OverlapOrder), 1);
+    }
+
+    #[test]
+    fn layer_placeholders_and_scope_changes_split_batches() {
+        let mut batcher = Batcher::default();
+        let quad = BatchKey::quad(Pipeline::Quad, 0);
+        assert_eq!(quad.scope, 0);
+        let scoped_quad = BatchKey { scope: 1, ..quad };
+        let layer = BatchKey::quad(Pipeline::Layer(1), 0);
+        batcher.begin();
+        for (key, x) in [
+            (BatchKey::quad(Pipeline::Sprite(7), 0), 0.0),
+            (layer, 20.0),
+            (
+                BatchKey {
+                    barrier: false,
+                    ..layer
+                },
+                20.0,
+            ),
+            (quad, 40.0),
+            (scoped_quad, 60.0),
+            (scoped_quad, 80.0),
+            (quad, 100.0),
+        ] {
+            batcher.push(key, bounds(x));
+        }
+        batcher.finish();
+
+        assert_eq!(batcher.permutation, [0, 1, 2, 3, 4, 5, 6]);
+        let batches: Vec<_> = batcher
+            .batches
+            .iter()
+            .map(|batch| (batch.key, batch.start..batch.end))
+            .collect();
+        assert_eq!(
+            batches,
+            [
+                (BatchKey::quad(Pipeline::Sprite(7), 0), 0..1),
+                (layer, 1..2),
+                (layer, 2..3),
+                (quad, 3..4),
+                (scoped_quad, 4..6),
+                (quad, 6..7),
+            ]
+        );
+        assert_eq!(batcher.breaks.count(BatchBreakReason::Barrier), 5);
+    }
+
+    #[test]
+    fn malformed_and_degenerate_bounds_have_no_coverage() {
+        let cover = bounds(0.0);
+        for empty in [
+            Bounds {
+                min: [f32::NAN, 2.0],
+                max: [4.0, 6.0],
+            },
+            Bounds::from_rect(Rect::new(4.0, 2.0, -2.0, 4.0)),
+            Bounds::from_rect(Rect::new(2.0, 2.0, 0.0, 4.0)),
+        ] {
+            assert!(empty.is_empty());
+            assert!(empty.intersection(cover).is_empty());
+            assert_eq!(empty.union(cover), cover);
+            assert_eq!(cover.union(empty), cover);
+
+            let mut tree = BoundsTree::default();
+            tree.insert(empty, Pipeline::Glyph(0));
+            assert_eq!(tree.insert(cover, Pipeline::Sprite(0)).order, 0);
+            assert_eq!(tree.insert(empty, Pipeline::Quad).order, 0);
+            assert_eq!(tree.nodes.len(), 1);
+        }
+    }
+
+    #[test]
+    fn overflowed_rect_edges_preserve_overlap_with_finite_metrics() {
+        let overflowed = Bounds::from_rect(Rect::new(f32::MAX / 2.0, f32::MIN, f32::MAX, f32::MAX));
+        let cover = Bounds {
+            min: [f32::MAX * 0.75, -8.0],
+            max: [f32::MAX, 0.0],
+        };
+        assert_eq!(overflowed.intersection(cover), cover);
+        assert!(overflowed.center(0).is_finite());
+        assert!(overflowed.area().is_finite());
+        assert!(overflowed.half_perimeter().is_finite());
+
+        let wide = Bounds {
+            min: [f32::MIN, 0.0],
+            max: [f32::MAX, 1.0],
+        };
+        let taller = Bounds {
+            max: [f32::MAX, 2.0],
+            ..wide
+        };
+        assert_eq!(wide.enlargement(taller), 1.0);
+
+        let mut tree = BoundsTree::default();
+        tree.insert(overflowed, Pipeline::Glyph(0));
+        assert_eq!(tree.insert(cover, Pipeline::Quad).order, 1);
+    }
+
+    #[test]
+    fn huge_concentric_bounds_split_by_edges_and_preserve_overlap_order() {
+        let concentric = |size: u16| {
+            let radius = f32::from(size) * (f32::MAX / 512.0);
+            Bounds {
+                min: [-radius; 2],
+                max: [radius; 2],
+            }
+        };
+        let mut tree = BoundsTree::default();
+        let mut inserted = Vec::new();
+        let mut insert = |tree: &mut BoundsTree, size| {
+            let index = inserted.len() as u32;
+            let pipeline = if index.is_multiple_of(2) {
+                Pipeline::Glyph(0)
+            } else {
+                Pipeline::Quad
+            };
+            let key = tree.insert(concentric(size), pipeline);
+            assert_eq!(key.order, index.div_ceil(2));
+            inserted.push((size, key));
+        };
+        for size in [13, 1, 12, 2, 11, 3, 10, 4, 9, 5, 8, 6, 7] {
+            insert(&mut tree, size);
+        }
+
+        let root = &tree.nodes[tree.root.unwrap() as usize];
+        let smaller_half = root
+            .children()
+            .iter()
+            .map(|&index| tree.nodes[index as usize].bounds.max[0])
+            .min_by(f32::total_cmp);
+        assert_eq!(smaller_half, Some(concentric(6).max[0]));
+
+        for index in 0..256 {
+            insert(&mut tree, 14 + (index * 73) % 256);
+        }
+        insert(&mut tree, 1);
+        for size in (2..270).step_by(7) {
+            let probe = Bounds {
+                min: [concentric(size).max[0], -1.0],
+                max: [f32::MAX, 1.0],
+            };
+            let expected = inserted
+                .iter()
+                .filter(|&&(prior, _)| prior > size)
+                .map(|&(_, key)| key)
+                .max();
+            assert_eq!(tree.max_overlap(probe), expected);
+        }
+    }
+
+    #[test]
+    fn overlap_search_does_not_enqueue_disjoint_children() {
+        let mut tree = BoundsTree::default();
+        for index in 0..MAX_CHILDREN {
+            tree.insert(bounds(index as f32 * 16.0), Pipeline::Quad);
+        }
+        tree.search = Vec::with_capacity(1);
+        let capacity = tree.search.capacity();
+        assert_eq!(
+            tree.max_overlap(bounds(0.0)),
+            Some(Key {
+                order: 0,
+                pipeline: Pipeline::Quad,
+            })
+        );
+        assert_eq!(tree.search.capacity(), capacity);
     }
 
     #[test]

@@ -124,6 +124,14 @@ pub(super) fn render_offscreen<'a>(
         .expect("prepare golden frame");
 
     let mut encoder = device.create_command_encoder(&Default::default());
+    renderer
+        .prepare_layers(
+            &mut state,
+            &mut encoder,
+            [width, height],
+            fret_wgpu::BackdropSource::Clear(wgpu::Color::TRANSPARENT),
+        )
+        .unwrap();
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -141,6 +149,7 @@ pub(super) fn render_offscreen<'a>(
             .render_with_projection(
                 &state,
                 &mut pass,
+                [width, height],
                 ortho_projection(width as f32, height as f32),
             )
             .unwrap();

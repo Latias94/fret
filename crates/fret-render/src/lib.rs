@@ -13,7 +13,8 @@ mod visual;
 
 pub use batching::{BatchBreakCounts, BatchBreakReason};
 pub use draw_list::{
-    ClipShape, DrawCmd, DrawList, DrawListCacheKey, FontScope, GlyphRunSource, next_font_namespace,
+    ClipShape, DrawCmd, DrawList, DrawListCacheKey, FontScope, GlyphRunSource, QuadDecorationId,
+    next_font_namespace,
 };
 pub use font::{FontResolver, FontSource, font_resolver};
 pub use icon::{Icon, IconId, IconPath, IconStyle};
@@ -23,4 +24,4 @@ pub use types::{
     PositionedGlyph, Rect, TextureId, UvRect,
 };
 
-pub use visual::{BorderStyle, LinearGradient, QuadDecoration};
+pub use visual::{BlendMode, BorderStyle, Isolation, LinearGradient, QuadDecoration};

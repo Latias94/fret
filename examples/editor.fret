@@ -136,7 +136,7 @@ template "EditorWorkspace" {
                 text class="muted" value="Drag to orbit · Scroll to zoom"
                 if "{editor.vectors_enabled}" {
                     viewport id="curve_grid" class="curve-layer" texture="{editor.curve_grid}"
-                    viewport class="curve-layer" z-index=2 texture="{editor.curve_trace}"
+                    viewport id="curve_trace" class="curve-layer" z-index=2 texture="{editor.curve_trace}"
                 }
             }
             box class="panel" width=284 {

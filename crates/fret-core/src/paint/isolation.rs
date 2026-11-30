@@ -1,0 +1,201 @@
+//! Conservative layout-space footprints for automatic group opacity.
+
+use std::{collections::BTreeSet, ops::Range};
+
+use fret_render::Rect;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+use super::{PaintNode, empty_clip, paint_opacity, paints_quad, quad_outset, quad_shadow};
+use crate::{NodeKind, UiTree, layout::scroll::clip_rect};
+
+const INLINE_SIBLINGS: usize = 8;
+
+#[derive(Debug, Default)]
+pub(super) struct Footprints {
+    // A subtree's footprint in its parent's unscrolled layout coordinates.
+    // Reuse branch results across nested opacity groups within this extraction.
+    subtrees: FxHashMap<usize, Option<Rect>>,
+    pending: SmallVec<[(usize, Option<Rect>); 8]>,
+    siblings: SmallVec<[Rect; INLINE_SIBLINGS]>,
+    edges: Vec<(f32, bool, usize)>,
+}
+
+impl Footprints {
+    pub(super) fn clear(&mut self) {
+        self.subtrees.clear();
+        self.pending.clear();
+    }
+
+    pub(super) fn overlap(
+        &mut self,
+        tree: &UiTree,
+        order: &[PaintNode],
+        children: Range<usize>,
+        has_transforms: bool,
+        clip: Option<Rect>,
+        offset: [f32; 2],
+    ) -> bool {
+        self.siblings.clear();
+        let mut index = children.start;
+        while index < children.end {
+            let footprint = self.subtree(tree, order, index, has_transforms);
+            index = order[index].1;
+            let Some(rect) = footprint
+                .map(|rect| rect.translated(offset))
+                .and_then(|rect| rect.intersection(clip.unwrap_or(rect)))
+                .filter(|&rect| has_area(rect))
+            else {
+                continue;
+            };
+            if self.siblings.len() < INLINE_SIBLINGS
+                && self
+                    .siblings
+                    .iter()
+                    .any(|other| other.intersection(rect).is_some())
+            {
+                return true;
+            }
+            self.siblings.push(rect);
+        }
+        self.siblings.len() > INLINE_SIBLINGS && sweep_overlap(&mut self.siblings, &mut self.edges)
+    }
+
+    fn subtree(
+        &mut self,
+        tree: &UiTree,
+        order: &[PaintNode],
+        mut index: usize,
+        has_transforms: bool,
+    ) -> Option<Rect> {
+        loop {
+            let node @ (id, end, clip_axes) = order[index];
+            let mut footprint = if let Some(&cached) = self.subtrees.get(&index) {
+                cached
+            } else if paint_opacity(tree.styles[id].opacity) == 0.0
+                || empty_clip(tree.bounds[id], clip_axes.unwrap_or([false; 2]))
+            {
+                None
+            } else if index + 1 == end {
+                node_footprint(tree, node, None, has_transforms)
+            } else {
+                self.pending.push((index, None));
+                index += 1;
+                continue;
+            };
+            index = end;
+
+            loop {
+                let Some((parent, children)) = self.pending.last_mut() else {
+                    return footprint;
+                };
+                *children = union(*children, footprint);
+                if order[*parent].1 != index {
+                    break;
+                }
+                footprint = node_footprint(tree, order[*parent], *children, has_transforms);
+                self.subtrees.insert(*parent, footprint);
+                self.pending.pop();
+            }
+        }
+    }
+}
+
+fn node_footprint(
+    tree: &UiTree,
+    (id, _, clip_axes): PaintNode,
+    mut children: Option<Rect>,
+    has_transforms: bool,
+) -> Option<Rect> {
+    let bounds = tree.bounds[id];
+    let style = &tree.styles[id];
+    if has_transforms {
+        children = children.map(|rect| rect.translated(tree.visual_scroll_offset(id).map(|v| -v)));
+    }
+    if let Some(axes) = clip_axes.filter(|axes| *axes != [false; 2]) {
+        children = children.and_then(|rect| rect.intersection(clip_rect(bounds, axes)));
+    }
+    let mut footprint = children;
+    if has_area(bounds) {
+        let quad = paints_quad(style, quad_shadow(style))
+            .then(|| bounds.outset(Default::default(), quad_outset(style)))
+            .filter(|&rect| has_area(rect));
+        // Text uses its layout box. The renderer accounts for rasterized glyph extents.
+        let content = match &tree.kinds[id] {
+            NodeKind::Text(text)
+                if style.text_color.a > 0.0
+                    && (!text.is_empty() || tree.text_edit(id).is_some()) =>
+            {
+                Some(bounds)
+            }
+            NodeKind::RichText(_) => Some(bounds),
+            NodeKind::Icon(_) if style.text_color.a > 0.0 => tree.content_bounds(id),
+            NodeKind::Sprite { .. } if style.tint.a > 0.0 => Some(bounds),
+            NodeKind::Viewport { .. } if style.tint.a > 0.0 => tree.viewport_content_rect(id),
+            NodeKind::Custom { vertex_count, .. } if *vertex_count > 0 => Some(bounds),
+            _ => None,
+        }
+        .filter(|&rect| has_area(rect));
+        footprint = union(footprint, union(quad, content));
+    }
+    if has_transforms && let Some(local) = tree.local_affine(id) {
+        footprint = footprint.map(|rect| local.bounds(rect));
+    }
+    footprint.filter(|&rect| has_area(rect))
+}
+
+fn has_area(rect: Rect) -> bool {
+    rect.width > 0.0
+        && rect.height > 0.0
+        && (rect.x + rect.width).is_finite()
+        && (rect.y + rect.height).is_finite()
+}
+
+fn union(first: Option<Rect>, second: Option<Rect>) -> Option<Rect> {
+    let (Some(a), Some(b)) = (first, second) else {
+        return first.or(second);
+    };
+    let left = a.x.min(b.x);
+    let top = a.y.min(b.y);
+    let width = (a.x - left + a.width).max(b.x - left + b.width);
+    let height = (a.y - top + a.height).max(b.y - top + b.height);
+    Some(Rect::new(left, top, width, height))
+}
+
+fn sweep_overlap(rects: &mut [Rect], edges: &mut Vec<(f32, bool, usize)>) -> bool {
+    rects.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+    edges.clear();
+    edges.extend(
+        rects.iter().enumerate().flat_map(|(index, rect)| {
+            [(rect.y, true, index), (rect.y + rect.height, false, index)]
+        }),
+    );
+    // End edges sort first so touching rectangles do not overlap.
+    edges.sort_unstable_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .expect("finite edges")
+            .then(a.1.cmp(&b.1))
+    });
+    let mut active = BTreeSet::new();
+    for &(_, starts, index) in edges.iter() {
+        if !starts {
+            active.remove(&index);
+            continue;
+        }
+        // Active rectangles share a y interval. Until the first overlap, their x intervals
+        // are disjoint, so only the two neighbors in x can intersect an entering rectangle.
+        let neighbors = active
+            .range(..index)
+            .next_back()
+            .into_iter()
+            .chain(active.range(index..).next());
+        if neighbors
+            .into_iter()
+            .any(|&other| rects[index].intersection(rects[other]).is_some())
+        {
+            return true;
+        }
+        active.insert(index);
+    }
+    false
+}

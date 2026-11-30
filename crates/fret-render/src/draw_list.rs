@@ -2,10 +2,11 @@
 
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
+    num::NonZeroU32,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::QuadDecoration;
+use crate::{BlendMode, QuadDecoration};
 use crate::{
     Icon,
     types::{
@@ -61,6 +62,10 @@ pub enum GlyphRunSource {
     Icon { index: u32, bounds: Rect },
 }
 
+/// Frame-local reference to optional paint data in the same [`DrawList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuadDecorationId(NonZeroU32);
+
 /// Single command inside a flat [`DrawList`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -74,8 +79,9 @@ pub enum DrawCmd {
         corners: Corners,
         /// Positive sigma casts a drop shadow. Negative sigma casts an inset shadow.
         shadow_blur: f32,
-        decoration: QuadDecoration,
-        /// Effective subtree opacity for the shadow. Fill and border already include it.
+        /// Optional paint data stored by [`DrawList::push_decoration`].
+        decoration: Option<QuadDecorationId>,
+        /// Applied once to the composited fill, border, and decorations.
         opacity: f32,
     },
     /// Textured sprite or 9-slice panel referencing an atlas (`tex-packer` compatible).
@@ -127,6 +133,15 @@ pub enum DrawCmd {
     PushTransform([[f32; 4]; 4]),
     /// Pop the most recent transform.
     PopTransform,
+    /// Paint subsequent commands into an isolated layer. `bounds` is a sizing hint in the
+    /// current transform; visible overflow from the group is included automatically.
+    PushLayer {
+        opacity: f32,
+        blend_mode: BlendMode,
+        bounds: Rect,
+    },
+    /// Composite the most recent isolated layer once, in paint order.
+    PopLayer,
 }
 
 /// Flat, reusable frame draw list. Calling [`DrawList::clear`] preserves heap capacity
@@ -136,6 +151,7 @@ pub struct DrawList {
     commands: Vec<DrawCmd>,
     glyphs: Vec<PositionedGlyph>,
     icons: Vec<Icon>,
+    decorations: Vec<QuadDecoration>,
     id: u64,
     revision_base: u64,
     font_scope: FontScope,
@@ -177,6 +193,7 @@ impl Clone for DrawList {
             commands: self.commands.clone(),
             glyphs: self.glyphs.clone(),
             icons: self.icons.clone(),
+            decorations: self.decorations.clone(),
             id: next_id(&DRAW_LIST_IDS),
             revision_base: self.revision_base,
             font_scope: self.font_scope,
@@ -194,6 +211,7 @@ impl DrawList {
             commands: Vec::with_capacity(commands),
             glyphs: Vec::with_capacity(glyphs),
             icons: Vec::new(),
+            decorations: Vec::new(),
             id: next_id(&DRAW_LIST_IDS),
             revision_base: 0,
             font_scope: FontScope::new(next_font_namespace(), 0),
@@ -215,6 +233,22 @@ impl DrawList {
     /// Returns immutable icon data referenced by glyph-run commands.
     pub fn icons(&self) -> &[Icon] {
         &self.icons
+    }
+
+    /// Returns additional paint data for a decorated quad in this frame.
+    pub fn decoration(&self, id: QuadDecorationId) -> Option<&QuadDecoration> {
+        self.decorations.get(id.0.get() as usize - 1)
+    }
+
+    /// Stores optional paint data outside the flat commands, retaining capacity between frames.
+    pub fn push_decoration(&mut self, decoration: QuadDecoration) -> QuadDecorationId {
+        let id = u32::try_from(self.decorations.len() + 1)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .expect("too many quad decorations in one frame");
+        self.decorations.push(decoration);
+        self.bump_revision();
+        QuadDecorationId(id)
     }
 
     /// Borrows the commands for in-place edits and invalidates the current revision.
@@ -285,6 +319,7 @@ impl DrawList {
         self.commands.clear();
         self.glyphs.clear();
         self.icons.clear();
+        self.decorations.clear();
     }
 
     /// Hashes the recorded commands, glyphs, and icon contents, including exact float bits.
@@ -312,23 +347,9 @@ impl DrawList {
                     hash.write(bytemuck::bytes_of(corners));
                     shadow_blur.to_bits().hash(&mut hash);
                     opacity.to_bits().hash(&mut hash);
-                    hash.write(bytemuck::bytes_of(&decoration.rim_color));
-                    hash.write(bytemuck::bytes_of(&decoration.ring_color));
-                    hash.write(bytemuck::bytes_of(&decoration.shadow_color));
-                    hash.write(bytemuck::cast_slice(&decoration.shadow_offset));
-                    for value in [
-                        decoration.ring_width,
-                        decoration.ring_offset,
-                        decoration.shadow_spread,
-                    ] {
-                        value.to_bits().hash(&mut hash);
-                    }
-                    std::mem::discriminant(&decoration.border_style).hash(&mut hash);
-                    decoration.gradient.is_some().hash(&mut hash);
-                    if let Some(gradient) = decoration.gradient {
-                        gradient.angle.to_bits().hash(&mut hash);
-                        hash.write(bytemuck::bytes_of(&gradient.start));
-                        hash.write(bytemuck::bytes_of(&gradient.end));
+                    decoration.is_some().hash(&mut hash);
+                    if let Some(decoration) = decoration.and_then(|id| self.decoration(id)) {
+                        hash_decoration(&mut hash, decoration);
                     }
                 }
                 DrawCmd::Sprite {
@@ -396,7 +417,16 @@ impl DrawList {
                     hash.write(bytemuck::bytes_of(corners));
                     radius.to_bits().hash(&mut hash);
                 }
-                DrawCmd::PopClip | DrawCmd::PopTransform => {}
+                DrawCmd::PushLayer {
+                    opacity,
+                    blend_mode,
+                    bounds,
+                } => {
+                    opacity.to_bits().hash(&mut hash);
+                    blend_mode.hash(&mut hash);
+                    hash.write(bytemuck::bytes_of(bounds));
+                }
+                DrawCmd::PopClip | DrawCmd::PopTransform | DrawCmd::PopLayer => {}
             }
         }
         self.glyphs.len().hash(&mut hash);
@@ -461,30 +491,52 @@ impl DrawList {
         });
     }
 
-    /// Returns whether `PushClip`/`PopClip` and `PushTransform`/`PopTransform` pairs are balanced.
+    /// Returns whether all clip, transform, and layer scopes are balanced.
     pub fn is_balanced(&self) -> bool {
-        let mut clip_depth = 0isize;
-        let mut transform_depth = 0isize;
+        let mut depths = [0; 2];
+        let mut layers = Vec::new();
         for cmd in &self.commands {
             match cmd {
-                DrawCmd::PushClip(_) => clip_depth += 1,
-                DrawCmd::PopClip => {
-                    clip_depth -= 1;
-                    if clip_depth < 0 {
+                DrawCmd::PushClip(_) => depths[0] += 1,
+                DrawCmd::PushTransform(_) => depths[1] += 1,
+                DrawCmd::PopClip | DrawCmd::PopTransform => {
+                    let axis = usize::from(matches!(cmd, DrawCmd::PopTransform));
+                    if depths[axis] == layers.last().map_or(0, |layer: &[usize; 2]| layer[axis]) {
                         return false;
                     }
+                    depths[axis] -= 1;
                 }
-                DrawCmd::PushTransform(_) => transform_depth += 1,
-                DrawCmd::PopTransform => {
-                    transform_depth -= 1;
-                    if transform_depth < 0 {
-                        return false;
-                    }
-                }
+                DrawCmd::PushLayer { .. } => layers.push(depths),
+                DrawCmd::PopLayer if layers.pop() != Some(depths) => return false,
                 _ => {}
             }
         }
-        clip_depth == 0 && transform_depth == 0
+        depths == [0; 2] && layers.is_empty()
+    }
+}
+
+fn hash_decoration(hash: &mut DefaultHasher, decoration: &QuadDecoration) {
+    for color in [
+        decoration.rim_color,
+        decoration.ring_color,
+        decoration.shadow_color,
+    ] {
+        hash.write(bytemuck::bytes_of(&color));
+    }
+    hash.write(bytemuck::cast_slice(&decoration.shadow_offset));
+    for value in [
+        decoration.ring_width,
+        decoration.ring_offset,
+        decoration.shadow_spread,
+    ] {
+        value.to_bits().hash(hash);
+    }
+    std::mem::discriminant(&decoration.border_style).hash(hash);
+    decoration.gradient.is_some().hash(hash);
+    if let Some(gradient) = decoration.gradient {
+        gradient.angle.to_bits().hash(hash);
+        hash.write(bytemuck::bytes_of(&gradient.start));
+        hash.write(bytemuck::bytes_of(&gradient.end));
     }
 }
 
@@ -519,7 +571,7 @@ mod tests {
             border_width: NineSliceInsets::all(1.0),
             corners: Corners::all(4.0),
             shadow_blur: 0.0,
-            decoration: QuadDecoration::default(),
+            decoration: None,
             opacity: 1.0,
         });
         list.push_glyph_run(
@@ -543,6 +595,39 @@ mod tests {
         assert!(list.commands().is_empty());
         assert!(list.glyphs().is_empty());
         assert_eq!(list.capacities(), capacities);
+    }
+
+    #[test]
+    fn quad_decoration_payloads_are_frame_local_and_affect_fingerprints() {
+        let mut list = DrawList::new();
+        let quad = |decoration| DrawCmd::SdfQuad {
+            bounds: Rect::new(0.0, 0.0, 8.0, 6.0),
+            fill: Color::WHITE,
+            border_color: Color::TRANSPARENT,
+            border_width: NineSliceInsets::default(),
+            corners: Corners::default(),
+            shadow_blur: 0.0,
+            decoration: Some(decoration),
+            opacity: 1.0,
+        };
+        let rim = QuadDecoration {
+            rim_color: Color::WHITE,
+            ..QuadDecoration::default()
+        };
+        let id = list.push_decoration(rim);
+        list.push(quad(id));
+        let old = list.clone();
+        list.clear();
+        assert_eq!(list.decoration(id), None);
+        assert_eq!(old.decoration(id), Some(&rim));
+        let now = list.push_decoration(QuadDecoration {
+            rim_color: Color::BLACK,
+            ..rim
+        });
+        assert_eq!(id, now);
+        list.push(quad(now));
+        assert_eq!(old.commands(), list.commands());
+        assert_ne!(old.fingerprint(), list.fingerprint());
     }
 
     #[test]

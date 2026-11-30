@@ -1,29 +1,30 @@
-//! Optional pre-pass for screen overlays sampling the preceding scene and UI.
+//! Capture the content below a floating screen overlay in paint order.
 
+use wgpu::{LoadOp, TextureUsages as Usage};
+
+use super::layers::{LayerPass, RecordTarget, attachment_extent, attachment_texture};
 use super::{
-    BatchResources, RenderError, TextureSamplerDesc, UiPassState, WgpuUiRenderer, ortho_projection,
-    texture_binding,
+    RenderError, TextureSamplerDesc, UiPassState, WgpuUiRenderer, ortho_projection, texture_binding,
 };
 
 /// The background below the first UI command, in the destination texture format.
 #[derive(Debug, Clone, Copy)]
 pub enum BackdropSource<'a> {
     Clear(wgpu::Color),
-    /// The scene must already be encoded and use `COPY_SRC` at the pass's pixel extent.
+    /// The scene must already be encoded and use `COPY_SRC` at the attachment's pixel extent.
     Copy(&'a wgpu::Texture),
 }
 
 #[derive(Debug)]
-pub(super) struct Snapshot {
+struct Snapshot {
     texture: wgpu::Texture,
-    pub(super) binding: wgpu::BindGroup,
+    binding: wgpu::BindGroup,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct BackdropState {
-    extent: Option<(wgpu::TextureFormat, wgpu::Extent3d)>,
     scratch: Option<wgpu::Texture>,
-    pub(super) snapshots: Vec<Snapshot>,
+    snapshots: Vec<Option<Snapshot>>,
     pub(super) ready: bool,
     pub(super) count: usize,
 }
@@ -31,42 +32,35 @@ pub(super) struct BackdropState {
 impl BackdropState {
     pub(super) fn resize(&mut self, count: usize) {
         self.count = count;
-        self.snapshots.truncate(count);
+        self.snapshots.resize_with(count, || None);
         self.ready = false;
     }
 
-    fn allocate(
+    pub(super) fn binding(&self, index: usize) -> &wgpu::BindGroup {
+        &self.snapshots[index]
+            .as_ref()
+            .expect("prepared backdrop")
+            .binding
+    }
+
+    pub(super) fn snapshot(
         &mut self,
         renderer: &WgpuUiRenderer,
+        index: usize,
         format: wgpu::TextureFormat,
-        extent: wgpu::Extent3d,
-    ) {
-        let texture = |label, usage| {
-            renderer.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
-        if self.extent != Some((format, extent)) {
-            self.extent = Some((format, extent));
-            self.snapshots.clear();
-            self.scratch = Some(texture(
-                "Fret backdrop capture",
-                wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST,
-            ));
-        }
-        while self.snapshots.len() < self.count {
-            let texture = texture(
+        size: wgpu::Extent3d,
+    ) -> wgpu::Texture {
+        let slot = &mut self.snapshots[index];
+        if slot
+            .as_ref()
+            .is_none_or(|slot| slot.texture.format() != format || slot.texture.size() != size)
+        {
+            let texture = attachment_texture(
+                renderer,
                 "Fret backdrop snapshot",
-                wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                format,
+                size,
+                Usage::COPY_DST | Usage::TEXTURE_BINDING,
             );
             let binding = texture_binding(
                 &renderer.device,
@@ -74,32 +68,25 @@ impl BackdropState {
                 &renderer.samplers[&TextureSamplerDesc::LINEAR],
                 &texture.create_view(&Default::default()),
             );
-            self.snapshots.push(Snapshot { texture, binding });
+            *slot = Some(Snapshot { texture, binding });
         }
+        slot.as_ref().expect("allocated backdrop").texture.clone()
     }
 }
 
 impl WgpuUiRenderer {
-    /// Captures the background at each floating overlay in paint order. Encode after any scene
-    /// producer and before the main UI pass, in the same submission. This is a no-op without an
-    /// authored screen backdrop. Use an opaque background for glass compositing.
-    pub fn prepare_backdrop(
+    pub(super) fn prepare_root_backdrop(
         &self,
         state: &mut UiPassState,
         encoder: &mut wgpu::CommandEncoder,
+        size: [u32; 2],
         source: BackdropSource<'_>,
     ) -> Result<(), RenderError> {
-        use wgpu::{LoadOp, TextureUsages as U};
-        let (Some(backdrop), Some(frame)) = (&mut state.backdrop, &state.prepared) else {
-            return Ok(());
-        };
-        if !std::sync::Arc::ptr_eq(&self.id, &state.renderer_id) {
-            return Err(RenderError::ForeignPassState);
-        }
-        let target = frame.signature.target;
-        if target.sample_count() != 1
-            || target.depth_format.is_some()
-            || !target
+        let frame = state.prepared.as_ref().expect("prepared backdrop");
+        let key = frame.signature.target;
+        if key.sample_count() != 1
+            || key.depth_format.is_some()
+            || !key
                 .color_format
                 .guaranteed_format_features(self.device.features())
                 .flags
@@ -107,74 +94,53 @@ impl WgpuUiRenderer {
         {
             return Err(RenderError::UnsupportedBackdropTarget);
         }
-        let [width, height] = frame.pixel_extent;
-        let limit = self.device.limits().max_texture_dimension_2d;
-        if width == 0 || height == 0 || width > limit || height > limit {
-            return Err(RenderError::InvalidSurface);
-        }
-        let extent = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
+        let (width, height) = frame.signature.logical_size;
+        let target = RecordTarget::root(state, frame, size, ortho_projection(width, height));
+        let extent = attachment_extent(size);
         if let BackdropSource::Copy(texture) = source
             && (texture.sample_count() != 1
                 || texture.size() != extent
-                || texture.format() != target.color_format
-                || !texture.usage().contains(U::COPY_SRC))
+                || texture.format() != key.color_format
+                || !texture.usage().contains(Usage::COPY_SRC))
         {
             return Err(RenderError::InvalidBackdropSource);
         }
-        backdrop.allocate(self, target.color_format, extent);
-        let backdrop = state.backdrop.as_ref().expect("allocated backdrop");
-        let scratch = backdrop
-            .scratch
+        let scratch = &mut state.backdrop.as_mut().expect("backdrop state").scratch;
+        if scratch
             .as_ref()
-            .expect("allocated backdrop scratch");
-        let view = scratch.create_view(&Default::default());
-        let mut load = match source {
+            .is_none_or(|texture| texture.format() != key.color_format || texture.size() != extent)
+        {
+            *scratch = Some(attachment_texture(
+                self,
+                "Fret backdrop capture",
+                key.color_format,
+                extent,
+                Usage::RENDER_ATTACHMENT | Usage::COPY_SRC | Usage::COPY_DST,
+            ));
+        }
+        let texture = scratch.as_ref().expect("allocated capture").clone();
+        let load = match source {
             BackdropSource::Clear(color) => LoadOp::Clear(color),
-            BackdropSource::Copy(texture) => {
+            BackdropSource::Copy(scene) => {
                 encoder.copy_texture_to_texture(
+                    scene.as_image_copy(),
                     texture.as_image_copy(),
-                    scratch.as_image_copy(),
                     extent,
                 );
                 LoadOp::Load
             }
         };
-        let (width, height) = frame.signature.logical_size;
-        let projection = ortho_projection(width, height);
-        let mut start = 0;
-        for (index, resources) in state.resources.iter().enumerate() {
-            let BatchResources::Backdrop(snapshot) = *resources else {
-                continue;
-            };
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Fret backdrop prefix"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-                self.record_batches(state, &mut pass, projection, start..index);
-            }
-            encoder.copy_texture_to_texture(
-                scratch.as_image_copy(),
-                backdrop.snapshots[snapshot].texture.as_image_copy(),
-                extent,
-            );
-            load = LoadOp::Load;
-            start = index;
-        }
-        state.backdrop.as_mut().expect("prepared backdrops").ready = true;
+        self.record_captures(
+            state,
+            encoder,
+            LayerPass {
+                target,
+                texture: &texture,
+                load,
+                batches: 0..state.resources.len(),
+                isolated: false,
+            },
+        );
         Ok(())
     }
 }

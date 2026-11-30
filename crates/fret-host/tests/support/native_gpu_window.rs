@@ -98,7 +98,7 @@ fn native_unorm_pass_matches_the_srgb_swapchain_pixel() {
         border_width: Default::default(),
         corners: Default::default(),
         shadow_blur: 0.0,
-        decoration: Default::default(),
+        decoration: None,
         opacity: 1.0,
     });
 
@@ -181,7 +181,9 @@ fn read_pixel(
             })],
             ..Default::default()
         });
-        renderer.render_screen(pass_state, &mut pass).unwrap();
+        renderer
+            .render_screen(pass_state, &mut pass, [config.width, config.height])
+            .unwrap();
     }
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {

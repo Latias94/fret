@@ -993,13 +993,18 @@ impl Sandbox {
             );
             self.cube.render(&mut pass, 1);
             self.renderer
-                .render_with_projection(&self.panel.pass, &mut pass, projection.to_cols_array_2d())
+                .render_with_projection(
+                    &self.panel.pass,
+                    &mut pass,
+                    self.size,
+                    projection.to_cols_array_2d(),
+                )
                 .expect("render world panel");
         }
         {
             let mut pass = render_pass(&mut encoder, output, None, wgpu::LoadOp::Load);
             self.renderer
-                .render_screen(&self.hud.layer.pass, &mut pass)
+                .render_screen(&self.hud.layer.pass, &mut pass, self.size)
                 .expect("screen overlay pass");
         }
         self.queue.submit([encoder.finish()]);
