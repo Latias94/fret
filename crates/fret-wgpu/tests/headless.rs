@@ -215,6 +215,7 @@ fn click_accepts_descendant_hits_and_reports_an_occluding_sibling() {
 
     let finder = Finder::Key("button");
     let trigger = |source, action| UiAction::Trigger {
+        payload: None,
         source,
         action: ActionId(action),
         source_kind: ChangeSource::Mouse,

@@ -131,11 +131,13 @@ fn two_gamepads_navigate_and_activate_independent_traps_in_one_tree() {
         tree.drain_actions().collect::<Vec<_>>(),
         [
             UiAction::Trigger {
+                payload: None,
                 source: d,
                 action: ActionId(11),
                 source_kind: ChangeSource::Gamepad
             },
             UiAction::Trigger {
+                payload: None,
                 source: b,
                 action: ActionId(10),
                 source_kind: ChangeSource::Gamepad
@@ -232,6 +234,7 @@ fn cancel_routes_to_the_requesting_seat_without_cancelling_primary_ime_or_captur
     assert_eq!(
         tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::Trigger {
+            payload: None,
             source: controller,
             action: ActionId(9),
             source_kind: ChangeSource::Gamepad,

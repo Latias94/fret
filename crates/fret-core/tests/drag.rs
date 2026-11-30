@@ -207,6 +207,7 @@ fn pointer_drag_routes_through_the_preview_and_emits_a_reparent_command() {
     assert_eq!(
         tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::Trigger {
+            payload: None,
             source,
             action: ActionId(1),
             source_kind: ChangeSource::Pen,

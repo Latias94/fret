@@ -16,7 +16,7 @@ Closure-heavy reactive models (`Rc<dyn Fn>`, generic `Entity<V>` callback trees,
    - Every mount has a distinct `MountId`. `state` and `computed` compile into mount-local paths. Authored `tokens` and theme overrides also belong to the mount. Reload preserves compatible state and unmount resets its values. The origin and privacy of an existing path are respected when resolving a declaration.
    - Design tokens and shared system tokens such as `$env.bp`, `$locale.rev`, and `ui.input.device` use `PathOrigin::Token` and stay out of host Undo drains.
 3. **Transient Widget State (`UiTree` SoA `SecondaryMap` columns)**: Hover, press, focus, scroll offsets, `TextEditState` (draft text, caret, IME preedit, `is_editing`), `PseudoState`, sparse `Transform2d`, and fold flags live exclusively in `UiTree`, never in `DataStore`.
-   - Style precedence stack (4 compact tiers): `BaseStyle < PseudoState (:hover/:active/:focus/:disabled/:drag-over) < Inline/BoundProp < ActiveTransition`.
+   - Style precedence stack (4 compact tiers): `BaseStyle < Inline/BoundProp < StateRule (:hover/:active/:focus/:disabled/:drag-over) < ActiveTransition`.
    - Visual-only transient updates (`hovered`, `opacity`, `transform`, active drag offsets) set only `DirtyFlags::PAINT` (plus `HIT` for transforms) and skip `taffy` layout (inspired by `vercel-ui`'s `live` vs structural split).
 
 ### 2. Zero-Bloat Typed Rust Ergonomics (`PathKey<T>`, `UiValueCodec`, `ActionInterner`)
@@ -47,7 +47,7 @@ Because `.fret` templates and `UiSchema` rows are declarative, binding dependenc
 - One-way `value="{x}"` vs two-way `bind:value="{transform.pos.x}"` with optional `commit="change|blur|enter"` (`Avalonia`).
 - **Read gating**: Incoming `DataStore` updates skip writing back into a node while `TextEditState::is_editing` is active.
 - **Write path**: All user commands emit a single canonical `UiAction` enum (no legacy flat-struct compat wrapper) tagged with `ChangeSource` (`Mouse | Touch | Gamepad | Keyboard | Programmatic | Agent`) and `EditPhase` (`Begin | Live | Commit | Cancel`) (`vercel-ui`):
-  - `UiAction::Trigger { source, action, source_kind }`
+  - `UiAction::Trigger { source, action, payload, source_kind }` carries an optional authored `UiValue` argument independently of its action ID.
   - `UiAction::SetPath { source, path, mode, phase, source_kind }` carries `EditMode::Absolute` or `EditMode::RelativeDelta`.
   - `UiAction::DragDrop { source, target, payload, zone, source_kind }` (M4)
 - `PathOrigin::Local` writes auto-apply inside `fret-data` before host drain; `PathOrigin::Host` writes are drained once per frame by the host engine, enabling single-transaction Undo/Redo coalescing (`Begin..Live..Commit`) and canonical clamping with zero echo loops.

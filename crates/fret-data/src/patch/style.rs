@@ -1,18 +1,18 @@
-use std::sync::Arc;
+use std::{hash::BuildHasher, sync::Arc};
 
 use fret_core::behaviors::MotionProperty;
 use fret_core::layout::{InlineEdgePrecedence, Overflow};
 use fret_core::text::{TextDirection, TextStyle};
 use fret_core::{NodeId, NodeKind, NodeStyle, PseudoState, UiTree};
 use fret_render::UvRect;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
 use super::reconcile::ActiveProps;
 use super::{
-    CompiledModule, CustomPropSpec, CustomTagSpec, MountedNode, Property, PropertyValue,
-    canonical_property, is_text_tag,
+    CompiledModule, CustomPropSpec, CustomTagSpec, MountedNode, NodeStyleState, Property,
+    PropertyValue, canonical_property, is_text_tag,
 };
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, SpanCheck, UiBlueprint, fail,
@@ -21,7 +21,7 @@ use crate::blueprint::{
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
 use crate::motion::{Effect, Effects, Keyframes, TRANSFORM_PROPERTIES};
-use crate::schema::edges;
+use crate::schema::edge_targets;
 use crate::store::{BindingExpr, DataStore, MountToken};
 use crate::value::{PathId, UiValue, ValueKind, is_system_token};
 use UiValue::{I64, Null};
@@ -31,36 +31,67 @@ pub(super) const OVERFLOW_AXES: [&str; 2] = ["overflow-x", "overflow-y"];
 
 data_records! { [] pub(super) struct Selector {
     tag: SmolStr, parts: Vec<(bool, SmolStr)>, part: Option<SmolStr>,
+    attrs: Vec<(SmolStr, Option<SmolStr>)>, class_bits: u64, rtl: bool,
     pub(super) states: PseudoState, pub(super) specificity: Specificity,
 } }
 impl Selector {
-    fn from_text(selector: &str) -> Option<Self> {
-        let (selector, part, tail) = if let Some((prefix, suffix)) = selector.split_once("::part(")
-        {
-            let (part, tail) = suffix.split_once(')')?;
-            let tail = if tail.is_empty() {
-                tail
-            } else {
-                tail.strip_prefix(':')?
-            };
-            (
-                prefix,
-                Some(namespace_segment(part).then(|| SmolStr::new(part))?),
-                tail,
-            )
-        } else {
-            (selector, None, "")
-        };
-        let mut terms = selector.split(':');
-        let base = terms.next()?;
+    fn from_text(mut selector: &str) -> Option<Self> {
+        let tag = take_name(&mut selector);
+        let tag = if tag == "*" { "" } else { tag };
+        if !tag.is_empty() && !namespace_segment(tag) {
+            return None;
+        }
+        let mut parts = Vec::new();
+        let mut attrs = Vec::new();
+        let mut part = None;
+        let mut rtl = false;
         let mut states = PseudoState::empty();
-        for name in terms.chain(
-            (!tail.is_empty())
-                .then_some(tail)
-                .into_iter()
-                .flat_map(|tail| tail.split(':')),
-        ) {
+        while !selector.is_empty() {
+            if let Some(tail) = selector.strip_prefix("::part(") {
+                let (name, next) = tail.split_once(')')?;
+                if part.is_some() || !namespace_segment(name) {
+                    return None;
+                }
+                part = Some(SmolStr::new(name));
+                selector = next;
+                continue;
+            }
+            let (marker, tail) = selector.split_at_checked(1)?;
+            selector = tail;
+            if marker == "[" {
+                let (spec, next) = selector.split_once(']')?;
+                selector = next;
+                let (name, value) = match spec.split_once('=') {
+                    Some((name, value)) => {
+                        let value = value.trim();
+                        let quote = value.chars().next().filter(|ch| matches!(ch, '\'' | '"'))?;
+                        let value = value.strip_prefix(quote)?.strip_suffix(quote)?;
+                        (name.trim(), Some(SmolStr::new(value)))
+                    }
+                    None => (spec.trim(), None),
+                };
+                if !namespace_segment(name) {
+                    return None;
+                }
+                attrs.push((canonical_property(tag, name).into(), value));
+                continue;
+            }
+            let name = take_name(&mut selector);
+            if !namespace_segment(name) {
+                return None;
+            }
+            if matches!(marker, "." | "#") {
+                parts.push((marker == "#", SmolStr::new(name)));
+                continue;
+            }
+            if marker != ":" {
+                return None;
+            }
             states |= match name {
+                "rtl" => {
+                    rtl = true;
+                    PseudoState::empty()
+                }
                 "hover" => PseudoState::HOVERED,
                 "active" => PseudoState::ACTIVE,
                 "focus" => PseudoState::FOCUSED,
@@ -78,38 +109,115 @@ impl Selector {
                 _ => return None,
             };
         }
-        let mut names = base.split(['.', '#']);
-        let tag = names.next()?;
-        let tag = if tag == "*" { "" } else { tag };
-        ((!selector.is_empty() || part.is_some()) && (tag.is_empty() || namespace_segment(tag)))
-            .then_some(())?;
-        let markers = base.matches(['.', '#']);
-        let parts: Vec<_> = markers
-            .zip(names)
-            .map(|(marker, name)| {
-                namespace_segment(name).then(|| (marker == "#", SmolStr::new(name)))
-            })
-            .collect::<Option<_>>()?;
         let ids = parts.iter().filter(|(id, _)| *id).count();
+        let class_bits = parts
+            .iter()
+            .filter(|(id, _)| !*id)
+            .fold(0, |bits, (_, name)| bits | class_bit(name));
         Some(Self {
             specificity: (
                 state_priority(states),
                 ids,
-                (parts.len() - ids) as u32 + states.bits().count_ones(),
+                (parts.len() - ids + attrs.len()) as u32
+                    + states.bits().count_ones()
+                    + u32::from(rtl),
                 !tag.is_empty() || part.is_some(),
             ),
             tag: tag.into(),
             parts,
             part,
+            attrs,
+            class_bits,
+            rtl,
             states,
         })
     }
     accessors! {
-        fn matches(&self, tag: &str, node: &super::NodeStyleState) -> bool = (self.tag.is_empty() || self.tag == tag)
+        fn matches(&self, tag: &str, node: &NodeStyleState) -> bool = (self.tag.is_empty() || self.tag == tag)
+            && (!self.rtl || node.rtl)
             && self.part.as_deref().is_none_or(|part| node.part.as_deref() == Some(part))
+            && node.class_bits & self.class_bits == self.class_bits
             && self.parts.iter().all(|(is_id, name)| {
-                if *is_id { node.selector_id.as_ref() == Some(name) } else { node.classes.split_whitespace().any(|class| name == class) }
-            });
+                if *is_id { node.selector_id.as_ref() == Some(name) } else { node.classes.contains(name) }
+            }) && self.attrs.iter().all(|(name, expected)| node.attrs.iter().any(|(attr, value)|
+                attr == name && *value != Null && expected.as_ref().is_none_or(|expected| attribute_eq(value, expected))));
+    }
+}
+
+fn take_name<'a>(selector: &mut &'a str) -> &'a str {
+    let offset = selector
+        .find(['.', '#', ':', '['])
+        .unwrap_or(selector.len());
+    let (name, rest) = selector.split_at(offset);
+    *selector = rest;
+    name
+}
+
+fn class_bit(name: &str) -> u64 {
+    1 << (FxBuildHasher.hash_one(name) & 63)
+}
+
+fn attribute_eq(value: &UiValue, expected: &str) -> bool {
+    match value {
+        UiValue::Str(text) => text.as_ref() == expected,
+        UiValue::Bool(flag) => expected.parse::<bool>() == Ok(*flag),
+        UiValue::I64(number) => expected.parse::<i64>() == Ok(*number),
+        UiValue::F64(number) => expected.parse::<f64>() == Ok(*number),
+        _ => false,
+    }
+}
+
+impl NodeStyleState {
+    pub(super) fn add_classes(&mut self, classes: &str) {
+        for name in classes.split_whitespace() {
+            let bit = class_bit(name);
+            if self.class_bits & bit == 0 || !self.classes.iter().any(|class| class == name) {
+                self.classes.push(name.into());
+                self.class_bits |= bit;
+            }
+        }
+    }
+}
+
+pub(super) fn selector_state(
+    program: &CompiledModule,
+    store: &mut DataStore,
+    props: &[Property],
+    limit: Option<usize>,
+    state: &mut NodeStyleState,
+) {
+    state.classes.clear();
+    state.class_bits = 0;
+    state.attrs.clear();
+    for Property(name, value, _, _) in props {
+        match name.as_str() {
+            "class" | "@caller-class" => {
+                let value = value.evaluate(store, limit);
+                if let Some(text) = value.as_str() {
+                    state.add_classes(text);
+                }
+            }
+            name if name.starts_with("class:") => {
+                if value.evaluate(store, limit) == UiValue::Bool(true) {
+                    state.add_classes(&name[6..]);
+                }
+            }
+            "part" => state.part = value.evaluate(store, limit).as_str().map(SmolStr::new),
+            "direction" if program.rtl_rules => match value.evaluate(store, limit).as_str() {
+                Some("rtl") => state.rtl = true,
+                Some("ltr") => state.rtl = false,
+                _ => {}
+            },
+            _ => {}
+        }
+        if program.selector_attrs.contains(name) {
+            let next = value.evaluate(store, limit);
+            if let Some((_, value)) = state.attrs.iter_mut().find(|(attr, _)| attr == name) {
+                *value = next;
+            } else {
+                state.attrs.push((name.clone(), next));
+            }
+        }
     }
 }
 
@@ -132,7 +240,8 @@ data_records! {
     [Default] pub(super) struct Theme { pub(super) sheet: StyleSheet, pub(super) tokens: FxHashMap<SmolStr, Entry>, }
     [Default] pub(super) struct StyleSheet {
         pub(super) rules: Vec<Rule>, ids: FxHashMap<SmolStr, Vec<usize>>, classes: FxHashMap<SmolStr, Vec<usize>>,
-        tags: FxHashMap<SmolStr, Vec<usize>>, parts: FxHashMap<SmolStr, Vec<usize>>, universal: Vec<usize>,
+        tags: FxHashMap<SmolStr, Vec<usize>>, parts: FxHashMap<SmolStr, Vec<usize>>,
+        attrs: FxHashMap<SmolStr, Vec<usize>>, universal: Vec<usize>,
     }
 }
 
@@ -154,7 +263,12 @@ impl StyleSheet {
                 None if !selector.tag.is_empty() => {
                     self.tags.entry(selector.tag.clone()).or_default()
                 }
-                None => &mut self.universal,
+                None => selector
+                    .attrs
+                    .first()
+                    .map_or(&mut self.universal, |(name, _)| {
+                        self.attrs.entry(name.clone()).or_default()
+                    }),
             }
         };
         bucket.push(index);
@@ -181,8 +295,11 @@ impl StyleSheet {
         visit(node.part.as_ref().and_then(|key| self.parts.get(key)));
         visit(self.tags.get(tag));
         visit(Some(&self.universal));
-        for class in node.classes.split_whitespace() {
+        for class in &node.classes {
             visit(self.classes.get(class));
+        }
+        for (name, _) in &node.attrs {
+            visit(self.attrs.get(name));
         }
         out[begin..].sort_unstable_by_key(|&(index, rule)| (rule.selector.specificity, index));
         let mut write = begin;
@@ -193,6 +310,18 @@ impl StyleSheet {
             }
         }
         out.truncate(write);
+    }
+
+    pub(super) fn selector_attrs(&self, out: &mut FxHashSet<SmolStr>) {
+        out.extend(
+            self.rules
+                .iter()
+                .flat_map(|rule| rule.selector.attrs.iter().map(|(name, _)| name.clone())),
+        );
+    }
+
+    pub(super) fn uses_rtl(&self) -> bool {
+        self.rules.iter().any(|rule| rule.selector.rtl)
     }
 }
 
@@ -246,7 +375,16 @@ impl Theme {
 type Resolved = (UiValue, Option<BindingExpr>);
 impl PropertyValue {
     accessors! {
-        pub(super) fn path(&self) -> Option<PathId> = match self { Self::Bound(expr) => expr.direct_path(), _ => None };
+        pub(super) fn path(&self) -> Option<PathId> = match self {
+            Self::Bound(BindingExpr::Direct(path)) => Some(*path),
+            Self::Bound(BindingExpr::Expr(expr)) => expr.source_path(),
+            _ => None,
+        };
+        pub(super) fn evaluate(&self, store: &mut DataStore, limit: Option<usize>) -> UiValue = match self {
+            Self::Literal(value) => value.clone(),
+            Self::Bound(expr) => store.evaluate_binding(expr, limit.unwrap_or(usize::MAX)).unwrap_or(Null),
+            Self::Declaration(..) => Null,
+        };
         fn resolve(&self, store: &mut DataStore, defer: bool, seed: Option<UiValue>, max_bytes: usize) -> Resolved = match self {
             Self::Literal(value) => (value.clone(), defer.then(|| Expr::literal(value.clone()).into())),
             Self::Bound(expr) => {
@@ -345,10 +483,11 @@ accessors! {
     };
 }
 accessors! {
-pub(super) fn kind(tag: &str) -> NodeKind = {
+pub(super) fn kind(tag: &str, button_container: bool) -> NodeKind = {
     use NodeKind::*;
     match tag {
-        tag if is_text_tag(tag) => Text(SmolStr::default()),
+        tag if !button_container && is_text_tag(tag) => Text(SmolStr::default()),
+        "icon" => Icon(empty_icon()),
         "sprite" | "nine_slice" => Sprite { texture: Default::default(), uv: UvRect::FULL, nine_slice: None },
         "viewport" => Viewport { texture: Default::default(), uv: UvRect::FULL, interactive: false },
         "custom" => NodeKind::custom(Default::default()),
@@ -356,6 +495,11 @@ pub(super) fn kind(tag: &str) -> NodeKind = {
     }
 };
 }
+fn empty_icon() -> fret_render::Icon {
+    static EMPTY: std::sync::OnceLock<fret_render::Icon> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| fret_render::Icon::new([])).clone()
+}
+
 pub(super) fn refresh_node(
     tree: &mut UiTree,
     store: &mut DataStore,
@@ -366,10 +510,10 @@ pub(super) fn refresh_node(
     seeds: &mut [Option<UiValue>],
 ) {
     let tag = node.tag.as_str();
-    let mut kind = kind(tag);
+    let mut kind = kind(tag, node.button_container);
     let is_text = matches!(kind, NodeKind::Text(_));
     let focusable =
-        matches!(tag, "toggle" | "dropdown" | "drag_number") || tag != "text" && is_text;
+        matches!(tag, "button" | "toggle" | "dropdown" | "drag_number") || tag != "text" && is_text;
     let mut style = NodeStyle::default().with(|style| {
         style.focusable = focusable;
         if matches!(tag, "scroll_view" | "scroll-view") {
@@ -395,21 +539,24 @@ pub(super) fn refresh_node(
             overflow = [Some((index, prop, seed.clone())), Some((index, prop, seed))];
         } else if let Some(axis) = OVERFLOW_AXES.iter().position(|&axis| axis == name) {
             overflow[axis] = Some((index, prop, seed));
-        } else if let Some((group, sides)) = edges(name) {
+        } else if name == "border-width" {
+            for (_, side, _) in edge_targets(name).expect("known border group").1 {
+                edges_resolved.remove(side);
+            }
+            ordinary.retain(|(key, _, _)| *key != name);
+            ordinary.push((name, prop, seed));
+        } else if let Some((group, targets)) = edge_targets(name) {
             let incoming = prop.resolve(store, false, seed, max_bytes);
-            let shorthand = name == group;
-            let order = &mut edge_order[match group {
-                "padding" => 0,
-                "margin" => 1,
-                _ => 2,
-            }];
-            let applicable = sides
-                .iter()
-                .enumerate()
-                .filter(|(_, side)| shorthand || name == **side);
-            for (side_index, &side) in applicable {
+            let order = match group {
+                "padding" => Some(&mut edge_order[0]),
+                "margin" => Some(&mut edge_order[1]),
+                "inset" => Some(&mut edge_order[2]),
+                _ => None,
+            };
+            let mut order = order;
+            for (side_index, side, clear_physical) in targets {
                 let physical = side_index >= 4;
-                let default = if physical || group == "inset" {
+                let default = if physical || group == "inset" || group == "border-width" {
                     Null
                 } else {
                     I64(0)
@@ -417,9 +564,11 @@ pub(super) fn refresh_node(
                 cascade_edge(
                     edges_resolved.entry(side).or_insert((default, None)),
                     &incoming,
-                    shorthand && physical,
+                    clear_physical,
                 );
-                if let Some(edge) = [0, 1, 4, 5].iter().position(|&value| value == side_index) {
+                if let Some(order) = order.as_mut()
+                    && let Some(edge) = [0, 1, 4, 5].iter().position(|&value| value == side_index)
+                {
                     order[edge] = index + 1;
                 }
             }
@@ -475,6 +624,11 @@ pub(super) fn refresh_node(
         }
         values.push((name.into(), value));
     }
+    if let (NodeKind::Icon(icon), Some(NodeKind::Icon(previous))) = (&mut kind, tree.kind(id))
+        && icon.paths() == previous.paths()
+    {
+        *icon = previous.clone();
+    }
     style.inline_edge_precedence = edge_order.map(InlineEdgePrecedence::from_order);
     values.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     if !animation_changed && let Some(current) = tree.style(id) {
@@ -500,11 +654,13 @@ pub(super) fn refresh_node(
         tree.set_text_selectable(id, node.text_selectable);
     }
     let active = store.mount_changes(mount).expect("active mount");
-    let disabled = find_prop(&values, "disabled");
-    if disabled.is_some() || find_prop(active.props(id), "disabled").is_some() {
-        let _ = tree
-            .node_mut(id)
-            .is_ok_and(|mut node| node.apply_property("disabled", disabled.unwrap_or(&Null)));
+    for name in ["disabled", "selected", "checked", "read-only"] {
+        let value = find_prop(&values, name);
+        if value.is_some() || find_prop(active.props(id), name).is_some() {
+            let _ = tree
+                .node_mut(id)
+                .is_ok_and(|mut node| node.apply_property(name, value.unwrap_or(&Null)));
+        }
     }
     for &(name, property) in TRANSFORM_PROPERTIES {
         if !animation_changed && effects.animates(property) {

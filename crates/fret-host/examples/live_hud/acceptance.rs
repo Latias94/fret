@@ -82,6 +82,7 @@ fn navigate(hud: &mut Hud, now: Instant) -> Result<NodeId> {
                 source,
                 action,
                 source_kind: ChangeSource::Gamepad,
+                ..
             }) if source == focused
                 && hud.store.action_interner().resolve(action) == Some(action_name) => {}
             action => {

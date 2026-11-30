@@ -1,6 +1,9 @@
 use std::{fmt::Write, sync::Arc};
 
-use fret_core::{NodeKind, UiTree, layout::Direction};
+use fret_core::{
+    NodeKind, NodeStyle, UiTree,
+    layout::{Direction, Length},
+};
 use fret_data::{
     DataStore, PathId, UiValue,
     expr::{CompiledExpr, EvalScratch},
@@ -8,6 +11,7 @@ use fret_data::{
     parse_blueprint,
     patch::mount_blueprint,
 };
+use fret_render::Color;
 
 fn path(name: &str) -> PathId {
     match name {
@@ -16,6 +20,8 @@ fn path(name: &str) -> PathId {
         "$color-500" => PathId(3),
         "$space.2" => PathId(4),
         "$2d::size" => PathId(5),
+        "$space.lg" | "items" | "vector" => PathId(6),
+        "$font.size-md" | "obj.flag" => PathId(7),
         _ => panic!("unexpected path {name}"),
     }
 }
@@ -97,6 +103,162 @@ fn accepts_digits_in_token_segments_without_changing_numeric_subtraction() {
     assert_eq!(template("{$color-500}"), CompiledExpr::Direct(PathId(3)));
     assert_eq!(template("{$space.2}"), CompiledExpr::Direct(PathId(4)));
     assert_eq!(expression("$2d::size"), CompiledExpr::Direct(PathId(5)));
+}
+
+#[test]
+fn subtracts_from_dotted_tokens_and_preserves_length_units() {
+    use UiValue::{F64, Length as Measure, Null};
+
+    let mut values = vec![Null; 8];
+    values[6] = Measure(Length::Px(12.0));
+    values[7] = Measure(Length::Px(6.0));
+    assert_eq!(expression("$font.size-md"), CompiledExpr::Direct(PathId(7)));
+    for (source, expected) in [
+        ("{$space.lg-4}", Measure(Length::Px(8.0))),
+        ("$space.lg-2.5", Measure(Length::Px(9.5))),
+        ("$space.lg + $font.size-md", Measure(Length::Px(18.0))),
+        ("$space.lg / $font.size-md", F64(2.0)),
+        ("$space.lg % $font.size-md", Measure(Length::Px(0.0))),
+        ("$space.lg / 0", Null),
+    ] {
+        assert_eq!(evaluate(&expression(source), &values), expected, "{source}");
+    }
+    values[6] = Measure(Length::Rem(1.5));
+    for (source, expected) in [
+        ("$space.lg * 3", Measure(Length::Rem(4.5))),
+        ("2 * $space.lg", Measure(Length::Rem(3.0))),
+        ("-$space.lg / 3", Measure(Length::Rem(-0.5))),
+        ("$space.lg + $font.size-md", Null),
+        ("$space.lg - 4", Null),
+    ] {
+        assert_eq!(evaluate(&expression(source), &values), expected, "{source}");
+    }
+    values[6] = Measure(Length::Auto);
+    assert_eq!(evaluate(&expression("$space.lg * 2"), &values), Null);
+}
+
+#[test]
+fn interpolates_escaped_braces_and_decimal_formats() {
+    let values = [UiValue::Null, UiValue::F64(1.375), UiValue::I64(i64::MAX)];
+    for (source, expected) in [
+        ("  {{name}}  ", "  {name}  "),
+        ("{{{a:.2}}} / {b:.2}", "{1.38} / 9223372036854775807.00"),
+        ("{a:.0}", "1"),
+        ("{a > 0 ? a : 0:.3}", "1.375"),
+        ("{null:.2} {{}}", " {}"),
+    ] {
+        assert_eq!(
+            evaluate(&template(source), &values),
+            text(expected),
+            "{source}"
+        );
+    }
+    assert_eq!(template("{{name}}").dependencies().count(), 0);
+    for source in ["{{}", "{a:2}", "{a:.}", "{a:.999999999999}"] {
+        assert!(
+            CompiledExpr::compile_template(source, path).is_err(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn evaluates_utility_functions_and_null_truthiness() {
+    use UiValue::{Bool, F64, I64, Length as Measure, Null};
+
+    let values = [
+        Null,
+        UiValue::from(vec![I64(1), I64(2)]),
+        Measure(Length::Percent(20.0)),
+    ];
+    for (source, expected) in [
+        ("null ? 1 : 2", I64(2)),
+        ("!null && !0 && !''", Bool(true)),
+        ("null || 'present'", Bool(true)),
+        ("null ?? null ?? 1", I64(1)),
+        ("false ?? true", Bool(false)),
+        ("0 ?? 1", I64(0)),
+        ("'' ?? 'missing'", text("")),
+        ("len('aé') + len(a)", I64(4)),
+        ("len(null)", Null),
+        ("abs(-17)", I64(17)),
+        ("abs(-9223372036854775808)", Null),
+        ("floor(-3.1) + ceil(1.1)", F64(-2.0)),
+        ("lerp(1, 5, .25)", F64(2.0)),
+        ("lerp(b, b * 2, .5)", Measure(Length::Percent(30.0))),
+        (
+            "alpha('#ff000080', .25)",
+            UiValue::Color(Color::from_linear(1.0, 0.0, 0.0, 0.25)),
+        ),
+        (
+            "mix('#ff0000', '#0000ff', .25)",
+            UiValue::Color(Color::from_linear(0.75, 0.0, 0.25, 1.0)),
+        ),
+        ("alpha('invalid', .5)", Null),
+    ] {
+        assert_eq!(evaluate(&expression(source), &values), expected, "{source}");
+    }
+}
+
+#[test]
+fn indexes_and_projects_before_prefix_operators() {
+    use UiValue::{Bool, F64, I64, Null, Vec2, Vec4};
+
+    let mut values = vec![Null; 8];
+    values[1] = I64(1);
+    values[6] = UiValue::from(vec![
+        I64(7),
+        Vec4([1.0, 2.0, 3.0, 4.0]),
+        UiValue::from(vec![I64(9)]),
+    ]);
+    values[7] = Bool(true);
+    for (source, expected) in [
+        ("-items[0]", I64(-7)),
+        ("-items[a].w", F64(-4.0)),
+        ("(items)[4 / 2][0]", I64(9)),
+        ("items[-1]", Null),
+        ("items[.5]", Null),
+        ("items[3]", Null),
+        ("!obj.flag", Bool(false)),
+    ] {
+        assert_eq!(evaluate(&expression(source), &values), expected, "{source}");
+    }
+    values[6] = Vec4([1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(
+        evaluate(
+            &expression("vector.x + vector.y + vector.z + vector.w"),
+            &values
+        ),
+        F64(10.0)
+    );
+    values[6] = Vec2([1.0, 2.0]);
+    assert_eq!(evaluate(&expression("vector[1]"), &values), F64(2.0));
+    assert_eq!(evaluate(&expression("vector.z"), &values), Null);
+}
+
+#[test]
+fn resolves_has_slot_through_the_static_path_resolver() {
+    let resolve = |name: &str| {
+        assert_eq!(name, "@slot:footer");
+        PathId(1)
+    };
+    let expr =
+        CompiledExpr::compile_expr("has_slot('footer') ? 'filled' : 'empty'", resolve).unwrap();
+    assert!(expr.dependencies().eq([PathId(1)]));
+    assert_eq!(
+        evaluate(&expr, &[UiValue::Null, UiValue::Bool(true)]),
+        text("filled")
+    );
+    assert_eq!(
+        evaluate(&expr, &[UiValue::Null, UiValue::Bool(false)]),
+        text("empty")
+    );
+    for source in ["has_slot(a)", "has_slot('')", "has_slot('footer', 'aside')"] {
+        assert!(
+            CompiledExpr::compile_expr(source, |_| PathId(1)).is_err(),
+            "{source}"
+        );
+    }
 }
 
 #[test]
@@ -208,6 +370,102 @@ impl Localizer for BoundMessages {
         }
         true
     }
+}
+
+#[test]
+fn localizes_nested_expressions_and_only_evaluates_the_chosen_fallback() {
+    let mut expr = template(
+        "<{t('outer', label = t('inner', count = a + 2), fallback = t('backup', fallback=b))}>",
+    );
+    expr.set_fallback(Some("node fallback"));
+    assert!(
+        expr.dependencies()
+            .eq([PathId::LOCALE_REV, PathId(1), PathId(2)])
+    );
+    let values = [UiValue::Null, UiValue::I64(5), text("offline")];
+    let mut scratch = EvalScratch::default();
+    assert_eq!(
+        expr.evaluate(&values, Some(&NestedMessages), &mut scratch, None),
+        text("<outer: 7 items>")
+    );
+    assert_eq!(
+        expr.evaluate(&values, None, &mut scratch, None),
+        text("<offline>")
+    );
+    let missing = expression("t('missing', fallback = t('inner', count = a))");
+    assert_eq!(
+        missing.evaluate(&values, Some(&NestedMessages), &mut scratch, None),
+        text("5 items")
+    );
+}
+
+struct NestedMessages;
+
+impl Localizer for NestedMessages {
+    fn revision(&self) -> u64 {
+        1
+    }
+
+    fn locale(&self) -> &str {
+        "en"
+    }
+
+    fn direction(&self) -> Direction {
+        Direction::Ltr
+    }
+
+    fn format(&self, req: &L10nRequest<'_>, out: &mut String) -> bool {
+        assert!(out.is_empty());
+        match req.key {
+            "outer" => {
+                let [("label", UiValue::Str(label))] = req.args().collect::<Vec<_>>().as_slice()
+                else {
+                    panic!("expected a localized label");
+                };
+                write!(out, "outer: {label}").unwrap();
+            }
+            "inner" => {
+                let Some(("count", UiValue::I64(count))) = req.args().next() else {
+                    panic!("expected a numeric count");
+                };
+                write!(out, "{count} items").unwrap();
+            }
+            "missing" => {
+                out.push_str("partial message");
+                return false;
+            }
+            key => panic!("unexpected message key: {key}"),
+        }
+        true
+    }
+}
+
+#[test]
+fn skips_unselected_operands_but_keeps_static_dependencies() {
+    use UiValue::{Bool, I64, Null};
+
+    let values = [Null, I64(7)];
+    let mut scratch = EvalScratch::default();
+    for (source, expected) in [
+        ("false && t('unreachable')", Bool(false)),
+        ("true || t('unreachable')", Bool(true)),
+        ("null ? t('unreachable') : a", I64(7)),
+        ("a ?? t('unreachable')", I64(7)),
+        ("(false || a) && (null ?? true)", Bool(true)),
+        ("null ?? t('inner', count = a)", text("7 items")),
+    ] {
+        let expr = expression(source);
+        assert_eq!(
+            expr.evaluate(&values, Some(&NestedMessages), &mut scratch, None),
+            expected,
+            "{source}"
+        );
+    }
+    let expr = expression("a ?? t('unreachable', label = b)");
+    assert!(
+        expr.dependencies()
+            .eq([PathId(1), PathId::LOCALE_REV, PathId(2)])
+    );
 }
 
 #[test]
@@ -324,4 +582,44 @@ fn substituted_row_keys_select_only_two_bindings_with_dynamic_branches() {
         4
     );
     assert_eq!(tree.style(first).unwrap().opacity, 0.5);
+}
+
+#[test]
+fn ten_thousand_row_selector_dirties_only_the_previous_and_next_row() {
+    const ROW_COUNT: usize = 10_000;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let selected = store.key::<i64>("selected");
+    let highlight = store.key::<Color>("highlight");
+    let fill = store.key::<Color>("fill");
+    let _ = store.set_typed(highlight, Color::WHITE);
+    let _ = store.set_typed(fill, Color::BLACK);
+    let _ = store.set_typed(selected, 11);
+    let rows: Vec<_> = (0..ROW_COUNT)
+        .map(|index| {
+            let row = tree.spawn(NodeKind::Box, NodeStyle::default());
+            let expr = CompiledExpr::compile_expr(
+                &format!("selected == {index} ? highlight : fill"),
+                |name| match name {
+                    "selected" => selected.id(),
+                    "highlight" => highlight.id(),
+                    "fill" => fill.id(),
+                    _ => panic!("unexpected selector path: {name}"),
+                },
+            )
+            .unwrap();
+            store.replace_bindings(&tree, row, [("background".into(), Arc::new(expr), None)]);
+            row
+        })
+        .collect();
+    assert_eq!(store.flush(&mut tree).bindings_evaluated, ROW_COUNT);
+    tree.clear_dirty();
+    let _ = store.set_typed(selected, 12);
+    let stats = store.flush(&mut tree);
+    assert_eq!((stats.bindings_evaluated, stats.bindings_patched), (2, 2));
+    assert_eq!(tree.dirty_nodes().len(), 2);
+    assert!(tree.dirty_nodes().contains(&rows[11]));
+    assert!(tree.dirty_nodes().contains(&rows[12]));
+    assert_eq!(tree.style(rows[11]).unwrap().background, Color::BLACK);
+    assert_eq!(tree.style(rows[12]).unwrap().background, Color::WHITE);
 }

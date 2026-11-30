@@ -206,6 +206,7 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
                         UiAction::Trigger {
                             source: root,
                             action,
+                            payload: None,
                             source_kind: ChangeSource::Programmatic,
                         }
                     } else {

@@ -470,6 +470,7 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
         [UiAction::Trigger {
             source: editor,
             action: ActionId(4),
+            payload: None,
             source_kind: ChangeSource::Keyboard
         }]
     );

@@ -450,6 +450,7 @@ fn paint_node(
         text_cache.paint(tree, root, id, (content, scale), opacity, out);
         return;
     }
+    let mirror = || tree.styles.rtl_mirrors.contains_key(id) && tree.layout.direction(id).is_rtl();
     match *kind {
         NodeKind::Box | NodeKind::Text(_) | NodeKind::RichText(_) => {}
         NodeKind::Icon(ref icon) => {
@@ -459,23 +460,43 @@ fn paint_node(
                 && content.width > 0.0
                 && content.height > 0.0
             {
+                let reflected = mirror();
+                if reflected {
+                    let reflection = Affine2d::from_cols(
+                        [-1.0, 0.0],
+                        [0.0, 1.0],
+                        [2.0 * content.x + content.width, 0.0],
+                    );
+                    out.push_transform(reflection.matrix());
+                }
                 out.push_icon(icon, content, color);
+                if reflected {
+                    out.push(PopTransform);
+                }
             }
         }
         NodeKind::Sprite {
             texture,
-            uv,
-            nine_slice,
-        } => out.push_sprite(
-            bounds,
-            texture,
-            uv,
-            tint(),
-            TexturePaint {
-                corners: style.visual.corners,
-                nine_slice,
-            },
-        ),
+            mut uv,
+            mut nine_slice,
+        } => {
+            if mirror() {
+                std::mem::swap(&mut uv.u0, &mut uv.u1);
+                if let Some(insets) = &mut nine_slice {
+                    std::mem::swap(&mut insets.left, &mut insets.right);
+                }
+            }
+            out.push_sprite(
+                bounds,
+                texture,
+                uv,
+                tint(),
+                TexturePaint {
+                    corners: style.visual.corners,
+                    nine_slice,
+                },
+            );
+        }
         NodeKind::Viewport { texture, uv, .. } => out.push_external_texture(
             tree.viewport_content_rect(id).unwrap_or(bounds),
             texture,

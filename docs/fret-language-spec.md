@@ -49,7 +49,7 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 
 ### Core Visual & Interactive Tags
 - **Containers** include `box`, `scroll_view` (or `scroll-view`, auto-sets `overflow="scroll"`), and `host_slot id="..."`.
-- **Text & Actions** include `text` and the focusable `button`.
+- **Text & Actions** include `text` and the focusable `button`. Use `button "Save"` for a label or `button { icon …; text "Save"; }` for a flex container. `icon` takes SVG `d` data in a 24×24 view box; `mirror-rtl=#true` mirrors icon and sprite content for RTL layouts.
   - Use `text "Release notes" selectable=#true` for read-only prose that users can select by dragging or double-clicking and then copy. `selectable` takes a KDL boolean literal and defaults to `#false`.
 - `text_input` (or `text-input`) defaults to single-line editing. `text_area` (or `text-area`) defaults to multiline editing. Both are focusable.
   - Set `multiline=#true` or `multiline=#false` on the editor to select the mode.
@@ -62,9 +62,12 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
   - `custom`: `material="hud_glow.wgsl"` (or `"@pkg/mat"`), supports custom WGSL & vertex-pulled particles
 
 ### Flow & Composition Directives (Inside `template`)
-- `if "{cond}" { ... }` — conditional subtree mounting/unmounting
-- `for item="row" in="{items}" key="id" { ... }` — keyed list reconciliation (always provide a stable `key`!)
-- `use "TemplateName" prop=val { ... }` / `use "ui::Button" { ... }` — template instantiation with optional `slot "<name>"`
+- `if "{cond}" { ... }`, followed by `else-if` or `else`, picks one branch. `when="{$env.bp == 'sm'}"` guards an individual element.
+- `for item="row" in="{items}" key="meta.id" { ... }` exposes `index` and the current row. A direct list source also supports `bind:value="{row.name}"`. That write addresses the keyed row regardless of reorder.
+- `use "TemplateName" prop=val { ... }` instantiates a template. Declare `param prop "default"` in a template to specify its arguments; an element with `...rest` forwards remaining properties from the caller. The caller's `class` is merged into the component roots.
+- A `use` body may mix ordinary content for `slot default` and `slot footer { ... }`. A template can check `has_slot('footer')` and supply `slot cell item="{row}"` to expose `item` to the caller's projected content.
+- Classes can interpolate strings (`class="button {variant}"`) or depend on booleans (`class:is-open="{open}"`). Style selectors support attributes (`[variant='outline']`), `:rtl`, and exposed component parts (`::part(header)` matches `part="header"`).
+- Declare `layer="popover" anchor="#trigger" placement="below-start" bind:open="{is_open}"` for an anchored overlay. `layer` accepts `modal`, `popover`, `menu`, `tooltip`, and `persistent`; Escape and backdrop dismissal update the open binding when enabled.
 - Give interactive nodes an explicit `id="..."`. Sibling flow nodes require distinct IDs when present. A row key also identifies a single root when its loop has an `id` or a distinct direct source path among siblings. On source reload, focus, scroll, IME drafts, and gestures migrate when the explicit identity, tag, write bindings, and editor configuration match and the enclosing scope survives. A positional `slot` resets sessions in its projected children on reload. Runtime flow or theme refreshes can also preserve unchanged unkeyed sessions.
 
 ### Third-Party Extension Tags (`CustomTagSpec`)
@@ -108,17 +111,17 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
 ### One-Way & Two-Way Bindings
 - **One-way**: `value="{player.name}"`, `bg="{is_ready ? '#16a34a' : '#334155'}"`, `text="HP: {player.hp}/{player.max_hp}"`
 - **Two-way**: `bind:value="{crew_note}" commit="change"` (`commit` accepts `"change"`, `"blur"`, or `"enter"`). Emits `UiAction::SetPath { source, path, mode, phase, source_kind }` with an `EditMode::Absolute` value.
-- **Events**: `on-click="hud.cast"`, `on-change="..."`, `on-submit="..."`, `on-key-down="..."` (use `<pkg>.<action>` namespacing in reusable packages). A container with `pointer-events="box-none"` passes empty space through while its children can receive hits. `stop-propagation=#true` ends pointer bubbling at that container, including wheel events. `on-context-menu` handles a secondary press.
+- **Events**: `on-click="hud.cast"` or `on-click="{on_click}"` (use `<pkg>.<action>` namespacing in reusable packages). `arg="{row.id}"` supplies the `UiAction::Trigger` payload. A container with `pointer-events="box-none"` passes empty space through while its children can receive hits. `stop-propagation=#true` ends pointer bubbling at that container, including wheel events. `on-context-menu` handles a secondary press.
 - `on-double-click="studio.open"` emits a `UiAction::Trigger` on a primary-button double-click.
 
 ### Expression Grammar (`CompiledExpr` Static DAG)
 - **Operators** (lowest to highest precedence):
-  - Ternary: `cond ? yes : no`
+  - Ternary and coalescing: `cond ? yes : no`, `value ?? fallback`
   - Logical: `||`, `&&`, unary `!`
   - Equality & comparison: `==`, `!=`, `<=`, `>=`, `<`, `>`
   - Arithmetic: `+`, `-`, `*`, `/`, `%`, unary `-`
-  - Field access: `row.stats.hp`
-- **Built-in Functions**: `clamp(x, min, max)`, `min(a, b)`, `max(a, b)`, `round(x)`, and `t('key', arg=expr)` (localization with optional `fallback="..."` prop on the node).
+  - Field, vector component, and index access: `row.stats.hp`, `position.x`, `items[index]`
+- **Built-in Functions**: `clamp`, `min`, `max`, `round`, `len`, `abs`, `floor`, `ceil`, `lerp`, `alpha`, `mix`, and `t('key', arg=expr, fallback='…')`. Format a number with `{value:.2}` and escape braces with `{{` or `}}`.
 - **No loops, closures, or arbitrary side effects**: All expressions compile to a flat bounded RPN instruction stream (`max_expr_ops`), guaranteeing deterministic sandbox execution.
 
 ---

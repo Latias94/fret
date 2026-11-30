@@ -130,14 +130,25 @@ impl NodeKind {
                 V::Bool(value) => update(text, format_smolstr!("{value}")),
                 _ => update(text, SmolStr::default()),
             },
-            ("texture", Self::Sprite { texture, .. } | Self::Viewport { texture, .. }) => {
-                update(texture, typed_value!(value, Texture)?)
-            }
+            ("texture", Self::Sprite { texture, .. } | Self::Viewport { texture, .. }) => update(
+                texture,
+                if *value == V::Null {
+                    TextureId(0)
+                } else {
+                    typed_value!(value, Texture)?
+                },
+            ),
             ("uv", Self::Sprite { uv, .. } | Self::Viewport { uv, .. }) => {
+                if *value == V::Null {
+                    return Some(update(uv, UvRect::FULL));
+                }
                 let [u0, v0, u1, v1] = typed_value!(value, Vec4)?;
                 update(uv, UvRect { u0, v0, u1, v1 })
             }
             ("nine-slice", Self::Sprite { nine_slice, .. }) => {
+                if *value == V::Null {
+                    return Some(update(nine_slice, None));
+                }
                 let [left, right, top, bottom] = typed_value!(value, Vec4)?;
                 let insets = NineSliceInsets {
                     left,
@@ -148,11 +159,46 @@ impl NodeKind {
                 };
                 update(nine_slice, Some(insets))
             }
-            ("interactive", Self::Viewport { interactive, .. }) => {
-                update(interactive, typed_value!(value, Bool)?)
+            ("interactive", Self::Viewport { interactive, .. }) => update(
+                interactive,
+                if *value == V::Null {
+                    false
+                } else {
+                    typed_value!(value, Bool)?
+                },
+            ),
+            ("icon-path", Self::Icon(icon)) => {
+                let path = match value {
+                    V::Null => "",
+                    V::Str(path) => path.as_ref(),
+                    _ => return None,
+                };
+                let previous = icon.paths();
+                if path.is_empty() {
+                    if previous.is_empty() {
+                        return Some(false);
+                    }
+                    *icon = fret_render::Icon::new([]);
+                } else {
+                    if matches!(previous, [item] if item.data == path) {
+                        return Some(false);
+                    }
+                    *icon = fret_render::Icon::new([fret_render::IconPath::new(
+                        path.to_owned(),
+                        fret_render::IconStyle::Fill,
+                    )]);
+                }
+                true
             }
             ("material", kind) => {
-                let material = MaterialId(typed_value!(value, I64)?.try_into().ok()?);
+                let material = MaterialId(if *value == V::Null {
+                    if !matches!(kind, Self::Custom { .. }) {
+                        return Some(false);
+                    }
+                    0
+                } else {
+                    typed_value!(value, I64)?.try_into().ok()?
+                });
                 match kind {
                     Self::Custom {
                         material: current, ..
@@ -160,9 +206,14 @@ impl NodeKind {
                     _ => update(kind, Self::custom(material)),
                 }
             }
-            ("vertex-count", Self::Custom { vertex_count, .. }) => {
-                update(vertex_count, typed_value!(value, I64)?.try_into().ok()?)
-            }
+            ("vertex-count", Self::Custom { vertex_count, .. }) => update(
+                vertex_count,
+                if *value == V::Null {
+                    4
+                } else {
+                    typed_value!(value, I64)?.try_into().ok()?
+                },
+            ),
             _ => return None,
         })
     }
@@ -830,8 +881,15 @@ impl UiTree {
             Ok(None) => {}
             Err(_) => return false,
         }
-        if prop == "disabled" {
-            return self.set_local_pseudo(id, PseudoState::DISABLED, *value == UiValue::Bool(true));
+        let flag = match prop {
+            "disabled" => PseudoState::DISABLED,
+            "selected" => PseudoState::SELECTED,
+            "checked" => PseudoState::CHECKED,
+            "read-only" => PseudoState::READ_ONLY,
+            _ => PseudoState::empty(),
+        };
+        if !flag.is_empty() {
+            return self.set_local_pseudo(id, flag, *value == UiValue::Bool(true));
         }
         if let Some(property) = MotionProperty::from_name(prop) {
             let changed = self.animate_property(id, property, value);

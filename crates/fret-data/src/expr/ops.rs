@@ -1,0 +1,324 @@
+use super::{CompiledExpr, Syntax};
+use crate::{
+    blueprint::literal_string,
+    value::{PathId, UiValue, ValueKey, ValueKind},
+};
+use ExprOp::*;
+use UiValue::{Bool, F64, I64, Null, Str};
+use fret_core::layout::Length;
+use fret_render::Color;
+use smol_str::SmolStr;
+use std::{mem::discriminant, slice, sync::Arc};
+
+macro_rules! numeric {
+    ($args:expr, ([$($operand:ident),+] => $integer:expr, $float:expr)) => {
+        match $args {
+            [$(I64($operand)),+] => $integer,
+            [$($operand),+] => {
+                $(let Some($operand) = number($operand) else { return Null };)+
+                $float
+            }
+            _ => Null,
+        }
+    };
+}
+
+macro_rules! instructions {
+    ($($power:literal [$($token:literal => $binary:ident $(= $binary_eval:tt)?),+]),+;
+     $($name:literal => $call:ident($args:literal) $(= $call_eval:tt)?),+;
+     $($prefix:literal => $unary:ident $(= $unary_eval:tt)?),+;
+     $($special:tt)+) => {
+        #[derive(Debug, Clone, PartialEq)]
+        pub(super) enum ExprOp {
+            Path(PathId), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), Index,
+            LengthOr(bool), Coerce(ValueKind), Precision(u8), Truthy,
+            JumpIfFalse(usize), JumpIfNotNull(usize), Jump(usize),
+            $($($binary,)+)+ $($call,)+ $($unary,)+
+        }
+        pub(super) static BINARY: &[(&str, ExprOp, usize)] = &[$($(($token, ExprOp::$binary, $power),)+)+];
+        pub(super) static PREFIX: &[(&str, ExprOp)] = &[$(($prefix, ExprOp::$unary)),+];
+        impl ExprOp {
+            pub(super) fn paths(&self) -> &[PathId] {
+                match self {
+                    Path(path) => slice::from_ref(path),
+                    Nested(expr) => expr.paths(),
+                    _ => &[],
+                }
+            }
+            pub(super) fn reads(&self, path: PathId) -> bool { self.paths().contains(&path) }
+            pub(super) fn named(name: &str) -> Syntax<Self> {
+                match name { $($name => Ok(Self::$call),)+ _ => Err("unknown function") }
+            }
+            pub(super) fn arity(&self) -> usize {
+                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ Field(_) | Coerce(_) | Truthy => 1, _ => 2 }
+            }
+            pub(super) fn evaluate(&self, args: &[UiValue]) -> UiValue {
+                match (self, args) {
+                    $($special)+
+                    $($($((Self::$binary, args) => numeric!(args, $binary_eval),)?)+)+
+                    $($((Self::$call, args) => numeric!(args, $call_eval),)?)+
+                    $($((Self::$unary, args) => numeric!(args, $unary_eval),)?)+
+                    _ => Null,
+                }
+            }
+        }
+    };
+}
+instructions!(
+    4 ["==" => Eq, "!=" => Ne],
+    5 ["<=" => Le = ([left, right] => Bool(left <= right), Bool(left <= right)),
+     ">=" => Ge = ([left, right] => Bool(left >= right), Bool(left >= right)),
+     "<" => Lt = ([left, right] => Bool(left < right), Bool(left < right)),
+     ">" => Gt = ([left, right] => Bool(left > right), Bool(left > right))],
+    6 ["+" => Add = ([left, right] => left.checked_add(*right).map_or(Null, I64), finite(left + right)),
+     "-" => Sub = ([left, right] => left.checked_sub(*right).map_or(Null, I64), finite(left - right))],
+    7 ["*" => Mul = ([left, right] => left.checked_mul(*right).map_or(Null, I64), finite(left * right)),
+     "/" => Div = ([left, right] => finite(*left as f64 / *right as f64), finite(left / right)),
+     "%" => Rem = ([left, right] => left.checked_rem(*right).map_or(Null, I64), finite(left % right))];
+    "clamp" => Clamp(3) = ([value, low, high] =>
+        if low <= high { I64((*value).clamp(*low, *high)) } else { Null },
+        if low <= high { finite(value.clamp(low, high)) } else { Null }),
+    "min" => Min(2) = ([left, right] => I64(*left.min(right)), finite(left.min(right))),
+    "max" => Max(2) = ([left, right] => I64(*left.max(right)), finite(left.max(right))),
+    "round" => Round(1) = ([value] => I64(*value), finite(value.round())),
+    "abs" => Abs(1) = ([value] => value.checked_abs().map_or(Null, I64), finite(value.abs())),
+    "floor" => Floor(1) = ([value] => I64(*value), finite(value.floor())),
+    "ceil" => Ceil(1) = ([value] => I64(*value), finite(value.ceil())),
+    "len" => Len(1), "lerp" => Lerp(3), "alpha" => Alpha(2), "mix" => Mix(3);
+    "-" => Neg = ([value] => value.checked_neg().map_or(Null, I64), finite(-value)), "!" => Not;
+    (op @ (Add | Sub | Mul | Div | Rem), [left @ UiValue::Length(_), right] | [left, right @ UiValue::Length(_)]) => {
+        length_math(op, left, right).unwrap_or(Null)
+    },
+    (op @ (Neg | Abs | Floor | Ceil | Round), [UiValue::Length(length)]) => {
+        let Some((amount, unit)) = dimension(*length) else { return Null };
+        with_length(unit, match op {
+            Neg => -amount, Abs => amount.abs(), Floor => amount.floor(), Ceil => amount.ceil(), _ => amount.round(),
+        })
+    },
+    (Field(path), [object]) => project(object, path),
+    (Index, [object, key]) => index(object, key).unwrap_or(Null),
+    (Coerce(kind), [value]) => coerce(*kind, value),
+    (Not, [value]) => Bool(!truthy(value)),
+    (Truthy, [value]) => Bool(truthy(value)),
+    (op @ (Eq | Ne), [I64(integer), float @ F64(_)] | [float @ F64(_), I64(integer)]) => Bool(
+        (ValueKey::try_from(float) == Ok(ValueKey::I64(*integer))) == matches!(op, Eq),
+    ),
+    (op @ (Eq | Ne), [lhs, rhs]) => Bool((lhs == rhs) == matches!(op, Eq)),
+    (LengthOr(clear), [primary, fallback]) => match primary.length() {
+        Some(_) if *clear => Null,
+        Some(_) => primary.clone(),
+        None => fallback.clone(),
+    },
+    (Len, [value]) => len(value).and_then(|count| i64::try_from(count).ok()).map_or(Null, I64),
+    (Lerp, [from, to, amount]) => lerp(from, to, amount).unwrap_or(Null),
+    (Alpha, [base, amount]) => alpha(base, amount).map_or(Null, UiValue::Color),
+    (Mix, [from, to, amount]) => mix(from, to, amount).map_or(Null, UiValue::Color),
+);
+
+fn number(value: &UiValue) -> Option<f64> {
+    match value {
+        I64(value) => Some(*value as f64),
+        F64(value) if value.is_finite() => Some(*value),
+        _ => None,
+    }
+}
+
+fn finite(value: f64) -> UiValue {
+    if value.is_finite() { F64(value) } else { Null }
+}
+
+pub(super) fn truthy(value: &UiValue) -> bool {
+    match value {
+        Null => false,
+        Bool(value) => *value,
+        I64(value) => *value != 0,
+        F64(value) => value.is_finite() && *value != 0.0,
+        Str(value) => !value.is_empty(),
+        UiValue::List(values) => !values.is_empty(),
+        UiValue::Object(fields) => !fields.is_empty(),
+        _ => true,
+    }
+}
+
+fn vector(value: &UiValue) -> Option<&[f32]> {
+    match value {
+        UiValue::Vec2(values) => Some(values),
+        UiValue::Vec3(values) => Some(values),
+        UiValue::Vec4(values) => Some(values),
+        _ => None,
+    }
+}
+
+pub(super) fn component(field: &str) -> Option<usize> {
+    match field {
+        "x" => Some(0),
+        "y" => Some(1),
+        "z" => Some(2),
+        "w" => Some(3),
+        _ => None,
+    }
+}
+
+fn project(mut value: &UiValue, path: &str) -> UiValue {
+    let mut parts = path.split('.').peekable();
+    while let Some(part) = parts.next() {
+        if let Some(fields) = value.as_object() {
+            value = fields.get(part).unwrap_or(&Null);
+        } else if parts.peek().is_none()
+            && let Some(channel) = component(part).and_then(|index| vector(value)?.get(index))
+        {
+            return finite(f64::from(*channel));
+        } else {
+            return Null;
+        }
+    }
+    value.clone()
+}
+
+fn index(value: &UiValue, key: &UiValue) -> Option<UiValue> {
+    if let Some(fields) = value.as_object() {
+        return fields.get(key.as_str()?).cloned();
+    }
+    let index = match key {
+        I64(integer) => usize::try_from(*integer).ok()?,
+        F64(_) => match ValueKey::try_from(key).ok()? {
+            ValueKey::I64(integer) => usize::try_from(integer).ok()?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if let Some(list) = value.as_list() {
+        return list.get(index).cloned();
+    }
+    Some(finite(f64::from(*vector(value)?.get(index)?)))
+}
+
+fn len(value: &UiValue) -> Option<usize> {
+    match value {
+        Str(text) => Some(text.chars().count()),
+        UiValue::List(list) => Some(list.len()),
+        UiValue::Object(fields) => Some(fields.len()),
+        _ => Some(vector(value)?.len()),
+    }
+}
+
+type LengthUnit = fn(f32) -> Length;
+
+fn dimension(length: Length) -> Option<(f64, LengthUnit)> {
+    let (value, unit): (_, LengthUnit) = match length {
+        Length::Px(value) => (value, Length::Px),
+        Length::Percent(value) => (value, Length::Percent),
+        Length::Vw(value) => (value, Length::Vw),
+        Length::Vh(value) => (value, Length::Vh),
+        Length::Vmin(value) => (value, Length::Vmin),
+        Length::Vmax(value) => (value, Length::Vmax),
+        Length::Rem(value) => (value, Length::Rem),
+        Length::Auto | Length::SafeInset(..) => return None,
+    };
+    value.is_finite().then_some((f64::from(value), unit))
+}
+
+fn with_length(unit: LengthUnit, value: f64) -> UiValue {
+    let value = value as f32;
+    if value.is_finite() {
+        UiValue::Length(unit(value))
+    } else {
+        Null
+    }
+}
+
+fn length_math(op: &ExprOp, left: &UiValue, right: &UiValue) -> Option<UiValue> {
+    let (left, right, unit) = match (left, right) {
+        (UiValue::Length(left), UiValue::Length(right)) => {
+            if discriminant(left) != discriminant(right) || matches!(op, Mul) {
+                return None;
+            }
+            let (left, unit) = dimension(*left)?;
+            let (right, _) = dimension(*right)?;
+            if matches!(op, Div) {
+                return Some(finite(left / right));
+            }
+            (left, right, unit)
+        }
+        (UiValue::Length(length), scalar)
+            if matches!(op, Mul | Div) || matches!(length, Length::Px(_)) =>
+        {
+            let (left, unit) = dimension(*length)?;
+            (left, number(scalar)?, unit)
+        }
+        (scalar, UiValue::Length(length))
+            if matches!(op, Mul)
+                || matches!(op, Add | Sub | Rem) && matches!(length, Length::Px(_)) =>
+        {
+            let (right, unit) = dimension(*length)?;
+            (number(scalar)?, right, unit)
+        }
+        _ => return None,
+    };
+    Some(with_length(
+        unit,
+        match op {
+            Add => left + right,
+            Sub => left - right,
+            Mul => left * right,
+            Div => left / right,
+            Rem => left % right,
+            _ => return None,
+        },
+    ))
+}
+
+fn interpolate(from: f64, to: f64, amount: f64) -> f64 {
+    from * (1.0 - amount) + to * amount
+}
+
+fn lerp(from: &UiValue, to: &UiValue, amount: &UiValue) -> Option<UiValue> {
+    let amount = number(amount)?;
+    if let (UiValue::Length(from), UiValue::Length(to)) = (from, to) {
+        if discriminant(from) != discriminant(to) {
+            return None;
+        }
+        let (from, unit) = dimension(*from)?;
+        let (to, _) = dimension(*to)?;
+        return Some(with_length(unit, interpolate(from, to, amount)));
+    }
+    Some(finite(interpolate(number(from)?, number(to)?, amount)))
+}
+
+fn color(value: &UiValue) -> Option<Color> {
+    let color = value
+        .as_color()
+        .or_else(|| literal_string(value.as_str()?)??.as_color())?;
+    color
+        .to_array()
+        .into_iter()
+        .all(f32::is_finite)
+        .then_some(color)
+}
+
+fn alpha(base: &UiValue, amount: &UiValue) -> Option<Color> {
+    let mut color = color(base)?;
+    color.a = number(amount)?.clamp(0.0, 1.0) as f32;
+    Some(color)
+}
+
+fn mix(from: &UiValue, to: &UiValue, amount: &UiValue) -> Option<Color> {
+    let from = color(from)?.to_array().map(f64::from);
+    let to = color(to)?.to_array().map(f64::from);
+    let amount = number(amount)?.clamp(0.0, 1.0);
+    let [red, green, blue, alpha] =
+        std::array::from_fn(|index| interpolate(from[index], to[index], amount) as f32);
+    Some(Color::from_linear(red, green, blue, alpha))
+}
+
+fn coerce(kind: ValueKind, value: &UiValue) -> UiValue {
+    let converted = match kind {
+        ValueKind::Color => color(value).map(UiValue::Color),
+        ValueKind::Length if !matches!(value, Null) => value
+            .length()
+            .or_else(|| literal_string(value.as_str()?)??.as_length())
+            .map(UiValue::Length),
+        _ => None,
+    };
+    converted.unwrap_or_else(|| value.clone())
+}

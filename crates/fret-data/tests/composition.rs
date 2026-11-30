@@ -1,0 +1,282 @@
+use fret_core::input::{KeyCode, KeyStroke, Modifiers};
+use fret_core::layout::{LayoutPass, Length, ViewportMetrics};
+use fret_core::semantics::{SemanticsFlags, SemanticsRole};
+use fret_core::{
+    ChangeSource, CommitPolicy, EditMode, EditPhase, EventKind, InputEvent, NodeKind, PseudoState,
+    UiAction, UiTree, ValueEdit,
+};
+use fret_data::{DataStore, UiValue, blueprint::parse_blueprint, patch::mount_blueprint};
+use fret_render::Color;
+
+#[test]
+fn a_component_retains_its_root_while_class_attributes_and_action_change() {
+    let source = parse_blueprint(
+        r##"
+        style "button.base.caller[variant='outline']" { bg "#ff0000"; }
+        style "button.is-open::part(control)" { width 52; }
+        template Control {
+            param title "Proceed"
+            param variant "outline"
+            param open #false
+            param on_click #null
+            param payload #null
+            button id=button part=control class="base {variant}" class:is-open="{open}" \
+                variant="{variant}" on-click="{on_click}" arg="{payload}" ...rest {
+                icon "M0 0 L12 3 L2 14 Z" width=12 height=12
+                text "{title}"
+            }
+        }
+        template Main {
+            use Control class=caller variant="{variant}" open="{open}" \
+                on_click="{command}" payload="{item}" height=32
+            button "Peer" id=peer
+        }
+    "##,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let variant = store.path("variant");
+    let open = store.path("open");
+    let command = store.path("command");
+    let item = store.path("item");
+    assert!(store.set(variant, "outline".into()));
+    assert!(store.set(command, "submit".into()));
+    assert!(store.set(item, UiValue::I64(17)));
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let root = mount.root();
+    let [button, peer]: [_; 2] = tree.children(root).try_into().unwrap();
+    let [icon, caption]: [_; 2] = tree.children(button).try_into().unwrap();
+    assert_eq!(tree.kind(button), Some(&NodeKind::Box));
+    assert!(matches!(tree.kind(icon), Some(NodeKind::Icon(icon)) if icon.paths().len() == 1));
+    assert_eq!(tree.kind(caption), Some(&NodeKind::Text("Proceed".into())));
+    assert_eq!(
+        tree.authored_semantics(button).unwrap().role,
+        SemanticsRole::Button
+    );
+    assert_eq!(tree.style(button).unwrap().height, Length::Px(32.0));
+    assert_eq!(
+        tree.style(button).unwrap().background,
+        Color::from_srgb8(255, 0, 0, 255)
+    );
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+    assert!(matches!(&store.drain_actions(&mut tree)[..],
+        [UiAction::Trigger { action, payload: Some(UiValue::I64(17)), .. }]
+        if store.action_interner().resolve(*action) == Some("submit")));
+
+    tree.clear_dirty();
+    assert!(store.set(variant, "solid".into()));
+    assert!(store.set(open, UiValue::Bool(true)));
+    assert!(store.set(command, "rename".into()));
+    assert!(store.set(item, UiValue::I64(29)));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(root), &[button, peer]);
+    assert!(!tree.dirty_nodes().contains(&peer));
+    assert_eq!(tree.style(button).unwrap().background, Color::TRANSPARENT);
+    assert_eq!(tree.style(button).unwrap().width, Length::Px(52.0));
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Keyboard));
+    assert!(matches!(&store.drain_actions(&mut tree)[..],
+        [UiAction::Trigger { action, payload: Some(UiValue::I64(29)), .. }]
+        if store.action_interner().resolve(*action) == Some("rename")));
+}
+
+#[test]
+fn mixed_named_and_default_slots_keep_caller_scope_and_bind_scoped_arguments() {
+    let source = parse_blueprint(
+        r#"
+        template Panel {
+            param value "component"
+            box id=panel {
+                slot default
+                if "{has_slot('footer')}" {
+                    slot footer item="{value}"
+                }
+                else { text "No footer"; }
+            }
+        }
+        template Main {
+            use Panel {
+                text "{caller}"
+                slot footer { text "{item}: {caller}"; }
+            }
+            use Panel value=another
+        }
+    "#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let caller = store.path("caller");
+    assert!(store.set(caller, "outside".into()));
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let [with_footer, without_footer]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
+    let [body, footer]: [_; 2] = tree.children(with_footer).try_into().unwrap();
+    let empty = tree.children(without_footer)[0];
+    assert_eq!(tree.kind(body), Some(&NodeKind::Text("outside".into())));
+    assert_eq!(
+        tree.kind(footer),
+        Some(&NodeKind::Text("component: outside".into()))
+    );
+    assert_eq!(tree.kind(empty), Some(&NodeKind::Text("No footer".into())));
+    assert!(store.set(caller, "updated".into()));
+    assert_eq!(
+        mount
+            .flush(&mut tree, &mut store)
+            .unwrap()
+            .bindings_evaluated,
+        2
+    );
+    assert_eq!(
+        tree.kind(footer),
+        Some(&NodeKind::Text("component: updated".into()))
+    );
+}
+
+#[test]
+fn explicit_parameter_contract_rejects_unknown_arguments() {
+    let source = parse_blueprint(
+        r#"
+        template Panel { param title "Summary"; text "{title}"; }
+        template Main { use Panel titel="Typo"; }
+    "#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let error = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap_err();
+    assert!(error.message.contains("unknown argument `titel`"));
+    assert!(tree.is_empty());
+}
+
+#[test]
+fn an_authored_modal_traps_focus_and_dismisses_through_its_binding() {
+    let source = parse_blueprint(r##"
+        state open #false
+        computed caption "message ?? 'default'"
+        template Main {
+            button "Open" id=trigger width=80 height=20
+            box id=popup layer=modal anchor="#trigger" placement=below-start bind:open="{open}" width=100 height=60 {
+                button "OK" id=accept width=30 height=20
+                text "{caption}"
+            }
+        }
+    "##).unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let message = store.path("message");
+    assert!(store.set(message, "initial".into()));
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let root = mount.root();
+    let [trigger, popup]: [_; 2] = tree.children(root).try_into().unwrap();
+    let [accept, label]: [_; 2] = tree.children(popup).try_into().unwrap();
+    let open = store.find_path(&mount.namespace().qualify("open")).unwrap();
+    let layout =
+        |tree: &mut UiTree| tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 160.0])));
+    layout(&mut tree);
+    tree.set_focus(Some(trigger));
+    assert_eq!(tree.focused(), Some(trigger));
+    assert!(tree.semantic_flags(label).contains(SemanticsFlags::HIDDEN));
+    assert!(store.set(message, "pending".into()));
+    let parked = mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(
+        (parked.derived_evaluated, parked.bindings_evaluated),
+        (0, 0)
+    );
+    assert!(store.set(open, UiValue::Bool(true)));
+    mount.flush(&mut tree, &mut store).unwrap();
+    layout(&mut tree);
+    assert_eq!(tree.layer_surface(popup), Some(root));
+    assert_eq!(tree.focused(), Some(accept));
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("pending".into())));
+    assert!(tree.pseudo_state(popup).contains(PseudoState::OPEN));
+    let trigger_bounds = tree.visual_bounds(trigger).unwrap();
+    assert!(tree.visual_bounds(popup).unwrap().y >= trigger_bounds.y + trigger_bounds.height);
+    assert!(
+        tree.dispatch(
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Escape, Modifiers::default()),
+                repeat: false,
+            },
+            Default::default()
+        )
+        .consumed
+    );
+    assert!(store.drain_actions(&mut tree).is_empty());
+    assert_eq!(store.get(open), Some(&UiValue::Bool(false)));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.layer_surface(popup), None);
+    assert_eq!(tree.focused(), Some(trigger));
+    assert!(tree.semantic_flags(label).contains(SemanticsFlags::HIDDEN));
+}
+
+#[test]
+fn an_edit_projects_back_to_one_dotted_key_row_without_reexpanding_siblings() {
+    let source = parse_blueprint(
+        r#"
+        template Main {
+            for item=row in="{rows}" key=meta.id {
+                box {
+                    text "Row {index}"
+                    text_input bind:value="{row.name}"
+                }
+            }
+        }
+    "#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let rows = store.path("rows");
+    let row = |id, name: &str| {
+        UiValue::Object(
+            std::collections::BTreeMap::from([
+                (
+                    "meta".into(),
+                    UiValue::Object(
+                        std::collections::BTreeMap::from([("id".into(), UiValue::I64(id))]).into(),
+                    ),
+                ),
+                ("name".into(), name.into()),
+            ])
+            .into(),
+        )
+    };
+    assert!(store.set(rows, UiValue::List([row(5, "old"), row(6, "peer")].into())));
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let [first, second]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
+    let [index, target]: [_; 2] = tree.children(first).try_into().unwrap();
+    assert_eq!(tree.kind(index), Some(&NodeKind::Text("Row 0".into())));
+    assert!(tree.edit_bound_value(
+        target,
+        "value",
+        ValueEdit {
+            mode: EditMode::Absolute("new".into()),
+            phase: EditPhase::Commit,
+            trigger: CommitPolicy::Change,
+            source_kind: ChangeSource::Keyboard,
+        }
+    ));
+    let Some(UiAction::SetPath {
+        path,
+        mode: EditMode::Absolute(value),
+        ..
+    }) = tree.drain_actions().next()
+    else {
+        panic!("expected a projected write");
+    };
+    assert!(
+        matches!(store.row_projection(path), Some((source, "meta.id", fret_data::ValueKey::I64(5), "name")) if source == rows)
+    );
+    assert!(store.set(path, value));
+    tree.clear_dirty();
+    let stats = mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(stats.bindings_evaluated, 1);
+    assert_eq!(tree.kind(target), Some(&NodeKind::Text("new".into())));
+    assert_eq!(tree.children(mount.root()), &[first, second]);
+    assert!(!tree.dirty_nodes().contains(&second));
+    assert_eq!(
+        store.get(rows),
+        Some(&UiValue::List([row(5, "new"), row(6, "peer")].into()))
+    );
+}

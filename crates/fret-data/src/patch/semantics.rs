@@ -118,7 +118,12 @@ impl LinkIndex {
         }
     }
 
-    fn resolve(&self, tree: &UiTree, id: NodeId, value: Option<&UiValue>) -> Option<NodeId> {
+    pub(super) fn resolve(
+        &self,
+        tree: &UiTree,
+        id: NodeId,
+        value: Option<&UiValue>,
+    ) -> Option<NodeId> {
         let name = value?.as_str()?.strip_prefix('#')?;
         let scope = self.scopes.get(self.members.get(id)?)?;
         let mut matches = scope

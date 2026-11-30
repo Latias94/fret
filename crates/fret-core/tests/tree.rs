@@ -141,6 +141,7 @@ fn hit_test_and_action_dispatch_work_without_closures() {
         UiAction::Trigger {
             source: btn,
             action: ActionId(7),
+            payload: None,
             source_kind: ChangeSource::Mouse,
         }
     );
@@ -206,6 +207,7 @@ fn clicks_focus_the_nearest_candidate_independently_of_the_bubbled_action() {
         [UiAction::Trigger {
             source: root,
             action: ActionId(7),
+            payload: None,
             source_kind: ChangeSource::Mouse,
         }]
     );
@@ -219,6 +221,7 @@ fn clicks_focus_the_nearest_candidate_independently_of_the_bubbled_action() {
         [UiAction::Trigger {
             source: leaf,
             action: ActionId(8),
+            payload: None,
             source_kind: ChangeSource::Mouse,
         }]
     );

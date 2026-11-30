@@ -6,10 +6,11 @@ use std::sync::{
 use fret_core::{
     ActionId, ActiveInputDevice, ChangeSource, CommitPolicy, DirtyFlags, EditMode, EditPhase,
     InputEvent, NodeKind, NodeStyle, SeatId, UiAction, UiTree, ValueEdit, WriteBinding,
-    layout::{Direction, Length, SafeEdge},
+    behaviors::{Layer, LayerKind},
+    layout::{Direction, Display, Length, SafeEdge},
 };
 use fret_data::{
-    DataStore, MountId, PathId, PathOrigin, PathPrivacy, UiValue,
+    DataStore, MountId, PathId, PathOrigin, PathPrivacy, UiValue, ValueKey,
     expr::CompiledExpr,
     i18n::{L10nRequest, Localizer},
     parse_blueprint,
@@ -399,13 +400,15 @@ fn action_drain_applies_qualified_local_state_and_preserves_host_events() {
     let trigger = UiAction::Trigger {
         source: node,
         action: ActionId(0),
+        payload: None,
         source_kind: ChangeSource::Keyboard,
     };
     for action in [
         edit(local, UiValue::Null, EditPhase::Cancel),
         host_cancel.clone(),
         edit(local, UiValue::Null, EditPhase::Live),
-        edit(local, UiValue::I64(8), EditPhase::Cancel),
+        edit(local, UiValue::I64(8), EditPhase::Commit),
+        edit(local, UiValue::I64(9), EditPhase::Cancel),
         host_edit.clone(),
         edit(token, UiValue::Bool(true), EditPhase::Live),
         trigger.clone(),
@@ -468,6 +471,186 @@ fn relative_local_edits_use_one_baseline_and_respect_an_external_write() {
     edit(&mut tree, &mut store, EditPhase::Live, -1.0, start + 3);
     assert!(store.set(path, 42_i64.into()));
     edit(&mut tree, &mut store, EditPhase::Cancel, 0.0, 42);
+}
+
+#[test]
+fn session_cancels_to_the_store_snapshot_without_overwriting_an_external_edit() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let path = store.path_with_origin("name", PathOrigin::Local);
+    assert!(store.set(path, "canonical".into()));
+    tree.set_write_bindings(
+        node,
+        &[(
+            "value".into(),
+            WriteBinding {
+                path,
+                commit: CommitPolicy::Session,
+            },
+        )],
+    );
+    let edit = |tree: &mut UiTree, store: &mut DataStore, phase, text: &str, expected| {
+        assert!(tree.edit_bound_value(
+            node,
+            "value",
+            ValueEdit {
+                mode: EditMode::Absolute(text.into()),
+                phase,
+                trigger: CommitPolicy::Session,
+                source_kind: ChangeSource::Keyboard,
+            },
+        ));
+        assert!(store.drain_actions(tree).is_empty());
+        assert_eq!(store.get(path).and_then(UiValue::as_str), Some(expected));
+    };
+    edit(
+        &mut tree,
+        &mut store,
+        EditPhase::Begin,
+        "stale",
+        "canonical",
+    );
+    edit(&mut tree, &mut store, EditPhase::Live, "draft", "draft");
+    edit(&mut tree, &mut store, EditPhase::Begin, "draft", "draft");
+    edit(
+        &mut tree,
+        &mut store,
+        EditPhase::Cancel,
+        "stale",
+        "canonical",
+    );
+    edit(
+        &mut tree,
+        &mut store,
+        EditPhase::Begin,
+        "canonical",
+        "canonical",
+    );
+    edit(&mut tree, &mut store, EditPhase::Commit, "commit", "commit");
+    edit(&mut tree, &mut store, EditPhase::Cancel, "stale", "commit");
+    edit(&mut tree, &mut store, EditPhase::Begin, "commit", "commit");
+    edit(&mut tree, &mut store, EditPhase::Live, "draft", "draft");
+    assert!(store.set(path, "external".into()));
+    edit(&mut tree, &mut store, EditPhase::Live, "late", "external");
+    edit(
+        &mut tree,
+        &mut store,
+        EditPhase::Cancel,
+        "commit",
+        "external",
+    );
+}
+
+#[test]
+fn keyed_projection_writes_only_its_matched_row_after_reorder() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let list = store.path_with_origin("rows", PathOrigin::Local);
+    let row = |id: i64, name: &str| {
+        UiValue::Object(Arc::new(
+            [
+                (
+                    "meta".into(),
+                    UiValue::Object(Arc::new([("id".into(), id.into())].into_iter().collect())),
+                ),
+                ("name".into(), name.into()),
+            ]
+            .into_iter()
+            .collect(),
+        ))
+    };
+    let [first, second] = [row(1, "first"), row(2, "second")];
+    assert!(store.set(list, UiValue::List([first.clone(), second.clone()].into())));
+    let key = ValueKey::I64(1);
+    let projected = store.project_row(list, "meta.id", &key, 0, "name").unwrap();
+    let stable_key = store.project_row(list, "meta.id", &key, 0, "meta").unwrap();
+    let sibling = store
+        .project_row(list, "meta.id", &ValueKey::I64(2), 1, "name")
+        .unwrap();
+    let [name, other] = ["first", "second"]
+        .map(|text| tree.spawn(NodeKind::Text(text.into()), NodeStyle::default()));
+    store.replace_bindings(&tree, name, [("value".into(), projected, None)]);
+    store.replace_bindings(&tree, other, [("value".into(), sibling, None)]);
+    assert_eq!(store.flush(&mut tree).bindings_evaluated, 2);
+    assert!(store.set(list, UiValue::List([second.clone(), first].into())));
+    assert_eq!(
+        store.project_row(list, "meta.id", &key, 1, "name"),
+        Some(projected)
+    );
+    assert_eq!(store.flush(&mut tree).bindings_evaluated, 0);
+    assert!(!store.set(stable_key, UiValue::Null));
+    let revision = store.revision(sibling);
+    let action = UiAction::SetPath {
+        source: name,
+        path: projected,
+        mode: EditMode::Absolute("edited".into()),
+        phase: EditPhase::Commit,
+        source_kind: ChangeSource::Keyboard,
+    };
+    tree.emit_action(action);
+    assert!(store.drain_actions(&mut tree).is_empty());
+    let Some(UiValue::List(rows)) = store.get(list) else {
+        panic!("expected list")
+    };
+    let (UiValue::Object(actual), UiValue::Object(original)) = (&rows[0], second) else {
+        panic!("expected objects")
+    };
+    assert!(Arc::ptr_eq(actual, &original));
+    assert_eq!(rows[1], row(1, "edited"));
+    assert_eq!(store.revision(sibling), revision);
+    assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
+    assert_eq!(tree.kind(name), Some(&NodeKind::Text("edited".into())));
+    assert!(store.set(list, UiValue::List([row(2, "second")].into())));
+    assert!(!store.set(projected, "not a replacement row".into()));
+}
+
+#[test]
+fn dirty_bindings_wait_behind_hidden_ancestors_and_closed_layers() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let path = store.path("name");
+    assert!(store.set(path, "first".into()));
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let parking = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.display = Display::None),
+    );
+    let panel = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let panel_text = tree.spawn(NodeKind::Text("stale".into()), NodeStyle::default());
+    let overlay = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let overlay_text = tree.spawn(NodeKind::Text("stale".into()), NodeStyle::default());
+    for (parent, child) in [
+        (root, parking),
+        (parking, panel),
+        (panel, panel_text),
+        (overlay, overlay_text),
+    ] {
+        tree.append_child(parent, child).unwrap();
+    }
+    let layer = Layer::new(overlay, LayerKind::Popover);
+    tree.open_layer(root, layer).unwrap();
+    assert!(tree.close_layer(overlay));
+    for node in [panel_text, overlay_text] {
+        store.replace_bindings(&tree, node, [("value".into(), path, None)]);
+    }
+    assert_eq!(store.flush(&mut tree), FlushStats::default());
+    for latest in ["middle", "latest"] {
+        assert!(store.set(path, latest.into()));
+        assert_eq!(store.flush(&mut tree), FlushStats::default());
+    }
+    for node in [panel_text, overlay_text] {
+        assert_eq!(tree.kind(node), Some(&NodeKind::Text("stale".into())));
+    }
+    tree.append_child(root, panel).unwrap();
+    tree.open_layer(root, layer).unwrap();
+    tree.clear_dirty();
+    let stats = store.flush(&mut tree);
+    assert_eq!((stats.bindings_evaluated, stats.bindings_patched), (2, 2));
+    for node in [panel_text, overlay_text] {
+        assert_eq!(tree.kind(node), Some(&NodeKind::Text("latest".into())));
+    }
+    assert_eq!(store.flush(&mut tree), FlushStats::default());
 }
 
 #[test]

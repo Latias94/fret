@@ -12,7 +12,7 @@ use thiserror::Error;
 
 const MAX_IMPORT_DEPTH: usize = 32;
 const MAX_IMPORT_FILES: usize = 256;
-const MAX_IMPORT_ALIASES: usize = 512;
+const MAX_IMPORT_PROJECTIONS: usize = 512;
 
 data_records! {
     [Clone] pub enum AssetBytes { Static(&'static [u8]), Shared(Arc<[u8]>) }
@@ -185,7 +185,13 @@ pub fn load_blueprint(
     uri: &AssetUri,
 ) -> Result<Option<UiBlueprint>, BlueprintError> {
     let mut load = Load::default();
-    load.visit(provider, uri, SmolStr::default(), SourceSpan::default())?;
+    load.visit(
+        provider,
+        uri,
+        SmolStr::default(),
+        None,
+        SourceSpan::default(),
+    )?;
     Ok((!load.pending).then(|| load.finish()))
 }
 
@@ -194,15 +200,15 @@ struct Load {
     visiting: Vec<AssetUri>,
     snapshots: FxHashMap<AssetUri, Snapshot>,
     dependencies: Vec<AssetDependency>,
-    postorder: Vec<u32>,
+    postorder: Vec<(u32, Option<ThemeImport>)>,
     projections: usize,
     pending: bool,
 }
 
 struct Snapshot {
     document: Option<Document>,
-    namespaces: FxHashSet<SmolStr>,
-    height: usize,
+    projections: FxHashSet<(SmolStr, Option<SourceSpan>)>,
+    heights: [usize; 2],
 }
 
 struct Document {
@@ -213,9 +219,16 @@ struct Document {
 }
 
 struct Import {
-    target: AssetUri,
+    target: Result<AssetUri, String>,
     alias: Option<SmolStr>,
     span: SourceSpan,
+    theme: Option<SourceSpan>,
+}
+
+#[derive(Clone, Copy)]
+struct ThemeImport {
+    block: SourceSpan,
+    directive: SourceSpan,
 }
 
 impl Document {
@@ -238,19 +251,27 @@ impl Document {
         })?;
         let parsed = parse_blueprint_document(source, file_id, Some(uri.as_str()))?;
         let imports = parsed
-            .declarations("import")
-            .map(|import| {
+            .declarations
+            .iter()
+            .flat_map(|node| {
+                let theme = (node.tag == "theme").then_some(node.span);
+                let children =
+                    theme.map_or(std::slice::from_ref(node), |_| node.children.as_slice());
+                children
+                    .iter()
+                    .filter(|child| child.tag == "import")
+                    .map(move |child| (child, theme))
+            })
+            .map(|(import, theme)| {
                 let reference = import.import_uri()?;
-                let target = uri.resolve(reference).map_err(|error| {
-                    invalid(
-                        import.span,
-                        format!("{uri}: import `{}`: {error}", reference.as_str()),
-                    )
-                })?;
+                let target = uri
+                    .resolve(reference)
+                    .map_err(|error| format!("{uri}: import `{}`: {error}", reference.as_str()));
                 Ok(Import {
                     target,
                     alias: import.text("as").map(SmolStr::new),
                     span: import.span,
+                    theme,
                 })
             })
             .collect::<Result<Rc<[_]>, BlueprintError>>()?;
@@ -269,6 +290,7 @@ impl Load {
         provider: &mut dyn AssetProvider,
         uri: &AssetUri,
         namespace: SmolStr,
+        theme: Option<ThemeImport>,
         span: SourceSpan,
     ) -> Result<usize, BlueprintError> {
         if self.visiting.contains(uri) {
@@ -277,20 +299,22 @@ impl Load {
             return Err(invalid(span, format!("import cycle: {cycle}")));
         }
         let cached = self.snapshots.get(uri);
-        let height = cached.map_or(1, |snapshot| snapshot.height);
+        let mode = usize::from(theme.is_some());
+        let height = cached.map_or(1, |snapshot| snapshot.heights[mode]);
         if self.visiting.len() + height > MAX_IMPORT_DEPTH {
             return Err(invalid(
                 span,
                 format!("import depth exceeds {MAX_IMPORT_DEPTH}"),
             ));
         }
-        if cached.is_some_and(|snapshot| snapshot.namespaces.contains(&namespace)) {
+        let projection = (namespace.clone(), theme.map(|theme| theme.block));
+        if cached.is_some_and(|snapshot| snapshot.projections.contains(&projection)) {
             return Ok(height);
         }
-        if self.projections == MAX_IMPORT_ALIASES {
+        if self.projections == MAX_IMPORT_PROJECTIONS {
             return Err(invalid(
                 span,
-                format!("import namespace limit of {MAX_IMPORT_ALIASES} exceeded"),
+                format!("import projection limit of {MAX_IMPORT_PROJECTIONS} exceeded"),
             ));
         }
 
@@ -309,13 +333,13 @@ impl Load {
                 self.pending |= document.is_none();
                 entry.insert(Snapshot {
                     document,
-                    namespaces: FxHashSet::default(),
-                    height: 1,
+                    projections: FxHashSet::default(),
+                    heights: [1; 2],
                 })
             }
         };
         self.projections += 1;
-        snapshot.namespaces.insert(namespace.clone());
+        snapshot.projections.insert(projection);
         let Some(document) = &snapshot.document else {
             return Ok(1);
         };
@@ -329,6 +353,9 @@ impl Load {
         self.visiting.push(uri.clone());
         let mut height = 1;
         for import in imports.iter() {
+            if theme.is_some() && import.theme.is_some() {
+                continue;
+            }
             let scope = match &import.alias {
                 None => namespace.clone(),
                 Some(alias) if namespace.is_empty() => alias.clone(),
@@ -338,40 +365,99 @@ impl Load {
                 file_id,
                 ..import.span
             };
-            height = height.max(1 + self.visit(provider, &import.target, scope, span)?);
+            let target = import
+                .target
+                .as_ref()
+                .map_err(|message| invalid(span, message.as_str()))?;
+            let theme = theme.or_else(|| {
+                import.theme.map(|block| ThemeImport {
+                    block: SourceSpan { file_id, ..block },
+                    directive: span,
+                })
+            });
+            height = height.max(1 + self.visit(provider, target, scope, theme, span)?);
         }
         self.visiting.pop();
         self.snapshots
             .get_mut(uri)
             .expect("visited asset is cached")
-            .height = height;
-        self.postorder.push(file_id);
+            .heights[mode] = height;
+        self.postorder.push((file_id, theme));
         Ok(height)
     }
 
     fn finish(mut self) -> UiBlueprint {
         let mut declarations = Vec::new();
-        for file_id in self.postorder {
+        let mut overlays = FxHashMap::<SourceSpan, Vec<BlueprintNode>>::default();
+        for (file_id, theme) in self.postorder {
             let dependency = &self.dependencies[file_id as usize];
             let snapshot = self
                 .snapshots
                 .get_mut(&dependency.uri)
                 .expect("visited asset is cached");
             let document = snapshot.document.as_mut().expect("all assets are ready");
-            snapshot.namespaces.remove(&dependency.namespace);
-            let mut nodes = if snapshot.namespaces.is_empty() {
-                std::mem::take(&mut document.declarations)
+            let projection = (dependency.namespace.clone(), theme.map(|theme| theme.block));
+            snapshot.projections.remove(&projection);
+            let mut nodes = if snapshot.projections.is_empty() {
+                let mut nodes = std::mem::take(&mut document.declarations);
+                if theme.is_some() {
+                    nodes.retain(theme_declaration);
+                }
+                nodes
             } else {
-                document.declarations.clone()
+                document
+                    .declarations
+                    .iter()
+                    .filter(|node| theme.is_none() || theme_declaration(node))
+                    .cloned()
+                    .collect()
             };
             if file_id != document.file_id {
                 project_spans(&mut nodes, file_id);
             }
-            declarations.extend(nodes);
+            if let Some(theme) = theme {
+                if !nodes.is_empty() {
+                    overlays.entry(theme.directive).or_default().extend(nodes);
+                }
+            } else {
+                splice_theme_imports(&mut nodes, &mut overlays);
+                declarations.extend(nodes);
+            }
         }
         UiBlueprint {
             declarations,
             dependencies: self.dependencies,
+        }
+    }
+}
+
+fn theme_declaration(node: &BlueprintNode) -> bool {
+    matches!(node.tag.as_str(), "import" | "style" | "tokens")
+}
+
+fn splice_theme_imports(
+    declarations: &mut [BlueprintNode],
+    overlays: &mut FxHashMap<SourceSpan, Vec<BlueprintNode>>,
+) {
+    if overlays.is_empty() {
+        return;
+    }
+    for theme in declarations.iter_mut().filter(|node| node.tag == "theme") {
+        if !theme
+            .children
+            .iter()
+            .any(|child| child.tag == "import" && overlays.contains_key(&child.span))
+        {
+            continue;
+        }
+        let children = std::mem::take(&mut theme.children);
+        theme.children.reserve(children.len());
+        for child in children {
+            let span = child.span;
+            theme.children.push(child);
+            if let Some(imports) = overlays.remove(&span) {
+                theme.children.extend(imports);
+            }
         }
     }
 }

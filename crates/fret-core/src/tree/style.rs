@@ -7,7 +7,7 @@ use slotmap::SparseSecondaryMap;
 use crate::layout::{
     AlignItems, AlignSelf, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack,
     InlineEdgePrecedence, JustifyContent, LayoutDirection, Length, Overflow, OverscrollBehavior,
-    Position,
+    Position, parse_grid_tracks,
 };
 
 use super::{
@@ -82,16 +82,22 @@ macro_rules! style_columns {
 
             fn read_property(&mut self, name: &str, $value: &UiValue) -> Option<()> {
                 match name {
-                    $($bname => self.$bfield = typed_value!($value, Bool)?,)+
-                    $($($($name => self.$field = $read,)?)*)+
-                    $($($sname => self.$sfield = $sread,)?) +
-                    $($($oname => self.$ofield = $oread,)?) +
+                    $($bname => self.$bfield = if *$value == UiValue::Null { false } else { typed_value!($value, Bool)? },)+
+                    $($($($name => self.$field = if *$value == UiValue::Null { $default } else { $read },)?)*)+
+                    $($($sname => self.$sfield = if *$value == UiValue::Null { $sdefault } else { $sread },)?) +
+                    $($($oname => self.$ofield = if *$value == UiValue::Null { None } else { $oread },)?) +
                     "cursor" => self.cursor = read_cursor($value)?,
+                    "grid-template-rows" => self.grid_template_rows = parse_grid_tracks($value)?,
+                    "grid-template-columns" => self.grid_template_columns = parse_grid_tracks($value)?,
                     "overflow" => {
                         let overflow = parse_overflow($value)?;
                         (self.overflow_x, self.overflow_y) = (overflow, overflow);
                     }
-                    _ => if let Some(next) = decoration_property(self.decoration, name, $value) {
+                    _ => if let Some(side) = border_width_side(name) {
+                        self.border_width_overrides[side] = optional_pixels($value)?;
+                    } else if let Some(corner) = corner_field(name) {
+                        *corner(&mut self.corners) = optional_pixels($value)?.unwrap_or_default();
+                    } else if let Some(next) = decoration_property(self.decoration, name, $value) {
                         self.decoration = next;
                     } else {
                         let (edge, side) = edge_property(name)?;
@@ -172,22 +178,32 @@ macro_rules! style_columns {
             pub(super) fn apply_property(&mut self, id: NodeId, name: &str, $value: &UiValue) -> Option<Dirty> {
                 let (changed, flags) = match name {
                     $($bname => {
-                        let value = typed_value!($value, Bool)?;
+                        let value = if *$value == UiValue::Null { false } else { typed_value!($value, Bool)? };
                         let flags = &mut self.flags[id];
                         let changed = flags.$bfield() != value;
                         flags.bits.set(NodeBits::$bit, value);
                         (changed, $bdirty)
                     },)+
-                    $($($($name => (update(&mut self.$column[id].$field, $read), $dirty),)?)*)+
-                    $($($sname => (set_nondefault(&mut self.$scolumn, id, $sread, $sdefault), $sdirty),)?) +
-                    $($($oname => (update_sparse(&mut self.$ocolumn, id, $oread), $odirty),)?) +
+                    $($($($name => (update(&mut self.$column[id].$field, if *$value == UiValue::Null { $default } else { $read }), $dirty),)?)*)+
+                    $($($sname => (set_nondefault(&mut self.$scolumn, id, if *$value == UiValue::Null { $sdefault } else { $sread }, $sdefault), $sdirty),)?) +
+                    $($($oname => (update_sparse(&mut self.$ocolumn, id, if *$value == UiValue::Null { None } else { $oread }), $odirty),)?) +
                     "cursor" => (self.set_authored_cursor(id, read_cursor($value)?), Dirty::HIT),
+                    "grid-template-rows" | "grid-template-columns" => (
+                        self.set_grid_tracks(id, name == "grid-template-rows", parse_grid_tracks($value)?),
+                        STYLE_LAYOUT,
+                    ),
                     "overflow" => {
                         let overflow = parse_overflow($value)?;
                         let row = &mut self.flags[id];
                         (update(&mut row.overflow_x, overflow) | update(&mut row.overflow_y, overflow), Dirty::ALL)
                     }
-                    _ => if let Some(next) = decoration_property(self.decorations.get(id).copied(), name, $value) {
+                    _ => if let Some(side) = border_width_side(name) {
+                        let mut next = self.border_widths.get(id).copied().unwrap_or_default();
+                        next[side] = optional_pixels($value)?;
+                        (set_nondefault(&mut self.border_widths, id, next, [None; 4]), STYLE_LAYOUT)
+                    } else if let Some(corner) = corner_field(name) {
+                        (update(corner(&mut self.visual[id].corners), optional_pixels($value)?.unwrap_or_default()), PAINT_HIT)
+                    } else if let Some(next) = decoration_property(self.decorations.get(id).copied(), name, $value) {
                         (update_sparse(&mut self.decorations, id, next), Dirty::PAINT)
                     } else {
                         let (edge, side) = edge_property(name)?;
@@ -218,7 +234,7 @@ bitflags! {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct GridStyle {
     pub(crate) grid_template_rows: Vec<GridTrack>,
     pub(crate) grid_template_columns: Vec<GridTrack>,
@@ -227,6 +243,14 @@ pub(crate) struct GridStyle {
 impl GridStyle {
     fn is_empty(&self) -> bool {
         self.grid_template_rows.is_empty() && self.grid_template_columns.is_empty()
+    }
+
+    fn tracks_mut(&mut self, rows: bool) -> &mut Vec<GridTrack> {
+        if rows {
+            &mut self.grid_template_rows
+        } else {
+            &mut self.grid_template_columns
+        }
     }
 }
 
@@ -287,7 +311,7 @@ style_columns! {
         align_items: AlignItems [STYLE_LAYOUT] = AlignItems::default() => "align-items" | "align" =>
             parse_enum!(v, AlignItems, "start" => START, "center" => CENTER,
                 "end" | "bottom-left" => END, "stretch" => STRETCH),
-        align_self: Option<AlignSelf> [STYLE_LAYOUT] = None,
+        align_self: Option<AlignSelf> [STYLE_LAYOUT] = None => "align-self" => read_align_self(v)?,
         justify_content: JustifyContent [STYLE_LAYOUT] = JustifyContent::default() => "justify-content" =>
             parse_enum!(v, JustifyContent, "start" => START, "center" => CENTER, "end" => END,
                 "space-between" => SPACE_BETWEEN, "space-around" => SPACE_AROUND,
@@ -301,11 +325,16 @@ style_columns! {
         border_color: Color [Dirty::PAINT] = Color::TRANSPARENT => "border-color" => typed_value!(v, Color)?,
         text_color: Color [Dirty::PAINT] = Color::BLACK => "color" | "text-color" => typed_value!(v, Color)?,
         tint: Color [Dirty::PAINT] = Color::WHITE => "tint" => typed_value!(v, Color)?,
-        corners: Corners [PAINT_HIT] = Corners::default() => "radius" => Corners::all(v.pixel_scalar()?.max(0.0)),
-        border_width: f32 [STYLE_LAYOUT] = 0.0 => "border-width" => v.pixel_scalar()?.max(0.0),
+        corners: Corners [PAINT_HIT] = Corners::default() => "radius" => Corners::all(optional_pixels(v)?.unwrap_or_default()),
+        border_width: f32 [STYLE_LAYOUT] = 0.0 => "border-width" => optional_pixels(v)?.unwrap_or_default(),
       }
     }
     sparse {
+        /// Paints sprite and icon content horizontally reflected in a right-to-left layout.
+        mirror_rtl in rtl_mirrors: bool [Dirty::PAINT] = false => "mirror-rtl" =>
+            if *v == UiValue::Null { false } else { typed_value!(v, Bool)? },
+        /// Overrides the uniform layout border, in left, right, top, bottom order.
+        border_width_overrides in border_widths: [Option<f32>; 4] [STYLE_LAYOUT] = [None; 4],
         inset in inset: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::default(),
         padding in padding: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
         margin in margin: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
@@ -323,7 +352,7 @@ style_columns! {
         },
         tab_index in tab_indices: i32 [PAINT_A11Y] => "tab-index" =>
             if *v == UiValue::Null { None } else { Some(v.pixel_scalar()? as i32) },
-        /// Per-side visual border widths. Layout uses `border_width`.
+        /// Paint-only border widths. Layout uses `border_width` and `border_width_overrides`.
         paint_border in paint_borders: BorderWidths [Dirty::PAINT],
         decoration in decorations: QuadDecoration [Dirty::PAINT],
     }
@@ -412,11 +441,79 @@ impl StyleColumns {
         self.paint_borders
             .get(id)
             .copied()
-            .unwrap_or_else(|| BorderWidths::all(self.visual[id].border_width))
+            .unwrap_or_else(|| self.layout_border(id))
+    }
+
+    pub(crate) fn layout_border(&self, id: NodeId) -> BorderWidths {
+        let width = self.visual[id].border_width;
+        self.border_widths.get(id).map_or_else(
+            || BorderWidths::all(width),
+            |overrides| BorderWidths(overrides.map(|side| side.unwrap_or(width))),
+        )
+    }
+
+    fn set_grid_tracks(&mut self, id: NodeId, rows: bool, tracks: Vec<GridTrack>) -> bool {
+        if let Some(grid) = self.grid.get_mut(id) {
+            let changed = update(grid.tracks_mut(rows), tracks);
+            if changed && grid.is_empty() {
+                self.grid.remove(id);
+            }
+            return changed;
+        }
+        if tracks.is_empty() {
+            return false;
+        }
+        let mut grid = GridStyle::default();
+        *grid.tracks_mut(rows) = tracks;
+        self.grid.insert(id, grid);
+        true
     }
 }
 
+fn read_align_self(value: &UiValue) -> Option<Option<AlignSelf>> {
+    if *value == UiValue::Null || value.as_str() == Some("auto") {
+        return Some(None);
+    }
+    Some(Some(
+        parse_enum!(value, AlignSelf, "start" => START, "center" => CENTER, "end" => END,
+            "stretch" => STRETCH, "baseline" => BASELINE),
+    ))
+}
+
+fn optional_pixels(value: &UiValue) -> Option<Option<f32>> {
+    if *value == UiValue::Null {
+        Some(None)
+    } else {
+        Some(Some(value.pixel_scalar()?.max(0.0)))
+    }
+}
+
+fn border_width_side(name: &str) -> Option<usize> {
+    Some(match name {
+        "border-left-width" => 0,
+        "border-right-width" => 1,
+        "border-top-width" => 2,
+        "border-bottom-width" => 3,
+        _ => return None,
+    })
+}
+
+type CornerField = fn(&mut Corners) -> &mut f32;
+
+fn corner_field(name: &str) -> Option<CornerField> {
+    Some(match name {
+        "radius-top-left" | "border-top-left-radius" => |corners| &mut corners.top_left,
+        "radius-top-right" | "border-top-right-radius" => |corners| &mut corners.top_right,
+        "radius-bottom-right" | "border-bottom-right-radius" => |corners| &mut corners.bottom_right,
+        "radius-bottom-left" | "border-bottom-left-radius" => |corners| &mut corners.bottom_left,
+        _ => return None,
+    })
+}
+
 fn parse_overflow(value: &UiValue) -> Option<Overflow> {
+    if *value == UiValue::Null {
+        return Some(Overflow::Visible);
+    }
     if *value == UiValue::Null {
         return Some(Overflow::Visible);
     }
@@ -441,7 +538,7 @@ enum LayoutEdge {
 fn edge_property(name: &str) -> Option<(LayoutEdge, &str)> {
     let (group, side) = name.split_at(name.find('-').unwrap_or(name.len()));
     let edge = match group {
-        "inset" => LayoutEdge::Inset,
+        "inset" if !matches!(side, "-x" | "-y") => LayoutEdge::Inset,
         "padding" => LayoutEdge::Padding,
         "margin" => LayoutEdge::Margin,
         _ => return None,
@@ -460,6 +557,11 @@ fn read_edge(mut edges: EdgeInsets, side: &str, value: &UiValue) -> Option<EdgeI
         "-bottom" => edges.bottom = length,
         "-left" => edges.left = physical,
         "-right" => edges.right = physical,
+        "-x" => {
+            (edges.start, edges.end) = (length, length);
+            (edges.left, edges.right) = (None, None);
+        }
+        "-y" => (edges.top, edges.bottom) = (length, length),
         _ => return None,
     }
     Some(edges)

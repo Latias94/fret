@@ -11,7 +11,8 @@ use crate::{
         INPUT_DEVICE_PATH, MountId, PathId, PathInterner, PathKey, PathOrigin,
         PathOrigin::{Asset, Host, Local, Token},
         PathPrivacy, REDUCED_MOTION_PATH, UiValue, UiValueCodec, ValueKey, ValueKind, ValueSlots,
-        is_asset_path, is_system_token, token_path, value_at, value_is_finite, values_equal,
+        is_asset_path, is_system_token, replace_row_field, row_field, row_key, token_path,
+        value_at, value_is_finite, values_equal,
     },
 };
 use UiValue::{Bool, I64, Null, Str};
@@ -26,7 +27,9 @@ use smol_str::SmolStr;
 use std::{
     cmp::Reverse,
     collections::BinaryHeap,
-    fmt, mem,
+    fmt,
+    iter::successors,
+    mem,
     sync::{
         Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -58,6 +61,9 @@ struct MountRuntime {
     owned_paths: Vec<PathId>,
     changes: MountChanges,
     watched: FxHashSet<PathId>,
+    watched_rows: FxHashSet<PathId>,
+    projected: FxHashSet<PathId>,
+    next_projections: FxHashSet<PathId>,
 }
 
 #[derive(Debug, Default)]
@@ -109,7 +115,7 @@ data_records! {
     [Default] struct NodeSubscriptions {
         bindings: SmallVec<[BindingId; 2]>, owner: MountToken, max_string_bytes: Option<usize>,
     }
-    [PartialEq] pub(crate) struct Computed { pub expr: Expr, pub max_string_bytes: usize, pub span: SourceSpan }
+    [PartialEq] pub(crate) struct Computed { pub expr: Expr, pub max_string_bytes: usize, pub span: SourceSpan, pub authored: bool }
     [Clone, Default] struct PathState {
         computed: Option<Arc<Computed>>, revision: u64, rank: u32, origin: PathOrigin,
         initialized: bool, queued: bool, secret: Option<UiValue>, extern_refs: Option<(Extern, u32)>,
@@ -145,7 +151,42 @@ struct StoreState {
     derived_work: Work,
     localizer: Option<Box<dyn Localizer>>,
     environment: Environment,
+    projections: FxHashMap<PathId, RowProjection>,
+    rows: FxHashMap<PathId, RowLists>,
 }
+
+type RowLists = FxHashMap<SmolStr, FxHashMap<ValueKey, RowFields>>;
+
+#[derive(Default)]
+struct RowFields {
+    index: Option<usize>,
+    paths: FxHashMap<(MountToken, SmolStr), PathId>,
+}
+
+#[derive(Clone)]
+struct RowProjection {
+    list: PathId,
+    key_field: SmolStr,
+    key: ValueKey,
+    field: SmolStr,
+    owner: MountToken,
+}
+
+impl RowProjection {
+    fn writes_key(&self) -> bool {
+        self.field.is_empty()
+            || field_covers(&self.field, &self.key_field)
+            || field_covers(&self.key_field, &self.field)
+    }
+}
+
+fn field_covers(parent: &str, field: &str) -> bool {
+    field == parent
+        || field
+            .strip_prefix(parent)
+            .is_some_and(|tail| tail.starts_with('.'))
+}
+
 struct Journal {
     mount: MountToken,
     paths: usize,
@@ -157,6 +198,7 @@ struct Journal {
     work: Work,
     environment: Environment,
     input: Option<InputObservation>,
+    projected: FxHashSet<PathId>,
 }
 new_key_type! { struct BindingId; }
 use Refresh::{Forced, Toggle, Unchanged};
@@ -223,7 +265,7 @@ struct InputObservation {
     lifetime: Option<RemovalCursor>,
 }
 
-struct RelativeEdit {
+struct LocalEdit {
     owner: (TreeId, NodeId),
     baseline: UiValue,
     revision: u64,
@@ -258,6 +300,7 @@ impl Computed {
         pub(crate) fn new(expr: Expr, limit: Option<usize>, span: SourceSpan) -> Self = Self {
             expr, max_string_bytes: limit.unwrap_or(usize::MAX),
             span: limit.map_or(SourceSpan::default(), |_| span),
+            authored: false,
         };
     }
 }
@@ -294,11 +337,11 @@ impl Binding {
 }
 impl Subscriptions {
     accessors! {
-        fn changed(&mut self, path: PathId, old: &UiValue) -> () = {
+        fn changed(&mut self, path: PathId, old: Option<&UiValue>) -> () = {
             if let Some(readers) = self.paths.get(&path) {
                 for &(id, _) in &readers.direct { self.bindings[id].enqueue(id, &mut self.work, Forced); }
                 if !readers.selectors.is_empty() {
-                    self.selected_before.entry(path).or_insert_with(|| ValueKey::try_from(old).ok());
+                    self.selected_before.entry(path).or_insert_with(|| old.and_then(|value| ValueKey::try_from(value).ok()));
                 }
             }
         };
@@ -388,11 +431,12 @@ pub struct DataStore {
     state: StoreState,
     trees: FxHashMap<TreeId, TreeSubscriptions>,
     input_stamps: FxHashMap<TreeId, TreeInput>,
-    relative_edits: FxHashMap<PathId, RelativeEdit>,
+    local_edits: FxHashMap<PathId, LocalEdit>,
     scratch: EvalScratch,
     journal: Option<Journal>,
     mounts: FxHashMap<MountToken, MountRuntime>,
     watches: FxHashMap<PathId, FxHashSet<MountToken>>,
+    row_watches: FxHashMap<PathId, FxHashSet<MountToken>>,
     dropped_mounts: Arc<DroppedMounts>,
 }
 impl Default for DataStore {
@@ -400,7 +444,7 @@ impl Default for DataStore {
         fn default() -> Self = Self {
             id: StoreId(next_id()), trees: FxHashMap::default(), input_stamps: FxHashMap::default(), scratch: EvalScratch::default(),
             journal: None, mounts: FxHashMap::default(), watches: FxHashMap::default(),
-            dropped_mounts: Arc::default(), relative_edits: FxHashMap::default(),
+            row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(),
             state: StoreState {
                 values: vec![I64(0)], environment: Environment { locale_revision: Some(None), ..Environment::default() },
                 paths: vec![PathState { origin: Token, initialized: true, ..PathState::default() }],
@@ -431,6 +475,9 @@ impl DataStore {
     #[must_use]
     pub fn set_privacy(&mut self, path: PathId, privacy: PathPrivacy) -> bool {
         self.reap_dropped_mounts();
+        if self.state.projections.contains_key(&path) {
+            return false;
+        }
         let Some(index) = self.state.interner.index(path) else {
             return false;
         };
@@ -477,7 +524,10 @@ impl DataStore {
         pub(crate) fn is_initialized(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot| slot.initialized);
         pub(crate) fn is_writable(&self, path: PathId) -> bool =
             self.slot(path).is_some_and(|slot| matches!(slot.origin, Host | Local) && slot.computed.is_none()
-                && slot.secret.is_none() && !slot.extern_refs.is_some_and(|(contract, _)| contract.read_only));
+                && slot.secret.is_none() && !slot.extern_refs.is_some_and(|(contract, _)| contract.read_only))
+                && self.state.projections.get(&path).is_none_or(|row| {
+                    !row.writes_key() && self.state.row_index(row).is_some() && self.is_writable(row.list)
+                });
         pub(crate) fn evaluate(&mut self, expr: &Expr, max_bytes: usize) -> Result<UiValue, fmt::Error> =
             self.state.eval(expr, &mut self.scratch, None, max_bytes);
         pub(crate) fn evaluate_binding(&mut self, expr: &BindingExpr, max_bytes: usize) -> Result<UiValue, fmt::Error> =
@@ -533,24 +583,182 @@ impl DataStore {
                 && self.journal.as_ref().and_then(|journal| self.mounts.get(&journal.mount))
                     .is_some_and(|mount| mount.namespace.contains(path));
             let (id, index) = self.state.interner.insert(path, temporary);
-            let slot = PathState { origin, ..PathState::default() };
-            if index == self.state.values.len() {
-                self.state.values.push(Null);
-                self.state.paths.push(slot);
-            } else {
-                self.state.paths[index] = slot;
-            }
-            if let Some(journal) = &mut self.journal {
-                journal.added.push(id);
-            }
+            self.init_path_slot(id, index, PathState { origin, ..PathState::default() }, Null);
             id
         };
     }
+    fn init_path_slot(&mut self, path: PathId, index: usize, slot: PathState, value: UiValue) {
+        if index == self.state.values.len() {
+            self.state.values.push(value);
+            self.state.paths.push(slot);
+        } else {
+            self.state.values[index] = value;
+            self.state.paths[index] = slot;
+        }
+        if let Some(journal) = &mut self.journal {
+            journal.added.push(path);
+        }
+    }
+
+    /// Projects a field of a uniquely keyed list row into an interned path. `index` describes
+    /// the row's current position. An empty `field` reads the whole row. A projection's write
+    /// policy follows its source. Whole rows and fields overlapping the key are read-only.
+    pub fn project_row(
+        &mut self,
+        list: PathId,
+        key_field: &str,
+        key: &ValueKey,
+        index: usize,
+        field: &str,
+    ) -> Option<PathId> {
+        self.reap_dropped_mounts();
+        let origin = self.origin(list)?;
+        let row = value_at(self.state.value_slots(), list)
+            .as_list()?
+            .get(index)?;
+        if row_key(row, key_field).as_ref() != Some(key) {
+            return None;
+        }
+        let value = row_field(row, field).cloned().unwrap_or(Null);
+        let owner = self
+            .journal
+            .as_ref()
+            .map_or(MountToken::default(), |j| j.mount);
+        let fields = self
+            .state
+            .rows
+            .entry(list)
+            .or_default()
+            .entry(key_field.into())
+            .or_default()
+            .entry(key.clone())
+            .or_insert_with(|| RowFields {
+                index: Some(index),
+                ..RowFields::default()
+            });
+        let field = SmolStr::new(field);
+        let path = if let Some(&path) = fields.paths.get(&(owner, field.clone())) {
+            path
+        } else {
+            let (path, slot) = self.state.interner.insert_anonymous();
+            fields.paths.insert((owner, field.clone()), path);
+            self.state.projections.insert(
+                path,
+                RowProjection {
+                    list,
+                    key_field: key_field.into(),
+                    key: key.clone(),
+                    field,
+                    owner,
+                },
+            );
+            self.init_path_slot(
+                path,
+                slot,
+                PathState {
+                    origin,
+                    initialized: true,
+                    ..PathState::default()
+                },
+                value,
+            );
+            path
+        };
+        if let Some(journal) = &mut self.journal {
+            journal.projected.insert(path);
+        }
+        Some(path)
+    }
+
+    /// Describes a projected write for hosts that own the underlying list.
+    pub fn row_projection(&self, path: PathId) -> Option<(PathId, &str, &ValueKey, &str)> {
+        let projection = self.state.projections.get(&path)?;
+        Some((
+            projection.list,
+            &projection.key_field,
+            &projection.key,
+            &projection.field,
+        ))
+    }
+
+    /// Returns the named backing path, including for a synthetic row projection.
+    pub fn row_source_path(&self, path: PathId) -> PathId {
+        self.state.row_source_path(path)
+    }
+
+    /// Releases projections that the mount's completed expansion no longer references.
+    pub(crate) fn finish_rows(&mut self, token: MountToken) {
+        let Some(mount) = self.mounts.get_mut(&token) else {
+            return;
+        };
+        let next = mem::take(&mut mount.next_projections);
+        let previous = mem::replace(&mut mount.projected, next);
+        let retired: SmallVec<[_; 4]> = previous.difference(&mount.projected).copied().collect();
+        for path in retired {
+            self.retire_projection(path);
+        }
+    }
+
+    fn retire_projection(&mut self, path: PathId) {
+        self.local_edits.remove(&path);
+        self.reset_source(path);
+        self.state.forget_projection(path);
+        self.state.topology.1.remove(&path);
+        let index = self.state.interner.remove(path, true);
+        self.state.paths[index] = PathState::default();
+        self.state.values[index] = Null;
+    }
+
+    fn set_row_field(&mut self, path: PathId, value: UiValue) -> bool {
+        if !self.is_writable(path) || !value_is_finite(&value) {
+            return false;
+        }
+        let projection = self.state.projections[&path].clone();
+        let Some(index) = self.state.row_index(&projection) else {
+            return false;
+        };
+        let UiValue::List(rows) = value_at(self.state.value_slots(), projection.list) else {
+            return false;
+        };
+        let Some(row) = rows.get(index) else {
+            return false;
+        };
+        if row_field(row, &projection.field).is_some_and(|old| values_equal(old, &value)) {
+            return false;
+        }
+        let mut edited = row.clone();
+        if !replace_row_field(&mut edited, &projection.field, value) {
+            return false;
+        }
+        let rekeyed = self.state.rows[&projection.list]
+            .keys()
+            .any(|field| row_key(row, field) != row_key(&edited, field));
+        if self.state.projections.contains_key(&projection.list) {
+            let mut rows = rows.clone();
+            Arc::make_mut(&mut rows)[index] = edited;
+            return self.set_row_field(projection.list, UiValue::List(rows));
+        }
+        let slot = self
+            .state
+            .interner
+            .index(projection.list)
+            .expect("live row list");
+        self.touch(projection.list);
+        let UiValue::List(rows) = &mut self.state.values[slot] else {
+            return false;
+        };
+        Arc::make_mut(rows)[index] = edited;
+        self.state.paths[slot].revision = self.state.paths[slot].revision.wrapping_add(1);
+        self.value_changed(projection.list, None, (!rekeyed).then_some(index));
+        true
+    }
+
     accessors! {
     /// Updates a source and reports whether its value changed. Rejects non-finite numeric values.
     #[must_use]
     pub fn set(&mut self, path: PathId, value: UiValue) -> bool = {
         self.reap_dropped_mounts();
+        if self.state.projections.contains_key(&path) { return self.set_row_field(path, value); }
         let Some(index) = self.state.interner.index(path) else { return false; };
         if !self.accepts(path, ValueKind::from(&value)) || path == PathId::LOCALE_REV
             || self.state.paths[index].computed.is_some() || !value_is_finite(&value) { return false; }
@@ -579,7 +787,8 @@ impl DataStore {
                     changes.remove(&path);
                     continue;
                 }
-                if slot.origin == Asset || self.resolve_path(path).is_some_and(is_system_token) { return Err(StoreError::InvalidPath(path)); }
+                if slot.origin == Asset || self.state.projections.contains_key(&path)
+                    || self.resolve_path(path).is_some_and(is_system_token) { return Err(StoreError::InvalidPath(path)); }
                 if slot.extern_refs.is_some() { return Err(StoreError::Extern(path)); }
                 changes.insert(path, replacement);
             }
@@ -595,6 +804,7 @@ impl DataStore {
                     Some((path, expr))
                 }).collect();
             let mut dependents = FxHashMap::<_, Dependents>::default();
+            let mut graph = FxHashMap::<_, Dependents>::default();
             let mut ranks = FxHashMap::default();
             let mut ready = Vec::new();
             for (&path, computed) in &expressions {
@@ -602,7 +812,11 @@ impl DataStore {
                 for dep in computed.expr.dependencies() {
                     if self.slot(dep).is_none() { continue; }
                     dependents.entry(dep).or_default().push(path);
-                    remaining += usize::from(expressions.contains_key(&dep));
+                    let source = self.state.row_source_path(dep);
+                    if expressions.contains_key(&source) {
+                        graph.entry(source).or_default().push(path);
+                        remaining += 1;
+                    }
                 }
                 ranks.insert(path, (1, remaining));
                 if remaining == 0 { ready.push(path); }
@@ -611,7 +825,7 @@ impl DataStore {
             while let Some(path) = ready.pop() {
                 visited += 1;
                 let rank = ranks[&path].0 + 1;
-                for next in dependents.get(&path).into_iter().flatten() {
+                for next in graph.get(&path).into_iter().flatten() {
                     let (target, remaining) = ranks.get_mut(next).expect("computed dependent");
                     *target = (*target).max(rank);
                     *remaining -= 1;
@@ -653,7 +867,8 @@ impl DataStore {
         pub(crate) fn mount_changes(&self, token: MountToken) -> Option<&MountChanges> = Some(&self.mounts.get(&token)?.changes);
         pub(crate) fn mount_changes_mut(&mut self, token: MountToken) -> &mut MountChanges = &mut self.mounts.get_mut(&token).expect("active mount").changes;
         pub(crate) fn mount_sources_mut(&mut self, token: MountToken) -> &mut MountSources = &mut self.mounts.get_mut(&token).expect("active mount").sources;
-        pub(crate) fn has_structural_reads(&self, token: MountToken) -> bool = self.mounts.get(&token).is_some_and(|mount| !mount.watched.is_empty());
+        pub(crate) fn has_structural_reads(&self, token: MountToken) -> bool = self.mounts.get(&token)
+            .is_some_and(|mount| !mount.watched.is_empty() || !mount.watched_rows.is_empty());
         fn touch(&mut self, path: PathId) -> () = {
             if let Some(journal) = &mut self.journal { journal.save(&self.state, path); }
         };
@@ -666,6 +881,7 @@ impl DataStore {
                 mount, paths: state.paths.len(), temporary_cursor: state.interner.temporary_cursor(),
                 added: SmallVec::new(), actions: state.actions.checkpoint(), work: state.derived_work.clone(),
                 environment: state.environment.clone(), touched: FxHashMap::default(), topology: None, input: None,
+                projected: FxHashSet::default(),
             });
             let result = operation(self);
             let journal = self.journal.take().expect("active store transaction");
@@ -673,35 +889,34 @@ impl DataStore {
                 journal.rollback(&mut self.state);
             } else {
                 if let Some(input) = journal.input { self.record_input(input); }
-                self.mounts.get_mut(&mount).expect("active mount").owned_paths.extend(
-                    journal.added.into_iter().filter(|&path| PathInterner::temporary_since(path, journal.temporary_cursor)));
+                let mount = self.mounts.get_mut(&mount).expect("active mount");
+                mount.owned_paths.extend(journal.added.into_iter().filter(|&path|
+                    PathInterner::temporary_since(path, journal.temporary_cursor) && !self.state.projections.contains_key(&path)));
+                mount.next_projections.extend(journal.projected);
                 for (path, (_, old)) in journal.touched {
-                    if !values_equal(value_at(self.state.value_slots(), path), &old) { self.notify(path, &old); }
+                    if !values_equal(value_at(self.state.value_slots(), path), &old) { self.notify(path, Some(&old), true); }
                 }
             }
             result
         };
         pub(crate) fn watch(&mut self, token: MountToken, next: FxHashSet<PathId>) -> () = {
             let Some(mount) = self.mounts.get_mut(&token) else { return; };
-            for path in mount.watched.difference(&next) {
-                if let Some(watches) = self.watches.get_mut(path) {
-                    watches.remove(&token);
-                    if watches.is_empty() { self.watches.remove(path); }
-                }
-            }
-            for &path in next.difference(&mount.watched) { self.watches.entry(path).or_default().insert(token); }
-            mount.watched = next;
+            replace_watches(&mut self.watches, token, &mut mount.watched, next);
         };
-        fn notify(&mut self, path: PathId, old: &UiValue) -> () = {
+        pub(crate) fn watch_rows(&mut self, token: MountToken, next: FxHashSet<PathId>) -> () = {
+            let Some(mount) = self.mounts.get_mut(&token) else { return; };
+            replace_watches(&mut self.row_watches, token, &mut mount.watched_rows, next);
+        };
+        fn notify(&mut self, path: PathId, old: Option<&UiValue>, rows_changed: bool) -> () = {
             self.trees.retain(|_, tree| {
                 let live = tree.removed.is_live();
                 if live { tree.subs.changed(path, old); }
                 live
             });
-            if let Some(watches) = self.watches.get(&path) {
-                for token in watches {
-                    if let Some(mount) = self.mounts.get_mut(token) { mount.changes.structural_dirty = true; }
-                }
+            let ordinary = self.watches.get(&path);
+            let rows = self.row_watches.get(&path).filter(|_| rows_changed);
+            for token in ordinary.into_iter().chain(rows).flatten() {
+                if let Some(mount) = self.mounts.get_mut(token) { mount.changes.structural_dirty = true; }
             }
         };
         /// Replaces the node's bindings. A pre-applied value supersedes queued work for that property.
@@ -740,27 +955,25 @@ impl DataStore {
             };
         /// Routes one action after any host-owned action consumers have inspected it.
         pub fn route_action(&mut self, tree: TreeId, action: UiAction) -> Option<UiAction> = {
-            let UiAction::SetPath { source, path, ref mode, phase, .. } = action else { return Some(action); };
+            let UiAction::SetPath { source, path, mode, phase, source_kind } = action else { return Some(action); };
             self.reap_dropped_mounts();
             if !self.is_writable(path) { return None; }
             let host = self.origin(path) == Some(Host);
-            match mode {
-                EditMode::RelativeDelta(delta) => {
-                    if !delta.is_finite() { return None; }
-                    if host { return Some(action); }
-                    self.route_relative_edit(path, (tree, source), phase, mode);
-                }
-                EditMode::Absolute(Null) if phase == EditPhase::Cancel => {
-                    if host { return Some(action); }
-                    self.route_relative_edit(path, (tree, source), phase, mode);
-                }
-                EditMode::Absolute(value) => {
-                    let limit = self.trees.get(&tree).and_then(|tree| tree.nodes.get(source)).and_then(|node| node.max_string_bytes);
-                    if limit.is_some_and(|max| !value.strings_fit(max)) || !self.accepts(path, ValueKind::from(value)) { return None; }
-                    if host { return value_is_finite(value).then_some(action); }
-                    if let UiAction::SetPath { mode: EditMode::Absolute(value), .. } = action { let _ = self.set(path, value); }
-                }
+            if !host && phase == EditPhase::Cancel {
+                self.route_local_edit(path, (tree, source), phase, mode);
+                return None;
             }
+            match &mode {
+                EditMode::RelativeDelta(delta) if !delta.is_finite() => return None,
+                EditMode::Absolute(value) if phase != EditPhase::Cancel || *value != Null => {
+                    let limit = self.trees.get(&tree).and_then(|tree| tree.nodes.get(source)).and_then(|node| node.max_string_bytes);
+                    if limit.is_some_and(|max| !value.strings_fit(max)) || !self.accepts(path, ValueKind::from(value))
+                        || !value_is_finite(value) { return None; }
+                }
+                _ => {}
+            }
+            if host { return Some(UiAction::SetPath { source, path, mode, phase, source_kind }); }
+            self.route_local_edit(path, (tree, source), phase, mode);
             None
         };
         pub(crate) fn evaluate_derived(&mut self, tree: &mut UiTree) -> usize = {
@@ -768,13 +981,22 @@ impl DataStore {
             self.sync_tree_tokens(tree);
             self.sync_localizer();
             self.sync_tree_language(tree);
-            self.settle(None).expect("reactive settling retains bounded values")
+            self.settle_on(None, Some(tree)).expect("reactive settling retains bounded values")
         };
         /// Settles shared derived values and patches pending bindings for this tree.
         pub fn flush(&mut self, tree: &mut UiTree) -> FlushStats = {
             let derived = self.evaluate_derived(tree);
-            self.flush_bindings(tree, derived, None)
+            let mut stats = self.flush_bindings(tree, derived, None);
+            if stats.bindings_patched != 0 && self.has_deferred_derived() {
+                let derived = self.evaluate_derived(tree);
+                let caught_up = self.flush_bindings(tree, derived, None);
+                stats.derived_evaluated += caught_up.derived_evaluated;
+                stats.bindings_evaluated += caught_up.bindings_evaluated;
+                stats.bindings_patched += caught_up.bindings_patched;
+            }
+            stats
         };
+        pub(crate) fn has_deferred_derived(&self) -> bool = !self.state.derived_work.is_empty();
     }
 
     pub(crate) fn replace_owned_bindings<E: Into<BindingExpr>>(
@@ -861,9 +1083,15 @@ impl DataStore {
     }
 
     accessors! {
-        pub(crate) fn settle(&mut self, validate: Option<&FxHashSet<PathId>>) -> Checked<usize> = {
+        pub(crate) fn settle(&mut self, validate: Option<&FxHashSet<PathId>>) -> Checked<usize> = self.settle_on(validate, None);
+        fn settle_on(&mut self, validate: Option<&FxHashSet<PathId>>, tree: Option<&UiTree>) -> Checked<usize> = {
             let mut count = 0;
-            while let Some(Reverse((_, path))) = self.state.derived_work.pop() {
+            let mut deferred = SmallVec::<[_; 4]>::new();
+            while let Some(Reverse((rank, path))) = self.state.derived_work.pop() {
+                if tree.is_some_and(|tree| self.only_parked_readers(tree, path)) {
+                    deferred.push(Reverse((rank, path)));
+                    continue;
+                }
                 self.touch(path);
                 let idx = self.state.interner.index(path).expect("live computed path");
                 let state = &mut self.state;
@@ -881,6 +1109,7 @@ impl DataStore {
                 }
                 count += 1;
             }
+            self.state.derived_work.extend(deferred);
             Ok(count)
         };
         pub(crate) fn flush_bindings(&mut self, tree: &mut UiTree, derived_evaluated: usize, owner: Option<MountToken>) -> FlushStats = {
@@ -898,7 +1127,7 @@ impl DataStore {
             {
                 let binding = &mut subs.bindings[id];
                 match (binding.prop.as_str(), binding.pending, &binding.previous) {
-                    ("value", None | Some(Unchanged), Some(value)) => {
+                    ("value", None | Some(Unchanged), Some(value)) if binding_visible(tree, binding.node) => {
                         let patched = tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property("value", value));
                         stats.bindings_patched += usize::from(patched);
                     }
@@ -907,28 +1136,36 @@ impl DataStore {
                 }
             }
             let mut promoted = SmallVec::<[_; 2]>::new();
-            let mut apply = |work: &mut Vec<BindingId>| for id in work.drain(..) {
-                let Some(binding) = subs.bindings.get_mut(id) else { continue };
-                if binding.pending.take() == Some(Unchanged) {
-                    continue;
-                }
-                stats.bindings_evaluated += 1;
-                let links = nodes.get(binding.node);
-                let max_bytes = links.and_then(|node| node.max_string_bytes).unwrap_or(usize::MAX);
-                let Ok(value) = self.state.eval_binding(&binding.expr, &mut self.scratch, binding.previous.as_ref(), max_bytes) else { continue };
-                if !binding.animated {
-                    let introduces_material = binding.prop == "material"
-                        && !matches!(tree.kind(binding.node), Some(NodeKind::Custom { .. }));
-                    let patched = tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property(&binding.prop, &value));
-                    stats.bindings_patched += usize::from(patched);
-                    if patched && introduces_material { promoted.push((binding.node, binding.owner)); }
-                }
-                if binding.previous.as_ref().is_none_or(|previous| !values_equal(previous, &value)) {
-                    if let Some(mount) = self.mounts.get_mut(&binding.owner) {
-                        mount.changes.update_binding(binding.node, &binding.prop, &value);
+            let mut apply = |work: &mut Vec<BindingId>| {
+                work.retain(|&id| {
+                    let Some(binding) = subs.bindings.get_mut(id) else { return false };
+                    if matches!(binding.pending, None | Some(Unchanged)) {
+                        binding.pending = None;
+                        return false;
                     }
-                    binding.previous = Some(value);
-                }
+                    if !binding_can_run(tree, binding) {
+                        return true;
+                    }
+                    binding.pending = None;
+                    stats.bindings_evaluated += 1;
+                    let links = nodes.get(binding.node);
+                    let max_bytes = links.and_then(|node| node.max_string_bytes).unwrap_or(usize::MAX);
+                    let Ok(value) = self.state.eval_binding(&binding.expr, &mut self.scratch, binding.previous.as_ref(), max_bytes) else { return false };
+                    if !binding.animated {
+                        let introduces_material = binding.prop == "material"
+                            && !matches!(tree.kind(binding.node), Some(NodeKind::Custom { .. }));
+                        let patched = tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property(&binding.prop, &value));
+                        stats.bindings_patched += usize::from(patched);
+                        if patched && introduces_material { promoted.push((binding.node, binding.owner)); }
+                    }
+                    if binding.previous.as_ref().is_none_or(|previous| !values_equal(previous, &value)) {
+                        if let Some(mount) = self.mounts.get_mut(&binding.owner) {
+                            mount.changes.update_binding(binding.node, &binding.prop, &value);
+                        }
+                        binding.previous = Some(value);
+                    }
+                    false
+                });
             };
             if let Some(owner) = owner {
                 subs.work.get_mut(&owner).into_iter().for_each(apply);
@@ -955,6 +1192,19 @@ impl DataStore {
             }));
             let stamp = state.paths[0].revision.wrapping_add(1);
             self.write(PathId::LOCALE_REV, I64(stamp as i64));
+            for name in ["$locale.dir", "$locale.tag"] {
+                if let Some(path) = self.find_path(name) { self.refresh_locale_token(path, name); }
+            }
+        };
+        pub(crate) fn locale_direction(&self) -> Option<Direction> = Some(self.state.environment.language.as_ref()?.0);
+        pub(crate) fn refresh_locale_token(&mut self, path: PathId, name: &str) -> () = {
+            let value = match name {
+                "$locale.dir" => if self.locale_direction().is_some_and(|direction| direction.is_rtl()) { "rtl" } else { "ltr" },
+                "$locale.tag" => self.state.environment.language.as_ref().and_then(|(_, locale)| locale.as_deref()).unwrap_or("und"),
+                _ => return,
+            };
+            let value = Str(value.into());
+            let _ = self.set(path, value);
         };
         pub(crate) fn sync_tree_language(&mut self, tree: &mut UiTree) -> () = {
             if let Some((direction, locale)) = &self.state.environment.language { tree.set_root_language(*direction, locale.clone()); }
@@ -999,54 +1249,59 @@ impl DataStore {
         }
     }
 
-    fn route_relative_edit(
+    fn route_local_edit(
         &mut self,
         path: PathId,
         owner: (TreeId, NodeId),
         phase: EditPhase,
-        mode: &EditMode,
+        mode: EditMode,
     ) {
         let Some(revision) = self.revision(path) else {
             return;
         };
         if phase == EditPhase::Begin {
-            let Some(baseline) = self.get(path).filter(|value| {
-                matches!(value, UiValue::I64(_)) || value.as_f64().is_some_and(f64::is_finite)
-            }) else {
+            if self.local_edits.contains_key(&path) {
                 return;
-            };
-            self.relative_edits.insert(
+            }
+            let baseline = self.get(path).expect("writable path").clone();
+            if matches!(mode, EditMode::RelativeDelta(_)) && mode.apply_to(&baseline).is_none() {
+                return;
+            }
+            self.local_edits.insert(
                 path,
-                RelativeEdit {
+                LocalEdit {
                     owner,
-                    baseline: baseline.clone(),
+                    baseline,
                     revision,
                 },
             );
             return;
         }
-        let Some(edit) = self
-            .relative_edits
-            .get(&path)
-            .filter(|edit| edit.owner == owner)
-        else {
+        let Some(edit) = self.local_edits.get(&path) else {
+            if phase != EditPhase::Cancel
+                && let EditMode::Absolute(value) = mode
+            {
+                let _ = self.set(path, value);
+            }
             return;
         };
-        if revision != edit.revision {
-            self.relative_edits.remove(&path);
+        if edit.owner != owner {
             return;
         }
-        let value = match phase {
-            EditPhase::Cancel => Some(edit.baseline.clone()),
-            _ => mode.apply_to(&edit.baseline),
-        };
+        let value = (revision == edit.revision)
+            .then(|| match (phase, mode) {
+                (EditPhase::Cancel, _) => Some(edit.baseline.clone()),
+                (_, EditMode::Absolute(value)) => Some(value),
+                (_, mode) => mode.apply_to(&edit.baseline),
+            })
+            .flatten();
         if phase != EditPhase::Live {
-            self.relative_edits.remove(&path);
+            self.local_edits.remove(&path);
         }
         if let Some(value) = value {
             let _ = self.set(path, value);
             if let Some(revision) = self.revision(path)
-                && let Some(edit) = self.relative_edits.get_mut(&path)
+                && let Some(edit) = self.local_edits.get_mut(&path)
             {
                 edit.revision = revision;
             }
@@ -1057,7 +1312,7 @@ impl DataStore {
     pub fn remove_tree(&mut self, tree: TreeId) {
         self.trees.remove(&tree);
         self.input_stamps.remove(&tree);
-        self.relative_edits.retain(|_, edit| edit.owner.0 != tree);
+        self.local_edits.retain(|_, edit| edit.owner.0 != tree);
         let mounts: Vec<_> = self
             .mounts
             .iter()
@@ -1091,6 +1346,9 @@ impl DataStore {
                 owned_paths: Vec::new(),
                 changes: MountChanges::default(),
                 watched: FxHashSet::default(),
+                watched_rows: FxHashSet::default(),
+                projected: FxHashSet::default(),
+                next_projections: FxHashSet::default(),
             },
         );
         Some(Arc::downgrade(&self.dropped_mounts))
@@ -1098,6 +1356,7 @@ impl DataStore {
 
     pub(crate) fn remove_mount(&mut self, token: MountToken) -> Option<MountChanges> {
         self.watch(token, FxHashSet::default());
+        self.watch_rows(token, FxHashSet::default());
         let mount = self.mounts.remove(&token)?;
         if let Some(tree) = self.trees.get_mut(&mount.tree) {
             tree.subs.work.remove(&token);
@@ -1121,14 +1380,17 @@ impl DataStore {
         );
         let _ = self.replace_computed_internal(computed.into_iter().map(|path| (path, None)));
         for path in state.into_iter().chain(tokens).chain(scoped_tokens) {
-            self.relative_edits.remove(&path);
+            self.local_edits.remove(&path);
             self.reset_source(path);
         }
         for path in externs {
             self.release_extern(path);
         }
+        for &path in mount.projected.union(&mount.next_projections) {
+            self.retire_projection(path);
+        }
         for path in mount.owned_paths {
-            self.relative_edits.remove(&path);
+            self.local_edits.remove(&path);
             self.reset_source(path);
             self.state.topology.1.remove(&path);
             let index = self.state.interner.remove(path, true);
@@ -1184,8 +1446,13 @@ impl DataStore {
             return true;
         }
         let old = mem::replace(&mut self.state.values[idx], value);
+        self.value_changed(path, Some(&old), None);
+        true
+    }
+
+    fn value_changed(&mut self, path: PathId, old: Option<&UiValue>, row_index: Option<usize>) {
         if self.journal.is_none() {
-            self.notify(path, &old);
+            self.notify(path, old, row_index.is_none());
         }
         let state = &mut self.state;
         for &next in state.topology.1.get(&path).into_iter().flatten() {
@@ -1199,13 +1466,115 @@ impl DataStore {
                 state.derived_work.push(Reverse((slot.rank, next)));
             }
         }
-        true
+        for (projected, value) in self.state.projected_values(path, row_index) {
+            self.write(projected, value);
+        }
     }
 }
+
+impl DataStore {
+    fn only_parked_readers(&self, tree: &UiTree, path: PathId) -> bool {
+        if self
+            .slot(path)
+            .and_then(|slot| slot.computed.as_ref())
+            .is_none_or(|computed| !computed.authored)
+        {
+            return false;
+        }
+        let mut work = SmallVec::<[_; 4]>::from_slice(&[path]);
+        let mut seen = FxHashSet::default();
+        let mut parked = false;
+        while let Some(path) = work.pop() {
+            if !seen.insert(path) {
+                continue;
+            }
+            if self.watches.contains_key(&path) || self.row_watches.contains_key(&path) {
+                return false;
+            }
+            for (&tree_id, partition) in &self.trees {
+                let Some(readers) = partition.subs.paths.get(&path) else {
+                    continue;
+                };
+                if tree_id != tree.id() {
+                    return false;
+                }
+                for &(id, _) in readers
+                    .direct
+                    .iter()
+                    .chain(readers.selectors.values().flatten())
+                {
+                    let binding = &partition.subs.bindings[id];
+                    if tree.kind(binding.node).is_none() {
+                        continue;
+                    }
+                    if binding_can_run(tree, binding) {
+                        return false;
+                    }
+                    parked = true;
+                }
+            }
+            for &reader in self.state.topology.1.get(&path).into_iter().flatten() {
+                if self
+                    .slot(reader)
+                    .and_then(|slot| slot.computed.as_ref())
+                    .is_some_and(|computed| !computed.authored)
+                {
+                    return false;
+                }
+                work.push(reader);
+            }
+        }
+        parked
+    }
+}
+
+fn binding_visible(tree: &UiTree, node: NodeId) -> bool {
+    successors(Some(node), |&node| {
+        tree.layer_surface(node).or_else(|| tree.parent(node))
+    })
+    .all(|node| tree.eligibility(node).is_painted())
+}
+
+fn binding_can_run(tree: &UiTree, binding: &Binding) -> bool {
+    let prop = binding.prop.as_str();
+    if matches!(
+        prop,
+        "display" | "open" | "layer" | "class" | "@caller-class"
+    ) || prop.starts_with("class:")
+    {
+        tree.layer_surface(binding.node)
+            .or_else(|| tree.parent(binding.node))
+            .is_none_or(|parent| binding_visible(tree, parent))
+    } else {
+        binding_visible(tree, binding.node)
+    }
+}
+
+fn replace_watches(
+    watches: &mut FxHashMap<PathId, FxHashSet<MountToken>>,
+    token: MountToken,
+    previous: &mut FxHashSet<PathId>,
+    next: FxHashSet<PathId>,
+) {
+    for path in previous.difference(&next) {
+        if let Some(readers) = watches.get_mut(path) {
+            readers.remove(&token);
+            if readers.is_empty() {
+                watches.remove(path);
+            }
+        }
+    }
+    for &path in next.difference(previous) {
+        watches.entry(path).or_default().insert(token);
+    }
+    *previous = next;
+}
+
 impl Journal {
     fn rollback(self, state: &mut StoreState) {
         for path in self.added.into_iter().rev() {
             let index = state.interner.index(path).expect("new path");
+            state.forget_projection(path);
             state.interner.remove(path, index < self.paths);
             if index < self.paths {
                 state.paths[index] = PathState::default();
@@ -1216,10 +1585,21 @@ impl Journal {
         state.values.truncate(self.paths);
         state.interner.truncate(self.paths - 1);
         state.actions.rollback(self.actions);
+        let mut restore_rows = SmallVec::<[_; 4]>::new();
         for (path, (slot, value)) in self.touched {
             let index = state.interner.index(path).expect("existing path");
             state.paths[index] = slot;
             state.values[index] = value;
+            if state.rows.contains_key(&path) {
+                restore_rows.push(path);
+            }
+        }
+        for path in restore_rows {
+            let slot = state.interner.index(path).expect("live row list");
+            let rows = state.values[slot].as_list().unwrap_or_default();
+            for (field, fields) in state.rows.get_mut(&path).into_iter().flatten() {
+                refresh_row_indices(rows, field, fields);
+            }
         }
         if let Some(topology) = self.topology {
             state.topology = topology;
@@ -1238,6 +1618,84 @@ impl Journal {
     }
 }
 impl StoreState {
+    fn row_source_path(&self, mut path: PathId) -> PathId {
+        while let Some(projection) = self.projections.get(&path) {
+            path = projection.list;
+        }
+        path
+    }
+
+    fn row_index(&self, projection: &RowProjection) -> Option<usize> {
+        let index = self
+            .rows
+            .get(&projection.list)?
+            .get(&projection.key_field)?
+            .get(&projection.key)?
+            .index
+            .filter(|&index| index != usize::MAX)?;
+        let row = value_at(self.value_slots(), projection.list)
+            .as_list()?
+            .get(index)?;
+        (row_key(row, &projection.key_field).as_ref() == Some(&projection.key)).then_some(index)
+    }
+
+    fn forget_projection(&mut self, path: PathId) {
+        let Some(projection) = self.projections.remove(&path) else {
+            return;
+        };
+        let lists = self
+            .rows
+            .get_mut(&projection.list)
+            .expect("row projections");
+        let keys = lists
+            .get_mut(&projection.key_field)
+            .expect("projected key field");
+        let row = keys.get_mut(&projection.key).expect("projected row");
+        row.paths.remove(&(projection.owner, projection.field));
+        if row.paths.is_empty() {
+            keys.remove(&projection.key);
+        }
+        if keys.is_empty() {
+            lists.remove(&projection.key_field);
+        }
+        if lists.is_empty() {
+            self.rows.remove(&projection.list);
+        }
+    }
+
+    fn projected_values(
+        &mut self,
+        list: PathId,
+        index: Option<usize>,
+    ) -> SmallVec<[(PathId, UiValue); 4]> {
+        let mut updates = SmallVec::new();
+        let Some(lists) = self.rows.get_mut(&list) else {
+            return updates;
+        };
+        let slot = self.interner.index(list).expect("row source path");
+        let rows = self.values[slot].as_list().unwrap_or_default();
+        for (key_field, keys) in lists {
+            if let Some(index) = index {
+                let row = &rows[index];
+                if let Some(fields) = row_key(row, key_field).and_then(|key| keys.get(&key))
+                    && fields.index == Some(index)
+                {
+                    collect_row_fields(fields, Some(row), &mut updates);
+                }
+            } else {
+                refresh_row_indices(rows, key_field, keys);
+                for fields in keys.values() {
+                    collect_row_fields(
+                        fields,
+                        fields.index.and_then(|idx| rows.get(idx)),
+                        &mut updates,
+                    );
+                }
+            }
+        }
+        updates
+    }
+
     accessors! {
         fn value_slots(&self) -> ValueSlots<'_> = ValueSlots::interned(&self.interner, &self.values);
         fn eval(&self, expr: &Expr, scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, fmt::Error> =
@@ -1251,6 +1709,39 @@ impl StoreState {
             BindingExpr::Expr(expr) => self.eval(expr, scratch, previous, max_bytes),
         };
     }
+}
+
+fn refresh_row_indices(
+    rows: &[UiValue],
+    key_field: &str,
+    keys: &mut FxHashMap<ValueKey, RowFields>,
+) {
+    for fields in keys.values_mut() {
+        fields.index = None;
+    }
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(fields) = row_key(row, key_field).and_then(|key| keys.get_mut(&key)) {
+            fields.index = Some(if fields.index.is_none() {
+                index
+            } else {
+                usize::MAX
+            });
+        }
+    }
+}
+
+fn collect_row_fields(
+    fields: &RowFields,
+    row: Option<&UiValue>,
+    updates: &mut SmallVec<[(PathId, UiValue); 4]>,
+) {
+    updates.extend(fields.paths.iter().map(|((_, field), &path)| {
+        let value = row
+            .and_then(|row| row_field(row, field))
+            .cloned()
+            .unwrap_or(Null);
+        (path, value)
+    }));
 }
 
 #[cfg(test)]

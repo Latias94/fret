@@ -58,6 +58,64 @@ impl AssetProvider for Provider<'_> {
 }
 
 #[test]
+fn lexical_tokens_isolate_registry_density_but_share_fallback_and_environment() {
+    let mut provider = Provider::new([
+        (
+            "root.fret",
+            Some(
+                r#"
+            import "app.fret" as=app
+            import "studio.fret" as=studio
+            tokens { width 80; }
+            template Main {
+                use "app::Field"
+                use "studio::Field"
+            }
+        "#,
+            ),
+        ),
+        (
+            "app.fret",
+            Some(
+                r##"
+            tokens { density 36; }
+            template Field { box width=$width height=$density bg="{$env.color-scheme == 'dark' ? '#111111' : '#ffffff'}"; }
+        "##,
+            ),
+        ),
+        (
+            "studio.fret",
+            Some(
+                r##"
+            tokens { density 27; }
+            template Field { box width=$width height=$density bg="{$env.color-scheme == 'dark' ? '#111111' : '#ffffff'}"; }
+        "##,
+            ),
+        ),
+    ]);
+    let root = AssetUri::new("root.fret").unwrap();
+    let source = load_blueprint(&mut provider, &root).unwrap().unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let scheme = store.path("$env.color-scheme");
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let [app, studio]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
+    let check = |tree: &UiTree, background| {
+        for (node, height) in [(app, 36.0), (studio, 27.0)] {
+            let style = tree.style(node).unwrap();
+            assert_eq!(style.height, Length::Px(height));
+            assert_eq!(style.width, Length::Px(80.0));
+            assert_eq!(style.background, background);
+        }
+    };
+    check(&tree, Color::WHITE);
+    assert!(store.set(scheme, "dark".into()));
+    let stats = mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!((stats.bindings_evaluated, stats.bindings_patched), (2, 2));
+    check(&tree, Color::from_srgb8(17, 17, 17, 255));
+}
+
+#[test]
 fn polls_imports_tracks_revisions_and_detects_cycles() {
     let mut provider = Provider::new([
         ("ui/root.fret", Some(r#"import "./lib.fret" as=lib"#)),
@@ -334,19 +392,24 @@ fn import_namespace_limit_stops_an_exponentially_aliased_graph() {
     sources[0].1.push_str("import \"extra.fret\" as=excess\n");
     let mut provider = Provider::from_sources(&sources);
     let error = load_blueprint(&mut provider, &root).unwrap_err();
-    assert!(error.message.contains("import namespace limit of 512"));
+    assert!(error.message.contains("import projection limit of 512"));
     assert_eq!(provider.fetched.len(), 10);
 }
 
 #[test]
 fn relative_import_escape_is_rejected_before_fetch() {
     for uri in ["root.fret", "@ui/root.fret"] {
-        let mut provider = Provider::new([(uri, Some(r#"import "../outside.fret""#))]);
         let root = AssetUri::new(uri).unwrap();
-        let error = load_blueprint(&mut provider, &root).unwrap_err();
-        assert!(error.message.contains("within its root"));
-        assert_eq!(error.span.file_id, 0);
-        assert_eq!(provider.fetched, [uri]);
+        for source in [
+            r#"import "../outside.fret""#,
+            r#"theme "dark" { import "../outside.fret"; }"#,
+        ] {
+            let mut provider = Provider::new([(uri, Some(source))]);
+            let error = load_blueprint(&mut provider, &root).unwrap_err();
+            assert!(error.message.contains("within its root"));
+            assert_eq!(error.span.file_id, 0);
+            assert_eq!(provider.fetched, [uri]);
+        }
     }
 }
 
@@ -413,6 +476,165 @@ import "last.fret""#,
         })
         .collect();
     assert_eq!(templates, ["a::Nested", "b::Nested"]);
+}
+
+#[test]
+fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
+    let mut provider = Provider::new([
+        (
+            "@ui/views/root.fret",
+            Some(
+                r##"
+                import "../kit.fret" as=app
+                import "./../kit.fret" as=studio
+                theme contrast {
+                    tokens { app::tone "#ff0000"; app::fade 0.9; }
+                    import "../themes/./palette.fret" as=app
+                    import "../themes/palette.fret" as=app
+                    tokens { app::tone "#ffffff"; }
+                }
+                template Main {
+                    use "app::Panel" id=app
+                    use "studio::Panel" id=studio
+                }
+                "##,
+            ),
+        ),
+        (
+            "@ui/kit.fret",
+            Some(
+                r##"
+                tokens { tone "#00ff00"; }
+                style ".panel" { background $tone; }
+                template Panel { box class=panel; }
+                theme dark { import "themes/palette.fret"; }
+                "##,
+            ),
+        ),
+        (
+            "@ui/themes/palette.fret",
+            Some(
+                r#"
+                import "./colors.fret"
+                style ".panel" { opacity $fade; }
+                template Unused {}
+                theme unrelated { import "missing.fret"; }
+                "#,
+            ),
+        ),
+        ("@ui/themes/colors.fret", None),
+    ]);
+    let root = AssetUri::new("@ui/views/root.fret").unwrap();
+    assert!(load_blueprint(&mut provider, &root).unwrap().is_none());
+    let fetched = [
+        "@ui/views/root.fret",
+        "@ui/kit.fret",
+        "@ui/themes/palette.fret",
+        "@ui/themes/colors.fret",
+    ];
+    assert_eq!(provider.fetched, fetched);
+    provider.fetched.clear();
+    provider.sources[3].1 = Some(r##"tokens { tone "#0000ff"; fade 0.5; }"##);
+    let source = load_blueprint(&mut provider, &root).unwrap().unwrap();
+    assert_eq!(provider.fetched, fetched);
+    assert_eq!(source.declarations("template").count(), 3);
+    assert_eq!(source.declarations("style").count(), 2);
+    assert_eq!(source.declarations("tokens").count(), 2);
+    let contrast = source
+        .declarations("theme")
+        .find(|node| node.arg(0).unwrap().as_str() == Some("contrast"))
+        .unwrap();
+    let mut styles = contrast.children.iter().filter(|node| node.tag == "style");
+    let style = styles.next().unwrap();
+    assert!(styles.next().is_none());
+    let span = style.children[0].arg(0).unwrap().span;
+    assert_eq!(style.span.file_id, span.file_id);
+    let dependency = &source.dependencies[span.file_id as usize];
+    assert_eq!(dependency.uri.as_str(), "@ui/themes/palette.fret");
+    assert_eq!(dependency.namespace, "app");
+    let manifest = source.extract_manifest().unwrap();
+    assert!(manifest.assets.iter().any(|entry| {
+        entry.name == "@ui/themes/colors.fret" && entry.span.file_id == span.file_id
+    }));
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let [app, studio] = tree.children(mount.root()).try_into().unwrap();
+    let appearance = |tree: &UiTree, node| {
+        let style = tree.style(node).unwrap();
+        (style.background, style.opacity)
+    };
+    let green = Color::from_srgb8(0, 255, 0, 255);
+    let blue = Color::from_srgb8(0, 0, 255, 255);
+    let cases: &[(&[&str], Color, f32)] = &[
+        (&[], green, 1.0),
+        (&["app::dark"], blue, 0.5),
+        (&["contrast"], Color::WHITE, 0.5),
+        (&["contrast", "app::dark"], blue, 0.5),
+        (&[], green, 1.0),
+    ];
+    for &(themes, color, opacity) in cases {
+        mount
+            .set_themes(
+                &mut tree,
+                &mut store,
+                themes.iter().copied().map(Into::into),
+            )
+            .unwrap();
+        assert_eq!(appearance(&tree, app), (color, opacity), "{themes:?}");
+        assert_eq!(appearance(&tree, studio), (green, 1.0), "{themes:?}");
+    }
+}
+
+#[test]
+fn theme_imports_detect_cycles_by_canonical_uri_across_scopes() {
+    let mut provider = Provider::new([
+        ("@ui/root.fret", Some(r#"import "views/panel.fret" as=ui"#)),
+        (
+            "@ui/views/panel.fret",
+            Some(r#"theme dark { import ".././root.fret" as=outer; }"#),
+        ),
+    ]);
+    let root = AssetUri::new("@ui/root.fret").unwrap();
+    let error = load_blueprint(&mut provider, &root).unwrap_err();
+    assert_eq!(
+        error.message,
+        "import cycle: @ui/root.fret -> @ui/views/panel.fret -> @ui/root.fret"
+    );
+    assert_eq!(error.span.file_id, 1);
+    assert_eq!(provider.fetched, ["@ui/root.fret", "@ui/views/panel.fret"]);
+}
+
+#[test]
+fn distinct_theme_projections_share_the_import_limit() {
+    let root = AssetUri::new("root.fret").unwrap();
+    let mut source = String::from("import \"palette.fret\"\n");
+    for index in 1..511 {
+        writeln!(source, "theme theme{index} {{ import \"palette.fret\"; }}").unwrap();
+    }
+    let mut provider = Provider::new([
+        ("root.fret", Some(source.as_str())),
+        ("palette.fret", Some("tokens { size 8; }")),
+    ]);
+    let loaded = load_blueprint(&mut provider, &root).unwrap().unwrap();
+    assert_eq!(loaded.declarations("tokens").count(), 1);
+    assert_eq!(loaded.declarations("theme").count(), 510);
+    assert!(
+        loaded
+            .declarations("theme")
+            .all(|theme| theme.children.iter().any(|node| node.tag == "tokens"))
+    );
+    assert_eq!(provider.fetched, ["root.fret", "palette.fret"]);
+
+    source.push_str("theme extra { import \"./palette.fret\"; }\n");
+    let mut provider = Provider::new([
+        ("root.fret", Some(source.as_str())),
+        ("palette.fret", Some("tokens { size 8; }")),
+    ]);
+    let error = load_blueprint(&mut provider, &root).unwrap_err();
+    assert!(error.message.contains("import projection limit of 512"));
+    assert_eq!(provider.fetched, ["root.fret", "palette.fret"]);
 }
 
 #[test]

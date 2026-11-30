@@ -111,7 +111,7 @@ records! {
     /// Action emitted by UI interaction for the host engine to consume at a deterministic frame point.
     #[non_exhaustive]
     pub enum UiAction {
-        Trigger { source: NodeId, action: ActionId, source_kind: ChangeSource },
+        Trigger { source: NodeId, action: ActionId, payload: Option<UiValue>, source_kind: ChangeSource },
         SetPath { source: NodeId, path: PathId, mode: EditMode, phase: EditPhase, source_kind: ChangeSource },
         /// A foreign source has no local node ID. Its identity travels in the payload.
         DragDrop { source: Option<NodeId>, target: NodeId, payload: DragPayload, zone: DropZone, source_kind: ChangeSource },
@@ -402,6 +402,7 @@ records! {
     struct NodeInput {
         context: Option<ContextTag>, cues: SmallVec<[(CueTrigger, CueSpec); 2]>,
         actions: SmallVec<[(EventKind, ActionId); 2]>, bindings: SmallVec<[(SmolStr, WriteBinding); 1]>,
+        event_argument: Option<Box<UiValue>>,
         capture: SmallVec<[CaptureRule; 1]>,
         owns_activation: bool, touch_drag: bool, control_keys: ControlKeys, action_string_limit: Option<usize>,
     }
@@ -465,6 +466,7 @@ impl UiTree {
             node.context.is_none()
                 && node.cues.is_empty()
                 && node.actions.is_empty()
+                && node.event_argument.is_none()
                 && node.bindings.is_empty()
                 && node.capture.is_empty()
                 && !node.owns_activation
@@ -511,6 +513,9 @@ impl UiTree {
                     _ => {}
                 }
             }
+            if let UiAction::Trigger { source, payload: Some(value), .. } = &action
+                && self.input.nodes.get(*source).and_then(|node| node.action_string_limit)
+                    .is_some_and(|max| !value.strings_fit(max)) { return; }
             self.input.actions.push(action);
         };
         pub fn drain_actions(&mut self) -> std::vec::Drain<'_, UiAction> = self.input.actions.drain(..);
@@ -526,6 +531,14 @@ impl UiTree {
         pub fn take_pointer_lock_request(&mut self) -> Option<bool> = self.input.pointer_lock.take();
         pub fn set_write_bindings(&mut self, id: NodeId, bindings: &[(SmolStr, WriteBinding)]) -> () =
             self.set_node_list(id, bindings, |node| &mut node.bindings);
+        /// Supplies the value copied into events emitted by this node's authored actions.
+        pub fn set_event_argument(&mut self, id: NodeId, payload: Option<UiValue>) -> () = {
+            if let Some(node) = self.input_node(id, payload.is_some()) {
+                if node.event_argument.as_deref() == payload.as_ref() { return; }
+                node.event_argument = payload.map(Box::new);
+            }
+            self.prune_input_node(id);
+        };
         /// Sets the byte limit for strings in SetPath actions emitted by this node.
         pub fn set_action_string_limit(&mut self, id: NodeId, limit: Option<usize>) -> () = {
             if let Some(node) = self.input_node(id, limit.is_some()) { node.action_string_limit = limit; }
@@ -585,11 +598,12 @@ impl UiTree {
         #[must_use]
         pub fn trigger(&mut self, source: NodeId, event: &EventKind, source_kind: ChangeSource) -> bool =
             self.event_action(source, event).is_some_and(|action| {
-                self.trigger_id(source, action, source_kind);
+                let payload = self.input.nodes.get(source).and_then(|node| node.event_argument.as_deref()).cloned();
+                self.emit_action(UiAction::Trigger { source, action, payload, source_kind });
                 true
             });
         fn trigger_id(&mut self, source: NodeId, action: ActionId, source_kind: ChangeSource) -> () =
-            self.emit_action(UiAction::Trigger { source, action, source_kind });
+            self.emit_action(UiAction::Trigger { source, action, payload: None, source_kind });
     }
     /// Emits a two-way update when the authoring policy accepts the edit.
     #[must_use]

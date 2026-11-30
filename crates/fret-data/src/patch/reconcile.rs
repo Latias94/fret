@@ -7,9 +7,10 @@ use slotmap::SparseSecondaryMap;
 use smallvec::{SmallVec, smallvec};
 use smol_str::{SmolStr, format_smolstr};
 
+use super::configuration::{EventConfig, LayerRequest, event_property, layer_property};
 use super::expand::{Expansion, Scope};
 use super::semantics::{self, LinkIndex, SemanticProperty};
-use super::style::{OVERFLOW_AXES, find_prop, kind, refresh_node};
+use super::style::{OVERFLOW_AXES, find_prop, kind, refresh_node, selector_state};
 use super::{
     CompiledModule, CustomTagSpec, Desired, MountDelta, MountOptions, MountOwnership, MountedNode,
     Property, PropertyValue, ThemeStack, canonical_property,
@@ -81,7 +82,8 @@ data_records! { [Default] pub(crate) struct MountChanges {
     pub(crate) structural_dirty: bool,
     values: FxHashMap<NodeId, ActiveProps>, pending: FxHashMap<NodeId, Change>,
     semantics: FxHashMap<NodeId, SmallVec<[SemanticProperty; 2]>>,
-    sessions_reset: FxHashSet<NodeId>, track_changes: bool,
+    sessions_reset: FxHashSet<NodeId>, track_changes: bool, configuration: FxHashSet<NodeId>,
+    selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool,
 } }
 impl MountChanges {
     accessors! {
@@ -125,6 +127,15 @@ impl MountChanges {
             if let Some(field) = SemanticProperty::from_name(prop) {
                 self.mark_semantics(id, field);
             }
+            if self.selector_attrs.contains(prop)
+                || self.rtl_rules && prop == "direction"
+                || matches!(prop, "part" | "class" | "@caller-class" | "material")
+                || prop.starts_with("class:")
+                || event_property(prop)
+                || layer_property(prop) && (prop == "layer" || self.prop(id, "layer").is_some())
+            {
+                self.configuration.insert(id);
+            }
             self.changed(id);
         }
     }
@@ -133,6 +144,7 @@ impl MountChanges {
             self.values.remove(&id);
             self.semantics.remove(&id);
             self.sessions_reset.remove(&id);
+            self.configuration.remove(&id);
             if self.pending.remove(&id) != Some(Change::Spawned) || host_container { self.record(id, Change::Removed); }
         };
     }
@@ -147,6 +159,7 @@ data_records! {
         tree: TreeId, store: StoreId, root: NodeId, template: SmolStr, namespace: MountId, program: Arc<CompiledModule>,
         nodes: SparseSecondaryMap<NodeId, MountedNode>, token: MountToken, themes: ThemeStack,
         links: Option<Box<LinkIndex>>, dropped_mounts: Weak<DroppedMounts>,
+        layers: FxHashMap<NodeId, Option<LayerRequest>>, layer_surface: Option<NodeId>, rtl: bool,
     }
 }
 
@@ -171,6 +184,8 @@ impl MountedBlueprint {
         pub(crate) fn sandbox(&self) -> Option<&Sandbox> = self.program.sandbox.as_ref();
         pub fn source_span(&self, id: NodeId) -> Option<Span> = Some(self.nodes.get(id)?.span);
         pub fn tag(&self, id: NodeId) -> Option<&str> = Some(self.nodes.get(id)?.tag.as_str());
+        /// Returns this element's currently authored component part.
+        pub fn part(&self, id: NodeId) -> Option<&str> = self.nodes.get(id)?.style.part.as_deref();
         /// Finds an explicitly declared host slot by ID. Repeated IDs resolve in slot order.
         pub fn host_slot(&self, id: &str) -> Option<NodeId> = self.nodes.iter().find_map(|(node, mounted)|
             (mounted.tag == "host_slot" && mounted.identity.key == id).then_some(node));
@@ -300,9 +315,146 @@ impl MountedBlueprint {
         self.refresh_semantics(tree, store);
         self.refresh_pseudo(tree, store);
         let mut stats = store.flush_bindings(tree, derived, Some(self.token));
+        let mut revealed = stats.bindings_patched != 0 && store.has_deferred_derived();
+        while self.refresh_configuration(tree, store) || revealed {
+            let evaluated = store.evaluate_derived(tree);
+            let catch_up = store.flush_bindings(tree, evaluated, Some(self.token));
+            stats.derived_evaluated += catch_up.derived_evaluated;
+            stats.bindings_evaluated += catch_up.bindings_evaluated;
+            stats.bindings_patched += catch_up.bindings_patched;
+            revealed = false;
+        }
         stats.bindings_patched += self.refresh_semantics(tree, store);
         self.refresh_pseudo(tree, store);
         stats
+    }
+
+    fn refresh_configuration(&mut self, tree: &mut UiTree, store: &mut DataStore) -> bool {
+        let mut pending = std::mem::take(&mut store.mount_changes_mut(self.token).configuration);
+        let rtl = tree.root_direction().is_rtl();
+        if self.program.rtl_rules && self.rtl != rtl {
+            pending.extend(self.nodes.keys());
+        }
+        self.rtl = rtl;
+        let mut layer_changes = SmallVec::<[NodeId; 4]>::new();
+        let mut revealed = false;
+        for id in pending.drain() {
+            if tree.kind(id).is_none() {
+                continue;
+            }
+            let Some(node) = self.nodes.get_mut(id) else {
+                continue;
+            };
+            let mut state = node.style.clone();
+            state.rtl = rtl;
+            selector_state(
+                &self.program,
+                store,
+                &node.props,
+                node.max_string_bytes,
+                &mut state,
+            );
+            if node.style != state {
+                let rules = store.transaction(self.token, |store| {
+                    let mut expansion =
+                        Expansion::new(&self.program, store, &self.namespace, &self.themes);
+                    let rules = expansion.style_properties(&node.tag, node.span.file_id, &state)?;
+                    expansion
+                        .store
+                        .mount_sources_mut(self.token)
+                        .scoped_tokens
+                        .extend(expansion.scoped_tokens);
+                    Ok(rules)
+                });
+                if let Ok(rules) = rules {
+                    node.style = state;
+                    if node.rules != rules {
+                        node.rules = rules;
+                        let hidden = !tree.eligibility(id).is_painted();
+                        refresh_node(tree, store, id, node, self.token, false, &mut []);
+                        revealed |= hidden && tree.eligibility(id).is_painted();
+                    }
+                }
+            }
+            if node
+                .props
+                .iter()
+                .any(|Property(name, ..)| event_property(name))
+            {
+                let event = EventConfig::read(
+                    &self.program,
+                    store,
+                    &node.props,
+                    node.max_string_bytes,
+                    false,
+                )
+                .expect("lenient action reads skip invalid values");
+                let previous = std::mem::replace(&mut node.event, event);
+                sync_event(tree, id, &node.event, Some(&previous));
+            }
+            if self.layers.contains_key(&id)
+                || store
+                    .mount_changes(self.token)
+                    .and_then(|c| c.prop(id, "layer"))
+                    .is_some()
+            {
+                layer_changes.push(id);
+            }
+        }
+        store.mount_changes_mut(self.token).configuration = pending;
+        if self.layers.is_empty() && layer_changes.is_empty() {
+            return revealed;
+        }
+        let surface = tree.interaction_root(self.root);
+        if self.layer_surface.replace(surface) != Some(surface) {
+            layer_changes.extend(self.layers.keys().copied());
+        }
+        layer_changes.sort_unstable();
+        layer_changes.dedup();
+        for id in layer_changes {
+            revealed |= self.refresh_layer(tree, store, surface, id);
+        }
+        revealed
+    }
+
+    fn refresh_layer(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+        surface: NodeId,
+        id: NodeId,
+    ) -> bool {
+        let values = store
+            .mount_changes(self.token)
+            .and_then(|changes| changes.values.get(&id));
+        let request = values.and_then(|values| {
+            LayerRequest::read(tree, surface, id, values, self.links.as_deref())
+        });
+        if request.is_none() {
+            if self.layers.remove(&id).is_some() {
+                tree.unregister_layer(id);
+            }
+            return false;
+        }
+        if self.layers.get(&id) == Some(&request) {
+            return false;
+        }
+        let _ = tree.close_layer(id);
+        match request {
+            Some(LayerRequest::Open(surface, layer)) => {
+                if tree.open_layer(surface, layer).is_ok() {
+                    tree.set_pseudo_state(id, PseudoState::OPEN, true);
+                } else {
+                    let _ = tree.park_layer(id);
+                }
+            }
+            Some(LayerRequest::Parked) => {
+                let _ = tree.park_layer(id);
+            }
+            None => {}
+        }
+        self.layers.insert(id, request);
+        tree.layers().contains(id)
     }
 
     fn refresh_semantics(&self, tree: &mut UiTree, store: &mut DataStore) -> usize {
@@ -417,9 +569,8 @@ impl MountedBlueprint {
                 store.sync_localizer();
                 let tokens = (themes.is_some() || replacement.is_some())
                     .then(|| program.install_tokens(next_themes, store, namespace, &sources.tokens)).transpose()?;
-                let mut expansion = Expansion { program, store, namespace, themes: next_themes,
-                    watched: FxHashSet::default(), scoped_tokens: FxHashSet::default(), visits: 0, bindings: 0,
-                    link_scope: 0, has_links: false };
+                let mut expansion = Expansion::new(program, store, namespace, next_themes);
+                expansion.rtl = expansion.store.locale_direction().unwrap_or_else(|| tree.root_direction()).is_rtl();
                 let definitions = replacement.as_ref().map(|(_, writes)| expansion.install(&sources.definitions, writes)).transpose()?;
                 let derived = expansion.store.settle(definitions.as_ref().map(|defs| &defs.computed))?;
                 let desired = if rebuild {
@@ -427,7 +578,7 @@ impl MountedBlueprint {
                     let nodes = expansion.children(&Scope::default(), template, 1)?;
                     for &id in sources.scoped_tokens.difference(&expansion.scoped_tokens) { expansion.store.reset_source(id); }
                     sources.scoped_tokens = expansion.scoped_tokens;
-                    Some((nodes, expansion.watched, expansion.has_links))
+                    Some((nodes, expansion.watched, expansion.watched_rows, expansion.has_links))
                 } else { None };
                 if let Some(defs) = definitions { sources.definitions = defs; }
                 if let Some(tokens) = tokens { sources.tokens = tokens; }
@@ -437,11 +588,16 @@ impl MountedBlueprint {
             let (desired, derived) = prepared?;
             if let Some(themes) = themes { self.themes = themes; }
             store.sync_tree_language(tree);
-            let Some((desired, watched, has_links)) = desired else {
+            let Some((desired, watched, watched_rows, has_links)) = desired else {
                 return Ok(self.flush_changes(tree, store, derived));
             };
             store.watch(self.token, watched);
-            store.mount_changes_mut(self.token).structural_dirty = false;
+            store.watch_rows(self.token, watched_rows);
+            let changes = store.mount_changes_mut(self.token);
+            changes.structural_dirty = false;
+            changes.selector_attrs = Arc::clone(&program.selector_attrs);
+            changes.rtl_rules = program.rtl_rules;
+            changes.configuration.extend(self.layers.keys().copied());
             self.nodes.retain(|id, node| {
                 if tree.kind(id).is_some() { return true; }
                 store.mount_changes_mut(self.token).remove(id, node.host_container);
@@ -456,9 +612,11 @@ impl MountedBlueprint {
             let mut resets = SessionResets { reload: replacement.is_some(), ..Default::default() };
             self.links = has_links.then(Box::default);
             self.reconcile(tree, store, self.root, desired, false, &mut resets)?;
+            store.finish_rows(self.token);
             if let Some(links) = &mut self.links {
                 links.finish(tree, store.mount_changes_mut(self.token));
             }
+            if let Some((program, _)) = replacement { self.program = program; }
             let stats = self.flush_changes(tree, store, derived);
             for (seat, id) in resets.focus {
                 tree.recover_reset_focus(seat, id, |id| resets.nodes.contains(&id)
@@ -470,7 +628,6 @@ impl MountedBlueprint {
                     if changes.pending.get(&id) != Some(&Change::Spawned) { changes.sessions_reset.insert(id); }
                 }
             }
-            if let Some((program, _)) = replacement { self.program = program; }
             self.refresh_pseudo(tree, store);
             Ok(stats)
         };
@@ -492,30 +649,32 @@ impl MountedBlueprint {
             let tokens =
                 program.install_tokens(next_themes, store, &self.namespace, &sources.tokens)?;
             let derived = store.settle(None)?;
-            let mut expansion = Expansion {
-                program,
-                store,
-                namespace: &self.namespace,
-                themes: next_themes,
-                watched: FxHashSet::default(),
-                scoped_tokens: FxHashSet::default(),
-                visits: 0,
-                bindings: 0,
-                link_scope: 0,
-                has_links: false,
-            };
+            let mut expansion = Expansion::new(program, store, &self.namespace, next_themes);
             let mut changed = Vec::new();
             for (id, node) in &self.nodes {
-                let rules =
-                    expansion.style_properties(&node.tag, node.span.file_id, &node.style)?;
-                if node.rules != rules
+                let mut next = node.style.clone();
+                next.rtl = expansion
+                    .store
+                    .locale_direction()
+                    .unwrap_or_else(|| tree.root_direction())
+                    .is_rtl();
+                selector_state(
+                    program,
+                    expansion.store,
+                    &node.props,
+                    node.max_string_bytes,
+                    &mut next,
+                );
+                let rules = expansion.style_properties(&node.tag, node.span.file_id, &next)?;
+                if node.style != next
+                    || node.rules != rules
                     || node
                         .rules
                         .iter()
                         .map(|rule| rule.3)
                         .ne(rules.iter().map(|rule| rule.3))
                 {
-                    changed.push((id, rules));
+                    changed.push((id, next, rules));
                 }
             }
             sources.tokens = tokens;
@@ -525,6 +684,9 @@ impl MountedBlueprint {
         *store.mount_sources_mut(self.token) = sources;
         let (changed, derived) = result?;
         if let Some(program) = replacement {
+            let changes = store.mount_changes_mut(self.token);
+            changes.selector_attrs = Arc::clone(&program.selector_attrs);
+            changes.rtl_rules = program.rtl_rules;
             self.program = program;
         }
         if let Some(themes) = themes {
@@ -558,9 +720,10 @@ impl MountedBlueprint {
                 }
             }
         }
-        for (id, rules) in changed {
+        for (id, state, rules) in changed {
             let node = &mut self.nodes[id];
             let changed = node.rules != rules;
+            node.style = state;
             node.rules = rules;
             if changed {
                 refresh_node(tree, store, id, node, self.token, false, &mut []);
@@ -634,7 +797,7 @@ impl MountedBlueprint {
                 }
                 id
             } else {
-                let id = tree.spawn(kind(&node.tag), NodeStyle::default());
+                let id = tree.spawn(kind(&node.tag, node.button_container), NodeStyle::default());
                 store
                     .mount_changes_mut(self.token)
                     .record(id, Change::Spawned);
@@ -656,15 +819,10 @@ impl MountedBlueprint {
                     item.has_links,
                 );
             }
-            let actions_changed = old
-                .as_ref()
-                .map_or(!node.actions.is_empty(), |old| old.actions != node.actions);
             let writes_changed = old
                 .as_ref()
                 .map_or(!node.writes.is_empty(), |old| old.writes != node.writes);
-            let confirmation_changed = old
-                .as_ref()
-                .is_some_and(|old| old.confirmation != node.confirmation);
+            sync_event(tree, id, &node.event, old.as_ref().map(|old| &old.event));
             let changed = old.is_none_or(|old| {
                 node.effects = old.effects;
                 if !reset {
@@ -678,6 +836,7 @@ impl MountedBlueprint {
                 }
                 reset
                     || retagged
+                    || old.button_container != node.button_container
                     || old.text_selectable != node.text_selectable
                     || old.props != node.props
                     || old.rules != node.rules
@@ -688,25 +847,26 @@ impl MountedBlueprint {
                 let seeds = &mut item.seeds;
                 refresh_node(tree, store, id, node, self.token, spawned || reset, seeds);
             }
-            if spawned
-                || confirmation_changed
-                || node.confirmation && tree.authored_semantics(id).is_none()
+            if node.tag == "button"
+                && tree
+                    .authored_semantics(id)
+                    .is_none_or(|node| node.role == fret_core::semantics::SemanticsRole::Auto)
             {
                 let mut semantics = tree.authored_semantics(id).cloned().unwrap_or_default();
-                semantics
-                    .flags
-                    .set(SemanticsFlags::CONFIRM_REQUIRED, node.confirmation);
-                if tree.authored_semantics(id) != Some(&semantics) {
-                    tree.node_mut(id)
-                        .and_then(|mut node| node.set_semantics(Some(semantics)))
-                        .unwrap_or_default();
-                }
+                semantics.role = fret_core::semantics::SemanticsRole::Button;
+                tree.node_mut(id)
+                    .and_then(|mut node| node.set_semantics(Some(semantics)))?;
+            }
+            if self.layers.contains_key(&id)
+                || store
+                    .mount_changes(self.token)
+                    .and_then(|c| c.prop(id, "layer"))
+                    .is_some()
+            {
+                store.mount_changes_mut(self.token).configuration.insert(id);
             }
             if let Ok(mut target) = tree.node_mut(id) {
                 target.set_source_span(node.span);
-            }
-            if actions_changed {
-                tree.set_event_actions(id, &node.actions);
             }
             if writes_changed {
                 tree.set_write_bindings(id, &node.writes);
@@ -742,6 +902,7 @@ impl MountedBlueprint {
         let mut nodes: SmallVec<[NodeId; 16]> = smallvec![root];
         while let Some(id) = nodes.pop() {
             nodes.extend_from_slice(tree.children(id));
+            self.layers.remove(&id);
             if let Some(node) = self.nodes.remove(id) {
                 store
                     .mount_changes_mut(self.token)
@@ -788,6 +949,7 @@ accessors! {
             tree: tree.id(), store: store.id(), root: NodeId::default(), template: template.into(), namespace,
             program: Arc::clone(&program),
             nodes: SparseSecondaryMap::new(), token, themes: ThemeStack::new(), links: None, dropped_mounts,
+            layers: FxHashMap::default(), layer_surface: None, rtl: tree.root_direction().is_rtl(),
         };
         if let Err(error) = mounted.apply(tree, store, Some((program, &FxHashSet::default())), None) {
             mounted.unmount(tree, store);
@@ -805,6 +967,28 @@ accessors! {
         if let Some(sandbox) = &program.sandbox { sandbox.validate_module(&program, store, &mounted.template)?; }
         mounted.apply(tree, store, Some((program, writes)), None).map(|_| ())
     };
+}
+
+fn sync_event(tree: &mut UiTree, id: NodeId, event: &EventConfig, old: Option<&EventConfig>) {
+    if old.is_some_and(|old| event.actions != old.actions)
+        || old.is_none() && !event.actions.is_empty()
+    {
+        tree.set_event_actions(id, &event.actions);
+    }
+    if old.and_then(|old| old.argument.as_ref()) != event.argument.as_ref() {
+        tree.set_event_argument(id, event.argument.clone());
+    }
+    if old.is_some_and(|old| old.confirmation != event.confirmation)
+        || old.is_none() && event.confirmation
+    {
+        let mut semantics = tree.authored_semantics(id).cloned().unwrap_or_default();
+        semantics
+            .flags
+            .set(SemanticsFlags::CONFIRM_REQUIRED, event.confirmation);
+        if let Ok(mut node) = tree.node_mut(id) {
+            let _ = node.set_semantics(Some(semantics));
+        }
+    }
 }
 
 impl UiBlueprint {

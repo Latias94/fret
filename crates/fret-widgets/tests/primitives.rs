@@ -373,6 +373,7 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
     assert_eq!(
         ui.tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::Trigger {
+            payload: None,
             source: button,
             action: ActionId(9),
             source_kind: ChangeSource::Mouse

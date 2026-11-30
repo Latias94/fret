@@ -6,7 +6,8 @@ use smallvec::SmallVec;
 
 use super::{FocusCause, Interaction, Placement};
 use crate::{
-    ChangeSource, CueTrigger, DirtyFlags, NodeId, PseudoState, SeatId, TreeError, UiTree,
+    ChangeSource, CueTrigger, DirtyFlags, EditMode, EditPhase, NodeId, PseudoState, SeatId,
+    TreeError, UiTree, UiValue, ValueEdit,
     layout::Display,
     lifecycle::{LayerClose, Transition},
     observe::InvalidationCause,
@@ -261,6 +262,25 @@ impl UiTree {
         self.reconcile_pointer_hover(surface);
         Ok(())
     }
+    /// Registers an initially closed layer without presenting it or moving focus.
+    pub fn park_layer(&mut self, root: NodeId) -> Result<(), TreeError> {
+        self.kind(root).ok_or(TreeError::MissingNode)?;
+        if self.close_layer(root) || self.layers.is_closed(root) {
+            return Ok(());
+        }
+        self.layers.roots.insert(root, None);
+        self.layers_changed(root);
+        self.on_lifecycle_transition(Transition::SubtreeSuspended(root));
+        Ok(())
+    }
+
+    /// Stops routing a retained node as a layer and restores ordinary tree participation.
+    pub fn unregister_layer(&mut self, root: NodeId) {
+        let _ = self.close_layer(root);
+        if self.layers.roots.remove(&root).is_some() {
+            self.layers_changed(root);
+        }
+    }
     #[must_use]
     pub fn close_layer(&mut self, root: NodeId) -> bool {
         if !self.layers.contains(root) {
@@ -296,6 +316,7 @@ impl UiTree {
             ..
         } = self.layers.open.remove(index);
         self.layers.roots.insert(root, None);
+        self.set_pseudo_state(root, PseudoState::OPEN, false);
         if let std::collections::hash_map::Entry::Occupied(mut roots) =
             self.layers.by_surface.entry(surface)
         {
@@ -481,6 +502,16 @@ impl UiTree {
             .collect();
         for target in targets {
             let _ = self.trigger(target.root, &EventKind::Dismiss, source);
+            let _ = self.edit_bound_value(
+                target.root,
+                "open",
+                ValueEdit {
+                    mode: EditMode::Absolute(UiValue::Bool(false)),
+                    phase: EditPhase::Commit,
+                    trigger: crate::CommitPolicy::Change,
+                    source_kind: source,
+                },
+            );
             let _ = self.emit_cue(
                 target.root,
                 CueTrigger::Close,

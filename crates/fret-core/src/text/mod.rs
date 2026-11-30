@@ -92,7 +92,9 @@ macro_rules! text_styles {
 
             pub(crate) fn update_property(&mut self, name: &str, $value: &UiValue) -> Option<bool> {
                 Some(match (name, $value) {
+                    $( $(($name, UiValue::Null) => update(&mut self.$field, $default),)? )+
                     $( $(($name, _) => update(&mut self.$field, $read),)? )+
+                    ("font-family", UiValue::Null) => update(&mut self.font_family, DEFAULT_TEXT_STYLE.font_family.clone()),
                     ("font-family", UiValue::Str(value)) => update_str(&mut self.font_family, value),
                     _ => return None,
                 })

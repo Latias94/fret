@@ -113,7 +113,8 @@ impl UiTree {
         pub(crate) fn is_within(&self, node: NodeId, root: NodeId) -> bool = self.ancestors(node).any(|id| id == root);
         pub(crate) fn route_parent(&self, node: NodeId) -> Option<NodeId> = self.parent(node).filter(|_| !self.layers.is_layer_root(node));
         pub(crate) fn routed_root(&self, id: NodeId) -> NodeId = self.ancestors(id).last().unwrap_or(id);
-        pub(crate) fn interaction_root(&self, id: NodeId) -> NodeId = {
+        /// Returns the containing input surface for a node, including routed layers.
+        pub fn interaction_root(&self, id: NodeId) -> NodeId = {
             let root = self.routed_root(id);
             self.layers.surface(root).or_else(|| self.input.root.filter(|&surface| self.is_within(id, surface))).unwrap_or(root)
         };

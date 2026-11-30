@@ -4,6 +4,7 @@
 //! Timeline blocks use `keyframes pulse { at 0.0 { opacity 0; }; }`. Cues can be declared in
 //! styles or inline with `cue-click="audio/click.ogg" haptic=light`. `#null` clears a cue or animation.
 
+mod configuration;
 mod expand;
 mod reconcile;
 mod semantics;
@@ -25,7 +26,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use self::style::Theme;
+use self::{configuration::EventConfig, style::Theme};
 use crate::blueprint::{BlueprintEntry as Entry, SourceSpan as Span, UiBlueprint};
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
@@ -44,10 +45,10 @@ data_records! {
         templates: FxHashMap<SmolStr, Template>, base: Theme, themes: FxHashMap<SmolStr, Theme>,
         local: FxHashSet<SmolStr>, definitions: Vec<(SmolStr, Entry, bool)>,
         externs: FxHashMap<SmolStr, (Extern, Span)>, actions: FxHashSet<SmolStr>, custom_tags: Vec<CustomTagSpec>,
-        expressions: FxHashMap<(ExprMode, SmolStr), Expr>,
+        expressions: FxHashMap<(ExprMode, SmolStr), Expr>, selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool,
     }
     [] enum Template { Source(usize), Checking, Compiled(usize) }
-    [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Code, Text, Localize }
+    [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Code, Target, Text, Localize }
 }
 
 data_records! {
@@ -74,10 +75,11 @@ data_records! {
         identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>, rules: Vec<Property>,
         style: NodeStyleState, forced: Option<PseudoState>, active: Vec<Property>, effects: Option<Box<Effects>>,
         text_edit: Option<TextEditConfig>, text_selectable: bool, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
-        actions: EventActions, confirmation: bool,
+        event: EventConfig, button_container: bool,
     }
-    [Default] struct NodeStyleState {
-        pseudo: PseudoState, classes: SmolStr, theme: Option<SmolStr>, selector_id: Option<SmolStr>, part: Option<SmolStr>,
+    [Clone, Default, PartialEq] struct NodeStyleState {
+        pseudo: PseudoState, classes: SmallVec<[SmolStr; 2]>, class_bits: u64, attrs: SmallVec<[(SmolStr, UiValue); 2]>, rtl: bool,
+        theme: Option<SmolStr>, selector_id: Option<SmolStr>, part: Option<SmolStr>,
     }
     /// Configures instance-local state without mutating the compiled module.
     [Default] pub struct MountOptions { pub namespace: Option<crate::MountId>, pub track_changes: bool }
@@ -126,5 +128,5 @@ pub fn set_environment(store: &mut DataStore, view: ViewportMetrics, breakpoint:
 }
 
 accessors! {
-    pub(crate) fn is_flow(tag: &str) -> bool = matches!(tag, "if" | "for" | "slot" | "use");
+    pub(crate) fn is_flow(tag: &str) -> bool = matches!(tag, "if" | "else-if" | "else" | "for" | "slot" | "use");
 }

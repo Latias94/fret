@@ -41,6 +41,7 @@ impl BoxModel {
 }
 
 mod grid;
+pub(crate) use grid::parse_grid_tracks;
 pub(crate) mod scroll;
 mod solve;
 use solve::{
@@ -299,6 +300,7 @@ impl StyleColumns {
         let grid = self.grid.get(id);
         let [padding_order, margin_order, inset_order] =
             self.edge_precedence.get(id).copied().unwrap_or_default();
+        let [left, right, top, bottom] = self.layout_border(id).sanitized().0;
         let style = Style {
             size: size.map(Dimension::from),
             direction,
@@ -347,7 +349,13 @@ impl StyleColumns {
                 .unwrap_or(EdgeInsets::ZERO)
                 .physical(direction, margin_order)
                 .map(length_auto),
-            border: length(self.visual[id].border_width),
+            border: Edges {
+                left,
+                right,
+                top,
+                bottom,
+            }
+            .map(length),
             gap: Size::ZERO.map(|_| gap),
             ..Style::DEFAULT
         };
@@ -384,7 +392,7 @@ impl LayoutState {
         pub(crate) fn view(&self) -> Option<ViewportMetrics> = self.viewport.filter(|_| self.popup.is_none());
         pub(crate) fn parent(&self, id: NodeId) -> Option<NodeId> = self.nodes.get(id)?.parent;
         pub(crate) fn root_ids(&self) -> impl Iterator<Item = NodeId> + '_ = self.roots.iter().copied();
-        fn direction(&self, node: NodeId) -> Direction = self.nodes[node].direction.unwrap_or(self.root_direction);
+        pub(crate) fn direction(&self, node: NodeId) -> Direction = self.nodes[node].direction.unwrap_or(self.root_direction);
         pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags) -> () = {
             if flags.contains(DirtyFlags::LAYOUT) {
                 *self.pending.entry(id).or_default() |= flags.contains(DirtyFlags::STYLE);

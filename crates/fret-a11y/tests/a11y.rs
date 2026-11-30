@@ -1863,6 +1863,7 @@ fn dispatches_programmatic_actions_and_protects_ime_preedit() {
     assert_eq!(
         tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::Trigger {
+            payload: None,
             source: button,
             action: ActionId(9),
             source_kind: ChangeSource::Programmatic,

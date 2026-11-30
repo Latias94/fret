@@ -70,6 +70,9 @@ impl BlueprintEntry {
     pub(crate) fn compile(&self, mut resolve: impl FnMut(&str) -> PathId) -> Parsed<Option<Expr>> {
         let expr = match &self.value {
             Literal(_) | Asset(_) => return Ok(None),
+            Expression(code) if self.field().starts_with("bind:") => {
+                Expr::compile_binding_target(code, resolve)
+            }
             Expression(code) => Expr::compile_expr(code, resolve),
             Binding(code) => Expr::compile_template(code, resolve),
             Token(token) => Ok(Expr::Direct(resolve(token))),
@@ -86,7 +89,7 @@ impl BlueprintEntry {
 }
 accessors! {
     pub(crate) fn use_argument(entry: &BlueprintEntry) -> Option<&str> = entry.name.as_deref()
-        .filter(|name| !matches!(*name, "id" | "key" | "theme" | "fallback"));
+        .filter(|name| !matches!(*name, "id" | "key" | "theme" | "fallback" | "when"));
 }
 impl BlueprintNode {
     accessors! {
@@ -385,15 +388,16 @@ const LOOP_INPUTS: &str = "`for` requires `item`, `key` and `in`";
 fn syntax(scope: Scope, tag: &str) -> Option<(&'static [Input], Option<Scope>)> {
     Some(match (scope, tag) {
         (File, "extern") => (&[Name, Name], None),
-        (File, "import") => (&[Uri], None),
+        (File | Theme, "import") => (&[Uri], None),
         (File, "theme") => (&[Name], Some(Theme)),
         (File, "template") => (&[Name], Some(Template)),
         (File | Theme, "style") | (File, "keyframes") => (&[Name], Some(Style)),
         (File | Theme, "tokens") => (&[], Some(Tokens)),
         (File, "state") => (&[Name, Value], None),
         (File, "computed") => (&[Name, Code], None),
-        (Template, "if") => (&[Code], Some(Template)),
-        (Template, "for") => (&[], Some(Template)),
+        (Template, "if" | "else-if") => (&[Code], Some(Template)),
+        (Template, "for" | "else") => (&[], Some(Template)),
+        (Template, "param") => (&[Name], None),
         (File, "action") | (Template, "use" | "slot") => (&[Name], None),
         (File, _) => return None,
         (Tokens | Theme, _) => (&[Value], None),
@@ -423,9 +427,10 @@ fn parse_node(
         let name = entry.name.as_deref();
         let role = match name {
             None => signature.get(position).copied().unwrap_or(Value),
-            Some("as") if (scope, tag) == (File, "import") => Name,
+            Some("as") if tag == "import" && matches!(scope, File | Theme) => Name,
             Some("item" | "key") if is_loop => Name,
             Some("in") if is_loop => Code,
+            Some("when") if scope == Template => Code,
             Some(name) if name.starts_with("bind:") => Code,
             _ => Value,
         };
@@ -545,7 +550,7 @@ accessors! {
                 span.ensure(token_name(&text[1..]), "invalid token reference")?;
                 return Ok(Token(text.as_ref().into()));
             }
-            (Value, RawKind::String(text)) if text.contains('{') => return Ok(Binding(text.as_ref().into())),
+            (Value, RawKind::String(text)) if text.contains(['{', '}']) => return Ok(Binding(text.as_ref().into())),
             (Value, RawKind::String(text)) if PropSchema::lookup("", field).kind == PropType::Asset => return parse_asset(text, span),
             (Value, RawKind::String(text)) => match typed.then(|| literal_string(text)).flatten() {
                 Some(Some(value)) if is_quoted => value,
@@ -729,6 +734,7 @@ fn walk_nodes<'a>(
         visit(node, locals)?;
         if node.tag == "for" {
             locals.extend(node.text("item"));
+            locals.push("index");
         }
         walk_nodes(&node.children, locals, visit)?;
         locals.truncate(depth);
@@ -799,6 +805,9 @@ impl<'a> Manifest<'a> {
         let provided = self.provided.get(template);
         for id in expr.iter().flat_map(Expr::dependencies) {
             let path = self.symbol(id);
+            if path.starts_with("@slot:") {
+                continue;
+            }
             let head = path_head(path);
             let local =
                 || locals.contains(&head) || provided.is_some_and(|params| params.contains(head));

@@ -59,7 +59,7 @@ impl<'a> ValueSlots<'a> {
 data_records! {
     /// Interns data paths, beginning with the locale revision.
     [Clone, Default] pub struct PathInterner {
-        ids: FxHashMap<SmolStr, PathId>, names: Vec<Option<(PathId, SmolStr)>>,
+        ids: FxHashMap<SmolStr, PathId>, names: Vec<Option<(PathId, Option<SmolStr>)>>,
         temporary: FxHashMap<PathId, usize>, free: Vec<usize>, next_temporary: u32,
     }
     /// Ownership of a path in the shared value store.
@@ -75,6 +75,14 @@ impl PathInterner {
     }
 
     pub(crate) fn insert(&mut self, path: &str, temporary: bool) -> (PathId, usize) {
+        self.allocate(Some(path), temporary)
+    }
+
+    pub(crate) fn insert_anonymous(&mut self) -> (PathId, usize) {
+        self.allocate(None, true)
+    }
+
+    fn allocate(&mut self, path: Option<&str>, temporary: bool) -> (PathId, usize) {
         let append = self.names.len() + 1;
         let (id, index) = if temporary {
             assert!(
@@ -93,8 +101,10 @@ impl PathInterner {
             );
             (PathId(append as u32), append)
         };
-        let name = SmolStr::new(path);
-        self.ids.insert(name.clone(), id);
+        let name = path.map(SmolStr::new);
+        if let Some(name) = &name {
+            self.ids.insert(name.clone(), id);
+        }
         if index == append {
             self.names.push(Some((id, name)));
         } else {
@@ -106,7 +116,9 @@ impl PathInterner {
     pub(crate) fn remove(&mut self, id: PathId, recycle: bool) -> usize {
         let index = self.index(id).expect("live interned path");
         let (_, name) = self.names[index - 1].take().expect("live path name");
-        self.ids.remove(&name);
+        if let Some(name) = name {
+            self.ids.remove(&name);
+        }
         if self.temporary.remove(&id).is_some() && recycle {
             self.free.push(index);
         }
@@ -131,16 +143,59 @@ impl PathInterner {
         };
         pub fn resolve(&self, id: PathId) -> Option<&str> = {
             let index = self.index(id)?;
-            if index == 0 { Some(LOCALE_REV_NAME) } else { self.names[index - 1].as_ref().map(|(_, name)| name.as_str()) }
+            if index == 0 { Some(LOCALE_REV_NAME) } else { self.names[index - 1].as_ref()?.1.as_deref() }
         };
         pub(crate) fn entries(&self) -> impl Iterator<Item = (usize, PathId, &str)> =
             std::iter::once((0, PathId::LOCALE_REV, LOCALE_REV_NAME)).chain(
                 self.names.iter().enumerate().filter_map(|(index, entry)| {
                     let (id, name) = entry.as_ref()?;
-                    Some((index + 1, *id, name.as_str()))
+                    Some((index + 1, *id, name.as_deref()?))
                 })
             );
     }
+}
+
+pub(crate) fn row_key(row: &UiValue, key: &str) -> Option<ValueKey> {
+    let value = if key == "self" && !matches!(row, UiValue::Object(_)) {
+        row
+    } else {
+        row_field(row, key)?
+    };
+    ValueKey::try_from(value)
+        .ok()
+        .filter(|key| *key != ValueKey::Null)
+}
+
+pub(crate) fn row_field<'a>(row: &'a UiValue, field: &str) -> Option<&'a UiValue> {
+    if field.is_empty() {
+        return Some(row);
+    }
+    field.split('.').try_fold(row, |value, field| {
+        let UiValue::Object(fields) = value else {
+            return None;
+        };
+        fields.get(field)
+    })
+}
+
+pub(crate) fn replace_row_field(row: &mut UiValue, field: &str, value: UiValue) -> bool {
+    let mut parent = row;
+    let mut fields = field.split('.').peekable();
+    while let Some(field) = fields.next() {
+        let UiValue::Object(object) = parent else {
+            return false;
+        };
+        let object = Arc::make_mut(object);
+        if fields.peek().is_none() {
+            object.insert(field.into(), value);
+            return true;
+        }
+        let Some(child) = object.get_mut(field) else {
+            return false;
+        };
+        parent = child;
+    }
+    false
 }
 
 pub(crate) fn value_is_finite(value: &UiValue) -> bool {

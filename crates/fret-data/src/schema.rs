@@ -5,6 +5,7 @@ use crate::ValueKind;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PropType {
     Any,
+    Bool,
     Text,
     Color,
     Length,
@@ -20,6 +21,7 @@ impl PropType {
 
     pub(crate) fn value_kind(self) -> Option<ValueKind> {
         match self {
+            Self::Bool => Some(ValueKind::Bool),
             Self::Color => Some(ValueKind::Color),
             Self::Length => Some(ValueKind::Length),
             _ => None,
@@ -40,15 +42,16 @@ impl<'a> PropSchema<'a> {
         let name = canonical_property(tag, name);
         let edge = edges(name);
         let kind = match name {
+            "mirror-rtl" => Bool,
             "background" | "text-color" | "tint" | "border-color" | "rim-color" | "ring-color"
             | "shadow-color" | "gradient-start" | "gradient-end" => Color,
             "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
             | "gap" | "font-size" | "line-height" | "letter-spacing" => Length,
             "ring-width" | "ring-offset" | "shadow-offset-x" | "shadow-offset-y"
-            | "shadow-spread" | "gradient-angle" | "backdrop-blur" | "radius" | "border-width"
-            | "shadow-blur" | "font-weight" | "flex-grow" | "flex-shrink" | "opacity"
-            | "duration" | "delay" | "z-index" | "tab-index" | "translate-x" | "translate-y"
-            | "scale-x" | "scale-y" | "rotation" => Scalar,
+            | "shadow-spread" | "gradient-angle" | "backdrop-blur" | "shadow-blur"
+            | "font-weight" | "flex-grow" | "flex-shrink" | "opacity" | "duration" | "delay"
+            | "z-index" | "tab-index" | "translate-x" | "translate-y" | "scale-x" | "scale-y"
+            | "rotation" => Scalar,
             "material" | "texture" | "font" | "font-src" | "image" | "src" => Asset,
             "display" => Enum(&["none", "flex", "grid"]),
             "overflow" | "overflow-x" | "overflow-y" => {
@@ -56,13 +59,16 @@ impl<'a> PropSchema<'a> {
             }
             "direction" => Enum(&["inherit", "ltr", "rtl"]),
             "flex-direction" => Enum(&["row", "row-reverse", "column", "column-reverse"]),
+            "align-self" => Enum(&["auto", "start", "center", "end", "stretch", "baseline"]),
             "pointer-events" => Enum(&["auto", "none", "box-none", "box-only"]),
+            "grid-template-columns" | "grid-template-rows" => Text,
             "value" | "text" | "label" | "font-family" | "locale" | "haptic" | "class" | "id"
             | "item" | "key" | "commit" | "fallback" | "labelled-by" | "described-by"
             | "aria-label" | "role" | "cursor" | "isolation" | "blend-mode" => Text,
             field if field.starts_with("on-") => Text,
             field if field.starts_with("cue-") => Asset,
             _ if edge.is_some() => Length,
+            _ if scalar_edges(name).is_some() => Scalar,
             _ => Any,
         };
         Self { name, kind, edge }
@@ -75,6 +81,10 @@ pub fn canonical_property<'a>(tag: &str, name: &'a str) -> &'a str {
         "bg" => "background",
         "color" => "text-color",
         "align" => "align-items",
+        "border-top-left-radius" => "radius-top-left",
+        "border-top-right-radius" => "radius-top-right",
+        "border-bottom-right-radius" => "radius-bottom-right",
+        "border-bottom-left-radius" => "radius-bottom-left",
         "text" | "label" if is_text_tag(tag) => "value",
         "atlas" => "texture",
         name => name,
@@ -108,5 +118,57 @@ pub(crate) fn edge_group(name: &str) -> Option<(&str, &'static [&'static str; 6]
 }
 
 pub(crate) fn edges(name: &str) -> Option<(&str, &'static [&'static str; 6])> {
-    edge_group(name).filter(|(group, sides)| name == *group || sides.contains(&name))
+    edge_group(name).filter(|(group, sides)| {
+        name == *group || sides.contains(&name) || edge_axis(name).is_some()
+    })
+}
+
+fn edge_axis(name: &str) -> Option<bool> {
+    match name {
+        "padding-x" | "margin-x" => Some(true),
+        "padding-y" | "margin-y" => Some(false),
+        _ => None,
+    }
+}
+
+fn scalar_edges(name: &str) -> Option<(&'static str, &'static [&'static str])> {
+    let (group, sides): (_, &[_]) = match name.split('-').next()? {
+        "border" => (
+            "border-width",
+            &[
+                "border-left-width",
+                "border-right-width",
+                "border-top-width",
+                "border-bottom-width",
+            ],
+        ),
+        "radius" => (
+            "radius",
+            &[
+                "radius-top-left",
+                "radius-top-right",
+                "radius-bottom-right",
+                "radius-bottom-left",
+            ],
+        ),
+        _ => return None,
+    };
+    (name == group || sides.contains(&name)).then_some((group, sides))
+}
+
+/// Expands a canonical property to its longhands, with their group index and physical-clear flag.
+pub(crate) fn edge_targets(
+    name: &str,
+) -> Option<(&str, impl Iterator<Item = (usize, &'static str, bool)> + '_)> {
+    let (group, sides): (_, &[_]) = match edges(name) {
+        Some((group, sides)) => (group, sides),
+        None => scalar_edges(name)?,
+    };
+    let axis = edge_axis(name);
+    let targets = sides.iter().enumerate().filter_map(move |(index, &side)| {
+        let horizontal = !matches!(index, 2 | 3);
+        let shorthand = name == group || axis == Some(horizontal);
+        (shorthand || name == side).then_some((index, side, shorthand && index >= 4))
+    });
+    Some((group, targets))
 }

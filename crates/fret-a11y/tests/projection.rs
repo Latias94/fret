@@ -1112,7 +1112,7 @@ fn context_menu_blur_and_tooltip_actions_stay_in_the_projected_surface() {
     );
     assert!(
         matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger {
-        source, action: ActionId(2), source_kind: ChangeSource::Programmatic,
+        source, action: ActionId(2), source_kind: ChangeSource::Programmatic, ..
     }] if *source == surface)
     );
 

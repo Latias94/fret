@@ -68,6 +68,7 @@ fn typed_edits_keep_unrelated_event_routes_and_invalidate_paint() {
     assert_eq!(
         tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::Trigger {
+            payload: None,
             source: child,
             action: ActionId(2),
             source_kind: ChangeSource::Programmatic
