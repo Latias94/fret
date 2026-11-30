@@ -46,14 +46,14 @@ impl NativePopup {
         anchor: Rect,
         area: Rect,
         scale: f32,
-    ) -> Option<Frame> {
-        ui.store.flush(&mut ui.tree);
+    ) -> Result<Frame, HostError> {
+        ui.flush_mounts(app.frame_mounts(self.surface))?;
         ui.layout_with_app(
             self.surface,
             self.frame_input(ui.root, area, scale, 0.0),
             app,
         );
-        let size = ui.tree.bounds(ui.root)?;
+        let size = ui.tree.bounds(ui.root).ok_or(HostError::PopupUnavailable)?;
         popup_frame(
             anchor,
             [size.width, size.height],
@@ -61,6 +61,7 @@ impl NativePopup {
             scale,
             self.placement,
         )
+        .ok_or(HostError::PopupUnavailable)
     }
 }
 
@@ -144,7 +145,7 @@ impl<A: HostApp> Driver<A> {
         );
         let id = HostWindowId(host.next_window);
         host.next_window += 1;
-        let result = frame.ok_or(HostError::PopupUnavailable).and_then(|frame| {
+        let result = frame.and_then(|frame| {
             self.present_at(
                 event_loop,
                 request.surface,
@@ -286,10 +287,10 @@ impl<A: HostApp> Driver<A> {
         let window = host.windows.get_mut(&id)?;
         let popup = window.popup.as_ref()?;
         let ui = &mut host.surfaces.get_mut(&popup.request.surface)?.0;
-        let frame =
-            popup
-                .request
-                .measure(ui, &mut self.app, target.anchor, target.area, target.scale)?;
+        let frame = popup
+            .request
+            .measure(ui, &mut self.app, target.anchor, target.area, target.scale)
+            .ok()?;
         if window.coordinates.zoom() != zoom {
             window.coordinates.set_zoom(zoom);
             window.extracted = None;

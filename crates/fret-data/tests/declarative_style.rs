@@ -148,3 +148,42 @@ fn layout_cursor_and_typography_properties_reach_the_core_style_paths() {
     assert_eq!(tree.text_style(node).unwrap().max_lines.unwrap().get(), 3);
     assert_eq!(tree.cursor_icon(), CursorIcon::Pointer);
 }
+
+#[test]
+fn template_lengths_and_live_aspect_ratio_reset_use_the_same_style_contract() {
+    let source = parse_blueprint(r#"
+        style "text" { aspect-ratio 2; }
+        style "text:invalid" { aspect-ratio auto; }
+        template Main {
+            text "Content" width=120 min-width="25%" max-width="60vw" min-height="8px" max-height="6rem" line-height="18px" letter-spacing="-1px"
+        }
+    "#).unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let id = tree.children(mounted.root())[0];
+    let style = tree.style(id).unwrap();
+    assert_eq!(
+        [
+            style.min_width,
+            style.max_width,
+            style.min_height,
+            style.max_height
+        ],
+        [
+            Length::Percent(25.0),
+            Length::Vw(60.0),
+            Length::Px(8.0),
+            Length::Rem(6.0),
+        ]
+    );
+    assert_eq!(style.aspect_ratio, Some(2.0));
+    assert_eq!(
+        tree.text_style(id).unwrap().line_height,
+        LineHeight::Absolute(18.0)
+    );
+    assert_eq!(tree.text_style(id).unwrap().letter_spacing, -1.0);
+    tree.set_pseudo_state(id, PseudoState::INVALID, true);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(id).unwrap().aspect_ratio, None);
+}

@@ -103,10 +103,12 @@ records! {
     fn clipboard_key(ui: &mut HostedSurface, event: &InputEvent, clipboard: impl FnOnce(Option<&str>) -> Option<String>) -> bool {
         use fret_core::ChangeSource::Keyboard;
         let InputEvent::KeyDown { stroke, repeat: false } = event else { return false; };
+        if !ui.tree.window_has_focus(ui.root) { return false; }
         let cut = stroke.primary_letter(b'x');
         let paste = stroke.primary_letter(b'v');
         if !cut && !paste && !stroke.primary_letter(b'c') { return false; }
         let Some(id) = ui.tree.focused().filter(|&id| ui.tree.is_text_editing(id)
+            || ui.tree.is_text_selectable(id)
             || ui.tree.text_edit(id).is_some() && ui.tree.semantic_flags(id).contains(fret_core::semantics::SemanticsFlags::READ_ONLY))
         else { return false; };
         let intent = if paste || cut { Interaction::Edit } else { Interaction::Read };

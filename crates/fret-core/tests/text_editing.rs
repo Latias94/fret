@@ -335,3 +335,24 @@ fn multiline_enter_inserts_and_primary_enter_can_submit() {
         matches!(tree.pending_actions(), [UiAction::SetPath { mode: fret_core::EditMode::Absolute(value), phase: EditPhase::Commit, .. }] if value.as_str() == Some("one\ntwo"))
     );
 }
+
+#[test]
+fn inactive_text_sessions_share_unscrolled_paint_and_semantic_geometry() {
+    let mut tree = UiTree::new();
+    let input = editor(&mut tree, "abcdefghij", false, 40.0, 30.0);
+    let other = editor(&mut tree, "next", false, 40.0, 30.0);
+    assert_eq!(tree.focused(), Some(other));
+    tree.set_text_editing(input, true);
+    assert!(tree.set_text_selection_utf16(input, [10; 2]));
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
+    solve(&mut tree, &mut text);
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, input, &mut text, 1.0, &mut list);
+    assert_eq!(list.glyphs()[0].x, 0.0);
+    assert!(caret(&tree, input, &mut text).x > 100.0);
+    assert!(tree.set_focus_in(input, input));
+    extract_draw_list(&tree, input, &mut text, 1.0, &mut list);
+    assert!(list.glyphs()[0].x < -100.0);
+    assert!(caret(&tree, input, &mut text).x <= 40.0);
+}

@@ -167,7 +167,7 @@ fn sparse_matrix_virtualizes_both_axes_and_keeps_only_the_pinned_cell() {
         let sem = tree.semantic_node(pinned).unwrap();
         assert_eq!(
             (sem.role, sem.position_in_set, sem.size_of_set),
-            (SemanticsRole::Option, Some(20_000_000), Some(20_000_000))
+            (SemanticsRole::Option, Some(20_000_000), None)
         );
         let first = grid.node(plan.tiles[0].slot).unwrap();
         let sem = tree.semantic_node(first).unwrap();
@@ -242,20 +242,24 @@ fn sticky_header_pushes_off_and_retains_its_keyed_node() {
     assert_eq!(grid.node(GridSlot::Header(200)), Some(next));
     assert_eq!(tree.children(root).last().copied(), Some(next));
     let sem = tree.semantic_node(next).unwrap();
-    assert_eq!((sem.role, sem.position_in_set), (SemanticsRole::Text, None));
+    assert_eq!(
+        (sem.role, sem.position_in_set, sem.size_of_set),
+        (SemanticsRole::Text, None, None)
+    );
     let item = grid.node(GridSlot::Item(5)).unwrap();
     let sem = tree.semantic_node(item).unwrap();
     assert_eq!(
         (sem.role, sem.position_in_set, sem.size_of_set),
-        (SemanticsRole::Option, Some(4), Some(5))
+        (SemanticsRole::Option, Some(4), None)
     );
+    assert_eq!(tree.semantic_node(root).unwrap().size_of_set, Some(5));
 
     grid.set_sections(vec![section(100, 1..=4), section(200, 5..=6)])
         .unwrap();
     grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
     assert_eq!(grid.node(GridSlot::Item(5)), Some(item));
     let sem = tree.semantic_node(item).unwrap();
-    assert_eq!((sem.position_in_set, sem.size_of_set), (Some(5), Some(6)));
+    assert_eq!((sem.position_in_set, sem.size_of_set), (Some(5), None));
     assert_eq!(tree.semantic_node(root).unwrap().size_of_set, Some(6));
 
     grid.set_options(GridOptions {

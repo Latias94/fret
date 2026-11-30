@@ -245,6 +245,10 @@ fn parse_node(raw: &KdlNode, file: u32, scope: Scope) -> Parsed<BlueprintNode> {
         position += usize::from(name.is_none());
         let coerce = match (scope, edge_group(field)) {
             (Template, _) => tag != "use" && name.is_some_and(typed_property),
+            (File, _) if tag == "state" => !entry
+                .value()
+                .as_string()
+                .is_some_and(|text| text.starts_with('#') && hex_color(text).is_none()),
             (Style, Some((group, sides))) => edge_matches(field, group, sides),
             _ => !text_property(field) || signature == [Value] && name.is_none(),
         };
@@ -353,9 +357,8 @@ accessors! {
         }))
     };
 }
-const TEXT_FIELDS: &str =
-    "value text label font-family locale haptic class id item key commit fallback";
-const TYPED_FIELDS: &str = "bg background color tint text-color border-color width height gap radius border-width shadow-blur font-size font-weight flex-grow flex-shrink opacity duration delay z-index tab-index translate-x translate-y scale-x scale-y rotation";
+const TEXT_FIELDS: &str = "value text label font-family locale haptic class id item key commit fallback labelled-by described-by aria-label role cursor";
+const TYPED_FIELDS: &str = "bg background color tint text-color border-color width height min-width max-width min-height max-height line-height letter-spacing gap radius border-width shadow-blur font-size font-weight flex-grow flex-shrink opacity duration delay z-index tab-index translate-x translate-y scale-x scale-y rotation";
 accessors! {
     fn has_field(table: &str, name: &str) -> bool = table.split_ascii_whitespace().any(|field| field == name);
     fn text_property(name: &str) -> bool = name.starts_with("on-") || has_field(TEXT_FIELDS, name);

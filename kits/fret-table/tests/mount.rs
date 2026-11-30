@@ -389,6 +389,7 @@ fn virtual_nodes_preserve_surviving_keys_and_rebind_reused_cells() {
     table
         .reconcile_nodes(&mut ui.tree, &first, |_, _| {})
         .unwrap();
+    assert_eq!(ui.tree.semantic_node(ui.id).unwrap().size_of_set, Some(3));
     let stable_row = table.row_node(&row("two")).unwrap();
     let stable_cell = table.cell_node(&cell("two", "name")).unwrap();
     let reused_cell = table.cell_node(&cell("one", "name")).unwrap();
@@ -399,11 +400,11 @@ fn virtual_nodes_preserve_surviving_keys_and_rebind_reused_cells() {
     };
     assert_eq!(
         position(&ui.tree, stable_row, SemanticsRole::Row),
-        (Some(2), Some(3))
+        (Some(2), Some(2))
     );
     assert_eq!(
         position(&ui.tree, stable_cell, SemanticsRole::Cell),
-        (Some(1), Some(2))
+        (Some(1), None)
     );
     let live_count = ui.tree.len();
     let second = table.table.window(WindowRequest {
@@ -433,7 +434,7 @@ fn virtual_nodes_preserve_surviving_keys_and_rebind_reused_cells() {
     let third = table.row_node(&row("three")).unwrap();
     assert_eq!(
         position(&ui.tree, third, SemanticsRole::Row),
-        (Some(3), Some(3))
+        (Some(3), Some(2))
     );
 
     let moved = table.table.window(WindowRequest {
@@ -449,7 +450,7 @@ fn virtual_nodes_preserve_surviving_keys_and_rebind_reused_cells() {
     assert_eq!(ui.tree.parent(current), Some(stable_row));
     assert_eq!(
         position(&ui.tree, current, SemanticsRole::Cell),
-        (Some(2), Some(2))
+        (Some(2), None)
     );
 
     table
@@ -468,13 +469,14 @@ fn virtual_nodes_preserve_surviving_keys_and_rebind_reused_cells() {
         .unwrap();
     assert_eq!(table.row_node(&row("two")), Some(stable_row));
     assert_eq!(table.cell_node(&cell("two", "value")), Some(current));
+    assert_eq!(ui.tree.semantic_node(ui.id).unwrap().size_of_set, Some(4));
     assert_eq!(
         position(&ui.tree, stable_row, SemanticsRole::Row),
-        (Some(3), Some(4))
+        (Some(3), Some(1))
     );
     assert_eq!(
         position(&ui.tree, current, SemanticsRole::Cell),
-        (Some(1), Some(1))
+        (Some(1), None)
     );
 }
 

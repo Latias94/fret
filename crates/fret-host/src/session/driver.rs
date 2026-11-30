@@ -12,7 +12,6 @@ use winit::event::{
     WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents};
-use winit::keyboard::{Key, NamedKey};
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{WindowAttributes, WindowId};
@@ -915,15 +914,11 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     is_synthetic,
                     ..
                 } => {
-                    let modifiers = window.modifiers;
-                    if !is_synthetic
-                        && event.state == ElementState::Pressed
-                        && matches!(event.logical_key, Key::Named(NamedKey::Escape))
-                    {
+                    let key = NativeKey::from_winit(&event, window.modifiers, is_synthetic);
+                    if key.cancels_drag() {
                         self.cancel_drag(event_loop);
                     }
-                    NativeKey::from_winit(&event, modifiers, is_synthetic)
-                        .dispatch(|event| self.dispatch(event_loop, id, event));
+                    key.dispatch(|event| self.dispatch(event_loop, id, event));
                 }
                 WindowEvent::Ime(ime) => {
                     if let Some(event) = ime_input(ime) {

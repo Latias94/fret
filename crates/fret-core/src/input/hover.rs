@@ -111,13 +111,7 @@ impl UiTree {
                 if capture.is_some() {
                     continue;
                 }
-                let old = self
-                    .input
-                    .hovers
-                    .iter()
-                    .find(|(pointer, _)| *pointer == id)
-                    .and_then(|(_, path)| path.first().copied());
-                self.hover_at(root, id, point, old);
+                self.hover_at(root, id, point, position.hit);
                 continue;
             }
             let hit = self.layer_hit::<false>(root, point, filter).0;
@@ -160,6 +154,7 @@ impl UiTree {
             id,
             point,
             filtered,
+            hit: None,
         };
         if let Some(previous) = self.input.pointer_positions.iter_mut().find(|p| p.id == id) {
             *previous = value;
@@ -192,6 +187,14 @@ impl UiTree {
         point: [f32; 2],
         hit: Option<NodeId>,
     ) {
+        if let Some(position) = self
+            .input
+            .pointer_positions
+            .iter_mut()
+            .find(|p| p.id == id && p.root == root)
+        {
+            position.hit = hit;
+        }
         let target = hit.filter(|&hit| {
             self.active_input_device() == id.device()
                 && self.can_interact_in(root, hit, Interaction::Pointer)
@@ -226,18 +229,8 @@ impl UiTree {
     }
     pub(super) fn refresh_mouse_cursor(&mut self, root: NodeId) {
         let id = PointerId::Mouse;
-        let root = self
-            .input
-            .pointer_positions
-            .iter()
-            .find(|p| p.id == id)
-            .map_or(root, |p| p.root);
-        let hit = self
-            .input
-            .hovers
-            .iter()
-            .find(|(pointer, _)| *pointer == id)
-            .and_then(|(_, path)| path.first().copied());
+        let position = self.input.pointer_positions.iter().find(|p| p.id == id);
+        let (root, hit) = position.map_or((root, None), |p| (p.root, p.hit));
         self.input.cursor = self.pointer_cursor(root, id, hit);
     }
 
@@ -257,10 +250,19 @@ impl UiTree {
         {
             return Grabbing;
         }
-        let Some(target) = hit.filter(|&hit| self.can_interact_in(root, hit, Interaction::Pointer))
-        else {
+        let Some(target) = hit.filter(|&id| self.kind(id).is_some()) else {
             return Default;
         };
+        if !self.can_interact_in(root, target, Interaction::Pointer) {
+            let mut path = self.routed_ancestors(root, target);
+            return if path.any(|id| self.locally_disabled(id)) {
+                self.routed_ancestors(root, target)
+                    .find_map(|id| self.styles[id].cursor)
+                    .unwrap_or_default()
+            } else {
+                Default
+            };
+        }
         self.routed_ancestors(root, target)
             .find_map(|id| {
                 self.input

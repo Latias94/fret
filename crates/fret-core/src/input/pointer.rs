@@ -2,8 +2,9 @@ use crate::EventKind;
 use std::sync::Arc;
 
 use super::{
-    ButtonState, Capture, CaptureIntercept, CueTrigger, GestureSlop, InputFilters, InputPath,
-    InputResponse, PointerButton, PointerCapture, PointerId, PointerInput, PointerPhase, take_by,
+    ButtonPress, ButtonState, Capture, CaptureIntercept, CueTrigger, GestureSlop, InputFilters,
+    InputPath, InputResponse, PointerButton, PointerCapture, PointerId, PointerInput, PointerPhase,
+    take_by,
 };
 use crate::{
     NodeId, PseudoState, SeatId, UiTree,
@@ -45,10 +46,10 @@ impl UiTree {
         }
         self.input
             .buttons
-            .retain_mut(|(key, state)| match (key.0 == spec.id, *state) {
+            .retain_mut(|press| match (press.key.0 == spec.id, press.state) {
                 (true, ButtonState::AwaitRelease) => false,
                 (true, _) => {
-                    *state = ButtonState::Held;
+                    press.state = ButtonState::Held;
                     true
                 }
                 _ => true,
@@ -145,14 +146,19 @@ impl UiTree {
     }
     pub(super) fn suppress(&mut self, id: PointerId, button: PointerButton) {
         let key = (id, button);
-        let old = take_by(&mut self.input.buttons, |p| p.0 == key);
-        self.input.buttons.push((
+        let old = take_by(&mut self.input.buttons, |p| p.key == key);
+        self.input.buttons.push(ButtonPress {
             key,
-            match old {
-                Some((_, ButtonState::Held | ButtonState::Suppressed)) => ButtonState::Suppressed,
-                _ => ButtonState::AwaitRelease,
+            state: if old
+                .as_ref()
+                .is_some_and(|p| p.state != ButtonState::AwaitRelease)
+            {
+                ButtonState::Suppressed
+            } else {
+                ButtonState::AwaitRelease
             },
-        ));
+            surface: old.and_then(|p| p.surface).or(self.input.root),
+        });
     }
     pub(super) fn cancel_pointer(&mut self, id: PointerId, escape: bool) -> InputResponse {
         let drag = self.pointer_drag(id).is_some() && self.end_drag(true).is_some();
@@ -212,16 +218,14 @@ impl UiTree {
         released
     }
     pub(super) fn release_buttons(&mut self, pointer: PointerId) {
-        self.input
-            .buttons
-            .retain_mut(|&mut ((id, _), ref mut state)| {
-                if pointer != id {
-                    return true;
-                }
-                let suppressed = *state != ButtonState::Held;
-                *state = ButtonState::AwaitRelease;
-                suppressed && !matches!(id, PointerId::Touch(_))
-            });
+        self.input.buttons.retain_mut(|press| {
+            if pointer != press.key.0 {
+                return true;
+            }
+            let suppressed = press.state != ButtonState::Held;
+            press.state = ButtonState::AwaitRelease;
+            suppressed && !matches!(pointer, PointerId::Touch(_))
+        });
     }
     pub(crate) fn remove_subtree_input(&mut self, root: NodeId) {
         if self.input.drag_preview == Some(root) {
@@ -303,7 +307,10 @@ impl UiTree {
         {
             self.end_drag(true);
         }
-        if self.track_button(id, phase) {
+        if matches!(phase, Down(button) if button != PointerButton::Primary) {
+            self.break_click_sequence_in(root);
+        }
+        if self.track_button(root, id, phase) {
             return InputResponse::routed(None, true);
         }
         if matches!(phase, Down(PointerButton::Secondary))
@@ -330,7 +337,7 @@ impl UiTree {
             if let Up(button) = phase
                 && releases
             {
-                take_by(&mut self.input.buttons, |p| p.0 == (id, button));
+                take_by(&mut self.input.buttons, |p| p.key == (id, button));
             }
             return InputResponse::routed(None, true);
         }
@@ -356,6 +363,7 @@ impl UiTree {
         {
             self.dismiss_layer(layer, source, SeatId::PRIMARY, true);
             if let Down(button) = phase {
+                self.break_click_sequence_in(root);
                 if !layer.click_through_dismiss {
                     self.suppress(id, button);
                     return InputResponse::routed(None, true);
@@ -366,6 +374,16 @@ impl UiTree {
             (hit, shield) = self.layer_hit::<false>(root, point, filters.hit);
         }
         let target = capture.map(|c| c.target).or(hit);
+        if matches!(phase, Down(PointerButton::Primary))
+            && (hit.is_none() || shield && capture.is_some())
+        {
+            self.break_click_sequence_in(root);
+        }
+        let wheel = match phase {
+            Wheel([x, y], modifiers) if modifiers.shift && x == 0.0 => Some([y, 0.0]),
+            Wheel(delta, _) => Some(delta),
+            _ => None,
+        };
         let mut response = InputResponse::routed(target, shield);
         if passthrough {
             response.consumed = shield || capture.is_some();
@@ -396,7 +414,14 @@ impl UiTree {
         };
         self.route(root, target, path);
         if let Some(disabled) = self.disabled_in(path) {
-            if matches!(phase, Down(PointerButton::Primary)) {
+            if let Some(delta) = wheel {
+                let enabled = path
+                    .iter()
+                    .rposition(|id| self.locally_disabled(*id))
+                    .map_or(0, |i| i + 1);
+                response.consumed |= self.route_wheel(&path[enabled..], delta, source);
+            } else if matches!(phase, Down(PointerButton::Primary)) {
+                self.break_click_sequence_in(root);
                 let _ = self.emit_cue(
                     disabled,
                     CueTrigger::Disabled,
@@ -404,6 +429,36 @@ impl UiTree {
                     SeatId::PRIMARY,
                     point,
                 );
+                if touch
+                    && capture.is_none()
+                    && let Some(scroll) = path.iter().copied().find(|&node| {
+                        self.styles[node].scrolls()
+                            && self.can_interact_in(root, node, Interaction::Pointer)
+                    })
+                {
+                    self.stop_scroll_motion(scroll);
+                    self.set_capture(
+                        id,
+                        Some(Capture {
+                            spec: PointerCapture {
+                                id,
+                                button: PointerButton::Primary,
+                                target: scroll,
+                                pointer_lock: false,
+                                cancel_on_escape: false,
+                            },
+                            surface: root,
+                            // An inert press can hand over to scrolling without activating anything.
+                            press: Some(super::Press {
+                                point,
+                                owner: disabled,
+                                count: 0,
+                                shifted: false,
+                            }),
+                            touch_scroll: None,
+                        }),
+                    );
+                }
             }
             return response;
         }
@@ -419,6 +474,7 @@ impl UiTree {
             };
             if let Some(intercepted) = self.capture_route(path, event, source) {
                 if let Down(button) = phase {
+                    self.break_click_sequence_in(root);
                     self.suppress(id, button);
                 }
                 return InputResponse::routed(Some(intercepted), true);
@@ -449,9 +505,11 @@ impl UiTree {
         }
         if matches!(phase, Down(PointerButton::Primary)) {
             let focus = viewport.then_some(target).or_else(|| {
-                path.iter()
-                    .copied()
-                    .find(|&id| accepts_focus(&self.styles[id]) || self.is_text_selectable(id))
+                path.iter().copied().find(|&id| {
+                    accepts_focus(&self.styles[id])
+                        || self.is_text_selectable(id)
+                        || self.is_modal_container(id)
+                })
             });
             if let Some(focus) = focus {
                 self.focus_in(root, SeatId::PRIMARY, Some(focus), FocusCause::Pointer);
@@ -484,7 +542,7 @@ impl UiTree {
                 );
                 self.start_text_selection(
                     root,
-                    target,
+                    focus.unwrap_or(target),
                     point,
                     press.count,
                     self.input_modifiers().shift,
@@ -492,17 +550,16 @@ impl UiTree {
             }
         }
         if matches!(phase, Move(_)) && stored.is_some_and(|c| c.press.is_some()) {
-            self.extend_text_selection(root, target, point);
+            self.extend_text_selection(
+                root,
+                self.focused()
+                    .filter(|&id| path.contains(&id))
+                    .unwrap_or(target),
+                point,
+            );
         }
         response.consumed |= match phase {
-            Wheel([x, y], modifiers) => {
-                let delta = if modifiers.shift && x == 0.0 {
-                    [y, 0.0]
-                } else {
-                    [x, y]
-                };
-                self.route_wheel(path, delta, source)
-            }
+            Wheel(..) => self.route_wheel(path, wheel.unwrap_or_default(), source),
             Down(PointerButton::Secondary)
                 if self.bubble(path, &EventKind::ContextMenu, source) =>
             {
@@ -510,7 +567,10 @@ impl UiTree {
             }
             _ => self.bubble(path, &phase.event(), source),
         };
-        if let Some((press, hit)) = press.and_then(|c| c.press).zip(hit)
+        if let Some((press, hit)) = press
+            .and_then(|c| c.press)
+            .filter(|press| press.count > 0)
+            .zip(hit)
             && self.can_interact_in(root, hit, Interaction::Pointer)
         {
             path.clear();
@@ -565,22 +625,33 @@ impl UiTree {
             path.truncate(index + 1);
         }
     }
-    pub(super) fn track_button(&mut self, id: PointerId, phase: PointerPhase) -> bool {
+    pub(super) fn track_button(
+        &mut self,
+        root: NodeId,
+        id: PointerId,
+        phase: PointerPhase,
+    ) -> bool {
         use PointerPhase::{Down, Move, Up};
         match phase {
             Down(button) | Up(button) => {
                 let press = (id, button);
                 let buttons = &mut self.input.buttons;
-                let old = take_by(buttons, |p| p.0 == press);
+                let old = take_by(buttons, |p| p.key == press);
                 if matches!(phase, Up(_)) {
-                    return old.is_some_and(|(_, state)| state != ButtonState::Held);
+                    return old.is_some_and(|p| p.state != ButtonState::Held);
                 }
-                buttons.push((press, ButtonState::Held));
+                buttons.push(ButtonPress {
+                    key: press,
+                    state: ButtonState::Held,
+                    surface: Some(root),
+                });
                 self.switch_device(SeatId::PRIMARY, id.device());
             }
-            _ if self.input.buttons.iter().any(|&((pointer, _), state)| {
-                pointer == id && state == ButtonState::Suppressed
-            }) =>
+            _ if self
+                .input
+                .buttons
+                .iter()
+                .any(|p| p.key.0 == id && p.state == ButtonState::Suppressed) =>
             {
                 return true;
             }

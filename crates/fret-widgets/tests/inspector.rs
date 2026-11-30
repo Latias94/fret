@@ -520,6 +520,70 @@ fn text_input_publishes_one_session_until_enter_blur_or_escape() {
 }
 
 #[test]
+fn shortcut_and_unfocused_escape_preserve_a_retained_numeric_conflict() {
+    for active in [true, false] {
+        let mut fixture = Fixture::new();
+        let node = fixture.editor("gain", 0);
+        fixture.confirm(node);
+        assert!(fixture.send(InputEvent::TextCommit("1.2".into())).consumed);
+        assert!(
+            fixture
+                .widgets
+                .set_value(&mut fixture.tree, node, Value::F64(0.75))
+        );
+        if !active {
+            let _ = fixture.send(InputEvent::WindowFocus(false));
+        }
+        fixture.tree.set_text_editing(node, false);
+        assert_eq!(fixture.tree.focused(), Some(node));
+        assert!(!fixture.tree.is_text_editing(node));
+
+        let modifiers = if active {
+            Modifiers::PRIMARY
+        } else {
+            Modifiers::default()
+        };
+        assert!(
+            !fixture
+                .send(InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(KeyCode::Escape, modifiers),
+                    repeat: false,
+                })
+                .consumed
+        );
+        assert_eq!(fixture.tree.kind(node), Some(&NodeKind::Text("1.2".into())));
+        assert!(
+            fixture
+                .tree
+                .semantic_node(node)
+                .unwrap()
+                .description
+                .unwrap()
+                .contains("Value changed externally")
+        );
+        assert!(fixture.drain().is_empty());
+
+        if !active {
+            let _ = fixture.send(InputEvent::WindowFocus(true));
+        }
+        assert!(fixture.send(key(KeyCode::Escape)).consumed);
+        assert_eq!(
+            fixture.tree.kind(node),
+            Some(&NodeKind::Text("0.75".into()))
+        );
+        assert!(
+            fixture
+                .tree
+                .semantic_node(node)
+                .unwrap()
+                .description
+                .is_none()
+        );
+        assert!(fixture.drain().is_empty());
+    }
+}
+
+#[test]
 fn rejected_rollback_commits_the_retained_value_in_the_same_transaction() {
     let mut fixture = Fixture::new();
     let (node, path, original, edited) = fixture.scrub_position();

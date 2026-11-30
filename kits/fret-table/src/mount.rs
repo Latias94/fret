@@ -294,6 +294,7 @@ impl MountedTable {
                 &row.row.key,
                 SemanticsRole::Row,
                 Some((row.index, window.row_count)),
+                Some(window.column_count),
             );
             if let TableRowKey::Data(row) = &row.row.key {
                 for column in &window.columns {
@@ -306,6 +307,7 @@ impl MountedTable {
                         &key,
                         SemanticsRole::Cell,
                         Some((column.index, window.column_count)),
+                        None,
                     );
                 }
             }

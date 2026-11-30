@@ -3,9 +3,9 @@ use std::sync::{Arc, Weak};
 use fret_render::{Color, Rect};
 
 use super::{
-    ButtonState, Capture, CueTrigger, CursorIcon, DragKindId, DragPayload, DropHit, DropTarget,
-    DropZone, HitFilter, InputFilters, InputResponse, PointerButton, PointerId, PointerInput,
-    PointerPhase, SeatId, UiAction, take_by,
+    ButtonPress, ButtonState, Capture, CueTrigger, CursorIcon, DragKindId, DragPayload, DropHit,
+    DropTarget, DropZone, HitFilter, InputFilters, InputResponse, PointerButton, PointerId,
+    PointerInput, PointerPhase, SeatId, UiAction, take_by,
 };
 use crate::{
     NodeId, NodeKind, NodeStyle, PointerEvents, Transform2d, TreeId, UiTree,
@@ -70,11 +70,16 @@ impl UiTree {
 
     /// Detaches the drag for transfer. Hover can resume before the originating window sees release.
     pub fn take_drag_session(&mut self) -> Option<DragSession> {
+        let surface = self.drag_surface();
         let drag = self.end_drag(false)?;
         let key = (drag.pointer, PointerButton::Primary);
-        take_by(&mut self.input.buttons, |entry| entry.0 == key);
+        take_by(&mut self.input.buttons, |entry| entry.key == key);
         if !matches!(drag.pointer, PointerId::Touch(_)) {
-            self.input.buttons.push((key, ButtonState::AwaitRelease));
+            self.input.buttons.push(ButtonPress {
+                key,
+                state: ButtonState::AwaitRelease,
+                surface,
+            });
         }
         Some(drag)
     }
@@ -170,7 +175,11 @@ impl UiTree {
             return Err(drag);
         }
         self.set_capture(drag.pointer, None);
-        self.track_button(drag.pointer, PointerPhase::Down(PointerButton::Primary));
+        self.track_button(
+            root,
+            drag.pointer,
+            PointerPhase::Down(PointerButton::Primary),
+        );
         self.input.drag_preview = Some(preview);
         self.input.drag = Some(drag);
         self.move_drag_preview(point);
@@ -197,7 +206,7 @@ impl UiTree {
         point: [f32; 2],
         capture: Capture,
     ) -> Option<()> {
-        let [x, y] = capture.press?.point;
+        let [x, y] = capture.press.filter(|press| press.count > 0)?.point;
         let [dx, dy] = [point[0] - x, point[1] - y];
         let distance = dx * dx + dy * dy;
         let slop = self.gesture_slop(capture.spec.id);

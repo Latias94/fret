@@ -4,7 +4,9 @@ use fret_render::Rect;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
-    Composition, TextEditState, TextLayoutCache, first_line_caret,
+    Composition, TextEditState, TextLayoutCache,
+    edit::{LINE_BREAKS, single_line_text},
+    first_line_caret,
     history::{EditKind, EditSelection},
 };
 use crate::{
@@ -89,6 +91,26 @@ impl UiTree {
         let Some(edit) = self.text_edits.get_mut(id).filter(|edit| edit.is_editing()) else {
             return false;
         };
+        let sanitized = single_line_text(edit, text);
+        let selected = selected.and_then(|range| {
+            let range = byte_range(text, range)?;
+            let offset = |byte| {
+                text[..byte]
+                    .chars()
+                    .filter(|ch| !LINE_BREAKS.contains(ch))
+                    .map(char::len_utf8)
+                    .sum::<usize>()
+            };
+            Some(if sanitized.len() == text.len() {
+                range
+            } else {
+                offset(range.start)..offset(range.end)
+            })
+        });
+        if sanitized.is_empty() {
+            return self.clear_preedit(root, id, true);
+        }
+        let text = sanitized.as_ref();
         edit.pending_ime_commit = false;
         let mut mark = edit.composition.take().unwrap_or_else(|| {
             edit.history.stop_coalescing();
@@ -103,12 +125,24 @@ impl UiTree {
         let start = mark.marked.start;
         edit.replace(mark.marked, text);
         mark.marked = start..start + text.len();
-        if let Some(range) = selected.and_then(|range| byte_range(text, range)) {
+        if let Some(range) = selected {
             edit.selection = [start + range.start, start + range.end];
         }
         edit.composition = Some(mark);
         self.sync_text_draft(id);
         true
+    }
+
+    pub(crate) fn blur_editor_ime(&mut self, root: NodeId, id: NodeId) {
+        let _ = self.cancel_preedit(root, id);
+        let secret = self.secret_text(id);
+        if let Some(edit) = self.text_edits.get_mut(id) {
+            edit.reset_reveal();
+            edit.history.stop_coalescing();
+            if secret {
+                edit.history.clear();
+            }
+        }
     }
 
     pub(crate) fn cancel_preedit(&mut self, root: NodeId, id: NodeId) -> bool {
@@ -158,7 +192,7 @@ impl UiTree {
             let node = self.focused()?;
             if !self.can_interact_in(root, node, Interaction::Edit) { return None; }
             let edit = self.active_text_edit(node)?;
-            text.refresh_editor(self, node)?;
+            text.refresh_editor(self, root, node)?;
             let marked = edit.marked_range();
             let caret = edit.caret();
             let (content, style) = self.text_layout_inputs(node);
@@ -184,13 +218,14 @@ impl UiTree {
             Some(edit.to_utf16(edit.marked_range()?))
         };
         pub fn text_for_range_utf16(&self, id: NodeId, range: Utf16Range) -> Option<&str> = {
+            if self.secret_text(id) { return None; }
             let edit = self.text_edit(id)?;
             edit.draft.get(edit.utf16_byte_range(range)?)
         };
         /// Returns a UTF-16 caret index at a surface-space point using the current layout.
         pub fn char_index_for_point_utf16(&self, id: NodeId, point: [f32; 2], text: &mut TextLayoutCache) -> Option<usize> = {
             let edit = self.text_edit(id)?;
-            text.refresh_editor(self, id)?;
+            text.refresh_editor(self, self.interaction_root(id), id)?;
             Some(edit.utf16_offset(self.text_byte_at(id, edit, point)?))
         };
         /// Sets the anchor and focus in UTF-16 order, including backwards selections.
@@ -221,7 +256,7 @@ impl UiTree {
         pub fn bounds_for_range_utf16(&self, id: NodeId, range: Utf16Range, text: &mut TextLayoutCache) -> Option<Rect> = {
             let edit = self.text_edit(id)?;
             let bytes = edit.utf16_byte_range(range)?;
-            text.refresh_editor(self, id)?;
+            text.refresh_editor(self, self.interaction_root(id), id)?;
             let area = edit.range_bounds(bytes)?;
             Some(self.node_to_surface(id)?.bounds(area))
         };

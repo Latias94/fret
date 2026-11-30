@@ -80,6 +80,9 @@ impl UiTree {
     /// Reveals a node through its enclosing scroll views on this surface.
     #[must_use]
     pub fn scroll_into_view(&mut self, root: NodeId, id: NodeId) -> bool {
+        if self.has_presentation_flag(id, crate::semantics::SemanticsFlags::HIDDEN) {
+            return false;
+        }
         let Some(rect) = self.bounds(id) else {
             return false;
         };
@@ -166,30 +169,39 @@ impl UiTree {
             return false;
         };
         let axes = style.scroll_axes();
-        let before = self.scroll_offset(id);
-        let moved = self.scroll_by(id, delta, false);
         if self.reduced_motion() {
-            return moved;
+            return self.scroll_by(id, delta, false);
         }
-        let after = self.scroll_offset(id);
+        let before = self.scroll_offset(id);
         let limit = self.scroll_limit(id);
         let track = self.scroll_motion.tracks.entry(id).or_default();
         track.held = true;
         track.velocity = [0.0; 2];
         track.rebound = [None; 2];
-        let next = std::array::from_fn(|i| {
-            if !axes[i] || limit[i] == 0.0 || !delta[i].is_finite() {
+        let previous = track.overshoot;
+        let delta = std::array::from_fn(|i| {
+            let step = delta[i];
+            if !axes[i] || limit[i] == 0.0 || !step.is_finite() {
+                track.overshoot[i] = 0.0;
                 return 0.0;
             }
-            let remainder = delta[i] - (after[i] - before[i]);
-            let overshoot = track.overshoot[i];
-            if remainder == 0.0 {
-                0.0
+            if step * track.overshoot[i] < 0.0 {
+                let unwind = step.abs().min(track.overshoot[i].abs()).copysign(step);
+                track.overshoot[i] += unwind;
+                step - unwind
             } else {
-                (overshoot + remainder * 0.28).clamp(-MAX_OVERSHOOT, MAX_OVERSHOOT)
+                step
             }
         });
-        let changed = mem::replace(&mut track.overshoot, next) != next;
+        let moved = self.scroll_by(id, delta, false);
+        let after = self.scroll_offset(id);
+        let track = self.scroll_motion.tracks.entry(id).or_default();
+        for i in 0..2 {
+            let remainder = delta[i] - (after[i] - before[i]);
+            track.overshoot[i] =
+                (track.overshoot[i] + remainder * 0.28).clamp(-MAX_OVERSHOOT, MAX_OVERSHOOT);
+        }
+        let changed = track.overshoot != previous;
         moved | self.spatial_changed(id, changed)
     }
 

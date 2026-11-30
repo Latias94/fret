@@ -271,3 +271,105 @@ fn wheel_without_a_scrollable_hit_can_pass_through() {
     );
     assert!(!response.consumed);
 }
+
+#[test]
+fn disabled_descendant_does_not_swallow_scroll_gestures() {
+    let mut tree = UiTree::new();
+    let root = viewport(&mut tree, 100.0, 60.0);
+    let child = tree
+        .spawn_child(root, NodeKind::Box, box_size(100.0, 400.0))
+        .unwrap();
+    tree.set_pseudo_state(child, fret_core::PseudoState::DISABLED, true);
+    layout(&mut tree);
+    assert_eq!(tree.hit_test(root, 8.0, 40.0), Some(child));
+    assert!(
+        tree.dispatch_input(
+            root,
+            PointerPhase::Wheel([0.0, 15.0], Modifiers::default())
+                .at(PointerId::Mouse, [8.0, 40.0])
+        )
+        .consumed
+    );
+    assert_eq!(tree.scroll_offset(root), [0.0, 15.0]);
+    swipe(&mut tree, root, &[55.0, 32.0]);
+    assert_eq!(tree.scroll_offset(root), [0.0, 38.0]);
+    assert!(
+        !tree.has_active_animations(),
+        "slop crossing alone creates no flick"
+    );
+    assert!(!tree.tick_animations(0.07));
+    assert_eq!(tree.scroll_offset(root), [0.0, 38.0]);
+}
+
+#[test]
+fn touch_overscroll_holds_on_zero_delta_and_unwinds_before_reverse_scroll() {
+    let mut tree = UiTree::new();
+    let root = viewport(&mut tree, 100.0, 60.0);
+    let child = tree
+        .spawn_child(root, NodeKind::Box, box_size(100.0, 300.0))
+        .unwrap();
+    layout(&mut tree);
+    let id = PointerId::Touch(5);
+    let _ = tree.dispatch_input(
+        root,
+        PointerPhase::Down(PointerButton::Primary).at(id, [8.0, 20.0]),
+    );
+    let step = |tree: &mut UiTree, dy, y| {
+        let _ = tree.dispatch_input(root, PointerPhase::Move([0.0, dy]).at(id, [8.0, y]));
+        tree.visual_bounds(child).unwrap().y
+    };
+    let displaced = step(&mut tree, 20.0, 40.0);
+    assert!(displaced > 5.0);
+    assert_eq!(step(&mut tree, 0.0, 40.0), displaced);
+    assert!((step(&mut tree, -2.0, 38.0) - (displaced - 2.0)).abs() < 0.001);
+    assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+    let reverse = step(&mut tree, -10.0, 28.0);
+    assert!(reverse < 0.0 && (reverse - (displaced - 12.0)).abs() < 0.001);
+    assert_eq!(tree.scroll_offset(root)[1], -reverse);
+}
+
+#[test]
+fn reveal_skips_hidden_nodes_and_preserves_motion_on_other_axes() {
+    use fret_core::layout::Display;
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        box_size(100.0, 60.0).with(|s| s.overflow_y = Overflow::Scroll),
+    );
+    let child = tree
+        .spawn_child(root, NodeKind::Box, box_size(200.0, 300.0))
+        .unwrap();
+    let item = tree
+        .spawn_child(
+            child,
+            NodeKind::Box,
+            box_size(20.0, 15.0).with(|s| {
+                s.position = Position::Absolute;
+                s.inset.left = Some(Length::Px(140.0));
+                s.inset.top = Length::Px(35.0);
+            }),
+        )
+        .unwrap();
+    layout(&mut tree);
+    swipe(&mut tree, root, &[45.0, 30.0, 20.0]);
+    assert_eq!(tree.scroll_offset(root), [0.0, 25.0]);
+    assert!(tree.has_active_animations());
+    assert!(!tree.scroll_into_view(root, item));
+    assert!(tree.has_active_animations());
+    tree.style_mut(item, |s| {
+        s.inset.top = Length::Px(200.0);
+    })
+    .unwrap();
+    layout(&mut tree);
+    tree.style_mut(item, |s| s.display = Display::None).unwrap();
+    assert!(!tree.scroll_into_view(root, item));
+    tree.style_mut(item, |s| s.display = Display::Flex).unwrap();
+    tree.set_semantics(
+        item,
+        Some(
+            fret_core::semantics::SemanticsNode::default()
+                .with(|s| s.flags.insert(fret_core::semantics::SemanticsFlags::HIDDEN)),
+        ),
+    );
+    assert!(!tree.scroll_into_view(root, item));
+}

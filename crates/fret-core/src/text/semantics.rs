@@ -89,8 +89,7 @@ impl LineRuns {
         if !self.run.lengths.is_empty()
             && (self.run.direction != direction || self.run.lengths.len() == usize::from(u8::MAX))
         {
-            let next = Self::new(self.run.line, byte, self.run.bounds, direction);
-            output.push(std::mem::replace(self, next).finish(false));
+            self.split(output, direction);
         }
         self.run.direction = direction;
         while words.next_if(|&offset| offset < byte).is_some() {}
@@ -101,6 +100,16 @@ impl LineRuns {
         self.run.lengths.push(length);
         self.run.positions.push(x);
         self.run.widths.push(width);
+    }
+
+    fn split(&mut self, output: &mut Vec<SemanticTextRun>, direction: TextDirection) {
+        let next = Self::new(
+            self.run.line,
+            self.run.bytes.end,
+            self.run.bounds,
+            direction,
+        );
+        output.push(std::mem::replace(self, next).finish(false));
     }
 
     fn fill_gap(
@@ -168,15 +177,23 @@ pub(super) fn shape_runs(value: &str, layout: &TextLayout, origin: Rect) -> Vec<
         );
         let mut spans = LineRuns::new(index, byte, bounds, direction(layout.is_rtl()));
         let mut pen = x;
-        for run in line.runs() {
+        for (visual_index, run) in line.runs().enumerate() {
             let next = pen + run.advance();
-            visual_runs.push((run, [pen, next]));
+            visual_runs.push((run, [pen, next], visual_index));
             pen = next;
         }
-        visual_runs.sort_by_key(|(run, _)| run.text_range().start);
-        for (run, [left, right]) in visual_runs.drain(..) {
+        visual_runs.sort_by_key(|(run, _, _)| run.text_range().start);
+        let mut previous_visual = None;
+        for (run, [left, right], visual_index) in visual_runs.drain(..) {
             let rtl = run.is_rtl();
             let direction = direction(rtl);
+            // A logical neighbor may be separated by other text after Parley's BiDi reorder.
+            let adjacent = if rtl {
+                Some(visual_index + 1)
+            } else {
+                visual_index.checked_sub(1)
+            };
+            let mut split = previous_visual.is_some() && previous_visual != adjacent;
             let mut pen = if rtl { right } else { left };
             for cluster in run.clusters() {
                 let mut range = cluster.text_range();
@@ -186,7 +203,11 @@ pub(super) fn shape_runs(value: &str, layout: &TextLayout, origin: Rect) -> Vec<
                 range.start = range.start.max(spans.run.bytes.end);
                 if !range.is_empty() {
                     spans.fill_gap(&mut output, value, range.start, &mut words);
+                    if std::mem::take(&mut split) {
+                        spans.split(&mut output, direction);
+                    }
                     spans.push(&mut output, &value[range], direction, edges, &mut words);
+                    previous_visual = Some(visual_index);
                 }
                 pen = next;
             }

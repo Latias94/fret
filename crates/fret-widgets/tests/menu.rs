@@ -121,6 +121,20 @@ impl MenuUi {
         );
     }
 
+    fn hover(&mut self, node: NodeId) -> InputResponse {
+        let rect = self.tree.visual_bounds(node).unwrap();
+        self.move_to(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5)
+    }
+
+    fn move_to(&mut self, x: f32, y: f32) -> InputResponse {
+        self.send(InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            x,
+            y,
+            delta: [0.0; 2],
+        })
+    }
+
     fn semantic_action(&mut self, target: NodeId, action: A) -> bool {
         let handled = self.widgets.run_semantic_action(
             &mut self.tree,
@@ -414,4 +428,87 @@ fn nested_menu_routes_gamepad_and_pointer_and_closes_the_group_on_commit() {
     assert!(!ui.tree.layers().contains(ui.popup));
     assert_eq!(ui.tree.focused(), Some(ui.trigger));
     assert!(ui.tree.pending_actions().is_empty());
+}
+
+#[test]
+fn hovering_menu_siblings_switches_or_closes_the_nested_branch() {
+    let mut ui = MenuUi::new(
+        vec![
+            MenuItem::submenu(
+                "First",
+                vec![MenuItem::submenu(
+                    "Deeper",
+                    vec![MenuItem::option("Leaf A")],
+                )],
+            ),
+            MenuItem::submenu("Disabled", vec![MenuItem::option("Leaf B")]).with_disabled(true),
+            MenuItem::submenu("Second", vec![MenuItem::option("Leaf C")]),
+            MenuItem::option("Plain"),
+        ],
+        None,
+    );
+    let [first, disabled, second, plain]: [NodeId; 4] =
+        ui.tree.children(ui.popup).try_into().unwrap();
+    let first_popup = ui.tree.children(first)[0];
+    let disabled_popup = ui.tree.children(disabled)[0];
+    let second_popup = ui.tree.children(second)[0];
+    let deeper = ui.tree.children(first_popup)[0];
+    let deeper_popup = ui.tree.children(deeper)[0];
+
+    assert!(ui.key(KeyCode::Arrow(NavDirection::Down)).consumed);
+    assert_eq!(ui.hover(first).target, Some(first));
+    assert!(ui.tree.layers().contains(first_popup));
+    assert_eq!(ui.hover(deeper).target, Some(deeper));
+    assert!(ui.tree.layers().contains(deeper_popup));
+    assert!(ui.tree.semantic_flags(deeper).contains(F::EXPANDED));
+
+    assert_eq!(ui.hover(disabled).target, Some(disabled));
+    assert!(!ui.tree.layers().contains(disabled_popup));
+    assert!(ui.tree.layers().contains(deeper_popup));
+    assert_eq!(ui.hover(second).target, Some(second));
+    assert!(ui.tree.layers().contains(second_popup));
+    assert!(!ui.tree.layers().contains(first_popup));
+    assert!(!ui.tree.layers().contains(deeper_popup));
+    assert!(!ui.tree.semantic_flags(first).contains(F::EXPANDED));
+    assert!(!ui.tree.semantic_flags(deeper).contains(F::EXPANDED));
+
+    assert_eq!(ui.hover(plain).target, Some(plain));
+    assert!(!ui.tree.layers().contains(second_popup));
+    assert!(ui.tree.layers().contains(ui.popup));
+    assert!(ui.tree.pending_actions().is_empty());
+}
+
+#[test]
+fn diagonal_hover_uses_the_core_safe_triangle_instead_of_the_raw_sibling_hit() {
+    let mut ui = MenuUi::new(
+        vec![
+            MenuItem::submenu(
+                "More",
+                vec![
+                    MenuItem::option("A"),
+                    MenuItem::option("B"),
+                    MenuItem::option("C"),
+                ],
+            ),
+            MenuItem::option("Sibling"),
+        ],
+        None,
+    );
+    let [anchor, sibling]: [NodeId; 2] = ui.tree.children(ui.popup).try_into().unwrap();
+    let child = ui.tree.children(anchor)[0];
+    assert!(ui.key(KeyCode::Arrow(NavDirection::Down)).consumed);
+    assert!(ui.key(KeyCode::Arrow(NavDirection::Right)).consumed);
+    assert_eq!(ui.hover(anchor).target, Some(anchor));
+
+    let rect = ui.tree.visual_bounds(sibling).unwrap();
+    let (x, y) = (rect.x + rect.width * 0.9, rect.y + rect.height * 0.25);
+    assert_eq!(ui.tree.hit_test(ui.root, x, y), Some(sibling));
+    assert_eq!(ui.move_to(x, y).target, Some(anchor));
+    assert!(ui.tree.layers().contains(child));
+
+    let leaf = ui.tree.children(child)[1];
+    assert_eq!(ui.hover(leaf).target, Some(leaf));
+    assert!(ui.tree.layers().contains(child));
+    assert_eq!(ui.hover(sibling).target, Some(sibling));
+    assert!(!ui.tree.layers().contains(child));
 }

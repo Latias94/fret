@@ -470,28 +470,30 @@ impl<K: Eq + Hash> NodePool<K> {
     }
 
     /// Publishes the role and set position of a resident item and returns its node.
-    /// Pass the zero-based index and total from the current collection after reconciling,
-    /// including for surviving keys. `None` clears the position for slots such as headers.
+    /// Pass the zero-based index and full parent count after reconciling, including for
+    /// surviving keys. Use `None` for slots outside that set, such as list headers.
+    /// The caller publishes the parent count on the container's `size_of_set`.
+    /// For a slot that itself contains a collection, `child_count` is its full size.
     pub fn set_item_semantics(
         &self,
         tree: &mut UiTree,
         key: &K,
         role: SemanticsRole,
         position: Option<(usize, usize)>,
+        child_count: Option<usize>,
     ) -> Option<NodeId> {
         let node = self.get(key).filter(|&node| tree.kind(node).is_some())?;
-        let (position, size) = match position {
-            Some((index, size)) if index < size => (Some(index + 1), Some(size)),
-            _ => (None, None),
-        };
+        let position = position
+            .filter(|&(index, parent_count)| index < parent_count)
+            .map(|(index, _)| index + 1);
         let current = tree.authored_semantics(node);
         if !current.is_some_and(|sem| {
-            (sem.role, sem.position_in_set, sem.size_of_set) == (role, position, size)
+            (sem.role, sem.position_in_set, sem.size_of_set) == (role, position, child_count)
         }) {
             let mut sem = current.cloned().unwrap_or_default();
             sem.role = role;
             sem.position_in_set = position;
-            sem.size_of_set = size;
+            sem.size_of_set = child_count;
             tree.set_semantics(node, Some(sem));
         }
         Some(node)

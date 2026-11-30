@@ -1,4 +1,4 @@
-use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler, common_filter};
 use fret_a11y::accesskit::{
     Action, ActionData, ActionRequest, Affine, Node, NodeId as AccessId, Point, Role, ScrollHint,
     ScrollUnit, Toggled, TreeId, TreeUpdate, Uuid,
@@ -386,6 +386,73 @@ fn projects_live_regions_virtual_collection_metadata_and_new_roles() {
     let status = node(&delta, access_id(status));
     assert_eq!(status.label(), Some("Project opened"));
     assert_eq!(status.live(), Some(accesskit::Live::Polite));
+}
+
+#[test]
+fn collection_members_inherit_counts_from_their_nearest_container() {
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let table = box_node(&mut tree, Some(root));
+    let row = box_node(&mut tree, Some(table));
+    let cell = box_node(&mut tree, Some(row));
+    let list = box_node(&mut tree, Some(root));
+    let content = box_node(&mut tree, Some(list));
+    let item = box_node(&mut tree, Some(content));
+    for (id, role, position, count) in [
+        (table, R::Table, None, Some(12)),
+        (row, R::Row, Some(10), Some(4)),
+        (cell, R::Cell, Some(3), None),
+        (list, R::ListBox, None, Some(200)),
+        (item, R::Option, Some(143), None),
+    ] {
+        tree.set_semantics(
+            id,
+            Some(SemanticsNode::new(role).with(|sem| {
+                sem.position_in_set = position;
+                sem.size_of_set = count;
+            })),
+        );
+    }
+
+    let mut projection = Projection::new(TreeId::ROOT);
+    let initial = projection.update(&mut tree, root);
+    let mut consumer = Tree::new(initial, true);
+    let check = |consumer: &Tree, rows, columns, items| {
+        let get = |id| {
+            consumer
+                .state()
+                .node_by_tree_local_id(access_id(id), TreeId::ROOT)
+                .unwrap()
+        };
+        assert_eq!(get(table).data().row_count(), Some(rows));
+        assert_eq!(get(row).data().row_index(), Some(9));
+        assert_eq!(get(cell).data().column_index(), Some(2));
+        for (id, index, inherited) in [(row, 9, rows), (cell, 2, columns), (item, 142, items)] {
+            let node = get(id);
+            assert_eq!(node.position_in_set(), Some(index));
+            assert_eq!(
+                node.size_of_set_from_container(&common_filter),
+                Some(inherited)
+            );
+        }
+        assert_eq!(get(cell).size_of_set(), None);
+        assert_eq!(get(item).size_of_set(), None);
+    };
+    check(&consumer, 12, 4, 200);
+
+    for (id, size) in [(table, 13), (row, 6), (list, 250)] {
+        let sem = tree.authored_semantics(id).unwrap().clone();
+        tree.set_semantics(id, Some(sem.with(|sem| sem.size_of_set = Some(size))));
+    }
+    let delta = projection.update(&mut tree, root);
+    assert!(
+        delta
+            .nodes
+            .iter()
+            .all(|(id, _)| ![cell, item].map(access_id).contains(id))
+    );
+    consumer.update_and_process_changes(delta, &mut IgnoreChanges);
+    check(&consumer, 13, 6, 250);
 }
 
 #[test]

@@ -47,6 +47,12 @@ impl UiTree {
         self.text_edit(id).is_some_and(TextEditState::selectable)
     }
 
+    pub(crate) fn text_selection_visible(&self, root: NodeId, id: NodeId) -> bool {
+        self.focused() == Some(id)
+            && self.selection_edit(id).is_some()
+            && self.can_interact_in(root, id, Interaction::Read)
+    }
+
     pub(crate) fn start_text_selection(
         &mut self,
         root: NodeId,
@@ -71,7 +77,7 @@ impl UiTree {
         let mut span = self
             .selection_span_at(id, edit, point, unit)
             .unwrap_or([previous[1]; 2]);
-        if extend {
+        if extend && (edit.is_editing() || edit.selection_gesture.is_some()) {
             span[0] = previous[0];
         }
         self.text_edits[id].selection_gesture = Some(SelectionGesture { span, unit });

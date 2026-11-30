@@ -1,9 +1,12 @@
-use super::{HostedSurface, NativeKey, surface_input};
+use super::{HostedSurface, NativeKey, ime_input, surface_input};
 use fret_core::{
-    ActionId, InputEvent, NodeKind, NodeStyle, UiTree,
+    ActionId, InputEvent, NodeKind, NodeStyle, UiTree, Utf16Range,
     input::{KeyBinding, KeyChord, KeyCode, KeyStroke, Modifiers},
 };
-use winit::{event::ElementState, keyboard::Key};
+use winit::{
+    event::{ElementState, Ime},
+    keyboard::Key,
+};
 
 #[test]
 fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
@@ -72,6 +75,79 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
         .dispatch_input(root, InputEvent::TextCommit("你".into()));
     press(&mut ui, "v", Modifiers::default());
     assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "hi你v");
+}
+
+#[test]
+fn unfocused_native_clipboard_leaves_the_preserved_editor_untouched() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Text("typed".into()), NodeStyle::default());
+    tree.set_text_input(root, Some(Default::default()));
+    tree.set_focus(Some(root));
+    assert!(tree.set_text_selection_utf16(root, [1, 4]));
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    surface_input(&mut ui, &InputEvent::WindowFocus(false), |_| None);
+    assert!(!ui.tree.window_has_focus(root));
+    assert_eq!(ui.tree.focused(), Some(root));
+    assert!(ui.tree.is_text_editing(root));
+
+    let press = |letter: &str| InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Character(letter.into()), Modifiers::PRIMARY),
+        repeat: false,
+    };
+    for letter in ["c", "x", "v"] {
+        let response = surface_input(&mut ui, &press(letter), |_| {
+            panic!("unfocused editor accessed the native clipboard for {letter}")
+        });
+        assert!(!response.consumed);
+    }
+    assert_eq!(
+        ui.tree.selected_range_utf16(root),
+        Some(Utf16Range::new(1, 4))
+    );
+    assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "typed");
+
+    surface_input(&mut ui, &InputEvent::WindowFocus(true), |_| None);
+    let pasted = surface_input(&mut ui, &press("v"), |write| {
+        assert_eq!(write, None);
+        Some("X".into())
+    });
+    assert!(pasted.consumed);
+    assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "tXd");
+}
+
+#[test]
+fn native_ime_disable_after_blur_preserves_selection_and_allows_a_new_composition() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Text("value".into()), NodeStyle::default());
+    tree.set_text_input(root, Some(Default::default()));
+    tree.set_focus(Some(root));
+    assert!(tree.set_text_selection_utf16(root, [1, 3]));
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let preedit = ime_input(Ime::Preedit("候🐱".into(), Some((7, 7)))).unwrap();
+    assert!(surface_input(&mut ui, &preedit, |_| None).consumed);
+    assert_eq!(
+        ui.tree.marked_range_utf16(root),
+        Some(Utf16Range::new(1, 4))
+    );
+    assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "v候🐱ue");
+
+    surface_input(&mut ui, &InputEvent::WindowFocus(false), |_| None);
+    assert_eq!(ui.tree.marked_range_utf16(root), None);
+    let clear = ime_input(Ime::Disabled).unwrap();
+    surface_input(&mut ui, &clear, |_| None);
+    assert!(!surface_input(&mut ui, &preedit, |_| None).consumed);
+    assert_eq!(
+        ui.tree.selected_range_utf16(root),
+        Some(Utf16Range::new(1, 3))
+    );
+    assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "value");
+
+    surface_input(&mut ui, &InputEvent::WindowFocus(true), |_| None);
+    assert!(surface_input(&mut ui, &preedit, |_| None).consumed);
+    let commit = ime_input(Ime::Commit("你".into())).unwrap();
+    assert!(surface_input(&mut ui, &commit, |_| None).consumed);
+    assert_eq!(ui.tree.marked_range_utf16(root), None);
+    assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "v你ue");
 }
 
 #[test]

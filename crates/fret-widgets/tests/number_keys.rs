@@ -279,7 +279,17 @@ fn numeric_keys_leave_text_and_composition_with_the_editor() {
     assert!(ui.key(KeyCode::Escape).consumed);
     assert!(!ui.tree.is_text_editing(ui.id));
     ui.assert_label("12");
-    assert!(ui.actions().is_empty());
+    assert_eq!(
+        ui.actions()
+            .into_iter()
+            .map(|(phase, mode, _)| (phase, mode))
+            .collect::<Vec<_>>(),
+        [
+            (EditPhase::Begin, EditMode::Absolute(UiValue::I64(12))),
+            (EditPhase::Live, EditMode::Absolute(UiValue::I64(34))),
+            (EditPhase::Cancel, EditMode::Absolute(UiValue::I64(12))),
+        ]
+    );
 }
 
 #[test]
@@ -375,4 +385,154 @@ fn fine_integer_scrub_accumulates_substeps_and_escape_restores_the_base() {
     assert_eq!(ui.key(KeyCode::Escape).pointer_lock, Some(false));
     assert_eq!(ui.actions(), [edit(EditPhase::Cancel, 10)]);
     ui.assert_label("10");
+}
+
+#[test]
+fn valid_typed_values_preview_once_and_commit_on_blur() {
+    let mut ui = NumberUi::new(
+        UiValue::F64(0.2),
+        NumberRange::Float { min: 0.0, max: 1.0 },
+        0.025,
+    );
+    assert!(ui.key(KeyCode::Enter).consumed);
+    for (draft, expected) in [("0.5", 0.5), ("0.75", 0.75)] {
+        let len = ui.tree.text_edit(ui.id).unwrap().draft().len();
+        assert!(ui.tree.set_text_selection_utf16(ui.id, [0, len]));
+        assert!(ui.send(InputEvent::TextCommit(draft.into())).consumed);
+        let mut phases = Vec::new();
+        if expected == 0.5 {
+            phases.push((
+                EditPhase::Begin,
+                EditMode::Absolute(UiValue::F64(0.2)),
+                ChangeSource::Keyboard,
+            ));
+        }
+        phases.push((
+            EditPhase::Live,
+            EditMode::Absolute(UiValue::F64(expected)),
+            ChangeSource::Keyboard,
+        ));
+        assert_eq!(ui.actions(), phases);
+        assert!(
+            ui.widgets
+                .set_value(&mut ui.tree, ui.id, UiValue::F64(expected))
+        );
+        assert!(ui.tree.semantic_node(ui.id).unwrap().description.is_none());
+        assert!(ui.key(KeyCode::Arrow(NavDirection::Left)).consumed);
+        assert!(ui.actions().is_empty());
+    }
+    assert!(ui.key(KeyCode::Tab).consumed);
+    assert_ne!(ui.tree.focused(), Some(ui.id));
+    assert_eq!(
+        ui.actions(),
+        [(
+            EditPhase::Commit,
+            EditMode::Absolute(UiValue::F64(0.75)),
+            ChangeSource::Keyboard
+        )]
+    );
+    ui.assert_label("0.75");
+}
+
+#[test]
+fn disabling_or_locking_a_typed_number_cancels_live_work_and_clears_invalid_feedback() {
+    for state in [PseudoState::DISABLED, PseudoState::READ_ONLY] {
+        let mut ui = NumberUi::new(
+            UiValue::F64(0.2),
+            NumberRange::Float { min: 0.0, max: 1.0 },
+            0.025,
+        );
+        let feedback = ui
+            .tree
+            .spawn(NodeKind::Text("".into()), NodeStyle::default());
+        assert!(
+            ui.widgets
+                .set_number_feedback_label(&mut ui.tree, ui.id, feedback)
+        );
+        assert!(ui.key(KeyCode::Enter).consumed);
+        assert!(ui.send(InputEvent::TextCommit("0.5".into())).consumed);
+        assert_eq!(
+            ui.actions()
+                .iter()
+                .map(|(phase, _, _)| *phase)
+                .collect::<Vec<_>>(),
+            [EditPhase::Begin, EditPhase::Live]
+        );
+        assert!(ui.send(InputEvent::TextCommit(".7".into())).consumed);
+        assert!(ui.actions().is_empty());
+        assert!(ui.tree.pseudo_state(ui.id).contains(PseudoState::INVALID));
+        assert_eq!(
+            ui.tree.kind(feedback),
+            Some(&NodeKind::Text("Enter a valid number.".into()))
+        );
+        ui.tree.set_pseudo_state(ui.id, state, true);
+        ui.widgets.prune(&mut ui.tree);
+        assert_eq!(
+            ui.actions(),
+            [(
+                EditPhase::Cancel,
+                EditMode::Absolute(UiValue::F64(0.2)),
+                ChangeSource::Programmatic
+            )]
+        );
+        assert!(!ui.tree.is_text_editing(ui.id));
+        assert!(!ui.tree.pseudo_state(ui.id).contains(PseudoState::INVALID));
+        assert_eq!(ui.tree.kind(feedback), Some(&NodeKind::Text("".into())));
+        ui.assert_label("0.2");
+    }
+}
+
+#[test]
+fn touch_number_scrub_wins_against_ancestor_scroll() {
+    use fret_core::layout::Overflow;
+    let mut ui = NumberUi::new(
+        UiValue::I64(10),
+        NumberRange::Integer { min: 0, max: 100 },
+        1.0,
+    );
+    ui.tree
+        .style_mut(ui.id, |style| style.flex_shrink = 0.0)
+        .unwrap();
+    ui.tree
+        .style_mut(ui.root, |s| s.overflow_y = Overflow::Scroll)
+        .unwrap();
+    ui.tree
+        .spawn_child(
+            ui.root,
+            NodeKind::Box,
+            NodeStyle::default().with(|s| {
+                s.height = Length::Px(200.0);
+                s.flex_shrink = 0.0;
+            }),
+        )
+        .unwrap();
+    layout_tree(
+        &mut ui.tree,
+        ViewportMetrics::new((200.0, 80.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    assert!(ui.tree.scroll_limit(ui.root)[1] > 0.0);
+    assert!(ui.tree.set_scroll_offset(ui.root, [0.0, 12.0]));
+    let finger = PointerId::Touch(7);
+    assert!(
+        ui.send(PointerPhase::Down(PointerButton::Primary).at(finger, [40.0, 15.0]))
+            .consumed
+    );
+    assert!(
+        ui.send(PointerPhase::Move([20.0, 15.0]).at(finger, [60.0, 30.0]))
+            .consumed
+    );
+    assert_eq!(
+        ui.tree.pointer_capture(finger).map(|c| c.target),
+        Some(ui.id)
+    );
+    assert_eq!(ui.tree.scroll_offset(ui.root), [0.0, 12.0]);
+    assert_eq!(ui.numeric().value, 30.0);
+    assert_eq!(
+        ui.actions()
+            .iter()
+            .map(|(phase, _, _)| *phase)
+            .collect::<Vec<_>>(),
+        [EditPhase::Begin, EditPhase::Live]
+    );
 }

@@ -2,11 +2,13 @@ use fret_core::{
     ActionId, ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, KeyBinding, KeyChord,
     KeyCode, KeyStroke, NavDirection, NodeId, NodeKind, NodeStyle, PathId, PointerButton,
     PointerId, PseudoState, Transform2d, UiAction, UiTree, UiValue,
-    layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree},
+    layout::{EdgeInsets, FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree},
     semantics::{Orientation, SemanticActionRequest, SemanticsActions as A, SemanticsRole},
 };
 use fret_render::Color;
-use fret_widgets::primitives::{Primitive, ScrollBar, Slider, SplitPane, Widgets};
+use fret_widgets::primitives::{
+    DragNumber, NumberRange, Primitive, ScrollBar, Slider, SplitPane, Widgets,
+};
 
 struct Ui {
     tree: UiTree,
@@ -361,6 +363,174 @@ fn split_pane_drag_clamps_both_panes_and_double_click_resets_the_divider() {
         ui.edits(id, path),
         [(EditPhase::Commit, 0.65, ChangeSource::Programmatic)]
     );
+}
+
+#[test]
+fn split_endpoints_fill_the_inner_space_when_either_pane_is_capped() {
+    use Orientation::{Horizontal, Vertical};
+
+    for (orientation, ratio, max_sizes, expected, effective) in [
+        (Horizontal, 0.0, [f32::INFINITY, 120.0], [80.0, 120.0], 0.4),
+        (Vertical, 1.0, [120.0, f32::INFINITY], [120.0, 80.0], 0.6),
+        (Horizontal, 0.0, [f32::INFINITY, 400.0], [0.0, 200.0], 0.0),
+        (Vertical, 1.0, [400.0, f32::INFINITY], [200.0, 0.0], 1.0),
+    ] {
+        let mut ui = Ui::new();
+        let mut config = SplitPane::new(ratio);
+        config.orientation = orientation;
+        config.max_sizes = max_sizes;
+        config.divider_style = sized(10.0, 10.0);
+        let dimensions = if orientation == Horizontal {
+            (234.0, 60.0)
+        } else {
+            (60.0, 234.0)
+        };
+        let owner = ui.spawn(
+            Primitive::SplitPane(Box::new(config)),
+            sized(dimensions.0, dimensions.1).with(|style| {
+                style.padding = EdgeInsets::all(Length::Px(8.0));
+                style.border_width = 4.0;
+            }),
+        );
+        ui.layout();
+        let [first, divider, second]: [NodeId; 3] = ui.tree.children(owner).try_into().unwrap();
+        let extent = |node| {
+            let rect = ui.tree.bounds(node).unwrap();
+            if orientation == Horizontal {
+                rect.width
+            } else {
+                rect.height
+            }
+        };
+        assert_eq!([extent(first), extent(second)], expected);
+        assert_eq!(ui.numeric(divider), effective);
+    }
+}
+
+#[test]
+fn split_limits_reference_the_container_even_when_two_caps_prevent_filling_it() {
+    let mut ui = Ui::new();
+    let mut config = SplitPane::new(0.5);
+    config.max_sizes = [50.0, 90.0];
+    config.divider_style.width = Length::Px(10.0);
+    let id = ui.spawn(
+        Primitive::SplitPane(Box::new(config)),
+        sized(230.0, 60.0).with(|style| {
+            style.padding = EdgeInsets::all(Length::Px(10.0));
+        }),
+    );
+    ui.tree
+        .set_transform(
+            id,
+            Transform2d {
+                rotation: std::f32::consts::FRAC_PI_4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    ui.layout();
+    let [first, divider, second]: [NodeId; 3] = ui.tree.children(id).try_into().unwrap();
+    assert_eq!(ui.tree.bounds(first).unwrap().width, 50.0);
+    assert_eq!(ui.tree.bounds(second).unwrap().width, 90.0);
+    let semantics = ui.tree.semantic_node(divider).unwrap();
+    let numeric = semantics.numeric.unwrap();
+    assert_eq!((numeric.min, numeric.max), (0.55, 0.55));
+    assert!(!semantics.actions.contains(A::SET_VALUE));
+}
+
+#[test]
+fn range_activation_stays_with_the_focused_control_in_a_clickable_container() {
+    let mut ui = Ui::new();
+    ui.tree.set_click_action(ui.root, Some(ActionId(19)));
+    let scroll = ui.spawn(Primitive::ScrollView, sized(100.0, 60.0));
+    ui.tree
+        .spawn_child(scroll, NodeKind::Box, sized(100.0, 160.0))
+        .unwrap();
+    let slider = ui.spawn(
+        Primitive::Slider(Box::new(Slider::new(0.5, 0.0, 1.0))),
+        sized(100.0, 24.0),
+    );
+    let split = ui.spawn(
+        Primitive::SplitPane(Box::new(SplitPane::new(0.5))),
+        sized(100.0, 40.0),
+    );
+    let divider = ui.tree.children(split)[1];
+    let scrollbar = ui.spawn(
+        Primitive::ScrollBar(Box::new(ScrollBar::new(scroll, Orientation::Vertical))),
+        sized(20.0, 100.0),
+    );
+    ui.layout();
+
+    for target in [slider, divider, scrollbar] {
+        assert!(ui.tree.set_focus_in(ui.root, target));
+        assert!(ui.key(KeyCode::Space).consumed);
+        assert_eq!(ui.tree.input_activation(), Some(target));
+        assert!(ui.tree.pending_actions().is_empty());
+    }
+    let rect = ui.tree.visual_bounds(divider).unwrap();
+    let (x, y) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+    assert!(ui.press(x, y).consumed);
+    assert!(ui.release(x, y).consumed);
+    assert_eq!(ui.tree.input_activation(), Some(divider));
+    assert!(ui.tree.pending_actions().is_empty());
+}
+
+#[test]
+fn split_divider_and_number_drags_win_over_an_ancestor_touch_scroll() {
+    let mut ui = Ui::new();
+    ui.tree
+        .style_mut(ui.root, |style| style.overflow_x = Overflow::Scroll)
+        .unwrap();
+    let mut config = SplitPane::new(0.5);
+    config.divider_style.width = Length::Px(10.0);
+    let split = ui.spawn(Primitive::SplitPane(Box::new(config)), sized(210.0, 60.0));
+    let divider = ui.tree.children(split)[1];
+    let number = ui.spawn(
+        Primitive::DragNumber(DragNumber {
+            value: UiValue::I64(50),
+            range: NumberRange::Integer { min: 0, max: 100 },
+            speed: 1.0,
+            path: None,
+        }),
+        sized(100.0, 24.0),
+    );
+    ui.tree
+        .spawn_child(ui.root, NodeKind::Box, sized(640.0, 10.0))
+        .unwrap();
+    ui.layout();
+    assert!(ui.tree.scroll_limit(ui.root)[0] >= 30.0);
+
+    let touch = PointerId::Touch(1);
+    for (target, value) in [(divider, 0.35), (number, 20.0)] {
+        let rect = ui.tree.visual_bounds(target).unwrap();
+        let (x, y) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+        let press = ui.send(InputEvent::PointerDown {
+            id: touch,
+            x,
+            y,
+            button: PointerButton::Primary,
+        });
+        assert_eq!(press.target, Some(target));
+        let drag = ui.send(InputEvent::PointerMove {
+            id: touch,
+            x: x - 30.0,
+            y,
+            delta: [-30.0, 0.0],
+        });
+        assert_eq!(drag.target, Some(target));
+        let capture = ui.tree.pointer_capture(touch).unwrap();
+        assert_eq!(capture.target, target);
+        assert!(capture.cancel_on_escape);
+        assert_eq!(ui.tree.scroll_offset(ui.root), [0.0; 2]);
+        assert_eq!(ui.numeric(target), value);
+        let _ = ui.send(InputEvent::PointerUp {
+            id: touch,
+            x: x - 30.0,
+            y,
+            button: PointerButton::Primary,
+        });
+        assert!(ui.tree.pointer_capture(touch).is_none());
+    }
 }
 
 #[test]

@@ -42,12 +42,20 @@ impl NativeKey<'_> {
         }
     }
 
-    /// Routes the key command before offering printable text to the editor.
-    pub fn dispatch(self, send: impl FnMut(InputEvent) -> InputResponse) {
-        self.dispatch_on(cfg!(target_os = "macos"), send);
+    pub(super) fn cancels_drag(&self) -> bool {
+        !self.is_synthetic
+            && self.state == ElementState::Pressed
+            && !self.repeat
+            && !self.modifiers.shortcut()
+            && matches!(self.key, Key::Named(NamedKey::Escape))
     }
 
-    fn dispatch_on(self, macos: bool, mut send: impl FnMut(InputEvent) -> InputResponse) {
+    /// Routes the key command before offering printable text to the editor.
+    pub fn dispatch(self, send: impl FnMut(InputEvent) -> InputResponse) {
+        self.dispatch_on(std::env::consts::OS, send);
+    }
+
+    fn dispatch_on(self, os: &str, mut send: impl FnMut(InputEvent) -> InputResponse) {
         if self.is_synthetic {
             return;
         }
@@ -62,9 +70,14 @@ impl NativeKey<'_> {
             .text
             .filter(|text| text.chars().any(|ch| !ch.is_control()));
         let mods = self.modifiers;
-        // Winit can report AltGr text with Ctrl/Alt already cleared. If Alt is
-        // present, require right Alt and a changed character to distinguish it from shortcuts.
-        let alt_graph = !macos
+        // Winit can report AltGr with Ctrl and Alt cleared. When Alt is set,
+        // Shift alone can explain a character change such as 1 becoming !.
+        let alt_graph_modifiers = match os {
+            "macos" => false,
+            "windows" => mods.ctrl,
+            _ => mods.ctrl || !mods.shift,
+        };
+        let alt_graph = alt_graph_modifiers
             && mods.alt
             && !mods.meta
             && self.right_alt
@@ -125,7 +138,7 @@ impl NativeKey<'_> {
         });
         if response.accepts_text
             && !matches!(self.key, Key::Dead(_))
-            && (alt_graph || !mods.ctrl && !mods.meta && (macos || !mods.alt))
+            && (alt_graph || !mods.ctrl && !mods.meta && (os == "macos" || !mods.alt))
             && let Some(text) = printable
         {
             let text = if text.chars().any(char::is_control) {
@@ -324,11 +337,33 @@ mod tests {
         let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
         tree.set_text_input(node, Some(Default::default()));
         tree.set_focus(Some(node));
-        for (text, base, ctrl, alt, right_alt, physical) in [
-            ("@", "q", false, false, false, K::KeyQ),
-            ("€", "e", false, true, true, K::KeyE),
-            ("{", "7", true, true, true, K::Digit7),
-            ("}[]\\|~", "0", true, true, true, K::Digit0),
+        let plain = Modifiers::default();
+        let alt = Modifiers { alt: true, ..plain };
+        let ctrl_alt = Modifiers { ctrl: true, ..alt };
+        for (os, text, base, modifiers, physical) in [
+            ("windows", "@", "q", plain, K::KeyQ),
+            ("linux", "€", "e", alt, K::KeyE),
+            ("windows", "{", "7", ctrl_alt, K::Digit7),
+            (
+                "windows",
+                "}[]\\|~",
+                "0",
+                Modifiers {
+                    shift: true,
+                    ..ctrl_alt
+                },
+                K::Digit0,
+            ),
+            (
+                "linux",
+                "|",
+                "0",
+                Modifiers {
+                    shift: true,
+                    ..plain
+                },
+                K::Digit0,
+            ),
         ] {
             let physical_key = native_physical_key(W::Code(physical));
             assert_eq!(physical_key, PhysicalKey::from_ascii(base.as_bytes()[0]));
@@ -339,17 +374,13 @@ mod tests {
                 state: ElementState::Pressed,
                 repeat: false,
                 text: Some(text),
-                modifiers: Modifiers {
-                    ctrl,
-                    alt,
-                    ..Default::default()
-                },
-                right_alt,
+                modifiers,
+                right_alt: true,
                 is_synthetic: false,
             }
-            .dispatch_on(false, |event| tree.dispatch_input(node, event));
+            .dispatch_on(os, |event| tree.dispatch_input(node, event));
         }
-        assert_eq!(tree.text_edit(node).unwrap().draft(), "@€{}[]\\|~");
+        assert_eq!(tree.text_edit(node).unwrap().draft(), "@€{}[]\\|~|");
     }
 
     #[test]
@@ -360,66 +391,126 @@ mod tests {
         };
         let alt_shift = Modifiers { shift: true, ..alt };
         let ctrl_alt = Modifiers { ctrl: true, ..alt };
-        for (base, text, modifiers, right_alt) in [
+        let shortcuts = [
             (None, " ", alt, false),
             (None, " ", alt, true),
             (Some("1"), "!", alt_shift, false),
             (Some("/"), "?", alt_shift, false),
+            (Some("1"), "!", alt_shift, true),
+            (Some("/"), "?", alt_shift, true),
+            (Some("ß"), "?", alt_shift, true),
             (Some("é"), "é", alt, false),
             (Some("é"), "£", alt, false),
             (Some("é"), "É", alt, true),
             (Some("3"), "3", ctrl_alt, false),
             (Some("8"), "[", ctrl_alt, false),
-        ] {
-            let (key, unmodified, command) = match base {
-                Some(base) => (
-                    Key::Character(text.into()),
-                    Key::Character(base.into()),
-                    KeyCode::Character(base.into()),
-                ),
-                None => (
-                    Key::Named(NamedKey::Space),
-                    Key::Named(NamedKey::Space),
-                    KeyCode::Space,
-                ),
-            };
-            let mut tree = UiTree::new();
-            let node = tree.spawn(NodeKind::Text("typed".into()), NodeStyle::default());
-            tree.set_text_input(node, Some(Default::default()));
-            tree.set_focus(Some(node));
-            tree.keymap_mut().bind(KeyBinding {
-                chord: KeyChord::Single(KeyStroke::logical(command, modifiers)),
-                context: None,
-                action: ActionId(1),
-                layer: 0,
-                allow_in_text_input: true,
-                repeat: false,
-            });
-            NativeKey {
-                key: &key,
-                key_without_modifiers: Some(unmodified),
-                physical_key: None,
-                state: ElementState::Pressed,
-                repeat: false,
-                text: Some(text),
-                modifiers,
-                right_alt,
-                is_synthetic: false,
-            }
-            .dispatch_on(false, |event| tree.dispatch_input(node, event));
+        ];
+        for os in ["windows", "linux"] {
+            let windows_alt_only = (os == "windows").then_some((Some("q"), "@", alt, true));
+            for (base, text, modifiers, right_alt) in shortcuts.into_iter().chain(windows_alt_only)
+            {
+                let (key, unmodified, command) = match base {
+                    Some(base) => (
+                        Key::Character(text.into()),
+                        Key::Character(base.into()),
+                        KeyCode::Character(base.into()),
+                    ),
+                    None => (
+                        Key::Named(NamedKey::Space),
+                        Key::Named(NamedKey::Space),
+                        KeyCode::Space,
+                    ),
+                };
+                let mut tree = UiTree::new();
+                let node = tree.spawn(NodeKind::Text("typed".into()), NodeStyle::default());
+                tree.set_text_input(node, Some(Default::default()));
+                tree.set_focus(Some(node));
+                tree.keymap_mut().bind(KeyBinding {
+                    chord: KeyChord::Single(KeyStroke::logical(command, modifiers)),
+                    context: None,
+                    action: ActionId(1),
+                    layer: 0,
+                    allow_in_text_input: true,
+                    repeat: false,
+                });
+                NativeKey {
+                    key: &key,
+                    key_without_modifiers: Some(unmodified),
+                    physical_key: None,
+                    state: ElementState::Pressed,
+                    repeat: false,
+                    text: Some(text),
+                    modifiers,
+                    right_alt,
+                    is_synthetic: false,
+                }
+                .dispatch_on(os, |event| tree.dispatch_input(node, event));
 
-            assert_eq!(tree.text_edit(node).unwrap().draft(), "typed", "{key:?}");
-            assert!(
-                matches!(
-                    tree.take_actions().as_slice(),
-                    [UiAction::Trigger {
-                        action: ActionId(1),
-                        ..
-                    }]
-                ),
-                "{key:?} with {modifiers:?}"
-            );
+                assert_eq!(
+                    tree.text_edit(node).unwrap().draft(),
+                    "typed",
+                    "{os} {key:?}"
+                );
+                assert!(
+                    matches!(
+                        tree.take_actions().as_slice(),
+                        [UiAction::Trigger {
+                            action: ActionId(1),
+                            ..
+                        }]
+                    ),
+                    "{os} {key:?} with {modifiers:?}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn native_drag_cancel_requires_an_initial_escape_without_shortcut_modifiers() {
+        let plain = Modifiers::default();
+        let mut key = NativeKey {
+            key: &Key::Named(NamedKey::Escape),
+            key_without_modifiers: None,
+            physical_key: native_physical_key(W::Code(K::Escape)),
+            state: ElementState::Pressed,
+            repeat: false,
+            text: None,
+            modifiers: plain,
+            right_alt: false,
+            is_synthetic: false,
+        };
+        assert!(key.cancels_drag());
+        key.modifiers = Modifiers {
+            shift: true,
+            ..plain
+        };
+        assert!(key.cancels_drag());
+        for modifiers in [
+            Modifiers {
+                ctrl: true,
+                ..plain
+            },
+            Modifiers { alt: true, ..plain },
+            Modifiers {
+                meta: true,
+                ..plain
+            },
+        ] {
+            key.modifiers = modifiers;
+            assert!(!key.cancels_drag(), "{modifiers:?}");
+        }
+        key.modifiers = plain;
+        key.repeat = true;
+        assert!(!key.cancels_drag());
+        key.repeat = false;
+        key.state = ElementState::Released;
+        assert!(!key.cancels_drag());
+        key.state = ElementState::Pressed;
+        key.is_synthetic = true;
+        assert!(!key.cancels_drag());
+        key.is_synthetic = false;
+        key.key = &Key::Named(NamedKey::Enter);
+        assert!(!key.cancels_drag());
     }
 
     #[test]
@@ -446,7 +537,7 @@ mod tests {
                 right_alt: false,
                 is_synthetic: false,
             }
-            .dispatch_on(true, |event| {
+            .dispatch_on("macos", |event| {
                 let key_down = if let InputEvent::KeyDown { stroke, .. } = &event {
                     assert_eq!(stroke.key, KeyCode::Dead(Some(base)));
                     assert_eq!(stroke.modifiers, option);
@@ -479,7 +570,7 @@ mod tests {
                 right_alt: false,
                 is_synthetic: false,
             }
-            .dispatch_on(true, |event| tree.dispatch_input(node, event));
+            .dispatch_on("macos", |event| tree.dispatch_input(node, event));
         }
         assert_eq!(tree.text_edit(node).unwrap().draft(), "typedéå");
     }

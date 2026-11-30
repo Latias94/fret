@@ -307,3 +307,36 @@ fn new_pseudo_selectors_match_focus_ancestry_and_independent_bits() {
         assert_eq!(tree.style(entry).unwrap().border_width, 0.0);
     }
 }
+
+#[test]
+fn a11y_style_rules_preserve_text_and_resolve_scoped_ids_and_local_state() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = mount(
+        r##"
+        state help "#error"
+        style "text_input" { labelled-by "#facade"; aria-label "50%"; role text-input; }
+        style "text_input:invalid" { described-by "{help}"; cursor not-allowed; }
+        template Main {
+            text "Caption" id=facade
+            text "Bad value" id=error
+            text_input id=entry
+        }
+        "##,
+        &mut tree,
+        &mut store,
+    );
+    let [label, error, input] = children(&tree, mount.root());
+    let semantics = tree.semantic_node(input).unwrap();
+    assert_eq!(semantics.labelled_by, Some(label));
+    assert_eq!(semantics.label.as_deref(), Some("50%"));
+    assert_eq!(semantics.described_by, None);
+    assert_eq!(semantics.role, SemanticsRole::TextInput);
+    tree.set_pseudo_state(input, PseudoState::INVALID, true);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.semantic_node(input).unwrap().described_by, Some(error));
+    assert_eq!(
+        tree.style(input).unwrap().cursor,
+        Some(fret_core::CursorIcon::NotAllowed)
+    );
+}

@@ -981,12 +981,20 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
     }
     if let Some(size) = semantic.size_of_set {
         node.set_size_of_set(size);
+        if role == Role::Table {
+            node.set_row_count(size);
+        }
     }
     if let Some(index) = semantic
         .position_in_set
         .and_then(|position| position.checked_sub(1))
     {
         node.set_position_in_set(index);
+        match role {
+            Role::Row => node.set_row_index(index),
+            Role::Cell => node.set_column_index(index),
+            _ => {}
+        }
     }
     if flags.contains(F::INVALID) {
         node.set_invalid(accesskit::Invalid::True);

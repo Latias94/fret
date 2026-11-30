@@ -1,7 +1,7 @@
 use smallvec::SmallVec;
 
 use super::{Modifiers, PointerId, Press, take_by};
-use crate::{DirtyFlags, NodeId, SeatId, UiTree};
+use crate::{DirtyFlags, NodeId, SeatId, UiTree, behaviors::Interaction};
 
 const CLICK_WINDOW: f64 = 0.5;
 const BLINK_HALF_PERIOD: f32 = 0.53;
@@ -93,12 +93,14 @@ impl UiTree {
         point: [f32; 2],
     ) -> Press {
         let radius = self.gesture_slop(pointer);
+        let shifted = self.input_modifiers().shift;
         let gestures = &mut self.input.gestures;
         let count = gestures
             .last_click
             .take()
             .filter(|click| {
-                click.surface == root
+                !shifted
+                    && click.surface == root
                     && click.pointer == pointer
                     && click.press.owner == owner
                     && gestures.now - click.at <= CLICK_WINDOW
@@ -109,6 +111,7 @@ impl UiTree {
             point,
             owner,
             count,
+            shifted,
         }
     }
 
@@ -119,7 +122,10 @@ impl UiTree {
         press: Press,
         point: [f32; 2],
     ) -> bool {
-        if distance(press.point, point) > self.gesture_slop(pointer) {
+        if press.shifted
+            || self.input_modifiers().shift
+            || distance(press.point, point) > self.gesture_slop(pointer)
+        {
             return false;
         }
         let gestures = &mut self.input.gestures;
@@ -132,7 +138,7 @@ impl UiTree {
         press.count == 2
     }
 
-    fn break_click_sequence_in(&mut self, root: NodeId) {
+    pub(super) fn break_click_sequence_in(&mut self, root: NodeId) {
         if self
             .input
             .gestures
@@ -188,9 +194,12 @@ impl UiTree {
 
     fn blink_target(&self) -> Option<(NodeId, NodeId)> {
         let id = self.focused()?;
+        let root = self.focus_surface(SeatId::PRIMARY)?;
         let edit = self.selection_edit(id)?;
-        (edit.selection().is_empty() && (edit.is_editing() || edit.config().is_some()))
-            .then_some((self.focus_surface(SeatId::PRIMARY)?, id))
+        (self.can_interact_in(root, id, Interaction::Read)
+            && edit.selection().is_empty()
+            && (edit.is_editing() || edit.config().is_some()))
+        .then_some((root, id))
     }
 }
 

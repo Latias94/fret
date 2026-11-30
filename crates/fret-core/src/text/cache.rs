@@ -79,8 +79,8 @@ impl CachedTextLayout {
                 |[lo, hi], line| {
                     let m = line.metrics();
                     [
-                        lo.min(m.inline_min_coord / scale),
-                        hi.max(m.inline_max_coord / scale),
+                        lo.min((m.inline_min_coord + m.offset) / scale),
+                        hi.max((m.inline_max_coord + m.offset) / scale),
                     ]
                 },
             );
@@ -473,14 +473,10 @@ impl TextLayoutCache {
         Some((entry, bounds))
     }
 
-    pub(super) fn refresh_editor(&mut self, tree: &UiTree, id: NodeId) -> Option<()> {
+    pub(crate) fn refresh_editor(&mut self, tree: &UiTree, root: NodeId, id: NodeId) -> Option<()> {
         let edit = tree.text_edit(id)?;
         let (entry, bounds) = self.geometry(tree, id, false)?;
-        edit.set_geometry(
-            entry,
-            bounds,
-            tree.focused() == Some(id) && tree.selection_edit(id).is_some(),
-        );
+        edit.set_geometry(entry, bounds, tree.text_selection_visible(root, id));
         Some(())
     }
 
@@ -488,7 +484,7 @@ impl TextLayoutCache {
         if !tree.can_interact_in(root, id, Interaction::Read) || tree.selection_edit(id).is_none() {
             return;
         }
-        let _ = self.refresh_editor(tree, id);
+        let _ = self.refresh_editor(tree, root, id);
         if let Some(caret) = tree.text_edit(id).and_then(|edit| edit.caret_to_reveal()) {
             tree.reveal_in_scroll_ancestors(root, id, caret);
             tree.reconcile_active_pointer_hover();
@@ -640,7 +636,7 @@ impl TextLayoutCache {
             if let Some(id) = tree.focused() && tree.selection_edit(id).is_some()
                 && tree.can_interact_in(root, id, Interaction::Read)
             {
-                let _ = self.refresh_editor(tree, id);
+                let _ = self.refresh_editor(tree, root, id);
             }
         };
     }
@@ -811,9 +807,7 @@ impl TextLayoutCache {
             edit.is_some(),
         );
         let color = tree.styles[id].text_color.modulate_alpha(opacity);
-        let show_selection = edit.is_some_and(|edit| {
-            edit.is_editing() || tree.focused() == Some(id) && tree.selection_edit(id).is_some()
-        }) && tree.can_interact_in(root, id, Interaction::Read);
+        let show_selection = tree.text_selection_visible(root, id);
         let [sx, sy] = edit.map_or([0.0; 2], |edit| {
             edit.set_geometry(entry, bounds, show_selection)
         });
@@ -826,7 +820,14 @@ impl TextLayoutCache {
                     || entry.layout.full_width() / entry.layout.scale() > bounds.width
                     || entry.layout.height() / entry.layout.scale() > bounds.height)
         });
-        if editor_overflow {
+        let axes = tree.styles[id].clip_axes();
+        let clip = editor_overflow || axes.into_iter().any(|axis| axis);
+        if clip {
+            let bounds = if editor_overflow {
+                bounds
+            } else {
+                crate::layout::scroll::clip_rect(tree.bounds[id], axes)
+            };
             out.push(DrawCmd::PushClip(bounds));
         }
         if let Some(edit) = edit.filter(|_| show_selection) {
@@ -852,7 +853,7 @@ impl TextLayoutCache {
                 paint_mark(out, line, color);
             }
         }
-        if editor_overflow {
+        if clip {
             out.push(DrawCmd::PopClip);
         }
     }
@@ -868,5 +869,38 @@ impl FontResolver for TextLayoutCache {
             embolden: font.synthesis.embolden(),
             skew_degrees: font.synthesis.skew(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NodeKind, NodeStyle};
+
+    #[test]
+    fn overflowing_rtl_lines_include_their_negative_alignment_offset_in_the_scroll_range() {
+        let mut tree = UiTree::new();
+        let value = "אבגדאבגדאבגד";
+        let id = tree.spawn(NodeKind::Text(value.into()), NodeStyle::default());
+        let mut cache = TextLayoutCache::new();
+        assert_eq!(
+            cache.register_font_bytes(font_test_data::NOTOSERIFHEBREW_AUTOHINT_METRICS),
+            1
+        );
+        let style = super::super::TextStyle::default().with(|style| {
+            style.wrap = false;
+            style.alignment = Alignment::Right;
+        });
+        let entry = cache.shape(
+            id,
+            value.into(),
+            style.resolve(crate::layout::Direction::Rtl, None, 16.0),
+            (Some(34.0), 1.0),
+            TextPresentation::default(),
+            false,
+        );
+        let first = entry.glyphs.first().unwrap();
+        assert!(first.x < -20.0);
+        assert!((entry.text_x[0] - first.x).abs() < 0.01);
     }
 }

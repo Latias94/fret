@@ -312,8 +312,8 @@ impl Widgets {
         }
     }
 
-    /// Closes a closable tab and removes its panel. Focus in either moves to the nearest tab in
-    /// document order, preferring the following tab. A path binding receives the new selection.
+    /// Closes a closable tab and its panel. Focus prefers the following enabled tab, then the
+    /// previous one. With no eligible tab, the tree recovers focus and the selected value is null.
     #[must_use]
     pub fn close_tab(&mut self, tree: &mut UiTree, root: NodeId, index: usize) -> bool {
         self.close_tab_from(
@@ -350,19 +350,20 @@ impl Widgets {
         {
             return false;
         }
-        let mut neighbors = (index + 1..tabs.pages.len())
+        let adjacent = (index + 1..tabs.pages.len())
             .chain((0..index).rev())
-            .filter(|&i| tree.parent(tabs.pages[i].header) == Some(tabs.strip));
-        let adjacent = neighbors.clone().find(|&i| {
-            !tree
-                .semantic_flags(tabs.pages[i].header)
-                .intersects(SemanticsFlags::DISABLED | SemanticsFlags::HIDDEN)
-        });
+            .find(|&i| {
+                let header = tabs.pages[i].header;
+                tree.parent(header) == Some(tabs.strip)
+                    && !tree
+                        .semantic_flags(header)
+                        .intersects(SemanticsFlags::DISABLED | SemanticsFlags::HIDDEN)
+            });
         let handoff = adjacent.map(|i| tabs.pages[i].header);
         let prior = tabs.selected;
         let mut selected = prior;
         if prior == Some(index) {
-            selected = adjacent.or_else(|| neighbors.next());
+            selected = adjacent;
             if let Some(next) = selected
                 && tabs.pages[next].show(tree, root).is_err()
             {

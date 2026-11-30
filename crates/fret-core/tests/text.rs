@@ -1007,7 +1007,17 @@ fn read_only_text_allows_selection_and_copy_without_any_edit_path() {
         },
     );
     let _ = tree.dispatch_input(field, InputEvent::TextCommit("漢".into()));
-    key(&mut tree, field, KeyCode::Backspace, Modifiers::default());
+    assert!(
+        !tree
+            .dispatch_input(
+                field,
+                InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(KeyCode::Backspace, Modifiers::default()),
+                    repeat: false,
+                }
+            )
+            .consumed
+    );
     assert!(tree.marked_range_utf16(field).is_none());
     assert_eq!(tree.text_edit(field).unwrap().draft(), "A😀B");
     assert!(tree.pending_actions().is_empty());

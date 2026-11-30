@@ -6,6 +6,8 @@ use fret_core::layout::{AvailableSpace, Display, Length, Size};
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 use fret_core::text::ResolvedTextStyle;
 use fret_core::{NodeId, NodeKind, NodeStyle, UiTree};
+use fret_data::patch::{MountedBlueprint, mount_blueprint};
+use fret_data::{DataStore, parse_blueprint};
 use fret_render::{Color, Rect, UiSurface};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
@@ -74,6 +76,61 @@ fn a_measured_popup_can_outgrow_its_owner_and_fit_a_negative_coordinate_monitor(
     let input = request.frame_input(root, narrow_area, scale, 0.0);
     ui.step_with_app(POPUP, input, &mut App).unwrap();
     assert_eq!(ui.tree.bounds(root), Some(Rect::new(0.0, 0.0, 304.0, 81.0)));
+}
+
+#[test]
+fn popup_measurement_flushes_conditional_content_before_sizing() {
+    const POPUP: SurfaceId = SurfaceId(4);
+    struct App(MountedBlueprint);
+    impl HostApp for App {
+        fn frame_mounts(
+            &mut self,
+            surface: SurfaceId,
+        ) -> impl Iterator<Item = &mut MountedBlueprint> {
+            assert_eq!(surface, POPUP);
+            std::iter::once(&mut self.0)
+        }
+    }
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let expanded = store.key::<bool>("expanded");
+    assert!(store.set_typed(expanded, false));
+    let source = parse_blueprint(
+        r#"template Popup {
+            box flex-direction="column" {
+                box width=32 height=20
+                if "{expanded}" {
+                    box width=96 height=40
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let mount = mount_blueprint(&mut tree, &mut store, source, "Popup", None).unwrap();
+    let root = mount.root();
+    let mut app = App(mount);
+    let mut ui = HostedSurface::new(tree, store, Default::default(), root);
+    let request = NativePopup {
+        owner: HostWindowId::PRIMARY,
+        surface: POPUP,
+        anchor: root,
+        placement: Placement::default(),
+        working_area: None,
+    };
+    let area = Rect::new(0.0, 0.0, 500.0, 300.0);
+    let anchor = Rect::new(40.0, 30.0, 20.0, 10.0);
+    assert_eq!(ui.tree.children(root).len(), 1);
+    for (value, size) in [
+        (true, PhysicalSize::new(120, 75)),
+        (false, PhysicalSize::new(40, 25)),
+    ] {
+        assert!(ui.store.set_typed(expanded, value));
+        let frame = request
+            .measure(&mut ui, &mut app, anchor, area, 1.25)
+            .unwrap();
+        assert_eq!(frame.size, size);
+    }
 }
 
 #[test]

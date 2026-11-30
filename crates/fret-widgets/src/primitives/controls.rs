@@ -8,7 +8,7 @@ use fret_core::semantics::{
 };
 use fret_core::{
     ChangeSource, CueTrigger, EditMode, EditPhase, InputEvent, InputResponse, NodeId, NodeKind,
-    NodeStyle, PseudoState, SeatId, TreeError, UiTree, UiValue,
+    NodeStyle, PointerId, PseudoState, SeatId, TreeError, UiTree, UiValue,
 };
 use smol_str::SmolStr;
 
@@ -134,6 +134,7 @@ impl Widgets {
                 return Ok(());
             }
             Primitive::DragNumber(mut number) => {
+                tree.set_touch_drag(id, true);
                 tree.set_control_keys(
                     id,
                     ControlKeys::VERTICAL | ControlKeys::PAGE | ControlKeys::EDGES,
@@ -267,7 +268,7 @@ impl Widgets {
         if let Some((node, _)) = self.number.as_ref()
             && successors(Some(*node), |&node| tree.parent(node)).any(|node| node == root)
         {
-            self.cancel_number(tree, *node);
+            self.cancel_number(tree, *node, ChangeSource::Programmatic);
         }
         let drafts: Vec<_> = self
             .number_drafts
@@ -276,7 +277,7 @@ impl Widgets {
             .filter(|&id| successors(Some(id), |&node| tree.parent(node)).any(|node| node == root))
             .collect();
         for id in drafts {
-            self.cancel_number(tree, id);
+            self.cancel_number(tree, id, ChangeSource::Programmatic);
         }
         tree.suspend_input(root);
         self.cancel_interrupted_ranges(tree);
@@ -425,7 +426,9 @@ impl Widgets {
         let mut response = tree.dispatch_input_with_drop(root, event.clone(), &allowed);
         let source = event_source(tree, &event);
         let activation = tree.input_activation();
-        if seat == SeatId::PRIMARY {
+        if seat == SeatId::PRIMARY
+            && (!matches!(event, KeyDown { .. } | KeyUp { .. }) || tree.window_has_focus(root))
+        {
             self.update_number(
                 tree,
                 &event,
@@ -439,6 +442,13 @@ impl Widgets {
             activation.filter(|id| !matches!(self.controls.get(id), Some(Control::Number(_))))
         {
             response.consumed |= self.activate(tree, root, id, source, seat);
+        }
+        if matches!(event, PointerMove { id, .. } if !matches!(id, PointerId::Touch(_)))
+            && captured.is_none()
+            && tree.drag_session().is_none()
+            && let Some(target) = response.target
+        {
+            self.menu_hover(tree, root, target, source, seat);
         }
         if let Some(id) = tree.input_control_key() {
             match &event {
@@ -682,17 +692,9 @@ pub(super) fn control_cue(
 }
 
 pub(super) fn is_cancel(event: &InputEvent) -> bool {
-    matches!(
-        event,
-        InputEvent::Cancel { .. }
-            | InputEvent::KeyDown {
-                stroke: fret_core::input::KeyStroke {
-                    key: KeyCode::Escape,
-                    ..
-                },
-                repeat: false
-            }
-    )
+    matches!(event, InputEvent::Cancel { .. })
+        || matches!(event, InputEvent::KeyDown { stroke, repeat: false }
+            if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut())
 }
 
 impl Toggle {

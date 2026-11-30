@@ -317,3 +317,34 @@ fn multiline_editor_still_paints_and_positions_the_caret_in_full_text() {
     extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
     assert_eq!(draw.glyphs().len(), value.len());
 }
+
+#[test]
+fn plain_and_rich_leaf_glyphs_respect_axis_overflow() {
+    use fret_core::layout::Overflow;
+    let mut cache = font_cache(AHEM);
+    for kind in [
+        NodeKind::Text("ABCDEF".into()),
+        NodeKind::RichText(Arc::new(RichText {
+            text: "ABCDEF".into(),
+            ..Default::default()
+        })),
+    ] {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(
+            kind,
+            NodeStyle::default().with(|s| {
+                s.width = Length::Px(24.0);
+                s.height = Length::Px(16.0);
+                s.overflow_x = Overflow::Clip;
+            }),
+        );
+        assert!(tree.apply_property(node, "wrap", &UiValue::Bool(false)));
+        solve(&mut tree, &mut cache);
+        let mut draw = DrawList::new();
+        extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
+        assert_eq!(draw.glyphs().len(), 6);
+        assert!(
+            matches!(draw.commands(), [DrawCmd::PushClip(rect), DrawCmd::GlyphRun { .. }, DrawCmd::PopClip] if !rect.contains(24.1, 8.0) && rect.contains(23.9, 25.0))
+        );
+    }
+}

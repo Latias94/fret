@@ -8,7 +8,7 @@ use smol_str::SmolStr;
 use super::{LayerKind, rect_axes};
 use crate::{
     ActiveInputDevice, NodeId, NodeStyle, PseudoState, SeatId, UiTree,
-    input::{ChangeSource, CommitPolicy, CueTrigger, NavDirection},
+    input::{ChangeSource, CueTrigger, NavDirection},
     tree::{accessors, records},
 };
 
@@ -145,8 +145,7 @@ impl UiTree {
                 else { self.focus.seats.get(seat)?.remembered.get(&scope).copied().filter(|_| rule.remember_last) }
             });
             let next = remembered.filter(|&id| self.is_focusable(id, scope, surface, seat) && eligible(id))
-                .or_else(|| self.tab_candidate(scope, None, false, true, seat, &eligible))
-                .or_else(|| (self.is_modal_container(scope) && eligible(scope)).then_some(scope));
+                .or_else(|| self.tab_candidate(scope, None, false, true, seat, &eligible));
             self.focus_in(surface, seat, next, FocusCause::Restored);
         };
         pub fn set_focus_scope(&mut self, id: NodeId, mut scope: Option<FocusScope>) -> () = {
@@ -301,7 +300,7 @@ impl UiTree {
             if let Some(old) = old {
                 self.refresh_focus_pseudo(old);
                 if primary {
-                    self.finish_text(old, Some(CommitPolicy::Blur), source);
+                    self.blur_text(old, source);
                 }
                 let history = &mut self.focus.seats.get_mut(seat).history;
                 history.retain(|id| *id != old);
@@ -494,37 +493,54 @@ impl UiTree {
         let layer = self
             .layer_input_scope(root)
             .filter(|&id| !self.is_within(id, unavailable));
-        let parent = self.route_parent(unavailable);
-        let scope = parent
-            .and_then(|id| self.scopes(id).next().map(|(id, _)| id))
-            .or(layer)
-            .unwrap_or(root);
-        let allowed = |id| {
-            self.kind(id).is_some()
-                && !reset(id)
-                && !self.is_within(id, unavailable)
-                && self.is_within(id, scope)
-                && self.can_interact_for_seat(root, seat, id, Interaction::Restore)
-        };
+        let boundary = layer.unwrap_or(root);
+        let scopes = self
+            .route_parent(unavailable)
+            .into_iter()
+            .flat_map(|parent| self.scopes(parent))
+            .take_while(|&(scope, _)| {
+                self.is_within(scope, boundary)
+                    || layer.is_none() && self.layers.surface(self.routed_root(scope)) == Some(root)
+            })
+            .map(|(scope, rule)| (scope, Some(rule)))
+            .chain([(boundary, None)]);
         let explicit = self.focus.rules.get(&old).and_then(|r| r.recovery);
         let [x, y] = self.center(old);
         let distance = |id| {
             let [cx, cy] = self.center(id);
             Some((false, (cx - x).powi(2) + (cy - y).powi(2)))
         };
-        let next = explicit
-            .filter(|&id| allowed(id))
-            .or_else(|| self.nearest_focus(allowed, distance))
-            .or_else(|| {
-                self.focus
-                    .seats
-                    .get(seat)?
-                    .history
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|&id| allowed(id))
-            });
+        let mut next = None;
+        let mut exhausted_scope = None;
+        for (scope, rule) in scopes {
+            let allowed = |id| {
+                self.kind(id).is_some()
+                    && !reset(id)
+                    && !self.is_within(id, unavailable)
+                    && exhausted_scope.is_none_or(|old| !self.is_within(id, old))
+                    && self.is_within(id, scope)
+                    && rule.is_none_or(|rule| !rule.roving || rule.tab_order.contains(&id))
+                    && self.can_interact_for_seat(root, seat, id, Interaction::Restore)
+            };
+            next = explicit
+                .filter(|&id| allowed(id))
+                .or_else(|| self.nearest_focus(allowed, distance))
+                .or_else(|| {
+                    self.focus
+                        .seats
+                        .get(seat)?
+                        .history
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|&id| allowed(id))
+                })
+                .or_else(|| (self.is_modal_container(scope) && allowed(scope)).then_some(scope));
+            if next.is_some() || scope == boundary || !rule.is_some_and(|r| r.roving && !r.trap) {
+                break;
+            }
+            exhausted_scope = Some(scope);
+        }
         self.focus_in(root, seat, next, FocusCause::Restored);
     }
     pub(crate) fn remove_focus_node(&mut self, id: NodeId) {
@@ -539,7 +555,7 @@ impl UiTree {
         id: NodeId,
         seat: SeatId,
         eligible: &impl Fn(NodeId) -> bool,
-        visit: &mut impl FnMut(NodeId, i32, bool),
+        visit: &mut impl FnMut(NodeId, i32, Option<NodeId>),
     ) {
         let Some(style) = self.available_style(id) else {
             return;
@@ -573,16 +589,15 @@ impl UiTree {
                             .copied()
                             .find(|&child| available(child))
                     });
-                if let Some(child) = active {
-                    visit(child, rank, true);
-                }
+                // The scope keeps its place in the walk even when it has no eligible member.
+                visit(id, rank, active);
             } else {
                 for &child in scope.tab_order.iter().filter(|&&child| available(child)) {
-                    visit(child, rank, true);
+                    visit(child, rank, Some(child));
                 }
             }
         } else {
-            visit(id, rank, can_focus(style));
+            visit(id, rank, (can_focus(style) && eligible(id)).then_some(id));
             for child in self.inline_children(id) {
                 self.walk_tab(child, seat, eligible, visit);
             }
@@ -597,32 +612,33 @@ impl UiTree {
         seat: SeatId,
         eligible: &impl Fn(NodeId) -> bool,
     ) -> Option<NodeId> {
-        let rank_of = |id| tab_rank(&self.styles[id]);
-        let current_rank = current.map(|id| {
-            let authored = self.ancestors(id).find(|root| {
-                self.focus.rules.get(root).is_some_and(|rules| {
-                    rules.scope.as_ref().is_some_and(|scope| {
-                        if scope.roving {
-                            rules.roving_members.contains(&id)
-                        } else {
-                            scope.tab_order.contains(&id)
-                        }
-                    })
+        let current = current.map(|id| {
+            let (position, rank_node) = self
+                .ancestors(id)
+                .take_while(|&node| node != scope)
+                .chain([scope])
+                .filter_map(|node| {
+                    let rules = self.focus_scope(node)?;
+                    if rules.roving {
+                        Some((node, node))
+                    } else {
+                        rules.tab_order.contains(&id).then_some((id, node))
+                    }
                 })
-            });
-            rank_of(authored.unwrap_or(id))
+                .last()
+                .unwrap_or((id, id));
+            (position, tab_rank(&self.styles[rank_node]))
         });
         let mut best = None;
         let mut passed_current = false;
-        self.walk_tab(scope, seat, eligible, &mut |id, rank, focusable| {
-            let here = current == Some(id);
-            passed_current |= here;
-            let wraps = here
-                || current_rank
-                    .is_some_and(|old| (rank > old || rank == old && passed_current) == backwards);
+        self.walk_tab(scope, seat, eligible, &mut |position, rank, target| {
+            let wraps = current.is_some_and(|(anchor, old_rank)| {
+                let here = position == anchor;
+                passed_current |= here;
+                here || (rank > old_rank || rank == old_rank && passed_current) == backwards
+            });
             let key = (wraps, if backwards { -rank } else { rank });
-            if focusable
-                && eligible(id)
+            if let Some(id) = target
                 && (wrap || !wraps)
                 && best.is_none_or(|(other, _)| key < other || backwards && key == other)
             {
@@ -630,6 +646,7 @@ impl UiTree {
             }
         });
         best.map(|(_, id)| id)
+            .or_else(|| (self.is_modal_container(scope) && eligible(scope)).then_some(scope))
     }
     pub(crate) fn spatial_focus(
         &mut self,
@@ -737,10 +754,14 @@ impl UiTree {
                 transform = local.compose(transform);
             }
             if self.styles[parent].scrolls() {
+                let axes = self.styles[parent].scroll_axes();
                 let view = rect_axes(self.bounds[parent]);
                 let scroll = self.scroll_offset(parent).map(|offset| -offset);
                 let item = rect_axes(transform.bounds(local_rect).translated(scroll));
                 let delta = std::array::from_fn(|axis| {
+                    if !axes[axis] {
+                        return 0.0;
+                    }
                     let [view_start, view_extent] = view[axis];
                     let [item_start, item_extent] = item[axis];
                     let start = item_start - view_start;

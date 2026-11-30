@@ -392,3 +392,158 @@ fn pointer_and_programmatic_blur_commit_preedit_after_escape_cancels() {
         }
     }
 }
+
+#[test]
+fn window_blur_ends_preedit_and_rejects_late_text_and_commands() {
+    let mut tree = UiTree::new();
+    let field = field(&mut tree, "ab", false);
+    assert!(tree.set_focus_in(field, field));
+    assert!(tree.set_text_selection_utf16(field, [0, 1]));
+    preedit(&mut tree, field, "仮");
+    assert_eq!(draft(&tree, field), "仮b");
+    assert!(
+        tree.dispatch_input(field, InputEvent::WindowFocus(false))
+            .consumed
+    );
+    assert!(tree.is_text_editing(field));
+    assert_eq!(tree.marked_range_utf16(field), None);
+    assert_eq!(draft(&tree, field), "ab");
+    for event in [
+        InputEvent::ImePreedit {
+            text: "".into(),
+            selection_utf16: None,
+        },
+        InputEvent::TextCommit("遅".into()),
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Delete, Modifiers::default()),
+            repeat: false,
+        },
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Escape, Modifiers::default()),
+            repeat: false,
+        },
+    ] {
+        assert!(!tree.dispatch_input(field, event).consumed);
+    }
+    assert_eq!(
+        tree.selected_range_utf16(field),
+        Some(Utf16Range::new(0, 1))
+    );
+    let _ = tree.dispatch_input(field, InputEvent::WindowFocus(true));
+    commit(&mut tree, field, "確");
+    assert_eq!(draft(&tree, field), "確b");
+}
+
+#[test]
+fn secret_range_reads_word_keys_and_undo_do_not_expose_history() {
+    use fret_core::semantics::{SemanticsFlags, SemanticsNode};
+    let mut tree = UiTree::new();
+    let field = field(&mut tree, "abc def", false);
+    tree.set_semantics(
+        field,
+        Some(SemanticsNode::default().with(|node| node.flags = SemanticsFlags::SECRET)),
+    );
+    assert!(tree.set_focus_in(field, field));
+    assert_eq!(
+        tree.text_for_range_utf16(field, Utf16Range::new(0, 3)),
+        None
+    );
+    let word = Modifiers {
+        alt: cfg!(target_os = "macos"),
+        ctrl: !cfg!(target_os = "macos"),
+        ..Default::default()
+    };
+    key(
+        &mut tree,
+        field,
+        KeyStroke::logical(KeyCode::Arrow(NavDirection::Left), word),
+    );
+    assert_eq!(tree.text_edit(field).unwrap().caret(), 6);
+    key(&mut tree, field, KeyStroke::logical(KeyCode::Delete, word));
+    assert_eq!(draft(&tree, field), "abc de");
+    key(
+        &mut tree,
+        field,
+        KeyStroke::logical(KeyCode::Backspace, word),
+    );
+    assert_eq!(draft(&tree, field), "abc d");
+    let _ = tree.dispatch_input(field, InputEvent::WindowFocus(false));
+    let _ = tree.dispatch_input(field, InputEvent::WindowFocus(true));
+    undo(&mut tree, field);
+    assert_eq!(draft(&tree, field), "abc d");
+    commit(&mut tree, field, "Z");
+    tree.set_focus(None);
+    assert!(tree.set_focus_in(field, field));
+    undo(&mut tree, field);
+    assert_eq!(draft(&tree, field), "abc dZ");
+}
+
+#[test]
+fn every_single_line_insertion_strips_breaks_and_preserves_ime_selection() {
+    let mut tree = UiTree::new();
+    let text = "A\n\r\u{2028}💖\u{2029}\u{85}\u{b}\u{c}B";
+    let id = field(&mut tree, "", false);
+    assert!(tree.set_focus_in(id, id));
+    commit(&mut tree, id, text);
+    assert_eq!(draft(&tree, id), "A💖B");
+    assert!(tree.paste_text(id, text, ChangeSource::Keyboard));
+    assert_eq!(draft(&tree, id), "A💖BA💖B");
+    assert!(
+        tree.dispatch_input(
+            id,
+            InputEvent::ImePreedit {
+                text: text.into(),
+                selection_utf16: Some(Utf16Range::new(4, 6)),
+            }
+        )
+        .consumed
+    );
+    assert_eq!(tree.marked_range_utf16(id), Some(Utf16Range::new(8, 12)));
+    assert_eq!(tree.selected_range_utf16(id), Some(Utf16Range::new(9, 11)));
+    assert!(tree.replace_text_in_range_utf16(
+        id,
+        id,
+        Utf16Range::new(8, 12),
+        text,
+        ChangeSource::Keyboard
+    ));
+    assert_eq!(draft(&tree, id), "A💖BA💖BA💖B");
+    assert!(tree.edit_semantic_text_utf16(id, id, Utf16Range::new(0, 4), "X\u{2028}Y"));
+    assert_eq!(draft(&tree, id), "XYA💖BA💖B");
+    let multi = field(&mut tree, "", true);
+    assert!(tree.set_focus_in(multi, multi));
+    commit(&mut tree, multi, text);
+    assert_eq!(draft(&tree, multi), text);
+}
+
+#[test]
+fn unknown_editor_shortcuts_do_not_move_or_delete_text() {
+    let mut tree = UiTree::new();
+    let id = field(&mut tree, "keep me", false);
+    assert!(tree.set_focus_in(id, id));
+    assert!(tree.set_text_selection_utf16(id, [2; 2]));
+    let unsupported = Modifiers {
+        ctrl: true,
+        alt: true,
+        ..Default::default()
+    };
+    for code in [
+        KeyCode::Arrow(NavDirection::Left),
+        KeyCode::Backspace,
+        KeyCode::Delete,
+    ] {
+        assert!(
+            !tree
+                .dispatch_input(
+                    id,
+                    InputEvent::KeyDown {
+                        stroke: KeyStroke::logical(code, unsupported),
+                        repeat: false
+                    }
+                )
+                .consumed
+        );
+    }
+    assert_eq!(draft(&tree, id), "keep me");
+    assert_eq!(tree.text_edit(id).unwrap().caret(), 2);
+}

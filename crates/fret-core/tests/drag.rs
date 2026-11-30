@@ -546,3 +546,62 @@ fn touch_drag_requires_more_travel_and_uses_the_configured_slop() {
         assert!(tree.drag_session().is_some());
     }
 }
+
+#[test]
+fn touch_drag_source_wins_against_ancestor_scroll() {
+    use fret_core::layout::{Length, Overflow, Size, ViewportMetrics, layout_tree};
+    let (mut tree, root) = surface();
+    tree.style_mut(root, |style| {
+        style.overflow_y = Overflow::Scroll;
+        style.width = Length::Px(100.0);
+        style.height = Length::Px(70.0);
+    })
+    .unwrap();
+    let source = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.height = Length::Px(200.0);
+                style.flex_shrink = 0.0;
+            }),
+        )
+        .unwrap();
+    let icon = tree
+        .spawn_child(
+            source,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(100.0);
+                style.height = Length::Px(65.0);
+            }),
+        )
+        .unwrap();
+    tree.set_drag_source(source, Some(payload()));
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((100.0, 70.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    assert_eq!(tree.hit_test(root, 15.0, 45.0), Some(icon));
+    let finger = PointerId::Touch(4);
+    assert!(
+        tree.dispatch_input(
+            root,
+            PointerPhase::Down(PointerButton::Primary).at(finger, [15.0, 45.0])
+        )
+        .consumed
+    );
+    assert!(
+        tree.dispatch_input(
+            root,
+            PointerPhase::Move([0.0, -25.0]).at(finger, [15.0, 20.0])
+        )
+        .consumed
+    );
+    assert_eq!(
+        tree.drag_session().map(|drag| drag.payload().handle),
+        Some(42)
+    );
+    assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+}

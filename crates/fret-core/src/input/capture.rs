@@ -121,10 +121,18 @@ impl UiTree {
             return Some(InputResponse::routed(Some(capture.spec.target), true));
         }
         let press = capture.press?;
-        if self.selection_edit(capture.spec.target).is_some()
-            || self
-                .focused()
-                .is_some_and(|id| id == press.owner && self.is_text_editing(id))
+        if press.count > 0
+            && self
+                .routed_ancestors(root, capture.spec.target)
+                .any(|node| {
+                    self.selection_edit(node).is_some()
+                        || self.input.drag_sources.contains_key(&node)
+                        || self
+                            .input
+                            .nodes
+                            .get(node)
+                            .is_some_and(|input| input.touch_drag)
+                })
         {
             return None;
         }
@@ -179,13 +187,10 @@ impl UiTree {
                     },
                     surface: root,
                     press: None,
-                    touch_scroll: Some(
-                        TouchScroll {
-                            at,
-                            velocity: [0.0; 2],
-                        }
-                        .sample(at, offset),
-                    ),
+                    touch_scroll: Some(TouchScroll {
+                        at,
+                        velocity: [0.0; 2],
+                    }),
                 }),
             );
             return Some(InputResponse::routed(Some(target), true));

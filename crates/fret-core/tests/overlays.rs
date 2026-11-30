@@ -9,7 +9,7 @@ use fret_core::paint::extract_draw_list;
 use fret_core::text::TextLayoutCache;
 use fret_core::{
     ActionId, InputEvent, KeyCode, KeyStroke, Modifiers, NodeId, NodeKind, NodeStyle,
-    PointerButton, PointerId, PseudoState, Transform2d, UiAction, UiTree,
+    PointerButton, PointerId, PseudoState, SeatId, Transform2d, UiAction, UiTree,
 };
 use fret_render::{Color, DrawCmd, DrawList, Rect};
 
@@ -156,6 +156,66 @@ fn closing_a_non_blocking_layer_cascades_through_descendants_and_restores_focus(
     assert!(tree.close_layer(outer));
     assert!(tree.layers().paint_order().next().is_none());
     assert_eq!(tree.focused(), Some(outside));
+}
+
+#[test]
+fn nested_surface_modals_restore_each_seat_in_both_close_orders() {
+    const SECONDARY: SeatId = SeatId(1);
+    for close_inner_first in [false, true] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let panel = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let viewport = tree
+            .spawn_child(panel, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let button = |tree: &mut UiTree, parent| {
+            tree.spawn_child(
+                parent,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| style.focusable = true),
+            )
+            .unwrap()
+        };
+        let root_trigger = button(&mut tree, root);
+        let viewport_trigger = button(&mut tree, viewport);
+        let inner = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let inner_item = button(&mut tree, inner);
+        let outer = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let outer_item = button(&mut tree, outer);
+        assert!(tree.set_focus_in(viewport, viewport_trigger));
+        assert!(tree.set_focus_for_seat(root, SECONDARY, root_trigger));
+
+        tree.open_layer(panel, layer(inner, LayerKind::Modal))
+            .unwrap();
+        assert_eq!(tree.focused(), Some(inner_item));
+        assert_eq!(tree.focused_for_seat(SECONDARY), Some(root_trigger));
+        tree.open_layer(root, layer(outer, LayerKind::Modal))
+            .unwrap();
+        assert_eq!(tree.focused(), Some(outer_item));
+        assert_eq!(tree.focused_for_seat(SECONDARY), Some(outer_item));
+
+        if close_inner_first {
+            assert!(tree.close_layer(inner));
+            assert_eq!(tree.focused(), Some(outer_item));
+            assert_eq!(tree.focused_for_seat(SECONDARY), Some(outer_item));
+        }
+        assert!(tree.close_layer(outer));
+        assert_eq!(tree.focused_for_seat(SECONDARY), Some(root_trigger));
+        if !close_inner_first {
+            assert_eq!(tree.layer_surface(inner), Some(panel));
+            assert_eq!(tree.focused(), Some(inner_item));
+            assert!(tree.close_layer(inner));
+        }
+        assert_eq!(tree.focused(), Some(viewport_trigger));
+
+        // A modal opened on the viewport must recognize its restored seat.
+        tree.open_layer(viewport, layer(inner, LayerKind::Modal))
+            .unwrap();
+        assert_eq!(tree.focused(), Some(inner_item));
+        assert_eq!(tree.focused_for_seat(SECONDARY), Some(root_trigger));
+    }
 }
 
 #[test]

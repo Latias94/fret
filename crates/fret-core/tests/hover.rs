@@ -306,3 +306,32 @@ fn stationary_hover_stays_frozen_during_a_locked_explicit_capture() {
     assert!(hovered(&tree, covering));
     assert!(!hovered(&tree, control));
 }
+
+#[test]
+fn disabled_cursor_survives_stationary_reconciliation_and_foreign_cancel() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let other = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let child = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|s| s.cursor = Some(CursorIcon::NotAllowed)),
+        )
+        .unwrap();
+    tree.set_bounds(child, Rect::new(0.0, 0.0, 40.0, 40.0));
+    tree.set_cursor(child, Some(CursorIcon::Grab));
+    tree.set_event_actions(child, &[(EventKind::PointerEnter, ActionId(2))]);
+    hover(&mut tree, root, [5.0; 2]);
+    assert!(hovered(&tree, child));
+    let _ = tree.take_actions();
+    let _ = tree.dispatch_input(other, InputEvent::PointerCancel { id: MOUSE });
+    assert!(hovered(&tree, child));
+    assert_eq!(tree.cursor_icon(), CursorIcon::Grab);
+    tree.set_pseudo_state(child, PseudoState::DISABLED, true);
+    assert!(!hovered(&tree, child));
+    assert_eq!(tree.cursor_icon(), CursorIcon::NotAllowed);
+    tree.reconcile_pointer_hover(root);
+    assert_eq!(tree.cursor_icon(), CursorIcon::NotAllowed);
+    assert!(tree.pending_actions().is_empty());
+}

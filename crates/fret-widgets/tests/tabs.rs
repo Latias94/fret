@@ -310,3 +310,69 @@ fn closing_at_the_end_prefers_the_previous_tab_then_recovers_outside_the_list() 
         }]
     );
 }
+
+#[test]
+fn closing_the_only_enabled_tab_clears_selection_and_restores_each_seat_outside_the_strip() {
+    let mut tree = UiTree::new();
+    let mut widgets = Widgets::default();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let path = PathId(31);
+    let tabs = tabs(
+        &mut tree,
+        &mut widgets,
+        root,
+        Tabs {
+            items: ["Disabled", "Current", "Hidden"]
+                .into_iter()
+                .map(|label| Tab {
+                    label: label.into(),
+                    closable: label == "Current",
+                    ..Tab::default()
+                })
+                .collect(),
+            selected: 1,
+            path: Some(path),
+            ..Tabs::default()
+        },
+    );
+    let outside = focusable_child(&mut tree, root);
+    let [disabled, current, hidden] = std::array::from_fn(|i| header(&widgets, tabs, i));
+    tree.set_pseudo_state(disabled, PseudoState::DISABLED, true);
+    tree.style_mut(hidden, |style| style.display = Display::None)
+        .unwrap();
+    let panel = widgets.tab_panel(tabs, 1).unwrap();
+    let field = focusable_child(&mut tree, panel);
+    let secondary = SeatId(2);
+    assert!(tree.set_focus_in(root, current));
+    assert!(tree.set_focus_for_seat(root, secondary, field));
+
+    assert!(key(&mut widgets, &mut tree, root, KeyCode::Delete).consumed);
+    assert_eq!(widgets.selected_tab(tabs), None);
+    assert!(tree.kind(panel).is_none());
+    for (index, header) in [disabled, hidden].into_iter().enumerate() {
+        assert!(
+            !tree
+                .semantic_flags(header)
+                .contains(SemanticsFlags::SELECTED)
+        );
+        assert_eq!(
+            tree.style(widgets.tab_panel(tabs, index).unwrap())
+                .unwrap()
+                .display,
+            Display::None
+        );
+    }
+    assert_eq!(tree.focused_for_seat(secondary), Some(outside));
+    assert_eq!(tree.focused(), Some(outside));
+    assert_eq!(tree.focus_cause(), FocusCause::Restored);
+    assert_eq!(
+        tree.take_actions(),
+        [UiAction::SetPath {
+            source: tabs,
+            path,
+            mode: EditMode::Absolute(UiValue::Null),
+            phase: EditPhase::Commit,
+            source_kind: ChangeSource::Keyboard,
+        }]
+    );
+}

@@ -213,18 +213,18 @@ impl RangeControl {
             }
         });
         let [first, second] = config.pane_styles;
-        let weights = pane_weights(ratio);
+        let sizing = pane_sizing(ratio, max);
         let pane_style = |index: usize, style: NodeStyle| {
             style.with(|style| {
                 style.position = Position::Relative;
-                style.flex_grow = weights[index];
+                let (size, grow) = sizing[index];
+                style.flex_grow = grow;
                 style.flex_shrink = 1.0;
                 let max = if max[index].is_finite() {
                     Length::Px(max[index])
                 } else {
                     Length::Auto
                 };
-                let size = Length::Px(0.0);
                 if vertical {
                     (style.height, style.min_height, style.max_height) =
                         (size, Length::Px(min[index]), max);
@@ -250,6 +250,8 @@ impl RangeControl {
             }),
         )?;
         let second = tree.spawn_child(id, NodeKind::Box, pane_style(1, second))?;
+        tree.set_control_activation(divider, true);
+        tree.set_touch_drag(divider, true);
         if tree
             .style(divider)
             .is_some_and(|style| style.cursor.is_none())
@@ -341,7 +343,7 @@ impl RangeControl {
         if tree.kind(focus).is_none() {
             return;
         }
-        let numeric = self.numeric(tree);
+        let numeric = self.numeric(tree, id);
         let (role, orientation, related, keys) = match self {
             Self::Slider(track, _, _) => {
                 let position = fraction(numeric);
@@ -481,7 +483,7 @@ impl RangeControl {
             if drag.active {
                 self.move_drag(tree, id, drag, [x, y]);
                 self.set_active(tree, id, false);
-                let value = self.numeric(tree).value;
+                let value = self.numeric(tree, id).value;
                 self.emit_value(tree, id, value, EditPhase::Commit, pointer.source());
             } else if drag.double_click
                 && tree.input_activation() == Some(focus)
@@ -538,9 +540,9 @@ impl RangeControl {
                 && tree.focused_for_seat(event.seat()) == Some(focus) =>
             {
                 let value = match event {
-                    InputEvent::KeyDown { stroke, .. } => self.key_value(tree, &stroke.key),
+                    InputEvent::KeyDown { stroke, .. } => self.key_value(tree, id, &stroke.key),
                     InputEvent::Navigate { direction, .. } => {
-                        self.key_value(tree, &KeyCode::Arrow(*direction))
+                        self.key_value(tree, id, &KeyCode::Arrow(*direction))
                     }
                     _ => None,
                 };
@@ -570,7 +572,7 @@ impl RangeControl {
                 && capture.button == PointerButton::Primary
                 && !capture.cancel_on_escape
         });
-        let numeric = self.numeric(tree);
+        let numeric = self.numeric(tree, id);
         if !implicit_press || numeric.min == numeric.max {
             return false;
         }
@@ -634,7 +636,7 @@ impl RangeControl {
     }
 
     fn move_drag(&mut self, tree: &mut UiTree, id: NodeId, drag: Drag, point: [f32; 2]) {
-        let numeric = self.numeric(tree);
+        let numeric = self.numeric(tree, id);
         let value = match self {
             Self::SplitPane(split) => split.pointer_ratio(tree, id, point, drag),
             Self::Slider(track, _, _) => track.pointer_value(
@@ -647,7 +649,7 @@ impl RangeControl {
             Self::ScrollBar(track, _) => track.pointer_value(tree, point, drag, numeric, false),
         };
         if value.is_some_and(|value| self.write_value(tree, id, value)) {
-            let value = self.numeric(tree).value;
+            let value = self.numeric(tree, id).value;
             self.emit_value(tree, id, value, EditPhase::Live, drag.pointer.source());
         }
     }
@@ -709,7 +711,7 @@ impl RangeControl {
         if value.is_nan() || tree.kind(id).is_none() || !self.parts_present(tree, id) {
             return false;
         }
-        let numeric = self.numeric(tree);
+        let numeric = self.numeric(tree, id);
         let value = value.clamp(numeric.min, numeric.max);
         if value == numeric.value {
             return false;
@@ -739,10 +741,10 @@ impl RangeControl {
         }
     }
 
-    fn numeric(&self, tree: &UiTree) -> SemanticsNumeric {
+    fn numeric(&self, tree: &UiTree, id: NodeId) -> SemanticsNumeric {
         match self {
             Self::Slider(_, numeric, _) => *numeric,
-            Self::SplitPane(split) => split.numeric(tree),
+            Self::SplitPane(split) => split.numeric(tree, id),
             Self::ScrollBar(track, scroll) => {
                 let axis = axis(track.orientation);
                 let limit = f64::from(tree.scroll_limit(scroll.target)[axis]);
@@ -757,10 +759,10 @@ impl RangeControl {
         }
     }
 
-    fn key_value(&self, tree: &UiTree, key: &KeyCode) -> Option<f64> {
+    fn key_value(&self, tree: &UiTree, id: NodeId, key: &KeyCode) -> Option<f64> {
         use KeyCode::{Arrow, End, Home, PageDown, PageUp};
         use NavDirection::{Down, Left, Right, Up};
-        let numeric = self.numeric(tree);
+        let numeric = self.numeric(tree, id);
         let step = numeric.step;
         let delta = match (self, key) {
             (_, Home) => return Some(numeric.min),
@@ -784,7 +786,7 @@ impl RangeControl {
 
     fn commit(&mut self, tree: &mut UiTree, id: NodeId, value: f64, source: ChangeSource) -> bool {
         if self.write_value(tree, id, value) {
-            let value = self.numeric(tree).value;
+            let value = self.numeric(tree, id).value;
             self.emit_value(tree, id, value, EditPhase::Commit, source);
             true
         } else {
@@ -825,6 +827,8 @@ impl Track {
         thumb_style: NodeStyle,
     ) -> Result<Self, TreeError> {
         tree.style_mut(id, |style| style.focusable = true)?;
+        tree.set_control_activation(id, true);
+        tree.set_touch_drag(id, true);
         let non_focusable = |style: &mut NodeStyle| {
             style.focusable = false;
             style.tab_index = None;
@@ -929,19 +933,18 @@ impl Track {
 }
 
 impl Split {
-    fn extent(&self, tree: &UiTree) -> f64 {
-        // Sum in layout precision so pane allocation roundoff does not shift the ratio limits.
-        let extent: f32 = self
-            .panes
-            .iter()
-            .filter_map(|&pane| tree.bounds(pane))
-            .map(|rect| segment(rect, self.orientation)[1])
-            .sum();
-        f64::from(extent)
+    fn extent(&self, tree: &UiTree, id: NodeId) -> f64 {
+        let (Some(container), Some(divider)) = (tree.content_bounds(id), tree.bounds(self.divider))
+        else {
+            return 0.0;
+        };
+        let extent =
+            segment(container, self.orientation)[1] - segment(divider, self.orientation)[1];
+        f64::from(extent.max(0.0))
     }
 
-    fn numeric(&self, tree: &UiTree) -> SemanticsNumeric {
-        let extent = self.extent(tree);
+    fn numeric(&self, tree: &UiTree, id: NodeId) -> SemanticsNumeric {
+        let extent = self.extent(tree, id);
         let (min, max) = if extent.is_finite() && extent > 0.0 {
             let min = f64::from(self.min[0]).max(extent - f64::from(self.max[1]));
             let max = f64::from(self.max[0]).min(extent - f64::from(self.min[1]));
@@ -970,15 +973,29 @@ impl Split {
     fn pointer_ratio(&self, tree: &UiTree, id: NodeId, point: [f32; 2], drag: Drag) -> Option<f64> {
         let p = tree.layout_point(id, point)?[axis(self.orientation)];
         let grab = drag.grab?;
-        let extent = self.extent(tree);
+        let extent = self.extent(tree, id);
         (p.is_finite() && extent.is_finite() && extent > 0.0)
             .then(|| drag.base + f64::from(p - grab) * self.direction(tree) / extent)
     }
 
     fn sync_panes(&self, tree: &mut UiTree, id: NodeId) {
-        for (pane, weight) in self.panes.into_iter().zip(pane_weights(self.ratio)) {
-            if is_part(tree, id, pane) && tree.style(pane).is_some_and(|s| s.flex_grow != weight) {
-                let _ = tree.style_mut(pane, |style| style.flex_grow = weight);
+        for (pane, (size, grow)) in self
+            .panes
+            .into_iter()
+            .zip(pane_sizing(self.ratio, self.max))
+        {
+            let changed = tree.style(pane).is_some_and(|style| {
+                let old_size = match self.orientation {
+                    Orientation::Horizontal => style.width,
+                    Orientation::Vertical => style.height,
+                };
+                old_size != size || style.flex_grow != grow
+            });
+            if changed && is_part(tree, id, pane) {
+                let _ = tree.style_mut(pane, |style| {
+                    *axis_length_mut(style, self.orientation) = size;
+                    style.flex_grow = grow;
+                });
             }
         }
     }
@@ -1030,11 +1047,21 @@ fn is_part(tree: &UiTree, owner: NodeId, child: NodeId) -> bool {
     tree.parent(child) == Some(owner) && !tree.layers().is_layer_root(child)
 }
 
-fn pane_weights(ratio: f64) -> [f32; 2] {
+fn pane_sizing(ratio: f64, max: [f32; 2]) -> [(Length, f32); 2] {
+    let zero = Length::Px(0.0);
+    let full = Length::Percent(100.0);
+    // At an endpoint the full pane shrinks to fit the divider. If its maximum runs
+    // out first, the other pane can grow into the remaining space in the same solve.
+    if ratio == 0.0 && max[1].is_finite() {
+        return [(zero, 1.0), (full, 1.0)];
+    }
+    if ratio == 1.0 && max[0].is_finite() {
+        return [(full, 1.0), (zero, 1.0)];
+    }
     // Keep the grow weights proportional when a constraint freezes one pane.
     let parts = [ratio as f32, (1.0 - ratio) as f32];
     let scale = 1.0 / parts[0].min(parts[1]).max(f32::EPSILON);
-    parts.map(|part| part * scale)
+    parts.map(|part| (zero, part * scale))
 }
 
 fn fraction(numeric: SemanticsNumeric) -> f64 {

@@ -91,6 +91,11 @@ impl UiTree {
         use KeyCode::{Arrow, Enter, Escape, Modifier, Space, Tab};
         let seat = event.seat();
         let primary = seat == SeatId::PRIMARY;
+        let available = self.is_available(root);
+        let window_focused = self.window_has_focus(root);
+        if matches!(event, KeyDown { .. } | KeyUp { .. }) && !(available && window_focused) {
+            return InputResponse::default();
+        }
         if let KeyDown { stroke, .. } | KeyUp { stroke } = &event {
             self.set_input_modifiers(stroke.modifiers);
         }
@@ -102,7 +107,7 @@ impl UiTree {
             ImePreedit { .. } | TextCommit(_) => Some(ActiveInputDevice::Keyboard),
             _ => None,
         };
-        if let Some(device) = device {
+        if let Some(device) = device.filter(|_| available && window_focused) {
             self.switch_device(seat, device);
         }
         let source = self.active_input_device_for_seat(seat).source();
@@ -119,7 +124,8 @@ impl UiTree {
             .filter(|_| primary)
             .and_then(|id| self.selection_edit(id));
         let composing = editor.is_some_and(|edit| edit.composing());
-        let editing = target.filter(|_| editor.is_some());
+        let selectable = target.filter(|_| editor.is_some());
+        let editing = selectable.filter(|&id| self.is_text_editing(id));
         if !composing
             && matches!(event, KeyDown { .. } | KeyUp { .. })
             && let Some(intercepted) = self.capture_route(path, CaptureIntercept::KEY, source)
@@ -135,7 +141,14 @@ impl UiTree {
         let mut accepts_text = false;
         let consumed = match event {
             WindowFocus(false) => {
-                self.reset_key_chord();
+                if let Some(id) = editing {
+                    self.blur_editor_ime(root, id);
+                } else if let Some(id) = selectable {
+                    self.blur_text(id, source);
+                }
+                if target.is_some() || self.focus_surface(seat) == Some(root) {
+                    self.reset_key_chord();
+                }
                 self.change_window_focus(root, false);
                 editing.is_some()
                     | (self.drag_surface() == Some(root) && self.end_drag(true).is_some())
@@ -151,20 +164,20 @@ impl UiTree {
             ImePreedit {
                 text,
                 selection_utf16,
-            } if self.window_has_focus(root) => editing.is_some_and(|id| {
+            } if window_focused || text.is_empty() && composing => editing.is_some_and(|id| {
                 let changed = self.preedit_text(root, id, &text, selection_utf16);
                 if changed {
                     self.reset_key_chord();
                 }
                 changed
             }),
-            TextCommit(text) if self.window_has_focus(root) || composing => {
+            TextCommit(text) if window_focused || composing => {
                 editing.is_some_and(|id| self.commit_text(root, id, &text, source))
             }
             _ if cancel => {
                 primary
                     && ((self.drag_surface() == Some(root) && self.end_drag(true).is_some())
-                        || self.input.keymap.pending.take().is_some()
+                        || available && self.input.keymap.pending.take().is_some()
                         || editing
                             .filter(|_| composing)
                             .is_some_and(|id| self.cancel_preedit(root, id))
@@ -228,16 +241,28 @@ impl UiTree {
                     let plain = !stroke.modifiers.shortcut();
                     match (&stroke.key, plain, editing) {
                         (Tab, true, _) => self.tab_focus(root, stroke.modifiers.shift),
+                        (Arrow(_) | KeyCode::Home | KeyCode::End, _, None)
+                            if stroke.modifiers.shift
+                                && selectable
+                                    .is_some_and(|id| self.edit_text_key(root, id, &stroke)) =>
+                        {
+                            true
+                        }
                         (Arrow(_), true, None)
                             if target.is_some_and(|id| self.interactive_viewport(id)) =>
                         {
                             self.bubble(path, &EventKind::KeyDown, source)
                         }
-                        (Arrow(dir), true, None) => self.navigate_input(root, seat, *dir, false),
+                        (Arrow(dir), true, None) => {
+                            self.navigate_input(root, seat, *dir, false)
+                                || selectable
+                                    .is_some_and(|id| self.edit_text_key(root, id, &stroke))
+                        }
                         (Enter | Space, true, None) if !repeat => activate(self),
                         _ => {
                             let handled = self.bubble(path, &EventKind::KeyDown, source)
-                                | editing.is_some_and(|id| self.edit_text_key(root, id, &stroke));
+                                | selectable
+                                    .is_some_and(|id| self.edit_text_key(root, id, &stroke));
                             accepts_text =
                                 editing.is_some_and(|id| self.is_text_editing(id)) && !handled;
                             handled || editing.is_some() && plain

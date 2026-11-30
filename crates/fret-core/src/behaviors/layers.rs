@@ -48,12 +48,13 @@ struct OpenLayer {
 #[derive(Debug, Clone, Copy)]
 struct ReturnFocus {
     seat: SeatId,
+    surface: Option<NodeId>,
     target: Option<NodeId>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct LayerRecovery {
-    surface: NodeId,
+    fallback_surface: NodeId,
     focus: ReturnFocus,
 }
 
@@ -139,7 +140,7 @@ impl UiTree {
         pub(crate) fn layer_input_scope(&self, surface: NodeId) -> Option<NodeId> =
             self.interactive_layers(surface).rfind(|layer| layer.block_shortcuts || layer.kind.traps_focus()).map(|layer| layer.root);
     }
-    /// Opens a layer on the given surface and saves its return focus in that surface.
+    /// Opens a layer and saves each affected seat's focus and input surface.
     pub fn open_layer(&mut self, surface: NodeId, layer: Layer) -> Result<(), TreeError> {
         let id = layer.root;
         self.kind(id).ok_or(TreeError::MissingNode)?;
@@ -203,6 +204,7 @@ impl UiTree {
             .iter()
             .map(|&seat| ReturnFocus {
                 seat,
+                surface: self.focus_surface(seat),
                 target: self.focused_for_seat(seat),
             })
             .collect();
@@ -301,31 +303,35 @@ impl UiTree {
             self.set_layer_offset(root, [0.0; 2]);
             self.reparent_layer_layout(root, self.parent(root));
         }
-        let return_target = |seat| {
+        let return_to = |seat| {
             return_focus
                 .iter()
+                .copied()
                 .find(|focus| focus.seat == seat)
-                .and_then(|focus| focus.target)
+                .unwrap_or(ReturnFocus {
+                    seat,
+                    surface: None,
+                    target: None,
+                })
+        };
+        let displaced = |tree: &Self, focus: ReturnFocus| {
+            [focus.target, focus.surface]
+                .into_iter()
+                .flatten()
+                .any(|id| tree.is_within(id, root))
         };
         for recovery in recoveries.iter_mut() {
-            if self.is_within(recovery.surface, root)
-                || recovery
-                    .focus
-                    .target
-                    .is_some_and(|id| self.is_within(id, root))
-            {
-                recovery.surface = surface;
-                recovery.focus.target = return_target(recovery.focus.seat);
+            if self.is_within(recovery.fallback_surface, root) || displaced(self, recovery.focus) {
+                recovery.fallback_surface = surface;
+                recovery.focus = return_to(recovery.focus.seat);
             }
         }
+        // A modal on an ancestor surface can hold a return address into this layer.
         for index in 0..self.layers.open.len() {
-            if self.layers.open[index].surface != surface {
-                continue;
-            }
             for slot in 0..self.layers.open[index].return_focus.len() {
                 let focus = self.layers.open[index].return_focus[slot];
-                if focus.target.is_some_and(|id| self.is_within(id, root)) {
-                    self.layers.open[index].return_focus[slot].target = return_target(focus.seat);
+                if displaced(self, focus) {
+                    self.layers.open[index].return_focus[slot] = return_to(focus.seat);
                 }
             }
         }
@@ -335,11 +341,8 @@ impl UiTree {
                 self.clear_focus_for_seat(seat);
             }
             let recovery = LayerRecovery {
-                surface,
-                focus: ReturnFocus {
-                    seat,
-                    target: return_target(seat),
-                },
+                fallback_surface: surface,
+                focus: return_to(seat),
             };
             if let Some(previous) = recoveries.iter_mut().find(|old| old.focus.seat == seat) {
                 *previous = recovery;
@@ -361,17 +364,23 @@ impl UiTree {
         recoveries: LayerRecoveries,
         allowed: impl Fn(NodeId) -> bool,
     ) {
-        for LayerRecovery {
-            surface,
-            focus: ReturnFocus { seat, target },
-        } in recoveries
-        {
+        for recovery in recoveries {
+            let ReturnFocus {
+                seat,
+                surface,
+                target,
+            } = recovery.focus;
+            let fallback = recovery.fallback_surface;
+            let surface = surface.unwrap_or(fallback);
             if let Some(id) = target.filter(|&id| allowed(id))
                 && self.focus_in(surface, seat, Some(id), FocusCause::Restored)
             {
                 continue;
             }
-            if let Some(scope) = self.layer_input_scope(surface) {
+            let active = std::iter::once(surface)
+                .chain((surface != fallback).then_some(fallback))
+                .find_map(|root| self.layer_input_scope(root).map(|scope| (root, scope)));
+            if let Some((surface, scope)) = active {
                 self.focus_layer(surface, scope, seat, &allowed);
             }
         }
@@ -418,12 +427,15 @@ impl UiTree {
                     continue;
                 }
                 let target = focus.target.filter(|&id| !inside(self, id));
+                let focus = ReturnFocus { target, ..focus };
                 if let Some(recovery) = recoveries.iter_mut().find(|r| r.focus.seat == focus.seat) {
-                    recovery.focus.target = recovery.focus.target.or(target);
+                    if recovery.focus.target.is_none() && target.is_some() {
+                        recovery.focus = focus;
+                    }
                 } else {
                     recoveries.push(LayerRecovery {
-                        surface,
-                        focus: ReturnFocus { target, ..focus },
+                        fallback_surface: surface,
+                        focus,
                     });
                 }
             }

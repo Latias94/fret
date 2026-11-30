@@ -472,6 +472,12 @@ impl UiTree {
         (bounds, style)
     }
 
+    /// Content box in layout coordinates before visual transforms and scrolling.
+    pub fn content_bounds(&self, id: NodeId) -> Option<Rect> {
+        let layout = self.layout.nodes.get(id)?.measured;
+        Some(inset_rect(self.bounds(id)?, layout.padding + layout.border))
+    }
+
     /// Margin, border, padding, and content boxes in surface coordinates.
     pub fn box_model(&self, id: NodeId) -> Option<BoxModel> {
         let state = &self.layout;
@@ -520,6 +526,7 @@ pub fn layout_tree(
         metrics,
         None,
         |id, kind, style, known, available, _| measure(id, kind, style, known, available),
+        |_, _| {},
     );
 }
 
@@ -613,6 +620,7 @@ fn layout_with_text(
     if tree.layout.text_input.replace(stamp) != Some(stamp) && tree.layout.viewport.is_some() {
         tree.invalidate_text_measurements();
     }
+    let mut editors = smallvec::SmallVec::<[NodeId; 8]>::new();
     layout_surface(
         tree,
         metrics,
@@ -640,7 +648,17 @@ fn layout_with_text(
                 height: known.height.unwrap_or(measured.height),
             }
         },
+        |id, edit| {
+            if edit {
+                editors.push(id);
+            }
+        },
     );
+    for id in editors {
+        if tree.focused() != Some(id) {
+            let _ = text.refresh_editor(tree, tree.interaction_root(id), id);
+        }
+    }
     if let Some(id) = tree.focused() {
         let root = tree
             .focus_surface(crate::SeatId::PRIMARY)
@@ -661,6 +679,7 @@ fn layout_surface(
         Size<AvailableSpace>,
         TextPresentation,
     ) -> Size<f32>,
+    mut on_layout: impl FnMut(NodeId, bool),
 ) {
     let metrics = metrics.normalized();
     let layout = &mut tree.layout;
@@ -789,6 +808,7 @@ fn layout_surface(
                     .insert(node, crate::semantics::A11yChange::Full);
                 tree.dirty_visuals = true;
             }
+            on_layout(node, tree.text_edits.get(node).is_some());
             if tree.scroll_offsets.get(node).is_some() {
                 clamp_scroll.push(node);
             }

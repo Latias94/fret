@@ -273,6 +273,71 @@ fn bidi_runs_have_individual_boxes_and_a_trailing_newline_has_a_phantom_run() {
 }
 
 #[test]
+fn bidi_selection_has_separate_boxes_for_visually_disjoint_ltr_runs() {
+    use fret_core::layout::{Length, ViewportMetrics, layout_tree_with_text};
+
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let value = "AZ אבג 123 cd";
+    let input = spawn_input(&mut tree, root, value);
+    tree.style_mut(input, |s| s.width = Length::Px(240.0))
+        .unwrap();
+    assert!(tree.set_focus_in(root, input));
+    let digit_start = value[..value.find("123").unwrap()].encode_utf16().count();
+    assert!(tree.set_text_selection_utf16(input, [digit_start, value.encode_utf16().count()]));
+
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(ttf_noto_sans::REGULAR), 1);
+    layout_tree_with_text(
+        &mut tree,
+        ViewportMetrics::new((240.0, 100.0)),
+        &mut text,
+        1.25,
+    );
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let initial = update(&mut bridge, &mut tree, root, &mut text);
+    let consumer = Tree::new(initial, true);
+    let get = |id| {
+        consumer
+            .state()
+            .node_by_tree_local_id(id, TreeId::ROOT)
+            .unwrap()
+    };
+    let field = get(access_id(input));
+    let selection = field.text_selection().unwrap();
+    assert_eq!(field.document_range().text(), value);
+    assert_eq!(selection.text(), "123 cd");
+    let boxes = selection.bounding_boxes();
+    let [digits_box, tail_box] = boxes.as_slice() else {
+        panic!("a selection separated by the Hebrew run needs two boxes, got {boxes:?}");
+    };
+
+    let [prefix, hebrew, digits, tail] = field.data().children() else {
+        panic!("expected four runs in logical order");
+    };
+    assert_eq!(get(*digits).data().value(), Some("123"));
+    assert_eq!(get(*tail).data().value(), Some(" cd"));
+    let hebrew_box = get(*hebrew).bounding_box().unwrap();
+    assert!(digits_box.x1 <= hebrew_box.x0 + 0.01);
+    assert!(hebrew_box.x1 <= tail_box.x0 + 0.01);
+    for id in [prefix, hebrew, digits, tail] {
+        let run = get(*id);
+        let data = run.data();
+        let bounds = data.bounds().unwrap();
+        let positions = data.character_positions().unwrap();
+        let widths = data.character_widths().unwrap();
+        assert!(bounds.x0 < bounds.x1 && bounds.y0 < bounds.y1);
+        assert_eq!(positions.len(), data.character_lengths().len());
+        assert_eq!(positions.len(), widths.len());
+        assert!(positions.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(positions.iter().zip(widths).all(|(&x, &width)| {
+            x >= 0.0 && width >= 0.0 && f64::from(x + width) <= bounds.width() + 0.01
+        }));
+    }
+}
+
+#[test]
 fn accesskit_round_trips_both_affinities_at_a_soft_wrap_boundary() {
     use fret_core::layout::{Length, ViewportMetrics, layout_tree_with_text};
     use fret_core::text::{Affinity, TextEditConfig};

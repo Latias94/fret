@@ -258,6 +258,36 @@ impl Widgets {
         menu.key(tree, root, layer, stroke, current, seat)
     }
 
+    pub(super) fn menu_hover(
+        &mut self,
+        tree: &mut UiTree,
+        root: NodeId,
+        target: NodeId,
+        source: ChangeSource,
+        seat: SeatId,
+    ) {
+        let Some((owner, address, row)) = self.menu_row(tree, target) else {
+            return;
+        };
+        if tree.layer_surface(address.layer) != Some(root)
+            || !row.available(tree, address.layer)
+            || !tree.can_interact_for_seat(root, seat, target, Interaction::Pointer)
+        {
+            return;
+        }
+        if let ItemKind::Submenu(layer) = row.kind {
+            if tree.layers().contains(layer) {
+                return;
+            }
+            if let Some(Control::Menu(menu)) = self.controls.get_mut(&owner)
+                && menu.open_level(tree, root, layer, None, source, seat)
+            {
+                return;
+            }
+        }
+        close_child_popup(tree, root, address.layer, source, seat);
+    }
+
     pub(super) fn sync_dropdown_semantics(&mut self, tree: &mut UiTree) {
         let open = tree.layers().paint_order().filter_map(|layer| {
             let anchor = layer.anchor?;

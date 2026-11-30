@@ -1,5 +1,5 @@
 use fret_core::behaviors::{RowKey, SelectionMode, SelectionModel};
-use fret_core::semantics::SemanticsRole;
+use fret_core::semantics::{SemanticsNode, SemanticsRole};
 use fret_core::{NodeKind, NodeStyle, PointerButton, PointerId, UiTree, input::PointerCapture};
 use fret_widgets::virtual_list::{
     BandInsert, NodePool, PoolChange, ScrollAnchor, ScrollFrame, SegmentTree, SizeModel,
@@ -300,18 +300,28 @@ fn hundred_thousand_rows_keep_only_the_window_resident() {
 fn virtual_item_set_metadata_tracks_insertions_and_recycling() {
     let mut axis = VirtualAxis::new(100_000, 1, SizeModel::Uniform(10.0)).unwrap();
     let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let mut pool = NodePool::default();
     let publish = |tree: &mut UiTree,
                    pool: &mut NodePool<usize>,
                    axis: &VirtualAxis,
                    frame: &ScrollFrame,
                    prefix| {
+        tree.set_semantics(
+            root,
+            Some(SemanticsNode::new(SemanticsRole::ListBox).with(|sem| {
+                sem.size_of_set = Some(axis.item_count());
+            })),
+        );
         let plan = axis.plan(frame, 0, &[], &[]);
         pool.reconcile(
             tree,
             plan.indices().map(|index| index - prefix),
             |tree, change| {
                 if let PoolChange::Bind { key, node, .. } = change {
+                    if tree.parent(node) != Some(root) {
+                        tree.append_child(root, node).unwrap();
+                    }
                     tree.set_text(node, key.to_string()).unwrap();
                 }
             },
@@ -322,6 +332,7 @@ fn virtual_item_set_metadata_tracks_insertions_and_recycling() {
                 &(index - prefix),
                 SemanticsRole::Option,
                 Some((index, axis.item_count())),
+                None,
             )
             .unwrap();
         }
@@ -330,10 +341,14 @@ fn virtual_item_set_metadata_tracks_insertions_and_recycling() {
     publish(&mut tree, &mut pool, &axis, &frame, 0);
     let node = pool.get(&40_000).unwrap();
     let read = |tree: &UiTree, position, count, label| {
+        let container = tree.semantic_node(root).unwrap();
+        assert_eq!(container.role, SemanticsRole::ListBox);
+        assert_eq!(container.size_of_set, Some(count));
+        assert_eq!(tree.parent(node), Some(root));
         let sem = tree.semantic_node(node).unwrap();
         assert_eq!(sem.role, SemanticsRole::Option);
         assert_eq!(sem.position_in_set, Some(position));
-        assert_eq!(sem.size_of_set, Some(count));
+        assert_eq!(sem.size_of_set, None);
         assert_eq!(sem.label.as_deref(), Some(label));
     };
     read(&tree, 40_001, 100_000, "40000");
@@ -350,6 +365,12 @@ fn virtual_item_set_metadata_tracks_insertions_and_recycling() {
     publish(&mut tree, &mut pool, &axis, &next, 2);
     assert_eq!(pool.get(&40_001), Some(node));
     read(&tree, 40_004, 100_002, "40001");
+
+    tree.clear_a11y_dirty();
+    axis.append(BandInsert::Uniform(1)).unwrap();
+    publish(&mut tree, &mut pool, &axis, &next, 2);
+    read(&tree, 40_004, 100_003, "40001");
+    assert!(tree.a11y_dirty().map(|(id, _)| id).eq([root]));
 }
 
 #[test]

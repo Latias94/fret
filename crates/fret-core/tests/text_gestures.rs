@@ -217,3 +217,211 @@ fn virtual_caret_clock_blinks_resets_on_edits_and_respects_reduced_motion() {
     let _ = tree.dispatch_input(root, InputEvent::WindowFocus(false));
     assert!(!has_mark(&tree, root, &mut text, 1.0));
 }
+
+#[test]
+fn disabled_background_and_non_primary_presses_break_double_click_sequences() {
+    use fret_core::{PointerEvents, PseudoState};
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|s| s.pointer_events = PointerEvents::BoxNone),
+    );
+    let row = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let disabled = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    tree.set_pseudo_state(disabled, PseudoState::DISABLED, true);
+    tree.set_bounds(row, Rect::new(0.0, 0.0, 20.0, 20.0));
+    tree.set_bounds(disabled, Rect::new(21.0, 0.0, 20.0, 20.0));
+    tree.set_event_actions(row, &[(EventKind::DoubleClick, ActionId(6))]);
+    for (button, point, shift) in [
+        (PointerButton::Primary, [22.0, 5.0], false),
+        (PointerButton::Primary, [20.5, 5.0], false),
+        (PointerButton::Secondary, [19.0, 5.0], false),
+        (PointerButton::Middle, [19.0, 5.0], false),
+        (PointerButton::Primary, [19.0, 5.0], true),
+    ] {
+        let _ = tree.tick_caret(1.0);
+        click(&mut tree, root, [19.0, 5.0]);
+        tree.set_input_modifiers(Modifiers {
+            shift,
+            ..Default::default()
+        });
+        for phase in [PointerPhase::Down(button), PointerPhase::Up(button)] {
+            let _ = tree.dispatch_input(root, phase.at(PointerId::Mouse, point));
+        }
+        tree.set_input_modifiers(Modifiers::default());
+        click(&mut tree, root, [19.0, 5.0]);
+        assert!(
+            tree.take_actions().is_empty(),
+            "{button:?}, {point:?}, {shift}"
+        );
+    }
+    click(&mut tree, root, [19.0, 5.0]);
+    assert!(matches!(
+        tree.pending_actions(),
+        [UiAction::Trigger {
+            action: ActionId(6),
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn selectable_text_clicks_before_paint_and_leaves_global_navigation_available() {
+    use fret_core::{
+        ActiveInputDevice, KeyCode, KeyStroke, NavDirection, SeatId,
+        input::{KeyBinding, KeyChord},
+        layout::{FlexDirection, Overflow},
+    };
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|s| {
+            s.width = Length::Px(160.0);
+            s.height = Length::Px(50.0);
+            s.overflow_y = Overflow::Scroll;
+            s.flex_direction = FlexDirection::Column;
+        }),
+    );
+    let id = tree
+        .spawn_child(
+            root,
+            NodeKind::Text("Read this".into()),
+            NodeStyle::default().with(|s| {
+                s.height = Length::Px(25.0);
+                s.flex_shrink = 0.0;
+            }),
+        )
+        .unwrap();
+    tree.set_text_selectable(id, true);
+    let next = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|s| {
+                s.height = Length::Px(120.0);
+                s.flex_shrink = 0.0;
+                s.focusable = true;
+            }),
+        )
+        .unwrap();
+    tree.set_click_action(root, Some(ActionId(7)));
+    let command = KeyStroke::logical(KeyCode::Character("k".into()), Modifiers::default());
+    tree.keymap_mut().bind(KeyBinding {
+        chord: KeyChord::Single(command.clone()),
+        context: None,
+        action: ActionId(9),
+        layer: 0,
+        allow_in_text_input: false,
+        repeat: false,
+    });
+    let _text = view(&mut tree);
+    tree.set_input_modifiers(Modifiers {
+        shift: true,
+        ..Default::default()
+    });
+    click(&mut tree, root, [16.0, 9.0]);
+    assert_eq!(tree.focused(), Some(id));
+    assert_eq!(tree.selected_range_utf16(id), Some(Utf16Range::new(1, 1)));
+    assert!(
+        tree.pending_actions().is_empty(),
+        "selection owns the pointer activation"
+    );
+    assert!(
+        tree.dispatch_input(
+            root,
+            InputEvent::KeyDown {
+                stroke: command,
+                repeat: false
+            }
+        )
+        .consumed
+    );
+    assert!(matches!(
+        tree.take_actions().as_slice(),
+        [UiAction::Trigger {
+            action: ActionId(9),
+            ..
+        }]
+    ));
+    assert!(
+        tree.dispatch_input(
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::PageDown, Modifiers::default()),
+                repeat: false
+            }
+        )
+        .consumed
+    );
+    assert!(tree.scroll_offset(root)[1] > 0.0);
+    assert!(tree.set_scroll_offset(root, [0.0; 2]));
+    assert!(tree.set_text_selection_utf16(id, [0, 4]));
+    assert!(
+        tree.dispatch_input(
+            root,
+            InputEvent::Navigate {
+                direction: NavDirection::Down,
+                device: ActiveInputDevice::Gamepad,
+                seat: SeatId::PRIMARY
+            }
+        )
+        .consumed
+    );
+    assert_eq!(tree.focused(), Some(next));
+    let selection = tree.selected_range_utf16(id).unwrap();
+    assert_eq!(selection.start, selection.end);
+}
+
+#[test]
+fn caret_blink_requires_a_readable_focused_target() {
+    use fret_core::{NodeKind, NodeStyle, PseudoState};
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let input = field(&mut tree, "abc");
+    tree.append_child(root, input).unwrap();
+    assert!(tree.set_focus_in(root, input));
+    assert!(tree.caret_redraw_after(root).is_some());
+    tree.set_pseudo_state(root, PseudoState::DISABLED, true);
+    assert_eq!(tree.caret_redraw_after(root), None);
+    assert!(!tree.tick_caret(0.55));
+}
+
+#[test]
+fn visual_arrow_skips_an_internal_caret_in_a_styled_grapheme() {
+    use fret_core::{KeyCode, KeyStroke, NavDirection, text::TextSpan};
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::RichText(Arc::new(RichText {
+            text: "e\u{301}Z".into(),
+            spans: vec![TextSpan {
+                range: 1..3,
+                size: Some(30.0),
+                color: None,
+                weight: None,
+                underline: false,
+            }],
+            ..Default::default()
+        })),
+        NodeStyle::default(),
+    );
+    tree.set_text_selectable(root, true);
+    assert!(tree.set_focus_in(root, root));
+    assert!(tree.set_text_selection_utf16(root, [0; 2]));
+    let _text = view(&mut tree);
+    let move_right = InputEvent::KeyDown {
+        stroke: KeyStroke::logical(
+            KeyCode::Arrow(NavDirection::Right),
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        ),
+        repeat: false,
+    };
+    assert!(tree.dispatch_input(root, move_right).consumed);
+    assert_eq!(tree.copy_selection(root), Some("e\u{301}"));
+}

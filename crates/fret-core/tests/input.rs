@@ -1746,3 +1746,59 @@ fn arrows_in_interactive_viewports_preserve_focus_until_explicit_navigation() {
     assert!(tree.dispatch_input(root, key(KeyCode::Escape)).consumed);
     assert_eq!(tree.focused(), None);
 }
+
+#[test]
+fn unavailable_surface_does_not_switch_device_or_consume_another_surfaces_chord() {
+    use fret_core::SeatId;
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let unavailable = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_pseudo_state(unavailable, PseudoState::DISABLED, true);
+    let stroke =
+        |letter: &str| KeyStroke::logical(KeyCode::Character(letter.into()), Modifiers::PRIMARY);
+    tree.keymap_mut().bind(KeyBinding {
+        chord: KeyChord::Sequence(stroke("k"), stroke("s")),
+        context: None,
+        action: ActionId(15),
+        layer: 0,
+        allow_in_text_input: false,
+        repeat: false,
+    });
+    assert!(
+        tree.dispatch_input(
+            root,
+            InputEvent::KeyDown {
+                stroke: stroke("k"),
+                repeat: false
+            }
+        )
+        .consumed
+    );
+    assert_eq!(tree.active_input_device(), ActiveInputDevice::Keyboard);
+    let cancel = tree.dispatch_input(
+        unavailable,
+        InputEvent::Cancel {
+            device: ActiveInputDevice::Gamepad,
+            seat: SeatId::PRIMARY,
+        },
+    );
+    assert!(!cancel.consumed);
+    assert_eq!(tree.active_input_device(), ActiveInputDevice::Keyboard);
+    assert!(
+        tree.dispatch_input(
+            root,
+            InputEvent::KeyDown {
+                stroke: stroke("s"),
+                repeat: false
+            }
+        )
+        .consumed
+    );
+    assert!(matches!(
+        tree.pending_actions(),
+        [UiAction::Trigger {
+            action: ActionId(15),
+            ..
+        }]
+    ));
+}

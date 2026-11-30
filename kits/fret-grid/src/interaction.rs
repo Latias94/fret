@@ -159,7 +159,7 @@ impl Grid {
             let node = self
                 .slots
                 .pool
-                .set_item_semantics(tree, &tile.slot, role, position)
+                .set_item_semantics(tree, &tile.slot, role, position, None)
                 .ok_or(TreeError::MissingNode)?;
             set_slot_geometry(tree, node, &tile)?;
             let selected = matches!(tile.slot, GridSlot::Item(key) if self.selected.contains(&key));

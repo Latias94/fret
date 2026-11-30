@@ -1,9 +1,9 @@
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use fret_render::{Color, DrawList, Rect};
 use parley::{Affinity, BoundingBox, Cursor, Selection};
 use smol_str::{SmolStr, format_smolstr};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{
     TextEditConfig, TextEditState, Utf16Range,
@@ -36,6 +36,9 @@ impl TextEditState {
             let viewport = self.viewport.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
             viewport.geometry = None;
             viewport.last_reveal = None;
+        };
+        pub(super) fn reset_reveal(&mut self) -> () = {
+            self.viewport.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).last_reveal = None;
         };
         pub fn draft(&self) -> &str = self.draft.as_str();
         pub fn config(&self) -> Option<TextEditConfig> = self.config;
@@ -241,6 +244,26 @@ impl UiTree {
             self.begin_text(self.interaction_root(id), id);
         }
     }
+    pub(crate) fn blur_text(&mut self, id: NodeId, source: ChangeSource) {
+        let editable = self.is_text_editing(id);
+        self.finish_text(id, Some(CommitPolicy::Blur), source);
+        let secret = self.secret_text(id);
+        if let Some(edit) = self.text_edits.get_mut(id) {
+            edit.reset_reveal();
+            if secret {
+                edit.history.clear();
+            }
+            if !editable {
+                let mut selection = edit.selection_state();
+                selection.bytes[0] = selection.bytes[1];
+                selection.affinity[0] = selection.affinity[1];
+                edit.restore_selection(selection);
+                edit.selection_gesture = None;
+                self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
+            }
+        }
+    }
+
     pub(crate) fn finish_text(
         &mut self,
         id: NodeId,
@@ -273,6 +296,7 @@ impl UiTree {
             edit.sync(original);
         }
         edit.history.stop_coalescing();
+        edit.reset_reveal();
         edit.pending_ime_commit = false;
         let enabled = edit.config.is_some() || edit.selectable;
         let published = std::mem::take(&mut edit.published);
@@ -301,6 +325,7 @@ impl UiTree {
             if edit.selectable && edit.config.is_none() { return false; }
             if !edit.is_editing() {
                 edit.original = Some(edit.draft.clone());
+                edit.reset_reveal();
                 self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
             }
             true
@@ -362,6 +387,8 @@ impl UiTree {
         let Some(edit) = self.text_edits.get_mut(id).filter(|edit| edit.is_editing()) else {
             return false;
         };
+        let text = single_line_text(edit, text);
+        let text = text.as_ref();
         let changed = match edit.marked_range() {
             Some(marked) if marked == range => edit.commit_mark(Some(text)),
             Some(_) => return false,
@@ -403,10 +430,7 @@ impl UiTree {
             let Some(id) = self.focused() else { return false; };
             let Some(edit) = self.active_text_edit(id).filter(|edit| !edit.composing()) else { return false; };
             let range = edit.selection();
-            if !edit.config.unwrap_or_default().multiline && text.contains(['\n', '\r']) {
-                let text: String = text.chars().filter(|ch| !matches!(ch, '\n' | '\r')).collect();
-                self.replace_draft(root, id, range, &text, source, EditKind::Isolated)
-            } else { self.replace_draft(root, id, range, text, source, EditKind::Isolated) }
+            self.replace_draft(root, id, range, text, source, EditKind::Isolated)
         };
         pub(super) fn set_text_selection(&mut self, id: NodeId, selection: [usize; 2]) -> () = {
             self.set_visual_selection(id, selection.map(|byte| Caret { byte, ..Default::default() }), None);
@@ -499,11 +523,13 @@ impl UiTree {
         let text = edit.draft();
         let caret = edit.caret();
         let mods = stroke.modifiers;
-        let word = if cfg!(target_os = "macos") {
+        let word_modifier = if cfg!(target_os = "macos") {
             mods.alt && !mods.meta && !mods.ctrl
         } else {
             mods.ctrl && !mods.alt && !mods.meta
         };
+        let word = word_modifier && !self.secret_text(id);
+        let mac_command = cfg!(target_os = "macos") && mods.primary();
         let source = ChangeSource::Keyboard;
         match &stroke.key {
             _ if stroke.primary_letter(b'a') => {
@@ -532,6 +558,9 @@ impl UiTree {
                     || self.finish_text(id, Some(CommitPolicy::Enter), source);
             }
             Backspace | Delete if edit.is_editing() => {
+                if mods.shortcut() && !(word_modifier || mac_command && stroke.key == Backspace) {
+                    return false;
+                }
                 let mut range = edit.selection();
                 let mut kind = EditKind::Isolated;
                 if range.is_empty() {
@@ -543,9 +572,10 @@ impl UiTree {
                             EditKind::Delete
                         };
                     }
-                    let other = if backwards && cfg!(target_os = "macos") && mods.primary() {
+                    let other = if backwards && mac_command {
                         edit.movement(
                             &KeyStroke::logical(KeyCode::Home, Default::default()),
+                            false,
                             false,
                         )
                         .map_or(caret, |(position, _)| position.byte)
@@ -558,7 +588,16 @@ impl UiTree {
             }
             _ => {}
         }
-        let Some((mut next, preferred_x)) = edit.movement(stroke, word) else {
+        if !edit.is_editing()
+            && !mods.shift
+            && !matches!(
+                stroke.key,
+                KeyCode::Arrow(NavDirection::Left | NavDirection::Right)
+            )
+        {
+            return false;
+        }
+        let Some((mut next, preferred_x)) = edit.movement(stroke, word_modifier, word) else {
             return false;
         };
         next.byte = grapheme_floor(text, next.byte);
@@ -581,11 +620,26 @@ impl TextEditState {
         })
     }
 
-    fn movement(&self, stroke: &KeyStroke, word: bool) -> Option<(Caret, Option<f32>)> {
+    fn movement(
+        &self,
+        stroke: &KeyStroke,
+        word_modifier: bool,
+        word: bool,
+    ) -> Option<(Caret, Option<f32>)> {
         use KeyCode::{Arrow, End, Home, PageDown, PageUp};
         use NavDirection::{Down, Left, Right, Up};
         let mods = stroke.modifiers;
         let command = cfg!(target_os = "macos") && mods.primary();
+        if mods.shortcut()
+            && !match stroke.key {
+                Home | End => (mods.ctrl ^ mods.meta) && !mods.alt,
+                Arrow(Left | Right) => command || word_modifier,
+                Arrow(Up | Down) => command,
+                _ => false,
+            }
+        {
+            return None;
+        }
         let key = match stroke.key {
             Home if mods.ctrl || mods.meta => return Some((Caret::default(), None)),
             End if mods.ctrl || mods.meta => {
@@ -633,7 +687,25 @@ impl TextEditState {
                 End => selection.line_end(layout, extend),
                 _ => unreachable!(),
             };
-            (g.logical(moved.focus()), None)
+            let mut cursor = moved.focus();
+            if let Arrow(direction @ (Left | Right)) = key {
+                let step = if direction == Left {
+                    Cursor::previous_visual
+                } else {
+                    Cursor::next_visual
+                };
+                while !GraphemeCursor::new(g.logical(cursor).byte, self.draft.len(), true)
+                    .is_boundary(&self.draft, 0)
+                    .unwrap_or(true)
+                {
+                    let next = step(&cursor, layout);
+                    if next == cursor {
+                        break;
+                    }
+                    cursor = next;
+                }
+            }
+            (g.logical(cursor), None)
         });
         Some(moved.unwrap_or_else(|| {
             let caret = self.caret();
@@ -720,4 +792,19 @@ fn step_text(text: &str, caret: usize, backwards: bool, word: bool) -> usize {
         (false, false) => clusters.find(|(i, _)| *i > caret).map(|(i, _)| i),
     };
     next.unwrap_or(if backwards { 0 } else { text.len() })
+}
+
+pub(super) const LINE_BREAKS: [char; 7] = [
+    '\n', '\r', '\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}',
+];
+
+pub(super) fn single_line_text<'a>(edit: &TextEditState, text: &'a str) -> Cow<'a, str> {
+    if edit.config().is_some_and(|config| config.multiline) || !text.contains(LINE_BREAKS) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .filter(|ch| !LINE_BREAKS.contains(ch))
+            .collect(),
+    )
 }

@@ -529,11 +529,23 @@ fn number_scrubs_with_pointer_lock_and_one_undo_step_then_types_or_cancels() {
     let actions = store.drain_actions(&mut ui.tree);
     assert!(matches!(
         actions.as_slice(),
-        [UiAction::SetPath {
-            phase: EditPhase::Commit,
-            mode: EditMode::Absolute(UiValue::F64(9.25)),
-            ..
-        }]
+        [
+            UiAction::SetPath {
+                phase: EditPhase::Begin,
+                mode: EditMode::Absolute(UiValue::F64(6.0)),
+                ..
+            },
+            UiAction::SetPath {
+                phase: EditPhase::Live,
+                mode: EditMode::Absolute(UiValue::F64(9.25)),
+                ..
+            },
+            UiAction::SetPath {
+                phase: EditPhase::Commit,
+                mode: EditMode::Absolute(UiValue::F64(9.25)),
+                ..
+            }
+        ]
     ));
 }
 
@@ -628,7 +640,22 @@ fn mixed_number_scrubs_each_host_baseline_and_types_one_absolute_value() {
 
     ui.click(number);
     assert!(ui.send(InputEvent::TextCommit("0.42".into())).consumed);
-    assert!(ui.tree.pending_actions().is_empty());
+    let preview = store.drain_actions(&mut ui.tree);
+    assert!(matches!(
+        preview.as_slice(),
+        [
+            UiAction::SetPath {
+                mode: EditMode::Absolute(UiValue::Null),
+                phase: EditPhase::Begin,
+                ..
+            },
+            UiAction::SetPath {
+                mode: EditMode::Absolute(UiValue::F64(0.42)),
+                phase: EditPhase::Live,
+                ..
+            },
+        ]
+    ));
     assert!(ui.key(KeyCode::Enter).consumed);
     let actions = store.drain_actions(&mut ui.tree);
     let [
@@ -790,6 +817,7 @@ fn compatible_reload_preserves_a_conflicted_number_draft_until_explicit_commit()
     ui.layout();
     ui.click(number);
     assert!(ui.send(InputEvent::TextCommit("0.42".into())).consumed);
+    assert_eq!(store.drain_actions(&mut ui.tree).len(), 2);
     assert!(ui.widgets.set_value(&mut ui.tree, number, UiValue::Null));
     assert!(
         ui.tree
@@ -849,7 +877,26 @@ fn hardware_escape_cancels_typed_drag_number() {
         .consumed
     );
 
-    assert!(ui.tree.pending_actions().is_empty());
+    assert!(matches!(
+        ui.tree.pending_actions(),
+        [
+            UiAction::SetPath {
+                mode: EditMode::Absolute(UiValue::F64(2.0)),
+                phase: EditPhase::Begin,
+                ..
+            },
+            UiAction::SetPath {
+                mode: EditMode::Absolute(UiValue::F64(9.25)),
+                phase: EditPhase::Live,
+                ..
+            },
+            UiAction::SetPath {
+                mode: EditMode::Absolute(UiValue::F64(2.0)),
+                phase: EditPhase::Cancel,
+                ..
+            },
+        ]
+    ));
     assert!(!ui.tree.is_text_editing(number));
     assert_eq!(ui.tree.kind(number), Some(&NodeKind::Text("2".into())));
 }

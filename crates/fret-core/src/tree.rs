@@ -242,7 +242,7 @@ node_style! {
         min_height: Length = Length::Auto => "min-height" => v.length()?,
         max_width: Length = Length::Auto => "max-width" => v.length()?,
         max_height: Length = Length::Auto => "max-height" => v.length()?,
-        aspect_ratio: Option<f32> = None => "aspect-ratio" => if *v == UiValue::Null { None } else {
+        aspect_ratio: Option<f32> = None => "aspect-ratio" => if *v == UiValue::Null || v.as_str() == Some("auto") { None } else {
             Some(v.pixel_scalar().filter(|ratio| ratio.is_finite() && *ratio > 0.0)?)
         },
         direction: LayoutDirection = LayoutDirection::Inherit => "direction" =>

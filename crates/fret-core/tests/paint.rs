@@ -477,7 +477,10 @@ fn clipped_branches_preserve_visible_glyph_overflow_and_focused_editor_geometry(
     tree.set_bounds(label, Rect::new(-32.0, 0.0, 16.0, 20.0));
     tree.set_bounds(hidden, Rect::new(0.0, 90.0, 60.0, 40.0));
     tree.set_bounds(editor, Rect::new(0.0, 90.0, 60.0, 40.0));
-    tree.set_text_input(editor, Some(Default::default()));
+    tree.set_text_input(
+        editor,
+        Some(fret_core::text::TextEditConfig::default().with(|config| config.multiline = true)),
+    );
     tree.set_focus(Some(editor));
     let _ = tree.dispatch_input(root, InputEvent::TextCommit("\nA".into()));
     let mut cache = ahem();

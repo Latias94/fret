@@ -321,21 +321,36 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
 }
 
 #[test]
-fn hardware_escape_cancels_visual_inspector_picking() {
+fn only_fresh_non_shortcut_escape_cancels_visual_inspector_picking() {
     let mut scene = Scene::new();
     scene.pick_target();
     let panel = scene.inspector.root();
     assert_eq!(scene.click("Pick"), VisualAction::Handled);
     assert_eq!(scene.tree.style(panel).unwrap().display, Display::None);
 
-    assert!(scene.send(InputEvent::KeyDown {
+    let escape = |modifiers, repeat| InputEvent::KeyDown {
         stroke: KeyStroke {
             key: KeyCode::Escape,
-            modifiers: Modifiers::default(),
+            modifiers,
             physical_key: Some(PhysicalKey(0x29)),
         },
-        repeat: false,
-    }));
+        repeat,
+    };
+    for (modifiers, repeat) in [
+        (Modifiers::PRIMARY, false),
+        (
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            false,
+        ),
+        (Modifiers::default(), true),
+    ] {
+        assert!(!scene.send(escape(modifiers, repeat)));
+        assert_eq!(scene.tree.style(panel).unwrap().display, Display::None);
+    }
+    assert!(scene.send(escape(Modifiers::default(), false)));
 
     assert_eq!(scene.tree.style(panel).unwrap().display, Display::Flex);
     assert!(scene.tree.layers().contains(panel));

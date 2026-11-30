@@ -72,6 +72,49 @@ fn roving_scope_uses_one_tab_stop_and_remembers_the_last_interacted_member() {
 }
 
 #[test]
+fn tab_leaves_a_roving_scope_from_an_unlisted_descendant_in_both_directions() {
+    for ranks in [[None; 3], [Some(1), Some(2), Some(3)]] {
+        let mut tree = UiTree::new();
+        let root = node(&mut tree, None, false);
+        let before = node(&mut tree, Some(root), true);
+        let group = node(&mut tree, Some(root), false);
+        let member = node(&mut tree, Some(group), true);
+        let auxiliary = node(&mut tree, Some(group), false);
+        let non_member = node(&mut tree, Some(auxiliary), true);
+        let after = node(&mut tree, Some(root), true);
+        for (id, tab_index) in [before, group, after].into_iter().zip(ranks) {
+            tree.style_mut(id, |style| style.tab_index = tab_index)
+                .unwrap();
+        }
+        tree.set_focus_scope(
+            group,
+            Some(FocusScope {
+                roving: true,
+                tab_order: vec![member],
+                ..Default::default()
+            }),
+        );
+
+        for enabled in [true, false] {
+            tree.set_pseudo_state(member, fret_core::PseudoState::DISABLED, !enabled);
+            for (shift, expected) in [(false, after), (true, before)] {
+                assert!(tree.set_focus_in(root, non_member));
+                assert!(key(
+                    &mut tree,
+                    root,
+                    KeyCode::Tab,
+                    Modifiers {
+                        shift,
+                        ..Default::default()
+                    }
+                ));
+                assert_eq!(tree.focused(), Some(expected));
+            }
+        }
+    }
+}
+
+#[test]
 fn control_key_claim_respects_focused_path_keymaps_and_text_editing() {
     let mut tree = UiTree::new();
     let root = node(&mut tree, None, false);
@@ -244,8 +287,25 @@ fn empty_modal_has_a_focusable_container_even_with_a_stale_autofocus_target() {
             .contains(SemanticsFlags::FOCUSABLE | SemanticsFlags::MODAL)
     );
     assert!(semantics.actions.contains(SemanticsActions::FOCUS));
-    assert!(key(&mut tree, root, KeyCode::Tab, Modifiers::default()));
-    assert_eq!(tree.focused(), Some(dialog));
+    for shift in [false, true] {
+        tree.clear_focus_for_seat(SeatId::PRIMARY);
+        assert_eq!(tree.focused(), None);
+        assert!(key(
+            &mut tree,
+            root,
+            KeyCode::Tab,
+            Modifiers {
+                shift,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(tree.focused(), Some(dialog));
+    }
+    let child = node(&mut tree, Some(dialog), true);
+    for _ in 0..2 {
+        assert!(key(&mut tree, root, KeyCode::Tab, Modifiers::default()));
+        assert_eq!(tree.focused(), Some(child));
+    }
     assert!(tree.close_layer(dialog));
     assert_eq!(tree.focused(), Some(trigger));
 }

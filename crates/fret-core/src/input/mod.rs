@@ -385,25 +385,27 @@ records! {
         context: Option<ContextTag>, cues: SmallVec<[(CueTrigger, CueSpec); 2]>, cursor: Option<CursorIcon>,
         actions: SmallVec<[(EventKind, ActionId); 2]>, bindings: SmallVec<[(SmolStr, WriteBinding); 1]>,
         capture: SmallVec<[CaptureRule; 1]>,
-        owns_activation: bool, control_keys: ControlKeys, action_string_limit: Option<usize>,
+        owns_activation: bool, touch_drag: bool, control_keys: ControlKeys, action_string_limit: Option<usize>,
     }
     #[derive(Clone, Copy)]
-    struct Press { point: [f32; 2], owner: NodeId, count: u8 }
+    struct Press { point: [f32; 2], owner: NodeId, count: u8, shifted: bool }
     #[derive(Clone, Copy)]
     struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll> }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ButtonState { Held, Suppressed, AwaitRelease, }
     #[derive(Clone, Copy)]
+    struct ButtonPress { key: (PointerId, PointerButton), state: ButtonState, surface: Option<NodeId> }
+    #[derive(Clone, Copy)]
     struct PointerInput { id: PointerId, point: [f32; 2], phase: PointerPhase }
     #[derive(Clone, Copy)]
-    struct PointerPosition { root: NodeId, id: PointerId, point: [f32; 2], filtered: bool }
+    struct PointerPosition { root: NodeId, id: PointerId, point: [f32; 2], filtered: bool, hit: Option<NodeId> }
     #[derive(Default)]
     pub(crate) struct InputState {
         captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(PointerId, InputPath); 4]>, hover_path: InputPath,
         pointer_positions: SmallVec<[PointerPosition; 4]>, hover_dirty: bool, cursor: CursorIcon,
         gesture_slop: GestureSlop,
         gestures: gestures::GestureClock,
-        buttons: SmallVec<[((PointerId, PointerButton), ButtonState); 4]>, ancestor_path: InputPath,
+        buttons: SmallVec<[ButtonPress; 4]>, ancestor_path: InputPath,
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
         drag_sources: FxHashMap<NodeId, drag::DragSource>, drag_lifetimes: FxHashMap<NodeId, Arc<()>>,
         drop_targets: FxHashMap<NodeId, DropTarget>,
@@ -564,7 +566,11 @@ impl UiTree {
         pub fn set_control_activation(&mut self, id: NodeId, enabled: bool) -> () = {
             if let Some(node) = self.input_node(id, enabled) { node.owns_activation = enabled; }
         };
-        fn owns_activation(&self, id: NodeId) -> bool = self.is_text_input(id)
+        /// Reserves touch motion for a control's drag before ancestor scrolling.
+        pub fn set_touch_drag(&mut self, id: NodeId, enabled: bool) -> () = {
+            if let Some(node) = self.input_node(id, enabled) { node.touch_drag = enabled; }
+        };
+        fn owns_activation(&self, id: NodeId) -> bool = self.is_text_input(id) || self.is_text_selectable(id)
             || self.input.nodes.get(id).is_some_and(|node| node.owns_activation);
         pub(crate) fn remove_input_node(&mut self, id: NodeId) -> () = {
             if self.input.root == Some(id) { self.input.root = None; }
@@ -707,7 +713,18 @@ impl UiTree {
         } else {
             match event {
                 InputEvent::PointerCancel { id } => {
-                    if self.pointer_owned_elsewhere(root, id) {
+                    if self.pointer_owned_elsewhere(root, id)
+                        || self
+                            .input
+                            .pointer_positions
+                            .iter()
+                            .any(|p| p.id == id && p.root != root)
+                        || self.input.buttons.iter().any(|press| {
+                            press.key.0 == id
+                                && press.state != ButtonState::AwaitRelease
+                                && press.surface.is_some_and(|surface| surface != root)
+                        })
+                    {
                         InputResponse::default()
                     } else {
                         self.forget_pointer(id);

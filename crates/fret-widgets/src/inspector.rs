@@ -6,7 +6,7 @@ use fret_core::{
     NodeStyle, PathId, PointerButton, PointerEvents, PointerId, PseudoState, Transform2d,
     TreeError, UiAction, UiTree, WriteBinding,
     behaviors::{Layer, LayerKind},
-    input::{KeyCode, KeyStroke},
+    input::KeyCode,
     layout::{BoxModel, Display, FlexDirection, Length},
     observe::{CoreFrameStats, SnapshotMode, UiSnapshot},
     semantics::{SemanticsFlags, SemanticsNode, SourceSpan},
@@ -762,7 +762,7 @@ impl VisualInspector {
         self.selected
     }
 
-    /// Intercepts a pick before dispatch. Escape or window blur restores the panel.
+    /// Intercepts a pick before dispatch. Plain Escape or window blur restores the panel.
     pub fn pick_input(
         &mut self,
         tree: &mut UiTree,
@@ -798,16 +798,10 @@ impl VisualInspector {
                 self.describe(tree, store, mounted);
                 true
             }
-            KeyDown {
-                stroke:
-                    KeyStroke {
-                        key: KeyCode::Escape,
-                        ..
-                    },
-                ..
-            }
-            | Cancel { .. }
-                if self.picking =>
+            _ if self.picking
+                && (matches!(event, Cancel { .. })
+                    || matches!(event, KeyDown { stroke, repeat: false }
+                        if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut())) =>
             {
                 self.set_picking(tree, false)?;
                 true
