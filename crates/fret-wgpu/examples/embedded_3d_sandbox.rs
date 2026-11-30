@@ -533,7 +533,7 @@ fn register_effect(
             entry_point: Some("fs_main"),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: target.color_format,
+                format: target.color_format(),
                 blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -747,8 +747,14 @@ struct Sandbox {
     cover_panel: bool,
 }
 
+fn surface_extent(device: &wgpu::Device, size: [u32; 2]) -> [u32; 2] {
+    let limit = device.limits().max_texture_dimension_2d;
+    size.map(|side| side.clamp(1, limit))
+}
+
 impl Sandbox {
     fn new(
+        adapter: &wgpu::Adapter,
         device: wgpu::Device,
         queue: wgpu::Queue,
         format: wgpu::TextureFormat,
@@ -763,13 +769,17 @@ impl Sandbox {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         )
         .create_view(&Default::default());
-        let mut renderer = WgpuUiRenderer::new(&device);
+        let mut renderer = WgpuUiRenderer::new(&device, adapter)?;
         renderer.register_external_texture(VIEWPORT, sampled(scene_view.clone()));
         renderer.register_external_texture(HUD_ATLAS, sampled(hud_atlas(&device, &queue)));
-        let target = PassTargetKey::new(format, None, 1);
+        let target = PassTargetKey::new(format);
         let materials = hud_materials(&device, &mut renderer, target, &assets);
-        let hud = Hud::new(&renderer, assets, materials)?;
-        let (panel, button) = panel(&renderer);
+        let mut hud = Hud::new(&renderer, assets, materials)?;
+        let (mut panel, button) = panel(&renderer);
+        if !format.is_srgb() {
+            hud.layer.pass.set_target_encoding(ColorTransfer::Srgb);
+            panel.pass.set_target_encoding(ColorTransfer::Srgb);
+        }
         Ok(Self {
             scene_depth: depth_view(&device, SCENE_SIZE),
             depth: depth_view(&device, size),
@@ -945,9 +955,10 @@ impl Sandbox {
             width: PANEL_SIZE[0],
             height: PANEL_SIZE[1],
             pixels_per_unit: PIXELS_PER_UNIT,
+            raster_scale: 1.0,
             model_matrix: self.model.to_cols_array_2d(),
         };
-        let target = PassTargetKey::new(self.format, None, 1);
+        let target = PassTargetKey::new(self.format);
         self.hud.extract(screen, dt);
         self.panel.extract(world);
         let overlay = self
@@ -957,7 +968,7 @@ impl Sandbox {
         let panel = self.panel.prepare(
             &mut self.renderer,
             &self.queue,
-            PassTargetKey::new(self.format, Some(DEPTH), 1),
+            PassTargetKey::new(self.format).with_depth_format(DEPTH),
             world,
         );
         self.cube.update(
@@ -995,8 +1006,7 @@ impl Sandbox {
             self.renderer
                 .render_with_projection(
                     &self.panel.pass,
-                    &mut pass,
-                    self.size,
+                    &mut fret_wgpu::UiRenderPass::new(&mut pass, self.size),
                     projection.to_cols_array_2d(),
                 )
                 .expect("render world panel");
@@ -1004,7 +1014,10 @@ impl Sandbox {
         {
             let mut pass = render_pass(&mut encoder, output, None, wgpu::LoadOp::Load);
             self.renderer
-                .render_screen(&self.hud.layer.pass, &mut pass, self.size)
+                .render_screen(
+                    &self.hud.layer.pass,
+                    &mut fret_wgpu::UiRenderPass::new(&mut pass, self.size),
+                )
                 .expect("screen overlay pass");
         }
         self.queue.submit([encoder.finish()]);
@@ -1120,7 +1133,7 @@ mod native {
                 .expect("sandbox surface");
             let (adapter, device, queue) = gpu(&instance, Some(&surface));
             let PhysicalSize { width, height } = window.inner_size();
-            let [width, height] = [width.max(1), height.max(1)];
+            let [width, height] = surface_extent(&device, [width, height]);
             let mut config = surface
                 .get_default_config(&adapter, width, height)
                 .expect("surface configuration");
@@ -1134,6 +1147,7 @@ mod native {
             }
             surface.configure(&device, &config);
             let sandbox = Sandbox::new(
+                &adapter,
                 device,
                 queue,
                 config.format,
@@ -1262,11 +1276,12 @@ mod native {
             if size.width == 0 || size.height == 0 {
                 return;
             }
-            self.config.width = size.width;
-            self.config.height = size.height;
+            let size @ [width, height] =
+                surface_extent(&self.sandbox.device, [size.width, size.height]);
+            self.config.width = width;
+            self.config.height = height;
             self.surface.configure(&self.sandbox.device, &self.config);
-            self.sandbox
-                .resize([size.width, size.height], self.window.scale_factor() as f32);
+            self.sandbox.resize(size, self.window.scale_factor() as f32);
         }
 
         fn redraw(&mut self) {
@@ -1348,8 +1363,8 @@ mod native {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         );
         let view = target.create_view(&Default::default());
-        let mut sandbox =
-            Sandbox::new(device, queue, format, size, 1.0, assets).expect("initialize sandbox HUD");
+        let mut sandbox = Sandbox::new(&adapter, device, queue, format, size, 1.0, assets)
+            .expect("initialize sandbox HUD");
         let [hud, world] = sandbox.draw(&view, 0.0);
         assert_eq!(hud.external_textures, 1);
         assert_eq!(hud.sprite_instances, 2);
@@ -1649,18 +1664,39 @@ mod browser {
                 })
                 .await
                 .map_err(js_error)?;
+            let mut limits =
+                fret_wgpu::WgpuUiRenderer::required_limits().using_resolution(adapter.limits());
+            // The particle material needs one caller storage binding in the vertex stage.
+            limits.max_storage_buffers_per_shader_stage = 3;
             let (device, queue) = adapter
-                .request_device(&Default::default())
+                .request_device(&wgpu::DeviceDescriptor {
+                    required_limits: limits,
+                    required_features: fret_wgpu::WgpuUiRenderer::required_features(),
+                    ..Default::default()
+                })
                 .await
                 .map_err(js_error)?;
+            let size = super::surface_extent(&device, size);
             let mut config = surface
                 .get_default_config(&adapter, size[0], size[1])
                 .ok_or_else(|| JsError::new("No compatible WebGPU canvas configuration"))?;
-            let format = config.format.add_srgb_suffix();
-            config.view_formats.push(format);
+            let srgb = config.format.add_srgb_suffix();
+            let format = if adapter.get_info().backend != wgpu::Backend::Gl
+                && srgb != config.format
+                && adapter
+                    .get_texture_format_features(srgb)
+                    .allowed_usages
+                    .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            {
+                config.view_formats.push(srgb);
+                srgb
+            } else {
+                config.format
+            };
             surface.configure(&device, &config);
             let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let sandbox = Sandbox::new(
+                &adapter,
                 device,
                 queue,
                 format,
@@ -1688,12 +1724,14 @@ mod browser {
             if width == 0 || height == 0 || !scale.is_finite() || scale <= 0.0 {
                 return;
             }
-            if [width, height] != self.sandbox.size {
+            let size @ [width, height] =
+                super::surface_extent(&self.sandbox.device, [width, height]);
+            if size != self.sandbox.size {
                 self.config.width = width;
                 self.config.height = height;
                 self.surface.configure(&self.sandbox.device, &self.config);
             }
-            self.sandbox.resize([width, height], scale);
+            self.sandbox.resize(size, scale);
         }
 
         /// Presents one frame. Time is measured in seconds.

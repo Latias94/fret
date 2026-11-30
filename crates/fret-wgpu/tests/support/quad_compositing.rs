@@ -15,8 +15,8 @@ use super::{
 
 #[test]
 fn quad_opacity_fades_opaque_fill_and_border_once() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     for (x, border_width) in [(16.0, 4.0), (56.0, 0.0)] {
@@ -51,8 +51,8 @@ fn quad_opacity_fades_opaque_fill_and_border_once() {
 
 #[test]
 fn auto_isolation_applies_background_and_text_opacity_once() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut text = TextLayoutCache::new();
     assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
@@ -106,7 +106,9 @@ fn auto_isolation_applies_background_and_text_opacity_once() {
             )
             .unwrap();
         let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-            renderer.render_screen(&state, pass, [SIDE; 2]).unwrap();
+            renderer
+                .render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+                .unwrap();
         });
         let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
         assert_pixel_near(&pixels, 100, 32, [2, 2, 2, 128]);
@@ -120,8 +122,8 @@ fn auto_isolation_applies_background_and_text_opacity_once() {
 
 #[test]
 fn translucent_quad_decorations_composite_before_opacity() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let decoration = list.push_decoration(QuadDecoration {
@@ -170,8 +172,8 @@ fn translucent_quad_decorations_composite_before_opacity() {
 
 #[test]
 fn rotated_quad_antialiases_both_sides_of_the_edge_at_one_sample() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let rotation = Mat4::from_translation(glam::vec3(64.0, 32.4, 0.0))
         * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_4)
@@ -258,8 +260,8 @@ fn scrolled_hairline_keeps_coverage_and_clipped_input_loses_its_ring() {
         .unwrap();
     tree.set_text_input(input, Some(TextEditConfig::default()));
 
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let mut text = TextLayoutCache::new();
@@ -316,8 +318,8 @@ fn scrolled_hairline_keeps_coverage_and_clipped_input_loses_its_ring() {
 
 #[test]
 fn scaled_quad_keeps_its_antialiasing_fringe_inside_a_clip() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let transform = Mat4::from_translation(glam::vec3(100.75, 20.0, 0.0))
         * Mat4::from_scale(glam::Vec3::splat(0.125));
@@ -347,8 +349,8 @@ fn scaled_quad_keeps_its_antialiasing_fringe_inside_a_clip() {
 
 #[test]
 fn tilted_world_quad_uses_attachment_pixels_for_single_sample_antialiasing() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let model = Mat4::from_translation(glam::vec3(0.05, 0.02, -3.0))
         * Mat4::from_rotation_z(0.35)
@@ -357,6 +359,7 @@ fn tilted_world_quad_uses_attachment_pixels_for_single_sample_antialiasing() {
         width: 1024.0,
         height: 1024.0,
         pixels_per_unit: 512.0,
+        raster_scale: 1.0,
         model_matrix: model.to_cols_array_2d(),
     };
     let mut list = DrawList::new();

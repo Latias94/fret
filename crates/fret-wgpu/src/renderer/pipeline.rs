@@ -77,28 +77,42 @@ impl BuiltinShaders {
         &self,
         device: &wgpu::Device,
         target: PassTargetKey,
-    ) -> wgpu::RenderPipeline {
+    ) -> LayerBlendPipelines {
         let (module, layout) = &self.shaders[3];
-        let interpolate = wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::OneMinusConstant,
-            operation: wgpu::BlendOperation::Add,
+        let create = |entry, src_factor, dst_factor| {
+            let weight = wgpu::BlendComponent {
+                src_factor,
+                dst_factor,
+                operation: wgpu::BlendOperation::Add,
+            };
+            pipeline(
+                device,
+                layout,
+                module,
+                "Fret scene-backed layer",
+                target,
+                "vs_main",
+                (
+                    entry,
+                    Some(wgpu::BlendState {
+                        color: weight,
+                        alpha: weight,
+                    }),
+                ),
+            )
         };
-        pipeline(
-            device,
-            layout,
-            module,
-            "Fret scene-backed layer",
-            target,
-            "vs_main",
-            (
-                "fs_main",
-                Some(wgpu::BlendState {
-                    color: interpolate,
-                    alpha: interpolate,
-                }),
+        LayerBlendPipelines {
+            first: create(
+                "fs_scene_mask",
+                wgpu::BlendFactor::Zero,
+                wgpu::BlendFactor::OneMinusSrcAlpha,
             ),
-        )
+            second: Some(create(
+                "fs_main",
+                wgpu::BlendFactor::One,
+                wgpu::BlendFactor::One,
+            )),
+        }
     }
 
     pub(super) fn layer_blend(
@@ -192,17 +206,12 @@ pub(super) fn pipeline(
         },
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleStrip,
+            cull_mode: target.cull_mode(),
             ..Default::default()
         },
-        depth_stencil: target.depth_format.map(|format| wgpu::DepthStencilState {
-            format,
-            depth_write_enabled: Some(false),
-            depth_compare: target.effective_depth_compare(),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
+        depth_stencil: target.depth_stencil(),
         multisample: wgpu::MultisampleState {
-            count: target.sample_count,
+            count: target.sample_count(),
             ..Default::default()
         },
         fragment: Some(wgpu::FragmentState {
@@ -210,7 +219,7 @@ pub(super) fn pipeline(
             entry_point: Some(fragment_entry),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: target.color_format,
+                format: target.color_format(),
                 blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })],

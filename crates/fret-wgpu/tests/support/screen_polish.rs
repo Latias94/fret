@@ -11,8 +11,8 @@ use super::{
 
 #[test]
 fn fractional_dpi_keeps_shared_panel_edges_and_hairlines_on_the_same_pixels() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     for (scale_factor, left, left_width, split_pixel, negative_x, expected_red) in [
         (1.25, 4.2, 37.0, 52, -2.0, 45),
@@ -80,7 +80,9 @@ fn fractional_dpi_keeps_shared_panel_edges_and_hairlines_on_the_same_pixels() {
         assert_eq!(stats.draw_calls, 1);
         let mut encoder = device.create_command_encoder(&Default::default());
         let pixels = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-            renderer.render_screen(&state, pass, [SIDE; 2]).unwrap()
+            renderer
+                .render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+                .unwrap()
         });
         let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &pixels);
         assert_eq!(at(&pixels, split_pixel - 1, 60), [255, 0, 0, 255]);
@@ -110,8 +112,8 @@ fn fractional_dpi_keeps_shared_panel_edges_and_hairlines_on_the_same_pixels() {
 
 #[test]
 fn fractional_dpi_snaps_clip_texture_icon_and_backdrop_bounds_together() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let backing = texture(
         &device,
@@ -193,7 +195,9 @@ fn fractional_dpi_snaps_clip_texture_icon_and_backdrop_bounds_together() {
             )
             .unwrap();
         let pixels = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-            renderer.render_screen(&state, pass, [SIDE; 2]).unwrap()
+            renderer
+                .render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+                .unwrap()
         });
         read_pixels(&device, queue.submit([encoder.finish()]), &pixels)
     };
@@ -219,8 +223,8 @@ fn fractional_dpi_snaps_clip_texture_icon_and_backdrop_bounds_together() {
 
 #[test]
 fn floating_backdrop_samples_the_earlier_ui_and_leaves_other_pixels_sharp() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let screen = UiSurface::ScreenOverlay {
@@ -254,7 +258,7 @@ fn floating_backdrop_samples_the_earlier_ui_and_leaves_other_pixels_sharp() {
     assert_eq!(state.backdrop_count(), 1);
     let _ = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         assert!(matches!(
-            renderer.render_screen(&state, pass, [SIDE; 2]),
+            renderer.render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2])),
             Err(RenderError::LayersNotPrepared)
         ));
     });
@@ -262,7 +266,9 @@ fn floating_backdrop_samples_the_earlier_ui_and_leaves_other_pixels_sharp() {
         .prepare_layers(&mut state, &mut encoder, [SIDE; 2], clear)
         .unwrap();
     let pixels = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render_screen(&state, pass, [SIDE; 2]).unwrap()
+        renderer
+            .render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+            .unwrap()
     });
     let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &pixels);
     assert_eq!(at(&pixels, 63, 10), [255, 0, 0, 255]);

@@ -80,7 +80,7 @@ pub(super) fn render_offscreen<'a>(
         .expect("headless golden adapter");
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
         .expect("headless golden device");
-    let key = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb, None, 1);
+    let key = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb);
     let surface = UiSurface::Offscreen {
         width: width as f32,
         height: height as f32,
@@ -97,12 +97,12 @@ pub(super) fn render_offscreen<'a>(
         mip_level_count: 1,
         sample_count: key.sample_count(),
         dimension: wgpu::TextureDimension::D2,
-        format: key.color_format,
+        format: key.color_format(),
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     renderer
         .prepare_with_resolver(
@@ -148,8 +148,7 @@ pub(super) fn render_offscreen<'a>(
         renderer
             .render_with_projection(
                 &state,
-                &mut pass,
-                [width, height],
+                &mut fret_wgpu::UiRenderPass::new(&mut pass, [width, height]),
                 ortho_projection(width as f32, height as f32),
             )
             .unwrap();

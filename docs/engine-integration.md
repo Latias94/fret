@@ -137,12 +137,20 @@ multiple windows share a model.
    before opening the main pass. It records isolated groups and any authored backdrop captures.
    Provide a copyable scene texture or the main pass clear color as `BackdropSource`. With neither
    effect the call returns without encoding work. Register a custom material drawn in an isolated
-   group for `ISOLATED_LAYER_TARGET`.
-4. Record with `renderer.render_screen(&pass_state, &mut pass, attachment_size)` for an overlay or
-   offscreen surface. `render_with_projection` also takes the camera view-projection matrix for
-   `WorldSpace3D`, where Fret applies the surface model matrix. Use the actual color attachment's
-   physical width and height. Both calls return `Result<(), RenderError>`.
-   Submit and present through the engine after successful recording.
+   group for `renderer.isolated_layer_target()` to match the chosen attachment format.
+4. Create one `UiRenderPass::new(&mut pass, attachment_size)` per caller pass and record one or
+   more surfaces through it. Call `renderer.render_screen(&pass_state, &mut ui_pass)` for an
+   overlay or offscreen surface. Use `render_with_projection` with the camera view-projection
+   for `WorldSpace3D`. Use `raster_scale: 1.0` at nominal density or increase it and re-extract
+   text for a close-up panel. Pass the actual physical attachment size and apply `with_scissor`
+   if the caller has set a smaller scissor. Drop the wrapper before resuming engine draws. Submit
+   the layer and UI commands before preparing the same pass state again.
+
+Use `WgpuUiRenderer::required_limits()` and `required_features()` as the device request baseline.
+Create the renderer with `WgpuUiRenderer::new(&device, &adapter)` using the device's originating
+adapter. `capabilities()` reports optional HDR, isolation, and blur support. Build a key with
+`PassTargetKey::new(format)` and the depth and raster options of the caller pass.
+`with_sample_count` accepts 1 or 4 samples, subject to the attachment formats.
 
 Record the scene and every texture producer before the consumer UI pass. Load an existing scene
 color attachment for an overlay. For world-space UI, use the scene depth attachment and a compatible
@@ -189,7 +197,7 @@ renderer.register_external_texture(
 The `transfer` describes the samples returned by the view. A hardware-decoding sRGB view returns
 linear samples. An UNORM view of encoded pixels needs `ColorTransfer::Srgb`. Set `alpha` to the
 producer's convention. `owner` can hold an `Arc` to a native pool lease so prepared and submitted
-work keeps the backing allocation alive. On WebGPU, the view itself can hold the texture handle.
+work keeps the backing allocation alive. A view already keeps its wgpu texture alive. Custom pool leases implement `Send + Sync` on every target.
 When a producer resizes, call `update_external_texture`. A view or sampler replacement with the
 same alpha and transfer modes takes effect on every prepared draw with zero instance uploads.
 For tiled draws, set the texture sampler's U or V address mode to `Repeat` and extend the UVs
@@ -352,7 +360,8 @@ let prepass = prepass.stage_registry(|id, candidate| textures.stage(TextureId(id
 textures.prepare(&mut pass_state, &queue, &draw_list, target, surface)?;
 {
     let mut pass = encoder.begin_render_pass(&ui_pass_descriptor);
-    textures.render_screen(&pass_state, &mut pass, attachment_size)?;
+    let mut ui_pass = fret_wgpu::UiRenderPass::new(&mut pass, attachment_size);
+    textures.render_screen(&pass_state, &mut ui_pass)?;
 }
 let submission = queue.submit([encoder.finish()]);
 prepass.submitted(&submission);

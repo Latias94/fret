@@ -23,7 +23,7 @@ use thiserror::Error;
 use crate::FretTester;
 
 static ARTIFACT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-const TARGET: PassTargetKey = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb, None, 1);
+const TARGET: PassTargetKey = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb);
 
 fn artifact_id() -> String {
     let sequence = ARTIFACT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -147,7 +147,7 @@ impl GoldenRenderer {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
-        let renderer = WgpuUiRenderer::new(&device);
+        let renderer = WgpuUiRenderer::new(&device, &adapter)?;
         Ok(Self {
             device,
             queue,
@@ -194,7 +194,7 @@ impl GoldenRenderer {
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: TARGET.color_format,
+                        format: TARGET.color_format(),
                         blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -247,7 +247,7 @@ impl GoldenRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: TARGET.color_format,
+            format: TARGET.color_format(),
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
@@ -281,8 +281,10 @@ impl GoldenRenderer {
                 })],
                 ..Default::default()
             });
-            self.renderer
-                .render_screen(&state, &mut pass, [width, height])?;
+            self.renderer.render_screen(
+                &state,
+                &mut fret_wgpu::UiRenderPass::new(&mut pass, [width, height]),
+            )?;
         }
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Fret golden readback"),

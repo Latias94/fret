@@ -74,7 +74,7 @@ pub(super) fn adapter(
 impl Gpu {
     pub fn new(adapter: &wgpu::Adapter, color_format: wgpu::TextureFormat) -> Result<Self> {
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
-        let renderer = WgpuUiRenderer::new(&device);
+        let renderer = WgpuUiRenderer::new(&device, adapter)?;
         let mut pass = renderer.create_pass_state();
         let encoding = if color_format.is_srgb() {
             ColorTransfer::Linear
@@ -92,7 +92,7 @@ impl Gpu {
             queue,
             renderer,
             pass,
-            target: PassTargetKey::new(color_format, None, 1),
+            target: PassTargetKey::new(color_format),
             clear: clear_color(encoding),
             material_layout,
             reusable_shader: None,
@@ -150,7 +150,7 @@ impl Gpu {
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: self.target.color_format,
+                        format: self.target.color_format(),
                         blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -304,7 +304,10 @@ impl Gpu {
                 })],
                 ..Default::default()
             });
-            self.renderer.render_screen(&self.pass, &mut pass, size)?;
+            self.renderer.render_screen(
+                &self.pass,
+                &mut fret_wgpu::UiRenderPass::new(&mut pass, size),
+            )?;
         }
         self.queue.submit([encoder.finish()]);
         hud.report_frame(stats.batch_breaks);

@@ -106,7 +106,7 @@ struct Backend {
 pub struct VelloLayerRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    backends: [Option<Box<Backend>>; 2],
+    backend: Option<Box<Backend>>,
     conversion: TargetConversion,
     layers: FxHashMap<VelloLayerId, CachedLayer>,
 }
@@ -117,7 +117,7 @@ impl VelloLayerRenderer {
         Self {
             device: device.clone(),
             queue: queue.clone(),
-            backends: [None, None],
+            backend: None,
             conversion: TargetConversion::default(),
             layers: FxHashMap::default(),
         }
@@ -127,7 +127,7 @@ impl VelloLayerRenderer {
     pub fn begin_prepass(&mut self) -> VelloPrepass<'_> {
         VelloPrepass {
             renderer: self,
-            used_backends: [false; 2],
+            used_backend: false,
             pending: FxHashMap::default(),
             aborted: false,
         }
@@ -161,7 +161,7 @@ impl VelloLayerRenderer {
     pub fn reset_and_shrink(&mut self) -> Vec<VelloLayerId> {
         let ids = self.clear();
         self.layers.shrink_to_fit();
-        self.backends = [None, None];
+        self.backend = None;
         self.conversion = TargetConversion::default();
         ids
     }
@@ -176,7 +176,7 @@ impl VelloLayerRenderer {
 #[must_use = "acknowledge submission of the encoder to publish the layer revisions"]
 pub struct VelloPrepass<'a> {
     renderer: &'a mut VelloLayerRenderer,
-    used_backends: [bool; 2],
+    used_backend: bool,
     pending: FxHashMap<VelloLayerId, Option<CachedLayer>>,
     aborted: bool,
 }
@@ -226,26 +226,28 @@ impl<'a> VelloPrepass<'a> {
         }
         let old_backing = previous.map(|layer| layer.target.texture.view.texture().size());
         let backing = target::backing_size(size, old_backing, limit);
-        let reusable =
-            previous.filter(|layer| layer.options == options && old_backing == Some(backing));
-        let view_changed = reusable.is_none();
-        let target = reusable.map_or_else(
-            || LayerTarget::new(&self.renderer.device, backing, options),
-            |layer| layer.target.clone(),
-        );
-
+        // Two extents of the same layer encoded together need separate uniform storage.
+        let reused_in_encoder = self.pending.contains_key(&id);
+        let reusable = previous.filter(|layer| {
+            layer.options == options
+                && old_backing == Some(backing)
+                && (!reused_in_encoder || layer.size == size)
+        });
+        let reused_target = reusable.map(|layer| layer.target.clone());
+        let view_changed = reused_target.is_none();
         let renderer = &mut *self.renderer;
-        let padded = (u32::from(width), u32::from(height)) != (backing.width, backing.height);
-        let raster = (padded || options.linear_output())
-            .then(|| renderer.conversion.raster_view(&renderer.device, backing));
-        let raster_view = raster.as_ref().unwrap_or(&target.attachment);
-        let index = usize::from(raster.is_some());
-        let backend = renderer.backends[index].get_or_insert_with(|| {
+        let raster = renderer.conversion.raster_view(&renderer.device, backing);
+        let target = reused_target.unwrap_or_else(|| {
+            renderer
+                .conversion
+                .layer_target(&renderer.device, backing, options, &raster)
+        });
+        let backend = renderer.backend.get_or_insert_with(|| {
             let (renderer, resources) = vello_gpu::Renderer::new(
                 &renderer.device,
                 &renderer.queue,
                 &vello_gpu::RenderTargetConfig {
-                    format: raster_view.texture().format(),
+                    format: raster.texture().format(),
                     width,
                     height,
                 },
@@ -258,17 +260,17 @@ impl<'a> VelloPrepass<'a> {
         });
         // Vello marks staged uploads as synced while recording. A previous abandoned batch
         // may have skipped those uploads. Reset the caches on reuse, preserving pipelines.
-        if !self.used_backends[index] && backend.needs_reset {
+        if !self.used_backend && backend.needs_reset {
             backend.renderer.reset_and_shrink(&mut backend.resources);
         }
         backend.needs_reset = true;
-        self.used_backends[index] = true;
+        self.used_backend = true;
         if let Err(error) = backend.renderer.render(
             scene,
             &mut backend.resources,
             encoder,
             vello_gpu::RenderTarget {
-                view: raster_view,
+                view: &raster,
                 depth_view: target.depth.as_ref(),
             },
             texture_bindings,
@@ -278,15 +280,13 @@ impl<'a> VelloPrepass<'a> {
             self.aborted = true;
             return Err(error.into());
         }
-        if let Some(source) = raster {
-            renderer.conversion.write(
-                &renderer.device,
-                encoder,
-                &source,
-                &target,
-                size.map(u32::from),
-            );
-        }
+        renderer.conversion.write(
+            &renderer.device,
+            &renderer.queue,
+            encoder,
+            &target,
+            size.map(u32::from),
+        );
         self.pending.insert(
             id,
             Some(CachedLayer {
@@ -362,10 +362,8 @@ impl<'a> VelloPrepass<'a> {
         if self.aborted {
             return;
         }
-        for (backend, used) in self.renderer.backends.iter_mut().zip(self.used_backends) {
-            if let Some(backend) = backend.as_mut().filter(|_| used) {
-                backend.needs_reset = false;
-            }
+        if let Some(backend) = self.renderer.backend.as_mut().filter(|_| self.used_backend) {
+            backend.needs_reset = false;
         }
         for (id, layer) in self.pending {
             if let Some(layer) = layer {

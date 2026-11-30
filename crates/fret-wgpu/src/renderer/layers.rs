@@ -11,19 +11,7 @@ use super::{
     PassTargetKey, Pipeline, PreparedPass, RenderError, TextureSamplerDesc, UiPassState,
     WgpuUiRenderer, mul, ortho_projection, texture_binding,
 };
-use crate::batch::Batch;
-
-/// The color attachment contract for custom materials drawn inside an isolated layer.
-pub const ISOLATED_LAYER_TARGET: PassTargetKey =
-    PassTargetKey::new(wgpu::TextureFormat::Rgba16Float, None, 1);
-
-pub(super) fn batch_target(target: PassTargetKey, scope: u32) -> PassTargetKey {
-    if scope == 0 {
-        target
-    } else {
-        ISOLATED_LAYER_TARGET
-    }
-}
+use crate::{UiRenderPass, batch::Batch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PixelRegion {
@@ -100,14 +88,14 @@ impl RecordTarget {
         }
     }
 
-    fn layer(pixels: PixelRegion, scale: f32) -> Self {
+    fn layer(key: PassTargetKey, pixels: PixelRegion, scale: f32) -> Self {
         let rect = pixels.logical(scale);
         let mut translation = IDENTITY;
         translation[3] = [-rect.x, -rect.y, 0.0, 1.0];
         let mut projection = ortho_projection(rect.width, rect.height);
         projection[2] = [0.0; 4];
         Self {
-            key: ISOLATED_LAYER_TARGET,
+            key,
             view_proj: mul(projection, translation),
             pixels,
             hdr_white_scale: 1.0,
@@ -117,7 +105,7 @@ impl RecordTarget {
     }
 
     pub(super) fn encoding(self) -> u32 {
-        if self.key.color_format.is_srgb() {
+        if self.key.color_format().is_srgb() {
             1
         } else if self.target_encoding == ColorTransfer::Srgb {
             2
@@ -128,7 +116,7 @@ impl RecordTarget {
 
     pub(super) fn white_scale(self) -> f32 {
         if matches!(
-            self.key.color_format,
+            self.key.color_format(),
             wgpu::TextureFormat::Rgba16Float
                 | wgpu::TextureFormat::Rgba32Float
                 | wgpu::TextureFormat::Rgb10a2Unorm
@@ -149,6 +137,7 @@ pub(super) struct LayerDraw {
     bounds: Option<Bounds>,
     has_content: bool,
     pub(super) opacity: f32,
+    backing: Option<wgpu::Extent3d>,
     pub(super) scene: bool,
     pub(super) blend_mode: BlendMode,
     pub(super) pixels: Option<PixelRegion>,
@@ -242,6 +231,7 @@ impl Geometry {
             bounds,
             has_content: false,
             opacity,
+            backing: None,
             scene: false,
             blend_mode,
             pixels: None,
@@ -258,7 +248,11 @@ impl Geometry {
         ));
     }
 
-    pub(super) fn pop_layer(&mut self, frame: &PreparedPass) -> Result<(), RenderError> {
+    pub(super) fn pop_layer(
+        &mut self,
+        frame: &PreparedPass,
+        previous: Option<&LayerState>,
+    ) -> Result<(), RenderError> {
         let index = self
             .layers
             .current()
@@ -278,7 +272,21 @@ impl Geometry {
         if let Some(pixels) = layer.pixels {
             self.layers.active_count += 1;
             let rect = pixels.logical(frame.signature.scale);
+            let previous = previous
+                .and_then(|layers| layers.textures.get(index))
+                .and_then(Option::as_ref)
+                .map(|texture| texture.view.texture().size());
+            let backing = bucket_extent(pixels.size, previous, frame.max_texture_dimension);
+            layer.backing = Some(backing);
             self.instances.set_bounds(layer.instance, rect);
+            self.instances.set_image_uv(
+                layer.instance,
+                UvRect {
+                    u1: pixels.size[0] as f32 / backing.width as f32,
+                    v1: pixels.size[1] as f32 / backing.height as f32,
+                    ..UvRect::FULL
+                },
+            );
             if layer.scene {
                 self.layers.include_backdrop(Bounds::from_rect(rect));
             } else {
@@ -291,7 +299,7 @@ impl Geometry {
 
 #[derive(Debug)]
 pub(super) struct LayerTexture {
-    texture: wgpu::Texture,
+    pub(super) view: wgpu::TextureView,
     pub(super) binding: wgpu::BindGroup,
 }
 
@@ -335,6 +343,7 @@ impl WgpuUiRenderer {
         };
         self.validate_attachment_size(attachment_size)?;
         let scale = frame.signature.scale;
+        let layer_target = self.isolated_layer_target();
         let layer_count = state
             .layers
             .as_ref()
@@ -346,41 +355,43 @@ impl WgpuUiRenderer {
                 *cache = None;
                 continue;
             };
+            let layer_target = layer_target.ok_or(RenderError::UnsupportedLayerTarget)?;
             self.validate_attachment_size(pixels.size)?;
-            let extent = attachment_extent(pixels.size);
+            let extent = layer.backing.expect("visible layer backing");
             if cache
                 .as_ref()
-                .is_none_or(|old| old.texture.size() != extent)
+                .is_none_or(|old| old.view.texture().size() != extent)
             {
                 let texture = attachment_texture(
                     self,
                     "Fret isolated layer",
-                    ISOLATED_LAYER_TARGET.color_format,
+                    layer_target.color_format(),
                     extent,
                     Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING | Usage::COPY_SRC,
                 );
+                let view = texture.create_view(&Default::default());
                 let binding = texture_binding(
                     &self.device,
                     &self.textures_layout,
                     &self.samplers[&TextureSamplerDesc::LINEAR],
-                    &texture.create_view(&Default::default()),
+                    &view,
                 );
-                *cache = Some(LayerTexture { texture, binding });
+                *cache = Some(LayerTexture { view, binding });
             }
             if !layer.scene {
                 let view = cache
                     .as_ref()
                     .expect("allocated isolated layer")
-                    .texture
-                    .create_view(&Default::default());
+                    .view
+                    .clone();
                 self.record_capture_pass(
                     state,
                     encoder,
                     &view,
-                    RecordTarget::layer(pixels, scale),
+                    RecordTarget::layer(layer_target, pixels, scale),
                     LoadOp::Clear(Color::TRANSPARENT),
                     layer.batches.clone(),
-                );
+                )?;
             }
         }
         if state.backdrop.is_some() {
@@ -404,19 +415,16 @@ impl WgpuUiRenderer {
         state: &mut UiPassState,
         encoder: &mut wgpu::CommandEncoder,
         mut scope: LayerPass,
-    ) {
-        let scale = state
-            .prepared
-            .as_ref()
-            .expect("prepared layers")
-            .signature
-            .scale;
+    ) -> Result<(), RenderError> {
+        let frame = state.prepared.as_ref().expect("prepared layers");
+        let scale = frame.signature.scale;
+        let queue = frame.queue.clone();
         let mut parents = Vec::new();
         loop {
             if scope.cursor >= scope.end {
                 let Some(parent) = parents.pop() else { break };
                 let end = scope.end;
-                self.record_scope_prefix(state, encoder, &mut scope, end);
+                self.record_scope_prefix(state, encoder, &mut scope, end)?;
                 scope = parent;
                 continue;
             }
@@ -424,11 +432,11 @@ impl WgpuUiRenderer {
             scope.cursor = self.next_batch(state, index);
             match state.resources[index] {
                 BatchResources::Backdrop(id) => {
-                    self.record_scope_prefix(state, encoder, &mut scope, index);
+                    self.record_scope_prefix(state, encoder, &mut scope, index)?;
                     state.backdrop.as_mut().expect("backdrop state").capture(
                         self,
                         encoder,
-                        &scope.texture,
+                        (scope.view.texture(), &queue),
                         id,
                         state.geometry.backdrops[id],
                         (scope.target, scale),
@@ -440,24 +448,36 @@ impl WgpuUiRenderer {
                         continue;
                     }
                     let Some(pixels) = layer.pixels else { continue };
-                    let texture = &state.layers.as_ref().expect("isolated layers").textures[id]
+                    let view = &state.layers.as_ref().expect("isolated layers").textures[id]
                         .as_ref()
                         .expect("allocated layer")
-                        .texture;
+                        .view;
                     let child = LayerPass::new(
-                        RecordTarget::layer(pixels, scale),
-                        texture.clone(),
+                        RecordTarget::layer(
+                            self.isolated_layer_target()
+                                .ok_or(RenderError::UnsupportedLayerTarget)?,
+                            pixels,
+                            scale,
+                        ),
+                        view.clone(),
                         LoadOp::Load,
                         layer.batches.clone(),
                     );
-                    self.record_scope_prefix(state, encoder, &mut scope, index);
-                    self.seed_layer(encoder, &scope, &child);
+                    self.record_scope_prefix(state, encoder, &mut scope, index)?;
+                    state.backdrop.as_mut().expect("backdrop state").seed(
+                        self,
+                        encoder,
+                        (id, &queue),
+                        &scope,
+                        &child,
+                    );
                     parents.push(scope);
                     scope = child;
                 }
                 _ => {}
             }
         }
+        Ok(())
     }
 
     fn record_scope_prefix(
@@ -466,7 +486,7 @@ impl WgpuUiRenderer {
         encoder: &mut wgpu::CommandEncoder,
         scope: &mut LayerPass,
         end: usize,
-    ) {
+    ) -> Result<(), RenderError> {
         self.record_capture_pass(
             state,
             encoder,
@@ -474,9 +494,10 @@ impl WgpuUiRenderer {
             scope.target,
             scope.load,
             scope.start..end,
-        );
+        )?;
         scope.start = end;
         scope.load = LoadOp::Load;
+        Ok(())
     }
 
     fn record_capture_pass(
@@ -487,7 +508,7 @@ impl WgpuUiRenderer {
         target: RecordTarget,
         load: LoadOp<Color>,
         batches: Range<usize>,
-    ) {
+    ) -> Result<(), RenderError> {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Fret compositing pre-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -501,14 +522,23 @@ impl WgpuUiRenderer {
             })],
             ..Default::default()
         });
-        self.record_batches(state, &mut pass, target, batches);
+        let [width, height] = target.pixels.size;
+        if target.is_layer {
+            pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, width, height);
+        }
+        self.record_batches(
+            state,
+            &mut UiRenderPass::new(&mut pass, target.pixels.size),
+            target,
+            batches,
+        )
     }
 }
 
 pub(super) struct LayerPass {
     pub(super) target: RecordTarget,
-    pub(super) texture: wgpu::Texture,
-    view: wgpu::TextureView,
+    pub(super) view: wgpu::TextureView,
     load: LoadOp<Color>,
     start: usize,
     cursor: usize,
@@ -518,20 +548,39 @@ pub(super) struct LayerPass {
 impl LayerPass {
     pub(super) fn new(
         target: RecordTarget,
-        texture: wgpu::Texture,
+        view: wgpu::TextureView,
         load: LoadOp<Color>,
         batches: Range<usize>,
     ) -> Self {
         Self {
             target,
-            view: texture.create_view(&Default::default()),
-            texture,
+            view,
             load,
             start: batches.start,
             cursor: batches.start,
             end: batches.end,
         }
     }
+}
+
+pub(crate) fn bucket_extent(
+    [width, height]: [u32; 2],
+    previous: Option<wgpu::Extent3d>,
+    limit: u32,
+) -> wgpu::Extent3d {
+    let bucket = |side: u32, current: u32| {
+        let next = side.checked_next_power_of_two().unwrap_or(limit).min(limit);
+        // Keep a larger bucket across small changes at the boundary.
+        if current >= next && current < next.saturating_mul(4) {
+            current
+        } else {
+            next
+        }
+    };
+    attachment_extent([
+        bucket(width, previous.map_or(0, |size| size.width)),
+        bucket(height, previous.map_or(0, |size| size.height)),
+    ])
 }
 
 pub(super) fn attachment_extent([width, height]: [u32; 2]) -> wgpu::Extent3d {

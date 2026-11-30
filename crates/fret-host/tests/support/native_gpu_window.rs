@@ -106,7 +106,7 @@ fn native_unorm_pass_matches_the_srgb_swapchain_pixel() {
         }
     };
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let golden = [43, 117, 201, 255];
     let size = PhysicalSize::new(4, 4);
     let screen = SurfaceCoordinates::new([size.width, size.height], 1.0, 1.0).surface();
@@ -137,7 +137,7 @@ fn native_unorm_pass_matches_the_srgb_swapchain_pixel() {
                 &mut pass_state,
                 &queue,
                 &list,
-                PassTargetKey::new(config.format, None, 1),
+                PassTargetKey::new(config.format),
                 screen,
             )
             .unwrap();
@@ -204,7 +204,10 @@ fn read_pixel(
             ..Default::default()
         });
         renderer
-            .render_screen(pass_state, &mut pass, [config.width, config.height])
+            .render_screen(
+                pass_state,
+                &mut fret_wgpu::UiRenderPass::new(&mut pass, [config.width, config.height]),
+            )
             .unwrap();
     }
     encoder.copy_texture_to_buffer(

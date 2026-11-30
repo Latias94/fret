@@ -28,7 +28,7 @@ use super::lists::LOG_COUNT;
 use super::scene::{COLOR_FORMAT, texture};
 use super::{CONSOLE, Editor, Result, SCENE, SCENE_TEXTURES, SIZE, find, model};
 
-const TARGET: PassTargetKey = PassTargetKey::new(COLOR_FORMAT, None, 1);
+const TARGET: PassTargetKey = PassTargetKey::new(COLOR_FORMAT);
 const SURFACE: UiSurface = UiSurface::Offscreen {
     width: SIZE[0] as f32,
     height: SIZE[1] as f32,
@@ -50,7 +50,7 @@ struct Gpu {
 impl Gpu {
     fn new(adapter: &wgpu::Adapter) -> Result<Self> {
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
-        let renderer = WgpuUiRenderer::new(&device);
+        let renderer = WgpuUiRenderer::new(&device, adapter)?;
         let pass = renderer.create_pass_state();
         let output = texture(
             &device,
@@ -144,7 +144,10 @@ impl Gpu {
                 })],
                 ..Default::default()
             });
-            renderer.render_screen(&self.pass, &mut pass, SIZE)?;
+            renderer.render_screen(
+                &self.pass,
+                &mut fret_wgpu::UiRenderPass::new(&mut pass, SIZE),
+            )?;
         }
         let submission = self.queue.submit([encoder.finish()]);
         #[cfg(feature = "vello")]

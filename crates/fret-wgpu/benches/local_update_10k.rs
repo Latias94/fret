@@ -133,9 +133,9 @@ mod native {
             view_formats: &[],
         });
         let target = target.create_view(&Default::default());
-        let mut renderer = WgpuUiRenderer::new(&device);
+        let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
         let mut ui_pass = renderer.create_pass_state();
-        let target_key = PassTargetKey::new(format, None, 1);
+        let target_key = PassTargetKey::new(format);
         let mut belt = wgpu::util::StagingBelt::new(device.clone(), 2 * 1024 * 1024);
         let logical = EXTENT as f32;
         let surface = UiSurface::Offscreen {
@@ -259,7 +259,10 @@ mod native {
                     ..Default::default()
                 });
                 renderer
-                    .render_screen(&ui_pass, &mut pass, [EXTENT; 2])
+                    .render_screen(
+                        &ui_pass,
+                        &mut fret_wgpu::UiRenderPass::new(&mut pass, [EXTENT; 2]),
+                    )
                     .unwrap();
             }
             let submission = queue.submit([draw_encoder.finish()]);

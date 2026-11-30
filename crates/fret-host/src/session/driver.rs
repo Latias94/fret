@@ -428,7 +428,7 @@ impl<A: HostApp> Driver<A> {
             let graphics = window.gpu.as_mut().expect("acquired window surface");
             ui.frame_stats = renderer.prepare_with_resolver(
                 &mut graphics.pass, &gpu.queue, &ui.list,
-                PassTargetKey::new(graphics.config.format, None, 1), screen, &ui.text,
+                PassTargetKey::new(graphics.config.format), screen, &ui.text,
             )?;
             let extent = [frame.texture.width(), frame.texture.height()];
             renderer.prepare_layers(&mut graphics.pass, &mut encoder, extent, fret_wgpu::BackdropSource::Clear(wgpu::Color::BLACK))?;
@@ -443,7 +443,7 @@ impl<A: HostApp> Driver<A> {
                     })],
                     ..Default::default()
                 });
-                renderer.render_screen(&graphics.pass, &mut pass, extent)?;
+                renderer.render_screen(&graphics.pass, &mut fret_wgpu::UiRenderPass::new(&mut pass, extent))?;
             }
             let _submission = gpu.queue.submit([encoder.finish()]);
             // A rejected command buffer can still return a submission index.

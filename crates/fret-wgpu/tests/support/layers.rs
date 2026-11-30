@@ -1,6 +1,6 @@
 use super::*;
 use fret_render::BlendMode;
-use fret_wgpu::{BackdropSource, ISOLATED_LAYER_TARGET};
+use fret_wgpu::BackdropSource;
 
 fn group(list: &mut DrawList, opacity: f32, blend_mode: BlendMode, bounds: Rect) {
     list.push(DrawCmd::PushLayer {
@@ -36,7 +36,9 @@ fn read_layers<T: Pod>(
         )
         .unwrap();
     let readback = record_pixels(device, &mut encoder, target, None, |pass| {
-        renderer.render_screen(state, pass, [SIDE; 2]).unwrap();
+        renderer
+            .render_screen(state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+            .unwrap();
     });
     read_pixels(device, queue.submit([encoder.finish()]), &readback)
 }
@@ -53,8 +55,8 @@ fn close_pixel(actual: [u8; 4], expected: [u8; 4]) {
 
 #[test]
 fn overlapping_children_fade_once_with_a_nested_layer_and_clipped_overflow() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let mut offset = IDENTITY;
@@ -91,7 +93,7 @@ fn overlapping_children_fade_once_with_a_nested_layer_and_clipped_overflow() {
     let mut encoder = device.create_command_encoder(&Default::default());
     record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         assert!(matches!(
-            renderer.render_screen(&state, pass, [SIDE; 2]),
+            renderer.render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2])),
             Err(RenderError::LayersNotPrepared)
         ));
     });
@@ -111,8 +113,8 @@ fn overlapping_children_fade_once_with_a_nested_layer_and_clipped_overflow() {
 
 #[test]
 fn empty_and_hidden_layer_subtrees_need_no_prepass() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let panel = Rect::new(16.0, 16.0, 32.0, 32.0);
@@ -149,7 +151,9 @@ fn empty_and_hidden_layer_subtrees_need_no_prepass() {
         assert_eq!((stats.quad_instances, stats.draw_calls), (1, 1));
         let mut encoder = device.create_command_encoder(&Default::default());
         let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-            renderer.render_screen(&state, pass, [SIDE; 2]).unwrap();
+            renderer
+                .render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+                .unwrap();
         });
         let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
         assert_eq!(at(&pixels, 32, 32), [0; 4]);
@@ -159,8 +163,8 @@ fn empty_and_hidden_layer_subtrees_need_no_prepass() {
 
 #[test]
 fn blend_layers_use_premultiplied_source_and_destination_alpha() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let source = Color::from_linear(0.75, 0.25, 0.5, 0.5);
@@ -202,8 +206,8 @@ fn blend_layers_use_premultiplied_source_and_destination_alpha() {
 
 #[test]
 fn hdr_blend_attenuation_uses_unscaled_sdr_source() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     state.set_hdr_white_scale(2.0);
     let mut list = DrawList::new();
@@ -217,7 +221,7 @@ fn hdr_blend_attenuation_uses_unscaled_sdr_source() {
         list.push(quad(rect, Color::from_linear(0.25, 0.0, 0.0, 1.0)));
         list.push(DrawCmd::PopLayer);
     }
-    let target = PassTargetKey::new(wgpu::TextureFormat::Rgb10a2Unorm, None, 1);
+    let target = PassTargetKey::new(wgpu::TextureFormat::Rgb10a2Unorm);
     renderer
         .prepare(&mut state, &queue, &list, target, SURFACE)
         .unwrap();
@@ -234,8 +238,8 @@ fn hdr_blend_attenuation_uses_unscaled_sdr_source() {
 
 #[test]
 fn hdr_white_screen_and_multiply_preserve_brightness_in_rgba16float() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let target = TARGET.with_color_format(wgpu::TextureFormat::Rgba16Float);
     let mut list = DrawList::new();
@@ -283,8 +287,8 @@ fn screen(scale_factor: f32) -> UiSurface {
 
 #[test]
 fn backdrop_replaces_translucent_content_and_fades_with_its_isolated_group() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let red = Color::from_linear(1.0, 0.0, 0.0, 0.5);
@@ -320,8 +324,8 @@ fn backdrop_replaces_translucent_content_and_fades_with_its_isolated_group() {
 
 #[test]
 fn large_backdrop_blur_erases_fine_grid_ghosts_at_two_x_dpi() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let logical_side = SIDE as f32 * 0.5;
@@ -351,8 +355,8 @@ fn large_backdrop_blur_erases_fine_grid_ghosts_at_two_x_dpi() {
 
 #[test]
 fn software_srgb_backdrop_filters_in_linear_light() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     state.set_target_encoding(ColorTransfer::Srgb);
     let mut list = DrawList::new();
@@ -375,14 +379,15 @@ fn software_srgb_backdrop_filters_in_linear_light() {
 
 #[test]
 fn layer_material_uses_the_offscreen_target_and_cropped_scissor() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
+    let layer_target = renderer.isolated_layer_target().unwrap();
     let material = register_solid_material(
         &device,
         &mut renderer,
         "@test/layer",
-        ISOLATED_LAYER_TARGET,
+        layer_target,
         false,
         true,
     );
@@ -409,8 +414,8 @@ fn layer_material_uses_the_offscreen_target_and_cropped_scissor() {
 
 #[test]
 fn backdrop_prepares_root_and_isolated_scope_snapshots_separately() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let root_backdrop = Rect::new(8.0, 8.0, 32.0, 32.0);
@@ -454,7 +459,9 @@ fn backdrop_prepares_root_and_isolated_scope_snapshots_separately() {
         .unwrap();
     let readback =
         record_pixels_from_scene(&device, &mut encoder, TARGET, None, Some(&scene), |pass| {
-            renderer.render_screen(&state, pass, [SIDE; 2]).unwrap()
+            renderer
+                .render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+                .unwrap()
         });
     let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
     assert_eq!(at(&pixels, 16, 16), [0, 255, 0, 255]);
@@ -467,8 +474,8 @@ fn backdrop_prepares_root_and_isolated_scope_snapshots_separately() {
 
 #[test]
 fn backdrop_copy_rejects_a_matching_extent_3d_texture() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     list.push(blur(Rect::new(8.0, 8.0, 20.0, 20.0), 3.0, 1.0));
@@ -510,7 +517,7 @@ fn backdrop_copy_rejects_a_matching_extent_3d_texture() {
     ));
     let _ = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         assert!(matches!(
-            renderer.render_screen(&state, pass, [SIDE; 2]),
+            renderer.render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2])),
             Err(RenderError::LayersNotPrepared)
         ));
     });
@@ -518,8 +525,8 @@ fn backdrop_copy_rejects_a_matching_extent_3d_texture() {
 
 #[test]
 fn resizing_the_attachment_requires_a_new_backdrop_capture() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     list.push(quad(Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32), GREEN));
@@ -541,7 +548,7 @@ fn resizing_the_attachment_requires_a_new_backdrop_capture() {
         .unwrap();
     let _ = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         assert!(matches!(
-            renderer.render_screen(&state, pass, [SIDE; 2]),
+            renderer.render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2])),
             Err(RenderError::LayersNotPrepared)
         ));
     });
@@ -553,8 +560,8 @@ fn resizing_the_attachment_requires_a_new_backdrop_capture() {
 
 #[test]
 fn layer_scope_errors_leave_the_renderer_reusable() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let rect = Rect::new(8.0, 8.0, 20.0, 20.0);
@@ -592,8 +599,8 @@ fn layer_scope_errors_leave_the_renderer_reusable() {
 
 #[test]
 fn fractional_dpi_scissor_reset_reaches_the_rightmost_and_bottom_pixels() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let material =
         register_solid_material(&device, &mut renderer, "@test/fringe", TARGET, false, true);
@@ -627,8 +634,8 @@ fn fractional_dpi_scissor_reset_reaches_the_rightmost_and_bottom_pixels() {
 
 #[test]
 fn texture_batches_preserve_overlap_while_identity_and_equal_transforms_coalesce() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let tex = texture(
         &device,
@@ -677,22 +684,24 @@ fn texture_batches_preserve_overlap_while_identity_and_equal_transforms_coalesce
 
 #[test]
 fn hdr_white_scale_works_in_rgb10a2_and_optional_float32_targets() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     list.push(quad(
         Rect::new(8.0, 8.0, 24.0, 24.0),
         Color::from_linear(0.25, 0.125, 0.0, 1.0),
     ));
-    let target = PassTargetKey::new(wgpu::TextureFormat::Rgb10a2Unorm, None, 1);
+    let target = PassTargetKey::new(wgpu::TextureFormat::Rgb10a2Unorm);
     renderer
         .prepare(&mut state, &queue, &list, target, SURFACE)
         .unwrap();
     state.set_hdr_white_scale(2.0);
     let mut encoder = device.create_command_encoder(&Default::default());
     let readback = record_pixels(&device, &mut encoder, target, None, |pass| {
-        renderer.render_screen(&state, pass, [SIDE; 2]).unwrap()
+        renderer
+            .render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+            .unwrap()
     });
     let pixels: Vec<u32> = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
     let value = pixels[(SIDE * 16 + 16) as usize];
@@ -702,7 +711,7 @@ fn hdr_white_scale_works_in_rgb10a2_and_optional_float32_targets() {
 
     let adapter =
         pollster::block_on(wgpu::Instance::default().request_adapter(&Default::default())).unwrap();
-    let target = PassTargetKey::new(wgpu::TextureFormat::Rgba32Float, None, 1);
+    let target = PassTargetKey::new(wgpu::TextureFormat::Rgba32Float);
     let features = wgpu::Features::FLOAT32_BLENDABLE;
     if !adapter.features().contains(features) {
         assert!(matches!(
@@ -716,7 +725,7 @@ fn hdr_white_scale_works_in_rgb10a2_and_optional_float32_targets() {
         ..Default::default()
     }))
     .unwrap();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     renderer
         .prepare(&mut state, &queue, &list, target, SURFACE)
@@ -724,7 +733,9 @@ fn hdr_white_scale_works_in_rgb10a2_and_optional_float32_targets() {
     state.set_hdr_white_scale(4.0);
     let mut encoder = device.create_command_encoder(&Default::default());
     let readback = record_pixels(&device, &mut encoder, target, None, |pass| {
-        renderer.render_screen(&state, pass, [SIDE; 2]).unwrap()
+        renderer
+            .render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+            .unwrap()
     });
     let pixels: Vec<[f32; 4]> = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
     assert_eq!(pixels[(SIDE * 16 + 16) as usize], [1.0, 0.5, 0.0, 1.0]);

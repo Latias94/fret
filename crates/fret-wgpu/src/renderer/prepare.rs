@@ -13,9 +13,8 @@ use fret_render::{
 };
 
 use super::{
-    BatchResources, FrameStats, Geometry, ISOLATED_LAYER_TARGET, PassTargetKey, Pipeline,
-    PrepareSignature, PreparedPass, RenderError, ResourceRevisions, UiPassState, WgpuUiRenderer,
-    layers,
+    BatchResources, FrameStats, Geometry, PassTargetKey, Pipeline, PrepareSignature, PreparedPass,
+    RenderError, ResourceRevisions, UiPassState, WgpuUiRenderer,
 };
 
 /// Reusable staging resources owned by the caller.
@@ -193,6 +192,7 @@ impl WgpuUiRenderer {
             state.prepared = None;
             state.last_stats = FrameStats::default();
             state.resources.clear();
+            state.pipeline_pins = [None, None];
             state.glyph_pins.retire();
             state.glyph_pins = self.atlas.empty_pins();
             return Err(RenderError::InvalidSurface);
@@ -213,17 +213,15 @@ impl WgpuUiRenderer {
         state.prepared = None;
         state.last_stats = FrameStats::default();
         state.resources.clear();
+        state.pipeline_pins = [None, None];
         state.revisions.textures.clear();
         state.revisions.materials.clear();
-        if !target
-            .color_format
-            .guaranteed_format_features(self.device.features())
-            .flags
-            .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
+        if !self.pipelines.contains_key(&target)
+            && let Err(error) = self.validate_target(target)
         {
             state.glyph_pins.retire();
             state.glyph_pins = self.atlas.empty_pins();
-            return Err(RenderError::UnsupportedColorFormat(target.color_format));
+            return Err(error);
         }
         self.atlas.begin_frame();
         let mut pass = PreparedPass {
@@ -236,6 +234,7 @@ impl WgpuUiRenderer {
             unresolved_font: false,
             viewport_size,
             pixel_extent: viewport_size.map(|size| size.ceil() as u32),
+            max_texture_dimension: self.device.limits().max_texture_dimension_2d,
         };
         // Recorded passes keep the old pin set until their GPU work completes.
         if Arc::get_mut(&mut state.glyph_pins).is_none() {
@@ -259,7 +258,7 @@ impl WgpuUiRenderer {
             .collect(
                 geometry,
                 list,
-                &mut pass,
+                (&mut pass, state.layers.as_deref()),
                 &mut state.revisions,
                 &resolve,
                 pins,
@@ -268,6 +267,19 @@ impl WgpuUiRenderer {
                 geometry.batcher.invalidate();
                 pins.clear();
             })?;
+        if !self.capabilities.backdrop && !geometry.backdrops.is_empty() {
+            pins.clear();
+            return Err(RenderError::UnsupportedBackdropTarget);
+        }
+        let layer_target = if geometry.layers.active_count > 0 {
+            let Some(target) = self.isolated_layer_target() else {
+                pins.clear();
+                return Err(RenderError::UnsupportedLayerTarget);
+            };
+            Some(target)
+        } else {
+            None
+        };
         geometry.batcher.finish();
         stats.draw_calls = geometry.batcher.batches.len() as u32;
         stats.batch_breaks = geometry.batcher.breaks;
@@ -281,16 +293,14 @@ impl WgpuUiRenderer {
             pins.clear();
             return Err(RenderError::InstanceBufferFull);
         }
-        if state
+        let storage_grew = state
             .frame_buffers
-            .grow(&self.device, size, clips.len() as u64, limit)
-        {
-            state
-                .uniforms
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-                .truncate(0);
-        }
+            .grow(&self.device, size, clips.len() as u64, limit);
+        state
+            .uniforms
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .update_geometry(&geometry.transforms, storage_grew);
         if let Some(size) = NonZeroU64::new(size) {
             upload(&state.frame_buffers, size, geometry, clips).inspect_err(|_| pins.clear())?;
         }
@@ -300,14 +310,16 @@ impl WgpuUiRenderer {
         self.pipelines
             .entry(target)
             .or_insert_with(|| self.shaders.pipelines(&self.device, target));
-        if geometry.layers.active_count > 0 {
+        if let Some(target) = layer_target {
             self.pipelines
-                .entry(ISOLATED_LAYER_TARGET)
-                .or_insert_with(|| self.shaders.pipelines(&self.device, ISOLATED_LAYER_TARGET));
+                .entry(target)
+                .or_insert_with(|| self.shaders.pipelines(&self.device, target));
         }
         let mut backdrop_ct = 0;
         for (index, batch) in geometry.batcher.batches.iter().enumerate() {
-            let batch_target = layers::batch_target(target, batch.key.scope);
+            let batch_target = layer_target
+                .filter(|_| batch.key.scope != 0)
+                .unwrap_or(target);
             let resources = match batch.key.pipeline {
                 Pipeline::Quad => BatchResources::Quad,
                 Pipeline::Glyph(page) => BatchResources::Glyph(self.atlas.binding(page).clone()),
@@ -330,7 +342,9 @@ impl WgpuUiRenderer {
                         .bind_batches(id, index, &geometry.batcher.batches);
                     if layer.pixels.is_none() {
                         stats.draw_calls -= 1;
-                    } else if !layer.scene && layer.blend_mode != BlendMode::SrcOver {
+                    } else if layer.scene {
+                        stats.draw_calls += 1;
+                    } else if layer.blend_mode != BlendMode::SrcOver {
                         let mode = layer.blend_mode;
                         self.layer_pipelines
                             .entry((batch_target, mode))
@@ -350,11 +364,6 @@ impl WgpuUiRenderer {
             };
             state.resources.push(resources);
         }
-        state
-            .uniforms
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .truncate(geometry.transforms.len());
         if backdrop_ct == 0 {
             state.backdrop = None;
         } else {
@@ -373,6 +382,8 @@ impl WgpuUiRenderer {
                 .get_or_insert_with(Box::default)
                 .resize(geometry.layers.count());
         }
+        state.pipeline_pins = [Some(target), layer_target]
+            .map(|key| key.map(|key| Arc::clone(self.pipeline_owners.entry(key).or_default())));
         state.prepared = Some(pass);
         state.last_stats = stats;
         Ok(stats)

@@ -215,11 +215,11 @@ impl SharedGpuContext {
                 .map_err(gpu_error)?;
         let errors = Arc::new(DeviceErrorState::default());
         errors.install(&device);
-        Self::from_device(adapter, device, queue, errors)
+        Self::from_device(adapter, device, queue, errors)?
             .ok_or_else(|| gpu_error("device lost before renderer initialization"))
     }
 
-    fn from_shared(config: &SharedGpuConfig) -> Option<Self> {
+    fn from_shared(config: &SharedGpuConfig) -> Result<Option<Self>, HostError> {
         Self::from_device(
             config.adapter.clone(),
             config.device.clone(),
@@ -233,15 +233,21 @@ impl SharedGpuContext {
         device: wgpu::Device,
         queue: wgpu::Queue,
         errors: Arc<DeviceErrorState>,
-    ) -> Option<Self> {
-        let renderer = errors.if_live(|| WgpuUiRenderer::new(&device))?;
-        Some(Self {
+    ) -> Result<Option<Self>, HostError> {
+        let Some(renderer) = errors
+            .if_live(|| WgpuUiRenderer::new(&device, &adapter))
+            .transpose()
+            .map_err(gpu_error)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
             renderer,
             device,
             queue,
             adapter,
             errors,
-        })
+        }))
     }
 
     pub fn adapter(&self) -> &wgpu::Adapter {
@@ -344,7 +350,7 @@ impl HostSession {
                 let config = startup
                     .as_ref()
                     .ok_or_else(|| gpu_error("engine startup GPU is unavailable"))?;
-                let Some(gpu) = SharedGpuContext::from_shared(config) else {
+                let Some(gpu) = SharedGpuContext::from_shared(config)? else {
                     return Ok(());
                 };
                 *startup = None;
@@ -423,7 +429,9 @@ impl HostSession {
             )?,
             (GpuOwnership::External { .. }, config) => config
                 .as_ref()
-                .and_then(SharedGpuContext::from_shared)
+                .map(SharedGpuContext::from_shared)
+                .transpose()?
+                .flatten()
                 .ok_or_else(|| gpu_error("engine replacement device is already lost"))?,
         };
         let windows = surfaces

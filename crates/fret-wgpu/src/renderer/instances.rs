@@ -138,6 +138,10 @@ impl Instances {
         self.words[self.offsets[index] as usize] = bytemuck::cast(bounds);
     }
 
+    pub fn set_image_uv(&mut self, index: usize, uv: UvRect) {
+        self.words[self.offsets[index] as usize + 2] = bytemuck::cast(uv);
+    }
+
     pub fn extra(&mut self, record: &impl Pod) -> u32 {
         let index = self.extra.len() as u32 + 1;
         self.extra

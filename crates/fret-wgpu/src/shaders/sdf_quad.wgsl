@@ -40,7 +40,10 @@ fn pad_projected_vertex(base: FretVertex) -> FretVertex {
     // Invert the perspective divide to recover the local displacement on the same plane.
     let factor = 1.0 - dot(step, vec2<f32>(axis_x.w, axis_y.w));
     if !(factor > 0.0) { return base; }
-    let point = base.point + step * (w / factor);
+    // Bound local fringe growth when the UI plane is nearly edge-on.
+    let size = fret_float_word(base.instance).zw;
+    let max_pad = max(vec2<f32>(1.0), min(size * 0.25, vec2<f32>(32.0)));
+    let point = base.point + clamp(step * (w / factor), -max_pad, max_pad);
     let surface = fret_globals.local_transform * vec4<f32>(point, 0.0, 1.0);
     let position = fret_globals.view_proj * surface;
     if position.w > 0.0 && all(abs(position) <= vec4<f32>(3.4e38)) {

@@ -7,8 +7,8 @@ use fret_render::{Color, DrawCmd, DrawList, FontSource, Rect, TextureId, UvRect}
 use super::instances::{GlyphInstance, ImageInstance, MaterialInstance, QuadInstance};
 use super::snap::{ScreenSnapContext, glyph_raster, material_scissor};
 use super::{
-    BackdropDraw, BatchKey, Bounds, ClipState, FrameStats, Geometry, IDENTITY, Matrix, Pipeline,
-    PreparedPass, RenderError, ResourceRevisions, WgpuUiRenderer, layers, mul, quad_style,
+    BackdropDraw, BatchKey, Bounds, ClipState, FrameStats, Geometry, IDENTITY, LayerState, Matrix,
+    Pipeline, PreparedPass, RenderError, ResourceRevisions, WgpuUiRenderer, mul, quad_style,
     transformed_bounds,
 };
 
@@ -17,7 +17,7 @@ impl WgpuUiRenderer {
         &mut self,
         geometry: &mut Geometry,
         list: &DrawList,
-        pass: &mut PreparedPass,
+        (pass, previous_layers): (&mut PreparedPass, Option<&LayerState>),
         revisions: &mut ResourceRevisions,
         fonts: &impl Fn(u32) -> Option<FontSource<'a>>,
         pins: &mut Vec<Arc<()>>,
@@ -322,7 +322,7 @@ impl WgpuUiRenderer {
                     vertex_count,
                 } => {
                     let target =
-                        layers::batch_target(pass.signature.target, geometry.layers.scope());
+                        self.batch_target(pass.signature.target, geometry.layers.scope())?;
                     let registered = self
                         .materials
                         .get(&(material, target))
@@ -445,7 +445,7 @@ impl WgpuUiRenderer {
                     geometry.push_layer(opacity, blend_mode, hint, surface_clip);
                 }
                 DrawCmd::PopLayer => {
-                    geometry.pop_layer(pass)?;
+                    geometry.pop_layer(pass, previous_layers)?;
                 }
                 _ => return Err(RenderError::UnsupportedDrawCommand),
             }

@@ -9,6 +9,7 @@ struct FilterParams {
     white: f32,
     sigma: f32,
     _padding: f32,
+    extent: vec2<u32>,
 }
 @group(1) @binding(3) var<uniform> blur_params: FilterParams;
 
@@ -24,7 +25,7 @@ fn vs_filter(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32>
 }
 
 fn load_linear(pixel: vec2<i32>) -> vec4<f32> {
-    let last = vec2<i32>(textureDimensions(image)) - 1;
+    let last = vec2<i32>(blur_params.extent) - 1;
     let texel = textureLoad(image, clamp(pixel, vec2<i32>(0), last), 0);
     if blur_params.decode_srgb != 0u && texel.a > 0.0 {
         return vec4<f32>(fret_srgb_to_linear(texel.rgb / texel.a) * texel.a, texel.a);
@@ -69,7 +70,9 @@ fn fs_backdrop(input: FretVertex) -> @location(0) vec4<f32> {
     if coverage == 0.0 { discard; }
     let pixel = input.position.xy - blur_params.offset;
     let sharp = load_linear(vec2<i32>(pixel));
-    let uv = pixel / (blur_params.step.x * vec2<f32>(textureDimensions(filtered_image)));
+    let stride = blur_params.step.x;
+    let sample_pixel = clamp(pixel / stride, vec2<f32>(0.5), ceil(vec2<f32>(blur_params.extent) / stride) - 0.5);
+    let uv = sample_pixel / vec2<f32>(textureDimensions(filtered_image));
     let blurred = textureSampleLevel(filtered_image, image_sampler, uv, 0.0);
     let composite = mix(sharp, blurred, coverage);
     if (fret_globals.flags & FRET_SOFTWARE_SRGB) != 0u {
@@ -100,6 +103,13 @@ fn layer_mask(input: FretVertex) -> vec4<f32> {
     let refs = fret_instances[word + 3u];
     let source = external_sample(input) * (fret_clip_coverage(input, refs.x) * fret_float_word(word + 1u).a);
     return vec4<f32>(clamp(source.rgb, vec3<f32>(0.0), vec3<f32>(source.a)), source.a);
+}
+
+@fragment
+fn fs_scene_mask(input: FretVertex) -> @location(0) vec4<f32> {
+    let word = input.instance;
+    let clip = fret_clip_coverage(input, fret_instances[word + 3u].x);
+    return vec4<f32>(0.0, 0.0, 0.0, fret_float_word(word + 1u).a * clip);
 }
 
 @fragment

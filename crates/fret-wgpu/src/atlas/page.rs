@@ -20,6 +20,7 @@ pub(super) struct Page {
 struct Uploads {
     bytes: Vec<u8>,
     regions: Vec<Region>,
+    merged: Vec<u8>,
 }
 
 struct Region {
@@ -89,7 +90,8 @@ impl Page {
 
     pub fn reset(&mut self) {
         self.allocator.clear();
-        self.uploads = Uploads::default();
+        self.uploads.bytes.clear();
+        self.uploads.regions.clear();
     }
 
     pub fn write(&mut self, (x, y): (u32, u32), image: &Image) -> [u32; 2] {
@@ -127,27 +129,69 @@ impl Page {
     }
 
     pub fn flush(&mut self, queue: &wgpu::Queue) -> u64 {
-        let Uploads { bytes, regions } = std::mem::take(&mut self.uploads);
-        for region in regions {
-            let stride = region.size.width * bytes_per_texel(self.color);
-            let len = (stride * region.size.height) as usize;
+        let Uploads {
+            bytes,
+            regions,
+            merged,
+        } = &mut self.uploads;
+        let bpp = bytes_per_texel(self.color);
+        regions
+            .sort_unstable_by_key(|region| (region.origin.y, region.size.height, region.origin.x));
+        let mut remaining = &regions[..];
+        while let Some((first, tail)) = remaining.split_first() {
+            let mut size = first.size;
+            let mut count = 1;
+            for next in tail {
+                if next.origin.y != first.origin.y
+                    || next.size.height != size.height
+                    || next.origin.x != first.origin.x + size.width
+                {
+                    break;
+                }
+                size.width += next.size.width;
+                count += 1;
+            }
+            let stride = size.width * bpp;
+            let len = (stride * size.height) as usize;
+            let payload = if count == 1 {
+                &bytes[first.offset..first.offset + len]
+            } else {
+                merged.resize(len, 0);
+                let mut x = 0;
+                for tile in &remaining[..count] {
+                    let tile_stride = (tile.size.width * bpp) as usize;
+                    for row in 0..size.height as usize {
+                        let src = tile.offset + row * tile_stride;
+                        let dst = row * stride as usize + x;
+                        merged[dst..dst + tile_stride]
+                            .copy_from_slice(&bytes[src..src + tile_stride]);
+                    }
+                    x += tile_stride;
+                }
+                &merged[..]
+            };
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.texture,
                     mip_level: 0,
-                    origin: region.origin,
+                    origin: first.origin,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &bytes[region.offset..region.offset + len],
+                payload,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(stride),
                     rows_per_image: None,
                 },
-                region.size,
+                size,
             );
+            remaining = &remaining[count..];
         }
-        bytes.len() as u64
+        let count = bytes.len() as u64;
+        bytes.clear();
+        regions.clear();
+        merged.clear();
+        count
     }
 }
 

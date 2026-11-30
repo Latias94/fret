@@ -14,9 +14,9 @@ pub use fret_render::{AlphaMode, BatchBreakCounts, BatchBreakReason, ColorTransf
 #[cfg(feature = "vello")]
 pub use renderer::TextureTransaction;
 pub use renderer::{
-    BackdropSource, ExternalTextureDesc, FrameStats, GammaParams, ISOLATED_LAYER_TARGET,
-    MaterialDesc, PassTargetKey, RenderError, StagingUploadToken, TextureLease, TextureSamplerDesc,
-    UiPassState, WgpuUiRenderer, ortho_projection,
+    BackdropSource, ExternalTextureDesc, FrameStats, GammaParams, MaterialDesc, PassTargetKey,
+    RenderError, RendererCapabilities, StagingUploadToken, TextureLease, TextureSamplerDesc,
+    UiPassState, UiRenderPass, WgpuUiRenderer, ortho_projection,
 };
 #[cfg(feature = "vello")]
 pub use vello_layer::{

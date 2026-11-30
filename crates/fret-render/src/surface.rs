@@ -20,6 +20,8 @@ pub enum UiSurface {
         width: f32,
         height: f32,
         pixels_per_unit: f32,
+        /// Physical glyph raster pixels per logical pixel. Use 1.0 at nominal size.
+        raster_scale: f32,
         model_matrix: [[f32; 4]; 4],
     },
 }
@@ -40,7 +42,7 @@ impl UiSurface {
             Self::ScreenOverlay { scale_factor, .. } | Self::Offscreen { scale_factor, .. } => {
                 scale_factor
             }
-            Self::WorldSpace3D { .. } => 1.0,
+            Self::WorldSpace3D { raster_scale, .. } => raster_scale,
         }
     }
 }

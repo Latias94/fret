@@ -73,7 +73,11 @@ impl WgpuUiRenderer {
         let id = if let Some(&id) = self.material_names.get(name) {
             id
         } else {
-            let id = MaterialId(self.material_names.len() as u32);
+            let id = MaterialId(self.next_material_id);
+            self.next_material_id = self
+                .next_material_id
+                .checked_add(1)
+                .expect("material IDs exhausted");
             self.material_names.insert(name.into(), id);
             id
         };
@@ -141,7 +145,28 @@ impl WgpuUiRenderer {
         let count = self.materials.len();
         self.materials
             .retain(|(registered, _), _| *registered != id);
-        self.materials.len() != count
+        let removed = self.materials.len() != count;
+        if removed {
+            self.material_names
+                .retain(|_, registered| *registered != id);
+        }
+        removed
+    }
+
+    /// Removes attachment-specific built-in pipelines lacking a prepared pass.
+    /// Recorded commands retain their pipelines independently in wgpu.
+    pub fn prune_unused_pipelines(&mut self) -> usize {
+        let prior = self.pipelines.len();
+        self.pipeline_owners
+            .retain(|_, pin| Arc::strong_count(pin) > 1);
+        self.pipelines
+            .retain(|key, _| self.pipeline_owners.contains_key(key));
+        self.layer_pipelines
+            .retain(|(key, _), _| self.pipeline_owners.contains_key(key));
+        if let Some(backdrop) = &mut self.backdrop_pipelines {
+            backdrop.retain_targets(|key| self.pipeline_owners.contains_key(key));
+        }
+        prior - self.pipelines.len()
     }
 
     pub(super) fn next_registration(&mut self) -> u64 {

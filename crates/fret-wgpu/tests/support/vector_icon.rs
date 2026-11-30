@@ -51,8 +51,8 @@ fn icon_edges_keep_geometric_coverage_on_srgb_with_text_tuning() {
     let mut list = DrawList::new();
     extract_draw_list(&tree, root, &mut text, SURFACE.scale_factor(), &mut list);
 
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let capture = |renderer: &WgpuUiRenderer, state: &UiPassState, target| {
         render_pixels(
@@ -140,8 +140,8 @@ fn vector_icon_shares_text_batch_and_rasterizes_stroke_and_fill_at_each_dpi() {
     )
     .unwrap();
 
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut text = TextLayoutCache::new();
     assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);

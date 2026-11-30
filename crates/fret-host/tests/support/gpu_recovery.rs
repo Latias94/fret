@@ -255,7 +255,7 @@ fn present_pixel(gpu: &mut SharedGpuContext) -> [u8; 4] {
             &mut state,
             &gpu.queue,
             &list,
-            PassTargetKey::new(format, None, 1),
+            PassTargetKey::new(format),
             screen,
         )
         .unwrap();
@@ -291,7 +291,10 @@ fn present_pixel(gpu: &mut SharedGpuContext) -> [u8; 4] {
             ..Default::default()
         });
         gpu.renderer
-            .render_screen(&state, &mut pass, [size.width, size.height])
+            .render_screen(
+                &state,
+                &mut fret_wgpu::UiRenderPass::new(&mut pass, [size.width, size.height]),
+            )
             .unwrap();
     }
     commands.copy_texture_to_buffer(

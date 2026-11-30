@@ -13,13 +13,12 @@ mod record;
 mod registry;
 mod resources;
 mod snap;
+mod target;
 #[cfg(feature = "vello")]
 mod texture_transaction;
+mod uniforms;
 
-use std::{
-    hash::{Hash, Hasher},
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use fret_render::{
     BatchBreakCounts, BlendMode, ColorTransfer, DrawListCacheKey, MaterialId, TextureId, UiSurface,
@@ -34,17 +33,20 @@ pub use backdrop::BackdropSource;
 use backdrop::{BackdropDraw, BackdropPipelines, BackdropState};
 use clip::ClipState;
 pub use fret_render::QUAD_SHADER_PRELUDE;
-pub use layers::ISOLATED_LAYER_TARGET;
+pub(crate) use layers::bucket_extent;
 use layers::{LayerGeometry, LayerState};
 use pipeline::{BuiltinShaders, LayerBlendPipelines, PipelineSet};
 pub use prepare::{InstanceUpload, StagingUploadToken};
+pub use record::UiRenderPass;
 pub(crate) use resources::texture_binding;
 pub use resources::{ExternalTextureDesc, TextureLease, TextureSamplerDesc};
-use resources::{FrameBuffers, TextureSlot, Uniforms, frame_layout, texture_layout};
+use resources::{FrameBuffers, TextureSlot, frame_layout, texture_layout};
 pub use snap::ortho_projection;
 use snap::{affine_xy, mul, transformed_bounds};
+pub use target::{PassTargetKey, RendererCapabilities};
 #[cfg(feature = "vello")]
 pub use texture_transaction::TextureTransaction;
+use uniforms::Uniforms;
 
 const IDENTITY: Matrix = [
     [1.0, 0.0, 0.0, 0.0],
@@ -67,90 +69,6 @@ impl Default for GammaParams {
             gamma: 1.0,
             contrast: 0.0,
         }
-    }
-}
-
-/// Attachment formats, depth comparison, and sample count of the caller's render pass.
-#[derive(Debug, Clone, Copy)]
-#[non_exhaustive]
-pub struct PassTargetKey {
-    pub color_format: wgpu::TextureFormat,
-    pub depth_format: Option<wgpu::TextureFormat>,
-    /// Defaults to `LessEqual` with a depth attachment and is ignored without one.
-    pub depth_compare: Option<wgpu::CompareFunction>,
-    sample_count: u32,
-}
-
-impl PassTargetKey {
-    pub const fn new(
-        color_format: wgpu::TextureFormat,
-        depth_format: Option<wgpu::TextureFormat>,
-        sample_count: u32,
-    ) -> Self {
-        Self {
-            color_format,
-            depth_format,
-            depth_compare: None,
-            sample_count: if sample_count == 0 { 1 } else { sample_count },
-        }
-        .with_depth_compare(wgpu::CompareFunction::LessEqual)
-    }
-
-    pub const fn sample_count(self) -> u32 {
-        self.sample_count
-    }
-
-    pub const fn with_color_format(mut self, format: wgpu::TextureFormat) -> Self {
-        self.color_format = format;
-        self
-    }
-
-    pub const fn with_depth_compare(mut self, compare: wgpu::CompareFunction) -> Self {
-        self.depth_compare = if self.depth_format.is_some() {
-            Some(compare)
-        } else {
-            None
-        };
-        self
-    }
-
-    /// Returns the comparison used by pipelines.
-    pub const fn effective_depth_compare(self) -> Option<wgpu::CompareFunction> {
-        match (self.depth_format, self.depth_compare) {
-            (None, _) => None,
-            (Some(_), None) => Some(wgpu::CompareFunction::LessEqual),
-            (Some(_), compare) => compare,
-        }
-    }
-
-    fn pipeline_key(
-        self,
-    ) -> (
-        wgpu::TextureFormat,
-        Option<wgpu::TextureFormat>,
-        Option<wgpu::CompareFunction>,
-        u32,
-    ) {
-        (
-            self.color_format,
-            self.depth_format,
-            self.effective_depth_compare(),
-            self.sample_count,
-        )
-    }
-}
-
-impl PartialEq for PassTargetKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.pipeline_key() == other.pipeline_key()
-    }
-}
-
-impl Eq for PassTargetKey {}
-
-impl Hash for PassTargetKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.pipeline_key().hash(state);
     }
 }
 
@@ -199,6 +117,8 @@ pub enum RenderError {
     GlyphAtlasFull,
     #[error("the frame's instance data exceeds the device storage binding limit")]
     InstanceBufferFull,
+    #[error("the frame uniforms exceed the device buffer or dynamic offset limit")]
+    UniformBufferFull,
     #[error("the queue could not stage the instance upload")]
     InstanceUploadFailed,
     #[error("the staging upload must be submitted before drawing this pass state")]
@@ -209,6 +129,14 @@ pub enum RenderError {
     InvalidAttachmentExtent,
     #[error("color format {0:?} does not support premultiplied blending on this device")]
     UnsupportedColorFormat(wgpu::TextureFormat),
+    #[error("sample count {0} is unavailable for the pass attachments (Fret supports 1 and 4)")]
+    UnsupportedSampleCount(u32),
+    #[error("unsupported depth/stencil format or options")]
+    InvalidDepthStencil,
+    #[error("adapter or device lacks the storage and dynamic uniform bindings required by Fret")]
+    UnsupportedDevice,
+    #[error("no supported blendable and filterable color target for isolated layers")]
+    UnsupportedLayerTarget,
     #[error("pass state belongs to a different renderer")]
     ForeignPassState,
     #[error("backdrop blur requires a single-sampled screen color attachment with no depth")]
@@ -310,6 +238,7 @@ struct PreparedPass {
     consulted_atlas: bool,
     viewport_size: [f32; 2],
     pixel_extent: [u32; 2],
+    max_texture_dimension: u32,
 }
 
 impl PreparedPass {
@@ -319,6 +248,7 @@ impl PreparedPass {
             height,
             pixels_per_unit,
             model_matrix,
+            ..
         } = self.surface
         else {
             return None;
@@ -344,6 +274,7 @@ pub struct UiPassState {
     geometry: Geometry,
     resources: Vec<BatchResources>,
     revisions: ResourceRevisions,
+    pipeline_pins: [Option<Arc<()>>; 2],
     glyph_pins: Arc<GlyphPins>,
     backdrop: Option<Box<BackdropState>>,
     layers: Option<Box<LayerState>>,
@@ -396,6 +327,8 @@ impl UiPassState {
 #[derive(Debug)]
 pub struct WgpuUiRenderer {
     device: wgpu::Device,
+    adapter: wgpu::Adapter,
+    capabilities: RendererCapabilities,
     id: Arc<()>,
     gamma: GammaParams,
     frame_layout: wgpu::BindGroupLayout,
@@ -410,10 +343,23 @@ pub struct WgpuUiRenderer {
     materials: FxHashMap<(MaterialId, PassTargetKey), Arc<Material>>,
     atlas: GlyphAtlas,
     registration_serial: u64,
+    next_material_id: u32,
+    pipeline_owners: FxHashMap<PassTargetKey, Arc<()>>,
 }
 
 impl WgpuUiRenderer {
-    pub fn new(device: &wgpu::Device) -> Self {
+    /// Creates a renderer using the adapter that produced `device`.
+    pub fn new(device: &wgpu::Device, adapter: &wgpu::Adapter) -> Result<Self, RenderError> {
+        let capabilities = RendererCapabilities::for_device(adapter, device);
+        let limits = device.limits();
+        if !capabilities.storage_buffers
+            || limits.max_bind_groups < 4
+            || limits.max_dynamic_uniform_buffers_per_pipeline_layout < 1
+            || limits.max_uniform_buffer_binding_size < uniforms::binding_size().get()
+            || limits.max_storage_buffer_binding_size < size_of::<clip::GpuClip>() as u64
+        {
+            return Err(RenderError::UnsupportedDevice);
+        }
         let frame_layout = frame_layout(device);
         let textures_layout = texture_layout(device);
         let linear = TextureSamplerDesc::LINEAR.create(device);
@@ -421,8 +367,10 @@ impl WgpuUiRenderer {
         let atlas = GlyphAtlas::new(&textures_layout, &linear);
         let mut samplers = FxHashMap::default();
         samplers.insert(TextureSamplerDesc::LINEAR, linear);
-        Self {
+        Ok(Self {
             device: device.clone(),
+            adapter: adapter.clone(),
+            capabilities,
             id: Arc::new(()),
             gamma: GammaParams::default(),
             frame_layout,
@@ -437,7 +385,9 @@ impl WgpuUiRenderer {
             materials: FxHashMap::default(),
             atlas,
             registration_serial: 0,
-        }
+            next_material_id: 0,
+            pipeline_owners: FxHashMap::default(),
+        })
     }
 
     pub fn create_pass_state(&self) -> UiPassState {
@@ -448,6 +398,7 @@ impl WgpuUiRenderer {
             geometry: Geometry::default(),
             resources: Vec::new(),
             revisions: ResourceRevisions::default(),
+            pipeline_pins: [None, None],
             glyph_pins: self.atlas.empty_pins(),
             backdrop: None,
             layers: None,
@@ -501,7 +452,7 @@ mod tests {
 
     #[test]
     fn instance_layout_matches_wgsl_vec4_stride() {
-        use super::{clip::GpuClip, instances::MaterialInstance, resources::Globals};
+        use super::{clip::GpuClip, instances::MaterialInstance, uniforms::Globals};
         assert_eq!(size_of::<MaterialInstance>(), 96);
         assert_eq!(std::mem::offset_of!(MaterialInstance, payload), 16);
         assert_eq!(std::mem::offset_of!(MaterialInstance, clip), 80);

@@ -2,14 +2,16 @@
 
 use bytemuck::{Pod, Zeroable};
 use rustc_hash::FxHashMap;
-use wgpu::{LoadOp, TextureUsages as Usage, util::DeviceExt as _};
+use wgpu::{LoadOp, TextureUsages as Usage};
 
 use super::layers::{LayerPass, PixelRegion, RecordTarget, attachment_extent, attachment_texture};
-use super::pipeline::pipeline;
+use super::pipeline::{LayerBlendPipelines, pipeline};
 use super::{
-    Bounds, ISOLATED_LAYER_TARGET, PassTargetKey, RenderError, TextureSamplerDesc, UiPassState,
-    WgpuUiRenderer, ortho_projection,
+    Bounds, PassTargetKey, RenderError, TextureSamplerDesc, UiPassState, WgpuUiRenderer,
+    bucket_extent, ortho_projection,
 };
+
+const FILTER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// The background below the first UI command, in the destination texture format.
 /// It must match the initial contents of the destination supplied to the main UI pass.
@@ -65,7 +67,7 @@ impl BackdropDraw {
                 origin: offset,
                 size,
             },
-            format: target.key.color_format,
+            format: target.key.color_format(),
             decode_srgb: target.encoding() == 2,
             sigma: self.sigma,
             reductions: self.reductions,
@@ -74,7 +76,7 @@ impl BackdropDraw {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct FilterParams {
     offset: [f32; 2],
     step: [f32; 2],
@@ -82,6 +84,7 @@ struct FilterParams {
     white: f32,
     sigma: f32,
     padding: f32,
+    extent: [u32; 2],
 }
 
 impl Default for FilterParams {
@@ -103,22 +106,36 @@ struct CaptureKey {
 }
 
 #[derive(Debug)]
+pub(super) struct FilterBinding {
+    group: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    current: Option<FilterParams>,
+}
+
+impl FilterBinding {
+    fn update(&mut self, queue: &wgpu::Queue, params: FilterParams) {
+        if self.current != Some(params) {
+            queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
+            self.current = Some(params);
+        }
+    }
+}
+
+#[derive(Debug)]
 struct FilterPass {
-    texture: wgpu::Texture,
-    binding: wgpu::BindGroup,
+    view: wgpu::TextureView,
+    binding: FilterBinding,
 }
 
 #[derive(Debug)]
 struct Capture {
-    key: CaptureKey,
     sharp: wgpu::Texture,
     passes: Vec<FilterPass>,
-    composite: wgpu::BindGroup,
+    composite: FilterBinding,
 }
 
 impl Capture {
-    fn new(renderer: &WgpuUiRenderer, key: CaptureKey) -> Self {
-        let mut extent = attachment_extent(key.region.size);
+    fn new(renderer: &WgpuUiRenderer, key: CaptureKey, mut extent: wgpu::Extent3d) -> Self {
         let sharp = attachment_texture(
             renderer,
             "Fret backdrop snapshot",
@@ -126,45 +143,28 @@ impl Capture {
             extent,
             Usage::COPY_DST | Usage::TEXTURE_BINDING,
         );
+        let sharp_view = sharp.create_view(&Default::default());
         let mut passes: Vec<FilterPass> = Vec::with_capacity(key.reductions as usize + 2);
-        for i in 0..key.reductions + 2 {
-            if i < key.reductions {
+        for index in 0..key.reductions + 2 {
+            if index < key.reductions {
                 extent.width = extent.width.div_ceil(2);
                 extent.height = extent.height.div_ceil(2);
             }
-            let texture = attachment_texture(
+            let view = attachment_texture(
                 renderer,
                 "Fret backdrop filter",
-                ISOLATED_LAYER_TARGET.color_format,
+                FILTER_FORMAT,
                 extent,
                 Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING,
-            );
-            let source = passes.last().map_or(&sharp, |pass| &pass.texture);
-            let params = FilterParams {
-                step: if i == key.reductions + 1 {
-                    [0.0, 1.0]
-                } else {
-                    [1.0, 0.0]
-                },
-                decode_srgb: u32::from(i == 0 && key.decode_srgb),
-                sigma: key.sigma,
-                ..Default::default()
-            };
-            let binding = renderer.filter_binding(source, source, params);
-            passes.push(FilterPass { texture, binding });
+            )
+            .create_view(&Default::default());
+            let source = passes.last().map_or(&sharp_view, |pass| &pass.view);
+            let binding = renderer.filter_binding(source, source);
+            passes.push(FilterPass { view, binding });
         }
-        let composite = renderer.filter_binding(
-            &sharp,
-            &passes.last().expect("vertical blur").texture,
-            FilterParams {
-                offset: key.region.origin.map(|x| x as f32),
-                step: [(1 << key.reductions) as f32; 2],
-                decode_srgb: u32::from(key.decode_srgb),
-                ..Default::default()
-            },
-        );
+        let composite =
+            renderer.filter_binding(&sharp_view, &passes.last().expect("vertical blur").view);
         Self {
-            key,
             sharp,
             passes,
             composite,
@@ -172,32 +172,64 @@ impl Capture {
     }
 
     fn record(
-        &self,
+        &mut self,
         renderer: &WgpuUiRenderer,
         encoder: &mut wgpu::CommandEncoder,
-        source: &wgpu::Texture,
+        (source, queue): (&wgpu::Texture, &wgpu::Queue),
+        key: CaptureKey,
     ) {
         let mut copy = source.as_image_copy();
-        [copy.origin.x, copy.origin.y] = self.key.region.origin;
-        encoder.copy_texture_to_texture(copy, self.sharp.as_image_copy(), self.sharp.size());
+        [copy.origin.x, copy.origin.y] = key.region.origin;
+        encoder.copy_texture_to_texture(
+            copy,
+            self.sharp.as_image_copy(),
+            attachment_extent(key.region.size),
+        );
         let pipelines = renderer
             .backdrop_pipelines
             .as_ref()
             .expect("backdrop pipelines");
-        for (i, pass) in self.passes.iter().enumerate() {
-            let pipeline = if i < self.key.reductions as usize {
+        let mut extent = key.region.size;
+        for (index, pass) in self.passes.iter_mut().enumerate() {
+            pass.binding.update(
+                queue,
+                FilterParams {
+                    step: if index == key.reductions as usize + 1 {
+                        [0.0, 1.0]
+                    } else {
+                        [1.0, 0.0]
+                    },
+                    decode_srgb: u32::from(index == 0 && key.decode_srgb),
+                    sigma: key.sigma,
+                    extent,
+                    ..FilterParams::default()
+                },
+            );
+            let pipeline = if index < key.reductions as usize {
+                extent = extent.map(|side| side.div_ceil(2));
                 &pipelines.reduce
             } else {
                 &pipelines.gaussian
             };
-            record_filter(encoder, pipeline, &pass.texture, &pass.binding);
+            record_filter(encoder, pipeline, &pass.view, &pass.binding.group, extent);
         }
+        self.composite.update(
+            queue,
+            FilterParams {
+                offset: key.region.origin.map(|value| value as f32),
+                step: [(1 << key.reductions) as f32; 2],
+                decode_srgb: u32::from(key.decode_srgb),
+                extent: key.region.size,
+                ..FilterParams::default()
+            },
+        );
     }
 }
 
 #[derive(Debug, Default)]
 pub(super) struct BackdropState {
-    scratch: Option<wgpu::Texture>,
+    scratch: Option<wgpu::TextureView>,
+    seeds: FxHashMap<usize, (wgpu::TextureView, FilterBinding)>,
     captures: Vec<Option<Capture>>,
     attachment_size: Option<[u32; 2]>,
 }
@@ -225,25 +257,79 @@ impl BackdropState {
             .as_ref()
             .expect("prepared backdrop")
             .composite
+            .group
     }
 
     pub(super) fn capture(
         &mut self,
         renderer: &WgpuUiRenderer,
         encoder: &mut wgpu::CommandEncoder,
-        source: &wgpu::Texture,
+        source: (&wgpu::Texture, &wgpu::Queue),
         id: usize,
         draw: BackdropDraw,
         (target, scale): (RecordTarget, f32),
     ) {
         let key = draw.capture(target, scale);
         let slot = &mut self.captures[id];
-        if slot.as_ref().is_none_or(|slot| slot.key != key) {
-            *slot = Some(Capture::new(renderer, key));
+        let bucket = bucket_extent(
+            key.region.size,
+            slot.as_ref().map(|capture| capture.sharp.size()),
+            renderer.device.limits().max_texture_dimension_2d,
+        );
+        if slot.as_ref().is_none_or(|slot| {
+            slot.sharp.format() != key.format
+                || slot.sharp.size() != bucket
+                || slot.passes.len() != key.reductions as usize + 2
+        }) {
+            *slot = Some(Capture::new(renderer, key, bucket));
         }
-        slot.as_ref()
+        slot.as_mut()
             .expect("allocated capture")
-            .record(renderer, encoder, source);
+            .record(renderer, encoder, source, key);
+    }
+
+    pub(super) fn seed(
+        &mut self,
+        renderer: &WgpuUiRenderer,
+        encoder: &mut wgpu::CommandEncoder,
+        (id, queue): (usize, &wgpu::Queue),
+        parent: &LayerPass,
+        child: &LayerPass,
+    ) {
+        let (view, binding) = self.seeds.entry(id).or_insert_with(|| {
+            (
+                parent.view.clone(),
+                renderer.filter_binding(&parent.view, &parent.view),
+            )
+        });
+        if *view != parent.view {
+            *view = parent.view.clone();
+            *binding = renderer.filter_binding(view, view);
+        }
+        binding.update(
+            queue,
+            FilterParams {
+                offset: std::array::from_fn(|i| {
+                    (i64::from(child.target.pixels.origin[i])
+                        - i64::from(parent.target.pixels.origin[i])) as f32
+                }),
+                decode_srgb: u32::from(parent.target.encoding() == 2),
+                white: parent.target.white_scale(),
+                extent: parent.target.pixels.size,
+                ..FilterParams::default()
+            },
+        );
+        let pipelines = renderer
+            .backdrop_pipelines
+            .as_ref()
+            .expect("backdrop pipelines");
+        record_filter(
+            encoder,
+            &pipelines.copy,
+            &child.view,
+            &binding.group,
+            child.target.pixels.size,
+        );
     }
 }
 
@@ -254,7 +340,7 @@ pub(super) struct BackdropPipelines {
     reduce: wgpu::RenderPipeline,
     gaussian: wgpu::RenderPipeline,
     composite: FxHashMap<PassTargetKey, wgpu::RenderPipeline>,
-    scene_layer: FxHashMap<PassTargetKey, wgpu::RenderPipeline>,
+    scene_layer: FxHashMap<PassTargetKey, LayerBlendPipelines>,
 }
 
 impl BackdropPipelines {
@@ -304,7 +390,7 @@ impl BackdropPipelines {
                 &post_layout,
                 renderer.shaders.external_shader(),
                 "Fret backdrop filter",
-                ISOLATED_LAYER_TARGET,
+                PassTargetKey::new(FILTER_FORMAT),
                 "vs_filter",
                 (entry, None),
             )
@@ -324,11 +410,16 @@ impl BackdropPipelines {
         }
     }
 
+    pub(super) fn retain_targets(&mut self, mut retain: impl FnMut(&PassTargetKey) -> bool) {
+        self.composite.retain(|key, _| retain(key));
+        self.scene_layer.retain(|key, _| retain(key));
+    }
+
     pub(super) fn composite(&self, target: PassTargetKey) -> &wgpu::RenderPipeline {
         &self.composite[&target]
     }
 
-    pub(super) fn scene_layer(&self, target: PassTargetKey) -> &wgpu::RenderPipeline {
+    pub(super) fn scene_layer(&self, target: PassTargetKey) -> &LayerBlendPipelines {
         &self.scene_layer[&target]
     }
 }
@@ -338,11 +429,12 @@ impl WgpuUiRenderer {
         if self.backdrop_pipelines.is_none() {
             self.backdrop_pipelines = Some(Box::new(BackdropPipelines::new(self)));
         }
+        let layer_target = self.isolated_layer_target();
         let pipelines = self
             .backdrop_pipelines
             .as_mut()
             .expect("allocated backdrop pipelines");
-        for key in std::iter::once(target).chain(has_layers.then_some(ISOLATED_LAYER_TARGET)) {
+        for key in std::iter::once(target).chain(layer_target.filter(|_| has_layers)) {
             pipelines.composite.entry(key).or_insert_with(|| {
                 let layout = self
                     .device
@@ -372,30 +464,26 @@ impl WgpuUiRenderer {
 
     fn filter_binding(
         &self,
-        source: &wgpu::Texture,
-        filtered: &wgpu::Texture,
-        params: FilterParams,
-    ) -> wgpu::BindGroup {
+        source: &wgpu::TextureView,
+        filtered: &wgpu::TextureView,
+    ) -> FilterBinding {
         let pipelines = self
             .backdrop_pipelines
             .as_ref()
             .expect("backdrop pipelines");
-        let uniforms = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Fret backdrop filter parameters"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Fret backdrop filter parameters"),
+            size: size_of::<FilterParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Fret backdrop filter inputs"),
             layout: &pipelines.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(
-                        &source.create_view(&Default::default()),
-                    ),
+                    resource: wgpu::BindingResource::TextureView(source),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -405,16 +493,19 @@ impl WgpuUiRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &filtered.create_view(&Default::default()),
-                    ),
+                    resource: wgpu::BindingResource::TextureView(filtered),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: uniforms.as_entire_binding(),
+                    resource: uniform.as_entire_binding(),
                 },
             ],
-        })
+        });
+        FilterBinding {
+            group,
+            uniform,
+            current: None,
+        }
     }
 
     pub(super) fn prepare_root_backdrop(
@@ -426,11 +517,11 @@ impl WgpuUiRenderer {
     ) -> Result<(), RenderError> {
         let frame = state.prepared.as_ref().expect("prepared backdrop");
         let key = frame.signature.target;
-        if key.sample_count() != 1
-            || key.depth_format.is_some()
-            || !key
-                .color_format
-                .guaranteed_format_features(self.device.features())
+        if !self.capabilities().backdrop
+            || key.sample_count() != 1
+            || key.depth_format().is_some()
+            || !self
+                .format_features(key.color_format())
                 .flags
                 .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
         {
@@ -443,34 +534,36 @@ impl WgpuUiRenderer {
             && (texture.dimension() != wgpu::TextureDimension::D2
                 || texture.sample_count() != 1
                 || texture.size() != extent
-                || texture.format() != key.color_format
+                || texture.format() != key.color_format()
                 || !texture.usage().contains(Usage::COPY_SRC))
         {
             return Err(RenderError::InvalidBackdropSource);
         }
         let scratch = &mut state.backdrop.as_mut().expect("backdrop state").scratch;
-        if scratch
-            .as_ref()
-            .is_none_or(|texture| texture.format() != key.color_format || texture.size() != extent)
-        {
-            *scratch = Some(attachment_texture(
-                self,
-                "Fret backdrop capture",
-                key.color_format,
-                extent,
-                Usage::RENDER_ATTACHMENT
-                    | Usage::COPY_SRC
-                    | Usage::COPY_DST
-                    | Usage::TEXTURE_BINDING,
-            ));
+        if scratch.as_ref().is_none_or(|view| {
+            view.texture().format() != key.color_format() || view.texture().size() != extent
+        }) {
+            *scratch = Some(
+                attachment_texture(
+                    self,
+                    "Fret backdrop capture",
+                    key.color_format(),
+                    extent,
+                    Usage::RENDER_ATTACHMENT
+                        | Usage::COPY_SRC
+                        | Usage::COPY_DST
+                        | Usage::TEXTURE_BINDING,
+                )
+                .create_view(&Default::default()),
+            );
         }
-        let texture = scratch.as_ref().expect("allocated capture").clone();
+        let view = scratch.as_ref().expect("allocated capture").clone();
         let load = match source {
             BackdropSource::Clear(color) => LoadOp::Clear(color),
             BackdropSource::Copy(scene) => {
                 encoder.copy_texture_to_texture(
                     scene.as_image_copy(),
-                    texture.as_image_copy(),
+                    view.texture().as_image_copy(),
                     extent,
                 );
                 LoadOp::Load
@@ -479,8 +572,8 @@ impl WgpuUiRenderer {
         self.record_captures(
             state,
             encoder,
-            LayerPass::new(target, texture, load, 0..state.resources.len()),
-        );
+            LayerPass::new(target, view, load, 0..state.resources.len()),
+        )?;
         state
             .backdrop
             .as_mut()
@@ -488,44 +581,19 @@ impl WgpuUiRenderer {
             .attachment_size = Some(size);
         Ok(())
     }
-
-    pub(super) fn seed_layer(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        parent: &LayerPass,
-        child: &LayerPass,
-    ) {
-        let binding = self.filter_binding(
-            &parent.texture,
-            &parent.texture,
-            FilterParams {
-                offset: std::array::from_fn(|i| {
-                    (i64::from(child.target.pixels.origin[i])
-                        - i64::from(parent.target.pixels.origin[i])) as f32
-                }),
-                decode_srgb: u32::from(parent.target.encoding() == 2),
-                white: parent.target.white_scale(),
-                ..Default::default()
-            },
-        );
-        let pipelines = self
-            .backdrop_pipelines
-            .as_ref()
-            .expect("backdrop pipelines");
-        record_filter(encoder, &pipelines.copy, &child.texture, &binding);
-    }
 }
 
 fn record_filter(
     encoder: &mut wgpu::CommandEncoder,
     pipeline: &wgpu::RenderPipeline,
-    output: &wgpu::Texture,
+    output: &wgpu::TextureView,
     binding: &wgpu::BindGroup,
+    [width, height]: [u32; 2],
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("Fret backdrop filter pass"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: &output.create_view(&Default::default()),
+            view: output,
             depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
@@ -535,7 +603,11 @@ fn record_filter(
         })],
         ..Default::default()
     });
+    pass.set_scissor_rect(0, 0, width, height);
     pass.set_pipeline(pipeline);
     pass.set_bind_group(1, binding, &[]);
     pass.draw(0..4, 0..1);
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;

@@ -11,8 +11,8 @@ use super::{
 
 #[test]
 fn translucent_border_clears_the_fill_and_rim_is_one_physical_pixel() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     for scale_factor in [1.0, 1.25, 1.5, 2.0] {
@@ -63,8 +63,8 @@ fn translucent_border_clears_the_fill_and_rim_is_one_physical_pixel() {
 
 #[test]
 fn dashed_border_and_linear_gradient_share_the_solid_quad_batch() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let decoration = list.push_decoration(QuadDecoration {
@@ -140,8 +140,8 @@ fn dashed_border_and_linear_gradient_share_the_solid_quad_batch() {
 
 #[test]
 fn focus_ring_clears_the_parent_clip_and_respects_surface_bounds_and_paint_order() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let backing = texture(
@@ -228,8 +228,8 @@ fn focus_ring_clears_the_parent_clip_and_respects_surface_bounds_and_paint_order
 
 #[test]
 fn abutting_ring_and_contact_shadow_keep_the_quads_edge_coverage() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     for (x, decoration) in [
@@ -294,8 +294,8 @@ fn abutting_ring_and_contact_shadow_keep_the_quads_edge_coverage() {
 
 #[test]
 fn contact_shadow_is_continuous_across_alpha_and_caster_collapse() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let lower_alpha = list.push_decoration(QuadDecoration {
@@ -348,8 +348,8 @@ fn contact_shadow_is_continuous_across_alpha_and_caster_collapse() {
 
 #[test]
 fn inactive_rings_add_neither_upload_bytes_nor_pixels() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     for (x, ring_width, ring_color) in [(16.0, 0.0, BLUE), (48.0, 4.0, BLUE.modulate_alpha(0.0))] {
@@ -395,8 +395,8 @@ fn inactive_rings_add_neither_upload_bytes_nor_pixels() {
 
 #[test]
 fn dual_shadow_draws_contact_and_offset_tint_and_preserves_the_last_clipped_pixel() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let shadow = |list: &mut DrawList, bounds, shadow_blur, shadow_offset, shadow_spread| {

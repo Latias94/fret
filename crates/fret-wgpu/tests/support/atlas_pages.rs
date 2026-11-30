@@ -38,8 +38,8 @@ fn filled_icon(side: f32, color: Color) -> DrawList {
 
 #[test]
 fn page_budget_counts_cleared_pages_until_recorded_draws_finish() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     renderer.set_glyph_atlas_budget(GlyphAtlasBudget {
         max_pages: 1,
         ..Default::default()
@@ -56,7 +56,9 @@ fn page_budget_counts_cleared_pages_until_recorded_draws_finish() {
     assert_eq!(renderer.glyph_atlas_page_count(), 0);
     let mut encoder = device.create_command_encoder(&Default::default());
     let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render_screen(&old, pass, [SIDE; 2]).unwrap();
+        renderer
+            .render_screen(&old, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+            .unwrap();
     });
     drop(old);
     assert!(matches!(
@@ -75,8 +77,8 @@ fn page_budget_counts_cleared_pages_until_recorded_draws_finish() {
 
 #[test]
 fn unsupported_color_format_releases_prepared_glyph_pages() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let list = filled_icon(24.0, super::BLUE);
     let stats = renderer
@@ -102,8 +104,8 @@ fn unsupported_color_format_releases_prepared_glyph_pages() {
 
 #[test]
 fn byte_budget_counts_color_pages_and_recycles_a_full_mask_page() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     renderer.set_glyph_atlas_budget(GlyphAtlasBudget {
         max_pages: 8,
         max_bytes: 64 * 64,
@@ -148,7 +150,9 @@ fn byte_budget_counts_color_pages_and_recycles_a_full_mask_page() {
     assert_eq!(renderer.glyph_atlas_page_count(), 1);
     let mut encoder = device.create_command_encoder(&Default::default());
     let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render_screen(&state, pass, [SIDE; 2]).unwrap();
+        renderer
+            .render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+            .unwrap();
     });
     let pixels: Vec<[u8; 4]> = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
     assert!(
@@ -185,8 +189,8 @@ fn shared_atlas_grows_and_reclaims_hidpi_cjk_and_emoji_pages() {
         1 => Some(regular_font(EMOJI)),
         _ => None,
     });
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut idle = renderer.create_pass_state();
     let empty = DrawList::new();
     renderer
@@ -327,7 +331,7 @@ fn render_atlas_surface(
         device,
         WIDTH as u32,
         HEIGHT as u32,
-        TARGET.color_format,
+        TARGET.color_format(),
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
     );
     let view = target.create_view(&Default::default());
@@ -352,7 +356,10 @@ fn render_atlas_surface(
             ..Default::default()
         });
         renderer
-            .render_screen(state, &mut pass, [WIDTH as u32, HEIGHT as u32])
+            .render_screen(
+                state,
+                &mut fret_wgpu::UiRenderPass::new(&mut pass, [WIDTH as u32, HEIGHT as u32]),
+            )
             .unwrap();
     }
     encoder.copy_texture_to_buffer(

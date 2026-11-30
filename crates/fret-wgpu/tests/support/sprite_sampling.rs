@@ -13,7 +13,7 @@ const WHITE: [u8; 4] = [255; 4];
 
 #[test]
 fn hidpi_atlas_keeps_asymmetric_nine_slice_borders_the_same_logical_width() {
-    let (device, queue) = headless_gpu();
+    let (adapter, device, queue) = headless_gpu();
     let atlas = texture(
         &device,
         16,
@@ -30,7 +30,7 @@ fn hidpi_atlas_keeps_asymmetric_nine_slice_borders_the_same_logical_width() {
         _ => [255, 0, 255, 255],
     });
     put(&queue, &atlas, bytemuck::cast_slice(&texels));
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let id = TextureId(1);
     renderer.register_external_texture(
@@ -95,7 +95,7 @@ fn hidpi_atlas_keeps_asymmetric_nine_slice_borders_the_same_logical_width() {
 
 #[test]
 fn non_finite_nine_slice_fields_leave_valid_edges_sampling_the_atlas() {
-    let (device, queue) = headless_gpu();
+    let (adapter, device, queue) = headless_gpu();
     let atlas = texture(
         &device,
         4,
@@ -108,7 +108,7 @@ fn non_finite_nine_slice_fields_leave_valid_edges_sampling_the_atlas() {
         &atlas,
         bytemuck::cast_slice(&[RED, GREEN, GREEN, BLUE]),
     );
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let texture = TextureId(1);
     renderer.register_external_texture(
@@ -178,8 +178,8 @@ fn non_finite_nine_slice_fields_leave_valid_edges_sampling_the_atlas() {
 
 #[test]
 fn sprites_and_external_views_repeat_and_blend_mips_without_reuploading_geometry() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let id = TextureId(2);
     let sampler = TextureSamplerDesc {

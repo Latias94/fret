@@ -111,6 +111,7 @@ impl Geometry {
         self.clip_shape(parent, ClipShape::new(bounds, corners), transform)
     }
 
+    #[inline]
     pub(super) fn materialize_clip(&mut self, chain: u32) -> u32 {
         if chain == 0 {
             return 0;

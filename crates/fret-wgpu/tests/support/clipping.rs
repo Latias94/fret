@@ -2,8 +2,8 @@ use super::*;
 
 #[test]
 fn shaped_clip_bounds_cull_quads_and_keep_disjoint_draws_batchable() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let white = texture(
         &device,
@@ -65,8 +65,8 @@ fn shaped_clip_bounds_cull_quads_and_keep_disjoint_draws_batchable() {
 
 #[test]
 fn rounded_textures_cull_in_surface_space_and_upload_only_live_clips() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let white = texture(
         &device,
@@ -149,8 +149,8 @@ fn rounded_textures_cull_in_surface_space_and_upload_only_live_clips() {
 
 #[test]
 fn rounded_tree_clips_cover_child_quads_glyphs_sprites_and_external_textures() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let white = texture(
         &device,
@@ -293,8 +293,8 @@ fn rounded_tree_clips_cover_child_quads_glyphs_sprites_and_external_textures() {
 
 #[test]
 fn rounded_sprite_and_external_texture_corners_intersect_parent_clips() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let white = texture(
         &device,
@@ -359,8 +359,8 @@ fn rounded_sprite_and_external_texture_corners_intersect_parent_clips() {
 
 #[test]
 fn oriented_and_projective_clips_keep_their_own_transform_and_one_batch() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let c = std::f32::consts::FRAC_1_SQRT_2;
     let rotation = [

@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use fret_render::{AlphaMode, ColorTransfer};
 use rustc_hash::FxHashMap;
-use wgpu::util::DeviceExt;
 
 use super::VelloLayerOptions;
+use crate::renderer::bucket_extent;
 use crate::{ExternalTextureDesc, TextureSamplerDesc};
 
 pub(super) fn backing_size(
@@ -12,36 +12,36 @@ pub(super) fn backing_size(
     previous: Option<wgpu::Extent3d>,
     limit: u32,
 ) -> wgpu::Extent3d {
-    let limit = limit.min(u32::from(u16::MAX));
-    let bucket = |side: u16, previous: u32| {
-        let next = u32::from(side).next_power_of_two().min(limit);
-        // Keep the larger bucket around a resize boundary. Shrink once it is clearly oversized.
-        if previous >= next && previous < 4 * next {
-            previous
-        } else {
-            next
-        }
-    };
-    wgpu::Extent3d {
-        width: bucket(width, previous.map_or(0, |size| size.width)),
-        height: bucket(height, previous.map_or(0, |size| size.height)),
-        depth_or_array_layers: 1,
-    }
+    bucket_extent(
+        [u32::from(width), u32::from(height)],
+        previous,
+        limit.min(u32::from(u16::MAX)),
+    )
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct LayerTarget {
     pub(super) texture: ExternalTextureDesc,
-    pub(super) attachment: wgpu::TextureView,
+    resolve: Arc<ResolveTarget>,
     pub(super) depth: Option<wgpu::TextureView>,
 }
 
-impl LayerTarget {
-    pub(super) fn new(
+#[derive(Debug)]
+struct ResolveTarget {
+    attachment: wgpu::TextureView,
+    group: wgpu::BindGroup,
+    extent: wgpu::Buffer,
+    mips: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
+}
+
+impl TargetConversion {
+    pub(super) fn layer_target(
+        &mut self,
         device: &wgpu::Device,
         size: wgpu::Extent3d,
         options: VelloLayerOptions,
-    ) -> Self {
+        source: &wgpu::TextureView,
+    ) -> LayerTarget {
         let format = options.format.texture_format();
         let levels = if options.mipmaps {
             size.max_mips(wgpu::TextureDimension::D2)
@@ -82,10 +82,37 @@ impl LayerTarget {
                 })
                 .create_view(&Default::default())
         });
-        Self {
-            texture: ExternalTextureDesc::new(view, transfer, AlphaMode::Premultiplied, sampler)
-                .with_owner(Arc::new(texture)),
-            attachment,
+        let output = if options.linear_output() {
+            OutputPass::Linear
+        } else {
+            OutputPass::Pad
+        };
+        let extent = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Fret Vello scene extent"),
+            size: size_of::<[u32; 2]>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let pipeline = self.pipeline(device, format, output);
+        let group = output_binding(device, pipeline, source, Some(&extent));
+        let mut mips = Vec::with_capacity(levels.saturating_sub(1) as usize);
+        if levels > 1 {
+            let pipeline = self.pipeline(device, format, OutputPass::Mip);
+            for level in 1..levels {
+                let view = mip_view(&texture, level);
+                let source = mips.last().map_or(&attachment, |(view, _)| view);
+                let binding = output_binding(device, pipeline, source, None);
+                mips.push((view, binding));
+            }
+        }
+        LayerTarget {
+            texture: ExternalTextureDesc::new(view, transfer, AlphaMode::Premultiplied, sampler),
+            resolve: Arc::new(ResolveTarget {
+                attachment,
+                group,
+                extent,
+                mips,
+            }),
             depth,
         }
     }
@@ -122,38 +149,24 @@ impl TargetConversion {
     pub(super) fn write(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        source: &wgpu::TextureView,
         target: &LayerTarget,
         extent: [u32; 2],
     ) {
-        let texture = target.texture.view.texture();
-        let extent = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Fret Vello scene extent"),
-            contents: bytemuck::bytes_of(&extent),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let format = target.texture.view.texture().format();
         let output = match target.texture.transfer {
             ColorTransfer::Linear => OutputPass::Linear,
             ColorTransfer::Srgb => OutputPass::Pad,
         };
-        let pipeline = self.pipeline(device, texture.format(), output);
-        encode_pass(
-            device,
-            encoder,
-            pipeline,
-            source,
-            &target.attachment,
-            Some(&extent),
-        );
-
-        if texture.mip_level_count() > 1 {
-            let pipeline = self.pipeline(device, texture.format(), OutputPass::Mip);
-            let mut source = target.attachment.clone();
-            for level in 1..texture.mip_level_count() {
-                let view = mip_view(texture, level);
-                encode_pass(device, encoder, pipeline, &source, &view, None);
-                source = view;
+        let resolve = &target.resolve;
+        queue.write_buffer(&resolve.extent, 0, bytemuck::bytes_of(&extent));
+        let pipeline = self.pipeline(device, format, output);
+        encode_pass(encoder, pipeline, &resolve.attachment, &resolve.group);
+        if !resolve.mips.is_empty() {
+            let pipeline = self.pipeline(device, format, OutputPass::Mip);
+            for (target, group) in &resolve.mips {
+                encode_pass(encoder, pipeline, target, group);
             }
         }
     }
@@ -240,14 +253,12 @@ fn mip_view(texture: &wgpu::Texture, base_mip_level: u32) -> wgpu::TextureView {
     })
 }
 
-fn encode_pass(
+fn output_binding(
     device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
     pipeline: &wgpu::RenderPipeline,
     source: &wgpu::TextureView,
-    target: &wgpu::TextureView,
     extent: Option<&wgpu::Buffer>,
-) {
+) -> wgpu::BindGroup {
     let texture_entry = wgpu::BindGroupEntry {
         binding: 0,
         resource: wgpu::BindingResource::TextureView(source),
@@ -260,11 +271,19 @@ fn encode_pass(
         Some(extent) => &[texture_entry, extent][..],
         None => &[texture_entry],
     };
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Fret Vello output"),
         layout: &pipeline.get_bind_group_layout(0),
         entries,
-    });
+    })
+}
+
+fn encode_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::RenderPipeline,
+    target: &wgpu::TextureView,
+    group: &wgpu::BindGroup,
+) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("Fret Vello output"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -279,7 +298,7 @@ fn encode_pass(
         ..Default::default()
     });
     pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &group, &[]);
+    pass.set_bind_group(0, group, &[]);
     pass.draw(0..3, 0..1);
 }
 
@@ -312,7 +331,10 @@ mod tests {
                         revision,
                         &scenes[index],
                         &bindings,
-                        VelloLayerOptions::default(),
+                        VelloLayerOptions {
+                            mipmaps: true,
+                            ..VelloLayerOptions::default()
+                        },
                     )
                     .unwrap();
             }
@@ -320,9 +342,15 @@ mod tests {
         };
         render(&mut layers, 1, [0, 1, 2]);
         let original = layers.conversion.raster.clone();
+        let resolve = layers.layers[&VelloLayerId(0)].target.resolve.clone();
+        assert!(!resolve.mips.is_empty());
         assert_eq!(original.len(), 2, "wide and tall backing buckets");
         render(&mut layers, 2, [2, 1, 0]);
         assert_eq!(layers.conversion.raster, original);
+        assert!(Arc::ptr_eq(
+            &layers.layers[&VelloLayerId(0)].target.resolve,
+            &resolve
+        ));
         assert_eq!(layers.clear().len(), 3);
         assert_eq!(layers.conversion.raster, original);
         assert!(layers.reset_and_shrink().is_empty());

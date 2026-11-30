@@ -26,8 +26,8 @@ fn unorm_byte(value: f32) -> u8 {
 
 #[test]
 fn glyph_baselines_snap_only_for_unresampled_screen_translations() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let font = font_test_data::AHEM;
     let fonts = font_resolver(|_| Some(regular_font(font)));
@@ -40,6 +40,7 @@ fn glyph_baselines_snap_only_for_unresampled_screen_translations() {
         width: SIDE as f32,
         height: SIDE as f32,
         pixels_per_unit: 1.0,
+        raster_scale: 1.0,
         model_matrix: world_from_pixels.to_cols_array_2d(),
     };
 
@@ -99,8 +100,8 @@ fn dim_text_uses_perceptual_weight_at_both_srgb_layer_opacities() {
     const ROW_HEIGHT: u32 = 32;
     const FADED_OPACITY: f32 = 0.95;
 
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let font = ttf_noto_sans::REGULAR;
     let fonts = font_resolver(|_| Some(regular_font(font)));
@@ -138,7 +139,9 @@ fn dim_text_uses_perceptual_weight_at_both_srgb_layer_opacities() {
             )
             .unwrap();
         let readback = record_pixels(&device, &mut encoder, target, None, |pass| {
-            renderer.render_screen(&state, pass, [SIDE; 2]).unwrap();
+            renderer
+                .render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+                .unwrap();
         });
         read_pixels(&device, queue.submit([encoder.finish()]), &readback)
     };
@@ -201,8 +204,8 @@ fn dim_text_uses_perceptual_weight_at_both_srgb_layer_opacities() {
 
 #[test]
 fn srgb_glyphs_preserve_optical_weight_and_crisp_twelve_pixel_stems() {
-    let (device, queue) = headless_gpu();
-    let mut renderer = WgpuUiRenderer::new(&device);
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut hardware = renderer.create_pass_state();
     let mut software = renderer.create_pass_state();
     let srgb = TARGET.with_color_format(wgpu::TextureFormat::Rgba8UnormSrgb);

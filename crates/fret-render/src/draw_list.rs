@@ -325,6 +325,7 @@ impl DrawList {
     }
 
     /// Records a quad and stores non-default paint in the frame's side table.
+    #[inline]
     pub fn push_quad(
         &mut self,
         bounds: Rect,

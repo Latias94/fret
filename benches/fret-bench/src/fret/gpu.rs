@@ -21,7 +21,7 @@ const LABELS: u32 = TILES / 5;
 const FILL: Color = Color::from_linear(0.1, 0.2, 0.3, 1.0);
 const HIGHLIGHT: Color = Color::from_linear(0.8, 0.2, 0.3, 1.0);
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const TARGET: PassTargetKey = PassTargetKey::new(FORMAT, None, 1);
+const TARGET: PassTargetKey = PassTargetKey::new(FORMAT);
 
 pub(super) fn run(reports: &mut Vec<Report>) {
     let workloads = [("B1", false), ("B2", true)];
@@ -33,13 +33,13 @@ pub(super) fn run(reports: &mut Vec<Report>) {
         if wanted(id) {
             reports.push(gpu.as_ref().map_or_else(
                 |&reason| Report::skip(id, reason),
-                |(device, queue)| local_update(id, edit_text, device, queue),
+                |(adapter, device, queue)| local_update(id, edit_text, adapter, device, queue),
             ));
         }
     }
 }
 
-pub(super) fn request_device() -> Result<(wgpu::Device, wgpu::Queue), &'static str> {
+pub(super) fn request_device() -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), &'static str> {
     let instance = wgpu::Instance::default();
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
@@ -47,12 +47,14 @@ pub(super) fn request_device() -> Result<(wgpu::Device, wgpu::Queue), &'static s
                 eprintln!("Fret wgpu adapter unavailable ({error})");
                 "wgpu adapter unavailable"
             })?;
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(
-        |error| {
-            eprintln!("Fret wgpu device unavailable ({error})");
-            "wgpu device unavailable"
-        },
+    let (device, queue) = pollster::block_on(
+        adapter.request_device(&wgpu::DeviceDescriptor::default()),
     )
+    .map_err(|error| {
+        eprintln!("Fret wgpu device unavailable ({error})");
+        "wgpu device unavailable"
+    })?;
+    Ok((adapter, device, queue))
 }
 
 pub(super) fn offscreen_target(
@@ -160,11 +162,12 @@ fn scene() -> (UiTree, NodeId) {
 fn local_update(
     id: &'static str,
     edit_text: bool,
+    adapter: &wgpu::Adapter,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
 ) -> Report {
     let target = offscreen_target(device, EXTENT, EXTENT);
-    let mut renderer = WgpuUiRenderer::new(device);
+    let mut renderer = WgpuUiRenderer::new(device, adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut belt = wgpu::util::StagingBelt::new(device.clone(), 2 * 1024 * 1024);
     let size = EXTENT as f32;
@@ -243,7 +246,10 @@ fn local_update(
                 ..Default::default()
             });
             renderer
-                .render_screen(&state, &mut pass, [EXTENT; 2])
+                .render_screen(
+                    &state,
+                    &mut fret_wgpu::UiRenderPass::new(&mut pass, [EXTENT; 2]),
+                )
                 .unwrap();
         }
         let submission = queue.submit([draw_encoder.finish()]);
@@ -306,9 +312,10 @@ pub(super) struct ScrollTarget {
 
 impl ScrollTarget {
     pub(super) fn new(pane_width: u32, height: u32) -> Result<Self, &'static str> {
-        let (device, queue) = request_device()?;
+        let (adapter, device, queue) = request_device()?;
         let view = offscreen_target(&device, pane_width * 2, height);
-        let renderer = WgpuUiRenderer::new(&device);
+        let renderer = WgpuUiRenderer::new(&device, &adapter)
+            .map_err(|_| "unsupported Fret renderer device")?;
         let states = std::array::from_fn(|_| renderer.create_pass_state());
         Ok(Self {
             device,
@@ -349,14 +356,13 @@ impl ScrollTarget {
                 ))],
                 ..Default::default()
             });
+            let extent = [self.view.texture().width(), self.view.texture().height()];
+            let mut ui_pass = fret_wgpu::UiRenderPass::new(&mut pass, extent);
+            let mut projection = fret_wgpu::renderer::ortho_projection(width * 2.0, height);
             for (index, state) in self.states.iter().enumerate() {
-                pass.set_viewport(index as f32 * width, 0.0, width, height, 0.0, 1.0);
+                projection[3][0] = index as f32 - 1.0;
                 self.renderer
-                    .render_screen(
-                        state,
-                        &mut pass,
-                        [self.view.texture().width(), self.view.texture().height()],
-                    )
+                    .render_with_projection(state, &mut ui_pass, projection)
                     .unwrap();
             }
         }
