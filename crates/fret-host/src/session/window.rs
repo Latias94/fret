@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 use accesskit_winit::Adapter;
 use fret_core::{CursorIcon, ImePurpose, ImeQuery};
 use fret_data::frame::SurfaceFrameInput;
-use fret_render::UiSurface;
-use fret_wgpu::UiPassState;
+use fret_render::{ColorTransfer, UiSurface};
+use fret_wgpu::{UiPassState, WgpuUiRenderer};
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::Modifiers as NativeModifiers;
+use winit::event::{InnerSizeWriter, Modifiers as NativeModifiers};
 use winit::event_loop::ActiveEventLoop;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -44,7 +44,6 @@ records! {
         pub fn scale(self) -> f64 { self.dpi * self.zoom }
         pub fn zoom(self) -> f64 { self.zoom }
         pub(super) fn set_zoom(&mut self, zoom: f64) { *self = Self::new(self.pixels, self.dpi, zoom); }
-        pub(super) fn set_dpi(&mut self, dpi: f64) { *self = Self::new(self.pixels, dpi, self.zoom); }
         pub fn logical(self, xy: [f64; 2]) -> [f32; 2] { xy.map(|p| (p / self.scale()) as f32) }
         pub fn surface(self) -> UiSurface {
             let [width, height] = self.logical(self.pixels.map(f64::from));
@@ -58,9 +57,76 @@ records! {
     }
 }
 
+impl SurfaceCoordinates {
+    fn change_dpi(&mut self, dpi: f64, limit: u32) -> Option<PhysicalSize<u32>> {
+        let previous_dpi = self.dpi;
+        *self = Self::new(self.pixels, dpi, self.zoom);
+        let [width, height] = self.pixels;
+        if self.dpi == previous_dpi || width == 0 || height == 0 {
+            return None;
+        }
+        let proposed = PhysicalSize::new(width, height)
+            .to_logical::<f64>(previous_dpi)
+            .to_physical(self.dpi);
+        let [width, height] = clamped_pixels(proposed, limit);
+        Some(PhysicalSize::new(width.max(1), height.max(1)))
+    }
+}
+
 fn valid_scale(value: f64) -> bool {
     let scale = value as f32;
     scale > 0.0 && scale.is_finite() && (f64::from(u32::MAX) / value) < f64::from(f32::MAX)
+}
+
+fn clamped_pixels(size: PhysicalSize<u32>, limit: u32) -> [u32; 2] {
+    [size.width.min(limit), size.height.min(limit)]
+}
+
+pub(super) fn surface_config(
+    surface: &wgpu::Surface<'_>,
+    gpu: &SharedGpuContext,
+    size: PhysicalSize<u32>,
+) -> Result<wgpu::SurfaceConfiguration, HostError> {
+    let caps = surface.get_capabilities(&gpu.adapter);
+    config_from_capabilities(&caps, size, gpu.device.limits().max_texture_dimension_2d)
+        .ok_or_else(|| gpu_error("window surface unsupported by shared adapter"))
+}
+
+fn config_from_capabilities(
+    caps: &wgpu::SurfaceCapabilities,
+    size: PhysicalSize<u32>,
+    limit: u32,
+) -> Option<wgpu::SurfaceConfiguration> {
+    let [width, height] = clamped_pixels(size, limit);
+    let format = caps
+        .formats
+        .iter()
+        .copied()
+        .find(|format| format.is_srgb())
+        .or_else(|| caps.formats.first().copied())?;
+    Some(wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+        width: width.max(1),
+        height: height.max(1),
+        present_mode: *caps.present_modes.first()?,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: wgpu::CompositeAlphaMode::Auto,
+        view_formats: Vec::new(),
+    })
+}
+
+fn native_pass(renderer: &WgpuUiRenderer, format: wgpu::TextureFormat) -> UiPassState {
+    let mut pass = renderer.create_pass_state();
+    if !format.is_srgb() {
+        pass.set_target_encoding(ColorTransfer::Srgb);
+    }
+    pass
+}
+
+fn configured_pixels(size: PhysicalSize<u32>, config: &wgpu::SurfaceConfiguration) -> [u32; 2] {
+    [size.width.min(config.width), size.height.min(config.height)]
 }
 
 pub(super) struct CaretClock(Instant);
@@ -161,13 +227,13 @@ records! {
 
 impl NativeWindow {
     accessors! {
-        fn new(window: Arc<Window>, surface: wgpu::Surface<'static>, config: wgpu::SurfaceConfiguration,
+        fn new(window: Arc<Window>, surface: wgpu::Surface<'static>, config: wgpu::SurfaceConfiguration, size: PhysicalSize<u32>,
             accesskit: Adapter, gpu: &SharedGpuContext) -> Self = {
-            let size = window.inner_size();
-            let coordinates = SurfaceCoordinates::new([size.width, size.height], window.scale_factor(), 1.0);
+            let coordinates = SurfaceCoordinates::new(configured_pixels(size, &config), window.scale_factor(), 1.0);
+            let pass = native_pass(&gpu.renderer, config.format);
             Self {
-                window, surface, config, coordinates, accesskit,
-                a11y: Accessibility::default(), pass: gpu.renderer.create_pass_state(),
+                window, surface, config, coordinates, accesskit, pass,
+                a11y: Accessibility::default(),
                 clipboard: None, modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
                 caret_clock: CaretClock::new(Instant::now()), ime: ImeCache::default(),
                 ui_cursor: CursorIcon::Default,
@@ -217,15 +283,45 @@ impl NativeWindow {
         }
     }
 
-    pub(super) fn resize(&mut self, device: &wgpu::Device, size: PhysicalSize<u32>) {
-        self.coordinates.pixels = [size.width, size.height];
+    pub(super) fn resize(&mut self, gpu: &SharedGpuContext, size: PhysicalSize<u32>) {
+        let [width, height] = clamped_pixels(size, gpu.device.limits().max_texture_dimension_2d);
+        self.coordinates.pixels = [width, height];
         self.extracted = None;
-        if size.width > 0 && size.height > 0 {
-            self.config.width = size.width;
-            self.config.height = size.height;
-            self.surface.configure(device, &self.config);
+        if width > 0 && height > 0 && !gpu.errors.is_lost() {
+            self.config.width = width;
+            self.config.height = height;
+            self.surface.configure(&gpu.device, &self.config);
             self.window.request_redraw();
         }
+    }
+
+    pub(super) fn scale_factor_changed(
+        &mut self,
+        scale_factor: f64,
+        mut inner_size_writer: InnerSizeWriter,
+        device: &wgpu::Device,
+    ) {
+        let limit = device.limits().max_texture_dimension_2d;
+        if let Some(size) = self.coordinates.change_dpi(scale_factor, limit)
+            && !self.window.is_maximized()
+            && self.window.fullscreen().is_none()
+            && self.window.is_minimized() != Some(true)
+        {
+            // Winit applies the request after the callback. Configure on the actual Resized event.
+            let _ = inner_size_writer.request_inner_size(size);
+        }
+        self.invalidate_ime_area();
+        self.extracted = None;
+        self.window.request_redraw();
+    }
+
+    pub(super) fn reset_gpu(&mut self, gpu: &SharedGpuContext, config: wgpu::SurfaceConfiguration) {
+        self.surface.configure(&gpu.device, &config);
+        self.pass = native_pass(&gpu.renderer, config.format);
+        self.coordinates.pixels = configured_pixels(self.window.inner_size(), &config);
+        self.config = config;
+        self.extracted = None;
+        self.window.request_redraw();
     }
 
     pub(super) fn frame_input(&self, ui: &HostedSurface, dt: f32) -> SurfaceFrameInput {
@@ -392,17 +488,14 @@ impl HostSession {
             let proxy = self.proxy.as_ref().expect("running host").clone();
             let accesskit = Adapter::with_event_loop_proxy(event_loop, &window, proxy.clone());
             let surface = self.instance.create_surface(window.clone()).map_err(gpu_error)?;
-            if self.gpu.is_none() {
-                self.gpu = Some(SharedGpuContext::new(&self.instance, &surface, proxy)?);
-            }
+            self.ensure_gpu(Some(&surface), Some(proxy))?;
             let gpu = self.gpu.as_ref().expect("host GPU initialized");
             let size = window.inner_size();
-            let config = surface.get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
-                .ok_or_else(|| gpu_error("window surface unsupported by shared adapter"))?;
+            let config = surface_config(&surface, gpu, size)?;
             surface.configure(&gpu.device, &config);
             self.native.insert(window.id(), id);
             self.windows.insert(
-                id, NativeWindow::new(window, surface, config, accesskit, gpu),
+                id, NativeWindow::new(window, surface, config, size, accesskit, gpu),
             );
             Ok(())
         }
@@ -417,9 +510,13 @@ impl HostSession {
             window.set_lock(LockOwner::None);
             let proxy = self.proxy.as_ref().expect("running host").clone();
             let gpu = self.gpu.as_ref().expect("live GPU");
-            gpu.queue.on_submitted_work_done(move || {
+            if gpu.errors.is_lost() {
                 let _ = proxy.send_event(HostEvent::GpuDrained(ticket));
-            });
+            } else {
+                gpu.queue.on_submitted_work_done(move || {
+                    let _ = proxy.send_event(HostEvent::GpuDrained(ticket));
+                });
+            }
         }
 
         pub(super) fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
@@ -441,3 +538,7 @@ impl HostSession {
 #[cfg(test)]
 #[path = "../../tests/support/native_text.rs"]
 mod native_text;
+
+#[cfg(test)]
+#[path = "../../tests/support/native_gpu_window.rs"]
+mod native_gpu_window;

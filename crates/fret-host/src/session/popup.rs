@@ -302,7 +302,7 @@ impl<A: HostApp> Driver<A> {
             && let Some(size) = window.window.request_inner_size(frame.size)
             && let Some(gpu) = &host.gpu
         {
-            window.resize(&gpu.device, size);
+            window.resize(gpu, size);
         }
         let popup = window.popup.as_mut()?;
         popup.target = target;

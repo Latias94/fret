@@ -406,6 +406,14 @@ impl Dockspace {
         Some(ticket)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn retirement_tickets(&self) -> impl Iterator<Item = RetirementTicket> + '_ {
+        self.windows.values().filter_map(|state| match state.phase {
+            WindowPhase::Retiring(ticket) => Some(ticket),
+            _ => None,
+        })
+    }
+
     /// After GPU quiescence, authorizes dropping the corresponding native window.
     #[must_use]
     pub fn acknowledge_retirement(&mut self, ticket: RetirementTicket) -> bool {

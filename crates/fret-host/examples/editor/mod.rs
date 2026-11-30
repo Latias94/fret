@@ -548,6 +548,11 @@ impl HostApp for Editor {
         }
     }
 
+    fn on_gpu_recovered(&mut self, _gpu: &mut SharedGpuContext) {
+        self.workspace.gpu = None;
+        self.workspace.scene_dirty = true;
+    }
+
     fn before_frame(
         &mut self,
         id: SurfaceId,

@@ -10,7 +10,7 @@ mod window;
 
 #[cfg(feature = "vello")]
 pub use gpu::VectorFrame;
-pub use gpu::{DeviceErrorState, SharedGpuContext};
+pub use gpu::{DeviceErrorState, SharedGpuConfig, SharedGpuContext};
 pub use key::NativeKey;
 pub use popup::NativePopup;
 pub use window::{LockOwner, SurfaceCoordinates};
@@ -252,7 +252,9 @@ records! {
     #[derive(Debug)]
     #[non_exhaustive]
     pub enum HostEvent {
-        Accessibility(AccessEvent), GpuError(Arc<str>), Commands(Vec<HostCommand>),
+        Accessibility(AccessEvent),
+        GpuError { device: Arc<DeviceErrorState>, error: Arc<str>, lost: bool },
+        Commands(Vec<HostCommand>),
         GpuDrained(RetirementTicket), ResolveClose { plan: ClosePlan, decision: CloseDecision },
     }
 }
@@ -293,6 +295,8 @@ pub trait HostApp {
 
     accessors! {
         fn ready(&mut self, _proxy: EventLoopProxy<HostEvent>) -> () = ();
+        /// Rebuilds application-owned device resources before the next frame on the replacement GPU.
+        fn on_gpu_recovered(&mut self, _gpu: &mut SharedGpuContext) -> () = ();
         /// Returns true to consume an event before the surface handles it.
         fn intercept_input(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _event: &InputEvent) -> bool = false;
         /// Claims a validated accessibility request before the built-in widget controller.
@@ -330,7 +334,7 @@ records! {
         file_pointer_connection: Option<x11rb::rust_connection::RustConnection>,
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         cursor_window: Option<HostWindowId>,
-        instance: wgpu::Instance, gpu: Option<SharedGpuContext>,
+        instance: wgpu::Instance, startup_gpu: Option<SharedGpuConfig>, gpu: Option<SharedGpuContext>,
         #[cfg(feature = "vello")]
         vectors: Option<fret_wgpu::VelloLayerRenderer>,
         proxy: Option<EventLoopProxy<HostEvent>>, next_window: u64, fatal: Option<HostError>,
@@ -361,7 +365,17 @@ accessors! {
 
 impl HostSession {
     accessors! {
-        pub fn new(config: HostConfig, primary: HostedSurface) -> Self = Self {
+        pub fn new(config: HostConfig, primary: HostedSurface) -> Self =
+            Self::with_instance(config, primary, wgpu::Instance::default());
+        /// Starts the window host on an application-owned GPU. After device loss the host
+        /// requests a replacement using the supplied requirements and calls `on_gpu_recovered`.
+        pub fn with_gpu(config: HostConfig, primary: HostedSurface, gpu: SharedGpuConfig) -> Result<Self, HostError> = {
+            gpu.validate()?;
+            let mut session = Self::with_instance(config, primary, gpu.instance.clone());
+            session.startup_gpu = Some(gpu);
+            Ok(session)
+        };
+        fn with_instance(config: HostConfig, primary: HostedSurface, instance: wgpu::Instance) -> Self = Self {
             config, surfaces: HashMap::from([(SurfaceId::ROOT, (primary, KeepLifecycle::Keep))]),
             windows: HashMap::new(), native: HashMap::new(), dock: Dockspace::default(),
             drag: MouseDrag::default(),
@@ -369,7 +383,7 @@ impl HostSession {
             file_pointer_connection: None,
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             cursor_window: None,
-            instance: wgpu::Instance::default(), gpu: None, proxy: None,
+            instance, startup_gpu: None, gpu: None, proxy: None,
             #[cfg(feature = "vello")]
             vectors: None,
             next_window: 2, fatal: None, exiting: false,
@@ -397,6 +411,7 @@ impl HostSession {
             session: self,
             app,
             check_popup_lifetimes: false,
+            gpu_retry_at: None,
         };
         events.run_app(&mut handler)?;
         handler.session.fatal.map_or(Ok(()), Err)
