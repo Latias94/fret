@@ -9,7 +9,7 @@ use std::{path::Path, time::Duration};
 
 use fret_core::{
     ActionId, ChangeSource, DirtyFlags, NodeId, NodeKind, NodeStyle, UiAction, UiTree, UiValue,
-    behaviors::{Animation, Curve, KeyframeTrack, MotionProperty},
+    behaviors::{Animation, KeyframeTrack, MotionProperty},
     input::{DragKindId, DragPayload, DropTarget, DropZone},
     layout::{EdgeInsets, Length, Position},
     semantics::{SemanticsFlags, SemanticsNode, SemanticsRole},
@@ -69,9 +69,7 @@ fn pump_uses_virtual_time_and_reuses_idle_frames() {
         root,
         Some(Animation {
             duration: 0.5,
-            curve: Curve::Linear,
-            looping: false,
-            essential: false,
+            fill: fret_core::behaviors::AnimationFill::Forwards,
             tracks: vec![
                 KeyframeTrack::new(
                     MotionProperty::Opacity,
@@ -79,6 +77,7 @@ fn pump_uses_virtual_time_and_reuses_idle_frames() {
                 )
                 .unwrap(),
             ],
+            ..Animation::default()
         }),
     );
     let step = Duration::from_millis(250);
@@ -110,11 +109,8 @@ fn settling_is_bounded_even_when_looping_motion_leaves_pixels_unchanged() {
     ui.tree.set_animation(
         root,
         Some(Animation {
-            duration: 1.0,
-            curve: Curve::Linear,
-            looping: true,
-            essential: false,
-            tracks: Vec::new(),
+            iterations: fret_core::behaviors::AnimationIterations::Infinite,
+            ..Animation::default()
         }),
     );
     let step = Duration::from_millis(125);

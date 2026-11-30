@@ -1,10 +1,11 @@
 use fret_core::{NodeKind, UiTree, layout::Length};
 use fret_data::asset::{
-    AssetBytes, AssetProvider, AssetRef, AssetStatus, AssetUri, load_blueprint,
+    AssetBytes, AssetProvider, AssetRef, AssetStatus, AssetUri, LoadOutcome, load_blueprint,
 };
 use fret_data::patch::mount_blueprint;
 use fret_data::{
-    BlueprintDraft, DataStore, MountId, PatchOp, PathOrigin, PropExpr, SandboxPolicy, UiValue,
+    BlueprintDraft, DataStore, MountId, PatchOp, PathOrigin, PropExpr, SandboxPolicy, UiBlueprint,
+    UiValue,
 };
 use fret_render::Color;
 use std::{fmt::Write, sync::Arc};
@@ -57,6 +58,14 @@ impl AssetProvider for Provider<'_> {
     }
 }
 
+fn ready(provider: &mut Provider<'_>, uri: &AssetUri) -> UiBlueprint {
+    let outcome = load_blueprint(provider, uri).unwrap();
+    let LoadOutcome::Ready(blueprint) = outcome else {
+        panic!("expected {uri} to be ready: {outcome:?}");
+    };
+    blueprint
+}
+
 #[test]
 fn lexical_tokens_isolate_registry_density_but_share_fallback_and_environment() {
     let mut provider = Provider::new([
@@ -94,7 +103,7 @@ fn lexical_tokens_isolate_registry_density_but_share_fallback_and_environment() 
         ),
     ]);
     let root = AssetUri::new("root.fret").unwrap();
-    let source = load_blueprint(&mut provider, &root).unwrap().unwrap();
+    let source = ready(&mut provider, &root);
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let scheme = store.path("$env.color-scheme");
@@ -123,13 +132,17 @@ fn polls_imports_tracks_revisions_and_detects_cycles() {
         ("ui/card.fret", None),
     ]);
     let root = AssetUri::new("ui/./root.fret").unwrap();
-    assert!(load_blueprint(&mut provider, &root).unwrap().is_none());
+    assert!(matches!(
+        load_blueprint(&mut provider, &root).unwrap(),
+        LoadOutcome::Pending { uris, dependencies }
+            if uris.len() == 1 && uris[0].as_str() == "ui/card.fret" && dependencies.len() == 2
+    ));
     provider.sources[2].1 = Some(concat!(
         "style \".card:hover\" { width $size; }\n",
         "tokens { size (pct)50; }\n",
         "template Card { box class=card; }",
     ));
-    let ui = load_blueprint(&mut provider, &root).unwrap().unwrap();
+    let ui = ready(&mut provider, &root);
     let revisions: Vec<_> = ui.dependencies.iter().map(|dep| dep.rev).collect();
     assert_eq!(revisions, [1, 2, 3]);
     let template = ui.declarations("template").next().unwrap();
@@ -268,7 +281,7 @@ import "./right.fret" as=right"#,
         ("@ui/shared.fret", Some(shared.as_str())),
     ]);
     let root = AssetUri::new("@ui/root.fret").unwrap();
-    let blueprint = load_blueprint(&mut provider, &root).unwrap().unwrap();
+    let blueprint = ready(&mut provider, &root);
     assert_eq!(
         provider.fetched,
         [
@@ -324,14 +337,7 @@ fn import_depth_is_bounded_even_through_previously_visited_subtrees() {
     let root = AssetUri::new("file0.fret").unwrap();
     let sources = import_chain(32);
     let mut provider = Provider::from_sources(&sources);
-    assert_eq!(
-        load_blueprint(&mut provider, &root)
-            .unwrap()
-            .unwrap()
-            .dependencies
-            .len(),
-        32
-    );
+    assert_eq!(ready(&mut provider, &root).dependencies.len(), 32);
 
     let mut sources = import_chain(33);
     let mut provider = Provider::from_sources(&sources);
@@ -360,7 +366,7 @@ fn distinct_import_file_limit_rejects_before_the_next_fetch() {
         sources.push((uri, String::new()));
     }
     let mut provider = Provider::from_sources(&sources);
-    let loaded = load_blueprint(&mut provider, &root).unwrap().unwrap();
+    let loaded = ready(&mut provider, &root);
     assert_eq!(loaded.dependencies.len(), 256);
     assert_eq!(provider.fetched.len(), 256);
 
@@ -384,7 +390,7 @@ fn import_namespace_limit_stops_an_exponentially_aliased_graph() {
     sources[0].1.push_str("import \"extra.fret\" as=extra\n");
     sources.push(("extra.fret".into(), String::new()));
     let mut provider = Provider::from_sources(&sources);
-    let loaded = load_blueprint(&mut provider, &root).unwrap().unwrap();
+    let loaded = ready(&mut provider, &root);
     assert_eq!(loaded.dependencies.len(), 512);
     assert_eq!(loaded.declarations("template").count(), 256);
     assert_eq!(provider.fetched.len(), 10);
@@ -449,7 +455,30 @@ import "last.fret""#,
         ("last.fret", None),
     ]);
     let root = AssetUri::new("root.fret").unwrap();
-    assert!(load_blueprint(&mut provider, &root).unwrap().is_none());
+    let LoadOutcome::Pending { uris, dependencies } = load_blueprint(&mut provider, &root).unwrap()
+    else {
+        panic!("expected pending imports");
+    };
+    assert_eq!(
+        uris.iter().map(AssetUri::as_str).collect::<Vec<_>>(),
+        ["first.fret", "sub/nested.fret", "last.fret"]
+    );
+    assert_eq!(
+        dependencies
+            .iter()
+            .map(|dep| (
+                dep.uri.as_str(),
+                dep.namespace.as_str(),
+                dep.file_id,
+                dep.rev
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("root.fret", "", 0, 1),
+            ("sub/shared.fret", "a", 1, 3),
+            ("sub/shared.fret", "b", 2, 3),
+        ]
+    );
     assert_eq!(
         provider.fetched,
         [
@@ -464,7 +493,7 @@ import "last.fret""#,
     provider.sources[1].1 = Some("");
     provider.sources[3].1 = Some("template Nested {}");
     provider.sources[4].1 = Some("");
-    let loaded = load_blueprint(&mut provider, &root).unwrap().unwrap();
+    let loaded = ready(&mut provider, &root);
     assert_eq!(loaded.dependencies.len(), 7);
     let templates: Vec<_> = loaded
         .declarations("template")
@@ -476,6 +505,30 @@ import "last.fret""#,
         })
         .collect();
     assert_eq!(templates, ["a::Nested", "b::Nested"]);
+}
+
+#[test]
+fn retry_discovers_imports_after_a_pending_root_becomes_ready() {
+    let mut provider = Provider::new([("root.fret", None), ("parts/leaf.fret", None)]);
+    let root = AssetUri::new("root.fret").unwrap();
+    assert!(matches!(
+        load_blueprint(&mut provider, &root).unwrap(),
+        LoadOutcome::Pending { uris, dependencies }
+            if uris == std::slice::from_ref(&root) && dependencies.is_empty()
+    ));
+
+    provider.sources[0].1 = Some(r#"import "parts/./leaf.fret""#);
+    assert!(matches!(
+        load_blueprint(&mut provider, &root).unwrap(),
+        LoadOutcome::Pending { uris, dependencies }
+            if uris.len() == 1 && uris[0].as_str() == "parts/leaf.fret"
+                && dependencies.len() == 1 && dependencies[0].uri == root
+    ));
+
+    provider.sources[1].1 = Some("template Main {}");
+    let loaded = ready(&mut provider, &root);
+    assert_eq!(loaded.dependencies.len(), 2);
+    assert!(loaded.declarations("template").next().is_some());
 }
 
 #[test]
@@ -525,7 +578,12 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
         ("@ui/themes/colors.fret", None),
     ]);
     let root = AssetUri::new("@ui/views/root.fret").unwrap();
-    assert!(load_blueprint(&mut provider, &root).unwrap().is_none());
+    assert!(matches!(
+        load_blueprint(&mut provider, &root).unwrap(),
+        LoadOutcome::Pending { uris, dependencies }
+            if uris.len() == 1 && uris[0].as_str() == "@ui/themes/colors.fret"
+                && dependencies.iter().any(|dep| dep.uri.as_str() == "@ui/themes/palette.fret")
+    ));
     let fetched = [
         "@ui/views/root.fret",
         "@ui/kit.fret",
@@ -535,7 +593,7 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
     assert_eq!(provider.fetched, fetched);
     provider.fetched.clear();
     provider.sources[3].1 = Some(r##"tokens { tone "#0000ff"; fade 0.5; }"##);
-    let source = load_blueprint(&mut provider, &root).unwrap().unwrap();
+    let source = ready(&mut provider, &root);
     assert_eq!(provider.fetched, fetched);
     assert_eq!(source.declarations("template").count(), 3);
     assert_eq!(source.declarations("style").count(), 2);
@@ -617,7 +675,7 @@ fn distinct_theme_projections_share_the_import_limit() {
         ("root.fret", Some(source.as_str())),
         ("palette.fret", Some("tokens { size 8; }")),
     ]);
-    let loaded = load_blueprint(&mut provider, &root).unwrap().unwrap();
+    let loaded = ready(&mut provider, &root);
     assert_eq!(loaded.declarations("tokens").count(), 1);
     assert_eq!(loaded.declarations("theme").count(), 510);
     assert!(
@@ -658,9 +716,7 @@ template Card {
         ),
         ("ui/panels/panel.fret", Some(panel)),
     ]);
-    let ui = load_blueprint(&mut provider, &AssetUri::new("ui/root.fret").unwrap())
-        .unwrap()
-        .unwrap();
+    let ui = ready(&mut provider, &AssetUri::new("ui/root.fret").unwrap());
     let manifest = ui.extract_manifest().unwrap();
     assert_eq!(manifest.templates[0].name, "widgets::Card");
     assert_eq!(manifest.templates[0].span.file_id, 1);
@@ -756,9 +812,7 @@ fn draft_updates_canonical_names_in_aliased_files() {
             ),
         ),
     ]);
-    let source = load_blueprint(&mut provider, &AssetUri::new("root.fret").unwrap())
-        .unwrap()
-        .unwrap();
+    let source = ready(&mut provider, &AssetUri::new("root.fret").unwrap());
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let policy = SandboxPolicy::trusted();
@@ -811,9 +865,7 @@ fn imported_externs_cannot_widen_or_retype_root_contracts() {
             ),
             ("peer.fret", Some(peer)),
         ]);
-        let blueprint = load_blueprint(&mut provider, &AssetUri::new("root.fret").unwrap())
-            .unwrap()
-            .unwrap();
+        let blueprint = ready(&mut provider, &AssetUri::new("root.fret").unwrap());
         let mut store = DataStore::new();
         let mut tree = UiTree::new();
         let error = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap_err();

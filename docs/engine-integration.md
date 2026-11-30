@@ -286,12 +286,14 @@ constructing its format result.
 | `RadialMenu` | Compose focus, sectors, and a modal or dismissible overlay. Map a hit angle to an action, including gamepad navigation. |
 
 Attach Rust-owned children to a trusted `host_slot id="..."` or a container registered through
-`CustomTagSpec`. Use `MountedBlueprint::check_ownership` to find attachments to ordinary blueprint
-nodes. After a reconciliation, use `take_delta`, `tag`, and `active_prop` to initialize and update
-controllers. Cancel transient edits, drags, scroll, and capture for `sessions_reset` before
-rebinding those nodes, including any affected Rust-owned controls. Release resources for `removed`
-nodes, which includes a host slot retagged as an ordinary node. Keep durable state in `DataStore`
-or a row or graph model keyed by stable identity. Keep controller sessions keyed by live `NodeId`.
+`CustomTagSpec`. To receive controller deltas, compile with `UiBlueprint::compile(&tags)` and set
+`MountOptions::track_changes` when mounting the compiled module. Use `MountedBlueprint::check_ownership`
+to find attachments to ordinary blueprint nodes. After each reconciliation, use `take_delta`, `tag`,
+and `active_prop` to initialize and update controllers. Cancel transient edits, drags, scroll, and
+capture for `sessions_reset` before rebinding those nodes, including any affected Rust-owned controls.
+Release resources for `removed` nodes, which include host slots retagged as ordinary nodes. Keep
+durable state in `DataStore` or a row or graph model keyed by stable identity. Keep controller sessions
+keyed by live `NodeId`.
 
 The official external registry namespaces are `fret-ui-app` for general applications and
 `fret-ui-studio` for dense editor surfaces. Resolve `@<pkg>/<path>` through your `AssetProvider`.

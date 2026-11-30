@@ -6,8 +6,8 @@ use crate::{
     blueprint::{invalid, namespace_segment},
     macros::{accessors, data_records},
     patch::{
-        CompiledModule, MountedBlueprint, canonical_property, is_flow, is_text_tag, mount_internal,
-        patch_draft,
+        CompiledModule, MountOptions, MountedBlueprint, canonical_property, is_flow, is_text_tag,
+        mount_internal, patch_draft,
     },
     value::{is_asset_path, is_system_token, token_path},
 };
@@ -380,9 +380,13 @@ impl BlueprintDraft {
         pub fn new(source: UiBlueprint) -> Self = Self { source: Arc::new(source) };
         pub fn from_mounted(mounted: &MountedBlueprint) -> Self = Self { source: mounted.source().clone() };
         pub fn source(&self) -> &UiBlueprint = &self.source;
+        /// Validates and mounts this draft without tracking deltas.
         pub fn mount(&self, tree: &mut UiTree, store: &mut DataStore, template: &str, namespace: Option<MountId>, policy: &SandboxPolicy) -> Result<MountedBlueprint, Vec<ValidationIssue>> =
-            Sandbox::new(policy, namespace.as_ref()).and_then(|sandbox| {
-                mount_internal(tree, store, self.source.clone(), template, namespace, &[], sandbox)
+            self.mount_with_options(tree, store, template, MountOptions { namespace, ..Default::default() }, policy);
+        /// Validates and mounts this draft with the requested namespace and optional delta tracking.
+        pub fn mount_with_options(&self, tree: &mut UiTree, store: &mut DataStore, template: &str, options: MountOptions, policy: &SandboxPolicy) -> Result<MountedBlueprint, Vec<ValidationIssue>> =
+            Sandbox::new(policy, options.namespace.as_ref()).and_then(|sandbox| {
+                mount_internal(tree, store, self.source.clone(), template, options, &[], sandbox)
             }).map_err(|issue| vec![issue]);
         pub fn apply(&mut self, tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,
             policy: &SandboxPolicy, ops: impl IntoIterator<Item = PatchOp>) -> Result<(), Vec<ValidationIssue>> = {

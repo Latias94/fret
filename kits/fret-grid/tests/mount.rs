@@ -6,7 +6,7 @@ use fret_data::{
     DataStore,
     expr::CompiledExpr,
     parse_blueprint,
-    patch::{mount_blueprint_with_tags, patch_blueprint},
+    patch::{MountOptions, patch_blueprint},
 };
 use fret_grid::{
     Cell, DATA_GRID_TAG, GridError, GridItem, GridMounts, GridOptions, GridSection, GridSlot,
@@ -18,6 +18,10 @@ const SOURCE: &str = r#"
         data_grid id=assets tile-width="{tile}" tile-height=20 header-height=8 width=90 height=60 overflow=clip
     }
 "#;
+const TRACK_CHANGES: MountOptions = MountOptions {
+    namespace: None,
+    track_changes: true,
+};
 
 #[test]
 fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
@@ -25,15 +29,12 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     let mut store = DataStore::new();
     let tile = store.path("tile");
     let _ = store.set(tile, UiValue::I64(30));
-    let mut mounted = mount_blueprint_with_tags(
-        &mut tree,
-        &mut store,
-        parse_blueprint(SOURCE).unwrap(),
-        "AssetGrid",
-        None,
-        &[DATA_GRID_TAG],
-    )
-    .unwrap();
+    let mut mounted = parse_blueprint(SOURCE)
+        .unwrap()
+        .compile(&[DATA_GRID_TAG])
+        .unwrap()
+        .mount(&mut tree, &mut store, "AssetGrid", TRACK_CHANGES)
+        .unwrap();
     let id = tree.children(mounted.root())[0];
     assert_eq!(mounted.tag(id), Some(DATA_GRID_TAG.tag));
     let mut runtime = GridMounts::default();
@@ -174,15 +175,12 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     );
     let authored_columns = UiValue::List(vec![UiValue::I64(10), UiValue::I64(30)].into());
     let _ = store.set(columns, authored_columns.clone());
-    let mut mounted = mount_blueprint_with_tags(
-        &mut tree,
-        &mut store,
-        parse_blueprint(source).unwrap(),
-        "Inventory",
-        None,
-        &[DATA_GRID_TAG],
-    )
-    .unwrap();
+    let mut mounted = parse_blueprint(source)
+        .unwrap()
+        .compile(&[DATA_GRID_TAG])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Inventory", TRACK_CHANGES)
+        .unwrap();
     let id = tree.children(mounted.root())[0];
     let mut runtime = GridMounts::default();
     let delta = mounted.take_delta(&mut store);
@@ -293,15 +291,11 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
             "overflow=clip\n        box id=landing focusable=#true",
         );
     let document = || parse_blueprint(&source).unwrap();
-    let mut mount = mount_blueprint_with_tags(
-        &mut tree,
-        &mut store,
-        document(),
-        "AssetGrid",
-        None,
-        &[DATA_GRID_TAG],
-    )
-    .unwrap();
+    let mut mount = document()
+        .compile(&[DATA_GRID_TAG])
+        .unwrap()
+        .mount(&mut tree, &mut store, "AssetGrid", TRACK_CHANGES)
+        .unwrap();
     let [id, landing]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
     let mut grids = GridMounts::default();
     let delta = mount.take_delta(&mut store);

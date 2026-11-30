@@ -522,7 +522,12 @@ impl UiTree {
                 self.emit_cue(anchor, CueTrigger::Close, source, seat, self.center(anchor))
             });
         }
-        self.close_layer(root)
+        if self.start_exit(root) {
+            self.set_pseudo_state(root, PseudoState::OPEN, false);
+            true
+        } else {
+            self.close_layer(root)
+        }
     }
 
     pub(crate) fn dismiss_blurred_layers(&mut self, surface: NodeId, source: ChangeSource) -> bool {

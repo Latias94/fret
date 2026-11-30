@@ -69,6 +69,7 @@ impl WgpuUiRenderer {
 
     /// Registers a custom pipeline for a name such as `@pkg/name` and one pass target.
     /// The same name returns the same ID across targets and pipeline replacements.
+    /// ID zero is reserved for pending materials and is never returned.
     pub fn register_material(&mut self, name: &str, desc: MaterialDesc<'_>) -> MaterialId {
         let id = if let Some(&id) = self.material_names.get(name) {
             id

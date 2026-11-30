@@ -3,13 +3,16 @@ mod gpu;
 mod hud;
 mod window;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use fret_data::asset::{AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint};
+use fret_data::{BlueprintError, UiBlueprint};
 use fret_host::hot_reload::FsAssetProvider;
 
 use gpu::{Gpu, ShaderChange};
-use hud::{FONT_FILES, Hud, RESOURCE_DIR, SHADER};
+use hud::{BLUEPRINT, FONT_FILES, Hud, RESOURCE_DIR, SHADER};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -34,10 +37,82 @@ struct Reload {
     shader: Option<ShaderChange>,
 }
 
+struct BlueprintSources {
+    root: AssetUri,
+    mounted: BTreeSet<AssetUri>,
+    candidate: BTreeSet<AssetUri>,
+}
+
+impl BlueprintSources {
+    fn new(root: AssetUri, blueprint: &UiBlueprint) -> Self {
+        Self {
+            root,
+            mounted: blueprint
+                .dependencies
+                .iter()
+                .map(|dep| dep.uri.clone())
+                .collect(),
+            candidate: BTreeSet::new(),
+        }
+    }
+
+    fn load(
+        &mut self,
+        assets: &mut dyn AssetProvider,
+    ) -> std::result::Result<LoadOutcome, BlueprintError> {
+        let mut attempt = WatchAttempt {
+            assets,
+            uris: BTreeSet::new(),
+        };
+        let result = load_blueprint(&mut attempt, &self.root);
+        for uri in self.candidate.difference(&attempt.uris) {
+            if !self.mounted.contains(uri) {
+                attempt.assets.release(uri);
+            }
+        }
+        self.candidate = attempt.uris;
+        result
+    }
+
+    fn contains(&self, uri: &AssetUri) -> bool {
+        self.mounted.contains(uri) || self.candidate.contains(uri)
+    }
+
+    fn commit(&mut self, assets: &mut dyn AssetProvider) {
+        for uri in self.mounted.difference(&self.candidate) {
+            assets.release(uri);
+        }
+        self.mounted = std::mem::take(&mut self.candidate);
+    }
+}
+
+// Track attempted fetches even when a source error stops the graph walk.
+struct WatchAttempt<'a> {
+    assets: &'a mut dyn AssetProvider,
+    uris: BTreeSet<AssetUri>,
+}
+
+impl AssetProvider for WatchAttempt<'_> {
+    fn fetch(&mut self, uri: &str) -> AssetStatus {
+        if let Ok(uri) = AssetUri::new(uri) {
+            self.uris.insert(uri);
+        }
+        match self.assets.fetch(uri) {
+            AssetStatus::NotFound => AssetStatus::Pending,
+            status => status,
+        }
+    }
+
+    fn revision(&self, uri: &str) -> Option<u64> {
+        self.assets.revision(uri)
+    }
+}
+
 struct Live {
     hud: Hud,
     gpu: Gpu,
     assets: FsAssetProvider,
+    sources: BlueprintSources,
     pending: Changes,
 }
 
@@ -45,6 +120,7 @@ impl Live {
     fn new(mut gpu: Gpu, root: &Path, wake: impl Fn() + Send + 'static) -> Result<Self> {
         let mut assets = FsAssetProvider::with_wakeup(root, wake)?;
         let blueprint = hud::blueprint(&mut assets)?;
+        let sources = BlueprintSources::new(AssetUri::new(BLUEPRINT)?, &blueprint);
         let text = hud::fonts(&mut assets)?;
         let (sprite, page) = hud::atlas(&mut assets)?;
         let shader = gpu.prepare_shader(&mut assets)?;
@@ -57,6 +133,7 @@ impl Live {
             hud,
             gpu,
             assets,
+            sources,
             pending: Changes::default(),
         })
     }
@@ -71,19 +148,35 @@ impl Live {
             return Ok(None);
         }
         for uri in changes.changed {
+            let blueprint = self.sources.contains(&uri);
+            self.pending.blueprint |= blueprint;
             match uri.as_str() {
                 SHADER => self.pending.shader = true,
                 name if FONT_FILES.contains(&name) => self.pending.fonts = true,
                 name if name.starts_with(RESOURCE_DIR) => self.pending.atlas = true,
-                _ => self.pending.blueprint = true,
+                _ => {}
             }
         }
 
-        let blueprint = self
-            .pending
-            .blueprint
-            .then(|| hud::blueprint(&mut self.assets))
-            .transpose()?;
+        if !(self.pending.blueprint
+            || self.pending.shader
+            || self.pending.fonts
+            || self.pending.atlas)
+        {
+            return Ok(None);
+        }
+
+        let blueprint = if self.pending.blueprint {
+            match self.sources.load(&mut self.assets)? {
+                LoadOutcome::Ready(blueprint) => {
+                    hud::validate_blueprint(&blueprint)?;
+                    Some(blueprint)
+                }
+                LoadOutcome::Pending { .. } => return Ok(None),
+            }
+        } else {
+            None
+        };
         let shader = self
             .pending
             .shader
@@ -105,6 +198,7 @@ impl Live {
         // Patch validates before touching the tree. Publish prepared resources only after it succeeds.
         if let Some(blueprint) = blueprint {
             self.hud.patch(blueprint)?;
+            self.sources.commit(&mut self.assets);
         }
         let shader = shader.map(|shader| {
             let change = shader.change();
@@ -135,5 +229,104 @@ pub fn run() -> Result<()> {
         (Some("--headless"), None) => acceptance::run(&root),
         (Some("--headless-input"), None) => acceptance::input_only(&root),
         _ => Err("usage: live_hud [--headless | --headless-input]".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use fret_data::asset::AssetBytes;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Sources {
+        content: BTreeMap<&'static str, &'static str>,
+        released: Vec<AssetUri>,
+    }
+
+    impl Sources {
+        fn set(&mut self, uri: &'static str, source: &'static str) {
+            self.content.insert(uri, source);
+        }
+    }
+
+    impl AssetProvider for Sources {
+        fn fetch(&mut self, uri: &str) -> AssetStatus {
+            self.content
+                .get(uri)
+                .map_or(AssetStatus::NotFound, |source| AssetStatus::Ready {
+                    bytes: AssetBytes::Static(source.as_bytes()),
+                    rev: 1,
+                })
+        }
+
+        fn revision(&self, _: &str) -> Option<u64> {
+            None
+        }
+
+        fn release(&mut self, uri: &AssetUri) {
+            self.released.push(uri.clone());
+        }
+    }
+
+    #[test]
+    fn keeps_mounted_sources_through_pending_and_rejected_reload_attempts() {
+        let root = AssetUri::new("hud.fret").unwrap();
+        let old = AssetUri::new("old.fret").unwrap();
+        let abandoned = AssetUri::new("abandoned.fret").unwrap();
+        let replacement = AssetUri::new("lib/current.fret").unwrap();
+        let leaf = AssetUri::new("lib/nested.fret").unwrap();
+        let mut assets = Sources::default();
+        assets.content.extend([
+            (
+                "hud.fret",
+                "import \"./old.fret\" as=one\nimport \"old.fret\" as=two\n",
+            ),
+            ("old.fret", "tokens { size 5; }"),
+        ]);
+        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &root).unwrap() else {
+            panic!("expected the original blueprint");
+        };
+        let mut sources = BlueprintSources::new(root, &blueprint);
+
+        assets.set("hud.fret", r#"import "./abandoned.fret""#);
+        assert!(matches!(
+            sources.load(&mut assets).unwrap(),
+            LoadOutcome::Pending { uris, .. } if uris == std::slice::from_ref(&abandoned)
+        ));
+        assert!(sources.contains(&abandoned));
+        assert!(sources.contains(&old));
+        assert!(assets.released.is_empty());
+
+        assets.set("hud.fret", r#"import "lib/current.fret""#);
+        assets.set("lib/current.fret", "invalid declaration");
+        assert!(sources.load(&mut assets).is_err());
+        assert!(sources.contains(&replacement));
+        assert!(!sources.contains(&abandoned));
+        assert!(sources.contains(&old));
+        assert_eq!(assets.released, std::slice::from_ref(&abandoned));
+
+        assets.set("lib/current.fret", r#"import "./nested.fret""#);
+        assert!(matches!(
+            sources.load(&mut assets).unwrap(),
+            LoadOutcome::Pending { uris, dependencies }
+                if uris == std::slice::from_ref(&leaf)
+                    && dependencies.iter().any(|dep| dep.uri == replacement)
+        ));
+        assert!(sources.contains(&leaf));
+        assert!(sources.contains(&old));
+
+        assets.set("lib/nested.fret", "template PlayerHud {}");
+        assert!(matches!(
+            sources.load(&mut assets).unwrap(),
+            LoadOutcome::Ready(_)
+        ));
+        assert_eq!(assets.released, std::slice::from_ref(&abandoned));
+        sources.commit(&mut assets);
+        assert!(!sources.contains(&old));
+        assert!(sources.contains(&leaf));
+        assert_eq!(assets.released, [abandoned, old]);
     }
 }

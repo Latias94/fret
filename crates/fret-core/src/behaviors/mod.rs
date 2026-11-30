@@ -12,7 +12,8 @@ pub use focus::{
 };
 pub use layers::{Layer, LayerKind, LayerStack};
 pub use motion::{
-    Animation, Curve, KeyframeError, KeyframeTrack, MotionProperty, SpringSolver, TransitionSpec,
+    Animation, AnimationDirection, AnimationFill, AnimationIterations, Curve, KeyframeError,
+    KeyframeTrack, MotionProperty, SpringState, TransitionSpec,
 };
 pub use placement::{
     Placement, PlacementAdjustments, PlacementAlign, PlacementSide, compute_placement,

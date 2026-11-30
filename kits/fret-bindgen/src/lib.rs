@@ -7,7 +7,7 @@ use std::{
 
 use fret_data::{
     BlueprintError, SourceSpan, UiBlueprint,
-    asset::{AssetProvider, AssetUri, load_blueprint},
+    asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
     blueprint::ManifestEntry,
 };
 use quote::ToTokens;
@@ -125,9 +125,10 @@ pub fn generate_with_provider(
     root: &AssetUri,
     options: &Options,
 ) -> Result<Option<String>, Error> {
-    load_blueprint(provider, root)?
-        .map(|blueprint| generate(&blueprint, options))
-        .transpose()
+    match load_blueprint(provider, root)? {
+        LoadOutcome::Ready(blueprint) => generate(&blueprint, options).map(Some),
+        LoadOutcome::Pending { .. } => Ok(None),
+    }
 }
 
 fn extern_types(

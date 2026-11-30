@@ -430,7 +430,7 @@ impl UiTree {
         };
         pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) -> () = self.invalidate(id, flags, InvalidationCause::Mutation);
         pub(crate) fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> = self.set_kind(id, NodeKind::Text(text.into()));
-        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.layer_offsets.is_empty() || self.scroll_motion.has_overshoot();
+        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.layer_offsets.is_empty() || self.scroll_motion.has_overshoot() || self.motion.flips.running();
         pub(crate) fn paint_order_revision(&self) -> u64 = self.paint_order_revision;
         pub(crate) fn invalidate_paint_order(&mut self) -> () = {
             self.dirty_visuals = true;
@@ -838,7 +838,8 @@ impl UiTree {
     ) -> Result<(), TreeError> {
         self.kind(id).ok_or(TreeError::MissingNode)?;
         let property = MotionProperty::from_name(name).expect("known paint property");
-        if !self.animate_property(id, property, &value)
+        if !self.update_animation_base(id, property, &value)
+            && !self.animate_property(id, property, &value)
             && let Some(flags) = self.styles.apply_property(id, name, &value)
         {
             self.style_changed(id, flags, false, false);
@@ -892,6 +893,9 @@ impl UiTree {
             return self.set_local_pseudo(id, flag, *value == UiValue::Bool(true));
         }
         if let Some(property) = MotionProperty::from_name(prop) {
+            if self.update_animation_base(id, property, value) {
+                return false;
+            }
             let changed = self.animate_property(id, property, value);
             if property.spatial() || changed {
                 return changed;

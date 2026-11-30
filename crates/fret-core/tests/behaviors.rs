@@ -1,7 +1,8 @@
 use fret_core::behaviors::{
-    Animation, Curve, FocusCause, FocusDirection, FocusRecovery, FocusScope, FocusStep,
-    KeyframeTrack, MotionProperty, NavNeighbors, NavTarget, Placement, PlacementSide, RovingFocus,
-    SelectionMode, SelectionModel, SelectionOp, SpringSolver, TransitionSpec, compute_placement,
+    Animation, AnimationIterations, Curve, FocusCause, FocusDirection, FocusRecovery, FocusScope,
+    FocusStep, KeyframeTrack, MotionProperty, NavNeighbors, NavTarget, Placement, PlacementSide,
+    RovingFocus, SelectionMode, SelectionModel, SelectionOp, SpringState, TransitionSpec,
+    compute_placement,
 };
 use fret_core::input::{KeyCode, KeyStroke, Modifiers};
 use fret_core::layout::{Display, Overflow};
@@ -163,8 +164,11 @@ fn spacing_selection_and_roving_focus_are_headless() {
 #[test]
 fn animations_stay_in_paint_and_obey_reduced_motion() {
     for damping in [0.4, 1.0, 1.7] {
-        assert!(SpringSolver::solve(0.0, 0.5, damping).abs() < 1e-6);
-        assert!((SpringSolver::solve(5.0, 0.5, damping) - 1.0).abs() < 1e-4);
+        let mut spring = SpringState::new(0.0, 1.0);
+        spring.advance(0.0, 0.5, damping);
+        assert_eq!(spring.pos, 0.0);
+        spring.advance(5.0, 0.5, damping);
+        assert!((spring.pos - 1.0).abs() < 1e-4);
     }
     let mut tree = UiTree::new();
     let node = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -215,9 +219,7 @@ fn animations_stay_in_paint_and_obey_reduced_motion() {
         node,
         Some(Animation {
             duration: 0.25,
-            curve: Curve::Linear,
-            looping: true,
-            essential: false,
+            iterations: AnimationIterations::Infinite,
             tracks: vec![
                 KeyframeTrack::new(
                     MotionProperty::Background,
@@ -228,6 +230,7 @@ fn animations_stay_in_paint_and_obey_reduced_motion() {
                 )
                 .unwrap(),
             ],
+            ..Animation::default()
         }),
     );
     let _ = tree.tick_animations(0.125);
@@ -241,6 +244,76 @@ fn animations_stay_in_paint_and_obey_reduced_motion() {
         tree.style(node).unwrap().background,
         Color::from_linear(0.5, 0.5, 0.5, 1.0)
     );
+}
+
+#[test]
+fn retargeting_a_physical_transition_preserves_velocity_beyond_authored_duration() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_transitions(
+        node,
+        &[(
+            MotionProperty::TranslateX,
+            TransitionSpec {
+                duration: 0.01,
+                curve: Curve::Spring {
+                    response: 0.6,
+                    damping: 0.8,
+                },
+            },
+        )],
+    );
+    let target = |tree: &mut UiTree, offset| {
+        tree.node_mut(node)
+            .and_then(|mut node| {
+                node.set_transform(Transform2d {
+                    translate: [offset, 0.0],
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+    };
+    let position = |tree: &UiTree| tree.transform(node).map_or(0.0, |t| t.translate[0]);
+    target(&mut tree, 100.0);
+    assert!(tree.tick_animations(0.05));
+    let earlier = position(&tree);
+    assert!(tree.tick_animations(0.001));
+    let before = position(&tree);
+    assert!(before > earlier && before < 100.0);
+    target(&mut tree, -20.0);
+    assert_eq!(position(&tree), before);
+    assert!(tree.tick_animations(0.001));
+    let after = position(&tree);
+    assert!(((after - before) / (before - earlier) - 1.0).abs() < 0.1);
+    let _ = tree.tick_animations(4.0);
+    assert_eq!(position(&tree), -20.0);
+    assert!(!tree.has_active_animations());
+}
+
+#[test]
+fn direct_paint_edits_update_the_underlying_value_without_interrupting_keyframes() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_animation(
+        node,
+        Some(Animation {
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::Opacity,
+                    vec![(0.0, UiValue::F64(0.25)), (1.0, UiValue::F64(0.75))],
+                )
+                .unwrap(),
+            ],
+            ..Animation::default()
+        }),
+    );
+    assert_eq!(tree.style(node).unwrap().opacity, 0.25);
+    tree.node_mut(node).unwrap().set_opacity(0.9).unwrap();
+    assert_eq!(tree.style(node).unwrap().opacity, 0.25);
+    let _ = tree.tick_animations(0.5);
+    assert_eq!(tree.style(node).unwrap().opacity, 0.5);
+    let _ = tree.tick_animations(0.5);
+    assert_eq!(tree.style(node).unwrap().opacity, 0.9);
 }
 
 #[test]
@@ -480,9 +553,6 @@ fn motion_clamps_retargets_applies_initial_frame_and_snaps_reduced_spatial_track
         root,
         Some(Animation {
             duration: 2.0,
-            curve: Curve::Linear,
-            essential: false,
-            looping: false,
             tracks: vec![
                 KeyframeTrack::new(
                     MotionProperty::TranslateX,
@@ -490,6 +560,7 @@ fn motion_clamps_retargets_applies_initial_frame_and_snaps_reduced_spatial_track
                 )
                 .unwrap(),
             ],
+            ..Animation::default()
         }),
     );
     assert_eq!(tree.visual_bounds(root).unwrap().x, 10.0);

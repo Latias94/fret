@@ -8,7 +8,7 @@ use fret_data::{
     expr::CompiledExpr,
     frame::{SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
-    patch::mount_blueprint,
+    patch::MountOptions,
 };
 use fret_render::{Color, DrawCmd, DrawList};
 use fret_widgets::{Primitive, UiSurfaceRuntime, Widgets};
@@ -30,7 +30,19 @@ fn frame_updates_mounts_and_rust_bindings_prunes_widgets_and_reuses_clean_paint(
     "#,
     )
     .unwrap();
-    let mut mounted = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+    let mut mounted = blueprint
+        .compile(&[])
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let root = mounted.root();
     let temporary = mounted.host_slot("temporary").unwrap();
     let persistent = mounted.host_slot("persistent").unwrap();

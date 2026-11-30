@@ -10,7 +10,9 @@ use fret_core::text::{Blob, GenericFamily, TextLayoutCache};
 use fret_core::{
     ActiveInputDevice, InputEvent, InputResponse, NavDirection, NodeId, NodeKind, UiAction, UiTree,
 };
-use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, load_blueprint};
+use fret_data::asset::{
+    AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint,
+};
 use fret_data::atlas::{AtlasPage, ResourceMap};
 use fret_data::patch::{MountedBlueprint, mount_blueprint, patch_blueprint};
 use fret_data::{DataStore, UiBlueprint, UiValue};
@@ -82,7 +84,8 @@ impl Hud {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         write_sprite(&mut store, sprite);
-        set(&mut store, SHADER, UiValue::I64(i64::from(material.0)));
+        let shader = store.path(&format!("$asset::{SHADER}"));
+        let _ = store.set(shader, UiValue::I64(i64::from(material.0)));
         set(&mut store, "hud.status", UiValue::Str("Ready".into()));
         let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "PlayerHud", None)?;
         let mut hud = Self {
@@ -411,9 +414,17 @@ fn write_sprite(store: &mut DataStore, sprite: PanelSprite) {
 
 pub(super) fn blueprint(assets: &mut FsAssetProvider) -> Result<UiBlueprint> {
     let uri = AssetUri::new(BLUEPRINT)?;
-    let Some(blueprint) = load_blueprint(assets, &uri)? else {
-        return Err(format!("{uri} is pending").into());
+    let blueprint = match load_blueprint(assets, &uri)? {
+        LoadOutcome::Ready(blueprint) => blueprint,
+        LoadOutcome::Pending { uris, .. } => {
+            return Err(format!("pending HUD imports {uris:?}").into());
+        }
     };
+    validate_blueprint(&blueprint)?;
+    Ok(blueprint)
+}
+
+pub(super) fn validate_blueprint(blueprint: &UiBlueprint) -> Result<()> {
     for asset in blueprint.extract_manifest()?.assets {
         if asset.name.ends_with(".wgsl") && asset.name != SHADER {
             return Err(format!(
@@ -423,7 +434,7 @@ pub(super) fn blueprint(assets: &mut FsAssetProvider) -> Result<UiBlueprint> {
             .into());
         }
     }
-    Ok(blueprint)
+    Ok(())
 }
 
 pub(super) fn atlas(assets: &mut FsAssetProvider) -> Result<(PanelSprite, AtlasPage)> {

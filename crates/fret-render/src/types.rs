@@ -330,6 +330,7 @@ impl UvRect {
 }
 
 /// Opaque caller-managed texture or atlas handle (including zero-copy 3D viewport textures).
+/// Zero denotes a pending texture in retained UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct TextureId(pub u32);
 
@@ -352,6 +353,7 @@ pub enum AlphaMode {
 }
 
 /// Opaque caller-managed custom WGSL UI material handle.
+/// Zero denotes a pending material in retained UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct MaterialId(pub u32);
 

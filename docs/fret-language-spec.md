@@ -49,7 +49,7 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 
 ### Core Visual & Interactive Tags
 - **Containers** include `box`, `scroll_view` (or `scroll-view`, auto-sets `overflow="scroll"`), and `host_slot id="..."`.
-- **Text & Actions** include `text` and the focusable `button`. Use `button "Save"` for a label or `button { icon …; text "Save"; }` for a flex container. `icon` takes SVG `d` data in a 24×24 view box; `mirror-rtl=#true` mirrors icon and sprite content for RTL layouts.
+- **Text & Actions** include `text` and the focusable `button`. Use `button "Save"` for a label or `button { icon …; text "Save"; }` for a flex container. `icon` takes SVG `d` data as its positional argument or `path=` in a 24×24 view box; `mirror-rtl=#true` mirrors icon and sprite content for RTL layouts.
   - Use `text "Release notes" selectable=#true` for read-only prose that users can select by dragging or double-clicking and then copy. `selectable` takes a KDL boolean literal and defaults to `#false`.
 - `text_input` (or `text-input`) defaults to single-line editing. `text_area` (or `text-area`) defaults to multiline editing. Both are focusable.
   - Set `multiline=#true` or `multiline=#false` on the editor to select the mode.
@@ -71,7 +71,7 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 - Give interactive nodes an explicit `id="..."`. Sibling flow nodes require distinct IDs when present. A row key also identifies a single root when its loop has an `id` or a distinct direct source path among siblings. On source reload, focus, scroll, IME drafts, and gestures migrate when the explicit identity, tag, write bindings, and editor configuration match and the enclosing scope survives. A positional `slot` resets sessions in its projected children on reload. Runtime flow or theme refreshes can also preserve unchanged unkeyed sessions.
 
 ### Third-Party Extension Tags (`CustomTagSpec`)
-External crates register `CustomTagSpec { tag, props }` at mount time to validate custom tags with `SourceSpan` diagnostics and receive incremental `MountDelta` updates.
+External crates register `CustomTagSpec { tag, props }` to validate custom tags with `SourceSpan` diagnostics. Controllers that consume incremental `MountDelta` updates compile with the tag specs and set `MountOptions::track_changes` when mounting.
 
 ### Accessibility
 
@@ -102,7 +102,7 @@ semantic nodes.
 
 ### Attaching Rust Subtrees
 
-Use `host_slot id="viewport_tools"` for a plain host container in a trusted mount, or register a custom tag when the controller needs authored props. Rust children retain their sibling order while the container survives a reload. Removing or retagging a `host_slot` removes its attached subtree and reports the old slot in `MountDelta::removed`. `slot "name"` projects template content and belongs to the blueprint. `MountedBlueprint::check_ownership` reports Rust attachments to ordinary blueprint nodes. Write blueprint-bound values through `DataStore`. [Tree ownership](./adr/0003-fret-kdl-grammar-and-hot-reload.md#3-tree-ownership)
+Use `host_slot id="viewport_tools"` for a plain host container in a trusted mount, or register a custom tag when the controller needs authored props. Rust children retain their sibling order while the container survives a reload. Removing or retagging a `host_slot` removes its attached subtree. Mounts that track changes report the old slot in `MountDelta::removed`. `slot "name"` projects template content and belongs to the blueprint. `MountedBlueprint::check_ownership` reports Rust attachments to ordinary blueprint nodes. Write blueprint-bound values through `DataStore`. [Tree ownership](./adr/0003-fret-kdl-grammar-and-hot-reload.md#3-tree-ownership)
 
 ---
 
@@ -158,10 +158,13 @@ boolean binding. Descendants match `:disabled` while an ancestor is disabled. A 
 `:focus-within` when it or a descendant holds focus.
 
 ### Motion & Sensory Cues (Inside `style` Blocks; `cue-*` Also Allowed Inline)
-- **Animatable properties (`MotionProperty`)**: `opacity`, `background`/`bg`, `border-color`, `color`/`text-color`, `tint`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, `rotation` (never layout properties — keeps animations strictly in paint!).
+- **Animatable properties (`MotionProperty`)** include `opacity`, `background`/`bg`, `border-color`, `color`/`text-color`, `tint`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, `rotation`, and `origin-x`/`origin-y` (normalized to the layout rectangle).
 - **Transition**: `transition bg "160ms" ease-out` or `transition opacity duration="200ms" curve=linear`
   - Supported curves: `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`, `cubic-bezier x1 y1 x2 y2`, `spring response damping`, `steps count start|end`.
-- **Animation**: `animation pulse "1s" linear loop=#true essential=#false` (clear with `animation #null`).
+- **Animation** uses a named `keyframes` block. For example, `animation pulse "1s" linear delay="80ms" iterations=2 direction=alternate fill=both`. Iterations default to one and also accept `infinite`. Direction defaults to `normal`. Keyframes accept theme tokens and interpolate colors in premultiplied linear space. `animation #null` clears the timeline.
+- **Fill** defaults to `none` and restores the underlying value when the timeline ends. Use `backwards` to apply the first sample during a delay, `forwards` to retain the last sample until the next update, or `both` to combine them.
+- **Exit** uses a finite timeline such as `exit fade-out "160ms" ease-in`. A departing `if` branch, keyed `for` row, or overlay stays visible and becomes inert until the animation finishes. Reopening during exit cancels it and restores the underlying style.
+- **Layout motion** is opt-in with `layout-transition "180ms" ease-out`. Layout solves at the destination, and a temporary transform interpolates from the previous visual bounds. Use `on-animation-end` and `on-transition-end` to handle completed timelines and transitions.
 - **Sensory cues** use an asset URI or `#null` and optional `haptic="none|light|medium|heavy"`. Configure `cue-hover`, `cue-focus`, `cue-click`, `cue-disabled`, `cue-value-change`, `cue-open`, `cue-close`, `cue-drag-start`, `cue-drop`, or `cue-boundary`. `UiTree::drain_cues()` includes the originating `SeatId` and keeps cues separate from Undo.
 
 ---

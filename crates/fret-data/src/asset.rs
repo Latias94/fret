@@ -20,6 +20,15 @@ data_records! {
     [Clone, PartialEq, Eq] pub struct AssetDependency {
         pub uri: AssetUri, pub rev: u64, pub file_id: u32, pub namespace: SmolStr,
     }
+    [] pub enum LoadOutcome {
+        Ready(UiBlueprint),
+        Pending {
+            /// Distinct canonical URIs awaiting bytes, in discovery order.
+            uris: Vec<AssetUri>,
+            /// Successfully read source projections and their revisions from this attempt.
+            dependencies: Vec<AssetDependency>,
+        },
+    }
 }
 
 /// A document's logical asset reference, not yet resolved against its directory.
@@ -177,13 +186,17 @@ impl AsRef<[u8]> for AssetBytes {
 pub trait AssetProvider {
     fn fetch(&mut self, uri: &str) -> AssetStatus;
     fn revision(&self, uri: &str) -> Option<u64>;
+
+    /// Releases a canonical URI after its last consumer drops it.
+    fn release(&mut self, _uri: &AssetUri) {}
 }
 
-/// Returns `None` while any dependency is pending.
+/// Loads a blueprint or reports pending URIs and the source projections read so far.
+/// Retry from the original URI when a pending asset or a recorded dependency changes.
 pub fn load_blueprint(
     provider: &mut dyn AssetProvider,
     uri: &AssetUri,
-) -> Result<Option<UiBlueprint>, BlueprintError> {
+) -> Result<LoadOutcome, BlueprintError> {
     let mut load = Load::default();
     load.visit(
         provider,
@@ -192,7 +205,14 @@ pub fn load_blueprint(
         None,
         SourceSpan::default(),
     )?;
-    Ok((!load.pending).then(|| load.finish()))
+    if load.pending.is_empty() {
+        Ok(LoadOutcome::Ready(load.finish()))
+    } else {
+        Ok(LoadOutcome::Pending {
+            uris: load.pending,
+            dependencies: load.dependencies,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -202,7 +222,7 @@ struct Load {
     dependencies: Vec<AssetDependency>,
     postorder: Vec<(u32, Option<ThemeImport>)>,
     projections: usize,
-    pending: bool,
+    pending: Vec<AssetUri>,
 }
 
 struct Snapshot {
@@ -330,7 +350,9 @@ impl Load {
                     ));
                 }
                 let document = Document::fetch(provider, uri, file_id, span)?;
-                self.pending |= document.is_none();
+                if document.is_none() {
+                    self.pending.push(uri.clone());
+                }
                 entry.insert(Snapshot {
                     document,
                     projections: FxHashSet::default(),

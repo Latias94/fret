@@ -18,9 +18,9 @@ use fret_core::{
 use fret_data::{
     BlueprintDraft, BlueprintNode, DataStore, MountId, PathOrigin, PropExpr, SandboxPolicy,
     UiBlueprint, UiValue,
-    asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, load_blueprint},
+    asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint},
     parse_blueprint,
-    patch::CustomTagSpec,
+    patch::{CustomTagSpec, MountOptions},
 };
 use fret_grid::{Cell, DATA_GRID_TAG, GridItem, GridMounts, GridSlot};
 use fret_render::Color;
@@ -340,9 +340,10 @@ impl Pack {
 
     fn load(&mut self, name: &str) -> UiBlueprint {
         let uri = AssetUri::new(name).unwrap();
-        load_blueprint(self, &uri)
-            .unwrap_or_else(|error| panic!("{name}: {error}"))
-            .unwrap()
+        match load_blueprint(self, &uri).unwrap_or_else(|error| panic!("{name}: {error}")) {
+            LoadOutcome::Ready(blueprint) => blueprint,
+            LoadOutcome::Pending { uris, .. } => panic!("{name}: pending imports {uris:?}"),
+        }
     }
 }
 
@@ -701,12 +702,22 @@ fn all_components_are_live(pack: &Pack, tester: &FretTester, blueprint: &UiBluep
 }
 
 fn mount_gallery(blueprint: UiBlueprint, size: [u32; 2], rtl: bool) -> FretTester {
-    let mut tester = FretTester::mount_with_store(
+    mount_gallery_with_options(blueprint, size, rtl, MountOptions::default())
+}
+
+fn mount_gallery_with_options(
+    blueprint: UiBlueprint,
+    size: [u32; 2],
+    rtl: bool,
+    options: MountOptions,
+) -> FretTester {
+    let mut tester = FretTester::mount_with_options(
         blueprint,
         "Fixture",
         (size[0] as f32, size[1] as f32),
         &TAGS,
         gallery_data(),
+        options,
     )
     .unwrap();
     register_mono(&mut tester);
@@ -808,7 +819,15 @@ fn registries_preserve_live_nodes_and_focus_on_reload() {
         let mut pack = Pack::read(kind);
         let prefix = format!("@fret-ui/{kind}/");
         let blueprint = revision(&mut pack, "light", size, &prefix, false);
-        let mut tester = mount_gallery(blueprint.clone(), size, false);
+        let mut tester = mount_gallery_with_options(
+            blueprint.clone(),
+            size,
+            false,
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        );
         all_components_are_live(&pack, &tester, &blueprint);
         let root = keyed(&tester, "viewport");
         let mut tables = Tables::default();
@@ -1102,12 +1121,16 @@ fn app_grid_keeps_its_viewport_when_switching_to_matrix_bands() {
     "#
         .into(),
     );
-    let mut tester = FretTester::mount_with_store(
+    let mut tester = FretTester::mount_with_options(
         pack.load("matrix.fret"),
         "Main",
         (120.0, 48.0),
         &TAGS,
         DataStore::new(),
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
     )
     .unwrap();
     tester.pump(Duration::ZERO).unwrap();

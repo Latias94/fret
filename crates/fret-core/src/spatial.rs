@@ -67,6 +67,7 @@ impl UiTree {
         if !self.spatial.write(id, local) {
             return false;
         }
+        self.layout_transition_changed(id, old, local);
         if (old.width, old.height) == (local.width, local.height) {
             self.mark_semantic_geometry(id);
         } else {
@@ -92,6 +93,11 @@ impl UiTree {
         let transform = self
             .transform(id)
             .map_or(Affine2d::IDENTITY, |value| value.affine(local));
+        let transform = self
+            .motion
+            .flips
+            .affine(id, local)
+            .map_or(transform, |flip| flip.compose(transform));
         let offset = self.layer_offsets.get(id).copied().unwrap_or_default();
         let offset = std::array::from_fn(|i| origin[i] + offset[i]);
         Some(Affine2d::translation(offset).compose(transform))
@@ -160,6 +166,9 @@ impl UiTree {
             .copied()
             .map(Affine2d::translation);
         let local = self.transform(id).map(|transform| transform.affine(bounds));
+        let local = self.motion.flips.affine(id, bounds).map_or(local, |flip| {
+            Some(local.map_or(flip, |local| flip.compose(local)))
+        });
         match (placement, local) {
             (Some(placement), Some(local)) => Some(placement.compose(local)),
             (placement, local) => placement.or(local),

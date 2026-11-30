@@ -455,7 +455,8 @@ fn paint_node(
         NodeKind::Box | NodeKind::Text(_) | NodeKind::RichText(_) => {}
         NodeKind::Icon(ref icon) => {
             let color = style.visual.text_color.modulate_alpha(opacity);
-            if color.a > 0.0
+            if !icon.paths().is_empty()
+                && color.a > 0.0
                 && let Some(content) = tree.content_bounds(id)
                 && content.width > 0.0
                 && content.height > 0.0
@@ -479,7 +480,7 @@ fn paint_node(
             texture,
             mut uv,
             mut nine_slice,
-        } => {
+        } if texture.0 != 0 => {
             if mirror() {
                 std::mem::swap(&mut uv.u0, &mut uv.u1);
                 if let Some(insets) = &mut nine_slice {
@@ -497,7 +498,7 @@ fn paint_node(
                 },
             );
         }
-        NodeKind::Viewport { texture, uv, .. } => out.push_external_texture(
+        NodeKind::Viewport { texture, uv, .. } if texture.0 != 0 => out.push_external_texture(
             tree.viewport_content_rect(id).unwrap_or(bounds),
             texture,
             uv,
@@ -507,13 +508,14 @@ fn paint_node(
         NodeKind::Custom {
             material,
             vertex_count,
-        } => {
+        } if material.0 != 0 => {
             let payload = tree
                 .material_parameters
                 .get(id)
                 .map_or(&[][..], |p| &p.bytes[..usize::from(p.len)]);
             out.push_material(bounds, material, payload, opacity, vertex_count);
         }
+        NodeKind::Sprite { .. } | NodeKind::Viewport { .. } | NodeKind::Custom { .. } => {}
     }
 }
 

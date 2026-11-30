@@ -10,7 +10,7 @@ use fret_core::{
     layout::Length,
     semantics::{SemanticActionRequest, SemanticsActions},
 };
-use fret_data::{DataStore, parse_blueprint};
+use fret_data::{DataStore, parse_blueprint, patch::MountOptions};
 use fret_table::{ColumnDef, DATA_TABLE_TAG, MountedTable, Tables};
 use fret_test::{Finder, FretTester, check_a11y_invariants};
 use fret_widgets::primitives::Primitive;
@@ -49,12 +49,16 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
     let _ = store.set_typed(snap, false);
     let mut number = DragNumber::new(exposure.id(), store.get_typed(exposure).unwrap());
     let mut tables = Tables::default();
-    let mut ui = FretTester::mount_with_store(
+    let mut ui = FretTester::mount_with_options(
         parse_blueprint(source).unwrap(),
         "Main",
         (144.0, 116.0),
         &[DRAG_NUMBER_TAG, DATA_TABLE_TAG],
         store,
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
     )
     .unwrap();
     ui.sync_mount(|tree, store, mount, delta| {

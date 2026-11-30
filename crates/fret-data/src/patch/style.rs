@@ -1,6 +1,5 @@
 use std::{hash::BuildHasher, sync::Arc};
 
-use fret_core::behaviors::MotionProperty;
 use fret_core::layout::{InlineEdgePrecedence, Overflow};
 use fret_core::text::{TextDirection, TextStyle};
 use fret_core::{NodeId, NodeKind, NodeStyle, PseudoState, UiTree};
@@ -422,7 +421,7 @@ fn cascade_edge((value, expr): &mut Resolved, (incoming, binding): &Resolved, cl
 accessors! {
     pub(super) fn parse_literal(value: &UiValue) -> Option<UiValue> = literal_string(value.as_str()?)?;
 }
-pub(super) fn coerce_kind(value: UiValue, kind: ValueKind) -> UiValue {
+pub(crate) fn coerce_kind(value: UiValue, kind: ValueKind) -> UiValue {
     if kind == ValueKind::Length
         && value != Null
         && let Some(length) = value.length()
@@ -580,13 +579,14 @@ pub(super) fn refresh_node(
     effects.finish();
     let empty = Effects::default();
     let old_effects = node.effects.as_deref().unwrap_or(&empty);
-    let animation_changed =
-        old_effects.animation != effects.animation || initialize && effects.animation.is_some();
+    let animation_changed = !tree.pseudo_state(id).contains(PseudoState::EXITING)
+        && (old_effects.animation != effects.animation
+            || initialize && effects.animation.is_some());
     let effects_changed = *old_effects != effects;
     effects.set_cues(tree, id, old_effects);
     let transitions = if initialize { &empty } else { &effects };
     transitions.set_transitions(tree, id, old_effects);
-    if initialize && old_effects.animation.is_some() {
+    if animation_changed && old_effects.animation.is_some() {
         tree.set_animation(id, None);
     }
     let mut bindings = SmallVec::<[_; 2]>::new();
@@ -631,9 +631,6 @@ pub(super) fn refresh_node(
     }
     style.inline_edge_precedence = edge_order.map(InlineEdgePrecedence::from_order);
     values.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-    if !animation_changed && let Some(current) = tree.style(id) {
-        effects.preserve_animation_style(&mut style, &current);
-    }
     let is_text = matches!(kind, NodeKind::Text(_));
     if editing && !is_text {
         let _ = tree.cancel_text_editing(id);
@@ -663,9 +660,6 @@ pub(super) fn refresh_node(
         }
     }
     for &(name, property) in TRANSFORM_PROPERTIES {
-        if !animation_changed && effects.animates(property) {
-            continue;
-        }
         let (old, value) = (find_prop(active.props(id), name), find_prop(&values, name));
         if old != value || animation_changed && old_effects.animates(property) {
             let _ = tree
@@ -677,6 +671,12 @@ pub(super) fn refresh_node(
         // Initialize newly mounted nodes at their authored values before enabling transitions.
         effects.set_transitions(tree, id, &empty);
     }
+    if old_effects.exit != effects.exit {
+        tree.set_exit_animation(id, effects.exit.clone());
+    }
+    if old_effects.layout != effects.layout {
+        tree.set_layout_transition(id, effects.layout);
+    }
     if animation_changed {
         tree.set_animation(id, effects.animation.as_deref().cloned());
     }
@@ -684,13 +684,7 @@ pub(super) fn refresh_node(
         .mount_changes_mut(mount)
         .replace(id, values, effects_changed);
     tree.set_action_string_limit(id, node.max_string_bytes);
-    store.replace_owned_bindings(
-        tree,
-        id,
-        bindings,
-        Some((mount, node.max_string_bytes)),
-        |name| MotionProperty::from_name(name).is_some_and(|p| effects.animates(p)),
-    );
+    store.replace_owned_bindings(tree, id, bindings, Some((mount, node.max_string_bytes)));
     if effects_changed {
         node.effects = (effects != empty).then(|| Box::new(effects));
     }

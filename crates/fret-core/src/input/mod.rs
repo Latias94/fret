@@ -330,6 +330,7 @@ event_kinds! {
     Click => "click", DoubleClick => "double-click", PointerDown => "pointer-down", PointerUp => "pointer-up", PointerMove => "pointer-move",
     PointerEnter => "pointer-enter", PointerLeave => "pointer-leave", Wheel => "wheel", ContextMenu => "context-menu",
     KeyDown => "key-down", KeyUp => "key-up", Cancel => "cancel", Dismiss => "dismiss", Expand => "expand", Collapse => "collapse",
+    AnimationEnd => "animation-end", TransitionEnd => "transition-end",
 }
 
 input_events! {

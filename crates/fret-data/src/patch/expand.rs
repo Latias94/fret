@@ -7,6 +7,7 @@ use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
 use super::configuration::EventConfig;
+use super::manifest::ManifestBody;
 use super::semantics::SemanticProperty;
 use super::style::{
     Rule, Theme, coerce_kind, parse_literal, prop_name, selector_state, text_input_multiline,
@@ -16,8 +17,9 @@ use super::{
     Property, PropertyValue, Template, WriteBindings, canonical_property, is_flow,
 };
 use crate::blueprint::{
-    BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, PropExpr, SourceSpan as Span,
-    SpanCheck, UiBlueprint, commit_policy, fail, invalid, typed_property, use_argument,
+    BlueprintEntry as Entry, BlueprintManifest, BlueprintNode as Node, Parsed as Result, PropExpr,
+    SourceSpan as Span, SpanCheck, UiBlueprint, commit_policy, fail, invalid, typed_property,
+    use_argument,
 };
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::accessors;
@@ -33,8 +35,27 @@ use crate::value::{
 use PropExpr::{Asset, Binding, Expression, Literal, Localize, Token};
 use UiValue::{Bool, List, Null};
 
-type Locals = SmallVec<[SmolStr; 4]>;
 type TagSpec = Option<CustomTagSpec>;
+
+#[derive(Default)]
+struct CompileScope<'a> {
+    template_depth: Option<usize>,
+    validate: bool,
+    locals: SmallVec<[&'a str; 4]>,
+}
+
+pub(crate) fn extract_manifest(source: &UiBlueprint) -> Result<BlueprintManifest> {
+    let mut program = CompiledModule::default();
+    program.index_declarations(source, false)?;
+    for (index, node) in source.declarations.iter().enumerate() {
+        if node.tag == "template" {
+            program.compile_body(source, &node.children, index, 1, false)?;
+        } else {
+            program.compile_declaration(source, node, index, false)?;
+        }
+    }
+    Ok(program.document_manifest())
+}
 
 impl Node {
     fn text_selectable(&self) -> Result<bool> {
@@ -76,6 +97,35 @@ impl Node {
 }
 
 impl CompiledModule {
+    fn index_declarations(&mut self, source: &UiBlueprint, validate: bool) -> Result<()> {
+        self.manifest
+            .bodies
+            .reserve_exact(source.declarations.len());
+        for (index, node) in source.declarations.iter().enumerate() {
+            let template = if node.tag == "template" {
+                let name = source.qualified(node)?;
+                let previous = self
+                    .templates
+                    .insert(name.as_ref().into(), Template::Source(index));
+                node.span
+                    .ensure(!validate || previous.is_none(), "duplicate template")?;
+                Some(name)
+            } else {
+                if matches!(node.tag.as_str(), "state" | "computed") {
+                    let unique = self.local.insert(source.qualified(node)?.as_ref().into());
+                    node.span.ensure(
+                        !validate || unique && !token_path(node.name()?),
+                        "duplicate or reserved declaration",
+                    )?;
+                }
+                None
+            };
+            self.manifest
+                .declare(source, node, index, template.as_deref())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn lower(
         source: Arc<UiBlueprint>,
         custom_tags: &[CustomTagSpec],
@@ -88,14 +138,12 @@ impl CompiledModule {
             custom_tags: custom_tags.to_vec(),
             ..Self::default()
         };
+        program.index_declarations(&source, true)?;
         for (index, node) in source.declarations.iter().enumerate() {
             if node.tag == "template" {
-                let name = source.qualified(node)?.into();
-                let previous = program.templates.insert(name, Template::Source(index));
-                node.span.ensure(previous.is_none(), "duplicate template")?;
                 continue;
             }
-            program.compile_node(node, None, 1)?;
+            program.compile_declaration(&source, node, index, true)?;
             let qualify = || source.qualified(node).map(SmolStr::from);
             match node.tag.as_str() {
                 "style" | "tokens" => program.base.add(&source, node, &keyframes)?,
@@ -108,9 +156,6 @@ impl CompiledModule {
                 "state" | "computed" => {
                     let path = qualify()?;
                     let computed = node.tag == "computed";
-                    let unique = program.local.insert(path.clone()) && !token_path(node.name()?);
-                    node.span
-                        .ensure(unique, "duplicate or reserved declaration")?;
                     let entry = node.require_arg(1)?;
                     let is_expr = !matches!(entry.value, Literal(_) | Asset(_));
                     entry
@@ -171,10 +216,6 @@ impl CompiledModule {
         self.expressions.get(&(mode, text.clone()))
     }
 
-    pub(crate) fn symbols(&self) -> &crate::PathInterner {
-        &self.symbols
-    }
-
     fn effect_entry(&self, entry: &Entry) -> Result<Entry> {
         let mut output = entry.clone();
         if let Asset(reference) = &entry.value {
@@ -183,41 +224,131 @@ impl CompiledModule {
         Ok(output)
     }
 
-    accessors! {
-        fn compile_node(&mut self, node: &Node, mut locals: Option<&mut Locals>, depth: usize) -> Checked<()> = {
-            self.check_limit(SandboxLimit::Depth, depth, node.span)?;
-            for entry in &*node.entries {
-                if let Asset(uri) = &entry.value {
-                    self.source.asset_uri(entry.span, uri)?;
-                } else if matches!(entry.value, Token(_)) {
-                    self.check_limit(SandboxLimit::ExprOps, 1, entry.span)?;
-                    if let Token(name) = &entry.value { self.symbols.intern(name); }
-                } else if let Some((mode, text)) = Self::expression_key(entry) {
-                    let key = (mode, text.clone());
-                    if self.expressions.contains_key(&key) { continue; }
-                    let expr = entry.compile(|path| self.symbols.intern(path))?.expect("expression syntax");
-                    if self.sandbox.is_some() {
-                        self.check_limit(SandboxLimit::ExprOps, expr.op_count(&mut |_| 1), entry.span)?;
-                    }
-                    self.expressions.insert(key, expr);
-                }
+    fn compile_declaration(
+        &mut self,
+        source: &UiBlueprint,
+        node: &Node,
+        index: usize,
+        validate: bool,
+    ) -> Checked<()> {
+        if node.tag != "import" {
+            let mut body = std::mem::take(&mut self.manifest.bodies[index]);
+            let mut scope = CompileScope {
+                validate,
+                ..CompileScope::default()
+            };
+            self.compile_node(source, node, &mut body, &mut scope, 1)?;
+            self.manifest.bodies[index] = body;
+        }
+        Ok(())
+    }
+
+    fn compile_body(
+        &mut self,
+        source: &UiBlueprint,
+        nodes: &[Node],
+        index: usize,
+        depth: usize,
+        validate: bool,
+    ) -> Checked<()> {
+        if validate {
+            let mut params = FxHashSet::default();
+            for node in nodes.iter().filter(|node| node.tag == "param") {
+                let name = node.name()?;
+                node.span.ensure(
+                    crate::blueprint::namespace_segment(name) && params.insert(name),
+                    "invalid or duplicate template parameter",
+                )?;
             }
-            let local_count = locals.as_deref().map_or(0, Locals::len);
-            if let Some(locals) = locals.as_mut() {
-                self.validate_element(node, locals, depth)?;
-                if node.tag == "for" {
-                    locals.extend(node.text("item").map(SmolStr::new));
-                }
-            }
-            validate_flow_keys(&node.children)?;
-            for child in &node.children {
-                self.compile_node(child, locals.as_deref_mut(), depth + 1)?;
-            }
-            if let Some(locals) = locals {
-                locals.truncate(local_count);
-            }
-            Ok(())
+            validate_flow_keys(nodes)?;
+        }
+        let mut body = std::mem::take(&mut self.manifest.bodies[index]);
+        body.signature(nodes, nodes.iter().any(forwards_rest))?;
+        let mut scope = CompileScope {
+            template_depth: Some(depth),
+            validate,
+            ..CompileScope::default()
         };
+        for node in nodes {
+            self.compile_node(source, node, &mut body, &mut scope, depth)?;
+        }
+        self.manifest.bodies[index] = body;
+        Ok(())
+    }
+
+    fn compile_entry(&mut self, entry: &Entry) -> Checked<()> {
+        if let Token(name) = &entry.value {
+            self.check_limit(SandboxLimit::ExprOps, 1, entry.span)?;
+            self.symbols.intern(name);
+        } else if let Some((mode, text)) = Self::expression_key(entry) {
+            let key = (mode, text.clone());
+            if !self.expressions.contains_key(&key) {
+                let expr = entry
+                    .compile(|path| self.symbols.intern(path))?
+                    .expect("expression syntax");
+                if self.sandbox.is_some() {
+                    self.check_limit(SandboxLimit::ExprOps, expr.op_count(&mut |_| 1), entry.span)?;
+                }
+                self.expressions.insert(key, expr);
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_node<'a>(
+        &mut self,
+        source: &UiBlueprint,
+        node: &'a Node,
+        body: &mut ManifestBody,
+        scope: &mut CompileScope<'a>,
+        depth: usize,
+    ) -> Checked<()> {
+        self.check_limit(SandboxLimit::Depth, depth, node.span)?;
+        let parameter = if scope.template_depth == Some(depth) {
+            body.parameter_node(node)
+        } else {
+            None
+        };
+        for entry in &*node.entries {
+            let default = parameter.and_then(|(index, value)| {
+                value
+                    .filter(|value| std::ptr::eq(*value, entry))
+                    .map(|_| index)
+            });
+            self.compile_entry(entry)?;
+            body.entry(self, source, entry, &scope.locals, default)?;
+            if let Some(index) = default {
+                body.parameter_default(index, self.manifest_direct(source, entry, &scope.locals));
+            }
+        }
+        if scope.template_depth.is_some() {
+            if node.tag == "use" {
+                let callee = source.qualified(node)?;
+                if scope.validate {
+                    self.compile_template(&callee, node.require_arg(0)?.span, depth + 1)?;
+                }
+                body.call(self, source, &callee, node, &scope.locals)?;
+            }
+            if scope.validate {
+                self.validate_element(node)?;
+            }
+        }
+        let local_count = scope.locals.len();
+        if node.tag == "for" {
+            scope.locals.extend(node.text("item"));
+            scope.locals.push("index");
+        }
+        if scope.validate {
+            validate_flow_keys(&node.children)?;
+        }
+        for child in &node.children {
+            self.compile_node(source, child, body, scope, depth + 1)?;
+        }
+        scope.locals.truncate(local_count);
+        Ok(())
+    }
+
+    accessors! {
         fn check_limit(&self, kind: SandboxLimit, count: usize, span: Span) -> Checked<()> =
             self.sandbox.as_ref().map_or(Ok(()), |sandbox| sandbox.policy.limits.check(kind, count, span));
         fn string_limit(&self) -> Option<usize> = Some(self.sandbox.as_ref()?.policy.limits.max_string_bytes);
@@ -265,31 +396,21 @@ impl CompiledModule {
         };
         *template = Template::Checking;
         let source = self.source.clone();
-        let body = &source.declarations[index].children;
-        let mut params = FxHashSet::default();
-        for node in body.iter().filter(|node| node.tag == "param") {
-            let name = node.name()?;
-            node.span.ensure(
-                crate::blueprint::namespace_segment(name) && params.insert(name),
-                "invalid or duplicate template parameter",
-            )?;
-        }
-        validate_flow_keys(body)?;
-        for node in body {
-            self.compile_node(node, Some(&mut SmallVec::new()), depth)?;
-        }
+        self.compile_body(
+            &source,
+            &source.declarations[index].children,
+            index,
+            depth,
+            true,
+        )?;
         self.templates
             .insert(name.into(), Template::Compiled(index));
         Ok(())
     }
-    fn validate_element(&mut self, node: &Node, _locals: &[SmolStr], depth: usize) -> Checked<()> {
+    fn validate_element(&self, node: &Node) -> Checked<()> {
         node.validate_host_slot()?;
         node.text_selectable()?;
         node.text_edit_config()?;
-        if node.tag == "use" {
-            let callee = self.source.qualified(node)?;
-            self.compile_template(&callee, node.require_arg(0)?.span, depth + 1)?;
-        }
         if let Some(spec) = self.custom_tag(&node.tag) {
             spec.validate(self, node)?;
         }
@@ -918,7 +1039,8 @@ impl Expansion<'_> {
                         } else {
                             decl.entries.clone()
                         };
-                        PropertyValue::Declaration(entries, effect.clone())
+                        let effect = effect.resolve(|entry| self.read(&scope, entry))?;
+                        PropertyValue::Declaration(entries, effect)
                     }
                     None => self.property(
                         &scope,
@@ -990,12 +1112,7 @@ impl Expansion<'_> {
             {
                 continue;
             }
-            let (prop, binding) = if field == "value" && entry.name.is_none() && node.tag == "icon"
-            {
-                ("icon-path", false)
-            } else {
-                prop_name(&node.tag, field)
-            };
+            let (prop, binding) = prop_name(&node.tag, field);
             let value = if !binding
                 && let Some(effect) = Effect::inline(&self.program.source, node, prop, entry)?
             {

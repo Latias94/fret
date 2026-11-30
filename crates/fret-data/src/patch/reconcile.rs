@@ -103,6 +103,12 @@ impl MountChanges {
     pub(super) fn replace(&mut self, id: NodeId, values: ActiveProps, effects_changed: bool) {
         let old = self.props(id);
         if old != values.as_slice() || effects_changed {
+            let has_layer =
+                find_prop(old, "layer").is_some() || find_prop(&values, "layer").is_some();
+            let configure = old.iter().chain(&values).any(|(name, _)| {
+                self.configuration_property(name, has_layer)
+                    && find_prop(old, name) != find_prop(&values, name)
+            });
             let changed: SmallVec<[_; 2]> = old
                 .iter()
                 .chain(&values)
@@ -111,6 +117,9 @@ impl MountChanges {
                 .collect();
             for field in changed {
                 self.mark_semantics(id, field);
+            }
+            if configure {
+                self.configuration.insert(id);
             }
             self.changed(id);
             self.values.insert(id, values);
@@ -127,25 +136,31 @@ impl MountChanges {
             if let Some(field) = SemanticProperty::from_name(prop) {
                 self.mark_semantics(id, field);
             }
-            if self.selector_attrs.contains(prop)
-                || self.rtl_rules && prop == "direction"
-                || matches!(prop, "part" | "class" | "@caller-class" | "material")
-                || prop.starts_with("class:")
-                || event_property(prop)
-                || layer_property(prop) && (prop == "layer" || self.prop(id, "layer").is_some())
-            {
+            if self.configuration_property(prop, self.prop(id, "layer").is_some()) {
                 self.configuration.insert(id);
             }
             self.changed(id);
         }
     }
+    fn configuration_property(&self, prop: &str, has_layer: bool) -> bool {
+        self.selector_attrs.contains(prop)
+            || self.rtl_rules && prop == "direction"
+            || matches!(prop, "part" | "class" | "@caller-class" | "material")
+            || prop.starts_with("class:")
+            || event_property(prop)
+            || layer_property(prop) && (prop == "layer" || has_layer)
+    }
     accessors! {
         fn remove(&mut self, id: NodeId, host_container: bool) -> () = {
             self.values.remove(&id);
             self.semantics.remove(&id);
-            self.sessions_reset.remove(&id);
             self.configuration.remove(&id);
-            if self.pending.remove(&id) != Some(Change::Spawned) || host_container { self.record(id, Change::Removed); }
+            if self.track_changes {
+                self.sessions_reset.remove(&id);
+                if self.pending.remove(&id) != Some(Change::Spawned) || host_container {
+                    self.pending.insert(id, Change::Removed);
+                }
+            }
         };
     }
 }
@@ -160,6 +175,7 @@ data_records! {
         nodes: SparseSecondaryMap<NodeId, MountedNode>, token: MountToken, themes: ThemeStack,
         links: Option<Box<LinkIndex>>, dropped_mounts: Weak<DroppedMounts>,
         layers: FxHashMap<NodeId, Option<LayerRequest>>, layer_surface: Option<NodeId>, rtl: bool,
+        exiting: FxHashSet<NodeId>,
     }
 }
 
@@ -235,6 +251,8 @@ impl MountedBlueprint {
         /// Returns the host's confirmation prompt for a sandboxed action.
         pub fn action_confirmation(&self, store: &DataStore, action: ActionId) -> Option<&str> =
             { self.check_store(store).ok()?; store.mount_changes(self.token)?; self.sandbox()?.confirmation(store.action_interner().resolve(action)?) };
+        /// Drains the coalesced changes recorded with [`MountOptions::track_changes`].
+        /// Returns an empty delta when tracking is disabled or the mount is not active in `store`.
         pub fn take_delta(&self, store: &mut DataStore) -> MountDelta = {
             if self.check_store(store).is_err() || store.mount_changes(self.token).is_none() { return MountDelta::default(); }
             store.mount_changes_mut(self.token).take_delta()
@@ -284,6 +302,7 @@ impl MountedBlueprint {
             return Ok(FlushStats::default());
         }
         self.ensure_root(tree)?;
+        self.reap_exits(tree, store);
         let derived = store.evaluate_derived(tree);
         if store
             .mount_changes(self.token)
@@ -301,6 +320,18 @@ impl MountedBlueprint {
             return Err(PatchError::MissingNode(self.root).into());
         }
         Ok(())
+    }
+
+    fn reap_exits(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+        let finished: SmallVec<[_; 4]> = self
+            .exiting
+            .iter()
+            .copied()
+            .filter(|&id| !tree.animation_running(id))
+            .collect();
+        for id in finished {
+            self.remove(tree, store, id);
+        }
     }
 
     fn flush_changes(
@@ -439,6 +470,26 @@ impl MountedBlueprint {
         if self.layers.get(&id) == Some(&request) {
             return false;
         }
+        if request == Some(LayerRequest::Parked)
+            && tree.layers().contains(id)
+            && tree.start_exit(id)
+        {
+            tree.set_pseudo_state(id, PseudoState::OPEN, false);
+            self.layers.insert(id, request);
+            return false;
+        }
+        let was_exiting = tree.pseudo_state(id).contains(PseudoState::EXITING);
+        if was_exiting {
+            tree.cancel_exit(id);
+            if let Some(node) = self.nodes.get(id) {
+                let animation = node
+                    .effects
+                    .as_ref()
+                    .and_then(|effects| effects.animation.as_deref())
+                    .cloned();
+                tree.set_animation(id, animation);
+            }
+        }
         let _ = tree.close_layer(id);
         match request {
             Some(LayerRequest::Open(surface, layer)) => {
@@ -527,7 +578,8 @@ impl MountedBlueprint {
             true
         };
         /// Removes the mount from its owning tree and returns its final delta.
-        /// A different owner or a retired mount yields an empty delta.
+        /// With tracking disabled, the mount is still removed but the delta is empty.
+        /// A different owner or a retired mount also yields an empty delta.
         pub fn unmount(&mut self, tree: &mut UiTree, store: &mut DataStore) -> MountDelta = {
             if self.check_owner(tree, store).is_err() || store.mount_changes(self.token).is_none() { return MountDelta::default(); }
             let root = std::mem::take(&mut self.root);
@@ -774,12 +826,17 @@ impl MountedBlueprint {
             let mut reset = false;
             let id = if let Some(index) = previous {
                 let id = std::mem::take(&mut old[index]);
+                let resumed = self.exiting.remove(&id);
+                if resumed {
+                    tree.cancel_exit(id);
+                }
                 reset = self.nodes[id].session_compatibility(
                     &node,
                     ancestor_reset,
                     item.positional,
                     resets.reload,
-                ) == SessionCompatibility::Reset;
+                ) == SessionCompatibility::Reset
+                    || resumed;
                 if reset {
                     let focused: SmallVec<[_; 1]> = tree
                         .focused_seats()
@@ -875,7 +932,12 @@ impl MountedBlueprint {
             next.push(id);
         }
         for id in old.into_iter().filter(|id| *id != NodeId::default()) {
-            self.remove(tree, store, id);
+            if self.exiting.contains(&id) || tree.start_exit(id) {
+                self.exiting.insert(id);
+                next.push(id);
+            } else {
+                self.remove(tree, store, id);
+            }
         }
         if has_external {
             let authored = |id| self.nodes.contains_key(id);
@@ -903,6 +965,7 @@ impl MountedBlueprint {
         while let Some(id) = nodes.pop() {
             nodes.extend_from_slice(tree.children(id));
             self.layers.remove(&id);
+            self.exiting.remove(&id);
             if let Some(node) = self.nodes.remove(id) {
                 store
                     .mount_changes_mut(self.token)
@@ -916,13 +979,16 @@ impl MountedBlueprint {
 
 accessors! {
     /// Mounts a template with local values and tokens scoped to `namespace`.
+    /// Enable delta tracking via [`MountOptions::track_changes`] on [`CompiledModule::mount`].
     pub fn mount_blueprint(tree: &mut UiTree, store: &mut DataStore, blueprint: UiBlueprint,
         template: &str, namespace: Option<MountId>) -> Result<MountedBlueprint> =
         mount_blueprint_with_tags(tree, store, blueprint, template, namespace, &[]);
     /// Mounts a template and validates registered third-party tags on mount and source reload.
+    /// For delta tracking, compile with `custom_tags` and enable [`MountOptions::track_changes`]
+    /// on [`CompiledModule::mount`].
     pub fn mount_blueprint_with_tags(tree: &mut UiTree, store: &mut DataStore, blueprint: UiBlueprint,
         template: &str, namespace: Option<MountId>, custom_tags: &[CustomTagSpec]) -> Result<MountedBlueprint> =
-        mount_internal(tree, store, Arc::new(blueprint), template, namespace, custom_tags, None).map_err(Into::into);
+        mount_internal(tree, store, Arc::new(blueprint), template, MountOptions { namespace, ..Default::default() }, custom_tags, None).map_err(Into::into);
     /// Applies a validated source change in place, preserving surviving node identities.
     pub fn patch_blueprint(tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,
         blueprint: UiBlueprint) -> Result<()> =
@@ -931,11 +997,11 @@ accessors! {
 
 accessors! {
     pub(crate) fn mount_internal(tree: &mut UiTree, store: &mut DataStore, source: Arc<UiBlueprint>,
-        template: &str, namespace: Option<MountId>, custom_tags: &[CustomTagSpec], sandbox: Option<Sandbox>) -> Checked<MountedBlueprint> = {
+        template: &str, options: MountOptions, custom_tags: &[CustomTagSpec], sandbox: Option<Sandbox>) -> Checked<MountedBlueprint> = {
         if let Some(sandbox) = &sandbox { sandbox.validate_source(&source)?; }
         let program = Arc::new(CompiledModule::lower(source, custom_tags, sandbox)?);
         if let Some(sandbox) = &program.sandbox { sandbox.validate_module(&program, store, template)?; }
-        mount_compiled(tree, store, program, template, MountOptions { namespace, track_changes: true })
+        mount_compiled(tree, store, program, template, options)
     };
     fn mount_compiled(tree: &mut UiTree, store: &mut DataStore, program: Arc<CompiledModule>,
         template: &str, options: MountOptions) -> Checked<MountedBlueprint> = {
@@ -949,7 +1015,7 @@ accessors! {
             tree: tree.id(), store: store.id(), root: NodeId::default(), template: template.into(), namespace,
             program: Arc::clone(&program),
             nodes: SparseSecondaryMap::new(), token, themes: ThemeStack::new(), links: None, dropped_mounts,
-            layers: FxHashMap::default(), layer_surface: None, rtl: tree.root_direction().is_rtl(),
+            layers: FxHashMap::default(), layer_surface: None, rtl: tree.root_direction().is_rtl(), exiting: FxHashSet::default(),
         };
         if let Err(error) = mounted.apply(tree, store, Some((program, &FxHashSet::default())), None) {
             mounted.unmount(tree, store);
@@ -1002,14 +1068,14 @@ impl UiBlueprint {
 impl CompiledModule {
     /// Describes the dependencies reachable from one compiled entry template.
     pub fn manifest(&self, template: &str) -> Result<crate::blueprint::BlueprintManifest> {
-        self.template(template, Span::default())?;
-        self.source.manifest_for(template, Some(self))
+        self.reachable_manifest(template)
     }
 
     pub(crate) fn documents(&self) -> &UiBlueprint {
         &self.source
     }
 
+    /// Mounts this module with independent local state and optional delta tracking.
     pub fn mount(
         self: &Arc<Self>,
         tree: &mut UiTree,

@@ -17,9 +17,7 @@ use fret_core::{
 use fret_data::{
     BlueprintError, DataStore, UiBlueprint,
     frame::{SurfaceFrame, SurfaceFrameInput},
-    patch::{
-        CustomTagSpec, MountDelta, MountedBlueprint, mount_blueprint_with_tags, patch_blueprint,
-    },
+    patch::{CustomTagSpec, MountDelta, MountOptions, MountedBlueprint, patch_blueprint},
 };
 use fret_render::DrawList;
 #[cfg(feature = "widgets")]
@@ -145,17 +143,37 @@ impl FretTester {
         Self::mount_with_store(blueprint, template, size, tags, DataStore::new())
     }
 
-    /// Mounts with preconfigured host paths, asset handles, and locale metadata.
+    /// Mounts with preconfigured host paths, asset handles, and locale metadata without tracking deltas.
     pub fn mount_with_store(
         blueprint: UiBlueprint,
         template: &str,
         size: (f32, f32),
         tags: &[CustomTagSpec],
+        store: DataStore,
+    ) -> Result<Self, TestError> {
+        Self::mount_with_options(
+            blueprint,
+            template,
+            size,
+            tags,
+            store,
+            MountOptions::default(),
+        )
+    }
+
+    /// Mounts with explicit options. Set `track_changes` to use deltas in [`Self::sync_mount`].
+    pub fn mount_with_options(
+        blueprint: UiBlueprint,
+        template: &str,
+        size: (f32, f32),
+        tags: &[CustomTagSpec],
         mut store: DataStore,
+        options: MountOptions,
     ) -> Result<Self, TestError> {
         let mut tree = UiTree::new();
-        let mounted =
-            mount_blueprint_with_tags(&mut tree, &mut store, blueprint, template, None, tags)?;
+        let mounted = blueprint
+            .compile(tags)?
+            .mount(&mut tree, &mut store, template, options)?;
         let mut tester = Self::new(tree, store, mounted.root(), size);
         tester.mounted = Some(mounted);
         Ok(tester)
@@ -178,6 +196,7 @@ impl FretTester {
     pub fn mounted(&self) -> Option<&MountedBlueprint> {
         self.mounted.as_ref()
     }
+    /// Drains the mount's delta, which is empty unless change tracking was enabled.
     pub fn take_delta(&mut self) -> Option<MountDelta> {
         self.mounted
             .as_ref()

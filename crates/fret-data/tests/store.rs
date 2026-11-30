@@ -996,7 +996,11 @@ fn localizer_replacement_and_revision_both_invalidate() {
     assert_eq!(store.flush(&mut tree).derived_evaluated, 1);
     assert_eq!(store.revision(PathId::LOCALE_REV), Some(3));
     assert_eq!(store.flush(&mut tree).derived_evaluated, 0);
-    store.set_localizer(None);
+    assert_eq!(store.localizer().unwrap().locale(), "ar");
+    assert_eq!(store.localizer_mut().unwrap().revision(), 9);
+    let localizer = store.take_localizer().unwrap();
+    assert_eq!(localizer.direction(), Direction::Rtl);
+    assert!(store.take_localizer().is_none());
     assert_eq!(store.flush(&mut tree).derived_evaluated, 1);
     assert_eq!(
         (tree.root_locale(), tree.root_direction()),

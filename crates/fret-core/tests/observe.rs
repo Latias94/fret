@@ -259,7 +259,7 @@ fn observing_an_empty_frame_reports_the_last_root_removal() {
 
 #[test]
 fn motion_defers_one_affine_refresh_for_many_transformed_nodes_until_input() {
-    use fret_core::behaviors::{Animation, Curve, KeyframeTrack, MotionProperty};
+    use fret_core::behaviors::{Animation, KeyframeTrack, MotionProperty};
     use fret_core::{InputEvent, PointerId, UiValue};
 
     let mut tree = UiTree::new();
@@ -268,9 +268,6 @@ fn motion_defers_one_affine_refresh_for_many_transformed_nodes_until_input() {
     tree.set_observer(Some(Arc::new(Observer(trace.clone()))));
     let anim = Animation {
         duration: 2.0,
-        curve: Curve::Linear,
-        looping: false,
-        essential: false,
         tracks: vec![
             KeyframeTrack::new(
                 MotionProperty::TranslateX,
@@ -278,6 +275,7 @@ fn motion_defers_one_affine_refresh_for_many_transformed_nodes_until_input() {
             )
             .unwrap(),
         ],
+        ..Animation::default()
     };
     let ids: Vec<_> = (0..8)
         .map(|i| {

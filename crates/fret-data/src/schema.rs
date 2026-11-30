@@ -62,9 +62,11 @@ impl<'a> PropSchema<'a> {
             "align-self" => Enum(&["auto", "start", "center", "end", "stretch", "baseline"]),
             "pointer-events" => Enum(&["auto", "none", "box-none", "box-only"]),
             "grid-template-columns" | "grid-template-rows" => Text,
-            "value" | "text" | "label" | "font-family" | "locale" | "haptic" | "class" | "id"
-            | "item" | "key" | "commit" | "fallback" | "labelled-by" | "described-by"
-            | "aria-label" | "role" | "cursor" | "isolation" | "blend-mode" => Text,
+            "value" | "text" | "label" | "icon-path" | "font-family" | "locale" | "haptic"
+            | "class" | "id" | "item" | "key" | "commit" | "fallback" | "labelled-by"
+            | "described-by" | "aria-label" | "role" | "cursor" | "isolation" | "blend-mode" => {
+                Text
+            }
             field if field.starts_with("on-") => Text,
             field if field.starts_with("cue-") => Asset,
             _ if edge.is_some() => Length,
@@ -86,6 +88,7 @@ pub fn canonical_property<'a>(tag: &str, name: &'a str) -> &'a str {
         "border-bottom-right-radius" => "radius-bottom-right",
         "border-bottom-left-radius" => "radius-bottom-left",
         "text" | "label" if is_text_tag(tag) => "value",
+        "value" | "path" if tag == "icon" => "icon-path",
         "atlas" => "texture",
         name => name,
     }

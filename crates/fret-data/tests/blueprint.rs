@@ -336,6 +336,119 @@ fn manifest_does_not_resolve_a_free_write_against_a_caller_loop() {
 }
 
 #[test]
+fn compiled_manifest_resolves_incoming_arguments_per_entry() {
+    let source = r#"
+        template Field {
+            text_input bind:value="{target}" on-change=commit
+            text "{hint}"
+        }
+        template Wrapper { use Field target="{value}" hint="{label}"; }
+        template Inactive { use Wrapper value="{inactive.value}"; }
+        template Main {
+            use Wrapper value="{editor.name}" label="{editor.hint}"
+            use Wrapper value="{editor.alias}" label=provided
+        }
+    "#;
+    let blueprint = parse_blueprint(source).unwrap();
+    let document = blueprint.extract_manifest().unwrap();
+    assert!(
+        document
+            .read_paths
+            .iter()
+            .any(|path| path.name == "inactive.value")
+    );
+    let module = blueprint.compile(&[]).unwrap();
+
+    let main = module.manifest("Main").unwrap();
+    let read_names: Vec<_> = main
+        .read_paths
+        .iter()
+        .map(|path| path.name.as_str())
+        .collect();
+    assert_eq!(read_names, ["editor.name", "editor.hint", "editor.alias"]);
+    let writes: Vec<_> = main
+        .write_paths
+        .iter()
+        .map(|path| path.name.as_str())
+        .collect();
+    assert_eq!(writes, ["editor.alias", "editor.name"]);
+    for write in &main.write_paths {
+        let text = &source[write.span.start..write.span.start + write.span.len];
+        assert_eq!(text.trim(), format!("value=\"{{{}}}\"", write.name));
+    }
+    assert_eq!(main.actions.len(), 1);
+    assert_eq!(main.actions[0].name, "commit");
+    assert_eq!(
+        main.templates
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Field", "Wrapper", "Main"]
+    );
+
+    let inactive = module.manifest("Inactive").unwrap();
+    assert_eq!(inactive.write_paths[0].name, "inactive.value");
+    assert!(inactive.read_paths.iter().any(|path| path.name == "label"));
+    assert!(
+        !inactive
+            .read_paths
+            .iter()
+            .any(|path| path.name == "editor.name")
+    );
+    let field = module.manifest("Field").unwrap();
+    assert_eq!(field.write_paths[0].name, "target");
+    assert_eq!(module.manifest("Main").unwrap(), main);
+    assert!(module.manifest("Missing").is_err());
+}
+
+#[test]
+fn compiled_manifest_uses_parameter_defaults_only_at_calls_that_need_them() {
+    let blueprint = parse_blueprint(
+        r#"
+        template Field {
+            param target "{editor.default_name}"
+            text_input bind:value="{target}"
+        }
+        template Provided { use Field target="{editor.name}"; }
+        template Main { use Field; }
+        "#,
+    )
+    .unwrap();
+    let module = blueprint.compile(&[]).unwrap();
+    for (template, name) in [("Provided", "editor.name"), ("Main", "editor.default_name")] {
+        let manifest = module.manifest(template).unwrap();
+        let [read] = manifest.read_paths.as_slice() else {
+            panic!("unexpected reads: {:?}", manifest.read_paths)
+        };
+        let [write] = manifest.write_paths.as_slice() else {
+            panic!("unexpected writes: {:?}", manifest.write_paths)
+        };
+        assert_eq!(read.name, name);
+        assert_eq!(write, read);
+    }
+}
+
+#[test]
+fn manifest_keeps_both_roles_of_asset_action_entries() {
+    use fret_data::asset::AssetRef;
+    use std::sync::Arc;
+
+    let mut source = parse_blueprint(
+        "template Main { use Button; }\ntemplate Button { button on-click=accept; }",
+    )
+    .unwrap();
+    let button = &mut source.declarations[1].children[0];
+    Arc::make_mut(&mut button.entries)[0].value = PropExpr::Asset(AssetRef::new("accept").unwrap());
+    let document = source.extract_manifest().unwrap();
+    let entry = source.compile(&[]).unwrap().manifest("Main").unwrap();
+    assert_eq!(entry.actions, document.actions);
+    assert_eq!(entry.assets, document.assets);
+    assert_eq!(entry.actions.len(), 1);
+    assert_eq!(entry.actions[0].name, "accept");
+    assert_eq!(entry.assets, entry.actions);
+}
+
+#[test]
 fn rejects_valueless_tokens_at_the_token_span() {
     for source in [
         "tokens { accent; }",

@@ -17,7 +17,7 @@ use fret_data::{
     DataStore, UiValue,
     expr::CompiledExpr,
     parse_blueprint,
-    patch::{mount_blueprint, patch_blueprint},
+    patch::{MountOptions, patch_blueprint},
 };
 use fret_render::{Color, DrawList};
 
@@ -367,14 +367,20 @@ fn reload_frame() -> impl FnMut(usize) -> Measurement {
     ];
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mount = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_blueprint(&sources[0]).expect("reload source"),
-        "Main",
-        None,
-    )
-    .expect("reload fixture mount");
+    let mut mount = parse_blueprint(&sources[0])
+        .expect("reload source")
+        .compile(&[])
+        .expect("compiled reload source")
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        )
+        .expect("reload fixture mount");
     let root = mount.root();
     let scroller = tree.children(root)[0];
     let children = tree.children(scroller).to_vec();

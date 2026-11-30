@@ -9,7 +9,7 @@ use fret_data::{
 
 use crate::{Grid, GridError, GridLayout, GridOptions, PoolChange, ScrollAnchor};
 
-/// Register this spec with `mount_blueprint_with_tags` for the `data_grid` skin tag.
+/// Compile with this spec for the `data_grid` skin tag and enable `MountOptions::track_changes`.
 pub const DATA_GRID_TAG: CustomTagSpec = CustomTagSpec::new(
     "data_grid",
     &[

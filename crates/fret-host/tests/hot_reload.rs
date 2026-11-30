@@ -6,7 +6,7 @@ mod native {
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
 
-    use fret_data::asset::{AssetProvider, AssetStatus, AssetUri, load_blueprint};
+    use fret_data::asset::{AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint};
     use fret_host::hot_reload::FsAssetProvider;
 
     fn watched(root: &Path) -> (FsAssetProvider, Receiver<()>) {
@@ -67,7 +67,9 @@ mod native {
 
         fs::write(root.join(colors), "state \"color\" 1\n").unwrap();
         wait_for(&mut assets, &wake, &[colors]);
-        let blueprint = load_blueprint(&mut assets, &hud).unwrap().unwrap();
+        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &hud).unwrap() else {
+            panic!("the missing import should now be ready");
+        };
         assert_eq!(blueprint.dependencies.len(), 3);
         assert_eq!(blueprint.dependencies[2].rev, missing_rev + 1);
 
@@ -88,6 +90,31 @@ mod native {
         wait_for(&mut assets, &wake, &[colors]);
         assert!(matches!(assets.fetch(colors), AssetStatus::NotFound));
         assert_eq!(assets.revision(colors), Some(missing_rev + 4));
+    }
+
+    #[test]
+    fn released_assets_leave_the_snapshot_cache_and_can_be_fetched_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut assets, wake) = watched(dir.path());
+        let removed = AssetUri::new("removed.fret").unwrap();
+        let retained = "retained.fret";
+        fs::write(dir.path().join(removed.as_str()), b"previous").unwrap();
+        fs::write(dir.path().join(retained), b"previous").unwrap();
+        let AssetStatus::Ready { bytes, .. } = assets.fetch(removed.as_str()) else {
+            panic!("expected cached bytes");
+        };
+        let rev = ready_bytes(&mut assets, retained, b"previous");
+
+        assets.release(&removed);
+        assets.release(&removed);
+        assert_eq!(assets.revision(removed.as_str()), None);
+        assert_eq!(bytes.as_ref(), b"previous");
+        fs::write(dir.path().join(removed.as_str()), b"updated").unwrap();
+        fs::write(dir.path().join(retained), b"updated").unwrap();
+        wait_for(&mut assets, &wake, &[retained]);
+        assert_eq!(assets.revision(removed.as_str()), None);
+        assert_eq!(ready_bytes(&mut assets, retained, b"updated"), rev + 1);
+        ready_bytes(&mut assets, removed.as_str(), b"updated");
     }
 
     #[test]

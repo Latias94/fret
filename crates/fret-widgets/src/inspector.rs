@@ -16,7 +16,7 @@ use fret_data::{
     BlueprintDraft, DataStore, FieldKind, FieldMeta, MountId, NodeAddress, PatchOp, PathOrigin,
     SandboxPolicy, UiReflect, UiSchema, UiValue as Value, ValidationIssue,
     blueprint::{BlueprintEntry, BlueprintError, PropExpr, parse_blueprint},
-    patch::{MountedBlueprint, canonical_property, mount_blueprint},
+    patch::{MountOptions, MountedBlueprint, canonical_property},
 };
 use fret_render::{BatchBreakCounts, BatchBreakReason, Color};
 use smol_str::{SmolStr, format_smolstr};
@@ -751,7 +751,15 @@ impl VisualInspector {
         let blueprint = parse_blueprint(include_str!("visual_inspector.fret"))?;
         let sequence = VISUAL_MOUNT.fetch_add(1, Ordering::Relaxed);
         let namespace = MountId(format_smolstr!("fret.visual.{sequence}"));
-        let panel = mount_blueprint(tree, store, blueprint, "VisualInspector", Some(namespace))?;
+        let panel = blueprint.compile(&[])?.mount(
+            tree,
+            store,
+            "VisualInspector",
+            MountOptions {
+                namespace: Some(namespace),
+                track_changes: true,
+            },
+        )?;
         let root = panel.root();
         tree.node_mut(root)
             .and_then(|mut node| node.set_semantics(Some(debug_semantics())))

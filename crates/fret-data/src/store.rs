@@ -124,7 +124,7 @@ data_records! {
         node: NodeId, prop: SmolStr, expr: BindingExpr, selector: Option<(PathId, ValueKey)>,
         // Reverse indices in the same order as the expression's static dependencies.
         readers: SmallVec<[usize; 2]>,
-        previous: Option<UiValue>, pending: Option<Refresh>, animated: bool, owner: MountToken,
+        previous: Option<UiValue>, pending: Option<Refresh>, owner: MountToken,
     }
     [Default] struct BindingReaders { direct: Readers, selectors: FxHashMap<ValueKey, Readers> }
     [] struct TreeSubscriptions {
@@ -383,7 +383,7 @@ impl Subscriptions {
                 readers: SmallVec::new(),
                 previous: None,
                 pending: None,
-                animated: false, owner,
+                owner,
             });
             let binding = &mut self.bindings[id];
             binding.readers = binding
@@ -922,7 +922,7 @@ impl DataStore {
         /// Replaces the node's bindings. A pre-applied value supersedes queued work for that property.
         pub fn replace_bindings<E: Into<BindingExpr>>(&mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput<E>>) -> () = {
             self.reap_dropped_mounts();
-            self.replace_owned_bindings(tree, node, bindings, None, |_| false);
+            self.replace_owned_bindings(tree, node, bindings, None);
         };
         /// Adds missing property bindings while preserving existing subscriptions and queued work.
         pub fn bind_defaults<E: Into<BindingExpr>>(&mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput<E>>) -> () = {
@@ -946,6 +946,13 @@ impl DataStore {
         pub fn set_localizer(&mut self, localizer: Option<Box<dyn Localizer>>) -> () = {
             if localizer.is_some() || self.state.localizer.is_some() { self.state.environment.locale_revision = None; }
             self.state.localizer = localizer;
+        };
+        pub fn localizer(&self) -> Option<&dyn Localizer> = self.state.localizer.as_deref();
+        pub fn localizer_mut(&mut self) -> Option<&mut (dyn Localizer + 'static)> = self.state.localizer.as_deref_mut();
+        pub fn take_localizer(&mut self) -> Option<Box<dyn Localizer>> = {
+            let localizer = self.state.localizer.take();
+            if localizer.is_some() { self.state.environment.locale_revision = None; }
+            localizer
         };
         /// Applies UI-local edits and returns host edits and triggers in their original order.
         pub fn drain_actions(&mut self, tree: &mut UiTree) -> Vec<UiAction> =
@@ -1005,7 +1012,6 @@ impl DataStore {
         node: NodeId,
         bindings: impl IntoIterator<Item = BindingInput<E>>,
         owner: Option<(MountToken, Option<usize>)>,
-        animated: impl Fn(&str) -> bool,
     ) {
         if tree.kind(node).is_none() {
             return;
@@ -1069,8 +1075,6 @@ impl DataStore {
                 subs.insert(node, links.owner, (property, expr, seed), values)
             };
             if let Some(id) = id {
-                let binding = &mut subs.bindings[id];
-                binding.animated = animated(&binding.prop);
                 links.bindings.push(id);
             }
         }
@@ -1151,13 +1155,11 @@ impl DataStore {
                     let links = nodes.get(binding.node);
                     let max_bytes = links.and_then(|node| node.max_string_bytes).unwrap_or(usize::MAX);
                     let Ok(value) = self.state.eval_binding(&binding.expr, &mut self.scratch, binding.previous.as_ref(), max_bytes) else { return false };
-                    if !binding.animated {
-                        let introduces_material = binding.prop == "material"
-                            && !matches!(tree.kind(binding.node), Some(NodeKind::Custom { .. }));
-                        let patched = tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property(&binding.prop, &value));
-                        stats.bindings_patched += usize::from(patched);
-                        if patched && introduces_material { promoted.push((binding.node, binding.owner)); }
-                    }
+                    let introduces_material = binding.prop == "material"
+                        && !matches!(tree.kind(binding.node), Some(NodeKind::Custom { .. }));
+                    let patched = tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property(&binding.prop, &value));
+                    stats.bindings_patched += usize::from(patched);
+                    if patched && introduces_material { promoted.push((binding.node, binding.owner)); }
                     if binding.previous.as_ref().is_none_or(|previous| !values_equal(previous, &value)) {
                         if let Some(mount) = self.mounts.get_mut(&binding.owner) {
                             mount.changes.update_binding(binding.node, &binding.prop, &value);

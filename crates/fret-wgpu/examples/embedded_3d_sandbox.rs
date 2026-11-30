@@ -218,11 +218,13 @@ impl Hud {
             ("hud.preview_uv", UiValue::Vec4([0.5, 0.0, 1.0, 1.0])),
             ("hud.insets", UiValue::Vec4([7.0; 4])),
             ("hud.viewport", UiValue::Texture(VIEWPORT)),
-            (GLOW_SHADER, UiValue::I64(i64::from(glow.0))),
-            (PARTICLE_SHADER, UiValue::I64(i64::from(particles.0))),
         ] {
             let path = store.path(name);
             let _ = store.set(path, value);
+        }
+        for (uri, id) in [(GLOW_SHADER, glow), (PARTICLE_SHADER, particles)] {
+            let path = store.path(&format!("$asset::{uri}"));
+            let _ = store.set(path, UiValue::I64(i64::from(id.0)));
         }
         let cooling_path = store.path("hud.cooling");
         let _ = store.set(cooling_path, UiValue::Bool(false));

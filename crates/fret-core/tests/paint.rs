@@ -206,6 +206,81 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
 }
 
 #[test]
+fn pending_textures_and_materials_keep_the_fallback_and_accept_ready_handles() {
+    for (pending, ready) in [
+        (
+            NodeKind::Sprite {
+                texture: TextureId(0),
+                uv: UvRect::FULL,
+                nine_slice: None,
+            },
+            NodeKind::Sprite {
+                texture: TextureId(1),
+                uv: UvRect::FULL,
+                nine_slice: None,
+            },
+        ),
+        (
+            NodeKind::Viewport {
+                texture: TextureId(0),
+                uv: UvRect::FULL,
+                interactive: true,
+            },
+            NodeKind::Viewport {
+                texture: TextureId(1),
+                uv: UvRect::FULL,
+                interactive: true,
+            },
+        ),
+        (
+            NodeKind::custom(MaterialId(0)),
+            NodeKind::custom(MaterialId(1)),
+        ),
+    ] {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(
+            pending,
+            NodeStyle::default().with(|style| {
+                style.background = Color::WHITE;
+            }),
+        );
+        tree.node_mut(node)
+            .unwrap()
+            .set_bounds(Rect::new(0.0, 0.0, 40.0, 30.0))
+            .unwrap();
+        let mut text = TextLayoutCache::new();
+        let mut paint = PaintCache::new();
+        let mut list = DrawList::new();
+        extract_draw_list(&tree, node, &mut text, &mut paint, 1.0, &mut list);
+        assert!(matches!(
+            list.commands(),
+            [DrawCmd::SdfQuad {
+                fill: Color::WHITE,
+                ..
+            }]
+        ));
+        tree.node_mut(node).unwrap().set_kind(ready).unwrap();
+        extract_draw_list(&tree, node, &mut text, &mut paint, 1.0, &mut list);
+        assert!(matches!(
+            list.commands(),
+            [
+                DrawCmd::SdfQuad { .. },
+                DrawCmd::Sprite {
+                    texture: TextureId(1),
+                    ..
+                } | DrawCmd::ExternalTexture {
+                    texture: TextureId(1),
+                    ..
+                } | DrawCmd::CustomMaterial {
+                    material: MaterialId(1),
+                    ..
+                }
+            ]
+        ));
+    }
+}
+
+#[test]
 fn translates_cached_glyph_origins_after_a_local_bounds_change() {
     let mut tree = UiTree::new();
     let text = tree.spawn(

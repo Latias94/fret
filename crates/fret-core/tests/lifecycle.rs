@@ -1,6 +1,4 @@
-use fret_core::behaviors::{
-    Animation, Curve, KeyframeTrack, Layer, LayerKind, MotionProperty, Tooltip,
-};
+use fret_core::behaviors::{Animation, KeyframeTrack, Layer, LayerKind, MotionProperty, Tooltip};
 use fret_core::input::{PointerCapture, PointerPhase};
 use fret_core::layout::{Display, FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics};
 use fret_core::text::TextEditConfig;
@@ -477,10 +475,7 @@ fn completing_a_one_shot_releases_its_player_without_resetting_the_final_sample(
     let mut tree = UiTree::new();
     let node = tree.spawn(NodeKind::Box, NodeStyle::default());
     let animation = Animation {
-        duration: 1.0,
-        curve: Curve::Linear,
-        looping: false,
-        essential: false,
+        fill: fret_core::behaviors::AnimationFill::Forwards,
         tracks: vec![
             KeyframeTrack::new(
                 MotionProperty::Opacity,
@@ -488,6 +483,7 @@ fn completing_a_one_shot_releases_its_player_without_resetting_the_final_sample(
             )
             .unwrap(),
         ],
+        ..Animation::default()
     };
     tree.set_animation(node, Some(animation.clone()));
     assert!(tree.tick_animations(0.5));

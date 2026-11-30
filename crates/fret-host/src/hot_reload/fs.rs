@@ -312,6 +312,10 @@ impl AssetProvider for FsAssetProvider {
     fn revision(&self, uri: &str) -> Option<u64> {
         self.assets.get(&AssetUri::new(uri).ok()?).map(|a| a.rev)
     }
+
+    fn release(&mut self, uri: &AssetUri) {
+        self.assets.remove(uri);
+    }
 }
 
 #[cfg(all(test, unix))]

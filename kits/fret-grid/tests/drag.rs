@@ -3,7 +3,7 @@ use fret_core::{
     input::{DropZone, PointerPhase},
     layout::{LayoutPass, Length, Overflow, ViewportMetrics},
 };
-use fret_data::{DataStore, parse_blueprint, patch::mount_blueprint_with_tags};
+use fret_data::{DataStore, parse_blueprint, patch::MountOptions};
 use fret_grid::{
     Cell, DATA_GRID_TAG, Grid, GridItem, GridLayout, GridMounts, GridSection, GridSlot,
 };
@@ -343,15 +343,20 @@ fn sibling_mounted_grids_transfer_items_in_one_tree() {
             }
         }
     "#;
-    let mounted = mount_blueprint_with_tags(
-        &mut tree,
-        &mut store,
-        parse_blueprint(source).unwrap(),
-        "Transfer",
-        None,
-        &[DATA_GRID_TAG],
-    )
-    .unwrap();
+    let mounted = parse_blueprint(source)
+        .unwrap()
+        .compile(&[DATA_GRID_TAG])
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "Transfer",
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let root = mounted.root();
     let container = tree.children(root)[0];
     let origin = tree.children(container)[0];

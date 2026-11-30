@@ -9,7 +9,7 @@ use crate::value::UiValue::{self, Bool, Color, F64, I64, Null};
 use MotionProperty::*;
 use PropExpr::{Asset, Literal};
 use fret_core::behaviors::{
-    Animation,
+    Animation, AnimationDirection, AnimationFill, AnimationIterations,
     Curve::{self, *},
     KeyframeTrack, MotionProperty, TransitionSpec,
 };
@@ -19,13 +19,79 @@ use fret_core::input::{
     HapticKind,
 };
 use fret_core::layout::Length::Px;
-use fret_core::{NodeId, NodeStyle, UiTree};
+use fret_core::{NodeId, UiTree};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
 
-pub(crate) type Keyframes = FxHashMap<SmolStr, Vec<KeyframeTrack>>;
+pub(crate) type Keyframes = FxHashMap<SmolStr, Arc<[AuthoredTrack]>>;
+
+#[derive(Debug)]
+pub(crate) struct AuthoredTrack {
+    property: MotionProperty,
+    frames: Vec<(f32, Entry)>,
+}
+
+impl PartialEq for AuthoredTrack {
+    fn eq(&self, other: &Self) -> bool {
+        self.property == other.property
+            && self
+                .frames
+                .iter()
+                .map(|(at, entry)| (at, &entry.value))
+                .eq(other.frames.iter().map(|(at, entry)| (at, &entry.value)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Timeline {
+    animation: Arc<Animation>,
+    tokens: Option<Arc<[AuthoredTrack]>>,
+}
+
+impl Timeline {
+    fn new(mut animation: Animation, tracks: &Arc<[AuthoredTrack]>) -> Result<Self> {
+        let uses_tokens = tracks
+            .iter()
+            .flat_map(|track| &track.frames)
+            .any(|(_, entry)| matches!(entry.value, PropExpr::Token(_)));
+        if !uses_tokens {
+            animation.tracks = resolve_tracks(tracks, |entry| -> Result<_> {
+                Ok(entry.literal().unwrap_or(Null))
+            })?;
+        }
+        Ok(Self {
+            animation: Arc::new(animation),
+            tokens: uses_tokens.then(|| tracks.clone()),
+        })
+    }
+}
+
+fn resolve_tracks<E: From<crate::BlueprintError>>(
+    tracks: &[AuthoredTrack],
+    mut read: impl FnMut(&Entry) -> std::result::Result<UiValue, E>,
+) -> std::result::Result<Vec<KeyframeTrack>, E> {
+    tracks
+        .iter()
+        .map(|track| {
+            let frames = track
+                .frames
+                .iter()
+                .map(|(at, entry)| {
+                    let value = read(entry)?;
+                    Ok((*at, keyframe_value(track.property, value, entry.span)?))
+                })
+                .collect::<std::result::Result<_, E>>()?;
+            let span = track
+                .frames
+                .first()
+                .map_or(SourceSpan::default(), |(_, entry)| entry.span);
+            KeyframeTrack::new(track.property, frames)
+                .map_err(|error| invalid(span, error.to_string()).into())
+        })
+        .collect()
+}
 macro_rules! named_values {
     ($($vis:vis const $table:ident: $ty:ty = $($name:literal => $variant:ident),+;)+) => {
         $($vis const $table: &[(&str, $ty)] = &[$(($name, $variant)),+];)+
@@ -33,7 +99,8 @@ macro_rules! named_values {
 }
 named_values! {
     pub(crate) const TRANSFORM_PROPERTIES: MotionProperty = "translate-x" => TranslateX,
-        "translate-y" => TranslateY, "scale-x" => ScaleX, "scale-y" => ScaleY, "rotation" => Rotation;
+        "translate-y" => TranslateY, "scale-x" => ScaleX, "scale-y" => ScaleY, "rotation" => Rotation,
+        "origin-x" => OriginX, "origin-y" => OriginY;
     const CUES: CueTrigger = "cue-hover" => Hover, "cue-focus" => Focus,
         "cue-click" => Click, "cue-disabled" => Disabled, "cue-value-change" => ValueChange,
         "cue-open" => Open, "cue-close" => Close, "cue-drag-start" => DragStart,
@@ -64,7 +131,10 @@ pub(crate) fn keyframes(source: &UiBlueprint) -> Result<Keyframes> {
                 let (_, frames) = tracks.entry(prop as u8).or_insert((prop, Vec::new()));
                 let unique = frames.last().is_none_or(|&(at, _)| at != offset);
                 node.span.ensure(unique, "duplicate keyframe property")?;
-                frames.push((offset, keyframe_value(prop, entry)?));
+                if !matches!(entry.value, PropExpr::Token(_)) {
+                    keyframe_value(prop, entry.literal().unwrap_or(Null), entry.span)?;
+                }
+                frames.push((offset, entry.clone()));
             }
         }
         node.span.ensure(
@@ -75,10 +145,9 @@ pub(crate) fn keyframes(source: &UiBlueprint) -> Result<Keyframes> {
             .into_values()
             .map(|(property, mut frames)| {
                 frames.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                KeyframeTrack::new(property, frames)
-                    .map_err(|error| crate::blueprint::invalid(node.span, error.to_string()))
+                AuthoredTrack { property, frames }
             })
-            .collect::<Result<_>>()?;
+            .collect();
         let unique = names.insert(name.into(), tracks).is_none();
         node.span.ensure(unique, "duplicate keyframes name")?;
     }
@@ -87,7 +156,7 @@ pub(crate) fn keyframes(source: &UiBlueprint) -> Result<Keyframes> {
 data_records! {
     [Clone, PartialEq] pub(crate) enum Effect {
         Cue(CueTrigger, Option<CueSpec>), Transition(MotionProperty, TransitionSpec),
-        Animation(Option<Arc<Animation>>),
+        Animation(Option<Timeline>), Exit(Option<Timeline>), Layout(Option<TransitionSpec>),
     }
 }
 impl Effect {
@@ -97,7 +166,8 @@ impl Effect {
             let cue = tag.starts_with("cue-");
             let params: &[&str] = match tag {
                 "transition" => &["duration", "curve"],
-                "animation" => &["duration", "curve", "loop", "essential"],
+                "animation" | "exit" => &["duration", "delay", "curve", "fill", "iterations", "direction", "essential"],
+                "layout-transition" => &["duration", "curve"],
                 _ if cue => &["haptic"],
                 _ => return Ok(None),
             };
@@ -117,23 +187,72 @@ impl Effect {
                 let property = property(first.require_text("expected a name")?, node.span)?;
                 return Ok(Some(Self::Transition(property, timing(node)?)));
             }
+            if tag == "layout-transition" {
+                if first.value == Literal(Null) {
+                    return Ok(Some(Self::Layout(None)));
+                }
+                let spec = timing_at(node, 0)?;
+                return Ok(Some(Self::Layout((spec.duration > 0.0).then_some(spec))));
+            }
             if first.value == Literal(Null) && node.entries.len() == 1 {
-                return Ok(Some(Self::Animation(None)));
+                return Ok(Some(if tag == "exit" { Self::Exit(None) } else { Self::Animation(None) }));
             }
             let name = source.canonical_name(first.span.file_id, first.require_text("expected a name")?);
             let tracks = keyframes.get(name.as_ref()).ok_or_else(|| invalid(first.span, format!("unknown keyframes `{name}`")))?;
             let TransitionSpec { duration, curve } = timing(node)?;
             node.span.ensure(duration > 0.0, "animation duration must be positive")?;
-            Ok(Some(Self::Animation(Some(Arc::new(Animation {
-                duration, curve, tracks: tracks.clone(),
-                looping: flag(node.prop("loop"))?, essential: flag(node.prop("essential"))?,
-            })))))
+            let delay = node.prop("delay").map_or(Ok(0.0), |entry| entry.need(number(entry), "expected a finite delay in seconds or ms").map(|ms| ms / 1000.0))?;
+            let fill = node.prop("fill").map_or(Ok(AnimationFill::None), |entry| Ok(match entry.as_str() {
+                Some("none") => AnimationFill::None, Some("forwards") => AnimationFill::Forwards,
+                Some("backwards") => AnimationFill::Backwards, Some("both") => AnimationFill::Both,
+                _ => return fail(entry.span, "expected none, forwards, backwards, or both"),
+            }))?;
+            let direction = node.prop("direction").map_or(Ok(AnimationDirection::Normal), |entry| Ok(match entry.as_str() {
+                Some("normal") => AnimationDirection::Normal, Some("alternate") => AnimationDirection::Alternate,
+                _ => return fail(entry.span, "expected normal or alternate"),
+            }))?;
+            let iterations = node.prop("iterations").map_or(Ok(AnimationIterations::Count(NonZeroU32::MIN)), parse_iterations)?;
+            node.span.ensure(tag != "exit" || iterations != AnimationIterations::Infinite, "exit animations must be finite")?;
+            let timeline = Timeline::new(Animation {
+                duration, delay, curve, fill, iterations, direction,
+                essential: flag(node.prop("essential"))?, tracks: Vec::new(),
+            }, tracks)?;
+            Ok(Some(if tag == "exit" { Self::Exit(Some(timeline)) } else { Self::Animation(Some(timeline)) }))
         };
         pub(crate) fn inline(source: &UiBlueprint, node: &Node, name: &str, entry: &Entry) -> Result<Option<Self>> = match name {
             "transition" | "animation" => fail(entry.span, "motion declarations belong in style blocks"),
+            "layout-transition" => {
+                let duration = number(entry).filter(|duration| *duration >= 0.0);
+                if entry.value == Literal(Null) { return Ok(Some(Self::Layout(None))); }
+                let duration = entry.need(duration, "expected a layout transition duration")? / 1000.0;
+                Ok(Some(Self::Layout((duration > 0.0).then_some(TransitionSpec { duration, curve: Linear }))))
+            }
             name if name.starts_with("cue-") => Self::cue(source, name, entry, node.prop("haptic")).map(Some),
             _ => Ok(None),
         };
+    }
+
+    pub(crate) fn resolve<E: From<crate::BlueprintError>>(
+        &self,
+        read: impl FnMut(&Entry) -> std::result::Result<UiValue, E>,
+    ) -> std::result::Result<Self, E> {
+        let (Self::Animation(Some(timeline)) | Self::Exit(Some(timeline))) = self else {
+            return Ok(self.clone());
+        };
+        let Some(tracks) = &timeline.tokens else {
+            return Ok(self.clone());
+        };
+        let mut animation = (*timeline.animation).clone();
+        animation.tracks = resolve_tracks(tracks, read)?;
+        let timeline = Some(Timeline {
+            animation: Arc::new(animation),
+            tokens: None,
+        });
+        Ok(if matches!(self, Self::Exit(_)) {
+            Self::Exit(timeline)
+        } else {
+            Self::Animation(timeline)
+        })
     }
     fn cue(
         source: &UiBlueprint,
@@ -167,12 +286,17 @@ accessors! {
         .ok_or_else(|| invalid(span, format!("unsupported motion property `{name}`")));
     fn number(entry: &Entry) -> Option<f32> = numeric(entry, false);
     fn unit_interval(entry: &Entry) -> Option<f32> = number(entry).filter(|value| (0.0..=1.0).contains(value));
-    fn keyframe_value(property: MotionProperty, entry: &Entry) -> Result<UiValue> = {
+    fn keyframe_value(property: MotionProperty, value: UiValue, span: SourceSpan) -> Result<UiValue> = {
         if matches!(property, Background | BorderColor | TextColor | Tint) {
-            return entry.need(entry.literal().filter(|value| matches!(value, Color(_))), "expected a keyframe color");
+            let value = super::patch::coerce_kind(value, crate::ValueKind::Color);
+            return need(matches!(value, Color(_) | Null).then_some(value), span, "expected a keyframe color");
         }
-        let value = numeric(entry, matches!(property, TranslateX | TranslateY));
-        entry.need(value, "expected a finite keyframe number").map(|value| F64(value.into()))
+        let number = match value {
+            I64(value) => Some(value as f32), F64(value) => Some(value as f32),
+            UiValue::Length(Px(value)) if matches!(property, TranslateX | TranslateY) => Some(value),
+            Null => return Ok(Null), _ => None,
+        };
+        need(number.filter(|value| value.is_finite()), span, "expected a finite keyframe number").map(|value| F64(value.into()))
     };
     fn numeric(entry: &Entry, pixels: bool) -> Option<f32> = {
         let value = match entry.value {
@@ -186,8 +310,9 @@ accessors! {
     fn flag(entry: Option<&Entry>) -> Result<bool> = entry.map_or(Ok(false), |entry| match entry.value {
         Literal(Bool(value)) => Ok(value), _ => fail(entry.span, "expected a boolean"),
     });
-    fn timing(node: &Node) -> Result<TransitionSpec> = {
-        let mut args = node.args().skip(1);
+    fn timing(node: &Node) -> Result<TransitionSpec> = timing_at(node, 1);
+    fn timing_at(node: &Node, skip: usize) -> Result<TransitionSpec> = {
+        let mut args = node.args().skip(skip);
         let duration = need(node.prop("duration").or_else(|| args.next()), node.span, "expected a motion duration")?;
         let ms = number(duration).filter(|ms| *ms >= 0.0);
         let duration = duration.need(ms, "expected a finite, non-negative duration")? / 1000.0;
@@ -196,6 +321,18 @@ accessors! {
         })?;
         Ok(TransitionSpec { duration, curve })
     };
+}
+fn parse_iterations(entry: &Entry) -> Result<AnimationIterations> {
+    if entry.as_str() == Some("infinite") {
+        return Ok(AnimationIterations::Infinite);
+    }
+    let count = match entry.value {
+        Literal(I64(value)) => u32::try_from(value).ok().and_then(NonZeroU32::new),
+        _ => None,
+    };
+    entry
+        .need(count, "expected a positive iteration count or infinite")
+        .map(AnimationIterations::Count)
 }
 fn easing<'a>(curve: &Entry, args: impl Iterator<Item = &'a Entry>) -> Option<Curve> {
     let args: SmallVec<[_; 4]> = args.collect();
@@ -231,6 +368,7 @@ data_records! {
     [Default, PartialEq] pub(crate) struct Effects {
         transitions: SmallVec<[(MotionProperty, TransitionSpec); 2]>,
         cues: [Option<Option<CueSpec>>; CUES.len()], pub(crate) animation: Option<Arc<Animation>>,
+        pub(crate) exit: Option<Arc<Animation>>, pub(crate) layout: Option<TransitionSpec>,
     }
 }
 impl Effects {
@@ -241,7 +379,13 @@ impl Effects {
                 self.transitions.push((*property, *spec));
             }
             Effect::Cue(trigger, cue) => self.cues[*trigger as usize] = Some(cue.clone()),
-            Effect::Animation(animation) => self.animation.clone_from(animation),
+            Effect::Animation(timeline) => {
+                self.animation = timeline.as_ref().map(|timeline| timeline.animation.clone())
+            }
+            Effect::Exit(timeline) => {
+                self.exit = timeline.as_ref().map(|timeline| timeline.animation.clone())
+            }
+            Effect::Layout(spec) => self.layout = *spec,
         }
     }
     pub(crate) fn finish(&mut self) {
@@ -262,18 +406,6 @@ impl Effects {
             let index = trigger as usize;
             if self.cues[index] != old.cues[index] {
                 tree.set_cue(id, trigger, self.cues[index].clone().flatten());
-            }
-        }
-    }
-    pub(crate) fn preserve_animation_style(&self, style: &mut NodeStyle, current: &NodeStyle) {
-        for track in self.animation.iter().flat_map(|a| &a.tracks) {
-            match track.property() {
-                Background => style.background = current.background,
-                BorderColor => style.border_color = current.border_color,
-                TextColor => style.text_color = current.text_color,
-                Tint => style.tint = current.tint,
-                Opacity => style.opacity = current.opacity,
-                _ => {}
             }
         }
     }

@@ -6,11 +6,9 @@ use crate::{
     asset::{AssetDependency, AssetRef, AssetUri},
     expr::CompiledExpr as Expr,
     macros::{accessors, data_records},
-    patch::CompiledModule,
+    patch::extract_manifest,
     schema::{PropSchema, PropType, edge_group, edges},
-    value::{
-        PathId, PathInterner, PathOrigin, UiValue, is_asset_path, is_system_token, token_path,
-    },
+    value::{PathId, PathOrigin, UiValue, is_asset_path, is_system_token, token_path},
 };
 use PropExpr::*;
 use UiValue as V;
@@ -20,7 +18,6 @@ use fret_core::{
     layout::{Length, SafeEdge},
 };
 use fret_render::Color;
-use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{borrow::Cow, sync::Arc};
@@ -100,10 +97,6 @@ impl BlueprintNode {
             self.entries.iter().filter(|entry| entry.name.is_none());
         pub(crate) fn text(&self, name: &str) -> Option<&str> = self.prop(name)?.as_str();
         pub(crate) fn key(&self) -> Option<&str> = self.text("id").or_else(|| self.text("key").filter(|_| self.tag != "for"));
-        fn use_parameter(&self, name: &str) -> Option<&BlueprintEntry> =
-            self.prop(name).filter(|entry| use_argument(entry).is_some());
-        fn named_arg(&self) -> Option<(&str, SourceSpan)> =
-            self.arg(0).and_then(|entry| Some((entry.as_str()?, entry.span)));
         pub(crate) fn require_arg(&self, index: usize) -> Parsed<&BlueprintEntry> = self.arg(index)
             .ok_or_else(|| invalid(self.span, format!("missing argument {}", index + 1)));
         pub(crate) fn name(&self) -> Parsed<&str> = self.require_arg(0)?.require_text("expected a name");
@@ -414,7 +407,11 @@ fn parse_node(
     let (signature, block) =
         syntax(scope, tag).ok_or_else(|| invalid(span, format!("unknown declaration `{tag}`")))?;
     let is_loop = scope == Template && tag == "for";
-    let motion = scope == Style && matches!(tag, "transition" | "animation");
+    let motion = scope == Style
+        && matches!(
+            tag,
+            "transition" | "animation" | "exit" | "layout-transition"
+        );
     let has_named_duration = motion
         && raw
             .entries
@@ -435,9 +432,13 @@ fn parse_node(
             _ => Value,
         };
         let field = name.unwrap_or(tag);
-        let duration =
-            name == Some("duration") || name.is_none() && !has_named_duration && position == 1;
-        if motion && duration {
+        let duration_position = usize::from(tag != "layout-transition");
+        let duration = matches!(name, Some("duration" | "delay"))
+            || name.is_none() && !has_named_duration && position == duration_position
+            || scope == Template
+                && name == Some("layout-transition")
+                && !matches!(entry.value.kind, RawKind::Null);
+        if (motion || scope == Template && name == Some("layout-transition")) && duration {
             span.ensure(
                 duration_has_unit(entry),
                 "motion durations require a quoted unit or (ms)/(s)",
@@ -625,262 +626,12 @@ accessors! {
     };
 }
 
-struct Manifest<'a> {
-    source: &'a UiBlueprint,
-    module: Option<&'a CompiledModule>,
-    symbols: PathInterner,
-    local_paths: FxHashSet<SmolStr>,
-    calls: FxHashMap<SmolStr, Vec<Call<'a>>>,
-    provided: FxHashMap<SmolStr, FxHashSet<&'a str>>,
-    out: BlueprintManifest,
-}
-type Locals<'a> = SmallVec<[&'a str; 4]>;
-struct Call<'a> {
-    caller: SmolStr,
-    node: &'a BlueprintNode,
-    locals: Locals<'a>,
-}
 impl UiBlueprint {
-    /// Describes the document's host dependencies, with `Main` treated as an entry point.
+    /// Describes the whole document, treating `Main` as an independent entry point.
     pub fn extract_manifest(&self) -> Parsed<BlueprintManifest> {
-        self.manifest_for("Main", None)
-    }
-
-    pub(crate) fn manifest_for(
-        &self,
-        entry: &str,
-        module: Option<&CompiledModule>,
-    ) -> Parsed<BlueprintManifest> {
-        let mut scan = Manifest {
-            source: self,
-            module,
-            symbols: PathInterner::default(),
-            local_paths: FxHashSet::default(),
-            calls: FxHashMap::default(),
-            provided: FxHashMap::default(),
-            out: BlueprintManifest::default(),
-        };
-        let mut locals = Locals::new();
-        let mut forward = FxHashMap::<SmolStr, Vec<SmolStr>>::default();
-        for node in &self.declarations {
-            match node.tag.as_str() {
-                "template" => scan.index_calls(node, &mut locals, &mut forward)?,
-                "import" => scan.asset(node.import_uri()?, node.span)?,
-                "state" | "computed" => scan.local_paths.extend(
-                    node.named_arg()
-                        .map(|(name, _)| self.canonical_name(node.span.file_id, name).into()),
-                ),
-                _ => {}
-            }
-        }
-        let mut reachable = FxHashSet::default();
-        if module.is_some() {
-            let mut pending = vec![SmolStr::new(entry)];
-            while let Some(next) = pending.pop() {
-                if reachable.insert(next.clone()) {
-                    pending.extend(forward.get(&next).into_iter().flatten().cloned());
-                }
-            }
-            scan.calls.retain(|_, calls| {
-                calls.retain(|call| reachable.contains(&call.caller));
-                !calls.is_empty()
-            });
-        }
-        scan.calls.remove(entry);
-        for (name, calls) in &scan.calls {
-            let mut calls = calls.iter();
-            if let Some(first) = calls.next() {
-                let mut params: FxHashSet<_> =
-                    first.node.entries.iter().filter_map(use_argument).collect();
-                for call in calls {
-                    params.retain(|param| call.node.use_parameter(param).is_some());
-                }
-                scan.provided.insert(name.clone(), params);
-            }
-        }
-        for node in self.declarations.iter().filter(|node| node.tag != "import") {
-            if module.is_some()
-                && node.tag == "template"
-                && !reachable.contains(self.qualified(node)?.as_ref())
-            {
-                continue;
-            }
-            let template = scan.declaration(node);
-            let body = match node.tag.as_str() {
-                "style" | "template" => node.children.as_slice(),
-                _ => std::slice::from_ref(node),
-            };
-            walk_nodes(body, &mut locals, &mut |node, locals| {
-                node.entries
-                    .iter()
-                    .try_for_each(|entry| scan.entry(&template, entry, locals))
-            })?;
-        }
-        Ok(scan.out)
+        extract_manifest(self)
     }
 }
 accessors! {
-    fn record(entries: &mut Vec<ManifestEntry>, name: impl Into<SmolStr>, span: SourceSpan) -> () =
-        entries.push(ManifestEntry { name: name.into(), span });
     pub(crate) fn path_head(path: &str) -> &str = path.split_once('.').map_or(path, |(head, _)| head);
-}
-fn walk_nodes<'a>(
-    nodes: &'a [BlueprintNode],
-    locals: &mut Locals<'a>,
-    visit: &mut impl FnMut(&'a BlueprintNode, &Locals<'a>) -> Parsed<()>,
-) -> Parsed<()> {
-    let depth = locals.len();
-    for node in nodes {
-        visit(node, locals)?;
-        if node.tag == "for" {
-            locals.extend(node.text("item"));
-            locals.push("index");
-        }
-        walk_nodes(&node.children, locals, visit)?;
-        locals.truncate(depth);
-    }
-    Ok(())
-}
-impl<'a> Manifest<'a> {
-    accessors! {
-        fn symbol(&self, id: PathId) -> &str = self.module.map_or(&self.symbols, CompiledModule::symbols).resolve(id).expect("compiled path");
-        fn asset(&mut self, reference: &AssetRef, span: SourceSpan) -> Parsed<()> = {
-            let uri = self.source.asset_uri(span, reference)?;
-            record(&mut self.out.assets, uri.as_str(), span);
-            Ok(())
-        };
-        fn canonical_path(&self, path: &str, span: SourceSpan) -> SmolStr =
-            self.source.path_name(span.file_id, path, |name| self.local_paths.contains(name)).0.into();
-    }
-    fn expression(&mut self, entry: &BlueprintEntry) -> Parsed<Option<Expr>> {
-        if let Some(module) = self.module {
-            return Ok(module.expression(entry).cloned().or_else(|| {
-                let Token(name) = &entry.value else {
-                    return None;
-                };
-                module.symbols().id(name).map(Expr::Direct)
-            }));
-        }
-        entry.compile(|path| self.symbols.intern(path))
-    }
-    fn declaration<'n>(&mut self, node: &'n BlueprintNode) -> Cow<'n, str> {
-        let Some((name, span)) = node.named_arg() else {
-            return "".into();
-        };
-        let out = &mut self.out;
-        let tag = node.tag.as_str();
-        let canonical = || self.source.canonical_name(node.span.file_id, name);
-        match tag {
-            "state" | "computed" => record(&mut out.write_paths, canonical(), span),
-            "extern" => record(&mut out.read_paths, name, span),
-            "action" => record(&mut out.actions, name, span),
-            "template" => {
-                let template = canonical();
-                record(&mut out.templates, template.as_ref(), node.span);
-                return template;
-            }
-            _ => {}
-        }
-        "".into()
-    }
-    fn entry(&mut self, template: &str, entry: &BlueprintEntry, locals: &[&str]) -> Parsed<()> {
-        let span = entry.span;
-        let field = entry.field();
-        if let Asset(uri) = &entry.value {
-            self.asset(uri, span)?;
-        }
-        if field.starts_with("on-")
-            && let Some(action) = entry.as_str()
-        {
-            record(&mut self.out.actions, action, span);
-        }
-        let expr = self.expression(entry)?;
-        if field.starts_with("bind:") {
-            let direct = expr.as_ref().and_then(Expr::direct_path);
-            let path = entry.need(direct, "two-way binding requires a path")?;
-            if !locals.contains(&path_head(self.symbol(path))) {
-                self.write_paths(template, path, span)?;
-            }
-        }
-        let provided = self.provided.get(template);
-        for id in expr.iter().flat_map(Expr::dependencies) {
-            let path = self.symbol(id);
-            if path.starts_with("@slot:") {
-                continue;
-            }
-            let head = path_head(path);
-            let local =
-                || locals.contains(&head) || provided.is_some_and(|params| params.contains(head));
-            if token_path(path) || !local() {
-                let name = self.canonical_path(path, span);
-                record(&mut self.out.read_paths, name, span);
-            }
-        }
-        Ok(())
-    }
-    fn write_paths(&mut self, template: &str, path: PathId, span: SourceSpan) -> Parsed<()> {
-        let mut pending = vec![(template, path, span)];
-        let mut seen = FxHashSet::default();
-        while let Some((template, path, span)) = pending.pop() {
-            if !seen.insert((template, path, span)) {
-                continue;
-            }
-            let name = SmolStr::new(self.symbol(path));
-            let head = path_head(&name);
-            let calls = self.calls.get(template).map_or(&[][..], Vec::as_slice);
-            let mut free = calls.is_empty();
-            for call in calls {
-                let Some(arg) = call.node.use_parameter(head) else {
-                    free = true;
-                    continue;
-                };
-                let expr = if let Some(module) = self.module {
-                    module.expression(arg).cloned()
-                } else {
-                    arg.compile(|name| self.symbols.intern(name))?
-                };
-                if let Some(path) = expr.and_then(|expr| expr.direct_path())
-                    && name == head
-                    && !call.locals.contains(&path_head(self.symbol(path)))
-                {
-                    pending.push((&call.caller, path, arg.span));
-                }
-            }
-            if free {
-                let canonical = self.canonical_path(&name, span);
-                record(&mut self.out.write_paths, canonical, span);
-            }
-        }
-        Ok(())
-    }
-    fn index_calls(
-        &mut self,
-        caller: &'a BlueprintNode,
-        locals: &mut Locals<'a>,
-        forward: &mut FxHashMap<SmolStr, Vec<SmolStr>>,
-    ) -> Parsed<()> {
-        let caller_name = SmolStr::from(self.source.qualified(caller)?);
-        walk_nodes(&caller.children, locals, &mut |node, locals| {
-            if node.tag == "use" {
-                let callee = SmolStr::from(self.source.qualified(node)?);
-                if self.module.is_none() {
-                    record(
-                        &mut self.out.templates,
-                        callee.clone(),
-                        node.require_arg(0)?.span,
-                    );
-                }
-                forward
-                    .entry(caller_name.clone())
-                    .or_default()
-                    .push(callee.clone());
-                self.calls.entry(callee).or_default().push(Call {
-                    caller: caller_name.clone(),
-                    node,
-                    locals: locals.clone(),
-                });
-            }
-            Ok(())
-        })
-    }
 }

@@ -20,13 +20,18 @@ use fret_data::{
     expr::CompiledExpr,
     i18n::{L10nRequest, Localizer},
     patch::{
-        CustomPropSpec, CustomTagSpec, MountDelta, MountOwnership, mount_blueprint,
+        CustomPropSpec, CustomTagSpec, MountDelta, MountOptions, MountOwnership, mount_blueprint,
         mount_blueprint_with_tags, patch_blueprint,
     },
     store::FlushStats,
 };
 use fret_render::{Color, MaterialId};
 use smol_str::SmolStr;
+
+const TRACK_CHANGES: MountOptions = MountOptions {
+    namespace: None,
+    track_changes: true,
+};
 
 #[test]
 fn typed_key_mismatch_and_retired_mount_reject_without_modifying_the_store() {
@@ -397,7 +402,11 @@ fn positional_slots_preserve_explicit_editor_ids_on_reload() {
         )
         .unwrap()
     };
-    let mut mounted = mount_blueprint(&mut tree, &mut store, source(), "Main", None).unwrap();
+    let mut mounted = source()
+        .compile(&[])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+        .unwrap();
     let field = tree.children(mounted.root())[0];
     mounted.take_delta(&mut store);
     tree.set_focus(Some(field));
@@ -448,14 +457,12 @@ fn span_only_reload_keeps_clean_presentation_and_updates_provenance() {
     let source = r##"style ".cue" { cue-click "ui/click.ogg"; }; template Main { button "Save" id=save class=cue; }"##;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mount = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_blueprint(source).unwrap(),
-        "Main",
-        None,
-    )
-    .unwrap();
+    let mut mount = parse_blueprint(source)
+        .unwrap()
+        .compile(&[])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+        .unwrap();
     let button = tree.children(mount.root())[0];
     let span = mount.source_span(button).unwrap();
     let cue = mount
@@ -544,8 +551,6 @@ fn part_rules_match_exposed_parts_but_not_named_classes() {
 
 #[test]
 fn an_immutable_compiled_module_can_mount_twice_with_distinct_state() {
-    use fret_data::patch::MountOptions;
-
     let module = parse_blueprint(
         r#"
         state counter 1
@@ -909,14 +914,12 @@ fn mount_delta_tracks_effective_values_and_reconciled_lifetimes() {
     let present = store.key::<bool>("present");
     let amount = store.key::<i64>("amount");
     let _ = store.set_typed(amount, 1);
-    let mut mounted = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_blueprint(source).unwrap(),
-        "Main",
-        None,
-    )
-    .unwrap();
+    let mut mounted = parse_blueprint(source)
+        .unwrap()
+        .compile(&[])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+        .unwrap();
     let id = tree.children(mounted.root())[0];
     assert_eq!(mounted.tag(id), Some("meter"));
     assert_eq!(mounted.tag(mounted.root()), None);
@@ -988,6 +991,36 @@ fn mount_delta_tracks_effective_values_and_reconciled_lifetimes() {
 }
 
 #[test]
+fn untracked_mount_does_not_retain_deltas_across_replacements() {
+    let slot_source = parse_blueprint("template Main { host_slot id=tools; }").unwrap();
+    let box_source = parse_blueprint("template Main { box id=tools; }").unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted =
+        mount_blueprint(&mut tree, &mut store, slot_source.clone(), "Main", None).unwrap();
+    let root = mounted.root();
+
+    for _ in 0..128 {
+        let slot = mounted.host_slot("tools").unwrap();
+        let child = tree
+            .spawn_child(slot, NodeKind::Box, Default::default())
+            .unwrap();
+        patch_blueprint(&mut tree, &mut store, &mut mounted, box_source.clone()).unwrap();
+        assert!(tree.kind(slot).is_none());
+        assert!(tree.kind(child).is_none());
+        assert_eq!(tree.children(root).len(), 1);
+        patch_blueprint(&mut tree, &mut store, &mut mounted, slot_source.clone()).unwrap();
+    }
+
+    assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
+    assert_eq!(
+        mounted.unmount(&mut tree, &mut store),
+        MountDelta::default()
+    );
+    assert!(tree.is_empty());
+}
+
+#[test]
 fn custom_tag_contract_rejects_invalid_mounts_and_patches_atomically() {
     let tags = [CustomTagSpec::new(
         "meter",
@@ -1019,15 +1052,12 @@ fn custom_tag_contract_rejects_invalid_mounts_and_patches_atomically() {
     assert_eq!(error.span.start, missing.find("meter").unwrap());
     assert!(error.message.contains("requires `level`"));
     let valid = "state level 3; template Main { meter id=stable level=\"{level}\" unit=kg; }";
-    let mut mounted = mount_blueprint_with_tags(
-        &mut tree,
-        &mut store,
-        parse_blueprint(valid).unwrap(),
-        "Main",
-        None,
-        &tags,
-    )
-    .unwrap();
+    let mut mounted = parse_blueprint(valid)
+        .unwrap()
+        .compile(&tags)
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+        .unwrap();
     let id = tree.children(mounted.root())[0];
     let local = store
         .find_path(&mounted.namespace().qualify("level"))
@@ -1101,15 +1131,12 @@ fn custom_props_survive_edge_names_aliases_and_typed_reload() {
     let mut store = DataStore::new();
     let hint = store.path("hint");
     let _ = store.set(hint, UiValue::Str("first".into()));
-    let mut mounted = mount_blueprint_with_tags(
-        &mut tree,
-        &mut store,
-        parse_blueprint(source).unwrap(),
-        "Main",
-        None,
-        &tags,
-    )
-    .unwrap();
+    let mut mounted = parse_blueprint(source)
+        .unwrap()
+        .compile(&tags)
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+        .unwrap();
     let id = tree.children(mounted.root())[0];
     let background = Some(UiValue::Color(Color::from_srgb8(0x22, 0x44, 0x66, 0xff)));
     for name in ["bg", "background"] {
@@ -2077,14 +2104,11 @@ fn reload_only_migrates_compatible_keyed_editor_sessions() {
         let opacity = store.key::<SmolStr>("opacity");
         let _ = store.set_typed(width, "宽度".into());
         let _ = store.set_typed(opacity, "透明度".into());
-        let mut mounted = mount_blueprint(
-            &mut tree,
-            &mut store,
-            document(&[field(identity, "width", "blur", "")]),
-            "Main",
-            None,
-        )
-        .unwrap();
+        let mut mounted = document(&[field(identity, "width", "blur", "")])
+            .compile(&[])
+            .unwrap()
+            .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+            .unwrap();
         let _ = mounted.take_delta(&mut store);
         let root = mounted.root();
         let id = tree.children(root)[0];
@@ -2167,14 +2191,12 @@ fn two_mounted_trees_flush_shared_paths_without_aliasing_node_ids() {
     let mut hud = UiTree::new();
     let mut world = UiTree::new();
     let mut mount = |tree: &mut UiTree, template| {
-        mount_blueprint(
-            tree,
-            &mut store,
-            parse_blueprint(source).unwrap(),
-            template,
-            None,
-        )
-        .unwrap()
+        parse_blueprint(source)
+            .unwrap()
+            .compile(&[])
+            .unwrap()
+            .mount(tree, &mut store, template, TRACK_CHANGES)
+            .unwrap()
     };
     let mut hud_mount = mount(&mut hud, "Hud");
     let mut world_mount = mount(&mut world, "World");
@@ -2228,11 +2250,13 @@ fn host_containers_keep_rust_children_in_place_through_patch_and_flow() {
     let show = store.key::<bool>("show");
     let rows = store.path("rows");
     let _ = store.set(rows, UiValue::List([row(1, "one"), row(2, "two")].into()));
-    let mut mounted = mount_blueprint_with_tags(
-        &mut tree, &mut store,
-        template("host_slot id=viewport_tools { text id=before; text id=after; }; curve_editor id=curve;"),
-        "Main", None, &tags,
-    ).unwrap();
+    let mut mounted = template(
+        "host_slot id=viewport_tools { text id=before; text id=after; }; curve_editor id=curve;",
+    )
+    .compile(&tags)
+    .unwrap()
+    .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+    .unwrap();
     let slot = mounted.host_slot("viewport_tools").unwrap();
     let panel = tree.children(mounted.root())[0];
     let curve = tree.children(panel)[1];
@@ -2401,14 +2425,12 @@ fn recovering_focus_skips_every_positional_field_reused_by_a_patch() {
 fn retagging_a_host_slot_before_the_first_delta_reports_its_removal() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mount = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_blueprint("template Main { host_slot id=tools; }").unwrap(),
-        "Main",
-        None,
-    )
-    .unwrap();
+    let mut mount = parse_blueprint("template Main { host_slot id=tools; }")
+        .unwrap()
+        .compile(&[])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+        .unwrap();
     let slot = mount.host_slot("tools").unwrap();
     let child = tree.spawn(NodeKind::Box, Default::default());
     tree.append_child(slot, child).unwrap();
@@ -2430,15 +2452,12 @@ fn retagging_a_host_slot_as_a_custom_container_removes_its_rust_subtree() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let tags = [CustomTagSpec::new("data_grid", &[])];
-    let mut mount = mount_blueprint_with_tags(
-        &mut tree,
-        &mut store,
-        parse_blueprint("template Main { host_slot id=tools; }").unwrap(),
-        "Main",
-        None,
-        &tags,
-    )
-    .unwrap();
+    let mut mount = parse_blueprint("template Main { host_slot id=tools; }")
+        .unwrap()
+        .compile(&tags)
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+        .unwrap();
     let slot = mount.host_slot("tools").unwrap();
     let child = tree.spawn(NodeKind::Box, Default::default());
     tree.append_child(slot, child).unwrap();
@@ -2615,14 +2634,12 @@ fn reusing_positional_slots_releases_capture_and_cancels_their_drag() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let source = r#"template Main { box; viewport; box id=compatible; }"#;
-    let mut mount = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_blueprint(source).unwrap(),
-        "Main",
-        None,
-    )
-    .unwrap();
+    let mut mount = parse_blueprint(source)
+        .unwrap()
+        .compile(&[])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+        .unwrap();
     let root = mount.root();
     let [draggable, captured, keyed]: [_; 3] = tree.children(root).try_into().unwrap();
     tree.node_mut(root)
@@ -2819,8 +2836,11 @@ fn explicit_editor_ids_survive_control_flow_but_not_positional_parent_replacemen
         let mut store = DataStore::new();
         let show = store.key::<bool>("show");
         let _ = store.set_typed(show, true);
-        let mut mount =
-            mount_blueprint(&mut tree, &mut store, document(&wrappers[0]), "Main", None).unwrap();
+        let mut mount = document(&wrappers[0])
+            .compile(&[])
+            .unwrap()
+            .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+            .unwrap();
         let root = mount.root();
         let branch = tree.children(root)[0];
         let input = tree.children(branch).first().copied().unwrap_or(branch);
@@ -2871,11 +2891,8 @@ fn runtime_flow_and_theme_refreshes_keep_unkeyed_sessions() {
     let mut store = DataStore::new();
     let show = store.key::<bool>("show");
     let _ = store.set_typed(show, false);
-    let mut mount = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_blueprint(
-            r##"
+    let mut mount = parse_blueprint(
+        r##"
         theme dark { style "text_input" { background "#000000"; }; }
         template Main {
             text_input value="original";
@@ -2883,11 +2900,11 @@ fn runtime_flow_and_theme_refreshes_keep_unkeyed_sessions() {
             if "{show}" { box; }
         }
     "##,
-        )
-        .unwrap(),
-        "Main",
-        None,
     )
+    .unwrap()
+    .compile(&[])
+    .unwrap()
+    .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
     .unwrap();
     let root = mount.root();
     let [input, scroll]: [_; 2] = tree.children(root).try_into().unwrap();
@@ -3150,14 +3167,19 @@ fn remove_tree_retires_mounts_and_preserves_other_trees() {
         )
         .unwrap()
     };
-    let mut retired = mount_blueprint(
-        &mut tree,
-        &mut store,
-        document(),
-        "Main",
-        Some(namespace.clone()),
-    )
-    .unwrap();
+    let mut retired = document()
+        .compile(&[])
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                namespace: Some(namespace.clone()),
+                ..TRACK_CHANGES
+            },
+        )
+        .unwrap();
     let mut live = mount_blueprint(&mut other, &mut store, document(), "Main", None).unwrap();
     let local = store.find_path(&namespace.qualify("count")).unwrap();
     let stale = tree.children(retired.root())[0];
@@ -3268,7 +3290,19 @@ fn a_mount_rejects_another_store_and_preserves_host_and_secret_origins() {
         assert_eq!(store.privacy(secret), Some(PathPrivacy::Secret));
     }
     let source = || parse_blueprint("computed derived \"2 + 3\"\ntemplate Main { box; }").unwrap();
-    let mut mount = mount_blueprint(&mut tree, &mut store, source(), "Main", Some(scope)).unwrap();
+    let mut mount = source()
+        .compile(&[])
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                namespace: Some(scope),
+                ..TRACK_CHANGES
+            },
+        )
+        .unwrap();
     assert!(mount.flush(&mut tree, &mut wrong).is_err());
     assert!(mount.set_themes(&mut tree, &mut wrong, []).is_err());
     assert!(patch_blueprint(&mut tree, &mut wrong, &mut mount, source()).is_err());
@@ -3308,7 +3342,6 @@ fn local_if_toggles_and_computed_lifetimes_allocate_independently_of_other_paths
         .bytes_total;
         let mut mount = mount_blueprint(&mut tree, &mut store, document(), "Main", None).unwrap();
         assert_eq!(tree.children(mount.root()).len(), 1);
-        mount.take_delta(&mut store);
         let toggle_bytes = allocation_counter::measure(|| {
             assert!(store.set_typed(visible, false));
             mount.flush(&mut tree, &mut store).unwrap();

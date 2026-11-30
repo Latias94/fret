@@ -385,7 +385,7 @@ impl WgpuUiRenderer {
             materials: FxHashMap::default(),
             atlas,
             registration_serial: 0,
-            next_material_id: 0,
+            next_material_id: 1,
             pipeline_owners: FxHashMap::default(),
         })
     }

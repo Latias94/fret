@@ -10,7 +10,10 @@ use fret_core::{
     input::{PointerCapture, PointerPhase},
     semantics::{SemanticActionRequest, SemanticsActions as A, SemanticsNumeric},
 };
-use fret_data::{DataStore, PathKey, parse_blueprint, patch::MountDelta};
+use fret_data::{
+    DataStore, PathKey, parse_blueprint,
+    patch::{MountDelta, MountOptions},
+};
 use fret_render::{DrawCmd, MaterialId};
 use fret_test::{Finder, FretTester, check_a11y_invariants};
 
@@ -34,12 +37,16 @@ fn number_fixture(source: &str) -> (FretTester, DragNumber, PathKey<f64>) {
     let path = store.key::<f64>("editor.exposure");
     let _ = store.set_typed(path, 10.0);
     let mut number = DragNumber::new(path.id(), store.get_typed(path).unwrap());
-    let mut ui = FretTester::mount_with_store(
+    let mut ui = FretTester::mount_with_options(
         parse_blueprint(source).unwrap(),
         "Main",
         (120.0, 72.0),
         &[DRAG_NUMBER_TAG],
         store,
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
     )
     .unwrap();
     assert!(

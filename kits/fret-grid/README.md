@@ -7,9 +7,9 @@ bands, overscan, and individually pinned cells.
 
 ## `data_grid` skin contract
 
-Register `DATA_GRID_TAG` with `mount_blueprint_with_tags` and pass each mount,
-binding, or patch delta to `GridMounts::apply_delta`. Use its removal callback
-to release slot subscriptions, for example `|tree, node| store.unsubscribe_node(tree.id(), node)`.
+Compile with `UiBlueprint::compile(&[DATA_GRID_TAG])` and set `MountOptions::track_changes`
+when mounting. Pass each mount, binding, or patch delta to `GridMounts::apply_delta`. Use its removal
+callback to release slot subscriptions, for example `|tree, node| store.unsubscribe_node(tree.id(), node)`.
 The host provides content, viewport dimensions, scroll offsets, and the visual skin.
 
 | Property | Type | Meaning |

@@ -14,7 +14,7 @@ use crate::{CellKey, ColumnKey, ColumnPin, DEFAULT_ROW_HEIGHT, Table, TableRowKe
 
 const ROW_HEIGHT_PROP: &str = "row-height";
 
-/// Register this spec with `fret_data::patch::mount_blueprint_with_tags`.
+/// Compile with this spec and enable `MountOptions::track_changes` when mounting.
 /// `row-height` accepts a positive logical pixel length and defaults to 24.
 pub const DATA_TABLE_TAG: CustomTagSpec = CustomTagSpec::new(
     "data_table",

@@ -283,8 +283,8 @@ fn a_store_flush_starts_a_transition_after_an_idle_tick() {
 #[test]
 fn keyframes_stay_at_their_playhead_through_reload_and_can_be_removed() {
     let source = r#"
-        style ".pulse" { animation pulse "1s" linear loop=#true; transition opacity "200ms" linear; }
-        style ".essential" { animation pulse "1s" linear loop=#true essential=#true; }
+        style ".pulse" { animation pulse "1s" linear iterations=infinite; transition opacity "200ms" linear; }
+        style ".essential" { animation pulse "1s" linear iterations=infinite essential=#true; }
         keyframes pulse { at 1.0 { opacity 1; translate-x "20px"; }; at 0.0 { opacity 0; translate-x 0; }; }
         template Main { box id=regular class=pulse opacity="{underlying}"; box id=essential class=essential; }
     "#;
@@ -324,7 +324,7 @@ fn keyframes_stay_at_their_playhead_through_reload_and_can_be_removed() {
     assert_eq!(tree.style(essential).unwrap().opacity, 0.75);
 
     let removed = source.replace(
-        "animation pulse \"1s\" linear loop=#true;",
+        "animation pulse \"1s\" linear iterations=infinite;",
         "animation #null;",
     );
     patch_blueprint(
@@ -426,4 +426,228 @@ fn authored_null_cue_clears_a_runtime_cue_on_a_retained_button() {
     assert_eq!(tree.children(root), &[button]);
     let _ = tree.dispatch(root, confirm, Default::default());
     assert!(tree.drain_cues().next().is_none());
+}
+
+#[test]
+fn delayed_keyframes_apply_all_fill_modes_and_yield_to_binding_updates() {
+    let source = r##"
+        tokens { tint "#ff0000"; }
+        keyframes pulse {
+            at 0 { opacity 0.2; bg "#ff000000"; origin-x 0.25; }
+            at 1 { opacity 0.8; bg $tint; origin-x 1; }
+        }
+        style ".none" { animation pulse "1s" delay="250ms" iterations=2 direction=alternate; }
+        style ".forwards" { animation pulse "1s" delay="250ms" iterations=2 direction=alternate fill=forwards; }
+        style ".backwards" { animation pulse "1s" delay="250ms" iterations=2 direction=alternate fill=backwards; }
+        style ".both" { animation pulse "1s" delay="250ms" iterations=2 direction=alternate fill=both; }
+        template Main {
+            box class=none opacity="{base}"
+            box class=forwards opacity="{base}"
+            box class=backwards opacity="{base}"
+            box class=both opacity="{base}"
+        }
+    "##;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let base = store.key::<f64>("base");
+    assert!(store.set_typed(base, 0.6));
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let nodes: [_; 4] = tree.children(mounted.root()).try_into().unwrap();
+    let opacities = |tree: &UiTree| nodes.map(|node| tree.style(node).unwrap().opacity);
+
+    assert_eq!(opacities(&tree), [0.6, 0.6, 0.2, 0.2]);
+    let _ = tree.tick_animations(0.75);
+    assert_eq!(opacities(&tree), [0.5; 4]);
+    let sample = tree.style(nodes[0]).unwrap().background;
+    assert_eq!(sample, fret_render::Color::from_linear(1.0, 0.0, 0.0, 0.5));
+    assert_eq!(tree.transform(nodes[0]).unwrap().origin[0], 0.625);
+
+    assert!(store.set_typed(base, 0.7));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(opacities(&tree), [0.5; 4]);
+    let _ = tree.tick_animations(0.75);
+    for opacity in opacities(&tree) {
+        assert!((opacity - 0.65).abs() < 0.0001);
+    }
+    let _ = tree.tick_animations(0.75);
+    assert_eq!(opacities(&tree), [0.7, 0.2, 0.7, 0.2]);
+    assert!(!tree.has_active_animations());
+    assert!(nodes.into_iter().all(|id| !tree.animation_running(id)));
+    assert!(store.set_typed(base, 0.9));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(opacities(&tree), [0.9; 4]);
+}
+
+#[test]
+fn authored_exits_keep_if_and_keyed_rows_inert_until_completion_or_reuse() {
+    use fret_core::{UiAction, semantics::SemanticsFlags};
+
+    let source = r##"
+        state visible #true
+        keyframes leave { at 0 { opacity 0.8; }; at 1 { opacity 0; }; }
+        style ".leave" { exit leave "1s"; }
+        template Main {
+            if "{visible}" { button "If" id=branch class=leave opacity=0.8 on-animation-end="ended"; }
+            for item=row in="{rows}" key=id {
+                button "Row" class=leave opacity=0.8 on-animation-end="ended"
+            }
+        }
+    "##;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let rows = store.path("rows");
+    let original = UiValue::List(
+        [UiValue::Object(
+            std::collections::BTreeMap::from([("id".into(), UiValue::I64(1))]).into(),
+        )]
+        .into(),
+    );
+    assert!(store.set(rows, original.clone()));
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let [branch, row]: [_; 2] = tree.children(mounted.root()).try_into().unwrap();
+    let visible = store
+        .find_path(&mounted.namespace().qualify("visible"))
+        .unwrap();
+    let empty_rows = UiValue::List(Vec::new().into());
+    tree.set_focus(Some(branch));
+    assert_eq!(tree.focused(), Some(branch));
+
+    assert!(store.set(visible, false.into()));
+    assert!(store.set(rows, empty_rows.clone()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    for id in [branch, row] {
+        assert!(tree.pseudo_state(id).contains(PseudoState::EXITING));
+        assert!(tree.semantic_flags(id).contains(SemanticsFlags::HIDDEN));
+        assert_ne!(tree.focused(), Some(id));
+    }
+    let _ = tree.tick_animations(0.5);
+    assert_eq!(tree.style(branch).unwrap().opacity, 0.4);
+    assert!(store.set(visible, true.into()));
+    assert!(store.set(rows, original));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(mounted.root()), &[branch, row]);
+    for id in [branch, row] {
+        assert!(!tree.pseudo_state(id).contains(PseudoState::EXITING));
+        assert_eq!(tree.style(id).unwrap().opacity, 0.8);
+    }
+    let _ = tree.tick_animations(1.0);
+    assert!(store.drain_actions(&mut tree).is_empty());
+
+    assert!(store.set(visible, false.into()));
+    assert!(store.set(rows, empty_rows));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let _ = tree.tick_animations(1.0);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.children(mounted.root()).is_empty());
+    assert!(tree.kind(branch).is_none());
+    let mut ended = store
+        .drain_actions(&mut tree)
+        .into_iter()
+        .map(|action| match action {
+            UiAction::Trigger { source, action, .. } => {
+                assert_eq!(store.action_interner().resolve(action), Some("ended"));
+                source
+            }
+            action => panic!("unexpected action {action:?}"),
+        })
+        .collect::<Vec<_>>();
+    ended.sort_unstable();
+    let mut expected = [branch, row];
+    expected.sort_unstable();
+    assert_eq!(ended, expected);
+}
+
+#[test]
+fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_paint() {
+    use fret_core::layout::{LayoutPass, ViewportMetrics};
+
+    let source = r##"
+        state open #false
+        keyframes leave { at 0 { opacity 0.8; }; at 1 { opacity 0; }; }
+        style ".modal" { exit leave "1s"; }
+        template Main {
+            button "Open" id=trigger width=80 height=20
+            box id=dialog class=modal layer=modal anchor="#trigger" placement=below-start bind:open="{open}" opacity=0.8 width=80 height=40 {
+                button "OK" width=40 height=20
+            }
+        }
+    "##;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let root = mounted.root();
+    let [trigger, dialog]: [_; 2] = tree.children(root).try_into().unwrap();
+    let accept = tree.children(dialog)[0];
+    let open = store
+        .find_path(&mounted.namespace().qualify("open"))
+        .unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 120.0])));
+    tree.set_focus(Some(trigger));
+    for elapsed in [0.5, 1.0] {
+        assert!(store.set(open, true.into()));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(tree.focused(), Some(accept));
+        assert_eq!(tree.style(dialog).unwrap().opacity, 0.8);
+
+        assert!(store.set(open, false.into()));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert!(tree.pseudo_state(dialog).contains(PseudoState::EXITING));
+        assert_eq!(tree.focused(), Some(trigger));
+        let _ = tree.tick_animations(elapsed);
+        assert_eq!(tree.layer_surface(dialog), (elapsed < 1.0).then_some(root));
+    }
+    assert!(store.set(open, true.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(
+        mounted.active_prop(&store, dialog, "open"),
+        Some(true.into())
+    );
+    assert_eq!(tree.layer_surface(dialog), Some(root));
+    assert_eq!(tree.focused(), Some(accept));
+    assert_eq!(tree.style(dialog).unwrap().opacity, 0.8);
+    assert!(!tree.pseudo_state(dialog).contains(PseudoState::EXITING));
+}
+
+#[test]
+fn layout_transition_moves_visual_geometry_without_running_layout_again() {
+    use fret_core::{
+        UiAction,
+        layout::{LayoutPass, ViewportMetrics},
+    };
+
+    let source = r##"
+        style ".animated" { layout-transition "1s" linear; }
+        template Main {
+            box flex-direction=row width=200 height=20 {
+                box width="{offset}" height=20
+                box class=animated width=20 height=20 on-transition-end="settled"
+            }
+        }
+    "##;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let offset = store.path("offset");
+    assert!(store.set(offset, UiValue::I64(20)));
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let item = tree.children(tree.children(mounted.root())[0])[1];
+    let layout =
+        |tree: &mut UiTree| tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));
+    layout(&mut tree);
+    assert_eq!(tree.visual_bounds(item).unwrap().x, 20.0);
+    assert!(store.set(offset, UiValue::I64(60)));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    layout(&mut tree);
+    assert_eq!(tree.bounds(item).unwrap().x, 60.0);
+    assert_eq!(tree.visual_bounds(item).unwrap().x, 20.0);
+    tree.clear_dirty();
+    let _ = tree.tick_animations(0.5);
+    assert_eq!(tree.visual_bounds(item).unwrap().x, 40.0);
+    assert!(!tree.dirty_flags(item).contains(DirtyFlags::LAYOUT));
+    let _ = tree.tick_animations(0.5);
+    assert_eq!(tree.visual_bounds(item).unwrap().x, 60.0);
+    assert!(!tree.has_active_animations());
+    assert!(
+        matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { source, action, .. }]
+        if *source == item && store.action_interner().resolve(*action) == Some("settled"))
+    );
 }

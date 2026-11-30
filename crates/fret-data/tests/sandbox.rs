@@ -11,7 +11,7 @@ use fret_data::{
     blueprint::parse_blueprint_with_file_id,
     i18n::{L10nRequest, Localizer},
     parse_blueprint,
-    patch::{MountDelta, MountedBlueprint, canonical_property, patch_blueprint},
+    patch::{MountDelta, MountOptions, MountedBlueprint, canonical_property, patch_blueprint},
 };
 use fret_render::TextureId;
 
@@ -31,6 +31,26 @@ fn mount(
 ) -> MountedBlueprint {
     BlueprintDraft::new(parse_blueprint(source).unwrap())
         .mount(tree, store, "Main", Some(namespace()), policy)
+        .unwrap()
+}
+
+fn mount_tracking_changes(
+    source: &str,
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    policy: &SandboxPolicy,
+) -> MountedBlueprint {
+    BlueprintDraft::new(parse_blueprint(source).unwrap())
+        .mount_with_options(
+            tree,
+            store,
+            "Main",
+            MountOptions {
+                namespace: Some(namespace()),
+                track_changes: true,
+            },
+            policy,
+        )
         .unwrap()
 }
 
@@ -62,7 +82,7 @@ fn full_batch_rolls_back_derived_values_topology_focus_and_action_interning() {
     let mut store = DataStore::new();
     let mut policy = policy();
     policy.allow_action("mod.editor.confirm", ActionPermission::default());
-    let mut mounted = mount(
+    let mut mounted = mount_tracking_changes(
         r#"
         state count 2
         state rows #null
@@ -440,7 +460,7 @@ fn host_updates_enforce_loop_size_expansion_and_binding_limits() {
         }
         let path = store.path("host.rows");
         let _ = store.set(path, rows(1));
-        let mut mounted = mount(
+        let mut mounted = mount_tracking_changes(
             r#"template Main { for item=row in="{host.rows}" key=self { text value="{row}"; }; }"#,
             &mut tree,
             &mut store,
@@ -468,7 +488,7 @@ fn empty_loop_bodies_still_spend_the_expansion_budget() {
     policy.limits.max_nodes = 10;
     policy.allow_read("rows");
     let path = store.path("rows");
-    let mut mounted = mount(
+    let mut mounted = mount_tracking_changes(
         r#"template Main { for item=outer in="{rows}" key=self {
             for item=inner in="{rows}" key=self {}
         }; }"#,
@@ -559,7 +579,7 @@ fn reactive_string_limits_preserve_values_and_reject_oversized_patch_outputs() {
     let input = store.path("host.label");
     let _ = store.set(input, UiValue::Str("ok".into()));
     store.set_localizer(Some(Box::new(Message("short"))));
-    let mut mounted = mount(
+    let mut mounted = mount_tracking_changes(
         r#"computed title "t('title')"
         template Main { text value="[{host.label}]"; text value="{title}"; }"#,
         &mut tree,
@@ -1241,7 +1261,7 @@ fn an_unmounted_blueprint_cannot_reclaim_its_namespace_or_recreate_its_tree() {
             if "{$show}" { text "token"; }
         }
     "#;
-    let mut mounted = mount(source, &mut tree, &mut store, &policy);
+    let mut mounted = mount_tracking_changes(source, &mut tree, &mut store, &policy);
     assert_eq!(tree.children(mounted.root()).len(), 3);
     mounted.take_delta(&mut store);
     let mut draft = BlueprintDraft::from_mounted(&mounted);
@@ -1288,6 +1308,20 @@ fn an_unmounted_blueprint_cannot_reclaim_its_namespace_or_recreate_its_tree() {
     );
     assert_eq!(tree.children(fresh.root()), live);
     assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
+}
+
+#[test]
+fn draft_mount_without_tracking_unmounts_without_a_delta() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount("template Main { box; }", &mut tree, &mut store, &policy());
+    assert_eq!(tree.children(mounted.root()).len(), 1);
+    assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
+    assert_eq!(
+        mounted.unmount(&mut tree, &mut store),
+        MountDelta::default()
+    );
+    assert!(tree.is_empty());
 }
 
 #[test]

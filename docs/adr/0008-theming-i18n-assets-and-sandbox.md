@@ -25,7 +25,8 @@ Games and cross-platform GPU tools require runtime theme switching (Dark/Light/H
 ### 3. Paint-Only Motion, Pure-Data `Curve` & `reduced_motion`
 - `UiTree` stores visual-only `NodeStyle::opacity: f32` and sparse `SecondaryMap<NodeId, Transform2d>` (`translate`, `scale`, `rotation`, `origin`), marking only `DirtyFlags::PAINT` (+ `HIT` for transforms) — zero `taffy` relayout during animations.
 - Animations use a pure-data `Curve` enum (`Linear | CubicBezier(f32, f32, f32, f32) | Spring { response, damping } | Steps(u16, bool)`) shared across state `transition`s (with per-edge duration overrides) and timeline `keyframes`.
-- Active animations live in a sparse `SecondaryMap<NodeId, SmallVec<[ActiveTrack; 2]>>`; `tick_animations(dt) -> bool` returns `false` when idle so editor windows sleep at 0% CPU.
+- Sparse motion state keeps paint transitions and timeline players on participating nodes. A physical spring advances in real seconds and carries velocity across retargets. Finite timelines release their player on completion.
+- Exiting branches and layers stay available for paint and retire input and accessibility immediately. FLIP layout transitions apply a paint-space transform to the solved destination.
 - When `UiTree::reduced_motion` is true (mirrored to `$env.reduced-motion`), spatial/transform transitions snap immediately (`0ms`), opacity/color transitions clamp to `<= 100ms`, and looping `keyframes` hold at `t = 0.0` unless marked `essential=#true`.
 
 ### 4. Sans-IO `AssetProvider` & Canonical `AssetUri` (`fret-data`)
@@ -33,7 +34,8 @@ Games and cross-platform GPU tools require runtime theme switching (Dark/Light/H
 - A document's `AssetRef` resolves relative to its declaring file, including parent segments that remain within the logical or package root. The provider only receives canonical, portable `AssetUri`s. Each canonical import is parsed once per load with bounded depth, files, and alias projections:
   - `AssetBytes::{Static(&'static [u8]), Shared(Arc<[u8]>)}` (zero-alloc for `include_bytes!`, zero-copy for mmap/`.pak`/WASM/`parley::fontique::Blob`).
   - `AssetStatus::{Ready { bytes, rev }, Pending, NotFound, Error(SmolStr)}`.
-  - `trait AssetProvider { fn fetch(&mut self, uri: &str) -> AssetStatus; fn revision(&self, uri: &str) -> Option<u64>; }`.
+  - `AssetProvider` receives canonical URI strings for `fetch` and `revision` and releases unused assets with `release(&AssetUri)`.
+  - `load_blueprint` reports ready and pending outcomes. Pending loads retain discovered dependencies for retry. Pending zero texture and material handles leave the node's fallback paint visible.
 - One synchronous polling contract unifies:
   1. Dev-time `fret-host::hot_reload` (`notify` updates `rev` for `.fret`, transitive `import`s, `tex-packer` JSON, `.ttf`/`.otf`, and `.wgsl`);
   2. Release single-binary `EmbeddedAssets` (`include_bytes!`, also powering the self-hosted Visual Inspector) and engine `.pak` VFS;

@@ -11,7 +11,7 @@ use fret_data::{
     DataStore,
     expr::CompiledExpr,
     parse_blueprint,
-    patch::{MountedBlueprint, mount_blueprint_with_tags, patch_blueprint},
+    patch::{MountOptions, MountedBlueprint, patch_blueprint},
 };
 use fret_table::{
     CellKey, ColumnDef, ColumnPin, DATA_TABLE_TAG, DEFAULT_ROW_HEIGHT, PoolChange, Row,
@@ -45,15 +45,20 @@ impl Fixture {
         let mut store = DataStore::new();
         let height = store.key::<f64>("row_height");
         let _ = store.set_typed(height, 10.5);
-        let mounted = mount_blueprint_with_tags(
-            &mut tree,
-            &mut store,
-            parse_blueprint(source).unwrap(),
-            "Main",
-            None,
-            &[DATA_TABLE_TAG],
-        )
-        .unwrap();
+        let mounted = parse_blueprint(source)
+            .unwrap()
+            .compile(&[DATA_TABLE_TAG])
+            .unwrap()
+            .mount(
+                &mut tree,
+                &mut store,
+                "Main",
+                MountOptions {
+                    track_changes: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let id = tree.children(mounted.root())[0];
         let divider = tree.children(id)[0];
         let mut tables = Tables::default();
