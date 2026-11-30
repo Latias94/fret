@@ -18,7 +18,7 @@ use fret_render::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
-use crate::atlas::{GlyphAtlas, GlyphRaster, MAX_GLYPH_Q4};
+use crate::atlas::{GlyphAtlas, GlyphPins, GlyphRaster, MAX_GLYPH_Q4};
 use crate::batch::{BatchBreak, BatchKey, Batcher, Bounds, Pipeline};
 
 pub(crate) use resources::texture_binding;
@@ -183,8 +183,6 @@ pub enum RenderError {
     MissingFont(u32),
     #[error("font {0} contains invalid face data")]
     InvalidFont(u32),
-    #[error("the glyph atlas cannot fit this frame's glyphs")]
-    GlyphAtlasFull,
     #[error("the frame's instance data exceeds the device storage binding limit")]
     InstanceBufferFull,
     #[error("the queue could not stage the instance upload")]
@@ -355,11 +353,17 @@ pub struct UiPassState {
     geometry: Geometry,
     resources: Vec<BatchResources>,
     revisions: ResourceRevisions,
-    glyph_pins: Arc<Vec<Arc<()>>>,
+    glyph_pins: Arc<GlyphPins>,
     prepared: Option<PreparedPass>,
     last_stats: FrameStats,
     hdr_white_scale: f32,
     target_encoding: ColorTransfer,
+}
+
+impl Drop for UiPassState {
+    fn drop(&mut self) {
+        self.glyph_pins.retire();
+    }
 }
 
 impl UiPassState {
@@ -458,7 +462,7 @@ impl WgpuUiRenderer {
             geometry: Geometry::default(),
             resources: Vec::new(),
             revisions: ResourceRevisions::default(),
-            glyph_pins: Arc::default(),
+            glyph_pins: self.atlas.empty_pins(),
             prepared: None,
             last_stats: FrameStats::default(),
             hdr_white_scale: 1.0,
@@ -614,6 +618,12 @@ impl WgpuUiRenderer {
         self.atlas.clear();
     }
 
+    /// Releases atlas pages with no prepared or in-flight glyph tiles.
+    /// The next prepare also collects pages retired by a dropped pass state.
+    pub fn reclaim_unused_glyph_pages(&mut self) -> usize {
+        self.atlas.reclaim_unused_pages()
+    }
+
     pub fn glyph_atlas_page_count(&self) -> usize {
         self.atlas.page_count()
     }
@@ -725,6 +735,7 @@ impl WgpuUiRenderer {
         if !Arc::ptr_eq(&state.renderer_id, &self.id) {
             return Err(RenderError::ForeignPassState);
         }
+        self.atlas.collect_retired_pages();
         let signature = PrepareSignature {
             draw_list: list.cache_key(),
             logical_size: surface.logical_size(),
@@ -749,7 +760,8 @@ impl WgpuUiRenderer {
             state.prepared = None;
             state.last_stats = FrameStats::default();
             state.resources.clear();
-            state.glyph_pins = Arc::default();
+            state.glyph_pins.retire();
+            state.glyph_pins = self.atlas.empty_pins();
             return Err(RenderError::InvalidSurface);
         }
         if let Some(frame) = state.prepared.as_mut().filter(|frame| {
@@ -784,9 +796,12 @@ impl WgpuUiRenderer {
         };
         // Recorded passes keep the old pin set until their GPU work completes.
         if Arc::get_mut(&mut state.glyph_pins).is_none() {
-            state.glyph_pins = Arc::default();
+            state.glyph_pins.retire();
+            state.glyph_pins = self.atlas.empty_pins();
         }
-        let pins = Arc::get_mut(&mut state.glyph_pins).expect("unique frame glyph pins");
+        let pins = &mut Arc::get_mut(&mut state.glyph_pins)
+            .expect("unique frame glyph pins")
+            .pages;
         pins.clear();
         let unresolved_font = Cell::new(false);
         let resolve = |id| {
@@ -1252,7 +1267,7 @@ impl WgpuUiRenderer {
         let mut active_pipeline = None;
         let mut active_scissor = None;
         let pipelines = &self.pipelines[&target];
-        if !state.glyph_pins.is_empty() {
+        if !state.glyph_pins.pages.is_empty() {
             let pins = Arc::clone(&state.glyph_pins);
             pass.on_submitted_work_done(move || drop(pins));
         }

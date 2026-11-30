@@ -1,5 +1,10 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "support/atlas_pages.rs"]
+mod atlas_pages;
+#[path = "support/glyph_weight.rs"]
+mod glyph_weight;
+
 use fret_render::{FontSource, font_resolver};
 use std::sync::Arc;
 
@@ -1161,174 +1166,163 @@ fn manual_font_scope_revision_rebuilds_the_same_local_font_and_glyph() {
 }
 
 #[test]
-fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
+fn atlas_grows_past_the_old_page_cap_and_keeps_prepared_and_recorded_tiles() {
     let (device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device);
     let mut a = renderer.create_pass_state();
     let mut b = renderer.create_pass_state();
+    let mut probe = renderer.create_pass_state();
     let font = font_test_data::AHEM;
-    let glyph = positioned_glyph(font, 'A', 300, 8.0, 240.0);
+    let glyph = positioned_glyph(font, 'A', 512, 8.0, 240.0);
     let namespace = next_font_namespace();
-    let run = |font_id, x, color| {
+    let run = |font_id, color| {
         let mut list = DrawList::new();
         list.set_font_scope(fret_render::FontScope::new(namespace, 0));
         let key = GlyphKey {
             font_id,
             ..glyph.key
         };
-        list.push_glyph_run(&[PositionedGlyph { key, x, ..glyph }], color);
+        list.push_glyph_run(&[PositionedGlyph { key, ..glyph }], color);
         list
     };
-    let initial = run(0, 8.0, Color::WHITE);
+    let initial = run(0, Color::WHITE);
+    let final_run = run(40, RED);
     let resolve = font_resolver(|_| Some(regular_font(font)));
-    let mut panel = renderer.create_pass_state();
-    let panel_list = static_panel(GREEN);
-    let panel_stats = |renderer: &mut WgpuUiRenderer, panel: &mut UiPassState| {
+    let prepare = |renderer: &mut WgpuUiRenderer, state: &mut UiPassState, list: &DrawList| {
         renderer
-            .prepare(panel, &queue, &panel_list, TARGET, SURFACE)
+            .prepare_with_resolver(state, &queue, list, TARGET, SURFACE, &resolve)
             .unwrap()
     };
-    let first = panel_stats(&mut renderer, &mut panel);
-    assert_eq!(first.quad_instances, 1_000);
-    assert!(first.instance_upload_bytes > 0);
-    renderer
-        .prepare_with_resolver(&mut a, &queue, &initial, TARGET, SURFACE, &resolve)
-        .unwrap();
-
-    // Four capped square Ahem masks fit on each of the eight pages.
-    let prepare_other = |renderer: &mut WgpuUiRenderer, state: &mut UiPassState, font_id| {
-        renderer.prepare_with_resolver(
-            state,
-            &queue,
-            &run(font_id, 0.0, RED),
-            TARGET,
-            SURFACE,
-            &resolve,
-        )
-    };
-    let mut pinned: Vec<_> = (1..32)
+    let mut panel = renderer.create_pass_state();
+    let panel_list = static_panel(GREEN);
+    assert!(
+        renderer
+            .prepare(&mut panel, &queue, &panel_list, TARGET, SURFACE)
+            .unwrap()
+            .instance_upload_bytes
+            > 0
+    );
+    prepare(&mut renderer, &mut a, &initial);
+    let pressure: Vec<_> = (1..40)
         .map(|font_id| {
             let mut state = renderer.create_pass_state();
-            prepare_other(&mut renderer, &mut state, font_id).unwrap();
+            assert_eq!(
+                prepare(&mut renderer, &mut state, &run(font_id, RED)).glyph_instances,
+                1
+            );
             state
         })
         .collect();
-    assert_eq!(renderer.glyph_atlas_page_count(), 8);
-    let hit = renderer
-        .prepare(&mut a, &queue, &initial, TARGET, SURFACE)
-        .unwrap();
+    assert!(renderer.glyph_atlas_page_count() > 8);
     assert_eq!(
-        (
-            hit.glyph_instances,
-            hit.instance_upload_bytes,
-            hit.atlas_upload_bytes
-        ),
-        (1, 0, 0)
+        prepare(&mut renderer, &mut b, &final_run).glyph_instances,
+        1
     );
-    assert!(matches!(
-        prepare_other(&mut renderer, &mut b, 32),
-        Err(RenderError::GlyphAtlasFull)
-    ));
-    // Reclaim a whole bucket. The first one also holds the initial surface's pinned tile.
-    pinned.drain(1..3);
-    assert!(
-        prepare_other(&mut renderer, &mut b, 32)
-            .unwrap()
-            .atlas_upload_bytes
-            > 0
-    );
-    assert_no_upload(panel_stats(&mut renderer, &mut panel));
-    let reused = renderer
-        .prepare(&mut a, &queue, &initial, TARGET, SURFACE)
-        .unwrap();
-    assert_eq!(
-        (
-            reused.glyph_instances,
-            reused.instance_upload_bytes,
-            reused.atlas_upload_bytes
-        ),
-        (1, 0, 0)
-    );
-    assert!(matches!(
-        renderer.prepare(&mut b, &queue, &run(2, 0.0, RED), TARGET, SURFACE),
-        Err(RenderError::MissingFont(2))
-    ));
-
-    let space = positioned_glyph(font, ' ', 16, 8.0, 24.0);
-    let mut whitespace = DrawList::new();
-    whitespace.set_font_scope(fret_render::FontScope::new(namespace, 0));
-    whitespace.push_glyph_run(&[space], Color::WHITE);
-    renderer
-        .prepare_with_resolver(&mut b, &queue, &whitespace, TARGET, SURFACE, &resolve)
-        .unwrap();
-    let unique: Vec<_> = (257..=513)
-        .map(|size_px_q4| PositionedGlyph {
-            key: GlyphKey {
-                size_px_q4,
-                ..space.key
-            },
-            ..space
-        })
-        .collect();
-    let mut batch = whitespace.clone();
-    batch.clear();
-    batch.push_glyph_run(&unique, Color::WHITE);
-    assert_no_upload(
-        renderer
-            .prepare_with_resolver(&mut b, &queue, &batch, TARGET, SURFACE, &resolve)
-            .unwrap(),
-    );
-    assert!(matches!(
-        renderer.prepare(&mut b, &queue, &whitespace, TARGET, SURFACE),
-        Err(RenderError::MissingFont(0))
-    ));
-    assert_no_upload(panel_stats(&mut renderer, &mut panel));
     assert_no_upload(
         renderer
             .prepare(&mut a, &queue, &initial, TARGET, SURFACE)
             .unwrap(),
     );
 
-    drop(pinned);
-    for font_id in 33..65 {
-        prepare_other(&mut renderer, &mut b, font_id).unwrap();
-    }
+    drop(pressure);
+    assert!(renderer.reclaim_unused_glyph_pages() >= 8);
+    assert_eq!(renderer.glyph_atlas_page_count(), 2);
+    assert_no_upload(
+        renderer
+            .prepare(&mut b, &queue, &final_run, TARGET, SURFACE)
+            .unwrap(),
+    );
+
     let mut encoder = device.create_command_encoder(&Default::default());
     let pixels = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
         renderer
             .render_with_projection(&a, pass, projection())
-            .unwrap()
+            .unwrap();
     });
     drop(a);
-    for font_id in 65..97 {
-        prepare_other(&mut renderer, &mut b, font_id).unwrap();
-    }
-    let cached = renderer
-        .prepare(&mut b, &queue, &initial, TARGET, SURFACE)
-        .unwrap();
-    assert_eq!((cached.glyph_instances, cached.atlas_upload_bytes), (1, 0));
+    assert_eq!(
+        renderer.reclaim_unused_glyph_pages(),
+        0,
+        "recording still pins the tile"
+    );
     let submission = queue.submit([encoder.finish()]);
     let pixels = read_pixels(&device, submission, &pixels);
     assert_eq!(at(&pixels, 32, 32), [255; 4]);
     assert_eq!(at(&pixels, 4, 32), [0; 4]);
-    for font_id in 97..129 {
-        prepare_other(&mut renderer, &mut b, font_id).unwrap();
-    }
+    assert_no_upload(
+        renderer
+            .prepare(&mut panel, &queue, &panel_list, TARGET, SURFACE)
+            .unwrap(),
+    );
+    assert_eq!(renderer.glyph_atlas_page_count(), 1);
     assert!(matches!(
-        renderer.prepare(&mut b, &queue, &initial, TARGET, SURFACE),
+        renderer.prepare(&mut probe, &queue, &initial, TARGET, SURFACE),
         Err(RenderError::MissingFont(0))
     ));
-    renderer.clear_glyph_atlas();
-    assert_no_upload(panel_stats(&mut renderer, &mut panel));
-    let panel_pixels = render_pixels(
+    let pixels = render_pixels(
         &device,
         &queue,
         &renderer,
-        &panel,
+        &b,
         [projection()],
         (TARGET, None),
     );
-    assert_eq!(at(&panel_pixels, 8, 8), [0, 255, 0, 255]);
+    assert_eq!(at(&pixels, 32, 32), [255, 0, 0, 255]);
+}
+
+#[test]
+fn glyph_atlas_quantizes_only_x_and_reuses_masks_across_physical_baseline_rows() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let font = font_test_data::AHEM;
+    let base = positioned_glyph(font, 'A', 16, 12.0, 24.0);
+    let mut list = DrawList::new();
+    for bin in 0..4 {
+        let mut first: Option<Vec<[u8; 4]>> = None;
+        for dy in [0.0, 0.25, 0.49, 0.75, 1.0] {
+            list.clear();
+            list.push_glyph_run(
+                &[PositionedGlyph {
+                    x: base.x + bin as f32 * 0.25,
+                    y: base.y + dy,
+                    ..base
+                }],
+                Color::WHITE,
+            );
+            let stats = renderer
+                .prepare_with_resolver(
+                    &mut state,
+                    &queue,
+                    &list,
+                    TARGET,
+                    SURFACE,
+                    &font_resolver(|_| Some(regular_font(font))),
+                )
+                .unwrap();
+            let pixels = render_pixels(
+                &device,
+                &queue,
+                &renderer,
+                &state,
+                [projection()],
+                (TARGET, None),
+            );
+            if let Some(first) = &first {
+                assert_eq!(stats.atlas_upload_bytes, 0);
+                if dy < 0.5 {
+                    assert_eq!(&pixels, first);
+                } else {
+                    for y in 1..100 {
+                        assert_eq!(at(&pixels, 16, y), at(first, 16, y - 1));
+                    }
+                }
+            } else {
+                assert!(stats.atlas_upload_bytes > 0);
+                first = Some(pixels);
+            }
+        }
+    }
 }
 
 #[test]
@@ -1488,7 +1482,7 @@ fn huge_glyphs_share_a_bounded_raster_without_shrinking_the_draw() {
         )
         .unwrap();
     assert_eq!(stats.glyph_instances, 1);
-    assert!((1..=512 * 512).contains(&stats.atlas_upload_bytes));
+    assert!((1..=1024 * 1024).contains(&stats.atlas_upload_bytes));
     assert_eq!(renderer.glyph_atlas_page_count(), 1);
     let pixels = render_pixels(
         &device,
@@ -1635,7 +1629,7 @@ fn a_wide_skewed_glyph_overhangs_the_clip_after_raster_downscaling() {
         )
         .unwrap();
     assert_eq!(stats.glyph_instances, 1);
-    assert!((1..=512 * 64).contains(&stats.atlas_upload_bytes));
+    assert!((1..=1024 * 64).contains(&stats.atlas_upload_bytes));
     let pixels = render_pixels(
         &device,
         &queue,

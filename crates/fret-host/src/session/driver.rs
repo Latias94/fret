@@ -733,6 +733,10 @@ impl<A: HostApp> Driver<A> {
             && let Some(window) = self.session.windows.remove(&ticket.window())
         {
             self.session.native.remove(&window.window.id());
+            drop(window);
+            if let Some(gpu) = self.session.gpu.as_mut() {
+                gpu.renderer.reclaim_unused_glyph_pages();
+            }
         }
     }
 

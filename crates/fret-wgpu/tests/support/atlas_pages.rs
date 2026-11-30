@@ -1,0 +1,237 @@
+use std::collections::HashSet;
+
+use fret_render::{
+    Color, DrawList, FontScope, GlyphKey, PositionedGlyph, UiSurface, font_resolver,
+    next_font_namespace,
+};
+use fret_wgpu::{UiPassState, WgpuUiRenderer};
+use swash::FontRef;
+
+use super::{TARGET, assert_no_upload, headless_gpu, read_pixels, regular_font, texture};
+
+// Noto Sans CJK SC 2.004 subset U+4E00–U+53FB. See the adjacent OFL notice.
+const CJK: &[u8] = include_bytes!("../fixtures/atlas_cjk.otf");
+const EMOJI: &[u8] = font_test_data::CBDT;
+const SURFACE_COUNT: usize = 4;
+const COLUMNS: usize = 16;
+const ROWS: usize = 24;
+const CELL: usize = 80;
+const CJK_PER_SURFACE: usize = COLUMNS * ROWS - 1;
+const WIDTH: usize = COLUMNS * CELL;
+const HEIGHT: usize = ROWS * CELL;
+const SCALE: f32 = 2.0;
+const SURFACE: UiSurface = UiSurface::Offscreen {
+    width: WIDTH as f32 / SCALE,
+    height: HEIGHT as f32 / SCALE,
+    scale_factor: SCALE,
+};
+
+#[test]
+fn shared_atlas_grows_and_reclaims_hidpi_cjk_and_emoji_pages() {
+    let cjk_map = FontRef::from_index(CJK, 0).unwrap().charmap();
+    let cjk: Vec<_> = (0x4e00..0x4e00 + (SURFACE_COUNT * CJK_PER_SURFACE) as u32)
+        .map(|codepoint| cjk_map.map(codepoint))
+        .collect();
+    assert!(cjk.len() > 1_500);
+    assert!(
+        cjk.iter().all(|&id| id != 0),
+        "CJK fixture is missing glyphs"
+    );
+    assert_eq!(cjk.iter().copied().collect::<HashSet<_>>().len(), cjk.len());
+    let emoji = FontRef::from_index(EMOJI, 0).unwrap().charmap().map('😀');
+    assert_ne!(emoji, 0);
+
+    let scope = FontScope::new(next_font_namespace(), 0);
+    let lists: Vec<_> = cjk
+        .as_chunks::<CJK_PER_SURFACE>()
+        .0
+        .iter()
+        .map(|ids| surface_list(scope, ids, emoji))
+        .collect();
+    let fonts = font_resolver(|id| match id {
+        0 => Some(regular_font(CJK)),
+        1 => Some(regular_font(EMOJI)),
+        _ => None,
+    });
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut idle = renderer.create_pass_state();
+    let empty = DrawList::new();
+    renderer
+        .prepare(&mut idle, &queue, &empty, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(renderer.glyph_atlas_page_count(), 0);
+
+    let mut states: Vec<_> = lists
+        .iter()
+        .enumerate()
+        .map(|(i, list)| {
+            let mut state = renderer.create_pass_state();
+            let stats = renderer
+                .prepare_with_resolver(&mut state, &queue, list, TARGET, SURFACE, &fonts)
+                .unwrap_or_else(|err| panic!("preparing HiDPI surface {i}: {err}"));
+            assert_eq!(stats.glyph_instances, (CJK_PER_SURFACE + 1) as u32);
+            assert!(stats.atlas_upload_bytes > 0);
+            state
+        })
+        .collect();
+    let peak = renderer.glyph_atlas_page_count();
+    assert!(
+        peak > 2,
+        "the masks should grow beyond one page alongside emoji"
+    );
+    assert_eq!(renderer.reclaim_unused_glyph_pages(), 0);
+
+    // Prepare all surfaces before drawing so every tile is pinned under atlas pressure.
+    let mut survivor = states.pop().unwrap();
+    let pixels = render_atlas_surface(&device, &queue, &renderer, &survivor);
+    let mut ink_area = check_glyph_cells(&pixels);
+    for state in &states {
+        ink_area += check_glyph_cells(&render_atlas_surface(&device, &queue, &renderer, state));
+    }
+    // Even before padding and allocator overhead, the visible CJK ink boxes alone
+    // could not fit in the old eight 512×512 mask pages.
+    assert!(ink_area > 8 * 512 * 512, "only {ink_area} mask pixels");
+
+    drop(states);
+    let reclaimed = renderer.reclaim_unused_glyph_pages();
+    assert!(
+        (1..peak).contains(&reclaimed),
+        "reclaimed {reclaimed} of {peak} pages with one surface still live"
+    );
+    assert_eq!(renderer.glyph_atlas_page_count(), peak - reclaimed);
+    let last_list = lists.last().unwrap();
+    assert_no_upload(
+        renderer
+            .prepare(&mut survivor, &queue, last_list, TARGET, SURFACE)
+            .unwrap(),
+    );
+    assert!(
+        render_atlas_surface(&device, &queue, &renderer, &survivor) == pixels,
+        "reclamation changed pixels on the prepared surface"
+    );
+
+    // A new pass without a font resolver must find the surviving tiles in the atlas.
+    let mut fresh = renderer.create_pass_state();
+    let hit = renderer
+        .prepare(&mut fresh, &queue, last_list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(hit.glyph_instances, (CJK_PER_SURFACE + 1) as u32);
+    assert_eq!(hit.atlas_upload_bytes, 0);
+    assert!(
+        render_atlas_surface(&device, &queue, &renderer, &fresh) == pixels,
+        "a fresh pass sampled different pixels from the surviving pages"
+    );
+
+    drop(fresh);
+    drop(survivor);
+    assert_no_upload(
+        renderer
+            .prepare(&mut idle, &queue, &empty, TARGET, SURFACE)
+            .unwrap(),
+    );
+    assert_eq!(renderer.glyph_atlas_page_count(), 0);
+    assert_eq!(renderer.reclaim_unused_glyph_pages(), 0);
+}
+
+fn surface_list(scope: FontScope, cjk: &[u16], emoji: u16) -> DrawList {
+    let glyphs: Vec<_> = cjk
+        .iter()
+        .map(|&id| (0, id))
+        .chain([(1, emoji)])
+        .enumerate()
+        .map(|(i, (font_id, glyph_id))| PositionedGlyph {
+            key: GlyphKey {
+                font_id,
+                glyph_id,
+                size_px_q4: 64 * 16,
+            },
+            x: (i % COLUMNS * CELL + 8) as f32 / SCALE,
+            y: (i / COLUMNS * CELL + 62) as f32 / SCALE,
+        })
+        .collect();
+    let mut list = DrawList::with_capacity(1, glyphs.len());
+    list.set_font_scope(scope);
+    list.push_glyph_run(&glyphs, Color::WHITE);
+    list
+}
+
+fn check_glyph_cells(pixels: &[[u8; 4]]) -> usize {
+    let mut mask_area = 0;
+    for cell in 0..COLUMNS * ROWS {
+        let emoji = cell == CJK_PER_SURFACE;
+        let x = cell % COLUMNS * CELL;
+        let y = cell / COLUMNS * CELL;
+        let (mut left, mut top, mut right, mut bottom) = (CELL, CELL, 0, 0);
+        for row in 0..CELL {
+            let start = (y + row) * WIDTH + x;
+            for (col, &[r, g, b, a]) in pixels[start..start + CELL].iter().enumerate() {
+                if a >= 32 && (!emoji || r.abs_diff(g).max(g.abs_diff(b)) >= 16) {
+                    left = left.min(col);
+                    top = top.min(row);
+                    right = right.max(col + 1);
+                    bottom = bottom.max(row + 1);
+                }
+            }
+        }
+        assert!(
+            right > left && bottom > top,
+            "missing ink in glyph cell {cell}"
+        );
+        if !emoji {
+            mask_area += (right - left) * (bottom - top);
+        }
+    }
+    mask_area
+}
+
+fn render_atlas_surface(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &WgpuUiRenderer,
+    state: &UiPassState,
+) -> Vec<[u8; 4]> {
+    let target = texture(
+        device,
+        WIDTH as u32,
+        HEIGHT as u32,
+        TARGET.color_format,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let view = target.create_view(&Default::default());
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (WIDTH * HEIGHT * 4) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        renderer.render_screen(state, &mut pass).unwrap();
+    }
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some((WIDTH * 4) as u32),
+                rows_per_image: None,
+            },
+        },
+        target.size(),
+    );
+    read_pixels(device, queue.submit([encoder.finish()]), &readback)
+}

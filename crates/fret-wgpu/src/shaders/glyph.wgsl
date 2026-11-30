@@ -6,6 +6,25 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     return quad_vertex(vertex, instance, 0.0);
 }
 
+fn glyph_coverage(mask: f32, color: vec3<f32>) -> f32 {
+    // Preserve blank pixels and solid stems. Extra contrast favors darker ink.
+    if mask == 0.0 || mask == 1.0 { return mask; }
+    let luminance = clamp(dot(color, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    let contrast = globals.contrast * (1.0 - luminance);
+    var coverage = clamp(mask + contrast * mask * (1.0 - mask), 0.0, 1.0);
+    if coverage == 0.0 || coverage == 1.0 { return coverage; }
+    if globals.gamma != 1.0 {
+        coverage = pow(coverage, 1.0 / max(globals.gamma, 0.00001));
+    }
+    if globals.target_encoding == 1u {
+        // Hardware sRGB blends in linear light. Convert the display-space edge
+        // weight using dark-on-white and light-on-black as the luminance endpoints.
+        let linear = srgb_to_linear(vec3<f32>(coverage, 1.0 - coverage, 0.0));
+        coverage = mix(1.0 - linear.y, linear.x, luminance);
+    }
+    return coverage;
+}
+
 @fragment
 fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     let item = instances[input.instance];
@@ -16,8 +35,8 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     if item.params[2].x != 0.0 {
         return target_color(texel * color.a);
     }
-    let coverage = clamp(texel.r + globals.contrast * texel.r * (1.0 - texel.r), 0.0, 1.0);
+    let coverage = glyph_coverage(texel.r, color.rgb);
     if coverage == 0.0 { return vec4<f32>(0.0); }
-    let alpha = color.a * pow(coverage, 1.0 / max(globals.gamma, 0.00001));
+    let alpha = color.a * coverage;
     return target_color(vec4<f32>(color.rgb * alpha, alpha));
 }

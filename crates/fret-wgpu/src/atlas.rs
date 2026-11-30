@@ -1,8 +1,14 @@
 //! Glyph rasterization and page-local dirty uploads for the monochrome and color atlases.
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-use etagere::{AllocId, Allocation, BucketedAtlasAllocator, Rectangle, Size, point2, size2};
+use etagere::{Allocation, BucketedAtlasAllocator, Rectangle, Size, point2, size2};
 use fret_render::{FontScope, FontSource, GlyphKey, PositionedGlyph, Rect};
 use rustc_hash::{FxHashMap, FxHashSet};
 use swash::FontRef;
@@ -14,16 +20,15 @@ use swash::zeno::{Angle, Transform, Vector};
 
 use crate::renderer::RenderError;
 
-const PAGE_SIZE: u32 = 512;
-const PAGES_PER_FORMAT: usize = 8;
-pub(crate) const MAX_GLYPH_Q4: u16 = 254 * 16;
+const PAGE_SIZE: u32 = 1024;
+pub(crate) const MAX_GLYPH_Q4: u16 = (PAGE_SIZE as u16 / 2 - 2) * 16;
 const MAX_EMPTY_GLYPHS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Variant {
     font_scope: FontScope,
     glyph: GlyphKey,
-    subpixel: [u8; 2],
+    subpixel_x: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -41,24 +46,6 @@ pub(crate) struct GlyphRaster {
     pub offset: [f32; 2],
 }
 
-#[derive(Debug)]
-struct Entry {
-    tile: Tile,
-    allocation: AllocId,
-    pin: Arc<()>,
-    used: u64,
-}
-
-impl Entry {
-    fn touch(&mut self, serial: u64, pins: &mut Vec<Arc<()>>) -> Tile {
-        if self.used != serial {
-            self.used = serial;
-            pins.push(Arc::clone(&self.pin));
-        }
-        self.tile
-    }
-}
-
 struct Page {
     allocator: BucketedAtlasAllocator,
     texture: wgpu::Texture,
@@ -67,6 +54,8 @@ struct Page {
     extent: u32,
     color: bool,
     dirty: Option<Rectangle>,
+    pin: Arc<()>,
+    used: u64,
 }
 
 impl Page {
@@ -109,6 +98,15 @@ impl Page {
             extent,
             color,
             dirty: None,
+            pin: Arc::new(()),
+            used: 0,
+        }
+    }
+
+    fn touch(&mut self, serial: u64, pins: &mut Vec<Arc<()>>) {
+        if self.used != serial {
+            self.used = serial;
+            pins.push(Arc::clone(&self.pin));
         }
     }
 
@@ -122,30 +120,40 @@ impl Page {
         let bpp = self.bytes_per_pixel() as usize;
         let stride = self.extent as usize * bpp;
         let row_bytes = width as usize * bpp;
-        for row in 0..height as usize + 2 {
+        let padding = glyph_padding(self.extent);
+        let padded_rows = (height + 2 * padding) as usize;
+        let column_padding = padding as usize * bpp;
+        for row in 0..padded_rows {
             let start = (y as usize + row) * stride + x as usize * bpp;
-            let target = &mut self.pixels[start..start + row_bytes + 2 * bpp];
-            if row == 0 || row == height as usize + 1 {
-                target.fill(0);
-            } else {
-                target[..bpp].fill(0);
-                target[bpp + row_bytes..].fill(0);
-                let source = (row - 1) * row_bytes;
-                target[bpp..bpp + row_bytes]
+            let target = &mut self.pixels[start..start + row_bytes + 2 * column_padding];
+            if let Some(row) = row
+                .checked_sub(padding as usize)
+                .filter(|&row| row < height as usize)
+            {
+                let source = row * row_bytes;
+                target[..column_padding].fill(0);
+                target[column_padding + row_bytes..].fill(0);
+                target[column_padding..column_padding + row_bytes]
                     .copy_from_slice(&image.data[source..source + row_bytes]);
+            } else {
+                target.fill(0);
             }
         }
         let rect = Rectangle::new(
             point2(x as i32, y as i32),
-            point2((x + width + 2) as i32, (y + height + 2) as i32),
+            point2(
+                (x + width + 2 * padding) as i32,
+                (y + height + 2 * padding) as i32,
+            ),
         );
         self.dirty = Some(self.dirty.map_or(rect, |dirty| dirty.union(&rect)));
         let extent = self.extent as f32;
+        let (x, y) = (x + padding, y + padding);
         [
-            (x + 1) as f32 / extent,
-            (y + 1) as f32 / extent,
-            (x + 1 + width) as f32 / extent,
-            (y + 1 + height) as f32 / extent,
+            x as f32 / extent,
+            y as f32 / extent,
+            (x + width) as f32 / extent,
+            (y + height) as f32 / extent,
         ]
     }
 
@@ -179,10 +187,42 @@ impl Page {
     }
 }
 
+/// Prepared states and recorded passes independently retain their tiles.
+#[derive(Debug)]
+pub(crate) struct GlyphPins {
+    pub pages: Vec<Arc<()>>,
+    retired: AtomicBool,
+    collect_pages: Arc<AtomicBool>,
+}
+
+impl GlyphPins {
+    pub fn new(collect_pages: &Arc<AtomicBool>) -> Self {
+        Self {
+            pages: Vec::new(),
+            retired: AtomicBool::new(false),
+            collect_pages: Arc::clone(collect_pages),
+        }
+    }
+
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for GlyphPins {
+    fn drop(&mut self) {
+        if self.retired.load(Ordering::Relaxed) && !self.pages.is_empty() {
+            self.pages.clear();
+            self.collect_pages.store(true, Ordering::Release);
+        }
+    }
+}
+
 pub(crate) struct GlyphAtlas {
-    entries: FxHashMap<Variant, Entry>,
+    entries: FxHashMap<Variant, Tile>,
     empty: FxHashSet<Variant>,
-    pages: Vec<Page>,
+    pages: Vec<Option<Page>>,
+    collect_pages: Arc<AtomicBool>,
     serial: u64,
     revision: u64,
     scaler: ScaleContext,
@@ -209,6 +249,7 @@ impl GlyphAtlas {
             entries: FxHashMap::default(),
             empty: FxHashSet::default(),
             pages: Vec::new(),
+            collect_pages: Arc::default(),
             serial: 0,
             revision: 0,
             scaler: ScaleContext::new(),
@@ -239,11 +280,45 @@ impl GlyphAtlas {
     }
 
     pub fn page_count(&self) -> usize {
-        self.pages.len()
+        self.pages.iter().flatten().count()
+    }
+
+    pub fn empty_pins(&self) -> Arc<GlyphPins> {
+        Arc::new(GlyphPins::new(&self.collect_pages))
+    }
+
+    pub fn collect_retired_pages(&mut self) {
+        if self.collect_pages.swap(false, Ordering::Acquire) {
+            self.reclaim_unused_pages();
+        }
+    }
+
+    pub fn reclaim_unused_pages(&mut self) -> usize {
+        let mut reclaimed = 0;
+        for slot in &mut self.pages {
+            if slot
+                .as_ref()
+                .is_some_and(|page| Arc::strong_count(&page.pin) == 1)
+            {
+                *slot = None;
+                reclaimed += 1;
+            }
+        }
+        if reclaimed > 0 {
+            self.entries
+                .retain(|_, entry| self.pages[entry.page as usize].is_some());
+            while self.pages.last().is_some_and(Option::is_none) {
+                self.pages.pop();
+            }
+        }
+        reclaimed
     }
 
     pub fn binding(&self, page: u32) -> &wgpu::BindGroup {
-        &self.pages[page as usize].binding
+        &self.pages[page as usize]
+            .as_ref()
+            .expect("resident glyph page")
+            .binding
     }
 
     pub fn tile<'a>(
@@ -269,19 +344,16 @@ impl GlyphAtlas {
             scale *= f32::from(key.size_px_q4) / base;
         }
         let [dx, dy] = if resampled { [0.0; 2] } else { raster.offset };
-        let position = |p, offset| {
-            if resampled {
-                (p * scale, 0)
-            } else {
-                subpixel(p * scale + offset)
-            }
+        let (x, subpixel_x) = if resampled {
+            (glyph.x * scale, 0)
+        } else {
+            subpixel(glyph.x * scale + dx)
         };
-        let (x, sub_x) = position(glyph.x, dx);
-        let (y, sub_y) = position(glyph.y, dy);
+        let y = (glyph.y * scale + dy).round();
         let variant = Variant {
             font_scope,
             glyph: key,
-            subpixel: [sub_x, sub_y],
+            subpixel_x,
         };
         let place = |r: Rect| {
             Rect::new(
@@ -291,11 +363,11 @@ impl GlyphAtlas {
                 r.height / scale,
             )
         };
-        if let Some(entry) = self.entries.get_mut(&variant) {
-            let bounds = place(entry.tile.bounds);
-            return Ok(visible(bounds).then(|| Tile {
-                bounds,
-                ..entry.touch(self.serial, pins)
+        if let Some(tile) = self.entries.get(&variant).copied() {
+            let bounds = place(tile.bounds);
+            return Ok(visible(bounds).then(|| {
+                self.pin(tile, pins);
+                Tile { bounds, ..tile }
             }));
         }
         if self.empty.contains(&variant) {
@@ -312,13 +384,20 @@ impl GlyphAtlas {
             };
         };
         let pen_clipped = !visible(Rect::new(0.0, 0.0, 1.0, 1.0));
-        let Some(mut entry) = self.rasterize(device, variant, source, pen_clipped, visible)? else {
+        let Some(mut tile) = self.rasterize(device, variant, source, pen_clipped, visible)? else {
             return Ok(None);
         };
-        let mut tile = entry.touch(self.serial, pins);
-        self.entries.insert(variant, entry);
+        self.pin(tile, pins);
+        self.entries.insert(variant, tile);
         tile.bounds = place(tile.bounds);
         Ok(Some(tile))
+    }
+
+    fn pin(&mut self, tile: Tile, pins: &mut Vec<Arc<()>>) {
+        self.pages[tile.page as usize]
+            .as_mut()
+            .expect("resident glyph page")
+            .touch(self.serial, pins);
     }
 
     fn rasterize(
@@ -328,7 +407,7 @@ impl GlyphAtlas {
         source: FontSource<'_>,
         pen_clipped: bool,
         mut visible: impl FnMut(Rect) -> bool,
-    ) -> Result<Option<Entry>, RenderError> {
+    ) -> Result<Option<Tile>, RenderError> {
         let GlyphKey {
             font_id,
             glyph_id,
@@ -353,71 +432,62 @@ impl GlyphAtlas {
             .map(|skew| Transform::skew(Angle::from_degrees(skew), Angle::ZERO));
         render.transform(skew);
         let extent = PAGE_SIZE.min(device.limits().max_texture_dimension_2d);
-        let usable = extent.saturating_sub(2);
+        if extent == 0 {
+            return Ok(None);
+        }
+        let usable = extent - 2 * glyph_padding(extent);
         let requested = f32::from(size_px_q4) / 16.0;
-        let mut size = requested;
-        let (p, dx, dy, restore_scale) = loop {
-            let mut scaler = self
-                .scaler
-                .builder_with_id(face, scaler_id)
-                .size(size)
-                .hint(true)
-                .normalized_coords(source.normalized_coords.iter())
-                .build();
-            let bold = if source.embolden { size / 32.0 } else { 0.0 };
-            if pen_clipped
-                && size == requested
-                && !ink_may_reach_clip(
-                    &mut scaler,
-                    face,
-                    glyph_id,
-                    size,
-                    (bold, skew),
-                    &mut visible,
-                )
-            {
-                return Ok(None);
+        let size = requested.min(usable as f32);
+        let restore_scale = requested / size;
+        let mut scaler = self
+            .scaler
+            .builder_with_id(face, scaler_id)
+            .size(size)
+            .hint(true)
+            .normalized_coords(source.normalized_coords.iter())
+            .build();
+        let bold = if source.embolden { size / 32.0 } else { 0.0 };
+        if pen_clipped
+            && size == requested
+            && !ink_may_reach_clip(
+                &mut scaler,
+                face,
+                glyph_id,
+                size,
+                (bold, skew),
+                &mut visible,
+            )
+        {
+            return Ok(None);
+        }
+        let x = f32::from(variant.subpixel_x) * 0.25 / restore_scale;
+        self.scratch.clear();
+        let rendered = render
+            .offset(Vector::new(x, 0.0))
+            .embolden(bold)
+            .render_into(&mut scaler, glyph_id, &mut self.scratch);
+        let p = self.scratch.placement;
+        if !rendered || p.width == 0 || p.height == 0 {
+            if self.empty.len() >= MAX_EMPTY_GLYPHS {
+                self.empty.clear();
             }
-            let [x, y] = variant
-                .subpixel
-                .map(|v| f32::from(v) * 0.25 * (size / requested));
-            self.scratch.clear();
-            let rendered = render
-                .offset(Vector::new(x, -y))
-                .embolden(bold)
-                .render_into(&mut scaler, glyph_id, &mut self.scratch);
-            let p = self.scratch.placement;
-            if !rendered || p.width == 0 || p.height == 0 {
-                if self.empty.len() >= MAX_EMPTY_GLYPHS {
-                    self.empty.clear();
-                }
-                self.empty.insert(variant);
-                return Ok(None);
-            }
-            let longest = p.width.max(p.height);
-            if longest <= usable {
-                // Bitmap strikes do not apply the subpixel offset while rasterizing.
-                let (dx, dy) = match self.scratch.source {
-                    Source::Bitmap(_) | Source::ColorBitmap(_) => (x, y),
-                    _ => (0.0, 0.0),
-                };
-                break (p, dx, dy, requested / size);
-            }
-            // An unusually wide outline or strike can exceed its nominal size in pixels.
-            size *= (usable as f32 / longest as f32).min(0.75);
-            if size < 1.0 / 16.0 {
-                return Err(RenderError::GlyphAtlasFull);
-            }
+            self.empty.insert(variant);
+            return Ok(None);
+        }
+        let dx = match self.scratch.source {
+            Source::Bitmap(_) | Source::ColorBitmap(_) => x,
+            _ => 0.0,
         };
         let bounds = Rect::new(
             (p.left as f32 + dx) * restore_scale,
-            (-(p.top as f32) + dy) * restore_scale,
+            -(p.top as f32) * restore_scale,
             p.width as f32 * restore_scale,
             p.height as f32 * restore_scale,
         );
         if !visible(bounds) {
             return Ok(None);
         }
+        fit_image(&mut self.scratch, usable);
         let color = self.scratch.content == Content::Color;
         if color {
             // The sRGB view decodes to premultiplied linear color before filtering.
@@ -436,25 +506,33 @@ impl GlyphAtlas {
                 }
             }
         }
-        let (page, allocation) = self.allocate(
-            device,
-            extent,
-            size2(p.width as i32 + 2, p.height as i32 + 2),
-            color,
-        )?;
+        Ok(self.store_image(device, extent, color, bounds))
+    }
+
+    fn store_image(
+        &mut self,
+        device: &wgpu::Device,
+        extent: u32,
+        color: bool,
+        bounds: Rect,
+    ) -> Option<Tile> {
+        let placement = self.scratch.placement;
+        let padding = 2 * glyph_padding(extent);
+        let size = size2(
+            (placement.width + padding) as i32,
+            (placement.height + padding) as i32,
+        );
+        let (page, allocation) = self.allocate(device, extent, size, color)?;
         let min = allocation.rectangle.min;
-        let uv = self.pages[page].write((min.x as u32, min.y as u32), &self.scratch);
-        Ok(Some(Entry {
-            tile: Tile {
-                page: page as u32,
-                color,
-                uv,
-                bounds,
-            },
-            allocation: allocation.id,
-            pin: Arc::new(()),
-            used: 0,
-        }))
+        let uv = self.pages[page]
+            .as_mut()?
+            .write((min.x as u32, min.y as u32), &self.scratch);
+        Some(Tile {
+            page: page as u32,
+            color,
+            uv,
+            bounds,
+        })
     }
 
     fn allocate(
@@ -463,54 +541,71 @@ impl GlyphAtlas {
         extent: u32,
         size: Size,
         color: bool,
-    ) -> Result<(usize, Allocation), RenderError> {
-        let mut count = 0;
+    ) -> Option<(usize, Allocation)> {
         for (index, page) in self
             .pages
             .iter_mut()
             .enumerate()
-            .filter(|(_, p)| p.color == color)
+            .filter_map(|(i, slot)| Some((i, slot.as_mut()?)))
         {
-            count += 1;
-            if let Some(allocation) = page.allocator.allocate(size) {
-                return Ok((index, allocation));
+            if page.color == color
+                && let Some(allocation) = page.allocator.allocate(size)
+            {
+                return Some((index, allocation));
             }
         }
-        if count < PAGES_PER_FORMAT {
-            let mut page = Page::new(device, &self.layout, &self.sampler, extent, color);
-            let allocation = page
-                .allocator
-                .allocate(size)
-                .ok_or(RenderError::GlyphAtlasFull)?;
-            let index = self.pages.len();
-            self.pages.push(page);
-            return Ok((index, allocation));
+        self.reclaim_unused_pages();
+        let mut page = Page::new(device, &self.layout, &self.sampler, extent, color);
+        let allocation = page.allocator.allocate(size)?;
+        let index = self
+            .pages
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.pages.len());
+        if index == self.pages.len() {
+            self.pages.push(Some(page));
+        } else {
+            self.pages[index] = Some(page);
         }
-
-        // Prepared surfaces and recorded passes pin their tiles independently.
-        loop {
-            let oldest = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| {
-                    entry.tile.color == color && Arc::strong_count(&entry.pin) == 1
-                })
-                .min_by_key(|(_, entry)| entry.used);
-            let Some((&variant, entry)) = oldest else {
-                return Err(RenderError::GlyphAtlasFull);
-            };
-            let (page, id) = (entry.tile.page as usize, entry.allocation);
-            self.entries.remove(&variant);
-            self.pages[page].allocator.deallocate(id);
-            if let Some(allocation) = self.pages[page].allocator.allocate(size) {
-                return Ok((page, allocation));
-            }
-        }
+        Some((index, allocation))
     }
 
     pub fn flush(&mut self, queue: &wgpu::Queue) -> u64 {
-        self.pages.iter_mut().map(|page| page.flush(queue)).sum()
+        self.pages
+            .iter_mut()
+            .flatten()
+            .map(|page| page.flush(queue))
+            .sum()
     }
+}
+
+fn glyph_padding(extent: u32) -> u32 {
+    u32::from(extent > 2)
+}
+
+// Intrinsically large bitmap strikes and wide outlines retain their original logical bounds.
+fn fit_image(image: &mut Image, limit: u32) {
+    let old = image.placement;
+    let longest = old.width.max(old.height);
+    if longest <= limit {
+        return;
+    }
+    let reduce = |size| ((u64::from(size) * u64::from(limit)) / u64::from(longest)).max(1) as usize;
+    let [width, height] = [reduce(old.width), reduce(old.height)];
+    let stride = old.width as usize;
+    let bpp = if image.content == Content::Mask { 1 } else { 4 };
+    for y in 0..height {
+        let source_y = (y as u64 * u64::from(old.height) / height as u64) as usize;
+        for x in 0..width {
+            let source_x = (x as u64 * u64::from(old.width) / width as u64) as usize;
+            let source = (source_y * stride + source_x) * bpp;
+            let target = (y * width + x) * bpp;
+            image.data.copy_within(source..source + bpp, target);
+        }
+    }
+    image.data.truncate(width * height * bpp);
+    image.placement.width = width as u32;
+    image.placement.height = height as u32;
 }
 
 fn ink_may_reach_clip(
@@ -569,6 +664,37 @@ fn subpixel(position: f32) -> (f32, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_color_strike_fits_a_page_with_its_channels_and_placement_intact() {
+        let mut image = Image::new();
+        image.content = Content::Color;
+        image.placement.width = 12;
+        image.placement.height = 6;
+        image.placement.top = 9;
+        image.placement.left = -2;
+        for row in 0..6 {
+            for column in 0..12 {
+                image.data.extend([column, row, 43, 128]);
+            }
+        }
+        fit_image(&mut image, 4);
+        assert_eq!((image.placement.width, image.placement.height), (4, 2));
+        assert_eq!((image.placement.left, image.placement.top), (-2, 9));
+        assert_eq!(
+            image.data.as_chunks::<4>().0,
+            [
+                [0, 0, 43, 128],
+                [3, 0, 43, 128],
+                [6, 0, 43, 128],
+                [9, 0, 43, 128],
+                [0, 3, 43, 128],
+                [3, 3, 43, 128],
+                [6, 3, 43, 128],
+                [9, 3, 43, 128],
+            ]
+        );
+    }
 
     #[test]
     fn quarter_pixel_binning_carries_across_the_integer_origin() {
