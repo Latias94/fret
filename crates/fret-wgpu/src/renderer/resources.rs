@@ -303,6 +303,41 @@ fn pipeline(
     })
 }
 
+/// Addressing and filtering for a registered 2D texture view.
+/// Defaults to clamp-to-edge and nearest filtering. `ClampToBorder` requires the
+/// corresponding optional wgpu device feature.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct TextureSamplerDesc {
+    pub address_mode_u: wgpu::AddressMode,
+    pub address_mode_v: wgpu::AddressMode,
+    pub mag_filter: wgpu::FilterMode,
+    pub min_filter: wgpu::FilterMode,
+    pub mipmap_filter: wgpu::MipmapFilterMode,
+}
+
+impl TextureSamplerDesc {
+    /// Clamp-to-edge with bilinear sampling and nearest mip selection.
+    pub const LINEAR: Self = Self {
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+    };
+
+    pub(super) fn create(self, device: &wgpu::Device) -> wgpu::Sampler {
+        device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Fret texture sampler"),
+            address_mode_u: self.address_mode_u,
+            address_mode_v: self.address_mode_v,
+            mag_filter: self.mag_filter,
+            min_filter: self.min_filter,
+            mipmap_filter: self.mipmap_filter,
+            ..Default::default()
+        })
+    }
+}
+
 /// A filterable 2D view used by an external-texture or sprite draw.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -310,7 +345,7 @@ pub struct ExternalTextureDesc {
     pub view: wgpu::TextureView,
     pub transfer: ColorTransfer,
     pub alpha: AlphaMode,
-    pub filter: wgpu::FilterMode,
+    pub sampler: TextureSamplerDesc,
     /// Optional lease on the caller's backing resource, for example a pooled render target.
     pub owner: Option<TextureLease>,
 }
@@ -327,13 +362,13 @@ impl ExternalTextureDesc {
         view: wgpu::TextureView,
         transfer: ColorTransfer,
         alpha: AlphaMode,
-        filter: wgpu::FilterMode,
+        sampler: TextureSamplerDesc,
     ) -> Self {
         Self {
             view,
             transfer,
             alpha,
-            filter,
+            sampler,
             owner: None,
         }
     }
@@ -353,15 +388,15 @@ impl ExternalTextureDesc {
         texture: wgpu::Texture,
         transfer: ColorTransfer,
         alpha: AlphaMode,
-        filter: wgpu::FilterMode,
+        sampler: TextureSamplerDesc,
     ) -> Self {
-        Self {
-            view: texture.create_view(&Default::default()),
+        Self::new(
+            texture.create_view(&Default::default()),
             transfer,
             alpha,
-            filter,
-            owner: Some(Arc::new(texture)),
-        }
+            sampler,
+        )
+        .with_owner(Arc::new(texture))
     }
 
     pub(super) fn sample_flags(&self) -> u32 {
@@ -437,8 +472,9 @@ mod web_lease {
 
 /// Bindings and procedural quad helpers for custom WGSL materials.
 /// `params[0..4]` holds the payload bytes, `params[4].x` its length in bytes,
-/// and `params[4].y` the effective opacity. Pass linear premultiplied output to `target_color`
-/// for HDR white scaling and per-target encoding.
+/// and `params[4].y` the effective opacity. Call `clip_coverage(input, item)` before divergent
+/// fragment control flow and multiply the premultiplied output by the resulting coverage.
+/// Pass linear premultiplied output to `target_color` for HDR white scaling and target encoding.
 pub const QUAD_SHADER_PRELUDE: &str = r"
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -456,12 +492,13 @@ struct QuadInstance {
     bounds: vec4<f32>,
     clip_rect: vec4<f32>,
     params: array<vec4<f32>, 5>,
+    auxiliary: vec4<u32>,
 }
 struct QuadVertex {
     @builtin(position) position: vec4<f32>,
     @location(0) point: vec2<f32>,
     @location(1) unit: vec2<f32>,
-    @location(2) surface_position: vec3<f32>,
+    @location(2) surface_position: vec4<f32>,
     @location(3) @interpolate(flat) instance: u32,
 }
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -472,12 +509,54 @@ fn quad_vertex(vertex: u32, instance: u32, padding: f32) -> QuadVertex {
     let unit = vec2<f32>(f32(vertex & 1u), f32(vertex >> 1u));
     let point = bounds.xy - padding + unit * (bounds.zw + 2.0 * padding);
     let surface = globals.local_transform * vec4<f32>(point, 0.0, 1.0);
-    return QuadVertex(globals.view_proj * surface, point, unit, surface.xyw, instance);
+    return QuadVertex(globals.view_proj * surface, point, unit, surface, instance);
 }
 
 fn outside_clip(in_vertex: QuadVertex, rect: vec4<f32>) -> bool {
-    let point = in_vertex.surface_position.xy / in_vertex.surface_position.z;
+    let surface = in_vertex.surface_position;
+    if surface.w == 0.0 { return true; }
+    let point = surface.xy / surface.w;
     return any(point < rect.xy) || any(point >= rect.zw);
+}
+
+fn clip_local(shape: QuadInstance, position: vec4<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(shape.params[0], position), dot(shape.params[1], position),
+                     dot(shape.params[2], position));
+}
+
+fn clip_distance(shape: QuadInstance, local: vec3<f32>) -> f32 {
+    // Scaling the SDF by w preserves its zero contour without dividing at the horizon.
+    let w = max(local.z, 0.0);
+    let half_size = (shape.bounds.zw * 0.5) * w;
+    let p = local.xy - shape.bounds.xy * w - half_size;
+    let r = shape.params[3];
+    let corner = select(select(r.x, r.y, p.x >= 0.0), select(r.w, r.z, p.x >= 0.0), p.y >= 0.0);
+    let radius = min(corner * w, min(half_size.x, half_size.y));
+    let q = abs(p) - half_size + radius;
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+fn clip_coverage(input: QuadVertex, item: QuadInstance) -> f32 {
+    let position = input.surface_position;
+    // Sample derivatives uniformly. The storage-driven clip chain can diverge across quads.
+    let dx = dpdx(position);
+    let dy = dpdy(position);
+    if outside_clip(input, item.clip_rect) { return 0.0; }
+    var coverage = 1.0;
+    var index = item.auxiliary.x;
+    while index != 0u {
+        let shape = instances[index];
+        let local = clip_local(shape, position);
+        if local.z <= 0.0 { return 0.0; }
+        let distance = clip_distance(shape, local);
+        let gradient = vec2<f32>(clip_distance(shape, local + clip_local(shape, dx)),
+                                 clip_distance(shape, local + clip_local(shape, dy))) - distance;
+        let aa = max(length(gradient), 0.00001);
+        coverage = min(coverage, clamp(0.5 - distance / aa, 0.0, 1.0));
+        if coverage == 0.0 { return 0.0; }
+        index = shape.auxiliary.x;
+    }
+    return coverage;
 }
 
 fn premultiply(color: vec4<f32>) -> vec4<f32> {

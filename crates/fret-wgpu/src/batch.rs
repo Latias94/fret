@@ -72,6 +72,7 @@ pub(crate) enum Pipeline {
     Sprite(u32),
     Glyph(u32),
     External(u32),
+    Backdrop(u32),
     Custom(u32),
 }
 
@@ -348,7 +349,7 @@ impl BatchKey {
             transform,
             scissor: None,
             vertex_count: 4,
-            barrier: matches!(pipeline, Pipeline::External(_)),
+            barrier: matches!(pipeline, Pipeline::External(_) | Pipeline::Backdrop(_)),
         }
     }
 

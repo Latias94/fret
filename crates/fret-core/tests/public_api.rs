@@ -113,7 +113,8 @@ fn asymmetric_nine_slice_and_bottom_left_use_canonical_order_and_alignment() {
                 left: 1.0,
                 right: 2.0,
                 top: 3.0,
-                bottom: 4.0
+                bottom: 4.0,
+                inset_scale: 1.0,
             }),
             ..
         })

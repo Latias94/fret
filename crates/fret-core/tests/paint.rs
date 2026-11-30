@@ -8,7 +8,9 @@ use fret_core::layout::{
 use fret_core::paint::extract_draw_list;
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
 use fret_core::{DirtyFlags, InputEvent, NodeKind, NodeStyle, PointerId, UiTree, UiValue};
-use fret_render::{Color, DrawCmd, DrawList, MaterialId, NineSliceInsets, Rect, TextureId, UvRect};
+use fret_render::{
+    Color, DrawCmd, DrawList, GlyphRunSource, MaterialId, NineSliceInsets, Rect, TextureId, UvRect,
+};
 
 fn ahem() -> TextLayoutCache {
     let mut cache = TextLayoutCache::new();
@@ -148,7 +150,7 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
         DrawCmd::CustomMaterial { material: MaterialId(3), uniform_len: 3, uniform_bytes, .. },
         DrawCmd::Sprite { nine_slice: Some(slices), tint, .. },
         DrawCmd::PopClip
-    ] if *bounds == all && *slices == nine_slice && tint.a == 0.5 && uniform_bytes[..3] == [1, 2, 3]));
+    ] if bounds.bounds == all && *slices == nine_slice && tint.a == 0.5 && uniform_bytes[..3] == [1, 2, 3]));
     assert_eq!(tree.hit_test(root, 10.0, 10.0), Some(sprite));
 
     tree.style_mut(sprite, |style| style.z_index = -1).unwrap();
@@ -180,7 +182,10 @@ fn translates_cached_glyph_origins_after_a_local_bounds_change() {
         list.commands(),
         [
             DrawCmd::SdfQuad { .. },
-            DrawCmd::GlyphRun { glyph_count: 1, .. }
+            DrawCmd::GlyphRun {
+                source: GlyphRunSource::Text { count: 1, .. },
+                ..
+            }
         ]
     ));
     let glyph = list.glyphs()[0];
@@ -258,7 +263,7 @@ fn opacity_compounds_through_cached_scopes_and_restores_siblings() {
         DrawCmd::Sprite { tint: sprite_tint, .. },
         DrawCmd::PopClip,
         DrawCmd::ExternalTexture { tint, .. },
-    ] if root_fill.a == 0.5 && fill.a == 0.25 && border_color.a == 0.25 && *clip == rect
+    ] if root_fill.a == 0.5 && fill.a == 0.25 && border_color.a == 0.25 && clip.bounds == rect
         && color.a == 0.125 && sprite_tint.a == 0.25 && tint.a == 0.5));
     let commands = list.commands().to_vec();
     let capacity = list.capacities().0;
@@ -329,7 +334,7 @@ fn overflow_modes_update_cached_paint_clips_and_hit_testing() {
             assert_eq!(tree.hit_test(root, 40.0, 5.0), None);
             assert!(matches!(list.commands(), [
                 DrawCmd::PushClip(bounds), DrawCmd::SdfQuad { .. }, DrawCmd::PopClip,
-            ] if Some(*bounds) == tree.bounds(root)));
+            ] if Some(bounds.bounds) == tree.bounds(root)));
         }
     }
 
@@ -495,7 +500,10 @@ fn clipped_branches_preserve_visible_glyph_overflow_and_focused_editor_geometry(
         list.commands(),
         [
             DrawCmd::PushClip(_),
-            DrawCmd::GlyphRun { glyph_count: 5, .. },
+            DrawCmd::GlyphRun {
+                source: GlyphRunSource::Text { count: 5, .. },
+                ..
+            },
             DrawCmd::PopClip
         ]
     ));
@@ -699,4 +707,31 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
     assert_ne!(tree.hit_test(root, 125.0, 5.0), Some(effect));
     extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
     assert_eq!(list.commands().len(), 8);
+}
+
+#[test]
+fn only_floating_overlay_roots_extract_backdrop_blur() {
+    use fret_core::behaviors::{Layer, LayerKind};
+    let mut tree = UiTree::new();
+    let style = NodeStyle::default().with(|style| {
+        style.background = Color::WHITE;
+        style.backdrop_blur = 4.0;
+    });
+    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let card = tree
+        .spawn_child(surface, NodeKind::Box, style.clone())
+        .unwrap();
+    let dialog = tree.spawn(NodeKind::Box, style);
+    tree.set_bounds(surface, Rect::new(0.0, 0.0, 180.0, 120.0));
+    tree.set_bounds(card, Rect::new(5.0, 5.0, 80.0, 70.0));
+    let floating = Rect::new(38.0, 24.0, 100.0, 70.0);
+    tree.set_bounds(dialog, floating);
+    tree.open_layer(surface, Layer::new(dialog, LayerKind::Modal))
+        .unwrap();
+    let mut list = DrawList::new();
+    let mut text = TextLayoutCache::new();
+    extract_draw_list(&tree, surface, &mut text, 1.0, &mut list);
+    assert!(
+        matches!(list.commands(), [DrawCmd::SdfQuad { .. }, DrawCmd::BackdropBlur { bounds, radius: 4.0, .. }, DrawCmd::SdfQuad { .. }] if *bounds == floating)
+    );
 }

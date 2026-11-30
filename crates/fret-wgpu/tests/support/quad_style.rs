@@ -1,0 +1,342 @@
+use fret_render::{
+    BorderStyle, ClipShape, Color, Corners, DrawCmd, DrawList, LinearGradient, NineSliceInsets,
+    QuadDecoration, Rect, TextureId, UiSurface,
+};
+use fret_wgpu::{WgpuUiRenderer, ortho_projection, renderer::QuadInstance};
+
+use super::{
+    BLUE, FORMAT, GREEN, RED, SIDE, SURFACE, TARGET, assert_no_upload, at, headless_gpu,
+    projection, put, quad, render_pixels, sprite, texture, texture_desc,
+};
+
+#[test]
+fn translucent_border_clears_the_fill_and_rim_is_one_physical_pixel() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    for scale_factor in [1.0, 1.25, 1.5, 2.0] {
+        let pixel = 1.0 / scale_factor;
+        let logical = SIDE as f32 * pixel;
+        let surface = UiSurface::Offscreen {
+            width: logical,
+            height: logical,
+            scale_factor,
+        };
+        list.clear();
+        list.push(DrawCmd::SdfQuad {
+            bounds: Rect::new(16.0 * pixel, 16.0 * pixel, 48.0 * pixel, 24.0 * pixel),
+            fill: GREEN.modulate_alpha(0.5),
+            border_color: Color::WHITE.modulate_alpha(0.05),
+            border_width: NineSliceInsets::all(pixel),
+            corners: Corners::all(4.0 * pixel),
+            shadow_blur: 0.0,
+            decoration: QuadDecoration {
+                rim_color: BLUE,
+                ..QuadDecoration::default()
+            },
+            opacity: 0.5,
+        });
+        let stats = renderer
+            .prepare(&mut state, &queue, &list, TARGET, surface)
+            .unwrap();
+        assert_eq!((stats.quad_instances, stats.draw_calls), (1, 1));
+        let pixels = render_pixels(
+            &device,
+            &queue,
+            &renderer,
+            &state,
+            [ortho_projection(logical, logical)],
+            (TARGET, None),
+        );
+        assert_pixel_near(&pixels, 32, 15, [0; 4]);
+        assert_pixel_near(&pixels, 32, 16, [13; 4]);
+        assert_pixel_near(&pixels, 32, 17, [0, 0, 128, 128]);
+        assert_pixel_near(&pixels, 32, 18, [0, 128, 0, 128]);
+        assert_pixel_near(&pixels, 32, 38, [0, 128, 0, 128]);
+        assert_pixel_near(&pixels, 16, 16, [0; 4]);
+    }
+}
+
+#[test]
+fn dashed_border_and_linear_gradient_share_the_solid_quad_batch() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    list.push(DrawCmd::SdfQuad {
+        bounds: Rect::new(8.0, 8.0, 48.0, 32.0),
+        fill: GREEN.modulate_alpha(0.5),
+        border_color: Color::WHITE.modulate_alpha(0.5),
+        border_width: NineSliceInsets {
+            top: 1.0,
+            ..Default::default()
+        },
+        corners: Corners::all(4.0),
+        shadow_blur: 0.0,
+        decoration: QuadDecoration {
+            border_style: BorderStyle::Dashed,
+            gradient: Some(LinearGradient {
+                angle: std::f32::consts::FRAC_PI_2,
+                start: RED.modulate_alpha(0.0),
+                end: BLUE,
+            }),
+            ..QuadDecoration::default()
+        },
+        opacity: 0.5,
+    });
+    list.push(DrawCmd::SdfQuad {
+        bounds: Rect::new(64.0, 8.0, 48.0, 32.0),
+        fill: RED,
+        border_color: Color::WHITE,
+        border_width: NineSliceInsets {
+            top: 1.0,
+            ..Default::default()
+        },
+        corners: Corners::all(4.0),
+        shadow_blur: 0.0,
+        decoration: QuadDecoration {
+            gradient: Some(LinearGradient {
+                angle: 0.0,
+                start: GREEN,
+                end: BLUE,
+            }),
+            ..QuadDecoration::default()
+        },
+        opacity: 1.0,
+    });
+    list.push(quad(Rect::new(8.0, 56.0, 16.0, 16.0), RED));
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!((stats.quad_instances, stats.draw_calls), (3, 1));
+    assert_eq!(
+        stats.instance_upload_bytes,
+        (5 * size_of::<QuadInstance>()) as u64
+    );
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    let dash_band = (14..50).map(|x| at(&pixels, x, 8));
+    assert!(dash_band.clone().filter(|pixel| pixel[3] >= 126).count() >= 8);
+    assert!(dash_band.filter(|pixel| *pixel == [0; 4]).count() >= 4);
+    assert!((70..106).all(|x| at(&pixels, x, 8) == [255; 4]));
+    assert_pixel_near(&pixels, 32, 15, [0, 0, 30, 30]);
+    assert_pixel_near(&pixels, 32, 32, [0, 0, 98, 98]);
+    assert_pixel_near(&pixels, 48, 32, [0, 0, 98, 98]);
+    assert_pixel_near(&pixels, 88, 24, [0, 125, 130, 255]);
+    assert_eq!(at(&pixels, 16, 64), [255, 0, 0, 255]);
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap(),
+    );
+}
+
+#[test]
+fn focus_ring_clears_the_parent_clip_and_respects_surface_bounds_and_paint_order() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let backing = texture(
+        &device,
+        1,
+        1,
+        FORMAT,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    put(&queue, &backing, &[255, 255, 0, 255]);
+    renderer.register_external_texture(TextureId(1), texture_desc(&backing));
+    // This sprite only overlaps the out-of-clip portion of the ring.
+    list.push(sprite(1, Rect::new(77.0, 34.0, 1.0, 4.0), Color::WHITE));
+    let panel = Rect::new(84.0, 27.0, 10.0, 22.0);
+    list.push(DrawCmd::PushClip(ClipShape::rect(panel)));
+    list.push(DrawCmd::PushClip(ClipShape::new(panel, Corners::all(2.0))));
+    let focus = |bounds| DrawCmd::SdfQuad {
+        bounds,
+        fill: GREEN,
+        border_color: RED,
+        border_width: NineSliceInsets::all(1.0),
+        corners: Corners::default(),
+        shadow_blur: 0.0,
+        decoration: QuadDecoration {
+            ring_width: 2.25,
+            ring_offset: 1.0,
+            ring_color: BLUE,
+            ..QuadDecoration::default()
+        },
+        opacity: 1.0,
+    };
+    list.push(focus(Rect::new(80.0, 28.0, 15.0, 20.0)));
+    list.push(DrawCmd::PopClip);
+    list.push(DrawCmd::PopClip);
+    // This quad is fully clipped even though its ring would intersect the clip.
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        8.0, 8.0, 10.0, 10.0,
+    ))));
+    list.push(focus(Rect::new(19.0, 8.0, 10.0, 10.0)));
+    list.push(DrawCmd::PopClip);
+    let surface = UiSurface::Offscreen {
+        width: 96.0,
+        height: SIDE as f32,
+        scale_factor: 1.0,
+    };
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, surface)
+        .unwrap();
+    // The projection leaves pixels on the target beyond the prepared surface's right edge.
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 89, 28), [255, 0, 0, 255]);
+    assert_eq!(at(&pixels, 86, 36), [0, 255, 0, 255]);
+    assert_eq!(at(&pixels, 82, 36), [0; 4]);
+    assert_eq!(at(&pixels, 89, 27), [0; 4]);
+    assert_eq!(at(&pixels, 89, 26), [0, 0, 255, 255]);
+    assert_eq!(at(&pixels, 77, 36), [0, 0, 255, 255]);
+    assert_pixel_near(&pixels, 76, 36, [0, 0, 64, 64]);
+    assert_eq!(at(&pixels, 75, 36), [0; 4]);
+    assert_eq!(at(&pixels, 96, 36), [0; 4]);
+    assert_eq!(at(&pixels, 17, 13), [0; 4]);
+    assert_eq!(at(&pixels, 31, 13), [0; 4]);
+    assert_eq!((stats.sprite_instances, stats.draw_calls), (1, 2));
+}
+
+#[test]
+fn inactive_rings_add_neither_upload_bytes_nor_pixels() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    for (x, ring_width, ring_color) in [(16.0, 0.0, BLUE), (48.0, 4.0, BLUE.modulate_alpha(0.0))] {
+        list.push(DrawCmd::SdfQuad {
+            bounds: Rect::new(x, 16.0, 16.0, 16.0),
+            fill: GREEN,
+            border_color: Color::TRANSPARENT,
+            border_width: NineSliceInsets::default(),
+            corners: Corners::default(),
+            shadow_blur: 0.0,
+            decoration: QuadDecoration {
+                ring_width,
+                ring_offset: 2.0,
+                ring_color,
+                ..QuadDecoration::default()
+            },
+            opacity: 1.0,
+        });
+    }
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!((stats.quad_instances, stats.draw_calls), (2, 1));
+    assert_eq!(
+        stats.instance_upload_bytes,
+        (2 * size_of::<QuadInstance>()) as u64
+    );
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    for x in [16, 48] {
+        assert_eq!(at(&pixels, x, 24), [0, 255, 0, 255]);
+        for gap in 1..=7 {
+            assert_eq!(at(&pixels, x - gap, 24), [0; 4]);
+        }
+    }
+}
+
+#[test]
+fn dual_shadow_draws_contact_and_offset_tint_and_preserves_the_last_clipped_pixel() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let shadow = |bounds, shadow_blur, shadow_offset, shadow_spread| DrawCmd::SdfQuad {
+        bounds,
+        fill: Color::WHITE,
+        border_color: Color::TRANSPARENT,
+        border_width: NineSliceInsets::default(),
+        corners: Corners::default(),
+        shadow_blur,
+        decoration: QuadDecoration {
+            shadow_offset,
+            shadow_spread,
+            shadow_color: BLUE.modulate_alpha(0.5),
+            ..QuadDecoration::default()
+        },
+        opacity: 1.0,
+    };
+    list.push(shadow(
+        Rect::new(16.0, 32.0, 16.0, 16.0),
+        2.0,
+        [10.0, 6.0],
+        2.0,
+    ));
+    list.push(shadow(
+        Rect::new(64.0, 16.0, 24.0, 24.0),
+        -2.0,
+        [2.0, 1.0],
+        3.0,
+    ));
+    // The entire clip lies beyond the shifted caster's left edge at x = 73.75.
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        73.0, 90.0, 0.625, 12.0,
+    ))));
+    list.push(shadow(
+        Rect::new(96.0, 88.0, 16.0, 16.0),
+        0.0,
+        [-22.0, 0.0],
+        0.25,
+    ));
+    list.push(DrawCmd::PopClip);
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!((stats.quad_instances, stats.draw_calls), (3, 1));
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 14, 39), [0; 4]);
+    assert_pixel_near(&pixels, 15, 39, [0, 0, 0, 128]);
+    assert_eq!(at(&pixels, 23, 39), [255; 4]);
+    let [red, green, blue, alpha] = at(&pixels, 40, 49);
+    assert_eq!((red, green), (0, 0));
+    assert!(blue == alpha && blue > 100);
+    assert!((1..alpha).contains(&at(&pixels, 46, 49)[3]));
+    let [red, green, blue, alpha] = at(&pixels, 64, 28);
+    assert!(red < 155 && red == green && blue == 255 && alpha == 255);
+    assert_eq!(at(&pixels, 63, 28), [0; 4]);
+    assert_pixel_near(&pixels, 73, 96, [0, 0, 32, 32]);
+    assert_eq!(at(&pixels, 74, 96), [0; 4]);
+}
+
+fn assert_pixel_near(pixels: &[[u8; 4]], x: u32, y: u32, expected: [u8; 4]) {
+    let actual = at(pixels, x, y);
+    assert!(
+        actual
+            .into_iter()
+            .zip(expected)
+            .all(|(actual, target)| actual.abs_diff(target) <= 1),
+        "pixel ({x}, {y}) was {actual:?}, expected {expected:?}"
+    );
+}

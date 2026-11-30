@@ -220,15 +220,28 @@ impl Corners {
 
 /// Four-sided insets (`left`, `right`, `top`, `bottom`), used for 9-slice sprites and borders.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
 pub struct NineSliceInsets {
     pub left: f32,
     pub right: f32,
     pub top: f32,
     pub bottom: f32,
+    /// Source texels per logical pixel for a 9-slice sprite. Defaults to 1.0.
+    #[serde(default = "NineSliceInsets::unit_scale")]
+    pub inset_scale: f32,
+}
+
+impl Default for NineSliceInsets {
+    fn default() -> Self {
+        Self::all(0.0)
+    }
 }
 
 impl NineSliceInsets {
+    const fn unit_scale() -> f32 {
+        1.0
+    }
+
     #[inline]
     #[must_use]
     pub const fn all(v: f32) -> Self {
@@ -237,6 +250,7 @@ impl NineSliceInsets {
             right: v,
             top: v,
             bottom: v,
+            inset_scale: Self::unit_scale(),
         }
     }
 }

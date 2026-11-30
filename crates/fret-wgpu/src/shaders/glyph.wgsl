@@ -30,13 +30,14 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     let item = instances[input.instance];
     let uv = item.params[1];
     let texel = textureSample(atlas, atlas_sampler, mix(uv.xy, uv.zw, input.unit));
-    if outside_clip(input, item.clip_rect) { discard; }
+    let clip = clip_coverage(input, item);
+    if clip == 0.0 { discard; }
     let color = item.params[0];
     if item.params[2].x != 0.0 {
-        return target_color(texel * color.a);
+        return target_color(texel * (color.a * clip));
     }
     let coverage = glyph_coverage(texel.r, color.rgb);
     if coverage == 0.0 { return vec4<f32>(0.0); }
-    let alpha = color.a * coverage;
+    let alpha = color.a * coverage * clip;
     return target_color(vec4<f32>(color.rgb * alpha, alpha));
 }

@@ -15,7 +15,8 @@ fn distance_to_segment(point: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
 
 @fragment fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     let item = instances[input.instance];
-    if outside_clip(input, item.clip_rect) { discard; }
+    let clip = clip_coverage(input, item);
+    if clip == 0.0 { discard; }
     let size = item.bounds.zw;
     let point = input.unit * size;
     let a = pixel_point(item.params[0].xy, size);
@@ -42,5 +43,5 @@ fn distance_to_segment(point: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
             coverage = max(coverage, handle);
         }
     }
-    return target_color(premultiply(vec4<f32>(color, coverage * item.params[4].y)));
+    return target_color(premultiply(vec4<f32>(color, coverage * item.params[4].y * clip)));
 }

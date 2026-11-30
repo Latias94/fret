@@ -1,0 +1,223 @@
+use fret_render::{Color, DrawCmd, DrawList, NineSliceInsets, Rect, TextureId, UiSurface, UvRect};
+use fret_wgpu::{TextureSamplerDesc, UiPassState, WgpuUiRenderer, ortho_projection};
+
+use super::{
+    FORMAT, SIDE, SURFACE, TARGET, assert_no_upload, at, external, headless_gpu, projection, put,
+    render_pixels, sprite, texture, texture_desc,
+};
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const GREEN: [u8; 4] = [0, 255, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+const WHITE: [u8; 4] = [255; 4];
+
+#[test]
+fn hidpi_atlas_keeps_asymmetric_nine_slice_borders_the_same_logical_width() {
+    let (device, queue) = headless_gpu();
+    let atlas = texture(
+        &device,
+        16,
+        16,
+        FORMAT,
+        wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    let texels: [[u8; 4]; 256] = std::array::from_fn(|index| match (index % 16, index / 16) {
+        (2..=5, 2..=13) => RED,
+        (12..=13, 2..=13) => BLUE,
+        (6..=11, 2..=3) => WHITE,
+        (6..=11, 10..=13) => [255, 255, 0, 255],
+        (6..=11, 4..=9) => GREEN,
+        _ => [255, 0, 255, 255],
+    });
+    put(&queue, &atlas, bytemuck::cast_slice(&texels));
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let id = TextureId(1);
+    renderer.register_external_texture(
+        id,
+        texture_desc(&atlas).with(|desc| desc.sampler = TextureSamplerDesc::default()),
+    );
+    let mut command = sprite(id.0, Rect::new(8.0, 8.0, 24.0, 16.0), Color::WHITE);
+    let DrawCmd::Sprite { uv, nine_slice, .. } = &mut command else {
+        unreachable!();
+    };
+    *uv = UvRect {
+        u0: 2.0 / 16.0,
+        v0: 2.0 / 16.0,
+        u1: 14.0 / 16.0,
+        v1: 14.0 / 16.0,
+    };
+    *nine_slice = Some(NineSliceInsets {
+        left: 4.0,
+        right: 2.0,
+        top: 2.0,
+        bottom: 4.0,
+        inset_scale: 2.0,
+    });
+    let mut list = DrawList::new();
+    list.push(command);
+
+    for scale in [1, 2] {
+        let logical_size = (SIDE / scale) as f32;
+        let surface = UiSurface::Offscreen {
+            width: logical_size,
+            height: logical_size,
+            scale_factor: scale as f32,
+        };
+        let stats = renderer
+            .prepare(&mut state, &queue, &list, TARGET, surface)
+            .unwrap();
+        assert_eq!((stats.sprite_instances, stats.draw_calls), (1, 1));
+        let pixels = render_pixels(
+            &device,
+            &queue,
+            &renderer,
+            &state,
+            [ortho_projection(logical_size, logical_size)],
+            (TARGET, None),
+        );
+        let (x, y) = (20 * scale, 16 * scale);
+        assert_eq!(at(&pixels, 10 * scale - 1, y), RED);
+        assert_eq!(at(&pixels, 10 * scale, y), GREEN);
+        assert_eq!(at(&pixels, 31 * scale - 1, y), GREEN);
+        assert_eq!(at(&pixels, 31 * scale, y), BLUE);
+        assert_eq!(at(&pixels, x, 9 * scale - 1), WHITE);
+        assert_eq!(at(&pixels, x, 9 * scale), GREEN);
+        assert_eq!(at(&pixels, x, 22 * scale - 1), GREEN);
+        assert_eq!(at(&pixels, x, 22 * scale), [255, 255, 0, 255]);
+    }
+}
+
+#[test]
+fn sprites_and_external_views_repeat_and_blend_mips_without_reuploading_geometry() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let id = TextureId(2);
+    let sampler = TextureSamplerDesc {
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        ..Default::default()
+    };
+    let original = tiled_texture(&device, &queue, BLUE);
+    let descriptor = |texture| texture_desc(texture).with(|desc| desc.sampler = sampler);
+    renderer.register_external_texture(id, descriptor(&original));
+
+    let mut list = DrawList::new();
+    for (top, use_sprite) in [(0.0, true), (64.0, false)] {
+        for (left, size) in [(0.0, 64.0), (80.0, 24.0)] {
+            let bounds = Rect::new(left, top, size, size);
+            let mut draw = if use_sprite {
+                sprite(id.0, bounds, Color::WHITE)
+            } else {
+                external(id.0, bounds, Color::WHITE)
+            };
+            match &mut draw {
+                DrawCmd::Sprite { uv, .. } | DrawCmd::ExternalTexture { uv, .. } => {
+                    *uv = UvRect {
+                        u1: 2.0,
+                        v1: 2.0,
+                        ..UvRect::FULL
+                    };
+                }
+                _ => unreachable!(),
+            }
+            list.push(draw);
+        }
+    }
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert!(stats.instance_upload_bytes > 0);
+    let capture = |renderer: &WgpuUiRenderer, state: &UiPassState| {
+        render_pixels(
+            &device,
+            &queue,
+            renderer,
+            state,
+            [projection()],
+            (TARGET, None),
+        )
+    };
+    let pixels = capture(&renderer, &state);
+    for top in [0, 64] {
+        for (x, y, expected) in [(4, 4, RED), (20, 4, GREEN), (4, 20, BLUE), (20, 20, WHITE)] {
+            assert_eq!(at(&pixels, x, top + y), expected);
+            assert_eq!(at(&pixels, x + 32, top + y), expected);
+            assert_eq!(at(&pixels, x, top + y + 32), expected);
+        }
+        // A 16-texel image mapped twice over 24 pixels samples between mip levels 0 and 1.
+        let [red, green, blue, alpha] = at(&pixels, 94, top + 2);
+        assert_eq!((green, alpha), (0, 255));
+        assert!((80..=135).contains(&blue) && red.abs_diff(255 - blue) <= 1);
+    }
+
+    let replacement = tiled_texture(&device, &queue, GREEN);
+    assert!(renderer.update_external_texture(id, descriptor(&replacement)));
+    let updated = capture(&renderer, &state);
+    for top in [0, 64] {
+        let [red, _, blue, alpha] = at(&pixels, 94, top + 2);
+        assert_eq!(at(&updated, 94, top + 2), [red, blue, 0, alpha]);
+    }
+
+    assert!(renderer.update_external_texture(
+        id,
+        descriptor(&replacement).with(|desc| {
+            desc.sampler.address_mode_u = wgpu::AddressMode::ClampToEdge;
+            desc.sampler.mipmap_filter = wgpu::MipmapFilterMode::Nearest;
+        })
+    ));
+    let clamped = capture(&renderer, &state);
+    for top in [0, 64] {
+        assert_eq!(at(&clamped, 36, top + 4), GREEN);
+        assert_eq!(at(&clamped, 94, top + 2), GREEN);
+    }
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap(),
+    );
+}
+
+fn tiled_texture(device: &wgpu::Device, queue: &wgpu::Queue, mip: [u8; 4]) -> wgpu::Texture {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Repeat and mip filter fixture"),
+        size: wgpu::Extent3d {
+            width: 16,
+            height: 16,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 2,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let texels: [[u8; 4]; 256] = std::array::from_fn(|index| match (index % 16, index / 16) {
+        (0..=7, 0..=7) => RED,
+        (_, 0..=7) => GREEN,
+        (0..=7, _) => BLUE,
+        _ => WHITE,
+    });
+    put(queue, &texture, bytemuck::cast_slice(&texels));
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            mip_level: 1,
+            ..texture.as_image_copy()
+        },
+        bytemuck::cast_slice(&[mip; 64]),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(32),
+            rows_per_image: None,
+        },
+        wgpu::Extent3d {
+            width: 8,
+            height: 8,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture
+}

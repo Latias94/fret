@@ -2,8 +2,18 @@
 
 #[path = "support/atlas_pages.rs"]
 mod atlas_pages;
+#[path = "support/clipping.rs"]
+mod clipping;
 #[path = "support/glyph_weight.rs"]
 mod glyph_weight;
+#[path = "support/quad_style.rs"]
+mod quad_style;
+#[path = "support/screen_polish.rs"]
+mod screen_polish;
+#[path = "support/sprite_sampling.rs"]
+mod sprite_sampling;
+#[path = "support/vector_icon.rs"]
+mod vector_icon;
 
 use fret_render::{FontSource, font_resolver};
 use std::sync::Arc;
@@ -16,8 +26,8 @@ use fret_core::{
     text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
 };
 use fret_render::{
-    Color, Corners, DrawCmd, DrawList, GlyphKey, MaterialId, NineSliceInsets, PositionedGlyph,
-    Rect, TextureId, UiSurface, UvRect, next_font_namespace,
+    ClipShape, Color, Corners, DrawCmd, DrawList, GlyphKey, MaterialId, NineSliceInsets,
+    PositionedGlyph, Rect, TextureId, UiSurface, UvRect, next_font_namespace,
 };
 use fret_wgpu::{
     AlphaMode, BatchBreak, BatchBreakReason, ColorTransfer, ExternalTextureDesc, FrameStats,
@@ -225,6 +235,7 @@ fn quad(bounds: Rect, fill: Color) -> DrawCmd {
         border_width: NineSliceInsets::all(0.0),
         corners: Corners::default(),
         shadow_blur: 0.0,
+        decoration: Default::default(),
         opacity: 1.0,
     }
 }
@@ -309,9 +320,9 @@ fn register_solid_material(
     batchable: bool,
 ) -> MaterialId {
     let clip = if shader_clipped {
-        "if outside_clip(input, item.clip_rect) { discard; }"
+        "clip_coverage(input, item)"
     } else {
-        ""
+        "1.0"
     };
     let source = r"
             @vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
@@ -319,9 +330,9 @@ fn register_solid_material(
             }
             @fragment fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
                     let item = instances[input.instance];
-                    CLIP
+                    let clip = CLIP;
                     let color = item.params[0];
-                    return target_color(premultiply(vec4<f32>(color.rgb, color.a * item.params[4].y)));
+                    return target_color(premultiply(vec4<f32>(color.rgb, color.a * item.params[4].y * clip)));
                 }".replace("CLIP", clip);
     register_quad_material(
         device,
@@ -390,7 +401,7 @@ fn texture_desc(texture: &wgpu::Texture) -> ExternalTextureDesc {
         texture.create_view(&Default::default()),
         ColorTransfer::Linear,
         AlphaMode::Straight,
-        wgpu::FilterMode::Linear,
+        fret_wgpu::TextureSamplerDesc::LINEAR,
     )
 }
 
@@ -400,6 +411,7 @@ fn external(id: u32, bounds: Rect, tint: Color) -> DrawCmd {
         texture: TextureId(id),
         uv: UvRect::FULL,
         tint,
+        corners: Corners::default(),
     }
 }
 
@@ -410,6 +422,7 @@ fn sprite(id: u32, bounds: Rect, tint: Color) -> DrawCmd {
         uv: UvRect::FULL,
         tint,
         nine_slice: None,
+        corners: Corners::default(),
     }
 }
 
@@ -961,8 +974,11 @@ fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission
         (first.draw_calls, second.draw_calls, third.draw_calls),
         (2, 2, 1)
     );
-    assert_eq!(first.instance_upload_bytes, 224);
-    assert_eq!(second.instance_upload_bytes, 224);
+    assert_eq!(
+        first.instance_upload_bytes,
+        2 * size_of::<fret_wgpu::QuadInstance>() as u64
+    );
+    assert_eq!(second.instance_upload_bytes, first.instance_upload_bytes);
     assert!(first.atlas_upload_bytes > 0);
     assert_eq!(second.atlas_upload_bytes, 0);
     assert_eq!(screen.last_stats(), first);
@@ -1326,7 +1342,7 @@ fn glyph_atlas_quantizes_only_x_and_reuses_masks_across_physical_baseline_rows()
 }
 
 #[test]
-fn affine_nested_clips_use_transformed_bounds_without_splitting_quads() {
+fn right_angle_nested_clips_intersect_without_splitting_quads() {
     let (device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device);
     let mut state = renderer.create_pass_state();
@@ -1338,12 +1354,16 @@ fn affine_nested_clips_use_transformed_bounds_without_splitting_quads() {
         [0.0, 0.0, 1.0, 0.0],
         [80.0, 10.0, 0.0, 1.0],
     ];
-    list.push(DrawCmd::PushClip(parent));
+    list.push(DrawCmd::PushClip(ClipShape::rect(parent)));
     list.push(DrawCmd::PushTransform(rotate));
-    list.push(DrawCmd::PushClip(Rect::new(12.0, 20.0, 16.0, 24.0)));
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        12.0, 20.0, 16.0, 24.0,
+    ))));
     list.push(quad(Rect::new(0.0, 0.0, 70.0, 60.0), RED));
     list.push(DrawCmd::PopClip);
-    list.push(DrawCmd::PushClip(Rect::new(35.0, 10.0, 8.0, 12.0)));
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        35.0, 10.0, 8.0, 12.0,
+    ))));
     list.push(quad(Rect::new(0.0, 0.0, 70.0, 60.0), GREEN));
     list.push(DrawCmd::PopClip);
     list.push(DrawCmd::PopTransform);
@@ -1540,7 +1560,9 @@ fn glyph_culling_skips_uncached_work_and_keeps_ink_crossing_the_clip() {
     let mut list = DrawList::new();
     let mut shift = IDENTITY;
     shift[3][0] = 112.0;
-    list.push(DrawCmd::PushClip(Rect::new(0.0, 0.0, 32.0, 24.0)));
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        0.0, 0.0, 32.0, 24.0,
+    ))));
     list.push(DrawCmd::PushTransform(shift));
     list.push_glyph_run(&[glyph], Color::WHITE);
     list.push(DrawCmd::PopTransform);
@@ -1601,7 +1623,9 @@ fn a_wide_skewed_glyph_overhangs_the_clip_after_raster_downscaling() {
     let font = font_test_data::AHEM;
     let mut list = DrawList::new();
     let zoom = glam::Mat4::from_scale(glam::vec3(4.0, 4.0, 1.0)).to_cols_array_2d();
-    list.push(DrawCmd::PushClip(Rect::new(0.0, 0.0, 32.0, 128.0)));
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        0.0, 0.0, 32.0, 128.0,
+    ))));
     list.push(DrawCmd::PushTransform(zoom));
     list.push_glyph_run(
         &[positioned_glyph(font, 'A', 16, 130.0, 16.0)],
@@ -1815,7 +1839,7 @@ fn culled_materials_are_revalidated_when_unregistered_or_incompatible_with_the_p
     let name = "@test/culled";
     let material = register_solid_material(&device, &mut renderer, name, WORLD_TARGET, true, true);
     let mut list = DrawList::new();
-    list.push(DrawCmd::PushClip(Rect::new(0.0, 0.0, 0.0, 0.0)));
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::default())));
     list.push(solid_material(
         material,
         Rect::new(4.0, 4.0, 8.0, 8.0),
@@ -2022,6 +2046,7 @@ fn invalid_quad_bounds_and_shadow_parameters_do_not_corrupt_the_frame() {
         border_width: NineSliceInsets::default(),
         corners: Corners::all(2.0),
         shadow_blur,
+        decoration: Default::default(),
         opacity,
     };
     for (x, blur) in [
@@ -2071,11 +2096,15 @@ fn fractional_dpi_scissor_stays_within_the_attachment_and_skips_empty_draws() {
     };
     let full = Rect::new(0.0, 0.0, logical, logical);
     let mut list = DrawList::new();
-    list.push(DrawCmd::PushClip(Rect::new(84.0, 84.0, 19.0, 19.0)));
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        84.0, 84.0, 19.0, 19.0,
+    ))));
     list.push(solid_material(material, full, GREEN, 1.0));
     list.push(DrawCmd::PopClip);
     list.push(quad(Rect::new(8.0, 8.0, 16.0, 16.0), Color::WHITE));
-    list.push(DrawCmd::PushClip(Rect::new(102.5, 0.0, 0.5, logical)));
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        102.5, 0.0, 0.5, logical,
+    ))));
     list.push(solid_material(material, full, Color::WHITE, 1.0));
     list.push(DrawCmd::PopClip);
 
@@ -2199,9 +2228,11 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
             right: 1.0,
             top: 2.0,
             bottom: 4.0,
+            inset_scale: 1.0,
         },
         corners: Corners::all(6.0),
         shadow_blur: 3.0,
+        decoration: Default::default(),
         opacity: 1.0,
     });
     list.push(DrawCmd::SdfQuad {
@@ -2211,6 +2242,7 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         border_width: NineSliceInsets::default(),
         corners: Corners::all(4.0),
         shadow_blur: -3.0,
+        decoration: Default::default(),
         opacity: 1.0,
     });
     let drop_shadow = |x, opacity| DrawCmd::SdfQuad {
@@ -2220,6 +2252,7 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         border_width: NineSliceInsets::default(),
         corners: Corners::all(4.0),
         shadow_blur: 3.0,
+        decoration: Default::default(),
         opacity,
     };
     list.push(drop_shadow(84.0, 1.0));
@@ -2230,18 +2263,26 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         uv: UvRect::FULL,
         tint: Color::WHITE,
         nine_slice: Some(NineSliceInsets::all(2.0)),
+        corners: Corners::default(),
     });
-    list.push(DrawCmd::PushClip(Rect::new(52.0, 46.0, 18.0, 18.0)));
-    list.push(DrawCmd::PushClip(Rect::new(55.0, 50.0, 20.0, 10.0)));
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        52.0, 46.0, 18.0, 18.0,
+    ))));
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        55.0, 50.0, 20.0, 10.0,
+    ))));
     list.push(DrawCmd::ExternalTexture {
         bounds: Rect::new(48.0, 44.0, 26.0, 24.0),
         texture: TextureId(2),
         uv: UvRect::FULL,
         tint: Color::WHITE,
+        corners: Corners::default(),
     });
     list.push(DrawCmd::PopClip);
     list.push(DrawCmd::PopClip);
-    list.push(DrawCmd::PushClip(Rect::new(87.0, 44.0, 8.0, 10.0)));
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        87.0, 44.0, 8.0, 10.0,
+    ))));
     list.push(solid_material(
         material,
         Rect::new(82.0, 44.0, 20.0, 24.0),
@@ -2500,15 +2541,13 @@ fn texture_descriptors_mix_alpha_transfer_and_filter_in_one_pass() {
     list.push(sprite(1, Rect::new(100.0, 0.0, 16.0, 16.0), tint));
     let gradient = texture(&device, 2, 1, FORMAT, usage);
     put(&queue, &gradient, &[255, 0, 0, 255, 0, 255, 0, 255]);
-    for (id, filter, x) in [
-        (5, wgpu::FilterMode::Nearest, 0.0),
-        (6, wgpu::FilterMode::Linear, 40.0),
+    for (id, sampler, x) in [
+        (5, fret_wgpu::TextureSamplerDesc::default(), 0.0),
+        (6, fret_wgpu::TextureSamplerDesc::LINEAR, 40.0),
     ] {
         renderer.register_external_texture(
             TextureId(id),
-            texture_desc(&gradient).with(|desc| {
-                desc.filter = filter;
-            }),
+            texture_desc(&gradient).with(|desc| desc.sampler = sampler),
         );
         list.push(external(id, Rect::new(x, 32.0, 32.0, 16.0), Color::WHITE));
     }
@@ -2715,7 +2754,9 @@ fn a_hundred_shader_clipped_material_quads_share_one_draw_and_apply_opacity() {
     );
     assert_eq!(material, world);
     let mut list = DrawList::new();
-    list.push(DrawCmd::PushClip(Rect::new(0.0, 0.0, 100.0, 12.0)));
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        0.0, 0.0, 100.0, 12.0,
+    ))));
     for i in 0..100 {
         if i == 10 {
             list.push(DrawCmd::PopClip);
@@ -2817,12 +2858,12 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
             @vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
                 let point = instances[instance].bounds.xy + positions[vertex];
                 let surface = globals.local_transform * vec4<f32>(point, 0.0, 1.0);
-                return QuadVertex(globals.view_proj * surface, point, vec2<f32>(0.0), surface.xyw, instance);
+                return QuadVertex(globals.view_proj * surface, point, vec2<f32>(0.0), surface, instance);
             }
             @fragment fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
                 let item = instances[input.instance];
-                if outside_clip(input, item.clip_rect) { discard; }
-                return vec4<f32>(item.params[0].rgb * item.params[4].y, item.params[4].y);
+                let clip = clip_coverage(input, item);
+                return vec4<f32>(item.params[0].rgb * item.params[4].y, item.params[4].y) * clip;
             }
         ").into()),
     });
@@ -2905,7 +2946,9 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
 
     list.clear();
     list.push(quad(bounds, Color::from_linear(0.25, 0.0, 0.0, 1.0)));
-    list.push(DrawCmd::PushClip(Rect::new(8.0, 8.0, 24.0, 20.0)));
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        8.0, 8.0, 24.0, 20.0,
+    ))));
     list.push(particles);
     list.push(DrawCmd::PopClip);
     list.push(quad(Rect::new(8.0, 8.0, 8.0, 8.0), BLUE));
@@ -3020,7 +3063,7 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
     list.push(DrawCmd::PopTransform);
     list.push(external(1, at_x(76.0), RED));
     list.push(quad(at_x(88.0), GREEN));
-    list.push(DrawCmd::PushClip(at_x(100.0)));
+    list.push(DrawCmd::PushClip(ClipShape::rect(at_x(100.0))));
     list.push(solid_material(
         material,
         Rect::new(100.0, 4.0, 16.0, 8.0),

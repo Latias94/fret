@@ -1,0 +1,288 @@
+use super::*;
+
+#[test]
+fn rounded_tree_clips_cover_child_quads_glyphs_sprites_and_external_textures() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let white = texture(
+        &device,
+        1,
+        1,
+        FORMAT,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    put(&queue, &white, &[255; 4]);
+    let id = TextureId(1);
+    renderer.register_external_texture(id, texture_desc(&white));
+
+    let mut text = TextLayoutCache::new();
+    let fonts = text.font_collection_mut();
+    let families = fonts.register_fonts(Blob::new(Arc::new(font_test_data::AHEM)), None);
+    fonts.set_generic_families(
+        GenericFamily::SansSerif,
+        families.into_iter().map(|(id, _)| id),
+    );
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_bounds(root, Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32));
+    let mut panels = Vec::new();
+    for (x, y, kind, color) in [
+        (8, 8, NodeKind::Box, RED),
+        (68, 8, NodeKind::Text("A".into()), Color::WHITE),
+        (
+            8,
+            68,
+            NodeKind::Sprite {
+                texture: id,
+                uv: UvRect::FULL,
+                nine_slice: None,
+            },
+            GREEN,
+        ),
+        (
+            68,
+            68,
+            NodeKind::Viewport {
+                texture: id,
+                uv: UvRect::FULL,
+                interactive: false,
+            },
+            BLUE,
+        ),
+    ] {
+        let panel = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.clip_children = true;
+                }),
+            )
+            .unwrap();
+        let background = if matches!(kind, NodeKind::Box) {
+            color
+        } else {
+            Color::TRANSPARENT
+        };
+        let child = tree
+            .spawn_child(
+                panel,
+                kind,
+                NodeStyle::default().with(|style| {
+                    style.background = background;
+                    style.text_color = color;
+                    style.tint = color;
+                }),
+            )
+            .unwrap();
+        let bounds = Rect::new(x as f32, y as f32, 48.0, 48.0);
+        tree.set_bounds(panel, bounds);
+        tree.set_bounds(child, bounds);
+        if matches!(tree.kind(child), Some(NodeKind::Text(_))) {
+            tree.set_text_style(
+                child,
+                Some(TextStyle::default().with(|style| {
+                    style.font_size = Length::Px(48.0);
+                    style.wrap = false;
+                })),
+            )
+            .unwrap();
+        }
+        panels.push((panel, x, y));
+    }
+
+    let mut list = DrawList::new();
+    for radius in [0.0, 20.0] {
+        for &(panel, _, _) in &panels {
+            tree.style_mut(panel, |style| {
+                style.corners = Corners {
+                    top_left: radius,
+                    ..Corners::default()
+                };
+            })
+            .unwrap();
+        }
+        extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+        let stats = renderer
+            .prepare_with_resolver(&mut state, &queue, &list, TARGET, SURFACE, &text)
+            .unwrap();
+        assert_eq!(
+            (
+                stats.quad_instances,
+                stats.glyph_instances,
+                stats.sprite_instances,
+                stats.external_textures
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(stats.draw_calls, 4);
+        let pixels = render_pixels(
+            &device,
+            &queue,
+            &renderer,
+            &state,
+            [projection()],
+            (TARGET, None),
+        );
+        for &(_, x, y) in &panels {
+            let corner = at(&pixels, x + 1, y + 1);
+            let square_corner = at(&pixels, x + 45, y + 2);
+            assert_eq!(
+                corner[3],
+                if radius == 0.0 { 255 } else { 0 },
+                "rounded corner of panel at {x}, {y}"
+            );
+            assert_eq!(square_corner[3], 255, "square corner of panel at {x}, {y}");
+            assert_eq!(at(&pixels, x + 24, y + 24)[3], 255);
+        }
+    }
+    assert_no_upload(
+        renderer
+            .prepare_with_resolver(&mut state, &queue, &list, TARGET, SURFACE, &text)
+            .unwrap(),
+    );
+}
+
+#[test]
+fn rounded_sprite_and_external_texture_corners_intersect_parent_clips() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let white = texture(
+        &device,
+        1,
+        1,
+        FORMAT,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    put(&queue, &white, &[255; 4]);
+    renderer.register_external_texture(TextureId(1), texture_desc(&white));
+    let mut list = DrawList::new();
+    for (x, external) in [(8.0, false), (68.0, true)] {
+        let bounds = Rect::new(x, 8.0, 48.0, 48.0);
+        let corners = Corners {
+            top_right: 22.0,
+            ..Corners::default()
+        };
+        let texture = TextureId(1);
+        let uv = UvRect::FULL;
+        let tint = Color::WHITE;
+        list.push(DrawCmd::PushClip(ClipShape::new(
+            bounds,
+            Corners {
+                top_left: 22.0,
+                ..Corners::default()
+            },
+        )));
+        list.push(if external {
+            DrawCmd::ExternalTexture {
+                bounds,
+                texture,
+                uv,
+                tint,
+                corners,
+            }
+        } else {
+            DrawCmd::Sprite {
+                bounds,
+                texture,
+                uv,
+                tint,
+                corners,
+                nine_slice: None,
+            }
+        });
+        list.push(DrawCmd::PopClip);
+    }
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    for x in [8, 68] {
+        assert_eq!(at(&pixels, x + 1, 9), [0; 4]);
+        assert_eq!(at(&pixels, x + 46, 9), [0; 4]);
+        assert_eq!(at(&pixels, x + 24, 9), [255; 4]);
+        assert_eq!(at(&pixels, x + 46, 54), [255; 4]);
+    }
+}
+
+#[test]
+fn oriented_and_projective_clips_keep_their_own_transform_and_one_batch() {
+    let (device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device);
+    let mut state = renderer.create_pass_state();
+    let c = std::f32::consts::FRAC_1_SQRT_2;
+    let rotation = [
+        [c, c, 0.0, 0.0],
+        [-c, c, 0.0, 0.0],
+        IDENTITY[2],
+        [64.0, 32.0, 0.0, 1.0],
+    ];
+    let projective = [
+        [1.0, 0.0, 0.0, 1.0 / 64.0],
+        IDENTITY[1],
+        IDENTITY[2],
+        [16.0, 20.0, 0.0, 1.0],
+    ];
+    let mut list = DrawList::new();
+    let cover = Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32);
+    let push_transformed_clip = |list: &mut DrawList, matrix, rect| {
+        list.push(DrawCmd::PushTransform(matrix));
+        list.push(DrawCmd::PushClip(ClipShape::rect(rect)));
+        list.push(DrawCmd::PopTransform);
+    };
+    push_transformed_clip(&mut list, rotation, Rect::new(0.0, 0.0, 32.0, 32.0));
+    list.push(DrawCmd::PushClip(ClipShape::new(
+        Rect::new(60.0, 25.0, 35.0, 56.0),
+        Corners::all(4.0),
+    )));
+    list.push(quad(cover, RED));
+    list.push(DrawCmd::PopClip);
+    list.push(DrawCmd::PopClip);
+    push_transformed_clip(&mut list, projective, Rect::new(16.0, 16.0, 40.0, 40.0));
+    list.push(quad(cover, GREEN));
+    list.push(DrawCmd::PopClip);
+    list.push(quad(Rect::new(116.0, 8.0, 5.0, 5.0), BLUE));
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!((stats.quad_instances, stats.draw_calls), (3, 1));
+    assert_eq!(
+        stats.instance_upload_bytes,
+        6 * size_of::<fret_wgpu::QuadInstance>() as u64
+    );
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 64, 54), [255, 0, 0, 255]);
+    assert_eq!(at(&pixels, 75, 34), [0; 4], "inside the rotated AABB");
+    assert_eq!(
+        at(&pixels, 54, 49),
+        [0; 4],
+        "outside the nested rounded clip"
+    );
+    assert!(
+        (50..205).contains(&at(&pixels, 71, 39)[3]),
+        "rotated edge has partial coverage"
+    );
+    assert_eq!(at(&pixels, 31, 34), [0, 255, 0, 255]);
+    assert_eq!(at(&pixels, 36, 55), [0; 4], "inside the projective AABB");
+    assert_eq!(
+        at(&pixels, 117, 10),
+        [0, 0, 255, 255],
+        "after both clip chains are popped"
+    );
+}

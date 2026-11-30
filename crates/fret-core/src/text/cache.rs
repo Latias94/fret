@@ -1,7 +1,8 @@
 use std::{fmt, ops::Range, sync::Arc};
 
 use fret_render::{
-    DrawCmd, DrawList, FontResolver, FontScope, FontSource, GlyphKey, PositionedGlyph, Rect,
+    ClipShape, Corners, DrawCmd, DrawList, FontResolver, FontScope, FontSource, GlyphKey,
+    PositionedGlyph, Rect,
 };
 use parley::fontique::{Collection, CollectionOptions, Synthesis};
 use parley::layout::GlyphRun;
@@ -820,15 +821,22 @@ impl TextLayoutCache {
                     || entry.layout.full_width() / entry.layout.scale() > bounds.width
                     || entry.layout.height() / entry.layout.scale() > bounds.height)
         });
-        let axes = tree.styles[id].clip_axes();
-        let clip = editor_overflow || axes.into_iter().any(|axis| axis);
-        if clip {
-            let bounds = if editor_overflow {
-                bounds
-            } else {
-                crate::layout::scroll::clip_rect(tree.bounds[id], axes)
-            };
-            out.push(DrawCmd::PushClip(bounds));
+        let style = &tree.styles[id];
+        let axes = style.clip_axes();
+        let outer_clip = if editor_overflow {
+            (style.corners != Corners::default())
+                .then(|| ClipShape::new(tree.bounds[id], style.corners))
+        } else {
+            axes.into_iter()
+                .any(|axis| axis)
+                .then(|| crate::paint::overflow_clip(tree.bounds[id], style.corners, axes))
+        };
+        if let Some(shape) = outer_clip {
+            out.push(DrawCmd::PushClip(shape));
+        }
+        let clip_content = editor_overflow && outer_clip.is_none_or(|shape| shape.bounds != bounds);
+        if clip_content {
+            out.push(DrawCmd::PushClip(ClipShape::rect(bounds)));
         }
         if let Some(edit) = edit.filter(|_| show_selection) {
             let alpha = if tree.window_has_focus(root) {
@@ -853,7 +861,10 @@ impl TextLayoutCache {
                 paint_mark(out, line, color);
             }
         }
-        if clip {
+        if clip_content {
+            out.push(DrawCmd::PopClip);
+        }
+        if outer_clip.is_some() {
             out.push(DrawCmd::PopClip);
         }
     }

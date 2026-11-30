@@ -253,7 +253,7 @@ impl Gpu {
                 view,
                 ColorTransfer::Linear,
                 AlphaMode::Straight,
-                wgpu::FilterMode::Linear,
+                fret_wgpu::TextureSamplerDesc::LINEAR,
             ),
         );
     }

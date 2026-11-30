@@ -1,5 +1,7 @@
 //! Glyph rasterization and page-local dirty uploads for the monochrome and color atlases.
 
+mod icon;
+
 use std::{
     fmt,
     sync::{
@@ -9,7 +11,7 @@ use std::{
 };
 
 use etagere::{Allocation, BucketedAtlasAllocator, Rectangle, Size, point2, size2};
-use fret_render::{FontScope, FontSource, GlyphKey, PositionedGlyph, Rect};
+use fret_render::{FontScope, FontSource, GlyphKey, IconId, PositionedGlyph, Rect};
 use rustc_hash::{FxHashMap, FxHashSet};
 use swash::FontRef;
 use swash::scale::{
@@ -220,6 +222,8 @@ impl Drop for GlyphPins {
 
 pub(crate) struct GlyphAtlas {
     entries: FxHashMap<Variant, Tile>,
+    icons: FxHashMap<(IconId, u32), Tile>,
+    icon_rasterizer: icon::IconRasterizer,
     empty: FxHashSet<Variant>,
     pages: Vec<Option<Page>>,
     collect_pages: Arc<AtomicBool>,
@@ -247,6 +251,8 @@ impl GlyphAtlas {
     pub fn new(layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler) -> Self {
         Self {
             entries: FxHashMap::default(),
+            icons: FxHashMap::default(),
+            icon_rasterizer: icon::IconRasterizer::default(),
             empty: FxHashSet::default(),
             pages: Vec::new(),
             collect_pages: Arc::default(),
@@ -268,6 +274,7 @@ impl GlyphAtlas {
     pub fn clear(&mut self) {
         self.revision += 1;
         self.entries.clear();
+        self.icons.clear();
         self.empty.clear();
         self.scaler = ScaleContext::new();
         self.scaler_scope = FontScope::new(0, 0);
@@ -307,6 +314,8 @@ impl GlyphAtlas {
         if reclaimed > 0 {
             self.entries
                 .retain(|_, entry| self.pages[entry.page as usize].is_some());
+            self.icons
+                .retain(|_, tile| self.pages[tile.page as usize].is_some());
             while self.pages.last().is_some_and(Option::is_none) {
                 self.pages.pop();
             }

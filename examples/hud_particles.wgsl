@@ -15,15 +15,16 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let center = item.bounds.xy + item.bounds.zw * 0.5;
     let point = center + particle.xy * (3.0 + age * particle.z) + unit * particle.w;
     let surface = globals.local_transform * vec4<f32>(point, 0.0, 1.0);
-    return QuadVertex(globals.view_proj * surface, point, unit, surface.xyw, instance);
+    return QuadVertex(globals.view_proj * surface, point, unit, surface, instance);
 }
 
 @fragment
 fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     let item = instances[input.instance];
-    if outside_clip(input, item.clip_rect) { discard; }
+    let clip = clip_coverage(input, item);
+    if clip == 0.0 { discard; }
     let life = 1.0 - clamp(item.params[0].x, 0.0, 1.0);
     let falloff = max(0.0, 1.0 - dot(input.unit, input.unit));
-    let alpha = falloff * falloff * life * item.params[4].y;
+    let alpha = falloff * falloff * life * item.params[4].y * clip;
     return target_color(premultiply(vec4<f32>(item.params[1].rgb, alpha)));
 }

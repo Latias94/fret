@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 
 use fret_render::DrawCmd::{PopClip, PopTransform, PushClip, PushTransform};
-use fret_render::{Affine2d, DrawCmd, DrawList, Rect};
+use fret_render::{Affine2d, ClipShape, Corners, DrawCmd, DrawList, Rect};
 
 use crate::semantics::SemanticsFlags;
 use crate::text::TextLayoutCache;
@@ -165,7 +165,7 @@ pub fn extract_draw_list_unobserved(
         let drawable = bounds.width > 0.0 && bounds.height > 0.0;
         let clip_axes = children_clip.unwrap_or([false; 2]);
         let clip = clip_axes.into_iter().any(|axis| axis);
-        let clip_bounds = crate::layout::scroll::clip_rect(bounds, clip_axes);
+        let child_clip = overflow_clip(bounds, style.corners, clip_axes);
         if opacity == 0.0
             || clip_axes[0] && bounds.width <= 0.0
             || clip_axes[1] && bounds.height <= 0.0
@@ -198,13 +198,13 @@ pub fn extract_draw_list_unobserved(
             pruned_clip |= text;
         }
         if clip {
-            let scissor = clip_bounds.translated(ctx.offset);
+            let scissor = child_clip.bounds.translated(ctx.offset);
             if active_clip.is_some_and(|current| current.intersection(scissor).is_none()) {
                 pruned_clip = true;
                 index = end;
                 continue;
             }
-            out.push(PushClip(clip_bounds));
+            out.push(PushClip(child_clip));
         }
         let branch = children_clip.is_some();
         let scroll = (has_transforms && branch)
@@ -223,7 +223,7 @@ pub fn extract_draw_list_unobserved(
             });
             ctx.opacity = opacity;
             if clip {
-                let scissor = clip_bounds.translated(ctx.offset);
+                let scissor = child_clip.bounds.translated(ctx.offset);
                 ctx.clip = active_clip
                     .and_then(|parent| parent.intersection(scissor))
                     .or(Some(scissor));
@@ -238,8 +238,32 @@ pub fn extract_draw_list_unobserved(
     }
 }
 
+pub(crate) fn overflow_clip(bounds: Rect, corners: Corners, axes: [bool; 2]) -> ClipShape {
+    let bounds = crate::layout::scroll::clip_rect(bounds, axes);
+    if axes == [true; 2] {
+        ClipShape::new(bounds, corners)
+    } else {
+        ClipShape::rect(bounds)
+    }
+}
+
 fn expanded_bounds(bounds: Rect, style: &NodeStyle) -> Rect {
-    let shadow = 3.0 * style.shadow_blur.max(0.0);
+    let mut shadow = 3.0 * style.shadow_blur.max(0.0);
+    if let Some(decoration) = &style.decoration {
+        if style.shadow_blur > 0.0
+            || decoration.shadow_spread != 0.0
+            || decoration.shadow_offset != [0.0; 2]
+        {
+            shadow += 3.0
+                + 0.0_f32.max(decoration.shadow_spread)
+                + decoration.shadow_offset[0]
+                    .abs()
+                    .max(decoration.shadow_offset[1].abs());
+        }
+        if decoration.ring_color.a > 0.0 && decoration.ring_width > 0.0 {
+            shadow = shadow.max(decoration.ring_offset.max(0.0) + decoration.ring_width + 1.0);
+        }
+    }
     bounds.outset(style.painted_border(), shadow)
 }
 
@@ -252,9 +276,32 @@ fn paint_node(
     (text_cache, scale): (&mut TextLayoutCache, f32),
     out: &mut DrawList,
 ) {
+    use crate::behaviors::LayerKind;
+    if visible
+        && style.backdrop_blur.is_finite()
+        && style.backdrop_blur > 0.0
+        && tree.layers().layer(id).is_some_and(|layer| {
+            matches!(
+                layer.kind,
+                LayerKind::Popover | LayerKind::Menu | LayerKind::Modal
+            )
+        })
+    {
+        out.push(DrawCmd::BackdropBlur {
+            bounds,
+            corners: style.corners,
+            radius: style.backdrop_blur,
+        });
+    }
+    let decoration = style.decoration.as_deref().copied().unwrap_or_default();
     let blur = style.shadow_blur;
     let shadow = blur != 0.0 && blur.is_finite();
-    if visible && (style.background.a > 0.0 || style.border_color.a > 0.0 || shadow) {
+    if visible
+        && (style.background.a > 0.0
+            || style.border_color.a > 0.0
+            || shadow
+            || decoration != Default::default())
+    {
         out.push(DrawCmd::SdfQuad {
             bounds,
             fill: style.background.modulate_alpha(opacity),
@@ -262,6 +309,7 @@ fn paint_node(
             border_width: style.painted_border(),
             corners: style.corners,
             shadow_blur: if shadow { blur } else { 0.0 },
+            decoration,
             opacity,
         });
     }
@@ -273,6 +321,17 @@ fn paint_node(
     }
     let command = match *kind {
         NodeKind::Box | NodeKind::Text(_) | NodeKind::RichText(_) => return,
+        NodeKind::Icon(ref icon) => {
+            let color = style.text_color.modulate_alpha(opacity);
+            if color.a > 0.0
+                && let Some(content) = tree.content_bounds(id)
+                && content.width > 0.0
+                && content.height > 0.0
+            {
+                out.push_icon(icon, content, color);
+            }
+            return;
+        }
         NodeKind::Sprite {
             texture,
             uv,
@@ -282,6 +341,7 @@ fn paint_node(
             texture,
             uv,
             tint: tint(),
+            corners: style.corners,
             nine_slice,
         },
         NodeKind::Viewport { texture, uv, .. } => DrawCmd::ExternalTexture {
@@ -289,6 +349,7 @@ fn paint_node(
             texture,
             uv,
             tint: tint(),
+            corners: style.corners,
         },
         NodeKind::Custom {
             material,

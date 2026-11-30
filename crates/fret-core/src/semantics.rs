@@ -450,6 +450,18 @@ impl UiTree {
                 NodeKind::Box => R::Box,
                 NodeKind::Text(_) if input => R::TextInput,
                 NodeKind::Text(_) | NodeKind::RichText(_) => R::Text,
+                NodeKind::Icon(_) => {
+                    if node.labelled_by.is_some()
+                        || node
+                            .label
+                            .as_deref()
+                            .is_some_and(|label| !label.trim().is_empty())
+                    {
+                        R::Image
+                    } else {
+                        R::Box
+                    }
+                }
                 NodeKind::Sprite { .. } => R::Image,
                 NodeKind::Viewport { .. } => R::Viewport,
                 NodeKind::Custom { .. } => R::Custom,

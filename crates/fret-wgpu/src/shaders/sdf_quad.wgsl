@@ -1,9 +1,19 @@
 const SIMPLE_PRIMITIVE_FLAG: u32 = 1u;
+const DECORATED_OUTSET_FLAG: u32 = 2u;
+const RING_FLAG: u32 = 4u;
+const DASHED_FLAG: u32 = 1u;
+const GRADIENT_FLAG: u32 = 2u;
+const STYLED_SHADOW_FLAG: u32 = 4u;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> QuadVertex {
-    let sigma = instances[instance].params[4].x;
-    return quad_vertex(vertex, instance, 3.0 * max(sigma, 0.0));
+    let style = instances[instance].params[4];
+    var pad = style.w;
+    if (bitcast<u32>(style.y) & DECORATED_OUTSET_FLAG) != 0u {
+        // Keep in sync with PackedQuadStyle::padded_bounds.
+        pad += 1.5 / max(globals.scale_factor, 0.00001);
+    }
+    return quad_vertex(vertex, instance, pad);
 }
 
 fn corner_at(p: vec2<f32>, radii: vec4<f32>) -> f32 {
@@ -15,6 +25,56 @@ fn rounded_rect_distance(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -
     let radius = clamp(corner_at(p, radii), 0.0, min(half_size.x, half_size.y));
     let q = abs(p) - half_size + radius;
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+fn sdf_coverage(distance: f32, aa: f32) -> f32 {
+    return clamp(0.5 - distance / aa, 0.0, 1.0);
+}
+
+fn over(front: vec4<f32>, back: vec4<f32>) -> vec4<f32> {
+    return front + back * (1.0 - front.a);
+}
+
+fn dash_coverage(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, widths: vec4<f32>,
+                 pixel: f32, aa: f32) -> f32 {
+    // Measure clockwise along the straight edges and quarter-circle arcs.
+    let quarter = 1.570796327;
+    let top_end = size.x - (radii.x + radii.y);
+    let right_length = size.y - (radii.y + radii.z);
+    let bottom_length = size.x - (radii.z + radii.w);
+    let left_length = size.y - (radii.w + radii.x);
+    let right_start = top_end + quarter * radii.y;
+    let right_end = right_start + right_length;
+    let bottom_start = right_end + quarter * radii.z;
+    let bottom_end = bottom_start + bottom_length;
+    let left_start = bottom_end + quarter * radii.w;
+    let left_end = left_start + left_length;
+    let perimeter = left_end + quarter * radii.x;
+    let edge = abs(p) - size * 0.5;
+    let q = edge + corner_at(p, radii);
+    let pos = p + size * 0.5;
+    var along: f32;
+    if all(q > vec2<f32>(0.0)) {
+        let angle = atan2(q.y, q.x);
+        if p.y < 0.0 {
+            along = select(left_end + angle * radii.x,
+                           top_end + (quarter - angle) * radii.y, p.x >= 0.0);
+        } else {
+            along = select(bottom_end + (quarter - angle) * radii.w,
+                           right_end + angle * radii.z, p.x >= 0.0);
+        }
+    } else if edge.y >= edge.x {
+        along = select(bottom_start + clamp(size.x - radii.z - pos.x, 0.0, bottom_length),
+                       clamp(pos.x - radii.x, 0.0, top_end), p.y < 0.0);
+    } else {
+        along = select(left_start + clamp(size.y - radii.w - pos.y, 0.0, left_length),
+                       right_start + clamp(pos.y - radii.y, 0.0, right_length), p.x >= 0.0);
+    }
+    let width = max(max(widths.x, widths.y), max(widths.z, widths.w));
+    let count = max(round(perimeter / max(6.0 * pixel, 4.0 * width)), 1.0);
+    let period = max(perimeter / count, 0.00001);
+    let phase = abs(fract(along / period + 0.5) - 0.5);
+    return sdf_coverage((phase - 0.3) * period, aa);
 }
 
 fn erf7(input: f32) -> f32 {
@@ -53,47 +113,117 @@ fn blurred_rounded_rect(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, sigma: 
     return clamp(0.5 * erf7(peak) * (erf7((min_edge + distance) / s) - erf7(distance / s)), 0.0, 1.0);
 }
 
+fn styled_shadow_mask(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, blur: f32,
+                      shift: vec3<f32>, aa: f32) -> f32 {
+    let spread = select(shift.z, -shift.z, blur < 0.0);
+    let caster_size = size + 2.0 * spread;
+    if any(caster_size <= vec2<f32>(0.0)) { return 0.0; }
+    let caster_radii = max(radii + spread, vec4<f32>(0.0));
+    let caster_point = p - shift.xy;
+    if blur == 0.0 {
+        return sdf_coverage(rounded_rect_distance(caster_point, 0.5 * caster_size, caster_radii), aa);
+    }
+    return blurred_rounded_rect(caster_point, caster_size, caster_radii, abs(blur));
+}
+
 @fragment
 fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     let item = instances[input.instance];
     let dxy = fwidth(input.point);
-    if outside_clip(input, item.clip_rect) { discard; }
-    let fill = premultiply(item.params[0]);
-    if (bitcast<u32>(item.params[4].y) & SIMPLE_PRIMITIVE_FLAG) != 0u {
-        return target_color(fill);
+    let clip = clip_coverage(input, item);
+    let style = item.params[4];
+    let flags = bitcast<u32>(style.y);
+    let has_ring = (flags & RING_FLAG) != 0u;
+    if clip == 0.0 && !has_ring { discard; }
+    var fill = premultiply(item.params[0]);
+    if (flags & SIMPLE_PRIMITIVE_FLAG) != 0u {
+        return target_color(fill * clip);
     }
     let size = item.bounds.zw;
-    let p = input.point - item.bounds.xy - size * 0.5;
-    let radii = item.params[2];
-    let distance = rounded_rect_distance(p, size * 0.5, radii);
+    let half_size = size * 0.5;
+    let p = input.point - item.bounds.xy - half_size;
+    let radii = min(item.params[2], vec4<f32>(min(half_size.x, half_size.y)));
+    let distance = rounded_rect_distance(p, half_size, radii);
     let aa = max(max(dxy.x, dxy.y), 0.00001);
-    let coverage = clamp(0.5 - distance / aa, 0.0, 1.0);
+    let coverage = sdf_coverage(distance, aa);
     let border = premultiply(item.params[1]);
-    let widths = max(item.params[3], vec4<f32>(0.0));
-    var color = fill * coverage;
-    if border.a > 0.0 && any(widths > vec4<f32>(0.0)) {
-        let lo = widths.xz;
-        let hi = size - widths.yw;
-        var inner_coverage = 0.0;
-        if all(hi > lo) {
-            let inner_radii = max(radii - vec4<f32>(max(widths.x, widths.z), max(widths.y, widths.z),
-                                                   max(widths.y, widths.w), max(widths.x, widths.w)), vec4<f32>(0.0));
-            let inner_p = input.point - item.bounds.xy - 0.5 * (lo + hi);
-            let inner = rounded_rect_distance(inner_p, 0.5 * (hi - lo), inner_radii);
-            inner_coverage = clamp(0.5 - inner / aa, 0.0, coverage);
+    let widths = item.params[3];
+    var inner_size = half_size;
+    var inner_p = p;
+    var inner_radii = radii;
+    var inner_coverage = coverage;
+    if any(widths > vec4<f32>(0.0)) {
+        inner_size -= 0.5 * (widths.xz + widths.yw);
+        inner_p += 0.5 * (widths.yw - widths.xz);
+        inner_radii -= vec4<f32>(max(widths.x, widths.z), max(widths.y, widths.z),
+                                 max(widths.y, widths.w), max(widths.x, widths.w));
+        inner_coverage = 0.0;
+        if all(inner_size > vec2<f32>(0.0)) {
+            inner_coverage = min(sdf_coverage(rounded_rect_distance(inner_p, inner_size, inner_radii), aa), coverage);
         }
-        color = (border + fill * (1.0 - border.a)) * (coverage - inner_coverage) + fill * inner_coverage;
     }
-    let blur = item.params[4].x;
-    if blur != 0.0 {
+    let blur = style.x;
+    var border_coverage = coverage - inner_coverage;
+    var rim = vec4<f32>(0.0);
+    var ring = vec4<f32>(0.0);
+    var shadow_color = vec4<f32>(0.0, 0.0, 0.0, 0.5 * style.z);
+    var shadow_mask = 0.0;
+    var contact = vec4<f32>(0.0);
+    var default_shadow = blur != 0.0;
+    if item.auxiliary.y != 0u {
+        let decoration = instances[item.auxiliary.y];
+        let geometry = decoration.params[3];
+        let shadow = decoration.params[4];
+        let features = u32(shadow.w);
+        let pixel = 1.0 / max(globals.scale_factor, 0.00001);
+        if (features & GRADIENT_FLAG) != 0u {
+            let direction = geometry.xy;
+            let span = max(dot(abs(direction), size), 0.00001);
+            let amount = clamp(0.5 + dot(p, direction) / span, 0.0, 1.0);
+            fill = mix(decoration.params[1], decoration.params[2], amount);
+        }
+        if (features & DASHED_FLAG) != 0u && border_coverage > 0.0 {
+            border_coverage *= dash_coverage(p, size, radii, widths, pixel, aa);
+        }
+        if decoration.bounds.a > 0.0 && inner_coverage > 0.0 {
+            // A copy shifted down by one pixel leaves the top inner contour uncovered.
+            let shifted = inner_p - vec2<f32>(0.0, pixel);
+            let mask = sdf_coverage(rounded_rect_distance(shifted, inner_size, inner_radii), aa);
+            let weight = max(inner_coverage - mask, 0.0);
+            let rim_color = decoration.bounds;
+            // The fill and rim already include effective opacity. Use intrinsic rim alpha
+            // when replacing the covered portion of the fill.
+            rim = (rim_color - fill * (rim_color.a / style.z)) * weight;
+        }
+        if has_ring && !outside_clip(input, vec4<f32>(vec2<f32>(0.0), globals.viewport_size / globals.scale_factor)) {
+            let outer = sdf_coverage(distance - geometry.w - geometry.z, aa);
+            let gap = sdf_coverage(distance - geometry.w, aa);
+            ring = decoration.clip_rect * (outer - gap);
+        }
+        if (features & STYLED_SHADOW_FLAG) != 0u {
+            default_shadow = false;
+            shadow_color = decoration.params[0];
+            let caster = styled_shadow_mask(p, size, radii, blur, shadow.xyz, aa);
+            shadow_mask = select(caster, (1.0 - caster) * coverage, blur < 0.0);
+            if blur >= 0.0 {
+                let edge = sdf_coverage(distance - pixel, aa) - coverage;
+                contact.a = shadow_color.a * edge;
+            }
+        }
+    }
+    if default_shadow {
         let blurred = blurred_rounded_rect(p, size, radii, abs(blur));
-        let shadow_alpha = 0.5 * item.params[4].z;
-        if blur > 0.0 {
-            color.a += (1.0 - color.a) * blurred * shadow_alpha;
+        shadow_mask = select(blurred, (1.0 - blurred) * coverage, blur < 0.0);
+    }
+    // Fill and border cover disjoint parts of the quad.
+    var color = fill * inner_coverage + border * border_coverage + rim;
+    if shadow_mask > 0.0 || contact.a > 0.0 {
+        let shadow = shadow_color * shadow_mask;
+        if blur < 0.0 {
+            color = over(shadow, color);
         } else {
-            let shadow = (1.0 - blurred) * shadow_alpha * coverage;
-            color = vec4<f32>(color.rgb * (1.0 - shadow), color.a + (1.0 - color.a) * shadow);
+            color = over(color, over(contact, shadow));
         }
     }
-    return target_color(color);
+    return target_color(over(ring, color * clip));
 }

@@ -39,6 +39,7 @@ fn vello_layer_composites_and_tracks_submitted_revisions() {
         texture: TEXTURE,
         uv: UvRect::FULL,
         tint: Color::WHITE,
+        corners: Default::default(),
     });
 
     let mut scene = Scene::new(SIDE as u16, SIDE as u16);
@@ -60,7 +61,7 @@ fn vello_layer_composites_and_tracks_submitted_revisions() {
     let desc = prepass.external_texture(ID).unwrap();
     assert_eq!(desc.transfer, ColorTransfer::Srgb);
     assert_eq!(desc.alpha, AlphaMode::Premultiplied);
-    assert_eq!(desc.filter, wgpu::FilterMode::Linear);
+    assert_eq!(desc.sampler, fret_wgpu::TextureSamplerDesc::LINEAR);
     assert!(desc.owner.is_some());
     let original_view = desc.view.clone();
     ui.register_external_texture(TEXTURE, desc.clone());
@@ -301,6 +302,7 @@ fn vello_prepass_composites_distinct_layers_with_opacity_in_one_submit() {
             texture,
             uv: UvRect::FULL,
             tint: Color::WHITE,
+            corners: Default::default(),
         });
     }
     assert_ne!(

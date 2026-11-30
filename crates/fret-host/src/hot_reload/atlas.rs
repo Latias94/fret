@@ -221,6 +221,7 @@ impl Frame {
                 }
                 Some(NineSliceInsets {
                     left: left as f32, top: top as f32, right: right as f32, bottom: bottom as f32,
+                    inset_scale: 1.0,
                 })
             } else {
                 None

@@ -1,5 +1,8 @@
 //! Extract → Prepare → Render backend for caller-owned wgpu passes.
 
+mod backdrop;
+mod clip;
+mod quad_style;
 mod resources;
 
 use std::{
@@ -13,7 +16,7 @@ use std::{
 use bytemuck::{Pod, Zeroable};
 use fret_render::{
     BatchBreakCounts, ColorTransfer, DrawCmd, DrawList, DrawListCacheKey, FontResolver, FontSource,
-    MaterialId, Rect, TextureId, UiSurface, font_resolver,
+    MaterialId, NineSliceInsets, Rect, TextureId, UiSurface, font_resolver,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
@@ -21,14 +24,16 @@ use thiserror::Error;
 use crate::atlas::{GlyphAtlas, GlyphPins, GlyphRaster, MAX_GLYPH_Q4};
 use crate::batch::{BatchBreak, BatchKey, Batcher, Bounds, Pipeline};
 
+use clip::ClipState;
 pub(crate) use resources::texture_binding;
 use resources::{
     BuiltinShaders, Globals, PipelineSet, TextureBinding, TextureSlot, Uniforms, buffer_layout,
     instance_buffer, texture_layout,
 };
-pub use resources::{ExternalTextureDesc, QUAD_SHADER_PRELUDE, TextureLease};
+pub use resources::{ExternalTextureDesc, QUAD_SHADER_PRELUDE, TextureLease, TextureSamplerDesc};
 
-const SIMPLE_PRIMITIVE_FLAG: u32 = 1;
+pub use backdrop::BackdropSource;
+use backdrop::BackdropState;
 const IDENTITY: Matrix = [
     [1.0, 0.0, 0.0, 0.0],
     [0.0, 1.0, 0.0, 0.0],
@@ -43,9 +48,12 @@ type Matrix = [[f32; 4]; 4];
 #[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
 pub struct QuadInstance {
     pub bounds: [f32; 4],
-    /// Min and max corners of the surface-local clip rectangle.
+    /// Min and max corners of the axis-aligned surface-local clip.
     pub clip_rect: [f32; 4],
     pub params: [[f32; 4]; 5],
+    /// Storage indices for the clip chain and the optional decoration, followed by reserved words.
+    /// An index of zero represents an absent record.
+    pub meta: [u32; 4],
 }
 
 /// Monochrome glyph coverage adjustment. Defaults preserve the rasterized mask.
@@ -153,7 +161,7 @@ impl Hash for PassTargetKey {
 pub struct MaterialDesc<'a> {
     pub target: PassTargetKey,
     pub pipeline: wgpu::RenderPipeline,
-    /// The fragment shader consumes the per-instance clip. Required on world-space surfaces.
+    /// The fragment shader applies `clip_coverage`. Required for shaped clips and world space.
     pub shader_clipped: bool,
     /// Four-vertex draws can share a batch. Other vertex counts always preserve paint order.
     pub batchable: bool,
@@ -177,6 +185,8 @@ pub enum RenderError {
     MissingMaterialBindGroup(MaterialId),
     #[error("world-space material {0:?} must apply shader clipping")]
     WorldMaterialRequiresShaderClip(MaterialId),
+    #[error("material {0:?} must apply shader clipping inside a shaped clip")]
+    ShapedMaterialRequiresShaderClip(MaterialId),
     #[error("glyph run is outside the draw list glyph buffer")]
     InvalidGlyphRange,
     #[error("font {0} could not be resolved for glyph rasterization")]
@@ -193,6 +203,14 @@ pub enum RenderError {
     InvalidSurface,
     #[error("pass state belongs to a different renderer")]
     ForeignPassState,
+    #[error("backdrop blur requires a single-sampled screen color attachment with no depth")]
+    UnsupportedBackdropTarget,
+    #[error(
+        "backdrop source must be a copyable single-sampled 2D texture matching the pass extent and format"
+    )]
+    InvalidBackdropSource,
+    #[error("record prepare_backdrop before rendering an overlay with backdrop blur")]
+    BackdropNotPrepared,
     #[error("a world-space surface requires an explicit projection")]
     ProjectionRequired,
 }
@@ -210,6 +228,7 @@ pub struct FrameStats {
     pub draw_calls: u32,
     /// Counts grouped by the reason for each draw boundary.
     pub batch_breaks: BatchBreakCounts,
+    /// Bytes uploaded to instance storage, including shared clip and decoration records.
     pub instance_upload_bytes: u64,
     pub atlas_upload_bytes: u64,
 }
@@ -280,6 +299,7 @@ enum BatchResources {
     Sprite(Arc<TextureSlot>),
     Glyph(wgpu::BindGroup),
     External(Arc<TextureSlot>),
+    Backdrop(usize),
     Custom(Arc<Material>),
 }
 
@@ -291,11 +311,12 @@ struct ResourceRevisions {
 
 #[derive(Debug, Default)]
 struct Geometry {
-    clips: Vec<Bounds>,
+    clips: Vec<ClipState>,
     transform_stack: Vec<usize>,
     transforms: Vec<Matrix>,
     batcher: Batcher,
     instances: Vec<QuadInstance>,
+    auxiliary: Vec<QuadInstance>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -304,6 +325,7 @@ struct PrepareSignature {
     logical_size: (f32, f32),
     scale: f32,
     world_space: bool,
+    snap_screen: bool,
     target: PassTargetKey,
 }
 
@@ -354,6 +376,7 @@ pub struct UiPassState {
     resources: Vec<BatchResources>,
     revisions: ResourceRevisions,
     glyph_pins: Arc<GlyphPins>,
+    backdrop: Option<Box<BackdropState>>,
     prepared: Option<PreparedPass>,
     last_stats: FrameStats,
     hdr_white_scale: f32,
@@ -367,6 +390,11 @@ impl Drop for UiPassState {
 }
 
 impl UiPassState {
+    /// Number of backdrop captures required by the current screen pass.
+    pub fn backdrop_count(&self) -> usize {
+        self.backdrop.as_ref().map_or(0, |backdrop| backdrop.count)
+    }
+
     pub fn last_stats(&self) -> FrameStats {
         self.last_stats
     }
@@ -394,7 +422,7 @@ pub struct WgpuUiRenderer {
     uniform_layout: wgpu::BindGroupLayout,
     instance_layout: wgpu::BindGroupLayout,
     textures_layout: wgpu::BindGroupLayout,
-    samplers: [wgpu::Sampler; 2],
+    samplers: FxHashMap<TextureSamplerDesc, wgpu::Sampler>,
     shaders: BuiltinShaders,
     pipelines: FxHashMap<PassTargetKey, PipelineSet>,
     textures: FxHashMap<TextureId, Arc<TextureSlot>>,
@@ -417,19 +445,14 @@ impl WgpuUiRenderer {
             size_of::<QuadInstance>(),
         );
         let textures_layout = texture_layout(device);
-        let samplers = [wgpu::FilterMode::Nearest, wgpu::FilterMode::Linear].map(|filter| {
-            device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("Fret texture sampler"),
-                mag_filter: filter,
-                min_filter: filter,
-                ..Default::default()
-            })
-        });
+        let linear = TextureSamplerDesc::LINEAR.create(device);
         let shaders = BuiltinShaders::new(
             device,
             [&uniform_layout, &instance_layout, &textures_layout],
         );
-        let atlas = GlyphAtlas::new(&textures_layout, &samplers[1]);
+        let atlas = GlyphAtlas::new(&textures_layout, &linear);
+        let mut samplers = FxHashMap::default();
+        samplers.insert(TextureSamplerDesc::LINEAR, linear);
         Self {
             device: device.clone(),
             id: Arc::new(()),
@@ -463,6 +486,7 @@ impl WgpuUiRenderer {
             resources: Vec::new(),
             revisions: ResourceRevisions::default(),
             glyph_pins: self.atlas.empty_pins(),
+            backdrop: None,
             prepared: None,
             last_stats: FrameStats::default(),
             hdr_white_scale: 1.0,
@@ -479,7 +503,10 @@ impl WgpuUiRenderer {
     /// Registers or replaces a filterable 2D view for a viewport or sprite atlas.
     pub fn register_external_texture(&mut self, id: TextureId, desc: ExternalTextureDesc) {
         let flags = desc.sample_flags();
-        let sampler = &self.samplers[usize::from(desc.filter == wgpu::FilterMode::Linear)];
+        let sampler = self
+            .samplers
+            .entry(desc.sampler)
+            .or_insert_with(|| desc.sampler.create(&self.device));
         let binding = TextureBinding {
             group: texture_binding(&self.device, &self.textures_layout, sampler, &desc.view),
             owner: desc.owner,
@@ -503,7 +530,7 @@ impl WgpuUiRenderer {
         }
     }
 
-    /// Replaces a registered view. A view or filter update reaches prepared states that share
+    /// Replaces a registered view. A view or sampler update reaches prepared states that share
     /// the current registration. Changing transfer or alpha starts a new binding for future
     /// prepares because those modes are part of the instance data.
     #[must_use]
@@ -741,6 +768,7 @@ impl WgpuUiRenderer {
             logical_size: surface.logical_size(),
             scale: surface.scale_factor(),
             world_space: matches!(surface, UiSurface::WorldSpace3D { .. }),
+            snap_screen: matches!(surface, UiSurface::ScreenOverlay { .. }),
             target,
         };
         let (width, height) = signature.logical_size;
@@ -828,6 +856,7 @@ impl WgpuUiRenderer {
         geometry.batcher.finish();
         stats.draw_calls = geometry.batcher.batches.len() as u32;
         stats.batch_breaks = geometry.batcher.breaks;
+        geometry.append_auxiliary();
         let size = (geometry.instances.len() * size_of::<QuadInstance>()) as u64;
         let limits = self.device.limits();
         let limit = limits
@@ -859,6 +888,7 @@ impl WgpuUiRenderer {
         self.pipelines
             .entry(target)
             .or_insert_with(|| self.shaders.pipelines(&self.device, target));
+        let mut backdrop_ct = 0;
         for batch in &geometry.batcher.batches {
             let resources = match batch.key.pipeline {
                 Pipeline::Quad => BatchResources::Quad,
@@ -871,6 +901,10 @@ impl WgpuUiRenderer {
                     } else {
                         BatchResources::External(slot)
                     }
+                }
+                Pipeline::Backdrop(id) => {
+                    backdrop_ct += 1;
+                    BatchResources::Backdrop(id as usize)
                 }
                 Pipeline::Custom(id) => {
                     let id = MaterialId(id);
@@ -885,6 +919,12 @@ impl WgpuUiRenderer {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .truncate(geometry.transforms.len());
+        if backdrop_ct == 0 {
+            state.backdrop = None;
+        } else {
+            let backdrop = state.backdrop.get_or_insert_with(Box::default);
+            backdrop.resize(backdrop_ct);
+        }
         state.prepared = Some(pass);
         state.last_stats = stats;
         Ok(stats)
@@ -916,83 +956,117 @@ impl WgpuUiRenderer {
         let mut stats = FrameStats::default();
         geometry.batcher.begin();
         geometry.instances.clear();
+        geometry.auxiliary.clear();
         geometry.clips.clear();
         geometry.transforms.clear();
         geometry.transforms.push(IDENTITY);
         geometry.transform_stack.clear();
         let font_scope = list.font_scope();
+        let mut backdrop_count = 0;
         let mut transform = 0;
-        let mut clip = Bounds::from_rect(Rect::new(0.0, 0.0, width, height));
+        let surface_clip = ClipState::new(Bounds::from_rect(Rect::new(0.0, 0.0, width, height)));
+        let mut clip = surface_clip;
         let mut raster = glyph_raster(scale, IDENTITY);
         for cmd in list.commands() {
             match *cmd {
                 DrawCmd::SdfQuad {
-                    bounds,
+                    mut bounds,
                     fill,
                     border_color,
-                    border_width,
+                    mut border_width,
                     corners,
                     shadow_blur,
+                    mut decoration,
                     opacity,
                 } => {
-                    // The vertex shader expands the quad by three sigma on each side.
-                    let shadow_blur = if (shadow_blur * 6.0).is_finite() {
-                        shadow_blur
-                    } else {
-                        0.0
-                    };
-                    let opacity = if opacity.is_nan() {
-                        0.0
-                    } else {
-                        opacity.clamp(0.0, 1.0)
-                    };
-                    let widths = [
-                        border_width.left,
-                        border_width.right,
-                        border_width.top,
-                        border_width.bottom,
-                    ];
-                    let radii = [
-                        corners.top_left,
-                        corners.top_right,
-                        corners.bottom_right,
-                        corners.bottom_left,
-                    ];
-                    let simple = shadow_blur == 0.0
-                        && (border_color.a == 0.0 || widths == [0.0; 4])
-                        && radii == [0.0; 4];
-                    let flags = if simple { SIMPLE_PRIMITIVE_FLAG } else { 0 };
-                    let params = [
-                        fill.to_array(),
-                        border_color.to_array(),
-                        radii,
-                        widths,
-                        [shadow_blur, f32::from_bits(flags), opacity, 0.0],
-                    ];
-                    stats.quad_instances += u32::from(geometry.push(
-                        BatchKey::quad(Pipeline::Quad, transform),
-                        bounds,
-                        shadow_blur.max(0.0) * 3.0,
-                        params,
-                        clip,
-                    ));
+                    if pass.signature.snap_screen && transform == 0 {
+                        (bounds, border_width) = snap_quad(bounds, border_width, scale);
+                    }
+                    if decoration.ring_width > 0.0
+                        && decoration.ring_color.a > 0.0
+                        && geometry
+                            .clipped_bounds(Bounds::from_rect(bounds), clip, transform)
+                            .is_none()
+                    {
+                        decoration.ring_color = fret_render::Color::TRANSPARENT;
+                    }
+                    let style = quad_style::pack_quad_style(
+                        fill,
+                        border_color,
+                        border_width,
+                        corners,
+                        shadow_blur,
+                        opacity,
+                        decoration,
+                    );
+                    let cull_clip = if style.has_ring() { surface_clip } else { clip };
+                    if let Some(visible) = style
+                        .padded_bounds(bounds, scale)
+                        .and_then(|visual| geometry.clipped_bounds(visual, cull_clip, transform))
+                    {
+                        geometry.push_visible(
+                            BatchKey::quad(Pipeline::Quad, transform),
+                            bounds,
+                            style.params,
+                            clip,
+                            visible,
+                        );
+                        if let Some(decoration) = style.decoration {
+                            geometry.decorate(decoration);
+                        }
+                        stats.quad_instances += 1;
+                    }
+                }
+                DrawCmd::BackdropBlur {
+                    bounds,
+                    corners,
+                    radius,
+                } => {
+                    if pass.signature.snap_screen && radius.is_finite() && radius > 0.0 {
+                        let id = backdrop_count;
+                        let params = [
+                            [1.0; 4],
+                            [0.0; 4],
+                            [0.0, radius.min(256.0), 0.0, 0.0],
+                            [0.0; 4],
+                            [0.0; 4],
+                        ];
+                        let clip = geometry.texture_clip(clip, bounds, corners, transform);
+                        if geometry.push(
+                            BatchKey::quad(Pipeline::Backdrop(id), transform),
+                            bounds,
+                            0.0,
+                            params,
+                            clip,
+                        ) {
+                            backdrop_count += 1;
+                        }
+                    }
                 }
                 DrawCmd::Sprite {
                     bounds,
                     texture,
                     uv,
                     tint,
+                    corners,
                     nine_slice,
                 } => {
                     let flags = self.texture_flags(texture, revisions)?;
                     let insets = nine_slice.unwrap_or_default();
+                    let inset_scale = if insets.inset_scale.is_finite() && insets.inset_scale > 0.0
+                    {
+                        insets.inset_scale
+                    } else {
+                        1.0
+                    };
                     let params = [
                         tint.to_array(),
                         [uv.u0, uv.v0, uv.u1, uv.v1],
                         [insets.left, insets.right, insets.top, insets.bottom],
-                        [flags, 0.0, 0.0, 0.0],
+                        [flags, inset_scale, 0.0, 0.0],
                         [0.0; 4],
                     ];
+                    let clip = geometry.texture_clip(clip, bounds, corners, transform);
                     stats.sprite_instances += u32::from(geometry.push(
                         BatchKey::quad(Pipeline::Sprite(texture.0), transform),
                         bounds,
@@ -1006,6 +1080,7 @@ impl WgpuUiRenderer {
                     texture,
                     uv,
                     tint,
+                    corners,
                 } => {
                     let flags = self.texture_flags(texture, revisions)?;
                     let params = [
@@ -1015,6 +1090,7 @@ impl WgpuUiRenderer {
                         [0.0; 4],
                         [0.0; 4],
                     ];
+                    let clip = geometry.texture_clip(clip, bounds, corners, transform);
                     stats.external_textures += u32::from(geometry.push(
                         BatchKey::quad(Pipeline::External(texture.0), transform),
                         bounds,
@@ -1023,38 +1099,15 @@ impl WgpuUiRenderer {
                         clip,
                     ));
                 }
-                DrawCmd::GlyphRun {
-                    glyph_start,
-                    glyph_count,
-                    color,
-                } => {
-                    let start = glyph_start as usize;
-                    let count = glyph_count as usize;
-                    let glyphs = list
-                        .glyphs()
-                        .get(start..start.saturating_add(count))
-                        .ok_or(RenderError::InvalidGlyphRange)?;
-                    pass.consulted_atlas |= !glyphs.is_empty();
-                    if clip.is_empty() {
-                        continue;
-                    }
+                DrawCmd::GlyphRun { source, color } => {
                     let color = color.to_array();
-                    for &glyph in glyphs {
-                        let mut clipped = None;
-                        let visible = |bounds| {
-                            clipped =
-                                geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform);
-                            clipped.is_some()
-                        };
-                        if let Some(tile) = self.atlas.tile(
-                            &self.device,
-                            (font_scope, glyph),
-                            raster,
-                            fonts,
-                            pins,
-                            visible,
-                        )? && let Some(clipped) = clipped
-                        {
+                    let clipped_bounds = |geometry: &Geometry, bounds| {
+                        geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform)
+                    };
+                    let mut emit = |geometry: &mut Geometry,
+                                    tile: Option<crate::atlas::Tile>,
+                                    clipped: Option<Bounds>| {
+                        if let (Some(tile), Some(clipped)) = (tile, clipped) {
                             let params = [
                                 color,
                                 tile.uv,
@@ -1070,6 +1123,57 @@ impl WgpuUiRenderer {
                                 clipped,
                             );
                             stats.glyph_instances += 1;
+                        }
+                    };
+                    match source {
+                        fret_render::GlyphRunSource::Text { start, count } => {
+                            let start = start as usize;
+                            let glyphs = list
+                                .glyphs()
+                                .get(start..start.saturating_add(count as usize))
+                                .ok_or(RenderError::InvalidGlyphRange)?;
+                            pass.consulted_atlas |= !glyphs.is_empty();
+                            if clip.rect.is_empty() {
+                                continue;
+                            }
+                            for &glyph in glyphs {
+                                let mut clipped = None;
+                                let tile = self.atlas.tile(
+                                    &self.device,
+                                    (font_scope, glyph),
+                                    raster,
+                                    fonts,
+                                    pins,
+                                    |bounds| {
+                                        clipped = clipped_bounds(geometry, bounds);
+                                        clipped.is_some()
+                                    },
+                                )?;
+                                emit(geometry, tile, clipped);
+                            }
+                        }
+                        fret_render::GlyphRunSource::Icon { index, bounds } => {
+                            let icon = list
+                                .icons()
+                                .get(index as usize)
+                                .ok_or(RenderError::InvalidGlyphRange)?;
+                            pass.consulted_atlas = true;
+                            if clip.rect.is_empty() {
+                                continue;
+                            }
+                            let mut clipped = None;
+                            let tile = self.atlas.icon_tile(
+                                &self.device,
+                                icon,
+                                bounds,
+                                raster,
+                                pins,
+                                |bounds| {
+                                    clipped = clipped_bounds(geometry, bounds);
+                                    clipped.is_some()
+                                },
+                            );
+                            emit(geometry, tile, clipped);
                         }
                     }
                 }
@@ -1104,7 +1208,11 @@ impl WgpuUiRenderer {
                     let scissor = if registered.shader_clipped {
                         None
                     } else {
-                        let Some(scissor) = material_scissor(clip, scale, pass.pixel_extent) else {
+                        if clip.chain != 0 {
+                            return Err(RenderError::ShapedMaterialRequiresShaderClip(material));
+                        }
+                        let Some(scissor) = material_scissor(clip.rect, scale, pass.pixel_extent)
+                        else {
                             continue;
                         };
                         Some(scissor)
@@ -1124,19 +1232,9 @@ impl WgpuUiRenderer {
                     stats.custom_materials +=
                         u32::from(geometry.push(key, bounds, 0.0, params, clip));
                 }
-                DrawCmd::PushClip(rect) => {
+                DrawCmd::PushClip(shape) => {
                     geometry.clips.push(clip);
-                    let local = Bounds::from_rect(rect);
-                    if !clip.is_empty()
-                        && let Some(mapped) =
-                            transformed_bounds(local, geometry.transforms[transform])
-                    {
-                        clip = if mapped.is_empty() {
-                            mapped
-                        } else {
-                            clip.intersection(mapped)
-                        };
-                    }
+                    clip = geometry.clip_shape(clip, shape, transform);
                     stats.clip_changes += 1;
                 }
                 DrawCmd::PopClip => {
@@ -1232,6 +1330,25 @@ impl WgpuUiRenderer {
         if state.resources.is_empty() {
             return Ok(());
         }
+        if state
+            .backdrop
+            .as_ref()
+            .is_some_and(|backdrop| !backdrop.ready)
+        {
+            return Err(RenderError::BackdropNotPrepared);
+        }
+        self.record_batches(state, pass, projection, 0..state.resources.len());
+        Ok(())
+    }
+
+    fn record_batches(
+        &self,
+        state: &UiPassState,
+        pass: &mut wgpu::RenderPass<'_>,
+        projection: Matrix,
+        batches: std::ops::Range<usize>,
+    ) {
+        let frame = state.prepared.as_ref().expect("prepared draw batches");
         let view_proj = frame
             .world_from_pixels()
             .map_or(projection, |world| mul(projection, world));
@@ -1272,7 +1389,10 @@ impl WgpuUiRenderer {
             pass.on_submitted_work_done(move || drop(pins));
         }
         pass.set_bind_group(1, &state.instances_binding, &[]);
-        for (batch, resources) in state.geometry.batcher.batches.iter().zip(&state.resources) {
+        for (batch, resources) in state.geometry.batcher.batches[batches.clone()]
+            .iter()
+            .zip(&state.resources[batches])
+        {
             let BatchKey {
                 pipeline,
                 transform,
@@ -1312,6 +1432,12 @@ impl WgpuUiRenderer {
                         pass.set_pipeline(&pipelines[3]);
                         texture.bind(pass);
                     }
+                    BatchResources::Backdrop(index) => {
+                        pass.set_pipeline(&pipelines[3]);
+                        let texture =
+                            &state.backdrop.as_ref().expect("backdrop state").snapshots[*index];
+                        pass.set_bind_group(2, &texture.binding, &[]);
+                    }
                     BatchResources::Custom(material) => {
                         pass.set_pipeline(&material.pipeline);
                         let group = material
@@ -1330,13 +1456,45 @@ impl WgpuUiRenderer {
         if active_scissor.is_some() {
             pass.set_scissor_rect(0, 0, width, height);
         }
-        Ok(())
     }
 }
 
 impl Geometry {
+    /// Returns a one-based index within the auxiliary tail until the upload is assembled.
+    fn register_auxiliary(&mut self, record: QuadInstance) -> u32 {
+        self.auxiliary.push(record);
+        self.auxiliary.len() as u32
+    }
+
+    /// Attaches a decoration record to the instance just accepted by `push`.
+    fn decorate(&mut self, record: QuadInstance) {
+        let slot = self.register_auxiliary(record);
+        self.instances.last_mut().expect("accepted quad").meta[1] = slot;
+    }
+
+    fn append_auxiliary(&mut self) {
+        if self.instances.is_empty() || self.auxiliary.is_empty() {
+            return;
+        }
+        let base = self.instances.len() as u32 - 1;
+        let rebase = |index: &mut u32| {
+            if *index != 0 {
+                *index += base;
+            }
+        };
+        for item in &mut self.instances {
+            rebase(&mut item.meta[0]);
+            rebase(&mut item.meta[1]);
+        }
+        for record in &mut self.auxiliary {
+            rebase(&mut record.meta[0]);
+        }
+        self.instances.append(&mut self.auxiliary);
+    }
+
     #[inline]
-    fn clipped_bounds(&self, local: Bounds, clip: Bounds, transform: usize) -> Option<Bounds> {
+    fn clipped_bounds(&self, local: Bounds, clip: ClipState, transform: usize) -> Option<Bounds> {
+        let clip = clip.rect;
         if local.is_empty() {
             return None;
         }
@@ -1366,7 +1524,7 @@ impl Geometry {
         bounds: Rect,
         pad: f32,
         params: [[f32; 4]; 5],
-        clip: Bounds,
+        clip: ClipState,
     ) -> bool {
         if bounds.width <= 0.0
             || bounds.height <= 0.0
@@ -1396,16 +1554,37 @@ impl Geometry {
         key: BatchKey,
         bounds: Rect,
         params: [[f32; 4]; 5],
-        clip: Bounds,
+        clip: ClipState,
         visible: Bounds,
     ) {
         self.batcher.push(key, visible);
         self.instances.push(QuadInstance {
             bounds: bytemuck::cast(bounds),
-            clip_rect: clip.as_array(),
+            clip_rect: clip.rect.as_array(),
             params,
+            meta: [clip.chain, 0, 0, 0],
         });
     }
+}
+
+fn snap_quad(bounds: Rect, mut border: NineSliceInsets, scale: f32) -> (Rect, NineSliceInsets) {
+    let snap = |value: f32| (f64::from(value) * f64::from(scale)).round() / f64::from(scale);
+    let (x, y) = (snap(bounds.x), snap(bounds.y));
+    let width = snap(bounds.x + bounds.width) - x;
+    let height = snap(bounds.y + bounds.height) - y;
+    let hairline = |width: f32| {
+        if width > 0.0 {
+            snap(width).max(f64::from(scale.recip())) as f32
+        } else {
+            width
+        }
+    };
+    [border.left, border.right, border.top, border.bottom] =
+        [border.left, border.right, border.top, border.bottom].map(hairline);
+    (
+        Rect::new(x as f32, y as f32, width as f32, height as f32),
+        border,
+    )
 }
 
 fn affine_xy(transform: Matrix) -> bool {
@@ -1477,11 +1656,9 @@ fn write_instances(
     permutation: &[u32],
 ) {
     let (target, _) = target.into_chunks::<{ size_of::<QuadInstance>() }>();
-    target.write_iter(
-        permutation
-            .iter()
-            .map(|&index| bytemuck::cast(instances[index as usize])),
-    );
+    let drawable = permutation.iter().map(|&index| instances[index as usize]);
+    let auxiliary = instances[permutation.len()..].iter().copied();
+    target.write_iter(drawable.chain(auxiliary).map(bytemuck::cast));
 }
 
 fn mul(a: Matrix, b: Matrix) -> Matrix {
@@ -1510,8 +1687,9 @@ mod tests {
 
     #[test]
     fn instance_layout_matches_wgsl_vec4_stride() {
-        assert_eq!(size_of::<QuadInstance>(), 112);
+        assert_eq!(size_of::<QuadInstance>(), 128);
         assert_eq!(std::mem::offset_of!(QuadInstance, params), 32);
+        assert_eq!(std::mem::offset_of!(QuadInstance, meta), 112);
         assert_eq!(size_of::<Globals>(), 160);
         assert_eq!(std::mem::offset_of!(Globals, local_transform), 96);
     }

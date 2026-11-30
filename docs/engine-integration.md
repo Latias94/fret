@@ -165,7 +165,7 @@ uses MSAA. Bind that ID to a `Viewport` or emit a `DrawCmd::ExternalTexture`.
 
 ```rust,ignore
 use fret_render::{AlphaMode, ColorTransfer, TextureId};
-use fret_wgpu::ExternalTextureDesc;
+use fret_wgpu::{ExternalTextureDesc, TextureSamplerDesc};
 
 renderer.register_external_texture(
     TextureId(42),
@@ -173,7 +173,7 @@ renderer.register_external_texture(
         resolve_target.create_view(&Default::default()),
         ColorTransfer::Linear,
         AlphaMode::Straight,
-        wgpu::FilterMode::Linear,
+        TextureSamplerDesc::LINEAR,
     )
     .with_owner(pool_lease.clone()),
 );
@@ -183,8 +183,10 @@ The `transfer` describes the samples returned by the view. A hardware-decoding s
 linear samples. An UNORM view of encoded pixels needs `ColorTransfer::Srgb`. Set `alpha` to the
 producer's convention. `owner` can hold an `Arc` to a native pool lease so prepared and submitted
 work keeps the backing allocation alive. On WebGPU, the view itself can hold the texture handle.
-When a producer resizes, call `update_external_texture`. A view or filter replacement with the
+When a producer resizes, call `update_external_texture`. A view or sampler replacement with the
 same alpha and transfer modes takes effect on every prepared draw with zero instance uploads.
+For tiled draws, set the texture sampler's U or V address mode to `Repeat` and extend the UVs
+along that axis. Set `mipmap_filter` to `Linear` to blend the mip levels supplied by the view.
 Changing those modes or unregistering the texture affects only states using its `TextureId` on
 their next prepare. Returning a frame to a native pool also requires
 completion of the producer's engine work. [Texture contract](contracts.md#contract-1-drawlist--hostless-wgpu-rendering-fret-render--fret-wgpu)

@@ -9,7 +9,10 @@ use std::{
 };
 
 use bitflags::bitflags;
-use fret_render::{Affine2d, Color, Corners, MaterialId, NineSliceInsets, Rect, TextureId, UvRect};
+use fret_render::{
+    Affine2d, Color, Corners, Icon, MaterialId, NineSliceInsets, QuadDecoration, Rect, TextureId,
+    UvRect,
+};
 use rustc_hash::FxHashSet;
 use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap, new_key_type};
 use smallvec::SmallVec;
@@ -84,6 +87,8 @@ records! {
         Box,
         Text(SmolStr),
         RichText(Arc<RichText>),
+        /// A monochrome vector icon fitted to the content box and painted with `color`.
+        Icon(Icon),
         Sprite { texture: TextureId, uv: UvRect, nine_slice: Option<NineSliceInsets> },
         Viewport { texture: TextureId, uv: UvRect, interactive: bool },
         Custom { material: MaterialId, vertex_count: u32 },
@@ -142,6 +147,7 @@ impl NodeKind {
                     top,
                     right,
                     bottom,
+                    inset_scale: 1.0,
                 };
                 update(nine_slice, Some(insets))
             }
@@ -201,7 +207,11 @@ macro_rules! node_style {
                         let overflow = parse_overflow($value)?;
                         (update(&mut self.overflow_x, overflow) | update(&mut self.overflow_y, overflow), Dirty::ALL)
                     },
-                    _ => (self.update_edges(name, $value)?, STYLE_LAYOUT),
+                    _ => if let Some(changed) = self.update_decoration(name, $value) {
+                        (changed, Dirty::PAINT)
+                    } else {
+                        (self.update_edges(name, $value)?, STYLE_LAYOUT)
+                    },
                 };
                 Some(if changed { flags } else { Dirty::empty() })
             }
@@ -303,6 +313,8 @@ node_style! {
         paint_border: Option<NineSliceInsets> = None,
         /// Signed shadow sigma in logical pixels (positive for drop, negative for inset).
         shadow_blur: f32 = 0.0 => "shadow-blur" => v.pixel_scalar()?,
+        decoration: Option<Box<QuadDecoration>> = None,
+        backdrop_blur: f32 = 0.0 => "backdrop-blur" => v.pixel_scalar()?,
         text_color: Color = Color::BLACK => "color" | "text-color" => typed_value!(v, Color)?,
         tint: Color = Color::WHITE => "tint" => typed_value!(v, Color)?,
         opacity: f32 = 1.0 => "opacity" => v.pixel_scalar()?.clamp(0.0, 1.0),
@@ -322,6 +334,58 @@ impl NodeStyle {
         #[must_use]
         pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool = self.update_property(name, value).is_some();
     }
+    fn update_decoration(&mut self, name: &str, value: &UiValue) -> Option<bool> {
+        use fret_render::{BorderStyle, LinearGradient};
+        let mut next = self.decoration.as_deref().copied().unwrap_or_default();
+        let gradient = || {
+            next.gradient.unwrap_or(LinearGradient {
+                angle: 0.0,
+                start: Color::TRANSPARENT,
+                end: Color::TRANSPARENT,
+            })
+        };
+        match name {
+            "rim-color" => next.rim_color = value.as_color()?,
+            "ring-color" => next.ring_color = value.as_color()?,
+            "ring-width" => next.ring_width = value.pixel_scalar()?,
+            "ring-offset" => next.ring_offset = value.pixel_scalar()?,
+            "shadow-offset" => next.shadow_offset = value.as_vec2()?,
+            "shadow-offset-x" => next.shadow_offset[0] = value.pixel_scalar()?,
+            "shadow-offset-y" => next.shadow_offset[1] = value.pixel_scalar()?,
+            "shadow-spread" => next.shadow_spread = value.pixel_scalar()?,
+            "shadow-color" => next.shadow_color = value.as_color()?,
+            "border-style" => {
+                next.border_style =
+                    parse_enum!(value, BorderStyle, "solid" => Solid, "dashed" => Dashed)
+            }
+            "gradient-angle" => {
+                next.gradient = Some(LinearGradient {
+                    angle: value.pixel_scalar()?,
+                    ..gradient()
+                })
+            }
+            "gradient-start" => {
+                next.gradient = Some(LinearGradient {
+                    start: value.as_color()?,
+                    ..gradient()
+                })
+            }
+            "gradient-end" => {
+                next.gradient = Some(LinearGradient {
+                    end: value.as_color()?,
+                    ..gradient()
+                })
+            }
+            _ => return None,
+        }
+        let old = self.decoration.as_deref().copied().unwrap_or_default();
+        let changed = old != next;
+        if changed {
+            self.decoration = (next != QuadDecoration::default()).then(|| Box::new(next));
+        }
+        Some(changed)
+    }
+
     fn update_edges(&mut self, name: &str, value: &UiValue) -> Option<bool> {
         let (group, side) = name.split_at(name.find('-').unwrap_or(name.len()));
         let edges = match group {

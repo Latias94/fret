@@ -9,7 +9,7 @@
 use fret_render::{AlphaMode, ColorTransfer};
 use rustc_hash::FxHashMap;
 
-use crate::ExternalTextureDesc;
+use crate::{ExternalTextureDesc, TextureSamplerDesc};
 
 /// The reserved texture ID used to composite this layer in the UI pass.
 /// Identifier in a Vello layer cache. The caller assigns texture IDs for UI sampling.
@@ -215,6 +215,6 @@ fn layer_texture(device: &wgpu::Device, width: u32, height: u32) -> ExternalText
         texture,
         ColorTransfer::Srgb,
         AlphaMode::Premultiplied,
-        wgpu::FilterMode::Linear,
+        TextureSamplerDesc::LINEAR,
     )
 }

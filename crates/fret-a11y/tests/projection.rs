@@ -15,7 +15,7 @@ use fret_core::{
     },
     text::TextLayoutCache,
 };
-use fret_render::Rect;
+use fret_render::{Icon, IconPath, IconStyle, Rect};
 
 const ROOT: AccessId = AccessId(0);
 
@@ -90,6 +90,48 @@ fn box_node(tree: &mut UiTree, parent: Option<NodeId>) -> NodeId {
         tree.append_child(parent, node).unwrap();
     }
     node
+}
+
+#[test]
+fn vector_icons_project_as_images_when_named() {
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let label = tree
+        .spawn_child(
+            root,
+            NodeKind::Text("Favorite".into()),
+            NodeStyle::default(),
+        )
+        .unwrap();
+    let icon = Icon::new([IconPath::new("M3 3H21V21H3Z", IconStyle::Fill)]);
+    let mut spawn = || {
+        tree.spawn_child(root, NodeKind::Icon(icon.clone()), NodeStyle::default())
+            .unwrap()
+    };
+    let decorative = spawn();
+    let named = spawn();
+    let linked = spawn();
+    tree.set_semantics(
+        named,
+        Some(SemanticsNode::default().with(|node| node.label = Some("Status".into()))),
+    );
+    tree.set_semantics(
+        linked,
+        Some(SemanticsNode::default().with(|node| node.labelled_by = Some(label))),
+    );
+
+    let update = Projection::new(TreeId::ROOT).update(&mut tree, root);
+    assert_eq!(
+        node(&update, access_id(decorative)).role(),
+        Role::GenericContainer
+    );
+    assert_eq!(node(&update, access_id(named)).role(), Role::Image);
+    assert_eq!(node(&update, access_id(named)).label(), Some("Status"));
+    assert_eq!(node(&update, access_id(linked)).role(), Role::Image);
+    assert_eq!(
+        node(&update, access_id(linked)).labelled_by(),
+        [access_id(label)]
+    );
 }
 
 #[test]

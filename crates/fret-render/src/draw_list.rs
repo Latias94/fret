@@ -5,19 +5,21 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::types::{
-    Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph, Rect, TextureId, UvRect,
+use crate::QuadDecoration;
+use crate::{
+    Icon,
+    types::{
+        Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph, Rect, TextureId, UvRect,
+    },
 };
 
 static DRAW_LIST_IDS: AtomicU64 = AtomicU64::new(0);
 static FONT_NAMESPACES: AtomicU64 = AtomicU64::new(1);
 
-fn next_id(counter: &AtomicU64) -> u64 {
+pub(crate) fn next_id(counter: &AtomicU64) -> u64 {
     let mut id = counter.load(Ordering::Relaxed);
     loop {
-        let next = id
-            .checked_add(1)
-            .expect("DrawList identity space exhausted");
+        let next = id.checked_add(1).expect("render identity space exhausted");
         match counter.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return id,
             Err(current) => id = current,
@@ -28,6 +30,35 @@ fn next_id(counter: &AtomicU64) -> u64 {
 /// Allocates a process-unique namespace for the local IDs of one font database.
 pub fn next_font_namespace() -> u64 {
     next_id(&FONT_NAMESPACES)
+}
+
+/// A clip in the local coordinates of the transform active when it is pushed.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ClipShape {
+    pub bounds: Rect,
+    pub corners: Corners,
+}
+
+impl ClipShape {
+    #[must_use]
+    pub const fn new(bounds: Rect, corners: Corners) -> Self {
+        Self { bounds, corners }
+    }
+
+    #[must_use]
+    pub const fn rect(bounds: Rect) -> Self {
+        Self::new(bounds, Corners::all(0.0))
+    }
+}
+
+/// The frame-local source of a draw in the shared glyph atlas pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GlyphRunSource {
+    /// Contiguous range into [`DrawList::glyphs`].
+    Text { start: u32, count: u32 },
+    /// Index into [`DrawList::icons`]. The square view box fits inside `bounds`.
+    Icon { index: u32, bounds: Rect },
 }
 
 /// Single command inside a flat [`DrawList`].
@@ -43,6 +74,7 @@ pub enum DrawCmd {
         corners: Corners,
         /// Positive sigma casts a drop shadow. Negative sigma casts an inset shadow.
         shadow_blur: f32,
+        decoration: QuadDecoration,
         /// Effective subtree opacity for the shadow. Fill and border already include it.
         opacity: f32,
     },
@@ -52,13 +84,13 @@ pub enum DrawCmd {
         texture: TextureId,
         uv: UvRect,
         tint: Color,
-        /// Source texel insets, also used as the destination borders in logical pixels.
+        corners: Corners,
+        /// Source texel insets. Divide by `inset_scale` for destination logical borders.
         nine_slice: Option<NineSliceInsets>,
     },
-    /// Contiguous range into [`DrawList::glyphs`], batched in the shared glyph atlas pass.
+    /// Text or a vector icon batched in the shared glyph atlas pass.
     GlyphRun {
-        glyph_start: u32,
-        glyph_count: u32,
+        source: GlyphRunSource,
         color: Color,
     },
     /// Zero-copy external `wgpu::TextureView` slot (live 3D viewport or offscreen vector layer).
@@ -67,6 +99,7 @@ pub enum DrawCmd {
         texture: TextureId,
         uv: UvRect,
         tint: Color,
+        corners: Corners,
     },
     /// Custom WGSL UI shader instance with compact inline uniform bytes.
     CustomMaterial {
@@ -79,11 +112,18 @@ pub enum DrawCmd {
         /// Use 4 for procedural quads or the vertex count for a vertex-pulled draw.
         vertex_count: u32,
     },
-    /// Push an explicit clip rectangle (updates shader `clip_rect` without unnecessary scissor splits).
-    PushClip(Rect),
-    /// Pop the most recent clip rectangle.
+    /// Intersect subsequent draws with a clip shape in the current transform.
+    PushClip(ClipShape),
+    /// Composites the blurred backdrop of a floating screen layer.
+    /// The backend captures earlier commands in a pre-pass.
+    BackdropBlur {
+        bounds: Rect,
+        corners: Corners,
+        radius: f32,
+    },
+    /// Pop the most recent clip shape.
     PopClip,
-    /// Push a column-major 4x4 local transform. Subsequent clips use its affine bounds.
+    /// Push a column-major 4x4 local transform. Each clip retains its own coordinate space.
     PushTransform([[f32; 4]; 4]),
     /// Pop the most recent transform.
     PopTransform,
@@ -95,6 +135,7 @@ pub enum DrawCmd {
 pub struct DrawList {
     commands: Vec<DrawCmd>,
     glyphs: Vec<PositionedGlyph>,
+    icons: Vec<Icon>,
     id: u64,
     revision_base: u64,
     font_scope: FontScope,
@@ -135,6 +176,7 @@ impl Clone for DrawList {
         Self {
             commands: self.commands.clone(),
             glyphs: self.glyphs.clone(),
+            icons: self.icons.clone(),
             id: next_id(&DRAW_LIST_IDS),
             revision_base: self.revision_base,
             font_scope: self.font_scope,
@@ -151,6 +193,7 @@ impl DrawList {
         Self {
             commands: Vec::with_capacity(commands),
             glyphs: Vec::with_capacity(glyphs),
+            icons: Vec::new(),
             id: next_id(&DRAW_LIST_IDS),
             revision_base: 0,
             font_scope: FontScope::new(next_font_namespace(), 0),
@@ -167,6 +210,11 @@ impl DrawList {
     #[inline]
     pub fn glyphs(&self) -> &[PositionedGlyph] {
         &self.glyphs
+    }
+
+    /// Returns immutable icon data referenced by glyph-run commands.
+    pub fn icons(&self) -> &[Icon] {
+        &self.icons
     }
 
     /// Borrows the commands for in-place edits and invalidates the current revision.
@@ -230,15 +278,16 @@ impl DrawList {
             .expect("DrawList revisions exhausted");
     }
 
-    /// Clears commands and glyphs while retaining their capacities and the font scope.
+    /// Clears the frame payload while retaining its capacities and font scope.
     pub fn clear(&mut self) {
         self.revision_base = self.revision();
         self.bump_revision();
         self.commands.clear();
         self.glyphs.clear();
+        self.icons.clear();
     }
 
-    /// Hashes the recorded commands and glyphs in order, including exact float bits.
+    /// Hashes the recorded commands, glyphs, and icon contents, including exact float bits.
     /// Intended for comparing frames within a build.
     pub fn fingerprint(&self) -> u64 {
         let mut hash = DefaultHasher::new();
@@ -253,6 +302,7 @@ impl DrawList {
                     border_width,
                     corners,
                     shadow_blur,
+                    decoration,
                     opacity,
                 } => {
                     hash.write(bytemuck::bytes_of(bounds));
@@ -262,15 +312,35 @@ impl DrawList {
                     hash.write(bytemuck::bytes_of(corners));
                     shadow_blur.to_bits().hash(&mut hash);
                     opacity.to_bits().hash(&mut hash);
+                    hash.write(bytemuck::bytes_of(&decoration.rim_color));
+                    hash.write(bytemuck::bytes_of(&decoration.ring_color));
+                    hash.write(bytemuck::bytes_of(&decoration.shadow_color));
+                    hash.write(bytemuck::cast_slice(&decoration.shadow_offset));
+                    for value in [
+                        decoration.ring_width,
+                        decoration.ring_offset,
+                        decoration.shadow_spread,
+                    ] {
+                        value.to_bits().hash(&mut hash);
+                    }
+                    std::mem::discriminant(&decoration.border_style).hash(&mut hash);
+                    decoration.gradient.is_some().hash(&mut hash);
+                    if let Some(gradient) = decoration.gradient {
+                        gradient.angle.to_bits().hash(&mut hash);
+                        hash.write(bytemuck::bytes_of(&gradient.start));
+                        hash.write(bytemuck::bytes_of(&gradient.end));
+                    }
                 }
                 DrawCmd::Sprite {
                     bounds,
                     texture,
                     uv,
                     tint,
+                    corners,
                     nine_slice,
                 } => {
                     hash_texture(&mut hash, bounds, *texture, uv, tint);
+                    hash.write(bytemuck::bytes_of(corners));
                     nine_slice.is_some().hash(&mut hash);
                     if let Some(insets) = nine_slice {
                         hash.write(bytemuck::bytes_of(insets));
@@ -281,16 +351,23 @@ impl DrawList {
                     texture,
                     uv,
                     tint,
+                    corners,
                 } => {
                     hash_texture(&mut hash, bounds, *texture, uv, tint);
+                    hash.write(bytemuck::bytes_of(corners));
                 }
-                DrawCmd::GlyphRun {
-                    glyph_start,
-                    glyph_count,
-                    color,
-                } => {
-                    glyph_start.hash(&mut hash);
-                    glyph_count.hash(&mut hash);
+                DrawCmd::GlyphRun { source, color } => {
+                    std::mem::discriminant(source).hash(&mut hash);
+                    match source {
+                        GlyphRunSource::Text { start, count } => {
+                            start.hash(&mut hash);
+                            count.hash(&mut hash);
+                        }
+                        GlyphRunSource::Icon { index, bounds } => {
+                            index.hash(&mut hash);
+                            hash.write(bytemuck::bytes_of(bounds));
+                        }
+                    }
                     hash.write(bytemuck::bytes_of(color));
                 }
                 DrawCmd::CustomMaterial {
@@ -308,8 +385,17 @@ impl DrawList {
                     opacity.to_bits().hash(&mut hash);
                     vertex_count.hash(&mut hash);
                 }
-                DrawCmd::PushClip(bounds) => hash.write(bytemuck::bytes_of(bounds)),
+                DrawCmd::PushClip(shape) => hash.write(bytemuck::bytes_of(shape)),
                 DrawCmd::PushTransform(matrix) => hash.write(bytemuck::bytes_of(matrix)),
+                DrawCmd::BackdropBlur {
+                    bounds,
+                    corners,
+                    radius,
+                } => {
+                    hash.write(bytemuck::bytes_of(bounds));
+                    hash.write(bytemuck::bytes_of(corners));
+                    radius.to_bits().hash(&mut hash);
+                }
                 DrawCmd::PopClip | DrawCmd::PopTransform => {}
             }
         }
@@ -318,6 +404,10 @@ impl DrawList {
             glyph.key.hash(&mut hash);
             glyph.x.to_bits().hash(&mut hash);
             glyph.y.to_bits().hash(&mut hash);
+        }
+        self.icons.len().hash(&mut hash);
+        for icon in &self.icons {
+            icon.fingerprint().hash(&mut hash);
         }
         hash.finish()
     }
@@ -352,8 +442,21 @@ impl DrawList {
                 ..*glyph
             }));
         self.commands.push(DrawCmd::GlyphRun {
-            glyph_start: start,
-            glyph_count: glyphs.len() as u32,
+            source: GlyphRunSource::Text {
+                start,
+                count: glyphs.len() as u32,
+            },
+            color,
+        });
+    }
+
+    /// Appends a tinted icon fitted to the supplied logical rectangle.
+    /// The list holds a shared reference to the retained paths until it is cleared.
+    pub fn push_icon(&mut self, icon: &Icon, bounds: Rect, color: Color) {
+        let index = self.icons.len() as u32;
+        self.icons.push(icon.clone());
+        self.commands.push(DrawCmd::GlyphRun {
+            source: GlyphRunSource::Icon { index, bounds },
             color,
         });
     }
@@ -406,7 +509,9 @@ mod tests {
     #[test]
     fn draw_list_clear_preserves_capacity() {
         let mut list = DrawList::with_capacity(16, 32);
-        list.push(DrawCmd::PushClip(Rect::new(0.0, 0.0, 100.0, 50.0)));
+        list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+            0.0, 0.0, 100.0, 50.0,
+        ))));
         list.push(DrawCmd::SdfQuad {
             bounds: Rect::new(4.0, 4.0, 92.0, 42.0),
             fill: Color::WHITE,
@@ -414,6 +519,7 @@ mod tests {
             border_width: NineSliceInsets::all(1.0),
             corners: Corners::all(4.0),
             shadow_blur: 0.0,
+            decoration: QuadDecoration::default(),
             opacity: 1.0,
         });
         list.push_glyph_run(
@@ -506,6 +612,37 @@ mod tests {
         let mut list = DrawList::new();
         list.push(DrawCmd::PopClip);
         assert!(!list.is_balanced());
+    }
+
+    #[test]
+    fn icon_commands_retain_paths_and_fingerprint_their_content() {
+        use crate::{IconPath, IconStyle};
+
+        let bounds = Rect::new(0.0, 0.0, 24.0, 24.0);
+        let icon = |data, width| Icon::new([IconPath::new(data, IconStyle::Stroke { width })]);
+        let original = icon("M3 3L21 21", 2.0);
+        let mut list = DrawList::new();
+        list.push_icon(&original, bounds, Color::BLACK);
+        let snapshot = list.clone();
+        let fingerprint = snapshot.fingerprint();
+        let capacity = list.icons.capacity();
+
+        for (data, width, unchanged) in [
+            ("M3 3L21 21", 2.0, true),
+            ("M3 21L21 3", 2.0, false),
+            ("M3 3L21 21", 1.0, false),
+        ] {
+            list.clear();
+            assert!(list.icons().is_empty());
+            assert_eq!(list.icons.capacity(), capacity);
+            let replacement = icon(data, width);
+            assert_ne!(replacement.id(), original.id());
+            list.push_icon(&replacement, bounds, Color::BLACK);
+            assert_eq!(list.commands(), snapshot.commands());
+            assert_eq!(list.fingerprint() == fingerprint, unchanged);
+        }
+        assert_eq!(snapshot.icons()[0].id(), original.id());
+        assert_eq!(snapshot.icons()[0].paths()[0].data, "M3 3L21 21");
     }
 
     #[test]

@@ -6,14 +6,21 @@
 mod batching;
 pub mod draw_list;
 mod font;
+mod icon;
 pub mod surface;
 pub mod types;
+mod visual;
 
 pub use batching::{BatchBreakCounts, BatchBreakReason};
-pub use draw_list::{DrawCmd, DrawList, DrawListCacheKey, FontScope, next_font_namespace};
+pub use draw_list::{
+    ClipShape, DrawCmd, DrawList, DrawListCacheKey, FontScope, GlyphRunSource, next_font_namespace,
+};
 pub use font::{FontResolver, FontSource, font_resolver};
+pub use icon::{Icon, IconId, IconPath, IconStyle};
 pub use surface::UiSurface;
 pub use types::{
     Affine2d, AlphaMode, Color, ColorTransfer, Corners, GlyphKey, MaterialId, NineSliceInsets,
     PositionedGlyph, Rect, TextureId, UvRect,
 };
+
+pub use visual::{BorderStyle, LinearGradient, QuadDecoration};

@@ -163,7 +163,7 @@ fn horizontal_clip_keeps_vertical_overflow_in_the_draw_and_hit_paths() {
     let mut list = DrawList::new();
     extract_draw_list(&tree, root, &mut TextLayoutCache::new(), 1.0, &mut list);
     assert!(list.commands().iter().any(|command| {
-        matches!(command, DrawCmd::PushClip(clip) if clip.contains(10.0, 60.0) && !clip.contains(105.0, 60.0))
+        matches!(command, DrawCmd::PushClip(clip) if clip.bounds.contains(10.0, 60.0) && !clip.bounds.contains(105.0, 60.0))
     }));
 }
 

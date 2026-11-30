@@ -15,7 +15,8 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     let point = input.unit * 2.0 - 1.0;
     let radius = length(point);
     let aa = max(fwidth(radius), 0.002);
-    if outside_clip(input, item.clip_rect) { discard; }
+    let clip = clip_coverage(input, item);
+    if clip == 0.0 { discard; }
 
     let ready = clamp(item.params[0].x, 0.0, 1.0);
     let angle = fract(atan2(point.x, -point.y + 0.00001) / TAU + 1.0);
@@ -34,5 +35,5 @@ fn fs_main(input: QuadVertex) -> @location(0) vec4<f32> {
     let base = premultiply(vec4<f32>(vec3<f32>(0.02, 0.07, 0.10), dial * 0.95));
     let glow = premultiply(vec4<f32>(glow_rgb, bloom));
     let face = premultiply(vec4<f32>(color, max(ring, tick * 0.40)));
-    return target_color((face + (glow + base * (1.0 - glow.a)) * (1.0 - face.a)) * item.params[4].y);
+    return target_color((face + (glow + base * (1.0 - glow.a)) * (1.0 - face.a)) * (item.params[4].y * clip));
 }

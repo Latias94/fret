@@ -344,7 +344,7 @@ fn plain_and_rich_leaf_glyphs_respect_axis_overflow() {
         extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
         assert_eq!(draw.glyphs().len(), 6);
         assert!(
-            matches!(draw.commands(), [DrawCmd::PushClip(rect), DrawCmd::GlyphRun { .. }, DrawCmd::PopClip] if !rect.contains(24.1, 8.0) && rect.contains(23.9, 25.0))
+            matches!(draw.commands(), [DrawCmd::PushClip(clip), DrawCmd::GlyphRun { .. }, DrawCmd::PopClip] if !clip.bounds.contains(24.1, 8.0) && clip.bounds.contains(23.9, 25.0))
         );
     }
 }

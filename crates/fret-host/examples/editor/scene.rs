@@ -119,7 +119,7 @@ impl SceneGpu {
             color,
             ColorTransfer::Linear,
             AlphaMode::Straight,
-            wgpu::FilterMode::Linear,
+            fret_wgpu::TextureSamplerDesc::LINEAR,
         );
         let view = descriptor.view.clone();
         renderer.register_external_texture(TEXTURE, descriptor);

@@ -468,7 +468,7 @@ fn sampled(view: wgpu::TextureView) -> ExternalTextureDesc {
         view,
         ColorTransfer::Linear,
         AlphaMode::Straight,
-        wgpu::FilterMode::Linear,
+        fret_wgpu::TextureSamplerDesc::LINEAR,
     )
 }
 

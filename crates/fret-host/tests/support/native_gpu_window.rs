@@ -98,6 +98,7 @@ fn native_unorm_pass_matches_the_srgb_swapchain_pixel() {
         border_width: Default::default(),
         corners: Default::default(),
         shadow_blur: 0.0,
+        decoration: Default::default(),
         opacity: 1.0,
     });
 

@@ -74,7 +74,7 @@ impl HostApp for Engine {
             source,
             ColorTransfer::Srgb,
             AlphaMode::Straight,
-            wgpu::FilterMode::Nearest,
+            fret_wgpu::TextureSamplerDesc::default(),
         );
         gpu.renderer.register_external_texture(TILE, desc);
     }
@@ -87,6 +87,7 @@ fn present_pixel(gpu: &mut SharedGpuContext) -> [u8; 4] {
         texture: TILE,
         uv: UvRect::FULL,
         tint: Color::WHITE,
+        corners: Default::default(),
     });
     let mut state = gpu.renderer.create_pass_state();
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;

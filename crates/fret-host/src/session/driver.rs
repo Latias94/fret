@@ -392,6 +392,7 @@ impl<A: HostApp> Driver<A> {
             window.extracted = Some(surface);
             window.set_ui_cursor(ui.tree.cursor_icon());
             gpu.prepare(ui, window, screen)?;
+            gpu.renderer.prepare_backdrop(&mut window.pass, &mut encoder, fret_wgpu::BackdropSource::Clear(wgpu::Color::BLACK))?;
             let view = frame.texture.create_view(&Default::default());
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

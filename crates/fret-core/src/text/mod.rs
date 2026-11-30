@@ -260,6 +260,6 @@ accessors! {
     };
     fn paint_mark(out: &mut DrawList, bounds: Rect, fill: Color) -> () = out.push(DrawCmd::SdfQuad {
         bounds, fill, border_color: Color::TRANSPARENT, border_width: Default::default(),
-        corners: Default::default(), shadow_blur: 0.0, opacity: 1.0,
+        corners: Default::default(), shadow_blur: 0.0, decoration: Default::default(), opacity: 1.0,
     });
 }

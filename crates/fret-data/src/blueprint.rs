@@ -358,7 +358,7 @@ accessors! {
     };
 }
 const TEXT_FIELDS: &str = "value text label font-family locale haptic class id item key commit fallback labelled-by described-by aria-label role cursor";
-const TYPED_FIELDS: &str = "bg background color tint text-color border-color width height min-width max-width min-height max-height line-height letter-spacing gap radius border-width shadow-blur font-size font-weight flex-grow flex-shrink opacity duration delay z-index tab-index translate-x translate-y scale-x scale-y rotation";
+const TYPED_FIELDS: &str = "bg background color tint text-color border-color rim-color ring-color ring-width ring-offset shadow-offset-x shadow-offset-y shadow-spread shadow-color gradient-angle gradient-start gradient-end backdrop-blur width height min-width max-width min-height max-height line-height letter-spacing gap radius border-width shadow-blur font-size font-weight flex-grow flex-shrink opacity duration delay z-index tab-index translate-x translate-y scale-x scale-y rotation";
 accessors! {
     fn has_field(table: &str, name: &str) -> bool = table.split_ascii_whitespace().any(|field| field == name);
     fn text_property(name: &str) -> bool = name.starts_with("on-") || has_field(TEXT_FIELDS, name);

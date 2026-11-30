@@ -42,6 +42,7 @@ fn tex_packer_hash_uses_each_pages_dimensions_for_region_and_insets() {
             top: 3.0,
             right: 4.0,
             bottom: 5.0,
+            inset_scale: 1.0,
         })
     );
     let badge = map.sprite("badge").unwrap();

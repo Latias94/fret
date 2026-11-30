@@ -187,3 +187,59 @@ fn template_lengths_and_live_aspect_ratio_reset_use_the_same_style_contract() {
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.style(id).unwrap().aspect_ratio, None);
 }
+
+#[test]
+fn authored_decorations_update_an_existing_quad_without_changing_layout() {
+    use fret_core::paint::extract_draw_list;
+    use fret_render::{BorderStyle, Color, DrawCmd, DrawList};
+    let source = parse_blueprint(
+        r##"
+        style ".field" {
+            bg "#202020"
+            border-width 1
+            border-style dashed
+            border-color "#ffffff20"
+            rim-color "#ffffff40"
+            shadow-offset-y "2px"
+            shadow-blur 3
+            shadow-spread 1
+            shadow-color "#0000ff80"
+            gradient-angle 1.5
+            gradient-start "#202020"
+            gradient-end "#404040"
+        }
+        style ".field:invalid" { ring-width "2px"; ring-offset 1; ring-color "#ff0000"; }
+        template Main { box class=field width=120 height=36; }
+    "##,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let id = tree.children(mount.root())[0];
+    let mut text = TextLayoutCache::new();
+    layout_tree_with_text(
+        &mut tree,
+        ViewportMetrics::new((240.0, 120.0)),
+        &mut text,
+        1.0,
+    );
+    let bounds = tree.bounds(id).unwrap();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, mount.root(), &mut text, 1.0, &mut list);
+    assert!(
+        matches!(list.commands(), [DrawCmd::SdfQuad { decoration, shadow_blur: 3.0, .. }]
+        if decoration.border_style == BorderStyle::Dashed && decoration.ring_width == 0.0
+            && decoration.shadow_offset == [0.0, 2.0] && decoration.shadow_spread == 1.0
+            && decoration.rim_color == Color::from_srgb8(255, 255, 255, 64)
+            && decoration.gradient.is_some_and(|g| g.angle == 1.5 && g.end == Color::from_srgb8(64, 64, 64, 255)))
+    );
+    tree.set_pseudo_state(id, PseudoState::INVALID, true);
+    mount.flush(&mut tree, &mut store).unwrap();
+    extract_draw_list(&tree, mount.root(), &mut text, 1.0, &mut list);
+    assert_eq!(tree.bounds(id), Some(bounds));
+    assert!(
+        matches!(list.commands(), [DrawCmd::SdfQuad { decoration, .. }]
+        if decoration.ring_width == 2.0 && decoration.ring_offset == 1.0 && decoration.ring_color == Color::from_srgb8(255, 0, 0, 255))
+    );
+}
