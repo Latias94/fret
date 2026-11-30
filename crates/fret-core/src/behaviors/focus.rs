@@ -323,8 +323,10 @@ impl UiTree {
             if primary && (changed || cause == FocusCause::Pointer) {
                 self.focus_text(root, id);
             }
-            if changed || cause == FocusCause::Navigated {
-                self.reveal_in_scroll_ancestors(root, id, self.bounds[id]);
+            if (changed || cause == FocusCause::Navigated)
+                && let Some(bounds) = self.bounds(id)
+            {
+                self.reveal_in_scroll_ancestors(root, id, bounds);
             }
         }
         true
@@ -558,50 +560,51 @@ impl UiTree {
         eligible: &impl Fn(NodeId) -> bool,
         visit: &mut impl FnMut(NodeId, i32, Option<NodeId>),
     ) {
-        if self.available_style(id).is_none() {
-            return;
-        }
-        let rank = self.tab_rank(id);
-        if let Some(rules) = self.focus.rules.get(&id)
-            && let Some(scope) = rules.scope.as_ref()
-            && (scope.roving || !scope.tab_order.is_empty())
-        {
-            let available = |child| {
-                self.is_within(child, id)
-                    && self.available_style(child).is_some()
-                    && self.can_focus(child)
-                    && eligible(child)
-            };
-            if scope.roving {
-                let active = if seat == SeatId::PRIMARY {
-                    scope.last_focused
-                } else {
-                    self.focus
-                        .seats
-                        .get(seat)
-                        .and_then(|focus| focus.remembered.get(&id).copied())
-                        .or(scope.last_focused)
-                };
-                let active = active
-                    .filter(|child| rules.roving_members.contains(child) && available(*child))
-                    .or_else(|| {
-                        scope
-                            .tab_order
-                            .iter()
-                            .copied()
-                            .find(|&child| available(child))
-                    });
-                // The scope keeps its place in the walk even when it has no eligible member.
-                visit(id, rank, active);
-            } else {
-                for &child in scope.tab_order.iter().filter(|&&child| available(child)) {
-                    visit(child, rank, Some(child));
-                }
+        let mut pending: SmallVec<[NodeId; 16]> = smallvec::smallvec![id];
+        while let Some(id) = pending.pop() {
+            if self.available_style(id).is_none() {
+                continue;
             }
-        } else {
-            visit(id, rank, (self.can_focus(id) && eligible(id)).then_some(id));
-            for child in self.inline_children(id) {
-                self.walk_tab(child, seat, eligible, visit);
+            let rank = self.tab_rank(id);
+            if let Some(rules) = self.focus.rules.get(&id)
+                && let Some(scope) = rules.scope.as_ref()
+                && (scope.roving || !scope.tab_order.is_empty())
+            {
+                let available = |child| {
+                    self.is_within(child, id)
+                        && self.available_style(child).is_some()
+                        && self.can_focus(child)
+                        && eligible(child)
+                };
+                if scope.roving {
+                    let active = if seat == SeatId::PRIMARY {
+                        scope.last_focused
+                    } else {
+                        self.focus
+                            .seats
+                            .get(seat)
+                            .and_then(|focus| focus.remembered.get(&id).copied())
+                            .or(scope.last_focused)
+                    };
+                    let active = active
+                        .filter(|child| rules.roving_members.contains(child) && available(*child))
+                        .or_else(|| {
+                            scope
+                                .tab_order
+                                .iter()
+                                .copied()
+                                .find(|&child| available(child))
+                        });
+                    // The scope keeps its place in the walk even when it has no eligible member.
+                    visit(id, rank, active);
+                } else {
+                    for &child in scope.tab_order.iter().filter(|&&child| available(child)) {
+                        visit(child, rank, Some(child));
+                    }
+                }
+            } else {
+                visit(id, rank, (self.can_focus(id) && eligible(id)).then_some(id));
+                pending.extend(self.inline_children(id).rev());
             }
         }
     }
@@ -719,16 +722,12 @@ impl UiTree {
     }
 
     fn spatial_bounds(&self, node: NodeId, from: NodeId) -> Option<Rect> {
-        let mut bounds = self.visual_bounds(node)?;
-        for parent in self.ancestors(node).skip(1) {
-            let style = &self.styles.flags[parent];
-            let shared_scroller = style.scrolls() && self.is_within(from, parent);
-            if style.clips_children() && !shared_scroller {
-                let clip = crate::layout::scroll::clip_rect(self.bounds[parent], style.clip_axes());
-                bounds = bounds.intersection(self.node_to_surface(parent)?.bounds(clip))?;
-            }
-        }
-        (bounds.width > 0.0 && bounds.height > 0.0).then_some(bounds)
+        let bounds = self
+            .bounds(node)?
+            .outset(self.styles.painted_border(node).sanitized(), 0.0);
+        self.visible_rect_except(node, bounds, |parent| {
+            self.styles.flags[parent].scrolls() && self.is_within(from, parent)
+        })
     }
     fn navigate_to(&mut self, root: NodeId, seat: SeatId, next: Option<NodeId>) -> bool {
         next.is_some_and(|id| self.navigate_focus_for_seat(root, seat, id))
@@ -757,7 +756,11 @@ impl UiTree {
             }
             if self.styles.flags[parent].scrolls() {
                 let axes = self.styles.flags[parent].scroll_axes();
-                let view = rect_axes(self.bounds[parent]);
+                let bounds = self.bounds(parent).unwrap_or_default();
+                let view = rect_axes(
+                    self.child_clip_shape(parent, bounds)
+                        .map_or(bounds, |shape| shape.bounds),
+                );
                 let scroll = self.scroll_offset(parent).map(|offset| -offset);
                 let item = rect_axes(transform.bounds(local_rect).translated(scroll));
                 let delta = std::array::from_fn(|axis| {

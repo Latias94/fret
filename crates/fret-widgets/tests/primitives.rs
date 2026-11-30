@@ -5,7 +5,7 @@ use fret_core::{
     behaviors::{KeepLifecycle, SelectionMode},
     input::{CueId, CueSpec, CueTrigger, DragKindId, KeyCode, KeyStroke, Modifiers, PhysicalKey},
     layout::{Display, FlexDirection, Length, Size, ViewportMetrics, layout_tree},
-    paint::extract_draw_list,
+    paint::{PaintCache, extract_draw_list},
     semantics::{HasPopup, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
 };
@@ -424,6 +424,7 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
         &ui.tree,
         ui.root,
         &mut TextLayoutCache::new(),
+        &mut PaintCache::new(),
         1.0,
         &mut draw,
     );
@@ -947,12 +948,12 @@ fn dropdown_exposes_collection_size_and_tracks_focus_separately_from_selection()
     assert_eq!(opened.active_descendant, Some(options[1]));
     assert_eq!(ui.tree.focused(), Some(options[1]));
 
-    ui.tree.clear_a11y_dirty();
+    let mut a11y = ui.tree.subscribe_a11y();
     assert!(ui.key(KeyCode::Arrow(NavDirection::Down)).consumed);
     let moved = state(&ui.tree);
     assert_eq!(moved.active_descendant, Some(options[2]));
     assert_eq!(moved.value.as_deref(), Some("B"));
-    assert!(ui.tree.a11y_dirty().any(|(id, _)| id == dropdown));
+    assert!(a11y.pull(&ui.tree).unwrap().any(|(id, _)| id == dropdown));
 
     assert!(ui.tree.set_focus_in(ui.root, options[0]));
     ui.widgets.prune(&mut ui.tree);

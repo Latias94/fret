@@ -21,7 +21,11 @@ use taffy::{
 };
 
 use super::{Direction, Display, Size, space_key};
-use crate::{NodeId, NodeKind, semantics::A11yChange, tree::style::NodeFlags};
+use crate::{
+    NodeId, NodeKind,
+    semantics::{A11yChange, A11yChanges},
+    tree::style::NodeFlags,
+};
 
 new_key_type! {
     pub(super) struct StyleId;
@@ -300,7 +304,6 @@ pub(super) enum PostState {
     #[default]
     Clean,
     Dirty,
-    Published,
 }
 
 #[derive(Debug, Default)]
@@ -446,7 +449,7 @@ pub(super) struct Solve<'a> {
     pub(super) caches: &'a mut LayoutCaches,
     pub(super) changed: &'a mut Vec<NodeId>,
     pub(super) measure: &'a mut Measure<'a>,
-    pub(super) a11y_dirty: &'a mut SparseSecondaryMap<NodeId, A11yChange>,
+    pub(super) a11y_changes: &'a mut A11yChanges,
 }
 
 pub(super) fn taffy_id(id: NodeId) -> TaffyId {
@@ -533,10 +536,7 @@ impl LayoutPartialTree for Solve<'_> {
             || old.scrollbar_size != layout.scrollbar_size)
             && self.flags[id].scrolls()
         {
-            self.a11y_dirty
-                .entry(id)
-                .expect("live node")
-                .or_insert(A11yChange::Transform);
+            self.a11y_changes.record(id, A11yChange::Transform);
         }
     }
 

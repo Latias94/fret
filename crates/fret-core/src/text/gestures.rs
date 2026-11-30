@@ -120,13 +120,9 @@ impl UiTree {
         if matches!(unit, SelectionUnit::Caret) {
             return make_caret();
         }
-        let [x, y] = self.node_inverse(id)?.point(point);
-        edit.geometry(|g, [sx, sy]| {
-            let scale = g.layout.scale();
-            let [x, y] = [
-                (x - g.content.x + sx) * scale,
-                (y - g.content.y + sy) * scale,
-            ];
+        let point = self.text_content_point(id, point)?;
+        edit.geometry(|g, scroll| {
+            let [x, y] = g.visual_point(point, scroll);
             let selection = match unit {
                 SelectionUnit::Word => Selection::word_from_point(&g.layout, x, y),
                 SelectionUnit::Line => Selection::hard_line_from_point(&g.layout, x, y),

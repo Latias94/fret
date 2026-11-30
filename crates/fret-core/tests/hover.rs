@@ -144,12 +144,15 @@ fn layout_animation_and_availability_update_hover_until_the_pointer_leaves() {
     tree.set_pseudo_state(second, PseudoState::DISABLED, true);
     assert!(!hovered(&tree, second));
     tree.set_pseudo_state(second, PseudoState::DISABLED, false);
+    tree.reconcile_pointer_hover(root);
     assert!(hovered(&tree, second));
     tree.style_mut(second, |style| style.pointer_events = PointerEvents::None)
         .unwrap();
+    tree.reconcile_pointer_hover(root);
     assert!(!hovered(&tree, second));
     tree.style_mut(second, |style| style.pointer_events = PointerEvents::Auto)
         .unwrap();
+    tree.reconcile_pointer_hover(root);
     assert!(hovered(&tree, second));
     tree.style_mut(second, |style| style.display = Display::None)
         .unwrap();
@@ -240,6 +243,8 @@ fn newly_covering_sibling_retires_stationary_capture_without_clicking() {
         },
     )
     .unwrap();
+    assert!(tree.pointer_capture(MOUSE).is_some());
+    tree.reconcile_pointer_hover(root);
     assert!(hovered(&tree, second));
     assert!(tree.pointer_capture(MOUSE).is_none());
     let _ = tree.dispatch_input(root, PointerPhase::Up(primary).at(MOUSE, [5.0, 5.0]));
@@ -330,8 +335,54 @@ fn disabled_cursor_survives_stationary_reconciliation_and_foreign_cancel() {
     assert_eq!(tree.cursor_icon(), CursorIcon::Grab);
     tree.set_pseudo_state(child, PseudoState::DISABLED, true);
     assert!(!hovered(&tree, child));
-    assert_eq!(tree.cursor_icon(), CursorIcon::NotAllowed);
     tree.reconcile_pointer_hover(root);
     assert_eq!(tree.cursor_icon(), CursorIcon::NotAllowed);
     assert!(tree.pending_actions().is_empty());
+}
+
+#[test]
+fn geometry_batch_reports_only_changes_in_the_final_stationary_hit() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let first = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let second = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    tree.set_bounds(first, Rect::new(0.0, 0.0, 20.0, 20.0));
+    tree.set_bounds(second, Rect::new(25.0, 0.0, 20.0, 20.0));
+    tree.set_event_actions(first, &[(EventKind::PointerLeave, ActionId(41))]);
+    tree.set_event_actions(second, &[(EventKind::PointerEnter, ActionId(42))]);
+    hover(&mut tree, root, [5.0, 5.0]);
+
+    let cover = Transform2d {
+        translate: [-25.0, 0.0],
+        ..Default::default()
+    };
+    for _ in 0..32 {
+        tree.set_transform(second, cover).unwrap();
+        tree.set_transform(second, Transform2d::default()).unwrap();
+    }
+    assert!(tree.pending_actions().is_empty());
+    assert!(hovered(&tree, first));
+    tree.reconcile_pointer_hover(root);
+    assert!(tree.pending_actions().is_empty());
+
+    tree.set_transform(second, cover).unwrap();
+    let _ = tree.tick_animations(0.0);
+    assert!(hovered(&tree, second));
+    assert!(matches!(
+        tree.pending_actions(),
+        [
+            UiAction::Trigger {
+                action: ActionId(41),
+                ..
+            },
+            UiAction::Trigger {
+                action: ActionId(42),
+                ..
+            },
+        ]
+    ));
 }

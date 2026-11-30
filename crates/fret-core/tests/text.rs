@@ -5,7 +5,7 @@ use fret_core::input::{KeyCode, KeyStroke, Modifiers};
 use fret_core::layout::{
     AvailableSpace, Direction, LayoutDirection, Length, Size, ViewportMetrics, layout_tree,
 };
-use fret_core::paint::extract_draw_list;
+use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 use fret_core::text::{
     Alignment, Blob, FontWeight, GenericFamily, ImePurpose, InlineBox, InlineBoxKind,
@@ -14,8 +14,8 @@ use fret_core::text::{
 };
 use fret_core::{
     ChangeSource, CommitPolicy, DirtyFlags, EditPhase, InputEvent, NavDirection, NodeId, NodeKind,
-    NodeStyle, PathId, PointerButton, PointerId, Transform2d, TreeError, UiAction, UiTree, UiValue,
-    WriteBinding,
+    NodeStyle, PathId, PointerButton, PointerId, Transform2d, TreeError, TreeId, UiAction, UiTree,
+    UiValue, WriteBinding,
 };
 use fret_render::{Color, DrawCmd, DrawList, Rect};
 
@@ -38,24 +38,26 @@ fn rejecting_invalid_font_data_preserves_the_warmed_font_scope_and_glyphs() {
     assert_eq!(cache.register_font_bytes(AHEM), 1);
     let mut tree = UiTree::new();
     let id = tree.spawn(NodeKind::Text("test".into()), NodeStyle::default());
+    let key = (tree.id(), id);
     let style = TextStyle::default();
     let glyphs = cache
-        .shape_glyph_runs(id, "test", resolved(&style), None, 1.0)
+        .shape_glyph_runs(key, "test", resolved(&style), None, 1.0)
         .to_vec();
     let scope = cache.font_scope();
     assert_eq!(cache.register_font_bytes(b"broken font"), 0);
     assert_eq!(cache.font_scope(), scope);
     assert_eq!(
-        cache.glyphs(id, "test", resolved(&style), None, 1.0),
+        cache.glyphs(key, "test", resolved(&style), None, 1.0),
         Some(glyphs.as_slice())
     );
 }
 
-fn setup() -> (TextLayoutCache, NodeId, TextStyle) {
+fn setup() -> (TextLayoutCache, (TreeId, NodeId), TextStyle) {
     let mut cache = TextLayoutCache::new();
     register_ahem(&mut cache);
-    let node = UiTree::new().spawn(NodeKind::Text("".into()), NodeStyle::default());
-    (cache, node, TextStyle::default())
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+    (cache, (tree.id(), node), TextStyle::default())
 }
 
 #[test]
@@ -63,7 +65,7 @@ fn starting_text_editing_keeps_the_initial_selection_dirty_for_a11y() {
     let mut tree = UiTree::new();
     let node = tree.spawn(NodeKind::Text("a🦀".into()), NodeStyle::default());
     tree.clear_dirty();
-    tree.clear_a11y_dirty();
+    let mut cursor = tree.subscribe_a11y();
 
     assert_eq!(tree.selected_range_utf16(node), None);
     tree.set_text_editing(node, true);
@@ -73,12 +75,14 @@ fn starting_text_editing_keeps_the_initial_selection_dirty_for_a11y() {
     );
     assert_eq!(tree.dirty_flags(node), DirtyFlags::PAINT | DirtyFlags::A11Y);
     tree.clear_dirty();
-    assert_eq!(tree.a11y_dirty().count(), 1);
-    assert!(tree.a11y_dirty().any(|(id, _)| id == node));
-
-    tree.clear_a11y_dirty();
+    assert!(
+        cursor
+            .pull(&tree)
+            .unwrap()
+            .eq([(node, fret_core::semantics::A11yChange::Full,)])
+    );
     tree.set_text_editing(node, true);
-    assert!(!tree.has_a11y_dirty());
+    assert!(!cursor.has_pending(&tree));
     assert!(tree.dirty_nodes().is_empty());
 }
 
@@ -118,20 +122,10 @@ fn intrinsic_measurement_wraps_without_allocating_positioned_glyphs() {
     let mut cache = TextLayoutCache::new();
     register_ahem(&mut cache);
     let style = TextStyle::default();
-    let min = cache.measure_intrinsic(
-        node,
-        text,
-        resolved(&style),
-        AvailableSpace::MinContent,
-        1.0,
-    );
-    let max = cache.measure_intrinsic(
-        node,
-        text,
-        resolved(&style),
-        AvailableSpace::MaxContent,
-        1.0,
-    );
+    let tree_id = tree.id();
+    let key = (tree_id, node);
+    let min = cache.measure_intrinsic(key, text, resolved(&style), AvailableSpace::MinContent, 1.0);
+    let max = cache.measure_intrinsic(key, text, resolved(&style), AvailableSpace::MaxContent, 1.0);
     assert_eq!(min.0, 32.0);
     assert_eq!(max.0, 128.0);
     assert!(min.1 > max.1 && max.1 > 0.0);
@@ -147,7 +141,8 @@ fn intrinsic_measurement_wraps_without_allocating_positioned_glyphs() {
                 .width
                 .map(AvailableSpace::Definite)
                 .unwrap_or(available.width);
-            let (width, height) = cache.measure_intrinsic(id, text.as_str(), style, probe, 1.0);
+            let (width, height) =
+                cache.measure_intrinsic((tree_id, id), text.as_str(), style, probe, 1.0);
             Size { width, height }
         },
     );
@@ -155,11 +150,11 @@ fn intrinsic_measurement_wraps_without_allocating_positioned_glyphs() {
     assert_eq!((bounds.width, bounds.height), (40.0, min.1));
     assert!(
         cache
-            .glyphs(node, text, resolved(&style), Some(40.0), 1.0)
+            .glyphs(key, text, resolved(&style), Some(40.0), 1.0)
             .is_none()
     );
 
-    let glyphs = cache.shape_glyph_runs(node, text, resolved(&style), Some(40.0), 1.0);
+    let glyphs = cache.shape_glyph_runs(key, text, resolved(&style), Some(40.0), 1.0);
     assert!(glyphs.iter().any(|glyph| glyph.y > glyphs[0].y));
 }
 
@@ -319,6 +314,7 @@ fn rem_font_tracks_the_viewport_root_font_in_layout_and_paint() {
     register_ahem(&mut cache);
     let mut list = DrawList::new();
     let mut view = ViewportMetrics::new((180.0, 80.0));
+    let tree_id = tree.id();
 
     for (root_font_size, font_size) in [(12.0, 18), (20.0, 30)] {
         view.root_font_size = root_font_size;
@@ -337,13 +333,25 @@ fn rem_font_tracks_the_viewport_root_font_in_layout_and_paint() {
                     9.0
                 }
             );
-            let (width, height) =
-                cache.measure_intrinsic(node, text.as_str(), style, available.width, 1.0);
+            let (width, height) = cache.measure_intrinsic(
+                (tree_id, node),
+                text.as_str(),
+                style,
+                available.width,
+                1.0,
+            );
             Size { width, height }
         });
         assert_eq!(tree.bounds(rem).unwrap().width, 2.0 * f32::from(font_size));
         assert_eq!(tree.bounds(pixels).unwrap().width, 18.0);
-        extract_draw_list(&tree, rem, &mut cache, 1.0, &mut list);
+        extract_draw_list(
+            &tree,
+            rem,
+            &mut cache,
+            &mut PaintCache::new(),
+            1.0,
+            &mut list,
+        );
         assert_eq!(list.glyphs()[0].key.size_px_q4, font_size * 16);
         tree.clear_dirty();
     }
@@ -368,6 +376,7 @@ fn text_measure_and_paint_resolve_layout_direction_and_inherited_locale() {
     register_ahem(&mut cache);
     let mut list = DrawList::new();
     let view = ViewportMetrics::new((120.0, 120.0));
+    let tree_id = tree.id();
     for expected in ["ar-SA", "es"] {
         if expected == "es" {
             assert!(tree.apply_property(node, "locale", &UiValue::Null));
@@ -383,10 +392,17 @@ fn text_measure_and_paint_resolve_layout_direction_and_inherited_locale() {
                 return Size::ZERO;
             };
             let (width, height) =
-                cache.measure_intrinsic(id, text.as_str(), style, space.width, 1.0);
+                cache.measure_intrinsic((tree_id, id), text.as_str(), style, space.width, 1.0);
             Size { width, height }
         });
-        extract_draw_list(&tree, node, &mut cache, 1.0, &mut list);
+        extract_draw_list(
+            &tree,
+            node,
+            &mut cache,
+            &mut PaintCache::new(),
+            1.0,
+            &mut list,
+        );
         assert_eq!(list.glyphs()[0].x, tree.bounds(node).unwrap().x + 44.0);
         tree.clear_dirty();
     }
@@ -478,7 +494,14 @@ fn canonical_layout_remeasures_with_new_fonts_and_exposes_prepaint_geometry() {
     assert!(tree.ime_query(root, &mut cache).unwrap().cursor_area.y > 20.0);
 
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut cache, 1.25, &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.25,
+        &mut list,
+    );
     assert!(!list.glyphs().is_empty());
     let source = cache.resolve_font(list.glyphs()[0].key.font_id).unwrap();
     assert_eq!(source.data, AHEM);
@@ -531,7 +554,7 @@ fn empty_editor_caret_and_ime_bounds_use_the_resolved_font_size() {
     assert_eq!(query.cursor_area, Rect::new(13.0, 19.0, 1.0, 22.0));
 
     let mut out = DrawList::new();
-    extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
+    extract_draw_list(&tree, id, &mut cache, &mut PaintCache::new(), 2.0, &mut out);
     let rect = tree
         .bounds_for_range_utf16(id, fret_core::Utf16Range::new(0, 0), &mut cache)
         .unwrap();
@@ -571,7 +594,14 @@ fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
     let mut cache = TextLayoutCache::new();
     register_ahem(&mut cache);
     let mut out = DrawList::new();
-    extract_draw_list(&tree, root, &mut cache, 2.0, &mut out);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut cache,
+        &mut PaintCache::new(),
+        2.0,
+        &mut out,
+    );
     assert_eq!(
         tree.ime_query(root, &mut cache).unwrap().cursor_area,
         Rect::new(31.0, 12.0, 1.0, 6.0)
@@ -584,7 +614,14 @@ fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
             selection_utf16: Some(fret_core::Utf16Range::new(0, 0)),
         },
     );
-    extract_draw_list(&tree, root, &mut cache, 2.0, &mut out);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut cache,
+        &mut PaintCache::new(),
+        2.0,
+        &mut out,
+    );
     let query = tree.ime_query(root, &mut cache).unwrap();
     assert_eq!(
         query.marked_range_utf16,
@@ -803,9 +840,10 @@ fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
     let mut cache = TextLayoutCache::new();
     register_ahem(&mut cache);
     let mut out = DrawList::new();
-    extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
+    extract_draw_list(&tree, id, &mut cache, &mut PaintCache::new(), 2.0, &mut out);
 
     let _ = tree.set_text_selection_utf16(id, [7, 7]);
+    cache.refresh_editor(&mut tree, id, id).unwrap();
     key(
         &mut tree,
         id,
@@ -832,7 +870,7 @@ fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
         Some(fret_core::Utf16Range::new(4, 4))
     );
 
-    extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
+    cache.refresh_editor(&mut tree, id, id).unwrap();
     key(
         &mut tree,
         id,
@@ -877,7 +915,7 @@ fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
         tree.selected_range_utf16(id),
         Some(fret_core::Utf16Range::new(5, 7))
     );
-    extract_draw_list(&tree, id, &mut cache, 2.0, &mut out);
+    extract_draw_list(&tree, id, &mut cache, &mut PaintCache::new(), 2.0, &mut out);
     assert!(
         out.commands()
             .iter()
@@ -930,12 +968,13 @@ fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
     );
     let mut cache = TextLayoutCache::new();
     register_ahem(&mut cache);
+    let tree_id = tree.id();
     layout_tree(
         &mut tree,
         ViewportMetrics::new((140.0, 80.0)),
         |id, kind, style, _, _| {
             let (width, height) = cache.measure_intrinsic(
-                id,
+                (tree_id, id),
                 kind.text_content().unwrap(),
                 style,
                 AvailableSpace::MaxContent,
@@ -955,7 +994,14 @@ fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
         assert!(inline.next().is_none());
     }
     let mut list = DrawList::new();
-    extract_draw_list(&tree, id, &mut cache, 2.0, &mut list);
+    extract_draw_list(
+        &tree,
+        id,
+        &mut cache,
+        &mut PaintCache::new(),
+        2.0,
+        &mut list,
+    );
     let runs: Vec<_> = list
         .commands()
         .iter()
@@ -1054,7 +1100,14 @@ fn read_only_editor_paints_focus_and_ignores_pointer_selection_when_unfocused_or
     let mut list = DrawList::new();
     for (selection, expected_alpha) in [([1, 3], 0.25), ([1, 1], 1.0)] {
         assert!(tree.set_text_selection_utf16(field, selection));
-        extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+        extract_draw_list(
+            &tree,
+            root,
+            &mut cache,
+            &mut PaintCache::new(),
+            1.0,
+            &mut list,
+        );
         assert!(
             list.commands().iter().any(
                 |cmd| matches!(cmd, DrawCmd::SdfQuad { fill, .. } if fill.a == expected_alpha)
@@ -1112,7 +1165,14 @@ fn read_only_editor_paints_focus_and_ignores_pointer_selection_when_unfocused_or
         tree.selected_range_utf16(field),
         Some(fret_core::Utf16Range::new(1, 1))
     );
-    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert!(
         list.commands()
             .iter()

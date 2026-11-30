@@ -5,7 +5,7 @@ use fret_core::{
     NodeStyle, PathId, PointerButton, PointerId, UiAction, UiTree, Utf16Range, WriteBinding,
     input::PointerPhase,
     layout::{Length, ViewportMetrics, layout_tree_with_text},
-    paint::extract_draw_list,
+    paint::{PaintCache, extract_draw_list},
     text::{RichText, TextEditConfig, TextLayoutCache},
 };
 use fret_render::{DrawCmd, DrawList, Rect};
@@ -48,6 +48,33 @@ fn field(tree: &mut UiTree, value: &str) -> NodeId {
     );
     assert!(tree.set_focus_in(id, id));
     id
+}
+
+#[test]
+fn pointer_selection_uses_the_current_origin_after_an_ancestor_moves() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let text = tree
+        .spawn_child(
+            root,
+            NodeKind::Text("ABCD".into()),
+            NodeStyle::default().with(|style| style.focusable = true),
+        )
+        .unwrap();
+    tree.set_text_selectable(text, true);
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 120.0, 60.0));
+    tree.set_bounds(text, Rect::new(10.0, 5.0, 90.0, 30.0));
+    let local = tree.local_bounds(text).unwrap();
+    let mut cache = TextLayoutCache::new();
+    assert_eq!(cache.register_font_bytes(font_test_data::AHEM), 1);
+    cache.refresh_editor(&mut tree, root, text).unwrap();
+    assert_eq!(tree.focused(), None);
+
+    tree.set_bounds(root, Rect::new(160.0, 10.0, 120.0, 60.0));
+    assert_eq!(tree.local_bounds(text), Some(local));
+    click(&mut tree, root, [203.0, 24.0]);
+    assert_eq!(tree.focused(), Some(text));
+    assert_eq!(tree.selected_range_utf16(text), Some(Utf16Range::new(2, 2)));
 }
 
 #[test]
@@ -154,7 +181,7 @@ fn rich_prose_can_drag_and_copy_selection_without_entering_an_edit_session() {
 
 fn has_mark(tree: &UiTree, root: NodeId, text: &mut TextLayoutCache, alpha: f32) -> bool {
     let mut list = DrawList::new();
-    extract_draw_list(tree, root, text, 1.0, &mut list);
+    extract_draw_list(tree, root, text, &mut PaintCache::new(), 1.0, &mut list);
     list.commands()
         .iter()
         .any(|cmd| matches!(cmd, DrawCmd::SdfQuad { fill, .. } if fill.a == alpha))

@@ -57,7 +57,7 @@ impl UiTree {
 
     fn measured_scroll_limit(&self, id: NodeId) -> Option<[f32; 2]> {
         let axes = self.styles.flags.get(id)?.scroll_axes();
-        let limit = self.layout.scroll_limit(id, self.bounds(id)?)?;
+        let limit = self.layout.scroll_limit(id, self.local_bounds(id)?)?;
         Some(std::array::from_fn(
             |i| if axes[i] { limit[i] } else { 0.0 },
         ))
@@ -69,12 +69,7 @@ impl UiTree {
         if self.kind(id).is_none() {
             return false;
         }
-        let changed =
-            self.stop_scroll_motion(id) | self.write_scroll(id, offset, self.scroll_limit(id));
-        if changed {
-            self.reconcile_active_pointer_hover();
-        }
-        changed
+        self.stop_scroll_motion(id) | self.write_scroll(id, offset, self.scroll_limit(id))
     }
 
     /// Reveals a node through its enclosing scroll views on this surface.
@@ -86,11 +81,7 @@ impl UiTree {
         let Some(rect) = self.bounds(id) else {
             return false;
         };
-        let changed = self.reveal_in_scroll_ancestors(root, id, rect);
-        if changed {
-            self.reconcile_active_pointer_hover();
-        }
-        changed
+        self.reveal_in_scroll_ancestors(root, id, rect)
     }
 
     fn write_scroll(&mut self, id: NodeId, offset: [f32; 2], limit: [f32; 2]) -> bool {

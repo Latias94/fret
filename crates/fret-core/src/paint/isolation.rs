@@ -7,19 +7,26 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::{
-    PaintNode, empty_clip, paint_opacity, paints_backdrop, paints_quad, quad_outset, quad_shadow,
+    PaintBounds, PaintNode, paint_opacity, paints_backdrop, paints_quad, quad_outset, quad_shadow,
 };
-use crate::{NodeId, NodeKind, UiTree, layout::scroll::clip_rect};
+use crate::{NodeId, NodeKind, UiTree};
 
 const INLINE_SIBLINGS: usize = 8;
 type ClipSpace = (Option<Rect>, [f32; 2]);
+
+#[derive(Debug)]
+struct PendingFootprint {
+    index: usize,
+    bounds: PaintBounds,
+    children: Option<Rect>,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Footprints {
     // A subtree's footprint in its parent's unscrolled layout coordinates.
     // Reuse branch results across nested opacity groups within this extraction.
     subtrees: FxHashMap<usize, Option<Rect>>,
-    pending: SmallVec<[(usize, Option<Rect>); 8]>,
+    pending: SmallVec<[PendingFootprint; 8]>,
     siblings: SmallVec<[Rect; INLINE_SIBLINGS]>,
     edges: Vec<(f32, bool, usize)>,
 }
@@ -34,14 +41,14 @@ impl Footprints {
         &mut self,
         tree: &UiTree,
         order: &[PaintNode],
-        node: NodeId,
+        (node, bounds): (NodeId, Rect),
         children: Range<usize>,
         has_transforms: bool,
         [node_space, child_space]: [ClipSpace; 2],
     ) -> bool {
         self.siblings.clear();
         // Self-paint precedes the child clip and scroll. Each command participates separately.
-        for rect in self_paint(tree, node)
+        for rect in self_paint(tree, node, bounds)
             .into_iter()
             .filter_map(|rect| visible_in(rect, node_space))
         {
@@ -51,14 +58,14 @@ impl Footprints {
         }
         if self.siblings.is_empty()
             && children.start < children.end
-            && order[children.start].1 == children.end
+            && order[children.start].end == children.end
         {
             return false;
         }
         let mut index = children.start;
         while index < children.end {
-            let footprint = self.subtree(tree, order, index, has_transforms);
-            index = order[index].1;
+            let footprint = self.subtree(tree, order, index, [bounds.x, bounds.y], has_transforms);
+            index = order[index].end;
             if let Some(rect) = visible_in(footprint, child_space)
                 && self.insert(rect)
             {
@@ -86,35 +93,52 @@ impl Footprints {
         tree: &UiTree,
         order: &[PaintNode],
         mut index: usize,
+        origin: [f32; 2],
         has_transforms: bool,
     ) -> Option<Rect> {
         loop {
-            let node @ (id, end, clip_axes) = order[index];
+            let node = order[index];
+            let parent_origin = self.pending.last().map_or(origin, |parent| {
+                [parent.bounds.rect.x, parent.bounds.rect.y]
+            });
             let mut footprint = if let Some(&cached) = self.subtrees.get(&index) {
                 cached
-            } else if paint_opacity(tree.styles.flags[id].opacity) == 0.0
-                || empty_clip(tree.bounds[id], clip_axes.unwrap_or([false; 2]))
+            } else if paint_opacity(tree.styles.flags[node.id].opacity) > 0.0
+                && let Some(bounds) = node.bounds(tree, Some(parent_origin))
             {
-                None
-            } else if index + 1 == end {
-                node_footprint(tree, node, None, has_transforms)
+                if index + 1 == node.end {
+                    node_footprint(tree, node.id, bounds, None, has_transforms)
+                } else {
+                    self.pending.push(PendingFootprint {
+                        index,
+                        bounds,
+                        children: None,
+                    });
+                    index += 1;
+                    continue;
+                }
             } else {
-                self.pending.push((index, None));
-                index += 1;
-                continue;
+                None
             };
-            index = end;
+            index = node.end;
 
             loop {
-                let Some((parent, children)) = self.pending.last_mut() else {
+                let Some(parent) = self.pending.last_mut() else {
                     return footprint;
                 };
-                *children = union(*children, footprint);
-                if order[*parent].1 != index {
+                parent.children = union(parent.children, footprint);
+                let node = order[parent.index];
+                if node.end != index {
                     break;
                 }
-                footprint = node_footprint(tree, order[*parent], *children, has_transforms);
-                self.subtrees.insert(*parent, footprint);
+                footprint = node_footprint(
+                    tree,
+                    node.id,
+                    parent.bounds,
+                    parent.children,
+                    has_transforms,
+                );
+                self.subtrees.insert(parent.index, footprint);
                 self.pending.pop();
             }
         }
@@ -123,26 +147,30 @@ impl Footprints {
 
 fn node_footprint(
     tree: &UiTree,
-    (id, _, clip_axes): PaintNode,
+    id: NodeId,
+    PaintBounds {
+        rect: bounds,
+        child_clip,
+    }: PaintBounds,
     mut children: Option<Rect>,
     has_transforms: bool,
 ) -> Option<Rect> {
-    let bounds = tree.bounds[id];
     if has_transforms {
         children = children.map(|rect| rect.translated(tree.visual_scroll_offset(id).map(|v| -v)));
     }
-    if let Some(axes) = clip_axes.filter(|axes| *axes != [false; 2]) {
-        children = children.and_then(|rect| rect.intersection(clip_rect(bounds, axes)));
+    if let Some(shape) = child_clip {
+        children = children.and_then(|rect| rect.intersection(shape.bounds));
     }
-    let mut footprint = self_paint(tree, id).into_iter().fold(children, union);
-    if has_transforms && let Some(local) = tree.local_affine(id) {
+    let mut footprint = self_paint(tree, id, bounds)
+        .into_iter()
+        .fold(children, union);
+    if has_transforms && let Some(local) = tree.affine_for_bounds(id, bounds) {
         footprint = footprint.map(|rect| local.bounds(rect));
     }
     footprint.filter(|&rect| has_area(rect))
 }
 
-fn self_paint(tree: &UiTree, id: NodeId) -> [Option<Rect>; 3] {
-    let bounds = tree.bounds[id];
+fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect) -> [Option<Rect>; 3] {
     if !has_area(bounds) {
         return [None; 3];
     }

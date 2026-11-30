@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use fret_core::{NodeKind, NodeStyle, UiTree, layout::ViewportMetrics, text::TextLayoutCache};
+use fret_core::{
+    NodeKind, NodeStyle, UiTree, layout::ViewportMetrics, paint::PaintCache, text::TextLayoutCache,
+};
 use fret_data::{
     DataStore, UiValue,
     expr::CompiledExpr,
@@ -34,6 +36,7 @@ fn frame_updates_mounts_and_rust_bindings_prunes_widgets_and_reuses_clean_paint(
     let persistent = mounted.host_slot("persistent").unwrap();
     let mut widgets = Widgets::default();
     let mut text = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
     let widget = widgets
         .spawn(
@@ -66,6 +69,7 @@ fn frame_updates_mounts_and_rust_bindings_prunes_widgets_and_reuses_clean_paint(
             tree: &mut tree,
             store: &mut store,
             text: &mut text,
+            paint_cache: &mut paint_cache,
             draw_list: &mut list,
         };
         UiSurfaceRuntime {
@@ -83,6 +87,7 @@ fn frame_updates_mounts_and_rust_bindings_prunes_widgets_and_reuses_clean_paint(
         tree: &mut tree,
         store: &mut store,
         text: &mut text,
+        paint_cache: &mut paint_cache,
         draw_list: &mut list,
     };
     assert!(
@@ -114,6 +119,7 @@ fn frame_paints_the_sliders_post_layout_thumb_and_reuses_the_settled_draw_list()
     let mut widgets = Widgets::default();
     let mut store = DataStore::new();
     let mut text = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
     let mut slider = Slider::new(0.75, 0.0, 1.0);
     slider.thumb_style.background = Color::WHITE;
@@ -136,6 +142,7 @@ fn frame_paints_the_sliders_post_layout_thumb_and_reuses_the_settled_draw_list()
             tree: &mut tree,
             store: &mut store,
             text: &mut text,
+            paint_cache: &mut paint_cache,
             draw_list: &mut list,
         };
         let report = UiSurfaceRuntime {

@@ -5,7 +5,7 @@ use fret_core::behaviors::{
 };
 use fret_core::input::PointerPhase;
 use fret_core::layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree};
-use fret_core::paint::extract_draw_list;
+use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
 use fret_core::{
     ActionId, InputEvent, KeyCode, KeyStroke, Modifiers, NodeId, NodeKind, NodeStyle,
@@ -115,13 +115,14 @@ fn unavailable_surface_layers_neither_paint_nor_handle_input() {
         assert!(tree.pending_actions().is_empty());
 
         let mut text = TextLayoutCache::new();
+        let mut paint_cache = PaintCache::new();
         let mut draw = DrawList::new();
-        extract_draw_list(&tree, root, &mut text, 1.0, &mut draw);
+        extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut draw);
         assert!(draw.commands().is_empty());
         tree.set_semantics(root, None);
         tree.style_mut(root, |style| style.display = Display::Flex)
             .unwrap();
-        extract_draw_list(&tree, root, &mut text, 1.0, &mut draw);
+        extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut draw);
         assert!(matches!(draw.commands(), [DrawCmd::SdfQuad { .. }]));
         assert_eq!(tree.hit_test(root, 40.0, 40.0), Some(popup));
     }
@@ -499,11 +500,19 @@ fn positioned_popover_uses_measured_content_and_follows_scroll_transform_and_res
         },
     )
     .unwrap();
+    tree.reconcile_pointer_hover(root);
     assert_eq!(tree.visual_bounds(popup).unwrap().x, 18.0);
     assert_eq!(tree.hit_test(root, 22.0, 38.0), Some(first));
     assert_ne!(tree.hit_test(root, 5.0, 58.0), Some(first));
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut TextLayoutCache::new(), 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut TextLayoutCache::new(),
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     let [
         DrawCmd::PushTransform(matrix),
         DrawCmd::SdfQuad { bounds, .. },

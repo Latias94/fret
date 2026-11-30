@@ -1,0 +1,120 @@
+use rustc_hash::FxHashMap;
+
+use super::{CachedTextLayout, LayoutKey};
+
+#[derive(Default)]
+struct Resident {
+    layout: CachedTextLayout,
+    bytes: usize,
+    older: Option<LayoutKey>,
+    newer: Option<LayoutKey>,
+}
+
+pub(super) struct LayoutEntries {
+    items: FxHashMap<LayoutKey, Resident>,
+    oldest: Option<LayoutKey>,
+    newest: Option<LayoutKey>,
+    budget: usize,
+    bytes: usize,
+    transient: Option<CachedTextLayout>,
+}
+
+impl LayoutEntries {
+    pub(super) fn new(budget: usize) -> Self {
+        Self {
+            items: FxHashMap::default(),
+            oldest: None,
+            newest: None,
+            budget,
+            bytes: 0,
+            transient: None,
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(super) fn get(&self, key: LayoutKey) -> Option<&CachedTextLayout> {
+        self.items.get(&key).map(|resident| &resident.layout)
+    }
+
+    pub(super) fn begin(&mut self, key: LayoutKey) -> &mut CachedTextLayout {
+        self.transient = None;
+        &mut self.items.entry(key).or_default().layout
+    }
+
+    pub(super) fn finish(&mut self, key: LayoutKey) -> &CachedTextLayout {
+        let resident = &self.items[&key];
+        let bytes = resident
+            .layout
+            .estimated_bytes()
+            .saturating_add(size_of::<Resident>() + size_of::<LayoutKey>());
+        if bytes > self.budget {
+            let layout = self.remove(key).expect("entry being finished");
+            return self.transient.insert(layout);
+        }
+        let (old_bytes, older, newer) = (resident.bytes, resident.older, resident.newer);
+        if bytes == old_bytes && self.newest == Some(key) {
+            return &self.items[&key].layout;
+        }
+        if old_bytes != 0 {
+            self.unlink(older, newer);
+            self.bytes -= old_bytes;
+        }
+        while self.bytes > self.budget - bytes {
+            let oldest = self.oldest.expect("nonempty LRU");
+            self.remove(oldest);
+        }
+        let resident = self.items.get_mut(&key).expect("entry being finished");
+        resident.bytes = bytes;
+        resident.older = self.newest;
+        resident.newer = None;
+        if let Some(newest) = self.newest {
+            self.items.get_mut(&newest).expect("linked entry").newer = Some(key);
+        } else {
+            self.oldest = Some(key);
+        }
+        self.newest = Some(key);
+        self.bytes += bytes;
+        &self.items[&key].layout
+    }
+
+    pub(super) fn discard_transient(&mut self) {
+        self.transient = None;
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(LayoutKey) -> bool) {
+        let retired: Vec<_> = self
+            .items
+            .keys()
+            .copied()
+            .filter(|&key| !keep(key))
+            .collect();
+        for key in retired {
+            self.remove(key);
+        }
+    }
+
+    pub(super) fn remove(&mut self, key: LayoutKey) -> Option<CachedTextLayout> {
+        let resident = self.items.remove(&key)?;
+        if resident.bytes != 0 {
+            self.unlink(resident.older, resident.newer);
+            self.bytes -= resident.bytes;
+        }
+        Some(resident.layout)
+    }
+
+    fn unlink(&mut self, older: Option<LayoutKey>, newer: Option<LayoutKey>) {
+        if let Some(older) = older {
+            self.items.get_mut(&older).expect("linked entry").newer = newer;
+        } else {
+            self.oldest = newer;
+        }
+        if let Some(newer) = newer {
+            self.items.get_mut(&newer).expect("linked entry").older = older;
+        } else {
+            self.newest = older;
+        }
+    }
+}

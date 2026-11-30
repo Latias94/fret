@@ -1,5 +1,5 @@
 use fret_core::behaviors::{Interaction, Layer, LayerKind};
-use fret_core::paint::extract_draw_list;
+use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::semantics::{
     A11yChange, SemanticsActions as A, SemanticsFlags as F, SemanticsNode, SemanticsRole,
 };
@@ -40,13 +40,13 @@ fn disabled_cascade_keeps_local_sources_and_only_dirties_changed_nodes() {
 
     assert!(tree.apply_property(field, "disabled", &UiValue::Bool(true)));
     assert!(dirty_pseudos(&mut tree).is_empty());
-    tree.clear_a11y_dirty();
+    let mut a11y = tree.subscribe_a11y();
     tree.set_semantics(form, None);
     assert_eq!(dirty_pseudos(&mut tree), [form]);
     assert!(tree.pseudo_state(label).contains(P::DISABLED));
     assert!(tree.semantic_flags(label).contains(F::DISABLED));
     assert_eq!(
-        tree.a11y_dirty().collect::<Vec<_>>(),
+        a11y.pull(&tree).unwrap().collect::<Vec<_>>(),
         [(form, A11yChange::Full)]
     );
 
@@ -214,7 +214,14 @@ fn opening_and_exiting_a_layer_tracks_focus_without_intercepting_input_during_ex
 
     let mut text = TextLayoutCache::new();
     let mut draw = DrawList::new();
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     assert!(
         draw.commands()
             .iter()

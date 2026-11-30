@@ -7,7 +7,6 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{
     TextEditConfig, TextEditState, Utf16Range,
-    cache::CachedTextLayout,
     geometry::{Caret, EditGeometry, EditViewport},
     history::{EditKind, EditSelection, HistoryDirection},
     ime::byte_range,
@@ -17,7 +16,6 @@ use crate::{
     DirtyFlags, NodeId, NodeKind, UiTree,
     behaviors::Interaction,
     input::{ChangeSource, CommitPolicy, EditMode, EditPhase, KeyCode, KeyStroke, NavDirection},
-    layout::Length,
     semantics::SemanticsFlags,
     tree::accessors,
     value::{UiValue, update},
@@ -33,13 +31,10 @@ impl TextEditState {
             self.invalidate_geometry();
         };
         pub(crate) fn invalidate_geometry(&mut self) -> () = {
-            let viewport = self.viewport.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
-            viewport.geometry = None;
-            viewport.last_reveal = None;
+            self.viewport.geometry = None;
+            self.viewport.last_reveal = None;
         };
-        pub(super) fn reset_reveal(&mut self) -> () = {
-            self.viewport.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).last_reveal = None;
-        };
+        pub(super) fn reset_reveal(&mut self) -> () = { self.viewport.last_reveal = None; };
         pub fn draft(&self) -> &str = self.draft.as_str();
         pub fn config(&self) -> Option<TextEditConfig> = self.config;
         pub fn is_editing(&self) -> bool = self.original.is_some();
@@ -52,19 +47,37 @@ impl TextEditState {
         pub(super) fn utf16_offset(&self, byte: usize) -> usize = self.draft[..byte].encode_utf16().count();
         pub(super) fn to_utf16(&self, range: Range<usize>) -> Utf16Range = Utf16Range::new(self.utf16_offset(range.start), self.utf16_offset(range.end));
         pub(super) fn geometry<T>(&self, f: impl FnOnce(&EditGeometry, [f32; 2]) -> T) -> Option<T> = {
-            let viewport = self.viewport.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            Some(f(viewport.geometry.as_ref()?, viewport.edit_scroll))
+            Some(f(self.viewport.geometry.as_ref()?, self.viewport.edit_scroll))
         };
         pub(super) fn selection_in(&self, geometry: &EditGeometry) -> Selection = geometry.selection(self.selection, self.affinity);
-        pub(super) fn range_bounds(&self, range: Range<usize>) -> Option<Rect> = self.geometry(|g, scroll| {
-            let selection = if range.start == self.caret() && range.is_empty() { self.selection_in(g).collapse() }
-                else { g.selection([range.start, range.end], [Affinity::Downstream; 2]) };
-            let mut rect = None;
-            selection.geometry_with(&g.layout, |r, _| {
-                rect = Some(rect.map_or(r, |prev: BoundingBox| prev.union(r)));
-            });
-            rect.map_or_else(|| g.caret_rect(selection.focus()), |r| g.rect(r)).translated(scroll.map(|v| -v))
+    }
+
+    pub(super) fn range_bounds(&self, geometry: &EditGeometry, range: Range<usize>) -> Rect {
+        let selection = if range.start == self.caret() && range.is_empty() {
+            self.selection_in(geometry).collapse()
+        } else {
+            geometry.selection([range.start, range.end], [Affinity::Downstream; 2])
+        };
+        let mut rect = None;
+        selection.geometry_with(&geometry.layout, |rect_part, _| {
+            rect = Some(rect.map_or(rect_part, |prev: BoundingBox| prev.union(rect_part)));
         });
+        rect.map_or_else(
+            || geometry.caret_rect(selection.focus()),
+            |rect| geometry.rect(rect),
+        )
+    }
+
+    pub(super) fn caret_at(
+        &self,
+        geometry: &EditGeometry,
+        scroll: [f32; 2],
+        point: [f32; 2],
+    ) -> Caret {
+        let [x, y] = geometry.visual_point(point, scroll);
+        let mut caret = geometry.logical(Cursor::from_point(&geometry.layout, x, y));
+        caret.byte = grapheme_floor(&self.draft, caret.byte);
+        caret
     }
     pub(super) fn selection_state(&self) -> EditSelection {
         EditSelection {
@@ -110,49 +123,34 @@ impl TextEditState {
         self.restore_selection(selection);
         Some(changed)
     }
-    pub(super) fn set_geometry(
-        &self,
-        text: &CachedTextLayout,
-        bounds: Rect,
-        reveal: bool,
-    ) -> [f32; 2] {
-        let Length::Px(font_size) = text.style.font_size else {
-            unreachable!("cached font size is resolved")
-        };
-        let geometry = EditGeometry {
-            layout: text.layout.clone(),
-            content: bounds,
-            font_size,
-            mask: text.mask.clone(),
-            text_x: text.text_x,
-        };
-        let mut viewport = self
-            .viewport
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        viewport.edit_scroll = if reveal {
-            geometry.reveal(self.selection_in(&geometry).focus(), viewport.edit_scroll)
+    pub(super) fn project_scroll(&self, geometry: &EditGeometry, reveal: bool) -> [f32; 2] {
+        if reveal {
+            geometry.reveal(
+                self.selection_in(geometry).focus(),
+                self.viewport.edit_scroll,
+            )
         } else {
             [0.0; 2]
-        };
-        viewport.geometry = Some(geometry);
-        viewport.edit_scroll
+        }
     }
 
-    pub(super) fn caret_to_reveal(&self) -> Option<Rect> {
-        let mut viewport = self
-            .viewport
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let geometry = viewport.geometry.as_ref()?;
+    pub(super) fn set_geometry(&mut self, geometry: EditGeometry, scroll: [f32; 2]) {
+        self.viewport.geometry = Some(geometry);
+        self.viewport.edit_scroll = scroll;
+    }
+
+    pub(super) fn caret_to_reveal(&mut self, origin: [f32; 2]) -> Option<Rect> {
+        let geometry = self.viewport.geometry.as_ref()?;
+        let offset = std::array::from_fn(|axis| origin[axis] - self.viewport.edit_scroll[axis]);
         let caret = geometry
             .caret_rect(self.selection_in(geometry).focus())
-            .translated(viewport.edit_scroll.map(|v| -v));
+            .translated(offset);
         let stamp = (caret, self.selection, self.affinity);
-        (viewport.last_reveal.replace(stamp) != Some(stamp)).then_some(caret)
+        (self.viewport.last_reveal.replace(stamp) != Some(stamp)).then_some(caret)
     }
     pub(super) fn paint(
         &self,
+        (geometry, origin): (&EditGeometry, [f32; 2]),
         color: Color,
         selection_alpha: f32,
         caret_visible: bool,
@@ -161,35 +159,33 @@ impl TextEditState {
         if color.a <= 0.0 {
             return;
         }
-        self.geometry(|g, scroll| {
-            let offset = scroll.map(|v| -v);
-            let rect = |box_| g.rect(box_).translated(offset);
-            let selection = self.selection_in(g);
-            if selection_alpha > 0.0 {
-                selection.geometry_with(&g.layout, |r, _| {
-                    paint_mark(out, rect(r), color.modulate_alpha(selection_alpha));
-                });
-            }
-            if let Some(mark) = &self.composition {
-                g.selection(
+        let rect = |box_| geometry.rect(box_).translated(origin);
+        let selection = self.selection_in(geometry);
+        if selection_alpha > 0.0 {
+            selection.geometry_with(&geometry.layout, |r, _| {
+                paint_mark(out, rect(r), color.modulate_alpha(selection_alpha));
+            });
+        }
+        if let Some(mark) = &self.composition {
+            geometry
+                .selection(
                     [mark.marked.start, mark.marked.end],
                     [Affinity::Downstream; 2],
                 )
-                .geometry_with(&g.layout, |r, _| {
+                .geometry_with(&geometry.layout, |r, _| {
                     let mut r = rect(r);
                     r.y += r.height - 1.0;
                     r.height = 1.0;
                     paint_mark(out, r, color);
                 });
-            }
-            if caret_visible && selection.is_collapsed() {
-                paint_mark(
-                    out,
-                    g.caret_rect(selection.focus()).translated(offset),
-                    color,
-                );
-            }
-        });
+        }
+        if caret_visible && selection.is_collapsed() {
+            paint_mark(
+                out,
+                geometry.caret_rect(selection.focus()).translated(origin),
+                color,
+            );
+        }
     }
 }
 
@@ -203,7 +199,7 @@ impl UiTree {
             if config.is_some() {
                 let Some(edit) = self.text_state_mut(id) else { return; };
                 edit.config = config;
-                *edit.viewport.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = EditViewport::default();
+                edit.viewport = EditViewport::default();
             } else if let Some(edit) = self.text_edits.get_mut(id).filter(|edit| edit.selectable) {
                 edit.config = None;
             } else {
@@ -437,13 +433,10 @@ impl UiTree {
         };
     }
 
-    pub(super) fn text_byte_at(
-        &self,
-        id: NodeId,
-        edit: &TextEditState,
-        point: [f32; 2],
-    ) -> Option<usize> {
-        self.text_caret_at(id, edit, point).map(|caret| caret.byte)
+    pub(super) fn text_content_point(&self, id: NodeId, point: [f32; 2]) -> Option<[f32; 2]> {
+        let content = self.content_bounds(id)?;
+        let [x, y] = self.node_inverse(id)?.point(point);
+        Some([x - content.x, y - content.y])
     }
 
     pub(super) fn text_caret_at(
@@ -452,18 +445,8 @@ impl UiTree {
         edit: &TextEditState,
         point: [f32; 2],
     ) -> Option<Caret> {
-        let [x, y] = self.node_inverse(id)?.point(point);
-        edit.geometry(|geometry, [sx, sy]| {
-            let scale = geometry.layout.scale();
-            let cursor = Cursor::from_point(
-                &geometry.layout,
-                (x - geometry.content.x + sx) * scale,
-                (y - geometry.content.y + sy) * scale,
-            );
-            let mut caret = geometry.logical(cursor);
-            caret.byte = grapheme_floor(&edit.draft, caret.byte);
-            caret
-        })
+        let point = self.text_content_point(id, point)?;
+        edit.geometry(|geometry, scroll| edit.caret_at(geometry, scroll, point))
     }
     pub(super) fn set_visual_selection(
         &mut self,
@@ -759,7 +742,7 @@ impl TextEditState {
             target.y0.midpoint(target.y1) as f32
         } else {
             let line_height = (caret.y1 - caret.y0) as f32;
-            let page = (g.content.height * scale - line_height).max(line_height);
+            let page = (g.size[1] * scale - line_height).max(line_height);
             y + direction as f32 * page
         };
         (Cursor::from_point(layout, x * scale, target_y), x)

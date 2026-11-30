@@ -24,7 +24,7 @@ fn append_child_rejects_a_cycle_through_the_layer_surface() {
     let nodes = [surface, host, popup, leaf];
     let states = nodes.map(|id| tree.pseudo_state(id));
     tree.clear_dirty();
-    tree.clear_a11y_dirty();
+    let a11y = tree.subscribe_a11y();
 
     // The effective parent chain runs from leaf through popup and host to surface.
     assert_eq!(
@@ -46,5 +46,5 @@ fn append_child_rejects_a_cycle_through_the_layer_surface() {
     assert_eq!(tree.focused(), Some(leaf));
     assert_eq!(nodes.map(|id| tree.pseudo_state(id)), states);
     assert!(tree.dirty_nodes().is_empty());
-    assert!(!tree.has_a11y_dirty());
+    assert!(!a11y.has_pending(&tree));
 }

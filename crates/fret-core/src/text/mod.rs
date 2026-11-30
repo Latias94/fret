@@ -14,11 +14,7 @@ pub use geometry::Caret;
 pub use ime::{ImePurpose, ImeQuery, Utf16Range};
 pub use semantics::SemanticTextRun;
 
-use std::{
-    num::NonZeroU32,
-    ops::Range,
-    sync::{Arc, Mutex},
-};
+use std::{num::NonZeroU32, ops::Range, sync::Arc};
 
 use fret_render::{Color, DrawCmd, DrawList, Rect};
 use parley::{BoundingBox, Layout};
@@ -226,7 +222,7 @@ records! {
         config: Option<TextEditConfig>, draft: SmolStr, original: Option<SmolStr>, selection: [usize; 2],
         selectable: bool, selection_gesture: Option<SelectionGesture>,
         affinity: [Affinity; 2], preferred_x: Option<f32>,
-        composition: Option<Composition>, published: bool, viewport: Mutex<EditViewport>,
+        composition: Option<Composition>, published: bool, viewport: EditViewport,
         history: history::EditHistory, pending_ime_commit: bool,
     }
 }

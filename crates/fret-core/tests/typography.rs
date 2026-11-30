@@ -4,7 +4,7 @@ use font_test_data::{AHEM, NOTOSERIF_AUTOHINT_SHAPING, NOTOSERIFHEBREW_AUTOHINT_
 use fret_core::layout::{
     AvailableSpace, Direction, Length, ViewportMetrics, layout_tree_with_text,
 };
-use fret_core::paint::extract_draw_list;
+use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::{
     InlineBox, InlineBoxKind, RichText, TextEditConfig, TextLayoutCache, TextStyle, VerticalAlign,
 };
@@ -35,7 +35,14 @@ fn line_height_and_letter_spacing_update_measurement_and_glyph_positions() {
     let mut cache = font_cache(AHEM);
     let mut draw = DrawList::new();
     solve(&mut tree, &mut cache);
-    extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        node,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     assert_eq!(draw.glyphs()[1].x - draw.glyphs()[0].x, 16.0);
     assert_eq!(tree.bounds(node).unwrap().height, 32.0);
 
@@ -47,7 +54,14 @@ fn line_height_and_letter_spacing_update_measurement_and_glyph_positions() {
         &mut cache,
         2.0,
     );
-    extract_draw_list(&tree, node, &mut cache, 2.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        node,
+        &mut cache,
+        &mut PaintCache::new(),
+        2.0,
+        &mut draw,
+    );
     assert_eq!(draw.glyphs()[1].x - draw.glyphs()[0].x, 20.0);
     assert_eq!(draw.glyphs()[2].y - draw.glyphs()[0].y, 24.0);
     assert_eq!(tree.bounds(node).unwrap().height, 48.0);
@@ -60,12 +74,26 @@ fn italic_uses_parleys_font_synthesis_when_the_font_has_only_a_regular_face() {
     let node = text_node(&mut tree, "Aa", 100.0);
     let mut draw = DrawList::new();
     solve(&mut tree, &mut cache);
-    extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        node,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     let regular = draw.glyphs()[0].key.font_id;
 
     assert!(tree.apply_property(node, "font-style", &UiValue::Str("italic".into())));
     solve(&mut tree, &mut cache);
-    extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        node,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     let italic = draw.glyphs()[0].key.font_id;
     assert_ne!(regular, italic);
     assert!(cache.font(italic).unwrap().synthesis.skew().is_some());
@@ -78,12 +106,13 @@ fn tabular_nums_reaches_opentype_shaping() {
     let tag = font.windows(4).position(|bytes| bytes == b"liga").unwrap();
     font[tag..tag + 4].copy_from_slice(b"tnum");
     let mut cache = font_cache(&font);
-    let node = text_node(&mut UiTree::new(), "ffi", 100.0);
+    let mut tree = UiTree::new();
+    let key = (tree.id(), text_node(&mut tree, "ffi", 100.0));
     let mut style = TextStyle::default();
     let glyph_count = |cache: &mut TextLayoutCache, style: &TextStyle| {
         cache
             .shape_glyph_runs(
-                node,
+                key,
                 "ffi",
                 style.resolve(Direction::Ltr, None, 16.0),
                 None,
@@ -101,42 +130,39 @@ fn tabular_nums_reaches_opentype_shaping() {
 #[test]
 fn nowrap_ellipsis_uses_the_width_and_preserves_cached_glyphs_across_probes() {
     let mut cache = font_cache(AHEM);
-    let node = text_node(&mut UiTree::new(), "ABCDE", 52.0);
+    let mut tree = UiTree::new();
+    let key = (tree.id(), text_node(&mut tree, "ABCDE", 52.0));
     let mut style = TextStyle::default().with(|style| style.wrap = false);
     assert!(style.apply_property("text-overflow", &UiValue::Str("ellipsis".into())));
     let style = style.resolve(Direction::Ltr, None, 16.0);
     let expected = cache
-        .shape_glyph_runs(node, "AB…", style, None, 1.0)
+        .shape_glyph_runs(key, "AB…", style, None, 1.0)
         .to_vec();
     assert_eq!(expected.len(), 3);
     assert_eq!(
-        cache.shape_glyph_runs(node, "ABCDE", style, Some(52.0), 1.0),
+        cache.shape_glyph_runs(key, "ABCDE", style, Some(52.0), 1.0),
         expected
     );
-    assert!(
-        cache
-            .glyphs(node, "ABCDE", style, Some(80.0), 1.0)
-            .is_none()
-    );
+    assert!(cache.glyphs(key, "ABCDE", style, Some(80.0), 1.0).is_none());
     assert_eq!(
         cache
-            .measure_intrinsic(node, "ABCDE", style, AvailableSpace::MaxContent, 1.0)
+            .measure_intrinsic(key, "ABCDE", style, AvailableSpace::MaxContent, 1.0)
             .0,
         80.0
     );
     assert_eq!(
-        cache.glyphs(node, "ABCDE", style, Some(52.0), 1.0),
+        cache.glyphs(key, "ABCDE", style, Some(52.0), 1.0),
         Some(expected.as_slice())
     );
     assert_eq!(
         cache
-            .shape_glyph_runs(node, "ABCDE", style, Some(80.0), 1.0)
+            .shape_glyph_runs(key, "ABCDE", style, Some(80.0), 1.0)
             .len(),
         5
     );
     assert!(
         cache
-            .shape_glyph_runs(node, "ABCDE", style, Some(4.0), 1.0)
+            .shape_glyph_runs(key, "ABCDE", style, Some(4.0), 1.0)
             .is_empty()
     );
 }
@@ -150,17 +176,31 @@ fn max_lines_limits_height_and_paint_while_semantics_keep_all_lines() {
     assert!(tree.apply_property(node, "line-height", &UiValue::I64(20)));
     assert!(tree.apply_property(node, "max-lines", &UiValue::I64(2)));
     solve(&mut tree, &mut cache);
-    extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        node,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     assert_eq!(tree.bounds(node).unwrap().height, 40.0);
     let glyphs = draw.glyphs().to_vec();
 
     assert!(tree.apply_property(node, "text-overflow", &UiValue::Str("ellipsis".into())));
     solve(&mut tree, &mut cache);
-    extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        node,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     assert_eq!(tree.bounds(node).unwrap().height, 40.0);
     let plain = TextStyle::default();
     let marker = cache.shape_glyph_runs(
-        node,
+        (tree.id(), node),
         "…",
         plain.resolve(Direction::Ltr, None, 16.0),
         None,
@@ -174,7 +214,14 @@ fn max_lines_limits_height_and_paint_while_semantics_keep_all_lines() {
     assert_eq!(lines.last().unwrap().0.end, "AA AA AA AA".len());
 
     tree.set_text_selectable(node, true);
-    extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        node,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     assert_eq!(draw.glyphs().len(), "AA AA AA AA".len());
     assert!(
         draw.commands()
@@ -185,14 +232,28 @@ fn max_lines_limits_height_and_paint_while_semantics_keep_all_lines() {
 
     assert!(tree.apply_property(node, "max-lines", &UiValue::Null));
     solve(&mut tree, &mut cache);
-    extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        node,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     assert_eq!(tree.bounds(node).unwrap().height, 80.0);
     assert!(draw.glyphs().iter().all(|glyph| glyph.key != marker.key));
 
     tree.set_kind(node, NodeKind::Text("AA\n".into())).unwrap();
     assert!(tree.apply_property(node, "max-lines", &UiValue::I64(1)));
     solve(&mut tree, &mut cache);
-    extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        node,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     assert_eq!(tree.bounds(node).unwrap().height, 20.0);
     assert!(draw.glyphs().iter().all(|glyph| glyph.key != marker.key));
 }
@@ -204,15 +265,16 @@ fn bidi_ellipsis_cuts_the_visual_end_of_a_mixed_line() {
         cache.register_font_bytes(NOTOSERIFHEBREW_AUTOHINT_METRICS),
         1
     );
-    let node = text_node(&mut UiTree::new(), "א 123456", 64.0);
+    let mut tree = UiTree::new();
+    let key = (tree.id(), text_node(&mut tree, "א 123456", 64.0));
     let mut style = TextStyle::default().with(|style| style.wrap = false);
     assert!(style.apply_property("text-overflow", &UiValue::Str("ellipsis".into())));
     let style = style.resolve(Direction::Ltr, None, 16.0);
-    let marker = cache.shape_glyph_runs(node, "…", style, None, 1.0)[0].key;
+    let marker = cache.shape_glyph_runs(key, "…", style, None, 1.0)[0].key;
     let full = cache
-        .shape_glyph_runs(node, "א 123456", style, None, 1.0)
+        .shape_glyph_runs(key, "א 123456", style, None, 1.0)
         .to_vec();
-    let short = cache.shape_glyph_runs(node, "א 123456", style, Some(64.0), 1.0);
+    let short = cache.shape_glyph_runs(key, "א 123456", style, Some(64.0), 1.0);
     assert_eq!(short[0].key, marker);
     assert!(short.len() > 3 && short.len() < full.len());
     assert!(
@@ -230,17 +292,18 @@ fn bidi_ellipsis_cuts_the_visual_end_of_a_mixed_line() {
 fn ellipsis_keeps_or_drops_a_whole_shaped_ligature() {
     let mut cache = font_cache(NOTOSERIF_AUTOHINT_SHAPING);
     assert_eq!(cache.register_font_bytes(AHEM), 1);
-    let node = text_node(&mut UiTree::new(), "ffiHH", 30.0);
+    let mut tree = UiTree::new();
+    let key = (tree.id(), text_node(&mut tree, "ffiHH", 30.0));
     let mut style = TextStyle::default().with(|style| style.wrap = false);
     assert!(style.apply_property("text-overflow", &UiValue::Str("ellipsis".into())));
     let style = style.resolve(Direction::Ltr, None, 16.0);
-    let ligature = cache.shape_glyph_runs(node, "ffi", style, None, 1.0);
+    let ligature = cache.shape_glyph_runs(key, "ffi", style, None, 1.0);
     assert_eq!(ligature.len(), 1);
     let ligature = ligature[0].key;
-    let marker = cache.shape_glyph_runs(node, "…", style, None, 1.0)[0].key;
-    let short = cache.shape_glyph_runs(node, "ffiHH", style, Some(28.0), 1.0);
+    let marker = cache.shape_glyph_runs(key, "…", style, None, 1.0)[0].key;
+    let short = cache.shape_glyph_runs(key, "ffiHH", style, Some(28.0), 1.0);
     assert!(short.iter().map(|glyph| glyph.key).eq([marker]));
-    let wide = cache.shape_glyph_runs(node, "ffiHH", style, Some(34.0), 1.0);
+    let wide = cache.shape_glyph_runs(key, "ffiHH", style, Some(34.0), 1.0);
     assert!(wide.iter().map(|glyph| glyph.key).eq([ligature, marker]));
 }
 
@@ -274,7 +337,14 @@ fn ellipsis_preserves_the_position_of_visible_inline_boxes() {
     };
     assert_eq!((*id, bounds.x, bounds.width), (42, 16.0, 10.0));
     let mut draw = DrawList::new();
-    extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        node,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     assert_eq!(draw.glyphs().len(), 2);
     assert_eq!(draw.glyphs()[1].x, bounds.x + bounds.width);
 
@@ -282,7 +352,14 @@ fn ellipsis_preserves_the_position_of_visible_inline_boxes() {
         .unwrap();
     solve(&mut tree, &mut cache);
     assert!(cache.inline_boxes(&tree, node).next().is_none());
-    extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        node,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     assert_eq!(draw.glyphs().len(), 2);
     assert_eq!(draw.glyphs()[1].x, 16.0);
     assert_eq!(
@@ -314,7 +391,14 @@ fn multiline_editor_still_paints_and_positions_the_caret_in_full_text() {
     assert_eq!(cache.semantic_lines(&tree, node).count(), 3);
 
     let mut draw = DrawList::new();
-    extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        node,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     assert_eq!(draw.glyphs().len(), value.len());
 }
 
@@ -341,7 +425,14 @@ fn plain_and_rich_leaf_glyphs_respect_axis_overflow() {
         assert!(tree.apply_property(node, "wrap", &UiValue::Bool(false)));
         solve(&mut tree, &mut cache);
         let mut draw = DrawList::new();
-        extract_draw_list(&tree, node, &mut cache, 1.0, &mut draw);
+        extract_draw_list(
+            &tree,
+            node,
+            &mut cache,
+            &mut PaintCache::new(),
+            1.0,
+            &mut draw,
+        );
         assert_eq!(draw.glyphs().len(), 6);
         assert!(
             matches!(draw.commands(), [DrawCmd::PushClip(clip), DrawCmd::GlyphRun { .. }, DrawCmd::PopClip] if !clip.bounds.contains(24.1, 8.0) && clip.bounds.contains(23.9, 25.0))

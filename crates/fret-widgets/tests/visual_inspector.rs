@@ -1,6 +1,6 @@
 use fret_core::input::{KeyCode, KeyStroke, Modifiers, PhysicalKey};
 use fret_core::layout::{Display, Length, Size, ViewportMetrics, layout_tree};
-use fret_core::paint::extract_draw_list;
+use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::semantics::SemanticsFlags;
 use fret_core::text::TextLayoutCache;
 use fret_core::{InputEvent, NodeId, NodeKind, PointerButton, PointerId, PseudoState, UiTree};
@@ -202,7 +202,14 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
     );
     let mut list = DrawList::new();
     let mut text = TextLayoutCache::new();
-    extract_draw_list(&scene.tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(
+        &scene.tree,
+        root,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert_eq!(
         list.commands()
             .iter()

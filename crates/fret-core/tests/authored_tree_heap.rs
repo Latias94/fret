@@ -29,7 +29,6 @@ fn authored_tree() -> (UiTree, NodeId) {
         }
     }
     tree.clear_dirty();
-    tree.clear_a11y_dirty();
     (tree, root)
 }
 
@@ -47,7 +46,6 @@ fn authored_tree_retains_measurable_heap_before_and_after_layout() {
             |_, _, _, _, _| Size::ZERO,
         );
         tree.clear_dirty();
-        tree.clear_a11y_dirty();
     });
     assert!(tree.bounds(root).is_some_and(|bounds| bounds.height > 0.0));
 

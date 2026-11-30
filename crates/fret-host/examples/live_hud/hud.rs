@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use fret_core::input::KeyCode;
 use fret_core::layout::{ViewportMetrics, layout_tree_with_text};
 use fret_core::observe::{CoreFrameStats, UiObserver};
-use fret_core::paint::extract_draw_list;
+use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache};
 use fret_core::{
     ActiveInputDevice, InputEvent, InputResponse, NavDirection, NodeId, NodeKind, UiAction, UiTree,
@@ -53,6 +53,7 @@ pub(super) struct Hud {
     pub tree: UiTree,
     pub store: DataStore,
     pub text: TextLayoutCache,
+    paint_cache: PaintCache,
     pub list: DrawList,
     mounted: MountedBlueprint,
     cooldown: Option<NodeId>,
@@ -79,6 +80,7 @@ impl Hud {
             tree,
             store,
             text,
+            paint_cache: PaintCache::new(),
             list: DrawList::with_capacity(64, 256),
             mounted,
             cooldown: None,
@@ -344,6 +346,7 @@ impl Hud {
             &self.tree,
             self.mounted.root(),
             &mut self.text,
+            &mut self.paint_cache,
             surface.scale_factor(),
             &mut self.list,
         );

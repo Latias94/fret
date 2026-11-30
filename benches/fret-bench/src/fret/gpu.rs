@@ -4,7 +4,7 @@ use fret_bench::{Gpu, Report, measure, sample, wanted, warmup};
 use fret_core::{
     NodeId, NodeKind, NodeStyle, UiTree,
     layout::{EdgeInsets, Length, Position},
-    paint::extract_draw_list,
+    paint::{PaintCache, extract_draw_list},
     text::TextStyle,
 };
 use fret_data::{DataStore, UiValue, expr::CompiledExpr};
@@ -196,6 +196,7 @@ fn local_update(
         [(property.into(), Arc::new(CompiledExpr::Direct(path)), None)],
     );
     let mut text = text_cache();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
     let mut render_frame = |alternate: bool, check_allocations: bool| {
         let mut upload_encoder = device.create_command_encoder(&Default::default());
@@ -214,7 +215,7 @@ fn local_update(
             let _ = store.set(path, values[usize::from(alternate)].clone());
             bindings_patched = store.flush(&mut tree).bindings_patched;
             layout_with_text(&mut tree, &mut text, (size, size));
-            extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+            extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
             tree.clear_dirty();
             let staged = renderer
                 .prepare_with_staging(

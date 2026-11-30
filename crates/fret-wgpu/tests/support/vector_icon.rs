@@ -1,7 +1,7 @@
 use fret_core::{
     NodeKind, NodeStyle, UiTree, UiValue,
     layout::{EdgeInsets, Length, Position, ViewportMetrics, layout_tree_with_text},
-    paint::extract_draw_list,
+    paint::{PaintCache, extract_draw_list},
     text::{TextLayoutCache, TextStyle},
 };
 use fret_render::{Color, DrawCmd, DrawList, GlyphRunSource, Icon, IconPath, IconStyle, UiSurface};
@@ -49,7 +49,14 @@ fn icon_edges_keep_geometric_coverage_on_srgb_with_text_tuning() {
         SURFACE.scale_factor(),
     );
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut text, SURFACE.scale_factor(), &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut text,
+        &mut PaintCache::new(),
+        SURFACE.scale_factor(),
+        &mut list,
+    );
 
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
@@ -173,7 +180,14 @@ fn vector_icon_shares_text_batch_and_rasterizes_stroke_and_fill_at_each_dpi() {
             &mut text,
             surface.scale_factor(),
         );
-        extract_draw_list(&tree, root, &mut text, surface.scale_factor(), &mut list);
+        extract_draw_list(
+            &tree,
+            root,
+            &mut text,
+            &mut PaintCache::new(),
+            surface.scale_factor(),
+            &mut list,
+        );
         assert!(matches!(
             list.commands(),
             [
@@ -223,7 +237,14 @@ fn vector_icon_shares_text_batch_and_rasterizes_stroke_and_fill_at_each_dpi() {
     let tint = Color::from_linear(0.0, 1.0, 0.0, 0.5);
     assert!(tree.apply_property(icon_node, "color", &UiValue::Color(tint)));
     let hidpi = surface(2);
-    extract_draw_list(&tree, root, &mut text, hidpi.scale_factor(), &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut text,
+        &mut PaintCache::new(),
+        hidpi.scale_factor(),
+        &mut list,
+    );
     let tinted = renderer
         .prepare(&mut state, &queue, &list, TARGET, hidpi)
         .unwrap();

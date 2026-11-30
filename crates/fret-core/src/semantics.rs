@@ -19,10 +19,24 @@ use crate::{
 
 use self::{SemanticsActions as A, SemanticsFlags as F, SemanticsRole as R};
 
+mod cursor;
+mod projection;
+
+pub(crate) use cursor::A11yChanges;
+pub use cursor::{A11yCursor, A11yLagged};
+pub use projection::SemanticsProjection;
+
 records! {
     #[derive(Clone, Copy, Eq, PartialEq)]
-    /// Describes the minimum publication required for a dirty semantic node.
-    pub enum A11yChange { Transform, Full }
+    /// Describes the minimum publication required to update a previously resolved node.
+    pub enum A11yChange {
+        /// Local bounds, transform, or scroll geometry changed.
+        Transform,
+        /// Semantic properties or topology changed.
+        Full,
+        /// The retained node was removed.
+        Removed,
+    }
     #[derive(Clone, Copy, Default, Eq, PartialEq, Hash)]
     #[non_exhaustive]
     pub enum SemanticsRole {
@@ -258,9 +272,8 @@ impl UiTree {
             if changed.intersects(F::DEBUG_OVERLAY | F::HIDDEN) && let Some(parent) = self.parent(id) { self.mark_semantics(parent); }
         };
         pub fn semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
-            let inherited = F::AGENT_HIDDEN | F::DEBUG_OVERLAY | F::HIDDEN;
             let mut flags = self.surface_ancestors(id).skip(1).fold(self.own_semantic_flags(id), |flags, parent| {
-                flags | self.interaction_flags(parent).intersection(inherited)
+                flags | self.interaction_flags(parent).intersection(projection::PRESENTATION_FLAGS)
             });
             // A layer changes routing ancestry while retaining its owner's privacy.
             if std::iter::successors(self.parent(id), |&node| self.parent(node))
@@ -448,9 +461,26 @@ impl UiTree {
 
     /// Resolves native semantics and redacts private content before it leaves the retained tree.
     pub fn semantic_node(&self, id: NodeId) -> Option<SemanticsNode> {
+        self.resolve_semantic_node(id, self.semantic_flags(id), || {
+            let mut actions = A::empty();
+            actions.set(A::SCROLL_INTO_VIEW, self.has_scroll_ancestor(id, None));
+            actions.set(
+                A::SHOW_CONTEXT_MENU,
+                self.semantic_context_menu_owner(id, None).is_some(),
+            );
+            actions
+        })
+    }
+
+    fn resolve_semantic_node(
+        &self,
+        id: NodeId,
+        flags: F,
+        navigation: impl FnOnce() -> A,
+    ) -> Option<SemanticsNode> {
         let kind = self.kind(id)?;
         let mut node = self.authored_semantics(id).cloned().unwrap_or_default();
-        node.flags = self.semantic_flags(id);
+        node.flags = flags;
         let click = self.event_action(id, &EventKind::Click).is_some();
         let config = self.text_edit(id).and_then(TextEditState::config);
         let input = config.is_some();
@@ -492,13 +522,8 @@ impl UiTree {
         if node.flags.intersects(F::DISABLED | F::HIDDEN) {
             node.actions = A::empty();
         } else {
-            node.actions.insert(self.semantic_scroll_actions(id));
             node.actions
-                .set(A::SCROLL_INTO_VIEW, self.has_scroll_ancestor(id, None));
-            node.actions.set(
-                A::SHOW_CONTEXT_MENU,
-                self.semantic_context_menu_owner(id, None).is_some(),
-            );
+                .insert(self.semantic_scroll_actions(id) | navigation());
             node.actions.set(
                 A::BLUR,
                 node.actions.contains(A::FOCUS)

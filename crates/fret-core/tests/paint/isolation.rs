@@ -1,7 +1,7 @@
 use fret_core::layout::{
     EdgeInsets, Length, Overflow, Position, Size, ViewportMetrics, layout_tree,
 };
-use fret_core::paint::extract_draw_list;
+use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
 use fret_core::{NodeId, NodeKind, NodeStyle, Transform2d, UiTree, UiValue};
 use fret_render::{BlendMode, Color, DrawCmd, DrawList, MaterialId, QuadDecoration, Rect};
@@ -29,8 +29,9 @@ fn auto_isolates_a_container_background_and_its_only_overlapping_child() {
     tree.set_bounds(group, Rect::new(0.0, 0.0, 100.0, 32.0));
     tree.set_bounds(label, Rect::new(8.0, 4.0, 80.0, 24.0));
     let mut text = super::ahem();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
-    extract_draw_list(&tree, group, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, group, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(list.commands(), [
         DrawCmd::PushLayer { opacity: 0.5, blend_mode: BlendMode::SrcOver, .. },
         DrawCmd::SdfQuad { opacity: 1.0, .. },
@@ -39,7 +40,7 @@ fn auto_isolates_a_container_background_and_its_only_overlapping_child() {
     ] if color.a == 1.0));
 
     tree.set_bounds(label, Rect::new(120.0, 4.0, 80.0, 24.0));
-    extract_draw_list(&tree, group, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, group, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(list.commands(), [
         DrawCmd::SdfQuad { opacity: 0.5, .. },
         DrawCmd::GlyphRun { color, .. },
@@ -58,8 +59,9 @@ fn auto_isolates_overlapping_commands_from_a_single_node() {
     );
     tree.set_bounds(node, Rect::new(0.0, 0.0, 40.0, 40.0));
     let mut text = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
-    extract_draw_list(&tree, node, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, node, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
         [
@@ -76,7 +78,7 @@ fn auto_isolates_overlapping_commands_from_a_single_node() {
 
     tree.style_mut(node, |style| style.background = Color::TRANSPARENT)
         .unwrap();
-    extract_draw_list(&tree, node, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, node, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
         [DrawCmd::CustomMaterial { opacity: 0.5, .. }]
@@ -109,7 +111,14 @@ fn non_finite_decoration_does_not_cull_a_visible_shadow() {
     .unwrap();
 
     let mut list = DrawList::new();
-    extract_draw_list(&tree, clip, &mut TextLayoutCache::new(), 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        clip,
+        &mut TextLayoutCache::new(),
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert!(matches!(
         list.commands(),
         [
@@ -154,8 +163,9 @@ fn auto_isolates_overlapping_children_and_folds_opacity_when_they_only_touch() {
     tree.set_opacity(moved, 0.75).unwrap();
 
     let mut text = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(list.commands(), [
         DrawCmd::SdfQuad { fill: Color::BLACK, opacity: 0.5, .. },
         DrawCmd::SdfQuad { fill: Color::WHITE, opacity: 0.5, .. },
@@ -163,7 +173,7 @@ fn auto_isolates_overlapping_children_and_folds_opacity_when_they_only_touch() {
     ] if *fill == translucent));
 
     tree.set_bounds(moved, Rect::new(23.0, 6.0, 20.0, 12.0));
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(list.commands(), [
         DrawCmd::PushLayer { bounds, opacity: 0.5, blend_mode: BlendMode::SrcOver },
         DrawCmd::SdfQuad { fill: Color::BLACK, opacity: 1.0, .. },
@@ -173,7 +183,7 @@ fn auto_isolates_overlapping_children_and_folds_opacity_when_they_only_touch() {
     ] if *bounds == group && *fill == translucent));
 
     tree.set_opacity(root, 1.0).unwrap();
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
         [
@@ -201,8 +211,9 @@ fn a_wide_branch_isolates_only_when_rows_overlap_under_inherited_opacity() {
     }
 
     let mut text = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert_eq!(list.commands().len(), 12);
     assert!(
         list.commands()
@@ -211,7 +222,7 @@ fn a_wide_branch_isolates_only_when_rows_overlap_under_inherited_opacity() {
     );
 
     tree.set_bounds(rows[11], Rect::new(2.0, 89.0, 16.0, 8.0));
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(list.commands(), [
         DrawCmd::PushLayer { bounds, opacity: 0.5, blend_mode: BlendMode::SrcOver },
         children @ ..,
@@ -248,8 +259,9 @@ fn auto_isolation_accounts_for_transformed_overflow_and_child_clips() {
         Color::WHITE,
     );
     let mut text = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
         [
@@ -263,7 +275,7 @@ fn auto_isolation_accounts_for_transformed_overflow_and_child_clips() {
         ..Default::default()
     };
     tree.set_transform(moved, transform).unwrap();
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
         [
@@ -285,7 +297,7 @@ fn auto_isolation_accounts_for_transformed_overflow_and_child_clips() {
     ));
 
     tree.set_opacity(wrapper, 0.0).unwrap();
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
         [DrawCmd::SdfQuad {
@@ -297,17 +309,12 @@ fn auto_isolation_accounts_for_transformed_overflow_and_child_clips() {
     tree.set_opacity(wrapper, 1.0).unwrap();
     tree.style_mut(wrapper, |style| style.clip_children = true)
         .unwrap();
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
         [
             DrawCmd::PushClip(_),
             DrawCmd::PushTransform(_),
-            DrawCmd::SdfQuad {
-                fill: Color::BLACK,
-                opacity: 0.5,
-                ..
-            },
             DrawCmd::PopTransform,
             DrawCmd::PopClip,
             DrawCmd::SdfQuad {
@@ -373,7 +380,14 @@ fn nested_explicit_and_blend_layers_restore_their_parent_opacity() {
     );
 
     let mut list = DrawList::new();
-    extract_draw_list(&tree, outer, &mut TextLayoutCache::new(), 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        outer,
+        &mut TextLayoutCache::new(),
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert!(list.is_balanced());
     assert!(matches!(list.commands(), [
         DrawCmd::PushTransform(transform),
@@ -446,7 +460,14 @@ fn pruning_a_layer_child_clip_preserves_the_scroll_scope_and_following_siblings(
     assert!(tree.set_scroll_offset(root, [0.0, 10.0]));
 
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut TextLayoutCache::new(), 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut TextLayoutCache::new(),
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert!(list.is_balanced());
     assert!(matches!(list.commands(), [
         DrawCmd::PushLayer { opacity: 1.0, blend_mode: BlendMode::SrcOver, .. },

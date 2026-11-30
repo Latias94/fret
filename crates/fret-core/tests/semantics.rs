@@ -1,3 +1,4 @@
+use allocation_counter::measure;
 use fret_core::behaviors::{Layer, LayerKind, Tooltip};
 use fret_core::layout::{
     LayoutDirection, Length, Overflow, Position, Size, ViewportMetrics, layout_tree,
@@ -9,8 +10,8 @@ use fret_core::semantics::{
 };
 use fret_core::text::TextEditConfig;
 use fret_core::{
-    ActionId, ChangeSource, CommitPolicy, EditMode, EditPhase, EventKind, InputEvent, NodeKind,
-    NodeStyle, PathId, PointerId, SeatId, UiAction, UiTree, WriteBinding,
+    ActionId, ChangeSource, CommitPolicy, DirtyFlags, EditMode, EditPhase, EventKind, InputEvent,
+    NodeKind, NodeStyle, PathId, PointerId, SeatId, UiAction, UiTree, WriteBinding,
 };
 use fret_render::Rect;
 
@@ -32,6 +33,7 @@ fn authored_metadata_survives_resolution_and_changes_the_semantic_fingerprint() 
     let list = tree.spawn(NodeKind::Box, NodeStyle::default());
     let mut semantics = SemanticsNode::new(R::ComboBox);
     tree.set_semantics(node, Some(semantics.clone()));
+    let mut cursor = tree.subscribe_a11y();
     let edits: [fn(&mut SemanticsNode); 6] = [
         |sem| sem.live = Some(LiveRegion::Polite),
         |sem| sem.position_in_set = Some(1),
@@ -42,12 +44,11 @@ fn authored_metadata_survives_resolution_and_changes_the_semantic_fingerprint() 
     ];
     for edit in edits {
         let previous = tree.snapshot(SnapshotMode::Public).fingerprint();
-        tree.clear_a11y_dirty();
         edit(&mut semantics);
         tree.set_semantics(node, Some(semantics.clone()));
         assert_eq!(tree.semantic_node(node).unwrap(), semantics);
         assert_ne!(tree.snapshot(SnapshotMode::Public).fingerprint(), previous);
-        assert_eq!(tree.a11y_dirty().next(), Some((node, A11yChange::Full)));
+        assert!(cursor.pull(&tree).unwrap().eq([(node, A11yChange::Full)]));
     }
     semantics.active_descendant = Some(option);
     semantics.controls = vec![list];
@@ -322,12 +323,14 @@ fn semantic_tooltip_stays_open_without_hover_and_only_its_anchor_can_hide_it() {
     let content = tree.spawn(NodeKind::Text("Details".into()), NodeStyle::default());
     tree.set_bounds(root, Rect::new(0.0, 0.0, 100.0, 90.0));
     tree.set_bounds(anchor, Rect::new(10.0, 10.0, 50.0, 20.0));
-    tree.clear_a11y_dirty();
+    let mut cursor = tree.subscribe_a11y();
     tree.set_tooltip(anchor, Some(Tooltip::new(content)))
         .unwrap();
     let caps = A::SHOW_TOOLTIP | A::HIDE_TOOLTIP;
     assert!(
-        tree.a11y_dirty()
+        cursor
+            .pull(&tree)
+            .unwrap()
             .any(|entry| entry == (anchor, A11yChange::Full))
     );
     assert!(tree.semantic_node(anchor).unwrap().actions.contains(caps));
@@ -351,11 +354,68 @@ fn semantic_tooltip_stays_open_without_hover_and_only_its_anchor_can_hide_it() {
     assert!(!tree.tick_tooltips(root, 1.0));
     assert!(!tree.layers().contains(content));
     assert_eq!(tree.focused(), None);
-    tree.clear_a11y_dirty();
+    let mut cursor = tree.subscribe_a11y();
     tree.set_tooltip(anchor, None).unwrap();
     assert!(
-        tree.a11y_dirty()
+        cursor
+            .pull(&tree)
+            .unwrap()
             .any(|entry| entry == (anchor, A11yChange::Full))
     );
     assert!(!tree.semantic_node(anchor).unwrap().actions.intersects(caps));
+}
+
+#[test]
+fn inactive_a11y_publications_allocate_nothing_before_and_after_subscription() {
+    let mut tree = UiTree::new();
+    let nodes: Vec<_> = (0..128)
+        .map(|_| tree.spawn(NodeKind::Box, NodeStyle::default()))
+        .collect();
+    let publish = |tree: &mut UiTree| {
+        for &node in &nodes {
+            tree.mark_dirty(node, DirtyFlags::A11Y);
+        }
+    };
+    tree.clear_dirty();
+    assert_eq!(measure(|| publish(&mut tree)).count_total, 0);
+
+    let mut cursor = tree.subscribe_a11y();
+    assert!(!cursor.has_pending(&tree));
+    publish(&mut tree);
+    assert_eq!(cursor.pull(&tree).unwrap().count(), nodes.len());
+    drop(cursor);
+    tree.clear_dirty();
+    assert_eq!(measure(|| publish(&mut tree)).count_total, 0);
+    assert!(tree.subscribe_a11y().pull(&tree).unwrap().next().is_none());
+}
+
+#[test]
+fn accessibility_cursors_merge_geometry_full_updates_and_removal_independently() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_bounds(node, Rect::new(0.0, 0.0, 10.0, 12.0));
+    let removed = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut first = tree.subscribe_a11y();
+    let mut second = tree.subscribe_a11y();
+
+    tree.set_bounds(node, Rect::new(1.0, 0.0, 10.0, 12.0));
+    tree.set_click_action(node, Some(ActionId(42)));
+    tree.set_bounds(node, Rect::new(2.0, 0.0, 10.0, 12.0));
+    tree.set_click_action(removed, Some(ActionId(43)));
+    assert!(tree.remove_subtree(removed));
+    assert!(first.pull(&UiTree::new()).unwrap().next().is_none());
+    tree.clear_dirty();
+    let pull = |cursor: &mut fret_core::semantics::A11yCursor, tree: &UiTree| {
+        let mut delta: Vec<_> = cursor.pull(tree).unwrap().collect();
+        delta.sort_unstable_by_key(|(id, _)| *id);
+        delta
+    };
+    let expected = [(node, A11yChange::Full), (removed, A11yChange::Removed)];
+    assert_eq!(pull(&mut first, &tree), expected);
+    assert!(!first.has_pending(&tree));
+
+    tree.set_bounds(node, Rect::new(3.0, 0.0, 10.0, 12.0));
+    assert_eq!(pull(&mut first, &tree), [(node, A11yChange::Transform)]);
+    assert_eq!(pull(&mut second, &tree), expected);
+    assert!(!second.has_pending(&tree));
 }

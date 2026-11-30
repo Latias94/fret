@@ -10,7 +10,7 @@ use fret_core::{
     input::PointerPhase,
     layout::{ViewportMetrics, layout_tree_with_text},
     observe::{CoreFrameStats, SnapshotMode, SnapshotNode, UiObserver, UiSnapshot},
-    paint::extract_draw_list,
+    paint::{PaintCache, extract_draw_list},
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
     text::{Blob, GenericFamily, GlyphFont, TextLayoutCache},
 };
@@ -31,6 +31,10 @@ impl UiObserver for FrameObserver {
     fn on_frame(&self, stats: CoreFrameStats) {
         *self.0.lock().unwrap() = Some(stats);
     }
+
+    fn wants_semantics_fingerprint(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -40,6 +44,7 @@ pub(super) struct Headless {
     viewport: ViewportMetrics,
     elapsed: Duration,
     text: TextLayoutCache,
+    paint_cache: PaintCache,
     draw_list: DrawList,
     observed: Arc<Mutex<Option<CoreFrameStats>>>,
     painted: bool,
@@ -64,6 +69,7 @@ impl Headless {
             viewport: ViewportMetrics::new(size),
             elapsed: Duration::ZERO,
             text,
+            paint_cache: PaintCache::new(),
             draw_list: DrawList::new(),
             observed,
             painted: false,
@@ -178,6 +184,7 @@ impl Headless {
                 &self.tree,
                 self.root,
                 &mut self.text,
+                &mut self.paint_cache,
                 1.0,
                 &mut self.draw_list,
             );

@@ -9,7 +9,7 @@ use fret_core::{
     WorldUiQuad,
     input::{CueTrigger, HapticKind, PointerPhase, UiCue},
     layout::{Direction, EdgeInsets, Length, Position, ViewportMetrics, layout_tree_with_text},
-    paint::extract_draw_list,
+    paint::{PaintCache, extract_draw_list},
     ray_plane_to_ui_point,
     text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
 };
@@ -65,6 +65,7 @@ struct Layer {
     tree: UiTree,
     root: NodeId,
     text: TextLayoutCache,
+    paint_cache: PaintCache,
     list: DrawList,
     pass: UiPassState,
 }
@@ -82,6 +83,7 @@ impl Layer {
             tree,
             root,
             text,
+            paint_cache: PaintCache::new(),
             list: DrawList::new(),
             pass: renderer.create_pass_state(),
         }
@@ -95,7 +97,14 @@ impl Layer {
             &mut self.text,
             scale,
         );
-        extract_draw_list(&self.tree, self.root, &mut self.text, scale, &mut self.list);
+        extract_draw_list(
+            &self.tree,
+            self.root,
+            &mut self.text,
+            &mut self.paint_cache,
+            scale,
+            &mut self.list,
+        );
         self.tree.clear_dirty();
     }
 

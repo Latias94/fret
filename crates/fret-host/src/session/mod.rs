@@ -23,6 +23,7 @@ use accesskit_winit::Event as AccessEvent;
 use fret_core::behaviors::KeepLifecycle;
 use fret_core::input::{DragKindId, DragPayload};
 use fret_core::layout::{AvailableSpace, Size, ViewportMetrics};
+use fret_core::paint::PaintCache;
 use fret_core::semantics::SemanticActionRequest;
 use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
 use fret_core::{InputEvent, InputResponse, NodeId, NodeKind, UiAction, UiCue, UiTree};
@@ -98,7 +99,7 @@ records! {
     #[derive(Debug)]
     pub struct HostedSurface {
         pub tree: UiTree, pub store: DataStore, pub widgets: Widgets, pub root: NodeId,
-        pub text: TextLayoutCache, pub frame_stats: FrameStats, list: DrawList,
+        pub text: TextLayoutCache, pub frame_stats: FrameStats, paint_cache: PaintCache, list: DrawList,
         focused: Option<NodeId>, tree_id: TreeId,
     }
 }
@@ -108,6 +109,7 @@ impl HostedSurface {
         pub fn new(tree: UiTree, store: DataStore, widgets: Widgets, root: NodeId) -> Self = Self {
             tree, store, widgets, root,
             text: TextLayoutCache::new(), frame_stats: FrameStats::default(),
+            paint_cache: PaintCache::new(),
             list: DrawList::with_capacity(256, 1024),
             focused: None, tree_id: TreeId(uuid::Uuid::new_v4()),
         };
@@ -183,6 +185,7 @@ impl HostedSurface {
             tree: &mut self.tree,
             store: &mut self.store,
             text: &mut self.text,
+            paint_cache: &mut self.paint_cache,
             draw_list: &mut self.list,
         }
     }
@@ -193,6 +196,7 @@ impl HostedSurface {
                 tree: &mut self.tree,
                 store: &mut self.store,
                 text: &mut self.text,
+                paint_cache: &mut self.paint_cache,
                 draw_list: &mut self.list,
             },
             widgets: &mut self.widgets,

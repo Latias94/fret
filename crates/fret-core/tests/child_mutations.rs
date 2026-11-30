@@ -50,7 +50,7 @@ fn spawn_child_with_a_missing_parent_leaves_the_tree_unchanged() {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let mut removals = tree.removal_cursor();
     tree.clear_dirty();
-    tree.clear_a11y_dirty();
+    let a11y = tree.subscribe_a11y();
 
     assert_eq!(
         tree.spawn_child(NodeId::default(), NodeKind::Box, NodeStyle::default()),
@@ -60,7 +60,7 @@ fn spawn_child_with_a_missing_parent_leaves_the_tree_unchanged() {
     assert_eq!(tree.len(), 1);
     assert!(tree.children(root).is_empty());
     assert!(tree.dirty_nodes().is_empty());
-    assert!(!tree.has_a11y_dirty());
+    assert!(!a11y.has_pending(&tree));
     assert!(tree.drain_removals(&mut removals).unwrap().next().is_none());
 }
 

@@ -4,7 +4,7 @@ use fret_bench::{B4_X_STEP, B4_Y_STEP, Report, measure, sample, scroll_offset};
 use fret_core::{
     NodeId, NodeKind, NodeStyle, UiTree,
     layout::{EdgeInsets, Length, Position, Size, ViewportMetrics, layout_tree},
-    paint::extract_draw_list,
+    paint::{PaintCache, extract_draw_list},
     text::TextLayoutCache,
 };
 use fret_render::{Color, DrawList};
@@ -28,6 +28,7 @@ struct VirtualView {
     column_count: usize,
     column_width: usize,
     text: TextLayoutCache,
+    paint_cache: PaintCache,
     list: DrawList,
 }
 
@@ -51,6 +52,7 @@ impl VirtualView {
             column_count,
             column_width,
             text: TextLayoutCache::new(),
+            paint_cache: PaintCache::new(),
             list: DrawList::new(),
         }
     }
@@ -113,7 +115,14 @@ impl VirtualView {
             ViewportMetrics::new((WIDTH as f32, HEIGHT as f32)),
             |_, _, _, _, _| Size::ZERO,
         );
-        extract_draw_list(&self.tree, self.root, &mut self.text, 1.0, &mut self.list);
+        extract_draw_list(
+            &self.tree,
+            self.root,
+            &mut self.text,
+            &mut self.paint_cache,
+            1.0,
+            &mut self.list,
+        );
         self.tree.clear_dirty();
         spawned
     }

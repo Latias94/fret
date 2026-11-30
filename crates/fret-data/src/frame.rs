@@ -7,7 +7,7 @@ use fret_core::{
         AvailableSpace, Size, ViewportMetrics, layout_popup_tree_with_text_and_measure,
         layout_tree_with_text_and_measure,
     },
-    paint::extract_draw_list,
+    paint::{PaintCache, extract_draw_list},
     text::{ResolvedTextStyle, TextLayoutCache},
 };
 use fret_render::DrawList;
@@ -83,6 +83,7 @@ pub struct SurfaceFrame<'a> {
     pub tree: &'a mut UiTree,
     pub store: &'a mut DataStore,
     pub text: &'a mut TextLayoutCache,
+    pub paint_cache: &'a mut PaintCache,
     pub draw_list: &'a mut DrawList,
 }
 
@@ -128,6 +129,7 @@ impl SurfaceFrame<'_> {
         let motion_busy = self.tree.tick_animations(input.delta_seconds);
         input.layout_with_measure(self.tree, self.text, measure);
         after_layout(self.tree);
+        self.tree.reconcile_active_pointer_hover();
         let repainted = input.force_extract
             || self.tree.has_dirty_visuals()
             || self.draw_list.font_scope() != self.text.font_scope();
@@ -136,6 +138,7 @@ impl SurfaceFrame<'_> {
                 self.tree,
                 input.root,
                 self.text,
+                self.paint_cache,
                 input.scale,
                 self.draw_list,
             );

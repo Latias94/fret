@@ -343,10 +343,6 @@ impl NodeStyle {
 }
 
 impl NodeFlags {
-    pub(crate) fn clips_children(self) -> bool {
-        self.clip_axes().contains(&true)
-    }
-
     pub(crate) fn clip_axes(self) -> [bool; 2] {
         clip_axes(self.clip_children(), [self.overflow_x, self.overflow_y])
     }

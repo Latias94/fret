@@ -1,5 +1,5 @@
 use fret_core::layout::{Size, ViewportMetrics, layout_tree};
-use fret_core::paint::extract_draw_list;
+use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
 use fret_core::{DirtyFlags, NodeId, PseudoState, UiTree};
 use fret_data::{DataStore, blueprint::parse_blueprint, patch::mount_blueprint};
@@ -47,7 +47,14 @@ fn compositing_properties_cascade_and_bind_into_the_draw_list() {
     );
     let mut text = TextLayoutCache::new();
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert!(matches!(
         list.commands(),
         [
@@ -87,7 +94,14 @@ fn compositing_properties_cascade_and_bind_into_the_draw_list() {
     assert!(store.set_typed(mode, "additive".into()));
     store.flush(&mut tree);
     assert_eq!(tree.dirty_flags(bound), DirtyFlags::PAINT);
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert!(matches!(
         list.commands(),
         [
@@ -118,7 +132,14 @@ fn compositing_properties_cascade_and_bind_into_the_draw_list() {
     assert!(store.set_typed(mode, "src-over".into()));
     assert!(store.set_typed(isolation, "isolate".into()));
     store.flush(&mut tree);
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert!(matches!(
         list.commands(),
         [

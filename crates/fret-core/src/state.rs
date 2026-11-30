@@ -81,7 +81,7 @@ impl UiTree {
         }
         let changed = self.update_pseudo(id, state);
         if self.retire_pseudo_input(id, changed) {
-            self.reconcile_active_pointer_hover();
+            self.invalidate_pointer_geometry();
         }
         local_changed || !changed.is_empty()
     }
@@ -114,7 +114,7 @@ impl UiTree {
     pub(crate) fn refresh_text_pseudo(&mut self, id: NodeId) {
         let changed = self.refresh_pseudo_sources(id);
         if self.retire_pseudo_input(id, changed) {
-            self.reconcile_active_pointer_hover();
+            self.invalidate_pointer_geometry();
         }
     }
 

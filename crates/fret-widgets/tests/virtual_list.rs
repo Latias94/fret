@@ -357,20 +357,20 @@ fn virtual_item_set_metadata_tracks_insertions_and_recycling() {
     publish(&mut tree, &mut pool, &axis, &frame, 2);
     assert_eq!(pool.get(&40_000), Some(node));
     read(&tree, 40_003, 100_002, "40000");
-    tree.clear_a11y_dirty();
+    let mut a11y = tree.subscribe_a11y();
     publish(&mut tree, &mut pool, &axis, &frame, 2);
-    assert!(!tree.has_a11y_dirty());
+    assert!(!a11y.has_pending(&tree));
 
     let next = axis.begin_frame(400_030.0, 10.0, ScrollAnchor::Start);
     publish(&mut tree, &mut pool, &axis, &next, 2);
     assert_eq!(pool.get(&40_001), Some(node));
     read(&tree, 40_004, 100_002, "40001");
 
-    tree.clear_a11y_dirty();
+    let _ = a11y.pull(&tree).unwrap().count();
     axis.append(BandInsert::Uniform(1)).unwrap();
     publish(&mut tree, &mut pool, &axis, &next, 2);
     read(&tree, 40_004, 100_003, "40001");
-    assert!(tree.a11y_dirty().map(|(id, _)| id).eq([root]));
+    assert!(a11y.pull(&tree).unwrap().map(|(id, _)| id).eq([root]));
 }
 
 #[test]

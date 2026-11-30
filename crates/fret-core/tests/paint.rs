@@ -5,7 +5,7 @@ use fret_core::layout::{
     Display, EdgeInsets, FlexDirection, Length, Overflow, Position, Size, ViewportMetrics,
     layout_tree,
 };
-use fret_core::paint::extract_draw_list;
+use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
 use fret_core::{DirtyFlags, InputEvent, NodeKind, NodeStyle, PointerId, UiTree, UiValue};
 use fret_render::{
@@ -27,7 +27,7 @@ fn ahem() -> TextLayoutCache {
 }
 
 #[test]
-fn semantic_lines_reject_retired_nodes_and_overlapping_keys_from_another_tree() {
+fn semantic_lines_resolve_colliding_node_ids_and_reject_retired_nodes() {
     let mut first = UiTree::new();
     let mut second = UiTree::new();
     let id = first.spawn(NodeKind::Text("AA".into()), NodeStyle::default());
@@ -37,13 +37,24 @@ fn semantic_lines_reject_retired_nodes_and_overlapping_keys_from_another_tree() 
         tree.set_bounds(id, Rect::new(0.0, 0.0, 200.0, 30.0));
     }
     let mut cache = ahem();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
-    extract_draw_list(&first, id, &mut cache, 1.0, &mut list);
+    extract_draw_list(&first, id, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert_eq!(cache.semantic_lines(&first, id).next().unwrap().0, 0..2);
-    assert_eq!(cache.semantic_lines(&second, foreign).count(), 0);
+    assert_eq!(
+        cache.semantic_lines(&second, foreign).next().unwrap().0,
+        0..4
+    );
     assert!(first.remove_subtree(id));
     assert_eq!(cache.semantic_lines(&first, id).count(), 0);
-    extract_draw_list(&second, foreign, &mut cache, 1.0, &mut list);
+    extract_draw_list(
+        &second,
+        foreign,
+        &mut cache,
+        &mut paint_cache,
+        1.0,
+        &mut list,
+    );
     assert_eq!(
         cache.semantic_lines(&second, foreign).next().unwrap().0,
         0..4
@@ -56,8 +67,9 @@ fn custom_material_vertex_count_survives_payload_and_material_updates() {
     let id = tree.spawn(NodeKind::custom(MaterialId(1)), NodeStyle::default());
     tree.set_bounds(id, Rect::new(0.0, 0.0, 20.0, 20.0));
     let mut text = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
-    extract_draw_list(&tree, id, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, id, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
         [DrawCmd::CustomMaterial {
@@ -68,7 +80,7 @@ fn custom_material_vertex_count_survives_payload_and_material_updates() {
     tree.set_custom_vertex_count(id, 48).unwrap();
     tree.set_material_parameters(id, Some(&[3, 2, 1])).unwrap();
     assert!(tree.apply_property(id, "material", &2_i32.into()));
-    extract_draw_list(&tree, id, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, id, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
         [DrawCmd::CustomMaterial {
@@ -80,7 +92,7 @@ fn custom_material_vertex_count_survives_payload_and_material_updates() {
     ));
     tree.set_material_parameters(id, None).unwrap();
     tree.set_custom_vertex_count(id, 0).unwrap();
-    extract_draw_list(&tree, id, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, id, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
         [DrawCmd::CustomMaterial {
@@ -144,8 +156,9 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
         tree.set_bounds(node, all);
     }
     let mut cache = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert!(list.is_balanced());
     assert!(matches!(list.commands(), [
         DrawCmd::PushClip(bounds),
@@ -160,7 +173,7 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
     tree.style_mut(root, |style| style.clip_children = false)
         .unwrap();
     assert!(tree.remove_subtree(viewport));
-    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
         [DrawCmd::Sprite { .. }, DrawCmd::CustomMaterial { .. }]
@@ -179,8 +192,9 @@ fn translates_cached_glyph_origins_after_a_local_bounds_change() {
     );
     tree.set_bounds(text, Rect::new(10.0, 15.0, 50.0, 24.0));
     let mut cache = ahem();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
-    extract_draw_list(&tree, text, &mut cache, 1.0, &mut list);
+    extract_draw_list(&tree, text, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
         [
@@ -196,7 +210,7 @@ fn translates_cached_glyph_origins_after_a_local_bounds_change() {
     assert!(glyph.y > 15.0);
     let capacities = list.capacities();
     tree.set_bounds(text, Rect::new(25.0, 22.0, 50.0, 24.0));
-    extract_draw_list(&tree, text, &mut cache, 1.0, &mut list);
+    extract_draw_list(&tree, text, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert_eq!(list.glyphs()[0].key, glyph.key);
     assert_eq!(list.glyphs()[0].x, glyph.x + 15.0);
     assert_eq!(list.glyphs()[0].y, glyph.y + 7.0);
@@ -259,8 +273,9 @@ fn opacity_groups_reconcile_through_cached_scopes_and_restore_siblings() {
     tree.set_bounds(sprite, Rect::new(32.0, 0.0, 16.0, 16.0));
     tree.set_bounds(viewport, Rect::new(96.0, 0.0, 24.0, 24.0));
     let mut cache = ahem();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert!(
         matches!(list.commands(), [
         DrawCmd::PushLayer { opacity: 0.5, .. },
@@ -288,7 +303,7 @@ fn opacity_groups_reconcile_through_cached_scopes_and_restore_siblings() {
     for opacity in [0.0, f32::NAN, -1.0] {
         style.opacity = opacity;
         tree.set_style(branch, style.clone()).unwrap();
-        extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+        extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
         assert!(list.is_balanced());
         assert!(list.glyphs().is_empty());
         assert!(matches!(list.commands(), [
@@ -298,7 +313,7 @@ fn opacity_groups_reconcile_through_cached_scopes_and_restore_siblings() {
     }
 
     assert!(tree.apply_property(branch, "opacity", &UiValue::F64(0.5)));
-    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert_eq!(list.commands(), commands);
     assert_eq!(list.capacities().0, capacity);
 }
@@ -328,6 +343,7 @@ fn overflow_modes_update_cached_paint_clips_and_hit_testing() {
     );
     tree.append_child(root, child).unwrap();
     let view = ViewportMetrics::new((100.0, 100.0));
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
     let mut cache = TextLayoutCache::new();
     for overflow in [
@@ -341,7 +357,7 @@ fn overflow_modes_update_cached_paint_clips_and_hit_testing() {
         (style.overflow_x, style.overflow_y) = (overflow, overflow);
         tree.set_style(root, style).unwrap();
         layout_tree(&mut tree, view, |_, _, _, _, _| Size::ZERO);
-        extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+        extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
         assert_eq!(tree.hit_test(root, 24.0, 5.0), Some(child));
         if overflow == Overflow::Visible {
             assert_eq!(tree.hit_test(root, 40.0, 5.0), Some(child));
@@ -356,11 +372,11 @@ fn overflow_modes_update_cached_paint_clips_and_hit_testing() {
 
     assert!(tree.apply_property(root, "clip-children", &UiValue::Bool(true)));
     tree.set_bounds(root, Rect::default());
-    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert!(list.commands().is_empty());
     assert_eq!(tree.hit_test(root, 24.0, 5.0), None);
     assert!(tree.apply_property(root, "clip-children", &UiValue::Bool(false)));
-    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(list.commands(), [DrawCmd::SdfQuad { .. }]));
     assert_eq!(tree.hit_test(root, 24.0, 5.0), Some(child));
 }
@@ -428,6 +444,7 @@ fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
     }
 
     let mut cache = ahem();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
     for (scroll, expected) in [
         (0.0, &[0.0, 20.0, 40.0, 60.0, 8.0, 84.0, 82.0][..]),
@@ -449,7 +466,7 @@ fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
             );
         }
         assert_eq!(tree.scroll_offset(root), [0.0, scroll]);
-        extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+        extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
         assert!(list.is_balanced());
         let painted: Vec<_> = list
             .commands()
@@ -511,7 +528,14 @@ fn clipped_branches_preserve_visible_glyph_overflow_and_focused_editor_geometry(
         .unwrap();
     assert!(before.y > 90.0);
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert!(matches!(
         list.commands(),
         [
@@ -564,7 +588,14 @@ fn a_clipped_focused_read_only_editor_refreshes_selection_geometry() {
         .bounds_for_range_utf16(editor, range, &mut cache)
         .unwrap();
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert!(list.glyphs().is_empty());
     tree.set_bounds(editor, Rect::new(0.0, 240.0, 60.0, 30.0));
     assert_eq!(
@@ -616,7 +647,14 @@ fn a_narrow_clip_survives_a_large_scroll_translation() {
     );
     assert_eq!(tree.scroll_offset(root), [0.0, y]);
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut TextLayoutCache::new(), 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut TextLayoutCache::new(),
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert!(matches!(
         list.commands(),
         [
@@ -688,8 +726,9 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
     tree.open_layer(root, Layer::new(overlay, LayerKind::Persistent))
         .unwrap();
     let mut cache = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert!(list.is_balanced());
     assert!(
         matches!(
@@ -728,7 +767,7 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
     assert!(tree.close_layer(overlay));
     assert_eq!(tree.hit_test(root, 115.0, 5.0), Some(effect));
     assert_ne!(tree.hit_test(root, 125.0, 5.0), Some(effect));
-    extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert_eq!(list.commands(), &with_overlay[..with_overlay.len() - 1]);
 }
 
@@ -753,7 +792,14 @@ fn only_floating_overlay_roots_extract_backdrop_blur() {
         .unwrap();
     let mut list = DrawList::new();
     let mut text = TextLayoutCache::new();
-    extract_draw_list(&tree, surface, &mut text, 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        surface,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert!(
         matches!(list.commands(), [DrawCmd::SdfQuad { .. }, DrawCmd::BackdropBlur { bounds, radius: 4.0, .. }, DrawCmd::SdfQuad { .. }] if *bounds == floating)
     );

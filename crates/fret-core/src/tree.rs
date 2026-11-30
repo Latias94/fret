@@ -3,7 +3,7 @@
 use std::{
     iter::successors,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -23,10 +23,10 @@ use crate::input::{CursorIcon, InputState, SeatId};
 use crate::layout::{Direction, Display, LayoutDirection, LayoutState};
 use crate::observe::{InvalidationCause, Observation};
 use crate::removals::Removals;
-use crate::semantics::{A11yChange, SemanticsNode};
+use crate::semantics::{A11yChange, A11yChanges, SemanticsNode};
 pub use crate::state::PseudoState;
 use crate::{
-    paint::PaintScratch,
+    spatial::SpatialCache,
     text::{RichText, TextContent, TextEditState, TextStyle},
     value::{UiValue, update, update_str},
 };
@@ -272,19 +272,17 @@ tree_columns! {
         pub(crate) styles: StyleColumns,
         keys: SparseSecondaryMap<NodeId, SmolStr>,
         child_lists: SparseSecondaryMap<NodeId, SmallVec<[NodeId; 4]>>,
-        pub(crate) bounds: NodeMap<Rect> => bounds -> Option<Rect> [copied],
         pub(crate) text_styles: SparseSecondaryMap<NodeId, TextStyle> => text_style -> Option<&TextStyle>,
         pub(crate) material_parameters: SparseSecondaryMap<NodeId, MaterialParameters>,
         pub(crate) pseudo: NodeMap<PseudoState> => pseudo_state -> PseudoState [copied, unwrap_or_default],
         pub(crate) local_pseudo: SparseSecondaryMap<NodeId, PseudoState>,
         pub(crate) focus_within: SparseSecondaryMap<NodeId, usize>,
-        transforms: SparseSecondaryMap<NodeId, Transform2d> => transform -> Option<Transform2d> [copied],
+        pub(crate) transforms: SparseSecondaryMap<NodeId, Transform2d> => transform -> Option<Transform2d> [copied],
         pub(crate) layer_offsets: SparseSecondaryMap<NodeId, [f32; 2]>,
-        world_inv_affine: SparseSecondaryMap<NodeId, Option<Affine2d>>,
+        nonzero_z_children: SparseSecondaryMap<NodeId, usize>,
         pub(crate) scroll_offsets: SparseSecondaryMap<NodeId, [f32; 2]> => scroll_offset -> [f32; 2] [copied, unwrap_or_default],
         viewport_contents: SparseSecondaryMap<NodeId, [f32; 2]>,
         pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
-        pub(crate) a11y_dirty: SparseSecondaryMap<NodeId, A11yChange>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
     }
     sets { pub(crate) pseudo_dirty, pub(crate) finished_editing, }
@@ -293,7 +291,8 @@ tree_columns! {
         dirty: NodeMap<(Dirty, usize)>,
         dirty_queue: Vec<NodeId>,
         pub(crate) layout: LayoutState,
-        pub(crate) paint_scratch: Mutex<PaintScratch>,
+        pub(crate) spatial: SpatialCache,
+        paint_order_revision: u64,
         pub(crate) root_direction: Direction,
         pub(crate) root_locale: Option<SmolStr>,
         pub(crate) focus: FocusState,
@@ -304,7 +303,7 @@ tree_columns! {
         pub(crate) tooltips: crate::behaviors::tooltip::TooltipState,
         pub(crate) observation: Option<Observation>,
         pub(crate) removals: Removals,
-        affines_dirty: bool,
+        pub(crate) a11y_changes: A11yChanges,
         pub(crate) dirty_visuals: bool,
     }
 }
@@ -341,12 +340,10 @@ impl UiTree {
         pub fn dirty_flags(&self, id: NodeId) -> DirtyFlags = self.dirty.get(id).map_or(Dirty::empty(), |entry| entry.0);
         /// Reports whether the draw list needs rebuilding since the last `clear_dirty`.
         pub fn has_dirty_visuals(&self) -> bool = self.dirty_visuals;
-        pub fn a11y_dirty(&self) -> impl Iterator<Item = (NodeId, A11yChange)> + '_ =
-            self.a11y_dirty.iter().map(|(node, &change)| (node, change));
-        pub fn has_a11y_dirty(&self) -> bool = !self.a11y_dirty.is_empty();
-        /// Releases the publication set so a sparse update never scans a previous large allocation.
-        pub fn clear_a11y_dirty(&mut self) -> () = self.a11y_dirty = SparseSecondaryMap::new();
-        pub(crate) fn mark_semantics(&mut self, id: NodeId) -> () = { self.a11y_dirty.insert(id, A11yChange::Full); };
+        pub(crate) fn mark_semantics(&mut self, id: NodeId) -> () =
+            self.a11y_changes.record(id, A11yChange::Full);
+        pub(crate) fn mark_semantic_geometry(&mut self, id: NodeId) -> () =
+            self.a11y_changes.record(id, A11yChange::Transform);
         pub fn text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edits.get(id);
         pub fn is_text_editing(&self, id: NodeId) -> bool = self.text_edit(id).is_some_and(TextEditState::is_editing);
         pub fn drain_pseudo_dirty(&mut self, matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = NodeId> =
@@ -385,10 +382,10 @@ impl UiTree {
         pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) -> () = self.invalidate(id, flags, InvalidationCause::Mutation);
         pub fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> = self.set_kind(id, NodeKind::Text(text.into()));
         pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.layer_offsets.is_empty() || self.scroll_motion.has_overshoot();
-        pub(crate) fn invalidate_affines(&mut self) -> () = self.affines_dirty = !self.transforms.is_empty();
+        pub(crate) fn paint_order_revision(&self) -> u64 = self.paint_order_revision;
         pub(crate) fn invalidate_paint_order(&mut self) -> () = {
             self.dirty_visuals = true;
-            self.paint_scratch.get_mut().unwrap_or_else(PoisonError::into_inner).invalidate_order();
+            self.paint_order_revision = self.paint_order_revision.wrapping_add(1);
         };
         /// Overrides the default shaping properties for a text node.
         pub fn set_text_style(&mut self, id: NodeId, style: Option<TextStyle>) -> Result<(), TreeError> = {
@@ -441,11 +438,11 @@ impl UiTree {
             Ok(())
         };
         pub fn set_bounds(&mut self, id: NodeId, rect: Rect) -> () = {
-            if let Some(slot) = self.bounds.get_mut(id) && update(slot, rect) {
-                self.mark_semantics(id);
+            let local = self.relative_bounds(id, rect);
+            if self.write_local_bounds(id, local) {
                 self.dirty_visuals = true;
                 self.invalidate_pointer_geometry();
-                if self.transforms.contains_key(id) { self.invalidate_affines(); }
+                self.invalidate_affines();
             }
         };
         /// Clears dirty flags without freeing capacity. Pending layout solves are retained.
@@ -462,7 +459,7 @@ impl UiTree {
         let id = self.links.insert(NodeLinks { parent });
         self.kinds.insert(id, kind);
         self.styles.insert(id, style);
-        self.bounds.insert(id, Rect::default());
+        self.spatial.insert(id);
         self.layout.spawn(id, parent);
         self.dirty.insert(id, (DirtyFlags::empty(), 0));
         self.update_focus_candidate(id);
@@ -551,11 +548,13 @@ impl UiTree {
                 self.clear_hovers(Some(child));
             }
             let state_parent = self.state_parent(child);
+            let bounds = self.bounds(child).unwrap_or_default();
             self.unlink(child, old);
             self.links[child].parent = parent;
             if let Some(parent) = parent { self.push_child(parent, child); }
             self.state_parent_changed(child, state_parent);
             if self.layers.placement(child).is_none() { self.layout.reparent(child, parent); }
+            self.spatial.write(child, self.relative_bounds(child, bounds));
             self.invalidate_affines();
             self.children_changed(old.into_iter().chain(parent));
             self.mark_dirty(child, Dirty::ALL);
@@ -598,6 +597,7 @@ impl UiTree {
             self.suspend_input(child);
         }
         let remaining = self.child_lists.remove(parent).unwrap_or_default();
+        self.nonzero_z_children.remove(parent);
         let removed = remaining.len();
         let mut stack = SmallVec::new();
         stack.extend(remaining);
@@ -610,11 +610,13 @@ impl UiTree {
     fn remove_detached_subtrees(&mut self, mut stack: SmallVec<[NodeId; 16]>) {
         let record_removals = self.removals.begin();
         while let Some(curr) = stack.pop() {
+            self.a11y_changes.record(curr, A11yChange::Removed);
             self.remove_input_node(curr);
             self.remove_focus_node(curr);
             self.motion.remove(curr);
             self.stop_scroll_motion(curr);
             self.layout.remove(curr);
+            self.spatial.remove(curr);
             stack.extend(self.child_lists.remove(curr).into_iter().flatten());
             self.clear_columns(curr);
             if record_removals {
@@ -634,7 +636,10 @@ impl UiTree {
         self.invalidate_affines();
     }
     pub(crate) fn reparent_layer_layout(&mut self, id: NodeId, parent: Option<NodeId>) {
+        let bounds = self.bounds(id).unwrap_or_default();
         self.layout.reparent(id, parent);
+        self.spatial.write(id, self.relative_bounds(id, bounds));
+        self.invalidate_affines();
         if let Some(owner) = self.parent(id) {
             self.layout.reorder_children(
                 owner,
@@ -655,6 +660,9 @@ impl UiTree {
             .expect("live parent")
             .or_default()
             .push(child);
+        if self.styles.flags[child].z_index != 0 {
+            self.update_child_z(parent, true);
+        }
     }
 
     fn unlink(&mut self, child: NodeId, parent: Option<NodeId>) {
@@ -665,7 +673,28 @@ impl UiTree {
             if children.is_empty() {
                 self.child_lists.remove(parent);
             }
+            if self.styles.flags[child].z_index != 0 {
+                self.update_child_z(parent, false);
+            }
         }
+    }
+    fn update_child_z(&mut self, parent: NodeId, increment: bool) {
+        if increment {
+            *self
+                .nonzero_z_children
+                .entry(parent)
+                .expect("live parent")
+                .or_default() += 1;
+        } else if let Some(value) = self.nonzero_z_children.get_mut(parent) {
+            *value -= 1;
+            if *value == 0 {
+                self.nonzero_z_children.remove(parent);
+            }
+        }
+    }
+
+    pub(crate) fn has_non_zero_z(&self, parent: NodeId) -> bool {
+        self.nonzero_z_children.contains_key(parent)
     }
     fn children_changed(&mut self, parents: impl IntoIterator<Item = NodeId>) {
         self.invalidate_paint_order();
@@ -787,6 +816,11 @@ impl UiTree {
             return false;
         }
         let new = self.styles.keys(id);
+        if (old.order.1 == 0) != (new.order.1 == 0)
+            && let Some(parent) = self.parent(id)
+        {
+            self.update_child_z(parent, new.order.1 != 0);
+        }
         self.style_changed(id, flags, old.order != new.order, old.hit != new.hit)
     }
 
@@ -849,7 +883,7 @@ impl UiTree {
         }
         self.invalidate(id, flags, InvalidationCause::Property);
         if (order_changed || hit_shape_changed) && !self.layers.is_closed(id) {
-            self.reconcile_active_pointer_hover();
+            self.invalidate_pointer_geometry();
         }
         !flags.is_empty()
     }
@@ -908,25 +942,10 @@ impl UiTree {
             let axes = [transform.translate, transform.scale, transform.origin];
             if !transform.rotation.is_finite() || !axes.into_iter().flatten().all(f32::is_finite) { return false; }
             let changed = if transform == Transform2d::default() {
-                self.world_inv_affine.remove(id);
+                self.clear_affine(id);
                 self.transforms.remove(id).is_some()
             } else { self.transforms.insert(id, transform) != Some(transform) };
             self.spatial_changed(id, changed)
-        };
-        pub(crate) fn refresh_affines(&mut self) -> () = {
-            if !self.affines_dirty { return; }
-            for id in self.transforms.keys() { self.world_inv_affine.insert(id, self.node_inverse(id)); }
-            self.affines_dirty = false;
-            self.track_observation(|stats| stats.affine_refreshes += 1);
-        };
-        /// Maps the node's layout coordinates into its parent's unscrolled layout coordinates.
-        pub fn local_affine(&self, id: NodeId) -> Option<Affine2d> = {
-            let placement = self.placement_affine(id);
-            let local = self.transform(id).map(|transform| transform.affine(self.bounds[id]));
-            match (placement, local) {
-                (Some(placement), Some(local)) => Some(placement.compose(local)),
-                (placement, local) => placement.or(local),
-            }
         };
         pub(crate) fn set_layer_offset(&mut self, id: NodeId, offset: [f32; 2]) -> () = {
             let changed = update_sparse(&mut self.layer_offsets, id, (offset != [0.0; 2]).then_some(offset));
@@ -936,21 +955,8 @@ impl UiTree {
             self.kind(id).ok_or(TreeError::MissingNode)?;
             let old = self.transform(id).unwrap_or_default();
             self.motion.retarget_transform(id, old, &mut transform);
-            let changed = self.write_transform(id, transform);
-            self.reconcile_active_pointer_hover();
-            Ok(changed)
+            Ok(self.write_transform(id, transform))
         };
-        fn local_inverse(&self, id: NodeId) -> Option<Affine2d> = self.local_affine(id)
-            .map_or(Some(Affine2d::IDENTITY), |affine| affine.inverse(1e-6));
-        fn cached_inverse(&self, id: NodeId) -> Option<Option<Affine2d>> =
-            (!self.affines_dirty).then(|| self.world_inv_affine.get(id).copied()).flatten();
-        pub(crate) fn world_inverse(&self, id: NodeId, parent: Affine2d) -> Option<Affine2d> =
-            self.cached_inverse(id).unwrap_or_else(|| Some(self.local_inverse(id)?.compose(parent)));
-        pub(crate) fn node_to_surface(&self, id: NodeId) -> Option<Affine2d> = self.node_inverse(id)?.inverse(0.0);
-        /// Converts a surface point to the coordinate space returned by [`Self::bounds`].
-        pub fn layout_point(&self, id: NodeId, point: [f32; 2]) -> Option<[f32; 2]> = Some(self.node_inverse(id)?.point(point));
-        pub fn visual_bounds(&self, id: NodeId) -> Option<Rect> =
-            Some(self.node_to_surface(id)?.bounds(self.bounds(id)?));
         pub(crate) fn center(&self, id: NodeId) -> [f32; 2] = {
             let r = self.visual_bounds(id).unwrap_or_default();
             [r.x + r.width * 0.5, r.y + r.height * 0.5]
@@ -972,30 +978,11 @@ impl UiTree {
             if update_sparse(&mut self.viewport_contents, id, size) { self.mark_dirty(id, PAINT_HIT); }
         };
     }
-    pub(crate) fn node_inverse(&self, id: NodeId) -> Option<Affine2d> {
-        let mut inverse = Affine2d::IDENTITY;
-        for node in self.ancestors(id) {
-            if node != id {
-                let scroll = self.visual_scroll_offset(node);
-                if scroll != [0.0; 2] {
-                    inverse = inverse.compose(Affine2d::translation(scroll));
-                }
-            }
-            if let Some(world) = self.cached_inverse(node) {
-                return Some(inverse.compose(world?));
-            }
-            inverse = inverse.compose(self.local_inverse(node)?);
-        }
-        Some(inverse)
-    }
 
     pub(crate) fn spatial_changed(&mut self, id: NodeId, changed: bool) -> bool {
         if changed {
             self.invalidate_affines();
-            self.a11y_dirty
-                .entry(id)
-                .expect("live node")
-                .or_insert(A11yChange::Transform);
+            self.mark_semantic_geometry(id);
             self.invalidate(id, PAINT_HIT, InvalidationCause::Transform);
         }
         changed

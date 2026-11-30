@@ -956,7 +956,7 @@ impl VisualInspector {
         // Newly mounted nodes may already have been shaped before the first delta was read.
         self.panel.take_delta(store);
         for id in self.panel.unmount(tree, store).removed {
-            text.remove(id);
+            text.remove((tree.id(), id));
         }
         Ok(())
     }

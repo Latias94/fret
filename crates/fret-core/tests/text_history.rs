@@ -195,7 +195,7 @@ fn undo_and_ime_cancel_restore_visual_affinity_at_a_soft_wrap() {
     assert!(tree.set_focus_in(id, id));
     let mut text = TextLayoutCache::new();
     assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
-    let _ = tree.ime_query(id, &mut text).unwrap();
+    text.refresh_editor(&mut tree, id, id).unwrap();
     assert!(tree.set_text_selection_utf16(id, [1; 2]));
     press(&mut tree, id, KeyCode::End);
     let caret =

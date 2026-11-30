@@ -6,7 +6,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::{
     Composition, TextEditState, TextLayoutCache,
     edit::{LINE_BREAKS, single_line_text},
-    first_line_caret,
     history::{EditKind, EditSelection},
 };
 use crate::{
@@ -192,20 +191,17 @@ impl UiTree {
             let node = self.focused()?;
             if !self.can_interact_in(root, node, Interaction::Edit) { return None; }
             let edit = self.active_text_edit(node)?;
-            text.refresh_editor(self, root, node)?;
+            let (geometry, content, [sx, sy]) = text.editor_view(self, root, node)?;
             let marked = edit.marked_range();
             let caret = edit.caret();
-            let (content, style) = self.text_layout_inputs(node);
             let world = self.node_to_surface(node)?;
-            let candidate = edit.range_bounds(marked.clone().unwrap_or(caret..caret))
-                .unwrap_or_else(|| first_line_caret(content, style.font_size));
-            let mut cursor_area = clip_cursor_area(world.bounds(candidate), world.bounds(content));
-            let transformed = self.has_visual_transforms();
-            for parent in self.ancestors(node).skip(1).filter(|&id| self.styles.flags[id].clips_children()) {
-                let local = crate::layout::scroll::clip_rect(self.bounds[parent], self.styles.flags[parent].clip_axes());
-                let clip = if transformed { self.node_to_surface(parent)?.bounds(local) } else { local };
-                cursor_area = clip_cursor_area(cursor_area, clip);
-            }
+            let candidate = edit.range_bounds(&geometry, marked.clone().unwrap_or(caret..caret))
+                .translated([content.x - sx, content.y - sy]);
+            let area = clip_cursor_area(world.bounds(candidate), world.bounds(content));
+            let cursor_area = self.clip_in_surface(node).map_or_else(
+                || Rect::new(area.x, area.y, 0.0, 0.0),
+                |clip| clip_cursor_area(area, clip),
+            );
             let purpose = if self.secret_text(node) { ImePurpose::Password } else { ImePurpose::Normal };
             Some(ImeQuery { node, purpose, cursor_area, marked_range_utf16: marked.map(|range| edit.to_utf16(range)) })
         };
@@ -225,8 +221,10 @@ impl UiTree {
         /// Returns a UTF-16 caret index at a surface-space point using the current layout.
         pub fn char_index_for_point_utf16(&self, id: NodeId, point: [f32; 2], text: &mut TextLayoutCache) -> Option<usize> = {
             let edit = self.text_edit(id)?;
-            text.refresh_editor(self, self.interaction_root(id), id)?;
-            Some(edit.utf16_offset(self.text_byte_at(id, edit, point)?))
+            let (geometry, content, scroll) = text.editor_view(self, self.interaction_root(id), id)?;
+            let [x, y] = self.node_inverse(id)?.point(point);
+            let caret = edit.caret_at(&geometry, scroll, [x - content.x, y - content.y]);
+            Some(edit.utf16_offset(caret.byte))
         };
         /// Sets the anchor and focus in UTF-16 order, including backwards selections.
         #[must_use]
@@ -256,8 +254,8 @@ impl UiTree {
         pub fn bounds_for_range_utf16(&self, id: NodeId, range: Utf16Range, text: &mut TextLayoutCache) -> Option<Rect> = {
             let edit = self.text_edit(id)?;
             let bytes = edit.utf16_byte_range(range)?;
-            text.refresh_editor(self, self.interaction_root(id), id)?;
-            let area = edit.range_bounds(bytes)?;
+            let (geometry, content, [sx, sy]) = text.editor_view(self, self.interaction_root(id), id)?;
+            let area = edit.range_bounds(&geometry, bytes).translated([content.x - sx, content.y - sy]);
             Some(self.node_to_surface(id)?.bounds(area))
         };
     }

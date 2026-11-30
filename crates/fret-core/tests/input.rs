@@ -1452,7 +1452,7 @@ fn a_modified_dead_key_matches_its_unmodified_letter_regardless_of_case() {
 #[test]
 fn detached_layer_cannot_bypass_an_unavailable_surface_or_paint_its_caret() {
     use fret_core::{
-        paint::extract_draw_list,
+        paint::{PaintCache, extract_draw_list},
         semantics::{SemanticsFlags as F, SemanticsNode},
         text::TextLayoutCache,
     };
@@ -1487,7 +1487,14 @@ fn detached_layer_cannot_bypass_an_unavailable_surface_or_paint_its_caret() {
         .unwrap();
         let mut cache = TextLayoutCache::new();
         let mut draw = DrawList::new();
-        extract_draw_list(&tree, root, &mut cache, 1.0, &mut draw);
+        extract_draw_list(
+            &tree,
+            root,
+            &mut cache,
+            &mut PaintCache::new(),
+            1.0,
+            &mut draw,
+        );
         assert!(
             !draw
                 .commands()
@@ -1508,7 +1515,14 @@ fn detached_layer_cannot_bypass_an_unavailable_surface_or_paint_its_caret() {
         }));
         tree.set_semantics(root, None);
         assert!(tree.set_focus_in(root, editor));
-        extract_draw_list(&tree, root, &mut cache, 1.0, &mut draw);
+        extract_draw_list(
+            &tree,
+            root,
+            &mut cache,
+            &mut PaintCache::new(),
+            1.0,
+            &mut draw,
+        );
         assert!(
             draw.commands()
                 .iter()

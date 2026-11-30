@@ -21,7 +21,6 @@ pub use taffy::style::{Direction, Overflow};
 use crate::behaviors::Placement;
 use crate::text::{ResolvedTextStyle, TextLayoutCache, TextPresentation, TextStyle};
 use crate::tree::{DirtyFlags, NodeId, NodeKind, UiTree, accessors, records, style::StyleColumns};
-use crate::value::update;
 
 /// A grid track size or repeated track definition.
 pub use grid::{GridMax, GridMin, GridTrack, RepetitionCount, TrackSize};
@@ -340,6 +339,7 @@ pub(crate) struct LayoutState {
 impl LayoutState {
     accessors! {
         pub(crate) fn view(&self) -> Option<ViewportMetrics> = self.viewport.filter(|_| self.popup.is_none());
+        pub(crate) fn parent(&self, id: NodeId) -> Option<NodeId> = self.nodes.get(id)?.parent;
         pub(crate) fn root_ids(&self) -> impl Iterator<Item = NodeId> + '_ = self.roots.iter().copied();
         fn direction(&self, node: NodeId) -> Direction = self.nodes[node].direction.unwrap_or(self.root_direction);
         pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags) -> () = {
@@ -546,7 +546,10 @@ impl UiTree {
         let font_size = state
             .viewport
             .map_or(DEFAULT_ROOT_FONT_SIZE, |v| v.root_font_size);
-        let bounds = inset_rect(self.bounds[id], layout.padding + layout.border);
+        let bounds = inset_rect(
+            self.bounds(id).unwrap_or_default(),
+            layout.padding + layout.border,
+        );
         let style = TextStyle::defaulted(self.text_style(id)).resolve(
             state.direction(id),
             self.root_locale.as_ref(),
@@ -703,6 +706,7 @@ fn layout_with_text(
     if tree.layout.text_input.replace(stamp) != Some(stamp) && tree.layout.viewport.is_some() {
         tree.invalidate_text_measurements();
     }
+    let tree_id = tree.id();
     let mut editors = smallvec::SmallVec::<[NodeId; 8]>::new();
     layout_surface(
         tree,
@@ -715,7 +719,7 @@ fn layout_with_text(
             let measured = if let Some(content) = kind.text_content() {
                 // Taffy derives this content width from the known border box and its insets.
                 let (width, height) = text.measure_presented(
-                    id,
+                    (tree_id, id),
                     content,
                     style,
                     available.width,
@@ -739,7 +743,8 @@ fn layout_with_text(
     );
     for id in editors {
         if tree.focused() != Some(id) {
-            let _ = text.refresh_editor(tree, tree.interaction_root(id), id);
+            let root = tree.interaction_root(id);
+            let _ = text.refresh_editor(tree, root, id);
         }
     }
     if let Some(id) = tree.focused() {
@@ -867,7 +872,7 @@ fn layout_surface(
             caches,
             changed,
             measure: &mut leaf,
-            a11y_dirty: &mut tree.a11y_dirty,
+            a11y_changes: &mut tree.a11y_changes,
         };
         if let Some(input) = contained.filter(|_| parent.is_some()) {
             solve.compute_contained(root, input);
@@ -878,6 +883,7 @@ fn layout_surface(
     resolved.checkin();
     layout.viewport = Some(metrics);
     layout.pending.clear();
+    layout.stack.shrink_to(WARM_SCRATCH_CAPACITY);
     layout.pending.shrink_to(WARM_SCRATCH_CAPACITY);
     layout.measures.clear();
     layout.measures.shrink_to(WARM_SCRATCH_CAPACITY);
@@ -893,92 +899,25 @@ fn layout_surface(
     tree.track_observation(|stats| stats.layout_passes += 1);
 }
 
-/// Visits each changed node and its path at most once. Clean descendants only need a walk
-/// if their parent's surface origin moved, not merely because Taffy revisited their container.
 fn publish_layout(tree: &mut UiTree, on_layout: &mut impl FnMut(NodeId, bool)) -> bool {
     let mut changed = std::mem::take(&mut tree.layout.changed);
-    let mut path = std::mem::take(&mut tree.layout.stack);
-    let mut shifted = smallvec::SmallVec::<[NodeId; 16]>::new();
     let mut bounds_changed = false;
-    for index in 0..changed.len() {
-        let mut next = Some(changed[index]);
-        while let Some(id) = next {
-            let Some(entry) = tree.layout.nodes.get(id) else {
-                break;
-            };
-            if entry.post == PostState::Published {
-                break;
-            }
-            path.push(id);
-            next = entry.parent;
-        }
-        while let Some(id) = path.pop() {
-            if publish_node(
-                tree,
-                id,
-                false,
-                &mut changed,
-                &mut bounds_changed,
-                on_layout,
-            ) {
-                shifted.extend_from_slice(children_of(&tree.layout.children, id));
-                while let Some(id) = shifted.pop() {
-                    if publish_node(tree, id, true, &mut changed, &mut bounds_changed, on_layout) {
-                        shifted.extend_from_slice(children_of(&tree.layout.children, id));
-                    }
-                }
-            }
-        }
-    }
     for id in changed.drain(..) {
-        if let Some(entry) = tree.layout.nodes.get_mut(id) {
-            entry.post = PostState::Clean;
+        let Some(entry) = tree.layout.nodes.get_mut(id) else {
+            continue;
+        };
+        entry.post = PostState::Clean;
+        let Point { x, y } = entry.measured.location;
+        let Size { width, height } = entry.measured.size;
+        bounds_changed |= tree.write_local_bounds(id, Rect::new(x, y, width, height));
+        on_layout(id, tree.text_edits.get(id).is_some());
+        if tree.scroll_offsets.contains_key(id) {
+            tree.reclamp_scroll(id);
         }
     }
-    path.shrink_to(WARM_SCRATCH_CAPACITY);
     changed.shrink_to(WARM_SCRATCH_CAPACITY);
-    tree.layout.stack = path;
     tree.layout.changed = changed;
     bounds_changed
-}
-
-fn publish_node(
-    tree: &mut UiTree,
-    id: NodeId,
-    shifted: bool,
-    changed: &mut Vec<NodeId>,
-    bounds_changed: &mut bool,
-    on_layout: &mut impl FnMut(NodeId, bool),
-) -> bool {
-    let entry = &mut tree.layout.nodes[id];
-    match std::mem::replace(&mut entry.post, PostState::Published) {
-        PostState::Published => return false,
-        PostState::Clean => {
-            changed.push(id);
-            if !shifted {
-                return false;
-            }
-        }
-        PostState::Dirty => {}
-    }
-    let origin = entry.parent.map_or(Point::ZERO, |parent| {
-        let Rect { x, y, .. } = tree.bounds[parent];
-        Point { x, y }
-    });
-    let position = origin + entry.measured.location;
-    let Size { width, height } = entry.measured.size;
-    let bounds = Rect::new(position.x, position.y, width, height);
-    let old = tree.bounds[id];
-    if update(&mut tree.bounds[id], bounds) {
-        *bounds_changed = true;
-        tree.a11y_dirty
-            .insert(id, crate::semantics::A11yChange::Full);
-    }
-    on_layout(id, tree.text_edits.get(id).is_some());
-    if tree.scroll_offsets.get(id).is_some() {
-        tree.reclamp_scroll(id);
-    }
-    (old.x, old.y) != (bounds.x, bounds.y)
 }
 
 accessors! {
@@ -1040,7 +979,8 @@ mod tests {
             tree.bounds(descendant),
             Some(Rect::new(87.0, 0.0, 5.0, 8.0))
         );
-        assert_eq!(visited, [root, moved, descendant]);
+        visited.sort_unstable();
+        assert_eq!(visited, [root, moved]);
 
         tree.set_text(descendant, "edited").unwrap();
         visited.clear();

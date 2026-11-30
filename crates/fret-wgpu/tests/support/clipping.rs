@@ -293,7 +293,14 @@ fn rounded_tree_clips_cover_child_quads_glyphs_sprites_and_external_textures() {
             })
             .unwrap();
         }
-        extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+        extract_draw_list(
+            &tree,
+            root,
+            &mut text,
+            &mut PaintCache::new(),
+            1.0,
+            &mut list,
+        );
         let stats = renderer
             .prepare_with_resolver(&mut state, &queue, &list, TARGET, SURFACE, &text)
             .unwrap();

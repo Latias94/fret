@@ -4,14 +4,15 @@ use std::cmp::Reverse;
 
 use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer};
 use fret_render::{
-    Affine2d, BlendMode, BorderWidths, ClipShape, Corners, DrawCmd, DrawList, Isolation,
-    QuadDecoration, QuadPaint, Rect, TexturePaint,
+    Affine2d, BlendMode, BorderWidths, ClipShape, DrawCmd, DrawList, Isolation, QuadDecoration,
+    QuadPaint, Rect, TexturePaint,
 };
+use rustc_hash::FxHashMap;
 
 use crate::behaviors::LayerKind;
 use crate::semantics::SemanticsFlags;
 use crate::text::TextLayoutCache;
-use crate::tree::{accessors, style::VisualStyle};
+use crate::tree::{TreeId, style::VisualStyle};
 use crate::{NodeId, NodeKind, UiTree};
 
 mod isolation;
@@ -23,13 +24,29 @@ enum Visit {
     Exit(usize),
 }
 
+/// Reusable paint extraction state owned by the caller.
+///
+/// Keep it across frames alongside the draw list and text cache. Paint orders are
+/// retained separately for each tree and root, and refreshed when their tree's
+/// paint order revision changes.
 #[derive(Debug, Default)]
-pub(crate) struct PaintScratch {
-    root: Option<NodeId>,
+pub struct PaintCache {
+    orders: FxHashMap<(TreeId, NodeId), PaintOrder>,
     stack: Vec<Visit>,
-    order: Vec<PaintNode>,
     scopes: Vec<PaintScope>,
     footprints: Footprints,
+}
+
+impl PaintCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Debug, Default)]
+struct PaintOrder {
+    revision: Option<u64>,
+    nodes: Vec<PaintNode>,
 }
 
 #[derive(Debug)]
@@ -39,30 +56,54 @@ struct PaintScope {
     parent: PaintContext,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct PaintContext {
     opacity: f32,
     clip: Option<Rect>,
-    transformed: bool,
-    offset: [f32; 2],
+    translation: Option<[f32; 2]>,
+    layout_origin: Option<[f32; 2]>,
 }
 
-// A node, its subtree's exclusive end, and whether its child scope clips.
-type PaintNode = (NodeId, usize, Option<[bool; 2]>);
+#[derive(Debug, Clone, Copy)]
+struct PaintNode {
+    id: NodeId,
+    end: usize,
+    has_children: bool,
+}
 
-impl PaintScratch {
-    accessors! {
-        pub fn invalidate_order(&mut self) -> () = self.root = None;
+#[derive(Debug, Clone, Copy)]
+struct PaintBounds {
+    rect: Rect,
+    child_clip: Option<ClipShape>,
+}
+
+impl PaintNode {
+    fn bounds(self, tree: &UiTree, layout_origin: Option<[f32; 2]>) -> Option<PaintBounds> {
+        let rect = match layout_origin {
+            Some(origin) => tree.local_bounds(self.id)?.translated(origin),
+            None => tree.bounds(self.id)?,
+        };
+        let child_clip = self
+            .has_children
+            .then(|| tree.child_clip_shape(self.id, rect))
+            .flatten();
+        if child_clip.is_some_and(|shape| shape.bounds.width <= 0.0 || shape.bounds.height <= 0.0) {
+            return None;
+        }
+        Some(PaintBounds { rect, child_clip })
     }
+}
 
-    fn build_order(&mut self, tree: &UiTree, root: NodeId) {
-        if self.root == Some(root) {
+impl PaintOrder {
+    fn refresh(&mut self, tree: &UiTree, root: NodeId, stack: &mut Vec<Visit>) {
+        let revision = Some(tree.paint_order_revision());
+        if self.revision == revision {
             return;
         }
 
-        self.stack.clear();
-        self.order.clear();
-        self.root = Some(root);
+        stack.clear();
+        self.nodes.clear();
+        self.revision = revision;
         if tree.has_presentation_flag(root, SemanticsFlags::HIDDEN) {
             return;
         }
@@ -71,38 +112,40 @@ impl PaintScratch {
             .rev()
             .map(|layer| layer.root)
             .filter(|&id| id != root);
-        self.stack
-            .extend(overlays.chain([root]).map(|id| Visit::Node(id, (0, 0))));
-        while let Some(visit) = self.stack.pop() {
+        stack.extend(overlays.chain([root]).map(|id| Visit::Node(id, (0, 0))));
+        while let Some(visit) = stack.pop() {
             let id = match visit {
                 Visit::Node(id, _) => id,
                 Visit::Exit(start) => {
-                    self.order[start].1 = self.order.len();
+                    self.nodes[start].end = self.nodes.len();
                     continue;
                 }
             };
-            let style = tree.styles.flags[id];
             if tree.availability_flags(id).contains(SemanticsFlags::HIDDEN) {
                 continue;
             }
-            let start = self.order.len();
-            let children_clip = (!tree.children(id).is_empty()).then(|| style.clip_axes());
-            self.order.push((id, start + 1, children_clip));
-            if children_clip.is_none() {
+            let start = self.nodes.len();
+            let has_children = !tree.children(id).is_empty();
+            self.nodes.push(PaintNode {
+                id,
+                end: start + 1,
+                has_children,
+            });
+            if !has_children {
                 continue;
             }
-            self.stack.push(Visit::Exit(start));
-            let start = self.stack.len();
+            stack.push(Visit::Exit(start));
+            let start = stack.len();
             let mut previous_z = i32::MAX;
             let mut sorted = true;
             let children = tree.inline_children(id).rev().enumerate();
-            self.stack.extend(children.map(|(sibling, child)| {
+            stack.extend(children.map(|(sibling, child)| {
                 let z = tree.styles.flags[child].z_index;
                 sorted &= z <= std::mem::replace(&mut previous_z, z);
                 Visit::Node(child, (z, sibling))
             }));
             if !sorted {
-                self.stack[start..].sort_unstable_by_key(|visit| match *visit {
+                stack[start..].sort_unstable_by_key(|visit| match *visit {
                     Visit::Node(_, (z, sibling)) => (Reverse(z), sibling),
                     Visit::Exit(_) => unreachable!("sorting only siblings"),
                 });
@@ -113,16 +156,17 @@ impl PaintScratch {
 
 /// Rebuilds the visible command stream using the layout already computed for `root`.
 /// Sibling subtrees paint in ascending `z_index`, with insertion order breaking ties.
-/// Topology and style mutations invalidate paint order. Bounds, colors and glyphs use the
-/// current node data, with draw-list capacity and cached glyph runs reused across frames.
+/// Reuse `paint_cache` across frames. Paint order is cached, while bounds, colors, and
+/// glyphs use the current node data and reuse draw-list capacity and cached glyph runs.
 pub fn extract_draw_list(
     tree: &UiTree,
     root: NodeId,
     text_cache: &mut TextLayoutCache,
+    paint_cache: &mut PaintCache,
     scale_factor: f32,
     out: &mut DrawList,
 ) {
-    extract_draw_list_unobserved(tree, root, text_cache, scale_factor, out);
+    extract_draw_list_unobserved(tree, root, text_cache, paint_cache, scale_factor, out);
     tree.observe_frame(out);
 }
 
@@ -132,34 +176,36 @@ pub fn extract_draw_list_unobserved(
     tree: &UiTree,
     root: NodeId,
     text_cache: &mut TextLayoutCache,
+    paint_cache: &mut PaintCache,
     scale_factor: f32,
     out: &mut DrawList,
 ) {
     out.clear();
     text_cache.bind_tree(tree, scale_factor);
     out.set_font_scope(text_cache.font_scope());
-    if tree.kind(root).is_none() {
-        return;
-    }
-    let mut scratch = tree
-        .paint_scratch
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    scratch.scopes.clear();
-    scratch.footprints.clear();
-    scratch.build_order(tree, root);
-    let PaintScratch {
-        order,
+    let PaintCache {
+        orders,
+        stack,
         scopes,
         footprints,
-        ..
-    } = &mut *scratch;
+    } = paint_cache;
+    let key = (tree.id(), root);
+    if tree.kind(root).is_none() {
+        orders.remove(&key);
+        return;
+    }
+    let order = orders.entry(key).or_default();
+    order.refresh(tree, root, stack);
+    let order = &order.nodes;
+    scopes.clear();
+    footprints.clear();
     let has_transforms = tree.has_visual_transforms();
     let mut ctx = PaintContext {
         opacity: 1.0,
-        ..PaintContext::default()
+        clip: None,
+        translation: Some([0.0; 2]),
+        layout_origin: None,
     };
-    let mut pruned_clip = false;
     let mut index = 0;
     loop {
         while let Some(scope) = scopes.pop_if(|scope| scope.end == index) {
@@ -169,51 +215,61 @@ pub fn extract_draw_list_unobserved(
                 .zip(scope.pops);
             out.extend_commands(commands.filter_map(|(cmd, pop)| pop.then_some(cmd)));
         }
-        let Some(&(id, end, children_clip)) = order.get(index) else {
+        let Some(&node) = order.get(index) else {
             break;
         };
+        let PaintNode { id, end, .. } = node;
         index += 1;
         let flags = tree.styles.flags[id];
         let opacity = ctx.opacity * paint_opacity(flags.opacity);
-        let bounds = tree.bounds[id];
-        let clip_axes = children_clip.unwrap_or([false; 2]);
-        if opacity == 0.0 || empty_clip(bounds, clip_axes) {
+        let Some(PaintBounds {
+            rect: bounds,
+            mut child_clip,
+        }) = (opacity > 0.0)
+            .then(|| node.bounds(tree, ctx.layout_origin))
+            .flatten()
+        else {
             index = end;
             continue;
-        }
+        };
         let style = PaintStyle::new(tree, id);
-        let local = has_transforms.then(|| tree.local_affine(id)).flatten();
-        let active_clip = ctx.clip.filter(|_| !ctx.transformed && local.is_none());
-        let mut branch = children_clip.is_some();
+        let local = has_transforms
+            .then(|| tree.affine_for_bounds(id, bounds))
+            .flatten();
+        let translation = ctx.translation.and_then(|[x, y]| match local {
+            Some(affine) => match affine.to_cols_array() {
+                [1.0, 0.0, 0.0, 1.0, dx, dy] => Some([x + dx, y + dy]),
+                _ => None,
+            },
+            None => Some([x, y]),
+        });
+        let active_clip = translation.and(ctx.clip);
         let mut descendant_clip = active_clip;
-        let mut child_clip = None;
-        if clip_axes != [false; 2] {
-            let shape = overflow_clip(bounds, style.visual.corners, clip_axes);
-            let scissor = shape.bounds.translated(ctx.offset);
+        if let (Some(shape), Some(offset)) = (child_clip, translation) {
+            let scissor = shape.bounds.translated(offset);
             descendant_clip = active_clip.map_or(Some(scissor), |clip| clip.intersection(scissor));
-            if descendant_clip.is_some() {
-                child_clip = Some(shape);
-            } else {
-                pruned_clip = true;
-                branch = false;
+            if descendant_clip.is_none() {
+                child_clip = None;
                 index = end;
             }
         }
+        let branch = index < end;
         let scroll = (has_transforms && branch)
             .then(|| tree.visual_scroll_offset(id))
             .filter(|v| *v != [0.0; 2]);
+        let offset = translation.unwrap_or_default();
         let [x, y] = scroll.unwrap_or_default();
-        let child_offset = [ctx.offset[0] - x, ctx.offset[1] - y];
+        let child_offset = [offset[0] - x, offset[1] - y];
         let isolated = flags.isolation == Isolation::Isolate
             || flags.blend_mode != BlendMode::SrcOver
             || opacity < 1.0
                 && footprints.overlap(
                     tree,
                     order,
-                    id,
+                    (id, bounds),
                     index..end,
                     has_transforms,
-                    [(active_clip, ctx.offset), (descendant_clip, child_offset)],
+                    [(active_clip, offset), (descendant_clip, child_offset)],
                 );
 
         if let Some(local) = local {
@@ -232,7 +288,7 @@ pub fn extract_draw_list_unobserved(
         let drawable = bounds.width > 0.0 && bounds.height > 0.0;
         let visible = drawable
             && active_clip.is_none_or(|clip| {
-                let surface = bounds.translated(ctx.offset);
+                let surface = bounds.translated(offset);
                 clip.intersection(surface).is_some()
                     || clip
                         .intersection(surface.outset(style.border.sanitized(), quad_outset(&style)))
@@ -241,9 +297,8 @@ pub fn extract_draw_list_unobserved(
         let hidden_text = !visible && drawable && tree.kinds[id].text_content().is_some();
         if visible
             || hidden_text
-                && active_clip.is_none_or(|clip| {
-                    text_cache.may_paint(tree, id, ctx.offset, clip, scale_factor)
-                })
+                && active_clip
+                    .is_none_or(|clip| text_cache.may_paint(tree, id, offset, clip, scale_factor))
         {
             let text = (&mut *text_cache, scale_factor);
             paint_node(
@@ -254,8 +309,6 @@ pub fn extract_draw_list_unobserved(
                 text,
                 out,
             );
-        } else {
-            pruned_clip |= hidden_text;
         }
         if let Some(child_clip) = child_clip {
             out.push(PushClip(child_clip));
@@ -270,40 +323,27 @@ pub fn extract_draw_list_unobserved(
             isolated,
             local.is_some(),
         ];
-        if pops != [false; 4] || (branch && opacity != ctx.opacity) {
+        let layout_origin = Some([bounds.x, bounds.y]);
+        if pops != [false; 4]
+            || (branch && (layout_origin != ctx.layout_origin || opacity != ctx.opacity))
+        {
             scopes.push(PaintScope {
                 end,
                 pops,
                 parent: ctx,
             });
-            ctx.opacity = opacity;
-            if child_clip.is_some() {
-                ctx.clip = descendant_clip;
-            }
-            ctx.transformed |= local.is_some();
-            ctx.offset = child_offset;
+            ctx = PaintContext {
+                opacity,
+                clip: descendant_clip,
+                translation: translation.map(|_| child_offset),
+                layout_origin,
+            };
         }
-    }
-    if pruned_clip {
-        text_cache.refresh_focused_editor(tree, root);
-    }
-}
-
-pub(crate) fn overflow_clip(bounds: Rect, corners: Corners, axes: [bool; 2]) -> ClipShape {
-    let bounds = crate::layout::scroll::clip_rect(bounds, axes);
-    if axes == [true; 2] {
-        ClipShape::new(bounds, corners)
-    } else {
-        ClipShape::rect(bounds)
     }
 }
 
 fn paint_opacity(opacity: f32) -> f32 {
     0.0_f32.max(opacity).min(1.0)
-}
-
-fn empty_clip(bounds: Rect, [x, y]: [bool; 2]) -> bool {
-    x && bounds.width <= 0.0 || y && bounds.height <= 0.0
 }
 
 struct PaintStyle<'a> {
@@ -460,6 +500,71 @@ fn paint_node(
 mod tests {
     use super::*;
     use fret_render::{Color, QuadDecoration};
+
+    fn painted_box(tree: &mut UiTree, parent: Option<NodeId>, background: Color) -> NodeId {
+        let style = crate::NodeStyle::default().with(|style| style.background = background);
+        let id = match parent {
+            Some(parent) => tree.spawn_child(parent, NodeKind::Box, style).unwrap(),
+            None => tree.spawn(NodeKind::Box, style),
+        };
+        tree.set_bounds(id, Rect::new(0.0, 0.0, 20.0, 20.0));
+        id
+    }
+
+    #[test]
+    fn paint_order_reuses_alternating_roots_and_refreshes_their_revisions_independently() {
+        let mut tree = UiTree::new();
+        let mut foreign = UiTree::new();
+        let first = painted_box(&mut tree, None, Color::WHITE);
+        let second = painted_box(&mut tree, None, Color::BLACK);
+        let foreign_root = painted_box(&mut foreign, None, Color::BLACK);
+        assert_eq!(first, foreign_root);
+
+        let mut text = TextLayoutCache::new();
+        let mut paint = PaintCache::new();
+        let mut list = DrawList::new();
+        let mut extract = |tree: &UiTree, root, paint: &mut PaintCache| {
+            extract_draw_list_unobserved(tree, root, &mut text, paint, 1.0, &mut list);
+            list.commands()
+                .iter()
+                .filter_map(|command| match command {
+                    DrawCmd::SdfQuad { fill, .. } => Some(*fill),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first_key = (tree.id(), first);
+        let second_key = (tree.id(), second);
+        let old_revision = Some(tree.paint_order_revision());
+        assert_eq!(extract(&tree, first, &mut paint), [Color::WHITE]);
+        let first_order = paint.orders[&first_key].nodes.as_ptr();
+        assert_eq!(extract(&tree, second, &mut paint), [Color::BLACK]);
+        let second_order = paint.orders[&second_key].nodes.as_ptr();
+        assert_eq!(extract(&foreign, foreign_root, &mut paint), [Color::BLACK]);
+        assert_eq!(extract(&tree, first, &mut paint), [Color::WHITE]);
+        assert_eq!(extract(&tree, second, &mut paint), [Color::BLACK]);
+        assert_eq!(paint.orders.len(), 3);
+        assert_eq!(paint.orders[&first_key].nodes.as_ptr(), first_order);
+        assert_eq!(paint.orders[&second_key].nodes.as_ptr(), second_order);
+
+        let child = painted_box(&mut tree, Some(first), Color::BLACK);
+        assert_eq!(
+            extract(&tree, first, &mut paint),
+            [Color::WHITE, Color::BLACK]
+        );
+        let revision = Some(tree.paint_order_revision());
+        assert_ne!(revision, old_revision);
+        assert_eq!(paint.orders[&first_key].revision, revision);
+        assert_eq!(paint.orders[&second_key].revision, old_revision);
+        assert_eq!(extract(&tree, second, &mut paint), [Color::BLACK]);
+        assert_eq!(paint.orders[&second_key].revision, revision);
+
+        let _ = tree.remove_subtree(child);
+        assert_eq!(extract(&tree, first, &mut paint), [Color::WHITE]);
+        let _ = tree.remove_subtree(first);
+        assert!(extract(&tree, first, &mut paint).is_empty());
+        assert!(!paint.orders.contains_key(&first_key));
+    }
 
     #[test]
     fn invalid_shadow_and_ring_components_leave_finite_paint_bounds() {

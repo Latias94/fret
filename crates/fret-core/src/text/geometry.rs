@@ -59,10 +59,13 @@ impl UiTree {
 }
 
 #[derive(Debug)]
-pub(super) struct MaskMap(Vec<[usize; 2]>);
+pub(super) struct MaskMap {
+    text: String,
+    offsets: Vec<[usize; 2]>,
+}
 
 impl MaskMap {
-    pub(super) fn build(text: &str, mask: char, single_line: bool) -> (String, Self) {
+    pub(super) fn build(text: &str, mask: char, single_line: bool) -> Self {
         let mut visual = String::new();
         let mut offsets = Vec::new();
         for (byte, grapheme) in text.grapheme_indices(true) {
@@ -74,15 +77,26 @@ impl MaskMap {
             }
         }
         offsets.push([text.len(), visual.len()]);
-        (visual, Self(offsets))
+        Self {
+            text: visual,
+            offsets,
+        }
+    }
+
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(super) fn estimated_bytes(&self) -> usize {
+        size_of::<Self>() + self.text.capacity() + self.offsets.capacity() * size_of::<[usize; 2]>()
     }
 
     fn map(&self, byte: usize, from: usize) -> usize {
         let index = self
-            .0
+            .offsets
             .partition_point(|offset| offset[from] <= byte)
             .saturating_sub(1);
-        self.0[index][1 - from]
+        self.offsets[index][1 - from]
     }
 }
 
@@ -103,7 +117,7 @@ pub struct Caret {
 #[derive(Debug)]
 pub(super) struct EditGeometry {
     pub(super) layout: Arc<TextLayout>,
-    pub(super) content: Rect,
+    pub(super) size: [f32; 2],
     pub(super) font_size: f32,
     pub(super) mask: Option<Arc<MaskMap>>,
     pub(super) text_x: [f32; 2],
@@ -133,35 +147,35 @@ impl EditGeometry {
     }
 
     pub(super) fn caret_rect(&self, cursor: Cursor) -> Rect {
-        let r = logical_rect(
-            &self.layout,
-            self.content,
-            cursor.geometry(&self.layout, self.layout.scale()),
-        );
+        let r = self.rect(cursor.geometry(&self.layout, self.layout.scale()));
         if r.width > 0.0 {
             Rect {
                 height: positive_or(r.height, self.font_size),
                 ..r
             }
         } else {
-            first_line_caret(self.content, self.font_size)
+            first_line_caret(Rect::default(), self.font_size)
         }
     }
 
     pub(super) fn rect(&self, bounds: BoundingBox) -> Rect {
-        logical_rect(&self.layout, self.content, bounds)
+        logical_rect(&self.layout, Rect::default(), bounds)
+    }
+
+    pub(super) fn visual_point(&self, point: [f32; 2], scroll: [f32; 2]) -> [f32; 2] {
+        let scale = self.layout.scale();
+        std::array::from_fn(|axis| (point[axis] + scroll[axis]) * scale)
     }
 
     pub(super) fn reveal(&self, cursor: Cursor, scroll: [f32; 2]) -> [f32; 2] {
         let caret = self.caret_rect(cursor);
         let scale = self.layout.scale();
-        let content = self.content;
         let axes = [
-            (caret.x - content.x, caret.width, content.width, self.text_x),
+            (caret.x, caret.width, self.size[0], self.text_x),
             (
-                caret.y - content.y,
+                caret.y,
                 caret.height,
-                content.height,
+                self.size[1],
                 [0.0, self.layout.height() / scale],
             ),
         ];

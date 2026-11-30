@@ -490,7 +490,7 @@ impl<A: HostApp> Driver<A> {
             if let Some((window, _, ui)) = self.session.active_mut(id) {
                 window.update_ime(ui);
                 let target = GraftTarget { tree_id: ui.tree_id, scale: window.coordinates.scale() };
-                window.a11y.update_if_active(&mut ui.tree, ui.root, &mut ui.text, target,
+                window.a11y.update_if_active(&ui.tree, ui.root, &mut ui.text, target,
                     |update| window.accesskit.update_if_active(update));
             }
         }

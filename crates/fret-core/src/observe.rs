@@ -48,6 +48,12 @@ impl CoreFrameStats {
 pub trait UiObserver: Send + Sync {
     fn on_frame(&self, stats: CoreFrameStats);
     fn on_invalidation(&self, _node: NodeId, _flags: DirtyFlags, _cause: InvalidationCause) {}
+
+    /// Opts in to computing a public semantic snapshot for each reported frame.
+    /// Otherwise `CoreFrameStats::semantics_fingerprint` is zero.
+    fn wants_semantics_fingerprint(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) struct Observation {
@@ -157,7 +163,7 @@ impl UiTree {
         }
     }
 
-    /// Reports the current semantics and the draw list actually used for the frame.
+    /// Reports the draw list actually used and, if requested, a semantic fingerprint.
     /// Extraction calls this automatically. Call it with a reused list for a cached frame.
     pub fn observe_frame(&self, list: &DrawList) {
         if let Some(observation) = &self.observation {
@@ -170,7 +176,9 @@ impl UiTree {
             stats.live_nodes = self.len();
             stats.draw_commands = list.commands().len();
             stats.glyphs = list.glyphs().len();
-            stats.semantics_fingerprint = self.snapshot(SnapshotMode::Public).fingerprint();
+            if observation.observer.wants_semantics_fingerprint() {
+                stats.semantics_fingerprint = self.snapshot(SnapshotMode::Public).fingerprint();
+            }
             stats.draw_list_fingerprint = list.fingerprint();
             observation.observer.on_frame(stats);
         }

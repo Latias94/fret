@@ -4,9 +4,12 @@ use fret_core::layout::{
 };
 use fret_core::{
     InputEvent, Modifiers, NodeId, NodeKind, NodeStyle, PointerButton, PointerEvents, PointerId,
-    UiTree,
+    Transform2d, UiTree,
 };
-use fret_core::{paint::extract_draw_list, text::TextLayoutCache};
+use fret_core::{
+    paint::{PaintCache, extract_draw_list},
+    text::TextLayoutCache,
+};
 use fret_render::{Color, DrawCmd, DrawList};
 
 fn layout(tree: &mut UiTree) {
@@ -161,10 +164,75 @@ fn horizontal_clip_keeps_vertical_overflow_in_the_draw_and_hit_paths() {
     assert_eq!(tree.hit_test(root, 10.0, 60.0), Some(child));
     assert_eq!(tree.hit_test(root, 105.0, 50.0), None);
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut TextLayoutCache::new(), 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut TextLayoutCache::new(),
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert!(list.commands().iter().any(|command| {
         matches!(command, DrawCmd::PushClip(clip) if clip.bounds.contains(10.0, 60.0) && !clip.bounds.contains(105.0, 60.0))
     }));
+}
+
+#[test]
+fn translated_scroll_clip_culls_quads_in_surface_space() {
+    let mut tree = UiTree::new();
+    let root = viewport(&mut tree, 100.0, 50.0);
+    let content = tree
+        .spawn_child(root, NodeKind::Box, box_size(100.0, 180.0))
+        .unwrap();
+    let mut row = |top, background| {
+        tree.spawn_child(
+            content,
+            NodeKind::Box,
+            box_size(20.0, 10.0).with(|style| {
+                style.position = Position::Absolute;
+                style.inset.top = Length::Px(top);
+                style.background = background;
+            }),
+        )
+        .unwrap()
+    };
+    let first = row(50.0, Color::WHITE);
+    let second = row(110.0, Color::BLACK);
+    layout(&mut tree);
+    let translate = |x, y| Transform2d {
+        translate: [x, y],
+        ..Default::default()
+    };
+    tree.set_transform(root, translate(12.0, 8.0)).unwrap();
+    tree.set_transform(content, translate(0.0, 20.0)).unwrap();
+    assert!(tree.set_scroll_offset(root, [0.0, 60.0]));
+
+    let mut text = TextLayoutCache::new();
+    let mut paint = PaintCache::new();
+    let mut list = DrawList::new();
+    let painted =
+        |tree: &UiTree, text: &mut TextLayoutCache, paint: &mut PaintCache, list: &mut DrawList| {
+            extract_draw_list(tree, root, text, paint, 1.0, list);
+            assert!(list.is_balanced());
+            list.commands()
+                .iter()
+                .filter_map(|command| match command {
+                    DrawCmd::SdfQuad { fill, .. } => Some(*fill),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+    assert_eq!(
+        painted(&tree, &mut text, &mut paint, &mut list),
+        [Color::WHITE]
+    );
+
+    tree.set_transform(first, translate(0.0, 60.0)).unwrap();
+    tree.set_transform(second, translate(0.0, -60.0)).unwrap();
+    assert_eq!(
+        painted(&tree, &mut text, &mut paint, &mut list),
+        [Color::BLACK]
+    );
 }
 
 fn swipe(tree: &mut UiTree, root: NodeId, points: &[f32]) {

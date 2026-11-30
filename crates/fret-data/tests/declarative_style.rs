@@ -146,6 +146,7 @@ fn layout_cursor_and_typography_properties_reach_the_core_style_paths() {
         OverscrollBehavior::Auto
     );
     assert_eq!(tree.text_style(node).unwrap().max_lines.unwrap().get(), 3);
+    tree.reconcile_pointer_hover(root);
     assert_eq!(tree.cursor_icon(), CursorIcon::Pointer);
 }
 
@@ -190,7 +191,7 @@ fn template_lengths_and_live_aspect_ratio_reset_use_the_same_style_contract() {
 
 #[test]
 fn authored_decorations_update_an_existing_quad_without_changing_layout() {
-    use fret_core::paint::extract_draw_list;
+    use fret_core::paint::{PaintCache, extract_draw_list};
     use fret_render::{BorderStyle, Color, DrawCmd, DrawList};
     let source = parse_blueprint(
         r##"
@@ -226,7 +227,14 @@ fn authored_decorations_update_an_existing_quad_without_changing_layout() {
     );
     let bounds = tree.bounds(id).unwrap();
     let mut list = DrawList::new();
-    extract_draw_list(&tree, mount.root(), &mut text, 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        mount.root(),
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert!(
         matches!(list.commands(), [DrawCmd::SdfQuad { paint: Some(id), .. }]
         if list.quad_paint(*id).filter(|paint| paint.shadow_blur == 3.0).and_then(|paint| paint.decoration).and_then(|id| list.decoration(id)).is_some_and(|data| data.border_style == BorderStyle::Dashed
@@ -236,7 +244,14 @@ fn authored_decorations_update_an_existing_quad_without_changing_layout() {
     );
     tree.set_pseudo_state(id, PseudoState::INVALID, true);
     mount.flush(&mut tree, &mut store).unwrap();
-    extract_draw_list(&tree, mount.root(), &mut text, 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        mount.root(),
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert_eq!(tree.bounds(id), Some(bounds));
     assert!(
         matches!(list.commands(), [DrawCmd::SdfQuad { paint: Some(id), .. }]

@@ -1,5 +1,5 @@
 use fret_core::layout::{Length, ViewportMetrics, layout_tree_with_text};
-use fret_core::paint::extract_draw_list;
+use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 use fret_core::text::{TextEditConfig, TextLayoutCache};
 use fret_core::{
@@ -56,12 +56,26 @@ fn secret_glyphs_and_utf16_geometry_use_the_same_grapheme_map() {
     assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
     let mut draw = DrawList::new();
     solve(&mut tree, &mut text);
-    extract_draw_list(&tree, field, &mut text, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        field,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     let unmasked_first = draw.glyphs()[0].key;
 
     let sample = editor(&mut tree, "●●●●", false, 160.0, 50.0);
     solve(&mut tree, &mut text);
-    extract_draw_list(&tree, sample, &mut text, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        sample,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     let expected: Vec<_> = draw.glyphs().iter().map(|glyph| glyph.key).collect();
     assert_eq!(expected.len(), 4);
     assert_ne!(expected[0], unmasked_first);
@@ -73,7 +87,14 @@ fn secret_glyphs_and_utf16_geometry_use_the_same_grapheme_map() {
     );
     assert!(tree.set_focus_in(field, field));
     solve(&mut tree, &mut text);
-    extract_draw_list(&tree, field, &mut text, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        field,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     assert!(draw.glyphs().iter().map(|glyph| glyph.key).eq(expected));
     assert_eq!(tree.text_edit(field).unwrap().draft(), "Ae\u{301}💖Z");
 
@@ -92,7 +113,14 @@ fn secret_glyphs_and_utf16_geometry_use_the_same_grapheme_map() {
     }
     assert!(tree.set_text_selection_utf16(field, [1, 5]));
     assert!(tree.copy_selection(field).is_none());
-    extract_draw_list(&tree, field, &mut text, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        field,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     let expected = tree
         .bounds_for_range_utf16(field, Utf16Range::new(1, 5), &mut text)
         .unwrap();
@@ -116,7 +144,14 @@ fn long_single_line_input_clips_glyphs_and_reveals_its_caret_at_both_edges() {
     let end = caret(&tree, field, &mut text);
     assert!(end.x > 95.0 && end.x + end.width <= 100.0);
     let mut draw = DrawList::new();
-    extract_draw_list(&tree, field, &mut text, 1.0, &mut draw);
+    extract_draw_list(
+        &tree,
+        field,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
     assert!(
         matches!(draw.commands().first(), Some(DrawCmd::PushClip(clip)) if clip.bounds == tree.bounds(field).unwrap())
     );
@@ -348,11 +383,25 @@ fn inactive_text_sessions_share_unscrolled_paint_and_semantic_geometry() {
     assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
     solve(&mut tree, &mut text);
     let mut list = DrawList::new();
-    extract_draw_list(&tree, input, &mut text, 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        input,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert_eq!(list.glyphs()[0].x, 0.0);
     assert!(caret(&tree, input, &mut text).x > 100.0);
     assert!(tree.set_focus_in(input, input));
-    extract_draw_list(&tree, input, &mut text, 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        input,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert!(list.glyphs()[0].x < -100.0);
     assert!(caret(&tree, input, &mut text).x <= 40.0);
 }

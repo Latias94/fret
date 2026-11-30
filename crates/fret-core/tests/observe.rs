@@ -46,7 +46,7 @@ fn observer_can_reenter_frame_reporting_and_does_not_poison_the_tree() {
 }
 
 use fret_core::observe::{CoreFrameStats, InvalidationCause, SnapshotMode, UiObserver};
-use fret_core::paint::extract_draw_list;
+use fret_core::paint::{PaintCache, extract_draw_list, extract_draw_list_unobserved};
 use fret_core::semantics::{SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsRole};
 use fret_core::text::TextLayoutCache;
 use fret_core::{DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree};
@@ -68,6 +68,48 @@ impl UiObserver for Observer {
     fn on_invalidation(&self, _id: NodeId, _flags: DirtyFlags, cause: InvalidationCause) {
         self.0.lock().unwrap().causes.push(cause);
     }
+
+    fn wants_semantics_fingerprint(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn semantics_fingerprint_requires_observer_opt_in() {
+    struct CountersOnly(Arc<Mutex<Trace>>);
+
+    impl UiObserver for CountersOnly {
+        fn on_frame(&self, stats: CoreFrameStats) {
+            self.0.lock().unwrap().frames.push(stats);
+        }
+    }
+
+    let mut tree = UiTree::new();
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    tree.set_observer(Some(Arc::new(CountersOnly(trace.clone()))));
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.background = Color::WHITE),
+    );
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut text = TextLayoutCache::new();
+    let mut paint = PaintCache::new();
+    let mut list = DrawList::new();
+    extract_draw_list_unobserved(&tree, root, &mut text, &mut paint, 1.0, &mut list);
+    assert!(trace.lock().unwrap().frames.is_empty());
+    tree.observe_frame(&list);
+    let counters = trace.lock().unwrap().frames[0];
+    assert_eq!((counters.spawned, counters.draw_commands), (1, 1));
+    assert_eq!(counters.draw_list_fingerprint, list.fingerprint());
+    assert_eq!(counters.semantics_fingerprint, 0);
+
+    tree.set_observer(Some(Arc::new(Observer(trace.clone()))));
+    extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut list);
+    let with_fingerprint = trace.lock().unwrap().frames[1];
+    let expected = tree.snapshot(SnapshotMode::Public).fingerprint();
+    assert_ne!(expected, 0);
+    assert_eq!(with_fingerprint.semantics_fingerprint, expected);
+    assert_eq!(with_fingerprint.draw_list_fingerprint, list.fingerprint());
 }
 
 #[test]
@@ -113,7 +155,8 @@ fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
 
     let mut out = DrawList::new();
     let mut text = TextLayoutCache::new();
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut out);
+    let mut paint = PaintCache::new();
+    extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut out);
     tree.set_semantics(
         root,
         Some(SemanticsNode::default().with(|node| {
@@ -122,7 +165,7 @@ fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
     );
     tree.set_background(root, Color::WHITE).unwrap();
     tree.observe_frame(&out);
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut out);
+    extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut out);
     let trace = trace.lock().unwrap();
     let [initial, stale, current] = trace.frames.as_slice() else {
         panic!("expected three observations")
@@ -139,7 +182,7 @@ fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
 }
 
 #[test]
-fn resolved_semantics_keep_geometry_and_input_updates_until_a11y_acknowledges() {
+fn resolved_semantics_keep_geometry_and_input_updates_until_a11y_pulls_them() {
     let mut tree = UiTree::new();
     let button = tree.spawn(
         NodeKind::Text("Submit".into()),
@@ -147,11 +190,11 @@ fn resolved_semantics_keep_geometry_and_input_updates_until_a11y_acknowledges() 
             style.focusable = true;
         }),
     );
-    tree.clear_a11y_dirty();
+    let mut a11y = tree.subscribe_a11y();
     tree.set_click_action(button, Some(fret_core::ActionId(42)));
     tree.set_bounds(button, Rect::new(1.0, 2.0, 40.0, 16.0));
     tree.clear_dirty();
-    assert_eq!(tree.a11y_dirty().count(), 1);
+    assert_eq!(a11y.pull(&tree).unwrap().count(), 1);
     let semantics = tree.semantic_node(button).unwrap();
     assert_eq!(semantics.role, SemanticsRole::Button);
     assert!(
@@ -183,7 +226,14 @@ fn observing_an_empty_frame_reports_the_last_root_removal() {
     let mut list = DrawList::new();
     let mut text = TextLayoutCache::new();
     let _ = tree.remove_subtree(root);
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     let trace = trace.lock().unwrap();
     let [frame] = trace.frames.as_slice() else {
         panic!("expected one empty frame")

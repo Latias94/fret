@@ -9,7 +9,7 @@ mod native {
     use fret_core::layout::{
         Display, EdgeInsets, GridTrack, Length, Position, ViewportMetrics, layout_tree_with_text,
     };
-    use fret_core::paint::extract_draw_list;
+    use fret_core::paint::{PaintCache, extract_draw_list};
     use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
     use fret_core::{NodeId, NodeKind, NodeStyle, UiTree};
     use fret_data::expr::CompiledExpr;
@@ -172,6 +172,7 @@ mod native {
             [(property.into(), Arc::new(CompiledExpr::Direct(path)), None)],
         );
         let mut text_cache = TextLayoutCache::new();
+        let mut paint_cache = PaintCache::new();
         let fonts = text_cache.font_collection_mut();
         let families = fonts.register_fonts(Blob::new(Arc::new(font_test_data::AHEM)), None);
         fonts.set_generic_families(
@@ -222,7 +223,14 @@ mod native {
                     &mut text_cache,
                     1.0,
                 );
-                extract_draw_list(&tree, root, &mut text_cache, 1.0, &mut list);
+                extract_draw_list(
+                    &tree,
+                    root,
+                    &mut text_cache,
+                    &mut paint_cache,
+                    1.0,
+                    &mut list,
+                );
                 tree.clear_dirty();
                 let staged = renderer
                     .prepare_with_staging(

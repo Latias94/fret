@@ -3,7 +3,7 @@ use fret_core::input::{CaptureIntercept as C, CaptureRule, PointerPhase};
 use fret_core::layout::{
     Direction, EdgeInsets, FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree,
 };
-use fret_core::paint::extract_draw_list;
+use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
 use fret_core::{
     ActionId, DirtyFlags, InputEvent, KeyCode, KeyStroke, Modifiers, NodeId, NodeKind, NodeStyle,
@@ -258,7 +258,14 @@ fn one_pixel_divider_has_a_six_pixel_hit_band_with_identical_layout_and_paint() 
     assert_eq!((bounds.x, bounds.width), (40.0, 1.0));
     let mut text = TextLayoutCache::new();
     let mut list = DrawList::new();
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     let original = list.commands().to_vec();
     assert_eq!(original.len(), 1);
     let at = |phase: PointerPhase| phase.at(PointerId::Mouse, [38.0, 15.0]);
@@ -276,6 +283,8 @@ fn one_pixel_divider_has_a_six_pixel_hit_band_with_identical_layout_and_paint() 
     .unwrap();
     assert!(tree.dirty_flags(divider).contains(DirtyFlags::HIT));
     assert!(!tree.dirty_flags(divider).contains(DirtyFlags::LAYOUT));
+    assert!(!tree.pseudo_state(divider).contains(PseudoState::HOVERED));
+    tree.reconcile_pointer_hover(root);
     assert!(tree.pseudo_state(divider).contains(PseudoState::HOVERED));
     for x in [37.5, 38.0, 40.5, 43.5] {
         assert_eq!(tree.hit_test(root, x, 15.0), Some(divider));
@@ -293,7 +302,14 @@ fn one_pixel_divider_has_a_six_pixel_hit_band_with_identical_layout_and_paint() 
     }
     assert_eq!(actions(&mut tree), [(divider, ActionId(9))]);
     layout(&mut tree);
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(
+        &tree,
+        root,
+        &mut text,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
     assert_eq!(tree.bounds(divider), Some(bounds));
     assert_eq!(list.commands(), original);
 }

@@ -10,7 +10,7 @@ use fret_core::{
         Direction, Display, FlexDirection, GridTrack, Length, Overflow, Size, ViewportMetrics,
         layout_tree, layout_tree_with_text,
     },
-    paint::extract_draw_list,
+    paint::{PaintCache, extract_draw_list},
     text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
 };
 use fret_data::{
@@ -116,11 +116,12 @@ fn selection() -> Report {
     let _ = store.set_typed(selected, previous as i64);
     assert_eq!(store.flush(&mut tree).bindings_evaluated, ROWS);
     let mut text = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
     let viewport = ViewportMetrics::new(VIEWPORT);
     let layout = |tree: &mut UiTree| layout_tree(tree, viewport, |_, _, _, _, _| Size::ZERO);
     layout(&mut tree);
-    extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+    extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     tree.clear_dirty();
 
     sample(
@@ -134,7 +135,7 @@ fn selection() -> Report {
                 let stats = store.flush(&mut tree);
                 counts = (stats.bindings_evaluated, stats.bindings_patched);
                 layout(&mut tree);
-                extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+                extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
                 None
             });
             assert_eq!(counts, (2, 2));
@@ -201,6 +202,7 @@ fn resize() -> Report {
     }
     let first_label = text_nodes[0];
     let mut text = text_cache();
+    let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
     let mut report = sample(
         "B5",
@@ -210,7 +212,7 @@ fn resize() -> Report {
             let lines = [2, 1][frame % 2];
             let measurement = measure(|| {
                 layout_with_text(&mut tree, &mut text, (width, 768.0));
-                extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+                extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
                 tree.clear_dirty();
                 None
             });
@@ -228,6 +230,7 @@ fn resize() -> Report {
     };
     let metrics = ViewportMetrics::new((width, 768.0));
     let style = text_style.resolve(Direction::Ltr, None, metrics.root_font_size);
+    let tree_id = tree.id();
     report.resize_probes = Some(["changed width", "retained width"].map(|phase| {
         let mut probe = ResizeProbe {
             phase,
@@ -242,7 +245,8 @@ fn resize() -> Report {
                 return Size { width, height };
             }
             probe.leaf_measurements += 1;
-            let (width, height) = text.measure_intrinsic(id, label, style, available.width, 1.0);
+            let (width, height) =
+                text.measure_intrinsic((tree_id, id), label, style, available.width, 1.0);
             Size {
                 width: known.width.unwrap_or(width),
                 height: known.height.unwrap_or(height),
@@ -252,10 +256,11 @@ fn resize() -> Report {
             .iter()
             .filter(|&&id| {
                 let width = tree.bounds(id).unwrap().width;
-                text.glyphs(id, LABEL, style, Some(width), 1.0).is_some()
+                text.glyphs((tree_id, id), LABEL, style, Some(width), 1.0)
+                    .is_some()
             })
             .count();
-        extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+        extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
         tree.clear_dirty();
         probe
     }));

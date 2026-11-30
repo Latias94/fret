@@ -5,7 +5,8 @@ use crate::{
     semantics::SemanticsFlags,
     tree::{accessors, records},
 };
-use fret_render::Affine2d;
+use fret_render::{Affine2d, Rect};
+use smallvec::SmallVec;
 
 /// Refines a node's shape in coordinates relative to its untransformed top-left corner.
 pub type HitFilter<'a> = dyn Fn(NodeId, [f32; 2]) -> bool + 'a;
@@ -144,7 +145,7 @@ impl UiTree {
         {
             return (None, false);
         }
-        let hit = |id| self.hit_branch::<INSPECT>(id, point, self.node_inverse(id)?, filter);
+        let hit = |id| self.hit_branch::<INSPECT>(id, point, self.world_affine(id)?, filter);
         let mut shield = None;
         for layer in self.surface_layers(root).rev() {
             if !INSPECT
@@ -184,93 +185,132 @@ impl UiTree {
         &self,
         root: NodeId,
         point: [f32; 2],
-        inverse: Affine2d,
+        world: Affine2d,
         filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
-        let style = self.styles.flags.get(root)?;
-        let flags = self
-            .authored_semantics(root)
-            .map_or(SemanticsFlags::empty(), |node| node.flags);
-        if style.display == Display::None
-            || flags.contains(SemanticsFlags::HIDDEN)
-            || if INSPECT {
-                flags.contains(SemanticsFlags::DEBUG_OVERLAY)
-            } else {
-                style.pointer_events == PointerEvents::None
-                    || self.pseudo_state(root).contains(PseudoState::EXITING)
-            }
-        {
-            return None;
+        enum Visit {
+            Branch(NodeId, Affine2d),
+            Sibling(NodeId, usize, Affine2d),
+            Target(NodeId, [f32; 2], Rect),
         }
-        let bounds = self.bounds[root];
-        let drawable = bounds.width > 0.0 && bounds.height > 0.0;
-        let [x, y] = inverse.point(point);
-        let inside = drawable && bounds.contains(x, y);
-        let mut best = None;
-        let [clips_x, clips_y] = style.clip_axes();
-        let in_x = bounds.width > 0.0 && (bounds.x..=bounds.x + bounds.width).contains(&x);
-        let in_y = bounds.height > 0.0 && (bounds.y..=bounds.y + bounds.height).contains(&y);
-        if (!clips_x || in_x) && (!clips_y || in_y) {
-            let scroll = self.visual_scroll_offset(root);
-            let child_inverse = Affine2d::translation(scroll).compose(inverse);
-            for child in self.inline_children(root).rev() {
-                let z = self.styles.flags[child].z_index;
-                if best.is_none_or(|(top, _)| z > top)
-                    && let Some(inv) = self.world_inverse(child, child_inverse)
-                    && let Some(hit) = self.hit_branch::<INSPECT>(child, point, inv, filter)
-                {
-                    best = Some((z, hit));
+        let mut pending = SmallVec::<[Visit; 32]>::new();
+        let mut siblings = SmallVec::<[(NodeId, usize); 16]>::new();
+        pending.push(Visit::Branch(root, world));
+        while let Some(visit) = pending.pop() {
+            let (id, world) = match visit {
+                Visit::Branch(id, world) => (id, world),
+                Visit::Sibling(parent, end, space) => {
+                    let Some(index) = end.checked_sub(1) else {
+                        continue;
+                    };
+                    pending.push(Visit::Sibling(parent, index, space));
+                    let child = self.children(parent)[index];
+                    if !self.layers().is_layer_root(child)
+                        && let Some(local) = self.parent_affine(child, Some(parent))
+                    {
+                        pending.push(Visit::Branch(child, space.compose(local)));
+                    }
+                    continue;
                 }
+                Visit::Target(id, local, bounds) => {
+                    if self.hit_target::<INSPECT>(id, local, bounds, filter) {
+                        return Some(id);
+                    }
+                    continue;
+                }
+            };
+            let Some(style) = self.styles.flags.get(id) else {
+                continue;
+            };
+            let flags = self
+                .authored_semantics(id)
+                .map_or(SemanticsFlags::empty(), |node| node.flags);
+            if style.display == Display::None
+                || flags.contains(SemanticsFlags::HIDDEN)
+                || if INSPECT {
+                    flags.contains(SemanticsFlags::DEBUG_OVERLAY)
+                } else {
+                    style.pointer_events == PointerEvents::None
+                        || self.pseudo_state(id).contains(PseudoState::EXITING)
+                }
+            {
+                continue;
+            }
+            let Some(inverse) = world.inverse(1e-6) else {
+                continue;
+            };
+            let local = inverse.point(point);
+            let box_rect = self.local_bounds(id).unwrap_or_default();
+            let bounds = Rect::new(0.0, 0.0, box_rect.width, box_rect.height);
+            if INSPECT || style.pointer_events == PointerEvents::Auto {
+                pending.push(Visit::Target(id, local, bounds));
+            }
+            if self.child_clip_shape(id, bounds).is_some_and(|shape| {
+                let bounds = shape.bounds;
+                bounds.width <= 0.0
+                    || bounds.height <= 0.0
+                    || !bounds.contains(local[0], local[1])
+                    || !rounded_hit(
+                        shape.corners,
+                        [bounds.width, bounds.height],
+                        [local[0] - bounds.x, local[1] - bounds.y],
+                    )
+            }) {
+                continue;
+            }
+            let space = self.child_space(id, world);
+            if self.has_non_zero_z(id) {
+                siblings.clear();
+                siblings.extend(
+                    self.inline_children(id)
+                        .enumerate()
+                        .map(|(index, id)| (id, index)),
+                );
+                siblings
+                    .sort_unstable_by_key(|&(id, index)| (self.styles.flags[id].z_index, index));
+                pending.extend(siblings.iter().filter_map(|&(child, _)| {
+                    let local = self.parent_affine(child, Some(id))?;
+                    Some(Visit::Branch(child, space.compose(local)))
+                }));
+            } else if !self.children(id).is_empty() {
+                pending.push(Visit::Sibling(id, self.children(id).len(), space));
             }
         }
-        best.map(|(_, hit)| hit).or_else(|| {
-            if INSPECT {
-                return inside.then_some(root);
-            }
-            if !drawable || style.pointer_events != PointerEvents::Auto {
-                return None;
-            }
-            let local = [x - bounds.x, y - bounds.y];
-            let size = [bounds.width, bounds.height];
-            let corners = self.styles.visual[root].corners;
-            let hit = if let Some(&edges) = self.styles.hit_slops.get(root) {
-                let slop = self.resolve_hit_slop(root, edges, bounds);
-                let [hit_x, hit_y] = [
-                    slop_coordinate(local[0], size[0], slop.left, slop.right),
-                    slop_coordinate(local[1], size[1], slop.top, slop.bottom),
-                ];
-                (0.0..=size[0]).contains(&hit_x)
-                    && (0.0..=size[1]).contains(&hit_y)
-                    && rounded_hit(corners, size, [hit_x, hit_y])
-                    && (inside || self.hit_slop_visible(root))
-            } else {
-                inside && rounded_hit(corners, size, local)
-            };
-            (hit && filter.is_none_or(|filter| filter(root, local))).then_some(root)
-        })
+        None
     }
 
-    fn hit_slop_visible(&self, id: NodeId) -> bool {
-        let Some(mut visible) = self.visual_bounds(id) else {
+    fn hit_target<const INSPECT: bool>(
+        &self,
+        id: NodeId,
+        local: [f32; 2],
+        bounds: Rect,
+        filter: Option<&HitFilter<'_>>,
+    ) -> bool {
+        if bounds.width <= 0.0 || bounds.height <= 0.0 {
             return false;
-        };
-        for clip in self
-            .ancestors(id)
-            .skip(1)
-            .filter(|&node| self.styles.flags[node].clips_children())
-        {
-            let Some(overlap) = self.node_to_surface(clip).and_then(|world| {
-                let bounds = crate::layout::scroll::clip_rect(
-                    self.bounds[clip],
-                    self.styles.flags[clip].clip_axes(),
-                );
-                world.bounds(bounds).intersection(visible)
-            }) else {
-                return false;
-            };
-            visible = overlap;
         }
-        true
+        let inside = bounds.contains(local[0], local[1]);
+        if INSPECT {
+            return inside;
+        }
+        let size = [bounds.width, bounds.height];
+        let corners = self.styles.visual[id].corners;
+        let hit = if let Some(&edges) = self.styles.hit_slops.get(id) {
+            let slop = self.resolve_hit_slop(id, edges, bounds);
+            let [x, y] = [
+                slop_coordinate(local[0], size[0], slop.left, slop.right),
+                slop_coordinate(local[1], size[1], slop.top, slop.bottom),
+            ];
+            bounds.contains(x, y)
+                && rounded_hit(corners, size, [x, y])
+                && (inside
+                    || self
+                        .bounds(id)
+                        .is_some_and(|rect| self.visible_rect(id, rect).is_some()))
+        } else {
+            inside && rounded_hit(corners, size, local)
+        };
+        hit && filter.is_none_or(|filter| filter(id, local))
     }
 }
 

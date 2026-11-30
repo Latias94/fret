@@ -35,7 +35,6 @@ impl UiTree {
     pub fn set_cursor(&mut self, id: NodeId, cursor: Option<CursorIcon>) {
         if self.kind(id).is_some() && self.styles.set_interaction_cursor(id, cursor) {
             self.invalidate_pointer_geometry();
-            self.reconcile_active_pointer_hover();
         }
     }
 
@@ -48,7 +47,8 @@ impl UiTree {
         self.input.hover_dirty = true;
     }
 
-    pub(crate) fn reconcile_active_pointer_hover(&mut self) {
+    /// Publishes pending hover, cursor, and capture changes at a frame boundary.
+    pub fn reconcile_active_pointer_hover(&mut self) {
         if !self.input.hover_dirty {
             return;
         }

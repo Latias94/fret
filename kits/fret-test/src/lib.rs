@@ -11,7 +11,7 @@ use fret_core::{
     input::{PointerPhase, UiCue},
     layout::{ViewportMetrics, layout_tree_with_text},
     observe::{CoreFrameStats, SnapshotMode, UiObserver, UiSnapshot},
-    paint::extract_draw_list_unobserved,
+    paint::{PaintCache, extract_draw_list_unobserved},
     text::{Blob, GenericFamily, TextLayoutCache},
 };
 use fret_data::{
@@ -81,6 +81,10 @@ impl UiObserver for Observer {
     fn on_frame(&self, stats: CoreFrameStats) {
         *self.0.lock().expect("test observer") = stats;
     }
+
+    fn wants_semantics_fingerprint(&self) -> bool {
+        true
+    }
 }
 
 /// Owns a retained tree and drives host-neutral input, layout, and paint.
@@ -94,6 +98,7 @@ pub struct FretTester {
     viewport: ViewportMetrics,
     elapsed: Duration,
     text: TextLayoutCache,
+    paint_cache: PaintCache,
     list: DrawList,
     observed: Arc<Mutex<CoreFrameStats>>,
     mounted: Option<MountedBlueprint>,
@@ -121,6 +126,7 @@ impl FretTester {
             viewport: ViewportMetrics::new(size),
             elapsed: Duration::ZERO,
             text,
+            paint_cache: PaintCache::new(),
             list: DrawList::new(),
             observed,
             mounted: None,
@@ -353,6 +359,7 @@ impl FretTester {
             tree: &mut self.tree,
             store: &mut self.store,
             text: &mut self.text,
+            paint_cache: &mut self.paint_cache,
             draw_list: &mut self.list,
         };
         #[cfg(feature = "widgets")]
@@ -394,7 +401,14 @@ impl FretTester {
     /// Re-extracts the current UI to catch a stale retained paint stream after a pump.
     pub fn check_retained_paint(&mut self) -> Result<(), TestError> {
         let mut fresh = DrawList::new();
-        extract_draw_list_unobserved(&self.tree, self.root, &mut self.text, 1.0, &mut fresh);
+        extract_draw_list_unobserved(
+            &self.tree,
+            self.root,
+            &mut self.text,
+            &mut self.paint_cache,
+            1.0,
+            &mut fresh,
+        );
         (fresh.fingerprint() == self.list.fingerprint())
             .then_some(())
             .ok_or(TestError::StalePaint)

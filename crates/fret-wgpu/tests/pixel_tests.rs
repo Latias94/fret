@@ -26,7 +26,7 @@ use bytemuck::Pod;
 use fret_core::{
     NodeKind, NodeStyle, UiTree,
     layout::Length,
-    paint::extract_draw_list,
+    paint::{PaintCache, extract_draw_list},
     text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
 };
 use fret_render::{
@@ -1659,11 +1659,11 @@ fn shared_atlas_isolates_font_namespaces_and_revisions() {
     let extract = |tree: &mut UiTree, node, text: &mut TextLayoutCache, list: &mut DrawList| {
         let bounds = Rect::new(8.0, 16.0, 96.0, 96.0);
         tree.set_bounds(node, bounds);
-        extract_draw_list(tree, node, text, 1.0, list);
+        extract_draw_list(tree, node, text, &mut PaintCache::new(), 1.0, list);
         // Align the pen so the two fonts also collide in the same subpixel bin.
         let glyph = list.glyphs()[0];
         tree.set_bounds(node, bounds.translated([8.0 - glyph.x, 64.0 - glyph.y]));
-        extract_draw_list(tree, node, text, 1.0, list);
+        extract_draw_list(tree, node, text, &mut PaintCache::new(), 1.0, list);
     };
     extract(&mut tree_a, label_a, &mut text_a, &mut list_a);
     extract(&mut tree_b, label_b, &mut text_b, &mut list_b);

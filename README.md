@@ -92,6 +92,7 @@ flowchart LR
 ```
 
 Your game engine keeps full ownership of the window, event loop, fixed-timestep simulation, MSAA/HDR render graph, and 3D picking arbitration (`PointerEvents` / `WorldUiHit`).
+Keep a `fret_core::paint::PaintCache` with the retained draw list and text cache to reuse paint order across frames.
 
 ---
 

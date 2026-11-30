@@ -194,6 +194,7 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
     )
     .unwrap();
     tree.set_focus(Some(target));
+    tree.reconcile_pointer_hover(root);
     tree.drain_cues();
     let _ = tree.dispatch_input(root, confirm);
     assert!(tree.drain_cues().is_empty());

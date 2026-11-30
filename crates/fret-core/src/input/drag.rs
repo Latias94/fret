@@ -259,7 +259,7 @@ impl UiTree {
                 return None;
             }
             let [x, y] = self.node_inverse(id)?.point(point);
-            let rect = self.bounds[id];
+            let rect = self.bounds(id)?;
             let third = (y - rect.y) / rect.height * 3.0;
             let zone = match target.vertical_zones {
                 true if third < 1.0 => DropZone::Before,

@@ -10,6 +10,7 @@ pub mod observe;
 pub mod paint;
 mod removals;
 pub mod semantics;
+mod spatial;
 mod state;
 pub mod text;
 pub mod tree;

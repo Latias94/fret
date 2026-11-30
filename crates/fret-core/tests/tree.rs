@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use fret_core::layout::{Display, EdgeInsets, GridTrack, Length, Overflow};
-use fret_core::semantics::SemanticsRole;
+use fret_core::semantics::{A11yChange, SemanticsRole};
 use fret_core::{
     ActionId, ChangeSource, DirtyFlags, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton,
     PointerEvents, PointerId, PseudoState, UiAction, UiTree, UiValue,
@@ -23,11 +23,11 @@ fn pointer_events_respect_unclipped_overflow_and_structure_dirties_a11y() {
     let child = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.set_bounds(root, Rect::new(0.0, 0.0, 10.0, 10.0));
     tree.set_bounds(child, Rect::new(12.0, 0.0, 10.0, 10.0));
-    tree.clear_a11y_dirty();
+    let mut a11y = tree.subscribe_a11y();
     tree.append_child(root, child).unwrap();
     assert_eq!(tree.hit_test(root, 15.0, 5.0), Some(child));
     tree.clear_dirty();
-    assert!(tree.a11y_dirty().any(|(id, _)| id == root));
+    assert!(a11y.pull(&tree).unwrap().any(|(id, _)| id == root));
     let mut style = tree.style(root).unwrap();
     style.pointer_events = PointerEvents::BoxNone;
     tree.set_style(root, style.clone()).unwrap();
@@ -40,9 +40,9 @@ fn pointer_events_respect_unclipped_overflow_and_structure_dirties_a11y() {
     style.clip_children = true;
     tree.set_style(root, style).unwrap();
     assert_eq!(tree.hit_test(root, 15.0, 5.0), None);
-    tree.clear_a11y_dirty();
+    let mut a11y = tree.subscribe_a11y();
     assert!(tree.remove_subtree(child));
-    assert!(tree.a11y_dirty().any(|(id, _)| id == root));
+    assert!(a11y.pull(&tree).unwrap().any(|(id, _)| id == root));
 }
 
 #[test]
@@ -189,14 +189,15 @@ fn pseudo_drains_are_selective_and_dirty_a11y_only_when_semantic_bits_change() {
     let second = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.set_pseudo_state(first, PseudoState::DISABLED, true);
     tree.clear_dirty();
-    tree.clear_a11y_dirty();
+    let mut a11y = tree.subscribe_a11y();
 
     tree.set_pseudo_state(first, PseudoState::DISABLED | PseudoState::HOVERED, true);
     tree.set_pseudo_state(first, PseudoState::ACTIVE, true);
     tree.set_focus(Some(second));
     assert_eq!(tree.dirty_flags(first), DirtyFlags::PAINT);
-    assert!(!tree.a11y_dirty().any(|(id, _)| id == first));
-    assert!(tree.a11y_dirty().any(|(id, _)| id == second));
+    let changes: Vec<_> = a11y.pull(&tree).unwrap().map(|(id, _)| id).collect();
+    assert!(!changes.contains(&first));
+    assert!(changes.contains(&second));
     tree.clear_dirty();
 
     assert_eq!(
@@ -225,11 +226,21 @@ fn removed_subtrees_leave_no_pending_edits_or_invalidations() {
     tree.set_text_editing(leaf, true);
     tree.set_text_editing(leaf, false);
     tree.set_pseudo_state(leaf, PseudoState::ACTIVE, true);
+    let mut a11y = tree.subscribe_a11y();
     assert!(tree.remove_subtree(branch));
     assert_eq!(tree.dirty_nodes(), &[root]);
     assert!(tree.drain_finished_text_edits(|_| true).next().is_none());
     assert!(tree.drain_pseudo_dirty(|_| true).next().is_none());
-    assert_eq!(tree.a11y_dirty().count(), 1);
+    let changes: std::collections::HashMap<_, _> = a11y.pull(&tree).unwrap().collect();
+    assert_eq!(
+        changes,
+        [
+            (root, A11yChange::Full),
+            (branch, A11yChange::Removed),
+            (leaf, A11yChange::Removed)
+        ]
+        .into()
+    );
 }
 
 #[test]
@@ -299,25 +310,28 @@ fn clipping_style_changes_remain_dirty_until_a11y_acknowledges() {
         ("clip-children", UiValue::Bool(true), SemanticsRole::Box),
     ] {
         tree.clear_dirty();
-        tree.clear_a11y_dirty();
+        let mut a11y = tree.subscribe_a11y();
         assert!(tree.apply_property(node, name, &value));
         assert!(tree.style(node).unwrap().clips_children());
         assert_eq!(tree.semantic_node(node).unwrap().role, role);
         assert!(tree.dirty_flags(node).contains(DirtyFlags::A11Y));
         tree.clear_dirty();
-        assert_eq!(tree.a11y_dirty().count(), 1);
-        assert!(tree.a11y_dirty().any(|(id, _)| id == node));
-        tree.clear_a11y_dirty();
+        assert_eq!(
+            a11y.pull(&tree).unwrap().collect::<Vec<_>>(),
+            [(node, A11yChange::Full)]
+        );
         assert!(!tree.apply_property(node, name, &value));
-        assert!(!tree.has_a11y_dirty());
+        assert!(!a11y.has_pending(&tree));
 
         tree.set_style(node, NodeStyle::default()).unwrap();
         assert_eq!(tree.style(node).unwrap().overflow_y, Overflow::Visible);
         assert!(!tree.style(node).unwrap().clips_children());
         assert_eq!(tree.semantic_node(node).unwrap().role, SemanticsRole::Box);
         assert!(tree.dirty_flags(node).contains(DirtyFlags::A11Y));
-        assert_eq!(tree.a11y_dirty().count(), 1);
-        assert!(tree.a11y_dirty().any(|(id, _)| id == node));
+        assert_eq!(
+            a11y.pull(&tree).unwrap().collect::<Vec<_>>(),
+            [(node, A11yChange::Full)]
+        );
     }
 }
 

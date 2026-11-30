@@ -1,7 +1,7 @@
 use fret_core::{
     NodeKind, NodeStyle, UiTree,
     layout::{Length, Overflow, Position, Size, ViewportMetrics, layout_tree},
-    paint::extract_draw_list,
+    paint::{PaintCache, extract_draw_list},
     text::{TextEditConfig, TextLayoutCache, TextStyle},
 };
 use fret_render::{ClipShape, Color, Corners, DrawCmd, DrawList, QuadDecoration, Rect, UiSurface};
@@ -90,7 +90,14 @@ fn auto_isolation_applies_background_and_text_opacity_once() {
             })),
         )
         .unwrap();
-        extract_draw_list(&tree, root, &mut text, 1.0, &mut list);
+        extract_draw_list(
+            &tree,
+            root,
+            &mut text,
+            &mut PaintCache::new(),
+            1.0,
+            &mut list,
+        );
 
         renderer
             .prepare_with_resolver(&mut state, &queue, &list, TARGET, SURFACE, &text)
@@ -281,7 +288,14 @@ fn scrolled_hairline_keeps_coverage_and_clipped_input_loses_its_ring() {
             assert!(tree.set_focus_in(viewport, input));
         }
         assert!(tree.set_scroll_offset(viewport, [0.0, 16.125]));
-        extract_draw_list(&tree, viewport, &mut text, scale_factor, &mut list);
+        extract_draw_list(
+            &tree,
+            viewport,
+            &mut text,
+            &mut PaintCache::new(),
+            scale_factor,
+            &mut list,
+        );
         assert!(list.commands().iter().any(|cmd| matches!(
             cmd,
             DrawCmd::SdfQuad {
