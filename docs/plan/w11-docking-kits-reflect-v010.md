@@ -61,15 +61,20 @@
 
 ---
 
-## Part 4: `v0.1.0` Public Launch Alignment, Fresh Benchmarks, Goldens & Release Verification
+## Part 4: Official Registry Visual Redesign (`fret-ui-app` & `fret-ui-studio`), `v0.1.0` Public Launch Alignment, Fresh Benchmarks, Goldens & Release Verification
 
-1. **Version Alignment to `0.1.0`**:
+1. **Redesign `registries/fret-ui-app` (Coss UI Neutral) & `registries/fret-ui-studio` (Graphite Pro-Editor) strictly per [`docs/design-system.md`](../design-system.md) and [ADR-0011](../adr/0011-design-system-ui-state-and-composability.md)**:
+   - **2-Tier Token Coexistence**: Upgrade all 5 themes (`app/{dark,light,high-contrast}.fret`, `studio/{dark,light}.fret`) with neutral palettes, translucent hairlines, `rim.highlight`, tinted status backgrounds, and Studio low-fatigue RGB `axis.x`/`y`/`z` tokens — keeping `$app::*` and `$studio::*` density/radius/surface tokens namespace-scoped while both follow root `$env.color-scheme`!
+   - **App Priority Spine (`Field` + `InputGroup` + editable `NumberField`)**: Build `Field` to auto-wire `labelled-by` / `described-by` / `aria-invalid` across `Input`, `Select`, and `NumberField` with zero host Rust glue; build `InputGroup` sharing one outer border & `:focus-within` ring; replace `NumberField`'s giant Decrease/Increase buttons with an editable `tabular-nums` box + compact `−`/`+` icon steppers carrying accessible `"Decrease {label}"` / `"Increase {label}"` names and non-destructive invalid drafts with below-field errors!
+   - **Studio Priority Spine (`PropertyRow` + Relative/Absolute Multi-Selection)**: Hoist `PropertyRow`'s label column width out of hardcoded `76px` into a shared Inspector-managed reactive path (`inspector.label_width`) driven by a draggable vertical divider (`hit_slop` 6px) so `Vec3Row`, `ColorField`, `AssetReferenceField`, `ScrubNumber`, and long CJK labels stay vertically aligned; wire relative-drag (`+0.10` on `0.20`/`0.60` -> `0.30`/`0.70`) vs absolute-typing (`0.42` -> `0.42`/`0.42`) multi-selection + `Escape` cancel + 1-transaction Undo; enforce unambiguous iconography (**short bar + reset arrow** for override, **diamond** strictly for keyframes, **dashed border** for empty asset slots / drop lines, lock + copy + reason for read-only).
+   - **Refactor all 28 components & galleries**: Use compound composable templates (`param` defaults, `...rest`, caller `class` merge, `on-*` forwarding, `part="..."`, container `<button>`), Lucide vector `icon`s, real continuous `Slider`, borderless menu/select/command/checkbox/switch rows, per-side borders & rounded-rect clipping, `tabular-nums`, and proper `line-height`/`letter-spacing`. Redesign `app/gallery.fret` and `studio/gallery.fret` into cohesive showcase layouts, add a **Dual-Registry Same-Window Acceptance Test & Golden** (dark App Project Settings `Dialog` with `36px` controls opened inside a dark Studio Editor window with `26–28px` Inspector rows, verifying simultaneous dark/light switching with zero density bleed!), re-capture all sRGB goldens, verify zero `.notdef` tofu, and update `README.md` hero images!
+2. **Version Alignment to `0.1.0`**:
    - Align workspace version in root `Cargo.toml`, `kits/Cargo.toml`, all 7 core crate internal deps (`fret-render`, `fret-core`, `fret-a11y`, `fret-data`, `fret-wgpu`, `fret-widgets`, `fret-host`), `benches/fret-bench/Cargo.toml`, `docs/`, `README.md`, and `CHANGELOG.md` to **`0.1.0`**.
-2. **Fresh Benchmarks, Goldens & Showcases**:
+3. **Fresh Benchmarks, Goldens & Showcases**:
    - Re-run `B1`–`B7` benchmarks in `benches/fret-bench/` and regenerate `RESULTS.json` + `RESULTS.md` from one clean run;
-   - Re-verify all 7 sRGB registry goldens (`app-{light,dark,rtl,high-contrast}`, `studio-{light,dark,rtl}`) with zero `.notdef` tofu and clean antialiased rotated chevrons;
+   - Re-verify all 7 sRGB registry goldens (`app-{light,dark,rtl,high-contrast}`, `studio-{light,dark,rtl}`);
    - Verify all 3 showcases (`embedded_3d_sandbox`, `live_hud`, `editor --features vello`) both interactively and `--headless`.
-3. **Final Packaging & Documentation Audit**:
+4. **Final Packaging & Documentation Audit**:
    - Update `README.md`, `docs/contracts.md`, `docs/architecture.md`, `docs/why-fret.md`, `docs/engine-integration.md`, `docs/fret-language-spec.md`, `skills/fret-authoring/SKILL.md`, and ADRs to match final `v0.1.0`;
    - Run `cargo publish --workspace --dry-run` in a clean target dir and byte-verify `LICENSE-MIT`, `LICENSE-APACHE`, and `README.md` in all 7 core `.crate` tarballs!
 

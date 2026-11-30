@@ -48,15 +48,22 @@
 2. **Rounded-rect child & texture clipping + true oriented/rotated clip planes**:
    - Extend `DrawCmd::PushClip` / per-instance clip descriptors with optional `corners: [f32; 4]` (rounded-rect SDF clip mask in `sdf_quad.wgsl`, `glyph.wgsl`, `sprite.wgsl`, `external_texture.wgsl`), and add `corners: [f32; 4]` to `Sprite` & `ExternalTexture` so rounded cards, rounded scroll lists, rounded popovers, and rounded avatars/viewports clip cleanly without custom materials.
    - Replace `transformed_bounds` AABB inflation for rotated/projective `PushClip` with true oriented clip-space coordinates (passing local clip inverse/planes per clipped instance or scoped transform clip), fixing both rotated-clip leakage and projective `PushClip` silently turning into a no-op!
-3. **Rich `SdfQuad` shadows, built-in linear gradients, HiDPI 9-slice scale & extended texture samplers**:
-   - Extend `SdfQuad` shadow parameters from scalar `shadow_blur` to compact `(shadow_offset: [f32; 2], shadow_spread: f32, shadow_blur: f32, shadow_color: Color)` (supporting elevation drop shadows, spread rings, and colored focus glows in `sdf_quad.wgsl`).
-   - Add compact built-in 2-stop `LinearGradient { angle, start, end }` support inside `sdf_quad.wgsl` (keeping total built-in WGSL files `<= 5`) so themes/buttons/headers don't need custom shaders for standard linear gradients.
+3. **Rich `SdfQuad` Coss/Studio polish (shadows, `rim_color`, focus `ring`, `padding-box` borders, linear gradients), lightweight vector `Icon` via `GlyphAtlas`, selective backdrop blur, HiDPI 9-slice & samplers**:
+   - Extend `SdfQuad` & `sdf_quad.wgsl` (keeping total built-in WGSL files `<= 5`, **0 extra nodes and 0 extra draw calls** per [`docs/design-system.md`](../design-system.md)):
+     - **`padding-box` translucent borders** (stop fill from muddying `rgba(255,255,255,0.10)` hairlines) + **`border_style: Solid | Dashed`** (1-bit flag in `sdf_quad.wgsl` for empty asset reference slots & drop insertion lines);
+     - **`rim_color: Color`** (`1px` top inner edge highlight reproducing Coss UI's tactile lighting inside the same quad);
+     - **`ring_width: f32` + `ring_offset: f32` + `ring_color: Color`** (non-layout-shifting outer focus/selection halo with `1px` breathing gap, remaining visible even over red `:invalid` borders!);
+     - **Analytical dual shadow** (tight 1px contact shadow + `(shadow_offset: [f32; 2], shadow_spread: f32, shadow_blur: f32, shadow_color: Color)`);
+     - Compact 2-stop **`LinearGradient { angle, start, end }`**.
+   - **Lightweight Vector `NodeKind::Icon` via `GlyphAtlas`**: rasterize Lucide-compatible 24×24 SVG stroke/fill path data directly into `GlyphAtlas` alpha pages at exact physical DPI and batch directly into `DrawCmd::GlyphRun` (**0 new WGSL shaders, 0 extra draw calls**, full `color` tinting — replacing ASCII `-`/`+`/`x` and jagged rotated chevron hacks!).
+   - **Optional Overlay Backdrop Blur**: expose an opt-in pre-pass backdrop blur (`backdrop_blur: f32`) strictly for floating overlays (`Dialog` scrim, `CommandPalette`, glass `Popover` — zero cost when unused!).
    - Add optional `inset_scale: f32` (default `1.0`) on `NineSliceInsets` so 2x/HiDPI sprite atlases render 9-slice borders at exact logical thickness, and support `Repeat` address mode + `Linear` mipmap filtering on `Sprite`/`ExternalTexture`.
 4. **GPU Pixel Tests (`crates/fret-wgpu/tests/pixel_tests.rs`)**:
    - 125% and 150% DPI 1px border & adjacent panel seam pixel tests;
    - Rounded container clipping child quads, text, and `ExternalTexture` inside corner radius (zero corner bleed);
    - Rotated `45°` clip container clipping children strictly along rotated edges;
-   - Offset colored drop shadow, built-in linear gradient, 2x HiDPI 9-slice border thickness, and repeating texture tiling pixel tests.
+   - Coss-style `padding-box` translucent hairline + `rim_color` top highlight + `ring_width` focus halo + offset colored dual shadow + built-in linear gradient;
+   - `NodeKind::Icon` SVG vector rendering at 1x and 2x DPI batched inside `GlyphRun` with `color` tinting, 2x HiDPI 9-slice border thickness, and repeating texture tiling pixel tests.
 
 ---
 
