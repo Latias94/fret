@@ -308,14 +308,15 @@ publish only a successful validation and patch transaction. [Sandbox ADR](adr/00
 
 Register `MaterialDesc { target, pipeline, shader_clipped, batchable, extra_layout }` with the
 renderer. Use its globals and instance layouts in groups 0 and 1 and prefix your WGSL with
-`QUAD_SHADER_PRELUDE`. Group 2 can carry caller textures, storage buffers, or animation data.
-Update this group with `set_material_bind_group` to reuse the instances already prepared for
-that material. Pipeline replacement or removal affects only states using its registration.
-For many four-vertex quads, use a batchable
-pipeline and preserve the shader clip. For particles, set the custom draw's `vertex_count` to six
-vertices per particle and pull attributes with `vertex_index` in one additive draw. The renderer
-preserves paint order for this draw. Use premultiplied blend inputs where the pipeline requires
-them. [Extension ADR](adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
+`fret_render::QUAD_SHADER_PRELUDE` for offline validation and pipeline creation (also re-exported
+at `fret_wgpu::renderer::QUAD_SHADER_PRELUDE`). Group 2 can carry caller textures, storage
+buffers, or animation data. Update this group with `set_material_bind_group` to reuse the
+instances already prepared for that material. Pipeline replacement or removal affects only states
+using its registration. For many four-vertex quads, use a batchable pipeline and preserve the
+shader clip. For particles, set the custom draw's `vertex_count` to six vertices per particle and
+pull attributes with `vertex_index` in one additive draw. The renderer preserves paint order for
+this draw. Use premultiplied blend inputs where the pipeline requires them.
+[Extension ADR](adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
 
 Spine2D and Live2D can render into external textures before the UI pass. This supports their
 native multi-slot compositing and masks. A caller with one compatible interleaved material can

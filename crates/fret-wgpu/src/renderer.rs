@@ -28,12 +28,13 @@ use crate::atlas::{GlyphAtlas, GlyphPins, GlyphRaster, MAX_GLYPH_Q4};
 use crate::batch::{BatchBreak, BatchKey, Batcher, Bounds, Pipeline};
 
 use clip::ClipState;
+pub use fret_render::QUAD_SHADER_PRELUDE;
 pub(crate) use resources::texture_binding;
 use resources::{
     BuiltinShaders, Globals, LayerBlendPipelines, PipelineSet, TextureBinding, TextureSlot,
     Uniforms, buffer_layout, instance_buffer, texture_layout,
 };
-pub use resources::{ExternalTextureDesc, QUAD_SHADER_PRELUDE, TextureLease, TextureSamplerDesc};
+pub use resources::{ExternalTextureDesc, TextureLease, TextureSamplerDesc};
 #[cfg(feature = "vello")]
 pub use texture_transaction::TextureTransaction;
 

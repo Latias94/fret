@@ -7,6 +7,7 @@ mod batching;
 pub mod draw_list;
 mod font;
 mod icon;
+mod quad_shader;
 pub mod surface;
 pub mod types;
 mod visual;
@@ -18,6 +19,7 @@ pub use draw_list::{
 };
 pub use font::{FontResolver, FontSource, font_resolver};
 pub use icon::{Icon, IconId, IconPath, IconStyle};
+pub use quad_shader::QUAD_SHADER_PRELUDE;
 pub use surface::UiSurface;
 pub use types::{
     Affine2d, AlphaMode, Color, ColorTransfer, Corners, GlyphKey, MaterialId, NineSliceInsets,

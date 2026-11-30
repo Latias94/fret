@@ -1,7 +1,8 @@
 use std::io::Cursor;
 use std::time::Instant;
 
-use fret_host::hot_reload::{AtlasPage, FsAssetProvider};
+use fret_data::atlas::AtlasPage;
+use fret_host::hot_reload::FsAssetProvider;
 use fret_render::{AlphaMode, ColorTransfer, MaterialId, TextureId, UiSurface};
 use fret_wgpu::renderer::QUAD_SHADER_PRELUDE;
 use fret_wgpu::{

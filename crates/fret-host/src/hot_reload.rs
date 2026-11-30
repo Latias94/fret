@@ -1,9 +1,8 @@
-//! Host-side asset watching and atlas metadata loading.
+//! Host-side asset watching.
 
-mod atlas;
 #[cfg(not(target_arch = "wasm32"))]
 mod fs;
 
-pub use atlas::{AtlasError, AtlasPage, AtlasSprite, ResourceMap};
+pub use fret_data::atlas::{AtlasError, AtlasPage, AtlasSprite, ResourceMap};
 #[cfg(not(target_arch = "wasm32"))]
 pub use fs::{AssetChanges, FsAssetError, FsAssetProvider};

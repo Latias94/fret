@@ -38,6 +38,10 @@ Games and cross-platform GPU tools require runtime theme switching (Dark/Light/H
   1. Dev-time `fret-host::hot_reload` (`notify` updates `rev` for `.fret`, transitive `import`s, `tex-packer` JSON, `.ttf`/`.otf`, and `.wgsl`);
   2. Release single-binary `EmbeddedAssets` (`include_bytes!`, also powering the self-hosted Visual Inspector) and engine `.pak` VFS;
   3. WASM/WebGPU async `fetch()` (returns `Pending` until Promise resolves and bumps `rev`, then mounts cleanly on the next frame).
+- The `fret-data` `atlas` feature exposes `fret_data::atlas::ResourceMap::from_tex_packer` to parse
+  descriptor bytes into logical page image URIs and sprite regions. `ResourceMap::sprites()` yields
+  `(&str, AtlasSprite)` pairs in ascending sprite name order for deterministic cooking. Callers
+  load and decode page images and register textures.
 
 ### 5. Sandboxed Extensibility (`MountId`, `SandboxPolicy`, Shadow `BlueprintDraft` Rollback)
 - Untrusted mounts (game mods, editor plugins, LLM streaming UI) bind under a `MountId` with a mandatory namespace prefix (`mod.<id>.*` / `ai.<id>.*`), enforced `SandboxLimits` (`max_nodes`, `max_depth`, `max_for_items`, `max_bindings`, `max_computed`, `max_expr_ops`, `max_string_bytes`, `max_patch_ops_per_batch`), and `SandboxPolicy`:
