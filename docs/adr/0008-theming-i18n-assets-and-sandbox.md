@@ -30,7 +30,7 @@ Games and cross-platform GPU tools require runtime theme switching (Dark/Light/H
 
 ### 4. Sans-IO `AssetProvider` & Canonical `AssetUri` (`fret-data`)
 - Core crates NEVER call `std::fs`, `notify`, `tokio`, or `wasm-bindgen`.
-- All `.fret` asset references use normalized forward-slash logical `AssetUri`s (rejecting `..` traversal and OS drive/backslash paths), resolved through one host-supplied trait:
+- A document's `AssetRef` resolves relative to its declaring file, including parent segments that remain within the logical or package root. The provider only receives canonical, portable `AssetUri`s. Each canonical import is parsed once per load with bounded depth, files, and alias projections:
   - `AssetBytes::{Static(&'static [u8]), Shared(Arc<[u8]>)}` (zero-alloc for `include_bytes!`, zero-copy for mmap/`.pak`/WASM/`parley::fontique::Blob`).
   - `AssetStatus::{Ready { bytes, rev }, Pending, NotFound, Error(SmolStr)}`.
   - `trait AssetProvider { fn fetch(&mut self, uri: &str) -> AssetStatus; fn revision(&self, uri: &str) -> Option<u64>; }`.
@@ -38,10 +38,9 @@ Games and cross-platform GPU tools require runtime theme switching (Dark/Light/H
   1. Dev-time `fret-host::hot_reload` (`notify` updates `rev` for `.fret`, transitive `import`s, `tex-packer` JSON, `.ttf`/`.otf`, and `.wgsl`);
   2. Release single-binary `EmbeddedAssets` (`include_bytes!`, also powering the self-hosted Visual Inspector) and engine `.pak` VFS;
   3. WASM/WebGPU async `fetch()` (returns `Pending` until Promise resolves and bumps `rev`, then mounts cleanly on the next frame).
-- The `fret-data` `atlas` feature exposes `fret_data::atlas::ResourceMap::from_tex_packer` to parse
-  descriptor bytes into logical page image URIs and sprite regions. `ResourceMap::sprites()` yields
-  `(&str, AtlasSprite)` pairs in ascending sprite name order for deterministic cooking. Callers
-  load and decode page images and register textures.
+- The `fret-data` `atlas` feature exposes `ResourceMap::from_tex_packer` and an offline builder.
+  Sprite records reference a page index, store trim, rotation and slice metadata, and serialize
+  without device identifiers. Callers decode page images and supply their own texture IDs.
 
 ### 5. Sandboxed Extensibility (`MountId`, `SandboxPolicy`, Shadow `BlueprintDraft` Rollback)
 - Untrusted mounts (game mods, editor plugins, LLM streaming UI) bind under a `MountId` with a mandatory namespace prefix (`mod.<id>.*` / `ai.<id>.*`), enforced `SandboxLimits` (`max_nodes`, `max_depth`, `max_for_items`, `max_bindings`, `max_computed`, `max_expr_ops`, `max_string_bytes`, `max_patch_ops_per_batch`), and `SandboxPolicy`:

@@ -12,10 +12,11 @@ mod motion;
 pub mod patch;
 pub mod reflect;
 pub mod sandbox;
+pub mod schema;
 pub mod store;
 pub mod value;
 pub use blueprint::{
-    BlueprintEntry, BlueprintError, BlueprintNode, PropExpr, SourceSpan, UiBlueprint,
+    BlueprintEntry, BlueprintError, BlueprintNode, Diagnostic, PropExpr, SourceSpan, UiBlueprint,
     parse_blueprint,
 };
 pub use fret_core::{ActionId, ActionInterner};

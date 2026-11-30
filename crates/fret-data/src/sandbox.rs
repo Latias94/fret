@@ -6,9 +6,10 @@ use crate::{
     blueprint::{invalid, namespace_segment},
     macros::{accessors, data_records},
     patch::{
-        MountedBlueprint, canonical_property, is_flow, is_text_tag, mount_internal, patch_draft,
+        CompiledModule, MountedBlueprint, canonical_property, is_flow, is_text_tag, mount_internal,
+        patch_draft,
     },
-    value::{is_system_token, token_path},
+    value::{is_asset_path, is_system_token, token_path},
 };
 use fret_core::UiTree;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -179,6 +180,50 @@ impl SandboxPolicy {
 }
 
 impl Sandbox {
+    fn tightened(&self, policy: &SandboxPolicy) -> Checked<Self> {
+        if policy.trusted {
+            return Ok(self.clone());
+        }
+        let mut next = self.policy.as_ref().clone();
+        next.allowed_namespaces
+            .retain(|namespace| policy.allowed_namespaces.contains(namespace));
+        next.allowed_tags = SandboxTags(next.allowed_tags.0 & policy.allowed_tags.0);
+        next.readable_host_paths
+            .retain(|path| policy.readable_host_paths.contains(path));
+        next.writable_host_paths
+            .retain(|path| policy.writable_host_paths.contains(path));
+        next.allowed_assets
+            .retain(|path| policy.allowed_assets.contains(path));
+        next.allowed_actions.retain(|action, current| {
+            let Some(grant) = policy.allowed_actions.get(action) else {
+                return false;
+            };
+            if let Some(confirmation) = &grant.confirmation {
+                current.confirmation = Some(confirmation.clone());
+            }
+            true
+        });
+        let previous = &mut next.limits;
+        let current = policy.limits;
+        previous.max_nodes = previous.max_nodes.min(current.max_nodes);
+        previous.max_depth = previous.max_depth.min(current.max_depth);
+        previous.max_for_items = previous.max_for_items.min(current.max_for_items);
+        previous.max_bindings = previous.max_bindings.min(current.max_bindings);
+        previous.max_computed = previous.max_computed.min(current.max_computed);
+        previous.max_expr_ops = previous.max_expr_ops.min(current.max_expr_ops);
+        previous.max_string_bytes = previous.max_string_bytes.min(current.max_string_bytes);
+        previous.max_patch_ops_per_batch = previous
+            .max_patch_ops_per_batch
+            .min(current.max_patch_ops_per_batch);
+        Self::new(&next, Some(&self.namespace))?.ok_or_else(|| {
+            issue(
+                ValidationKind::Namespace,
+                Span::default(),
+                "expected an untrusted policy",
+            )
+        })
+    }
+
     accessors! {
         fn new(policy: &SandboxPolicy, namespace: Option<&MountId>) -> Checked<Option<Self>> = {
             if policy.trusted { return Ok(None); }
@@ -201,6 +246,7 @@ impl Sandbox {
                     && (!write || self.policy.writable_host_paths.contains(name)),
                 Local => self.namespace.contains(name),
                 Token => !write && (self.namespace.contains(name) || is_system_token(name)),
+                Asset => !write && name.strip_prefix("$asset::").is_some_and(|uri| self.policy.allowed_assets.contains(uri)),
             };
             let kind = if write { ValidationKind::WritePath } else { ValidationKind::ReadPath };
             (visible && allowed).then_some(()).ok_or_else(|| issue(kind, span, format!("path `{name}` is not accessible")))
@@ -213,24 +259,27 @@ impl Sandbox {
         };
         pub(crate) fn confirmation(&self, name: &str) -> Option<&str> =
             self.policy.allowed_actions.get(name)?.confirmation.as_deref();
-        pub(crate) fn validate(&self, source: &UiBlueprint, store: &DataStore, template: &str) -> Checked<()> = {
+        pub(crate) fn validate_source(&self, source: &UiBlueprint) -> Checked<()> = {
             let policy = &self.policy;
             let computed = source.declarations("computed").count();
             policy.limits.check(SandboxLimit::Computed, computed, Span::default())?;
             Scan { limits: policy.limits, tags: policy.allowed_tags, nodes: 0, bindings: 0 }
-                .nodes(&source.declarations, 1, false)?;
+                .nodes(&source.declarations, 1, false)
+        };
+        pub(crate) fn validate_module(&self, module: &CompiledModule, store: &DataStore, template: &str) -> Checked<()> = {
+            let source = module.documents();
             for node in source.declarations("extern") {
                 self.access(store, node.name()?, PathOrigin::Host, false, node.span)?;
             }
             let locals = source.declarations.iter().filter(|node| is_definition(node))
                 .map(|node| source.qualified(node).map(std::borrow::Cow::into_owned)).collect::<Result<FxHashSet<_>, _>>()?;
-            let manifest = source.manifest_for(template)?;
+            let manifest = module.manifest(template)?;
             for (paths, write) in [(&manifest.read_paths, false), (&manifest.write_paths, true)] {
                 for entry in paths {
                     use PathOrigin::*;
                     let name = entry.name.as_str();
-                    let origin = if token_path(name) { Token } else if locals.contains(name) { Local } else { Host };
-                    let scoped = (origin != Host && !is_system_token(name)).then(|| self.namespace.qualify(name));
+                    let origin = if is_asset_path(name) { Asset } else if token_path(name) { Token } else if locals.contains(name) { Local } else { Host };
+                    let scoped = (matches!(origin, Local | Token) && !is_system_token(name)).then(|| self.namespace.qualify(name));
                     self.access(store, scoped.as_deref().unwrap_or(name), origin, write, entry.span)?;
                 }
             }
@@ -307,7 +356,6 @@ impl Scan {
                     self.limits.check(SandboxLimit::Bindings, self.bindings, span)?;
                     text.as_str()
                 }
-                PropExpr::Compiled(_) => return Err(invalid(span, "expected a source expression").into()),
             };
             self.string(text, span)
         };
@@ -344,7 +392,7 @@ impl BlueprintDraft {
                     return Err(issue(ValidationKind::StaleDraft, Span::default(), "draft source has changed"));
                 }
                 let sandbox = match mounted.sandbox() {
-                    Some(sandbox) => Some(sandbox.clone()),
+                    Some(sandbox) => Some(sandbox.tightened(policy)?),
                     None => Sandbox::new(policy, Some(mounted.namespace()))?,
                 };
                 let mut ops = ops.into_iter().enumerate().peekable();

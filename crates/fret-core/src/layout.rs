@@ -75,6 +75,8 @@ records! {
         pub start: Length, pub end: Length, pub top: Length, pub bottom: Length,
         pub left: Option<Length>, pub right: Option<Length>,
     }
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    pub struct InlineEdgePrecedence(u8);
 }
 
 pub(crate) const DEFAULT_ROOT_FONT_SIZE: f32 = 16.0;
@@ -128,10 +130,26 @@ impl EdgeInsets {
     }
 
     accessors! {
-        fn physical(self, direction: Direction) -> Edges<Length> = {
+        fn physical(self, direction: Direction, precedence: InlineEdgePrecedence) -> Edges<Length> = {
             let (left, right) = if direction.is_rtl() { (self.end, self.start) } else { (self.start, self.end) };
-            Edges { left: self.left.unwrap_or(left), right: self.right.unwrap_or(right), top: self.top, bottom: self.bottom }
+            let (left_bit, right_bit) = if direction.is_rtl() { (2, 1) } else { (0, 3) };
+            let choose = |bit: u8, physical: Option<Length>, logical| if (precedence.0 & (1_u8 << bit)) != 0_u8 {
+                logical
+            } else { physical.unwrap_or(logical) };
+            Edges { left: choose(left_bit, self.left, left), right: choose(right_bit, self.right, right), top: self.top, bottom: self.bottom }
         };
+    }
+}
+
+impl InlineEdgePrecedence {
+    /// Compares cascade order so newer logical edges override their mapped physical edges in either direction.
+    pub fn from_order([start, end, left, right]: [usize; 4]) -> Self {
+        let wins = [start > left, start > right, end > left, end > right];
+        Self(
+            wins.into_iter()
+                .enumerate()
+                .fold(0, |bits, (index, wins)| bits | (u8::from(wins) << index)),
+        )
     }
 }
 
@@ -156,7 +174,7 @@ impl UiTree {
             right,
             top,
             bottom,
-        } = slop.physical(direction);
+        } = slop.physical(direction, InlineEdgePrecedence::default());
         Edges {
             left: resolve(left, size.width),
             right: resolve(right, size.width),
@@ -279,6 +297,8 @@ impl StyleColumns {
         let tracks =
             |tracks: &[GridTrack]| tracks.iter().map(|track| track.resolve(context)).collect();
         let grid = self.grid.get(id);
+        let [padding_order, margin_order, inset_order] =
+            self.edge_precedence.get(id).copied().unwrap_or_default();
         let style = Style {
             size: size.map(Dimension::from),
             direction,
@@ -311,21 +331,21 @@ impl StyleColumns {
                 .get(id)
                 .copied()
                 .unwrap_or_default()
-                .physical(direction)
+                .physical(direction, inset_order)
                 .map(length_auto),
             padding: self
                 .padding
                 .get(id)
                 .copied()
                 .unwrap_or(EdgeInsets::ZERO)
-                .physical(direction)
+                .physical(direction, padding_order)
                 .map(percentage),
             margin: self
                 .margin
                 .get(id)
                 .copied()
                 .unwrap_or(EdgeInsets::ZERO)
-                .physical(direction)
+                .physical(direction, margin_order)
                 .map(length_auto),
             border: length(self.visual[id].border_width),
             gap: Size::ZERO.map(|_| gap),

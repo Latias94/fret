@@ -5,7 +5,6 @@ use fret_core::{
 use fret_data::blueprint::{PropExpr, SourceSpan, parse_blueprint, parse_blueprint_with_file_id};
 use fret_data::{BlueprintNode, DataStore, UiBlueprint, UiValue, patch::mount_blueprint};
 use fret_render::Color;
-use kdl::{KdlDocument, KdlIdentifier};
 
 fn declaration<'a>(ui: &'a UiBlueprint, tag: &str) -> &'a BlueprintNode {
     ui.declarations(tag).next().unwrap()
@@ -44,26 +43,31 @@ width (pct)50 "100vw" "safe-top+12" $ui::width "#18181bcc"
 }
 "##;
     let ui = parse_blueprint_with_file_id(source, 27).unwrap();
-    let raw = KdlDocument::parse_v2(source).unwrap();
     let style = declaration(&ui, "style");
     assert_eq!(style.span.start, source.find("style").unwrap());
     assert_eq!(style.arg(0).unwrap().as_str(), Some("#main"));
     let transition = &style.children[0];
-    let raw_entries = raw.nodes()[0].children().unwrap().nodes()[0].entries();
-    assert_eq!(transition.entries.len(), raw_entries.len());
-    for (entry, raw) in transition.entries.iter().zip(raw_entries) {
-        let span = raw.span();
+    let entries = [
+        ("bg", None, None),
+        ("duration=(ms)180", Some("duration"), Some("ms")),
+        ("(meta)ease-out", None, Some("meta")),
+        ("duration=\"0.2s\"", Some("duration"), None),
+    ];
+    assert_eq!(transition.entries.len(), entries.len());
+    let mut position = transition.span.start;
+    for (entry, (lexeme, name, annotation)) in transition.entries.iter().zip(entries) {
+        let start = position + source[position..].find(lexeme).unwrap();
         assert_eq!(
             entry.span,
             SourceSpan {
                 file_id: 27,
-                start: span.offset(),
-                len: span.len()
+                start,
+                len: lexeme.len()
             }
         );
-        assert_eq!(entry.name.as_deref(), raw.name().map(KdlIdentifier::value));
-        let annotation = raw.ty().map(KdlIdentifier::value);
+        assert_eq!(entry.name.as_deref(), name);
         assert_eq!(entry.annotation.as_deref(), annotation);
+        position = start + lexeme.len();
     }
     assert_eq!(transition.arg(1).unwrap().as_str(), Some("ease-out"));
     let duration = &transition.prop("duration").unwrap().value;
@@ -108,7 +112,7 @@ fn coerces_units_and_colors_in_value_contexts_only() {
         r##"
 style card { background "#ff0000"; locale "es"; }
 tokens { spanish "es"; suffix "ems"; dash "-s"; dot ".%"; }
-state delay "10s"
+state delay (s)10
 template Main {
     text "#1" value="50%" text="10s" font-family="100vw" locale="es"
     button "safe-start" label="#ff0000"
@@ -344,4 +348,51 @@ fn rejects_valueless_tokens_at_the_token_span() {
         assert_eq!(span.start, source.find("accent").unwrap());
         assert!(error.message.contains("token value"));
     }
+}
+
+#[test]
+fn reports_independent_errors_with_locations_and_a_spelling_hint() {
+    let source = "// café\ntemplat Main {}\nstate color #nan\nstate missing\n";
+    let error = parse_blueprint_with_file_id(source, 7).unwrap_err();
+    assert!(error.diagnostics.len() >= 3, "{error}");
+    let diagnostic = &error.diagnostics[0];
+    assert_eq!(
+        (diagnostic.span.file_id, diagnostic.line, diagnostic.column),
+        (7, 2, 1)
+    );
+    assert_eq!(diagnostic.snippet, "templat Main {}");
+    assert_eq!(diagnostic.suggestion.as_deref(), Some("template"));
+    assert!(error.to_string().contains("templat Main {}\n^"));
+}
+
+#[test]
+fn state_literals_keep_their_kind_and_deep_documents_are_rejected() {
+    let source =
+        r##"state channel "#facade"; state progress "50%"; state theme (color)"#facade";"##;
+    let document = parse_blueprint(source).unwrap();
+    let values: Vec<_> = document
+        .declarations("state")
+        .map(|state| &state.arg(1).unwrap().value)
+        .collect();
+    assert_eq!(
+        values,
+        [
+            &PropExpr::Literal(UiValue::Str("#facade".into())),
+            &PropExpr::Literal(UiValue::Str("50%".into())),
+            &PropExpr::Literal(UiValue::Color(Color::from_srgb8(250, 202, 222, 255)))
+        ]
+    );
+    let source = format!(
+        "template Main {{ {}{} }}",
+        "box {".repeat(10_000),
+        "}".repeat(10_000)
+    );
+    let error = parse_blueprint(&source).unwrap_err();
+    assert!(
+        error
+            .diagnostics
+            .iter()
+            .any(|item| item.message.contains("nesting depth")),
+        "{error}"
+    );
 }

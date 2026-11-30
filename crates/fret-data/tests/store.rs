@@ -4,15 +4,19 @@ use std::sync::{
 };
 
 use fret_core::{
-    ActionId, ChangeSource, CommitPolicy, DirtyFlags, EditMode, EditPhase, NodeKind, NodeStyle,
-    UiAction, UiTree, ValueEdit, WriteBinding, layout::Direction,
+    ActionId, ActiveInputDevice, ChangeSource, CommitPolicy, DirtyFlags, EditMode, EditPhase,
+    InputEvent, NodeKind, NodeStyle, SeatId, UiAction, UiTree, ValueEdit, WriteBinding,
+    layout::{Direction, Length, SafeEdge},
 };
 use fret_data::{
-    DataStore, MountId, PathId, PathOrigin, UiValue,
+    DataStore, MountId, PathId, PathOrigin, PathPrivacy, UiValue,
     expr::CompiledExpr,
     i18n::{L10nRequest, Localizer},
-    store::{FlushStats, StoreError},
+    parse_blueprint,
+    patch::{mount_blueprint, patch_blueprint},
+    store::{BindingExpr, FlushStats, StoreError},
 };
+use fret_render::Color;
 
 #[test]
 fn diamond_settles_once_before_structural_reads() {
@@ -115,7 +119,7 @@ fn removing_bindings_repairs_pending_work_and_reverse_indices() {
 
     let _ = store.set(path, UiValue::Str("two".into()));
     store.replace_bindings(&tree, kept, binding());
-    store.replace_bindings(&tree, first, Vec::new());
+    store.replace_bindings::<BindingExpr>(&tree, first, []);
     assert!(store.set(path, UiValue::Str("three".into())));
     store.unsubscribe_node(tree.id(), first);
     store.unsubscribe_node(tree.id(), last);
@@ -258,6 +262,45 @@ fn pre_applied_selectors_compare_against_the_seeded_selection() {
 }
 
 #[test]
+fn replacing_an_unsorted_binding_list_keeps_pending_work_and_uses_the_last_duplicate() {
+    use BindingExpr::Direct;
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+    let [label, discarded, focus] = ["label", "discarded", "focus"].map(|name| store.path(name));
+    let _ = store.set(label, "initial".into());
+    let _ = store.set(discarded, "wrong".into());
+    let _ = store.set(focus, true.into());
+    store.replace_bindings(
+        &tree,
+        node,
+        [
+            ("value".into(), Direct(label), None),
+            ("focusable".into(), Direct(focus), None),
+        ],
+    );
+    assert_eq!(store.flush(&mut tree).bindings_evaluated, 2);
+
+    assert!(store.set(label, "updated".into()));
+    store.replace_bindings(
+        &tree,
+        node,
+        [
+            ("value".into(), Direct(discarded), None),
+            ("focusable".into(), Direct(focus), None),
+            ("value".into(), Direct(label), None),
+        ],
+    );
+    assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
+    assert_eq!(tree.kind(node), Some(&NodeKind::Text("updated".into())));
+    assert!(tree.style(node).unwrap().focusable);
+
+    assert!(store.set(discarded, "still unrelated".into()));
+    assert_eq!(store.flush(&mut tree), FlushStats::default());
+}
+
+#[test]
 fn selector_work_is_bucketed_per_tree_and_removable_with_pending_work() {
     let mut store = DataStore::new();
     let selected = store.key::<i64>("selected");
@@ -270,7 +313,7 @@ fn selector_work_is_bucketed_per_tree_and_removable_with_pending_work() {
                 let expr =
                     CompiledExpr::compile_expr(&format!("selected == {index}"), |_| selected.id())
                         .unwrap();
-                store.replace_bindings(&tree, node, [("focusable".into(), Arc::new(expr), None)]);
+                store.replace_bindings(&tree, node, [("focusable".into(), expr, None)]);
                 node
             })
             .collect();
@@ -425,6 +468,298 @@ fn relative_local_edits_use_one_baseline_and_respect_an_external_write() {
     edit(&mut tree, &mut store, EditPhase::Live, -1.0, start + 3);
     assert!(store.set(path, 42_i64.into()));
     edit(&mut tree, &mut store, EditPhase::Cancel, 0.0, 42);
+}
+
+#[test]
+fn shared_input_tokens_never_replay_an_older_tree_stamp() {
+    let mut store = DataStore::new();
+    let mut older = UiTree::new();
+    let mut newer = UiTree::new();
+    let mut idle = UiTree::new();
+    let older_root = older.spawn(NodeKind::Box, NodeStyle::default());
+    let newer_root = newer.spawn(NodeKind::Box, NodeStyle::default());
+    let confirm = |device| InputEvent::Confirm {
+        seat: SeatId::PRIMARY,
+        device,
+    };
+    let _ = older.dispatch(
+        older_root,
+        confirm(ActiveInputDevice::Keyboard),
+        Default::default(),
+    );
+    older.set_reduced_motion(true);
+    let _ = newer.dispatch(
+        newer_root,
+        confirm(ActiveInputDevice::Gamepad),
+        Default::default(),
+    );
+    newer.set_reduced_motion(true);
+    newer.set_reduced_motion(false);
+    store.flush(&mut newer);
+    let device = store.find_path("ui.input.device").unwrap();
+    let motion = store.find_path("$env.reduced-motion").unwrap();
+    let device_revision = store.revision(device);
+    let motion_revision = store.revision(motion);
+
+    store.flush(&mut older);
+    store.remove_tree(newer.id());
+    store.flush(&mut idle);
+    store.flush(&mut older);
+    assert_eq!(store.get(device).and_then(UiValue::as_str), Some("gamepad"));
+    assert_eq!(store.get(motion), Some(&UiValue::Bool(false)));
+    assert_eq!(store.revision(device), device_revision);
+    assert_eq!(store.revision(motion), motion_revision);
+
+    let _ = older.dispatch(
+        older_root,
+        confirm(ActiveInputDevice::Keyboard),
+        Default::default(),
+    );
+    older.set_reduced_motion(false);
+    older.set_reduced_motion(true);
+    store.flush(&mut older);
+    assert_eq!(
+        store.get(device).and_then(UiValue::as_str),
+        Some("keyboard")
+    );
+    assert_eq!(store.get(motion), Some(&UiValue::Bool(true)));
+}
+
+#[test]
+fn retiring_mounts_reclaims_names_without_aliasing_existing_readers() {
+    let mut store = DataStore::new();
+    let mut tree = UiTree::new();
+    let mut peer = UiTree::new();
+    let host = store.key::<i64>("host_value");
+    let mirror = store.key::<i64>("mirror");
+    let _ = store.set_typed(host, 8);
+    let document = || {
+        parse_blueprint(
+            r#"
+state count 4
+computed total "count + host_value"
+tokens { base 2; }
+template Main { text "{total} {$base} {$missing}"; }
+"#,
+        )
+        .unwrap()
+    };
+    let namespace = MountId("test.session".into());
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        document(),
+        "Main",
+        Some(namespace.clone()),
+    )
+    .unwrap();
+    let count_name = namespace.qualify("count");
+    let count = store.find_path(&count_name).unwrap();
+    let watched = ["count", "total", "$base", "$missing"]
+        .map(|name| store.find_path(&namespace.qualify(name)).unwrap());
+    let label = peer.spawn(NodeKind::Text("".into()), NodeStyle::default());
+    let stale_expression = CompiledExpr::compile_expr("count + 1", |_| count).unwrap();
+    store.replace_bindings(&peer, label, [("value".into(), stale_expression, None)]);
+    store
+        .replace_computed([(mirror.id(), Some(CompiledExpr::Direct(count)))])
+        .unwrap();
+    store.flush(&mut peer);
+    assert_eq!(peer.kind(label), Some(&NodeKind::Text("5".into())));
+    assert_eq!(store.get_typed(mirror), Some(4));
+
+    mount.unmount(&mut tree, &mut store);
+    let fresh =
+        mount_blueprint(&mut tree, &mut store, document(), "Main", Some(namespace)).unwrap();
+    let replacement = store.find_path(&count_name).unwrap();
+    for id in watched {
+        assert_eq!(store.resolve_path(id), None);
+        assert_eq!(store.get(id), None);
+        assert_eq!(store.revision(id), None);
+        assert!(!store.set(id, 99_i64.into()));
+    }
+    assert_ne!(count, replacement);
+    assert_eq!(store.get(replacement), Some(&UiValue::I64(4)));
+    store.flush(&mut peer);
+    assert_eq!(peer.kind(label), Some(&NodeKind::Text("".into())));
+    assert_eq!(store.get_typed(mirror), None);
+
+    let fresh_id = fresh.tree_id();
+    store.remove_tree(fresh_id);
+    assert_eq!(store.find_path(&count_name), None);
+    assert_eq!(store.get_typed(host), Some(8));
+    store
+        .replace_computed([(mirror.id(), Some(CompiledExpr::Direct(host.id())))])
+        .unwrap();
+    store.flush(&mut peer);
+    assert_eq!(store.get_typed(mirror), Some(8));
+}
+
+#[test]
+fn dropped_anonymous_mounts_do_not_hide_later_paths_from_inspection() {
+    let mut store = DataStore::new();
+    let mut tree = UiTree::new();
+    let document = || parse_blueprint("state local 4\ntemplate Main { box; }").unwrap();
+    for _ in 0..80 {
+        let mount = mount_blueprint(&mut tree, &mut store, document(), "Main", None).unwrap();
+        let name = mount.namespace().qualify("local");
+        let id = store.find_path(&name).unwrap();
+        drop(mount);
+        store.flush(&mut tree);
+        assert_eq!(store.find_path(&name), None);
+        assert_eq!(store.resolve_path(id), None);
+    }
+    let baseline = store.inspect_paths(usize::MAX).count();
+    for index in 0..80 {
+        store.path(&format!("host.{index}"));
+    }
+    let last = store.path("host.final");
+    let _ = store.set(last, 42_i64.into());
+    assert_eq!(store.inspect_paths(6).count(), 6);
+    assert_eq!(store.inspect_paths(usize::MAX).count(), baseline + 81);
+    assert_eq!(
+        store.inspect_paths(usize::MAX).last(),
+        Some((last, "host.final", Some(&UiValue::I64(42))))
+    );
+}
+
+#[test]
+fn rejected_mount_transaction_restores_live_names_and_recycles_only_its_paths() {
+    let mut store = DataStore::new();
+    let mut tree = UiTree::new();
+    let baseline = parse_blueprint("state count 4\ntemplate Main { text \"{count}\"; }").unwrap();
+    let mut mount = mount_blueprint(&mut tree, &mut store, baseline, "Main", None).unwrap();
+    let new_name = mount.namespace().qualify("extra");
+    let old_name = mount.namespace().qualify("count");
+    let count = store.find_path(&old_name).unwrap();
+    let before = store.inspect_paths(usize::MAX).count();
+
+    let invalid = parse_blueprint(
+        r#"
+state count 5
+state extra 9
+computed loop "loop + 1"
+template Main { text "{extra}"; }
+"#,
+    )
+    .unwrap();
+    assert!(patch_blueprint(&mut tree, &mut store, &mut mount, invalid).is_err());
+    assert_eq!(store.inspect_paths(usize::MAX).count(), before);
+    assert_eq!(store.find_path(&new_name), None);
+    assert_eq!(store.find_path(&old_name), Some(count));
+    assert_eq!(store.get(count), Some(&UiValue::I64(4)));
+}
+
+#[test]
+fn non_finite_writes_are_rejected_at_every_numeric_leaf() {
+    let mut store = DataStore::new();
+    let path = store.path("value");
+    let invalid = [
+        UiValue::F64(f64::NAN),
+        UiValue::F64(f64::INFINITY),
+        UiValue::Vec2([0.0, f32::NEG_INFINITY]),
+        UiValue::Vec3([f32::NAN, 0.0, 1.0]),
+        UiValue::Vec4([0.0, 1.0, 2.0, f32::NAN]),
+        UiValue::Color(Color::from_linear(0.1, f32::NAN, 0.2, 1.0)),
+        UiValue::Length(Length::SafeInset(SafeEdge::Top, f32::INFINITY)),
+    ];
+    for value in invalid {
+        assert!(!store.set(path, value.clone()));
+        let object = std::collections::BTreeMap::from([("leaf".into(), value)]);
+        assert!(!store.set(path, UiValue::from(vec![UiValue::from(object)])));
+    }
+    assert_eq!(store.revision(path), Some(0));
+    store.set_default(path, 2_f64.into());
+    assert_eq!(store.get(path), Some(&UiValue::F64(2.0)));
+    let node = UiTree::new();
+    let action = UiAction::SetPath {
+        source: Default::default(),
+        path,
+        mode: EditMode::Absolute(f64::NAN.into()),
+        phase: EditPhase::Commit,
+        source_kind: ChangeSource::Keyboard,
+    };
+    assert_eq!(store.route_action(node.id(), action), None);
+}
+
+#[test]
+fn nested_value_changes_preserve_float_bits_and_reject_non_finite_computed_results() {
+    let mut store = DataStore::new();
+    let mut tree = UiTree::new();
+    let source = store.path("source");
+    let output = store.path("output");
+    let nested = |value| {
+        UiValue::from(std::collections::BTreeMap::from([(
+            "list".into(),
+            UiValue::from(vec![UiValue::Vec2([value, 7.0])]),
+        )]))
+    };
+    assert!(store.set(source, nested(0.0)));
+    store
+        .replace_computed([(output, Some(CompiledExpr::Direct(source)))])
+        .unwrap();
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 1);
+
+    assert!(store.set(source, nested(-0.0)));
+    assert!(!store.set(source, nested(-0.0)));
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 1);
+    assert_eq!(store.revision(output), Some(2));
+    let list = store.get(output).unwrap().as_object().unwrap()["list"]
+        .as_list()
+        .unwrap();
+    assert_eq!(list[0].as_vec2().unwrap()[0].to_bits(), (-0_f32).to_bits());
+
+    store
+        .replace_computed([(output, Some(CompiledExpr::literal(nested(f32::NAN))))])
+        .unwrap();
+    assert_eq!(store.flush(&mut tree).derived_evaluated, 1);
+    assert_eq!(store.revision(output), Some(2));
+    assert_eq!(store.flush(&mut tree), FlushStats::default());
+}
+
+#[test]
+fn secret_writes_advance_revisions_without_exposing_or_refreshing_the_value() {
+    let mut store = DataStore::new();
+    let mut tree = UiTree::new();
+    let path = store.key::<i64>("secret");
+    let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+    store.replace_bindings(&tree, node, [("value".into(), path.id(), None)]);
+    assert!(store.set_typed(path, 41));
+    store.flush(&mut tree);
+    assert!(store.set_privacy(path.id(), PathPrivacy::Secret));
+    assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
+    let revision = store.revision(path.id()).unwrap();
+
+    assert!(store.set_typed(path, 42));
+    assert!(!store.set_typed(path, 42));
+    assert_eq!(store.revision(path.id()), Some(revision + 1));
+    assert_eq!(store.get_typed(path), Some(42));
+    assert_eq!(store.flush(&mut tree), FlushStats::default());
+    assert_eq!(tree.kind(node), Some(&NodeKind::Text("".into())));
+    assert_eq!(
+        store
+            .inspect_paths(usize::MAX)
+            .find(|(id, _, _)| *id == path.id()),
+        Some((path.id(), "secret", None))
+    );
+}
+
+#[test]
+fn asset_paths_have_their_own_origin_and_never_route_ui_writes() {
+    let mut store = DataStore::new();
+    let tree = UiTree::new();
+    let asset = store.path_with_origin("$asset::icon", PathOrigin::Token);
+    assert_eq!(store.origin(asset), Some(PathOrigin::Asset));
+    assert_eq!(store.path("$asset::icon"), asset);
+    assert!(store.set(asset, "ready".into()));
+    let action = UiAction::SetPath {
+        source: Default::default(),
+        path: asset,
+        mode: EditMode::Absolute("wrong".into()),
+        phase: EditPhase::Commit,
+        source_kind: ChangeSource::Programmatic,
+    };
+    assert_eq!(store.route_action(tree.id(), action), None);
+    assert_eq!(store.get(asset).and_then(UiValue::as_str), Some("ready"));
 }
 
 #[test]

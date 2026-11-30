@@ -342,7 +342,11 @@ fn secret_values_are_redacted_and_lose_live_declarative_visibility() {
         store.path(&format!("entry.{index}"));
     }
     assert_eq!(store.inspect_paths(6).count(), 6);
-    assert_eq!(store.inspect_paths(usize::MAX).count(), 50);
+    assert!(
+        store
+            .inspect_paths(usize::MAX)
+            .any(|(_, name, _)| name == "entry.99")
+    );
 }
 
 #[test]
@@ -1080,7 +1084,7 @@ fn granted_texture_uris_need_only_asset_permission() {
     let mut store = DataStore::new();
     let mut policy = policy();
     policy.allow_asset("art/icon.png");
-    let texture = store.key::<TextureId>("art/icon.png");
+    let texture = store.key::<TextureId>("$asset::art/icon.png");
     let _ = store.set_typed(texture, TextureId(19));
     let mounted = mount(
         r#"template Main { sprite atlas="art/icon.png"; }"#,
@@ -1104,7 +1108,7 @@ fn assets_on_action_entries_still_require_action_permission() {
     let mut source = parse_blueprint("template Main { button on-click=accept; }").unwrap();
     let button = &mut source.declarations[0].children[0];
     std::sync::Arc::make_mut(&mut button.entries)[0].value =
-        PropExpr::Asset(AssetUri::new("accept").unwrap());
+        PropExpr::Asset(AssetUri::new("accept").unwrap().into());
     let mut policy = policy();
     policy.allow_asset("accept");
     let mut tree = UiTree::new();

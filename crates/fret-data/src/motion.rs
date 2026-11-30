@@ -110,7 +110,7 @@ impl Effect {
                 node.children.is_empty() && names.into_iter().all(|name| params.contains(&name));
             if cue {
                 node.span.ensure(valid && node.arg(1).is_none(), "expected a cue URI and optional haptic")?;
-                return Self::cue(tag, first, node.prop("haptic")).map(Some);
+                return Self::cue(source, tag, first, node.prop("haptic")).map(Some);
             }
             node.span.ensure(valid, "unexpected motion parameter")?;
             if tag == "transition" {
@@ -129,21 +129,26 @@ impl Effect {
                 looping: flag(node.prop("loop"))?, essential: flag(node.prop("essential"))?,
             })))))
         };
-        pub(crate) fn inline(node: &Node, name: &str, entry: &Entry) -> Result<Option<Self>> = match name {
+        pub(crate) fn inline(source: &UiBlueprint, node: &Node, name: &str, entry: &Entry) -> Result<Option<Self>> = match name {
             "transition" | "animation" => fail(entry.span, "motion declarations belong in style blocks"),
-            name if name.starts_with("cue-") => Self::cue(name, entry, node.prop("haptic")).map(Some),
+            name if name.starts_with("cue-") => Self::cue(source, name, entry, node.prop("haptic")).map(Some),
             _ => Ok(None),
         };
     }
-    fn cue(name: &str, entry: &Entry, haptic: Option<&Entry>) -> Result<Self> {
+    fn cue(
+        source: &UiBlueprint,
+        name: &str,
+        entry: &Entry,
+        haptic: Option<&Entry>,
+    ) -> Result<Self> {
         let &(_, trigger) = CUES
             .iter()
             .find(|&&(key, _)| key == name)
             .ok_or_else(|| invalid(entry.span, format!("unknown cue `{name}`")))?;
         let haptic = haptic.map_or(Ok(HapticKind::None), parse_haptic)?;
         let cue = match &entry.value {
-            Asset(uri) => Some(CueSpec {
-                cue: CueId(uri.as_str().into()),
+            Asset(reference) => Some(CueSpec {
+                cue: CueId(source.asset_uri(entry.span, reference)?.as_str().into()),
                 haptic,
             }),
             Literal(Null) => None,

@@ -3,7 +3,7 @@
 use crate::{
     i18n::{L10nRequest, Localizer},
     macros::{accessors, data_records},
-    value::{PathId, UiValue, ValueKey, value_at},
+    value::{PathId, UiValue, ValueKey, ValueSlots, value_at},
 };
 use CompiledExpr::{Direct, Format, Localize, StackOps};
 use ExprOp::*;
@@ -106,7 +106,7 @@ impl CompiledExpr {
         pub fn dependencies(&self) -> impl Iterator<Item = PathId> + '_ = self.paths().iter().copied();
         /// Evaluates against dense path slots. Missing paths and invalid operations yield `Null`.
         pub fn evaluate(&self, values: &[UiValue], localizer: Option<&dyn Localizer>, scratch: &mut EvalScratch,
-            previous: Option<&UiValue>) -> UiValue = self.evaluate_limited(values, localizer, scratch, previous, usize::MAX).unwrap_or(Null);
+            previous: Option<&UiValue>) -> UiValue = self.evaluate_limited(ValueSlots::dense(values), localizer, scratch, previous, usize::MAX).unwrap_or(Null);
     }
     /// Sets the fallback for translations in a template or a bare localization expression.
     pub fn set_fallback(&mut self, fallback: Option<&str>) {
@@ -173,7 +173,7 @@ impl CompiledExpr {
         }
     }
     accessors! {
-        pub(crate) fn evaluate_limited(&self, values: &[UiValue], localizer: Option<&dyn Localizer>,
+        pub(crate) fn evaluate_limited(&self, values: ValueSlots<'_>, localizer: Option<&dyn Localizer>,
             scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, fmt::Error> = {
             let value = scratch.eval(self, &EvalInputs { values, localizer, previous, max_bytes }, None);
             if value.is_err() { scratch.text.clear(); scratch.stack.clear(); }
@@ -184,7 +184,7 @@ impl CompiledExpr {
     }
 }
 struct EvalInputs<'a> {
-    values: &'a [UiValue],
+    values: ValueSlots<'a>,
     localizer: Option<&'a dyn Localizer>,
     previous: Option<&'a UiValue>,
     max_bytes: usize,

@@ -9,25 +9,25 @@ use smol_str::{SmolStr, format_smolstr};
 use super::semantics::SemanticProperty;
 use super::style::{Rule, Theme, coerce_kind, parse_literal, prop_name, text_input_multiline};
 use super::{
-    CustomTagSpec, Desired, Identity, MountedNode, Program, Property, PropertyValue, Template,
-    WriteBindings, canonical_property, is_flow,
+    CompiledModule, CustomTagSpec, Desired, ExprMode, Identity, MountedNode, NodeStyleState,
+    Property, PropertyValue, Template, WriteBindings, canonical_property, is_flow,
 };
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, PropExpr, SourceSpan as Span,
-    SpanCheck, UiBlueprint, commit_policy, edges, fail, invalid, path_head, typed_property,
-    use_argument,
+    SpanCheck, UiBlueprint, commit_policy, fail, invalid, path_head, typed_property, use_argument,
 };
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::accessors;
 use crate::motion;
 use crate::motion::Effect;
 use crate::sandbox::{Checked, Sandbox, SandboxLimit};
-use crate::store::{Computed, DataStore, Definitions, Extern};
+use crate::schema::{PropSchema, PropType, edges};
+use crate::store::{BindingExpr, Computed, DataStore, Definitions, Extern};
 use crate::value::{
     MountId, PathId, PathOrigin, PathPrivacy, UiValue, ValueKey, ValueKind, is_system_token,
     token_path,
 };
-use PropExpr::{Asset, Compiled, Literal, Token};
+use PropExpr::{Asset, Binding, Expression, Literal, Localize, Token};
 use UiValue::{Bool, List, Null, Object};
 
 type Locals = SmallVec<[SmolStr; 4]>;
@@ -72,17 +72,12 @@ impl Node {
     }
 }
 
-impl Program {
-    pub(super) fn compile(
+impl CompiledModule {
+    pub(super) fn lower(
         source: Arc<UiBlueprint>,
-        template: &str,
-        store: &DataStore,
         custom_tags: &[CustomTagSpec],
         sandbox: Option<Sandbox>,
     ) -> Checked<Self> {
-        if let Some(sandbox) = &sandbox {
-            sandbox.validate(&source, store, template)?;
-        }
         let keyframes = motion::keyframes(&source)?;
         let mut program = Self {
             source: source.clone(),
@@ -90,24 +85,21 @@ impl Program {
             custom_tags: custom_tags.to_vec(),
             ..Self::default()
         };
-        for mut node in source.declarations.iter().cloned() {
+        for (index, node) in source.declarations.iter().enumerate() {
             if node.tag == "template" {
-                let name = program.source.qualified(&node)?.into();
-                let previous = program
-                    .templates
-                    .insert(name, Template::Source(node.children));
+                let name = source.qualified(node)?.into();
+                let previous = program.templates.insert(name, Template::Source(index));
                 node.span.ensure(previous.is_none(), "duplicate template")?;
                 continue;
             }
-            program.compile_node(&mut node, None, 1)?;
-            let source = &program.source;
-            let qualify = || source.qualified(&node).map(SmolStr::from);
+            program.compile_node(node, None, 1)?;
+            let qualify = || source.qualified(node).map(SmolStr::from);
             match node.tag.as_str() {
-                "style" | "tokens" => program.base.add(source, node, &keyframes)?,
+                "style" | "tokens" => program.base.add(&source, node, &keyframes)?,
                 "theme" => {
                     let target = program.themes.entry(qualify()?).or_default();
-                    for child in node.children {
-                        target.add(source, child, &keyframes)?;
+                    for child in &node.children {
+                        target.add(&source, child, &keyframes)?;
                     }
                 }
                 "state" | "computed" => {
@@ -153,21 +145,50 @@ impl Program {
         }
         Ok(program)
     }
+
+    fn expression_key(entry: &Entry) -> Option<(ExprMode, &SmolStr)> {
+        Some(match &entry.value {
+            Expression(text) => (ExprMode::Code, text),
+            Binding(text) => (ExprMode::Text, text),
+            Localize(text) => (ExprMode::Localize, text),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn expression(&self, entry: &Entry) -> Option<&Expr> {
+        let (mode, text) = Self::expression_key(entry)?;
+        self.expressions.get(&(mode, text.clone()))
+    }
+
+    pub(crate) fn symbols(&self) -> &crate::PathInterner {
+        &self.symbols
+    }
+
+    fn effect_entry(&self, entry: &Entry) -> Result<Entry> {
+        let mut output = entry.clone();
+        if let Asset(reference) = &entry.value {
+            output.value = Asset(self.source.asset_uri(entry.span, reference)?.into());
+        }
+        Ok(output)
+    }
+
     accessors! {
-        fn compile_node(&mut self, node: &mut Node, mut locals: Option<&mut Locals>, depth: usize) -> Checked<()> = {
+        fn compile_node(&mut self, node: &Node, mut locals: Option<&mut Locals>, depth: usize) -> Checked<()> = {
             self.check_limit(SandboxLimit::Depth, depth, node.span)?;
-            let fallback = node.text("fallback").map(SmolStr::new);
-            for entry in Arc::make_mut(&mut node.entries) {
-                if let Asset(uri) = &mut entry.value {
-                    *uri = self.source.asset_uri(entry.span.file_id, uri);
+            for entry in &*node.entries {
+                if let Asset(uri) = &entry.value {
+                    self.source.asset_uri(entry.span, uri)?;
                 } else if matches!(entry.value, Token(_)) {
                     self.check_limit(SandboxLimit::ExprOps, 1, entry.span)?;
-                } else if let Some(mut expr) = entry.compile(|path| self.symbols.intern(path))? {
+                    if let Token(name) = &entry.value { self.symbols.intern(name); }
+                } else if let Some((mode, text)) = Self::expression_key(entry) {
+                    let key = (mode, text.clone());
+                    if self.expressions.contains_key(&key) { continue; }
+                    let expr = entry.compile(|path| self.symbols.intern(path))?.expect("expression syntax");
                     if self.sandbox.is_some() {
                         self.check_limit(SandboxLimit::ExprOps, expr.op_count(&mut |_| 1), entry.span)?;
                     }
-                    expr.set_fallback(fallback.as_deref());
-                    entry.value = Compiled(Arc::new(expr));
+                    self.expressions.insert(key, expr);
                 }
             }
             let local_count = locals.as_deref().map_or(0, Locals::len);
@@ -178,7 +199,7 @@ impl Program {
                 }
             }
             validate_flow_keys(&node.children)?;
-            for child in &mut node.children {
+            for child in &node.children {
                 self.compile_node(child, locals.as_deref_mut(), depth + 1)?;
             }
             if let Some(locals) = locals {
@@ -205,32 +226,38 @@ impl Program {
             .copied().find(|spec| spec.tag == tag);
         fn for_source<'a>(&'a self, node: &'a Node) -> Option<(&'a str, &'a str)> = {
             let (entry, _, key) = node.loop_inputs().ok()?;
-            Some((self.symbols.resolve(entry.direct_path()?)?, key))
+            Some((self.symbols.resolve(self.expression(entry)?.direct_path()?)?, key))
         };
         pub(super) fn template(&self, name: &str, span: Span) -> Result<&[Node]> = match self.templates.get(name) {
-            Some(Template::Compiled(body)) => Ok(body), _ => fail(span, format!("unknown template `{name}`")),
+            Some(Template::Compiled(index)) => Ok(&self.source.declarations[*index].children), _ => fail(span, format!("unknown template `{name}`")),
         };
         pub(super) fn rules<'a>(&'a self, names: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a Rule> =
-            names.filter_map(move |name| self.themes.get(name)).flat_map(|theme| &theme.rules);
+            names.filter_map(move |name| self.themes.get(name)).flat_map(|theme| &theme.sheet.rules);
+        pub(super) fn style_links(&self) -> bool = self.base.sheet.rules.iter()
+            .chain(self.rules(self.themes.keys().map(SmolStr::as_str)))
+            .any(|rule| rule.properties.iter().any(|(node, _)| SemanticProperty::RELATIONS.iter().any(|field| node.tag == field.name())));
     }
     fn compile_template(&mut self, name: &str, span: Span, depth: usize) -> Checked<()> {
         let template = self
             .templates
             .get_mut(name)
             .ok_or_else(|| invalid(span, format!("unknown template `{name}`")))?;
-        let mut body = match template {
+        let index = match template {
             Template::Compiled(_) => return Ok(()),
             Template::Checking => {
                 return Err(invalid(span, format!("template cycle through `{name}`")).into());
             }
-            Template::Source(body) => std::mem::take(body),
+            Template::Source(index) => *index,
         };
         *template = Template::Checking;
-        validate_flow_keys(&body)?;
-        for node in &mut body {
+        let source = self.source.clone();
+        let body = &source.declarations[index].children;
+        validate_flow_keys(body)?;
+        for node in body {
             self.compile_node(node, Some(&mut SmallVec::new()), depth)?;
         }
-        self.templates.insert(name.into(), Template::Compiled(body));
+        self.templates
+            .insert(name.into(), Template::Compiled(index));
         Ok(())
     }
     fn validate_element(&mut self, node: &Node, locals: &[SmolStr], depth: usize) -> Checked<()> {
@@ -242,7 +269,7 @@ impl Program {
             self.compile_template(&callee, node.require_arg(0)?.span, depth + 1)?;
         }
         if let Some(spec) = self.custom_tag(&node.tag) {
-            spec.validate(node)?;
+            spec.validate(self, node)?;
         }
         for entry in node.entries.iter() {
             let span = entry.span;
@@ -254,7 +281,10 @@ impl Program {
                     self.theme(&name, span)?;
                 }
                 field if field.starts_with("bind:") => {
-                    let id = entry.need(entry.direct_path(), "binding requires a path")?;
+                    let id = entry.need(
+                        self.expression(entry).and_then(Expr::direct_path),
+                        "binding requires a path",
+                    )?;
                     let head = path_head(self.symbols.resolve(id).expect("compiled symbol"));
                     span.ensure(
                         locals.iter().all(|local| local != head),
@@ -268,7 +298,7 @@ impl Program {
                     span.ensure(declared, "action is not declared")?;
                 }
                 field if !is_flow(&node.tag) => {
-                    Effect::inline(node, field, entry)?;
+                    Effect::inline(&self.source, node, field, entry)?;
                 }
                 _ => {}
             }
@@ -345,7 +375,7 @@ impl<'a> Scope<'a> {
     }
 }
 pub(super) struct Expansion<'a> {
-    pub(super) program: &'a Program,
+    pub(super) program: &'a CompiledModule,
     pub(super) store: &'a mut DataStore,
     pub(super) namespace: &'a MountId,
     pub(super) themes: &'a [SmolStr],
@@ -361,9 +391,10 @@ impl Expansion<'_> {
         let program = self.program;
         let sandbox = program.sandbox.as_ref();
         let symbol = |id| program.symbols.resolve(id).expect("compiled symbol");
-        if sandbox.is_some() && matches!(entry.value, Compiled(_) | Token(_)) {
+        let compiled = program.expression(entry);
+        if sandbox.is_some() && (compiled.is_some() || matches!(entry.value, Token(_))) {
             self.count_binding(entry.span)?;
-            if let Compiled(expr) = &entry.value {
+            if let Some(expr) = compiled {
                 let cost = expr.op_count(&mut |id| {
                     scope.lookup(symbol(id)).map_or(1, |(arg, fields)| {
                         arg.op_count(&mut |_| 1)
@@ -386,7 +417,8 @@ impl Expansion<'_> {
             let (path, origin) = program
                 .source
                 .path_name(file, name, |p| program.local.contains(p));
-            let global = origin == PathOrigin::Host || is_system_token(name);
+            let global =
+                matches!(origin, PathOrigin::Host | PathOrigin::Asset) || is_system_token(name);
             match self.intern(
                 scope
                     .theme
@@ -403,9 +435,16 @@ impl Expansion<'_> {
                 }
             }
         };
-        let expr = match &entry.value {
-            Compiled(expr) => expr.substitute(&mut |id| resolve(symbol(id))),
-            Token(token) => resolve(token),
+        let expr = match (compiled, &entry.value) {
+            (Some(expr), _) => expr.substitute(&mut |id| resolve(symbol(id))),
+            (_, Token(token)) => resolve(token),
+            (_, Asset(reference)) => Expr::literal(UiValue::Str(
+                program
+                    .source
+                    .asset_uri(entry.span, reference)?
+                    .as_str()
+                    .into(),
+            )),
             _ => Expr::literal(entry.literal().expect("compiled literal")),
         };
         error.map_or(Ok(expr), Err)
@@ -607,6 +646,7 @@ impl Expansion<'_> {
                     let (caller, projected) = projected.unwrap_or((scope, children));
                     child.outer = Some(caller);
                     child.slots = caller.slots;
+                    child.link_scope = caller.link_scope;
                     children = projected;
                 }
             };
@@ -663,6 +703,67 @@ impl Expansion<'_> {
         }
         Ok(())
     }
+    pub(super) fn style_properties(
+        &mut self,
+        tag: &str,
+        file: u32,
+        state: &NodeStyleState,
+    ) -> Checked<Vec<Property>> {
+        let program = self.program;
+        let namespace = program.source.namespace(file);
+        let spec = program.custom_tag(tag);
+        let theme = state.theme.as_deref();
+        let names = self.themes.iter().map(SmolStr::as_str).chain(theme);
+        let sheets =
+            std::iter::once(&program.base).chain(names.filter_map(|name| program.themes.get(name)));
+        let mut rules: SmallVec<[(usize, &Rule); 8]> = SmallVec::new();
+        for sheet in sheets {
+            sheet.sheet.matching(tag, state, namespace, &mut rules);
+        }
+        rules.sort_by_key(|(_, rule)| rule.selector.specificity);
+        let scope = Scope {
+            theme,
+            ..Scope::default()
+        };
+        let mut props = Vec::new();
+        for (_, rule) in rules {
+            for (decl, effect) in &rule.properties {
+                let prop = canonical_property(tag, &decl.tag);
+                let value = match effect {
+                    Some(effect) => {
+                        let entries = if decl
+                            .entries
+                            .iter()
+                            .any(|entry| matches!(entry.value, Asset(_)))
+                        {
+                            decl.entries
+                                .iter()
+                                .map(|entry| program.effect_entry(entry))
+                                .collect::<Result<_>>()?
+                        } else {
+                            decl.entries.clone()
+                        };
+                        PropertyValue::Declaration(entries, effect.clone())
+                    }
+                    None => self.property(
+                        &scope,
+                        prop,
+                        decl.require_arg(0)?,
+                        spec,
+                        decl.text("fallback"),
+                    )?,
+                };
+                props.push(Property(
+                    prop.into(),
+                    value,
+                    rule.selector.states,
+                    Some(decl.span),
+                ));
+            }
+        }
+        Ok(props)
+    }
+
     fn element(
         &mut self,
         scope: &Scope<'_>,
@@ -675,33 +776,14 @@ impl Expansion<'_> {
         let text_selectable = node.text_selectable()?;
         let text_edit = node.text_edit_config()?;
         let spec = self.program.custom_tag(&node.tag);
-        let namespace = self.program.source.namespace(node.span.file_id);
-        let class = node.text("class").unwrap_or_default();
-        let names = self.themes.iter().map(SmolStr::as_str).chain(scope.theme);
-        let applies = |rule: &&Rule| {
-            rule.namespace == namespace && rule.selector.matches(&node.tag, class, key)
+        let style = NodeStyleState {
+            classes: node.text("class").unwrap_or_default().into(),
+            theme: scope.theme.map(Into::into),
+            selector_id: key.map(Into::into),
+            part: node.text("part").map(Into::into),
+            ..NodeStyleState::default()
         };
-        let base = self.program.base.rules.iter();
-        let rules = base.chain(self.program.rules(names));
-        let mut rules: SmallVec<[_; 8]> = rules.filter(applies).collect();
-        rules.sort_by_key(|rule| rule.selector.specificity);
-        for rule in rules {
-            for (decl, effect) in &rule.properties {
-                let prop = canonical_property(&node.tag, &decl.tag);
-                let value = match effect {
-                    Some(effect) => {
-                        PropertyValue::Declaration(decl.entries.clone(), effect.clone())
-                    }
-                    None => self.property(scope, prop, decl.require_arg(0)?, spec)?,
-                };
-                props.push(Property(
-                    prop.into(),
-                    value,
-                    rule.selector.states,
-                    Some(decl.span),
-                ));
-            }
-        }
+        let rules = self.style_properties(&node.tag, node.span.file_id, &style)?;
         let mut actions = SmallVec::new();
         let mut writes = WriteBindings::new();
         let sandbox = self.program.sandbox.as_ref();
@@ -714,7 +796,7 @@ impl Expansion<'_> {
             let field = entry.field();
             if matches!(
                 field,
-                "class" | "id" | "key" | "commit" | "theme" | "fallback"
+                "class" | "id" | "key" | "commit" | "theme" | "fallback" | "part"
             ) || text_edit.is_some() && matches!(field, "multiline" | "primary-enter-submit")
                 || node.tag == "text" && field == "selectable"
             {
@@ -737,10 +819,12 @@ impl Expansion<'_> {
                 continue;
             }
             let (prop, binding) = prop_name(&node.tag, field);
-            let value = if !binding && let Some(effect) = Effect::inline(node, prop, entry)? {
-                PropertyValue::Declaration(Arc::from([entry.clone()]), effect)
+            let value = if !binding
+                && let Some(effect) = Effect::inline(&self.program.source, node, prop, entry)?
+            {
+                PropertyValue::Declaration(Arc::from([self.program.effect_entry(entry)?]), effect)
             } else {
-                self.property(scope, prop, entry, spec)?
+                self.property(scope, prop, entry, spec, node.text("fallback"))?
             };
             if binding {
                 let path = entry.need(value.path(), "cannot bind to a scoped value")?;
@@ -763,24 +847,34 @@ impl Expansion<'_> {
             ));
         }
         if sandbox.is_some() {
-            self.check_edge_bindings(&props)?;
+            self.check_edge_bindings(props.iter().chain(&rules))?;
         }
         writes.sort_by(|(left, _), (right, _)| left.cmp(right));
         let max_string_bytes = self.program.string_limit();
         let seeds = if max_string_bytes.is_some() {
-            props
+            rules
                 .iter()
+                .take_while(|prop| prop.2.is_empty())
+                .chain(&props)
+                .chain(rules.iter().skip_while(|prop| prop.2.is_empty()))
                 .map(|Property(_, value, _, span)| match value {
-                    PropertyValue::Bound(expr) => {
-                        self.evaluate(expr, span.unwrap_or_default()).map(Some)
-                    }
+                    PropertyValue::Bound(expr) => self
+                        .store
+                        .evaluate_binding(expr, max_string_bytes.unwrap_or(usize::MAX))
+                        .map(Some)
+                        .map_err(|_| {
+                            SandboxLimit::StringBytes.issue(
+                                max_string_bytes.unwrap_or(usize::MAX),
+                                span.unwrap_or_default(),
+                            )
+                        }),
                     _ => Ok(None),
                 })
                 .collect::<Checked<_>>()?
         } else {
             Vec::new()
         };
-        let has_links = props.iter().any(|Property(name, ..)| {
+        let has_links = props.iter().chain(&rules).any(|Property(name, ..)| {
             SemanticProperty::RELATIONS
                 .iter()
                 .any(|field| name == field.name())
@@ -792,7 +886,8 @@ impl Expansion<'_> {
                 tag: node.tag.clone(),
                 span: node.span,
                 props,
-                state: PseudoState::empty(),
+                rules,
+                style,
                 forced: None,
                 active: Vec::new(),
                 effects: None,
@@ -800,27 +895,27 @@ impl Expansion<'_> {
                 text_selectable,
                 max_string_bytes,
                 writes,
+                actions,
+                confirmation: confirmation.unwrap_or(false),
                 host_container: node.tag == "host_slot" || spec.is_some(),
             },
-            actions,
-            confirmation,
             seeds,
             children: self.children(scope, &node.children, depth + 1)?,
-            positional: scope.positional,
+            positional: scope.positional && node.text("id").is_none(),
             link_scope: scope.link_scope,
             explicit_id: node.text("id").is_some_and(|id| !id.is_empty()),
             has_links,
         })
     }
     accessors! {
-        fn check_edge_bindings(&mut self, props: &[Property]) -> Checked<()> = {
+        fn check_edge_bindings<'a>(&mut self, props: impl IntoIterator<Item = &'a Property>) -> Checked<()> = {
             let mut cost: FxHashMap<&str, (usize, usize)> = FxHashMap::default();
             for Property(name, value, _, span) in props {
                 let PropertyValue::Bound(expr) = value else { continue; };
                 let span = span.unwrap_or_default();
                 if name == "overflow" { self.count_binding(span)?; }
                 let Some((group, sides)) = edges(name) else { continue; };
-                let ops = expr.op_count(&mut |_| 1) + 1;
+                let ops = match expr { BindingExpr::Direct(_) => 1, BindingExpr::Expr(expr) => expr.op_count(&mut |_| 1) } + 1;
                 for (i, &side) in sides.iter().enumerate().filter(|(_, side)| name == group || name == **side) {
                     if i != 0 && name == group { self.count_binding(span)?; }
                     let (total, depth) = cost.entry(side).or_insert((1, 0));
@@ -832,30 +927,41 @@ impl Expansion<'_> {
             }
             Ok(())
         };
-        fn property(&mut self, scope: &Scope<'_>, name: &str, entry: &Entry, spec: TagSpec) -> Checked<PropertyValue> = {
-            if let Asset(uri) = &entry.value
-                && matches!(name, "texture" | "material")
-            {
-                self.program
-                    .check_limit(SandboxLimit::ExprOps, 1, entry.span)?;
-                self.count_binding(entry.span)?;
-                let path = self.store.path(uri.as_str());
-                return Ok(PropertyValue::Bound(Arc::new(Expr::Direct(path))));
+        fn property(&mut self, scope: &Scope<'_>, name: &str, entry: &Entry, spec: TagSpec, fallback: Option<&str>) -> Checked<PropertyValue> = {
+            if let Asset(reference) = &entry.value {
+                let uri = self.program.source.asset_uri(entry.span, reference)?;
+                if matches!(name, "texture" | "material") {
+                    self.program.check_limit(SandboxLimit::ExprOps, 1, entry.span)?;
+                    self.count_binding(entry.span)?;
+                    let path = self.program.intern(self.store, None, &format_smolstr!("$asset::{uri}"), PathOrigin::Asset, entry.span)?;
+                    return Ok(PropertyValue::Bound(BindingExpr::Direct(path)));
+                }
+                return Ok(PropertyValue::Literal(UiValue::Str(uri.as_str().into())));
             }
-            let value = if let Some(value) = entry.constant() {
+            let constant = self.program.expression(entry).and_then(Expr::constant).cloned().or_else(|| entry.literal());
+            let value = if let Some(value) = constant {
                 value
             } else {
-                let expr = self.bind(scope, entry)?;
+                let mut expr = self.bind(scope, entry)?;
+                expr.set_fallback(fallback);
                 if expr.dependencies().next().is_some() {
-                    return Ok(PropertyValue::Bound(Arc::new(expr)));
+                    return Ok(PropertyValue::Bound(expr.into()));
                 }
                 self.evaluate(&expr, entry.span)?
             };
             let value = match spec.and_then(|spec| spec.kind(name)) {
                 Some(kind) => coerce_kind(value, kind),
-                None if matches!(name, "min-width" | "max-width" | "min-height" | "max-height" | "line-height" | "letter-spacing")
-                    || !matches!(entry.value, Literal(_)) && typed_property(name) => parse_literal(&value).unwrap_or(value),
-                None => value,
+                None => {
+                    let kind = PropSchema::lookup("", name).kind;
+                    if let PropType::Enum(values) = kind
+                        && let Some(value) = value.as_str() && !values.contains(&value)
+                    {
+                        return Err(invalid(entry.span, format!("invalid `{name}` value `{value}`")).into());
+                    }
+                    if let Some(kind) = kind.value_kind().filter(|_| value.as_str().is_some()) { coerce_kind(value, kind) }
+                    else if !matches!(entry.value, Literal(_)) && typed_property(name) { parse_literal(&value).unwrap_or(value) }
+                    else { value }
+                }
             };
             Ok(PropertyValue::Literal(value))
         };

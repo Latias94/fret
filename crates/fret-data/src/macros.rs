@@ -57,6 +57,18 @@ macro_rules! __fret_handles {
     (@gate $when:tt [] $($next:tt)*) => {
         $crate::__fret_handles!($($next)*);
     };
+    (@attrs (path $context:ty) [$(#[$meta:meta])*] $vis:vis struct $name:ident {}) => {
+        $(#[$meta])*
+        #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy)]
+        $vis struct $name {}
+
+        impl $name {
+            /// Interns the declared names in the supplied context.
+            $vis fn intern(_context: &mut $context) -> Self {
+                Self {}
+            }
+        }
+    };
     (@attrs ($mode:ident $context:ty) [$(#[$meta:meta])*] $vis:vis struct $name:ident {
         $($field_vis:vis $field:ident $(: $ty:ty)? = $value:literal),+ $(,)?
     }) => {

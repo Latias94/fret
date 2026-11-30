@@ -1,26 +1,38 @@
-use fret_core::{NodeKind, UiTree};
-use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, load_blueprint};
+use fret_core::{NodeKind, UiTree, layout::Length};
+use fret_data::asset::{
+    AssetBytes, AssetProvider, AssetRef, AssetStatus, AssetUri, load_blueprint,
+};
 use fret_data::patch::mount_blueprint;
 use fret_data::{
     BlueprintDraft, DataStore, MountId, PatchOp, PathOrigin, PropExpr, SandboxPolicy, UiValue,
 };
 use fret_render::Color;
+use std::{fmt::Write, sync::Arc};
 
-struct Provider {
-    sources: Vec<(&'static str, Option<&'static str>)>,
+struct Provider<'source> {
+    sources: Vec<(&'source str, Option<&'source str>)>,
     fetched: Vec<String>,
 }
 
-impl Provider {
-    fn new(sources: impl Into<Vec<(&'static str, Option<&'static str>)>>) -> Self {
+impl<'source> Provider<'source> {
+    fn new(sources: impl Into<Vec<(&'source str, Option<&'source str>)>>) -> Self {
         Self {
             sources: sources.into(),
             fetched: Vec::new(),
         }
     }
+
+    fn from_sources(sources: &'source [(String, String)]) -> Self {
+        Self::new(
+            sources
+                .iter()
+                .map(|(uri, source)| (uri.as_str(), Some(source.as_str())))
+                .collect::<Vec<_>>(),
+        )
+    }
 }
 
-impl AssetProvider for Provider {
+impl AssetProvider for Provider<'_> {
     fn fetch(&mut self, uri: &str) -> AssetStatus {
         self.fetched.push(uri.into());
         let Some((index, (_, source))) = self
@@ -33,7 +45,7 @@ impl AssetProvider for Provider {
         };
         match source {
             Some(source) => AssetStatus::Ready {
-                bytes: AssetBytes::Static(source.as_bytes()),
+                bytes: AssetBytes::Shared(Arc::from(source.as_bytes())),
                 rev: index as u64 + 1,
             },
             None => AssetStatus::Pending,
@@ -84,40 +96,276 @@ fn polls_imports_tracks_revisions_and_detects_cycles() {
     assert_eq!(import.prop("as").unwrap().as_str(), Some("lib"));
     let token = ui.canonical_token(style.span.file_id, "$size");
     assert_eq!(token, "$lib::sub::size");
-    provider.sources[2].1 = Some(r#"import "root.fret""#);
+    provider.sources[2].1 = Some(r#"import "sub/../root.fret" as=cycle"#);
     let error = load_blueprint(&mut provider, &root).unwrap_err();
     assert_eq!(error.span.file_id, 2);
-    assert!(error.message.contains("import cycle"));
+    assert_eq!(
+        error.message,
+        "import cycle: ui/root.fret -> ui/lib.fret -> ui/card.fret -> ui/root.fret"
+    );
 }
 
 #[test]
 fn validates_package_prefixes_and_normalizes_asset_paths() {
-    for uri in [
+    for invalid in [
+        "",
         " ",
         "\u{2003}",
         "./ /",
-        "a/../b.fret",
         "C:/card.fret",
         "a\\b.fret",
         "/ui/card.fret",
         "@/card.fret",
         "@../card.fret",
+        "@ui/../card.fret",
         "@ui/./",
         "@ /card.fret",
         "./@ui/card.fret",
         ".//@ui/card.fret",
+        "ui/name.",
+        "ui/name ",
+        "ui/name /card.fret",
+        "ui/card.fret?rev=1",
+        "ui/card.fret#Card",
+        "ui/%2e%2e/card.fret",
+        "ui/coN.fret",
+        "ui/PRN/card.fret",
+        "ui/AUX.txt",
+        "ui/nul.fret",
+        "ui/COM1 .fret",
+        "ui/Lpt9.fret",
+        "ui/COM¹.fret",
+        "ui/CONOUT$",
     ] {
-        assert!(AssetUri::new(uri).is_err(), "accepted {uri:?}");
+        assert!(AssetUri::new(invalid).is_err(), "accepted {invalid:?}");
+        assert!(AssetRef::new(invalid).is_err(), "accepted {invalid:?}");
     }
+    assert!(AssetUri::new("a/../b.fret").is_err());
     let root = AssetUri::new("ui/root.fret").unwrap();
-    let packaged = AssetUri::new("@ui/./card.fret").unwrap();
-    assert_eq!(root.resolve(&packaged).as_str(), "@ui/card.fret");
-    let relative = AssetUri::new("./fonts//UI Sans.otf").unwrap();
-    assert_eq!(root.resolve(&relative).as_str(), "ui/fonts/UI Sans.otf");
+    let package_ref = AssetRef::new("@ui/./card.fret").unwrap();
+    let packaged = AssetUri::new("@ui/card.fret").unwrap();
+    assert_eq!(root.resolve(&package_ref).unwrap(), packaged);
+    let relative = AssetRef::new("./fonts//UI Sans.otf").unwrap();
     assert_eq!(
-        packaged.resolve(&relative).as_str(),
+        root.resolve(&relative).unwrap().as_str(),
+        "ui/fonts/UI Sans.otf"
+    );
+    assert_eq!(
+        packaged.resolve(&relative).unwrap().as_str(),
         "@ui/fonts/UI Sans.otf"
     );
+    let parent = AssetRef::new("../shared/./card.fret").unwrap();
+    assert_eq!(parent.as_str(), "../shared/card.fret");
+    assert_eq!(root.resolve(&parent).unwrap().as_str(), "shared/card.fret");
+    assert!(packaged.resolve(&parent).is_err());
+    let nested = AssetUri::new("@ui/nested/root.fret").unwrap();
+    assert_eq!(
+        nested.resolve(&parent).unwrap().as_str(),
+        "@ui/shared/card.fret"
+    );
+    for escape in ["../../outside.fret", "../@other/card.fret"] {
+        assert!(root.resolve(&AssetRef::new(escape).unwrap()).is_err());
+    }
+    assert!(packaged < root);
+}
+
+#[cfg(feature = "atlas")]
+#[test]
+fn serde_deserialization_validates_canonical_asset_uris() {
+    let uri = AssetUri::new("@ui/./cards//card.fret").unwrap();
+    let json = serde_json::to_string(&uri).unwrap();
+    assert_eq!(json, r#""@ui/cards/card.fret""#);
+    assert_eq!(serde_json::from_str::<AssetUri>(&json).unwrap(), uri);
+    for invalid in [
+        r#""@ui/../outside.fret""#,
+        r#""ui/AUX.png""#,
+        r#""ui/%2e%2e/outside.fret""#,
+    ] {
+        assert!(serde_json::from_str::<AssetUri>(invalid).is_err());
+    }
+}
+
+#[test]
+fn aliased_diamond_fetches_one_canonical_snapshot_and_projects_entry_spans() {
+    let shared_value = "Shared card text retained by both aliased templates";
+    let shared_entry = format!("value=\"{shared_value}\"");
+    let shared = format!("template Card {{ text {shared_entry}; }}");
+    let mut provider = Provider::new([
+        (
+            "@ui/root.fret",
+            Some(
+                r#"import "parts/left.fret" as=left
+import "right.fret" as=right
+import "./right.fret" as=right"#,
+            ),
+        ),
+        (
+            "@ui/parts/left.fret",
+            Some(r#"import "../shared.fret" as=common"#),
+        ),
+        (
+            "@ui/right.fret",
+            Some(r#"import "./shared.fret" as=common"#),
+        ),
+        ("@ui/shared.fret", Some(shared.as_str())),
+    ]);
+    let root = AssetUri::new("@ui/root.fret").unwrap();
+    let blueprint = load_blueprint(&mut provider, &root).unwrap().unwrap();
+    assert_eq!(
+        provider.fetched,
+        [
+            "@ui/root.fret",
+            "@ui/parts/left.fret",
+            "@ui/shared.fret",
+            "@ui/right.fret",
+        ]
+    );
+    assert_eq!(blueprint.dependencies.len(), 5);
+    let templates = blueprint.declarations("template").collect::<Vec<_>>();
+    assert_eq!(templates.len(), 2);
+    let mut original_value = None;
+    for (template, name) in templates.into_iter().zip(["left::common", "right::common"]) {
+        let file_id = template.span.file_id;
+        let source = &blueprint.dependencies[file_id as usize];
+        assert_eq!(source.file_id, file_id);
+        assert_eq!(source.namespace.as_str(), name);
+        assert_eq!(source.uri.as_str(), "@ui/shared.fret");
+        assert_eq!(source.rev, 4);
+        let text = &template.children[0];
+        let entry = text.prop("value").unwrap();
+        assert_eq!(template.arg(0).unwrap().span.file_id, file_id);
+        assert_eq!(text.span.file_id, file_id);
+        assert_eq!(entry.span.file_id, file_id);
+        assert_eq!(&shared[entry.span.start..][..entry.span.len], shared_entry);
+        let value = entry.as_str().unwrap();
+        assert_eq!(value, shared_value);
+        if let Some(original_value) = original_value {
+            assert!(std::ptr::eq(original_value, value));
+        } else {
+            original_value = Some(value);
+        }
+    }
+}
+
+fn import_chain(files: usize) -> Vec<(String, String)> {
+    (0..files)
+        .map(|index| {
+            let uri = format!("file{index}.fret");
+            let body = if index + 1 < files {
+                format!("import \"file{}.fret\"", index + 1)
+            } else {
+                String::new()
+            };
+            (uri, body)
+        })
+        .collect()
+}
+
+#[test]
+fn import_depth_is_bounded_even_through_previously_visited_subtrees() {
+    let root = AssetUri::new("file0.fret").unwrap();
+    let sources = import_chain(32);
+    let mut provider = Provider::from_sources(&sources);
+    assert_eq!(
+        load_blueprint(&mut provider, &root)
+            .unwrap()
+            .unwrap()
+            .dependencies
+            .len(),
+        32
+    );
+
+    let mut sources = import_chain(33);
+    let mut provider = Provider::from_sources(&sources);
+    let error = load_blueprint(&mut provider, &root).unwrap_err();
+    assert!(error.message.contains("import depth exceeds 32"));
+    assert_eq!(provider.fetched.len(), 32);
+
+    sources[0].1.insert_str(0, "import \"file30.fret\"\n");
+    let mut provider = Provider::from_sources(&sources);
+    let error = load_blueprint(&mut provider, &root).unwrap_err();
+    assert!(error.message.contains("import depth exceeds 32"));
+    assert_eq!(
+        provider.fetched[1..4],
+        ["file30.fret", "file31.fret", "file32.fret"]
+    );
+    assert_eq!(provider.fetched.len(), 33);
+}
+
+#[test]
+fn distinct_import_file_limit_rejects_before_the_next_fetch() {
+    let root = AssetUri::new("root.fret").unwrap();
+    let mut sources = vec![(root.as_str().into(), String::new())];
+    for index in 1..256 {
+        let uri = format!("file{index}.fret");
+        writeln!(sources[0].1, "import \"{uri}\"").unwrap();
+        sources.push((uri, String::new()));
+    }
+    let mut provider = Provider::from_sources(&sources);
+    let loaded = load_blueprint(&mut provider, &root).unwrap().unwrap();
+    assert_eq!(loaded.dependencies.len(), 256);
+    assert_eq!(provider.fetched.len(), 256);
+
+    sources[0].1.push_str("import \"excess.fret\"\n");
+    let mut provider = Provider::from_sources(&sources);
+    let error = load_blueprint(&mut provider, &root).unwrap_err();
+    assert!(error.message.contains("import file limit of 256"));
+    assert_eq!(provider.fetched.len(), 256);
+}
+
+#[test]
+fn import_namespace_limit_stops_an_exponentially_aliased_graph() {
+    let root = AssetUri::new("file0.fret").unwrap();
+    let mut sources = import_chain(9);
+    for (index, (_, source)) in sources.iter_mut().take(8).enumerate() {
+        let next = index + 1;
+        *source =
+            format!("import \"file{next}.fret\" as=left\nimport \"./file{next}.fret\" as=right\n");
+    }
+    sources[8].1 = "template Leaf {}".into();
+    sources[0].1.push_str("import \"extra.fret\" as=extra\n");
+    sources.push(("extra.fret".into(), String::new()));
+    let mut provider = Provider::from_sources(&sources);
+    let loaded = load_blueprint(&mut provider, &root).unwrap().unwrap();
+    assert_eq!(loaded.dependencies.len(), 512);
+    assert_eq!(loaded.declarations("template").count(), 256);
+    assert_eq!(provider.fetched.len(), 10);
+
+    sources[0].1.push_str("import \"extra.fret\" as=excess\n");
+    let mut provider = Provider::from_sources(&sources);
+    let error = load_blueprint(&mut provider, &root).unwrap_err();
+    assert!(error.message.contains("import namespace limit of 512"));
+    assert_eq!(provider.fetched.len(), 10);
+}
+
+#[test]
+fn relative_import_escape_is_rejected_before_fetch() {
+    for uri in ["root.fret", "@ui/root.fret"] {
+        let mut provider = Provider::new([(uri, Some(r#"import "../outside.fret""#))]);
+        let root = AssetUri::new(uri).unwrap();
+        let error = load_blueprint(&mut provider, &root).unwrap_err();
+        assert!(error.message.contains("within its root"));
+        assert_eq!(error.span.file_id, 0);
+        assert_eq!(provider.fetched, [uri]);
+    }
+}
+
+#[test]
+fn malformed_imported_document_keeps_canonical_uri_diagnostics() {
+    let mut provider = Provider::new([
+        (
+            "@ui/views/root.fret",
+            Some(r#"import "../lib/broken.fret" as=lib"#),
+        ),
+        ("@ui/lib/broken.fret", Some("\ntemplat Card {}")),
+    ]);
+    let root = AssetUri::new("@ui/views/root.fret").unwrap();
+    let error = load_blueprint(&mut provider, &root).unwrap_err();
+    let diagnostic = &error.diagnostics[0];
+    assert_eq!(diagnostic.uri.as_deref(), Some("@ui/lib/broken.fret"));
+    assert_eq!(diagnostic.span.file_id, 1);
+    assert_eq!(diagnostic.line, 2);
+    assert_eq!(diagnostic.snippet.as_str(), "templat Card {}");
 }
 
 #[test]
@@ -322,14 +570,8 @@ fn draft_updates_canonical_names_in_aliased_files() {
     let [root_text, panel_text] = tree.children(mounted.root()).try_into().unwrap();
     assert_eq!(tree.kind(root_text), Some(&NodeKind::Text("3".into())));
     assert_eq!(tree.kind(panel_text), Some(&NodeKind::Text("14".into())));
-    assert_eq!(
-        mounted.active_prop(&store, root_text, "width"),
-        Some(UiValue::I64(15))
-    );
-    assert_eq!(
-        mounted.active_prop(&store, panel_text, "width"),
-        Some(UiValue::I64(22))
-    );
+    assert_eq!(tree.style(root_text).unwrap().width, Length::Px(15.0));
+    assert_eq!(tree.style(panel_text).unwrap().width, Length::Px(22.0));
     assert_eq!(draft.source().declarations("state").count(), 2);
     assert_eq!(draft.source().declarations("computed").count(), 1);
     assert_eq!(draft.source().declarations("style").count(), 2);

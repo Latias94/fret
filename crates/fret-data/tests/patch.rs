@@ -385,7 +385,7 @@ fn changing_a_keyed_slots_name_replaces_its_projected_identity() {
 }
 
 #[test]
-fn positional_slots_reset_keyed_descendants_on_reload() {
+fn positional_slots_preserve_explicit_editor_ids_on_reload() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let source = || {
@@ -412,9 +412,199 @@ fn positional_slots_reset_keyed_descendants_on_reload() {
     );
     patch_blueprint(&mut tree, &mut store, &mut mounted, source()).unwrap();
     assert_eq!(tree.children(mounted.root()), &[field]);
-    assert_eq!(mounted.take_delta(&mut store).sessions_reset, [field]);
-    assert!(!tree.is_text_editing(field));
-    assert_eq!(tree.kind(field), Some(&NodeKind::Text("original".into())));
+    assert!(mounted.take_delta(&mut store).sessions_reset.is_empty());
+    assert_eq!(tree.focused(), Some(field));
+    assert!(tree.is_text_editing(field));
+    assert_eq!(
+        tree.kind(field),
+        Some(&NodeKind::Text("original draft".into()))
+    );
+}
+
+#[test]
+fn projected_slots_resolve_accessibility_links_in_the_caller() {
+    let source = parse_blueprint(
+        r##"
+        template Frame { box { text "Local" id=label; slot default; } }
+        template Main {
+            text "Caller" id=label
+            use Frame { button "Action" labelled-by="#label"; }
+        }
+    "##,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let [label, frame] = tree.children(mounted.root()).try_into().unwrap();
+    let [local, action] = tree.children(frame).try_into().unwrap();
+    let semantics = tree.semantic_node(action).unwrap();
+    assert_eq!(semantics.labelled_by, Some(label));
+    assert_ne!(semantics.labelled_by, Some(local));
+}
+
+#[test]
+fn span_only_reload_keeps_clean_presentation_and_updates_provenance() {
+    let source = r##"style ".cue" { cue-click "ui/click.ogg"; }; template Main { button "Save" id=save class=cue; }"##;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let button = tree.children(mount.root())[0];
+    let span = mount.source_span(button).unwrap();
+    let cue = mount
+        .style_declarations(button, "cue-click")
+        .next()
+        .unwrap()[0]
+        .span;
+    let mut cursor = tree.subscribe_a11y();
+    let _ = cursor.pull(&tree).unwrap();
+    tree.clear_dirty();
+    mount.take_delta(&mut store);
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&format!(" {source}")).unwrap(),
+    )
+    .unwrap();
+    assert!(tree.dirty_nodes().is_empty());
+    assert!(!cursor.has_pending(&tree));
+    assert_eq!(mount.take_delta(&mut store), Default::default());
+    assert_eq!(mount.source_span(button).unwrap().start, span.start + 1);
+    assert_eq!(
+        tree.semantic_node(button).unwrap().source_span,
+        mount.source_span(button)
+    );
+    assert_eq!(
+        mount
+            .style_declarations(button, "cue-click")
+            .next()
+            .unwrap()[0]
+            .span
+            .start,
+        cue.start + 1
+    );
+}
+
+#[test]
+fn later_logical_edge_overrides_only_its_current_physical_side() {
+    use fret_core::layout::{LayoutPass, ViewportMetrics};
+
+    let source = parse_blueprint(r#"
+        style .panel { padding-left 4; padding-right 6; }
+        template Main { box class=panel width=100 height=40 padding-start=20 { box width=100 height=10; } }
+    "#).unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let parent = tree.children(mount.root())[0];
+    let child = tree.children(parent)[0];
+    let viewport = ViewportMetrics::new([100.0, 40.0]);
+    tree.layout(LayoutPass::new(viewport));
+    assert_eq!(
+        tree.bounds(child).unwrap().x - tree.bounds(parent).unwrap().x,
+        20.0
+    );
+    tree.set_root_language(Direction::Rtl, None);
+    tree.layout(LayoutPass::new(viewport));
+    assert_eq!(
+        tree.bounds(child).unwrap().x - tree.bounds(parent).unwrap().x,
+        4.0
+    );
+    assert_eq!(tree.content_bounds(parent).unwrap().width, 76.0);
+}
+
+#[test]
+fn part_rules_match_exposed_parts_but_not_named_classes() {
+    let source = parse_blueprint(
+        r#"
+        style "::part(header):hover" { opacity 0.5; }
+        template Main { box part=header; box class=header; }
+    "#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let [part, class] = tree.children(mount.root()).try_into().unwrap();
+    for id in [part, class] {
+        tree.set_pseudo_state(id, PseudoState::HOVERED, true);
+    }
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(part).unwrap().opacity, 0.5);
+    assert_eq!(tree.style(class).unwrap().opacity, 1.0);
+}
+
+#[test]
+fn an_immutable_compiled_module_can_mount_twice_with_distinct_state() {
+    use fret_data::patch::MountOptions;
+
+    let module = parse_blueprint(
+        r#"
+        state counter 1
+        template Unused { text "{outside.secret}"; }
+        template Counter { text "{counter} {label}"; }
+        template Main { use Counter label="{host.label}"; }
+    "#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let manifest = module.manifest("Main").unwrap();
+    assert!(
+        manifest
+            .read_paths
+            .iter()
+            .any(|entry| entry.name == "host.label")
+    );
+    assert!(
+        !manifest
+            .read_paths
+            .iter()
+            .any(|entry| entry.name == "outside.secret")
+    );
+    assert!(
+        !manifest
+            .templates
+            .iter()
+            .any(|entry| entry.name == "Unused")
+    );
+
+    let mut left = UiTree::new();
+    let mut right = UiTree::new();
+    let mut store = DataStore::new();
+    let mut left_mount = module
+        .mount(&mut left, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let mut right_mount = module
+        .mount(&mut right, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        left_mount.module(),
+        right_mount.module()
+    ));
+    let left_path = store
+        .find_path(&left_mount.namespace().qualify("counter"))
+        .unwrap();
+    assert!(store.set(left_path, UiValue::I64(8)));
+    left_mount.flush(&mut left, &mut store).unwrap();
+    right_mount.flush(&mut right, &mut store).unwrap();
+    assert_eq!(
+        left.kind(left.children(left_mount.root())[0]),
+        Some(&NodeKind::Text("8 ".into()))
+    );
+    assert_eq!(
+        right.kind(right.children(right_mount.root())[0]),
+        Some(&NodeKind::Text("1 ".into()))
+    );
+    assert_eq!(left_mount.take_delta(&mut store), Default::default());
 }
 
 #[test]
@@ -1276,7 +1466,7 @@ fn themes_locale_and_transitions_update_only_their_cascade_targets() {
     );
     assert_eq!(
         tree.style(inline).unwrap().background,
-        Color::from_srgb8(0, 0, 255, 255)
+        Color::from_srgb8(0, 255, 0, 255)
     );
     assert!(mount.set_transition_value(
         &mut tree,
@@ -1291,7 +1481,7 @@ fn themes_locale_and_transitions_update_only_their_cascade_targets() {
     let _ = tree.tick_animations(0.181);
     assert_eq!(
         tree.style(inline).unwrap().background,
-        Color::from_srgb8(0, 0, 255, 255)
+        Color::from_srgb8(0, 255, 0, 255)
     );
     store.set_localizer(Some(Box::new(Locale("ar", Direction::Rtl))));
     tree.clear_dirty();
@@ -2599,12 +2789,13 @@ fn reloading_the_source_of_a_transferred_drag_suppresses_the_foreign_drop() {
 }
 
 #[test]
-fn a_positional_ancestor_resets_even_keyed_descendant_sessions() {
+fn explicit_editor_ids_survive_control_flow_but_not_positional_parent_replacement() {
     let field = r#"text_input id=title value="original";"#;
-    for (declaration, wrappers) in [
+    for (declaration, wrappers, preserved) in [
         (
             "",
             [format!("box {{ {field} }}"), format!("box {{ {field} }}")],
+            false,
         ),
         (
             "",
@@ -2612,10 +2803,12 @@ fn a_positional_ancestor_resets_even_keyed_descendant_sessions() {
                 format!(r#"if "{{show}}" {{ {field} }}"#),
                 format!(r#"if "{{show}}" {{ {field} }}"#),
             ],
+            true,
         ),
         (
             r#"template Field { text_input id=title value="original"; }"#,
             ["use Field;".into(), "use Field;".into()],
+            true,
         ),
     ] {
         let document = |body: &str| {
@@ -2651,11 +2844,22 @@ fn a_positional_ancestor_resets_even_keyed_descendant_sessions() {
         )
         .unwrap();
         assert_eq!(tree.children(root)[0], branch);
-        assert!(mount.take_delta(&mut store).sessions_reset.contains(&input));
-        assert_ne!(tree.focused_for_seat(other_seat), Some(input));
-        assert!(!tree.pseudo_state(input).contains(PseudoState::FOCUSED));
-        assert!(tree.marked_range_utf16(input).is_none());
-        assert_eq!(tree.kind(input), Some(&NodeKind::Text("original".into())));
+        assert_eq!(
+            mount.take_delta(&mut store).sessions_reset.contains(&input),
+            !preserved
+        );
+        assert_eq!(tree.focused_for_seat(other_seat) == Some(input), preserved);
+        assert_eq!(
+            tree.pseudo_state(input).contains(PseudoState::FOCUSED),
+            preserved
+        );
+        assert_eq!(tree.marked_range_utf16(input).is_some(), preserved);
+        let value = if preserved {
+            "original入力"
+        } else {
+            "original"
+        };
+        assert_eq!(tree.kind(input), Some(&NodeKind::Text(value.into())));
     }
 }
 
@@ -2791,7 +2995,7 @@ fn anonymous_mounts_own_state_computed_and_tokens_and_flush_independently() {
     assert_eq!(tree.kind(c), Some(&NodeKind::Text("5 after".into())));
     let namespace = left.namespace().clone();
     left.unmount(&mut tree, &mut store);
-    assert_eq!(store.get(count), Some(&UiValue::Null));
+    assert_eq!(store.get(count), None);
     assert_eq!(
         right.flush(&mut tree, &mut store).unwrap(),
         FlushStats::default()
@@ -2912,14 +3116,18 @@ fn dropping_a_mount_releases_its_contracts_and_discards_queued_bindings() {
     assert_eq!(store.route_action(tree.id(), action.clone()), Some(action));
     assert!(store.try_key::<bool>("score").is_ok());
     assert_eq!(store.get_typed(score), Some(7));
-    assert_eq!(paths.map(|id| store.get(id)), [Some(&UiValue::Null); 4]);
+    assert_eq!(paths.map(|id| store.get(id)), [None; 4]);
     assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
     assert_eq!(tree.kind(stale), Some(&NodeKind::Text("before".into())));
     assert_eq!(tree.kind(live), Some(&NodeKind::Text("after".into())));
 
     let fresh =
         mount_blueprint(&mut tree, &mut store, document(9), "Main", Some(namespace)).unwrap();
-    assert_eq!(store.get(paths[0]), Some(&UiValue::I64(9)));
+    let new_path = store
+        .find_path(&fresh.namespace().qualify("count"))
+        .unwrap();
+    assert_ne!(new_path, paths[0]);
+    assert_eq!(store.get(new_path), Some(&UiValue::I64(9)));
     assert_eq!(tree.kind(tree.children(fresh.root())[0]), tree.kind(live));
 }
 
@@ -2956,7 +3164,7 @@ fn remove_tree_retires_mounts_and_preserves_other_trees() {
     assert!(store.set_typed(score, 9));
     store.remove_tree(tree.id());
 
-    assert_eq!(store.get(local), Some(&UiValue::Null));
+    assert_eq!(store.get(local), None);
     assert_eq!(retired.active_prop(&store, stale, "value"), None);
     assert_eq!(retired.take_delta(&mut store), MountDelta::default());
     assert!(!retired.force_pseudo(&mut tree, &mut store, stale, Some(PseudoState::HOVERED)));
@@ -2984,8 +3192,11 @@ fn remove_tree_retires_mounts_and_preserves_other_trees() {
     store.remove_tree(other.id());
     assert!(store.is_host_source(score.id()));
     assert!(store.try_key::<bool>("score").is_ok());
+    let count = namespace.qualify("count");
     mount_blueprint(&mut other, &mut store, document(), "Main", Some(namespace)).unwrap();
-    assert_eq!(store.get(local), Some(&UiValue::I64(2)));
+    let next = store.find_path(&count).unwrap();
+    assert_ne!(next, local);
+    assert_eq!(store.get(next), Some(&UiValue::I64(2)));
 }
 
 #[test]

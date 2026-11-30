@@ -86,7 +86,7 @@ fn links_stay_within_each_mount_template_instance_and_keyed_row() {
         &mut tree,
         &mut store,
     );
-    let [_, outside, left, right, first, second] = children(&tree, mounted.root());
+    let [outer_caption, outside, left, right, first, second] = children(&tree, mounted.root());
     let [left_box, caption, left_hint, left_nested, projected] = children(&tree, left);
     let [right_box, right_hint, right_nested] = children(&tree, right);
     let [left_entry] = children(&tree, left_box);
@@ -107,7 +107,7 @@ fn links_stay_within_each_mount_template_instance_and_keyed_row() {
             (right_entry, None, Some(right_hint)),
             (left_nested, None, None),
             (right_nested, None, None),
-            (projected, Some(caption), None),
+            (projected, Some(outer_caption), None),
             (first_entry, Some(first_caption), None),
             (second_entry, None, None),
             (other_entry, None, None),

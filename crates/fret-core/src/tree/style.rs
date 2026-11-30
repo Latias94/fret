@@ -5,8 +5,9 @@ use fret_render::{BlendMode, BorderWidths, Color, Corners, Isolation, QuadDecora
 use slotmap::SparseSecondaryMap;
 
 use crate::layout::{
-    AlignItems, AlignSelf, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack, JustifyContent,
-    LayoutDirection, Length, Overflow, OverscrollBehavior, Position,
+    AlignItems, AlignSelf, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack,
+    InlineEdgePrecedence, JustifyContent, LayoutDirection, Length, Overflow, OverscrollBehavior,
+    Position,
 };
 
 use super::{
@@ -308,6 +309,8 @@ style_columns! {
         inset in inset: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::default(),
         padding in padding: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
         margin in margin: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
+        /// Cascade precedence for the horizontal edges of padding, margin, and inset, respectively.
+        inline_edge_precedence in edge_precedence: [InlineEdgePrecedence; 3] [STYLE_LAYOUT] = [InlineEdgePrecedence::default(); 3],
         /// Expands the node's pointer target in local coordinates without affecting layout or paint.
         hit_slop in hit_slops: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO,
         backdrop_blur in backdrop_blurs: f32 [Dirty::PAINT] = 0.0 => "backdrop-blur" => v.pixel_scalar()?,

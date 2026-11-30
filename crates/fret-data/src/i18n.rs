@@ -3,7 +3,7 @@
 use fret_core::layout::Direction;
 use smol_str::SmolStr;
 
-use crate::value::{PathId, UiValue, value_at};
+use crate::value::{PathId, UiValue, ValueSlots, value_at};
 
 /// A message lookup with borrowed named arguments from the data store.
 #[derive(Debug, Clone, Copy)]
@@ -17,9 +17,12 @@ pub struct L10nRequest<'a> {
 impl<'a> L10nRequest<'a> {
     /// Iterates over borrowed argument names and values, using `Null` for missing slots.
     pub fn args(&self) -> impl ExactSizeIterator<Item = (&'a str, &'a UiValue)> + '_ {
-        self.args
-            .iter()
-            .map(|(name, path)| (name.as_str(), value_at(self.values, *path)))
+        self.args.iter().map(|(name, path)| {
+            (
+                name.as_str(),
+                value_at(ValueSlots::dense(self.values), *path),
+            )
+        })
     }
 }
 

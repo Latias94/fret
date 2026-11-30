@@ -1,13 +1,18 @@
 //! Logical asset names and synchronous provider polling for `.fret` imports.
 
 use crate::blueprint::{
-    BlueprintError, SourceSpan, UiBlueprint, invalid, parse_blueprint_with_file_id, source_span,
+    BlueprintError, BlueprintNode, SourceSpan, UiBlueprint, invalid, parse_blueprint_document,
+    source_span,
 };
 use crate::macros::{accessors, data_records};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::{SmolStr, format_smolstr};
-use std::{borrow::Cow, fmt, sync::Arc};
+use std::{collections::hash_map::Entry, fmt, rc::Rc, sync::Arc};
 use thiserror::Error;
+
+const MAX_IMPORT_DEPTH: usize = 32;
+const MAX_IMPORT_FILES: usize = 256;
+const MAX_IMPORT_ALIASES: usize = 512;
 
 data_records! {
     [Clone] pub enum AssetBytes { Static(&'static [u8]), Shared(Arc<[u8]>) }
@@ -15,48 +20,150 @@ data_records! {
     [Clone, PartialEq, Eq] pub struct AssetDependency {
         pub uri: AssetUri, pub rev: u64, pub file_id: u32, pub namespace: SmolStr,
     }
-    [Default] struct Load {
-        blueprint: UiBlueprint, visiting: Vec<AssetUri>, snapshots: FxHashMap<AssetUri, (AssetStatus, FxHashSet<SmolStr>)>,
+}
+
+/// A document's logical asset reference, not yet resolved against its directory.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AssetRef(SmolStr);
+
+/// A normalized, relative logical path supplied to an asset provider.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AssetUri(SmolStr);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("expected a portable asset path or `@package/path` that stays within its root")]
+pub struct InvalidAssetUri;
+
+impl AssetRef {
+    /// Normalizes separators and `.` segments without resolving relative `..` segments.
+    pub fn new(reference: &str) -> Result<Self, InvalidAssetUri> {
+        normalize_path(reference, true).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
     }
 }
-/// A normalized, relative logical path supplied to an asset provider.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct AssetUri(SmolStr);
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("expected a relative asset path or `@package/path` with forward slashes and no `..`")]
-pub struct InvalidAssetUri;
+
+impl From<AssetUri> for AssetRef {
+    fn from(uri: AssetUri) -> Self {
+        Self(uri.0)
+    }
+}
+
 impl AssetUri {
+    /// Normalizes a root-relative or package-qualified path with no `..` segments.
     pub fn new(uri: &str) -> Result<Self, InvalidAssetUri> {
-        let segments: Vec<_> = uri.split('/').filter(|s| !matches!(*s, "" | ".")).collect();
-        let first = segments.first().ok_or(InvalidAssetUri)?;
-        let invalid_char = |ch: char| matches!(ch, '\\' | ':') || ch.is_control();
-        let invalid_segment = |&s: &&str| s == ".." || s.trim().is_empty();
-        let invalid_package = |name: &str| {
-            !uri.starts_with('@')
-                || segments.len() < 2
-                || matches!(name, "" | "." | "..")
-                || name.contains(|ch: char| ch == '@' || ch.is_whitespace())
-        };
-        if uri.starts_with('/')
-            || uri.contains(invalid_char)
-            || segments.iter().any(invalid_segment)
-            || first.strip_prefix('@').is_some_and(invalid_package)
-        {
+        normalize_path(uri, false).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Resolves from this asset's directory without crossing the logical or package root.
+    /// A reference starting with `@package/` explicitly selects that package instead.
+    pub fn resolve(&self, reference: &AssetRef) -> Result<Self, InvalidAssetUri> {
+        if reference.as_str().starts_with('@') {
+            return Ok(Self(reference.0.clone()));
+        }
+        let directory = self.as_str().rsplit_once('/').map_or("", |(dir, _)| dir);
+        let root_len = usize::from(directory.starts_with('@'));
+        let mut segments: Vec<_> = directory
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect();
+        for part in reference.as_str().split('/') {
+            if part == ".." {
+                if segments.len() == root_len {
+                    return Err(InvalidAssetUri);
+                }
+                segments.pop();
+            } else {
+                segments.push(part);
+            }
+        }
+        if segments.len() == root_len || (root_len == 0 && segments[0].starts_with('@')) {
             return Err(InvalidAssetUri);
         }
         Ok(Self(segments.join("/").into()))
     }
-    accessors! {
-        pub fn as_str(&self) -> &str = self.0.as_str();
-        /// Resolves a relative reference from this asset's directory. Package URIs are rooted.
-        pub fn resolve(&self, reference: &Self) -> Self = match self.0.rsplit_once('/') {
-            Some((dir, _)) if !reference.as_str().starts_with('@') => {
-                Self(format_smolstr!("{dir}/{reference}"))
-            }
-            _ => reference.clone(),
-        };
+}
+
+fn normalize_path(path: &str, relative_parent: bool) -> Result<SmolStr, InvalidAssetUri> {
+    if path.starts_with('/')
+        || path.contains(|ch: char| {
+            matches!(
+                ch,
+                '\\' | ':' | '?' | '#' | '%' | '<' | '>' | '"' | '|' | '*'
+            ) || ch.is_control()
+        })
+    {
+        return Err(InvalidAssetUri);
+    }
+    let segments: Vec<_> = path
+        .split('/')
+        .filter(|segment| !matches!(*segment, "" | "."))
+        .collect();
+    let (first, tail) = segments.split_first().ok_or(InvalidAssetUri)?;
+    let (names, allow_parent) = if let Some(package) = first.strip_prefix('@') {
+        if !path.starts_with('@')
+            || tail.is_empty()
+            || package.contains(|ch: char| ch == '@' || ch.is_whitespace())
+            || !portable_segment(package)
+        {
+            return Err(InvalidAssetUri);
+        }
+        (tail, false)
+    } else {
+        (segments.as_slice(), relative_parent)
+    };
+    if names.iter().any(|&name| {
+        if name == ".." {
+            !allow_parent
+        } else {
+            !portable_segment(name)
+        }
+    }) {
+        return Err(InvalidAssetUri);
+    }
+    Ok(segments.join("/").into())
+}
+
+fn portable_segment(segment: &str) -> bool {
+    if segment.ends_with(['.', ' ']) || segment.trim().is_empty() {
+        return false;
+    }
+    let stem = segment.split_once('.').map_or(segment, |(stem, _)| stem);
+    let stem = stem.trim_end_matches(' ');
+    let is_device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device));
+    let is_numbered_device = stem.split_at_checked(3).is_some_and(|(prefix, number)| {
+        (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+            && matches!(
+                number,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+    });
+    !is_device && !is_numbered_device
+}
+
+#[cfg(feature = "atlas")]
+impl serde::Serialize for AssetUri {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
+
+#[cfg(feature = "atlas")]
+impl<'de> serde::Deserialize<'de> for AssetUri {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let path = String::deserialize(deserializer)?;
+        Self::new(&path).map_err(serde::de::Error::custom)
+    }
+}
+
 impl fmt::Display for AssetUri {
     accessors! {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result = f.write_str(self.as_str());
@@ -72,56 +179,209 @@ pub trait AssetProvider {
     fn revision(&self, uri: &str) -> Option<u64>;
 }
 
-accessors! {
-    /// Returns `None` while any dependency is pending.
-    pub fn load_blueprint(provider: &mut dyn AssetProvider, uri: &AssetUri) -> Result<Option<UiBlueprint>, BlueprintError> = {
-        let mut load = Load::default();
-        let ready = load.visit(provider, uri, "", SourceSpan::default())?;
-        Ok(ready.then_some(load.blueprint))
-    };
+/// Returns `None` while any dependency is pending.
+pub fn load_blueprint(
+    provider: &mut dyn AssetProvider,
+    uri: &AssetUri,
+) -> Result<Option<UiBlueprint>, BlueprintError> {
+    let mut load = Load::default();
+    load.visit(provider, uri, SmolStr::default(), SourceSpan::default())?;
+    Ok((!load.pending).then(|| load.finish()))
 }
-impl Load {
-    accessors! {
-        fn visit(&mut self, provider: &mut dyn AssetProvider, uri: &AssetUri, namespace: &str,
-            span: SourceSpan) -> Result<bool, BlueprintError> = {
-            if self.visiting.contains(uri) {
-                let cycle = self.visiting.iter().chain([uri]).map(AssetUri::as_str);
-                let cycle = cycle.collect::<Vec<_>>().join(" -> ");
-                return Err(invalid(span, format!("import cycle: {cycle}")));
-            }
-            let (status, namespaces) = self.snapshots.entry(uri.clone())
-                .or_insert_with(|| (provider.fetch(uri.as_str()), FxHashSet::default()));
-            let (bytes, rev) = match &*status {
-                AssetStatus::Ready { bytes, rev } if namespaces.insert(namespace.into()) => {
-                    (bytes.as_ref(), *rev)
-                }
-                AssetStatus::Ready { .. } => return Ok(true),
-                AssetStatus::Pending => return Ok(false),
-                AssetStatus::NotFound => return Err(invalid(span, format!("asset `{uri}` not found"))),
-                AssetStatus::Error(message) => return Err(invalid(span, format!("{uri}: {message}"))),
-            };
-            let deps = &mut self.blueprint.dependencies;
-            let file_id = u32::try_from(deps.len()).map_err(|_| invalid(span, "too many imports"))?;
-            let source = std::str::from_utf8(bytes).map_err(|error| {
-                let start = error.valid_up_to();
-                let len = error.error_len().unwrap_or(bytes.len() - start);
-                invalid(source_span(file_id, start, len), format!("{uri}: {error}"))
-            })?;
-            let parsed = parse_blueprint_with_file_id(source, file_id)
-                .map_err(|error| invalid(error.span, format!("{uri}: {}", error.message)))?;
-            deps.push(AssetDependency { uri: uri.clone(), rev, file_id, namespace: namespace.into() });
-            self.visiting.push(uri.clone());
-            let mut ready = true;
-            for import in parsed.declarations("import") {
-                let scope = import.text("as").map_or(Cow::Borrowed(namespace), |alias| {
-                    self.blueprint.canonical_name(file_id, alias)
-                });
-                let target = uri.resolve(import.import_uri()?);
-                ready &= self.visit(provider, &target, &scope, import.span)?;
-            }
-            self.visiting.pop();
-            self.blueprint.declarations.extend(parsed.declarations);
-            Ok(ready)
+
+#[derive(Default)]
+struct Load {
+    visiting: Vec<AssetUri>,
+    snapshots: FxHashMap<AssetUri, Snapshot>,
+    dependencies: Vec<AssetDependency>,
+    postorder: Vec<u32>,
+    projections: usize,
+    pending: bool,
+}
+
+struct Snapshot {
+    document: Option<Document>,
+    namespaces: FxHashSet<SmolStr>,
+    height: usize,
+}
+
+struct Document {
+    declarations: Vec<BlueprintNode>,
+    imports: Rc<[Import]>,
+    rev: u64,
+    file_id: u32,
+}
+
+struct Import {
+    target: AssetUri,
+    alias: Option<SmolStr>,
+    span: SourceSpan,
+}
+
+impl Document {
+    fn fetch(
+        provider: &mut dyn AssetProvider,
+        uri: &AssetUri,
+        file_id: u32,
+        span: SourceSpan,
+    ) -> Result<Option<Self>, BlueprintError> {
+        let (bytes, rev) = match provider.fetch(uri.as_str()) {
+            AssetStatus::Ready { bytes, rev } => (bytes, rev),
+            AssetStatus::Pending => return Ok(None),
+            AssetStatus::NotFound => return Err(invalid(span, format!("asset `{uri}` not found"))),
+            AssetStatus::Error(message) => return Err(invalid(span, format!("{uri}: {message}"))),
         };
+        let source = std::str::from_utf8(bytes.as_ref()).map_err(|error| {
+            let start = error.valid_up_to();
+            let len = error.error_len().unwrap_or(bytes.as_ref().len() - start);
+            invalid(source_span(file_id, start, len), format!("{uri}: {error}"))
+        })?;
+        let parsed = parse_blueprint_document(source, file_id, Some(uri.as_str()))?;
+        let imports = parsed
+            .declarations("import")
+            .map(|import| {
+                let reference = import.import_uri()?;
+                let target = uri.resolve(reference).map_err(|error| {
+                    invalid(
+                        import.span,
+                        format!("{uri}: import `{}`: {error}", reference.as_str()),
+                    )
+                })?;
+                Ok(Import {
+                    target,
+                    alias: import.text("as").map(SmolStr::new),
+                    span: import.span,
+                })
+            })
+            .collect::<Result<Rc<[_]>, BlueprintError>>()?;
+        Ok(Some(Self {
+            declarations: parsed.declarations,
+            imports,
+            rev,
+            file_id,
+        }))
+    }
+}
+
+impl Load {
+    fn visit(
+        &mut self,
+        provider: &mut dyn AssetProvider,
+        uri: &AssetUri,
+        namespace: SmolStr,
+        span: SourceSpan,
+    ) -> Result<usize, BlueprintError> {
+        if self.visiting.contains(uri) {
+            let cycle = self.visiting.iter().chain([uri]).map(AssetUri::as_str);
+            let cycle = cycle.collect::<Vec<_>>().join(" -> ");
+            return Err(invalid(span, format!("import cycle: {cycle}")));
+        }
+        let cached = self.snapshots.get(uri);
+        let height = cached.map_or(1, |snapshot| snapshot.height);
+        if self.visiting.len() + height > MAX_IMPORT_DEPTH {
+            return Err(invalid(
+                span,
+                format!("import depth exceeds {MAX_IMPORT_DEPTH}"),
+            ));
+        }
+        if cached.is_some_and(|snapshot| snapshot.namespaces.contains(&namespace)) {
+            return Ok(height);
+        }
+        if self.projections == MAX_IMPORT_ALIASES {
+            return Err(invalid(
+                span,
+                format!("import namespace limit of {MAX_IMPORT_ALIASES} exceeded"),
+            ));
+        }
+
+        let file_id = self.dependencies.len() as u32;
+        let distinct_files = self.snapshots.len();
+        let snapshot = match self.snapshots.entry(uri.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                if distinct_files == MAX_IMPORT_FILES {
+                    return Err(invalid(
+                        span,
+                        format!("import file limit of {MAX_IMPORT_FILES} exceeded"),
+                    ));
+                }
+                let document = Document::fetch(provider, uri, file_id, span)?;
+                self.pending |= document.is_none();
+                entry.insert(Snapshot {
+                    document,
+                    namespaces: FxHashSet::default(),
+                    height: 1,
+                })
+            }
+        };
+        self.projections += 1;
+        snapshot.namespaces.insert(namespace.clone());
+        let Some(document) = &snapshot.document else {
+            return Ok(1);
+        };
+        let imports = Rc::clone(&document.imports);
+        self.dependencies.push(AssetDependency {
+            uri: uri.clone(),
+            rev: document.rev,
+            file_id,
+            namespace: namespace.clone(),
+        });
+        self.visiting.push(uri.clone());
+        let mut height = 1;
+        for import in imports.iter() {
+            let scope = match &import.alias {
+                None => namespace.clone(),
+                Some(alias) if namespace.is_empty() => alias.clone(),
+                Some(alias) => format_smolstr!("{namespace}::{alias}"),
+            };
+            let span = SourceSpan {
+                file_id,
+                ..import.span
+            };
+            height = height.max(1 + self.visit(provider, &import.target, scope, span)?);
+        }
+        self.visiting.pop();
+        self.snapshots
+            .get_mut(uri)
+            .expect("visited asset is cached")
+            .height = height;
+        self.postorder.push(file_id);
+        Ok(height)
+    }
+
+    fn finish(mut self) -> UiBlueprint {
+        let mut declarations = Vec::new();
+        for file_id in self.postorder {
+            let dependency = &self.dependencies[file_id as usize];
+            let snapshot = self
+                .snapshots
+                .get_mut(&dependency.uri)
+                .expect("visited asset is cached");
+            let document = snapshot.document.as_mut().expect("all assets are ready");
+            snapshot.namespaces.remove(&dependency.namespace);
+            let mut nodes = if snapshot.namespaces.is_empty() {
+                std::mem::take(&mut document.declarations)
+            } else {
+                document.declarations.clone()
+            };
+            if file_id != document.file_id {
+                project_spans(&mut nodes, file_id);
+            }
+            declarations.extend(nodes);
+        }
+        UiBlueprint {
+            declarations,
+            dependencies: self.dependencies,
+        }
+    }
+}
+
+fn project_spans(nodes: &mut [BlueprintNode], file_id: u32) {
+    for node in nodes {
+        node.span.file_id = file_id;
+        for entry in Arc::make_mut(&mut node.entries) {
+            entry.span.file_id = file_id;
+        }
+        project_spans(&mut node.children, file_id);
     }
 }

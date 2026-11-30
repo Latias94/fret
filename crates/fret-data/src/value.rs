@@ -9,25 +9,61 @@ use smol_str::{SmolStr, format_smolstr};
 use std::{
     hash::{Hash, Hasher},
     marker::PhantomData,
+    mem::discriminant,
     sync::Arc,
 };
 use thiserror::Error;
 const LOCALE_REV_NAME: &str = "$locale.rev";
+const TEMPORARY_PATH: u32 = 1 << 31;
 pub(crate) const INPUT_DEVICE_PATH: &str = "ui.input.device";
 pub(crate) const REDUCED_MOTION_PATH: &str = "$env.reduced-motion";
 accessors! {
-    pub(crate) fn value_at(values: &[UiValue], path: PathId) -> &UiValue =
-        values.get(path.0 as usize).unwrap_or(&UiValue::Null);
+    pub(crate) fn value_at(values: ValueSlots<'_>, path: PathId) -> &UiValue =
+        values.get(path).unwrap_or(&UiValue::Null);
     pub(crate) fn is_system_token(path: &str) -> bool =
         path == INPUT_DEVICE_PATH || path.starts_with("$env.") || path.starts_with("$locale.");
     pub(crate) fn token_path(path: &str) -> bool = path.starts_with('$') || path == INPUT_DEVICE_PATH;
+    pub(crate) fn is_asset_path(path: &str) -> bool = path.starts_with("$asset::");
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ValueSlots<'a> {
+    values: &'a [UiValue],
+    interner: Option<&'a PathInterner>,
+}
+
+impl<'a> ValueSlots<'a> {
+    pub(crate) fn dense(values: &'a [UiValue]) -> Self {
+        Self {
+            values,
+            interner: None,
+        }
+    }
+
+    pub(crate) fn interned(interner: &'a PathInterner, values: &'a [UiValue]) -> Self {
+        Self {
+            values,
+            interner: Some(interner),
+        }
+    }
+
+    pub(crate) fn get(self, path: PathId) -> Option<&'a UiValue> {
+        let index = match self.interner {
+            Some(interner) => interner.index(path)?,
+            None => path.0 as usize,
+        };
+        self.values.get(index)
+    }
 }
 
 data_records! {
-    /// Interns data paths in dense slots, beginning with the locale revision.
-    [Clone, Default] pub struct PathInterner { ids: FxHashMap<SmolStr, PathId>, names: Vec<SmolStr> }
+    /// Interns data paths, beginning with the locale revision.
+    [Clone, Default] pub struct PathInterner {
+        ids: FxHashMap<SmolStr, PathId>, names: Vec<Option<(PathId, SmolStr)>>,
+        temporary: FxHashMap<PathId, usize>, free: Vec<usize>, next_temporary: u32,
+    }
     /// Ownership of a path in the shared value store.
-    [Clone, Copy, PartialEq, Eq, Hash, Default] pub enum PathOrigin { #[default] Host, Local, Token }
+    [Clone, Copy, PartialEq, Eq, Hash, Default] pub enum PathOrigin { #[default] Host, Local, Token, Asset }
     /// Visibility in declarative expressions and data inspection.
     [Clone, Copy, PartialEq, Eq, Default] pub enum PathPrivacy { #[default] Public, Secret }
     /// A value with stable equality and hashing for selectors and keyed rows.
@@ -35,24 +71,171 @@ data_records! {
 }
 impl PathInterner {
     pub fn intern(&mut self, path: &str) -> PathId {
-        self.id(path).unwrap_or_else(|| {
-            let id = PathId((self.names.len() + 1) as u32);
-            let name = SmolStr::new(path);
-            self.ids.insert(name.clone(), id);
-            self.names.push(name);
-            id
-        })
+        self.id(path).unwrap_or_else(|| self.insert(path, false).0)
     }
-    accessors! {
-        pub(crate) fn truncate(&mut self, count: usize) -> () = {
-            for name in self.names.drain(count..) { self.ids.remove(&name); }
+
+    pub(crate) fn insert(&mut self, path: &str, temporary: bool) -> (PathId, usize) {
+        let append = self.names.len() + 1;
+        let (id, index) = if temporary {
+            assert!(
+                self.next_temporary < TEMPORARY_PATH,
+                "temporary path IDs exhausted"
+            );
+            let id = PathId(TEMPORARY_PATH | self.next_temporary);
+            self.next_temporary += 1;
+            let index = self.free.pop().unwrap_or(append);
+            self.temporary.insert(id, index);
+            (id, index)
+        } else {
+            assert!(
+                append < TEMPORARY_PATH as usize,
+                "permanent path IDs exhausted"
+            );
+            (PathId(append as u32), append)
         };
+        let name = SmolStr::new(path);
+        self.ids.insert(name.clone(), id);
+        if index == append {
+            self.names.push(Some((id, name)));
+        } else {
+            self.names[index - 1] = Some((id, name));
+        }
+        (id, index)
+    }
+
+    pub(crate) fn remove(&mut self, id: PathId, recycle: bool) -> usize {
+        let index = self.index(id).expect("live interned path");
+        let (_, name) = self.names[index - 1].take().expect("live path name");
+        self.ids.remove(&name);
+        if self.temporary.remove(&id).is_some() && recycle {
+            self.free.push(index);
+        }
+        index
+    }
+
+    accessors! {
+        pub(crate) fn truncate(&mut self, count: usize) -> () = self.names.truncate(count);
+        pub(crate) fn temporary_cursor(&self) -> u32 = self.next_temporary;
+        pub(crate) fn temporary_since(id: PathId, cursor: u32) -> bool =
+            id.0 & TEMPORARY_PATH != 0 && id.0 & !TEMPORARY_PATH >= cursor;
         pub fn id(&self, path: &str) -> Option<PathId> =
             if path == LOCALE_REV_NAME { Some(PathId::LOCALE_REV) } else { self.ids.get(path).copied() };
-        pub fn resolve(&self, id: PathId) -> Option<&str> = match id {
-            PathId::LOCALE_REV => Some(LOCALE_REV_NAME),
-            PathId(index) => self.names.get(index as usize - 1).map(SmolStr::as_str),
+        pub(crate) fn index(&self, id: PathId) -> Option<usize> = match id {
+            PathId::LOCALE_REV => Some(0),
+            PathId(raw) if raw & TEMPORARY_PATH != 0 => self.temporary.get(&id).copied(),
+            PathId(raw) => {
+                let index = raw as usize;
+                let (stored, _) = self.names.get(index - 1)?.as_ref()?;
+                (*stored == id).then_some(index)
+            }
         };
+        pub fn resolve(&self, id: PathId) -> Option<&str> = {
+            let index = self.index(id)?;
+            if index == 0 { Some(LOCALE_REV_NAME) } else { self.names[index - 1].as_ref().map(|(_, name)| name.as_str()) }
+        };
+        pub(crate) fn entries(&self) -> impl Iterator<Item = (usize, PathId, &str)> =
+            std::iter::once((0, PathId::LOCALE_REV, LOCALE_REV_NAME)).chain(
+                self.names.iter().enumerate().filter_map(|(index, entry)| {
+                    let (id, name) = entry.as_ref()?;
+                    Some((index + 1, *id, name.as_str()))
+                })
+            );
+    }
+}
+
+pub(crate) fn value_is_finite(value: &UiValue) -> bool {
+    let mut pending = smallvec::SmallVec::<[_; 8]>::new();
+    pending.push(value);
+    while let Some(value) = pending.pop() {
+        let valid = match value {
+            UiValue::F64(value) => value.is_finite(),
+            UiValue::Vec2(value) => value.iter().all(|channel| channel.is_finite()),
+            UiValue::Vec3(value) => value.iter().all(|channel| channel.is_finite()),
+            UiValue::Vec4(value) => value.iter().all(|channel| channel.is_finite()),
+            UiValue::Color(value) => value.to_array().into_iter().all(f32::is_finite),
+            UiValue::Length(value) => length_payload(*value).1.is_finite(),
+            UiValue::List(values) => {
+                pending.extend(values.iter());
+                true
+            }
+            UiValue::Object(fields) => {
+                pending.extend(fields.values());
+                true
+            }
+            UiValue::Null
+            | UiValue::Bool(_)
+            | UiValue::I64(_)
+            | UiValue::Str(_)
+            | UiValue::Texture(_) => true,
+        };
+        if !valid {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn values_equal(left: &UiValue, right: &UiValue) -> bool {
+    use UiValue::*;
+
+    let mut pending = smallvec::SmallVec::<[_; 8]>::new();
+    pending.push((left, right));
+    while let Some((left, right)) = pending.pop() {
+        let equal = match (left, right) {
+            (F64(left), F64(right)) => left.to_bits() == right.to_bits(),
+            (Vec2(left), Vec2(right)) => left.map(f32::to_bits) == right.map(f32::to_bits),
+            (Vec3(left), Vec3(right)) => left.map(f32::to_bits) == right.map(f32::to_bits),
+            (Vec4(left), Vec4(right)) => left.map(f32::to_bits) == right.map(f32::to_bits),
+            (Color(left), Color(right)) => {
+                left.to_array().map(f32::to_bits) == right.to_array().map(f32::to_bits)
+            }
+            (Length(left), Length(right)) => {
+                let (left_edge, left_amount) = length_payload(*left);
+                let (right_edge, right_amount) = length_payload(*right);
+                discriminant(left) == discriminant(right)
+                    && left_edge == right_edge
+                    && left_amount.to_bits() == right_amount.to_bits()
+            }
+            (List(left), List(right)) if !Arc::ptr_eq(left, right) => {
+                if left.len() != right.len() {
+                    return false;
+                }
+                pending.extend(left.iter().zip(right.iter()));
+                true
+            }
+            (Object(left), Object(right)) if !Arc::ptr_eq(left, right) => {
+                if left.len() != right.len() {
+                    return false;
+                }
+                for ((left_key, left), (right_key, right)) in left.iter().zip(right.iter()) {
+                    if left_key != right_key {
+                        return false;
+                    }
+                    pending.push((left, right));
+                }
+                true
+            }
+            (List(..), List(..)) | (Object(..), Object(..)) => true,
+            _ => left == right,
+        };
+        if !equal {
+            return false;
+        }
+    }
+    true
+}
+
+fn length_payload(length: Length) -> (Option<fret_core::layout::SafeEdge>, f32) {
+    match length {
+        Length::Auto => (None, 0.0),
+        Length::Px(value)
+        | Length::Percent(value)
+        | Length::Vw(value)
+        | Length::Vh(value)
+        | Length::Vmin(value)
+        | Length::Vmax(value)
+        | Length::Rem(value) => (None, value),
+        Length::SafeInset(edge, value) => (Some(edge), value),
     }
 }
 /// Namespace prefix for local paths in a mount, such as `mod.inventory`.

@@ -568,6 +568,6 @@ fn simultaneous_inspectors_keep_independent_panel_state_and_ignore_removed_selec
             &mut text,
         )
         .unwrap();
-    assert_eq!(scene.store.get(path), Some(&UiValue::Null));
+    assert_eq!(scene.store.get(path), None);
     assert!(scene.tree.kind(scene.inspector.root()).is_some());
 }

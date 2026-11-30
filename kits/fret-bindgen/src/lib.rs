@@ -138,14 +138,10 @@ fn extern_types(
         let name = node
             .arg(0)
             .and_then(|entry| entry.as_str())
-            .ok_or_else(|| BlueprintError {
-                span: node.span,
-                message: "expected an extern path name".to_owned(),
-            })?;
-        let entry = node.arg(1).ok_or_else(|| BlueprintError {
-            span: node.span,
-            message: "expected an extern type".to_owned(),
-        })?;
+            .ok_or_else(|| BlueprintError::new(node.span, "expected an extern path name"))?;
+        let entry = node
+            .arg(1)
+            .ok_or_else(|| BlueprintError::new(node.span, "expected an extern type"))?;
         // Use the canonical storage type shared by each extern value kind.
         let ty = match entry.as_str() {
             Some("bool") => Some("::core::primitive::bool"),
@@ -160,10 +156,10 @@ fn extern_types(
             Some("texture") => Some("::fret_render::TextureId"),
             Some("null" | "list" | "object") => None,
             _ => {
-                return Err(BlueprintError {
-                    span: entry.span,
-                    message: format!("unknown extern value kind for {name:?}"),
-                });
+                return Err(BlueprintError::new(
+                    entry.span,
+                    format!("unknown extern value kind for {name:?}"),
+                ));
             }
         };
         types.insert(name, ty);

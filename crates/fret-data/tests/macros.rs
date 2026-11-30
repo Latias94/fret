@@ -45,6 +45,10 @@ mod external {
         #[repr(C)]
         struct ExternalPaths { visible: bool = "visible" }
     }
+    data::fret_paths! {
+        #[cfg_attr(test, repr(C))]
+        struct EmptyPaths {}
+    }
     data::fret_actions! {
         #[doc = "Visible actions."]
         pub struct ExternalActions { pub open = "kit.open" }
@@ -73,6 +77,17 @@ mod external {
             core::option::Option::Some("State")
         );
         core::assert_eq!(schema.fields[1].category, core::option::Option::None);
+    }
+
+    #[test]
+    fn empty_paths_preserve_intern_arity_without_adding_paths() {
+        let mut store = data::DataStore::new();
+        let before = core::iter::Iterator::count(store.inspect_paths(usize::MAX));
+        let EmptyPaths {} = EmptyPaths::intern(&mut store);
+        core::assert_eq!(
+            core::iter::Iterator::count(store.inspect_paths(usize::MAX)),
+            before
+        );
     }
 }
 

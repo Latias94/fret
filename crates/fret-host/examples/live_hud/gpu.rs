@@ -1,4 +1,5 @@
 use std::io::Cursor;
+use std::num::NonZeroU32;
 use std::time::Instant;
 
 use fret_data::atlas::AtlasPage;
@@ -255,9 +256,9 @@ impl Gpu {
         Ok(texture.create_view(&Default::default()))
     }
 
-    pub fn install_page(&mut self, id: TextureId, view: wgpu::TextureView) {
+    pub fn install_page(&mut self, id: NonZeroU32, view: wgpu::TextureView) {
         self.renderer.register_external_texture(
-            id,
+            TextureId(id.get()),
             ExternalTextureDesc::new(
                 view,
                 ColorTransfer::Linear,

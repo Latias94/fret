@@ -10,9 +10,9 @@ Rust UI iteration is often bottlenecked by compile/link cycles, while runtime bi
 
 ## Decision
 
-### 1. Declarative `.fret` Assets Based on KDL v2 (`kdl = "6"`)
-- Use the `kdl` v6 (KDL 2.0.0 specification) parser directly — zero custom lexer/parser maintenance, preserving exact `SourceSpan { file_id, start, len }` on blueprint nodes and style rules for reload diagnostics, Visual Inspector provenance, and LLM self-repair.
-- **Strict KDL v2 Lexical Rules** (all entries and `entry.ty()` type annotations are parsed, never truncated to `.first()`):
+### 1. Declarative `.fret` Assets Based on KDL v2
+- The bounded in-tree KDL 2.0 lexer borrows unescaped lexemes. Parsing preserves byte spans, reports independent diagnostics together, and rejects child blocks deeper than 128 levels. It does not depend on the `kdl` crate.
+- **Strict KDL v2 Lexical Rules** (all entries and their type annotations are parsed):
   - Bare `$token` and `$ns::token` are legal KDL v2 bare identifiers used for design-token references.
   - Hex colors MUST be quoted (`"#18181b"`, `"#fbbf24cc"`).
   - Bare numbers (`16`, `1.5`) denote logical `px` or unitless scalars.
@@ -36,10 +36,10 @@ Rust UI iteration is often bottlenecked by compile/link cycles, while runtime bi
 
 ### 2. Compiler-Free In-Place Hot-Reload (`fret-data::patch`)
 When a `.fret` file or any transitive `import` changes on disk (or an external live patch arrives):
-1. Parse into a new `UiBlueprint` and validate a shadow draft. Errors roll back atomically and report the KDL `SourceSpan`.
+1. Parse into a `UiBlueprint`, validate a shadow draft if needed, and lower to an immutable `Arc<CompiledModule>`. Different windows can mount the same module with separate instance namespaces. Errors roll back atomically and report the KDL `SourceSpan`.
 2. Reconcile the new blueprint in-place against the existing mounted `UiTree` using stable match keys: `(parent, explicit id/key)` first, falling back to `(parent, tag, sibling_ordinal)`.
-   Sibling flow nodes require distinct explicit IDs. Slot names are part of projected child identity. A positional slot resets its children's sessions on source reload.
-3. **Node reuse and session migration.** A match may keep its `NodeId`. During a source reload, sessions require an explicit identity match and compatible tags and write bindings, including paths and commit policies. Resetting a positional ancestor also resets its descendants. An unkeyed node may keep its session on a runtime refresh when its source identity and bindings stay the same. A row key identifies a single root along an unambiguous loop branch. Use a loop `id` for repeated or computed loop sources and assign explicit IDs to interactive descendants and multi-root row elements.
+   Sibling flow nodes require distinct explicit IDs. Slot names are part of projected child identity; projected relationships resolve in the caller's scope.
+3. **Node reuse and session migration.** A match may keep its `NodeId`. During structural source reload, sessions require an explicit identity match and compatible tags and write bindings, including paths and commit policies. A positional retained parent reset also resets its descendants, but an explicit ID can retain its session inside positional `use`, `if` or `slot` directives. A stylesheet-only edit does not rerun template expansion. A row key identifies a single root along an unambiguous loop branch.
 4. Recompute affected cascades and update reverse binding edges. Flush pending values before recovering focus. `MountDelta::sessions_reset` reports the reused nodes whose controller state needs cancellation.
 
 ### 3. Tree Ownership

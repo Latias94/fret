@@ -33,7 +33,6 @@ bitflags = "2"
 bytemuck = { version = "1", features = ["derive"] }
 etagere = "0.3"
 font-test-data = "0.10"
-kdl = "6"
 parley = { version = "0.13", default-features = false, features = ["std"] }
 png = "0.18"
 pollster = "1"

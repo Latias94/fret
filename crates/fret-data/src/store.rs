@@ -9,9 +9,9 @@ use crate::{
     sandbox::{Checked, SandboxLimit},
     value::{
         INPUT_DEVICE_PATH, MountId, PathId, PathInterner, PathKey, PathOrigin,
-        PathOrigin::{Host, Token},
-        PathPrivacy, REDUCED_MOTION_PATH, UiValue, UiValueCodec, ValueKey, ValueKind,
-        is_system_token, token_path,
+        PathOrigin::{Asset, Host, Local, Token},
+        PathPrivacy, REDUCED_MOTION_PATH, UiValue, UiValueCodec, ValueKey, ValueKind, ValueSlots,
+        is_asset_path, is_system_token, token_path, value_at, value_is_finite, values_equal,
     },
 };
 use UiValue::{Bool, I64, Null, Str};
@@ -55,6 +55,7 @@ struct MountRuntime {
     tree: TreeId,
     namespace: MountId,
     sources: MountSources,
+    owned_paths: Vec<PathId>,
     changes: MountChanges,
     watched: FxHashSet<PathId>,
 }
@@ -114,7 +115,7 @@ data_records! {
         initialized: bool, queued: bool, secret: Option<UiValue>, extern_refs: Option<(Extern, u32)>,
     }
     [] struct Binding {
-        node: NodeId, prop: SmolStr, expr: Arc<Expr>, selector: Option<(PathId, ValueKey)>,
+        node: NodeId, prop: SmolStr, expr: BindingExpr, selector: Option<(PathId, ValueKey)>,
         // Reverse indices in the same order as the expression's static dependencies.
         readers: SmallVec<[usize; 2]>,
         previous: Option<UiValue>, pending: Option<Refresh>, animated: bool, owner: MountToken,
@@ -128,7 +129,7 @@ data_records! {
         selected_before: FxHashMap<PathId, Option<ValueKey>>,
     }
     [Clone, Default] struct Environment {
-        locale_revision: Option<Option<u64>>, language: Option<(Direction, Option<SmolStr>)>, input_stamps: [u64; 2],
+        locale_revision: Option<Option<u64>>, language: Option<(Direction, Option<SmolStr>)>, latest_input: [u64; 2],
     }
 }
 type Dependents = SmallVec<[PathId; 2]>;
@@ -146,18 +147,81 @@ struct StoreState {
     environment: Environment,
 }
 struct Journal {
+    mount: MountToken,
     paths: usize,
+    temporary_cursor: u32,
+    added: SmallVec<[PathId; 4]>,
     actions: usize,
     touched: FxHashMap<PathId, (PathState, UiValue)>,
     topology: Option<Topology>,
     work: Work,
     environment: Environment,
+    input: Option<InputObservation>,
 }
 new_key_type! { struct BindingId; }
 use Refresh::{Forced, Toggle, Unchanged};
-type BindingInput = (SmolStr, Arc<Expr>, Option<UiValue>);
-type BoundExpression = (Arc<Expr>, Option<UiValue>);
+type BindingInput<E = BindingExpr> = (SmolStr, E, Option<UiValue>);
 type Readers = SmallVec<[(BindingId, usize); 2]>;
+
+/// A read binding's interned source or shared compiled expression.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BindingExpr {
+    Direct(PathId),
+    Expr(Arc<Expr>),
+}
+
+impl From<PathId> for BindingExpr {
+    fn from(path: PathId) -> Self {
+        Self::Direct(path)
+    }
+}
+
+impl From<Expr> for BindingExpr {
+    fn from(expr: Expr) -> Self {
+        match expr {
+            Expr::Direct(path) => Self::Direct(path),
+            expr => Self::Expr(Arc::new(expr)),
+        }
+    }
+}
+
+impl From<Arc<Expr>> for BindingExpr {
+    fn from(expr: Arc<Expr>) -> Self {
+        match expr.as_ref() {
+            Expr::Direct(path) => Self::Direct(*path),
+            _ => Self::Expr(expr),
+        }
+    }
+}
+
+impl BindingExpr {
+    accessors! {
+        pub fn direct_path(&self) -> Option<PathId> = match self {
+            Self::Direct(path) => Some(*path), Self::Expr(expr) => expr.direct_path(),
+        };
+        pub fn dependencies(&self) -> impl Iterator<Item = PathId> + '_ = {
+            let (direct, compiled) = match self {
+                Self::Direct(path) => (Some(*path), None),
+                Self::Expr(expr) => (None, Some(expr.dependencies())),
+            };
+            direct.into_iter().chain(compiled.into_iter().flatten())
+        };
+        fn selector(&self) -> Option<(PathId, ValueKey)> = match self {
+            Self::Direct(_) => None, Self::Expr(expr) => expr.selector(),
+        };
+    }
+}
+
+struct TreeInput {
+    stamps: [u64; 2],
+    lifetime: RemovalCursor,
+}
+
+struct InputObservation {
+    tree: TreeId,
+    stamps: [u64; 2],
+    lifetime: Option<RemovalCursor>,
+}
 
 struct RelativeEdit {
     owner: (TreeId, NodeId),
@@ -248,15 +312,15 @@ impl Subscriptions {
                 }
             }
         };
-        fn settle_selection(&mut self, values: &[UiValue]) -> () = {
+        fn settle_selection(&mut self, values: ValueSlots<'_>) -> () = {
             let mut pending = mem::take(&mut self.selected_before);
-            for (path, before) in pending.drain() { self.select(path, before, &values[path.0 as usize]); }
+            for (path, before) in pending.drain() { self.select(path, before, value_at(values, path)); }
             self.selected_before = pending;
         };
         // Flush before replacing a seed so queued deltas describe changes after that seed.
-        fn settle_binding(&mut self, expr: &Expr, values: &[UiValue]) -> () = {
+        fn settle_binding(&mut self, expr: &BindingExpr, values: ValueSlots<'_>) -> () = {
             if let Some((path, _)) = expr.selector() && let Some(before) = self.selected_before.remove(&path) {
-                self.select(path, before, &values[path.0 as usize]);
+                self.select(path, before, value_at(values, path));
             }
         };
         fn seed(&mut self, id: BindingId, seed: Option<UiValue>) -> () = {
@@ -266,8 +330,8 @@ impl Subscriptions {
                 binding.previous = Some(value);
             } else if binding.previous.is_none() { binding.enqueue(id, &mut self.work, Forced); }
         };
-        fn insert(&mut self, node: NodeId, owner: MountToken, (prop, (expr, seed)): (SmolStr, BoundExpression), path_count: usize) -> Option<BindingId> = {
-            expr.dependencies().all(|path| (path.0 as usize) < path_count).then_some(())?;
+        fn insert(&mut self, node: NodeId, owner: MountToken, (prop, expr, seed): BindingInput, values: ValueSlots<'_>) -> Option<BindingId> = {
+            expr.dependencies().all(|path| values.get(path).is_some()).then_some(())?;
             let id = self.bindings.insert(Binding {
                 node,
                 prop,
@@ -312,6 +376,7 @@ impl Subscriptions {
             }
             if groups.direct.is_empty() && groups.selectors.is_empty() {
                 self.paths.remove(&path);
+                self.selected_before.remove(&path);
             }
         }
     }
@@ -322,6 +387,7 @@ pub struct DataStore {
     id: StoreId,
     state: StoreState,
     trees: FxHashMap<TreeId, TreeSubscriptions>,
+    input_stamps: FxHashMap<TreeId, TreeInput>,
     relative_edits: FxHashMap<PathId, RelativeEdit>,
     scratch: EvalScratch,
     journal: Option<Journal>,
@@ -332,7 +398,7 @@ pub struct DataStore {
 impl Default for DataStore {
     accessors! {
         fn default() -> Self = Self {
-            id: StoreId(next_id()), trees: FxHashMap::default(), scratch: EvalScratch::default(),
+            id: StoreId(next_id()), trees: FxHashMap::default(), input_stamps: FxHashMap::default(), scratch: EvalScratch::default(),
             journal: None, mounts: FxHashMap::default(), watches: FxHashMap::default(),
             dropped_mounts: Arc::default(), relative_edits: FxHashMap::default(),
             state: StoreState {
@@ -355,34 +421,33 @@ impl DataStore {
     pub const INSPECT_COLLECTION_LIMIT: usize = 50;
 
     accessors! {
-        /// Walks paths in interning order. Secret values are represented by `None`.
+        /// Walks up to `limit` live paths in slot order. Secret values are represented by `None`.
         pub fn inspect_paths(&self, limit: usize) -> impl Iterator<Item = (PathId, &str, Option<&UiValue>)> =
-            self.state.paths.iter().zip(&self.state.values).take(limit.min(Self::INSPECT_COLLECTION_LIMIT))
-                .enumerate().filter_map(|(index, (slot, value))| {
-                    let id = PathId(index as u32);
-                    Some((id, self.resolve_path(id)?, slot.secret.is_none().then_some(value)))
-                });
+            self.state.interner.entries().take(limit).map(|(index, id, name)|
+                (id, name, self.state.paths[index].secret.is_none().then_some(&self.state.values[index])));
     }
 
     /// Updates visibility and invalidates readers of the previous public value.
     #[must_use]
     pub fn set_privacy(&mut self, path: PathId, privacy: PathPrivacy) -> bool {
         self.reap_dropped_mounts();
-        let index = path.0 as usize;
-        let Some(slot) = self.state.paths.get_mut(index) else {
+        let Some(index) = self.state.interner.index(path) else {
             return false;
         };
-        if slot.origin == Token || path == PathId::LOCALE_REV {
+        let slot = &self.state.paths[index];
+        if matches!(slot.origin, Token | Asset) {
             return false;
         }
         match (privacy, slot.secret.as_ref()) {
             (PathPrivacy::Secret, None) => {
+                self.touch(path);
                 let value = self.state.values[index].clone();
                 self.write(path, Null);
                 self.state.paths[index].secret = Some(value);
             }
             (PathPrivacy::Public, Some(_)) => {
-                let value = slot.secret.take().unwrap_or_default();
+                self.touch(path);
+                let value = self.state.paths[index].secret.take().unwrap_or_default();
                 self.write(path, value);
             }
             _ => return false,
@@ -400,20 +465,24 @@ impl DataStore {
         /// Whether edits may write directly to an interned host path.
         pub fn is_host_source(&self, path: PathId) -> bool = self.origin(path) == Some(Host) && self.is_writable(path);
         /// Reads the value through the trusted host API.
-        pub fn get(&self, path: PathId) -> Option<&UiValue> =
-            self.slot(path)?.secret.as_ref().or_else(|| self.state.values.get(path.0 as usize));
+        pub fn get(&self, path: PathId) -> Option<&UiValue> = {
+            let index = self.state.interner.index(path)?;
+            self.state.paths[index].secret.as_ref().or(Some(&self.state.values[index]))
+        };
         pub fn privacy(&self, path: PathId) -> Option<PathPrivacy> = Some(match self.slot(path)?.secret {
             Some(_) => PathPrivacy::Secret, None => PathPrivacy::Public,
         });
         pub fn revision(&self, path: PathId) -> Option<u64> = Some(self.slot(path)?.revision);
-        fn slot(&self, path: PathId) -> Option<&PathState> = self.state.paths.get(path.0 as usize);
+        fn slot(&self, path: PathId) -> Option<&PathState> = self.state.paths.get(self.state.interner.index(path)?);
         pub(crate) fn is_initialized(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot| slot.initialized);
         pub(crate) fn is_writable(&self, path: PathId) -> bool =
-            self.slot(path).is_some_and(|slot| slot.origin != Token && slot.computed.is_none()
+            self.slot(path).is_some_and(|slot| matches!(slot.origin, Host | Local) && slot.computed.is_none()
                 && slot.secret.is_none() && !slot.extern_refs.is_some_and(|(contract, _)| contract.read_only));
         pub(crate) fn evaluate(&mut self, expr: &Expr, max_bytes: usize) -> Result<UiValue, fmt::Error> =
             self.state.eval(expr, &mut self.scratch, None, max_bytes);
-        pub fn path(&mut self, path: &str) -> PathId = self.find_path(path).unwrap_or_else(|| self.path_with_origin(path, Host));
+        pub(crate) fn evaluate_binding(&mut self, expr: &BindingExpr, max_bytes: usize) -> Result<UiValue, fmt::Error> =
+            self.state.eval_binding(expr, &mut self.scratch, None, max_bytes);
+        pub fn path(&mut self, path: &str) -> PathId = self.path_with_origin(path, Host);
         pub fn key<T: UiValueCodec>(&mut self, path: &str) -> PathKey<T> = PathKey::new(self.path(path));
         pub fn try_key<T: UiValueCodec>(&mut self, path: &str) -> Result<PathKey<T>, StoreError> = {
             self.reap_dropped_mounts();
@@ -431,49 +500,63 @@ impl DataStore {
             if !self.is_initialized(path) { let _ = self.set(path, default); }
         };
         pub(crate) fn reset_source(&mut self, path: PathId) -> () = {
+            let Some(index) = self.state.interner.index(path) else { return; };
             self.touch(path);
-            self.state.paths[path.0 as usize].initialized = false;
+            self.state.paths[index].initialized = false;
             self.write(path, Null);
         };
         pub(crate) fn register_extern(&mut self, name: &str, contract: Extern) -> Result<PathId, StoreError> = {
             let path = self.path(name);
             let valid = self.get(path).is_none_or(|v| *v == Null || ValueKind::from(v) == contract.kind);
             self.touch(path);
-            let slot = &mut self.state.paths[path.0 as usize];
+            let index = self.state.interner.index(path).expect("interned extern path");
+            let slot = &mut self.state.paths[index];
             let conflict = slot.extern_refs.is_some_and(|(active, _)| active != contract);
             if !valid || conflict || slot.origin != Host || slot.computed.is_some() { return Err(StoreError::Extern(path)); }
             slot.extern_refs.get_or_insert((contract, 0)).1 += 1;
             Ok(path)
         };
         pub(crate) fn release_extern(&mut self, path: PathId) -> () = {
+            let Some(index) = self.state.interner.index(path) else { return; };
             self.touch(path);
-            let external = &mut self.state.paths[path.0 as usize].extern_refs;
+            let external = &mut self.state.paths[index].extern_refs;
             if let Some((_, refs)) = external { *refs -= 1; if *refs == 0 { *external = None; } }
         };
         fn accepts(&self, path: PathId, kind: ValueKind) -> bool = self.slot(path).is_some_and(|slot|
             slot.extern_refs.is_none_or(|(contract, _)| contract.kind == kind));
         /// Interns a fully qualified path and declares its origin.
         pub fn path_with_origin(&mut self, path: &str, origin: PathOrigin) -> PathId = {
-            let id = self.state.interner.intern(path);
-            let index = id.0 as usize;
+            self.reap_dropped_mounts();
+            if let Some(id) = self.find_path(path) { return id; }
+            let origin = if is_asset_path(path) { Asset } else if token_path(path) { Token } else { origin };
+            let temporary = matches!(origin, Local | Token) && !is_system_token(path)
+                && self.journal.as_ref().and_then(|journal| self.mounts.get(&journal.mount))
+                    .is_some_and(|mount| mount.namespace.contains(path));
+            let (id, index) = self.state.interner.insert(path, temporary);
+            let slot = PathState { origin, ..PathState::default() };
             if index == self.state.values.len() {
                 self.state.values.push(Null);
-                let origin = if token_path(path) { Token } else { origin };
-                self.state.paths.push(PathState { origin, ..PathState::default() });
+                self.state.paths.push(slot);
+            } else {
+                self.state.paths[index] = slot;
+            }
+            if let Some(journal) = &mut self.journal {
+                journal.added.push(id);
             }
             id
         };
     }
     accessors! {
-    /// Updates a source and reports whether its value changed. Bindings refresh on the next flush.
+    /// Updates a source and reports whether its value changed. Rejects non-finite numeric values.
     #[must_use]
     pub fn set(&mut self, path: PathId, value: UiValue) -> bool = {
         self.reap_dropped_mounts();
+        let Some(index) = self.state.interner.index(path) else { return false; };
         if !self.accepts(path, ValueKind::from(&value)) || path == PathId::LOCALE_REV
-            || self.state.paths[path.0 as usize].computed.is_some() { return false; }
-        if !self.state.paths[path.0 as usize].initialized {
+            || self.state.paths[index].computed.is_some() || !value_is_finite(&value) { return false; }
+        if !self.state.paths[index].initialized {
             self.touch(path);
-            self.state.paths[path.0 as usize].initialized = true;
+            self.state.paths[index].initialized = true;
         }
         self.write(path, value)
     }; }
@@ -496,11 +579,15 @@ impl DataStore {
                     changes.remove(&path);
                     continue;
                 }
-                if self.resolve_path(path).is_some_and(is_system_token) { return Err(StoreError::InvalidPath(path)); }
+                if slot.origin == Asset || self.resolve_path(path).is_some_and(is_system_token) { return Err(StoreError::InvalidPath(path)); }
                 if slot.extern_refs.is_some() { return Err(StoreError::Extern(path)); }
                 changes.insert(path, replacement);
             }
             if changes.is_empty() { return Ok(()); }
+
+            for dep in changes.values().flatten().flat_map(|computed| computed.expr.dependencies()) {
+                self.slot(dep).ok_or(StoreError::InvalidPath(dep))?;
+            }
 
             let expressions: FxHashMap<_, _> = self.state.topology.0.iter().chain(changes.keys())
                 .filter_map(|&path| {
@@ -513,7 +600,7 @@ impl DataStore {
             for (&path, computed) in &expressions {
                 let mut remaining = 0;
                 for dep in computed.expr.dependencies() {
-                    self.slot(dep).ok_or(StoreError::InvalidPath(dep))?;
+                    if self.slot(dep).is_none() { continue; }
                     dependents.entry(dep).or_default().push(path);
                     remaining += usize::from(expressions.contains_key(&dep));
                 }
@@ -538,7 +625,8 @@ impl DataStore {
             self.state.derived_work.clear();
             for (path, (rank, _)) in ranks {
                 self.touch(path);
-                let slot = &mut self.state.paths[path.0 as usize];
+                let index = self.state.interner.index(path).expect("live computed path");
+                let slot = &mut self.state.paths[index];
                 slot.rank = rank;
                 if let Some(computed) = changes.remove(&path).flatten() {
                     slot.computed = Some(Arc::new(computed));
@@ -548,7 +636,8 @@ impl DataStore {
             }
             for path in changes.into_keys() {
                 self.reset_source(path);
-                let slot = &mut self.state.paths[path.0 as usize];
+                let index = self.state.interner.index(path).expect("live computed path");
+                let slot = &mut self.state.paths[index];
                 slot.computed = None;
                 slot.queued = false;
             }
@@ -569,21 +658,25 @@ impl DataStore {
             if let Some(journal) = &mut self.journal { journal.save(&self.state, path); }
         };
         /// Validates edits before notifying binding or structural readers.
-        pub(crate) fn transaction<T>(&mut self, operation: impl FnOnce(&mut Self) -> Checked<T>) -> Checked<T> = {
+        pub(crate) fn transaction<T>(&mut self, mount: MountToken, operation: impl FnOnce(&mut Self) -> Checked<T>) -> Checked<T> = {
             self.reap_dropped_mounts();
             let state = &mut self.state;
             debug_assert!(self.journal.is_none());
             self.journal = Some(Journal {
-                paths: state.paths.len(), actions: state.actions.checkpoint(), work: state.derived_work.clone(),
-                environment: state.environment.clone(), touched: FxHashMap::default(), topology: None,
+                mount, paths: state.paths.len(), temporary_cursor: state.interner.temporary_cursor(),
+                added: SmallVec::new(), actions: state.actions.checkpoint(), work: state.derived_work.clone(),
+                environment: state.environment.clone(), touched: FxHashMap::default(), topology: None, input: None,
             });
             let result = operation(self);
             let journal = self.journal.take().expect("active store transaction");
             if result.is_err() {
                 journal.rollback(&mut self.state);
             } else {
+                if let Some(input) = journal.input { self.record_input(input); }
+                self.mounts.get_mut(&mount).expect("active mount").owned_paths.extend(
+                    journal.added.into_iter().filter(|&path| PathInterner::temporary_since(path, journal.temporary_cursor)));
                 for (path, (_, old)) in journal.touched {
-                    if self.state.values[path.0 as usize] != old { self.notify(path, &old); }
+                    if !values_equal(value_at(self.state.value_slots(), path), &old) { self.notify(path, &old); }
                 }
             }
             result
@@ -612,16 +705,17 @@ impl DataStore {
             }
         };
         /// Replaces the node's bindings. A pre-applied value supersedes queued work for that property.
-        pub fn replace_bindings(&mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput>) -> () = {
+        pub fn replace_bindings<E: Into<BindingExpr>>(&mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput<E>>) -> () = {
             self.reap_dropped_mounts();
             self.replace_owned_bindings(tree, node, bindings, None, |_| false);
         };
         /// Adds missing property bindings while preserving existing subscriptions and queued work.
-        pub fn bind_defaults(&mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput>) -> () = {
+        pub fn bind_defaults<E: Into<BindingExpr>>(&mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput<E>>) -> () = {
             self.reap_dropped_mounts();
             if tree.kind(node).is_none() { return; }
             let mut bindings = bindings.into_iter().peekable();
             if bindings.peek().is_none() { return; }
+            let values = self.state.value_slots();
             let subscriptions = self.trees.entry(tree.id()).or_insert_with(|| TreeSubscriptions::new(tree));
             subscriptions.prune(tree);
             let TreeSubscriptions { nodes, subs, .. } = subscriptions;
@@ -629,50 +723,10 @@ impl DataStore {
             let links = entry.or_default();
             for (property, expr, seed) in bindings {
                 if links.bindings.iter().any(|&id| subs.bindings[id].prop == property) { continue; }
-                subs.settle_binding(&expr, &self.state.values);
-                links.bindings.extend(subs.insert(node, links.owner, (property, (expr, seed)), self.state.values.len()));
+                let expr = expr.into();
+                subs.settle_binding(&expr, values);
+                links.bindings.extend(subs.insert(node, links.owner, (property, expr, seed), values));
             }
-        };
-        pub(crate) fn replace_owned_bindings(
-            &mut self, tree: &UiTree, node: NodeId, bindings: impl IntoIterator<Item = BindingInput>,
-            owner: Option<(MountToken, Option<usize>)>, animated: impl Fn(&str) -> bool,
-        ) -> () = {
-            if tree.kind(node).is_none() { return; }
-            let mut incoming: FxHashMap<_, _> = bindings.into_iter().map(|(prop, expr, seed)| (prop, (expr, seed))).collect();
-            // Write limits still apply when the cascade overrides every read binding.
-            if incoming.is_empty() && owner.is_none_or(|(_, limit)| limit.is_none())
-                && self.trees.get(&tree.id()).and_then(|tree| tree.nodes.get(node)).is_none_or(|node| node.max_string_bytes.is_none()) {
-                self.unsubscribe_node(tree.id(), node);
-                return;
-            }
-            let subscriptions = self.trees.entry(tree.id()).or_insert_with(|| TreeSubscriptions::new(tree));
-            subscriptions.prune(tree);
-            let TreeSubscriptions { nodes, subs, .. } = subscriptions;
-            let Some(entry) = nodes.entry(node) else { return; };
-            let links = entry.or_default();
-            if let Some((mount, limit)) = owner {
-                links.owner = mount;
-                links.max_string_bytes = limit;
-            }
-            let owner = links.owner;
-            for (expr, _) in incoming.values() { subs.settle_binding(expr, &self.state.values); }
-            links.bindings.retain(|&mut id| {
-                let binding = &subs.bindings[id];
-                if binding.owner == owner && incoming.get(&binding.prop).is_some_and(|(expr, _)| *expr == binding.expr) {
-                    let (_, seed) = incoming.remove(&binding.prop).expect("retained binding");
-                    subs.seed(id, seed);
-                    true
-                } else {
-                    subs.remove_binding(id);
-                    false
-                }
-            });
-            links.bindings.extend(incoming.into_iter().filter_map(|input| subs.insert(node, owner, input, self.state.values.len())));
-            for &id in &links.bindings {
-                let binding = &mut subs.bindings[id];
-                binding.animated = animated(&binding.prop);
-            }
-            if links.bindings.is_empty() && links.max_string_bytes.is_none() { self.unsubscribe_node(tree.id(), node); }
         };
         pub fn set_localizer(&mut self, localizer: Option<Box<dyn Localizer>>) -> () = {
             if localizer.is_some() || self.state.localizer.is_some() { self.state.environment.locale_revision = None; }
@@ -703,7 +757,7 @@ impl DataStore {
                 EditMode::Absolute(value) => {
                     let limit = self.trees.get(&tree).and_then(|tree| tree.nodes.get(source)).and_then(|node| node.max_string_bytes);
                     if limit.is_some_and(|max| !value.strings_fit(max)) || !self.accepts(path, ValueKind::from(value)) { return None; }
-                    if host { return Some(action); }
+                    if host { return value_is_finite(value).then_some(action); }
                     if let UiAction::SetPath { mode: EditMode::Absolute(value), .. } = action { let _ = self.set(path, value); }
                 }
             }
@@ -722,24 +776,108 @@ impl DataStore {
             self.flush_bindings(tree, derived, None)
         };
     }
+
+    pub(crate) fn replace_owned_bindings<E: Into<BindingExpr>>(
+        &mut self,
+        tree: &UiTree,
+        node: NodeId,
+        bindings: impl IntoIterator<Item = BindingInput<E>>,
+        owner: Option<(MountToken, Option<usize>)>,
+        animated: impl Fn(&str) -> bool,
+    ) {
+        if tree.kind(node).is_none() {
+            return;
+        }
+        let mut incoming = SmallVec::<[_; 2]>::from_iter(bindings.into_iter().enumerate());
+        if incoming.is_empty()
+            && owner.is_none_or(|(_, limit)| limit.is_none())
+            && self
+                .trees
+                .get(&tree.id())
+                .and_then(|tree| tree.nodes.get(node))
+                .is_none_or(|node| node.max_string_bytes.is_none())
+        {
+            self.unsubscribe_node(tree.id(), node);
+            return;
+        }
+        incoming.sort_unstable_by(|(left_order, (left, ..)), (right_order, (right, ..))| {
+            left.cmp(right).then_with(|| right_order.cmp(left_order))
+        });
+        incoming.dedup_by(|(_, (left, ..)), (_, (right, ..))| left == right);
+        let values = self.state.value_slots();
+        let subscriptions = self
+            .trees
+            .entry(tree.id())
+            .or_insert_with(|| TreeSubscriptions::new(tree));
+        subscriptions.prune(tree);
+        let TreeSubscriptions { nodes, subs, .. } = subscriptions;
+        let Some(entry) = nodes.entry(node) else {
+            return;
+        };
+        let links = entry.or_default();
+        if let Some((mount, limit)) = owner {
+            links.owner = mount;
+            links.max_string_bytes = limit;
+        }
+        links.bindings.sort_unstable_by(|&left, &right| {
+            subs.bindings[left].prop.cmp(&subs.bindings[right].prop)
+        });
+        let mut previous = mem::take(&mut links.bindings).into_iter().peekable();
+        for (_, (property, expr, seed)) in incoming {
+            let expr = expr.into();
+            subs.settle_binding(&expr, values);
+            while previous
+                .peek()
+                .is_some_and(|&id| subs.bindings[id].prop < property)
+            {
+                subs.remove_binding(previous.next().expect("peeked binding"));
+            }
+            let old = previous.next_if(|&id| subs.bindings[id].prop == property);
+            let retained = old.filter(|&id| {
+                let binding = &subs.bindings[id];
+                binding.owner == links.owner && binding.expr == expr
+            });
+            let id = if let Some(id) = retained {
+                subs.seed(id, seed);
+                Some(id)
+            } else {
+                if let Some(id) = old {
+                    subs.remove_binding(id);
+                }
+                subs.insert(node, links.owner, (property, expr, seed), values)
+            };
+            if let Some(id) = id {
+                let binding = &mut subs.bindings[id];
+                binding.animated = animated(&binding.prop);
+                links.bindings.push(id);
+            }
+        }
+        for id in previous {
+            subs.remove_binding(id);
+        }
+        if links.bindings.is_empty() && links.max_string_bytes.is_none() {
+            self.unsubscribe_node(tree.id(), node);
+        }
+    }
+
     accessors! {
         pub(crate) fn settle(&mut self, validate: Option<&FxHashSet<PathId>>) -> Checked<usize> = {
             let mut count = 0;
             while let Some(Reverse((_, path))) = self.state.derived_work.pop() {
                 self.touch(path);
-                let idx = path.0 as usize;
+                let idx = self.state.interner.index(path).expect("live computed path");
                 let state = &mut self.state;
                 state.paths[idx].queued = false;
                 let computed = state.paths[idx].computed.as_ref().expect("queued expression");
                 let previous = Some(&state.values[idx]);
                 let value = state.eval(&computed.expr, &mut self.scratch, previous, computed.max_string_bytes);
                 match value {
-                    Ok(value) => { self.write(path, value); }
+                    Ok(value) if value_is_finite(&value) => { self.write(path, value); }
                     Err(_) if validate.is_some_and(|paths| paths.contains(&path)) => {
                         return Err(SandboxLimit::StringBytes.issue(computed.max_string_bytes, computed.span));
                     }
                     // Reactive host updates keep the last successful result and retry on the next change.
-                    Err(_) => {}
+                    Ok(_) | Err(_) => {}
                 }
                 count += 1;
             }
@@ -752,7 +890,7 @@ impl DataStore {
             if bindings.nodes.is_empty() { self.trees.remove(&tree.id()); return stats; }
             let TreeSubscriptions { nodes, subs, .. } = bindings;
             let finished: SmallVec<[_; 8]> = tree.drain_finished_text_edits(|id| owner.is_none_or(|m| nodes.get(*id).is_some_and(|links| links.owner == m))).collect();
-            subs.settle_selection(&self.state.values);
+            subs.settle_selection(self.state.value_slots());
             for &id in finished
                 .into_iter()
                 .filter_map(|node| nodes.get(node))
@@ -777,7 +915,7 @@ impl DataStore {
                 stats.bindings_evaluated += 1;
                 let links = nodes.get(binding.node);
                 let max_bytes = links.and_then(|node| node.max_string_bytes).unwrap_or(usize::MAX);
-                let Ok(value) = self.state.eval(&binding.expr, &mut self.scratch, binding.previous.as_ref(), max_bytes) else { continue };
+                let Ok(value) = self.state.eval_binding(&binding.expr, &mut self.scratch, binding.previous.as_ref(), max_bytes) else { continue };
                 if !binding.animated {
                     let introduces_material = binding.prop == "material"
                         && !matches!(tree.kind(binding.node), Some(NodeKind::Custom { .. }));
@@ -785,7 +923,7 @@ impl DataStore {
                     stats.bindings_patched += usize::from(patched);
                     if patched && introduces_material { promoted.push((binding.node, binding.owner)); }
                 }
-                if binding.previous.as_ref() != Some(&value) {
+                if binding.previous.as_ref().is_none_or(|previous| !values_equal(previous, &value)) {
                     if let Some(mount) = self.mounts.get_mut(&binding.owner) {
                         mount.changes.update_binding(binding.node, &binding.prop, &value);
                     }
@@ -822,17 +960,45 @@ impl DataStore {
             if let Some((direction, locale)) = &self.state.environment.language { tree.set_root_language(*direction, locale.clone()); }
         };
         pub(crate) fn sync_tree_tokens(&mut self, tree: &UiTree) -> () = {
-            let tokens = [(INPUT_DEVICE_PATH, tree.input_activity()), (REDUCED_MOTION_PATH, tree.motion_preference_revision())];
-            for (index, (name, stamp)) in tokens.into_iter().enumerate() {
+            let tree_id = tree.id();
+            let stamps = [tree.input_activity(), tree.motion_preference_revision()];
+            let previous = self.input_stamps.get(&tree_id);
+            let seen = previous.map_or([0; 2], |input| input.stamps);
+            let observation = (seen != stamps).then(|| InputObservation {
+                tree: tree_id, stamps, lifetime: previous.is_none().then(|| tree.removal_cursor()),
+            });
+            for (index, name) in [INPUT_DEVICE_PATH, REDUCED_MOTION_PATH].into_iter().enumerate() {
                 let path = self.path(name);
-                if stamp > self.state.environment.input_stamps[index] || !self.is_initialized(path) {
-                    self.state.environment.input_stamps[index] = stamp;
+                let stamp = stamps[index];
+                if (stamp > seen[index] && stamp > self.state.environment.latest_input[index]) || !self.is_initialized(path) {
+                    self.state.environment.latest_input[index] = self.state.environment.latest_input[index].max(stamp);
                     let value = if index == 0 { Str(tree.active_input_device().as_str().into()) } else { Bool(tree.reduced_motion()) };
                     let _ = self.set(path, value);
                 }
             }
+            if let Some(observation) = observation {
+                if let Some(journal) = &mut self.journal { journal.input = Some(observation); }
+                else { self.record_input(observation); }
+            }
         };
     }
+
+    fn record_input(&mut self, input: InputObservation) {
+        if let Some(lifetime) = input.lifetime {
+            self.input_stamps
+                .retain(|_, entry| entry.lifetime.is_live());
+            self.input_stamps.insert(
+                input.tree,
+                TreeInput {
+                    stamps: input.stamps,
+                    lifetime,
+                },
+            );
+        } else if let Some(entry) = self.input_stamps.get_mut(&input.tree) {
+            entry.stamps = input.stamps;
+        }
+    }
+
     fn route_relative_edit(
         &mut self,
         path: PathId,
@@ -890,6 +1056,7 @@ impl DataStore {
     /// Releases a retired tree's mounts, subscriptions, and pending binding work.
     pub fn remove_tree(&mut self, tree: TreeId) {
         self.trees.remove(&tree);
+        self.input_stamps.remove(&tree);
         self.relative_edits.retain(|_, edit| edit.owner.0 != tree);
         let mounts: Vec<_> = self
             .mounts
@@ -921,6 +1088,7 @@ impl DataStore {
                 tree,
                 namespace: namespace.clone(),
                 sources: MountSources::default(),
+                owned_paths: Vec::new(),
                 changes: MountChanges::default(),
                 watched: FxHashSet::default(),
             },
@@ -942,8 +1110,15 @@ impl DataStore {
         let Definitions {
             externs,
             state,
-            computed,
+            mut computed,
         } = definitions;
+        computed.extend(
+            mount
+                .owned_paths
+                .iter()
+                .copied()
+                .filter(|&path| self.slot(path).is_some_and(|slot| slot.computed.is_some())),
+        );
         let _ = self.replace_computed_internal(computed.into_iter().map(|path| (path, None)));
         for path in state.into_iter().chain(tokens).chain(scoped_tokens) {
             self.relative_edits.remove(&path);
@@ -951,6 +1126,14 @@ impl DataStore {
         }
         for path in externs {
             self.release_extern(path);
+        }
+        for path in mount.owned_paths {
+            self.relative_edits.remove(&path);
+            self.reset_source(path);
+            self.state.topology.1.remove(&path);
+            let index = self.state.interner.remove(path, true);
+            self.state.paths[index] = PathState::default();
+            self.state.values[index] = Null;
         }
         Some(mount.changes)
     }
@@ -983,12 +1166,20 @@ impl DataStore {
     }
 
     fn write(&mut self, path: PathId, value: UiValue) -> bool {
-        let idx = path.0 as usize;
-        if self.get(path) == Some(&value) {
+        let Some(idx) = self.state.interner.index(path) else {
+            return false;
+        };
+        let slot = &self.state.paths[idx];
+        if values_equal(
+            slot.secret.as_ref().unwrap_or(&self.state.values[idx]),
+            &value,
+        ) {
             return false;
         }
         self.touch(path);
-        if let Some(secret) = &mut self.state.paths[idx].secret {
+        let slot = &mut self.state.paths[idx];
+        slot.revision = slot.revision.wrapping_add(1);
+        if let Some(secret) = &mut slot.secret {
             *secret = value;
             return true;
         }
@@ -997,9 +1188,8 @@ impl DataStore {
             self.notify(path, &old);
         }
         let state = &mut self.state;
-        state.paths[idx].revision = state.paths[idx].revision.wrapping_add(1);
         for &next in state.topology.1.get(&path).into_iter().flatten() {
-            let idx = next.0 as usize;
+            let idx = state.interner.index(next).expect("live computed reader");
             if !state.paths[idx].queued {
                 if let Some(journal) = &mut self.journal {
                     journal.save(state, next);
@@ -1014,13 +1204,22 @@ impl DataStore {
 }
 impl Journal {
     fn rollback(self, state: &mut StoreState) {
+        for path in self.added.into_iter().rev() {
+            let index = state.interner.index(path).expect("new path");
+            state.interner.remove(path, index < self.paths);
+            if index < self.paths {
+                state.paths[index] = PathState::default();
+                state.values[index] = Null;
+            }
+        }
         state.paths.truncate(self.paths);
         state.values.truncate(self.paths);
         state.interner.truncate(self.paths - 1);
         state.actions.rollback(self.actions);
         for (path, (slot, value)) in self.touched {
-            state.paths[path.0 as usize] = slot;
-            state.values[path.0 as usize] = value;
+            let index = state.interner.index(path).expect("existing path");
+            state.paths[index] = slot;
+            state.values[index] = value;
         }
         if let Some(topology) = self.topology {
             state.topology = topology;
@@ -1030,8 +1229,8 @@ impl Journal {
     }
 
     fn save(&mut self, state: &StoreState, path: PathId) {
-        let index = path.0 as usize;
-        if index < self.paths {
+        let index = state.interner.index(path).expect("touched path");
+        if index < self.paths && !PathInterner::temporary_since(path, self.temporary_cursor) {
             self.touched
                 .entry(path)
                 .or_insert_with(|| (state.paths[index].clone(), state.values[index].clone()));
@@ -1040,8 +1239,17 @@ impl Journal {
 }
 impl StoreState {
     accessors! {
+        fn value_slots(&self) -> ValueSlots<'_> = ValueSlots::interned(&self.interner, &self.values);
         fn eval(&self, expr: &Expr, scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, fmt::Error> =
-            expr.evaluate_limited(&self.values, self.localizer.as_deref(), scratch, previous, max_bytes);
+            expr.evaluate_limited(self.value_slots(), self.localizer.as_deref(), scratch, previous, max_bytes);
+        fn eval_binding(&self, expr: &BindingExpr, scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, fmt::Error> = match expr {
+            BindingExpr::Direct(path) => {
+                let value = value_at(self.value_slots(), *path);
+                if value.as_str().is_some_and(|text| text.len() > max_bytes) { return Err(fmt::Error); }
+                Ok(value.clone())
+            }
+            BindingExpr::Expr(expr) => self.eval(expr, scratch, previous, max_bytes),
+        };
     }
 }
 
@@ -1070,5 +1278,32 @@ mod tests {
         store.remove_tree(b.tree_id());
         assert!(store.mounts.is_empty());
         assert!(store.watches.is_empty());
+    }
+
+    #[test]
+    fn mount_churn_reuses_dense_slots_without_reusing_ids() {
+        let mut store = DataStore::new();
+        let tree = UiTree::new();
+        let namespace = MountId("scope".into());
+        let name = namespace.qualify("counter");
+        let mut previous = None;
+
+        for count in 0..64 {
+            let token = MountToken(next_id());
+            assert!(store.register_mount(tree.id(), token, &namespace).is_some());
+            let path = store
+                .transaction(token, |store| {
+                    let path = store.path_with_origin(&name, Local);
+                    assert!(store.set(path, I64(count)));
+                    Ok(path)
+                })
+                .unwrap();
+            assert_ne!(previous, Some(path));
+            assert_eq!(store.get(path), Some(&I64(count)));
+            assert_eq!(store.state.values.len(), 2);
+            assert!(store.remove_mount(token).is_some());
+            assert_eq!(store.get(path), None);
+            previous = Some(path);
+        }
     }
 }

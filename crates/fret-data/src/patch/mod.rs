@@ -9,12 +9,12 @@ mod reconcile;
 mod semantics;
 mod style;
 
+pub use crate::schema::canonical_property;
+pub(crate) use crate::schema::is_text_tag;
 pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
 pub use reconcile::{
     MountedBlueprint, mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
 };
-pub use style::canonical_property;
-pub(crate) use style::is_text_tag;
 
 use std::sync::Arc;
 
@@ -26,31 +26,32 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use self::style::Theme;
-use crate::blueprint::{
-    BlueprintEntry as Entry, BlueprintNode as Node, SourceSpan as Span, UiBlueprint,
-};
+use crate::blueprint::{BlueprintEntry as Entry, SourceSpan as Span, UiBlueprint};
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
 use crate::motion::{Effect, Effects};
 use crate::sandbox::Sandbox;
-use crate::store::{DataStore, Extern};
+use crate::store::{BindingExpr, DataStore, Extern};
 use crate::value::{PathInterner, PathOrigin, UiValue, ValueKind};
 use UiValue::{F64, Str};
 
 type ThemeStack = SmallVec<[SmolStr; 4]>;
 
 data_records! {
-    [Default] struct Program {
+    /// Validated, store-independent declarations and expressions shared by mounted trees.
+    [Default] pub struct CompiledModule {
         source: Arc<UiBlueprint>, sandbox: Option<Sandbox>, symbols: PathInterner,
         templates: FxHashMap<SmolStr, Template>, base: Theme, themes: FxHashMap<SmolStr, Theme>,
         local: FxHashSet<SmolStr>, definitions: Vec<(SmolStr, Entry, bool)>,
         externs: FxHashMap<SmolStr, (Extern, Span)>, actions: FxHashSet<SmolStr>, custom_tags: Vec<CustomTagSpec>,
+        expressions: FxHashMap<(ExprMode, SmolStr), Expr>,
     }
-    [] enum Template { Source(Vec<Node>), Checking, Compiled(Vec<Node>) }
+    [] enum Template { Source(usize), Checking, Compiled(usize) }
+    [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Code, Text, Localize }
 }
 
 data_records! {
-    [PartialEq] enum PropertyValue { Literal(UiValue), Bound(Arc<Expr>), Declaration(Arc<[Entry]>, Effect), }
+    [] enum PropertyValue { Literal(UiValue), Bound(BindingExpr), Declaration(Arc<[Entry]>, Effect), }
     [PartialEq, Eq, Hash, Clone] struct Identity { group: SmolStr, key: SmolStr, ordinal: Option<usize>, }
     /// Source-level contract for an opt-in third-party tag.
     #[non_exhaustive]
@@ -66,15 +67,20 @@ data_records! {
     /// A Rust child attached directly to a blueprint container without a host slot.
     [Clone, Copy, PartialEq, Eq] pub struct MountOwnership { pub parent: NodeId, pub child: NodeId }
     [] struct Desired {
-        node: MountedNode, actions: EventActions,
-        confirmation: Option<bool>, seeds: Vec<Option<UiValue>>, children: Vec<Self>, positional: bool,
+        node: MountedNode, seeds: Vec<Option<UiValue>>, children: Vec<Self>, positional: bool,
         link_scope: usize, explicit_id: bool, has_links: bool,
     }
     [] struct MountedNode {
-        identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>,
-        state: PseudoState, forced: Option<PseudoState>, active: Vec<Property>, effects: Option<Box<Effects>>,
+        identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>, rules: Vec<Property>,
+        style: NodeStyleState, forced: Option<PseudoState>, active: Vec<Property>, effects: Option<Box<Effects>>,
         text_edit: Option<TextEditConfig>, text_selectable: bool, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
+        actions: EventActions, confirmation: bool,
     }
+    [Default] struct NodeStyleState {
+        pseudo: PseudoState, classes: SmolStr, theme: Option<SmolStr>, selector_id: Option<SmolStr>, part: Option<SmolStr>,
+    }
+    /// Configures instance-local state without mutating the compiled module.
+    [Default] pub struct MountOptions { pub namespace: Option<crate::MountId>, pub track_changes: bool }
 }
 
 impl CustomTagSpec {
@@ -82,8 +88,23 @@ impl CustomTagSpec {
         Self { tag, props }
     }
 }
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 struct Property(SmolStr, PropertyValue, PseudoState, Option<Span>);
+impl PartialEq for Property {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && self.1 == other.1 && self.2 == other.2
+    }
+}
+impl PartialEq for PropertyValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Literal(left), Self::Literal(right)) => left == right,
+            (Self::Bound(left), Self::Bound(right)) => left == right,
+            (Self::Declaration(_, left), Self::Declaration(_, right)) => left == right,
+            _ => false,
+        }
+    }
+}
 type EventActions = SmallVec<[(EventKind, ActionId); 2]>;
 type WriteBindings = SmallVec<[(SmolStr, WriteBinding); 1]>;
 

@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,12 +11,12 @@ use fret_core::{
     ActiveInputDevice, InputEvent, InputResponse, NavDirection, NodeId, NodeKind, UiAction, UiTree,
 };
 use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, load_blueprint};
-use fret_data::atlas::{AtlasPage, AtlasSprite, ResourceMap};
+use fret_data::atlas::{AtlasPage, ResourceMap};
 use fret_data::patch::{MountedBlueprint, mount_blueprint, patch_blueprint};
 use fret_data::{DataStore, UiBlueprint, UiValue};
 use fret_host::hot_reload::FsAssetProvider;
 use fret_host::session::NativeKey;
-use fret_render::{DrawList, MaterialId, TextureId, UiSurface};
+use fret_render::{DrawList, MaterialId, NineSliceInsets, Rect, TextureId, UiSurface, UvRect};
 use fret_widgets::inspector::{VisualAction, VisualInspector};
 
 use super::Result;
@@ -27,6 +28,14 @@ pub(super) const RESOURCE_DIR: &str = "hud_assets/";
 pub(super) const ATLAS: &str = "hud_assets/hud_atlas.json";
 pub(super) const FONT_FILES: [&str; 2] = ["hud_assets/hud.ttf", "hud_assets/hud.otf"];
 const COOLDOWN: Duration = Duration::from_secs(3);
+const PANEL_TEXTURE: NonZeroU32 = NonZeroU32::MIN;
+
+#[derive(Clone, Copy)]
+pub(super) struct PanelSprite {
+    pub texture: NonZeroU32,
+    uv: UvRect,
+    nine_slice: Option<NineSliceInsets>,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Pad {
@@ -68,7 +77,7 @@ impl Hud {
         blueprint: UiBlueprint,
         text: TextLayoutCache,
         material: MaterialId,
-        sprite: AtlasSprite,
+        sprite: PanelSprite,
     ) -> Result<Self> {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
@@ -115,7 +124,7 @@ impl Hud {
         Ok(())
     }
 
-    pub fn set_sprite(&mut self, sprite: AtlasSprite) {
+    pub fn set_sprite(&mut self, sprite: PanelSprite) {
         write_sprite(&mut self.store, sprite);
         self.store.flush(&mut self.tree);
     }
@@ -380,10 +389,14 @@ fn set(store: &mut DataStore, name: &str, value: UiValue) {
     let _ = store.set(id, value);
 }
 
-fn write_sprite(store: &mut DataStore, sprite: AtlasSprite) {
+fn write_sprite(store: &mut DataStore, sprite: PanelSprite) {
     let uv = sprite.uv;
     let insets = sprite.nine_slice.unwrap_or_default();
-    set(store, "hud.atlas", UiValue::Texture(sprite.texture));
+    set(
+        store,
+        "hud.atlas",
+        UiValue::Texture(TextureId(sprite.texture.get())),
+    );
     set(
         store,
         "hud.panel_uv",
@@ -413,16 +426,27 @@ pub(super) fn blueprint(assets: &mut FsAssetProvider) -> Result<UiBlueprint> {
     Ok(blueprint)
 }
 
-pub(super) fn atlas(assets: &mut FsAssetProvider) -> Result<(AtlasSprite, AtlasPage)> {
+pub(super) fn atlas(assets: &mut FsAssetProvider) -> Result<(PanelSprite, AtlasPage)> {
+    const PANEL: &str = "panel_frame";
     let bytes = read_asset(assets, ATLAS)?;
-    let map = ResourceMap::from_tex_packer(&AssetUri::new(ATLAS)?, bytes.as_ref(), TextureId(1))?;
-    let Some(sprite) = map.sprite("panel_frame") else {
-        return Err(format!("{ATLAS} has no `panel_frame` sprite").into());
-    };
+    let map = ResourceMap::from_tex_packer(&AssetUri::new(ATLAS)?, bytes.as_ref())?;
     let [page] = map.pages() else {
         return Err("the HUD atlas expects one page".into());
     };
-    Ok((sprite, page.clone()))
+    let missing_panel = || format!("{ATLAS} has no `{PANEL}` sprite");
+    let sprite = map.sprite(PANEL).ok_or_else(missing_panel)?;
+    if sprite.rotated || sprite.is_trimmed() {
+        return Err("the HUD panel expects an unrotated, untrimmed sprite".into());
+    }
+    let placement = map
+        .placement(PANEL, Rect::new(0.0, 0.0, 1.0, 1.0))
+        .ok_or_else(missing_panel)?;
+    let panel = PanelSprite {
+        texture: PANEL_TEXTURE,
+        uv: placement.uv,
+        nine_slice: placement.nine_slice,
+    };
+    Ok((panel, page.clone()))
 }
 
 pub(super) fn fonts(assets: &mut FsAssetProvider) -> Result<TextLayoutCache> {
