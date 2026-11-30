@@ -267,7 +267,7 @@ fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
                     fret_widgets::MenuItem::option("One"),
                     fret_widgets::MenuItem::option("Two"),
                 ],
-                selected: Some(0),
+                selected: Some("One".into()),
                 path: None,
             }),
             Default::default(),

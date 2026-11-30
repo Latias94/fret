@@ -3,17 +3,23 @@
 //! `fret-widgets` stays capped at 12 canonical primitives (`ADR-0006`); visual theming and
 //! composite widgets live in external `.fret` templates and stylesheets.
 
-pub mod inspector;
+pub mod devtools;
+pub mod edit_history;
 pub mod primitives;
+pub mod property_inspector;
 mod runtime;
 mod toast;
 pub mod virtual_list;
 
-pub use inspector::{BuiltInspector, VisualInspector, build_inspector};
+pub use devtools::VisualInspector;
+pub use edit_history::{EditHistory, TransactionCoalescer};
 pub use primitives::{
-    DragNumber, Dropdown, MenuItem, Primitive, ScrollBar, Slider, SplitPane, Tab, TabActivation,
-    Tabs, Toggle, TreeItem, TreeRowParts, TreeView, WidgetKind, WidgetThemePaths, Widgets,
+    DragNumber, Dropdown, MenuItem, NumberFeedback, NumberFormat, Primitive, ScrollBar,
+    ScrollBarParts, ScrollSource, Slider, SliderParts, SplitPane, SplitPaneParts, Tab,
+    TabActivation, TabParts, Tabs, TabsParts, Toggle, TreeItem, TreeRowParts, TreeView,
+    WIDGET_TAGS, WidgetKind, WidgetThemePaths, Widgets,
 };
+pub use property_inspector::{BuiltInspector, InspectTargets, build_inspector};
 pub use runtime::UiSurfaceRuntime;
 pub use toast::{Toast, ToastId, ToastQueue};
-pub use virtual_list::{NodePool, VirtualAxis};
+pub use virtual_list::{NodePool, ScrollAlign, VirtualAxis};

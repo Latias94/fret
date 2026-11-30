@@ -126,11 +126,12 @@ impl Pipeline {
     }
 }
 
-/// A draw boundary and the first instance in the new batch, in GPU upload order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A draw boundary and its clipped logical bounds, in GPU upload order.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BatchBreak {
     pub instance_start: u32,
     pub reason: BatchBreakReason,
+    pub bounds: Rect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -579,9 +580,20 @@ impl Batcher {
 
     pub fn trace(&self) -> impl Iterator<Item = BatchBreak> + '_ {
         self.batches.iter().filter_map(|batch| {
+            let reason = batch.reason?;
+            let bounds = self.permutation[batch.start as usize..batch.end as usize]
+                .iter()
+                .map(|&index| self.items[index as usize].bounds)
+                .reduce(Bounds::union)?;
             Some(BatchBreak {
                 instance_start: batch.start,
-                reason: batch.reason?,
+                reason,
+                bounds: Rect::new(
+                    bounds.min[0],
+                    bounds.min[1],
+                    bounds.max[0] - bounds.min[0],
+                    bounds.max[1] - bounds.min[1],
+                ),
             })
         })
     }

@@ -183,3 +183,50 @@ fn frame_paints_the_sliders_post_layout_thumb_and_reuses_the_settled_draw_list()
     assert!(!repainted);
     assert_eq!(again, bounds);
 }
+
+#[test]
+fn widget_store_sync_never_projects_a_private_value_into_text_or_semantics() {
+    use fret_core::{CommitPolicy, PseudoState, WriteBinding};
+    use fret_data::PathPrivacy;
+
+    let mut tree = UiTree::new();
+    let mut widgets = Widgets::default();
+    let mut store = DataStore::new();
+    let path = store.path("profile.name");
+    assert!(store.set(path, "Visible".into()));
+    let node = widgets
+        .spawn(
+            &mut tree,
+            None,
+            Primitive::TextInput {
+                value: "".into(),
+                binding: Some(WriteBinding {
+                    path,
+                    commit: CommitPolicy::Change,
+                }),
+            },
+            NodeStyle::default(),
+        )
+        .unwrap();
+    widgets.sync_store(&mut tree, &store);
+    assert_eq!(
+        tree.semantic_node(node).unwrap().value.as_deref(),
+        Some("Visible")
+    );
+    assert!(store.set_privacy(path, PathPrivacy::Secret));
+    assert!(store.set(path, "Secret".into()));
+    widgets.sync_store(&mut tree, &store);
+    assert!(tree.pseudo_state(node).contains(PseudoState::INDETERMINATE));
+    assert_ne!(
+        tree.semantic_node(node).unwrap().value.as_deref(),
+        Some("Secret")
+    );
+    assert!(matches!(tree.kind(node), Some(NodeKind::Text(text)) if text.is_empty()));
+    assert_eq!(store.get(path).unwrap().as_str(), Some("Secret"));
+    assert!(store.set_privacy(path, PathPrivacy::Public));
+    widgets.sync_store(&mut tree, &store);
+    assert_eq!(
+        tree.semantic_node(node).unwrap().value.as_deref(),
+        Some("Secret")
+    );
+}

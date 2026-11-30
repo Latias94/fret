@@ -276,14 +276,30 @@ impl Gpu {
         now: Instant,
     ) -> Result<FrameStats> {
         hud.extract(surface, now)?;
-        let stats = self.renderer.prepare_with_resolver(
-            &mut self.pass,
-            &self.queue,
-            &hud.list,
-            self.target,
-            surface,
-            &hud.text,
-        )?;
+        let stats = if hud
+            .inspector()
+            .is_some_and(fret_widgets::VisualInspector::wants_batch_trace)
+        {
+            let (stats, trace) = self.renderer.prepare_with_trace(
+                &mut self.pass,
+                &self.queue,
+                &hud.list,
+                self.target,
+                surface,
+                &hud.text,
+            )?;
+            hud.set_batch_trace(trace);
+            stats
+        } else {
+            self.renderer.prepare_with_resolver(
+                &mut self.pass,
+                &self.queue,
+                &hud.list,
+                self.target,
+                surface,
+                &hud.text,
+            )?
+        };
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let size = [view.texture().width(), view.texture().height()];
         self.renderer.prepare_layers(

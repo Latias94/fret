@@ -107,6 +107,10 @@ macro_rules! fret_schema {
                 category: $crate::fret_schema!(@default ::core::option::Option::None
                     $(, ::core::option::Option::Some(::core::convert::Into::into($category)))?),
                 read_only: $crate::fret_schema!(@default false $(, $read_only)?),
+                unit: ::core::option::Option::None,
+                precision: ::core::option::Option::None,
+                step: ::core::option::Option::None,
+                tooltip: ::core::option::Option::None,
             },)*],
         }
     };

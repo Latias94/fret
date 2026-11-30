@@ -57,7 +57,7 @@ fn scene() -> Scene<Vec<u8>> {
 fn schema_describes_types_labels_and_access_in_field_order() {
     let schema = scene().schema();
     assert_eq!(schema.type_name, "Scene");
-    let fields = schema.fields;
+    let fields = schema.into_owned().fields;
     assert_eq!(
         fields
             .iter()

@@ -9,28 +9,32 @@ use fret_core::semantics::{
     HasPopup, SemanticsActions as A, SemanticsFlags as F, SemanticsNode, SemanticsRole as R,
 };
 use fret_core::{
-    ChangeSource, CueTrigger, EditMode, EditPhase, NavDirection, NodeId, NodeKind, NodeStyle,
-    PathId, PseudoState, SeatId, TreeError, UiTree, UiValue,
+    ActionId, ChangeSource, CueTrigger, EditMode, EditPhase, EventKind, NavDirection, NodeId,
+    NodeKind, NodeStyle, PathId, PseudoState, SeatId, TreeError, UiAction, UiTree, UiValue,
 };
+use fret_data::{DataStore, patch::MountedBlueprint};
 use smol_str::SmolStr;
 
 use super::{
-    Control, Target, Typeahead, Widgets, column, controls::control_cue, emit, roving, spawn,
-    text_child,
+    Control, Target, Typeahead, Widgets, authored::Attachment, column, controls::control_cue, emit,
+    roving, spawn, text_child,
 };
 
 #[derive(Debug)]
 pub struct Dropdown {
     pub items: Vec<MenuItem>,
-    /// Zero-based index of a root-level option, including separators in the index.
-    pub selected: Option<usize>,
-    /// Receives the label of an activated option, including options in submenus.
+    /// The stable key of the initially selected option.
+    pub selected: Option<SmolStr>,
+    /// Receives the stable key of an activated option, including options in submenus.
     pub path: Option<PathId>,
 }
 
 /// Authored content for one row of a dropdown or submenu.
 #[derive(Debug)]
 pub struct MenuItem {
+    pub key: SmolStr,
+    pub path: Option<PathId>,
+    pub action: Option<ActionId>,
     label: SmolStr,
     kind: ItemKind<Vec<MenuItem>, bool>,
     disabled: bool,
@@ -69,8 +73,12 @@ impl MenuItem {
     }
 
     fn new(label: impl Into<SmolStr>, kind: ItemKind<Vec<Self>, bool>) -> Self {
+        let label = label.into();
         Self {
-            label: label.into(),
+            key: label.clone(),
+            label,
+            path: None,
+            action: None,
             kind,
             disabled: false,
         }
@@ -79,12 +87,14 @@ impl MenuItem {
 
 #[derive(Debug)]
 pub(super) struct Menu {
-    label: NodeId,
+    trigger: NodeId,
+    label: Option<NodeId>,
     layer: NodeId,
     levels: HashMap<NodeId, Level>,
     selected: Option<ItemAddress>,
     path: Option<PathId>,
     listbox: bool,
+    authored: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,8 +114,145 @@ struct Level {
 #[derive(Debug)]
 struct Row {
     node: NodeId,
+    key: SmolStr,
     label: SmolStr,
+    path: Option<PathId>,
+    action: Option<ActionId>,
     kind: ItemKind<NodeId, ()>,
+}
+
+struct AuthoredMenu<'a> {
+    owner: NodeId,
+    store: &'a DataStore,
+    mount: &'a MountedBlueprint,
+    parts: HashMap<NodeId, &'a str>,
+}
+
+impl AuthoredMenu<'_> {
+    fn attach_level(
+        &self,
+        widgets: &mut Widgets,
+        tree: &mut UiTree,
+        popup: NodeId,
+        listbox: bool,
+    ) -> Level {
+        let children: Vec<_> = tree
+            .children(popup)
+            .iter()
+            .filter_map(|&node| {
+                let part = *self.parts.get(&node)?;
+                matches!(part, "option" | "check" | "separator" | "submenu").then_some((node, part))
+            })
+            .collect();
+        let size = children
+            .iter()
+            .filter(|(_, part)| *part != "separator")
+            .count();
+        let mut rows = Vec::new();
+        let mut order = Vec::new();
+        for (node, part) in children {
+            let prop = |name| self.mount.active_prop(self.store, node, name);
+            let mut semantics = tree.authored_semantics(node).cloned().unwrap_or_default();
+            let label = prop("aria-label")
+                .or_else(|| prop("label"))
+                .or_else(|| {
+                    prop("value").filter(|_| matches!(tree.kind(node), Some(NodeKind::Text(_))))
+                })
+                .and_then(|value| value.as_str().map(SmolStr::new))
+                .or_else(|| semantics.label.clone())
+                .unwrap_or_default();
+            let key = prop("item-key")
+                .or_else(|| prop("value"))
+                .and_then(|value| value.as_str().map(SmolStr::new))
+                .or_else(|| tree.key(node).map(SmolStr::new))
+                .unwrap_or_else(|| label.clone());
+            let (kind, role) = match part {
+                "separator" => (ItemKind::Separator, R::Separator),
+                "check" => (ItemKind::Checkable(()), R::MenuItemCheckBox),
+                "submenu" => {
+                    let Some(child) = tree
+                        .children(node)
+                        .iter()
+                        .copied()
+                        .find(|id| self.parts.get(id) == Some(&"popup"))
+                    else {
+                        continue;
+                    };
+                    if !tree.layers().is_layer_root(child) {
+                        let _ = tree.park_layer(child);
+                    }
+                    tree.set_control_keys(child, popup_keys());
+                    semantics.has_popup = Some(HasPopup::Menu);
+                    if !semantics.controls.contains(&child) {
+                        semantics.controls.push(child);
+                    }
+                    (ItemKind::Submenu(child), R::MenuItem)
+                }
+                _ if listbox => (ItemKind::Option, R::Option),
+                _ => (ItemKind::Option, R::MenuItem),
+            };
+            semantics.role = role;
+            if !matches!(kind, ItemKind::Separator) {
+                if !label.is_empty() {
+                    semantics.label = Some(label.clone());
+                }
+                semantics.actions.insert(A::ACTIVATE);
+                semantics.position_in_set = Some(order.len() + 1);
+                semantics.size_of_set = Some(size);
+                super::authored::attach_focusable(tree, node, popup_keys());
+                widgets
+                    .targets
+                    .insert(node, Target::Option(self.owner, rows.len()));
+                order.push(node);
+            }
+            let _ = tree
+                .node_mut(node)
+                .and_then(|mut node| node.set_semantics(Some(semantics)));
+            let path = if matches!(kind, ItemKind::Checkable(())) {
+                let path = self
+                    .mount
+                    .write_binding(node, "checked")
+                    .map(|binding| binding.path);
+                widgets.track_value(node, path);
+                if let Some(checked) = prop("checked") {
+                    tree.set_pseudo_state(
+                        node,
+                        PseudoState::CHECKED,
+                        checked == UiValue::Bool(true),
+                    );
+                    tree.set_pseudo_state(
+                        node,
+                        PseudoState::INDETERMINATE,
+                        checked == UiValue::Null,
+                    );
+                }
+                path
+            } else {
+                self.mount
+                    .write_binding(node, "value")
+                    .map(|binding| binding.path)
+            };
+            rows.push(Row {
+                node,
+                key,
+                label,
+                path,
+                action: None,
+                kind,
+            });
+        }
+        roving(tree, popup, &order, order.first().copied());
+        let mut semantics = tree.authored_semantics(popup).cloned().unwrap_or_default();
+        semantics.role = if listbox { R::ListBox } else { R::Menu };
+        semantics.size_of_set = Some(size);
+        let _ = tree
+            .node_mut(popup)
+            .and_then(|mut node| node.set_semantics(Some(semantics)));
+        Level {
+            rows,
+            ..Level::default()
+        }
+    }
 }
 
 impl Widgets {
@@ -119,16 +266,11 @@ impl Widgets {
         tree.node_mut(id)
             .and_then(|mut node| node.set_cursor(Some(CursorIcon::Pointer)))
             .unwrap_or_default();
-        tree.set_control_keys(
-            id,
-            ControlKeys::KEYBOARD_ONLY
-                | ControlKeys::VERTICAL
-                | ControlKeys::ALT_DOWN
-                | ControlKeys::TYPEAHEAD,
-        );
+        tree.set_control_keys(id, trigger_keys());
         let layer = spawn_popup(tree, id)?;
         let mut menu = Menu {
-            label,
+            trigger: id,
+            label: Some(label),
             layer,
             levels: HashMap::new(),
             selected: None,
@@ -137,25 +279,92 @@ impl Widgets {
                 .items
                 .iter()
                 .all(|item| matches!(item.kind, ItemKind::Option)),
+            authored: false,
         };
         menu.mount_level(tree, &mut self.targets, id, layer, config.items)?;
-        let selected = config.selected.map(|index| ItemAddress { layer, index });
-        menu.select(
-            tree,
-            id,
-            selected.filter(|&item| {
-                menu.row(item)
-                    .is_some_and(|row| matches!(row.kind, ItemKind::Option))
-            }),
-        );
+        for row in menu.levels.values().flat_map(|level| &level.rows) {
+            if matches!(row.kind, ItemKind::Checkable(())) {
+                self.track_value(row.node, row.path);
+            }
+        }
+        let selected = config
+            .selected
+            .as_deref()
+            .and_then(|key| menu.find_choice(tree, layer, key));
+        menu.select(tree, id, selected);
         Ok(menu)
     }
 
-    pub fn dropdown_layer(&self, id: NodeId) -> Option<NodeId> {
-        match self.controls.get(&id)? {
-            Control::Menu(menu) => Some(menu.layer),
-            _ => None,
+    pub(super) fn attach_menu(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+        mount: &MountedBlueprint,
+        owner: NodeId,
+        anatomy: &Attachment,
+    ) -> Option<Menu> {
+        let trigger = anatomy.part("trigger").unwrap_or(owner);
+        let layer = anatomy.part("popup")?;
+        let label = anatomy
+            .part("label")
+            .or_else(|| matches!(tree.kind(trigger), Some(NodeKind::Text(_))).then_some(trigger));
+        let listbox = mount.tag(owner) == Some("dropdown");
+        super::authored::attach_focusable(tree, trigger, trigger_keys());
+        tree.set_control_keys(layer, popup_keys());
+        let _ = tree
+            .node_mut(trigger)
+            .and_then(|mut node| node.set_cursor(Some(CursorIcon::Pointer)));
+        if !tree.layers().is_layer_root(layer) {
+            let _ = tree.park_layer(layer);
         }
+        if trigger != owner {
+            self.targets.insert(trigger, Target::MenuTrigger(owner));
+        }
+        let mut menu = Menu {
+            trigger,
+            label,
+            layer,
+            levels: HashMap::new(),
+            selected: None,
+            path: mount
+                .write_binding(owner, "value")
+                .map(|binding| binding.path),
+            listbox,
+            authored: true,
+        };
+        let menu_parts = AuthoredMenu {
+            owner,
+            store,
+            mount,
+            parts: anatomy
+                .parts
+                .iter()
+                .map(|(name, node)| (*node, name.as_str()))
+                .collect(),
+        };
+        let mut pending = vec![layer];
+        while let Some(popup) = pending.pop() {
+            let level = menu_parts.attach_level(self, tree, popup, listbox && popup == layer);
+            pending.extend(level.rows.iter().filter_map(|row| match row.kind {
+                ItemKind::Submenu(child) => Some(child),
+                _ => None,
+            }));
+            menu.levels.insert(popup, level);
+        }
+        menu.sync_submenu_actions(tree);
+        menu.show(tree, trigger);
+        Some(menu)
+    }
+
+    pub fn dropdown_parts(&self, id: NodeId) -> Option<(NodeId, NodeId, Option<NodeId>)> {
+        let Control::Menu(menu) = self.controls.get(&id)? else {
+            return None;
+        };
+        Some((menu.trigger, menu.layer, menu.label))
+    }
+
+    pub fn dropdown_layer(&self, id: NodeId) -> Option<NodeId> {
+        self.dropdown_parts(id).map(|(_, layer, _)| layer)
     }
 
     pub(super) fn activate_menu_trigger(
@@ -354,8 +563,12 @@ impl Widgets {
     }
 
     fn menu_popup(&self, tree: &UiTree, anchor: NodeId) -> Option<(NodeId, NodeId)> {
-        if let Some(layer) = self.dropdown_layer(anchor) {
-            return Some((anchor, layer));
+        let owner = match self.targets.get(&anchor) {
+            Some(Target::MenuTrigger(owner)) => *owner,
+            _ => anchor,
+        };
+        if let Some(layer) = self.dropdown_layer(owner) {
+            return Some((owner, layer));
         }
         let (owner, _, row) = self.menu_row(tree, anchor)?;
         match row.kind {
@@ -365,8 +578,7 @@ impl Widgets {
     }
 
     fn menu_route(&self, tree: &UiTree, route: NodeId) -> Option<(NodeId, NodeId)> {
-        self.dropdown_layer(route)
-            .map(|layer| (route, layer))
+        self.menu_popup(tree, route)
             .or_else(|| {
                 self.menu_popup(tree, tree.parent(route)?)
                     .filter(|&(_, layer)| layer == route)
@@ -379,6 +591,53 @@ impl Widgets {
 }
 
 impl Menu {
+    pub(super) fn inherit_runtime(&mut self, tree: &mut UiTree, owner: NodeId, mut previous: Self) {
+        let row = previous.selected.and_then(|item| previous.row(item));
+        let next = row.and_then(|row| self.find_choice(tree, self.layer, &row.key));
+        if let Some(row) = row {
+            let replacement = next.and_then(|address| self.row(address));
+            if replacement.is_none_or(|replacement| replacement.node != row.node) {
+                tree.set_pseudo_state(row.node, PseudoState::SELECTED, false);
+            }
+        }
+        for (&popup, level) in &mut self.levels {
+            if let Some(prior) = previous.levels.remove(&popup) {
+                level.typeahead = prior.typeahead;
+                level.reveal_after_layout = prior.reveal_after_layout;
+                level.hover_opened = prior.hover_opened;
+            }
+        }
+        self.select(tree, owner, next);
+    }
+
+    pub(super) fn unregister_layers(&self, tree: &mut UiTree) {
+        tree.unregister_layer(self.layer);
+        for &layer in self.levels.keys().filter(|&&layer| layer != self.layer) {
+            tree.unregister_layer(layer);
+        }
+    }
+
+    fn sync_submenu_actions(&self, tree: &mut UiTree) {
+        for row in self.levels.values().flat_map(|level| &level.rows) {
+            if let ItemKind::Submenu(layer) = row.kind
+                && let Some(mut semantics) = tree.authored_semantics(row.node).cloned()
+            {
+                let open = tree.layers().contains(layer);
+                semantics
+                    .actions
+                    .set(A::EXPAND, !open && self.can_open(tree, layer));
+                semantics.actions.set(A::COLLAPSE, open);
+                let _ = tree
+                    .node_mut(row.node)
+                    .and_then(|mut target| target.set_semantics(Some(semantics)));
+            }
+        }
+    }
+
+    pub(super) fn set_path(&mut self, path: Option<PathId>) {
+        self.path = path;
+    }
+
     fn mount_level(
         &mut self,
         tree: &mut UiTree,
@@ -405,7 +664,10 @@ impl Menu {
         let mut order = Vec::with_capacity(size);
         let mut position = 0;
         for MenuItem {
+            key,
             label,
+            path,
+            action,
             kind,
             disabled,
         } in items
@@ -482,7 +744,14 @@ impl Menu {
                 }
             });
             tree.node_mut(node)?.set_semantics(Some(semantics))?;
-            rows.push(Row { node, label, kind });
+            rows.push(Row {
+                node,
+                key,
+                label,
+                path,
+                action,
+                kind,
+            });
         }
         roving(tree, layer, &order, order.first().copied());
         self.levels.insert(
@@ -495,15 +764,18 @@ impl Menu {
         Ok(())
     }
 
-    fn show(&self, tree: &mut UiTree, id: NodeId) {
+    fn show(&self, tree: &mut UiTree, _owner: NodeId) {
+        let id = self.trigger;
         let text = self
             .selected
             .and_then(|item| self.row(item))
             .map(|row| row.label.clone())
             .unwrap_or_default();
-        let _ = tree
-            .node_mut(self.label)
-            .and_then(|mut node| node.set_text(text.clone()));
+        if let Some(label) = self.label {
+            let _ = tree
+                .node_mut(label)
+                .and_then(|mut node| node.set_text(text.clone()));
+        }
         let mut sem = tree.authored_semantics(id).cloned().unwrap_or_default();
         sem.role = if self.listbox { R::ComboBox } else { R::Button };
         sem.has_popup = Some(if self.listbox {
@@ -526,8 +798,8 @@ impl Menu {
     }
 
     pub(super) fn set_value(&mut self, tree: &mut UiTree, id: NodeId, value: &UiValue) -> bool {
-        let selected = if let Some(label) = value.as_str() {
-            let Some(choice) = self.find_choice(tree, self.layer, label) else {
+        let selected = if let Some(key) = value.as_str() {
+            let Some(choice) = self.find_choice(tree, self.layer, key) else {
                 return false;
             };
             Some(choice)
@@ -537,7 +809,7 @@ impl Menu {
             return false;
         };
         self.select(tree, id, selected);
-        self.sync_popup_semantics(tree, id, self.layer);
+        self.sync_popup_semantics(tree, self.trigger, self.layer);
         true
     }
 
@@ -545,17 +817,17 @@ impl Menu {
         self.levels.get(&address.layer)?.rows.get(address.index)
     }
 
-    fn find_choice(&self, tree: &UiTree, layer: NodeId, label: &str) -> Option<ItemAddress> {
+    fn find_choice(&self, tree: &UiTree, layer: NodeId, key: &str) -> Option<ItemAddress> {
         self.levels
             .get(&layer)?
             .rows
             .iter()
             .enumerate()
             .find_map(|(index, row)| match row.kind {
-                ItemKind::Option if row.label == label && tree.parent(row.node) == Some(layer) => {
+                ItemKind::Option if row.key == key && tree.parent(row.node) == Some(layer) => {
                     Some(ItemAddress { layer, index })
                 }
-                ItemKind::Submenu(child) => self.find_choice(tree, child, label),
+                ItemKind::Submenu(child) => self.find_choice(tree, child, key),
                 _ => None,
             })
     }
@@ -596,7 +868,11 @@ impl Menu {
         if tree.layers().contains(layer) {
             return false;
         }
-        let Some(anchor) = tree.parent(layer) else {
+        let Some(anchor) = (if layer == self.layer {
+            Some(self.trigger)
+        } else {
+            tree.parent(layer)
+        }) else {
             return false;
         };
         let Some(bounds) = tree.visual_bounds(anchor) else {
@@ -619,18 +895,20 @@ impl Menu {
         let Some(previous) = tree.style(layer) else {
             return false;
         };
-        let mut style = previous.clone();
-        style.display = Display::Flex;
-        style.width = Length::Px(bounds.width);
-        style.height = Length::Auto;
-        let _ = tree
-            .node_mut(layer)
-            .and_then(|mut node| node.set_style(style));
-        for row in &level.rows {
-            if !matches!(row.kind, ItemKind::Separator) {
-                let _ = tree.node_mut(row.node).and_then(|mut node| {
-                    node.edit_style(|style| style.height = Length::Px(bounds.height.max(1.0)))
-                });
+        if !self.authored {
+            let mut style = previous.clone();
+            style.display = Display::Flex;
+            style.width = Length::Px(bounds.width);
+            style.height = Length::Auto;
+            let _ = tree
+                .node_mut(layer)
+                .and_then(|mut node| node.set_style(style));
+            for row in &level.rows {
+                if !matches!(row.kind, ItemKind::Separator) {
+                    let _ = tree.node_mut(row.node).and_then(|mut node| {
+                        node.edit_style(|style| style.height = Length::Px(bounds.height.max(1.0)))
+                    });
+                }
             }
         }
         let parent = (layer != self.layer).then(|| tree.parent(anchor)).flatten();
@@ -655,7 +933,7 @@ impl Menu {
             popup.dismiss_on_backdrop = true;
             popup.dismiss_on_blur = true;
             popup.block_shortcuts = true;
-            popup.hide_on_close = true;
+            popup.hide_on_close = !self.authored;
         });
         if tree.open_layer(root, popup).is_err() {
             let _ = tree
@@ -686,17 +964,25 @@ impl Menu {
         };
         match row.kind {
             ItemKind::Option => {
-                let value = UiValue::from(row.label.as_str());
+                let value = UiValue::Str(row.key.as_str().into());
+                let (node, action, row_path) = (row.node, row.action, row.path);
+                let path = row_path.or(self.path);
+                if path.is_some()
+                    && !tree.can_interact_for_seat(root, seat, node, Interaction::Edit)
+                {
+                    return false;
+                }
                 let changed = self.select(tree, owner, Some(address));
                 close_popup(tree, self.layer, source, seat);
                 emit(
                     tree,
-                    owner,
-                    self.path,
-                    EditMode::Absolute(value),
+                    if row_path.is_some() { node } else { owner },
+                    path,
+                    EditMode::Absolute(value.clone()),
                     EditPhase::Commit,
                     source,
                 );
+                emit_item_action(tree, node, action, value, source, "select");
                 if changed {
                     control_cue(tree, owner, CueTrigger::ValueChange, source, seat);
                 }
@@ -704,12 +990,27 @@ impl Menu {
             }
             ItemKind::Checkable(_) => {
                 let node = row.node;
+                if !tree.can_interact_for_seat(root, seat, node, Interaction::Edit) {
+                    return false;
+                }
+                let (path, action) = (row.path, row.action);
                 close_child_popup(tree, root, address.layer, source, seat);
                 if tree.focused_for_seat(seat) != Some(node) {
                     let _ = tree.set_focus_for_seat(root, seat, node);
                 }
                 let checked = tree.pseudo_state(node).contains(PseudoState::CHECKED);
                 tree.set_pseudo_state(node, PseudoState::CHECKED, !checked);
+                tree.set_pseudo_state(node, PseudoState::INDETERMINATE, false);
+                let value = UiValue::Bool(!checked);
+                emit(
+                    tree,
+                    node,
+                    path,
+                    EditMode::Absolute(value.clone()),
+                    EditPhase::Commit,
+                    source,
+                );
+                emit_item_action(tree, node, action, value, source, "change");
                 control_cue(tree, node, CueTrigger::ValueChange, source, seat);
                 true
             }
@@ -864,6 +1165,30 @@ impl Row {
     }
 }
 
+impl Widgets {
+    pub(super) fn set_menu_item_value(
+        &self,
+        tree: &mut UiTree,
+        node: NodeId,
+        value: &UiValue,
+    ) -> bool {
+        let Some((_, _, row)) = self.menu_row(tree, node) else {
+            return false;
+        };
+        if !matches!(row.kind, ItemKind::Checkable(())) {
+            return false;
+        }
+        let checked = match *value {
+            UiValue::Bool(checked) => checked,
+            UiValue::Null => false,
+            _ => return false,
+        };
+        tree.set_pseudo_state(node, PseudoState::CHECKED, checked);
+        tree.set_pseudo_state(node, PseudoState::INDETERMINATE, *value == UiValue::Null);
+        true
+    }
+}
+
 impl Level {
     fn step(
         &self,
@@ -935,16 +1260,44 @@ fn spawn_popup(tree: &mut UiTree, anchor: NodeId) -> Result<NodeId, TreeError> {
             (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
         }),
     )?;
-    tree.set_control_keys(
-        layer,
-        ControlKeys::VERTICAL
-            | ControlKeys::HORIZONTAL
-            | ControlKeys::EDGES
-            | ControlKeys::PAGE
-            | ControlKeys::TYPEAHEAD
-            | ControlKeys::ALT_UP,
-    );
+    tree.set_control_keys(layer, popup_keys());
     Ok(layer)
+}
+
+fn trigger_keys() -> ControlKeys {
+    ControlKeys::KEYBOARD_ONLY
+        | ControlKeys::VERTICAL
+        | ControlKeys::ALT_DOWN
+        | ControlKeys::TYPEAHEAD
+}
+
+fn popup_keys() -> ControlKeys {
+    ControlKeys::VERTICAL
+        | ControlKeys::HORIZONTAL
+        | ControlKeys::EDGES
+        | ControlKeys::PAGE
+        | ControlKeys::TYPEAHEAD
+        | ControlKeys::ALT_UP
+}
+
+fn emit_item_action(
+    tree: &mut UiTree,
+    node: NodeId,
+    action: Option<ActionId>,
+    value: UiValue,
+    source: ChangeSource,
+    authored_event: &str,
+) {
+    if let Some(action) = action {
+        tree.emit_action(UiAction::Trigger {
+            source: node,
+            action,
+            payload: Some(value),
+            source_kind: source,
+        });
+    } else {
+        let _ = tree.trigger(node, &EventKind::named(authored_event), source);
+    }
 }
 
 fn close_popup(tree: &mut UiTree, layer: NodeId, source: ChangeSource, seat: SeatId) -> bool {

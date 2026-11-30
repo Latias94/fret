@@ -1,5 +1,6 @@
 use fret_core::{PathId, UiValue};
 use fret_data::{FieldKind, UiReflect, UiSchema, fret_schema};
+use std::{borrow::Cow, sync::OnceLock};
 
 pub(super) const GROUPS: usize = 1_000;
 pub(super) const GROUP_SIZE: usize = 10;
@@ -49,17 +50,20 @@ impl SceneObject {
 }
 
 impl UiReflect for SceneObject {
-    fn schema(&self) -> UiSchema {
-        fret_schema!("Scene Object";
-            "editor.object.name" => "Name", FieldKind::String, read_only = true;
-            "editor.object.elevation" => "Elevation", FieldKind::Float {
-                min: Some(0.0), max: Some(3.0), drag_speed: 0.012,
-            }, category = "Transform";
-            "editor.object.size" => "Size", FieldKind::Float {
-                min: Some(0.25), max: Some(2.0), drag_speed: 0.009,
-            }, category = "Transform";
-            "editor.object.visible" => "Visible", FieldKind::Bool, category = "Rendering";
-        )
+    fn schema(&self) -> Cow<'static, UiSchema> {
+        static SCHEMA: OnceLock<UiSchema> = OnceLock::new();
+        Cow::Borrowed(SCHEMA.get_or_init(|| {
+            fret_schema!("Scene Object";
+                "editor.object.name" => "Name", FieldKind::String, read_only = true;
+                "editor.object.elevation" => "Elevation", FieldKind::Float {
+                    min: Some(0.0), max: Some(3.0), drag_speed: 0.012,
+                }, category = "Transform";
+                "editor.object.size" => "Size", FieldKind::Float {
+                    min: Some(0.25), max: Some(2.0), drag_speed: 0.009,
+                }, category = "Transform";
+                "editor.object.visible" => "Visible", FieldKind::Bool, category = "Rendering";
+            )
+        }))
     }
 
     fn get_field(&self, path: &str) -> Option<UiValue> {

@@ -426,10 +426,16 @@ impl<A: HostApp> Driver<A> {
             window.extracted = Some(surface);
             window.set_ui_cursor(ui.tree.cursor_icon(PointerId::Mouse));
             let graphics = window.gpu.as_mut().expect("acquired window surface");
-            ui.frame_stats = renderer.prepare_with_resolver(
-                &mut graphics.pass, &gpu.queue, &ui.list,
-                PassTargetKey::new(graphics.config.format), screen, &ui.text,
-            )?;
+            let target = PassTargetKey::new(graphics.config.format);
+            ui.frame_stats = if self.app.wants_batch_trace(surface) {
+                let (stats, mut trace) = renderer.prepare_with_trace(
+                    &mut graphics.pass, &gpu.queue, &ui.list, target, screen, &ui.text,
+                )?;
+                self.app.batch_trace(surface, &mut trace);
+                stats
+            } else {
+                renderer.prepare_with_resolver(&mut graphics.pass, &gpu.queue, &ui.list, target, screen, &ui.text)?
+            };
             let extent = [frame.texture.width(), frame.texture.height()];
             renderer.prepare_layers(&mut graphics.pass, &mut encoder, extent, fret_wgpu::BackdropSource::Clear(wgpu::Color::BLACK))?;
             let view = frame.texture.create_view(&Default::default());

@@ -3,14 +3,19 @@ use fret_core::layout::{Display, LayoutPass, Length, Size, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::semantics::SemanticsFlags;
 use fret_core::text::TextLayoutCache;
-use fret_core::{InputEvent, NodeId, NodeKind, PointerButton, PointerId, PseudoState, UiTree};
+use fret_core::{
+    DirtyFlags, InputEvent, NodeId, NodeKind, PointerButton, PointerId, PseudoState, UiTree,
+};
 use fret_data::blueprint::parse_blueprint_with_file_id;
 use fret_data::patch::{MountedBlueprint, mount_blueprint};
 use fret_data::{
-    BlueprintDraft, DataStore, NodeAddress, PatchOp, PathPrivacy, SandboxPolicy, UiValue,
+    BlueprintDraft, DataStore, MountId, NodeAddress, PatchOp, PathPrivacy, SandboxLimit,
+    SandboxPolicy, UiValue, ValidationKind,
 };
-use fret_render::{Color, DrawCmd, DrawList};
-use fret_widgets::inspector::{VisualAction, VisualInspector, VisualInspectorError};
+use fret_render::{BatchBreakReason, Color, DrawCmd, DrawList, Rect};
+use fret_widgets::devtools::{
+    VisualAction, VisualBatchTrace, VisualInspector, VisualInspectorError,
+};
 
 const SCENE: &str = r##"
 style "#target" { bg "#303030"; }
@@ -77,7 +82,7 @@ impl Scene {
             .pick_input(
                 &mut self.tree,
                 &mut self.store,
-                &mut self.mounted,
+                &mut [&mut self.mounted],
                 root,
                 &event,
             )
@@ -113,7 +118,12 @@ impl Scene {
             panic!("unexpected Inspector actions {actions:?}")
         };
         self.inspector
-            .handle_action(&mut self.tree, &mut self.store, &mut self.mounted, action)
+            .handle_action(
+                &mut self.tree,
+                &mut self.store,
+                &mut [&mut self.mounted],
+                action,
+            )
             .unwrap()
     }
 
@@ -140,7 +150,7 @@ impl Scene {
         self.inspector.edit(
             &mut self.tree,
             &mut self.store,
-            &mut self.mounted,
+            &mut [&mut self.mounted],
             name,
             literal,
         )
@@ -194,13 +204,7 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
     scene.layout();
     let boxes = scene.tree.box_model(target).unwrap().rects();
     assert_eq!(boxes.map(|bounds| bounds.width), [112.0, 100.0, 96.0, 88.0]);
-    let highlights: Vec<_> = scene
-        .tree
-        .layers()
-        .paint_order()
-        .filter(|layer| layer.root != panel)
-        .map(|layer| layer.root)
-        .collect();
+    let highlights = overlay_nodes(&scene.tree, root, panel);
     assert_eq!(highlights.len(), 4);
     assert!(
         highlights
@@ -326,7 +330,7 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
         .close(
             &mut scene.tree,
             &mut scene.store,
-            &mut scene.mounted,
+            &mut [&mut scene.mounted],
             &mut text,
         )
         .unwrap();
@@ -511,7 +515,7 @@ fn visual_inspector_reopen_restores_declared_panel_defaults() {
         .close(
             &mut scene.tree,
             &mut scene.store,
-            &mut scene.mounted,
+            &mut [&mut scene.mounted],
             &mut TextLayoutCache::new(),
         )
         .unwrap();
@@ -564,10 +568,312 @@ fn simultaneous_inspectors_keep_independent_panel_state_and_ignore_removed_selec
         .close(
             &mut scene.tree,
             &mut scene.store,
-            &mut scene.mounted,
+            &mut [&mut scene.mounted],
             &mut text,
         )
         .unwrap();
     assert_eq!(scene.store.get(path), None);
     assert!(scene.tree.kind(scene.inspector.root()).is_some());
+}
+
+fn overlay_nodes(tree: &UiTree, surface: NodeId, panel: NodeId) -> Vec<NodeId> {
+    tree.surface_layers(surface)
+        .filter(|layer| layer.root != panel)
+        .flat_map(|layer| tree.children(layer.root).iter().copied())
+        .collect()
+}
+
+#[test]
+fn one_inspector_routes_each_pick_preview_and_edit_to_its_own_mount() {
+    let mut scene = Scene::new();
+    let root = scene.mounted.root();
+    let namespace = MountId("twin".into());
+    let blueprint = parse_blueprint_with_file_id(SCENE, FILE).unwrap();
+    let mut twin = mount_blueprint(
+        &mut scene.tree,
+        &mut scene.store,
+        blueprint,
+        "Scene",
+        Some(namespace.clone()),
+    )
+    .unwrap();
+    scene.tree.append_child(root, twin.root()).unwrap();
+    let target = scene.tree.children(scene.tree.children(twin.root())[0])[0];
+    assert_eq!(
+        twin.source_span(target),
+        scene.mounted.source_span(scene.target)
+    );
+
+    scene.pick_target();
+    scene.edit("width", "111").unwrap();
+    assert_eq!(scene.click("Hover"), VisualAction::Handled);
+    assert_eq!(scene.color(), Color::from_srgb8(64, 128, 208, 255));
+
+    scene
+        .inspector
+        .select(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut [&mut twin, &mut scene.mounted],
+            Some(target),
+        )
+        .unwrap();
+    assert_eq!(scene.inspector.selected(), Some(target));
+    assert_eq!(scene.color(), Color::from_srgb8(48, 48, 48, 255));
+    let background = twin.property_source(target, "background").unwrap();
+    assert_eq!(
+        scene.value("source"),
+        format!(
+            "twin · Source {FILE} · bytes {}–{}",
+            background.start,
+            background.start + background.len,
+        )
+    );
+    scene
+        .inspector
+        .edit(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut [&mut scene.mounted, &mut twin],
+            "width",
+            "222",
+        )
+        .unwrap();
+    assert_eq!(
+        scene.tree.style(scene.target).unwrap().width,
+        Length::Px(111.0)
+    );
+    assert_eq!(scene.tree.style(target).unwrap().width, Length::Px(222.0));
+    let diff = scene.inspector.export_diff();
+    assert!(diff.contains(&format!("mount {:?}", scene.mounted.namespace().0.as_str())));
+    assert!(diff.contains("mount \"twin\""));
+    assert!(diff.contains("width=111"));
+    assert!(diff.contains("width=222"));
+}
+
+#[test]
+fn visual_edits_preserve_the_active_mounts_sandbox_limits() {
+    let mut scene = Scene::new();
+    let namespace = MountId("mod.sandboxed".into());
+    let mut policy = SandboxPolicy::for_mount(namespace.clone());
+    policy.limits.max_string_bytes = 24;
+    let draft = BlueprintDraft::new(
+        parse_blueprint_with_file_id("template Scene { box id=target width=10; }", FILE).unwrap(),
+    );
+    let mut sandboxed = draft
+        .mount(
+            &mut scene.tree,
+            &mut scene.store,
+            "Scene",
+            Some(namespace),
+            &policy,
+        )
+        .unwrap();
+    scene
+        .tree
+        .append_child(scene.mounted.root(), sandboxed.root())
+        .unwrap();
+    let target = scene.tree.children(sandboxed.root())[0];
+    let mut mounts = [&mut scene.mounted, &mut sandboxed];
+    scene
+        .inspector
+        .select(&mut scene.tree, &mut scene.store, &mut mounts, Some(target))
+        .unwrap();
+    scene
+        .inspector
+        .edit(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut mounts,
+            "width",
+            "23",
+        )
+        .unwrap();
+    let before = scene.inspector.export_diff();
+    let result = scene.inspector.edit(
+        &mut scene.tree,
+        &mut scene.store,
+        &mut mounts,
+        "aria-label",
+        r#""This exceeds the original string budget""#,
+    );
+    assert!(
+        matches!(result, Err(VisualInspectorError::Patch(issues)) if matches!(issues.as_slice(), [issue] if issue.kind == ValidationKind::Limit(SandboxLimit::StringBytes)))
+    );
+    assert_eq!(scene.tree.style(target).unwrap().width, Length::Px(23.0));
+    assert_eq!(scene.tree.semantic_node(target).unwrap().label, None);
+    assert_eq!(scene.inspector.export_diff(), before);
+}
+
+#[test]
+fn the_hierarchy_selects_hidden_descendants_without_changing_input_or_display() {
+    let mut scene = Scene::from_source(
+        r#"
+        template Scene {
+            box id=parent width=640 height=600 {
+                box id=hidden display=none {
+                    box id=child width=70 pointer-events=none
+                }
+                box id=passive width=40 height=40 pointer-events=none
+            }
+        }
+    "#,
+    );
+    let hidden = scene.target;
+    let child = scene.tree.children(hidden)[0];
+    let parent = scene.tree.parent(hidden).unwrap();
+    let passive = scene.tree.children(parent)[1];
+    scene.layout();
+    let passive_bounds = scene.tree.visual_bounds(passive).unwrap();
+    let point = [passive_bounds.x + 5.0, passive_bounds.y + 5.0];
+    assert_ne!(
+        scene.tree.hit_test(scene.mounted.root(), point),
+        Some(passive)
+    );
+    assert_eq!(scene.click("Tree"), VisualAction::Handled);
+    assert_eq!(scene.click("Expand parent"), VisualAction::Handled);
+    assert_eq!(
+        scene.click("passive · pointer-events:none"),
+        VisualAction::Handled
+    );
+    assert_eq!(scene.inspector.selected(), Some(passive));
+    assert_eq!(
+        scene.click("Expand hidden · display:none"),
+        VisualAction::Handled
+    );
+    assert_eq!(
+        scene.click("child · pointer-events:none"),
+        VisualAction::Handled
+    );
+    assert_eq!(scene.inspector.selected(), Some(child));
+    scene.edit("width", "91").unwrap();
+    assert_eq!(scene.tree.style(child).unwrap().width, Length::Px(91.0));
+    assert_eq!(scene.tree.style(hidden).unwrap().display, Display::None);
+    assert_eq!(
+        scene.tree.style(child).unwrap().pointer_events,
+        fret_core::PointerEvents::None
+    );
+    assert!(
+        scene
+            .inspector
+            .snapshot(&scene.tree)
+            .nodes
+            .iter()
+            .all(|node| node.id != child)
+    );
+    assert_eq!(
+        scene.click("Collapse hidden · display:none"),
+        VisualAction::Handled
+    );
+    scene.layout();
+    assert!(
+        !scene
+            .tree
+            .snapshot(fret_core::observe::SnapshotMode::Inspector)
+            .nodes
+            .iter()
+            .any(|node| {
+                node.semantics.label.as_deref() == Some("child · pointer-events:none")
+            })
+    );
+}
+
+#[test]
+fn diagnostic_switches_render_noninteractive_layout_clip_heat_and_batch_marks() {
+    let mut scene = Scene::from_source(
+        r#"
+        template Scene {
+            box width=640 height=600 align-items=end {
+                box id=clip width=100 height=80 margin=6 overflow=hidden {
+                    box width=180 height=30
+                }
+            }
+        }
+    "#,
+    );
+    let surface = scene.mounted.root();
+    let panel = scene.inspector.root();
+    scene.tree.set_observer(Some(scene.inspector.observer()));
+    scene.layout();
+    let bounds = scene.tree.visual_bounds(scene.target).unwrap();
+    assert!(overlay_nodes(&scene.tree, surface, panel).is_empty());
+    assert_eq!(scene.click("Layout"), VisualAction::Handled);
+    assert_eq!(scene.click("Clips"), VisualAction::Handled);
+    assert_eq!(scene.click("Dirty"), VisualAction::Handled);
+    assert_eq!(scene.click("Batches"), VisualAction::Handled);
+    for _ in 0..3 {
+        scene.tree.mark_dirty(scene.target, DirtyFlags::PAINT);
+    }
+    let batch = Rect::new(420.0, 380.0, 80.0, 30.0);
+    scene.inspector.set_batch_trace([
+        VisualBatchTrace {
+            rect: batch,
+            instance_start: 8,
+            reason: BatchBreakReason::HardwareScissor,
+        },
+        VisualBatchTrace {
+            rect: Rect::new(f32::NAN, 0.0, 10.0, 10.0),
+            instance_start: 9,
+            reason: BatchBreakReason::OverlapOrder,
+        },
+    ]);
+    assert!(
+        scene
+            .inspector
+            .sync(&mut scene.tree, &mut scene.store)
+            .unwrap()
+    );
+    scene.layout();
+    assert!(
+        !scene
+            .inspector
+            .sync(&mut scene.tree, &mut scene.store)
+            .unwrap()
+    );
+    let marks = overlay_nodes(&scene.tree, surface, panel);
+    for (rect, channel, color) in [
+        (bounds, false, Color::from_srgb8(88, 189, 228, 255)),
+        (bounds, false, Color::from_srgb8(224, 94, 226, 255)),
+        (
+            bounds,
+            true,
+            Color::from_srgb8(255, 96, 62, 255).modulate_alpha(0.12 + 3.0 * 0.035),
+        ),
+        (batch, false, Color::from_srgb8(105, 226, 171, 255)),
+    ] {
+        assert!(
+            marks.iter().any(|&node| {
+                let style = scene.tree.style(node).unwrap();
+                scene.tree.visual_bounds(node) == Some(rect)
+                    && if channel {
+                        style.background == color
+                    } else {
+                        style.border_color == color
+                    }
+            }),
+            "missing mark at {rect:?} with {color:?}"
+        );
+    }
+    assert!(marks.iter().all(|&node| {
+        scene
+            .tree
+            .semantic_flags(node)
+            .contains(SemanticsFlags::DEBUG_OVERLAY)
+    }));
+    assert!(
+        marks
+            .iter()
+            .all(|&node| scene.tree.style(node).unwrap().pointer_events
+                == fret_core::PointerEvents::None)
+    );
+    for label in ["Layout", "Clips", "Dirty", "Batches"] {
+        assert_eq!(scene.click(label), VisualAction::Handled);
+    }
+    assert!(
+        scene
+            .inspector
+            .sync(&mut scene.tree, &mut scene.store)
+            .unwrap()
+    );
+    assert!(overlay_nodes(&scene.tree, surface, panel).is_empty());
 }

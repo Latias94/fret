@@ -461,11 +461,11 @@ fn verify_inspector(
         .rects();
     let layers = hud
         .tree
-        .layers()
-        .paint_order()
-        .filter(|layer| layer.root != panel);
+        .surface_layers(hud.tree.interaction_root(target))
+        .filter(|layer| layer.root != panel)
+        .flat_map(|layer| hud.tree.children(layer.root));
     if !layers
-        .map(|layer| hud.tree.visual_bounds(layer.root))
+        .map(|&node| hud.tree.visual_bounds(node))
         .eq(boxes.map(Some))
         || hud
             .list

@@ -9,14 +9,13 @@ use std::{
     cell::Cell,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
 use fret_core::behaviors::{KeepLifecycle, Placement};
 use fret_core::input::{KeyBinding, KeyChord, KeyCode, KeyStroke, Modifiers};
 use fret_core::layout::Length;
-use fret_core::observe::{CoreFrameStats, UiObserver};
 use fret_core::text::{Blob, GenericFamily};
 use fret_core::{
     ActionId, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PointerId,
@@ -32,10 +31,11 @@ use fret_host::session::{
 #[cfg(feature = "vello")]
 use fret_host::session::{HostError, VectorFrame};
 use fret_render::{Color, UiSurface};
-use fret_wgpu::{FrameStats, WgpuUiRenderer};
+use fret_wgpu::{BatchBreak, FrameStats, WgpuUiRenderer};
 use fret_widgets::BuiltInspector;
-use fret_widgets::inspector::{InspectorAction, VisualAction, VisualInspector};
+use fret_widgets::devtools::{VisualAction, VisualBatchTrace, VisualInspector};
 use fret_widgets::primitives::Widgets;
+use fret_widgets::property_inspector::InspectorAction;
 use winit::event_loop::EventLoopProxy;
 
 use lists::{Console, Hierarchy, LOG_COUNT};
@@ -64,18 +64,10 @@ struct Workspace {
     camera: Camera,
     scene_dirty: bool,
     gpu: Option<SceneGpu>,
-    visual: Option<(VisualInspector, VisualObservation)>,
+    visual: Option<VisualInspector>,
+    visual_trace_presented: bool,
     #[cfg(feature = "vello")]
     curves: vector::CurveOverlay,
-}
-
-#[derive(Clone, Default)]
-struct VisualObservation(Arc<Mutex<CoreFrameStats>>);
-
-impl UiObserver for VisualObservation {
-    fn on_frame(&self, stats: CoreFrameStats) {
-        *self.0.lock().expect("editor frame stats") = stats;
-    }
 }
 
 impl Workspace {
@@ -172,21 +164,20 @@ impl Workspace {
         if toggle && self.visual.is_none() {
             match VisualInspector::mount(&mut ui.tree, ui.root, &mut ui.store) {
                 Ok(panel) => {
-                    let observation = VisualObservation::default();
-                    ui.tree.set_observer(Some(Arc::new(observation.clone())));
-                    self.visual = Some((panel, observation));
+                    ui.tree.set_observer(Some(panel.observer()));
+                    self.visual = Some(panel);
                 }
                 Err(error) => eprintln!("Visual Inspector: {error}"),
             }
             return true;
         }
-        let Some((panel, _)) = &mut self.visual else {
+        let Some(panel) = &mut self.visual else {
             return false;
         };
         let response = if toggle {
             VisualAction::Close
         } else {
-            match panel.handle_action(&mut ui.tree, &mut ui.store, &mut self.mount, action) {
+            match panel.handle_action(&mut ui.tree, &mut ui.store, &mut [&mut self.mount], action) {
                 Ok(response) => response,
                 Err(error) => {
                     eprintln!("Visual Inspector: {error}");
@@ -195,12 +186,15 @@ impl Workspace {
             }
         };
         if response == VisualAction::Close
-            && let Some((panel, _)) = self.visual.take()
+            && let Some(panel) = self.visual.take()
         {
             ui.tree.set_observer(None);
-            if let Err(error) =
-                panel.close(&mut ui.tree, &mut ui.store, &mut self.mount, &mut ui.text)
-            {
+            if let Err(error) = panel.close(
+                &mut ui.tree,
+                &mut ui.store,
+                &mut [&mut self.mount],
+                &mut ui.text,
+            ) {
                 eprintln!("Visual Inspector: {error}");
             }
         }
@@ -234,10 +228,13 @@ impl Workspace {
 
     fn prepare(&mut self, ui: &mut HostedSurface, screen: UiSurface) -> bool {
         self.hierarchy.sync(ui, &self.objects, self.selected);
-        self.visual.as_mut().is_some_and(|(panel, observation)| {
+        self.visual.as_mut().is_some_and(|panel| {
             ui.layout(screen);
-            let core = *observation.0.lock().expect("editor frame stats");
-            panel.set_stats(&mut ui.store, core, ui.frame_stats.batch_breaks);
+            panel.set_stats(
+                &mut ui.store,
+                panel.frame_stats(),
+                ui.frame_stats.batch_breaks,
+            );
             panel
                 .sync(&mut ui.tree, &mut ui.store)
                 .expect("embedded inspector bindings")
@@ -359,6 +356,7 @@ impl Editor {
             scene_dirty: true,
             gpu: None,
             visual: None,
+            visual_trace_presented: false,
             #[cfg(feature = "vello")]
             curves: vector::CurveOverlay::new([
                 find(&primary, "curve_grid")?,
@@ -605,12 +603,12 @@ impl HostApp for Editor {
         event: &InputEvent,
     ) -> bool {
         id == SCENE
-            && self.workspace.visual.as_mut().is_some_and(|(panel, _)| {
+            && self.workspace.visual.as_mut().is_some_and(|panel| {
                 panel
                     .pick_input(
                         &mut ui.tree,
                         &mut ui.store,
-                        &mut self.workspace.mount,
+                        &mut [&mut self.workspace.mount],
                         ui.root,
                         event,
                     )
@@ -645,6 +643,28 @@ impl HostApp for Editor {
         }
     }
 
+    fn wants_batch_trace(&self, surface: SurfaceId) -> bool {
+        surface == SCENE
+            && self
+                .workspace
+                .visual
+                .as_ref()
+                .is_some_and(VisualInspector::wants_batch_trace)
+    }
+
+    fn batch_trace(&mut self, surface: SurfaceId, trace: &mut dyn Iterator<Item = BatchBreak>) {
+        if surface == SCENE
+            && let Some(panel) = &mut self.workspace.visual
+        {
+            panel.set_batch_trace(trace.map(|batch| VisualBatchTrace {
+                rect: batch.bounds,
+                instance_start: batch.instance_start,
+                reason: batch.reason,
+            }));
+            self.workspace.visual_trace_presented = true;
+        }
+    }
+
     fn presented(
         &mut self,
         surface: SurfaceId,
@@ -656,6 +676,10 @@ impl HostApp for Editor {
             self.console_window = window;
         }
         self.verify_presentation(surface, window, stats)
+            .or_else(|| {
+                (surface == SCENE && std::mem::take(&mut self.workspace.visual_trace_presented))
+                    .then_some(HostCommand::Redraw(SCENE))
+            })
             .or_else(|| update_button.then_some(HostCommand::Redraw(CONSOLE)))
             .into_iter()
             .collect()

@@ -166,7 +166,6 @@ impl HostedSurface {
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
         let mounts = app.frame_mounts(surface);
-        self.widgets.prune(&mut self.tree);
         self.flush_mounts(mounts)?;
         Ok(self.widget_frame().finish(input, app_measure(app, surface)))
     }
@@ -175,19 +174,8 @@ impl HostedSurface {
         &mut self,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
     ) -> Result<(), HostError> {
-        self.frame().flush(mounts)?;
-        self.widgets.prune(&mut self.tree);
+        self.widget_frame().flush(mounts)?;
         Ok(())
-    }
-
-    fn frame(&mut self) -> SurfaceFrame<'_> {
-        SurfaceFrame {
-            tree: &mut self.tree,
-            store: &mut self.store,
-            text: &mut self.text,
-            paint_cache: &mut self.paint_cache,
-            draw_list: &mut self.list,
-        }
     }
 
     fn widget_frame(&mut self) -> UiSurfaceRuntime<'_> {
@@ -328,6 +316,9 @@ pub trait HostApp {
         ) -> Vec<HostCommand> = Vec::new();
         fn unhandled_action(&mut self, _id: SurfaceId, _action: UiAction) -> () = ();
         fn on_cues(&mut self, _id: SurfaceId, _cues: &[UiCue]) -> () = ();
+        /// Optionally collects a snapshot of renderer batch boundaries for this frame.
+        fn wants_batch_trace(&self, _id: SurfaceId) -> bool = false;
+        fn batch_trace(&mut self, _id: SurfaceId, _trace: &mut dyn Iterator<Item = fret_wgpu::BatchBreak>) -> () = ();
         fn presented(&mut self, _surface: SurfaceId, _window: HostWindowId, _stats: FrameStats)
             -> Vec<HostCommand> = Vec::new();
         fn on_close(&mut self, _plan: &ClosePlan) -> CloseDecision = CloseDecision::Allow;

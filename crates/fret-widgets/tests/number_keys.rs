@@ -41,6 +41,7 @@ impl NumberUi {
                     range,
                     speed,
                     path: Some(PATH),
+                    format: Default::default(),
                 }),
                 control_style.clone(),
             )

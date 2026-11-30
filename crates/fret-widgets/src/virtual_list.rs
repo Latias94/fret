@@ -7,7 +7,9 @@ use std::{
 };
 
 use fret_core::semantics::SemanticsRole;
-use fret_core::{NodeId, NodeKind, NodeStyle, UiTree};
+use fret_core::{NodeId, NodeKind, NodeStyle, TreeError, TreeId, UiTree};
+use fret_data::{BlueprintError, DataStore};
+use fret_data::{patch::MountedBlueprint, store::StoreId};
 
 /// Positive band sizes and their prefix sums, stored bottom-up by segment length.
 #[derive(Debug, Clone)]
@@ -151,6 +153,17 @@ pub enum ScrollAnchor {
     End,
 }
 
+/// Where a requested item band should sit within the viewport.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScrollAlign {
+    Start,
+    Center,
+    End,
+    /// Scrolls the smallest distance needed to show the band, or as much of it as fits.
+    #[default]
+    Nearest,
+}
+
 /// Scroll input and compensation for a single frame on one axis.
 #[derive(Debug)]
 pub struct ScrollFrame {
@@ -206,6 +219,8 @@ pub enum BandInsert<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum VirtualAxisError {
+    #[error("band range is outside the axis")]
+    BandRange,
     #[error("inserted bands must use the axis size model")]
     SizeModel,
     #[error("the resulting band count or size exceeds the axis range")]
@@ -274,11 +289,48 @@ impl VirtualAxis {
         }
     }
 
+    /// Returns the clamped scroll offset for the band containing `index`.
+    pub fn scroll_to_index(
+        &self,
+        index: usize,
+        align: ScrollAlign,
+        offset: f64,
+        viewport: f64,
+    ) -> Option<f64> {
+        if index >= self.items {
+            return None;
+        }
+        let viewport = viewport.max(0.0);
+        let limit = self.scroll_limit(viewport);
+        let offset = clamp_offset(offset, limit);
+        let band = index / self.lanes;
+        let start = self.prefix(band);
+        let end = self.prefix(band + 1) - viewport;
+        let next = match align {
+            ScrollAlign::Start => start,
+            ScrollAlign::Center => start * 0.5 + end * 0.5,
+            ScrollAlign::End => end,
+            ScrollAlign::Nearest => offset.clamp(start.min(end), start.max(end)),
+        };
+        Some(next.clamp(0.0, limit))
+    }
+
+    /// Advances by a signed number of viewports and clamps to the current scroll range.
+    pub fn page_offset(&self, offset: f64, viewport: f64, pages: f64) -> f64 {
+        let viewport = viewport.max(0.0);
+        let limit = self.scroll_limit(viewport);
+        let offset = clamp_offset(offset, limit);
+        if limit == 0.0 || viewport == 0.0 || !pages.is_finite() {
+            return offset;
+        }
+        (offset + pages * viewport).clamp(0.0, limit)
+    }
+
     /// Capture the reading position before edits. Use the resulting frame with this axis.
     pub fn begin_frame(&self, offset: f64, viewport: f64, anchor: ScrollAnchor) -> ScrollFrame {
         let original = if offset.is_finite() { offset } else { 0.0 };
         let viewport = viewport.max(0.0);
-        let limit = (self.total_size() - viewport).max(0.0);
+        let limit = self.scroll_limit(viewport);
         let offset = original.clamp(0.0, limit);
         let band = (self.items != 0).then(|| self.lookup(offset));
         ScrollFrame {
@@ -298,30 +350,83 @@ impl VirtualAxis {
         tree.resize(band, size)
     }
 
-    /// Appends complete bands. Uniform axes take no sizes; variable axes take one size
-    /// per new band and take amortized O(log n) time per band.
+    /// Extends the axis by full bands' worth of items, filling any unfinished band first.
+    /// Appending variable sizes takes amortized O(log n) per band.
     pub fn append(&mut self, insert: BandInsert<'_>) -> Result<(), VirtualAxisError> {
-        self.insert(insert, false)
+        let end = self.bands();
+        self.replace_bands(end..end, insert)
     }
 
-    /// Prepends complete bands to preserve lane membership. Uniform axes take an empty `sizes`
-    /// slice in O(1). Variable axes rebuild in linear time using one size per new band.
+    /// Prepends complete bands to preserve the lane membership and reading position of old items.
     pub fn prepend(
         &mut self,
         insert: BandInsert<'_>,
         frame: &mut ScrollFrame,
     ) -> Result<(), VirtualAxisError> {
-        self.insert(insert, true)?;
-        frame.band = frame.band.map(|band| band.saturating_add(insert.len()));
+        self.insert_bands(0, insert, frame)
+    }
+
+    /// Inserts bands at a boundary in the old axis, preserving the frame's reading position.
+    pub fn insert_bands(
+        &mut self,
+        at: usize,
+        insert: BandInsert<'_>,
+        frame: &mut ScrollFrame,
+    ) -> Result<(), VirtualAxisError> {
+        self.splice(at..at, insert, frame)
+    }
+
+    /// Removes the bands in a half-open range, including only occupied lanes of a partial band.
+    pub fn remove_bands(
+        &mut self,
+        range: Range<usize>,
+        frame: &mut ScrollFrame,
+    ) -> Result<(), VirtualAxisError> {
+        let empty = match self.sizes {
+            SizeModel::Uniform(_) => BandInsert::Uniform(0),
+            SizeModel::Variable(_) => BandInsert::Variable(&[]),
+        };
+        self.splice(range, empty, frame)
+    }
+
+    /// Replaces a half-open band range. Uniform edits are O(1); interior variable edits are O(n).
+    /// When the reading band is removed, reading resumes at the first replacement or successor.
+    pub fn splice(
+        &mut self,
+        range: Range<usize>,
+        insert: BandInsert<'_>,
+        frame: &mut ScrollFrame,
+    ) -> Result<(), VirtualAxisError> {
+        self.replace_bands(range.clone(), insert)?;
+        if self.items == 0 {
+            frame.band = None;
+            frame.within = 0.0;
+        } else if let Some(band) = frame.band {
+            if band >= range.end {
+                frame.band = Some(band - range.len() + insert.len());
+            } else if band >= range.start {
+                frame.band = Some(range.start);
+                frame.within = 0.0;
+            }
+        }
         Ok(())
     }
 
-    fn insert(&mut self, insert: BandInsert<'_>, prepend: bool) -> Result<(), VirtualAxisError> {
+    fn replace_bands(
+        &mut self,
+        range: Range<usize>,
+        insert: BandInsert<'_>,
+    ) -> Result<(), VirtualAxisError> {
         use VirtualAxisError as E;
+        let bands = self.bands();
+        if range.start > range.end || range.end > bands {
+            return Err(E::BandRange);
+        }
+        let removed = self.items_at(range.end) - self.items_at(range.start);
         let items = insert
             .len()
             .checked_mul(self.lanes)
-            .and_then(|count| count.checked_add(self.items))
+            .and_then(|count| count.checked_add(self.items - removed))
             .ok_or(E::Overflow)?;
         match (&mut self.sizes, insert) {
             (SizeModel::Uniform(size), BandInsert::Uniform(_)) => {
@@ -329,26 +434,29 @@ impl VirtualAxis {
                     return Err(E::Overflow);
                 }
             }
-            (SizeModel::Variable(tree), BandInsert::Variable(sizes)) if !sizes.is_empty() => {
+            (SizeModel::Variable(tree), BandInsert::Variable(sizes)) => {
                 if !sizes.iter().copied().all(valid_size) {
                     return Err(E::InvalidSize);
                 }
-                if prepend {
-                    *tree =
-                        SegmentTree::new(sizes.iter().chain(&tree.levels[0]).copied().collect())
-                            .ok_or(E::Overflow)?;
-                } else {
+                if range.start == bands {
                     tree.append(sizes).ok_or(E::Overflow)?;
+                } else if !range.is_empty() || !sizes.is_empty() {
+                    let leaves = &tree.levels[0];
+                    let next = leaves[..range.start]
+                        .iter()
+                        .chain(sizes)
+                        .chain(&leaves[range.end..]);
+                    *tree = SegmentTree::new(next.copied().collect()).ok_or(E::Overflow)?;
                 }
             }
-            (SizeModel::Variable(_), BandInsert::Variable(_)) => {}
             _ => return Err(E::SizeModel),
         }
         self.items = items;
         Ok(())
     }
 
-    /// `overscan` counts bands. `sticky_headers` contains sorted item indices.
+    /// `overscan` counts bands. `sticky_headers` contains sorted item indices. If several
+    /// headers share a band, its first header is used.
     /// Include the focused item's index in `pinned_indices` to keep its node resident.
     pub fn plan(
         &self,
@@ -358,7 +466,7 @@ impl VirtualAxis {
         pinned_indices: &[usize],
     ) -> VirtualPlan {
         let total = self.total_size();
-        let limit = (total - frame.viewport).max(0.0);
+        let limit = self.scroll_limit(frame.viewport);
         // Resolve against the final geometry so a transient shrink never clamps the anchor.
         let scroll = match frame.band {
             _ if frame.follow_end => limit,
@@ -371,13 +479,13 @@ impl VirtualAxis {
         };
         let first = self.lookup(scroll);
         let end = (scroll + frame.viewport).min(total);
-        let items = |band: usize| band.saturating_mul(self.lanes).min(self.items);
+        let items = |band| self.items_at(band);
         let (visible, window, sticky) = if end > scroll {
             let last = self.lookup(end);
             let past = last.saturating_add(usize::from(self.prefix(last) < end));
             let window =
                 items(first.saturating_sub(overscan))..items(past.saturating_add(overscan));
-            let sticky = self.sticky(sticky_headers, items(first + 1), scroll);
+            let sticky = self.sticky(sticky_headers, first, scroll);
             (items(first)..items(past), window, sticky)
         } else {
             let first = items(first);
@@ -400,12 +508,14 @@ impl VirtualAxis {
         }
     }
 
-    fn sticky(&self, headers: &[usize], boundary: usize, scroll: f64) -> Option<StickyHeader> {
+    fn sticky(&self, headers: &[usize], first: usize, scroll: f64) -> Option<StickyHeader> {
+        let boundary = self.items_at(first.saturating_add(1));
         let next = headers.partition_point(|&index| index < boundary);
-        let index = *headers.get(next.checked_sub(1)?)?;
+        let band = *headers.get(next.checked_sub(1)?)? / self.lanes;
+        let first_item = self.items_at(band);
+        let index = headers[headers.partition_point(|&index| index < first_item)];
         let mut offset = 0.0;
         if let Some(&next) = headers.get(next).filter(|&&i| i < self.items) {
-            let band = index / self.lanes;
             let size = self.prefix(band + 1) - self.prefix(band);
             offset = (self.prefix(next / self.lanes) - scroll - size).min(0.0);
         }
@@ -414,6 +524,22 @@ impl VirtualAxis {
 
     fn bands(&self) -> usize {
         self.items.div_ceil(self.lanes)
+    }
+
+    fn items_at(&self, band: usize) -> usize {
+        band.saturating_mul(self.lanes).min(self.items)
+    }
+
+    fn scroll_limit(&self, viewport: f64) -> f64 {
+        (self.total_size() - viewport).max(0.0)
+    }
+}
+
+fn clamp_offset(offset: f64, limit: f64) -> f64 {
+    if offset.is_finite() {
+        offset.clamp(0.0, limit)
+    } else {
+        0.0
     }
 }
 
@@ -432,6 +558,14 @@ pub enum PoolChange<'a, K> {
     },
 }
 
+impl<K> PoolChange<'_, K> {
+    fn node(&self) -> NodeId {
+        match self {
+            Self::Bind { node, .. } | Self::Remove { node, .. } => *node,
+        }
+    }
+}
+
 /// Owns the row slots for one tree. The caller attaches and lays out slots under its container.
 #[derive(Debug)]
 pub struct NodePool<K> {
@@ -439,6 +573,9 @@ pub struct NodePool<K> {
     incoming: HashMap<K, usize>,
     ordered: Vec<Option<K>>,
     spare: Vec<(K, NodeId)>,
+    tree: Option<TreeId>,
+    mount_store: Option<StoreId>,
+    mounts: HashMap<NodeId, MountedBlueprint>,
 }
 
 impl<K> Default for NodePool<K> {
@@ -448,6 +585,9 @@ impl<K> Default for NodePool<K> {
             incoming: HashMap::new(),
             ordered: Vec::new(),
             spare: Vec::new(),
+            tree: None,
+            mount_store: None,
+            mounts: HashMap::new(),
         }
     }
 }
@@ -467,6 +607,14 @@ impl<K: Eq + Hash> NodePool<K> {
 
     pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.live.values().copied()
+    }
+
+    pub fn row_mount(&self, key: &K) -> Option<&MountedBlueprint> {
+        self.mounts.get(&self.get(key)?)
+    }
+
+    pub fn row_mount_mut(&mut self, key: &K) -> Option<&mut MountedBlueprint> {
+        self.mounts.get_mut(&self.get(key)?)
     }
 
     /// Publishes the role and set position of a resident item and returns its node.
@@ -502,8 +650,99 @@ impl<K: Eq + Hash> NodePool<K> {
     }
 
     /// Keeps surviving keys, recycles leaving slots, then removes excess slots from the tree.
-    /// New keys bind in order of first occurrence.
+    /// New keys bind in order of first occurrence. A surviving key retains its content,
+    /// even if the pool was previously reconciled with a different factory.
     pub fn reconcile(
+        &mut self,
+        tree: &mut UiTree,
+        keys: impl IntoIterator<Item = K>,
+        mut change: impl FnMut(&mut UiTree, PoolChange<'_, K>),
+    ) {
+        if !self.use_tree(tree) {
+            return;
+        }
+        let mut mounts = std::mem::take(&mut self.mounts);
+        self.reconcile_slots(tree, keys, |tree, event| {
+            let node = event.node();
+            if mounts.remove(&node).is_some() && matches!(event, PoolChange::Bind { .. }) {
+                let _ = tree.remove_children(node);
+            }
+            change(tree, event);
+        });
+        self.mounts = mounts;
+    }
+
+    /// Mounts one `.fret` subtree per resident key. The factory attaches and sizes the row slot,
+    /// then returns a row mount created in the supplied tree and store. This attaches its root
+    /// under the slot. Surviving keys keep their content, including any existing mounts.
+    /// A failed row is discarded and can retry. To replace the content of a surviving key,
+    /// first reconcile without that key.
+    pub fn reconcile_templates(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        keys: impl IntoIterator<Item = K>,
+        mut mount_row: impl FnMut(
+            &mut UiTree,
+            &mut DataStore,
+            &K,
+            NodeId,
+        ) -> Result<MountedBlueprint, BlueprintError>,
+    ) -> Result<(), BlueprintError> {
+        if !self.use_tree(tree) || !self.mounts.is_empty() && self.mount_store != Some(store.id()) {
+            return Err(BlueprintError::new(
+                Default::default(),
+                "row pool belongs to a different tree or store",
+            ));
+        }
+        self.mount_store = Some(store.id());
+        let mut mounts = std::mem::take(&mut self.mounts);
+        let mut failure = None;
+        self.reconcile_slots(tree, keys, |tree, event| {
+            let node = event.node();
+            if let Some(mut mount) = mounts.remove(&node) {
+                mount.unmount(tree, store);
+            }
+            let PoolChange::Bind { key, .. } = event else {
+                return;
+            };
+            let result = tree
+                .remove_children(node)
+                .map_err(row_tree_error)
+                .and_then(|_| mount_row(tree, store, key, node))
+                .and_then(|mut mount| {
+                    if mount.tree_id() != tree.id() {
+                        return Err(row_tree_error(TreeError::ForeignTree));
+                    }
+                    if let Err(error) = tree.append_child(node, mount.root()) {
+                        mount.unmount(tree, store);
+                        return Err(row_tree_error(error));
+                    }
+                    Ok(mount)
+                });
+            match result {
+                Ok(mount) => {
+                    mounts.insert(node, mount);
+                }
+                Err(error) => {
+                    let _ = tree.remove_subtree(node);
+                    failure.get_or_insert(error);
+                }
+            }
+        });
+        self.mounts = mounts;
+        if let Some(error) = failure {
+            self.live.retain(|_, node| tree.kind(*node).is_some());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn use_tree(&mut self, tree: &UiTree) -> bool {
+        *self.tree.get_or_insert(tree.id()) == tree.id()
+    }
+
+    fn reconcile_slots(
         &mut self,
         tree: &mut UiTree,
         keys: impl IntoIterator<Item = K>,
@@ -551,4 +790,8 @@ impl<K: Eq + Hash> NodePool<K> {
             let _ = tree.remove_subtree(node);
         }
     }
+}
+
+fn row_tree_error(error: TreeError) -> BlueprintError {
+    BlueprintError::new(Default::default(), error.to_string())
 }

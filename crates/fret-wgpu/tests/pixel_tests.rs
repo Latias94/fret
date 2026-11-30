@@ -34,9 +34,8 @@ use fret_render::{
     PositionedGlyph, Rect, TextureId, UiSurface, UvRect, next_font_namespace,
 };
 use fret_wgpu::{
-    AlphaMode, BatchBreak, BatchBreakReason, ColorTransfer, ExternalTextureDesc, FrameStats,
-    GammaParams, MaterialDesc, PassTargetKey, RenderError, UiPassState, WgpuUiRenderer,
-    ortho_projection,
+    AlphaMode, BatchBreakReason, ColorTransfer, ExternalTextureDesc, FrameStats, GammaParams,
+    MaterialDesc, PassTargetKey, RenderError, UiPassState, WgpuUiRenderer, ortho_projection,
     renderer::{InstanceUpload, QUAD_SHADER_PRELUDE},
 };
 
@@ -3817,15 +3816,21 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
         HardwareScissor,
     ];
     assert_eq!(
-        trace,
+        trace
+            .iter()
+            .map(|entry| (entry.instance_start, entry.reason))
+            .collect::<Vec<_>>(),
         expected
             .into_iter()
             .enumerate()
-            .map(|(index, reason)| BatchBreak {
-                instance_start: index as u32 + 1,
-                reason
-            })
+            .map(|(index, reason)| (index as u32 + 1, reason))
             .collect::<Vec<_>>()
+    );
+    assert_eq!(trace.last().unwrap().bounds, at_x(100.0));
+    assert!(
+        trace
+            .iter()
+            .any(|entry| entry.bounds == Rect::new(63.5, 2.5, 11.0, 11.0))
     );
     let reused = renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)

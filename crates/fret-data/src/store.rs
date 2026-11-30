@@ -489,13 +489,19 @@ impl DataStore {
             (PathPrivacy::Secret, None) => {
                 self.touch(path);
                 let value = self.state.values[index].clone();
-                self.write(path, Null);
+                if !self.write(path, Null) {
+                    let slot = &mut self.state.paths[index];
+                    slot.revision = slot.revision.wrapping_add(1);
+                }
                 self.state.paths[index].secret = Some(value);
             }
             (PathPrivacy::Public, Some(_)) => {
                 self.touch(path);
                 let value = self.state.paths[index].secret.take().unwrap_or_default();
-                self.write(path, value);
+                if !self.write(path, value) {
+                    let slot = &mut self.state.paths[index];
+                    slot.revision = slot.revision.wrapping_add(1);
+                }
             }
             _ => return false,
         }
@@ -515,6 +521,11 @@ impl DataStore {
         pub fn get(&self, path: PathId) -> Option<&UiValue> = {
             let index = self.state.interner.index(path)?;
             self.state.paths[index].secret.as_ref().or(Some(&self.state.values[index]))
+        };
+        /// Reads a path through the same privacy boundary as a declarative binding.
+        pub fn public_value(&self, path: PathId) -> Option<&UiValue> = {
+            let index = self.state.interner.index(path)?;
+            self.state.paths[index].secret.is_none().then_some(&self.state.values[index])
         };
         pub fn privacy(&self, path: PathId) -> Option<PathPrivacy> = Some(match self.slot(path)?.secret {
             Some(_) => PathPrivacy::Secret, None => PathPrivacy::Public,

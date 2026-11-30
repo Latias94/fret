@@ -453,6 +453,7 @@ fn number_scrubs_with_pointer_lock_and_one_undo_step_then_types_or_cancels() {
             },
             speed: 0.5,
             path: Some(path),
+            format: Default::default(),
         }),
         fixed(100.0, 20.0),
     );
@@ -564,6 +565,7 @@ fn mixed_number_scrubs_each_host_baseline_and_types_one_absolute_value() {
             range: NumberRange::Float { min: 0.0, max: 1.0 },
             speed: 0.025,
             path: Some(path),
+            format: Default::default(),
         }),
         fixed(100.0, 20.0),
     );
@@ -692,6 +694,7 @@ fn numeric_draft_keeps_invalid_text_and_surfaces_the_latest_host_update() {
             range: NumberRange::Float { min: 0.0, max: 1.0 },
             speed: 0.025,
             path: Some(path.id()),
+            format: Default::default(),
         }),
         fixed(100.0, 20.0),
     );
@@ -755,6 +758,7 @@ fn removing_an_unfocused_number_draft_clears_its_external_feedback_label() {
             range: NumberRange::Float { min: 0.0, max: 1.0 },
             speed: 0.025,
             path: None,
+            format: Default::default(),
         }),
         fixed(100.0, 20.0),
     );
@@ -806,6 +810,7 @@ fn compatible_reload_preserves_a_conflicted_number_draft_until_explicit_commit()
                 range: NumberRange::Float { min: 0.0, max: 1.0 },
                 speed: 0.025,
                 path: Some(path),
+                format: Default::default(),
             }),
             fixed(100.0, 20.0),
         )
@@ -862,6 +867,7 @@ fn hardware_escape_cancels_typed_drag_number() {
             },
             speed: 0.5,
             path: Some(path),
+            format: Default::default(),
         }),
         fixed(100.0, 20.0),
     );
@@ -914,7 +920,7 @@ fn dropdown_exposes_collection_size_and_tracks_focus_separately_from_selection()
                 fret_widgets::MenuItem::option("B"),
                 fret_widgets::MenuItem::option("C"),
             ],
-            selected: Some(1),
+            selected: Some("B".into()),
             path: None,
         }),
         fixed(100.0, 24.0),
@@ -995,7 +1001,7 @@ fn dropdown_roves_gamepad_focus_flips_and_returns_focus_to_its_trigger() {
                 fret_widgets::MenuItem::option("B"),
                 fret_widgets::MenuItem::option("C"),
             ],
-            selected: Some(0),
+            selected: Some("A".into()),
             path: Some(path),
         }),
         fixed(110.0, 30.0).with(|style| {
@@ -1057,7 +1063,7 @@ fn second_seat_selects_dropdown_and_receives_open_close_and_value_cues() {
                 fret_widgets::MenuItem::option("A"),
                 fret_widgets::MenuItem::option("B"),
             ],
-            selected: Some(0),
+            selected: Some("A".into()),
             path: None,
         }),
         fixed(100.0, 25.0),
@@ -1161,11 +1167,14 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     assert_eq!(ui.widgets.kind(outline), Some(WidgetKind::TreeView));
     let [a, b, c] = ["A", "B", "C"].map(|key| ui.widgets.tree_row(outline, key).unwrap());
     let fret_widgets::TreeRowParts {
-        fold,
-        label,
-        children,
+        fold: Some(fold),
+        label: Some(label),
+        children: Some(children),
         ..
-    } = ui.widgets.tree_row_parts(a).unwrap();
+    } = ui.widgets.tree_row_parts(a).unwrap()
+    else {
+        panic!("Rust tree rows have label, children, and fold parts");
+    };
     assert_eq!(ui.tree.kind(fold), Some(&NodeKind::Text("+".into())));
     assert_eq!(ui.tree.kind(label), Some(&NodeKind::Text("A".into())));
     assert!(!ui.widgets.is_tree_row_expanded(&ui.tree, a));
@@ -1209,7 +1218,7 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     assert_eq!(ui.widgets.tree_row(outline, "B"), Some(b));
     assert_eq!(
         ui.tree.parent(ui.tree.parent(b).unwrap()),
-        Some(ui.widgets.tree_row_parts(c).unwrap().children)
+        ui.widgets.tree_row_parts(c).unwrap().children
     );
 
     let tabs = ui.spawn(
@@ -1221,6 +1230,7 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
             ]
             .into_iter()
             .map(|lifecycle| Tab {
+                key: format!("{lifecycle:?}").into(),
                 label: format!("{lifecycle:?}").into(),
                 lifecycle,
                 closable: false,
@@ -1231,24 +1241,24 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
         NodeStyle::default(),
     );
     assert_eq!(ui.widgets.kind(tabs), Some(WidgetKind::Tabs));
-    assert!(ui.widgets.tab_panel(tabs, 2).is_none());
-    let first = ui.widgets.tab_panel(tabs, 0).unwrap();
+    assert!(ui.widgets.tab_panel(tabs, "Destroy").is_none());
+    let first = ui.widgets.tab_panel(tabs, "Keep").unwrap();
     assert!(
         ui.tree
             .node_mut(first)
             .is_ok_and(|mut node| node.apply_property("display", &UiValue::Str("grid".into())))
     );
-    let second = ui.widgets.tab_panel(tabs, 1).unwrap();
+    let second = ui.widgets.tab_panel(tabs, "Release").unwrap();
     let parked = ui.tree.parent(second).unwrap();
     let strip = ui.tree.children(tabs)[0];
     ui.layout();
     ui.tree.set_focus(Some(ui.tree.children(strip)[0]));
     ui.navigate(NavDirection::Right);
-    assert_eq!(ui.widgets.selected_tab(tabs), Some(1));
+    assert_eq!(ui.widgets.selected_tab(tabs), Some("Release"));
     assert_eq!(ui.tree.parent(second), Some(tabs));
     assert_eq!(ui.tree.style(first).unwrap().display, Display::None);
     ui.navigate(NavDirection::Right);
-    let third = ui.widgets.tab_panel(tabs, 2).unwrap();
+    let third = ui.widgets.tab_panel(tabs, "Destroy").unwrap();
     assert_eq!(ui.tree.parent(second), Some(parked));
     let mut store = DataStore::new();
     let label = ui
@@ -1266,8 +1276,8 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     assert!(store.flush(&mut ui.tree).bindings_evaluated > 0);
     assert_eq!(ui.tree.style(label).unwrap().text_color, Color::BLACK);
     ui.navigate(NavDirection::Right);
-    assert_eq!(ui.widgets.selected_tab(tabs), Some(0));
-    assert_eq!(ui.widgets.tab_panel(tabs, 0), Some(first));
+    assert_eq!(ui.widgets.selected_tab(tabs), Some("Keep"));
+    assert_eq!(ui.widgets.tab_panel(tabs, "Keep"), Some(first));
     assert_eq!(ui.tree.style(first).unwrap().display, Display::Grid);
     assert!(ui.tree.kind(third).is_none());
     let _ = store.set(color, UiValue::Color(Color::WHITE));
@@ -1283,11 +1293,13 @@ fn nested_control_owns_activation_and_scrubbing_until_its_tab_is_suspended() {
         Primitive::Tabs(Tabs {
             items: vec![
                 Tab {
+                    key: "one".into(),
                     label: "One".into(),
                     lifecycle: KeepLifecycle::Keep,
                     closable: false,
                 },
                 Tab {
+                    key: "two".into(),
                     label: "Two".into(),
                     lifecycle: KeepLifecycle::Release,
                     closable: false,
@@ -1297,7 +1309,7 @@ fn nested_control_owns_activation_and_scrubbing_until_its_tab_is_suspended() {
         }),
         NodeStyle::default(),
     );
-    let panel = ui.widgets.tab_panel(tabs, 0).unwrap();
+    let panel = ui.widgets.tab_panel(tabs, "one").unwrap();
     let outline = ui
         .widgets
         .spawn(
@@ -1343,6 +1355,7 @@ fn nested_control_owns_activation_and_scrubbing_until_its_tab_is_suspended() {
                 },
                 speed: 1.0,
                 path: Some(path),
+                format: Default::default(),
             }),
             fixed(160.0, 20.0),
         )
@@ -1363,7 +1376,10 @@ fn nested_control_owns_activation_and_scrubbing_until_its_tab_is_suspended() {
     });
     assert_eq!(moved.pointer_lock, Some(true));
     assert!(ui.tree.drag_session().is_none());
-    assert!(ui.widgets.set_value(&mut ui.tree, tabs, UiValue::I64(1)));
+    assert!(
+        ui.widgets
+            .set_value(&mut ui.tree, tabs, UiValue::Str("two".into()))
+    );
     assert_eq!(ui.tree.take_pointer_lock_request(), Some(false));
     let actions: Vec<_> = ui.tree.drain_actions().collect();
     assert_eq!(actions.len(), 3);
@@ -1406,6 +1422,7 @@ fn recycling_a_row_aborts_its_number_before_rebinding() {
                 },
                 speed: 0.5,
                 path: Some(path),
+                format: Default::default(),
             }),
             fixed(100.0, 20.0),
         )
@@ -1454,6 +1471,7 @@ fn secondary_press_reverts_drag_number_and_releases_pointer_lock() {
             },
             speed: 1.0,
             path: Some(path),
+            format: Default::default(),
         }),
         fixed(100.0, 28.0),
     );

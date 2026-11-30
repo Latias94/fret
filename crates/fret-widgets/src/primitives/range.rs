@@ -1,17 +1,17 @@
 use fret_core::{
     ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, KeyCode, NavDirection, NodeId,
-    NodeKind, NodeStyle, PathId, PointerButton, PointerId, PseudoState, SeatId, TreeError, UiTree,
-    UiValue,
+    NodeKind, NodeStyle, PathId, PointerButton, PointerEvents, PointerId, PseudoState, SeatId,
+    TreeError, UiTree, UiValue,
     behaviors::Interaction,
     input::{ControlKeys, CursorIcon, PointerCapture},
-    layout::{Display, FlexDirection, FlexWrap, Length, Position},
+    layout::{Display, FlexDirection, FlexWrap, LayoutDirection, Length, Position},
     semantics::{Orientation, SemanticsActions as A, SemanticsNumeric, SemanticsRole},
 };
 use fret_render::Rect;
 
-use super::emit;
+use super::{Control, Widgets, emit};
 
-/// A continuous range. Style the track and thumb through their retained `NodeId`s.
+/// A continuous range. Style its track, fill, and thumb directly.
 #[derive(Debug)]
 pub struct Slider {
     pub value: f64,
@@ -22,7 +22,15 @@ pub struct Slider {
     pub orientation: Orientation,
     pub path: Option<PathId>,
     pub track_style: NodeStyle,
+    pub fill_style: NodeStyle,
     pub thumb_style: NodeStyle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SliderParts {
+    pub track: NodeId,
+    pub fill: Option<NodeId>,
+    pub thumb: NodeId,
 }
 
 impl Slider {
@@ -35,6 +43,7 @@ impl Slider {
             orientation: Orientation::Horizontal,
             path: None,
             track_style: fill_style(),
+            fill_style: fill_style().with(|style| style.z_index = -1),
             thumb_style: NodeStyle::default().with(|style| {
                 style.width = Length::Px(16.0);
                 style.height = Length::Px(16.0);
@@ -63,6 +72,13 @@ pub struct SplitPane {
     pub divider_style: NodeStyle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitPaneParts {
+    /// The primary and secondary panes, in logical order.
+    pub panes: [NodeId; 2],
+    pub divider: NodeId,
+}
+
 impl SplitPane {
     pub fn new(ratio: f64) -> Self {
         Self {
@@ -79,11 +95,68 @@ impl SplitPane {
     }
 }
 
-/// An interactive scrollbar linked to an existing scroll viewport. The control owns a track
-/// child with a thumb child. Thumb length follows the visible fraction of the scroll content.
+/// The source of a scrollbar's geometry and offset along its configured axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScrollSource {
+    Node(NodeId),
+    Virtual {
+        content_size: f64,
+        viewport_size: f64,
+        offset: f64,
+        /// Optional store path receiving the virtual offset as `UiValue::F64`.
+        path: Option<PathId>,
+    },
+}
+
+impl From<NodeId> for ScrollSource {
+    fn from(node: NodeId) -> Self {
+        Self::Node(node)
+    }
+}
+
+impl ScrollSource {
+    pub fn path(self) -> Option<PathId> {
+        match self {
+            Self::Virtual { path, .. } => path,
+            Self::Node(_) => None,
+        }
+    }
+
+    fn target(self) -> Option<NodeId> {
+        match self {
+            Self::Node(target) => Some(target),
+            Self::Virtual { .. } => None,
+        }
+    }
+
+    fn normalized(self) -> Self {
+        match self {
+            Self::Virtual {
+                content_size,
+                viewport_size,
+                offset,
+                path,
+            } => {
+                let content_size = finite(content_size, 0.0).max(0.0);
+                let viewport_size = finite(viewport_size, 0.0).max(0.0);
+                let offset =
+                    finite(offset, 0.0).clamp(0.0, (content_size - viewport_size).max(0.0));
+                Self::Virtual {
+                    content_size,
+                    viewport_size,
+                    offset,
+                    path,
+                }
+            }
+            Self::Node(_) => self,
+        }
+    }
+}
+
+/// An interactive scrollbar for a scroll viewport or a virtual axis.
 #[derive(Debug)]
 pub struct ScrollBar {
-    pub target: NodeId,
+    pub source: ScrollSource,
     pub orientation: Orientation,
     pub min_thumb_length: f32,
     pub step: f64,
@@ -91,10 +164,16 @@ pub struct ScrollBar {
     pub thumb_style: NodeStyle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollBarParts {
+    pub track: NodeId,
+    pub thumb: NodeId,
+}
+
 impl ScrollBar {
-    pub fn new(target: NodeId, orientation: Orientation) -> Self {
+    pub fn new(source: impl Into<ScrollSource>, orientation: Orientation) -> Self {
         Self {
-            target,
+            source: source.into(),
             orientation,
             min_thumb_length: 16.0,
             step: 40.0,
@@ -115,6 +194,7 @@ pub(super) enum RangeControl {
 pub(super) struct Track {
     node: NodeId,
     thumb: NodeId,
+    fill: Option<NodeId>,
     orientation: Orientation,
     drag: Option<Drag>,
 }
@@ -135,7 +215,7 @@ pub(super) struct Split {
 
 #[derive(Debug)]
 pub(super) struct Scroll {
-    target: NodeId,
+    source: ScrollSource,
     min_thumb_length: f32,
     step: f64,
 }
@@ -147,35 +227,53 @@ struct Drag {
     start: [f32; 2],
     grab: Option<f32>,
     base: f64,
+    base_indeterminate: bool,
     active: bool,
     double_click: bool,
 }
 
 impl RangeControl {
-    pub(super) fn slider(tree: &mut UiTree, id: NodeId, config: Slider) -> Result<Self, TreeError> {
-        let (mut min, mut max) = (finite(config.min, 0.0), finite(config.max, 1.0));
-        if min > max {
-            (min, max) = (max, min);
-        }
-        let span = max - min;
-        let step = if span.is_finite() {
-            span / 100.0
-        } else {
-            max / 100.0 - min / 100.0
-        };
-        let numeric = SemanticsNumeric {
-            value: finite(config.value, min).clamp(min, max),
-            min,
-            max,
-            step: positive(config.step, step).min(span),
-        };
-        let track = Track::mount(
+    pub(super) fn slider(
+        tree: &mut UiTree,
+        id: NodeId,
+        mut config: Slider,
+    ) -> Result<Self, TreeError> {
+        let track = tree.spawn_child(id, NodeKind::Box, std::mem::take(&mut config.track_style))?;
+        let thumb = tree.spawn_child(
+            track,
+            NodeKind::Box,
+            std::mem::take(&mut config.thumb_style),
+        )?;
+        let fill =
+            tree.spawn_child(track, NodeKind::Box, std::mem::take(&mut config.fill_style))?;
+        Self::attach_slider(
+            tree,
+            id,
+            SliderParts {
+                track,
+                fill: Some(fill),
+                thumb,
+            },
+            config,
+        )
+    }
+
+    /// Attaches to an authored track and either nested or sibling fill and thumb parts.
+    pub(super) fn attach_slider(
+        tree: &mut UiTree,
+        id: NodeId,
+        parts: SliderParts,
+        config: Slider,
+    ) -> Result<Self, TreeError> {
+        let track = Track::attach(
             tree,
             id,
             config.orientation,
-            config.track_style,
-            config.thumb_style,
+            parts.track,
+            parts.thumb,
+            parts.fill,
         )?;
+        let numeric = slider_numeric(&config);
         let control = Self::Slider(track, numeric, config.path);
         control.sync_layout(tree, id);
         Ok(control)
@@ -184,40 +282,71 @@ impl RangeControl {
     pub(super) fn split_pane(
         tree: &mut UiTree,
         id: NodeId,
+        mut config: SplitPane,
+    ) -> Result<Self, TreeError> {
+        let [first, second] = std::mem::take(&mut config.pane_styles);
+        let first = tree.spawn_child(id, NodeKind::Box, first)?;
+        let divider =
+            tree.spawn_child(id, NodeKind::Box, std::mem::take(&mut config.divider_style))?;
+        let second = tree.spawn_child(id, NodeKind::Box, second)?;
+        Self::attach_split_pane(
+            tree,
+            id,
+            SplitPaneParts {
+                panes: [first, second],
+                divider,
+            },
+            config,
+        )
+    }
+
+    /// Attaches to two direct pane children with a divider between them.
+    pub(super) fn attach_split_pane(
+        tree: &mut UiTree,
+        id: NodeId,
+        parts: SplitPaneParts,
         config: SplitPane,
     ) -> Result<Self, TreeError> {
+        let [first, second] = parts.panes;
+        let divider = parts.divider;
+        if first == second
+            || first == divider
+            || second == divider
+            || ![first, divider, second]
+                .into_iter()
+                .all(|part| is_part(tree, id, part))
+        {
+            return Err(TreeError::MissingNode);
+        }
         let vertical = config.orientation == Orientation::Vertical;
-        tree.node_mut(id).and_then(|mut node| {
-            node.edit_style(|style| {
-                if style.display != Display::None {
-                    style.display = Display::Flex;
-                }
-                style.flex_direction = if vertical {
-                    FlexDirection::Column
-                } else {
-                    FlexDirection::Row
-                };
-                style.flex_wrap = FlexWrap::NoWrap;
-                style.focusable = false;
-                style.tab_index = None;
-            })
+        tree.node_mut(id)?.edit_style(|style| {
+            if style.display != Display::None {
+                style.display = Display::Flex;
+            }
+            style.flex_direction = if vertical {
+                FlexDirection::Column
+            } else {
+                FlexDirection::Row
+            };
+            style.flex_wrap = FlexWrap::NoWrap;
+            style.focusable = false;
+            style.tab_index = None;
         })?;
         let ratio = finite(config.ratio, 0.5).clamp(0.0, 1.0);
         let min = config
             .min_sizes
             .map(|size| if size.is_finite() { size.max(0.0) } else { 0.0 });
-        let max = std::array::from_fn(|i| {
-            let size = config.max_sizes[i];
+        let max = std::array::from_fn(|index| {
+            let size = config.max_sizes[index];
             if size.is_finite() {
-                size.max(min[i])
+                size.max(min[index])
             } else {
                 f32::INFINITY
             }
         });
-        let [first, second] = config.pane_styles;
         let sizing = pane_sizing(ratio, max);
-        let pane_style = |index: usize, style: NodeStyle| {
-            style.with(|style| {
+        for (index, pane) in parts.panes.into_iter().enumerate() {
+            tree.node_mut(pane)?.edit_style(|style| {
                 style.position = Position::Relative;
                 let (size, grow) = sizing[index];
                 style.flex_grow = grow;
@@ -234,41 +363,29 @@ impl RangeControl {
                     (style.width, style.min_width, style.max_width) =
                         (size, Length::Px(min[index]), max);
                 }
-            })
-        };
-        let first = tree.spawn_child(id, NodeKind::Box, pane_style(0, first))?;
-        let divider = tree.spawn_child(
-            id,
-            NodeKind::Box,
-            config.divider_style.with(|style| {
-                style.position = Position::Relative;
-                style.flex_grow = 0.0;
-                style.flex_shrink = 0.0;
-                style.focusable = true;
-                let size = axis_length_mut(style, config.orientation);
-                if *size == Length::Auto {
-                    *size = Length::Px(6.0);
-                }
-            }),
-        )?;
-        let second = tree.spawn_child(id, NodeKind::Box, pane_style(1, second))?;
+            })?;
+        }
+        tree.node_mut(divider)?.edit_style(|style| {
+            style.position = Position::Relative;
+            style.flex_grow = 0.0;
+            style.flex_shrink = 0.0;
+            style.focusable = true;
+            let size = axis_length_mut(style, config.orientation);
+            if *size == Length::Auto {
+                *size = Length::Px(6.0);
+            }
+            if style.cursor.is_none() {
+                style.cursor = Some(if vertical {
+                    CursorIcon::RowResize
+                } else {
+                    CursorIcon::ColResize
+                });
+            }
+        })?;
         tree.set_control_activation(divider, true);
         tree.set_touch_drag(divider, true);
-        if tree
-            .style(divider)
-            .is_some_and(|style| style.cursor.is_none())
-        {
-            let cursor = if vertical {
-                CursorIcon::RowResize
-            } else {
-                CursorIcon::ColResize
-            };
-            tree.node_mut(divider)
-                .and_then(|mut node| node.set_cursor(Some(cursor)))
-                .unwrap_or_default();
-        }
         let control = Self::SplitPane(Split {
-            panes: [first, second],
+            panes: parts.panes,
             divider,
             orientation: config.orientation,
             ratio,
@@ -286,20 +403,35 @@ impl RangeControl {
     pub(super) fn scroll_bar(
         tree: &mut UiTree,
         id: NodeId,
+        mut config: ScrollBar,
+    ) -> Result<Self, TreeError> {
+        let track = tree.spawn_child(id, NodeKind::Box, std::mem::take(&mut config.track_style))?;
+        let thumb = tree.spawn_child(
+            track,
+            NodeKind::Box,
+            std::mem::take(&mut config.thumb_style),
+        )?;
+        Self::attach_scroll_bar(tree, id, ScrollBarParts { track, thumb }, config)
+    }
+
+    pub(super) fn attach_scroll_bar(
+        tree: &mut UiTree,
+        id: NodeId,
+        parts: ScrollBarParts,
         config: ScrollBar,
     ) -> Result<Self, TreeError> {
-        tree.kind(config.target).ok_or(TreeError::MissingNode)?;
-        let track = Track::mount(
-            tree,
-            id,
-            config.orientation,
-            config.track_style,
-            config.thumb_style,
-        )?;
+        if config
+            .source
+            .target()
+            .is_some_and(|target| tree.kind(target).is_none())
+        {
+            return Err(TreeError::MissingNode);
+        }
+        let track = Track::attach(tree, id, config.orientation, parts.track, parts.thumb, None)?;
         let control = Self::ScrollBar(
             track,
             Scroll {
-                target: config.target,
+                source: config.source.normalized(),
                 min_thumb_length: if config.min_thumb_length.is_finite() {
                     config.min_thumb_length.max(0.0)
                 } else {
@@ -312,6 +444,54 @@ impl RangeControl {
         Ok(control)
     }
 
+    pub(super) fn path(&self) -> Option<PathId> {
+        match self {
+            Self::Slider(_, _, path) => *path,
+            Self::SplitPane(split) => split.path,
+            Self::ScrollBar(_, scroll) => scroll.source.path(),
+        }
+    }
+
+    pub(super) fn sync_value(&mut self, tree: &mut UiTree, id: NodeId, value: &UiValue) -> bool {
+        self.cancel_if_capture_lost(tree, id);
+        if self.is_dragging() || !self.parts_present(tree, id) {
+            return false;
+        }
+        if *value == UiValue::Null && matches!(self, Self::Slider(..)) {
+            if !is_indeterminate(tree, id) {
+                tree.set_pseudo_state(id, PseudoState::INDETERMINATE, true);
+                self.sync_layout(tree, id);
+            }
+            return true;
+        }
+        let Some(value) = super::authored::scalar(value) else {
+            return false;
+        };
+        self.write_value(tree, id, value);
+        true
+    }
+}
+
+fn slider_numeric(config: &Slider) -> SemanticsNumeric {
+    let (mut min, mut max) = (finite(config.min, 0.0), finite(config.max, 1.0));
+    if min > max {
+        (min, max) = (max, min);
+    }
+    let span = max - min;
+    let step = if span.is_finite() {
+        span / 100.0
+    } else {
+        max / 100.0 - min / 100.0
+    };
+    SemanticsNumeric {
+        value: finite(config.value, min).clamp(min, max),
+        min,
+        max,
+        step: positive(config.step, step).min(span),
+    }
+}
+
+impl RangeControl {
     pub(super) fn focus_target(&self, id: NodeId) -> NodeId {
         match self {
             Self::SplitPane(split) => split.divider,
@@ -331,9 +511,9 @@ impl RangeControl {
         self.parts_present(tree, id)
             && tree.can_interact_for_seat(root, seat, self.focus_target(id), Interaction::Edit)
             && match self {
-                Self::ScrollBar(_, scroll) => {
-                    tree.can_interact_for_seat(root, seat, scroll.target, Interaction::Restore)
-                }
+                Self::ScrollBar(_, scroll) => scroll.source.target().is_none_or(|target| {
+                    tree.can_interact_for_seat(root, seat, target, Interaction::Restore)
+                }),
                 _ => true,
             }
     }
@@ -352,15 +532,14 @@ impl RangeControl {
             Self::Slider(track, _, _) => {
                 let position = fraction(numeric);
                 if track.attached(tree, id) {
-                    track.place_thumb(
-                        tree,
-                        if track.orientation == Orientation::Vertical {
-                            1.0 - position
-                        } else {
-                            position
-                        },
-                        None,
-                    );
+                    let reversed = track.slider_reversed(tree);
+                    track.place_thumb(tree, if reversed { 1.0 - position } else { position }, None);
+                    let fill = if is_indeterminate(tree, id) {
+                        0.0
+                    } else {
+                        position
+                    };
+                    track.place_fill(tree, fill, reversed);
                 }
                 (SemanticsRole::Slider, track.orientation, None, RANGE_KEYS)
             }
@@ -392,7 +571,10 @@ impl RangeControl {
                 (
                     SemanticsRole::ScrollBar,
                     track.orientation,
-                    Some((scroll.target, tree.kind(scroll.target).is_some())),
+                    scroll
+                        .source
+                        .target()
+                        .map(|target| (target, tree.kind(target).is_some())),
                     arrow_keys(track.orientation) | ControlKeys::EDGES | ControlKeys::PAGE,
                 )
             }
@@ -445,13 +627,8 @@ impl RangeControl {
                 .is_none_or(|capture| capture.target != focus)
                 || !self.can_edit(tree, drag.surface, id, SeatId::PRIMARY))
         {
-            self.cancel_drag(tree, id);
+            self.cancel_edit(tree, id);
         }
-    }
-
-    pub(super) fn set_value(&mut self, tree: &mut UiTree, id: NodeId, value: f64) -> bool {
-        self.cancel_if_capture_lost(tree, id);
-        value.is_finite() && self.drag().is_none() && self.write_value(tree, id, value)
     }
 
     pub(super) fn semantic_value(&mut self, tree: &mut UiTree, id: NodeId, value: f64) -> bool {
@@ -608,6 +785,7 @@ impl RangeControl {
             start: point,
             grab: None,
             base: numeric.value,
+            base_indeterminate: matches!(self, Self::Slider(..)) && is_indeterminate(tree, id),
             active: false,
             double_click: false,
         };
@@ -650,8 +828,14 @@ impl RangeControl {
             cancel_on_escape: true,
         };
         match self {
-            Self::Slider(..) | Self::SplitPane(_) => tree.capture_edit_pointer(spec),
-            Self::ScrollBar(..) => tree.capture_pointer(spec),
+            Self::ScrollBar(
+                _,
+                Scroll {
+                    source: ScrollSource::Node(_),
+                    ..
+                },
+            ) => tree.capture_pointer(spec),
+            _ => tree.capture_edit_pointer(spec),
         }
     }
 
@@ -659,13 +843,9 @@ impl RangeControl {
         let numeric = self.numeric(tree, id);
         let value = match self {
             Self::SplitPane(split) => split.pointer_ratio(tree, id, point, drag),
-            Self::Slider(track, _, _) => track.pointer_value(
-                tree,
-                point,
-                drag,
-                numeric,
-                track.orientation == Orientation::Vertical,
-            ),
+            Self::Slider(track, _, _) => {
+                track.pointer_value(tree, point, drag, numeric, track.slider_reversed(tree))
+            }
             Self::ScrollBar(track, _) => track.pointer_value(tree, point, drag, numeric, false),
         };
         if value.is_some_and(|value| self.write_value(tree, id, value)) {
@@ -679,7 +859,7 @@ impl RangeControl {
         self.emit_value(tree, id, drag.base, EditPhase::Begin, drag.pointer.source());
     }
 
-    fn cancel_drag(&mut self, tree: &mut UiTree, id: NodeId) {
+    pub(super) fn cancel_edit(&mut self, tree: &mut UiTree, id: NodeId) {
         let Some(drag) = self.drag().take() else {
             return;
         };
@@ -688,10 +868,13 @@ impl RangeControl {
         if drag.active {
             self.set_active(tree, id, false);
             self.apply_value(tree, drag.base);
+            if matches!(self, Self::Slider(..)) {
+                tree.set_pseudo_state(id, PseudoState::INDETERMINATE, drag.base_indeterminate);
+            }
             self.emit_value(
                 tree,
                 id,
-                drag.base,
+                self.numeric(tree, id).value,
                 EditPhase::Cancel,
                 drag.pointer.source(),
             );
@@ -710,7 +893,11 @@ impl RangeControl {
         match self {
             Self::Slider(track, _, _) => track.attached(tree, id),
             Self::ScrollBar(track, scroll) => {
-                track.attached(tree, id) && tree.kind(scroll.target).is_some()
+                track.attached(tree, id)
+                    && scroll
+                        .source
+                        .target()
+                        .is_none_or(|target| tree.kind(target).is_some())
             }
             Self::SplitPane(split) => split
                 .panes
@@ -733,11 +920,15 @@ impl RangeControl {
         }
         let numeric = self.numeric(tree, id);
         let value = value.clamp(numeric.min, numeric.max);
-        if value == numeric.value {
+        let was_indeterminate = matches!(self, Self::Slider(..)) && is_indeterminate(tree, id);
+        if value == numeric.value && !was_indeterminate {
             return false;
         }
         let changed = self.apply_value(tree, value);
         if changed {
+            if was_indeterminate {
+                tree.set_pseudo_state(id, PseudoState::INDETERMINATE, false);
+            }
             self.sync_layout(tree, id);
         }
         changed
@@ -753,11 +944,22 @@ impl RangeControl {
                 split.ratio = value;
                 true
             }
-            Self::ScrollBar(track, scroll) => {
-                let mut offset = tree.scroll_offset(scroll.target);
-                offset[axis(track.orientation)] = value as f32;
-                tree.set_scroll_offset(scroll.target, offset)
-            }
+            Self::ScrollBar(track, scroll) => match &mut scroll.source {
+                ScrollSource::Node(target) => {
+                    let mut offset = tree.scroll_offset(*target);
+                    offset[axis(track.orientation)] = value as f32;
+                    tree.set_scroll_offset(*target, offset)
+                }
+                ScrollSource::Virtual {
+                    offset,
+                    content_size,
+                    viewport_size,
+                    ..
+                } => {
+                    *offset = value.clamp(0.0, (*content_size - *viewport_size).max(0.0));
+                    true
+                }
+            },
         }
     }
 
@@ -765,17 +967,7 @@ impl RangeControl {
         match self {
             Self::Slider(_, numeric, _) => *numeric,
             Self::SplitPane(split) => split.numeric(tree, id),
-            Self::ScrollBar(track, scroll) => {
-                let axis = axis(track.orientation);
-                let limit = f64::from(tree.scroll_limit(scroll.target)[axis]);
-                SemanticsNumeric {
-                    value: f64::from(tree.scroll_offset(scroll.target)[axis])
-                        .clamp(limit.min(0.0), limit.max(0.0)),
-                    min: limit.min(0.0),
-                    max: limit.max(0.0),
-                    step: scroll.step,
-                }
-            }
+            Self::ScrollBar(track, scroll) => scroll.numeric(tree, track.orientation),
         }
     }
 
@@ -787,8 +979,14 @@ impl RangeControl {
         let delta = match (self, key) {
             (_, Home) => return Some(numeric.min),
             (_, End) => return Some(numeric.max),
-            (Self::Slider(..), Arrow(Up | Right)) => step,
-            (Self::Slider(..), Arrow(Down | Left)) => -step,
+            (Self::Slider(track, ..), Arrow(Left | Right)) => {
+                let right = matches!(key, Arrow(Right));
+                let rtl =
+                    track.orientation == Orientation::Horizontal && track.slider_reversed(tree);
+                if right != rtl { step } else { -step }
+            }
+            (Self::Slider(..), Arrow(Up)) => step,
+            (Self::Slider(..), Arrow(Down)) => -step,
             (Self::Slider(..), PageUp) => 10.0 * step,
             (Self::Slider(..), PageDown) => -10.0 * step,
             (Self::SplitPane(split), Arrow(direction)) => {
@@ -822,16 +1020,16 @@ impl RangeControl {
         phase: EditPhase,
         source: ChangeSource,
     ) {
-        let path = match self {
-            Self::Slider(_, _, path) => *path,
-            Self::SplitPane(split) => split.path,
-            Self::ScrollBar(..) => None,
+        let value = if matches!(self, Self::Slider(..)) && is_indeterminate(tree, id) {
+            UiValue::Null
+        } else {
+            UiValue::F64(value)
         };
         emit(
             tree,
             id,
-            path,
-            EditMode::Absolute(UiValue::F64(value)),
+            self.path(),
+            EditMode::Absolute(value),
             phase,
             source,
         );
@@ -839,13 +1037,24 @@ impl RangeControl {
 }
 
 impl Track {
-    fn mount(
+    fn attach(
         tree: &mut UiTree,
         id: NodeId,
         orientation: Orientation,
-        track_style: NodeStyle,
-        thumb_style: NodeStyle,
+        node: NodeId,
+        thumb: NodeId,
+        fill: Option<NodeId>,
     ) -> Result<Self, TreeError> {
+        let track = Self {
+            node,
+            thumb,
+            fill,
+            orientation,
+            drag: None,
+        };
+        if !track.attached(tree, id) {
+            return Err(TreeError::MissingNode);
+        }
         tree.node_mut(id)
             .and_then(|mut node| node.edit_style(|style| style.focusable = true))?;
         tree.set_control_activation(id, true);
@@ -854,25 +1063,62 @@ impl Track {
             style.focusable = false;
             style.tab_index = None;
         };
-        let node = tree.spawn_child(id, NodeKind::Box, track_style.with(non_focusable))?;
-        let thumb = tree.spawn_child(
-            node,
-            NodeKind::Box,
-            thumb_style.with(|style| {
+        tree.node_mut(node)?.edit_style(non_focusable)?;
+        tree.node_mut(thumb)?.edit_style(|style| {
+            non_focusable(style);
+            style.position = Position::Absolute;
+        })?;
+        if let Some(fill) = fill {
+            tree.node_mut(fill)?.edit_style(|style| {
                 non_focusable(style);
                 style.position = Position::Absolute;
-            }),
-        )?;
-        Ok(Self {
-            node,
-            thumb,
-            orientation,
-            drag: None,
-        })
+                style.pointer_events = PointerEvents::None;
+            })?;
+        }
+        Ok(track)
     }
 
     fn attached(&self, tree: &UiTree, id: NodeId) -> bool {
-        is_part(tree, id, self.node) && is_part(tree, self.node, self.thumb)
+        let belongs =
+            |part| part != self.node && (is_part(tree, self.node, part) || is_part(tree, id, part));
+        is_part(tree, id, self.node)
+            && belongs(self.thumb)
+            && self
+                .fill
+                .is_none_or(|fill| fill != self.thumb && belongs(fill))
+    }
+
+    fn slider_reversed(&self, tree: &UiTree) -> bool {
+        if self.orientation == Orientation::Vertical {
+            return true;
+        }
+        std::iter::successors(Some(self.node), |&node| {
+            tree.layer_surface(node).or_else(|| tree.parent(node))
+        })
+        .find_map(|node| match tree.style(node)?.direction {
+            LayoutDirection::Inherit => None,
+            LayoutDirection::Ltr => Some(false),
+            LayoutDirection::Rtl => Some(true),
+        })
+        .unwrap_or_else(|| tree.root_direction().is_rtl())
+    }
+
+    fn place_fill(&self, tree: &mut UiTree, fraction: f64, reversed: bool) {
+        let Some(part) = self.fill else { return };
+        let (Some(track), Some(fill)) = (tree.bounds(self.node), tree.bounds(part)) else {
+            return;
+        };
+        let [start, extent] = segment(track, self.orientation);
+        let length = extent * fraction as f32;
+        let origin = if reversed {
+            start + extent - length
+        } else {
+            start
+        };
+        let rect = self.part_rect(track, fill, origin, length);
+        let _ = tree
+            .node_mut(part)
+            .and_then(|mut node| node.set_bounds(rect));
     }
 
     fn place_thumb(&self, tree: &mut UiTree, position: f64, proportional: Option<(f64, f32)>) {
@@ -885,24 +1131,27 @@ impl Track {
             (extent * visible as f32).max(min).min(extent)
         });
         let origin = (f64::from(start) + f64::from((extent - length).max(0.0)) * position) as f32;
-        let rect = match self.orientation {
-            Orientation::Horizontal => Rect::new(
-                origin,
-                track.y + (track.height - thumb.height) * 0.5,
-                length,
-                thumb.height,
-            ),
-            Orientation::Vertical => Rect::new(
-                track.x + (track.width - thumb.width) * 0.5,
-                origin,
-                thumb.width,
-                length,
-            ),
-        };
-        // The thumb is absolute, so moving it never changes the surrounding layout.
+        let rect = self.part_rect(track, thumb, origin, length);
         tree.node_mut(self.thumb)
             .and_then(|mut node| node.set_bounds(rect))
             .unwrap_or_default();
+    }
+
+    fn part_rect(&self, track: Rect, part: Rect, origin: f32, length: f32) -> Rect {
+        match self.orientation {
+            Orientation::Horizontal => Rect::new(
+                origin,
+                track.y + (track.height - part.height) * 0.5,
+                length,
+                part.height,
+            ),
+            Orientation::Vertical => Rect::new(
+                track.x + (track.width - part.width) * 0.5,
+                origin,
+                part.width,
+                length,
+            ),
+        }
     }
 
     fn coordinate(&self, tree: &UiTree, point: [f32; 2]) -> Option<f32> {
@@ -1028,9 +1277,113 @@ impl Split {
 
 impl Scroll {
     fn page(&self, tree: &UiTree, orientation: Orientation) -> f64 {
-        tree.bounds(self.target).map_or(0.0, |rect| {
-            f64::from(segment(rect, orientation)[1]).max(0.0)
+        match self.source {
+            ScrollSource::Node(target) => tree.bounds(target).map_or(0.0, |rect| {
+                f64::from(segment(rect, orientation)[1]).max(0.0)
+            }),
+            ScrollSource::Virtual { viewport_size, .. } => viewport_size,
+        }
+    }
+
+    fn numeric(&self, tree: &UiTree, orientation: Orientation) -> SemanticsNumeric {
+        let (value, min, max) = match self.source {
+            ScrollSource::Node(target) => {
+                let axis = axis(orientation);
+                let limit = f64::from(tree.scroll_limit(target)[axis]);
+                (
+                    f64::from(tree.scroll_offset(target)[axis]),
+                    limit.min(0.0),
+                    limit.max(0.0),
+                )
+            }
+            ScrollSource::Virtual {
+                content_size,
+                viewport_size,
+                offset,
+                ..
+            } => (offset, 0.0, (content_size - viewport_size).max(0.0)),
+        };
+        SemanticsNumeric {
+            value: value.clamp(min, max),
+            min,
+            max,
+            step: self.step,
+        }
+    }
+}
+
+impl Widgets {
+    pub fn slider_parts(&self, id: NodeId) -> Option<SliderParts> {
+        let Control::Range(RangeControl::Slider(track, ..)) = self.controls.get(&id)? else {
+            return None;
+        };
+        Some(SliderParts {
+            track: track.node,
+            fill: track.fill,
+            thumb: track.thumb,
         })
+    }
+
+    pub fn split_pane_parts(&self, id: NodeId) -> Option<SplitPaneParts> {
+        let Control::Range(RangeControl::SplitPane(split)) = self.controls.get(&id)? else {
+            return None;
+        };
+        Some(SplitPaneParts {
+            panes: split.panes,
+            divider: split.divider,
+        })
+    }
+
+    pub fn scroll_bar_parts(&self, id: NodeId) -> Option<ScrollBarParts> {
+        let Control::Range(RangeControl::ScrollBar(track, _)) = self.controls.get(&id)? else {
+            return None;
+        };
+        Some(ScrollBarParts {
+            track: track.node,
+            thumb: track.thumb,
+        })
+    }
+
+    pub fn scroll_source(&self, id: NodeId) -> Option<ScrollSource> {
+        let Control::Range(RangeControl::ScrollBar(_, scroll)) = self.controls.get(&id)? else {
+            return None;
+        };
+        Some(scroll.source)
+    }
+
+    /// Updates a virtual scrollbar's geometry and clamps its current offset without emitting edits.
+    pub fn set_virtual_scroll_metrics(
+        &mut self,
+        tree: &mut UiTree,
+        id: NodeId,
+        content_size: f64,
+        viewport_size: f64,
+    ) -> bool {
+        if !self.owns_tree(tree) || tree.kind(id).is_none() {
+            return false;
+        }
+        let Some(Control::Range(control)) = self.controls.get_mut(&id) else {
+            return false;
+        };
+        let RangeControl::ScrollBar(_, scroll) = control else {
+            return false;
+        };
+        let ScrollSource::Virtual { offset, path, .. } = scroll.source else {
+            return false;
+        };
+        let source = ScrollSource::Virtual {
+            content_size,
+            viewport_size,
+            offset,
+            path,
+        }
+        .normalized();
+        if scroll.source == source {
+            return false;
+        }
+        scroll.source = source;
+        control.sync_layout(tree, id);
+        true
     }
 }
 
@@ -1048,6 +1401,10 @@ fn fill_style() -> NodeStyle {
 
 fn finite(value: f64, fallback: f64) -> f64 {
     if value.is_finite() { value } else { fallback }
+}
+
+fn is_indeterminate(tree: &UiTree, id: NodeId) -> bool {
+    tree.pseudo_state(id).contains(PseudoState::INDETERMINATE)
 }
 
 fn positive(value: f64, fallback: f64) -> f64 {

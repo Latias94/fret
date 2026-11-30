@@ -55,7 +55,7 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
   - Set `multiline=#true` or `multiline=#false` on the editor to select the mode.
   - Enter inserts a newline in multiline mode. Set `primary-enter-submit=#true` on the editor to submit with Command+Enter on macOS or Control+Enter on other platforms. With `bind:value` and `commit="enter"`, this shortcut commits the draft.
   - Both options take KDL boolean literals on the element.
-- **Focusable Controls**: `toggle`, `dropdown`, `drag_number` (plus external primitives mounted via `Widgets`)
+- **Authored Controls**: Register `fret_widgets::WIDGET_TAGS` at compile time and mount with `MountOptions::track_changes`. `UiSurfaceRuntime` or `HostedSurface` attaches controllers before layout; the template owns the nodes and styles.
 - **Media & Engine Seams**:
   - `sprite` / `nine_slice`: `texture="{...}"` (alias `atlas`), `uv="{...}"`, `nine-slice="{...}"` (left, right, top, bottom), `tint`
   - `viewport`: `texture="{...}"`, `uv="{...}"`, `interactive=#true` (zero-copy 3D/2D `ExternalTextureDesc`)
@@ -72,6 +72,24 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 
 ### Third-Party Extension Tags (`CustomTagSpec`)
 External crates register `CustomTagSpec { tag, props }` to validate custom tags with `SourceSpan` diagnostics. Controllers that consume incremental `MountDelta` updates compile with the tag specs and set `MountOptions::track_changes` when mounting.
+
+### Widget Parts
+
+| Tag | Controller Parts and State |
+| --- | --- |
+| `slider` | `track`, `thumb`, optional `fill`; `bind:value`, `min`, `max`, `step`, `orientation` |
+| `drag_number` | `input`, optional `handle`, `decrease`, `increase`, `feedback`; `bind:value`, `min`, `max`, `step`, `precision`, `unit`, `drag-speed` |
+| `dropdown` / `menu` | `trigger`, `popup`, `option`, `check`, `separator`, `submenu`; an option uses `value` as its stable key and a check uses `bind:checked`. A submenu contains its own `popup`. |
+| `tabs` | `strip`, `tab`, `panel`, optional `close`; parts share an `item-key` or `id`, and `bind:value` holds the selected key. `on-close` requests closure rather than removing the tab. |
+| `tree_view` | `row`, optional `row-group`, `children`, `fold`, `label`; rows use stable keys and `bind:selection` / `bind:expanded` hold lists of keys. |
+| `split_pane` | Two `pane` parts and a `divider`; `bind:value` is the primary pane's fraction. |
+| `scroll_bar` | `track`, `thumb`; optional `viewport` part, or virtual `content-size` / `viewport-size` and a bound offset in `bind:value`. |
+| `toggle` / `text_input` | `bind:checked` / `bind:value`; `#null` exposes `:indeterminate`. |
+| `modal` | `trigger`, `popup`, optional `close`; `bind:open` shares open state with the model and core dismiss actions. |
+
+Give interactive parts explicit IDs for session-preserving hot reload. Keep the underlying value
+in `DataStore`; apply host-owned `UiAction::SetPath` edits there, then flush the widget runtime.
+The runtime updates the presentation for engine edits and Undo without replacing an active draft.
 
 ### Accessibility
 

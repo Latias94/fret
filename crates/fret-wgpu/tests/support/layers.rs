@@ -213,11 +213,10 @@ fn dead_layers_compact_without_splitting_live_batches() {
         )
         .unwrap();
     assert_eq!(
-        trace.collect::<Vec<_>>(),
-        [2, 3, 4, 5].map(|instance_start| BatchBreak {
-            instance_start,
-            reason: BatchBreakReason::Barrier,
-        })
+        trace
+            .map(|entry| (entry.instance_start, entry.reason))
+            .collect::<Vec<_>>(),
+        [2, 3, 4, 5].map(|instance_start| (instance_start, BatchBreakReason::Barrier))
     );
     assert_eq!(state.layer_count(), 2);
     assert_eq!((stats.quad_instances, stats.draw_calls), (4, 5));

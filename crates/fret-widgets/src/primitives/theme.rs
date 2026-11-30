@@ -66,14 +66,17 @@ impl Widgets {
                         WidgetKind::TextInput
                         | WidgetKind::DragNumber
                         | WidgetKind::Dropdown
-                        | WidgetKind::Toggle,
+                        | WidgetKind::Toggle
+                        | WidgetKind::Slider
+                        | WidgetKind::ScrollBar,
                     ),
                     _,
                 ) => Some(paths.surface_input),
-                (Some(WidgetKind::ScrollView | WidgetKind::Viewport), _) => {
+                (Some(WidgetKind::ScrollView | WidgetKind::Viewport | WidgetKind::TreeView), _) => {
                     Some(paths.surface_base)
                 }
-                (Some(WidgetKind::Button), _) | (_, Some(Target::Option(..) | Target::Tab(..))) => {
+                (Some(WidgetKind::Button | WidgetKind::Tabs | WidgetKind::SplitPane), _)
+                | (_, Some(Target::Option(..) | Target::Tab(..) | Target::MenuTrigger(..))) => {
                     Some(paths.surface_raised)
                 }
                 _ if popup => Some(paths.surface_overlay),

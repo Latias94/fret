@@ -628,7 +628,6 @@ fn visual_inspector(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) 
         .visual
         .as_ref()
         .unwrap()
-        .0
         .namespace()
         .clone();
     let read = |ui: &HostedSurface, path| {
@@ -646,7 +645,7 @@ fn visual_inspector(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) 
     assert!(press(editor, SCENE, ui, point).consumed);
     release(editor, SCENE, ui, point);
     assert_eq!(
-        editor.workspace.visual.as_ref().unwrap().0.selected(),
+        editor.workspace.visual.as_ref().unwrap().selected(),
         Some(viewport)
     );
     gpu.frame(editor, SCENE, ui)?;

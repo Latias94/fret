@@ -1,10 +1,9 @@
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fret_core::input::KeyCode;
 use fret_core::layout::{LayoutPass, ViewportMetrics};
-use fret_core::observe::{CoreFrameStats, UiObserver};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache};
 use fret_core::{
@@ -19,7 +18,7 @@ use fret_data::{DataStore, UiBlueprint, UiValue};
 use fret_host::hot_reload::FsAssetProvider;
 use fret_host::session::NativeKey;
 use fret_render::{DrawList, MaterialId, NineSliceInsets, Rect, TextureId, UiSurface, UvRect};
-use fret_widgets::inspector::{VisualAction, VisualInspector};
+use fret_widgets::devtools::{VisualAction, VisualBatchTrace, VisualInspector};
 
 use super::Result;
 
@@ -45,18 +44,8 @@ pub(super) enum Pad {
     Confirm,
 }
 
-#[derive(Clone, Default)]
-struct FrameObservation(Arc<Mutex<CoreFrameStats>>);
-
-impl UiObserver for FrameObservation {
-    fn on_frame(&self, stats: CoreFrameStats) {
-        *self.0.lock().expect("HUD frame statistics") = stats;
-    }
-}
-
 struct Inspector {
     panel: VisualInspector,
-    observation: FrameObservation,
     stats_pending: bool,
 }
 
@@ -204,7 +193,7 @@ impl Hud {
             && visual.panel.pick_input(
                 &mut self.tree,
                 &mut self.store,
-                &mut self.mounted,
+                &mut [&mut self.mounted],
                 root,
                 &event,
             )?
@@ -219,7 +208,7 @@ impl Hud {
                     match visual.panel.handle_action(
                         &mut self.tree,
                         &mut self.store,
-                        &mut self.mounted,
+                        &mut [&mut self.mounted],
                         &action,
                     )? {
                         VisualAction::Handled => {
@@ -273,11 +262,9 @@ impl Hud {
         } else {
             let panel =
                 VisualInspector::mount(&mut self.tree, self.mounted.root(), &mut self.store)?;
-            let observation = FrameObservation::default();
-            self.tree.set_observer(Some(Arc::new(observation.clone())));
+            self.tree.set_observer(Some(panel.observer()));
             self.visual = Some(Inspector {
                 panel,
-                observation,
                 stats_pending: false,
             });
         }
@@ -290,7 +277,7 @@ impl Hud {
             visual.panel.close(
                 &mut self.tree,
                 &mut self.store,
-                &mut self.mounted,
+                &mut [&mut self.mounted],
                 &mut self.text,
             )?;
         }
@@ -301,13 +288,26 @@ impl Hud {
         self.visual.as_ref().map(|visual| &visual.panel)
     }
 
+    pub fn set_batch_trace(&mut self, trace: impl Iterator<Item = fret_wgpu::BatchBreak>) {
+        if let Some(visual) = &mut self.visual {
+            visual
+                .panel
+                .set_batch_trace(trace.map(|batch| VisualBatchTrace {
+                    rect: batch.bounds,
+                    instance_start: batch.instance_start,
+                    reason: batch.reason,
+                }));
+        }
+    }
+
     pub fn report_frame(&mut self, batch_breaks: fret_render::BatchBreakCounts) {
         // Publish one sample, then redraw its text without feeding that frame back.
         if let Some(visual) = &mut self.visual
             && !std::mem::take(&mut visual.stats_pending)
         {
-            let core = *visual.observation.0.lock().expect("HUD frame statistics");
-            visual.panel.set_stats(&mut self.store, core, batch_breaks);
+            visual
+                .panel
+                .set_stats(&mut self.store, visual.panel.frame_stats(), batch_breaks);
             visual.stats_pending = true;
         }
     }

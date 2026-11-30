@@ -23,12 +23,14 @@ Borrowing `vercel-ui`'s `foundation/<job>/` decomposition (in pure Rust data str
 `WidgetKind` is locked to 12 interactive primitives:
 `Button`, `TextInput`, `ScrollView`, `DragNumber`, `Toggle`, `Dropdown`, `TreeView`, `Tabs`, `Viewport`, `Slider`, `SplitPane`, and `ScrollBar`.
 - Mount `Box`, `Text`, and `Sprite` directly through `UiTree`. `ToastQueue` manages notification lifetime and live priority independently of its presentation.
+- Register `WIDGET_TAGS` and track mount changes to attach these controllers to named `.fret` parts. `menu` shares the dropdown controller and `modal` composes `LayerStack`; neither increases the primitive count. Frame runtimes synchronize `DataStore` path revisions before layout. The store owns the committed value, while controllers own transient drafts and captures.
 - Hosts that run layout directly call `Widgets::sync_layout` before input, paint, or accessibility projection. The hosted and headless frame entry points synchronize track and thumb geometry after layout.
 - Visual themes and composite components (cards, badges, RPG health bars, editor chrome) are authored as **external `.fret` templates + style assets**, NOT hardcoded Rust design-system crates inside this repository.
 
 ### 3. Virtualization & Reflection Inspector (`fret-widgets`)
-- **Virtualized Lists (`fret-widgets::virtual_list`)**: Integrates `virtualizer` (or Fenwick prefix sums for variable heights) with a fixed pool of `visible + 2*overscan` retained `NodeId` rows, supporting 100k+ editor hierarchy/console rows with constant memory and O(visible) frame cost.
-- **Reflection Inspector (`fret-widgets::inspector`)**: Consumes `fret_data::UiSchema` / `UiReflect` to generate collapsible property rows (`Bool` → `Toggle`, `Float`/`Vec3` → `DragNumber`, `Enum` → `Dropdown`, `String` → `TextInput`), emitting `UiAction::SetPath` with `EditPhase::{Begin, Live, Commit, Cancel}` for single-step Undo/Redo coalescing in host engines.
+- **Virtualized Lists (`fret-widgets::virtual_list`)**: `VirtualAxis` finds the visible bands and sticky items. `NodePool` retains keyed rows across overlapping windows and retires recycled children. `ScrollBar` uses the same controller for a native scroll node or a virtual range.
+- **Property Inspector (`fret-widgets::property_inspector`)**: `UiReflect` exposes recursive schemas, leaf paths, and collection operations. `BuiltInspector` presents shared labels and per-axis consensus over `InspectTargets`. Scrubs preserve relative values; typing writes absolute values. A cancel restores each object's baseline and a commit records one undo group.
+- **Visual Inspector (`fret-widgets::devtools`)**: The visual inspector reads retained trees independently of property reflection. Layout, clip, invalidation, and renderer-provided batch overlays are opt-in.
 
 ## Consequences
 

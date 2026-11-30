@@ -41,6 +41,7 @@ fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
                 },
                 speed: 1.0,
                 path: None,
+                format: Default::default(),
             }),
             NodeStyle::default().with(|style| {
                 style.width = Length::Px(60.0);

@@ -20,14 +20,58 @@ pub struct UiSurfaceRuntime<'a> {
 
 impl UiSurfaceRuntime<'_> {
     pub fn step<'mount>(
-        mut self,
+        self,
         input: SurfaceFrameInput,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
     ) -> Result<SurfaceFrameResult, BlueprintError> {
-        self.widgets.prune(self.frame.tree);
-        self.frame.flush(mounts)?;
-        self.widgets.prune(self.frame.tree);
-        Ok(self.finish(input, |_, _, _, _, _| Size::ZERO))
+        self.step_with_measure(input, mounts, |_, _, _, _, _| Size::ZERO)
+    }
+
+    /// Flushes mounted controls and retained values before layout and paint.
+    pub fn step_with_measure<'mount>(
+        mut self,
+        input: SurfaceFrameInput,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        measure: impl FnMut(
+            NodeId,
+            &NodeKind,
+            ResolvedTextStyle<'_>,
+            Size<Option<f32>>,
+            Size<AvailableSpace>,
+        ) -> Size<f32>,
+    ) -> Result<SurfaceFrameResult, BlueprintError> {
+        self.flush(mounts)?;
+        Ok(self.finish(input, measure))
+    }
+
+    /// Synchronizes mounts and widget models before an input-frame layout or paint.
+    pub fn flush<'mount>(
+        &mut self,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+    ) -> Result<(), BlueprintError> {
+        let SurfaceFrame {
+            tree, store, text, ..
+        } = &mut self.frame;
+        text.prune_removed(tree);
+        for mount in mounts {
+            mount.flush(tree, store)?;
+            if Widgets::attaches_mount(mount) {
+                let delta = mount.take_delta(store);
+                self.widgets.sync_mount(tree, store, mount, &delta);
+                if !delta.spawned.is_empty()
+                    || !delta.props_changed.is_empty()
+                    || !delta.sessions_reset.is_empty()
+                {
+                    mount.flush(tree, store)?;
+                    let revealed = mount.take_delta(store);
+                    self.widgets.sync_mount(tree, store, mount, &revealed);
+                }
+            }
+        }
+        store.flush(tree);
+        self.widgets.prune(tree);
+        self.widgets.sync_store(tree, store);
+        Ok(())
     }
 
     /// Advances time and presents a frame after the caller has flushed its mounts.

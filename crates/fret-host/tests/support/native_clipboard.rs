@@ -102,6 +102,7 @@ fn native_clipboard_updates_a_typing_drag_numbers_live_edit_and_validation() {
                 range: NumberRange::Integer { min: 0, max: 100 },
                 speed: 1.0,
                 path: Some(path),
+                format: Default::default(),
             }),
             NodeStyle::default(),
         )

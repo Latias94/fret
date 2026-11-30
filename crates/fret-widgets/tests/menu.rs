@@ -22,6 +22,7 @@ struct MenuUi {
 
 impl MenuUi {
     fn new(items: Vec<MenuItem>, selected: Option<usize>) -> Self {
+        let selected = selected.map(|index| items[index].key.clone());
         let mut tree = UiTree::new();
         let mut widgets = Widgets::default();
         let root = tree.spawn(

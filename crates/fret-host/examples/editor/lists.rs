@@ -267,10 +267,10 @@ impl Hierarchy {
                         .expect("sector row layout");
                     let fret_widgets::TreeRowParts { fold, label, .. } =
                         widgets.tree_row_parts(row).expect("sector row parts");
-                    text_style(tree, fold, 13.0, colors.accent);
+                    text_style(tree, fold.expect("sector fold"), 13.0, colors.accent);
                     text_style(
                         tree,
-                        label,
+                        label.expect("sector label"),
                         13.0,
                         if id == first {
                             colors.text

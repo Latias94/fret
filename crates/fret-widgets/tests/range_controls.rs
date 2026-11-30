@@ -557,6 +557,7 @@ fn split_divider_and_number_drags_win_over_an_ancestor_touch_scroll() {
             range: NumberRange::Integer { min: 0, max: 100 },
             speed: 1.0,
             path: None,
+            format: Default::default(),
         }),
         sized(100.0, 24.0),
     );

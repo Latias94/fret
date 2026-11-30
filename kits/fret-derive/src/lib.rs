@@ -67,12 +67,30 @@ fn expand(input: &DeriveInput) -> Result<Tokens> {
                 .map(|lit| quote!(::core::convert::From::from(#lit))),
         );
         let read_only = options.read_only;
+        let unit = optional(
+            options
+                .unit
+                .as_ref()
+                .map(|lit| quote!(::core::convert::From::from(#lit))),
+        );
+        let precision = optional(options.precision);
+        let step = optional(options.step);
+        let tooltip = optional(
+            options
+                .tooltip
+                .as_ref()
+                .map(|lit| quote!(::core::convert::From::from(#lit))),
+        );
         metadata.push(quote!(#data::FieldMeta {
             path: ::core::convert::From::from(#path),
             label: ::core::convert::From::from(#label),
             category: #category,
             kind: #kind,
             read_only: #read_only,
+            unit: #unit,
+            precision: #precision,
+            step: #step,
+            tooltip: #tooltip,
         }));
         getters.push(quote!(#path => ::core::option::Option::Some(#read)));
         if !read_only {
@@ -85,11 +103,12 @@ fn expand(input: &DeriveInput) -> Result<Tokens> {
     let (params, args, constraints) = input.generics.split_for_impl();
     Ok(quote! {
         impl #params #data::UiReflect for #name #args #constraints {
-            fn schema(&self) -> #data::UiSchema {
-                #data::UiSchema {
+            fn schema(&self) -> ::std::borrow::Cow<'static, #data::UiSchema> {
+                static SCHEMA: ::std::sync::OnceLock<#data::UiSchema> = ::std::sync::OnceLock::new();
+                ::std::borrow::Cow::Borrowed(SCHEMA.get_or_init(|| #data::UiSchema {
                     type_name: ::core::convert::From::from(#type_name),
                     fields: ::std::vec![#(#metadata),*],
-                }
+                }))
             }
 
             fn get_field(&self, path: &::core::primitive::str) -> ::core::option::Option<#data::UiValue> {
@@ -134,6 +153,10 @@ struct Options {
     min: Option<Lit>,
     max: Option<Lit>,
     drag_speed: Option<Lit>,
+    unit: Option<LitStr>,
+    precision: Option<u8>,
+    step: Option<f64>,
+    tooltip: Option<LitStr>,
     variants: Option<Punctuated<Variant, Token![,]>>,
     skip: bool,
     read_only: bool,
@@ -159,6 +182,19 @@ impl Options {
                     "min" => options.min = Some(meta.value()?.parse()?),
                     "max" => options.max = Some(meta.value()?.parse()?),
                     "drag_speed" => options.drag_speed = Some(meta.value()?.parse()?),
+                    "unit" => options.unit = Some(meta.value()?.parse()?),
+                    "precision" => {
+                        options.precision =
+                            Some(meta.value()?.parse::<syn::LitInt>()?.base10_parse()?);
+                    }
+                    "step" => {
+                        let step = float(&meta.value()?.parse()?)?;
+                        if step <= 0.0 {
+                            return Err(meta.error("expected a positive step"));
+                        }
+                        options.step = Some(step);
+                    }
+                    "tooltip" => options.tooltip = Some(meta.value()?.parse()?),
                     "variants" => {
                         let contents;
                         syn::parenthesized!(contents in meta.input);

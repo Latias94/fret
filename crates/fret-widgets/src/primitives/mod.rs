@@ -1,18 +1,23 @@
 //! Hostless retained primitives over Fret's input, focus, layers, and action queue.
 
+mod authored;
 mod controls;
 mod menu;
 mod number;
 mod range;
+mod store;
 mod tabs;
 mod theme;
 mod tree_view;
 mod typeahead;
 
+pub use authored::WIDGET_TAGS;
 pub use menu::{Dropdown, MenuItem};
-pub use number::{DragNumber, NumberRange};
-pub use range::{ScrollBar, Slider, SplitPane};
-pub use tabs::{Tab, TabActivation, Tabs};
+pub use number::{DragNumber, NumberFeedback, NumberFormat, NumberRange};
+pub use range::{
+    ScrollBar, ScrollBarParts, ScrollSource, Slider, SliderParts, SplitPane, SplitPaneParts,
+};
+pub use tabs::{Tab, TabActivation, TabParts, Tabs, TabsParts};
 pub use theme::WidgetThemePaths;
 pub use tree_view::{TreeItem, TreeRowParts, TreeView};
 
@@ -21,9 +26,7 @@ use std::collections::{HashMap, HashSet};
 use fret_core::behaviors::FocusScope;
 use fret_core::input::CursorIcon;
 use fret_core::layout::{Display, FlexDirection};
-use fret_core::semantics::{
-    SemanticsActions as SemanticAction, SemanticsFlags, SemanticsNode, SemanticsRole,
-};
+use fret_core::semantics::{SemanticsActions as SemanticAction, SemanticsNode, SemanticsRole};
 use fret_core::{
     ActionId, ChangeSource, EditMode, EditPhase, NodeId, NodeKind, NodeStyle, PathId,
     PointerEvents, RemovalCursor, TreeError, UiAction, UiTree, WriteBinding,
@@ -54,7 +57,6 @@ pub enum WidgetKind {
     SplitPane,
     ScrollBar,
 }
-
 impl WidgetKind {
     pub const ALL: [Self; 12] = [
         Self::Button,
@@ -104,7 +106,7 @@ pub enum Primitive {
 pub struct Toggle {
     pub checked: bool,
     pub path: Option<PathId>,
-    indicators: [SmolStr; 2],
+    indicators: Option<[SmolStr; 2]>,
 }
 
 impl Toggle {
@@ -112,7 +114,7 @@ impl Toggle {
         Self {
             checked,
             path,
-            indicators: ["□".into(), "✓".into()],
+            indicators: Some(["□".into(), "✓".into()]),
         }
     }
 
@@ -122,7 +124,7 @@ impl Toggle {
         checked: impl Into<SmolStr>,
         unchecked: impl Into<SmolStr>,
     ) -> Self {
-        self.indicators = [unchecked.into(), checked.into()];
+        self.indicators = Some([unchecked.into(), checked.into()]);
         self
     }
 }
@@ -132,6 +134,7 @@ enum Control {
     Number(DragNumber),
     Toggle(Toggle),
     Menu(Menu),
+    Modal(authored::Modal),
     Outline(Outline),
     Tabs(TabSet),
     Range(RangeControl),
@@ -139,8 +142,14 @@ enum Control {
 
 #[derive(Debug, Clone, Copy)]
 enum Target {
+    NumberHandle(NodeId),
+    NumberStep(NodeId, i32),
+    MenuTrigger(NodeId),
     Option(NodeId, usize),
     Tab(NodeId, usize),
+    TabClose(NodeId, usize),
+    ModalOpen(NodeId),
+    ModalClose(NodeId),
     Row(Branch),
     Fold(NodeId),
 }
@@ -158,6 +167,8 @@ pub struct Widgets {
     number: Option<(NodeId, NumberMode)>,
     number_drafts: HashMap<NodeId, NumberDraft>,
     number_feedback: HashMap<NodeId, NodeId>,
+    store_values: HashMap<(NodeId, store::ValueSlot), store::StoreValue>,
+    authored: authored::AuthoredWidgets,
     next_drag_handle: u64,
 }
 
@@ -271,15 +282,4 @@ fn set_semantics(tree: &mut UiTree, id: NodeId, role: SemanticsRole, label: Opti
             })))
         })
         .unwrap_or_default();
-}
-
-fn set_expanded(tree: &mut UiTree, id: NodeId, expanded: bool) {
-    if let Some(mut node) = tree.authored_semantics(id).cloned() {
-        node.flags.set(SemanticsFlags::EXPANDED, expanded);
-        node.actions.set(SemanticAction::EXPAND, !expanded);
-        node.actions.set(SemanticAction::COLLAPSE, expanded);
-        let _ = tree
-            .node_mut(id)
-            .and_then(|mut target| target.set_semantics(Some(node)));
-    }
 }

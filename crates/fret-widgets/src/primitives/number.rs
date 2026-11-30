@@ -24,12 +24,42 @@ pub struct DragNumber {
     pub range: NumberRange,
     pub speed: f32,
     pub path: Option<PathId>,
+    pub format: NumberFormat,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NumberFormat {
+    pub precision: Option<u8>,
+    pub unit: Option<SmolStr>,
+    pub step: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum NumberFeedback {
+    InvalidInteger,
+    InvalidNumber,
+    Minimum(UiValue),
+    Maximum(UiValue),
+    Conflict,
+}
+
+impl std::fmt::Display for NumberFeedback {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidInteger => out.write_str("Enter a valid integer."),
+            Self::InvalidNumber => out.write_str("Enter a valid number."),
+            Self::Minimum(minimum) => write!(out, "Minimum is {}.", label(minimum)),
+            Self::Maximum(maximum) => write!(out, "Maximum is {}.", label(maximum)),
+            Self::Conflict => out.write_str("Value changed externally. Press Enter to apply your edit or Escape to use the latest value."),
+        }
+    }
 }
 
 #[derive(Debug)]
 pub(super) enum NumberMode {
     Press {
         pointer: PointerId,
+        hit: NodeId,
         travel: [f64; 2],
         delta: f64,
     },
@@ -45,7 +75,7 @@ pub(super) enum NumberMode {
 pub(super) struct NumberDraft {
     initial: SmolStr,
     description: Option<SmolStr>,
-    error: Option<SmolStr>,
+    error: Option<NumberFeedback>,
     conflict: bool,
     live: Option<NumberPreview>,
 }
@@ -57,6 +87,52 @@ struct NumberPreview {
 }
 
 impl Widgets {
+    /// Exposes the current draft feedback for localization or custom presentation.
+    pub fn number_feedback(&self, id: NodeId) -> impl Iterator<Item = &NumberFeedback> {
+        static CONFLICT: NumberFeedback = NumberFeedback::Conflict;
+        self.number_drafts.get(&id).into_iter().flat_map(|draft| {
+            draft
+                .error
+                .iter()
+                .chain(draft.conflict.then_some(&CONFLICT))
+        })
+    }
+
+    pub(super) fn step_number(
+        &mut self,
+        tree: &mut UiTree,
+        root: NodeId,
+        id: NodeId,
+        increment: i32,
+        source: ChangeSource,
+        seat: SeatId,
+    ) -> bool {
+        if tree.is_text_editing(id)
+            || !tree.can_interact_for_seat(root, seat, id, Interaction::Edit)
+        {
+            return false;
+        }
+        let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
+            return false;
+        };
+        let next = number.step_value(increment);
+        if next == number.value {
+            return false;
+        }
+        number.value = next;
+        number.show(tree, id);
+        emit(
+            tree,
+            id,
+            number.path,
+            EditMode::Absolute(number.value.clone()),
+            EditPhase::Commit,
+            source,
+        );
+        control_cue(tree, id, CueTrigger::ValueChange, source, seat);
+        true
+    }
+
     /// Applies a step or endpoint key claimed by the focused spin button.
     pub(super) fn number_key(
         &mut self,
@@ -166,14 +242,15 @@ impl Widgets {
             self.cancel_number(tree, id, ChangeSource::Programmatic);
         }
         if let Some((id, mode)) = self.number.as_ref() {
-            let captured = |pointer| {
+            let captured = |pointer, target| {
                 tree.pointer_capture(pointer)
-                    .is_some_and(|capture| capture.target == *id)
+                    .is_some_and(|capture| capture.target == target)
             };
             if !matches!(tree.kind(*id), Some(NodeKind::Text(_))) {
                 tree.suspend_input(*id);
                 self.cancel_number(tree, *id, ChangeSource::Programmatic);
-            } else if matches!(mode, NumberMode::Press { pointer, .. } | NumberMode::Scrub { pointer, .. } if !captured(*pointer))
+            } else if matches!(mode, NumberMode::Press { pointer, hit, .. } if !captured(*pointer, *hit))
+                || matches!(mode, NumberMode::Scrub { pointer, .. } if !captured(*pointer, *id))
             {
                 self.cancel_number(tree, *id, ChangeSource::Programmatic);
             }
@@ -319,24 +396,29 @@ impl Widgets {
         if let Some((id, mode)) = self.number.take()
             && let Some(Control::Number(number)) = self.controls.get_mut(&id)
         {
-            let read_only = tree.pseudo_state(id).contains(PseudoState::READ_ONLY);
+            let read_only = tree
+                .semantic_flags(id)
+                .contains(fret_core::semantics::SemanticsFlags::READ_ONLY);
             let next = match mode {
                 NumberMode::Press { .. } if read_only => None,
                 NumberMode::Press {
                     pointer,
+                    hit,
                     mut travel,
                     mut delta,
                 } => {
                     let capture = tree.pointer_capture(pointer);
                     if matches!(event, PointerUp { id, button: PointerButton::Primary, .. } if *id == pointer)
                     {
-                        if activation == Some(id) {
+                        if activation == Some(hit)
+                            && (hit == id || tree.set_focus_in(tree.interaction_root(id), id))
+                        {
                             response.consumed = true;
                             start_number_typing(tree, id, &mut self.number_drafts)
                         } else {
                             None
                         }
-                    } else if !capture.is_some_and(|capture| capture.target == id) {
+                    } else if !capture.is_some_and(|capture| capture.target == hit) {
                         None
                     } else if let PointerMove {
                         id: moving,
@@ -387,6 +469,7 @@ impl Widgets {
                         } else {
                             Some(NumberMode::Press {
                                 pointer,
+                                hit,
                                 travel,
                                 delta,
                             })
@@ -394,6 +477,7 @@ impl Widgets {
                     } else {
                         Some(NumberMode::Press {
                             pointer,
+                            hit,
                             travel,
                             delta,
                         })
@@ -476,18 +560,23 @@ impl Widgets {
             button: PointerButton::Primary,
             ..
         } = event
-            && let Some(id) = target
+            && let Some(hit) = target
+            && let id = match self.targets.get(&hit) {
+                Some(super::Target::NumberHandle(id)) => *id,
+                _ => hit,
+            }
             && matches!(self.controls.get(&id), Some(Control::Number(_)))
             && matches!(tree.kind(id), Some(NodeKind::Text(_)))
-            && !tree.pseudo_state(id).contains(PseudoState::READ_ONLY)
+            && tree.can_interact_in(tree.interaction_root(id), id, Interaction::Edit)
             && tree
                 .pointer_capture(*pointer)
-                .is_some_and(|capture| capture.target == id)
+                .is_some_and(|capture| capture.target == hit)
         {
             self.number = Some((
                 id,
                 NumberMode::Press {
                     pointer: *pointer,
+                    hit,
                     travel: [0.0; 2],
                     delta: 0.0,
                 },
@@ -700,7 +789,19 @@ impl DragNumber {
     }
 
     pub(super) fn label(&self) -> SmolStr {
-        label(&self.value)
+        let display = match (&self.value, self.format.precision) {
+            (UiValue::F64(value), Some(precision)) => {
+                let precision = usize::from(precision.min(20));
+                format_smolstr!("{value:.precision$}")
+            }
+            _ => label(&self.value),
+        };
+        match self.format.unit.as_deref() {
+            Some(unit) if self.value != UiValue::Null && !unit.is_empty() => {
+                format_smolstr!("{display} {unit}")
+            }
+            _ => display,
+        }
     }
     pub(super) fn coerce(&self, value: &UiValue) -> Option<UiValue> {
         use NumberRange::{Float, Integer};
@@ -719,33 +820,39 @@ impl DragNumber {
         })
     }
 
-    fn parse(&self, text: &str) -> Result<UiValue, SmolStr> {
+    fn parse(&self, text: &str) -> Result<UiValue, NumberFeedback> {
         let text = text.trim();
+        let text = self
+            .format
+            .unit
+            .as_deref()
+            .and_then(|unit| text.strip_suffix(unit))
+            .map_or(text, str::trim_end);
         match self.range {
             NumberRange::Integer { min, max } => {
                 use std::num::IntErrorKind::{NegOverflow, PosOverflow};
                 match text.parse::<i64>() {
-                    Ok(value) if value < min => Err(format_smolstr!("Minimum is {min}.")),
-                    Ok(value) if value > max => Err(format_smolstr!("Maximum is {max}.")),
+                    Ok(value) if value < min => Err(NumberFeedback::Minimum(UiValue::I64(min))),
+                    Ok(value) if value > max => Err(NumberFeedback::Maximum(UiValue::I64(max))),
                     Ok(value) => Ok(UiValue::I64(value)),
                     Err(error) if *error.kind() == NegOverflow => {
-                        Err(format_smolstr!("Minimum is {min}."))
+                        Err(NumberFeedback::Minimum(UiValue::I64(min)))
                     }
                     Err(error) if *error.kind() == PosOverflow => {
-                        Err(format_smolstr!("Maximum is {max}."))
+                        Err(NumberFeedback::Maximum(UiValue::I64(max)))
                     }
-                    Err(_) => Err("Enter a valid integer.".into()),
+                    Err(_) => Err(NumberFeedback::InvalidInteger),
                 }
             }
             NumberRange::Float { min, max } => match text.parse::<f64>() {
                 Ok(value) if value.is_finite() && value < min => {
-                    Err(format_smolstr!("Minimum is {min}."))
+                    Err(NumberFeedback::Minimum(UiValue::F64(min)))
                 }
                 Ok(value) if value.is_finite() && value > max => {
-                    Err(format_smolstr!("Maximum is {max}."))
+                    Err(NumberFeedback::Maximum(UiValue::F64(max)))
                 }
                 Ok(value) if value.is_finite() => Ok(UiValue::F64(value)),
-                _ => Err("Enter a valid number.".into()),
+                _ => Err(NumberFeedback::InvalidNumber),
             },
         }
     }
@@ -764,7 +871,10 @@ impl DragNumber {
     }
 
     fn step_size(&self) -> f64 {
-        let speed = f64::from(self.speed.abs());
+        let speed = self
+            .format
+            .step
+            .unwrap_or_else(|| f64::from(self.speed.abs()));
         if !speed.is_finite() || speed == 0.0 {
             return 0.0;
         }
@@ -875,8 +985,8 @@ fn start_number_typing(
 }
 
 impl NumberDraft {
-    fn parse(&self, number: &DragNumber, text: &str) -> Result<Option<UiValue>, SmolStr> {
-        if text == "—" && self.initial == "—" {
+    fn parse(&self, number: &DragNumber, text: &str) -> Result<Option<UiValue>, NumberFeedback> {
+        if text == self.initial && (self.live.is_none() || text == "—") {
             Ok(None)
         } else {
             number.parse(text).map(Some)
@@ -888,7 +998,7 @@ impl NumberDraft {
         tree: &mut UiTree,
         id: NodeId,
         number: &DragNumber,
-        result: Result<Option<UiValue>, SmolStr>,
+        result: Result<Option<UiValue>, NumberFeedback>,
         source: ChangeSource,
         feedback: Option<NodeId>,
     ) {
@@ -938,11 +1048,11 @@ impl NumberDraft {
     }
 
     fn publish(&self, tree: &mut UiTree, id: NodeId, label: Option<NodeId>) {
-        let conflict = "Value changed externally. Press Enter to apply your edit or Escape to use the latest value.";
+        let conflict = NumberFeedback::Conflict;
         let message = match (&self.error, self.conflict) {
             (Some(error), true) => Some(format_smolstr!("{error} {conflict}")),
-            (None, true) => Some(conflict.into()),
-            (error, false) => error.clone(),
+            (None, true) => Some(format_smolstr!("{conflict}")),
+            (error, false) => error.as_ref().map(|error| format_smolstr!("{error}")),
         };
         tree.set_pseudo_state(id, PseudoState::INVALID, self.error.is_some());
         if let Some(label) =

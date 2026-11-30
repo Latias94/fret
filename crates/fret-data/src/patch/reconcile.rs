@@ -1,7 +1,9 @@
 use std::sync::{Arc, Weak};
 
 use fret_core::semantics::SemanticsFlags;
-use fret_core::{ActionId, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeId, UiTree};
+use fret_core::{
+    ActionId, EventKind, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeId, UiTree,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::SparseSecondaryMap;
 use smallvec::{SmallVec, smallvec};
@@ -71,7 +73,8 @@ impl MountedNode {
             .enumerate().filter(|(_, Property(_, _, states, _))| self.style.pseudo.contains(*states));
         pub(super) fn sync_pseudo(&mut self, actual: PseudoState) -> bool = {
             let state = self.forced.unwrap_or(actual);
-            std::mem::replace(&mut self.style.pseudo, state) != state
+            let previous = std::mem::replace(&mut self.style.pseudo, state);
+            previous != state && self.rules.iter().any(|property| previous.contains(property.2) != state.contains(property.2))
         };
     }
 }
@@ -101,6 +104,7 @@ impl MountChanges {
         }
     }
     pub(super) fn replace(&mut self, id: NodeId, values: ActiveProps, effects_changed: bool) {
+        self.changed(id);
         let old = self.props(id);
         if old != values.as_slice() || effects_changed {
             let has_layer =
@@ -121,7 +125,6 @@ impl MountChanges {
             if configure {
                 self.configuration.insert(id);
             }
-            self.changed(id);
             self.values.insert(id, values);
         }
     }
@@ -200,6 +203,15 @@ impl MountedBlueprint {
         pub(crate) fn sandbox(&self) -> Option<&Sandbox> = self.program.sandbox.as_ref();
         pub fn source_span(&self, id: NodeId) -> Option<Span> = Some(self.nodes.get(id)?.span);
         pub fn tag(&self, id: NodeId) -> Option<&str> = Some(self.nodes.get(id)?.tag.as_str());
+        /// Resolves the write contract after template arguments and keyed row paths are projected.
+        pub fn write_binding(&self, id: NodeId, property: &str) -> Option<fret_core::WriteBinding> = {
+            let node = self.nodes.get(id)?;
+            let property = canonical_property(&node.tag, property);
+            node.writes.iter().find_map(|(name, binding)| (name == property).then_some(*binding))
+        };
+        /// Returns an event action after resolving its module and sandbox namespace.
+        pub fn event_action(&self, id: NodeId, event: &EventKind) -> Option<ActionId> =
+            self.nodes.get(id)?.event.actions.iter().find_map(|(name, action)| (name == event).then_some(*action));
         /// Returns this element's currently authored component part.
         pub fn part(&self, id: NodeId) -> Option<&str> = self.nodes.get(id)?.style.part.as_deref();
         /// Finds an explicitly declared host slot by ID. Repeated IDs resolve in slot order.
@@ -957,7 +969,12 @@ impl MountedBlueprint {
                 next.extend(children.filter(|&id| !authored(id)));
             }
         }
-        tree.reorder_children(parent, &next)?;
+        if tree.children(parent) != next.as_slice() {
+            if self.nodes.contains_key(parent) {
+                store.mount_changes_mut(self.token).changed(parent);
+            }
+            tree.reorder_children(parent, &next)?;
+        }
         Ok(())
     }
     fn remove(&mut self, tree: &mut UiTree, store: &mut DataStore, root: NodeId) {
@@ -1066,6 +1083,10 @@ impl UiBlueprint {
 }
 
 impl CompiledModule {
+    pub fn custom_tags(&self) -> &[CustomTagSpec] {
+        &self.custom_tags
+    }
+
     /// Describes the dependencies reachable from one compiled entry template.
     pub fn manifest(&self, template: &str) -> Result<crate::blueprint::BlueprintManifest> {
         self.reachable_manifest(template)

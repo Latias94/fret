@@ -2,18 +2,21 @@ use fret_core::{
     ActiveInputDevice, ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, NodeId,
     NodeKind, NodeStyle, PathId, PointerButton, PointerId, PseudoState, UiAction, UiTree,
     input::{KeyCode, KeyStroke, Modifiers},
-    layout::Display,
+    layout::{Display, LayoutPass, Length, ViewportMetrics},
 };
 use fret_data::{
     DataStore, FieldKind, PathOrigin, UiReflect, UiSchema, UiValue as Value, fret_schema,
+    parse_blueprint, reflect::map_entry_path,
 };
 use fret_render::Rect;
 use fret_widgets::{
     BuiltInspector, build_inspector,
-    inspector::{InspectorAction, InspectorError},
     primitives::{WidgetKind, Widgets},
+    property_inspector::{
+        CollectionEdit, Consensus, InspectTargets, InspectorAction, InspectorError,
+    },
 };
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap, sync::OnceLock};
 
 const LARGE_INT: i64 = (1 << 53) + 1;
 
@@ -47,8 +50,9 @@ impl Object {
 }
 
 impl UiReflect for Object {
-    fn schema(&self) -> UiSchema {
-        fret_schema!("Entity";
+    fn schema(&self) -> Cow<'static, UiSchema> {
+        static SCHEMA: OnceLock<UiSchema> = OnceLock::new();
+        Cow::Borrowed(SCHEMA.get_or_init(|| fret_schema!("Entity";
             "enabled" => "Enabled", FieldKind::Bool;
             "count" => "Count", FieldKind::Int { min: Some(0), max: None }, category = "Values";
             "uv" => "UV", FieldKind::Vec2 { drag_speed: 0.1 }, category = "Transform";
@@ -59,7 +63,7 @@ impl UiReflect for Object {
             "name" => "Name", FieldKind::String;
             "tint" => "Tint", FieldKind::Color, category = "Values";
             "serial" => "Serial", FieldKind::Int { min: None, max: None }, read_only = true;
-        )
+        )))
     }
 
     fn get_field(&self, path: &str) -> Option<Value> {
@@ -400,7 +404,14 @@ fn edits_discrete_values_and_enforces_read_only_and_schema_bounds() {
 
     let serial = fixture.editor("serial", 0);
     assert!(matches!(fixture.tree.kind(serial), Some(NodeKind::Text(text)) if text == "42"));
-    assert!(!fixture.tree.style(serial).unwrap().focusable);
+    assert!(fixture.tree.style(serial).unwrap().focusable);
+    assert!(fixture.tree.is_text_selectable(serial));
+    assert!(
+        fixture
+            .tree
+            .pseudo_state(serial)
+            .contains(PseudoState::READ_ONLY)
+    );
     fixture.queue("serial", 0, EditPhase::Commit, Value::I64(99));
     fixture.queue("mode", 0, EditPhase::Commit, Value::Str("Invalid".into()));
     fixture.queue("gain", 0, EditPhase::Commit, Value::F64(f64::NAN));
@@ -968,4 +979,499 @@ fn rejects_an_editable_local_path_at_mount_without_overwriting_it() {
     assert_eq!(store.origin(path), Some(PathOrigin::Local));
     assert_eq!(store.get(path), Some(&local));
     assert_eq!(store.get(host), Some(&Value::Bool(true)));
+}
+
+struct SelectionObject {
+    position: [f32; 3],
+    bias: Option<f64>,
+    weights: Vec<i64>,
+}
+
+const WEIGHT_KEY: &str = "key\"with.dot";
+
+fn map_path() -> smol_str::SmolStr {
+    map_entry_path("overrides", WEIGHT_KEY)
+}
+
+fn weight_index(path: &str) -> Option<usize> {
+    path.strip_prefix("weights[")?
+        .strip_suffix(']')?
+        .parse()
+        .ok()
+}
+
+impl UiReflect for SelectionObject {
+    fn schema(&self) -> Cow<'static, UiSchema> {
+        static SCHEMA: OnceLock<UiSchema> = OnceLock::new();
+        Cow::Borrowed(SCHEMA.get_or_init(|| {
+            let mut transform = fret_schema!("Transform";
+                "position" => "Position", FieldKind::Vec3 { drag_speed: 0.01 };
+            );
+            let position = &mut transform.fields[0];
+            position.step = Some(0.01);
+            position.precision = Some(2);
+            position.unit = Some("m".into());
+            position.tooltip = Some("World position".into());
+            let settings = fret_schema!("Settings";
+                "bias" => "Bias", FieldKind::Optional(Box::new(FieldKind::Float {
+                    min: None, max: None, drag_speed: 0.01,
+                }));
+            );
+            fret_schema!("SelectionObject";
+                "transform" => "Transform", FieldKind::Record(transform);
+                "settings" => "Settings", FieldKind::Record(settings);
+                "weights" => "Weight", FieldKind::List(Box::new(FieldKind::Int { min: None, max: None }));
+                "overrides" => "Overrides", FieldKind::Map { key: Box::new(FieldKind::String),
+                    value: Box::new(FieldKind::Int { min: None, max: None }) }, read_only = true;
+            )
+        }))
+    }
+
+    fn get_field(&self, path: &str) -> Option<Value> {
+        Some(match path {
+            "transform.position" => Value::Vec3(self.position),
+            "settings.bias" => self.bias.map_or(Value::Null, Value::F64),
+            "weights" => Value::List(self.weights.iter().copied().map(Value::I64).collect()),
+            path if path == map_path() => Value::I64(3),
+            path => Value::I64(*self.weights.get(weight_index(path)?)?),
+        })
+    }
+
+    fn set_field(&mut self, path: &str, value: Value) -> bool {
+        match (path, value) {
+            ("transform.position", Value::Vec3(value)) => self.position = value,
+            ("settings.bias", Value::Null) => self.bias = None,
+            ("settings.bias", Value::F64(value)) => self.bias = Some(value),
+            ("weights", Value::List(values)) => {
+                let Some(weights) = values.iter().map(Value::as_i64).collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                self.weights = weights;
+            }
+            (path, Value::I64(value)) => {
+                let Some(weight) = weight_index(path).and_then(|index| self.weights.get_mut(index))
+                else {
+                    return false;
+                };
+                *weight = value;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn list_len(&self, path: &str) -> Option<usize> {
+        (path == "weights").then_some(self.weights.len())
+    }
+
+    fn list_push_default(&mut self, path: &str) -> bool {
+        if path != "weights" {
+            return false;
+        }
+        self.weights.push(0);
+        true
+    }
+
+    fn list_remove(&mut self, path: &str, index: usize) -> bool {
+        if path != "weights" || index >= self.weights.len() {
+            return false;
+        }
+        self.weights.remove(index);
+        true
+    }
+
+    fn list_move(&mut self, path: &str, from: usize, to: usize) -> bool {
+        if path != "weights" || from >= self.weights.len() || to >= self.weights.len() {
+            return false;
+        }
+        let value = self.weights.remove(from);
+        self.weights.insert(to, value);
+        true
+    }
+
+    fn set_present(&mut self, path: &str, present: bool) -> bool {
+        if path != "settings.bias" {
+            return false;
+        }
+        self.bias = present.then(|| self.bias.unwrap_or_default());
+        true
+    }
+
+    fn map_keys(&self, path: &str) -> Option<Vec<smol_str::SmolStr>> {
+        (path == "overrides").then(|| vec![WEIGHT_KEY.into()])
+    }
+}
+
+fn selected_objects() -> [SelectionObject; 2] {
+    [
+        SelectionObject {
+            position: [0.2, 2.0, 3.0],
+            bias: None,
+            weights: vec![1, 2],
+        },
+        SelectionObject {
+            position: [0.6, 2.0, 4.0],
+            bias: Some(0.5),
+            weights: vec![3, 4],
+        },
+    ]
+}
+
+struct SelectionFixture {
+    tree: UiTree,
+    store: DataStore,
+    widgets: Widgets,
+    inspector: BuiltInspector,
+    objects: [SelectionObject; 2],
+}
+
+impl SelectionFixture {
+    fn new(skin: Option<&str>) -> Self {
+        let (mut tree, mut store, mut widgets) =
+            (UiTree::new(), DataStore::new(), Widgets::default());
+        let mut objects = selected_objects();
+        let [first, second] = &mut objects;
+        let mut refs: [&mut dyn UiReflect; 2] = [first, second];
+        let targets = InspectTargets::new(&mut refs);
+        let inspector = if let Some(skin) = skin {
+            BuiltInspector::from_targets_with_skin(
+                &mut tree,
+                &mut store,
+                &mut widgets,
+                &targets,
+                parse_blueprint(skin).unwrap(),
+            )
+        } else {
+            BuiltInspector::from_targets(&mut tree, &mut store, &mut widgets, &targets)
+        }
+        .unwrap();
+        Self {
+            tree,
+            store,
+            widgets,
+            inspector,
+            objects,
+        }
+    }
+
+    fn with_targets<T>(
+        &mut self,
+        run: impl FnOnce(
+            &mut BuiltInspector,
+            &mut UiTree,
+            &mut DataStore,
+            &mut Widgets,
+            &mut InspectTargets<'_>,
+        ) -> T,
+    ) -> T {
+        let [first, second] = &mut self.objects;
+        let mut refs: [&mut dyn UiReflect; 2] = [first, second];
+        run(
+            &mut self.inspector,
+            &mut self.tree,
+            &mut self.store,
+            &mut self.widgets,
+            &mut InspectTargets::new(&mut refs),
+        )
+    }
+
+    fn send(&mut self, event: InputEvent) -> InputResponse {
+        let mut response = self.widgets.dispatch(
+            &mut self.tree,
+            self.inspector.root,
+            event.clone(),
+            Default::default(),
+        );
+        self.inspector
+            .resize_labels(&mut self.tree, &mut self.store, &event, &mut response)
+            .unwrap();
+        self.with_targets(|inspector, tree, store, widgets, targets| {
+            inspector
+                .drain_target_actions(tree, store, widgets, targets, &mut response, |_| {})
+                .unwrap();
+        });
+        response
+    }
+
+    fn axis(&self) -> NodeId {
+        self.inspector
+            .editor_nodes(self.inspector.field_path("transform.position").unwrap())[0]
+    }
+
+    fn prepare_input(&mut self, node: NodeId) {
+        let mut current = Some(node);
+        while let Some(id) = current {
+            self.tree
+                .node_mut(id)
+                .unwrap()
+                .set_bounds(Rect::new(0.0, 0.0, 240.0, 24.0))
+                .unwrap();
+            current = self.tree.parent(id);
+        }
+    }
+
+    fn begin_drag(&mut self) {
+        let node = self.axis();
+        self.prepare_input(node);
+        let pressed = self.send(InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point: [10.0, 10.0],
+        });
+        assert_eq!(pressed.target, Some(node));
+        let motion = self.send(InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            delta: [10.0, 0.0],
+            point: [20.0, 10.0],
+        });
+        assert_eq!(motion.pointer_lock, Some(true));
+    }
+
+    fn positions(&self) -> [[f32; 3]; 2] {
+        self.objects.each_ref().map(|object| object.position)
+    }
+}
+
+#[test]
+fn multi_selection_scrubs_per_axis_restores_each_baseline_and_groups_history() {
+    let mut fixture = SelectionFixture::new(None);
+    let initial = fixture.positions();
+    fixture.with_targets(|inspector, _, store, _, targets| {
+        for (axis, expected, value) in [
+            (0, Consensus::Mixed, Value::Null),
+            (1, Consensus::Same(Value::F64(2.0)), Value::F64(2.0)),
+        ] {
+            assert_eq!(
+                inspector.consensus(targets, "transform.position", Some(axis)),
+                Some(expected)
+            );
+            assert_eq!(
+                store.get(inspector.axis_path("transform.position", axis).unwrap()),
+                Some(&value)
+            );
+        }
+    });
+    let axis = fixture.axis();
+    assert!(matches!(fixture.tree.kind(axis), Some(NodeKind::Text(text)) if text == "—"));
+    fixture.begin_drag();
+    let moved = fixture.positions();
+    for (before, after) in initial.iter().zip(moved) {
+        assert!((after[0] - before[0] - 0.10).abs() < 1e-6);
+        assert_eq!(&after[1..], &before[1..]);
+    }
+    fixture.objects[0].position[2] = 42.0;
+    assert_eq!(fixture.send(key(KeyCode::Escape)).pointer_lock, Some(false));
+    let baseline = [[0.2, 2.0, 42.0], initial[1]];
+    assert_eq!(fixture.positions(), baseline);
+    assert_eq!(fixture.inspector.undo_len(), 0);
+    fixture.send(InputEvent::PointerUp {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        point: [20.0, 10.0],
+    });
+    fixture.begin_drag();
+    fixture.send(InputEvent::PointerUp {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        point: [20.0, 10.0],
+    });
+    let committed = fixture.positions();
+    assert_eq!(fixture.inspector.undo_len(), 1);
+    assert!(
+        fixture.with_targets(|inspector, tree, store, widgets, targets| inspector
+            .undo_targets(tree, store, widgets, targets)
+            .unwrap())
+    );
+    assert_eq!(fixture.positions(), baseline);
+    assert!(
+        fixture.with_targets(|inspector, tree, store, widgets, targets| inspector
+            .redo_targets(tree, store, widgets, targets)
+            .unwrap())
+    );
+    assert_eq!(fixture.positions(), committed);
+}
+
+#[test]
+fn multi_selection_typing_converges_without_losing_the_draft_or_its_baselines() {
+    let mut fixture = SelectionFixture::new(None);
+    let initial = fixture.positions();
+    let axis = fixture.axis();
+    fixture.prepare_input(axis);
+    for terminal in [KeyCode::Escape, KeyCode::Enter] {
+        fixture.tree.set_focus(Some(axis));
+        assert!(
+            fixture
+                .send(InputEvent::Confirm {
+                    seat: fret_core::SeatId::PRIMARY,
+                    device: ActiveInputDevice::Gamepad,
+                })
+                .consumed
+        );
+        assert!(fixture.send(InputEvent::TextCommit("0.42".into())).consumed);
+        fixture.with_targets(|inspector, tree, store, widgets, targets| {
+            inspector
+                .refresh_targets(tree, store, widgets, targets)
+                .unwrap();
+            widgets.sync_store(tree, store);
+        });
+        assert_eq!(fixture.tree.text_edit(axis).unwrap().draft(), "0.42");
+        assert_eq!(fixture.positions().map(|position| position[0]), [0.42; 2]);
+        let cancelled = terminal == KeyCode::Escape;
+        assert!(fixture.send(key(terminal)).consumed);
+        if cancelled {
+            assert_eq!(fixture.positions(), initial);
+            assert_eq!(fixture.inspector.undo_len(), 0);
+        }
+    }
+    assert_eq!(fixture.positions().map(|position| position[0]), [0.42; 2]);
+    assert_eq!(fixture.inspector.undo_len(), 1);
+    assert!(matches!(fixture.tree.kind(axis), Some(NodeKind::Text(text)) if text == "0.42 m"));
+    assert!(
+        fixture.with_targets(|inspector, tree, store, widgets, targets| inspector
+            .undo_targets(tree, store, widgets, targets)
+            .unwrap())
+    );
+    assert_eq!(fixture.positions(), initial);
+}
+
+#[test]
+fn recursive_collections_preserve_unrelated_editors_and_undo_structural_changes() {
+    let mut fixture = SelectionFixture::new(None);
+    let position = fixture.axis();
+    let path = fixture.inspector.field_path("settings.bias?").unwrap();
+    assert_eq!(fixture.store.get(path), Some(&Value::Null));
+    assert!(fixture.inspector.field_path("settings.bias").is_none());
+    assert!(fixture.inspector.field_path(&map_path()).is_some());
+    for (path, edit) in [
+        ("settings.bias", CollectionEdit::SetPresent(true)),
+        ("weights", CollectionEdit::ListPushDefault),
+        ("weights", CollectionEdit::ListMove { from: 2, to: 0 }),
+        ("weights", CollectionEdit::ListRemove(1)),
+    ] {
+        assert!(
+            fixture.with_targets(|inspector, tree, store, widgets, targets| inspector
+                .edit_collection(tree, store, widgets, targets, path, edit)
+                .unwrap())
+        );
+        assert_eq!(fixture.axis(), position);
+    }
+    assert_eq!(fixture.objects[0].bias, Some(0.0));
+    assert_eq!(fixture.objects[1].bias, Some(0.5));
+    assert_eq!(fixture.objects[0].weights, [0, 2]);
+    assert_eq!(fixture.objects[1].weights, [0, 4]);
+    assert!(fixture.inspector.field_path("settings.bias").is_some());
+    assert!(fixture.inspector.field_path("weights[2]").is_none());
+    for _ in 0..4 {
+        assert!(
+            fixture.with_targets(|inspector, tree, store, widgets, targets| inspector
+                .undo_targets(tree, store, widgets, targets)
+                .unwrap())
+        );
+    }
+    assert_eq!(fixture.objects[0].bias, None);
+    assert_eq!(fixture.objects[0].weights, [1, 2]);
+    assert_eq!(fixture.objects[1].weights, [3, 4]);
+    assert!(fixture.inspector.field_path("settings.bias").is_none());
+    assert_eq!(fixture.axis(), position);
+}
+
+#[test]
+fn authored_row_skin_shares_the_resizable_label_width_and_local_paths_are_reclaimed() {
+    let mut fixture = SelectionFixture::new(Some(
+        r#"
+        template PropertyRow {
+            box id=skinned padding-left=7 { slot label; slot control; }
+        }
+    "#,
+    ));
+    let axis = fixture.axis();
+    let (_, row) = fixture
+        .inspector
+        .field_nodes
+        .iter()
+        .find(|(path, _)| path == "transform.position")
+        .unwrap();
+    let child = fixture.tree.children(*row)[0];
+    assert_eq!(fixture.tree.key(child), Some("skinned"));
+    assert_eq!(
+        fixture.tree.semantic_node(*row).unwrap().labelled_by,
+        fixture.tree.semantic_node(axis).unwrap().labelled_by
+    );
+    assert_eq!(
+        fixture
+            .tree
+            .semantic_node(axis)
+            .unwrap()
+            .description
+            .as_deref(),
+        Some("World position")
+    );
+    let read_only = fixture
+        .inspector
+        .editor_nodes(fixture.inspector.field_path(&map_path()).unwrap())[0];
+    assert!(fixture.tree.style(read_only).unwrap().focusable);
+    assert!(fixture.tree.is_text_selectable(read_only));
+
+    let initial = 112.0;
+    let width = fixture.inspector.label_width_path().unwrap();
+    let path_name = fixture.store.resolve_path(width).unwrap().to_owned();
+    assert!(path_name.starts_with("inspector."));
+    assert!(path_name.ends_with(".label_width"));
+    assert_eq!(fixture.store.get(width), Some(&Value::F64(initial)));
+
+    let divider = fixture.inspector.label_divider().unwrap();
+    fixture
+        .tree
+        .layout(LayoutPass::new(ViewportMetrics::new([720.0, 480.0])));
+    let divider_rect = fixture.tree.box_model(divider).unwrap().border;
+    let point = [divider_rect.x + 2.0, divider_rect.y + 3.0];
+    let press = fixture.send(InputEvent::PointerDown {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        point,
+    });
+    assert_eq!(press.target, Some(divider));
+    assert!(press.consumed);
+    fixture.send(InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        delta: [24.0, 0.0],
+        point: [point[0] + 24.0, point[1]],
+    });
+    assert_eq!(fixture.store.get(width), Some(&Value::F64(initial + 24.0)));
+    let label = fixture
+        .tree
+        .semantic_node(axis)
+        .unwrap()
+        .labelled_by
+        .unwrap();
+    let label_slot = fixture.tree.parent(label).unwrap();
+    assert_eq!(
+        fixture.tree.style(label_slot).unwrap().width,
+        Length::Px(136.0)
+    );
+    fixture.send(key(KeyCode::Escape));
+    assert_eq!(fixture.store.get(width), Some(&Value::F64(initial)));
+
+    let mut objects = selected_objects();
+    let [first, second] = &mut objects;
+    let mut refs: [&mut dyn UiReflect; 2] = [first, second];
+    let other = BuiltInspector::from_targets(
+        &mut fixture.tree,
+        &mut fixture.store,
+        &mut fixture.widgets,
+        &InspectTargets::new(&mut refs),
+    )
+    .unwrap();
+    assert_ne!(other.label_width_path(), Some(width));
+    let field = fixture.inspector.field_path("transform.position").unwrap();
+    fixture
+        .inspector
+        .close_with_store(&mut fixture.tree, &mut fixture.store, &mut fixture.widgets);
+    assert!(fixture.store.find_path(&path_name).is_none());
+    assert!(fixture.store.get(field).is_none());
+    assert_eq!(
+        fixture.store.get(other.label_width_path().unwrap()),
+        Some(&Value::F64(initial))
+    );
 }
