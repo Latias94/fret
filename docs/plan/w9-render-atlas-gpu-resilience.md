@@ -1,13 +1,50 @@
 # Plan `W9`: High-Fidelity Rendering, Compositing (`SaveLayer`), Rotated/3D AA, Dynamic `GlyphAtlas`, `BoundsTree`/`Vello` & Host GPU Resilience
 
-- **Status**: `[PLANNED]`
+- **Status**: `[NEXT]`
 - **Prerequisite**: `W8` (`[DONE]`)
-- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md)
+- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-topology-and-budgets.md), [ADR-0004](../adr/0004-drawlist-and-lean-wgpu-pipeline.md), [ADR-0010](../adr/0010-performance-registries-and-non-goals.md), [ADR-0011](../adr/0011-design-system-ui-state-and-composability.md)
 - **Reference Patterns**: `repo-ref/zed/crates/gpui_wgpu` (`wgpu_atlas.rs`, `wgpu_renderer.rs`, `shaders.wgsl`, `bounds_tree.rs`), `repo-ref/nara` (`ADR-003`, `examples/shared-viewport/`, `nara_render/src/gpu/`), `repo-ref/godot` (`control.cpp`), `repo-ref/RmlUi` (`Element.cpp`, `ComputeProperty.cpp`), `repo-ref/flutter` (`layer.dart`), `repo-ref/bevy` (`ui.wesl`, `gradient.rs`)
 
 > [!IMPORTANT]
-> Execute cleanly `Part 1 -> Part 4` on `main`, landing **one clean, independently verified commit per Part**.
+> Execute cleanly `Part 0 -> Part 4` on `main`, landing **one clean, independently verified commit per Part** (Part 0 closes all `[P0]`/`[P1]` findings from the `W8` adversarial review before starting `W9` rendering work).
 > Hard invariant: built-in shaders in `crates/fret-wgpu/src/shaders/` MUST stay **`<= 5` `.wgsl` files**!
+
+---
+
+## Part 0: `W8` Adversarial Review Closure (`fret-core` + `fret-data` + `fret-a11y` + `fret-widgets` + `fret-host` + `kits/`)
+
+Close all verified `[P0]` blocking bugs and `[P1]` edge-case regressions found in the `0188f69..03ec9d8` review before beginning Part 1:
+
+1. **`[P0]` Blockers — `DragNumber` Live Typing, IME Blur Soft-Lock & `.fret` `style` A11y Parsing**:
+   - **Restore `DragNumber` live typing (`crates/fret-widgets/src/primitives/number.rs:127-141,464-508`, fixing `editor --features vello -- --headless` panic at `crates/fret-host/examples/editor/headless.rs:515`)**: emit `EditPhase::Begin` (once) and `EditPhase::Live` whenever typed input parses validly to a new value, while preserving invalid/out-of-range drafts as `PseudoState::INVALID` without mutating the model, `EditPhase::Commit` on `Enter`/blur, and `EditPhase::Cancel` (restoring pre-edit value) on `Escape`. Also clear `number_drafts`/`PseudoState::INVALID`/feedback label in `cancel_interrupted_number` when disabled or made read-only mid-draft.
+   - **Fix OS window blur during active IME preedit (`crates/fret-core/src/input/keyboard.rs:137-247`, `crates/fret-host/src/session/driver.rs:633-636`, `input.rs:42,103-122`)**: commit or cleanly end pending `edit.composition` on `WindowFocus(false)` before `disable_ime()` AND allow empty `ImePreedit { text, .. } if text.is_empty() && composing` even when `!window_has_focus(root)` so editors never soft-lock. Gate `KeyDown` and `clipboard_key` mutations on `window_has_focus(root)` so unfocused preserved sessions cannot be mutated by stray keys.
+   - **Fix `.fret` `style` / `state` declarative A11y & string parsing (`crates/fret-data/src/blueprint.rs:246-251,348-361,406-409`, `crates/fret-core/src/tree.rs:245-247`)**: add `labelled-by`, `described-by`, `aria-label`, `role`, and `cursor` to `TEXT_FIELDS` (so `style "text_input:invalid" { described-by "#error"; }` and `#facade` / `"50%"` parse cleanly without hex-color/unit corruption), avoid hard-failing `#id` strings in `state`, add `min-width`/`max-width`/`min-height`/`max-height`/`line-height`/`letter-spacing` to `TYPED_FIELDS`, and support `aspect-ratio: "auto"` reset.
+2. **Text Editing, `SECRET` Redaction, BiDi & Multi-Click Polish (`fret-core` + `fret-host`)**:
+   - Include `line.metrics().offset` in `CachedTextLayout::text_x` (`crates/fret-core/src/text/cache.rs:77-86`, `geometry.rs:159-176`) so overflowing RTL / right-aligned `edit_scroll` pans and clamps cleanly.
+   - Harden `SemanticsFlags::SECRET`: redact `UiTree::text_for_range_utf16` (`text/ime.rs:186-189`), disable word-boundary `Ctrl/Alt+Backspace`/`Delete`/`Arrow` on `SECRET` fields (`text/edit.rs:553,647`), and clear `EditHistory` on blur for `SECRET` fields (`edit.rs:275,462-489`).
+   - Fix `grapheme_floor` caret trap on visual arrow moves (`text/edit.rs:564`) when Parley splits a `unicode-segmentation` grapheme across span/BiDi boundaries.
+   - Sanitize `\n`, `\r`, `\u{2028}`, `\u{2029}`, `\u{0085}`, `\u{000B}`, `\u{000C}` on single-line inputs consistently across `paste_text`, `TextCommit`, `ImePreedit`, `replace_text_in_range_utf16`, and `edit_semantic_text_utf16` (`text/edit.rs:406-409`, `text/ime.rs:76-264`).
+   - Fix selectable read-only `Text`/`RichText` (`keyboard.rs:118-122,197-243`, `text/gestures.rs:70-76`, `edit.rs:220`, `pointer.rs:485`, `layout.rs:644-649`): stop hijacking app `Keymap`s, `ScrollView` keys, and gamepad navigation; avoid selecting-to-end on first `Shift+click`; clear selection on blur; refresh geometry on click before first paint.
+   - Fix multi-click, modifiers & caret blink (`input/pointer.rs:350-523`, `input/gestures.rs:88-133,189-194`, `input/mod.rs:567-568`, `text/edit.rs:534-614`, `text/cache.rs:814-819`): clear `last_click` on empty-space/disabled/backdrop/right/middle clicks; suppress `DoubleClick` on `Shift+click`; include `is_text_selectable` in `owns_activation`; reject unrecognized shortcut modifiers on editor arrow/delete keys; align `edit_scroll` gating across paint/IME/a11y; clear `last_reveal` on blur/begin; gate `blink_target()` on `can_interact_in(..., Interaction::Read)`.
+3. **Input Modifiers, Surface/Layer Focus, Multi-Root & Disabled Cursors (`fret-core` + `fret-widgets` + `fret-host`)**:
+   - Require `!stroke.modifiers.shortcut()` (plus `repeat: false` in `pick_input`) for `Escape` cancel in `is_cancel` (`controls.rs:684-696`), `VisualInspector::pick_input` (`inspector.rs:801-814`), and `driver.rs:919-924`.
+   - Gate `keymap.pending.take()` and `switch_device` on `self.is_available(root)` (`keyboard.rs:94-107,164-187`).
+   - Store `surface: Option<NodeId>` in `ReturnFocus` and rewrite return targets across surfaces in `layers.rs:48-52,192-208,321-378` so sub-root `Modal` focus restoration works whether the sub-root layer stays open or closes first.
+   - Guard multi-root `PointerCancel` (`input/mod.rs:709-718`) so it never clears another surface's pointer position, hover, or button state.
+   - Tighten `Right Alt + Shift + <digit/punct>` non-AltGr classification (`crates/fret-host/src/session/key.rs:67-76,126-140`, requiring `mods.ctrl` on Windows and avoiding Shift-only false positives on Linux).
+   - Display `cursor` styles (e.g. `cursor: not-allowed`) when hovering `:disabled` elements (`hover.rs:195-198,227-263`) without activating `:hover` interaction.
+4. **Leaf Text Clipping, Scroll Physics, Touch Routing & `NativePopup::measure` (`fret-core` + `fret-host`)**:
+   - Enforce `overflow` / `overflow-x` / `overflow-y` clipping for non-editable `Text` and `RichText` leaf nodes (`paint.rs:81-85,166-208`, `text/cache.rs:821-831`).
+   - Fix touch scroll routing & physics: prevent `route_touch_scroll` from hijacking child `DragNumber`, `SplitPane`, and `DragSource` touch drags (`pointer.rs:427-439`, `capture.rs:123-135`); allow wheel and touch scrolling over disabled descendants inside enabled `ScrollView`s (`pointer.rs:398-409`); fix touch overscroll zero-delta/reverse-drag teleport by unwinding overshoot before scrolling and preserving overshoot on zero delta (`layout/scroll.rs:180-191`); avoid phantom flick velocity from initial slop crossing (`capture.rs:16-35,171-189`); guard `scroll_into_view` against `Display::None`/`HIDDEN` targets and mask `delta` by `scroll_axes()` before stopping scroll motion (`scroll.rs:82-91`, `focus.rs:719-768`).
+   - Call `ui.flush_mounts(app.frame_mounts(self.surface))` in `NativePopup::measure` (`crates/fret-host/src/session/popup.rs:42-64,289-305`) so OS popup windows size to flushed content.
+5. **AccessKit Projection, `fret-table`, Roving Focus & WAI-ARIA Primitives (`fret-core` + `fret-a11y` + `fret-widgets` + `kits/`)**:
+   - Fix `fret-table` / `NodePool` AccessKit `size_of_set` (`kits/fret-table/src/mount.rs:290-312`, `crates/fret-widgets/src/virtual_list.rs:475-498`, `crates/fret-a11y/src/lib.rs:982-990`): place `size_of_set` on containers (`Table` = `row_count`, `Row` = `column_count`, virtual list container = `item_count`) instead of publishing `row_count` onto `Row` where `Cell::size_of_set_from_container()` inherits it.
+   - Split visually non-adjacent same-direction BiDi runs in `shape_runs` (`crates/fret-core/src/text/semantics.rs:89-94,176-193`) so AccessKit `character_positions` remain monotonic and bounding rects never invert (`x1 < x0`).
+   - Include `self.is_modal_container(id)` in pointer focus resolution (`input/pointer.rs:450-460`) and `walk_tab` (`behaviors/focus.rs:544-589`) so clicking inside a 0-focusable-children `Modal` does not blur focus or strand `Tab`.
+   - Wire hover-to-open and hover-sibling-to-close for nested `Menu` submenus (`crates/fret-widgets/src/primitives/menu.rs`, `controls.rs:425-478`) using `fret-core`'s safe-triangle `submenu_hover`.
+   - Fix roving `FocusScope` edge cases (`tabs.rs:353-380`, `focus.rs:497-508,548-632`): closing the last enabled tab must not select a disabled tab or trap `restore_focus` inside `strip`, and `walk_tab` must advance cleanly when focus sits on a non-member focusable descendant inside a roving scope.
+   - Fix `SplitPane` (`crates/fret-widgets/src/primitives/range.rs:203-263,486-493,820-847,932-959,1033-1038`): compute `Split::extent()` from container inner extent minus divider and avoid empty gaps at `ratio == 0.0` / `1.0` with finite opposing `max_size`; call `set_control_activation(..., true)` on `SplitPane` / `Slider` / `ScrollBar`.
+6. **Tests**: Focused regressions covering every item above PLUS mandatory execution of `cargo run -p fret-host --example editor --features vello -- --headless`, `cargo run -p fret-wgpu --example embedded_3d_sandbox -- --headless`, and `cargo run --release -p fret-host --example live_hud -- --headless`.
 
 ---
 
