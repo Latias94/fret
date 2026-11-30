@@ -382,7 +382,7 @@ struct InputFilters<'a> {
 records! {
     #[derive(Default)]
     struct NodeInput {
-        context: Option<ContextTag>, cues: SmallVec<[(CueTrigger, CueSpec); 2]>, cursor: Option<CursorIcon>,
+        context: Option<ContextTag>, cues: SmallVec<[(CueTrigger, CueSpec); 2]>,
         actions: SmallVec<[(EventKind, ActionId); 2]>, bindings: SmallVec<[(SmolStr, WriteBinding); 1]>,
         capture: SmallVec<[CaptureRule; 1]>,
         owns_activation: bool, touch_drag: bool, control_keys: ControlKeys, action_string_limit: Option<usize>,

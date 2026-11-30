@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     NodeId, PseudoState, SeatId, UiTree,
-    behaviors::{FocusCause, Interaction, accepts_focus},
+    behaviors::{FocusCause, Interaction},
     tree::accessors,
 };
 
@@ -432,7 +432,7 @@ impl UiTree {
                 if touch
                     && capture.is_none()
                     && let Some(scroll) = path.iter().copied().find(|&node| {
-                        self.styles[node].scrolls()
+                        self.styles.flags[node].scrolls()
                             && self.can_interact_in(root, node, Interaction::Pointer)
                     })
                 {
@@ -506,7 +506,7 @@ impl UiTree {
         if matches!(phase, Down(PointerButton::Primary)) {
             let focus = viewport.then_some(target).or_else(|| {
                 path.iter().copied().find(|&id| {
-                    accepts_focus(&self.styles[id])
+                    self.accepts_focus(id)
                         || self.is_text_selectable(id)
                         || self.is_modal_container(id)
                 })
@@ -596,7 +596,7 @@ impl UiTree {
         let mut consumed = false;
         for &id in path {
             let mut scrolled = false;
-            if self.styles[id].scrolls() {
+            if self.styles.flags[id].scrolls() {
                 let before = self.scroll_offset(id);
                 scrolled = self.stop_scroll_motion(id) | self.scroll_by(id, delta, false);
                 let after = self.scroll_offset(id);
@@ -604,7 +604,7 @@ impl UiTree {
                     delta[i] -= after[i] - before[i];
                 }
                 if self.scroll_contains(id, delta) {
-                    let axes = self.styles[id].scroll_axes();
+                    let axes = self.styles.flags[id].scroll_axes();
                     delta = std::array::from_fn(|i| if axes[i] { 0.0 } else { delta[i] });
                     consumed = true;
                 }
@@ -621,7 +621,10 @@ impl UiTree {
     }
 
     fn stop_pointer_bubble(&self, path: &mut InputPath) {
-        if let Some(index) = path.iter().position(|&id| self.styles[id].stop_propagation) {
+        if let Some(index) = path
+            .iter()
+            .position(|&id| self.styles.flags[id].stop_propagation())
+        {
             path.truncate(index + 1);
         }
     }

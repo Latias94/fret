@@ -1,0 +1,518 @@
+//! Authored style values and the retained columns used by layout, paint, and input.
+
+use bitflags::bitflags;
+use fret_render::{BlendMode, BorderWidths, Color, Corners, Isolation, QuadDecoration};
+use slotmap::SparseSecondaryMap;
+
+use crate::layout::{
+    AlignItems, AlignSelf, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack, JustifyContent,
+    LayoutDirection, Length, Overflow, OverscrollBehavior, Position,
+};
+
+use super::{
+    CursorIcon, Dirty, NodeId, NodeMap, PAINT_A11Y, PAINT_HIT, PointerEvents, STYLE_LAYOUT,
+    UiValue, update, update_sparse,
+};
+
+// Each property declares its default, invalidation and storage once. NodeStyle is an authored
+// value. The runtime updates the corresponding retained column directly.
+macro_rules! style_columns {
+    ($value:ident;
+     flags { $($(#[$bdoc:meta])* $bfield:ident: $bit:ident [$bdirty:expr] => $bname:literal,)+ }
+     dense { $($column:ident: $row:ident $([ $bits:ident ])? {
+        $($(#[$doc:meta])* $field:ident: $ty:ty [$dirty:expr] = $default:expr
+            $(=> $name:pat => $read:expr)?,)+
+     })+ }
+     sparse { $($(#[$sdoc:meta])* $sfield:ident in $scolumn:ident: $sty:ty [$sdirty:expr] = $sdefault:expr
+            $(=> $sname:pat => $sread:expr)?,)+ }
+     optional { $($(#[$odoc:meta])* $ofield:ident in $ocolumn:ident: $oty:ty [$odirty:expr]
+            $(=> $oname:pat => $oread:expr)?,)+ }) => {
+        /// Authored style for a node. The tree stores its fields in separate columns.
+        #[derive(Debug, Clone, PartialEq)]
+        #[non_exhaustive]
+        pub struct NodeStyle {
+            $($(#[$bdoc])* pub $bfield: bool,)+
+            $($($(#[$doc])* pub $field: $ty,)+)+
+            $($(#[$sdoc])* pub $sfield: $sty,)+
+            $($(#[$odoc])* pub $ofield: Option<$oty>,)+
+            pub grid_template_rows: Vec<GridTrack>,
+            pub grid_template_columns: Vec<GridTrack>,
+            pub cursor: Option<CursorIcon>,
+        }
+
+        impl Default for NodeStyle {
+            fn default() -> Self {
+                Self {
+                    $($bfield: false,)+
+                    $($($field: $default,)+)+
+                    $($sfield: $sdefault,)+
+                    $($ofield: None,)+
+                    grid_template_rows: Vec::new(),
+                    grid_template_columns: Vec::new(),
+                    cursor: None,
+                }
+            }
+        }
+
+        $(
+            #[derive(Debug, Clone, Copy)]
+            pub(crate) struct $row { $($bits: NodeBits,)? $(pub(crate) $field: $ty,)+ }
+        )+
+
+        impl NodeFlags {
+            $(pub(crate) fn $bfield(self) -> bool { self.bits.contains(NodeBits::$bit) })+
+        }
+
+        #[derive(Debug, Default)]
+        pub(crate) struct StyleColumns {
+            $(pub(crate) $column: NodeMap<$row>,)+
+            $(pub(crate) $scolumn: Column<$sty>,)+
+            $(pub(crate) $ocolumn: Column<$oty>,)+
+            pub(crate) grid: Column<GridStyle>,
+            cursors: Column<NodeCursor>,
+        }
+
+        impl NodeStyle {
+            /// Applies a named style property shared by declarative and runtime updates.
+            #[must_use]
+            pub fn apply_property(&mut self, name: &str, $value: &UiValue) -> bool {
+                self.read_property(name, $value).is_some()
+            }
+
+            fn read_property(&mut self, name: &str, $value: &UiValue) -> Option<()> {
+                match name {
+                    $($bname => self.$bfield = typed_value!($value, Bool)?,)+
+                    $($($($name => self.$field = $read,)?)*)+
+                    $($($sname => self.$sfield = $sread,)?) +
+                    $($($oname => self.$ofield = $oread,)?) +
+                    "cursor" => self.cursor = read_cursor($value)?,
+                    "overflow" => {
+                        let overflow = parse_overflow($value)?;
+                        (self.overflow_x, self.overflow_y) = (overflow, overflow);
+                    }
+                    _ => if let Some(next) = decoration_property(self.decoration, name, $value) {
+                        self.decoration = next;
+                    } else {
+                        let (edge, side) = edge_property(name)?;
+                        let edges = match edge {
+                            LayoutEdge::Inset => &mut self.inset,
+                            LayoutEdge::Padding => &mut self.padding,
+                            LayoutEdge::Margin => &mut self.margin,
+                        };
+                        *edges = read_edge(*edges, side, $value)?;
+                    },
+                }
+                Some(())
+            }
+        }
+
+        impl StyleColumns {
+            pub(super) fn insert(&mut self, id: NodeId, style: NodeStyle) {
+                $(self.$column.insert(id, $row { $($bits: NodeBits::empty(),)? $($field: style.$field,)+ });)+
+                self.write_bits(id, &style);
+                self.write_cold(id, style);
+            }
+
+            pub(super) fn remove(&mut self, id: NodeId) {
+                $(self.$column.remove(id);)+
+                $(self.$scolumn.remove(id);)+
+                $(self.$ocolumn.remove(id);)+
+                self.grid.remove(id);
+                self.cursors.remove(id);
+            }
+
+            pub(super) fn snapshot(&self, id: NodeId) -> Option<NodeStyle> {
+                $(let $column = self.$column.get(id)?;)+
+                let grid = self.grid.get(id);
+                Some(NodeStyle {
+                    $($bfield: self.flags[id].$bfield(),)+
+                    $($($field: $column.$field,)+)+
+                    $($sfield: self.$scolumn.get(id).copied().unwrap_or_else(|| $sdefault),)+
+                    $($ofield: self.$ocolumn.get(id).copied(),)+
+                    grid_template_rows: grid.map_or_else(Vec::new, |grid| grid.grid_template_rows.clone()),
+                    grid_template_columns: grid.map_or_else(Vec::new, |grid| grid.grid_template_columns.clone()),
+                    cursor: self.authored_cursor(id),
+                })
+            }
+
+            pub(super) fn replace(&mut self, id: NodeId, style: NodeStyle) -> Dirty {
+                let mut flags = self.write_bits(id, &style);
+                $(let current = &mut self.$column[id];
+                    $(if update(&mut current.$field, style.$field) { flags |= $dirty; })+
+                )+
+                flags | self.write_cold(id, style)
+            }
+
+            fn write_bits(&mut self, id: NodeId, style: &NodeStyle) -> Dirty {
+                let mut flags = Dirty::empty();
+                let row = &mut self.flags[id];
+                $(if row.$bfield() != style.$bfield {
+                    row.bits.set(NodeBits::$bit, style.$bfield);
+                    flags |= $bdirty;
+                })+
+                flags
+            }
+
+            fn write_cold(&mut self, id: NodeId, style: NodeStyle) -> Dirty {
+                let mut flags = Dirty::empty();
+                $(if set_nondefault(&mut self.$scolumn, id, style.$sfield, $sdefault) { flags |= $sdirty; })+
+                $(if update_sparse(&mut self.$ocolumn, id, style.$ofield) { flags |= $odirty; })+
+                let grid = GridStyle {
+                    grid_template_rows: style.grid_template_rows,
+                    grid_template_columns: style.grid_template_columns,
+                };
+                if update_sparse(&mut self.grid, id, (!grid.is_empty()).then_some(grid)) {
+                    flags |= STYLE_LAYOUT;
+                }
+                if self.set_authored_cursor(id, style.cursor) { flags |= Dirty::HIT; }
+                flags
+            }
+
+            pub(super) fn apply_property(&mut self, id: NodeId, name: &str, $value: &UiValue) -> Option<Dirty> {
+                let (changed, flags) = match name {
+                    $($bname => {
+                        let value = typed_value!($value, Bool)?;
+                        let flags = &mut self.flags[id];
+                        let changed = flags.$bfield() != value;
+                        flags.bits.set(NodeBits::$bit, value);
+                        (changed, $bdirty)
+                    },)+
+                    $($($($name => (update(&mut self.$column[id].$field, $read), $dirty),)?)*)+
+                    $($($sname => (set_nondefault(&mut self.$scolumn, id, $sread, $sdefault), $sdirty),)?) +
+                    $($($oname => (update_sparse(&mut self.$ocolumn, id, $oread), $odirty),)?) +
+                    "cursor" => (self.set_authored_cursor(id, read_cursor($value)?), Dirty::HIT),
+                    "overflow" => {
+                        let overflow = parse_overflow($value)?;
+                        let row = &mut self.flags[id];
+                        (update(&mut row.overflow_x, overflow) | update(&mut row.overflow_y, overflow), Dirty::ALL)
+                    }
+                    _ => if let Some(next) = decoration_property(self.decorations.get(id).copied(), name, $value) {
+                        (update_sparse(&mut self.decorations, id, next), Dirty::PAINT)
+                    } else {
+                        let (edge, side) = edge_property(name)?;
+                        let (column, default) = match edge {
+                            LayoutEdge::Inset => (&mut self.inset, EdgeInsets::default()),
+                            LayoutEdge::Padding => (&mut self.padding, EdgeInsets::ZERO),
+                            LayoutEdge::Margin => (&mut self.margin, EdgeInsets::ZERO),
+                        };
+                        let next = read_edge(column.get(id).copied().unwrap_or(default), side, $value)?;
+                        (set_nondefault(column, id, next, default), STYLE_LAYOUT)
+                    },
+                };
+                Some(if changed { flags } else { Dirty::empty() })
+            }
+        }
+    };
+}
+
+type Column<T> = SparseSecondaryMap<NodeId, T>;
+
+bitflags! {
+    #[derive(Debug, Clone, Copy)]
+    struct NodeBits: u8 {
+        const CLIP = 1 << 0;
+        const FOCUSABLE = 1 << 1;
+        const AUTOFOCUS = 1 << 2;
+        const STOP_PROPAGATION = 1 << 3;
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct GridStyle {
+    pub(crate) grid_template_rows: Vec<GridTrack>,
+    pub(crate) grid_template_columns: Vec<GridTrack>,
+}
+
+impl GridStyle {
+    fn is_empty(&self) -> bool {
+        self.grid_template_rows.is_empty() && self.grid_template_columns.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct NodeCursor {
+    authored: Option<CursorIcon>,
+    interaction: Option<CursorIcon>,
+}
+
+fn set_nondefault<T: PartialEq>(column: &mut Column<T>, id: NodeId, value: T, default: T) -> bool {
+    update_sparse(column, id, (value != default).then_some(value))
+}
+
+style_columns! {
+    v;
+    flags {
+        clip_children: CLIP [Dirty::ALL] => "clip-children",
+        focusable: FOCUSABLE [PAINT_A11Y] => "focusable",
+        /// Nominates a default focus target when an enclosing modal opens.
+        autofocus: AUTOFOCUS [PAINT_A11Y] => "autofocus",
+        stop_propagation: STOP_PROPAGATION [Dirty::HIT.union(Dirty::A11Y)] => "stop-propagation",
+    }
+    dense {
+      flags: NodeFlags [bits] {
+        display: Display [Dirty::ALL] = Display::default() => "display" =>
+            parse_enum!(v, Display, "none" => None, "flex" => Flex, "grid" => Grid),
+        overflow_x: Overflow [Dirty::ALL] = Overflow::Visible => "overflow-x" => parse_overflow(v)?,
+        overflow_y: Overflow [Dirty::ALL] = Overflow::Visible => "overflow-y" => parse_overflow(v)?,
+        pointer_events: PointerEvents [PAINT_HIT] = PointerEvents::Auto => "pointer-events" =>
+            parse_enum!(v, PointerEvents, "auto" => Auto, "box-none" => BoxNone, "none" => None),
+        z_index: i32 [PAINT_HIT] = 0 => "z-index" => v.pixel_scalar()? as i32,
+        opacity: f32 [Dirty::PAINT] = 1.0 => "opacity" => v.pixel_scalar()?.clamp(0.0, 1.0),
+        overscroll_behavior: OverscrollBehavior [Dirty::HIT] = OverscrollBehavior::Auto => "overscroll-behavior" =>
+            parse_enum!(v, OverscrollBehavior, "auto" => Auto, "contain" => Contain),
+        /// Controls whether this node and its inline descendants paint into a separate layer.
+        isolation: Isolation [Dirty::PAINT] = Isolation::Auto => "isolation" =>
+            parse_enum!(v, Isolation, "auto" => Auto, "isolate" => Isolate),
+        /// How this node's layer composites with earlier draws.
+        blend_mode: BlendMode [Dirty::PAINT] = BlendMode::SrcOver => "blend-mode" =>
+            parse_enum!(v, BlendMode, "src-over" => SrcOver, "multiply" => Multiply, "screen" => Screen, "additive" => Additive),
+      }
+      layout: LayoutStyle {
+        width: Length [STYLE_LAYOUT] = Length::Auto => "width" => v.length()?,
+        height: Length [STYLE_LAYOUT] = Length::Auto => "height" => v.length()?,
+        min_width: Length [STYLE_LAYOUT] = Length::Auto => "min-width" => v.length()?,
+        min_height: Length [STYLE_LAYOUT] = Length::Auto => "min-height" => v.length()?,
+        max_width: Length [STYLE_LAYOUT] = Length::Auto => "max-width" => v.length()?,
+        max_height: Length [STYLE_LAYOUT] = Length::Auto => "max-height" => v.length()?,
+        direction: LayoutDirection [STYLE_LAYOUT] = LayoutDirection::Inherit => "direction" =>
+            parse_enum!(v, LayoutDirection, "ltr" => Ltr, "rtl" => Rtl, "inherit" => Inherit),
+        flex_direction: FlexDirection [STYLE_LAYOUT] = FlexDirection::default() => "flex-direction" =>
+            parse_enum!(v, FlexDirection, "row" => Row, "column" => Column,
+                "row-reverse" => RowReverse, "column-reverse" => ColumnReverse),
+        flex_grow: f32 [STYLE_LAYOUT] = 0.0 => "flex-grow" => v.pixel_scalar()?,
+        flex_shrink: f32 [STYLE_LAYOUT] = 1.0 => "flex-shrink" => v.pixel_scalar()?,
+        flex_wrap: FlexWrap [STYLE_LAYOUT] = FlexWrap::default() => "flex-wrap" =>
+            parse_enum!(v, FlexWrap, "wrap" => Wrap, "no-wrap" => NoWrap, "wrap-reverse" => WrapReverse),
+        align_items: AlignItems [STYLE_LAYOUT] = AlignItems::default() => "align-items" | "align" =>
+            parse_enum!(v, AlignItems, "start" => START, "center" => CENTER,
+                "end" | "bottom-left" => END, "stretch" => STRETCH),
+        align_self: Option<AlignSelf> [STYLE_LAYOUT] = None,
+        justify_content: JustifyContent [STYLE_LAYOUT] = JustifyContent::default() => "justify-content" =>
+            parse_enum!(v, JustifyContent, "start" => START, "center" => CENTER, "end" => END,
+                "space-between" => SPACE_BETWEEN, "space-around" => SPACE_AROUND,
+                "space-evenly" => SPACE_EVENLY),
+        position: Position [STYLE_LAYOUT] = Position::default() => "position" =>
+            parse_enum!(v, Position, "relative" => Relative, "absolute" => Absolute),
+        gap: Length [STYLE_LAYOUT] = Length::Px(0.0) => "gap" => v.length()?,
+      }
+      visual: VisualStyle {
+        background: Color [Dirty::PAINT] = Color::TRANSPARENT => "background" | "bg" => typed_value!(v, Color)?,
+        border_color: Color [Dirty::PAINT] = Color::TRANSPARENT => "border-color" => typed_value!(v, Color)?,
+        text_color: Color [Dirty::PAINT] = Color::BLACK => "color" | "text-color" => typed_value!(v, Color)?,
+        tint: Color [Dirty::PAINT] = Color::WHITE => "tint" => typed_value!(v, Color)?,
+        corners: Corners [PAINT_HIT] = Corners::default() => "radius" => Corners::all(v.pixel_scalar()?.max(0.0)),
+        border_width: f32 [STYLE_LAYOUT] = 0.0 => "border-width" => v.pixel_scalar()?.max(0.0),
+      }
+    }
+    sparse {
+        inset in inset: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::default(),
+        padding in padding: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
+        margin in margin: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
+        /// Expands the node's pointer target in local coordinates without affecting layout or paint.
+        hit_slop in hit_slops: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO,
+        backdrop_blur in backdrop_blurs: f32 [Dirty::PAINT] = 0.0 => "backdrop-blur" => v.pixel_scalar()?,
+        /// Signed shadow sigma in logical pixels (positive for drop, negative for inset).
+        shadow_blur in shadow_blurs: f32 [Dirty::PAINT] = 0.0 => "shadow-blur" => v.pixel_scalar()?,
+    }
+    optional {
+        aspect_ratio in aspect_ratio: f32 [STYLE_LAYOUT] => "aspect-ratio" => if *v == UiValue::Null || v.as_str() == Some("auto") { None } else {
+            Some(v.pixel_scalar().filter(|ratio| ratio.is_finite() && *ratio > 0.0)?)
+        },
+        tab_index in tab_indices: i32 [PAINT_A11Y] => "tab-index" =>
+            if *v == UiValue::Null { None } else { Some(v.pixel_scalar()? as i32) },
+        /// Per-side visual border widths. Layout uses `border_width`.
+        paint_border in paint_borders: BorderWidths [Dirty::PAINT],
+        decoration in decorations: QuadDecoration [Dirty::PAINT],
+    }
+}
+
+impl NodeStyle {
+    /// Configures a style value before attaching it to a node.
+    pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
+        edit(&mut self);
+        self
+    }
+
+    pub fn clips_children(&self) -> bool {
+        clip_axes(self.clip_children, [self.overflow_x, self.overflow_y]).contains(&true)
+    }
+
+    pub fn scrolls(&self) -> bool {
+        [self.overflow_x, self.overflow_y].contains(&Overflow::Scroll)
+    }
+}
+
+impl NodeFlags {
+    pub(crate) fn clips_children(self) -> bool {
+        self.clip_axes().contains(&true)
+    }
+
+    pub(crate) fn clip_axes(self) -> [bool; 2] {
+        clip_axes(self.clip_children(), [self.overflow_x, self.overflow_y])
+    }
+
+    pub(crate) fn scrolls(self) -> bool {
+        self.scroll_axes().contains(&true)
+    }
+
+    pub(crate) fn scroll_axes(self) -> [bool; 2] {
+        [self.overflow_x, self.overflow_y].map(|overflow| overflow == Overflow::Scroll)
+    }
+}
+
+fn clip_axes(clip: bool, overflow: [Overflow; 2]) -> [bool; 2] {
+    overflow.map(|axis| clip || axis != Overflow::Visible)
+}
+
+#[derive(PartialEq)]
+pub(super) struct StyleKeys {
+    pub(super) order: (Display, i32, [bool; 2]),
+    pub(super) hit: (PointerEvents, Corners, EdgeInsets, Option<CursorIcon>),
+}
+
+impl StyleColumns {
+    pub(super) fn keys(&self, id: NodeId) -> StyleKeys {
+        let flags = self.flags[id];
+        StyleKeys {
+            order: (flags.display, flags.z_index, flags.clip_axes()),
+            hit: (
+                flags.pointer_events,
+                self.visual[id].corners,
+                self.hit_slops.get(id).copied().unwrap_or(EdgeInsets::ZERO),
+                self.authored_cursor(id),
+            ),
+        }
+    }
+
+    pub(crate) fn authored_cursor(&self, id: NodeId) -> Option<CursorIcon> {
+        self.cursors.get(id)?.authored
+    }
+
+    pub(crate) fn cursor(&self, id: NodeId) -> Option<CursorIcon> {
+        let cursor = self.cursors.get(id)?;
+        cursor.interaction.or(cursor.authored)
+    }
+
+    fn set_authored_cursor(&mut self, id: NodeId, cursor: Option<CursorIcon>) -> bool {
+        let mut row = self.cursors.get(id).copied().unwrap_or_default();
+        row.authored = cursor;
+        set_nondefault(&mut self.cursors, id, row, NodeCursor::default())
+    }
+
+    pub(crate) fn set_interaction_cursor(
+        &mut self,
+        id: NodeId,
+        cursor: Option<CursorIcon>,
+    ) -> bool {
+        let mut row = self.cursors.get(id).copied().unwrap_or_default();
+        row.interaction = cursor;
+        set_nondefault(&mut self.cursors, id, row, NodeCursor::default())
+    }
+
+    pub(crate) fn painted_border(&self, id: NodeId) -> BorderWidths {
+        self.paint_borders
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| BorderWidths::all(self.visual[id].border_width))
+    }
+}
+
+fn parse_overflow(value: &UiValue) -> Option<Overflow> {
+    if *value == UiValue::Null {
+        return Some(Overflow::Visible);
+    }
+    Some(
+        parse_enum!(value, Overflow, "visible" => Visible, "clip" => Clip, "hidden" => Hidden, "scroll" => Scroll),
+    )
+}
+
+fn read_cursor(value: &UiValue) -> Option<Option<CursorIcon>> {
+    if *value == UiValue::Null || value.as_str() == Some("auto") {
+        return Some(None);
+    }
+    Some(Some(CursorIcon::from_css_name(value.as_str()?)?))
+}
+
+enum LayoutEdge {
+    Inset,
+    Padding,
+    Margin,
+}
+
+fn edge_property(name: &str) -> Option<(LayoutEdge, &str)> {
+    let (group, side) = name.split_at(name.find('-').unwrap_or(name.len()));
+    let edge = match group {
+        "inset" => LayoutEdge::Inset,
+        "padding" => LayoutEdge::Padding,
+        "margin" => LayoutEdge::Margin,
+        _ => return None,
+    };
+    Some((edge, side))
+}
+
+fn read_edge(mut edges: EdgeInsets, side: &str, value: &UiValue) -> Option<EdgeInsets> {
+    let length = value.length()?;
+    let physical = (!matches!(value, UiValue::Null)).then_some(length);
+    match side {
+        "" => edges = EdgeInsets::all(length),
+        "-start" => edges.start = length,
+        "-end" => edges.end = length,
+        "-top" => edges.top = length,
+        "-bottom" => edges.bottom = length,
+        "-left" => edges.left = physical,
+        "-right" => edges.right = physical,
+        _ => return None,
+    }
+    Some(edges)
+}
+
+fn decoration_property(
+    decoration: Option<QuadDecoration>,
+    name: &str,
+    value: &UiValue,
+) -> Option<Option<QuadDecoration>> {
+    use fret_render::{BorderStyle, LinearGradient};
+    let mut next = decoration.unwrap_or_default();
+    let gradient = || {
+        next.gradient.unwrap_or(LinearGradient {
+            angle: 0.0,
+            start: Color::TRANSPARENT,
+            end: Color::TRANSPARENT,
+        })
+    };
+    match name {
+        "rim-color" => next.rim_color = value.as_color()?,
+        "ring-color" => next.ring_color = value.as_color()?,
+        "ring-width" => next.ring_width = value.pixel_scalar()?,
+        "ring-offset" => next.ring_offset = value.pixel_scalar()?,
+        "shadow-offset" => next.shadow_offset = value.as_vec2()?,
+        "shadow-offset-x" => next.shadow_offset[0] = value.pixel_scalar()?,
+        "shadow-offset-y" => next.shadow_offset[1] = value.pixel_scalar()?,
+        "shadow-spread" => next.shadow_spread = value.pixel_scalar()?,
+        "shadow-color" => next.shadow_color = value.as_color()?,
+        "border-style" => {
+            next.border_style =
+                parse_enum!(value, BorderStyle, "solid" => Solid, "dashed" => Dashed)
+        }
+        "gradient-angle" => {
+            next.gradient = Some(LinearGradient {
+                angle: value.pixel_scalar()?,
+                ..gradient()
+            })
+        }
+        "gradient-start" => {
+            next.gradient = Some(LinearGradient {
+                start: value.as_color()?,
+                ..gradient()
+            })
+        }
+        "gradient-end" => {
+            next.gradient = Some(LinearGradient {
+                end: value.as_color()?,
+                ..gradient()
+            })
+        }
+        _ => return None,
+    }
+    Some((next != QuadDecoration::default()).then_some(next))
+}

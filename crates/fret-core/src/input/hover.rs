@@ -33,9 +33,7 @@ impl CursorIcon {
 
 impl UiTree {
     pub fn set_cursor(&mut self, id: NodeId, cursor: Option<CursorIcon>) {
-        if let Some(node) = self.input_node(id, cursor.is_some())
-            && crate::value::update(&mut node.cursor, cursor)
-        {
+        if self.kind(id).is_some() && self.styles.set_interaction_cursor(id, cursor) {
             self.invalidate_pointer_geometry();
             self.reconcile_active_pointer_hover();
         }
@@ -257,20 +255,14 @@ impl UiTree {
             let mut path = self.routed_ancestors(root, target);
             return if path.any(|id| self.locally_disabled(id)) {
                 self.routed_ancestors(root, target)
-                    .find_map(|id| self.styles[id].cursor)
+                    .find_map(|id| self.styles.authored_cursor(id))
                     .unwrap_or_default()
             } else {
                 Default
             };
         }
         self.routed_ancestors(root, target)
-            .find_map(|id| {
-                self.input
-                    .nodes
-                    .get(id)
-                    .and_then(|node| node.cursor)
-                    .or(self.styles[id].cursor)
-            })
+            .find_map(|id| self.styles.cursor(id))
             .unwrap_or_else(|| {
                 if self.is_text_editing(target) || self.is_text_selectable(target) {
                     Text

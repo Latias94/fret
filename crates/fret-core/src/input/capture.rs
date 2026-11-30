@@ -145,10 +145,10 @@ impl UiTree {
         let mut fallback = None;
         let mut claimed = None;
         while let Some(target) = scroll {
-            if self.styles[target].scrolls()
+            if self.styles.flags[target].scrolls()
                 && self.can_interact_in(root, target, Interaction::Pointer)
             {
-                let moves_axis = self.styles[target]
+                let moves_axis = self.styles.flags[target]
                     .scroll_axes()
                     .into_iter()
                     .zip(offset)
@@ -166,7 +166,7 @@ impl UiTree {
                     break;
                 }
             }
-            if target == root || self.styles[target].stop_propagation {
+            if target == root || self.styles.flags[target].stop_propagation() {
                 break;
             }
             scroll = self.route_parent(target);

@@ -1,7 +1,7 @@
 use crate::{
     NodeId, PointerEvents, PseudoState, UiTree,
     behaviors::LayerKind,
-    layout::{Display, EdgeInsets},
+    layout::Display,
     semantics::SemanticsFlags,
     tree::{accessors, records},
 };
@@ -187,7 +187,7 @@ impl UiTree {
         inverse: Affine2d,
         filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
-        let style = self.styles.get(root)?;
+        let style = self.styles.flags.get(root)?;
         let flags = self
             .authored_semantics(root)
             .map_or(SemanticsFlags::empty(), |node| node.flags);
@@ -214,7 +214,7 @@ impl UiTree {
             let scroll = self.visual_scroll_offset(root);
             let child_inverse = Affine2d::translation(scroll).compose(inverse);
             for child in self.inline_children(root).rev() {
-                let z = self.styles[child].z_index;
+                let z = self.styles.flags[child].z_index;
                 if best.is_none_or(|(top, _)| z > top)
                     && let Some(inv) = self.world_inverse(child, child_inverse)
                     && let Some(hit) = self.hit_branch::<INSPECT>(child, point, inv, filter)
@@ -232,18 +232,19 @@ impl UiTree {
             }
             let local = [x - bounds.x, y - bounds.y];
             let size = [bounds.width, bounds.height];
-            let hit = if style.hit_slop == EdgeInsets::ZERO {
-                inside && rounded_hit(style.corners, size, local)
-            } else {
-                let slop = self.resolve_hit_slop(root, style.hit_slop, bounds);
+            let corners = self.styles.visual[root].corners;
+            let hit = if let Some(&edges) = self.styles.hit_slops.get(root) {
+                let slop = self.resolve_hit_slop(root, edges, bounds);
                 let [hit_x, hit_y] = [
                     slop_coordinate(local[0], size[0], slop.left, slop.right),
                     slop_coordinate(local[1], size[1], slop.top, slop.bottom),
                 ];
                 (0.0..=size[0]).contains(&hit_x)
                     && (0.0..=size[1]).contains(&hit_y)
-                    && rounded_hit(style.corners, size, [hit_x, hit_y])
+                    && rounded_hit(corners, size, [hit_x, hit_y])
                     && (inside || self.hit_slop_visible(root))
+            } else {
+                inside && rounded_hit(corners, size, local)
             };
             (hit && filter.is_none_or(|filter| filter(root, local))).then_some(root)
         })
@@ -256,12 +257,12 @@ impl UiTree {
         for clip in self
             .ancestors(id)
             .skip(1)
-            .filter(|&node| self.styles[node].clips_children())
+            .filter(|&node| self.styles.flags[node].clips_children())
         {
             let Some(overlap) = self.node_to_surface(clip).and_then(|world| {
                 let bounds = crate::layout::scroll::clip_rect(
                     self.bounds[clip],
-                    self.styles[clip].clip_axes(),
+                    self.styles.flags[clip].clip_axes(),
                 );
                 world.bounds(bounds).intersection(visible)
             }) else {

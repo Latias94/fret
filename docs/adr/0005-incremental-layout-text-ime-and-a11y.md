@@ -11,7 +11,8 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 ## Decision
 
 ### 1. Incremental `taffy` Layout, Responsive Units & Logical RTL (`fret-core::layout`)
-- Retain Taffy layout results and caches in a `SecondaryMap` keyed directly by `NodeId`. A temporary adapter supplies resolved styles and calls Taffy's flexbox, grid, leaf, and positioning algorithms. Keeping compact Taffy styles local to each solve lets `UiTree` move and be shared across threads.
+- Split authored `NodeStyle` into compact retained flags, layout, and visual columns with sparse edge, grid, and decoration data. Leaf nodes don't reserve child lists. Dedicated setters update the affected column directly.
+- Retain layout results keyed by `NodeId` and use sparse Taffy probe caches for nodes that need them. Fixed boxes share equal final results after measurement. Resolve dirty styles once in `LayoutState::sync` and lend references to Taffy's flex, grid, leaf, and positioning algorithms. The resolved-style arena stays on the solving thread because Taffy's pointer-tagged styles are not transferable. Moving a `UiTree` between threads rebuilds only that projection at its next solve.
 - **Responsive `Length` & `ViewportMetrics`**:
   - Replace raw pixel-only layout dimensions with a compact `Copy` `Length` enum: `Auto | Px(f32) | Percent(f32) | Vw(f32) | Vh(f32) | Vmin(f32) | Vmax(f32) | Rem(f32) | SafeInset(SafeEdge, f32)`.
   - `Length::Percent(50.0)` represents `50%`, in the same units as the viewport-relative variants.
@@ -21,7 +22,7 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 - **Native RTL Layout**:
   - `NodeStyle::direction: LayoutDirection` (`Inherit | Ltr | Rtl`) resolves down from `UiTree::root_direction` and passes directly into `taffy::Style::direction` (`taffy 0.16` natively mirrors Flex Row, Grid alignment, and scroll gutters).
   - Store logical-aware 4-sided `EdgeInsets` (`start`, `end`, `top`, `bottom` + optional physical overrides `left`, `right` for non-mirroring HUD elements like minimaps/compasses) and resolve to physical `taffy::Rect` inside `to_taffy(resolved_dir, viewport)`.
-- On `DirtyFlags::LAYOUT`, sync only dirty Taffy styles/children and re-solve from the nearest layout containment boundary (viewport or fixed-size scroll/clip container) rather than invalidating the whole window.
+- On `DirtyFlags::LAYOUT`, sync only dirty Taffy styles and re-solve from the nearest layout containment boundary (viewport or fixed-size scroll/clip container) rather than invalidating the whole window. Publish changed results and propagate a moved ancestor's origin without walking unrelated branches.
 - Invalidate sparse input affines after layout only when bounds change. Paint culls off-screen plain text in clipped containers using font overhang and available layout metrics, preserving visible glyph overflow and focused IME geometry.
 - Scroll views track `overflow_x` and `overflow_y` independently. Each solve reclamps affected scroll offsets to the current content range. `scroll_into_view` propagates through enclosing scrollers up to the supplied surface.
 - Cache leaf text measurements per solve keyed by `(NodeId, known_size_bits, avail_space_key)` invalidated by a node content+font-revision fingerprint.

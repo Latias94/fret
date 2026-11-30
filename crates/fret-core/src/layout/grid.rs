@@ -63,19 +63,6 @@ impl GridTrack {
         })
     }
 
-    pub(super) fn flags(&self, context: Context<'_>) {
-        match self {
-            Self::Single(track) => {
-                track.resolve(context);
-            }
-            Self::Repeat { tracks, .. } => {
-                for track in tracks {
-                    track.resolve(context);
-                }
-            }
-        }
-    }
-
     pub(super) fn resolve(&self, context: Context<'_>) -> GridTemplateComponent<String> {
         match self {
             Self::Single(track) => GridTemplateComponent::Single(track.resolve(context)),

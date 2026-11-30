@@ -6,8 +6,9 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use super::{LayerKind, rect_axes};
+use crate::tree::style::NodeFlags;
 use crate::{
-    ActiveInputDevice, NodeId, NodeStyle, PseudoState, SeatId, UiTree,
+    ActiveInputDevice, NodeId, PseudoState, SeatId, UiTree,
     input::{ChangeSource, CueTrigger, NavDirection},
     tree::{accessors, records},
 };
@@ -179,12 +180,12 @@ impl UiTree {
         fn scopes(&self, id: NodeId) -> impl Iterator<Item = (NodeId, &FocusScope)> = self.ancestors(id).filter_map(|id| Some((id, self.focus_scope(id)?)));
     }
     pub(crate) fn update_focus_candidate(&mut self, id: NodeId) {
-        if can_focus(&self.styles[id]) {
+        if self.can_focus(id) {
             self.focus.candidates.insert(id);
         } else {
             self.focus.candidates.remove(&id);
         }
-        if self.styles[id].autofocus {
+        if self.styles.flags[id].autofocus() {
             self.focus.autofocus.insert(id);
         } else {
             self.focus.autofocus.remove(&id);
@@ -206,7 +207,7 @@ impl UiTree {
             let Some(style) = self.available_style(id) else {
                 continue;
             };
-            if style.autofocus
+            if style.autofocus()
                 && self.can_interact_for_seat(surface, seat, id, Interaction::Restore)
             {
                 return Some(id);
@@ -393,7 +394,7 @@ impl UiTree {
                 reachable |= node == root;
                 scoped |= scope == Some(node);
                 !self.interaction_flags(node).intersects(blocked)
-                    && (intent != Interaction::Pointer || self.styles[node].pointer_events != crate::PointerEvents::None)
+                    && (intent != Interaction::Pointer || self.styles.flags[node].pointer_events != crate::PointerEvents::None)
             }) && reachable && scoped
         };
         fn pointer_layer_allows(&self, root: NodeId, id: NodeId) -> bool = {
@@ -416,10 +417,10 @@ impl UiTree {
                 .filter(|&id| self.ancestors(id).all(|node| self.available_style(node).is_some()))
                 .and_then(|id| self.scopes(id).find(|(_, scope)| scope.trap)).map(|(id, _)| id).or(layer)
         };
-        fn available_style(&self, id: NodeId) -> Option<&NodeStyle> = self.style(id).filter(|_| {
+        fn available_style(&self, id: NodeId) -> Option<&NodeFlags> = self.styles.flags.get(id).filter(|_| {
             !self.interaction_flags(id).intersects(crate::semantics::SemanticsFlags::HIDDEN | crate::semantics::SemanticsFlags::DISABLED)
         });
-        fn is_focusable(&self, id: NodeId, scope: NodeId, surface: NodeId, seat: SeatId) -> bool = self.style(id).is_some_and(can_focus)
+        fn is_focusable(&self, id: NodeId, scope: NodeId, surface: NodeId, seat: SeatId) -> bool = self.can_focus(id)
             && self.is_within(id, scope) && self.can_interact_for_seat(surface, seat, id, Interaction::Focus);
         pub(super) fn focused_in(&self, root: NodeId, seat: SeatId) -> Option<NodeId> = self.focused_for_seat(seat).filter(|&id| self.is_within(id, root));
         fn navigation(&self, root: NodeId, seat: SeatId) -> (NodeId, Option<NodeId>, bool) = {
@@ -432,7 +433,7 @@ impl UiTree {
             self.navigate_to(root, SeatId::PRIMARY, self.tab_candidate(scope, current, backwards, trap, SeatId::PRIMARY, &|id| self.can_interact_in(root, id, Interaction::Focus))) || trap
         };
         fn scroll_parent(&self, node: NodeId, scope: Option<NodeId>) -> Option<NodeId> = self.ancestors(node)
-            .skip(1).take_while(|&id| Some(id) != scope).find(|&id| self.styles[id].scrolls());
+            .skip(1).take_while(|&id| Some(id) != scope).find(|&id| self.styles.flags[id].scrolls());
     }
     fn nearest_focus(
         &self,
@@ -443,7 +444,7 @@ impl UiTree {
             .candidates
             .iter()
             .copied()
-            .filter(|&id| available(id) && can_focus(&self.styles[id]))
+            .filter(|&id| available(id) && self.can_focus(id))
             .filter_map(|id| Some((score(id)?, id)))
             .min_by(|(a, lhs), (b, rhs)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(lhs.cmp(rhs)))
             .map(|(_, id)| id)
@@ -557,17 +558,18 @@ impl UiTree {
         eligible: &impl Fn(NodeId) -> bool,
         visit: &mut impl FnMut(NodeId, i32, Option<NodeId>),
     ) {
-        let Some(style) = self.available_style(id) else {
+        if self.available_style(id).is_none() {
             return;
-        };
-        let rank = tab_rank(style);
+        }
+        let rank = self.tab_rank(id);
         if let Some(rules) = self.focus.rules.get(&id)
             && let Some(scope) = rules.scope.as_ref()
             && (scope.roving || !scope.tab_order.is_empty())
         {
             let available = |child| {
                 self.is_within(child, id)
-                    && self.available_style(child).is_some_and(can_focus)
+                    && self.available_style(child).is_some()
+                    && self.can_focus(child)
                     && eligible(child)
             };
             if scope.roving {
@@ -597,7 +599,7 @@ impl UiTree {
                 }
             }
         } else {
-            visit(id, rank, (can_focus(style) && eligible(id)).then_some(id));
+            visit(id, rank, (self.can_focus(id) && eligible(id)).then_some(id));
             for child in self.inline_children(id) {
                 self.walk_tab(child, seat, eligible, visit);
             }
@@ -627,7 +629,7 @@ impl UiTree {
                 })
                 .last()
                 .unwrap_or((id, id));
-            (position, tab_rank(&self.styles[rank_node]))
+            (position, self.tab_rank(rank_node))
         });
         let mut best = None;
         let mut passed_current = false;
@@ -719,7 +721,7 @@ impl UiTree {
     fn spatial_bounds(&self, node: NodeId, from: NodeId) -> Option<Rect> {
         let mut bounds = self.visual_bounds(node)?;
         for parent in self.ancestors(node).skip(1) {
-            let style = &self.styles[parent];
+            let style = &self.styles.flags[parent];
             let shared_scroller = style.scrolls() && self.is_within(from, parent);
             if style.clips_children() && !shared_scroller {
                 let clip = crate::layout::scroll::clip_rect(self.bounds[parent], style.clip_axes());
@@ -753,8 +755,8 @@ impl UiTree {
             if let Some(local) = self.local_affine(node) {
                 transform = local.compose(transform);
             }
-            if self.styles[parent].scrolls() {
-                let axes = self.styles[parent].scroll_axes();
+            if self.styles.flags[parent].scrolls() {
+                let axes = self.styles.flags[parent].scroll_axes();
                 let view = rect_axes(self.bounds[parent]);
                 let scroll = self.scroll_offset(parent).map(|offset| -offset);
                 let item = rect_axes(transform.bounds(local_rect).translated(scroll));
@@ -789,8 +791,10 @@ impl UiTree {
     }
 }
 
-accessors! {
-    fn tab_rank(style: &NodeStyle) -> i32 = style.tab_index.filter(|&i| i > 0).unwrap_or(i32::MAX);
-    fn can_focus(style: &NodeStyle) -> bool = style.tab_index.map_or(style.focusable, |index| index >= 0);
-    pub(crate) fn accepts_focus(style: &NodeStyle) -> bool = style.focusable || style.autofocus || can_focus(style);
+impl UiTree {
+    accessors! {
+        fn tab_rank(&self, id: NodeId) -> i32 = self.styles.tab_indices.get(id).copied().filter(|&i| i > 0).unwrap_or(i32::MAX);
+        fn can_focus(&self, id: NodeId) -> bool = self.styles.flags.get(id).is_some_and(|style| self.styles.tab_indices.get(id).map_or(style.focusable(), |&index| index >= 0));
+        pub(crate) fn accepts_focus(&self, id: NodeId) -> bool = self.styles.flags.get(id).is_some_and(|style| style.focusable() || style.autofocus() || self.can_focus(id));
+    }
 }

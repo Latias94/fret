@@ -33,5 +33,6 @@ thiserror = { workspace = true }
 unicode-segmentation = "1"
 
 [dev-dependencies]
+allocation-counter = "0.8"
 font-test-data = { workspace = true }
 ttf-noto-sans = { workspace = true }

@@ -807,7 +807,7 @@ impl TextLayoutCache {
             presentation,
             edit.is_some(),
         );
-        let color = tree.styles[id].text_color.modulate_alpha(opacity);
+        let color = tree.styles.visual[id].text_color.modulate_alpha(opacity);
         let show_selection = tree.text_selection_visible(root, id);
         let [sx, sy] = edit.map_or([0.0; 2], |edit| {
             edit.set_geometry(entry, bounds, show_selection)
@@ -821,15 +821,14 @@ impl TextLayoutCache {
                     || entry.layout.full_width() / entry.layout.scale() > bounds.width
                     || entry.layout.height() / entry.layout.scale() > bounds.height)
         });
-        let style = &tree.styles[id];
-        let axes = style.clip_axes();
+        let corners = tree.styles.visual[id].corners;
+        let axes = tree.styles.flags[id].clip_axes();
         let outer_clip = if editor_overflow {
-            (style.corners != Corners::default())
-                .then(|| ClipShape::new(tree.bounds[id], style.corners))
+            (corners != Corners::default()).then(|| ClipShape::new(tree.bounds[id], corners))
         } else {
             axes.into_iter()
                 .any(|axis| axis)
-                .then(|| crate::paint::overflow_clip(tree.bounds[id], style.corners, axes))
+                .then(|| crate::paint::overflow_clip(tree.bounds[id], corners, axes))
         };
         if let Some(shape) = outer_clip {
             out.push(DrawCmd::PushClip(shape));

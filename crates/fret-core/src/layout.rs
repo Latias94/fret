@@ -6,7 +6,7 @@ use bitflags::bitflags;
 use fret_render::{FontScope, Rect};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use slotmap::SecondaryMap;
+use slotmap::{SecondaryMap, SparseSecondaryMap};
 use taffy::geometry::Point;
 use taffy::prelude::{Style, auto, length};
 use taffy::style::{Contain, Dimension, LengthPercentage, LengthPercentageAuto};
@@ -20,7 +20,7 @@ pub use taffy::style::{Direction, Overflow};
 
 use crate::behaviors::Placement;
 use crate::text::{ResolvedTextStyle, TextLayoutCache, TextPresentation, TextStyle};
-use crate::tree::{DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree, accessors, records};
+use crate::tree::{DirtyFlags, NodeId, NodeKind, UiTree, accessors, records, style::StyleColumns};
 use crate::value::update;
 
 /// A grid track size or repeated track definition.
@@ -44,7 +44,10 @@ impl BoxModel {
 mod grid;
 pub(crate) mod scroll;
 mod solve;
-use solve::{LayoutNode, Solve, has_enclosing_solve, taffy_id};
+use solve::{
+    Children, LayoutCaches, LayoutNode, PostState, ResolvedStyles, Solve, StyleLease, children_of,
+    has_enclosing_solve, taffy_id,
+};
 
 records! {
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -135,7 +138,9 @@ impl EdgeInsets {
 
 impl UiTree {
     pub(crate) fn resolve_hit_slop(&self, id: NodeId, slop: EdgeInsets, size: Rect) -> Edges<f32> {
-        let direction = self.styles[id].direction.resolve(self.layout.direction(id));
+        let direction = self.styles.layout[id]
+            .direction
+            .resolve(self.layout.direction(id));
         let viewport = self
             .layout
             .viewport
@@ -207,22 +212,27 @@ impl Length {
     }
 }
 
-impl NodeStyle {
+impl StyleColumns {
     fn to_taffy(
         &self,
+        id: NodeId,
         direction: Direction,
         viewport: ViewportMetrics,
-        include_grid: bool,
     ) -> (Style, UnitFlags) {
+        let layout = &self.layout[id];
+        let flags = &self.flags[id];
         let units = Cell::default();
         let context = (viewport, direction, &units);
         let percentage = |value: Length| value.to_taffy(context, length(0.0));
         let length_auto = |value: Length| value.to_taffy(context, LengthPercentageAuto::auto());
         let size = Size {
-            width: length_auto(self.width),
-            height: length_auto(self.height),
+            width: length_auto(layout.width),
+            height: length_auto(layout.height),
         };
-        let contain = if self.layout_boundary() {
+        let contain = if flags.clip_axes() == [true; 2]
+            && layout.width.absolute()
+            && layout.height.absolute()
+        {
             Contain::LAYOUT
         } else {
             Contain::NONE
@@ -230,27 +240,23 @@ impl NodeStyle {
         let limits = |width, height| {
             Size { width, height }.map(|value: Length| value.to_taffy(context, auto()))
         };
-        let min_size = limits(self.min_width, self.min_height);
-        let max_size = limits(self.max_width, self.max_height);
+        let min_size = limits(layout.min_width, layout.min_height);
+        let max_size = limits(layout.max_width, layout.max_height);
         let overflow = Point {
-            x: self.overflow_x,
-            y: self.overflow_y,
+            x: flags.overflow_x,
+            y: flags.overflow_y,
         }
         .map(|overflow| {
-            if self.clip_children && overflow == Overflow::Visible {
+            if flags.clip_children() && overflow == Overflow::Visible {
                 Overflow::Hidden
             } else {
                 overflow
             }
         });
-        let gap = percentage(self.gap);
-        let tracks = |tracks: &[GridTrack]| {
-            if include_grid {
-                tracks.iter().map(|track| track.resolve(context)).collect()
-            } else {
-                Vec::new()
-            }
-        };
+        let gap = percentage(layout.gap);
+        let tracks =
+            |tracks: &[GridTrack]| tracks.iter().map(|track| track.resolve(context)).collect();
+        let grid = self.grid.get(id);
         let style = Style {
             size: size.map(Dimension::from),
             direction,
@@ -258,56 +264,65 @@ impl NodeStyle {
             max_size,
             aspect_ratio: self
                 .aspect_ratio
+                .get(id)
+                .copied()
                 .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
             contain,
             overflow,
-            display: self.display,
-            flex_direction: self.flex_direction,
-            flex_wrap: self.flex_wrap,
-            flex_grow: self.flex_grow,
-            flex_shrink: self.flex_shrink,
-            grid_template_rows: tracks(&self.grid_template_rows),
-            grid_template_columns: tracks(&self.grid_template_columns),
-            align_items: self.align_items,
-            align_self: self.align_self,
-            justify_content: self.justify_content,
-            position: match self.position {
+            display: flags.display,
+            flex_direction: layout.flex_direction,
+            flex_wrap: layout.flex_wrap,
+            flex_grow: layout.flex_grow,
+            flex_shrink: layout.flex_shrink,
+            grid_template_rows: grid.map_or_else(Vec::new, |grid| tracks(&grid.grid_template_rows)),
+            grid_template_columns: grid
+                .map_or_else(Vec::new, |grid| tracks(&grid.grid_template_columns)),
+            align_items: layout.align_items,
+            align_self: layout.align_self,
+            justify_content: layout.justify_content,
+            position: match layout.position {
                 Position::Relative => taffy::Position::Relative,
                 Position::Absolute => taffy::Position::Absolute,
             },
-            inset: self.inset.physical(direction).map(length_auto),
-            padding: self.padding.physical(direction).map(percentage),
-            margin: self.margin.physical(direction).map(length_auto),
-            border: length(self.border_width),
+            inset: self
+                .inset
+                .get(id)
+                .copied()
+                .unwrap_or_default()
+                .physical(direction)
+                .map(length_auto),
+            padding: self
+                .padding
+                .get(id)
+                .copied()
+                .unwrap_or(EdgeInsets::ZERO)
+                .physical(direction)
+                .map(percentage),
+            margin: self
+                .margin
+                .get(id)
+                .copied()
+                .unwrap_or(EdgeInsets::ZERO)
+                .physical(direction)
+                .map(length_auto),
+            border: length(self.visual[id].border_width),
             gap: Size::ZERO.map(|_| gap),
             ..Style::DEFAULT
         };
         (style, units.get())
     }
-
-    fn layout_boundary(&self) -> bool {
-        self.clip_axes() == [true; 2] && self.width.absolute() && self.height.absolute()
-    }
-
-    fn layout_units(&self, direction: Direction, viewport: ViewportMetrics) -> UnitFlags {
-        let (_, units) = self.to_taffy(direction, viewport, false);
-        let units = Cell::new(units);
-        for track in self
-            .grid_template_rows
-            .iter()
-            .chain(&self.grid_template_columns)
-        {
-            track.flags((viewport, direction, &units));
-        }
-        units.into_inner()
-    }
 }
 
 type MeasureKey = (NodeId, [Option<u32>; 2], [u64; 2]);
 
+const WARM_SCRATCH_CAPACITY: usize = 64;
+
 #[derive(Debug, Default)]
 pub(crate) struct LayoutState {
     nodes: SecondaryMap<NodeId, LayoutNode>,
+    children: Children,
+    caches: LayoutCaches,
+    styles: StyleLease,
     roots: FxHashSet<NodeId>,
     // True means the pending node also needs a style sync.
     pending: FxHashMap<NodeId, bool>,
@@ -316,7 +331,8 @@ pub(crate) struct LayoutState {
     popup: Option<(NodeId, Placement)>,
     relative: FxHashMap<NodeId, UnitFlags>,
     root_direction: Direction,
-    stack: Vec<(NodeId, Point<f32>)>,
+    stack: Vec<NodeId>,
+    changed: Vec<NodeId>,
     solve_roots: FxHashSet<NodeId>,
     measures: FxHashMap<MeasureKey, Size<f32>>,
 }
@@ -326,28 +342,10 @@ impl LayoutState {
         pub(crate) fn view(&self) -> Option<ViewportMetrics> = self.viewport.filter(|_| self.popup.is_none());
         pub(crate) fn root_ids(&self) -> impl Iterator<Item = NodeId> + '_ = self.roots.iter().copied();
         fn direction(&self, node: NodeId) -> Direction = self.nodes[node].direction.unwrap_or(self.root_direction);
-        pub(crate) fn spawn(&mut self, id: NodeId) -> () = {
-            self.nodes.insert(id, LayoutNode::default());
-            self.roots.insert(id);
-        };
-        pub(crate) fn reorder_children(&mut self, parent: NodeId, children: impl IntoIterator<Item = NodeId>) -> () = {
-            let existing = &mut self.nodes[parent].children;
-            existing.clear();
-            existing.extend(children);
-        };
         pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags) -> () = {
             if flags.contains(DirtyFlags::LAYOUT) {
                 *self.pending.entry(id).or_default() |= flags.contains(DirtyFlags::STYLE);
             }
-        };
-        pub(crate) fn remove(&mut self, id: NodeId) -> () = {
-            if let Some(parent) = self.nodes.remove(id).and_then(|node| node.parent)
-                && let Some(node) = self.nodes.get_mut(parent) {
-                node.children.retain(|child| *child != id);
-            }
-            self.roots.remove(&id);
-            self.pending.remove(&id);
-            self.relative.remove(&id);
         };
         pub(crate) fn scroll_limit(&self, id: NodeId, bounds: Rect) -> Option<[f32; 2]> = {
             self.viewport?;
@@ -358,25 +356,92 @@ impl LayoutState {
         };
     }
 
+    pub(crate) fn spawn(&mut self, id: NodeId, parent: Option<NodeId>) {
+        self.nodes.insert(
+            id,
+            LayoutNode {
+                parent,
+                ..LayoutNode::default()
+            },
+        );
+        if let Some(parent) = parent {
+            self.attach_child(parent, id);
+        } else {
+            self.roots.insert(id);
+        }
+    }
+
+    pub(crate) fn remove(&mut self, id: NodeId) {
+        if let Some(node) = self.nodes.remove(id) {
+            if let Some(parent) = node.parent {
+                self.detach_child(parent, id);
+            }
+            self.styles.remove(id, node.style);
+        }
+        self.children.remove(id);
+        self.caches.remove(id);
+        self.roots.remove(&id);
+        self.pending.remove(&id);
+        self.relative.remove(&id);
+    }
+
     pub(crate) fn reparent(&mut self, child: NodeId, parent: Option<NodeId>) {
         let old = std::mem::replace(&mut self.nodes[child].parent, parent);
         if let Some(old) = old {
-            self.nodes[old].children.retain(|id| *id != child);
+            self.detach_child(old, child);
         }
         if let Some(parent) = parent {
-            self.nodes[parent].children.push(child);
+            self.attach_child(parent, child);
             self.roots.remove(&child);
         } else {
             self.roots.insert(child);
         }
     }
 
+    pub(crate) fn reorder_children(
+        &mut self,
+        parent: NodeId,
+        children: impl IntoIterator<Item = NodeId>,
+    ) {
+        let mut children = children.into_iter().peekable();
+        if children.peek().is_none() {
+            self.children.remove(parent);
+        } else {
+            let existing = self
+                .children
+                .entry(parent)
+                .expect("live parent")
+                .or_default();
+            existing.clear();
+            existing.extend(children);
+        }
+    }
+
+    fn attach_child(&mut self, parent: NodeId, child: NodeId) {
+        self.children
+            .entry(parent)
+            .expect("live parent")
+            .or_default()
+            .push(child);
+    }
+
+    fn detach_child(&mut self, parent: NodeId, child: NodeId) {
+        if let Some(children) = self.children.get_mut(parent) {
+            children.retain(|id| *id != child);
+            if children.is_empty() {
+                self.children.remove(parent);
+            }
+        }
+    }
+
     fn sync(
         &mut self,
-        styles: &SecondaryMap<NodeId, NodeStyle>,
-        text_styles: &SecondaryMap<NodeId, TextStyle>,
+        styles: &StyleColumns,
+        text_styles: &SparseSecondaryMap<NodeId, TextStyle>,
         viewport: ViewportMetrics,
         root_direction: Direction,
+        resolved: &mut ResolvedStyles,
+        cold: bool,
     ) -> bool {
         let mut changed_units = UnitFlags::VIEWPORT;
         if let Some(last) = self.viewport {
@@ -394,28 +459,27 @@ impl LayoutState {
             }
         }
         let nodes = &mut self.nodes;
-        let at_origin = |node| (node, Point::ZERO);
         let stack = &mut self.stack;
         stack.clear();
         let pending = &mut self.pending;
         stack.extend(
             pending
                 .iter()
-                .filter_map(|(&node, &style)| style.then_some(at_origin(node))),
+                .filter_map(|(&node, &style)| style.then_some(node)),
         );
         if std::mem::replace(&mut self.root_direction, root_direction) != root_direction {
-            stack.extend(self.roots.iter().copied().map(at_origin));
+            stack.extend(self.roots.iter().copied());
         }
-        while let Some((node, _)) = stack.pop() {
+        while let Some(node) = stack.pop() {
             let previous = nodes[node].direction;
             let inherited = nodes[node].parent.and_then(|p| nodes[p].direction);
-            let direction = styles[node]
+            let direction = styles.layout[node]
                 .direction
                 .resolve(inherited.unwrap_or(root_direction));
             if previous != Some(direction) {
                 nodes[node].direction = Some(direction);
                 pending.insert(node, true);
-                stack.extend(nodes[node].children.iter().copied().map(at_origin));
+                stack.extend_from_slice(children_of(&self.children, node));
             }
         }
         let solve_roots = &mut self.solve_roots;
@@ -423,8 +487,17 @@ impl LayoutState {
         let resize = changed_units.contains(UnitFlags::VIEWPORT);
         for (&node, &style_dirty) in &*pending {
             let mut units = if style_dirty {
-                let direction = nodes[node].direction.unwrap_or(root_direction);
-                styles[node].layout_units(direction, viewport)
+                let entry = &mut nodes[node];
+                let direction = entry.direction.unwrap_or(root_direction);
+                let (style, units) = styles.to_taffy(node, direction, viewport);
+                let old = if cold {
+                    Default::default()
+                } else {
+                    entry.style
+                };
+                entry.style = resolved.sync(node, old, style);
+                self.caches.contained.remove(node);
+                units
             } else {
                 self.relative.get(&node).copied().unwrap_or_default()
             };
@@ -435,20 +508,30 @@ impl LayoutState {
             } else {
                 self.relative.insert(node, units);
             }
+            nodes[node].queue_post(node, &mut self.changed);
             let (mut next, mut schedule) = (Some(node), !resize);
             while let Some(node) = next {
                 // A later enclosing solve must restore the placement of any locally solved root.
-                nodes[node].cache.clear();
+                self.caches.clear(node);
                 next = nodes[node].parent;
                 // A changed boundary style needs its parent to place the new outer box.
                 let is_boundary = || {
-                    styles[node].layout_boundary()
+                    self.caches.contained.contains_key(node)
                         && pending.get(&node) != Some(&true)
                         && nodes[node].measured.size != Size::ZERO
                 };
                 if schedule && (next.is_none() || is_boundary()) {
                     solve_roots.insert(node);
                     schedule = false;
+                }
+            }
+        }
+        if cold && self.viewport.is_some() {
+            for (node, entry) in nodes.iter_mut() {
+                if pending.get(&node) != Some(&true) {
+                    let direction = entry.direction.unwrap_or(root_direction);
+                    let (style, _) = styles.to_taffy(node, direction, viewport);
+                    entry.style = resolved.sync(node, Default::default(), style);
                 }
             }
         }
@@ -702,27 +785,34 @@ fn layout_surface(
     let viewport_changed = layout.viewport != Some(metrics);
     tree.dirty_visuals |= viewport_changed;
     let direction = tree.root_direction;
-    let resize = layout.sync(&tree.styles, &tree.text_styles, metrics, direction);
+    let (mut resolved, cold) = layout.styles.checkout();
+    let resize = layout.sync(
+        &tree.styles,
+        &tree.text_styles,
+        metrics,
+        direction,
+        &mut resolved,
+        cold,
+    );
     let (width, height) = metrics.size;
     let viewport = Size { width, height };
     let (locale, font_size) = (tree.root_locale.as_ref(), metrics.root_font_size);
     let LayoutState {
         nodes,
-        stack,
+        children,
+        caches,
+        changed,
         roots,
         solve_roots,
         measures,
         ..
     } = layout;
     let candidates = if resize { &*roots } else { &*solve_roots };
-    let mut bounds_changed = false;
-    let mut clamp_scroll = smallvec::SmallVec::<[NodeId; 8]>::new();
     for &root in candidates {
         let parent = nodes[root].parent;
         if has_enclosing_solve(nodes, root, candidates) {
             continue;
         }
-        let available = parent.map_or_else(|| viewport, |_| nodes[root].measured.size);
         // Content and style stay fixed during this solve.
         measures.clear();
         let mut leaf = |input, id: NodeId, style: &Style| {
@@ -752,75 +842,48 @@ fn layout_surface(
             .layers
             .placement(root)
             .or(popup.filter(|(node, _)| *node == root));
-        let capped = popup.map(|(_, placement)| {
+        let capped = popup.filter(|_| parent.is_none()).map(|(_, placement)| {
             let [limited_width, limited_height] =
                 placement.max_size(Rect::new(0.0, 0.0, width, height));
-            (
-                root,
-                Size {
-                    width: limited_width,
-                    height: limited_height,
-                },
-            )
+            Size {
+                width: limited_width,
+                height: limited_height,
+            }
         });
         let available = capped.map_or_else(
-            || available.map(AvailableSpace::Definite),
-            |(_, size)| {
-                size.map(|cap| cap.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite))
-            },
+            || viewport.map(AvailableSpace::Definite),
+            |size| size.map(|cap| cap.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite)),
         );
-        let fixed_root = parent.map(|_| (root, nodes[root].measured.size));
+        resolved.prepare_popup(root, nodes[root].style, capped);
+        let popup = resolved.popup_style(root).map(|style| (root, style));
+        let contained = caches.contained.get(root).copied();
         let mut solve = Solve {
             nodes,
-            styles: &tree.styles,
-            viewport: metrics,
-            root_direction: direction,
-            capped,
-            fixed_root,
+            children,
+            styles: &resolved,
+            popup,
+            kinds: &tree.kinds,
+            flags: &tree.styles.flags,
+            caches,
+            changed,
             measure: &mut leaf,
             a11y_dirty: &mut tree.a11y_dirty,
         };
-        compute_root_layout(&mut solve, taffy_id(root), available);
-        if parent.is_some() {
-            // The enclosing layout still owns the boundary's outer rectangle.
-            nodes[root].cache.clear();
-            if tree.scroll_offsets.get(root).is_some() {
-                clamp_scroll.push(root);
-            }
-            let Rect { x, y, .. } = tree.bounds[root];
-            stack.extend(
-                nodes[root]
-                    .children
-                    .iter()
-                    .map(|&child| (child, Point { x, y })),
-            );
+        if let Some(input) = contained.filter(|_| parent.is_some()) {
+            solve.compute_contained(root, input);
         } else {
-            stack.push((root, Point::ZERO));
-        }
-        while let Some((node, origin)) = stack.pop() {
-            let layout = nodes[node].measured;
-            let position = origin + layout.location;
-            let Size { width, height } = layout.size;
-            let bounds = Rect::new(position.x, position.y, width, height);
-            if update(&mut tree.bounds[node], bounds) {
-                bounds_changed = true;
-                tree.a11y_dirty
-                    .insert(node, crate::semantics::A11yChange::Full);
-                tree.dirty_visuals = true;
-            }
-            on_layout(node, tree.text_edits.get(node).is_some());
-            if tree.scroll_offsets.get(node).is_some() {
-                clamp_scroll.push(node);
-            }
-            stack.extend(nodes[node].children.iter().map(|&child| (child, position)));
+            compute_root_layout(&mut solve, taffy_id(root), available);
         }
     }
+    resolved.checkin();
     layout.viewport = Some(metrics);
     layout.pending.clear();
-    for node in clamp_scroll {
-        tree.reclamp_scroll(node);
-    }
+    layout.pending.shrink_to(WARM_SCRATCH_CAPACITY);
+    layout.measures.clear();
+    layout.measures.shrink_to(WARM_SCRATCH_CAPACITY);
+    let bounds_changed = publish_layout(tree, &mut on_layout);
     if bounds_changed {
+        tree.dirty_visuals = true;
         tree.invalidate_affines();
     }
     if bounds_changed || viewport_changed {
@@ -828,6 +891,94 @@ fn layout_surface(
     }
     tree.reconcile_active_pointer_hover();
     tree.track_observation(|stats| stats.layout_passes += 1);
+}
+
+/// Visits each changed node and its path at most once. Clean descendants only need a walk
+/// if their parent's surface origin moved, not merely because Taffy revisited their container.
+fn publish_layout(tree: &mut UiTree, on_layout: &mut impl FnMut(NodeId, bool)) -> bool {
+    let mut changed = std::mem::take(&mut tree.layout.changed);
+    let mut path = std::mem::take(&mut tree.layout.stack);
+    let mut shifted = smallvec::SmallVec::<[NodeId; 16]>::new();
+    let mut bounds_changed = false;
+    for index in 0..changed.len() {
+        let mut next = Some(changed[index]);
+        while let Some(id) = next {
+            let Some(entry) = tree.layout.nodes.get(id) else {
+                break;
+            };
+            if entry.post == PostState::Published {
+                break;
+            }
+            path.push(id);
+            next = entry.parent;
+        }
+        while let Some(id) = path.pop() {
+            if publish_node(
+                tree,
+                id,
+                false,
+                &mut changed,
+                &mut bounds_changed,
+                on_layout,
+            ) {
+                shifted.extend_from_slice(children_of(&tree.layout.children, id));
+                while let Some(id) = shifted.pop() {
+                    if publish_node(tree, id, true, &mut changed, &mut bounds_changed, on_layout) {
+                        shifted.extend_from_slice(children_of(&tree.layout.children, id));
+                    }
+                }
+            }
+        }
+    }
+    for id in changed.drain(..) {
+        if let Some(entry) = tree.layout.nodes.get_mut(id) {
+            entry.post = PostState::Clean;
+        }
+    }
+    path.shrink_to(WARM_SCRATCH_CAPACITY);
+    changed.shrink_to(WARM_SCRATCH_CAPACITY);
+    tree.layout.stack = path;
+    tree.layout.changed = changed;
+    bounds_changed
+}
+
+fn publish_node(
+    tree: &mut UiTree,
+    id: NodeId,
+    shifted: bool,
+    changed: &mut Vec<NodeId>,
+    bounds_changed: &mut bool,
+    on_layout: &mut impl FnMut(NodeId, bool),
+) -> bool {
+    let entry = &mut tree.layout.nodes[id];
+    match std::mem::replace(&mut entry.post, PostState::Published) {
+        PostState::Published => return false,
+        PostState::Clean => {
+            changed.push(id);
+            if !shifted {
+                return false;
+            }
+        }
+        PostState::Dirty => {}
+    }
+    let origin = entry.parent.map_or(Point::ZERO, |parent| {
+        let Rect { x, y, .. } = tree.bounds[parent];
+        Point { x, y }
+    });
+    let position = origin + entry.measured.location;
+    let Size { width, height } = entry.measured.size;
+    let bounds = Rect::new(position.x, position.y, width, height);
+    let old = tree.bounds[id];
+    if update(&mut tree.bounds[id], bounds) {
+        *bounds_changed = true;
+        tree.a11y_dirty
+            .insert(id, crate::semantics::A11yChange::Full);
+    }
+    on_layout(id, tree.text_edits.get(id).is_some());
+    if tree.scroll_offsets.get(id).is_some() {
+        tree.reclamp_scroll(id);
+    }
+    (old.x, old.y) != (bounds.x, bounds.y)
 }
 
 accessors! {
@@ -841,4 +992,65 @@ accessors! {
         r.x + e.left, r.y + e.top,
         (r.width - e.left - e.right).max(0.0), (r.height - e.top - e.bottom).max(0.0),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NodeStyle;
+
+    #[test]
+    fn post_walk_skips_stable_branches_and_updates_descendants_of_moved_nodes() {
+        let mut tree = UiTree::new();
+        let fixed = |width, height| {
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(width);
+                style.height = Length::Px(height);
+            })
+        };
+        let root = tree.spawn(NodeKind::Box, fixed(200.0, 100.0));
+        let stable = tree
+            .spawn_child(root, NodeKind::Box, fixed(80.0, 20.0))
+            .unwrap();
+        for _ in 0..32 {
+            tree.spawn_child(stable, NodeKind::Box, fixed(2.0, 2.0))
+                .unwrap();
+        }
+        let moved = tree
+            .spawn_child(root, NodeKind::Box, fixed(50.0, 30.0))
+            .unwrap();
+        let descendant = tree
+            .spawn_child(moved, NodeKind::Box, fixed(5.0, 8.0))
+            .unwrap();
+        let metrics = ViewportMetrics::new((200.0, 100.0));
+        layout_tree(&mut tree, metrics, |_, _, _, _, _| Size::ZERO);
+        assert_eq!(tree.bounds(descendant).unwrap().x, 80.0);
+
+        tree.style_mut(moved, |style| style.inset.start = Length::Px(7.0))
+            .unwrap();
+        let mut visited = Vec::new();
+        layout_surface(
+            &mut tree,
+            metrics,
+            None,
+            |_, _, _, _, _, _| Size::ZERO,
+            |id, _| visited.push(id),
+        );
+        assert_eq!(
+            tree.bounds(descendant),
+            Some(Rect::new(87.0, 0.0, 5.0, 8.0))
+        );
+        assert_eq!(visited, [root, moved, descendant]);
+
+        tree.set_text(descendant, "edited").unwrap();
+        visited.clear();
+        layout_surface(
+            &mut tree,
+            metrics,
+            None,
+            |_, _, _, _, _, _| Size::ZERO,
+            |id, _| visited.push(id),
+        );
+        assert_eq!(visited, [descendant]);
+    }
 }

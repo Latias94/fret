@@ -261,7 +261,7 @@ impl BuiltInspector {
                 .values()
                 .find(|category| category.header == *source)
         {
-            if let Some(mut style) = tree.style(category.content).cloned() {
+            if let Some(mut style) = tree.style(category.content) {
                 style.display = if style.display == Display::None {
                     Display::Flex
                 } else {
@@ -687,7 +687,7 @@ impl VisualInspector {
         let panel = mount_blueprint(tree, store, blueprint, "VisualInspector", Some(namespace))?;
         let root = panel.root();
         tree.set_semantics(root, Some(debug_semantics()));
-        let mut style = tree.style(root).cloned().unwrap_or_default();
+        let mut style = tree.style(root).unwrap_or_default();
         style.width = Length::Px(318.0);
         style.flex_direction = FlexDirection::Column;
         tree.set_style(root, style)?;
@@ -872,7 +872,7 @@ impl VisualInspector {
             return Ok(false);
         }
         for (index, id) in self.outline.into_iter().enumerate() {
-            let mut style = tree.style(id).cloned().ok_or(TreeError::MissingNode)?;
+            let mut style = tree.style(id).ok_or(TreeError::MissingNode)?;
             if let Some(rect) = rects.map(|boxes| boxes.rects()[index]) {
                 style.display = Display::Flex;
                 style.width = Length::Px(rect.width);

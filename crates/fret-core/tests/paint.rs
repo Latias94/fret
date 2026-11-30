@@ -284,7 +284,7 @@ fn opacity_groups_reconcile_through_cached_scopes_and_restore_siblings() {
     tree.clear_dirty();
     assert!(tree.apply_property(branch, "opacity", &UiValue::F64(0.0)));
     assert_eq!(tree.dirty_flags(branch), DirtyFlags::PAINT);
-    let mut style = tree.style(branch).unwrap().clone();
+    let mut style = tree.style(branch).unwrap();
     for opacity in [0.0, f32::NAN, -1.0] {
         style.opacity = opacity;
         tree.set_style(branch, style.clone()).unwrap();
@@ -337,7 +337,7 @@ fn overflow_modes_update_cached_paint_clips_and_hit_testing() {
         Overflow::Clip,
         Overflow::Visible,
     ] {
-        let mut style = tree.style(root).unwrap().clone();
+        let mut style = tree.style(root).unwrap();
         (style.overflow_x, style.overflow_y) = (overflow, overflow);
         tree.set_style(root, style).unwrap();
         layout_tree(&mut tree, view, |_, _, _, _, _| Size::ZERO);

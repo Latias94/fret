@@ -92,7 +92,7 @@ impl Footprints {
             let node @ (id, end, clip_axes) = order[index];
             let mut footprint = if let Some(&cached) = self.subtrees.get(&index) {
                 cached
-            } else if paint_opacity(tree.styles[id].opacity) == 0.0
+            } else if paint_opacity(tree.styles.flags[id].opacity) == 0.0
                 || empty_clip(tree.bounds[id], clip_axes.unwrap_or([false; 2]))
             {
                 None
@@ -146,20 +146,21 @@ fn self_paint(tree: &UiTree, id: NodeId) -> [Option<Rect>; 3] {
     if !has_area(bounds) {
         return [None; 3];
     }
-    let style = &tree.styles[id];
-    let quad = paints_quad(style, quad_shadow(style))
-        .then(|| bounds.outset(Default::default(), quad_outset(style)));
+    let style = super::PaintStyle::new(tree, id);
+    let quad = paints_quad(&style, quad_shadow(&style))
+        .then(|| bounds.outset(Default::default(), quad_outset(&style)));
     // Text uses its layout box. The renderer accounts for rasterized glyph extents.
     let content = match &tree.kinds[id] {
         NodeKind::Text(text)
-            if style.text_color.a > 0.0 && (!text.is_empty() || tree.text_edit(id).is_some()) =>
+            if style.visual.text_color.a > 0.0
+                && (!text.is_empty() || tree.text_edit(id).is_some()) =>
         {
             Some(bounds)
         }
         NodeKind::RichText(text) if !text.text.is_empty() => Some(bounds),
-        NodeKind::Icon(_) if style.text_color.a > 0.0 => tree.content_bounds(id),
-        NodeKind::Sprite { .. } if style.tint.a > 0.0 => Some(bounds),
-        NodeKind::Viewport { .. } if style.tint.a > 0.0 => {
+        NodeKind::Icon(_) if style.visual.text_color.a > 0.0 => tree.content_bounds(id),
+        NodeKind::Sprite { .. } if style.visual.tint.a > 0.0 => Some(bounds),
+        NodeKind::Viewport { .. } if style.visual.tint.a > 0.0 => {
             Some(tree.viewport_content_rect(id).unwrap_or(bounds))
         }
         NodeKind::Custom { vertex_count, .. } if *vertex_count > 0 => Some(bounds),

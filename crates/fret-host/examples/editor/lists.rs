@@ -249,7 +249,7 @@ impl Hierarchy {
                     let row = widgets
                         .tree_row(outline, &id.to_string())
                         .expect("sector row");
-                    let style = tree.style(row).expect("row style").clone().with(|style| {
+                    let style = tree.style(row).expect("row style").with(|style| {
                         style.height = Length::Px(TREE_ROW as f32);
                         style.flex_shrink = 0.0;
                         style.align_items = AlignItems::CENTER;

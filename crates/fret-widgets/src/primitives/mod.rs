@@ -246,7 +246,7 @@ fn column() -> NodeStyle {
 }
 
 fn set_display(tree: &mut UiTree, id: NodeId, display: Display) {
-    if let Some(mut style) = tree.style(id).cloned() {
+    if let Some(mut style) = tree.style(id) {
         style.display = display;
         let _ = tree.set_style(id, style);
     }

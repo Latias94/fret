@@ -250,11 +250,11 @@ fn scrolled_hairline_keeps_coverage_and_clipped_input_loses_its_ring() {
                 style.focusable = true;
                 style.text_color = Color::TRANSPARENT;
                 style.background = BLUE;
-                style.decoration = Some(Box::new(QuadDecoration {
+                style.decoration = Some(QuadDecoration {
                     ring_color: RED,
                     ring_width: 12.0,
                     ..Default::default()
-                }));
+                });
             }),
         )
         .unwrap();

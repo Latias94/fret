@@ -8,7 +8,7 @@ use thiserror::Error;
 use super::finite;
 use crate::{
     DirtyFlags, NodeId, NodeStyle, Transform2d, UiTree, UiValue,
-    tree::{accessors, records},
+    tree::{accessors, records, style::StyleColumns},
     value::update,
 };
 
@@ -155,6 +155,13 @@ macro_rules! motion_properties {
                     _ => None,
                 }
             }
+            fn retained(self, styles: &mut StyleColumns, id: NodeId) -> Option<Channel<'_>> {
+                match self {
+                    $(Self::$color => Some(Channel::Color(&mut styles.visual.get_mut(id)?.$rgb)),)*
+                    Self::Opacity => Some(Channel::Number(&mut styles.flags.get_mut(id)?.opacity)),
+                    _ => None,
+                }
+            }
             fn transform(self, t: &mut Transform2d) -> Option<Channel<'_>> {
                 match self {
                     $(Self::$spatial => Some(Channel::Number(&mut t.$axis $([$index])?)),)*
@@ -271,10 +278,25 @@ impl MotionState {
         }
         active
     }
+    pub(crate) fn retarget_style(
+        &mut self,
+        id: NodeId,
+        styles: &mut StyleColumns,
+        new: &mut NodeStyle,
+    ) {
+        new.opacity = finite(new.opacity).clamp(0.0, 1.0);
+        self.retarget_all(
+            id,
+            |property| Some(property.retained(styles, id)?.read()),
+            new,
+            MotionProperty::style,
+        );
+    }
+
     fn retarget_all<T>(
         &mut self,
         id: NodeId,
-        old: &mut T,
+        mut old: impl FnMut(MotionProperty) -> Option<Sample>,
         new: &mut T,
         get: for<'a> fn(MotionProperty, &'a mut T) -> Option<Channel<'a>>,
     ) {
@@ -285,21 +307,17 @@ impl MotionState {
             .flat_map(|node| &mut node.transitions);
         for transition in transitions {
             let prop = transition.property;
-            if let (Some(old), Some(new)) = (get(prop, old), get(prop, new))
-                && transition.retarget(old.read(), new.read(), self.reduced)
+            if let (Some(old), Some(new)) = (old(prop), get(prop, new))
+                && transition.retarget(old, new.read(), self.reduced)
             {
-                new.write(old.read());
+                new.write(old);
                 self.active.insert(id);
             }
         }
     }
-    pub(crate) fn retarget_style(&mut self, id: NodeId, old: &mut NodeStyle, new: &mut NodeStyle) {
-        new.opacity = finite(new.opacity).clamp(0.0, 1.0);
-        self.retarget_all(id, old, new, MotionProperty::style);
-    }
     accessors! {
         pub(crate) fn retarget_transform(&mut self, id: NodeId, mut old: Transform2d, new: &mut Transform2d) -> () =
-            self.retarget_all(id, &mut old, new, MotionProperty::transform);
+            self.retarget_all(id, |property| Some(property.transform(&mut old)?.read()), new, MotionProperty::transform);
         pub(crate) fn remove(&mut self, id: NodeId) -> () = { self.nodes.remove(&id); self.active.remove(&id); };
     }
 }
@@ -416,7 +434,7 @@ impl UiTree {
         let mut transform = self.transform(id).unwrap_or_default();
         let channel = prop
             .transform(&mut transform)
-            .or_else(|| prop.style(self.styles.get_mut(id)?));
+            .or_else(|| prop.retained(&mut self.styles, id));
         let Some(channel) = channel else { return false };
         if retarget && self.motion.retarget(id, prop, channel.read(), value) {
             return true;

@@ -18,7 +18,7 @@ pub use placement::{
     Placement, PlacementAdjustments, PlacementAlign, PlacementSide, compute_placement,
 };
 
-pub(crate) use focus::{FocusState, accepts_focus};
+pub(crate) use focus::FocusState;
 pub(crate) use motion::MotionState;
 pub use tooltip::Tooltip;
 

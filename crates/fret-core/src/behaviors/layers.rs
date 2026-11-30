@@ -353,7 +353,7 @@ impl UiTree {
         self.remove_subtree_input(root);
         self.layers_changed(root);
         if layer.hide_on_close
-            && let Some(mut style) = self.style(root).cloned()
+            && let Some(mut style) = self.style(root)
         {
             style.display = Display::None;
             let _ = self.set_style(root, style);

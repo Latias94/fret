@@ -104,7 +104,7 @@ impl Fixture {
 fn reusing_a_positional_table_cancels_its_rust_divider_resize() {
     let source = SOURCE.replace("id=orders ", "");
     let mut ui = Fixture::from_source(&source);
-    let style = ui.tree.style(ui.divider).unwrap().clone();
+    let style = ui.tree.style(ui.divider).unwrap();
     ui.divider = ui.tree.spawn(NodeKind::Box, style);
     ui.tree.append_child(ui.id, ui.divider).unwrap();
     ui.tables

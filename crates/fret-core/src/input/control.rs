@@ -95,13 +95,16 @@ impl UiTree {
         for &id in path {
             let limit = self.scroll_limit(id);
             let [scrolls_x, scrolls_y] = self
-                .style(id)
-                .map_or([false; 2], crate::NodeStyle::scroll_axes);
+                .styles
+                .flags
+                .get(id)
+                .copied()
+                .map_or([false; 2], crate::tree::style::NodeFlags::scroll_axes);
             let axis = usize::from(
                 !stroke.modifiers.shift && (scrolls_y && (limit[1] != 0.0 || !scrolls_x)),
             );
             let contains = [scrolls_x, scrolls_y][axis]
-                && self.styles[id].overscroll_behavior == OverscrollBehavior::Contain;
+                && self.styles.flags[id].overscroll_behavior == OverscrollBehavior::Contain;
             if limit[axis] == 0.0 {
                 if contains {
                     return true;

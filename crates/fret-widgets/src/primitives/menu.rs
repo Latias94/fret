@@ -610,7 +610,7 @@ impl Menu {
         let Some(target) = target.map(|row| row.node) else {
             return false;
         };
-        let Some(previous) = tree.style(layer).cloned() else {
+        let Some(previous) = tree.style(layer) else {
             return false;
         };
         let mut style = previous.clone();

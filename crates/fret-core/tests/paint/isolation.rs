@@ -98,13 +98,13 @@ fn non_finite_decoration_does_not_cull_a_visible_shadow() {
         Color::WHITE,
     );
     tree.style_mut(child, |style| {
-        style.decoration = Some(Box::new(QuadDecoration {
+        style.decoration = Some(QuadDecoration {
             shadow_offset: [-16.0, f32::NAN],
             shadow_spread: f32::INFINITY,
             ring_width: f32::INFINITY,
             ring_color: Color::WHITE,
             ..Default::default()
-        }));
+        });
     })
     .unwrap();
 

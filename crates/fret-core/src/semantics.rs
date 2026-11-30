@@ -7,9 +7,9 @@ use slotmap::{Key, KeyData};
 use smol_str::SmolStr;
 
 use crate::{
-    ChangeSource, DirtyFlags, EditMode, EditPhase, EventKind, NodeId, NodeKind, NodeStyle,
-    PseudoState, SeatId, UiTree, UiValue,
-    behaviors::{Interaction, LayerKind, accepts_focus},
+    ChangeSource, DirtyFlags, EditMode, EditPhase, EventKind, NodeId, NodeKind, PseudoState,
+    SeatId, UiTree, UiValue,
+    behaviors::{Interaction, LayerKind},
     layout::Display,
     observe::InvalidationCause,
     state::SEMANTIC_STATES,
@@ -269,7 +269,7 @@ impl UiTree {
         };
         pub(crate) fn availability_flags(&self, id: NodeId) -> SemanticsFlags = {
             let mut flags = self.authored_semantics(id).map_or(F::empty(), |node| node.flags);
-            if self.style(id).is_none_or(|style| style.display == Display::None) || self.layers().is_closed(id) { flags.insert(F::HIDDEN); }
+            if self.styles.flags.get(id).is_none_or(|style| style.display == Display::None) || self.layers().is_closed(id) { flags.insert(F::HIDDEN); }
             let state = self.pseudo_state(id);
             flags.set(F::DISABLED, state.contains(PseudoState::DISABLED));
             flags.set(F::READ_ONLY, state.contains(PseudoState::READ_ONLY));
@@ -291,7 +291,7 @@ impl UiTree {
             let modal = self.layers().surface(id).and_then(|root| self.top_interactive_overlay(root))
                 .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
             for (enabled, flag) in [
-                (self.style(id).is_some_and(accepts_focus) || self.is_text_selectable(id)
+                (self.accepts_focus(id) || self.is_text_selectable(id)
                     || self.is_modal_container(id) || state.contains(PseudoState::FOCUSED), F::FOCUSABLE),
                 (modal, F::MODAL),
             ] { if enabled { flags.insert(flag); } }
@@ -396,7 +396,11 @@ impl UiTree {
     }
 
     fn semantic_scroll_actions(&self, id: NodeId) -> A {
-        let [x, y] = self.style(id).map_or([false; 2], NodeStyle::scroll_axes);
+        let [x, y] = self
+            .styles
+            .flags
+            .get(id)
+            .map_or([false; 2], |flags| flags.scroll_axes());
         let mut actions = A::empty();
         actions.set(A::SET_SCROLL_OFFSET, x || y);
         actions.set(SCROLL_X, x);
@@ -409,7 +413,12 @@ impl UiTree {
             return false;
         }
         for parent in self.ancestors(id).skip(1) {
-            if self.style(parent).is_some_and(NodeStyle::scrolls) {
+            if self
+                .styles
+                .flags
+                .get(parent)
+                .is_some_and(|flags| flags.scrolls())
+            {
                 return true;
             }
             if root == Some(parent) {
@@ -424,7 +433,13 @@ impl UiTree {
             if self.event_action(node, &EventKind::ContextMenu).is_some() {
                 return Some(node);
             }
-            if root == Some(node) || self.style(node).is_some_and(|style| style.stop_propagation) {
+            if root == Some(node)
+                || self
+                    .styles
+                    .flags
+                    .get(node)
+                    .is_some_and(|style| style.stop_propagation())
+            {
                 break;
             }
         }
@@ -446,7 +461,7 @@ impl UiTree {
         } else if node.role == R::Auto {
             node.role = match kind {
                 _ if click => R::Button,
-                NodeKind::Box if self.style(id)?.scrolls() => R::ScrollView,
+                NodeKind::Box if self.styles.flags.get(id)?.scrolls() => R::ScrollView,
                 NodeKind::Box => R::Box,
                 NodeKind::Text(_) if input => R::TextInput,
                 NodeKind::Text(_) | NodeKind::RichText(_) => R::Text,

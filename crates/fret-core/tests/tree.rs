@@ -28,7 +28,7 @@ fn pointer_events_respect_unclipped_overflow_and_structure_dirties_a11y() {
     assert_eq!(tree.hit_test(root, 15.0, 5.0), Some(child));
     tree.clear_dirty();
     assert!(tree.a11y_dirty().any(|(id, _)| id == root));
-    let mut style = tree.style(root).unwrap().clone();
+    let mut style = tree.style(root).unwrap();
     style.pointer_events = PointerEvents::BoxNone;
     tree.set_style(root, style.clone()).unwrap();
     assert_eq!(tree.hit_test(root, 2.0, 5.0), None);
@@ -324,23 +324,16 @@ fn clipping_style_changes_remain_dirty_until_a11y_acknowledges() {
 #[test]
 fn grid_property_updates_reuse_tracks_and_mark_exact_dirty_flags() {
     let mut tree = UiTree::new();
+    let rows = vec![GridTrack::length(Length::Px(30.0))];
+    let columns = vec![GridTrack::length(Length::Px(20.0)), GridTrack::fr(1.0)];
     let node = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
             style.display = Display::Grid;
-            style.grid_template_rows = vec![GridTrack::length(Length::Px(30.0))];
-            style.grid_template_columns =
-                vec![GridTrack::length(Length::Px(20.0)), GridTrack::fr(1.0)];
+            style.grid_template_rows = rows.clone();
+            style.grid_template_columns = columns.clone();
         }),
     );
-    let tracks = |tree: &UiTree| {
-        let style = tree.style(node).unwrap();
-        (
-            style.grid_template_rows.as_ptr(),
-            style.grid_template_columns.as_ptr(),
-        )
-    };
-    let original = tracks(&tree);
     let layout = DirtyFlags::STYLE | DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT;
     for (name, value, flags) in [
         ("opacity", UiValue::F64(0.5), DirtyFlags::PAINT),
@@ -365,7 +358,9 @@ fn grid_property_updates_reuse_tracks_and_mark_exact_dirty_flags() {
         assert!(tree.apply_property(node, name, &value));
         assert_eq!(tree.dirty_nodes(), &[node]);
         assert_eq!(tree.dirty_flags(node), flags, "{name}");
-        assert_eq!(tracks(&tree), original);
+        let style = tree.style(node).unwrap();
+        assert_eq!(style.grid_template_rows, rows);
+        assert_eq!(style.grid_template_columns, columns);
         tree.clear_dirty();
         assert!(!tree.apply_property(node, name, &value));
         assert!(tree.dirty_nodes().is_empty());

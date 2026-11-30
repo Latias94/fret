@@ -4,15 +4,15 @@ use std::cmp::Reverse;
 
 use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer};
 use fret_render::{
-    Affine2d, BlendMode, ClipShape, Corners, DrawCmd, DrawList, Isolation, QuadPaint, Rect,
-    TexturePaint,
+    Affine2d, BlendMode, BorderWidths, ClipShape, Corners, DrawCmd, DrawList, Isolation,
+    QuadDecoration, QuadPaint, Rect, TexturePaint,
 };
 
 use crate::behaviors::LayerKind;
 use crate::semantics::SemanticsFlags;
 use crate::text::TextLayoutCache;
-use crate::tree::accessors;
-use crate::{NodeId, NodeKind, NodeStyle, UiTree};
+use crate::tree::{accessors, style::VisualStyle};
+use crate::{NodeId, NodeKind, UiTree};
 
 mod isolation;
 use isolation::Footprints;
@@ -81,7 +81,7 @@ impl PaintScratch {
                     continue;
                 }
             };
-            let style = &tree.styles[id];
+            let style = tree.styles.flags[id];
             if tree.availability_flags(id).contains(SemanticsFlags::HIDDEN) {
                 continue;
             }
@@ -97,7 +97,7 @@ impl PaintScratch {
             let mut sorted = true;
             let children = tree.inline_children(id).rev().enumerate();
             self.stack.extend(children.map(|(sibling, child)| {
-                let z = tree.styles[child].z_index;
+                let z = tree.styles.flags[child].z_index;
                 sorted &= z <= std::mem::replace(&mut previous_z, z);
                 Visit::Node(child, (z, sibling))
             }));
@@ -173,21 +173,22 @@ pub fn extract_draw_list_unobserved(
             break;
         };
         index += 1;
-        let style = &tree.styles[id];
-        let opacity = ctx.opacity * paint_opacity(style.opacity);
+        let flags = tree.styles.flags[id];
+        let opacity = ctx.opacity * paint_opacity(flags.opacity);
         let bounds = tree.bounds[id];
         let clip_axes = children_clip.unwrap_or([false; 2]);
         if opacity == 0.0 || empty_clip(bounds, clip_axes) {
             index = end;
             continue;
         }
+        let style = PaintStyle::new(tree, id);
         let local = has_transforms.then(|| tree.local_affine(id)).flatten();
         let active_clip = ctx.clip.filter(|_| !ctx.transformed && local.is_none());
         let mut branch = children_clip.is_some();
         let mut descendant_clip = active_clip;
         let mut child_clip = None;
         if clip_axes != [false; 2] {
-            let shape = overflow_clip(bounds, style.corners, clip_axes);
+            let shape = overflow_clip(bounds, style.visual.corners, clip_axes);
             let scissor = shape.bounds.translated(ctx.offset);
             descendant_clip = active_clip.map_or(Some(scissor), |clip| clip.intersection(scissor));
             if descendant_clip.is_some() {
@@ -203,8 +204,8 @@ pub fn extract_draw_list_unobserved(
             .filter(|v| *v != [0.0; 2]);
         let [x, y] = scroll.unwrap_or_default();
         let child_offset = [ctx.offset[0] - x, ctx.offset[1] - y];
-        let isolated = style.isolation == Isolation::Isolate
-            || style.blend_mode != BlendMode::SrcOver
+        let isolated = flags.isolation == Isolation::Isolate
+            || flags.blend_mode != BlendMode::SrcOver
             || opacity < 1.0
                 && footprints.overlap(
                     tree,
@@ -221,7 +222,7 @@ pub fn extract_draw_list_unobserved(
         let opacity = if isolated {
             out.push(PushLayer {
                 opacity,
-                blend_mode: style.blend_mode,
+                blend_mode: flags.blend_mode,
                 bounds,
             });
             1.0
@@ -234,9 +235,7 @@ pub fn extract_draw_list_unobserved(
                 let surface = bounds.translated(ctx.offset);
                 clip.intersection(surface).is_some()
                     || clip
-                        .intersection(
-                            surface.outset(style.painted_border().sanitized(), quad_outset(style)),
-                        )
+                        .intersection(surface.outset(style.border.sanitized(), quad_outset(&style)))
                         .is_some()
             });
         let hidden_text = !visible && drawable && tree.kinds[id].text_content().is_some();
@@ -247,7 +246,14 @@ pub fn extract_draw_list_unobserved(
                 })
         {
             let text = (&mut *text_cache, scale_factor);
-            paint_node(tree, root, id, (style, bounds, opacity, visible), text, out);
+            paint_node(
+                tree,
+                root,
+                id,
+                (&style, bounds, opacity, visible),
+                text,
+                out,
+            );
         } else {
             pruned_clip |= hidden_text;
         }
@@ -300,18 +306,38 @@ fn empty_clip(bounds: Rect, [x, y]: [bool; 2]) -> bool {
     x && bounds.width <= 0.0 || y && bounds.height <= 0.0
 }
 
-fn quad_shadow(style: &NodeStyle) -> f32 {
+struct PaintStyle<'a> {
+    visual: &'a VisualStyle,
+    border: BorderWidths,
+    decoration: Option<&'a QuadDecoration>,
+    shadow_blur: f32,
+    backdrop_blur: f32,
+}
+
+impl<'a> PaintStyle<'a> {
+    fn new(tree: &'a UiTree, id: NodeId) -> Self {
+        let styles = &tree.styles;
+        Self {
+            visual: &styles.visual[id],
+            border: styles.painted_border(id),
+            decoration: styles.decorations.get(id),
+            shadow_blur: styles.shadow_blurs.get(id).copied().unwrap_or_default(),
+            backdrop_blur: styles.backdrop_blurs.get(id).copied().unwrap_or_default(),
+        }
+    }
+}
+
+fn quad_shadow(style: &PaintStyle<'_>) -> f32 {
     let blur = style.shadow_blur;
     if blur.is_finite() { blur } else { 0.0 }
 }
 
-fn paints_quad(style: &NodeStyle, blur: f32) -> bool {
-    style.background.a > 0.0
-        || style.border_color.a > 0.0
+fn paints_quad(style: &PaintStyle<'_>, blur: f32) -> bool {
+    style.visual.background.a > 0.0
+        || style.visual.border_color.a > 0.0
         || blur != 0.0
         || style
             .decoration
-            .as_deref()
             .is_some_and(|decoration| *decoration != Default::default())
 }
 
@@ -326,11 +352,11 @@ fn paints_backdrop(tree: &UiTree, id: NodeId, radius: f32) -> bool {
         })
 }
 
-fn quad_outset(style: &NodeStyle) -> f32 {
+fn quad_outset(style: &PaintStyle<'_>) -> f32 {
     let blur = quad_shadow(style);
     // Include the one-pixel contact band and the edge coverage of an outer shadow.
     let mut shadow = if blur > 0.0 { 3.0 * blur + 3.0 } else { 0.0 };
-    if let Some(decoration) = &style.decoration {
+    if let Some(decoration) = style.decoration {
         let finite = |value: f32| if value.is_finite() { value } else { 0.0 };
         let spread = finite(decoration.shadow_spread);
         let [x, y] = decoration.shadow_offset.map(finite);
@@ -350,38 +376,35 @@ fn paint_node(
     tree: &UiTree,
     root: NodeId,
     id: NodeId,
-    (style, bounds, opacity, visible): (&NodeStyle, Rect, f32, bool),
+    (style, bounds, opacity, visible): (&PaintStyle<'_>, Rect, f32, bool),
     (text_cache, scale): (&mut TextLayoutCache, f32),
     out: &mut DrawList,
 ) {
     if visible && paints_backdrop(tree, id, style.backdrop_blur) {
         out.push(DrawCmd::BackdropBlur {
             bounds,
-            corners: style.corners,
+            corners: style.visual.corners,
             radius: style.backdrop_blur,
             opacity,
         });
     }
     let blur = quad_shadow(style);
     if visible && paints_quad(style, blur) {
-        let decoration = style
-            .decoration
-            .as_deref()
-            .map(|&data| out.push_decoration(data));
+        let decoration = style.decoration.map(|&data| out.push_decoration(data));
         out.push_quad(
             bounds,
-            style.background,
-            style.painted_border().sanitized(),
+            style.visual.background,
+            style.border.sanitized(),
             opacity,
             QuadPaint {
-                border_color: style.border_color,
-                corners: style.corners,
+                border_color: style.visual.border_color,
+                corners: style.visual.corners,
                 shadow_blur: blur,
                 decoration,
             },
         );
     }
-    let tint = || style.tint.modulate_alpha(opacity);
+    let tint = || style.visual.tint.modulate_alpha(opacity);
     let kind = &tree.kinds[id];
     if let Some(content) = kind.text_content() {
         text_cache.paint(tree, root, id, (content, scale), opacity, out);
@@ -390,7 +413,7 @@ fn paint_node(
     match *kind {
         NodeKind::Box | NodeKind::Text(_) | NodeKind::RichText(_) => {}
         NodeKind::Icon(ref icon) => {
-            let color = style.text_color.modulate_alpha(opacity);
+            let color = style.visual.text_color.modulate_alpha(opacity);
             if color.a > 0.0
                 && let Some(content) = tree.content_bounds(id)
                 && content.width > 0.0
@@ -409,7 +432,7 @@ fn paint_node(
             uv,
             tint(),
             TexturePaint {
-                corners: style.corners,
+                corners: style.visual.corners,
                 nine_slice,
             },
         ),
@@ -418,7 +441,7 @@ fn paint_node(
             texture,
             uv,
             tint(),
-            style.corners,
+            style.visual.corners,
         ),
         NodeKind::Custom {
             material,
@@ -440,17 +463,19 @@ mod tests {
 
     #[test]
     fn invalid_shadow_and_ring_components_leave_finite_paint_bounds() {
-        let style = NodeStyle::default().with(|style| {
+        let style = crate::NodeStyle::default().with(|style| {
             style.shadow_blur = 2.0;
-            style.decoration = Some(Box::new(QuadDecoration {
+            style.decoration = Some(QuadDecoration {
                 shadow_offset: [f32::INFINITY, 4.0],
                 shadow_spread: f32::NAN,
                 ring_width: 2.0,
                 ring_offset: f32::INFINITY,
                 ring_color: Color::WHITE,
                 ..Default::default()
-            }));
+            });
         });
-        assert_eq!(quad_outset(&style), 13.0);
+        let mut tree = UiTree::new();
+        let id = tree.spawn(NodeKind::Box, style);
+        assert_eq!(quad_outset(&PaintStyle::new(&tree, id)), 13.0);
     }
 }

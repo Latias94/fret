@@ -4,7 +4,7 @@ use fret_render::Rect;
 use rustc_hash::FxHashMap;
 
 use super::OverscrollBehavior;
-use crate::{NodeId, UiTree, tree::set_sparse};
+use crate::{NodeId, UiTree, tree::update_sparse};
 
 const DECAY: f32 = 7.5;
 const SPRING: f32 = 19.0;
@@ -56,7 +56,7 @@ impl UiTree {
     }
 
     fn measured_scroll_limit(&self, id: NodeId) -> Option<[f32; 2]> {
-        let axes = self.style(id)?.scroll_axes();
+        let axes = self.styles.flags.get(id)?.scroll_axes();
         let limit = self.layout.scroll_limit(id, self.bounds(id)?)?;
         Some(std::array::from_fn(
             |i| if axes[i] { limit[i] } else { 0.0 },
@@ -103,7 +103,7 @@ impl UiTree {
             };
             value.clamp(limit[i].min(0.0), limit[i].max(0.0))
         });
-        let changed = set_sparse(
+        let changed = update_sparse(
             &mut self.scroll_offsets,
             id,
             (offset != [0.0; 2]).then_some(offset),
@@ -118,7 +118,7 @@ impl UiTree {
     }
 
     pub(crate) fn scroll_by(&mut self, id: NodeId, delta: [f32; 2], reveal: bool) -> bool {
-        let Some(style) = self.style(id) else {
+        let Some(style) = self.styles.flags.get(id).copied() else {
             return false;
         };
         let previous = self.scroll_offset(id);
@@ -154,7 +154,7 @@ impl UiTree {
     }
 
     pub(crate) fn scroll_contains(&self, id: NodeId, delta: [f32; 2]) -> bool {
-        self.style(id).is_some_and(|style| {
+        self.styles.flags.get(id).is_some_and(|style| {
             style.overscroll_behavior == OverscrollBehavior::Contain
                 && style
                     .scroll_axes()
@@ -165,7 +165,7 @@ impl UiTree {
     }
 
     pub(crate) fn touch_scroll(&mut self, id: NodeId, delta: [f32; 2]) -> bool {
-        let Some(style) = self.style(id) else {
+        let Some(style) = self.styles.flags.get(id).copied() else {
             return false;
         };
         let axes = style.scroll_axes();
@@ -207,7 +207,9 @@ impl UiTree {
 
     pub(crate) fn release_touch_scroll(&mut self, id: NodeId, velocity: [f32; 2]) {
         let axes = self
-            .style(id)
+            .styles
+            .flags
+            .get(id)
             .map_or([false; 2], |style| style.scroll_axes());
         if self.reduced_motion() || !axes.into_iter().any(|scroll| scroll) {
             self.stop_scroll_motion(id);
@@ -245,7 +247,11 @@ impl UiTree {
         let mut changed = false;
         for (id, mut track) in tracks.drain() {
             let active = !reduced
-                && self.style(id).is_some_and(crate::NodeStyle::scrolls)
+                && self
+                    .styles
+                    .flags
+                    .get(id)
+                    .is_some_and(|flags| flags.scrolls())
                 && self.is_available(id);
             if !active {
                 changed |= self.spatial_changed(id, track.overshoot != [0.0; 2]);

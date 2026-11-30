@@ -1,0 +1,115 @@
+use allocation_counter::measure;
+use fret_core::layout::{
+    EdgeInsets, FlexDirection, GridTrack, Length, Size, ViewportMetrics, layout_tree,
+};
+use fret_core::{NodeId, NodeKind, NodeStyle, UiTree, UiValue};
+use fret_render::{Color, Corners, QuadDecoration};
+
+const NODE_COUNT: usize = 10_000;
+
+fn authored_tree() -> (UiTree, NodeId) {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.flex_direction = FlexDirection::Column),
+    );
+    let cell = NodeStyle::default().with(|style| {
+        style.width = Length::Px(24.0);
+        style.height = Length::Px(16.0);
+        style.padding = EdgeInsets::all(Length::Px(2.0));
+        style.background = Color::WHITE;
+    });
+    // One root, 99 rows, and 100 authored cells per row.
+    for _ in 0..99 {
+        let row = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        for _ in 0..100 {
+            tree.spawn_child(row, NodeKind::Box, cell.clone()).unwrap();
+        }
+    }
+    tree.clear_dirty();
+    tree.clear_a11y_dirty();
+    (tree, root)
+}
+
+#[test]
+fn authored_tree_retains_measurable_heap_before_and_after_layout() {
+    let mut fixture = None;
+    let authored = measure(|| fixture = Some(authored_tree()));
+    let (mut tree, root) = fixture.unwrap();
+    assert_eq!(tree.len(), NODE_COUNT);
+
+    let first_layout = measure(|| {
+        layout_tree(
+            &mut tree,
+            ViewportMetrics::new((2_400.0, 1_600.0)),
+            |_, _, _, _, _| Size::ZERO,
+        );
+        tree.clear_dirty();
+        tree.clear_a11y_dirty();
+    });
+    assert!(tree.bounds(root).is_some_and(|bounds| bounds.height > 0.0));
+
+    // Each phase reports signed net bytes while the tree is still alive.
+    // Measure destruction separately to check that all retained allocations balance.
+    let laid_out_bytes = authored.bytes_current + first_layout.bytes_current;
+    let teardown = measure(|| drop(tree));
+    assert!(authored.bytes_current > 0);
+    assert!(laid_out_bytes > 0);
+    if cfg!(target_pointer_width = "64") {
+        assert!(
+            authored.bytes_current <= 8_350_000,
+            "authored tree retains {} bytes",
+            authored.bytes_current
+        );
+        assert!(
+            laid_out_bytes <= 8_600_000,
+            "laid out tree retains {laid_out_bytes} bytes"
+        );
+    }
+    assert_eq!(laid_out_bytes + teardown.bytes_current, 0);
+    assert_eq!(
+        authored.count_current + first_layout.count_current + teardown.count_current,
+        0
+    );
+    println!(
+        "{NODE_COUNT} nodes: authored_live_bytes={}, laid_out_live_bytes={laid_out_bytes}",
+        authored.bytes_current
+    );
+}
+
+#[test]
+fn hot_style_setters_do_not_clone_authored_grid_tracks_or_decoration() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.grid_template_columns = vec![GridTrack::fr(1.0); 64];
+            style.decoration = Some(QuadDecoration {
+                rim_color: Color::WHITE,
+                ..Default::default()
+            });
+        }),
+    );
+    assert!(tree.apply_property(root, "margin-left", &UiValue::Length(Length::Px(0.0))));
+    assert!(tree.apply_property(root, "margin-left", &UiValue::Null));
+
+    let setter_allocations = measure(|| {
+        tree.set_opacity(root, 0.5).unwrap();
+        tree.set_corners(root, Corners::all(2.0)).unwrap();
+        tree.set_border(root, 1.0, Color::BLACK).unwrap();
+        assert!(tree.apply_property(root, "background", &UiValue::Color(Color::WHITE)));
+        assert!(tree.apply_property(root, "margin-left", &UiValue::Length(Length::Px(0.0))));
+        assert!(tree.apply_property(root, "margin-left", &UiValue::Null));
+    });
+    let style = tree.style(root).unwrap();
+    assert_eq!(style.grid_template_columns.len(), 64);
+    assert_eq!(style.decoration.unwrap().rim_color, Color::WHITE);
+    assert_eq!(style.opacity, 0.5);
+    assert_eq!(style.corners, Corners::all(2.0));
+    assert_eq!(style.border_width, 1.0);
+    assert_eq!(style.background, Color::WHITE);
+    assert_eq!(style.margin, EdgeInsets::ZERO);
+    assert_eq!(setter_allocations.count_total, 0);
+}

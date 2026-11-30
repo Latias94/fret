@@ -356,7 +356,7 @@ pub(super) fn refresh_node(
     }
     values.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     if !animation_changed && let Some(current) = tree.style(id) {
-        effects.preserve_animation_style(&mut style, current);
+        effects.preserve_animation_style(&mut style, &current);
     }
     let is_text = matches!(kind, NodeKind::Text(_));
     if editing && !is_text {

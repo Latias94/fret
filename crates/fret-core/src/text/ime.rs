@@ -201,8 +201,8 @@ impl UiTree {
                 .unwrap_or_else(|| first_line_caret(content, style.font_size));
             let mut cursor_area = clip_cursor_area(world.bounds(candidate), world.bounds(content));
             let transformed = self.has_visual_transforms();
-            for parent in self.ancestors(node).skip(1).filter(|&id| self.styles[id].clips_children()) {
-                let local = crate::layout::scroll::clip_rect(self.bounds[parent], self.styles[parent].clip_axes());
+            for parent in self.ancestors(node).skip(1).filter(|&id| self.styles.flags[id].clips_children()) {
+                let local = crate::layout::scroll::clip_rect(self.bounds[parent], self.styles.flags[parent].clip_axes());
                 let clip = if transformed { self.node_to_surface(parent)?.bounds(local) } else { local };
                 cursor_area = clip_cursor_area(cursor_area, clip);
             }

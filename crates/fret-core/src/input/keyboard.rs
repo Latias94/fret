@@ -72,7 +72,7 @@ impl UiTree {
         /// Reports whether the surface needs first refusal on keyboard input.
         pub fn wants_keyboard(&self, root: NodeId) -> bool = [self.layer_input_scope(root),
             self.focused().filter(|&id| self.is_text_editing(id) || self.interactive_viewport(id)
-                || self.routed_ancestors(root, id).any(|node| self.has_control_keys(node) || self.styles[node].scrolls()))]
+                || self.routed_ancestors(root, id).any(|node| self.has_control_keys(node) || self.styles.flags[node].scrolls()))]
             .into_iter().flatten().any(|id| self.can_interact_in(root, id, Interaction::Restore));
         pub fn set_key_context(&mut self, id: NodeId, context: Option<ContextTag>) -> () = {
             if let Some(node) = self.input_node(id, context.is_some()) { node.context = context; }
