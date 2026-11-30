@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use fret_core::{NodeId, UiAction, UiTree, UiValue, layout::Length};
+use fret_core::{NodeId, UiAction, UiTree, UiValue, layout::Length, semantics::SemanticsRole};
 use fret_data::{
     DataStore,
     patch::{CustomPropSpec, CustomTagSpec, MountDelta, MountedBlueprint},
@@ -101,10 +101,20 @@ impl GridMounts {
         let mut errors = Vec::new();
         for &node in delta.spawned.iter().chain(&delta.props_changed) {
             if mounted.tag(node) == Some(DATA_GRID_TAG.tag) {
-                if let Err(error) = self.update(store, mounted, node) {
+                if let Err(error) = self.update(tree, store, mounted, node) {
                     errors.push((node, error));
                 }
             } else {
+                if let Some(grid) = self.get_mut(node)
+                    && mounted
+                        .active_prop(store, node, "role")
+                        .is_some_and(|value| {
+                            value.as_str().and_then(SemanticsRole::from_name)
+                                == Some(SemanticsRole::ListBox)
+                        })
+                {
+                    grid.preserve_collection_role(node);
+                }
                 self.remove(tree, node, &mut on_remove);
             }
         }
@@ -126,6 +136,7 @@ impl GridMounts {
 
     fn update(
         &mut self,
+        tree: &mut UiTree,
         store: &DataStore,
         mounted: &MountedBlueprint,
         node: NodeId,
@@ -153,9 +164,11 @@ impl GridMounts {
             }
             entry.authored_layout = layout;
             entry.authored_options = options;
+            entry.grid.publish_collection_semantics(tree, node);
         } else {
             let mut grid = Grid::new(layout.clone())?;
             grid.set_options(options);
+            grid.publish_collection_semantics(tree, node);
             self.entries.insert(
                 node,
                 Entry {

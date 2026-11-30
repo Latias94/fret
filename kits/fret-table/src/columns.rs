@@ -41,6 +41,8 @@ impl ColumnDef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisibleColumn {
     pub key: ColumnKey,
+    /// Zero-based index in the full visible column order, including pinned columns.
+    pub index: usize,
     pub pin: ColumnPin,
     pub x: f64,
     pub width: f64,
@@ -315,19 +317,16 @@ impl Columns {
         let clip = left_end..right_start;
         // Left columns take precedence if the pinned regions fill the viewport.
         let mut columns = Vec::new();
-        self.pinned(
-            &mut columns,
-            &self.order[..self.left_count],
-            0.0,
-            0.0..left_end,
-        );
+        self.pinned(&mut columns, 0..self.left_count, 0.0, 0.0..left_end);
         let (visible, window, scroll) =
             self.center
                 .window(clip.end - clip.start, finite(scroll), overscan);
         for band in window {
-            let column = &self.defs[self.order[self.left_count + band]];
+            let index = self.left_count + band;
+            let column = &self.defs[self.order[index]];
             columns.push(VisibleColumn {
                 key: column.key.clone(),
+                index,
                 pin: column.pin,
                 x: clip.start + self.center.start(band) - scroll,
                 width: f64::from(column.size),
@@ -336,7 +335,7 @@ impl Columns {
         }
         self.pinned(
             &mut columns,
-            &self.order[self.center_end..],
+            self.center_end..self.order.len(),
             width - self.right_width,
             right_start..width,
         );
@@ -345,21 +344,23 @@ impl Columns {
             clip,
             scroll,
             total: self.left_width + self.center.total() + self.right_width,
+            count: self.order.len(),
         }
     }
 
     fn pinned(
         &self,
         out: &mut Vec<VisibleColumn>,
-        indices: &[usize],
+        indices: Range<usize>,
         mut x: f64,
         clip: Range<f64>,
     ) {
-        for &i in indices {
-            let col = &self.defs[i];
+        for index in indices {
+            let col = &self.defs[self.order[index]];
             let width = f64::from(col.size);
             out.push(VisibleColumn {
                 key: col.key.clone(),
+                index,
                 pin: col.pin,
                 x,
                 width,
@@ -376,4 +377,5 @@ pub(crate) struct ColumnWindow {
     pub clip: Range<f64>,
     pub scroll: f64,
     pub total: f64,
+    pub count: usize,
 }

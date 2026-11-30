@@ -195,11 +195,18 @@ impl UiTree {
         };
         /// Sets the anchor and focus in UTF-16 order, including backwards selections.
         #[must_use]
-        pub fn set_text_selection_utf16(&mut self, id: NodeId, [anchor, focus]: [usize; 2]) -> bool = {
+        pub fn set_text_selection_utf16(&mut self, id: NodeId, selection: [usize; 2]) -> bool =
+            self.set_visual_text_selection_utf16(id, selection.map(|index| (index, Default::default())));
+        /// Sets UTF-16 selection endpoints while preserving their visual positions at line and run boundaries.
+        #[must_use]
+        pub fn set_visual_text_selection_utf16(&mut self, id: NodeId, [(anchor, anchor_affinity), (focus, focus_affinity)]: [(usize, super::Affinity); 2]) -> bool = {
             let range = Utf16Range::new(anchor.min(focus), anchor.max(focus));
             let Some(bytes) = self.text_edit(id).and_then(|edit| edit.utf16_byte_range(range)) else { return false; };
-            let selection = if anchor <= focus { [bytes.start, bytes.end] } else { [bytes.end, bytes.start] };
-            self.set_text_selection(id, selection);
+            let [anchor, focus] = if anchor <= focus { [bytes.start, bytes.end] } else { [bytes.end, bytes.start] };
+            self.set_visual_selection(id, [
+                super::geometry::Caret { byte: anchor, affinity: anchor_affinity },
+                super::geometry::Caret { byte: focus, affinity: focus_affinity },
+            ], None);
             true
         };
         #[must_use]

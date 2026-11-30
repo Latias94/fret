@@ -1,7 +1,9 @@
 use fret_core::behaviors::{RowKey, SelectionMode, SelectionModel};
+use fret_core::semantics::SemanticsRole;
 use fret_core::{NodeKind, NodeStyle, PointerButton, PointerId, UiTree, input::PointerCapture};
 use fret_widgets::virtual_list::{
-    BandInsert, NodePool, PoolChange, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis,
+    BandInsert, NodePool, PoolChange, ScrollAnchor, ScrollFrame, SegmentTree, SizeModel,
+    VirtualAxis,
 };
 
 #[test]
@@ -292,6 +294,62 @@ fn hundred_thousand_rows_keep_only_the_window_resident() {
             assert_eq!(pool.get(&98), None);
         }
     }
+}
+
+#[test]
+fn virtual_item_set_metadata_tracks_insertions_and_recycling() {
+    let mut axis = VirtualAxis::new(100_000, 1, SizeModel::Uniform(10.0)).unwrap();
+    let mut tree = UiTree::new();
+    let mut pool = NodePool::default();
+    let publish = |tree: &mut UiTree,
+                   pool: &mut NodePool<usize>,
+                   axis: &VirtualAxis,
+                   frame: &ScrollFrame,
+                   prefix| {
+        let plan = axis.plan(frame, 0, &[], &[]);
+        pool.reconcile(
+            tree,
+            plan.indices().map(|index| index - prefix),
+            |tree, change| {
+                if let PoolChange::Bind { key, node, .. } = change {
+                    tree.set_text(node, key.to_string()).unwrap();
+                }
+            },
+        );
+        for index in plan.indices() {
+            pool.set_item_semantics(
+                tree,
+                &(index - prefix),
+                SemanticsRole::Option,
+                Some((index, axis.item_count())),
+            )
+            .unwrap();
+        }
+    };
+    let mut frame = axis.begin_frame(400_000.0, 10.0, ScrollAnchor::Start);
+    publish(&mut tree, &mut pool, &axis, &frame, 0);
+    let node = pool.get(&40_000).unwrap();
+    let read = |tree: &UiTree, position, count, label| {
+        let sem = tree.semantic_node(node).unwrap();
+        assert_eq!(sem.role, SemanticsRole::Option);
+        assert_eq!(sem.position_in_set, Some(position));
+        assert_eq!(sem.size_of_set, Some(count));
+        assert_eq!(sem.label.as_deref(), Some(label));
+    };
+    read(&tree, 40_001, 100_000, "40000");
+
+    axis.prepend(BandInsert::Uniform(2), &mut frame).unwrap();
+    publish(&mut tree, &mut pool, &axis, &frame, 2);
+    assert_eq!(pool.get(&40_000), Some(node));
+    read(&tree, 40_003, 100_002, "40000");
+    tree.clear_a11y_dirty();
+    publish(&mut tree, &mut pool, &axis, &frame, 2);
+    assert!(!tree.has_a11y_dirty());
+
+    let next = axis.begin_frame(400_030.0, 10.0, ScrollAnchor::Start);
+    publish(&mut tree, &mut pool, &axis, &next, 2);
+    assert_eq!(pool.get(&40_001), Some(node));
+    read(&tree, 40_004, 100_002, "40001");
 }
 
 #[test]

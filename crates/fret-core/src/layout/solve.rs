@@ -2,7 +2,7 @@
 
 use std::iter::successors;
 
-use slotmap::{Key, KeyData, SecondaryMap};
+use slotmap::{Key, KeyData, SecondaryMap, SparseSecondaryMap};
 use smallvec::SmallVec;
 use taffy::prelude::Style;
 use taffy::style::{CompactLength, LengthPercentageAuto};
@@ -14,7 +14,7 @@ use taffy::{
 };
 
 use super::{Direction, Display, Size, ViewportMetrics};
-use crate::{NodeId, NodeStyle};
+use crate::{NodeId, NodeStyle, semantics::A11yChange};
 
 #[derive(Debug, Default)]
 pub(super) struct LayoutNode {
@@ -37,6 +37,7 @@ pub(super) struct Solve<'a> {
     pub(super) capped: Option<(NodeId, Size<Option<f32>>)>,
     pub(super) fixed_root: Option<(NodeId, Size<f32>)>,
     pub(super) measure: &'a mut Measure<'a>,
+    pub(super) a11y_dirty: &'a mut SparseSecondaryMap<NodeId, A11yChange>,
 }
 
 pub(super) fn taffy_id(id: NodeId) -> TaffyId {
@@ -117,7 +118,17 @@ impl LayoutPartialTree for Solve<'_> {
     }
 
     fn set_unrounded_layout(&mut self, id: TaffyId, layout: &Layout) {
-        self.nodes[node_id(id)].measured = *layout;
+        let id = node_id(id);
+        let old = std::mem::replace(&mut self.nodes[id].measured, *layout);
+        if (old.scrollable_overflow_rect != layout.scrollable_overflow_rect
+            || old.scrollbar_size != layout.scrollbar_size)
+            && self.styles[id].scrolls()
+        {
+            self.a11y_dirty
+                .entry(id)
+                .expect("live node")
+                .or_insert(A11yChange::Transform);
+        }
     }
 
     fn compute_child_layout(&mut self, id: TaffyId, input: LayoutInput) -> LayoutOutput {

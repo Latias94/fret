@@ -99,7 +99,8 @@ impl Widgets {
         }
         use SemanticsRole as Role;
         let role = match widget {
-            WidgetKind::Button | WidgetKind::Dropdown => Role::Button,
+            WidgetKind::Button => Role::Button,
+            WidgetKind::Dropdown => Role::ComboBox,
             WidgetKind::Toggle => Role::CheckBox,
             WidgetKind::TreeView => Role::Tree,
             WidgetKind::Tabs => Role::Tabs,
@@ -188,7 +189,8 @@ impl Widgets {
         removed
     }
 
-    /// Drops controller state for nodes retired outside the widget registry.
+    /// Drops retired controller state and synchronizes popup semantics before publication.
+    /// Call after direct `UiTree` focus or layer changes, before clearing frame dirtiness.
     pub fn prune(&mut self, tree: &mut UiTree) {
         if !self.owns_tree(tree) {
             return;
@@ -252,6 +254,7 @@ impl Widgets {
                 let _ = tree.set_text(label, "");
             }
         }
+        self.sync_dropdown_semantics(tree);
     }
 
     /// Suspends popup and pointer routing and ends edits before hiding a subtree.
@@ -274,6 +277,7 @@ impl Widgets {
             self.cancel_number(tree, id);
         }
         tree.suspend_input(root);
+        self.sync_dropdown_semantics(tree);
     }
 
     pub fn kind(&self, id: NodeId) -> Option<WidgetKind> {
@@ -312,6 +316,7 @@ impl Widgets {
                 }
                 menu.config.selected = selected;
                 menu.show(tree, id);
+                menu.sync_popup_semantics(tree, id);
                 true
             }
             Some(Control::Tabs(_)) => match value {
@@ -417,6 +422,7 @@ impl Widgets {
                 self.activate_tab(tree, tabs, index, source, seat);
             }
         }
+        self.sync_dropdown_semantics(tree);
         response.pointer_lock = tree.take_pointer_lock_request().or(response.pointer_lock);
         response
     }
@@ -439,6 +445,7 @@ impl Widgets {
                 if tree.close_layer(menu.layer) {
                     control_cue(tree, owner, CueTrigger::Close, source, seat);
                 }
+                menu.sync_popup_semantics(tree, owner);
                 emit(
                     tree,
                     owner,
@@ -511,6 +518,7 @@ impl Widgets {
                     if !menu.open(tree, root, id, seat) {
                         return false;
                     }
+                    menu.sync_popup_semantics(tree, id);
                     let trigger = if tree.layers().contains(menu.layer) {
                         CueTrigger::Open
                     } else {
@@ -547,7 +555,9 @@ impl Widgets {
         match action {
             SemanticAction::ACTIVATE => {
                 let triggered = tree.activate_semantic(root, id);
-                self.activate(tree, root, id, source, SeatId::PRIMARY) || triggered
+                let activated = self.activate(tree, root, id, source, SeatId::PRIMARY);
+                self.sync_dropdown_semantics(tree);
+                activated || triggered
             }
             SemanticAction::EXPAND | SemanticAction::COLLAPSE => {
                 let expand = action == SemanticAction::EXPAND;

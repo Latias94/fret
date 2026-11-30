@@ -409,7 +409,7 @@ impl Grid {
                 let flow = self.geometry.flow.as_ref()?;
                 let heading = usize::from(self.sections()?[section].category.is_some());
                 Some(Cell::new(
-                    flow.starts[section] + heading + index / self.lanes(),
+                    flow.starts[section].row + heading + index / self.lanes(),
                     index % self.lanes(),
                 ))
             }
@@ -709,8 +709,14 @@ struct Geometry {
 struct FlowRows {
     tile: [f64; 2],
     header_height: f64,
-    starts: Vec<usize>,
+    starts: Vec<SectionStart>,
     headers: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct SectionStart {
+    row: usize,
+    item: usize,
 }
 
 #[derive(Debug)]
@@ -766,12 +772,19 @@ impl Geometry {
         let rows = if let Some((items, false)) = first
             && sections.len() == 0
         {
-            starts.push(0);
+            starts.push(SectionStart { row: 0, item: 0 });
             Axis::uniform(items, lanes, tile[1])?
         } else {
             let mut count = 0usize;
+            let mut item_count = 0usize;
             for (items, header) in first.into_iter().chain(sections) {
-                starts.push(count);
+                starts.push(SectionStart {
+                    row: count,
+                    item: item_count,
+                });
+                item_count = item_count
+                    .checked_add(items)
+                    .ok_or(GridError::InvalidSize)?;
                 if header {
                     headers.push(count);
                     count = count.checked_add(1).ok_or(GridError::InvalidSize)?;
@@ -813,9 +826,9 @@ impl Geometry {
         }
         let index = flow
             .starts
-            .partition_point(|&start| start <= row)
+            .partition_point(|start| start.row <= row)
             .checked_sub(1)?;
-        let row = row - flow.starts[index];
+        let row = row - flow.starts[index].row;
         let section = &sections[index];
         if row == 0
             && let Some(category) = &section.category

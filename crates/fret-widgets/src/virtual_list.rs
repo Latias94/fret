@@ -6,6 +6,7 @@ use std::{
     ops::Range,
 };
 
+use fret_core::semantics::SemanticsRole;
 use fret_core::{NodeId, NodeKind, NodeStyle, UiTree};
 
 /// Positive band sizes and their prefix sums, stored bottom-up by segment length.
@@ -240,6 +241,11 @@ impl VirtualAxis {
         })
     }
 
+    /// Number of logical items, including items outside the current window.
+    pub fn item_count(&self) -> usize {
+        self.items
+    }
+
     pub fn total_size(&self) -> f64 {
         self.prefix(self.bands())
     }
@@ -461,6 +467,34 @@ impl<K: Eq + Hash> NodePool<K> {
 
     pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.live.values().copied()
+    }
+
+    /// Publishes the role and set position of a resident item and returns its node.
+    /// Pass the zero-based index and total from the current collection after reconciling,
+    /// including for surviving keys. `None` clears the position for slots such as headers.
+    pub fn set_item_semantics(
+        &self,
+        tree: &mut UiTree,
+        key: &K,
+        role: SemanticsRole,
+        position: Option<(usize, usize)>,
+    ) -> Option<NodeId> {
+        let node = self.get(key).filter(|&node| tree.kind(node).is_some())?;
+        let (position, size) = match position {
+            Some((index, size)) if index < size => (Some(index + 1), Some(size)),
+            _ => (None, None),
+        };
+        let current = tree.authored_semantics(node);
+        if !current.is_some_and(|sem| {
+            (sem.role, sem.position_in_set, sem.size_of_set) == (role, position, size)
+        }) {
+            let mut sem = current.cloned().unwrap_or_default();
+            sem.role = role;
+            sem.position_in_set = position;
+            sem.size_of_set = size;
+            tree.set_semantics(node, Some(sem));
+        }
+        Some(node)
     }
 
     /// Keeps surviving keys, recycles leaving slots, then removes excess slots from the tree.

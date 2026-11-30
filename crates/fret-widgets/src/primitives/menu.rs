@@ -1,13 +1,13 @@
 use fret_core::behaviors::{FocusDirection, FocusStep, Layer, LayerKind, Placement, RovingFocus};
 use fret_core::input::CursorIcon;
 use fret_core::layout::{Display, Length, Overflow};
-use fret_core::semantics::SemanticsRole;
+use fret_core::semantics::{
+    HasPopup, SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsRole,
+};
 use fret_core::{NodeId, NodeKind, PathId, PseudoState, SeatId, TreeError, UiTree};
 use smol_str::SmolStr;
 
-use super::{
-    Control, Target, Widgets, column, focus_label, roving, set_semantics, spawn, text_child,
-};
+use super::{Control, Target, Widgets, column, focus_label, roving, spawn, text_child};
 
 #[derive(Debug)]
 pub struct Dropdown {
@@ -45,10 +45,24 @@ impl Widgets {
                 (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
             }),
         )?;
+        tree.set_semantics(
+            layer,
+            Some(SemanticsNode::new(SemanticsRole::ListBox).with(|node| {
+                node.size_of_set = Some(config.options.len());
+            })),
+        );
         let mut options = Vec::with_capacity(config.options.len());
         for (index, text) in config.options.iter().enumerate() {
             let option = focus_label(tree, layer, text.clone())?;
-            set_semantics(tree, option, SemanticsRole::Option, Some(text.clone()));
+            tree.set_semantics(
+                option,
+                Some(SemanticsNode::new(SemanticsRole::Option).with(|node| {
+                    node.label = Some(text.clone());
+                    node.actions = SemanticsActions::ACTIVATE;
+                    node.position_in_set = Some(index + 1);
+                    node.size_of_set = Some(config.options.len());
+                })),
+            );
             self.targets.insert(option, Target::Option(id, index));
             options.push(option);
         }
@@ -67,9 +81,50 @@ impl Widgets {
             _ => None,
         }
     }
+
+    pub(super) fn sync_dropdown_semantics(&self, tree: &mut UiTree) {
+        let open = tree.layers().paint_order().filter_map(|layer| {
+            let id = layer.anchor?;
+            (self.dropdown_layer(id) == Some(layer.root)).then_some(id)
+        });
+        // Closing a placed layer dirties its owner when it rejoins the layout tree.
+        let closed = tree.dirty_nodes().iter().copied().filter(|&id| {
+            self.dropdown_layer(id).is_some_and(|layer| {
+                !tree.layers().contains(layer)
+                    && tree
+                        .authored_semantics(id)
+                        .is_some_and(|sem| sem.flags.contains(SemanticsFlags::EXPANDED))
+            })
+        });
+        let owners: Vec<_> = open.chain(closed).collect();
+        for id in owners {
+            if let Some(Control::Menu(menu)) = self.controls.get(&id) {
+                menu.sync_popup_semantics(tree, id);
+            }
+        }
+    }
 }
 
 impl Menu {
+    pub(super) fn sync_popup_semantics(&self, tree: &mut UiTree, id: NodeId) {
+        let open = tree.layers().contains(self.layer);
+        let active = tree.focused().filter(|&focused| {
+            open && tree.parent(focused) == Some(self.layer)
+                && tree
+                    .authored_semantics(focused)
+                    .is_some_and(|sem| sem.role == SemanticsRole::Option)
+        });
+        if let Some(node) = tree.authored_semantics(id)
+            && (node.active_descendant != active
+                || node.flags.contains(SemanticsFlags::EXPANDED) != open)
+        {
+            let mut node = node.clone();
+            node.active_descendant = active;
+            node.flags.set(SemanticsFlags::EXPANDED, open);
+            tree.set_semantics(id, Some(node));
+        }
+    }
+
     pub(super) fn show(&self, tree: &mut UiTree, id: NodeId) {
         let text = self
             .config
@@ -80,6 +135,11 @@ impl Menu {
         let _ = tree.set_text(self.label, text.clone());
         if let Some(mut node) = tree.authored_semantics(id).cloned() {
             node.value = Some(text);
+            node.actions.insert(SemanticsActions::ACTIVATE);
+            node.has_popup = Some(HasPopup::ListBox);
+            if !node.controls.contains(&self.layer) {
+                node.controls.push(self.layer);
+            }
             tree.set_semantics(id, Some(node));
         }
         for (index, &option) in self.options.iter().enumerate() {

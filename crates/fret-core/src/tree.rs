@@ -283,12 +283,14 @@ node_style! {
         z_index: i32 = 0 => "z-index" => v.pixel_scalar()? as i32,
         corners: Corners = Corners::default() => "radius" => Corners::all(v.pixel_scalar()?.max(0.0)),
     }
+    Dirty::HIT.union(Dirty::A11Y) => {
+        stop_propagation: bool = false => "stop-propagation" => typed_value!(v, Bool)?,
+    }
     Dirty::HIT => {
         overscroll_behavior: OverscrollBehavior = OverscrollBehavior::Auto => "overscroll-behavior" =>
             parse_enum!(v, OverscrollBehavior, "auto" => Auto, "contain" => Contain),
         cursor: Option<CursorIcon> = None => "cursor" =>
             if *v == UiValue::Null || v.as_str() == Some("auto") { None } else { Some(CursorIcon::from_css_name(v.as_str()?)?) },
-        stop_propagation: bool = false => "stop-propagation" => typed_value!(v, Bool)?,
         /// Expands the node's pointer target in local coordinates without affecting layout or paint.
         hit_slop: EdgeInsets = EdgeInsets::ZERO,
     }

@@ -134,7 +134,14 @@ pub fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<String>> {
         if sem.labelled_by.is_some() && label.is_none() {
             issue("has an invalid labelled_by target");
         }
-        if !sem.actions.difference(A::FOCUS).is_empty()
+        let named_action = A::ACTIVATE
+            | A::EDIT_TEXT
+            | A::SET_VALUE
+            | A::INCREMENT
+            | A::DECREMENT
+            | A::EXPAND
+            | A::COLLAPSE;
+        if sem.actions.intersects(named_action)
             && !sem.flags.contains(F::SECRET)
             && !labelled(node)
             && !label.is_some_and(labelled)

@@ -111,6 +111,8 @@ impl LayerStack {
 impl UiTree {
     accessors! {
         pub fn layers(&self) -> &LayerStack = &self.layers;
+        /// Returns the surface that presents an open layer root.
+        pub fn layer_surface(&self, root: NodeId) -> Option<NodeId> = self.layers.surface(root);
         /// Layers presented on an available surface, in paint order.
         pub fn surface_layers(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ = {
             let available = !self.has_presentation_flag(surface, F::HIDDEN | F::DISABLED);

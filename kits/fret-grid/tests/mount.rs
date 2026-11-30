@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use fret_core::semantics::SemanticsRole;
 use fret_core::{NodeKind, PseudoState, UiTree, UiValue};
 use fret_data::{
     DataStore,
@@ -39,6 +40,11 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     let delta = mounted.take_delta(&mut store);
     let errors = runtime.apply_delta(&mut tree, &store, &mounted, &delta, |_, _| {});
     assert!(errors.is_empty(), "{errors:?}");
+    let sem = tree.semantic_node(id).unwrap();
+    assert_eq!(
+        (sem.role, sem.size_of_set),
+        (SemanticsRole::ListBox, Some(0))
+    );
 
     let grid = runtime.get_mut(id).unwrap();
     grid.set_viewport([90.0, 60.0]).unwrap();
@@ -68,6 +74,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     let slot = grid.node(GridSlot::Item(0)).unwrap();
     assert_eq!(grid.lanes(), 3);
     assert!(tree.pseudo_state(slot).contains(PseudoState::SELECTED));
+    assert_eq!(tree.semantic_node(id).unwrap().size_of_set, Some(12));
 
     let invalid = SOURCE.replace("tile-height=20", "tile-height=#true");
     assert!(
@@ -140,6 +147,8 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     assert!(runtime.get(id).is_none());
     assert!(tree.children(id).is_empty());
     assert!(tree.kind(slot).is_none());
+    let sem = tree.semantic_node(id).unwrap();
+    assert_eq!((sem.role, sem.size_of_set), (SemanticsRole::Box, None));
     let _ = store.set(label, UiValue::Str("Expired asset".into()));
     assert_eq!(store.flush(&mut tree).bindings_evaluated, 0);
 }

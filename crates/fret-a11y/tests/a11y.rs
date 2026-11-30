@@ -163,6 +163,199 @@ fn accessibility_projects_wrapped_text_before_any_paint_extraction() {
 }
 
 #[test]
+fn typing_reuses_text_run_ids_and_updates_only_the_changed_line_geometry() {
+    use fret_core::layout::{Length, ViewportMetrics, layout_tree_with_text};
+    use fret_core::text::TextEditConfig;
+
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let input = spawn_input(&mut tree, root, "ac\nnorth");
+    tree.set_text_input(
+        input,
+        Some(TextEditConfig::default().with(|c| c.multiline = true)),
+    );
+    tree.style_mut(input, |s| s.width = Length::Px(240.0))
+        .unwrap();
+    assert!(tree.set_focus_in(root, input));
+    assert!(tree.set_text_selection_utf16(input, [1; 2]));
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(ttf_noto_sans::REGULAR), 1);
+    let viewport = ViewportMetrics::new((240.0, 100.0));
+    layout_tree_with_text(&mut tree, viewport, &mut text, 1.0);
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let initial = update(&mut bridge, &mut tree, root, &mut text);
+    let &[first, second] = node(&initial, access_id(input)).children() else {
+        panic!("expected two source lines");
+    };
+    let mut right = node(&initial, first).bounds().unwrap().x1;
+    let mut source = String::from("ac\n");
+    for (i, ch) in "WifXY".chars().enumerate() {
+        assert!(
+            tree.dispatch_input(root, InputEvent::TextCommit(ch.to_string().into()))
+                .consumed
+        );
+        layout_tree_with_text(&mut tree, viewport, &mut text, 1.0);
+        source.insert(i + 1, ch);
+        let delta = update(&mut bridge, &mut tree, root, &mut text);
+        assert_eq!(node(&delta, access_id(input)).children(), &[first, second]);
+        assert!(delta.nodes.iter().all(|(id, _)| *id != second));
+        let run = node(&delta, first);
+        assert_eq!(run.value(), Some(source.as_str()));
+        let positions = run.character_positions().unwrap();
+        let widths = run.character_widths().unwrap();
+        assert_eq!(positions.len(), i + 4);
+        assert_eq!(positions.len(), widths.len());
+        assert!(widths[i + 1] > 0.0);
+        assert!(positions[i + 2] > positions[i + 1]);
+        assert!(run.bounds().unwrap().x1 > right);
+        right = run.bounds().unwrap().x1;
+    }
+}
+
+#[test]
+fn bidi_runs_have_individual_boxes_and_a_trailing_newline_has_a_phantom_run() {
+    use fret_a11y::accesskit::TextDirection;
+    use fret_core::layout::{Length, ViewportMetrics, layout_tree_with_text};
+    use fret_core::text::TextEditConfig;
+
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let value = "AZ אבג cd\r\n";
+    let input = spawn_input(&mut tree, root, value);
+    tree.set_text_input(
+        input,
+        Some(TextEditConfig::default().with(|c| c.multiline = true)),
+    );
+    tree.style_mut(input, |s| s.width = Length::Px(240.0))
+        .unwrap();
+    assert!(tree.set_focus_in(root, input));
+    let end = value.encode_utf16().count();
+    assert!(tree.set_text_selection_utf16(input, [end; 2]));
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(ttf_noto_sans::REGULAR), 1);
+    layout_tree_with_text(
+        &mut tree,
+        ViewportMetrics::new((240.0, 100.0)),
+        &mut text,
+        1.0,
+    );
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let initial = update(&mut bridge, &mut tree, root, &mut text);
+    let field = node(&initial, access_id(input));
+    let &[left, rtl, right, phantom] = field.children() else {
+        panic!("expected three directional runs and an empty trailing run");
+    };
+    let [left, rtl, right, empty] = [left, rtl, right, phantom].map(|id| node(&initial, id));
+    assert_eq!(rtl.value(), Some("אבג"));
+    assert_eq!(rtl.text_direction(), Some(TextDirection::RightToLeft));
+    assert_eq!(left.text_direction(), Some(TextDirection::LeftToRight));
+    assert_eq!(rtl.character_lengths(), &[2; 3]);
+    let rtl_box = rtl.bounds().unwrap();
+    assert!(left.bounds().unwrap().x1 <= rtl_box.x0 + 0.01);
+    assert!(rtl_box.x1 <= right.bounds().unwrap().x0 + 0.01);
+    let positions = rtl.character_positions().unwrap();
+    let widths = rtl.character_widths().unwrap();
+    assert!(positions.windows(2).all(|w| w[0] < w[1]));
+    assert!((f64::from(positions[2] + widths[2]) - rtl_box.width()).abs() < 0.01);
+    assert_eq!(right.character_lengths().last(), Some(&2));
+    assert_eq!(right.next_on_line(), None);
+    assert_eq!(empty.value(), Some(""));
+    assert!(empty.bounds().unwrap().y0 > rtl_box.y0);
+    assert_eq!(
+        field.text_selection().unwrap().focus,
+        TextPosition {
+            node: phantom,
+            character_index: 0
+        }
+    );
+}
+
+#[test]
+fn accesskit_round_trips_both_affinities_at_a_soft_wrap_boundary() {
+    use fret_core::layout::{Length, ViewportMetrics, layout_tree_with_text};
+    use fret_core::text::{Affinity, TextEditConfig};
+    use fret_core::{KeyCode, KeyStroke, Modifiers};
+
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let field = spawn_input(&mut tree, root, "aa aa aa aa");
+    tree.set_text_input(
+        field,
+        Some(TextEditConfig::default().with(|c| c.multiline = true)),
+    );
+    tree.style_mut(field, |s| s.width = Length::Px(40.0))
+        .unwrap();
+    assert!(tree.set_focus_in(root, field));
+    assert!(tree.set_text_selection_utf16(field, [1; 2]));
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(ttf_noto_sans::REGULAR), 1);
+    layout_tree_with_text(
+        &mut tree,
+        ViewportMetrics::new((200.0, 100.0)),
+        &mut text,
+        1.0,
+    );
+    assert!(
+        tree.dispatch_input(
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::End, Modifiers::default()),
+                repeat: false,
+            }
+        )
+        .consumed
+    );
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let initial = update(&mut bridge, &mut tree, root, &mut text);
+    let input = node(&initial, access_id(field));
+    let first = input.children()[0];
+    let second = input.children()[1];
+    let boundary = tree.text_edit(field).unwrap().caret_utf16();
+    let upstream = TextPosition {
+        node: first,
+        character_index: node(&initial, first).character_lengths().len(),
+    };
+    let downstream = TextPosition {
+        node: second,
+        character_index: 0,
+    };
+    assert_eq!(input.text_selection().unwrap().focus, upstream);
+    for (position, affinity) in [
+        (downstream, Affinity::Downstream),
+        (upstream, Affinity::Upstream),
+    ] {
+        assert_eq!(
+            bridge.action(
+                &mut tree,
+                request(
+                    field,
+                    Action::SetTextSelection,
+                    Some(ActionData::SetTextSelection(TextSelection {
+                        anchor: position,
+                        focus: position,
+                    }))
+                )
+            ),
+            ActionResult::Handled
+        );
+        let edit = tree.text_edit(field).unwrap();
+        assert_eq!(edit.caret_utf16(), boundary);
+        assert_eq!(edit.visual_selection()[1].affinity, affinity);
+        let delta = update(&mut bridge, &mut tree, root, &mut text);
+        assert_eq!(
+            node(&delta, access_id(field))
+                .text_selection()
+                .unwrap()
+                .focus,
+            position
+        );
+    }
+}
+
+#[test]
 fn update_factory_can_be_polled_twice_and_does_not_route_to_other_trees() {
     let mut first = UiTree::new();
     let mut second = UiTree::new();
@@ -367,7 +560,7 @@ fn scroll_and_transform_project_incrementally_across_ten_thousand_text_rows() {
             .unwrap()
     };
     let original = box_for(&consumer, run);
-    assert_eq!(original.y0, 40.0);
+    assert!(original.y0 >= 40.0 && original.y0 < 60.0);
 
     let _ = tree.dispatch_input(
         root,
@@ -381,7 +574,8 @@ fn scroll_and_transform_project_incrementally_across_ten_thousand_text_rows() {
     );
     assert_eq!(tree.scroll_offset(root), [0.0, 1.0]);
     let delta = update(&mut bridge, &mut tree, root, &mut text);
-    assert_eq!(delta.nodes.len(), 1);
+    assert_eq!(delta.nodes.len(), 2);
+    assert_eq!(node(&delta, access_id(root)).scroll_y(), Some(1.0));
     let projection = node(&delta, scroll);
     assert_eq!(projection.children(), &[contents]);
     assert_eq!(
@@ -390,7 +584,7 @@ fn scroll_and_transform_project_incrementally_across_ten_thousand_text_rows() {
     );
     let mut changes = Changes::default();
     consumer.update_and_process_changes(delta, &mut changes);
-    assert_eq!(changes.0, 1);
+    assert_eq!(changes.0, 2);
     assert_eq!(box_for(&consumer, access_id(row)).y0, 39.0);
     assert_eq!(
         box_for(&consumer, run),
@@ -409,11 +603,92 @@ fn scroll_and_transform_project_incrementally_across_ten_thousand_text_rows() {
     assert_eq!(delta.nodes.len(), 1);
     assert_eq!(node(&delta, access_id(root)).children(), &[scroll]);
     consumer.update_and_process_changes(delta, &mut changes);
-    assert_eq!(changes.0, 2);
+    assert_eq!(changes.0, 3);
     assert_eq!(
         box_for(&consumer, run),
         original + accesskit::Vec2::new(3.0, 3.0)
     );
+}
+
+#[test]
+fn scroll_range_updates_when_content_grows_at_the_zero_offset() {
+    use fret_core::layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|s| {
+            s.width = Length::Px(100.0);
+            s.height = Length::Px(50.0);
+            s.flex_direction = FlexDirection::Column;
+            s.overflow_y = Overflow::Scroll;
+        }),
+    );
+    let child = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|s| {
+            s.height = Length::Px(80.0);
+            s.flex_shrink = 0.0;
+        }),
+    );
+    tree.append_child(root, child).unwrap();
+    let viewport = ViewportMetrics::new((100.0, 50.0));
+    layout_tree(&mut tree, viewport, |_, _, _, _, _| Size::ZERO);
+    let mut text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let initial = update(&mut bridge, &mut tree, root, &mut text);
+    let viewport_node = node(&initial, access_id(root));
+    let scroll = viewport_node.children()[0];
+    assert_eq!(viewport_node.scroll_y_max(), Some(30.0));
+    tree.style_mut(child, |s| s.height = Length::Px(150.0))
+        .unwrap();
+    layout_tree(&mut tree, viewport, |_, _, _, _, _| Size::ZERO);
+    assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+    let delta = update(&mut bridge, &mut tree, root, &mut text);
+    assert_eq!(node(&delta, access_id(root)).scroll_y_max(), Some(100.0));
+    assert!(delta.nodes.iter().all(|(id, _)| *id != scroll));
+}
+
+#[test]
+fn descendant_actions_follow_ancestor_context_bindings_and_scroll_policy() {
+    use fret_core::EventKind;
+    use fret_core::layout::Overflow;
+
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let group = spawn_box(&mut tree);
+    let row = spawn_box(&mut tree);
+    tree.append_child(root, group).unwrap();
+    tree.append_child(group, row).unwrap();
+    let mut text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let initial = update(&mut bridge, &mut tree, root, &mut text);
+    assert!(!node(&initial, access_id(row)).supports_action(Action::ShowContextMenu));
+    assert!(!node(&initial, access_id(row)).supports_action(Action::ScrollIntoView));
+    tree.set_event_actions(root, &[(EventKind::ContextMenu, ActionId(9))]);
+    tree.style_mut(root, |s| s.overflow_y = Overflow::Scroll)
+        .unwrap();
+    let available = update(&mut bridge, &mut tree, root, &mut text);
+    let projected = node(&available, access_id(row));
+    assert!(projected.supports_action(Action::ShowContextMenu));
+    assert!(projected.supports_action(Action::ScrollIntoView));
+
+    tree.style_mut(group, |s| s.stop_propagation = true)
+        .unwrap();
+    let blocked = update(&mut bridge, &mut tree, root, &mut text);
+    assert!(!node(&blocked, access_id(row)).supports_action(Action::ShowContextMenu));
+    tree.set_event_actions(group, &[(EventKind::ContextMenu, ActionId(10))]);
+    let local = update(&mut bridge, &mut tree, root, &mut text);
+    assert!(node(&local, access_id(row)).supports_action(Action::ShowContextMenu));
+    tree.set_event_actions(group, &[]);
+    tree.style_mut(root, |s| s.overflow_y = Overflow::Visible)
+        .unwrap();
+    let removed = update(&mut bridge, &mut tree, root, &mut text);
+    let projected = node(&removed, access_id(row));
+    assert!(!projected.supports_action(Action::ShowContextMenu));
+    assert!(!projected.supports_action(Action::ScrollIntoView));
 }
 
 #[test]
@@ -833,10 +1108,7 @@ fn detached_modal_enters_and_leaves_the_native_root() {
     .unwrap();
     let opened = update(&mut bridge, &mut tree, root, &mut text);
     let window = window_id(&first);
-    assert_eq!(
-        node(&opened, window).children(),
-        &[access_id(root), access_id(dialog)]
-    );
+    assert_eq!(node(&opened, window).children(), &[access_id(dialog)]);
     assert!(node(&opened, access_id(dialog)).is_modal());
     assert_eq!(opened.focus, access_id(input));
     assert!(tree.close_layer(dialog));

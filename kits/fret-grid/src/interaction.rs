@@ -7,6 +7,7 @@ use fret_core::{
     NodeId, PseudoState, TreeError, UiAction, UiTree,
     input::{DragKindId, DragPayload, DragSession, DropTarget, DropZone},
     layout::{EdgeInsets, Length, Position},
+    semantics::SemanticsRole,
 };
 use fret_widgets::virtual_list::NodePool;
 
@@ -22,7 +23,14 @@ pub(crate) struct Slots {
     instance: u32,
     pool: NodePool<GridSlot>,
     parent: Option<NodeId>,
+    collection: Option<CollectionRoot>,
     targets: HashMap<NodeId, GridTile>,
+}
+
+#[derive(Debug)]
+struct CollectionRoot {
+    node: NodeId,
+    defaulted_role: bool,
 }
 
 impl Default for Slots {
@@ -31,6 +39,7 @@ impl Default for Slots {
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             pool: NodePool::default(),
             parent: None,
+            collection: None,
             targets: HashMap::new(),
         }
     }
@@ -53,7 +62,7 @@ impl Grid {
         self.slots.pool.get(&slot)
     }
 
-    /// Reuses nodes for surviving keys and assigns only layout geometry to the slot boxes.
+    /// Reuses nodes for surviving keys and assigns layout and collection metadata to the slots.
     /// `bind` supplies content on each new or recycled slot. Run Fret layout after this call.
     pub fn sync_nodes(
         &mut self,
@@ -74,9 +83,18 @@ impl Grid {
             return Err(GridError::InvalidSize);
         }
         if self.slots.parent != Some(parent) {
-            self.detach_nodes(tree, &mut bind);
+            if self.slots.parent.is_some()
+                || self
+                    .slots
+                    .collection
+                    .as_ref()
+                    .is_some_and(|root| root.node != parent)
+            {
+                self.detach_nodes(tree, &mut bind);
+            }
             self.slots.parent = Some(parent);
         }
+        self.publish_collection_semantics(tree, parent);
         let responsive = self.geometry.flow.is_some();
         tree.set_drop_target(
             parent,
@@ -117,8 +135,32 @@ impl Grid {
         }
 
         self.slots.targets.clear();
+        let lanes = self.lanes();
+        let total = self.collection_size();
         for &tile in &plan.tiles {
-            let node = self.node(tile.slot).ok_or(TreeError::MissingNode)?;
+            let role = match tile.slot {
+                GridSlot::Header(_) => SemanticsRole::Text,
+                GridSlot::Item(_) | GridSlot::Empty(_) => SemanticsRole::Option,
+            };
+            let position = total.and_then(|total| {
+                let index = if let Some(flow) = &self.geometry.flow {
+                    let GridSlot::Item(key) = tile.slot else {
+                        return None;
+                    };
+                    let Place::Flow { section, index } = *self.locations.get(&key)? else {
+                        return None;
+                    };
+                    flow.starts[section].item + index
+                } else {
+                    tile.cell.row * lanes + tile.cell.column
+                };
+                Some((index, total))
+            });
+            let node = self
+                .slots
+                .pool
+                .set_item_semantics(tree, &tile.slot, role, position)
+                .ok_or(TreeError::MissingNode)?;
             set_slot_geometry(tree, node, &tile)?;
             let selected = matches!(tile.slot, GridSlot::Item(key) if self.selected.contains(&key));
             tree.set_pseudo_state(node, PseudoState::SELECTED, selected);
@@ -148,8 +190,61 @@ impl Grid {
         if let Some(parent) = self.slots.parent.take() {
             tree.set_drop_target(parent, None);
         }
+        if let Some(root) = self.slots.collection.take()
+            && let Some(mut sem) = tree.authored_semantics(root.node).cloned()
+        {
+            if root.defaulted_role && sem.role == SemanticsRole::ListBox {
+                sem.role = SemanticsRole::Auto;
+            }
+            sem.size_of_set = None;
+            tree.set_semantics(root.node, Some(sem));
+        }
         self.slots.pool.reconcile(tree, [], change);
         self.slots.targets.clear();
+    }
+
+    pub(super) fn publish_collection_semantics(&mut self, tree: &mut UiTree, parent: NodeId) {
+        let current = tree.authored_semantics(parent);
+        let role = current.map_or(SemanticsRole::Auto, |sem| sem.role);
+        if tree.kind(parent).is_none()
+            || self.slots.parent.is_some_and(|id| id != parent)
+            || !matches!(role, SemanticsRole::Auto | SemanticsRole::ListBox)
+        {
+            return;
+        }
+        let size = self.collection_size();
+        let root = self.slots.collection.get_or_insert(CollectionRoot {
+            node: parent,
+            defaulted_role: false,
+        });
+        root.defaulted_role |= role == SemanticsRole::Auto;
+        if current.is_some_and(|sem| sem.role == SemanticsRole::ListBox && sem.size_of_set == size)
+        {
+            return;
+        }
+        let mut sem = current.cloned().unwrap_or_default();
+        sem.role = SemanticsRole::ListBox;
+        sem.size_of_set = size;
+        tree.set_semantics(parent, Some(sem));
+    }
+
+    pub(super) fn preserve_collection_role(&mut self, parent: NodeId) {
+        if let Some(root) = self
+            .slots
+            .collection
+            .as_mut()
+            .filter(|root| root.node == parent)
+        {
+            root.defaulted_role = false;
+        }
+    }
+
+    fn collection_size(&self) -> Option<usize> {
+        if self.geometry.flow.is_some() {
+            Some(self.locations.len())
+        } else {
+            self.row_count().checked_mul(self.lanes())
+        }
     }
 
     /// Resolves the item during a local or detached Fret drag without moving it.

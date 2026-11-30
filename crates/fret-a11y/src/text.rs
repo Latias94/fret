@@ -1,0 +1,137 @@
+use std::ops::Range;
+
+use accesskit::{Node, NodeId as AccessId, Role, TextPosition, TextSelection};
+use fret_core::text::{Affinity, Caret, SemanticTextRun, TextDirection, TextEditState};
+
+use crate::{Nodes, bounds, synthetic_id};
+
+#[derive(Debug)]
+struct TextRun {
+    id: AccessId,
+    line: usize,
+    bytes: Range<usize>,
+    hard_break: bool,
+    node: Node,
+}
+
+#[derive(Debug)]
+pub(super) struct PublishedText {
+    pub(super) value: Box<str>,
+    runs: Vec<TextRun>,
+}
+
+impl PublishedText {
+    pub(super) fn build(
+        value: &str,
+        geometry: Vec<SemanticTextRun>,
+        previous: Option<Self>,
+        next_id: &mut u64,
+    ) -> (Self, Nodes) {
+        let mut prior = previous.iter().flat_map(|old| &old.runs).peekable();
+        let mut runs = Vec::with_capacity(geometry.len());
+        let mut changes = Vec::new();
+        let mut finish = |run: TextRun, old: Option<&Node>| {
+            if old != Some(&run.node) {
+                changes.push((run.id, run.node.clone()));
+            }
+            runs.push(run);
+        };
+        let mut last = None::<(TextRun, Option<&Node>)>;
+        for span in geometry {
+            while prior.next_if(|old| old.line < span.line).is_some() {}
+            let old = prior.next_if(|old| old.line == span.line);
+            let id = old.map_or_else(|| synthetic_id(next_id), |old| old.id);
+            let mut node = Node::new(Role::TextRun);
+            node.set_value(&value[span.bytes.clone()]);
+            node.set_bounds(bounds(span.bounds));
+            node.set_text_direction(match span.direction {
+                TextDirection::Rtl => accesskit::TextDirection::RightToLeft,
+                _ => accesskit::TextDirection::LeftToRight,
+            });
+            node.set_character_lengths(span.lengths);
+            node.set_character_positions(span.positions);
+            node.set_character_widths(span.widths);
+            node.set_word_starts(span.word_starts);
+            if let Some((mut previous, old)) = last.take() {
+                if previous.line == span.line {
+                    previous.node.set_next_on_line(id);
+                    node.set_previous_on_line(previous.id);
+                }
+                finish(previous, old);
+            }
+            last = Some((
+                TextRun {
+                    id,
+                    line: span.line,
+                    bytes: span.bytes,
+                    hard_break: span.hard_break,
+                    node,
+                },
+                old.map(|old| &old.node),
+            ));
+        }
+        if let Some((run, old)) = last {
+            finish(run, old);
+        }
+        (
+            Self {
+                value: value.into(),
+                runs,
+            },
+            changes,
+        )
+    }
+
+    pub(super) fn ids(&self) -> impl Iterator<Item = AccessId> + '_ {
+        self.runs.iter().map(|run| run.id)
+    }
+
+    pub(super) fn selection(&self, edit: &TextEditState) -> TextSelection {
+        let [anchor, focus] = edit.visual_selection().map(|p| self.position(p));
+        TextSelection { anchor, focus }
+    }
+
+    fn position(&self, Caret { byte, affinity }: Caret) -> TextPosition {
+        let i = self.runs.partition_point(|run| run.bytes.start < byte);
+        let preceding = &self.runs[i.saturating_sub(1)];
+        let run = if affinity == Affinity::Upstream
+            && !(preceding.hard_break && preceding.bytes.end == byte)
+        {
+            preceding
+        } else {
+            let i = self.runs.partition_point(|run| run.bytes.end <= byte);
+            &self.runs[i.min(self.runs.len() - 1)]
+        };
+        let character_index = run
+            .node
+            .character_lengths()
+            .iter()
+            .scan(run.bytes.start, |end, len| {
+                *end += usize::from(*len);
+                Some(*end)
+            })
+            .take_while(|&end| end <= byte)
+            .count();
+        TextPosition {
+            node: run.id,
+            character_index,
+        }
+    }
+
+    pub(super) fn utf16(&self, position: TextPosition) -> Option<(usize, Affinity)> {
+        let run = self.runs.iter().find(|run| run.id == position.node)?;
+        let lengths = run.node.character_lengths();
+        let offset: usize = lengths
+            .get(..position.character_index)?
+            .iter()
+            .map(|&len| usize::from(len))
+            .sum();
+        let byte = run.bytes.start + offset;
+        let affinity = if position.character_index == lengths.len() && !run.bytes.is_empty() {
+            Affinity::Upstream
+        } else {
+            Affinity::Downstream
+        };
+        Some((self.value[..byte].encode_utf16().count(), affinity))
+    }
+}

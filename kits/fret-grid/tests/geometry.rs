@@ -1,3 +1,4 @@
+use fret_core::semantics::SemanticsRole;
 use fret_core::{NodeKind, NodeStyle, PseudoState, UiTree, UiValue};
 use fret_grid::{
     Cell, Grid, GridCategory, GridItem, GridLayout, GridOptions, GridSection, GridSlot,
@@ -160,10 +161,26 @@ fn sparse_matrix_virtualizes_both_axes_and_keeps_only_the_pinned_cell() {
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     for scroll in [[0.0, 0.0], [804.0, 500_015.0], [1_000.0, 960_000.0]] {
         grid.scroll_to(scroll);
-        grid.sync_nodes(&mut tree, root, &[pin], |_, _| {}).unwrap();
+        let plan = grid.sync_nodes(&mut tree, root, &[pin], |_, _| {}).unwrap();
         assert!(tree.children(root).len() <= 7);
-        assert!(grid.node(GridSlot::Item(1)).is_some());
+        let pinned = grid.node(GridSlot::Item(1)).unwrap();
+        let sem = tree.semantic_node(pinned).unwrap();
+        assert_eq!(
+            (sem.role, sem.position_in_set, sem.size_of_set),
+            (SemanticsRole::Option, Some(20_000_000), Some(20_000_000))
+        );
+        let first = grid.node(plan.tiles[0].slot).unwrap();
+        let sem = tree.semantic_node(first).unwrap();
+        assert_eq!(sem.role, SemanticsRole::Option);
+        if scroll == [804.0, 500_015.0] {
+            assert_eq!(sem.position_in_set, Some(10_000_101));
+        }
     }
+    let sem = tree.semantic_node(root).unwrap();
+    assert_eq!(
+        (sem.role, sem.size_of_set),
+        (SemanticsRole::ListBox, Some(20_000_000))
+    );
 }
 
 #[test]
@@ -198,7 +215,7 @@ fn fractional_bands_and_tail_anchor_survive_repeated_large_resizes() {
 #[test]
 fn sticky_header_pushes_off_and_retains_its_keyed_node() {
     let mut grid = responsive();
-    grid.set_sections(vec![section(100, 1..=4), section(200, 5..=6)])
+    grid.set_sections(vec![section(100, 1..=3), section(200, 5..=6)])
         .unwrap();
     grid.set_viewport([80.0, 20.0]).unwrap();
     grid.scroll_to([0.0, 44.0]);
@@ -224,6 +241,22 @@ fn sticky_header_pushes_off_and_retains_its_keyed_node() {
     assert_eq!(plan.tiles.last().unwrap().rect.y, 0.0);
     assert_eq!(grid.node(GridSlot::Header(200)), Some(next));
     assert_eq!(tree.children(root).last().copied(), Some(next));
+    let sem = tree.semantic_node(next).unwrap();
+    assert_eq!((sem.role, sem.position_in_set), (SemanticsRole::Text, None));
+    let item = grid.node(GridSlot::Item(5)).unwrap();
+    let sem = tree.semantic_node(item).unwrap();
+    assert_eq!(
+        (sem.role, sem.position_in_set, sem.size_of_set),
+        (SemanticsRole::Option, Some(4), Some(5))
+    );
+
+    grid.set_sections(vec![section(100, 1..=4), section(200, 5..=6)])
+        .unwrap();
+    grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
+    assert_eq!(grid.node(GridSlot::Item(5)), Some(item));
+    let sem = tree.semantic_node(item).unwrap();
+    assert_eq!((sem.position_in_set, sem.size_of_set), (Some(5), Some(6)));
+    assert_eq!(tree.semantic_node(root).unwrap().size_of_set, Some(6));
 
     grid.set_options(GridOptions {
         sticky_headers: false,

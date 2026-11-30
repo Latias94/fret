@@ -2,7 +2,7 @@
 
 use rustc_hash::FxHashMap;
 
-use super::{Layer, LayerKind, Placement, finite};
+use super::{Interaction, Layer, LayerKind, Placement, finite};
 use crate::{NodeId, PointerId, TreeError, UiTree, layout::Display};
 
 /// A retained content subtree and its hover timing in seconds and logical pixels.
@@ -55,12 +55,20 @@ impl Hover {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Shown {
+    root: NodeId,
+    anchor: NodeId,
+    content: NodeId,
+    hover: Option<Hover>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct TooltipState {
     providers: FxHashMap<NodeId, Provider>,
     anchors: FxHashMap<NodeId, NodeId>,
     pending: Option<Hover>,
-    shown: Option<(Hover, NodeId)>,
+    shown: Option<Shown>,
     suppressed: Option<Hover>,
     dirty: bool,
 }
@@ -101,6 +109,7 @@ impl UiTree {
             self.tooltips.anchors.insert(provider.spec.content, anchor);
             self.tooltips.providers.insert(anchor, provider);
             self.tooltips.dirty = true;
+            self.mark_semantics(anchor);
         }
         Ok(())
     }
@@ -112,7 +121,7 @@ impl UiTree {
             if self
                 .tooltips
                 .shown
-                .is_some_and(|(hover, _)| hover.anchor == anchor)
+                .is_some_and(|shown| shown.anchor == anchor)
             {
                 self.hide_tooltip();
             }
@@ -121,7 +130,12 @@ impl UiTree {
                 .tooltips
                 .suppressed
                 .filter(|hover| hover.anchor != anchor);
+            self.mark_semantics(anchor);
         }
+    }
+
+    pub(crate) fn has_tooltip(&self, anchor: NodeId) -> bool {
+        self.tooltips.providers.contains_key(&anchor)
     }
 
     pub(crate) fn tooltip_hover_changed(&mut self) {
@@ -151,15 +165,97 @@ impl UiTree {
         self.tooltips
             .shown
             .take()
-            .is_some_and(|(_, root)| self.close_layer(root))
+            .is_some_and(|shown| self.tooltip_is_open(shown) && self.close_layer(shown.content))
+    }
+
+    fn tooltip_is_open(&self, shown: Shown) -> bool {
+        self.layers().surface(shown.content) == Some(shown.root)
+            && self.layers().layer(shown.content).is_some_and(|layer| {
+                layer.kind == LayerKind::Tooltip && layer.anchor == Some(shown.anchor)
+            })
+    }
+
+    fn open_tooltip(
+        &mut self,
+        root: NodeId,
+        anchor: NodeId,
+        provider: Provider,
+        hover: Option<Hover>,
+    ) -> bool {
+        let spec = provider.spec;
+        let Some(display) = self.style(spec.content).map(|style| style.display) else {
+            return false;
+        };
+        if self.layers().contains(spec.content) {
+            return false;
+        }
+        let _ = self.style_mut(spec.content, |style| style.display = provider.display);
+        let layer = Layer::new(spec.content, LayerKind::Tooltip).with(|layer| {
+            layer.anchor = Some(anchor);
+            layer.placement = Some(spec.placement);
+            layer.hide_on_close = true;
+        });
+        if self.open_layer(root, layer).is_err() {
+            let _ = self.style_mut(spec.content, |style| style.display = display);
+            return false;
+        }
+        self.tooltips.shown = Some(Shown {
+            root,
+            anchor,
+            content: spec.content,
+            hover,
+        });
+        true
+    }
+
+    pub(crate) fn show_semantic_tooltip(&mut self, root: NodeId, anchor: NodeId) -> bool {
+        let Some(&provider) = self.tooltips.providers.get(&anchor) else {
+            return false;
+        };
+        if let Some(shown) = self.tooltips.shown.filter(|shown| {
+            shown.root == root && shown.anchor == anchor && self.tooltip_is_open(*shown)
+        }) {
+            self.tooltips.shown = Some(Shown {
+                hover: None,
+                ..shown
+            });
+        } else {
+            self.hide_tooltip();
+            if !self.open_tooltip(root, anchor, provider, None) {
+                return false;
+            }
+        }
+        self.tooltips.pending = None;
+        self.tooltips.suppressed = None;
+        true
+    }
+
+    pub(crate) fn hide_semantic_tooltip(&mut self, root: NodeId, anchor: NodeId) -> bool {
+        if !self
+            .tooltips
+            .shown
+            .is_some_and(|shown| shown.root == root && shown.anchor == anchor)
+        {
+            return false;
+        }
+        self.tooltips.suppressed = self
+            .tooltip_candidate(root)
+            .map(|(hover, _)| hover)
+            .filter(|hover| hover.anchor == anchor);
+        self.hide_tooltip()
     }
 
     pub(crate) fn cancel_tooltip(&mut self, root: NodeId) {
+        if self.tooltips.shown.is_some_and(|shown| {
+            shown.hover.is_none() && shown.root != root && self.tooltip_is_open(shown)
+        }) {
+            return;
+        }
         self.tooltips.suppressed = self
             .tooltip_candidate(root)
             .map(|(hover, _)| hover)
             .or(self.tooltips.pending)
-            .or(self.tooltips.shown.map(|(hover, _)| hover));
+            .or(self.tooltips.shown.and_then(|shown| shown.hover));
         self.tooltips.pending = None;
         self.tooltips.dirty = false;
         self.hide_tooltip();
@@ -169,6 +265,17 @@ impl UiTree {
     #[must_use]
     pub fn tick_tooltips(&mut self, root: NodeId, dt: f32) -> bool {
         self.tooltips.dirty = false;
+        if let Some(shown) = self.tooltips.shown.filter(|shown| shown.hover.is_none()) {
+            if self.tooltip_is_open(shown) {
+                if shown.root != root
+                    || self.can_interact_in(root, shown.anchor, Interaction::Focus)
+                {
+                    return false;
+                }
+                return self.hide_tooltip();
+            }
+            self.tooltips.shown = None;
+        }
         let Some((hover, provider)) = self.tooltip_candidate(root) else {
             self.tooltips.pending = None;
             self.tooltips.suppressed = None;
@@ -183,8 +290,9 @@ impl UiTree {
             return false;
         }
         self.tooltips.suppressed = None;
-        if self.tooltips.shown.is_some_and(|(last, content)| {
-            last.same_trigger(hover) && self.layers().contains(content)
+        if self.tooltips.shown.is_some_and(|shown| {
+            shown.hover.is_some_and(|last| last.same_trigger(hover))
+                && self.layers().contains(shown.content)
         }) {
             return false;
         }
@@ -200,29 +308,7 @@ impl UiTree {
             return false;
         }
         self.tooltips.pending = None;
-        let spec = provider.spec;
-        let opened = self
-            .style_mut(spec.content, |style| style.display = provider.display)
-            .is_ok()
-            && self
-                .open_layer(
-                    root,
-                    Layer {
-                        root: spec.content,
-                        kind: LayerKind::Tooltip,
-                        anchor: Some(hover.anchor),
-                        placement: Some(spec.placement),
-                        parent_layer: None,
-                        light_dismiss: false,
-                        click_through_dismiss: false,
-                        block_shortcuts: false,
-                        hide_on_close: true,
-                    },
-                )
-                .is_ok();
-        if opened {
-            self.tooltips.shown = Some((hover, spec.content));
-        }
+        let opened = self.open_tooltip(root, hover.anchor, provider, Some(hover));
         warm || opened
     }
 }

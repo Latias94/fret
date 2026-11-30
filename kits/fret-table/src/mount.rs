@@ -2,7 +2,7 @@ use std::{collections::HashMap, iter::successors};
 
 use fret_core::{
     InputEvent, InputResponse, NodeId, PointerButton, PointerId, TreeError, UiTree,
-    input::PointerCapture, layout::Length,
+    input::PointerCapture, layout::Length, semantics::SemanticsRole,
 };
 use fret_data::{
     DataStore, ValueKind,
@@ -44,7 +44,7 @@ impl Tables {
         mut on_remove: impl FnMut(&UiTree, NodeId),
     ) {
         for &id in &delta.removed {
-            self.remove(tree, id, &mut on_remove);
+            self.remove(tree, id, false, &mut on_remove);
         }
         let mut reset = Vec::new();
         for &id in &delta.sessions_reset {
@@ -60,13 +60,19 @@ impl Tables {
         let Some(mounted) = mounted else { return };
         for &id in delta.spawned.iter().chain(&delta.props_changed) {
             if mounted.tag(id) != Some(DATA_TABLE_TAG.tag) || tree.kind(id).is_none() {
-                self.remove(tree, id, &mut on_remove);
+                let keep_role = self.tables.contains_key(&id)
+                    && mounted.active_prop(store, id, "role").is_some_and(|value| {
+                        value.as_str().and_then(SemanticsRole::from_name)
+                            == Some(SemanticsRole::Table)
+                    });
+                self.remove(tree, id, keep_role, &mut on_remove);
                 continue;
             }
             let state = self
                 .tables
                 .entry(id)
                 .or_insert_with(|| MountedTable::new(id));
+            state.publish_collection_semantics(tree, None);
             let height = mounted
                 .active_prop(store, id, ROW_HEIGHT_PROP)
                 .and_then(|value| value.length());
@@ -93,6 +99,7 @@ impl Tables {
         &mut self,
         tree: &mut UiTree,
         root: NodeId,
+        keep_role: bool,
         on_remove: &mut impl FnMut(&UiTree, NodeId),
     ) {
         if let Some(mut table) = self.tables.remove(&root) {
@@ -104,6 +111,13 @@ impl Tables {
                     on_remove(tree, node);
                 }
             });
+            if let Some(mut sem) = tree.authored_semantics(root).cloned() {
+                if table.defaulted_role && !keep_role && sem.role == SemanticsRole::Table {
+                    sem.role = SemanticsRole::Auto;
+                }
+                sem.size_of_set = None;
+                tree.set_semantics(root, Some(sem));
+            }
         }
     }
 }
@@ -152,6 +166,7 @@ pub struct MountedTable {
     pub table: Table,
     root: NodeId,
     authored_row_height: f32,
+    defaulted_role: bool,
     rows: NodePool<TableRowKey>,
     cells: NodePool<CellKey>,
     pending_cells: Vec<(CellKey, NodeId, Option<CellKey>)>,
@@ -164,6 +179,7 @@ impl MountedTable {
             table: Table::default(),
             root,
             authored_row_height: DEFAULT_ROW_HEIGHT,
+            defaulted_role: false,
             rows: NodePool::default(),
             cells: NodePool::default(),
             pending_cells: Vec::new(),
@@ -271,7 +287,50 @@ impl MountedTable {
             self.clear_nodes(tree, change);
             return Err(error);
         }
+        self.publish_collection_semantics(tree, Some(window.row_count));
+        for row in &window.rows {
+            self.rows.set_item_semantics(
+                tree,
+                &row.row.key,
+                SemanticsRole::Row,
+                Some((row.index, window.row_count)),
+            );
+            if let TableRowKey::Data(row) = &row.row.key {
+                for column in &window.columns {
+                    let key = CellKey {
+                        row: row.clone(),
+                        column: column.key.clone(),
+                    };
+                    self.cells.set_item_semantics(
+                        tree,
+                        &key,
+                        SemanticsRole::Cell,
+                        Some((column.index, window.column_count)),
+                    );
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn publish_collection_semantics(&mut self, tree: &mut UiTree, row_count: Option<usize>) {
+        let current = tree.authored_semantics(self.root);
+        let role = current.map_or(SemanticsRole::Auto, |sem| sem.role);
+        if !matches!(role, SemanticsRole::Auto | SemanticsRole::Table) {
+            return;
+        }
+        let count =
+            row_count.unwrap_or_else(|| current.and_then(|sem| sem.size_of_set).unwrap_or(0));
+        if current
+            .is_some_and(|sem| sem.role == SemanticsRole::Table && sem.size_of_set == Some(count))
+        {
+            return;
+        }
+        let mut sem = current.cloned().unwrap_or_default();
+        sem.role = SemanticsRole::Table;
+        sem.size_of_set = Some(count);
+        tree.set_semantics(self.root, Some(sem));
+        self.defaulted_role |= role == SemanticsRole::Auto;
     }
 
     /// Call after `UiTree::dispatch_input`. On primary down, supply the skin's divider node and

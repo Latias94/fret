@@ -66,6 +66,39 @@ fn focus_find_and_reload_preserve_identity_and_separate_cues() {
 }
 
 #[test]
+fn navigation_only_nodes_can_be_unnamed_and_command_targets_still_need_labels() {
+    use fret_core::layout::Overflow;
+    use fret_core::semantics::SemanticsActions as A;
+
+    let mut ui = tester();
+    let container = ui.tree.children(ui.root())[0];
+    ui.tree
+        .style_mut(container, |style| style.overflow_y = Overflow::Scroll)
+        .unwrap();
+    let child = ui.tree.spawn(NodeKind::Box, NodeStyle::default());
+    ui.tree.append_child(container, child).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(
+        ui.tree
+            .semantic_node(child)
+            .unwrap()
+            .actions
+            .contains(A::SCROLL_INTO_VIEW)
+    );
+    check_a11y_invariants(&ui.snapshot()).unwrap();
+
+    ui.tree
+        .set_click_action(child, Some(fret_core::ActionId(1)));
+    let errors = check_a11y_invariants(&ui.snapshot()).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|message| message
+                == &format!("{child:?} has actions that need an accessible label"))
+    );
+}
+
+#[test]
 fn blocked_pointer_gestures_report_the_hit_without_firing() {
     let mut ui = tester();
     let container = ui.tree.children(ui.root())[0];

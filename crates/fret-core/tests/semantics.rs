@@ -1,0 +1,361 @@
+use fret_core::behaviors::{Layer, LayerKind, Tooltip};
+use fret_core::layout::{
+    LayoutDirection, Length, Overflow, Position, Size, ViewportMetrics, layout_tree,
+};
+use fret_core::observe::SnapshotMode;
+use fret_core::semantics::{
+    A11yChange, HasPopup, LiveRegion, Orientation, SemanticScroll, SemanticsActions as A,
+    SemanticsFlags as F, SemanticsNode, SemanticsRole as R, SourceSpan,
+};
+use fret_core::text::TextEditConfig;
+use fret_core::{
+    ActionId, ChangeSource, CommitPolicy, EditMode, EditPhase, EventKind, InputEvent, NodeKind,
+    NodeStyle, PathId, PointerId, SeatId, UiAction, UiTree, WriteBinding,
+};
+use fret_render::Rect;
+
+fn sized(width: f32, height: f32) -> NodeStyle {
+    NodeStyle::default().with(|style| {
+        style.width = Length::Px(width);
+        style.height = Length::Px(height);
+        style.flex_shrink = 0.0;
+    })
+}
+
+#[test]
+fn authored_metadata_survives_resolution_and_changes_the_semantic_fingerprint() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let option = tree
+        .spawn_child(node, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let list = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut semantics = SemanticsNode::new(R::ComboBox);
+    tree.set_semantics(node, Some(semantics.clone()));
+    let edits: [fn(&mut SemanticsNode); 6] = [
+        |sem| sem.live = Some(LiveRegion::Polite),
+        |sem| sem.position_in_set = Some(1),
+        |sem| sem.size_of_set = Some(1_000),
+        |sem| sem.placeholder = Some("Pick a value".into()),
+        |sem| sem.orientation = Some(Orientation::Vertical),
+        |sem| sem.has_popup = Some(HasPopup::ListBox),
+    ];
+    for edit in edits {
+        let previous = tree.snapshot(SnapshotMode::Public).fingerprint();
+        tree.clear_a11y_dirty();
+        edit(&mut semantics);
+        tree.set_semantics(node, Some(semantics.clone()));
+        assert_eq!(tree.semantic_node(node).unwrap(), semantics);
+        assert_ne!(tree.snapshot(SnapshotMode::Public).fingerprint(), previous);
+        assert_eq!(tree.a11y_dirty().next(), Some((node, A11yChange::Full)));
+    }
+    semantics.active_descendant = Some(option);
+    semantics.controls = vec![list];
+    semantics.owns = vec![option];
+    semantics.described_by = Some(list);
+    tree.set_semantics(node, Some(semantics.clone()));
+    assert_eq!(tree.semantic_node(node).unwrap(), semantics);
+    assert_eq!(R::from_name("combobox"), Some(R::ComboBox));
+    assert_eq!(R::from_name("radio"), Some(R::RadioButton));
+    assert_eq!(R::from_name("row"), Some(R::Row));
+    assert_eq!(R::from_name("cell"), Some(R::Cell));
+}
+
+#[test]
+fn multiline_role_comes_from_edit_config_and_secret_metadata_is_redacted() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let field = tree
+        .spawn_child(
+            root,
+            NodeKind::Text("secret\ntext".into()),
+            NodeStyle::default(),
+        )
+        .unwrap();
+    tree.set_text_input(field, Some(TextEditConfig::default()));
+    assert_eq!(tree.semantic_node(field).unwrap().role, R::TextInput);
+    tree.set_text_input(
+        field,
+        Some(TextEditConfig::default().with(|config| config.multiline = true)),
+    );
+    assert_eq!(
+        tree.semantic_node(field).unwrap().role,
+        R::MultilineTextInput
+    );
+    let span = SourceSpan {
+        file_id: 1,
+        start: 4,
+        len: 10,
+    };
+    tree.set_semantics(
+        field,
+        Some(SemanticsNode::new(R::TextInput).with(|node| {
+            node.label = Some("private".into());
+            node.placeholder = Some("private hint".into());
+            node.live = Some(LiveRegion::Assertive);
+            node.active_descendant = Some(root);
+            node.controls.push(root);
+            node.owns.push(root);
+            node.described_by = Some(root);
+            node.source_span = Some(span);
+        })),
+    );
+    let public = tree.semantic_node(field).unwrap();
+    assert_eq!(public.role, R::MultilineTextInput);
+    assert_eq!(public.value.as_deref(), Some("secret\ntext"));
+    assert!(public.actions.contains(A::EDIT_TEXT | A::SET_VALUE));
+
+    tree.set_semantics(
+        root,
+        Some(SemanticsNode::default().with(|node| node.flags = F::SECRET)),
+    );
+    let redacted = tree.semantic_node(field).unwrap();
+    assert_eq!(
+        redacted,
+        SemanticsNode::new(R::MultilineTextInput).with(|node| {
+            node.flags = F::SECRET;
+            node.source_span = Some(span);
+        })
+    );
+}
+
+#[test]
+fn scroll_actions_reveal_descendants_and_clamp_offsets_on_configured_axes() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        sized(100.0, 50.0).with(|style| {
+            style.overflow_y = Overflow::Scroll;
+        }),
+    );
+    let content = tree
+        .spawn_child(root, NodeKind::Box, sized(100.0, 300.0))
+        .unwrap();
+    let item = tree
+        .spawn_child(
+            content,
+            NodeKind::Box,
+            sized(40.0, 20.0).with(|style| {
+                style.position = Position::Absolute;
+                style.inset.top = Length::Px(160.0);
+            }),
+        )
+        .unwrap();
+    tree.set_semantics(
+        item,
+        Some(SemanticsNode::default().with(|node| node.actions = A::SET_SCROLL_OFFSET)),
+    );
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((300.0, 300.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    assert_eq!(
+        tree.semantic_node(root).unwrap().actions,
+        A::SET_SCROLL_OFFSET | A::SCROLL_DOWN | A::SCROLL_UP
+    );
+    assert_eq!(
+        tree.semantic_node(item).unwrap().actions,
+        A::SCROLL_INTO_VIEW
+    );
+    assert!(!tree.semantic_action_allowed(content, item, A::SCROLL_INTO_VIEW));
+    assert!(!tree.run_semantic_navigation(
+        root,
+        item,
+        A::SET_SCROLL_OFFSET,
+        Some(SemanticScroll::Offset([0.0, 10.0]))
+    ));
+    assert!(!tree.run_semantic_navigation(root, root, A::SCROLL_RIGHT, None));
+    assert!(!tree.run_semantic_navigation(root, root, A::SET_SCROLL_OFFSET, None));
+    assert!(!tree.run_semantic_navigation(
+        root,
+        root,
+        A::SET_SCROLL_OFFSET,
+        Some(SemanticScroll::Offset([0.0, f32::INFINITY]))
+    ));
+    assert!(tree.run_semantic_navigation(root, item, A::SCROLL_INTO_VIEW, None));
+    assert_eq!(tree.scroll_offset(root), [0.0, 130.0]);
+    assert!(tree.run_semantic_navigation(root, root, A::SCROLL_DOWN, None));
+    assert_eq!(tree.scroll_offset(root), [0.0, 180.0]);
+    assert!(tree.run_semantic_navigation(root, root, A::SCROLL_UP, None));
+    assert_eq!(tree.scroll_offset(root), [0.0, 130.0]);
+    assert!(tree.run_semantic_navigation(root, root, A::SCROLL_DOWN, Some(SemanticScroll::Item)));
+    assert_eq!(tree.scroll_offset(root), [0.0, 154.0]);
+    assert!(tree.run_semantic_navigation(
+        root,
+        root,
+        A::SET_SCROLL_OFFSET,
+        Some(SemanticScroll::Offset([100.0, 900.0]))
+    ));
+    assert_eq!(tree.scroll_offset(root), [0.0, 250.0]);
+    assert!(!tree.run_semantic_navigation(root, root, A::SCROLL_DOWN, None));
+}
+
+#[test]
+fn horizontal_scroll_directions_use_physical_coordinates_in_rtl() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        sized(100.0, 40.0).with(|style| {
+            style.direction = LayoutDirection::Rtl;
+            style.overflow_x = Overflow::Scroll;
+        }),
+    );
+    tree.spawn_child(root, NodeKind::Box, sized(300.0, 40.0))
+        .unwrap();
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((400.0, 100.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    assert_eq!(
+        tree.semantic_node(root).unwrap().actions,
+        A::SET_SCROLL_OFFSET | A::SCROLL_LEFT | A::SCROLL_RIGHT
+    );
+    assert!(!tree.run_semantic_navigation(root, root, A::SCROLL_RIGHT, None));
+    assert!(tree.run_semantic_navigation(root, root, A::SCROLL_LEFT, None));
+    assert_eq!(tree.scroll_offset(root), [-100.0, 0.0]);
+    assert!(tree.run_semantic_navigation(root, root, A::SCROLL_RIGHT, None));
+    assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+}
+
+#[test]
+fn context_menu_bubbles_to_the_nearest_binding_within_the_surface_and_scope() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let group = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let target = tree
+        .spawn_child(group, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    tree.set_event_actions(root, &[(EventKind::ContextMenu, ActionId(1))]);
+    assert!(
+        tree.semantic_node(target)
+            .unwrap()
+            .actions
+            .contains(A::SHOW_CONTEXT_MENU)
+    );
+    assert!(!tree.run_semantic_navigation(group, target, A::SHOW_CONTEXT_MENU, None));
+    tree.style_mut(group, |style| style.stop_propagation = true)
+        .unwrap();
+    assert!(
+        !tree
+            .semantic_node(target)
+            .unwrap()
+            .actions
+            .contains(A::SHOW_CONTEXT_MENU)
+    );
+    assert!(!tree.run_semantic_navigation(root, target, A::SHOW_CONTEXT_MENU, None));
+    tree.set_event_actions(group, &[(EventKind::ContextMenu, ActionId(2))]);
+    assert!(tree.run_semantic_navigation(root, target, A::SHOW_CONTEXT_MENU, None));
+    assert!(
+        matches!(tree.take_actions().as_slice(), [UiAction::Trigger {
+        source, action: ActionId(2), source_kind: ChangeSource::Programmatic,
+    }] if *source == group)
+    );
+
+    let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.open_layer(root, Layer::new(modal, LayerKind::Modal))
+        .unwrap();
+    assert!(!tree.run_semantic_navigation(root, target, A::SHOW_CONTEXT_MENU, None));
+    assert!(tree.pending_actions().is_empty());
+}
+
+#[test]
+fn blur_commits_the_primary_editor_and_leaves_other_seats_focused() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let other = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let target = tree
+        .spawn_child(
+            root,
+            NodeKind::Text("a".into()),
+            NodeStyle::default().with(|style| style.focusable = true),
+        )
+        .unwrap();
+    tree.set_text_input(target, Some(TextEditConfig::default()));
+    tree.set_write_bindings(
+        target,
+        &[(
+            "value".into(),
+            WriteBinding {
+                path: PathId(1),
+                commit: CommitPolicy::Blur,
+            },
+        )],
+    );
+    assert!(
+        tree.semantic_node(target)
+            .unwrap()
+            .actions
+            .contains(A::FOCUS | A::BLUR)
+    );
+    let seat = SeatId(1);
+    assert!(tree.set_focus_for_seat(root, seat, target));
+    assert!(!tree.run_semantic_navigation(root, target, A::BLUR, None));
+    assert!(tree.set_focus_in(root, target));
+    assert!(tree.paste_text(root, "b", ChangeSource::Keyboard));
+    assert!(!tree.run_semantic_navigation(other, target, A::BLUR, None));
+    assert!(tree.run_semantic_navigation(root, target, A::BLUR, None));
+    assert_eq!(tree.focused(), None);
+    assert_eq!(tree.focused_for_seat(seat), Some(target));
+    assert!(matches!(tree.pending_actions(), [UiAction::SetPath {
+        mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Programmatic, ..
+    }] if value.as_str() == Some("ab")));
+}
+
+#[test]
+fn semantic_tooltip_stays_open_without_hover_and_only_its_anchor_can_hide_it() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let other = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let anchor = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let sibling = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let sibling_content = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_tooltip(sibling, Some(Tooltip::new(sibling_content)))
+        .unwrap();
+    let content = tree.spawn(NodeKind::Text("Details".into()), NodeStyle::default());
+    tree.set_bounds(root, Rect::new(0.0, 0.0, 100.0, 90.0));
+    tree.set_bounds(anchor, Rect::new(10.0, 10.0, 50.0, 20.0));
+    tree.clear_a11y_dirty();
+    tree.set_tooltip(anchor, Some(Tooltip::new(content)))
+        .unwrap();
+    let caps = A::SHOW_TOOLTIP | A::HIDE_TOOLTIP;
+    assert!(
+        tree.a11y_dirty()
+            .any(|entry| entry == (anchor, A11yChange::Full))
+    );
+    assert!(tree.semantic_node(anchor).unwrap().actions.contains(caps));
+    assert!(!tree.run_semantic_navigation(other, anchor, A::SHOW_TOOLTIP, None));
+    assert!(tree.run_semantic_navigation(root, anchor, A::SHOW_TOOLTIP, None));
+    assert!(!tree.tick_tooltips(root, 1.0));
+    let _ = tree.dispatch_input(other, InputEvent::WindowFocus(false));
+    assert!(tree.layers().contains(content));
+    assert!(!tree.run_semantic_navigation(other, anchor, A::HIDE_TOOLTIP, None));
+    assert!(!tree.run_semantic_navigation(root, sibling, A::HIDE_TOOLTIP, None));
+    let _ = tree.dispatch_input(
+        root,
+        InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            x: 20.0,
+            y: 20.0,
+            delta: [20.0, 20.0],
+        },
+    );
+    assert!(tree.run_semantic_navigation(root, anchor, A::HIDE_TOOLTIP, None));
+    assert!(!tree.tick_tooltips(root, 1.0));
+    assert!(!tree.layers().contains(content));
+    assert_eq!(tree.focused(), None);
+    tree.clear_a11y_dirty();
+    tree.set_tooltip(anchor, None).unwrap();
+    assert!(
+        tree.a11y_dirty()
+            .any(|entry| entry == (anchor, A11yChange::Full))
+    );
+    assert!(!tree.semantic_node(anchor).unwrap().actions.intersects(caps));
+}

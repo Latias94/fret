@@ -500,9 +500,16 @@ impl UiTree {
         };
     }
     pub fn set_event_actions(&mut self, id: NodeId, actions: &[(EventKind, ActionId)]) {
-        let clicked = self.event_action(id, &EventKind::Click);
+        let advertised = [EventKind::Click, EventKind::ContextMenu];
+        let before = advertised
+            .each_ref()
+            .map(|event| self.event_action(id, event).is_some());
         self.set_node_list(id, actions, |node| &mut node.actions);
-        if self.event_action(id, &EventKind::Click) != clicked {
+        if before
+            != advertised
+                .each_ref()
+                .map(|event| self.event_action(id, event).is_some())
+        {
             self.mark_semantics(id);
         }
     }

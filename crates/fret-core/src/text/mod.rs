@@ -6,10 +6,13 @@ mod geometry;
 mod gestures;
 mod history;
 mod ime;
+mod semantics;
 mod typography;
 
-pub use cache::{GlyphFont, SemanticTextRun, TextLayoutCache, semantic_text_runs};
+pub use cache::{GlyphFont, TextLayoutCache};
+pub use geometry::Caret;
 pub use ime::{ImePurpose, ImeQuery, Utf16Range};
+pub use semantics::SemanticTextRun;
 
 use std::{
     num::NonZeroU32,

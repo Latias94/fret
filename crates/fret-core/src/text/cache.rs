@@ -13,14 +13,14 @@ use parley::{
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     Alignment, Blob, Brush, FontData, GenericFamily, GlyphRunPaint, InlineBoxKind,
-    ResolvedTextStyle, RichText, TextContent, TextDirection, TextLayout, TextOverflow,
-    TextPresentation, TextStyle,
+    ResolvedTextStyle, RichText, SemanticTextRun, TextContent, TextDirection, TextLayout,
+    TextOverflow, TextPresentation, TextStyle,
     geometry::MaskMap,
     logical_rect, paint_mark, positive_or,
+    semantics::shape_runs,
     typography::{display_lines, line_advance, line_count, needs_ellipsis},
 };
 use crate::{
@@ -524,6 +524,22 @@ impl TextLayoutCache {
             })
     }
 
+    /// Full logical text runs with character geometry relative to the node's layout box.
+    /// Private text never leaves the text cache through this projection.
+    pub fn semantic_runs(&mut self, tree: &UiTree, id: NodeId) -> Option<Vec<SemanticTextRun>> {
+        let outer = tree.bounds(id).unwrap_or_default();
+        let (entry, content) = self.geometry(tree, id, false)?;
+        if entry.mask.is_some() {
+            return None;
+        }
+        let [sx, sy] = tree.text_edit(id).map_or([0.0; 2], |edit| {
+            let reveal = tree.focused() == Some(id) && tree.selection_edit(id).is_some();
+            edit.set_geometry(entry, content, reveal)
+        });
+        let origin = content.translated([-outer.x - sx, -outer.y - sy]);
+        Some(shape_runs(&entry.text, &entry.layout, origin))
+    }
+
     /// Inline box positions relative to the text content origin, in logical pixels.
     pub fn inline_boxes(
         &mut self,
@@ -853,63 +869,4 @@ impl FontResolver for TextLayoutCache {
             skew_degrees: font.synthesis.skew(),
         })
     }
-}
-
-records! {
-    #[derive()]
-    pub struct SemanticTextRun {
-        pub bytes: Range<usize>, pub line: usize, pub lengths: Vec<u8>, pub word_starts: Vec<u8>,
-    }
-}
-
-/// Divides shaped lines into runs whose character indices, including the end, fit in a byte.
-pub fn semantic_text_runs(value: &str, lines: &[(Range<usize>, Rect)]) -> Vec<SemanticTextRun> {
-    let mut clusters = Vec::new();
-    for (offset, text) in value.grapheme_indices(true) {
-        if let Ok(length) = u8::try_from(text.len()) {
-            clusters.push((offset, length));
-        } else {
-            clusters.extend(
-                text.char_indices()
-                    .map(|(i, ch)| (offset + i, ch.len_utf8() as u8)),
-            );
-        }
-    }
-    let mut words = value
-        .unicode_word_indices()
-        .map(|(offset, _)| offset)
-        .peekable();
-    let (mut remaining, mut end) = (clusters.as_slice(), 0);
-    let mut runs = Vec::new();
-    for (line, (range, _)) in lines.iter().enumerate() {
-        let limit = lines.get(line + 1).map_or(value.len(), |_| range.end);
-        let (clusters, rest) =
-            remaining.split_at(remaining.partition_point(|&(byte, _)| byte < limit));
-        remaining = rest;
-        for chunk in clusters
-            .chunks(usize::from(u8::MAX))
-            .chain((clusters.is_empty() && rest.is_empty()).then_some(clusters))
-        {
-            let start = end;
-            end = chunk
-                .last()
-                .map_or(start, |&(byte, len)| byte + usize::from(len));
-            let word_starts = std::iter::from_fn(|| words.next_if(|&byte| byte < end))
-                .filter_map(|byte| {
-                    chunk
-                        .binary_search_by_key(&byte, |&(offset, _)| offset)
-                        .ok()
-                })
-                .map(|index| index as u8)
-                .collect();
-            let lengths = chunk.iter().map(|&(_, len)| len).collect();
-            runs.push(SemanticTextRun {
-                bytes: start..end,
-                line,
-                lengths,
-                word_starts,
-            });
-        }
-    }
-    runs
 }

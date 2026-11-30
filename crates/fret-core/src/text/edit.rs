@@ -573,7 +573,8 @@ impl UiTree {
 }
 
 impl TextEditState {
-    pub(super) fn visual_selection(&self) -> [Caret; 2] {
+    /// Selection anchor and focus, with their visual affinities.
+    pub fn visual_selection(&self) -> [Caret; 2] {
         std::array::from_fn(|i| Caret {
             byte: self.selection[i],
             affinity: self.affinity[i],

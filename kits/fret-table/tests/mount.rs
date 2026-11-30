@@ -5,6 +5,7 @@ use fret_core::{
     UiValue, WriteBinding,
     input::{DragKindId, DragPayload, KeyCode, KeyStroke, Modifiers, PointerPhase},
     layout::{Size, ViewportMetrics, layout_tree},
+    semantics::SemanticsRole,
 };
 use fret_data::{
     DataStore,
@@ -256,6 +257,8 @@ fn cell(row: &str, column: &str) -> CellKey {
 #[test]
 fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nodes() {
     let mut ui = Fixture::new();
+    let sem = ui.tree.semantic_node(ui.id).unwrap();
+    assert_eq!((sem.role, sem.size_of_set), (SemanticsRole::Table, Some(0)));
     let table = ui.tables.get_mut(ui.id).unwrap();
     assert_eq!(table.table.row_height(), 10.5);
     table
@@ -281,6 +284,7 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     let cell = table.cell_node(&cell("one", "name")).unwrap();
     assert_eq!(ui.tree.parent(row), Some(ui.id));
     assert_eq!(ui.tree.parent(cell), Some(row));
+    assert_eq!(ui.tree.semantic_node(ui.id).unwrap().size_of_set, Some(2));
 
     let height = ui.store.key::<f64>("row_height");
     let _ = ui.store.set_typed(height, 18.75);
@@ -348,6 +352,8 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     assert!(ui.tables.get(ui.id).is_none());
     assert!(ui.tree.kind(row).is_none() && ui.tree.kind(cell).is_none());
     assert_eq!(ui.tree.children(ui.id), [ui.divider]);
+    let sem = ui.tree.semantic_node(ui.id).unwrap();
+    assert_eq!((sem.role, sem.size_of_set), (SemanticsRole::Box, None));
     let _ = ui.store.set(slot_width, UiValue::I64(50));
     assert_eq!(ui.store.flush(&mut ui.tree).bindings_evaluated, 0);
 
@@ -386,6 +392,19 @@ fn virtual_nodes_preserve_surviving_keys_and_rebind_reused_cells() {
     let stable_row = table.row_node(&row("two")).unwrap();
     let stable_cell = table.cell_node(&cell("two", "name")).unwrap();
     let reused_cell = table.cell_node(&cell("one", "name")).unwrap();
+    let position = |tree: &UiTree, node, role| {
+        let sem = tree.semantic_node(node).unwrap();
+        assert_eq!(sem.role, role);
+        (sem.position_in_set, sem.size_of_set)
+    };
+    assert_eq!(
+        position(&ui.tree, stable_row, SemanticsRole::Row),
+        (Some(2), Some(3))
+    );
+    assert_eq!(
+        position(&ui.tree, stable_cell, SemanticsRole::Cell),
+        (Some(1), Some(2))
+    );
     let live_count = ui.tree.len();
     let second = table.table.window(WindowRequest {
         scroll: [0.0, 10.5],
@@ -411,6 +430,11 @@ fn virtual_nodes_preserve_surviving_keys_and_rebind_reused_cells() {
     assert_eq!(ui.tree.len(), live_count);
     assert_eq!(table.row_node(&row("two")), Some(stable_row));
     assert_eq!(table.cell_node(&cell("two", "name")), Some(stable_cell));
+    let third = table.row_node(&row("three")).unwrap();
+    assert_eq!(
+        position(&ui.tree, third, SemanticsRole::Row),
+        (Some(3), Some(3))
+    );
 
     let moved = table.table.window(WindowRequest {
         scroll: [40.0, 10.5],
@@ -423,6 +447,35 @@ fn virtual_nodes_preserve_surviving_keys_and_rebind_reused_cells() {
     assert!(table.cell_node(&cell("two", "name")).is_none());
     let current = table.cell_node(&cell("two", "value")).unwrap();
     assert_eq!(ui.tree.parent(current), Some(stable_row));
+    assert_eq!(
+        position(&ui.tree, current, SemanticsRole::Cell),
+        (Some(2), Some(2))
+    );
+
+    table
+        .table
+        .set_rows(["new", "one", "two", "three"].map(Row::new).into())
+        .unwrap();
+    assert!(table.table.set_column_visible("name", false));
+    let changed = table.table.window(WindowRequest {
+        scroll: [0.0, 21.0],
+        ..request
+    });
+    table
+        .reconcile_nodes(&mut ui.tree, &changed, |_, _| {
+            panic!("the window's keys survived")
+        })
+        .unwrap();
+    assert_eq!(table.row_node(&row("two")), Some(stable_row));
+    assert_eq!(table.cell_node(&cell("two", "value")), Some(current));
+    assert_eq!(
+        position(&ui.tree, stable_row, SemanticsRole::Row),
+        (Some(3), Some(4))
+    );
+    assert_eq!(
+        position(&ui.tree, current, SemanticsRole::Cell),
+        (Some(1), Some(1))
+    );
 }
 
 #[test]

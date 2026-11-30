@@ -94,9 +94,10 @@ pub(super) struct EditViewport {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Caret {
-    pub(super) byte: usize,
-    pub(super) affinity: Affinity,
+/// A UTF-8 text position and the visual side it belongs to at an ambiguous boundary.
+pub struct Caret {
+    pub byte: usize,
+    pub affinity: Affinity,
 }
 
 #[derive(Debug)]

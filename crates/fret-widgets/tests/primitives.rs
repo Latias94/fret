@@ -6,6 +6,7 @@ use fret_core::{
     input::{CueId, CueSpec, CueTrigger, DragKindId, KeyCode, KeyStroke, Modifiers, PhysicalKey},
     layout::{Display, FlexDirection, Length, Size, ViewportMetrics, layout_tree},
     paint::extract_draw_list,
+    semantics::{HasPopup, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
 };
 use fret_data::{DataStore, PathOrigin};
@@ -859,6 +860,81 @@ fn hardware_escape_cancels_typed_drag_number() {
 }
 
 #[test]
+fn dropdown_exposes_collection_size_and_tracks_focus_separately_from_selection() {
+    let mut ui = Ui::new();
+    let dropdown = ui.spawn(
+        Primitive::Dropdown(Dropdown {
+            options: vec!["A".into(), "B".into(), "C".into()],
+            selected: Some(1),
+            path: None,
+        }),
+        fixed(100.0, 24.0),
+    );
+    let list = ui.widgets.dropdown_layer(dropdown).unwrap();
+    let state = |tree: &UiTree| tree.semantic_node(dropdown).unwrap();
+    let closed = state(&ui.tree);
+    assert_eq!(closed.role, SemanticsRole::ComboBox);
+    assert_eq!(closed.has_popup, Some(HasPopup::ListBox));
+    assert_eq!(closed.controls, [list]);
+    assert!(closed.actions.contains(SemanticsActions::ACTIVATE));
+    assert!(!closed.flags.contains(SemanticsFlags::EXPANDED));
+    assert_eq!(closed.active_descendant, None);
+
+    ui.layout();
+    assert!(ui.tree.set_focus_in(ui.root, dropdown));
+    assert!(ui.key(KeyCode::Enter).consumed);
+    ui.layout();
+    let list_state = ui.tree.semantic_node(list).unwrap();
+    assert_eq!(list_state.role, SemanticsRole::ListBox);
+    assert!(!list_state.flags.contains(SemanticsFlags::HIDDEN));
+    assert_eq!(list_state.size_of_set, Some(3));
+    let options = ui.tree.children(list).to_vec();
+    for (index, &option) in options.iter().enumerate() {
+        let item = ui.tree.semantic_node(option).unwrap();
+        assert_eq!(item.role, SemanticsRole::Option);
+        assert_eq!(item.position_in_set, Some(index + 1));
+        assert_eq!(item.size_of_set, Some(3));
+        assert_eq!(item.flags.contains(SemanticsFlags::SELECTED), index == 1);
+    }
+    let opened = state(&ui.tree);
+    assert!(opened.flags.contains(SemanticsFlags::EXPANDED));
+    assert_eq!(opened.active_descendant, Some(options[1]));
+    assert_eq!(ui.tree.focused(), Some(options[1]));
+
+    ui.tree.clear_a11y_dirty();
+    assert!(ui.key(KeyCode::Arrow(NavDirection::Down)).consumed);
+    let moved = state(&ui.tree);
+    assert_eq!(moved.active_descendant, Some(options[2]));
+    assert_eq!(moved.value.as_deref(), Some("B"));
+    assert!(ui.tree.a11y_dirty().any(|(id, _)| id == dropdown));
+
+    assert!(ui.tree.set_focus_in(ui.root, options[0]));
+    ui.widgets.prune(&mut ui.tree);
+    assert_eq!(state(&ui.tree).active_descendant, Some(options[0]));
+    assert!(ui.widgets.set_value(&mut ui.tree, dropdown, "C".into()));
+    assert_eq!(state(&ui.tree).value.as_deref(), Some("C"));
+    assert_eq!(state(&ui.tree).active_descendant, Some(options[0]));
+
+    assert!(ui.key(KeyCode::Enter).consumed);
+    let selected = state(&ui.tree);
+    assert_eq!(selected.value.as_deref(), Some("A"));
+    assert_eq!(selected.active_descendant, None);
+    assert!(!selected.flags.contains(SemanticsFlags::EXPANDED));
+    assert_eq!(ui.tree.focused(), Some(dropdown));
+
+    assert!(ui.key(KeyCode::Enter).consumed);
+    assert!(ui.key(KeyCode::Escape).consumed);
+    assert_eq!(state(&ui.tree).active_descendant, None);
+    assert!(!state(&ui.tree).flags.contains(SemanticsFlags::EXPANDED));
+
+    assert!(ui.key(KeyCode::Enter).consumed);
+    assert!(ui.tree.close_layer(list));
+    ui.widgets.prune(&mut ui.tree);
+    assert_eq!(state(&ui.tree).active_descendant, None);
+    assert!(!state(&ui.tree).flags.contains(SemanticsFlags::EXPANDED));
+}
+
+#[test]
 fn dropdown_roves_gamepad_focus_flips_and_returns_focus_to_its_trigger() {
     let mut ui = Ui::new();
     ui.spawn(Primitive::Box, fixed(110.0, 280.0));
@@ -904,6 +980,9 @@ fn dropdown_roves_gamepad_focus_flips_and_returns_focus_to_its_trigger() {
     assert!(!ui.tree.layers().contains(menu));
     assert_eq!(ui.tree.style(menu).unwrap().display, Display::None);
     assert!(ui.tree.pending_actions().is_empty());
+    let semantic = ui.tree.semantic_node(dropdown).unwrap();
+    assert_eq!(semantic.active_descendant, None);
+    assert!(!semantic.flags.contains(SemanticsFlags::EXPANDED));
 }
 
 #[test]
@@ -949,6 +1028,10 @@ fn second_seat_selects_dropdown_and_receives_open_close_and_value_cues() {
     assert!(ui.send(confirm()).consumed);
     assert!(ui.tree.layers().contains(menu));
     assert_eq!(ui.tree.focused_for_seat(player_two), Some(options[0]));
+    assert_eq!(
+        ui.tree.semantic_node(dropdown).unwrap().active_descendant,
+        ui.tree.focused().filter(|id| options.contains(id))
+    );
     assert_eq!(ui.tree.active_input_device(), ActiveInputDevice::Mouse);
     ui.layout();
     assert_eq!(

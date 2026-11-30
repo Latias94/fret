@@ -1,6 +1,5 @@
 //! The host-neutral semantics shared by accessibility, inspection, and headless tests.
 
-use crate::EventKind;
 use std::hash::{Hash, Hasher};
 
 use bitflags::bitflags;
@@ -8,7 +7,8 @@ use slotmap::{Key, KeyData};
 use smol_str::SmolStr;
 
 use crate::{
-    ChangeSource, DirtyFlags, EditMode, EditPhase, NodeId, NodeKind, PseudoState, UiTree, UiValue,
+    ChangeSource, DirtyFlags, EditMode, EditPhase, EventKind, NodeId, NodeKind, NodeStyle,
+    PseudoState, SeatId, UiTree, UiValue,
     behaviors::{Interaction, LayerKind, accepts_focus},
     layout::Display,
     observe::InvalidationCause,
@@ -28,7 +28,14 @@ records! {
     pub enum SemanticsRole {
         #[default] Auto, Box, Text, TextInput, Button, Image, Viewport, Custom, ScrollView,
         CheckBox, ListBox, Option, Tree, TreeItem, Tabs, Tab, TabPanel, SpinButton, Dialog,
+        ComboBox, MultilineTextInput, Switch, Slider, RadioButton, Table, Row, Cell, Alert, Status,
     }
+    #[derive(Clone, Copy, Eq, PartialEq, Hash)]
+    pub enum LiveRegion { Polite, Assertive }
+    #[derive(Clone, Copy, Eq, PartialEq, Hash)]
+    pub enum Orientation { Horizontal, Vertical }
+    #[derive(Clone, Copy, Eq, PartialEq, Hash)]
+    pub enum HasPopup { Menu, ListBox, Tree, Grid, Dialog }
     #[derive(Clone, Copy, Default, Eq, PartialEq, Hash)]
     /// A byte range in one source document.
     pub struct SourceSpan { pub file_id: u32, pub start: usize, pub len: usize }
@@ -44,6 +51,16 @@ records! {
         pub description: Option<SmolStr>, pub test_id: Option<SmolStr>, pub flags: SemanticsFlags,
         pub actions: SemanticsActions, pub numeric: Option<SemanticsNumeric>,
         pub labelled_by: Option<NodeId>, pub described_by: Option<NodeId>, pub source_span: Option<SourceSpan>,
+        pub live: Option<LiveRegion>,
+        pub active_descendant: Option<NodeId>,
+        /// One-based position within the full collection, including unrealized items.
+        pub position_in_set: Option<usize>,
+        pub size_of_set: Option<usize>,
+        pub placeholder: Option<SmolStr>,
+        pub orientation: Option<Orientation>,
+        pub has_popup: Option<HasPopup>,
+        pub controls: Vec<NodeId>,
+        pub owns: Vec<NodeId>,
     }
 }
 
@@ -66,7 +83,7 @@ bitflags! {
         const INVALID = 1 << 13;
     }
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-    pub struct SemanticsActions: u8 {
+    pub struct SemanticsActions: u32 {
         const ACTIVATE = 1 << 0;
         const FOCUS = 1 << 1;
         const EDIT_TEXT = 1 << 2;
@@ -75,7 +92,35 @@ bitflags! {
         const DECREMENT = 1 << 5;
         const EXPAND = 1 << 6;
         const COLLAPSE = 1 << 7;
+        const SCROLL_INTO_VIEW = 1 << 8;
+        const SET_SCROLL_OFFSET = 1 << 9;
+        const SCROLL_UP = 1 << 10;
+        const SCROLL_DOWN = 1 << 11;
+        const SCROLL_LEFT = 1 << 12;
+        const SCROLL_RIGHT = 1 << 13;
+        const SHOW_CONTEXT_MENU = 1 << 14;
+        const BLUR = 1 << 15;
+        const SHOW_TOOLTIP = 1 << 16;
+        const HIDE_TOOLTIP = 1 << 17;
     }
+}
+
+const SCROLL_X: A = A::SCROLL_LEFT.union(A::SCROLL_RIGHT);
+const SCROLL_Y: A = A::SCROLL_UP.union(A::SCROLL_DOWN);
+const TOOLTIP_ACTIONS: A = A::SHOW_TOOLTIP.union(A::HIDE_TOOLTIP);
+const NAVIGATION_ACTIONS: A = A::SCROLL_INTO_VIEW
+    .union(A::SET_SCROLL_OFFSET)
+    .union(SCROLL_X)
+    .union(SCROLL_Y)
+    .union(A::SHOW_CONTEXT_MENU)
+    .union(A::BLUR)
+    .union(TOOLTIP_ACTIONS);
+
+/// Additional input for absolute or directional semantic scrolling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SemanticScroll {
+    Offset([f32; 2]),
+    Item,
 }
 
 impl SemanticsRole {
@@ -86,12 +131,17 @@ impl SemanticsRole {
             "box" | "generic" => Self::Box,
             "text" | "label" => Self::Text,
             "textbox" | "text-input" => Self::TextInput,
+            "textarea" | "text-area" | "multiline-text-input" => Self::MultilineTextInput,
             "button" => Self::Button,
             "img" | "image" => Self::Image,
             "viewport" => Self::Viewport,
             "custom" => Self::Custom,
             "scroll-view" => Self::ScrollView,
             "checkbox" | "check-box" => Self::CheckBox,
+            "combobox" | "combo-box" => Self::ComboBox,
+            "switch" => Self::Switch,
+            "slider" => Self::Slider,
+            "radio" | "radio-button" => Self::RadioButton,
             "listbox" | "list-box" => Self::ListBox,
             "option" => Self::Option,
             "tree" => Self::Tree,
@@ -101,6 +151,11 @@ impl SemanticsRole {
             "tabpanel" | "tab-panel" => Self::TabPanel,
             "spinbutton" | "spin-button" => Self::SpinButton,
             "dialog" => Self::Dialog,
+            "table" => Self::Table,
+            "row" => Self::Row,
+            "cell" => Self::Cell,
+            "alert" => Self::Alert,
+            "status" => Self::Status,
             _ => return None,
         })
     }
@@ -123,8 +178,13 @@ impl SemanticsNode {
     accessors! {
         pub(crate) fn hash(&self, hash: &mut impl Hasher) -> () = (
             (self.role, self.flags, self.actions, self.labelled_by, self.described_by, self.source_span),
-            (&self.label, &self.value, &self.description, &self.test_id),
+            (&self.label, &self.value, &self.description, &self.test_id, &self.placeholder),
             self.numeric.map(|n| [n.value, n.min, n.max, n.step].map(f64::to_bits)),
+            (
+                self.live, self.active_descendant, self.position_in_set, self.size_of_set,
+                self.orientation, self.has_popup,
+            ),
+            (&self.controls, &self.owns),
         ).hash(hash);
     }
 }
@@ -148,6 +208,9 @@ impl UiTree {
     accessors! {
         pub fn authored_semantics(&self, id: NodeId) -> Option<&SemanticsNode> = self.semantics.get(id);
         pub fn semantic_action_allowed(&self, root: NodeId, id: NodeId, action: SemanticsActions) -> bool = {
+            if action.intersects(NAVIGATION_ACTIONS) {
+                return self.semantic_navigation_target(root, id, action).is_some();
+            }
             let intent = if action == A::ACTIVATE { Interaction::Activate } else if action.intersects(A::EDIT_TEXT | A::SET_VALUE | A::INCREMENT | A::DECREMENT) {
                 Interaction::Edit
             } else { Interaction::Focus };
@@ -239,14 +302,140 @@ impl UiTree {
         };
     }
 
+    /// Applies a navigation action within the given surface. Directional actions default to
+    /// one viewport in physical coordinates. An absolute offset is in layout pixels.
+    #[must_use]
+    pub fn run_semantic_navigation(
+        &mut self,
+        root: NodeId,
+        id: NodeId,
+        action: SemanticsActions,
+        scroll: Option<SemanticScroll>,
+    ) -> bool {
+        let Some(target) = self.semantic_navigation_target(root, id, action) else {
+            return false;
+        };
+        match action {
+            A::SCROLL_INTO_VIEW => self.scroll_into_view(root, id),
+            A::SET_SCROLL_OFFSET => match scroll {
+                Some(SemanticScroll::Offset(offset)) if offset.iter().all(|v| v.is_finite()) => {
+                    self.set_scroll_offset(id, offset)
+                }
+                _ => false,
+            },
+            A::SCROLL_UP => self.step_semantic_scroll(id, [0.0, -1.0], scroll),
+            A::SCROLL_DOWN => self.step_semantic_scroll(id, [0.0, 1.0], scroll),
+            A::SCROLL_LEFT => self.step_semantic_scroll(id, [-1.0, 0.0], scroll),
+            A::SCROLL_RIGHT => self.step_semantic_scroll(id, [1.0, 0.0], scroll),
+            A::SHOW_CONTEXT_MENU => {
+                self.trigger(target, &EventKind::ContextMenu, ChangeSource::Programmatic)
+            }
+            A::BLUR => {
+                self.clear_focus_for_seat(SeatId::PRIMARY);
+                true
+            }
+            A::SHOW_TOOLTIP => self.show_semantic_tooltip(root, id),
+            A::HIDE_TOOLTIP => self.hide_semantic_tooltip(root, id),
+            _ => false,
+        }
+    }
+
+    fn step_semantic_scroll(
+        &mut self,
+        id: NodeId,
+        [dx, dy]: [f32; 2],
+        scroll: Option<SemanticScroll>,
+    ) -> bool {
+        let Some(bounds) = self.bounds(id) else {
+            return false;
+        };
+        let [width, height] = match scroll {
+            Some(SemanticScroll::Item) => [bounds.width.min(24.0), bounds.height.min(24.0)],
+            Some(SemanticScroll::Offset(_)) => return false,
+            None => [bounds.width, bounds.height],
+        };
+        let [x, y] = self.scroll_offset(id);
+        self.set_scroll_offset(id, [x + dx * width, y + dy * height])
+    }
+
+    fn semantic_navigation_target(
+        &self,
+        root: NodeId,
+        id: NodeId,
+        action: SemanticsActions,
+    ) -> Option<NodeId> {
+        let allowed = |node| self.can_interact_in(root, node, Interaction::Focus);
+        if !allowed(id) {
+            return None;
+        }
+        let supported = match action {
+            A::SCROLL_INTO_VIEW => self.has_scroll_ancestor(id, Some(root)),
+            A::SET_SCROLL_OFFSET
+            | A::SCROLL_UP
+            | A::SCROLL_DOWN
+            | A::SCROLL_LEFT
+            | A::SCROLL_RIGHT => self.semantic_scroll_actions(id).contains(action),
+            A::SHOW_CONTEXT_MENU => {
+                return self
+                    .semantic_context_menu_owner(id, Some(root))
+                    .filter(|&owner| owner == id || allowed(owner));
+            }
+            A::BLUR => self.focused() == Some(id),
+            A::SHOW_TOOLTIP | A::HIDE_TOOLTIP => self.has_tooltip(id),
+            _ => false,
+        };
+        supported.then_some(id)
+    }
+
+    fn semantic_scroll_actions(&self, id: NodeId) -> A {
+        let [x, y] = self.style(id).map_or([false; 2], NodeStyle::scroll_axes);
+        let mut actions = A::empty();
+        actions.set(A::SET_SCROLL_OFFSET, x || y);
+        actions.set(SCROLL_X, x);
+        actions.set(SCROLL_Y, y);
+        actions
+    }
+
+    fn has_scroll_ancestor(&self, id: NodeId, root: Option<NodeId>) -> bool {
+        if root == Some(id) {
+            return false;
+        }
+        for parent in self.ancestors(id).skip(1) {
+            if self.style(parent).is_some_and(NodeStyle::scrolls) {
+                return true;
+            }
+            if root == Some(parent) {
+                break;
+            }
+        }
+        false
+    }
+
+    fn semantic_context_menu_owner(&self, id: NodeId, root: Option<NodeId>) -> Option<NodeId> {
+        for node in self.ancestors(id) {
+            if self.event_action(node, &EventKind::ContextMenu).is_some() {
+                return Some(node);
+            }
+            if root == Some(node) || self.style(node).is_some_and(|style| style.stop_propagation) {
+                break;
+            }
+        }
+        None
+    }
+
     /// Resolves native semantics and redacts private content before it leaves the retained tree.
     pub fn semantic_node(&self, id: NodeId) -> Option<SemanticsNode> {
         let kind = self.kind(id)?;
         let mut node = self.authored_semantics(id).cloned().unwrap_or_default();
         node.flags = self.semantic_flags(id);
         let click = self.event_action(id, &EventKind::Click).is_some();
-        let input = self.is_text_input(id);
-        if node.role == R::Auto {
+        let config = self.text_edit(id).and_then(TextEditState::config);
+        let input = config.is_some();
+        if config.is_some_and(|config| config.multiline)
+            && matches!(node.role, R::Auto | R::TextInput)
+        {
+            node.role = R::MultilineTextInput;
+        } else if node.role == R::Auto {
             node.role = match kind {
                 _ if click => R::Button,
                 NodeKind::Box if self.style(id)?.scrolls() => R::ScrollView,
@@ -264,8 +453,23 @@ impl UiTree {
             input.then_some(A::EDIT_TEXT | A::SET_VALUE),
         ];
         node.actions.extend(defaults.into_iter().flatten());
+        node.actions.remove(NAVIGATION_ACTIONS);
         if node.flags.intersects(F::DISABLED | F::HIDDEN) {
             node.actions = A::empty();
+        } else {
+            node.actions.insert(self.semantic_scroll_actions(id));
+            node.actions
+                .set(A::SCROLL_INTO_VIEW, self.has_scroll_ancestor(id, None));
+            node.actions.set(
+                A::SHOW_CONTEXT_MENU,
+                self.semantic_context_menu_owner(id, None).is_some(),
+            );
+            node.actions.set(
+                A::BLUR,
+                node.actions.contains(A::FOCUS)
+                    || self.pseudo_state(id).contains(PseudoState::FOCUSED),
+            );
+            node.actions.set(TOOLTIP_ACTIONS, self.has_tooltip(id));
         }
         if node.flags.intersects(F::READ_ONLY | F::SECRET) {
             node.actions

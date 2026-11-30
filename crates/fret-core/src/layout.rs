@@ -759,6 +759,7 @@ fn layout_surface(
             capped,
             fixed_root,
             measure: &mut leaf,
+            a11y_dirty: &mut tree.a11y_dirty,
         };
         compute_root_layout(&mut solve, taffy_id(root), available);
         if parent.is_some() {

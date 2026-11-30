@@ -61,6 +61,8 @@ pub struct WindowRequest<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisibleRow {
     pub row: TableRow,
+    /// Zero-based index in the full projected row order, including group headers.
+    pub index: usize,
     pub y: f64,
     pub height: f64,
     pub sticky: bool,
@@ -79,6 +81,8 @@ pub struct TableWindow {
     /// Add to the requested scroll position before presenting this window.
     pub scroll_delta: [f64; 2],
     center_clip: Range<f64>,
+    row_count: usize,
+    column_count: usize,
 }
 
 impl TableWindow {
@@ -376,6 +380,7 @@ impl Table {
                 let sticky = row_plan.sticky.filter(|header| header.index == index);
                 VisibleRow {
                     row: self.order.rows[index].clone(),
+                    index,
                     y: sticky
                         .map_or_else(|| axis.prefix(index) - row_plan.scroll_offset, |h| h.offset),
                     height,
@@ -395,6 +400,8 @@ impl Table {
             scroll: [columns.scroll, row_plan.scroll_offset],
             scroll_delta: [columns.scroll - scroll[0], row_plan.scroll_delta],
             center_clip: columns.clip,
+            row_count: count,
+            column_count: columns.count,
         }
     }
 }

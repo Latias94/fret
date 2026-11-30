@@ -50,12 +50,13 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 - Reject conflicting accessibility text edits while IME preedit composition is active so CJK composition is never dropped or double-committed.
 
 ### 4. Host-Neutral Incremental Semantics & AccessKit (`fret-core::semantics` + `fret-a11y`)
-- `fret-core` NEVER depends on `accesskit`. It stores a sparse `SemanticsNode` column (`SemanticsRole`, `label`, `value`, `description`, `test_id`, `SemanticsFlags` including `FOCUSABLE | DISABLED | READ_ONLY | CHECKED | MIXED | EXPANDED | SELECTED | MODAL | HIDDEN | SECRET | AGENT_HIDDEN | CONFIRM_REQUIRED | DEBUG_OVERLAY`, `SemanticsActions`, `numeric`, `labelled_by`, `source_span`).
+- `fret-core` NEVER depends on `accesskit`. It stores a sparse `SemanticsNode` column with the role, label, value, description, flags, action capabilities, numeric range, live priority, placeholder, orientation, popup kind, relationships, and source information. Virtualized items keep their one-based logical position and full collection size as their retained nodes enter and leave the viewport.
 - **Incremental A11y Invariants**:
   - Structural mutations (`append_child`, `remove_subtree`) MUST mark `DirtyFlags::A11Y` on the modified `parent` so AccessKit always receives updated child lists.
 - Track `a11y_dirty` separately from per-frame paint. `A11yChange::Transform` records scroll and transform changes. Full updates include topology, bounds, and semantic properties. The adapter projects only while active.
-- Publish parent-local bounds and compose each scroll or local transform through AccessKit. A scroll viewport keeps its clipping bounds and owns a fixed-size transform node above its child list. Scrolling updates that transform without rebuilding descendant nodes or text runs.
-- Use bit 63 for synthetic projection nodes and `Role::TextRun` IDs. Chunk text runs at 255 graphemes so AccessKit's `u8` word starts remain valid.
+- Publish parent-local bounds and compose each scroll or local transform through AccessKit. A scroll viewport exposes its logical offset and range and owns a fixed-size transform node above its child list. Scrolling updates the viewport and its transform without rebuilding descendant nodes or text runs.
+- Use bit 63 for synthetic projection nodes and `Role::TextRun` IDs. Reuse each projected line's run IDs while editing it. Directional runs carry Parley's character advances and local bounds and contain at most 255 characters so AccessKit's `u8` word starts remain valid. Preserve both sides of a soft-wrap boundary and publish an empty caret run after a trailing hard break.
+- Project the active modal branch and its overlays while it is open. Gate published focus on OS window activation, preserving Fret's internal focus and editor state across window blur.
 - `fret-a11y` consumes `a11y_dirty` nodes to emit incremental `accesskit::TreeUpdate` patches. It validates `ActionRequest`s against the presented input scope and node capabilities, then routes native edits or hands `SemanticActionRequest` to the application's controllers. `GraftTarget` supplies the logical tree ID and scale. Window hosts deliver the updates in order to their platform adapter. [ADR-0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md)
 
 ## Consequences

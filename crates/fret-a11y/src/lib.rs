@@ -2,33 +2,35 @@
 
 pub use accesskit;
 
+mod text;
+
 use std::{
     collections::{HashMap, HashSet},
     iter::successors,
-    ops::Range,
 };
 
 use accesskit::{
-    Action, ActionData, ActionRequest, Affine, Node, NodeId as AccessId, Role, TextPosition,
-    TextSelection, Toggled, TreeId, TreeInfo, TreeUpdate,
+    Action, ActionData, ActionRequest, Affine, Node, NodeId as AccessId, Role, Toggled, TreeId,
+    TreeInfo, TreeUpdate,
 };
 use fret_core::{
     NodeId, UiTree,
-    behaviors::Interaction,
+    behaviors::{Interaction, LayerKind},
     semantics::{
-        A11yChange, SemanticActionRequest, SemanticsActions as A, SemanticsFlags as F,
-        SemanticsNode, SemanticsNumeric, SemanticsRole,
+        A11yChange, SemanticActionRequest, SemanticScroll, SemanticsActions as A,
+        SemanticsFlags as F, SemanticsNode, SemanticsNumeric, SemanticsRole,
     },
-    text::{TextContent, TextLayoutCache, semantic_text_runs},
+    text::{TextContent, TextLayoutCache},
 };
 use fret_render::Rect;
+use text::PublishedText;
 
 const EXCLUDED: F = F::HIDDEN.union(F::DEBUG_OVERLAY);
 const TEXT_BIT: u64 = 1 << 63;
 // Live slotmap IDs have a nonzero generation. Each AccessKit tree has its own ID namespace.
 const ROOT: AccessId = AccessId(0);
 const GRAFT: AccessId = AccessId(1);
-const ACTIONS: [(Action, A); 9] = [
+const ACTIONS: [(Action, A); 19] = [
     (Action::Click, A::ACTIVATE),
     (Action::Focus, A::FOCUS),
     (Action::ReplaceSelectedText, A::EDIT_TEXT),
@@ -38,10 +40,120 @@ const ACTIONS: [(Action, A); 9] = [
     (Action::Decrement, A::DECREMENT),
     (Action::Expand, A::EXPAND),
     (Action::Collapse, A::COLLAPSE),
+    (Action::ScrollIntoView, A::SCROLL_INTO_VIEW),
+    (Action::SetScrollOffset, A::SET_SCROLL_OFFSET),
+    (Action::ScrollUp, A::SCROLL_UP),
+    (Action::ScrollDown, A::SCROLL_DOWN),
+    (Action::ScrollLeft, A::SCROLL_LEFT),
+    (Action::ScrollRight, A::SCROLL_RIGHT),
+    (Action::ShowContextMenu, A::SHOW_CONTEXT_MENU),
+    (Action::Blur, A::BLUR),
+    (Action::ShowTooltip, A::SHOW_TOOLTIP),
+    (Action::HideTooltip, A::HIDE_TOOLTIP),
 ];
 
 type Nodes = Vec<(AccessId, Node)>;
 type Spatial = (Rect, Affine);
+
+struct ProjectionScope {
+    roots: Vec<NodeId>,
+    modal: Option<NodeId>,
+}
+
+impl ProjectionScope {
+    fn new(tree: &UiTree, surface: NodeId) -> Self {
+        let enabled = |id| !tree.semantic_flags(id).intersects(EXCLUDED | F::DISABLED);
+        let Some(modal) = tree
+            .surface_layers(surface)
+            .rfind(|layer| layer.kind == LayerKind::Modal && enabled(layer.root))
+        else {
+            let roots = std::iter::once(surface)
+                .chain(tree.surface_layers(surface).map(|layer| layer.root))
+                .filter(|&id| !tree.semantic_flags(id).intersects(EXCLUDED))
+                .collect();
+            return Self { roots, modal: None };
+        };
+
+        // Detached overlays may be presented on the same surface or inside a modal branch.
+        let layers: Vec<_> = tree
+            .layers()
+            .paint_order()
+            .filter_map(|layer| Some((tree.layer_surface(layer.root)?, layer)))
+            .filter(|&(_, layer)| enabled(layer.root))
+            .collect();
+        let mut modal = modal.root;
+        loop {
+            let mut included = HashSet::from([modal]);
+            loop {
+                let previous = included.len();
+                for &(owner, layer) in &layers {
+                    if included.contains(&layer.root) {
+                        continue;
+                    }
+                    let within = |id| {
+                        ancestors(tree, id).any(|node| included.contains(&node))
+                            && !tree.semantic_flags(id).intersects(EXCLUDED)
+                    };
+                    if within(owner)
+                        || owner == surface
+                            && [layer.anchor, layer.parent_layer, tree.parent(layer.root)]
+                                .into_iter()
+                                .flatten()
+                                .any(within)
+                    {
+                        included.insert(layer.root);
+                    }
+                }
+                if previous == included.len() {
+                    break;
+                }
+            }
+            let top = layers.iter().rev().find_map(|&(_, layer)| {
+                (included.contains(&layer.root) && layer.kind == LayerKind::Modal)
+                    .then_some(layer.root)
+            });
+            if let Some(next) = top.filter(|&id| id != modal) {
+                modal = next;
+                continue;
+            }
+            let roots = layers
+                .into_iter()
+                .map(|(_, layer)| layer.root)
+                .filter(|id| included.contains(id))
+                .collect();
+            return Self {
+                roots,
+                modal: Some(modal),
+            };
+        }
+    }
+
+    fn flags(&self, tree: &UiTree, id: NodeId) -> Option<F> {
+        if !self.contains(tree, id) {
+            return None;
+        }
+        let mut flags = tree.semantic_flags(id);
+        if Some(id) == self.modal {
+            flags.insert(F::MODAL);
+        }
+        (!flags.intersects(EXCLUDED)).then_some(flags)
+    }
+
+    fn semantic(&self, tree: &UiTree, id: NodeId) -> Option<SemanticsNode> {
+        if !self.contains(tree, id) {
+            return None;
+        }
+        let mut semantic = tree.semantic_node(id)?;
+        if Some(id) == self.modal {
+            semantic.flags.insert(F::MODAL);
+        }
+        (!semantic.flags.intersects(EXCLUDED)).then_some(semantic)
+    }
+
+    fn contains(&self, tree: &UiTree, id: NodeId) -> bool {
+        ancestors(tree, id).any(|id| self.roots.contains(&id))
+    }
+}
 
 #[derive(Default)]
 struct ProjectionWork {
@@ -73,7 +185,8 @@ struct PublishedNode {
     children: Vec<NodeId>,
     origin: [f32; 2],
     flags: F,
-    label: Option<NodeId>,
+    actions: A,
+    links: Vec<NodeId>,
     text: Option<PublishedText>,
     shell: Node,
     scroll: Option<(AccessId, Node)>,
@@ -94,10 +207,12 @@ pub struct Accessibility {
     source_tree: Option<fret_core::TreeId>,
     scope: Option<(NodeId, TreeId)>,
     roots: Vec<NodeId>,
+    modal: Option<NodeId>,
     focus: Option<AccessId>,
+    window_active: bool,
     scale: f64,
     nodes: HashMap<NodeId, PublishedNode>,
-    label_users: HashMap<NodeId, HashSet<NodeId>>,
+    link_users: HashMap<NodeId, HashSet<NodeId>>,
     next_run: u64,
 }
 
@@ -137,9 +252,9 @@ impl Accessibility {
                 return update(tree_id, false, focus, Vec::new());
             }
             updates = self.update(tree, root, text, target).into_iter();
-            let first = updates
-                .next()
-                .unwrap_or_else(|| update(target.tree_id, false, self.focus(tree), Vec::new()));
+            let first = updates.next().unwrap_or_else(|| {
+                update(target.tree_id, false, self.focus(tree, root), Vec::new())
+            });
             sent = Some((first.tree_id, first.focus));
             first
         });
@@ -163,7 +278,8 @@ impl Accessibility {
             && (self.source_tree != Some(tree.id())
                 || self.scope != Some((root, target.tree_id))
                 || self.scale != native_scale(target.scale)
-                || self.focus != Some(self.focus(tree))
+                || self.focus != Some(self.focus(tree, root))
+                || self.window_active != tree.window_has_focus(root)
                 || tree.has_a11y_dirty()
                 || self.roots.iter().any(|&root| tree.kind(root).is_none()))
     }
@@ -187,32 +303,38 @@ impl Accessibility {
         if initial {
             self.reset();
         }
-        let layers = tree.surface_layers(root).map(|layer| layer.root);
-        let roots: Vec<_> = std::iter::once(root)
-            .chain(layers.filter(|&id| id != root))
-            .filter(|&id| !tree.semantic_flags(id).intersects(EXCLUDED))
-            .collect();
-        let roots_changed = roots != self.roots;
-        let mut nodes = self.project(tree, &roots, text, initial);
+        let scope = ProjectionScope::new(tree, root);
+        let roots_changed = scope.roots != self.roots;
+        let mut nodes = self.project(tree, &scope, text, initial);
         tree.clear_a11y_dirty();
 
-        let focus = self.focus(tree);
+        let focus = self.focus(tree, root);
+        let window_active = tree.window_has_focus(root);
         let scale_changed = initial || self.scale != scale;
         let native = tree_id == TreeId::ROOT;
         let mut updates = Vec::new();
-        if !native && scale_changed {
-            let mut nodes = vec![(ROOT, envelope(Role::Window, vec![GRAFT], scale))];
+        let mut graft_after = None;
+        if !native && (scale_changed || self.window_active != window_active) {
+            let mut parent_nodes = Vec::new();
+            if scale_changed {
+                parent_nodes.push((ROOT, envelope(Role::Window, vec![GRAFT], scale)));
+            }
             if initial {
                 let mut graft = Node::new(Role::GenericContainer);
                 graft.set_tree_id(tree_id);
-                nodes.push((GRAFT, graft));
+                parent_nodes.push((GRAFT, graft));
             }
-            updates.push(update(
-                TreeId::ROOT,
-                initial,
-                if initial { ROOT } else { GRAFT },
-                nodes,
-            ));
+            let graft_focus = if initial || !window_active {
+                ROOT
+            } else {
+                GRAFT
+            };
+            let parent = update(TreeId::ROOT, initial, graft_focus, parent_nodes);
+            if graft_focus == ROOT {
+                updates.push(parent);
+            } else {
+                graft_after = Some(parent);
+            }
         }
         if initial || roots_changed || native && scale_changed {
             let role = if native {
@@ -220,7 +342,7 @@ impl Accessibility {
             } else {
                 Role::GenericContainer
             };
-            let children = roots.iter().copied().map(access_id).collect();
+            let children = scope.roots.iter().copied().map(access_id).collect();
             let scale = if native { scale } else { 1.0 };
             nodes.push((ROOT, envelope(role, children, scale)));
         }
@@ -228,18 +350,24 @@ impl Accessibility {
             updates.push(update(tree_id, initial, focus, nodes));
         }
         // AccessKit resolves focus immediately, so the graft must already have a subtree.
-        if !native && initial {
-            updates.push(update(TreeId::ROOT, false, GRAFT, vec![]));
+        if !native && initial && window_active {
+            graft_after = Some(update(TreeId::ROOT, false, GRAFT, vec![]));
         }
+        updates.extend(graft_after);
         self.scope = Some((root, tree_id));
         self.source_tree = Some(tree.id());
         self.focus = Some(focus);
-        self.roots = roots;
+        self.window_active = window_active;
+        self.roots = scope.roots;
+        self.modal = scope.modal;
         self.scale = scale;
         updates
     }
 
-    fn focus(&self, tree: &UiTree) -> AccessId {
+    fn focus(&self, tree: &UiTree, root: NodeId) -> AccessId {
+        if !tree.window_has_focus(root) {
+            return ROOT;
+        }
         tree.focused()
             .filter(|id| {
                 self.nodes
@@ -252,7 +380,7 @@ impl Accessibility {
     fn project(
         &mut self,
         tree: &UiTree,
-        roots: &[NodeId],
+        scope: &ProjectionScope,
         text: &mut TextLayoutCache,
         initial: bool,
     ) -> Nodes {
@@ -265,20 +393,13 @@ impl Accessibility {
                 }
             }
         }
-        if roots != self.roots
-            || work
-                .pending
-                .iter()
-                .any(|&(id, _)| tree.layers().contains(id))
-        {
-            // Changing the stack may also change which existing layer is modal.
-            work.rebuild(
-                roots
-                    .iter()
-                    .copied()
-                    .filter(|id| tree.layers().contains(*id) || !self.nodes.contains_key(id)),
-            );
+        let roots = &scope.roots;
+        if *roots != self.roots {
+            work.rebuild(roots.iter().copied().filter(|id| !self.roots.contains(id)));
             work.rebuild(self.roots.iter().copied().filter(|id| !roots.contains(id)));
+        }
+        if scope.modal != self.modal {
+            work.rebuild(self.modal.into_iter().chain(scope.modal));
         }
         let mut transforms = Vec::new();
         let mut output = Vec::new();
@@ -290,13 +411,12 @@ impl Accessibility {
             let rect = tree.bounds(id).unwrap_or_default();
             let origin = [rect.x, rect.y];
             let spatial = spatial(tree, id, rect, parent);
-            let semantic = semantic_in_scope(tree, roots, id);
             let geometry_container =
                 tree.transform(id).is_some() || tree.style(id).is_some_and(|style| style.scrolls());
             if change == A11yChange::Transform
                 && self.nodes.get(&id).is_some_and(|old| {
                     old.parent == parent
-                        && semantic.as_ref().is_some_and(|sem| sem.flags == old.flags)
+                        && scope.flags(tree, id) == Some(old.flags)
                         && (!geometry_container || old.children.is_empty() || old.scroll.is_some())
                 })
             {
@@ -306,15 +426,19 @@ impl Accessibility {
             }
             work.full.insert(id);
             let old = self.nodes.remove(&id);
-            let label = semantic
+            let semantic = scope.semantic(tree, id);
+            let links = semantic
                 .as_ref()
-                .and_then(|sem| sem.labelled_by)
-                .filter(|&label| label != id);
-            self.track_label(id, old.as_ref().and_then(|old| old.label), label);
+                .map_or_else(Vec::new, |sem| link_targets(id, sem));
+            self.track_links(
+                id,
+                old.as_ref().map_or(&[], |old| old.links.as_slice()),
+                &links,
+            );
             let flags = semantic.as_ref().map_or(F::empty(), |sem| sem.flags);
             let changed = old.as_ref().map_or(F::empty(), |old| old.flags) ^ flags;
-            if old.is_some() != semantic.is_some() || changed.contains(F::SECRET) {
-                work.rebuild(self.label_users.get(&id).into_iter().flatten().copied());
+            if old.is_some() != semantic.is_some() || changed.intersects(F::SECRET | F::DISABLED) {
+                work.rebuild(self.link_users.get(&id).into_iter().flatten().copied());
             }
             let parent = semantic.as_ref().and(parent);
             let old_parent = old.as_ref().and_then(|old| old.parent);
@@ -337,12 +461,17 @@ impl Accessibility {
                 .iter()
                 .copied()
                 .filter(|&child| {
-                    !tree.layers().contains(child)
+                    !tree.layers().is_layer_root(child)
                         && !tree.semantic_flags(child).intersects(EXCLUDED)
                 })
                 .collect();
+            let inherited_actions =
+                A::SHOW_CONTEXT_MENU | A::SCROLL_INTO_VIEW | A::SET_SCROLL_OFFSET;
             let cascade = changed.intersects(F::SECRET | F::DISABLED | F::READ_ONLY)
-                || old.as_ref().is_some_and(|node| node.origin != origin);
+                || old.as_ref().is_some_and(|node| {
+                    node.origin != origin
+                        || (node.actions ^ semantic.actions).intersects(inherited_actions)
+                });
             work.rebuild(
                 children
                     .iter()
@@ -352,12 +481,8 @@ impl Accessibility {
 
             let mut node = project_node(tree, id, &semantic);
             place(&mut node, spatial);
-            if let Some(label) = label.filter(|&label| {
-                in_scope(tree, roots, label)
-                    && !tree.semantic_flags(label).intersects(EXCLUDED | F::SECRET)
-            }) {
-                node.set_labelled_by([access_id(label)]);
-            }
+            project_links(tree, scope, id, &semantic, &mut node);
+            project_scroll(tree, id, &mut node);
             let mut child_ids: Vec<_> = children.iter().copied().map(access_id).collect();
             let old_scroll = old
                 .as_ref()
@@ -370,15 +495,7 @@ impl Accessibility {
                     .text_edit(id)
                     .filter(|edit| edit.draft() == text.value.as_ref())
                 {
-                    let selection = edit.selection();
-                    let focus = edit.caret();
-                    let anchor = if focus == selection.start {
-                        selection.end
-                    } else {
-                        selection.start
-                    };
-                    let (anchor, focus) = (text.position(anchor), text.position(focus));
-                    node.set_text_selection(TextSelection { anchor, focus });
+                    node.set_text_selection(text.selection(edit));
                     if !semantic.flags.contains(F::DISABLED)
                         && (semantic.actions.contains(A::EDIT_TEXT)
                             || semantic.flags.contains(F::READ_ONLY))
@@ -386,7 +503,7 @@ impl Accessibility {
                         node.add_action(Action::SetTextSelection);
                     }
                 }
-                child_ids.extend(text.runs.iter().map(|run| run.id));
+                child_ids.extend(text.ids());
                 output.extend(runs);
                 text
             });
@@ -415,7 +532,8 @@ impl Accessibility {
                     children,
                     origin,
                     flags,
-                    label,
+                    actions: semantic.actions,
+                    links,
                     text,
                     shell: node,
                     scroll,
@@ -427,7 +545,8 @@ impl Accessibility {
                 continue;
             }
             let old = self.nodes.get_mut(&id).expect("projected transform");
-            if old.shell.transform() != Some(&transform) {
+            let scrolled = project_scroll(tree, id, &mut old.shell);
+            if scrolled || old.shell.transform() != Some(&transform) {
                 old.shell.set_transform(transform);
                 output.push((access_id(id), old.shell.clone()));
             }
@@ -442,20 +561,25 @@ impl Accessibility {
         output
     }
 
-    fn track_label(&mut self, id: NodeId, old: Option<NodeId>, new: Option<NodeId>) {
-        if old == new {
-            return;
-        }
-        if let Some(old) = old
-            && let Some(users) = self.label_users.get_mut(&old)
+    fn track_links(&mut self, id: NodeId, old: &[NodeId], new: &[NodeId]) {
+        for target in old
+            .iter()
+            .filter(|target| new.binary_search(target).is_err())
         {
-            users.remove(&id);
-            if users.is_empty() {
-                self.label_users.remove(&old);
+            if let std::collections::hash_map::Entry::Occupied(mut users) =
+                self.link_users.entry(*target)
+            {
+                users.get_mut().remove(&id);
+                if users.get().is_empty() {
+                    users.remove();
+                }
             }
         }
-        if let Some(new) = new {
-            self.label_users.entry(new).or_default().insert(id);
+        for &target in new
+            .iter()
+            .filter(|target| old.binary_search(target).is_err())
+        {
+            self.link_users.entry(target).or_default().insert(id);
         }
     }
 
@@ -474,12 +598,8 @@ impl Accessibility {
             TextContent::Plain(text) => text,
             TextContent::Rich(rich) => rich.text.as_str(),
         };
-        let rect = tree.bounds(id).unwrap_or_default();
-        let mut lines: Vec<_> = cache.semantic_lines(tree, id).collect();
-        if lines.is_empty() {
-            lines.push((0..value.len(), Rect::new(0.0, 0.0, rect.width, rect.height)));
-        }
-        Some(PublishedText::build(value, lines, old, &mut self.next_run))
+        let runs = cache.semantic_runs(tree, id)?;
+        Some(PublishedText::build(value, runs, old, &mut self.next_run))
     }
 
     /// Applies a native request or returns a validated action for the caller's controller.
@@ -496,7 +616,13 @@ impl Accessibility {
             .filter(|&(_, tree_id)| tree_id == request.target_tree)?;
         let id = tree.node_for_semantics_id(request.target_node.0)?;
         let published = self.nodes.get(&id)?;
-        let semantic = semantic_in_scope(tree, &self.roots, id)?;
+        // The layer stack can change before the platform has consumed its next update.
+        let semantic = ProjectionScope::new(tree, root).semantic(tree, id)?;
+        let root = ancestors(tree, id)
+            .find(|&ancestor| ancestor == root || tree.layers().is_layer_root(ancestor))
+            .filter(|&boundary| boundary != root)
+            .and_then(|layer| tree.layer_surface(layer))
+            .unwrap_or(root);
         let (_, capability) = ACTIONS
             .into_iter()
             .find(|(action, _)| *action == request.action)?;
@@ -508,7 +634,10 @@ impl Accessibility {
         if !allowed {
             return None;
         }
-        if !capability.intersects(A::ACTIVATE | A::FOCUS) && tree.marked_range_utf16(id).is_some() {
+        if capability.intersects(
+            A::EDIT_TEXT | A::SET_VALUE | A::INCREMENT | A::DECREMENT | A::EXPAND | A::COLLAPSE,
+        ) && tree.marked_range_utf16(id).is_some()
+        {
             return None;
         }
         let action = capability;
@@ -530,7 +659,7 @@ impl Accessibility {
                     .filter(|text| edit.draft() == text.value.as_ref())?;
                 let anchor = text.utf16(selection.anchor)?;
                 let focus = text.utf16(selection.focus)?;
-                tree.set_text_selection_utf16(id, [anchor, focus])
+                tree.set_visual_text_selection_utf16(id, [anchor, focus])
             }
             (Action::ReplaceSelectedText, Some(ActionData::Value(value))) => {
                 tree.edit_semantic_text_utf16(root, id, tree.selected_range_utf16(id)?, &value)
@@ -555,6 +684,26 @@ impl Accessibility {
                 return widget(Some(value));
             }
             (Action::Expand | Action::Collapse, None) => return widget(None),
+            (Action::SetScrollOffset, Some(ActionData::SetScrollOffset(point))) => {
+                let scroll = SemanticScroll::Offset([point.x as f32, point.y as f32]);
+                tree.run_semantic_navigation(root, id, action, Some(scroll))
+            }
+            (
+                Action::ScrollUp | Action::ScrollDown | Action::ScrollLeft | Action::ScrollRight,
+                data @ (None | Some(ActionData::ScrollUnit(_))),
+            ) => {
+                let scroll = matches!(
+                    data,
+                    Some(ActionData::ScrollUnit(accesskit::ScrollUnit::Item))
+                )
+                .then_some(SemanticScroll::Item);
+                tree.run_semantic_navigation(root, id, action, scroll)
+            }
+            (Action::ScrollIntoView, None | Some(ActionData::ScrollHint(_)))
+            | (
+                Action::ShowContextMenu | Action::Blur | Action::ShowTooltip | Action::HideTooltip,
+                None,
+            ) => tree.run_semantic_navigation(root, id, action, None),
             _ => return None,
         };
         handled.then_some(ActionResult::Handled)
@@ -577,10 +726,6 @@ fn access_id(id: NodeId) -> AccessId {
 // Live slotmap generations are odd, leaving bit 32 free in synthetic IDs.
 fn content_id(id: NodeId) -> AccessId {
     AccessId(id.semantics_id() | TEXT_BIT)
-}
-
-fn in_scope(tree: &UiTree, roots: &[NodeId], id: NodeId) -> bool {
-    ancestors(tree, id).any(|id| roots.contains(&id))
 }
 
 fn projected_parent(tree: &UiTree, roots: &[NodeId], id: NodeId) -> Option<NodeId> {
@@ -608,6 +753,34 @@ fn content_transform(tree: &UiTree, id: NodeId) -> Affine {
     Affine::translate((-x, -y))
 }
 
+fn project_scroll(tree: &UiTree, id: NodeId, node: &mut Node) -> bool {
+    if node.role() != Role::ScrollView && !tree.style(id).is_some_and(|style| style.scrolls()) {
+        return false;
+    }
+    let [x, y] = tree.scroll_offset(id).map(f64::from);
+    let [limit_x, limit_y] = tree.scroll_limit(id).map(f64::from);
+    let (min_x, max_x) = (limit_x.min(0.0), limit_x.max(0.0));
+    let (min_y, max_y) = (limit_y.min(0.0), limit_y.max(0.0));
+    let previous = [
+        node.scroll_x(),
+        node.scroll_x_min(),
+        node.scroll_x_max(),
+        node.scroll_y(),
+        node.scroll_y_min(),
+        node.scroll_y_max(),
+    ];
+    if previous == [x, min_x, max_x, y, min_y, max_y].map(Some) {
+        return false;
+    }
+    node.set_scroll_x(x);
+    node.set_scroll_x_min(min_x);
+    node.set_scroll_x_max(max_x);
+    node.set_scroll_y(y);
+    node.set_scroll_y_min(min_y);
+    node.set_scroll_y_max(max_y);
+    true
+}
+
 fn place(node: &mut Node, (rect, transform): Spatial) {
     node.set_bounds(bounds(rect));
     node.set_transform(transform);
@@ -623,16 +796,73 @@ fn native_scale(scale: f64) -> f64 {
 
 fn ancestors(tree: &UiTree, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
     successors(Some(id), |&id| {
-        tree.parent(id).filter(|_| !tree.layers().contains(id))
+        tree.parent(id).filter(|_| !tree.layers().is_layer_root(id))
     })
 }
 
-fn semantic_in_scope(tree: &UiTree, roots: &[NodeId], id: NodeId) -> Option<SemanticsNode> {
-    if !in_scope(tree, roots, id) {
-        return None;
+fn link_targets(id: NodeId, semantic: &SemanticsNode) -> Vec<NodeId> {
+    // Track unresolved links too so an eligible target can be published later.
+    let mut targets: Vec<_> = [
+        semantic.labelled_by,
+        semantic.described_by,
+        semantic.active_descendant,
+    ]
+    .into_iter()
+    .flatten()
+    .chain(semantic.controls.iter().copied())
+    .chain(semantic.owns.iter().copied())
+    .filter(|&target| target != id)
+    .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    targets
+}
+
+fn project_links(
+    tree: &UiTree,
+    scope: &ProjectionScope,
+    id: NodeId,
+    semantic: &SemanticsNode,
+    node: &mut Node,
+) {
+    let flags = |target| {
+        (target != id)
+            .then(|| scope.flags(tree, target))
+            .flatten()
+            .filter(|flags| !flags.contains(F::SECRET))
+    };
+    if let Some(target) = semantic
+        .labelled_by
+        .filter(|&target| flags(target).is_some())
+    {
+        node.set_labelled_by([access_id(target)]);
     }
-    tree.semantic_node(id)
-        .filter(|sem| !sem.flags.intersects(EXCLUDED))
+    if let Some(target) = semantic
+        .described_by
+        .filter(|&target| flags(target).is_some())
+    {
+        node.set_described_by([access_id(target)]);
+    }
+    if let Some(target) = semantic
+        .active_descendant
+        .filter(|&target| flags(target).is_some_and(|flags| !flags.contains(F::DISABLED)))
+    {
+        node.set_active_descendant(access_id(target));
+    }
+    for (targets, push) in [
+        (
+            semantic.controls.as_slice(),
+            Node::push_controlled as fn(&mut Node, AccessId),
+        ),
+        (semantic.owns.as_slice(), Node::push_owned),
+    ] {
+        let mut seen = HashSet::new();
+        for &target in targets {
+            if seen.insert(target) && flags(target).is_some() {
+                push(node, access_id(target));
+            }
+        }
+    }
 }
 
 fn envelope(role: Role, children: Vec<AccessId>, scale: f64) -> Node {
@@ -645,7 +875,11 @@ fn envelope(role: Role, children: Vec<AccessId>, scale: f64) -> Node {
 fn update(tree_id: TreeId, initial: bool, focus: AccessId, nodes: Nodes) -> TreeUpdate {
     TreeUpdate {
         nodes,
-        tree: initial.then(|| TreeInfo::new(ROOT)),
+        tree: initial.then(|| TreeInfo {
+            root: ROOT,
+            toolkit_name: Some("Fret".into()),
+            toolkit_version: Some(env!("CARGO_PKG_VERSION").into()),
+        }),
         tree_id,
         focus,
     }
@@ -657,8 +891,11 @@ fn role(semantic: &SemanticsNode) -> Role {
         R::Auto | R::Box if semantic.flags.contains(F::MODAL) => Role::Dialog,
         R::Auto | R::Box => Role::GenericContainer,
         R::Text => Role::Label,
-        R::TextInput if semantic.flags.contains(F::SECRET) => Role::PasswordInput,
+        R::TextInput | R::MultilineTextInput if semantic.flags.contains(F::SECRET) => {
+            Role::PasswordInput
+        }
         R::TextInput => Role::TextInput,
+        R::MultilineTextInput => Role::MultilineTextInput,
         R::Button => Role::Button,
         R::Image => Role::Image,
         R::Viewport => Role::Pane,
@@ -674,6 +911,15 @@ fn role(semantic: &SemanticsNode) -> Role {
         R::TabPanel => Role::TabPanel,
         R::SpinButton => Role::SpinButton,
         R::Dialog => Role::Dialog,
+        R::ComboBox => Role::ComboBox,
+        R::Switch => Role::Switch,
+        R::Slider => Role::Slider,
+        R::RadioButton => Role::RadioButton,
+        R::Table => Role::Table,
+        R::Row => Role::Row,
+        R::Cell => Role::Cell,
+        R::Alert => Role::Alert,
+        R::Status => Role::Status,
         _ => Role::GenericContainer,
     }
 }
@@ -684,6 +930,8 @@ fn bounds(rect: Rect) -> accesskit::Rect {
 }
 
 fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
+    use fret_core::semantics::{HasPopup, LiveRegion, Orientation};
+
     let flags = semantic.flags;
     let role = role(semantic);
     let mut node = Node::new(role);
@@ -701,6 +949,42 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
     if let Some(test_id) = &semantic.test_id {
         node.set_author_id(test_id.as_str());
     }
+    if let Some(placeholder) = &semantic.placeholder {
+        node.set_placeholder(placeholder.as_str());
+    }
+    if let Some(live) = semantic.live {
+        node.set_live(match live {
+            LiveRegion::Polite => accesskit::Live::Polite,
+            LiveRegion::Assertive => accesskit::Live::Assertive,
+        });
+    }
+    if let Some(orientation) = semantic.orientation {
+        node.set_orientation(match orientation {
+            Orientation::Horizontal => accesskit::Orientation::Horizontal,
+            Orientation::Vertical => accesskit::Orientation::Vertical,
+        });
+    }
+    if let Some(popup) = semantic.has_popup {
+        node.set_has_popup(match popup {
+            HasPopup::Menu => accesskit::HasPopup::Menu,
+            HasPopup::ListBox => accesskit::HasPopup::Listbox,
+            HasPopup::Tree => accesskit::HasPopup::Tree,
+            HasPopup::Grid => accesskit::HasPopup::Grid,
+            HasPopup::Dialog => accesskit::HasPopup::Dialog,
+        });
+    }
+    if let Some(size) = semantic.size_of_set {
+        node.set_size_of_set(size);
+    }
+    if let Some(index) = semantic
+        .position_in_set
+        .and_then(|position| position.checked_sub(1))
+    {
+        node.set_position_in_set(index);
+    }
+    if flags.contains(F::INVALID) {
+        node.set_invalid(accesskit::Invalid::True);
+    }
     if tree.style(id).is_some_and(|style| style.clips_children()) {
         node.set_clips_children();
     }
@@ -711,7 +995,9 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
     }
     if flags.contains(F::MIXED) {
         node.set_toggled(Toggled::Mixed);
-    } else if flags.contains(F::CHECKED) || role == Role::CheckBox {
+    } else if flags.contains(F::CHECKED)
+        || matches!(role, Role::CheckBox | Role::RadioButton | Role::Switch)
+    {
         let toggled = if flags.contains(F::CHECKED) {
             Toggled::True
         } else {
@@ -753,99 +1039,3 @@ const BOOL_FIELDS: [BoolField; 3] = [
     (F::READ_ONLY, Node::set_read_only),
     (F::MODAL, Node::set_modal),
 ];
-
-#[derive(Debug)]
-struct TextRun {
-    id: AccessId,
-    bytes: Range<usize>,
-    lengths: Vec<u8>,
-}
-#[derive(Debug)]
-struct PublishedText {
-    value: Box<str>,
-    runs: Vec<TextRun>,
-    lines: Vec<(Range<usize>, Rect)>,
-}
-
-impl PublishedText {
-    fn build(
-        value: &str,
-        lines: Vec<(Range<usize>, Rect)>,
-        old: Option<Self>,
-        next_id: &mut u64,
-    ) -> (Self, Nodes) {
-        if let Some(old) = old
-            && old.value.as_ref() == value
-            && old.lines == lines
-        {
-            return (old, Vec::new());
-        }
-        let mut nodes = Nodes::new();
-        let mut previous_line = None;
-        let runs = semantic_text_runs(value, &lines)
-            .into_iter()
-            .map(|run| {
-                let id = synthetic_id(next_id);
-                let mut node = Node::new(Role::TextRun);
-                node.set_value(&value[run.bytes.clone()]);
-                node.set_bounds(bounds(lines[run.line].1));
-                node.set_character_lengths(run.lengths.clone());
-                node.set_word_starts(run.word_starts);
-                if previous_line == Some(run.line)
-                    && let Some((previous_id, previous)) = nodes.last_mut()
-                {
-                    node.set_previous_on_line(*previous_id);
-                    previous.set_next_on_line(id);
-                }
-                previous_line = Some(run.line);
-                nodes.push((id, node));
-                TextRun {
-                    id,
-                    bytes: run.bytes,
-                    lengths: run.lengths,
-                }
-            })
-            .collect();
-        (
-            Self {
-                value: value.into(),
-                runs,
-                lines,
-            },
-            nodes,
-        )
-    }
-
-    fn position(&self, byte: usize) -> TextPosition {
-        let index = self
-            .runs
-            .partition_point(|run| run.bytes.end <= byte)
-            .min(self.runs.len() - 1);
-        let run = &self.runs[index];
-        let character_index = run
-            .lengths
-            .iter()
-            .scan(run.bytes.start, |end, len| {
-                *end += usize::from(*len);
-                Some(*end)
-            })
-            .take_while(|&end| end <= byte)
-            .count();
-        TextPosition {
-            node: run.id,
-            character_index,
-        }
-    }
-
-    fn utf16(&self, position: TextPosition) -> Option<usize> {
-        let run = self.runs.iter().find(|run| run.id == position.node)?;
-        let offset: usize = run
-            .lengths
-            .get(..position.character_index)?
-            .iter()
-            .map(|&len| usize::from(len))
-            .sum();
-        let byte = run.bytes.start + offset;
-        Some(self.value[..byte].encode_utf16().count())
-    }
-}
