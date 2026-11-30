@@ -34,3 +34,4 @@ unicode-segmentation = "1"
 
 [dev-dependencies]
 font-test-data = { workspace = true }
+ttf-noto-sans = { workspace = true }

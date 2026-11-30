@@ -209,13 +209,18 @@ impl CustomTagSpec {
 accessors! {
     pub(super) fn prop_name<'a>(tag: &str, name: &'a str) -> (&'a str, bool) =
         (canonical_property(tag, name), name.starts_with("bind:"));
-    fn text_tag(tag: &str) -> bool = matches!(tag, "text" | "button" | "text_input" | "text-input");
+    pub(super) fn text_input_multiline(tag: &str) -> Option<bool> = match tag {
+        "text_input" | "text-input" => Some(false),
+        "text_area" | "text-area" => Some(true),
+        _ => None,
+    };
+    pub(crate) fn is_text_tag(tag: &str) -> bool = matches!(tag, "text" | "button") || text_input_multiline(tag).is_some();
     /// Returns the property name used by the cascade and write bindings.
     pub fn canonical_property<'a>(tag: &str, property: &'a str) -> &'a str = match property.strip_prefix("bind:").unwrap_or(property) {
         "bg" => "background",
         "color" => "text-color",
         "align" => "align-items",
-        "text" | "label" if text_tag(tag) => "value",
+        "text" | "label" if is_text_tag(tag) => "value",
         "atlas" => "texture",
         name => name,
     };
@@ -224,7 +229,7 @@ accessors! {
 pub(super) fn kind(tag: &str) -> NodeKind = {
     use NodeKind::*;
     match tag {
-        tag if text_tag(tag) => Text(SmolStr::default()),
+        tag if is_text_tag(tag) => Text(SmolStr::default()),
         "sprite" | "nine_slice" => Sprite { texture: Default::default(), uv: UvRect::FULL, nine_slice: None },
         "viewport" => Viewport { texture: Default::default(), uv: UvRect::FULL, interactive: false },
         "custom" => NodeKind::custom(Default::default()),
@@ -343,7 +348,7 @@ pub(super) fn refresh_node(
     tree.set_style(id, style).expect("mounted node");
     if is_text {
         tree.set_text_style(id, Some(text)).expect("mounted node");
-        tree.set_text_input(id, matches!(tag, "text_input" | "text-input"));
+        tree.set_text_input(id, node.text_edit);
     }
     let active = store.mount_changes(mount).expect("active mount");
     let disabled = find_prop(&values, "disabled");

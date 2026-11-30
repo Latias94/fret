@@ -5,7 +5,9 @@ use crate::{
     PathPrivacy, PropExpr, SourceSpan as Span, UiBlueprint, UiValue,
     blueprint::{invalid, namespace_segment},
     macros::{accessors, data_records},
-    patch::{MountedBlueprint, canonical_property, is_flow, mount_internal, patch_draft},
+    patch::{
+        MountedBlueprint, canonical_property, is_flow, is_text_tag, mount_internal, patch_draft,
+    },
     value::{is_system_token, token_path},
 };
 use fret_core::UiTree;
@@ -120,7 +122,7 @@ impl SandboxTags {
         fn allows(self, tag: &str) -> bool = self.contains(match tag {
             "box" | "scroll_view" | "scroll-view" | "toggle" | "drag_number" | "dropdown"
                 | "tree_view" | "tabs" => Self::BOX,
-            "text" | "button" | "text_input" | "text-input" => Self::TEXT,
+            tag if is_text_tag(tag) => Self::TEXT,
             "sprite" | "nine_slice" => Self::SPRITE,
             "viewport" => Self::VIEWPORT,
             "custom" => Self::CUSTOM,

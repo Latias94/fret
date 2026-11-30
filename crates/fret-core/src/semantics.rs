@@ -148,6 +148,7 @@ impl UiTree {
                 self.invalidate_pointer_geometry();
                 self.reconcile_active_pointer_hover();
             }
+            if changed.contains(F::SECRET) { self.invalidate_text_presentation(id); }
             if changed.intersects(F::DEBUG_OVERLAY | F::HIDDEN) && let Some(parent) = self.parent(id) { self.mark_semantics(parent); }
         };
         pub fn semantic_flags(&self, id: NodeId) -> SemanticsFlags = {

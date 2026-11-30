@@ -388,7 +388,7 @@ fn touch_scroll_respects_propagation_explicit_capture_and_the_editor() {
             )
             .unwrap();
         if mode == "editor" {
-            tree.set_text_input(leaf, true);
+            tree.set_text_input(leaf, Some(Default::default()));
         }
         layout_tree(
             &mut tree,

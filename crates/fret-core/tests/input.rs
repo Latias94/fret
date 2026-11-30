@@ -88,7 +88,7 @@ fn removing_the_last_dispatched_root_leaves_new_editors_interactive() {
         }),
     );
     tree.append_child(root, editor).unwrap();
-    tree.set_text_input(editor, true);
+    tree.set_text_input(editor, Some(Default::default()));
     tree.set_focus(Some(editor));
     assert_eq!(tree.focused(), Some(editor));
     assert!(tree.is_text_editing(editor));
@@ -333,7 +333,7 @@ fn focused_editor_accepts_native_text_after_unhandled_key_down() {
     };
 
     assert_eq!(route(&mut tree, plain()), (false, false));
-    tree.set_text_input(editor, true);
+    tree.set_text_input(editor, Some(Default::default()));
     tree.set_focus(Some(editor));
     assert_eq!(route(&mut tree, plain()), (true, true));
     assert_eq!(route(&mut tree, option()), (false, true));
@@ -1043,7 +1043,7 @@ fn detaching_an_editor_retires_its_focus_clipboard_ime_and_capture() {
         }),
     );
     tree.append_child(root, editor).unwrap();
-    tree.set_text_input(editor, true);
+    tree.set_text_input(editor, Some(Default::default()));
     tree.set_click_action(editor, Some(ActionId(45)));
     tree.set_focus(Some(editor));
     assert!(tree.set_text_selection_utf16(editor, [0, 3]));
@@ -1107,7 +1107,7 @@ fn moving_a_hovered_editor_out_of_a_modal_clears_old_ancestors_and_recovers_focu
     for id in [modal, branch, editor] {
         tree.set_bounds(id, Rect::new(0.0, 0.0, 40.0, 40.0));
     }
-    tree.set_text_input(editor, true);
+    tree.set_text_input(editor, Some(Default::default()));
     tree.open_layer(
         root,
         Layer::new(modal, LayerKind::Modal).with(|layer| {
@@ -1171,7 +1171,7 @@ fn menu_over_modal_receives_keys_and_blurs_its_editor_on_background_click() {
     tree.set_bounds(menu, Rect::new(0.0, 0.0, 100.0, 100.0));
     tree.set_bounds(editor, Rect::new(0.0, 0.0, 50.0, 20.0));
     tree.set_bounds(button, Rect::new(0.0, 40.0, 50.0, 20.0));
-    tree.set_text_input(editor, true);
+    tree.set_text_input(editor, Some(Default::default()));
     tree.set_click_action(button, Some(ActionId(78)));
     for (layer, kind, block_shortcuts) in [
         (modal, LayerKind::Modal, true),
@@ -1262,7 +1262,7 @@ fn closed_layer_does_not_restore_its_return_editor_after_it_leaves_the_surface()
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let editor = tree.spawn(NodeKind::Text("opener".into()), NodeStyle::default());
     tree.append_child(root, editor).unwrap();
-    tree.set_text_input(editor, true);
+    tree.set_text_input(editor, Some(Default::default()));
     assert!(tree.set_focus_in(root, editor));
     let popup = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.open_layer(
@@ -1291,7 +1291,7 @@ fn reparenting_to_a_detached_container_retires_capture_editing_and_focus() {
     for id in [root, branch, editor] {
         tree.set_bounds(id, Rect::new(0.0, 0.0, 30.0, 30.0));
     }
-    tree.set_text_input(editor, true);
+    tree.set_text_input(editor, Some(Default::default()));
     let mouse = PointerId::Mouse;
     let _ = tree.dispatch_input(root, PointerPhase::Move([9.0, 0.0]).at(mouse, [10.0, 10.0]));
     assert!(tree.set_focus_in(root, editor));
@@ -1344,7 +1344,7 @@ fn attaching_a_standalone_session_or_moving_it_under_a_disabled_sibling_retires_
             Layer::new(overlay, LayerKind::Popover).with(|layer| layer.anchor = Some(branch)),
         )
         .unwrap();
-        tree.set_text_input(branch, true);
+        tree.set_text_input(branch, Some(Default::default()));
         assert!(tree.set_focus_in(surface, branch));
         assert!(tree.capture_pointer(PointerCapture {
             id: PointerId::Mouse,
@@ -1462,7 +1462,7 @@ fn detached_layer_cannot_bypass_an_unavailable_surface_or_paint_its_caret() {
         );
         tree.append_child(popup, editor).unwrap();
         tree.set_bounds(editor, Rect::new(0.0, 0.0, 80.0, 24.0));
-        tree.set_text_input(editor, true);
+        tree.set_text_input(editor, Some(Default::default()));
         tree.set_text_editing(editor, true);
         assert!(tree.is_text_editing(editor));
         tree.set_semantics(
@@ -1534,7 +1534,7 @@ fn active_popover_editor_wants_keys_above_an_unavailable_modal_and_keeps_its_tra
         }),
     );
     tree.append_child(trap, editor).unwrap();
-    tree.set_text_input(editor, true);
+    tree.set_text_input(editor, Some(Default::default()));
     let other = child(&mut tree, trap, Rect::new(0.0, 20.0, 20.0, 20.0));
     let outside = child(&mut tree, popover, Rect::new(20.0, 0.0, 20.0, 20.0));
     tree.set_focus_scope(
@@ -1614,7 +1614,7 @@ fn passive_hud_wheel_and_non_primary_buttons_pass_through_without_blurring() {
         tree.append_child(root, id).unwrap();
     }
     tree.append_child(scroll, rows).unwrap();
-    tree.set_text_input(editor, true);
+    tree.set_text_input(editor, Some(Default::default()));
     tree.set_focus(Some(editor));
     layout_tree(
         &mut tree,

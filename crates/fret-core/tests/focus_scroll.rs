@@ -1,0 +1,209 @@
+use fret_core::behaviors::{FocusCause, FocusRecovery, Layer, LayerKind};
+use fret_core::layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree};
+use fret_core::{
+    ActiveInputDevice, InputEvent, NavDirection, NodeId, NodeKind, NodeStyle, SeatId, Transform2d,
+    UiTree,
+};
+use fret_render::Rect;
+
+fn scroll_style() -> NodeStyle {
+    NodeStyle::default().with(|style| style.overflow = Overflow::Scroll)
+}
+
+fn focus_style() -> NodeStyle {
+    NodeStyle::default().with(|style| style.focusable = true)
+}
+
+fn boxed(tree: &mut UiTree, parent: Option<NodeId>, style: NodeStyle, bounds: Rect) -> NodeId {
+    let node = tree.spawn(NodeKind::Box, style);
+    if let Some(parent) = parent {
+        tree.append_child(parent, node).unwrap();
+    }
+    tree.set_bounds(node, bounds);
+    node
+}
+
+#[test]
+fn programmatic_focus_reveals_through_transformed_scrollers_up_to_the_surface_root() {
+    let mut tree = UiTree::new();
+    let outside = boxed(
+        &mut tree,
+        None,
+        scroll_style(),
+        Rect::new(0.0, 0.0, 20.0, 20.0),
+    );
+    let root = boxed(
+        &mut tree,
+        Some(outside),
+        scroll_style(),
+        Rect::new(0.0, 0.0, 100.0, 40.0),
+    );
+    let inner = boxed(
+        &mut tree,
+        Some(root),
+        scroll_style(),
+        Rect::new(30.0, 60.0, 50.0, 30.0),
+    );
+    let item = boxed(
+        &mut tree,
+        Some(inner),
+        focus_style(),
+        Rect::new(90.0, 105.0, 20.0, 10.0),
+    );
+    tree.set_transform(
+        inner,
+        Transform2d {
+            translate: [0.0, 10.0],
+            scale: [2.0; 2],
+            origin: [0.0; 2],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tree.set_transform(
+        item,
+        Transform2d {
+            translate: [5.0; 2],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert_ne!(tree.hit_test(root, 80.0, 30.0), Some(item));
+    assert!(tree.set_focus_in(root, item));
+    assert_eq!(tree.focused(), Some(item));
+    assert_eq!(tree.scroll_offset(inner), [35.0, 30.0]);
+    assert_eq!(tree.scroll_offset(root), [30.0, 90.0]);
+    assert_eq!(tree.scroll_offset(outside), [0.0; 2]);
+    assert_eq!(
+        tree.visual_bounds(item),
+        Some(Rect::new(60.0, 20.0, 40.0, 20.0))
+    );
+    assert_eq!(tree.hit_test(root, 80.0, 30.0), Some(item));
+}
+
+#[test]
+fn restored_focus_reveals_an_offscreen_recovery_target() {
+    let mut tree = UiTree::new();
+    let root = boxed(
+        &mut tree,
+        None,
+        scroll_style(),
+        Rect::new(0.0, 0.0, 50.0, 40.0),
+    );
+    let first = boxed(
+        &mut tree,
+        Some(root),
+        focus_style(),
+        Rect::new(0.0, 0.0, 10.0, 10.0),
+    );
+    let target = boxed(
+        &mut tree,
+        Some(root),
+        focus_style(),
+        Rect::new(0.0, 90.0, 10.0, 10.0),
+    );
+    tree.set_focus(Some(first));
+    tree.set_focus_recovery(
+        first,
+        FocusRecovery {
+            target: Some(target),
+        },
+    );
+
+    assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+    assert!(tree.remove_subtree(first));
+    assert_eq!(tree.focused(), Some(target));
+    assert_eq!(tree.focus_cause(), FocusCause::Restored);
+    assert_eq!(tree.scroll_offset(root), [0.0, 60.0]);
+    assert_eq!(tree.hit_test(root, 5.0, 35.0), Some(target));
+}
+
+#[test]
+fn opening_a_menu_reveals_its_initial_focus_inside_the_layer() {
+    let mut tree = UiTree::new();
+    let root = boxed(
+        &mut tree,
+        None,
+        NodeStyle::default(),
+        Rect::new(0.0, 0.0, 100.0, 100.0),
+    );
+    let background = boxed(
+        &mut tree,
+        Some(root),
+        scroll_style(),
+        Rect::new(0.0, 0.0, 50.0, 20.0),
+    );
+    let anchor = boxed(
+        &mut tree,
+        Some(background),
+        focus_style(),
+        Rect::new(0.0, 0.0, 10.0, 10.0),
+    );
+    let menu = boxed(
+        &mut tree,
+        Some(anchor),
+        scroll_style(),
+        Rect::new(0.0, 35.0, 50.0, 30.0),
+    );
+    let item = boxed(
+        &mut tree,
+        Some(menu),
+        focus_style(),
+        Rect::new(0.0, 85.0, 10.0, 10.0),
+    );
+    tree.set_focus(Some(anchor));
+
+    tree.open_layer(
+        root,
+        Layer::new(menu, LayerKind::Menu).with(|layer| layer.anchor = Some(anchor)),
+    )
+    .unwrap();
+    assert_eq!(tree.focused(), Some(item));
+    assert_eq!(tree.scroll_offset(menu), [0.0, 30.0]);
+    assert_eq!(tree.scroll_offset(background), [0.0; 2]);
+    assert_eq!(tree.hit_test(root, 5.0, 60.0), Some(item));
+}
+
+#[test]
+fn gamepad_focus_for_another_seat_reveals_a_clipped_item() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        scroll_style().with(|style| {
+            style.width = Length::Px(30.0);
+            style.height = Length::Px(30.0);
+            style.flex_direction = FlexDirection::Column;
+            style.gap = Length::Px(50.0);
+        }),
+    );
+    let item = focus_style().with(|style| {
+        style.width = Length::Px(10.0);
+        style.height = Length::Px(10.0);
+        style.flex_shrink = 0.0;
+    });
+    let first = tree.spawn_child(root, NodeKind::Box, item.clone()).unwrap();
+    let target = tree.spawn_child(root, NodeKind::Box, item).unwrap();
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((30.0, 30.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+
+    let seat = SeatId(1);
+    assert!(tree.set_focus_for_seat(root, seat, first));
+    assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+    let response = tree.dispatch_input(
+        root,
+        InputEvent::Navigate {
+            seat,
+            direction: NavDirection::Down,
+            device: ActiveInputDevice::Gamepad,
+        },
+    );
+    assert!(response.consumed);
+    assert_eq!(tree.focused_for_seat(seat), Some(target));
+    assert_eq!(tree.focused(), None);
+    assert_eq!(tree.scroll_offset(root), [0.0, 40.0]);
+    assert_eq!(tree.hit_test(root, 5.0, 25.0), Some(target));
+}

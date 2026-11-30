@@ -476,7 +476,7 @@ fn clipped_branches_preserve_visible_glyph_overflow_and_focused_editor_geometry(
     tree.set_bounds(label, Rect::new(-32.0, 0.0, 16.0, 20.0));
     tree.set_bounds(hidden, Rect::new(0.0, 90.0, 60.0, 40.0));
     tree.set_bounds(editor, Rect::new(0.0, 90.0, 60.0, 40.0));
-    tree.set_text_input(editor, true);
+    tree.set_text_input(editor, Some(Default::default()));
     tree.set_focus(Some(editor));
     let _ = tree.dispatch_input(root, InputEvent::TextCommit("\nA".into()));
     let mut cache = ahem();
@@ -522,7 +522,7 @@ fn a_clipped_focused_read_only_editor_refreshes_selection_geometry() {
     tree.append_child(root, editor).unwrap();
     tree.set_bounds(root, Rect::new(0.0, 0.0, 80.0, 80.0));
     tree.set_bounds(editor, Rect::new(0.0, 200.0, 60.0, 30.0));
-    tree.set_text_input(editor, true);
+    tree.set_text_input(editor, Some(Default::default()));
     tree.set_semantics(
         editor,
         Some(SemanticsNode::default().with(|node| {

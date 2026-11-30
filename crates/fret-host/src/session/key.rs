@@ -318,7 +318,7 @@ mod tests {
     fn windows_and_linux_altgr_forms_insert_characters_into_the_editor() {
         let mut tree = UiTree::new();
         let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
-        tree.set_text_input(node, true);
+        tree.set_text_input(node, Some(Default::default()));
         tree.set_focus(Some(node));
         for (text, base, ctrl, alt, right_alt, physical) in [
             ("@", "q", false, false, false, K::KeyQ),
@@ -381,7 +381,7 @@ mod tests {
             };
             let mut tree = UiTree::new();
             let node = tree.spawn(NodeKind::Text("typed".into()), NodeStyle::default());
-            tree.set_text_input(node, true);
+            tree.set_text_input(node, Some(Default::default()));
             tree.set_focus(Some(node));
             tree.keymap_mut().bind(KeyBinding {
                 chord: KeyChord::Single(KeyStroke::logical(command, modifiers)),
@@ -422,7 +422,7 @@ mod tests {
     fn macos_option_dead_keys_reach_the_editor_without_committing_the_accent() {
         let mut tree = UiTree::new();
         let node = tree.spawn(NodeKind::Text("typed".into()), NodeStyle::default());
-        tree.set_text_input(node, true);
+        tree.set_text_input(node, Some(Default::default()));
         tree.set_focus(Some(node));
         let option = Modifiers {
             alt: true,

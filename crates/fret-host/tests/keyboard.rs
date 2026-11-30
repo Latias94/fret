@@ -19,7 +19,7 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
         }),
     );
     let mut widgets = Widgets::default();
-    tree.set_text_input(root, true);
+    tree.set_text_input(root, Some(Default::default()));
     tree.set_focus(Some(root));
     let shortcut = ActionId(1);
     tree.keymap_mut().bind(KeyBinding {
@@ -229,7 +229,7 @@ fn physical_primary_shortcuts_work_on_non_latin_layouts_and_shift_case_matches()
 fn modified_dead_key_uses_unmodified_ascii_for_shortcuts_without_committing() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Text("typed".into()), NodeStyle::default());
-    tree.set_text_input(root, true);
+    tree.set_text_input(root, Some(Default::default()));
     tree.set_focus(Some(root));
     let ctrl = Modifiers {
         ctrl: true,

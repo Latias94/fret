@@ -334,7 +334,7 @@ impl NodeStyle {
 
 records! {
     #[derive(Clone, Default)]
-    struct NodeLinks { parent: Option<NodeId>, children: SmallVec<[NodeId; 4]>, key: Option<SmolStr> }
+    pub(crate) struct NodeLinks { pub(crate) parent: Option<NodeId>, children: SmallVec<[NodeId; 4]>, key: Option<SmolStr> }
     #[derive(Clone, Copy)]
     #[derive(PartialEq)]
     pub(crate) struct MaterialParameters { pub bytes: [u8; 64], pub len: u8 }
@@ -429,7 +429,7 @@ tree_columns! {
     }
     sets { pseudo_dirty, pub(crate) finished_editing, }
     fields {
-        links: SlotMap<NodeId, NodeLinks>,
+        pub(crate) links: SlotMap<NodeId, NodeLinks>,
         dirty: NodeMap<(Dirty, usize)>,
         dirty_queue: Vec<NodeId>,
         pub(crate) layout: LayoutState,
@@ -503,6 +503,16 @@ impl UiTree {
             let nodes: SmallVec<[_; 16]> = self.kinds.iter()
                 .filter_map(|(id, kind)| kind.text_content().is_some().then_some(id)).collect();
             for id in nodes { self.mark_dirty(id, TEXT_LAYOUT | Dirty::A11Y); }
+        };
+        pub(crate) fn invalidate_text_presentation(&mut self, root: NodeId) -> () = {
+            let mut pending: SmallVec<[NodeId; 16]> = smallvec::smallvec![root];
+            while let Some(id) = pending.pop() {
+                if self.kinds[id].text_content().is_some() {
+                    if let Some(edit) = self.text_edits.get_mut(id) { edit.invalidate_geometry(); }
+                    self.mark_dirty(id, TEXT_LAYOUT);
+                }
+                pending.extend_from_slice(self.children(id));
+            }
         };
         pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) -> () = self.invalidate(id, flags, InvalidationCause::Mutation);
         pub fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> = self.set_kind(id, NodeKind::Text(text.into()));
@@ -658,6 +668,10 @@ impl UiTree {
             self.invalidate_affines();
             self.children_changed(old.into_iter().chain(parent));
             self.mark_dirty(child, Dirty::ALL);
+            let masked = |id| self.text_presentation(id).is_masked();
+            if !self.semantics.is_empty() && (old.is_some_and(masked) != parent.is_some_and(masked)) {
+                self.invalidate_text_presentation(child);
+            }
             if !retires_sessions && old.is_some() { self.cancel_unavailable_input(); }
             if !retires_sessions && parent.is_some_and(|id| self.semantic_flags(id).contains(SemanticsFlags::READ_ONLY)) {
                 self.cancel_text_edits_in(child);

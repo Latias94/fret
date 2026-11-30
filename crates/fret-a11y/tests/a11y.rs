@@ -92,7 +92,7 @@ fn spawn_input(tree: &mut UiTree, parent: NodeId, value: &str) -> NodeId {
         }),
     );
     tree.append_child(parent, input).unwrap();
-    tree.set_text_input(input, true);
+    tree.set_text_input(input, Some(Default::default()));
     input
 }
 

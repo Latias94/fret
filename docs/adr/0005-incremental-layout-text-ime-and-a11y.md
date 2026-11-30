@@ -36,9 +36,11 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 - Forward `parley/complex-scripts` through an opt-in Cargo feature `complex-scripts` on `fret-core` (re-exported by `fret-data`/`fret-widgets`/`fret-host`, default OFF) so CJK/SEA hosts enable ICU4X dictionary segmentation through Fret's dependency surface without depending on `parley` directly.
 
 ### 3. UTF-16 IME, Host Query & Clipboard Helpers (`fret-core::text`)
-- Implement compact UTF-8/grapheme/word-boundary navigation (~400–500 LOC) directly in `fret-core::text`.
+- Keep UTF-8 grapheme and word boundaries in `fret-core::text`. Parley resolves visual movement and affinity at soft wraps. Vertical and page movements keep the preferred column across short lines.
 - Store editing state in a sparse `SecondaryMap<NodeId, TextEditState>` column. The platform IME methods (`selected_range_utf16`, `marked_range_utf16`, `text_for_range_utf16`, `bounds_for_range_utf16`, `char_index_for_point_utf16`, `replace_text_in_range_utf16`) use UTF-16 indices and `Utf16Range` for half-open ranges.
-  - `UiTree::ime_query(root, &mut text)` returns `ImeQuery { node, purpose, cursor_area, marked_range_utf16 }` in surface-local logical pixels. Secret editors use `ImePurpose::Password`.
+  - `TextEditConfig` selects single-line or multiline editing. A multiline editor accepts Enter and can submit on Primary+Enter. A single-line paste removes CR and LF.
+  - Secret text shapes the configured replacement glyph for each grapheme. The same byte-boundary map drives paint, hit-testing, selections, and UTF-16 candidate geometry. `UiTree::ime_query(root, &mut text)` reports `ImePurpose::Password` for secret editors.
+  - An editor pans inside its content box to reveal the caret. Focusing a node or moving an active caret also reveals it in enclosing scroll views.
   - `copy_selection`, `cut_selection`, and `paste_text` take the surface root and enforce the current interaction scope, editing eligibility, and active preedit rules. Secret fields suppress clipboard export.
 - Reject conflicting accessibility text edits while IME preedit composition is active so CJK composition is never dropped or double-committed.
 

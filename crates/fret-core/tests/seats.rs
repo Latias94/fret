@@ -185,7 +185,7 @@ fn cancel_routes_to_the_requesting_seat_without_cancelling_primary_ime_or_captur
     let editor = tree
         .spawn_child(root, NodeKind::Text("input".into()), NodeStyle::default())
         .unwrap();
-    tree.set_text_input(editor, true);
+    tree.set_text_input(editor, Some(Default::default()));
     let controller = child(&mut tree, root, 20.0);
     tree.set_event_actions(controller, &[(EventKind::Cancel, ActionId(9))]);
     assert!(tree.set_focus_in(root, editor));

@@ -6,8 +6,11 @@ use smol_str::SmolStr;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
-    TextEditState, TextLayout, Utf16Range, cache::CachedTextLayout, first_line_caret,
-    ime::byte_range, logical_rect, paint_mark, positive_or,
+    TextEditConfig, TextEditState, Utf16Range,
+    cache::CachedTextLayout,
+    geometry::{Caret, EditGeometry, EditViewport},
+    ime::byte_range,
+    paint_mark,
 };
 use crate::{
     DirtyFlags, NodeId, NodeKind, UiTree,
@@ -23,10 +26,18 @@ impl TextEditState {
     accessors! {
         pub(crate) fn sync(&mut self, text: SmolStr) -> () = {
             self.selection = [text.len(); 2];
+            self.affinity = [Affinity::Downstream; 2];
+            self.preferred_x = None;
             self.draft = text;
-            *self.geometry.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.invalidate_geometry();
+        };
+        pub(crate) fn invalidate_geometry(&mut self) -> () = {
+            let viewport = self.viewport.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+            viewport.geometry = None;
+            viewport.last_reveal = None;
         };
         pub fn draft(&self) -> &str = self.draft.as_str();
+        pub fn config(&self) -> Option<TextEditConfig> = self.config;
         pub fn is_editing(&self) -> bool = self.original.is_some();
         pub fn caret(&self) -> usize = self.selection[1];
         pub fn caret_utf16(&self) -> usize = self.utf16_offset(self.caret());
@@ -36,18 +47,19 @@ impl TextEditState {
         pub(super) fn utf16_byte_range(&self, range: Utf16Range) -> Option<Range<usize>> = byte_range(&self.draft, range);
         pub(super) fn utf16_offset(&self, byte: usize) -> usize = self.draft[..byte].encode_utf16().count();
         pub(super) fn to_utf16(&self, range: Range<usize>) -> Utf16Range = Utf16Range::new(self.utf16_offset(range.start), self.utf16_offset(range.end));
-        fn geometry<T>(&self, f: impl FnOnce(&TextLayout, Rect, f32) -> T) -> Option<T> = {
-            let geometry = self.geometry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (layout, bounds, font_size) = geometry.as_ref()?;
-            Some(f(layout, *bounds, *font_size))
+        fn geometry<T>(&self, f: impl FnOnce(&EditGeometry, [f32; 2]) -> T) -> Option<T> = {
+            let viewport = self.viewport.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Some(f(viewport.geometry.as_ref()?, viewport.edit_scroll))
         };
-        pub(super) fn range_bounds(&self, range: Range<usize>) -> Option<Rect> = self.geometry(|layout, bounds, font_size| {
-            let selection = selection_at(layout, [range.start, range.end]);
+        fn selection_in(&self, geometry: &EditGeometry) -> Selection = geometry.selection(self.selection, self.affinity);
+        pub(super) fn range_bounds(&self, range: Range<usize>) -> Option<Rect> = self.geometry(|g, scroll| {
+            let selection = if range.start == self.caret() && range.is_empty() { self.selection_in(g).collapse() }
+                else { g.selection([range.start, range.end], [Affinity::Downstream; 2]) };
             let mut rect = None;
-            selection.geometry_with(layout, |r, _| {
+            selection.geometry_with(&g.layout, |r, _| {
                 rect = Some(rect.map_or(r, |prev: BoundingBox| prev.union(r)));
             });
-            rect.map_or_else(|| caret_rect(layout, bounds, selection, font_size), |r| logical_rect(layout, bounds, r))
+            rect.map_or_else(|| g.caret_rect(selection.focus()), |r| g.rect(r)).translated(scroll.map(|v| -v))
         });
     }
     pub(super) fn replace(&mut self, range: Range<usize>, text: &str) {
@@ -65,66 +77,96 @@ impl TextEditState {
         self.selection = mark.selection;
         true
     }
-    pub(super) fn set_geometry(&self, text: &CachedTextLayout, bounds: Rect) -> f32 {
-        let Length::Px(font_size) = text.style.font_size else {
-            unreachable!("cached font size is resolved")
-        };
-        *self
-            .geometry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((text.layout.clone(), bounds, font_size));
-        font_size
-    }
-    pub(super) fn paint(
+    pub(super) fn set_geometry(
         &self,
         text: &CachedTextLayout,
         bounds: Rect,
-        color: Color,
-        show_selection: bool,
-        out: &mut DrawList,
-    ) {
-        let font_size = self.set_geometry(text, bounds);
-        if !show_selection || color.a <= 0.0 {
+        reveal: bool,
+    ) -> [f32; 2] {
+        let Length::Px(font_size) = text.style.font_size else {
+            unreachable!("cached font size is resolved")
+        };
+        let geometry = EditGeometry {
+            layout: text.layout.clone(),
+            content: bounds,
+            font_size,
+            mask: text.mask.clone(),
+            text_x: text.text_x,
+        };
+        let mut viewport = self
+            .viewport
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        viewport.edit_scroll = if reveal {
+            geometry.reveal(self.selection_in(&geometry).focus(), viewport.edit_scroll)
+        } else {
+            [0.0; 2]
+        };
+        viewport.geometry = Some(geometry);
+        viewport.edit_scroll
+    }
+
+    pub(super) fn caret_to_reveal(&self) -> Option<Rect> {
+        let mut viewport = self
+            .viewport
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let geometry = viewport.geometry.as_ref()?;
+        let caret = geometry
+            .caret_rect(self.selection_in(geometry).focus())
+            .translated(viewport.edit_scroll.map(|v| -v));
+        let stamp = (caret, self.selection, self.affinity);
+        (viewport.last_reveal.replace(stamp) != Some(stamp)).then_some(caret)
+    }
+    pub(super) fn paint(&self, color: Color, out: &mut DrawList) {
+        if color.a <= 0.0 {
             return;
         }
-        let layout = &text.layout;
-        let rect = |box_| logical_rect(layout, bounds, box_);
-        let selection = selection_at(layout, self.selection);
-        selection.geometry_with(layout, |r, _| {
-            paint_mark(out, rect(r), color.modulate_alpha(0.25))
-        });
-        if let Some(mark) = &self.composition {
-            selection_at(layout, [mark.marked.start, mark.marked.end]).geometry_with(
-                layout,
-                |r, _| {
+        self.geometry(|g, scroll| {
+            let offset = scroll.map(|v| -v);
+            let rect = |box_| g.rect(box_).translated(offset);
+            let selection = self.selection_in(g);
+            selection.geometry_with(&g.layout, |r, _| {
+                paint_mark(out, rect(r), color.modulate_alpha(0.25))
+            });
+            if let Some(mark) = &self.composition {
+                g.selection(
+                    [mark.marked.start, mark.marked.end],
+                    [Affinity::Downstream; 2],
+                )
+                .geometry_with(&g.layout, |r, _| {
                     let mut r = rect(r);
                     r.y += r.height - 1.0;
                     r.height = 1.0;
                     paint_mark(out, r, color);
-                },
-            );
-        }
-        if selection.is_collapsed() {
-            paint_mark(out, caret_rect(layout, bounds, selection, font_size), color);
-        }
+                });
+            }
+            if selection.is_collapsed() {
+                paint_mark(
+                    out,
+                    g.caret_rect(selection.focus()).translated(offset),
+                    color,
+                );
+            }
+        });
     }
 }
 
 impl UiTree {
     accessors! {
         /// Enables editing on focus for a plain-text node.
-        pub fn set_text_input(&mut self, id: NodeId, enabled: bool) -> () = {
-            if self.is_text_input(id) == enabled { return; }
-            if enabled {
+        pub fn set_text_input(&mut self, id: NodeId, config: Option<TextEditConfig>) -> () = {
+            if self.text_edit(id).and_then(TextEditState::config) == config { return; }
+            if self.is_text_input(id) { let _ = self.cancel_text_editing(id); }
+            if config.is_some() {
                 let Some(edit) = self.text_state_mut(id) else { return; };
-                edit.enabled = true;
+                edit.config = config;
+                *edit.viewport.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = EditViewport::default();
                 if self.focused() == Some(id) { self.focus_text(self.interaction_root(id), id); }
             } else {
-                self.set_text_editing(id, false);
                 self.text_edits.remove(id);
             }
-            self.mark_semantics(id);
+            self.mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y);
         };
         fn text_state_mut(&mut self, id: NodeId) -> Option<&mut TextEditState> = {
             let NodeKind::Text(text) = self.kinds.get(id)? else { return None; };
@@ -142,7 +184,7 @@ impl UiTree {
                 pending.extend(self.inline_children(id));
             }
         };
-        pub(crate) fn is_text_input(&self, id: NodeId) -> bool = self.text_edit(id).is_some_and(|edit| edit.enabled);
+        pub(crate) fn is_text_input(&self, id: NodeId) -> bool = self.text_edit(id).is_some_and(|edit| edit.config.is_some());
         pub(crate) fn focus_text(&mut self, root: NodeId, id: NodeId) -> bool = self.is_text_input(id) && self.begin_text(root, id);
     }
     pub fn set_text_editing(&mut self, id: NodeId, editing: bool) {
@@ -174,7 +216,7 @@ impl UiTree {
         if discard {
             edit.sync(original);
         }
-        let (enabled, published) = (edit.enabled, std::mem::take(&mut edit.published));
+        let (enabled, published) = (edit.config.is_some(), std::mem::take(&mut edit.published));
         self.sync_text_draft(id);
         if let Some(binding) = binding.filter(|b| published || changed && commit == Some(b.commit))
         {
@@ -231,8 +273,8 @@ impl UiTree {
     accessors! {
         pub(super) fn active_text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edit(id).filter(|edit| edit.is_editing());
         pub(crate) fn selection_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edit(id).filter(|edit|
-            edit.is_editing() || edit.enabled && self.semantic_flags(id).contains(SemanticsFlags::READ_ONLY));
-        pub(super) fn secret_text(&self, id: NodeId) -> bool = self.semantic_flags(id).contains(SemanticsFlags::SECRET);
+            edit.is_editing() || edit.config.is_some() && self.semantic_flags(id).contains(SemanticsFlags::READ_ONLY));
+        pub(super) fn secret_text(&self, id: NodeId) -> bool = self.text_presentation(id).is_masked();
         pub(super) fn replace_draft(&mut self, root: NodeId, id: NodeId, range: Range<usize>, text: &str, source: ChangeSource) -> bool = {
             if !self.can_interact_in(root, id, Interaction::Edit) { return false; }
             let edit = &mut self.text_edits[id];
@@ -269,13 +311,15 @@ impl UiTree {
         #[must_use]
         pub fn paste_text(&mut self, root: NodeId, text: &str, source: ChangeSource) -> bool = {
             let Some(id) = self.focused() else { return false; };
-            let Some(range) = self.active_text_edit(id).filter(|edit| !edit.composing()).map(TextEditState::selection) else { return false; };
-            self.replace_draft(root, id, range, text, source)
+            let Some(edit) = self.active_text_edit(id).filter(|edit| !edit.composing()) else { return false; };
+            let range = edit.selection();
+            if !edit.config.unwrap_or_default().multiline && text.contains(['\n', '\r']) {
+                let text: String = text.chars().filter(|ch| !matches!(ch, '\n' | '\r')).collect();
+                self.replace_draft(root, id, range, &text, source)
+            } else { self.replace_draft(root, id, range, text, source) }
         };
         pub(super) fn set_text_selection(&mut self, id: NodeId, selection: [usize; 2]) -> () = {
-            if update(&mut self.text_edits[id].selection, selection) {
-                self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
-            }
+            self.set_visual_selection(id, selection.map(|byte| Caret { byte, ..Default::default() }), None);
         };
     }
 
@@ -285,11 +329,21 @@ impl UiTree {
         edit: &TextEditState,
         point: [f32; 2],
     ) -> Option<usize> {
+        self.text_caret_at(id, edit, point).map(|caret| caret.byte)
+    }
+
+    fn text_caret_at(&self, id: NodeId, edit: &TextEditState, point: [f32; 2]) -> Option<Caret> {
         let [x, y] = self.node_inverse(id)?.point(point);
-        edit.geometry(|layout, bounds, _| {
-            let scale = layout.scale();
-            let cursor = Cursor::from_point(layout, (x - bounds.x) * scale, (y - bounds.y) * scale);
-            grapheme_floor(&edit.draft, cursor.index())
+        edit.geometry(|geometry, [sx, sy]| {
+            let scale = geometry.layout.scale();
+            let cursor = Cursor::from_point(
+                &geometry.layout,
+                (x - geometry.content.x + sx) * scale,
+                (y - geometry.content.y + sy) * scale,
+            );
+            let mut caret = geometry.logical(cursor);
+            caret.byte = grapheme_floor(&edit.draft, caret.byte);
+            caret
         })
     }
     pub(crate) fn select_text_at(
@@ -305,13 +359,29 @@ impl UiTree {
         let Some(edit) = self.selection_edit(id).filter(|edit| !edit.composing()) else {
             return false;
         };
-        let caret = self.text_byte_at(id, edit, point).unwrap_or(edit.caret());
-        self.set_text_selection(id, [if extend { edit.selection[0] } else { caret }, caret]);
+        let [anchor, cursor] = edit.visual_selection();
+        let caret = self.text_caret_at(id, edit, point).unwrap_or(cursor);
+        self.set_visual_selection(id, [if extend { anchor } else { caret }, caret], None);
         true
     }
+
+    fn set_visual_selection(
+        &mut self,
+        id: NodeId,
+        selection: [Caret; 2],
+        preferred_x: Option<f32>,
+    ) {
+        let edit = &mut self.text_edits[id];
+        edit.preferred_x = preferred_x;
+        if update(&mut edit.selection, selection.map(|p| p.byte))
+            | update(&mut edit.affinity, selection.map(|p| p.affinity))
+        {
+            self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
+        }
+    }
+
     pub(crate) fn edit_text_key(&mut self, root: NodeId, id: NodeId, stroke: &KeyStroke) -> bool {
-        use KeyCode::{Arrow, Backspace, Delete, End, Enter, Home};
-        use NavDirection::{Left, Right, Up};
+        use KeyCode::{Backspace, Delete, Enter};
         let Some(edit) = self.selection_edit(id) else {
             return false;
         };
@@ -324,12 +394,20 @@ impl UiTree {
             mods.ctrl && !mods.alt && !mods.meta
         };
         let source = ChangeSource::Keyboard;
-        let next = match &stroke.key {
+        match &stroke.key {
             _ if stroke.primary_letter(b'a') => {
                 self.set_text_selection(id, [0, text.len()]);
                 return true;
             }
             Enter if edit.is_editing() => {
+                let config = edit.config.unwrap_or_default();
+                if config.multiline && !(mods.primary() && config.submit_on_primary_enter) {
+                    return !mods.shortcut()
+                        && self.replace_draft(root, id, edit.selection(), "\n", source);
+                }
+                if mods.shortcut() && !mods.primary() {
+                    return false;
+                }
                 return self
                     .write_binding(id, "value")
                     .is_some_and(|b| b.commit == CommitPolicy::Blur)
@@ -338,45 +416,154 @@ impl UiTree {
             Backspace | Delete if edit.is_editing() => {
                 let mut range = edit.selection();
                 if range.is_empty() {
-                    let other = step_text(text, caret, stroke.key == Backspace, word);
+                    let backwards = stroke.key == Backspace;
+                    let other = if backwards && cfg!(target_os = "macos") && mods.primary() {
+                        edit.movement(
+                            &KeyStroke::logical(KeyCode::Home, Default::default()),
+                            false,
+                        )
+                        .map_or(caret, |(position, _)| position.byte)
+                    } else {
+                        step_text(text, caret, backwards, word)
+                    };
                     range = other.min(caret)..other.max(caret);
                 }
                 return self.replace_draft(root, id, range, "", source);
             }
-            Arrow(dir @ (Left | Right)) if !cfg!(target_os = "macos") || !mods.primary() => {
-                let reversed = *dir == Left;
-                let range = edit.selection();
-                if !word && !mods.shift && !range.is_empty() {
-                    if reversed { range.start } else { range.end }
-                } else {
-                    step_text(text, caret, reversed, word)
-                }
-            }
-            Home | End | Arrow(_) => edit
-                .geometry(|layout, _, _| {
-                    let selection = selection_at(layout, edit.selection);
-                    match stroke.key {
-                        Home | Arrow(Left) => selection.line_start(layout, mods.shift),
-                        End | Arrow(Right) => selection.line_end(layout, mods.shift),
-                        Arrow(Up) => selection.previous_line(layout, mods.shift),
-                        _ => selection.next_line(layout, mods.shift),
-                    }
-                    .focus()
-                    .index()
-                })
-                .unwrap_or_else(|| match stroke.key {
-                    Home | Arrow(Left) => text[..caret].rfind('\n').map_or(0, |i| i + 1),
-                    End | Arrow(Right) => {
-                        text[caret..].find('\n').map_or(text.len(), |i| caret + i)
-                    }
-                    _ => caret,
-                }),
-            _ => return false,
+            _ => {}
+        }
+        let Some((mut next, preferred_x)) = edit.movement(stroke, word) else {
+            return false;
         };
-        let next = grapheme_floor(text, next);
-        let anchor = if mods.shift { edit.selection[0] } else { next };
-        self.set_text_selection(id, [anchor, next]);
+        next.byte = grapheme_floor(text, next.byte);
+        let anchor = if mods.shift {
+            edit.visual_selection()[0]
+        } else {
+            next
+        };
+        self.set_visual_selection(id, [anchor, next], preferred_x);
         true
+    }
+}
+
+impl TextEditState {
+    fn visual_selection(&self) -> [Caret; 2] {
+        std::array::from_fn(|i| Caret {
+            byte: self.selection[i],
+            affinity: self.affinity[i],
+        })
+    }
+
+    fn movement(&self, stroke: &KeyStroke, word: bool) -> Option<(Caret, Option<f32>)> {
+        use KeyCode::{Arrow, End, Home, PageDown, PageUp};
+        use NavDirection::{Down, Left, Right, Up};
+        let mods = stroke.modifiers;
+        let command = cfg!(target_os = "macos") && mods.primary();
+        let key = match stroke.key {
+            Home if mods.ctrl || mods.meta => return Some((Caret::default(), None)),
+            End if mods.ctrl || mods.meta => {
+                return Some((
+                    Caret {
+                        byte: self.draft.len(),
+                        affinity: Affinity::Upstream,
+                    },
+                    None,
+                ));
+            }
+            Arrow(Up) if command => return Some((Caret::default(), None)),
+            Arrow(Down) if command => {
+                return Some((
+                    Caret {
+                        byte: self.draft.len(),
+                        affinity: Affinity::Upstream,
+                    },
+                    None,
+                ));
+            }
+            Arrow(Left) if command => Home,
+            Arrow(Right) if command => End,
+            Arrow(_) | Home | End | PageUp | PageDown => stroke.key.clone(),
+            _ => return None,
+        };
+        let moved = self.geometry(|g, _| {
+            let layout = &g.layout;
+            let selection = self.selection_in(g);
+            let extend = mods.shift;
+            if matches!(key, Arrow(Up | Down) | PageUp | PageDown) {
+                let (cursor, x) = self.move_vertically(g, selection, &key, extend);
+                return (g.logical(cursor), Some(x));
+            }
+            let moved = match key {
+                Arrow(Left) if word && g.mask.is_none() => {
+                    selection.previous_visual_word(layout, extend)
+                }
+                Arrow(Right) if word && g.mask.is_none() => {
+                    selection.next_visual_word(layout, extend)
+                }
+                Arrow(Left) => selection.previous_visual(layout, extend),
+                Arrow(Right) => selection.next_visual(layout, extend),
+                Home => selection.line_start(layout, extend),
+                End => selection.line_end(layout, extend),
+                _ => unreachable!(),
+            };
+            (g.logical(moved.focus()), None)
+        });
+        Some(moved.unwrap_or_else(|| {
+            let caret = self.caret();
+            let byte = match key {
+                Arrow(dir @ (Left | Right)) => {
+                    let reversed = dir == Left;
+                    let range = self.selection();
+                    if !mods.shift && !range.is_empty() && !word {
+                        if reversed { range.start } else { range.end }
+                    } else {
+                        step_text(&self.draft, caret, reversed, word)
+                    }
+                }
+                Home => self.draft[..caret].rfind('\n').map_or(0, |i| i + 1),
+                End => self.draft[caret..]
+                    .find('\n')
+                    .map_or(self.draft.len(), |i| caret + i),
+                _ => caret,
+            };
+            (
+                Caret {
+                    byte,
+                    ..Default::default()
+                },
+                None,
+            )
+        }))
+    }
+
+    fn move_vertically(
+        &self,
+        g: &EditGeometry,
+        selection: Selection,
+        key: &KeyCode,
+        extend: bool,
+    ) -> (Cursor, f32) {
+        use KeyCode::{Arrow, PageUp};
+        let layout = &g.layout;
+        let caret = selection.focus().geometry(layout, 0.0);
+        let scale = layout.scale();
+        let x = self.preferred_x.unwrap_or(caret.x0 as f32 / scale);
+        let y = caret.y0.midpoint(caret.y1) as f32;
+        let up = matches!(key, Arrow(NavDirection::Up) | PageUp);
+        let direction = if up { -1 } else { 1 };
+        let target_y = if matches!(key, Arrow(_)) {
+            let probe = selection.move_lines(layout, direction, extend).focus();
+            let target = probe.geometry(layout, 0.0);
+            if target.y0 == caret.y0 {
+                return (probe, x);
+            }
+            target.y0.midpoint(target.y1) as f32
+        } else {
+            let line_height = (caret.y1 - caret.y0) as f32;
+            let page = (g.content.height * scale - line_height).max(line_height);
+            y + direction as f32 * page
+        };
+        (Cursor::from_point(layout, x * scale, target_y), x)
     }
 }
 
@@ -398,16 +585,4 @@ fn step_text(text: &str, caret: usize, backwards: bool, word: bool) -> usize {
         (false, false) => clusters.find(|(i, _)| *i > caret).map(|(i, _)| i),
     };
     next.unwrap_or(if backwards { 0 } else { text.len() })
-}
-accessors! {
-    fn caret_rect(layout: &TextLayout, bounds: Rect, selection: Selection, font_size: f32) -> Rect = {
-        let caret = selection.focus().geometry(layout, layout.scale());
-        let rect = logical_rect(layout, bounds, caret);
-        if rect.width > 0.0 { Rect { height: positive_or(rect.height, font_size), ..rect } }
-        else { first_line_caret(bounds, font_size) }
-    };
-    fn selection_at(layout: &TextLayout, [anchor, focus]: [usize; 2]) -> Selection = {
-        let cursor = |index| Cursor::from_byte_index(layout, index, Affinity::Downstream);
-        Selection::new(cursor(anchor), cursor(focus))
-    };
 }

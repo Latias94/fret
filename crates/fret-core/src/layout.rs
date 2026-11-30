@@ -19,7 +19,7 @@ pub use taffy::prelude::{
 pub use taffy::style::{Direction, Overflow};
 
 use crate::behaviors::Placement;
-use crate::text::{ResolvedTextStyle, TextLayoutCache, TextStyle};
+use crate::text::{ResolvedTextStyle, TextLayoutCache, TextPresentation, TextStyle};
 use crate::tree::{DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree, accessors, records};
 use crate::value::update;
 
@@ -485,7 +485,7 @@ impl UiTree {
 pub fn layout_tree(
     tree: &mut UiTree,
     metrics: ViewportMetrics,
-    measure: impl FnMut(
+    mut measure: impl FnMut(
         NodeId,
         &NodeKind,
         ResolvedTextStyle<'_>,
@@ -496,7 +496,12 @@ pub fn layout_tree(
     if tree.layout.text_input.take().is_some() {
         tree.invalidate_text_measurements();
     }
-    layout_surface(tree, metrics, None, measure);
+    layout_surface(
+        tree,
+        metrics,
+        None,
+        |id, kind, style, known, available, _| measure(id, kind, style, known, available),
+    );
 }
 
 /// Lays out dirty branches using native text measurement and current font metrics.
@@ -569,25 +574,39 @@ fn layout_with_text(
     if tree.layout.text_input.replace(stamp) != Some(stamp) && tree.layout.viewport.is_some() {
         tree.invalidate_text_measurements();
     }
-    layout_surface(tree, metrics, popup, |id, kind, style, known, available| {
-        if let (Some(width), Some(height)) = (known.width, known.height) {
-            return Size { width, height };
-        }
-        let measured = if let Some(content) = kind.text_content() {
-            // Taffy derives this content width from the known border box and its insets.
-            let (width, height) =
-                text.measure_intrinsic(id, content, style, available.width, scale);
-            Size { width, height }
-        } else {
-            measure(id, kind, style, known, available)
-        };
-        Size {
-            width: known.width.unwrap_or(measured.width),
-            height: known.height.unwrap_or(measured.height),
-        }
-    });
+    layout_surface(
+        tree,
+        metrics,
+        popup,
+        |id, kind, style, known, available, presentation| {
+            if let (Some(width), Some(height)) = (known.width, known.height) {
+                return Size { width, height };
+            }
+            let measured = if let Some(content) = kind.text_content() {
+                // Taffy derives this content width from the known border box and its insets.
+                let (width, height) = text.measure_presented(
+                    id,
+                    content,
+                    style,
+                    available.width,
+                    scale,
+                    presentation,
+                );
+                Size { width, height }
+            } else {
+                measure(id, kind, style, known, available)
+            };
+            Size {
+                width: known.width.unwrap_or(measured.width),
+                height: known.height.unwrap_or(measured.height),
+            }
+        },
+    );
     if let Some(id) = tree.focused() {
-        text.refresh_focused_editor(tree, tree.interaction_root(id));
+        let root = tree
+            .focus_surface(crate::SeatId::PRIMARY)
+            .unwrap_or_else(|| tree.interaction_root(id));
+        text.reveal_focused_editor(tree, root, id);
     }
 }
 
@@ -601,6 +620,7 @@ fn layout_surface(
         ResolvedTextStyle<'_>,
         Size<Option<f32>>,
         Size<AvailableSpace>,
+        TextPresentation,
     ) -> Size<f32>,
 ) {
     let metrics = metrics.normalized();
@@ -653,7 +673,18 @@ fn layout_surface(
                 *measures.entry(key).or_insert_with(|| {
                     let authored = TextStyle::defaulted(tree.text_styles.get(id));
                     let style = authored.resolve(style.direction, locale, font_size);
-                    measure(id, &tree.kinds[id], style, known, space).map(|extent| extent.max(0.0))
+                    let presentation = if tree.kinds[id].text_content().is_some() {
+                        TextPresentation::resolve(
+                            id,
+                            &tree.links,
+                            &tree.semantics,
+                            &tree.text_edits,
+                        )
+                    } else {
+                        TextPresentation::default()
+                    };
+                    measure(id, &tree.kinds[id], style, known, space, presentation)
+                        .map(|extent| extent.max(0.0))
                 })
             };
             compute_leaf_layout(input, style, |_, _| 0.0, intrinsic)

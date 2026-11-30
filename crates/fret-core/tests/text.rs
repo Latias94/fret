@@ -423,7 +423,7 @@ fn text_input(tree: &mut UiTree, text: &str) -> NodeId {
             style.focusable = true;
         }),
     );
-    tree.set_text_input(id, true);
+    tree.set_text_input(id, Some(Default::default()));
     tree.set_focus(Some(id));
     id
 }
@@ -436,6 +436,10 @@ fn canonical_layout_remeasures_with_new_fonts_and_exposes_prepaint_geometry() {
     let mut tree = UiTree::new();
     let mut cache = TextLayoutCache::new();
     let root = text_input(&mut tree, "AA AA AA");
+    tree.set_text_input(
+        root,
+        Some(fret_core::text::TextEditConfig::default().with(|config| config.multiline = true)),
+    );
     tree.style_mut(root, |style| style.width = Length::Px(40.0))
         .unwrap();
     let metrics = ViewportMetrics::new((180.0, 140.0));

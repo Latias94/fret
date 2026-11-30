@@ -6,8 +6,8 @@ use fret_core::{
 };
 use fret_data::{
     ActionPermission, BlueprintDraft, BlueprintEntry, DataStore, MountId, NodeAddress, PatchOp,
-    PathOrigin, PathPrivacy, PropExpr, SandboxLimit, SandboxLimits, SandboxPolicy, SourceSpan,
-    UiValue, ValidationKind,
+    PathOrigin, PathPrivacy, PropExpr, SandboxLimit, SandboxLimits, SandboxPolicy, SandboxTags,
+    SourceSpan, UiValue, ValidationKind,
     blueprint::parse_blueprint_with_file_id,
     i18n::{L10nRequest, Localizer},
     parse_blueprint,
@@ -178,6 +178,14 @@ fn sealed_capabilities_cover_action_scopes_and_material_cascade() {
             ValidationKind::WritePath,
         ),
         (
+            r#"template Main { text_area bind:value="{host.title}"; }"#,
+            ValidationKind::WritePath,
+        ),
+        (
+            r#"template Main { text_area multiline="{host.title}"; }"#,
+            ValidationKind::Blueprint,
+        ),
+        (
             "template Main { button on-click=mod.other.accept; }",
             ValidationKind::Action,
         ),
@@ -275,6 +283,26 @@ fn sealed_capabilities_cover_action_scopes_and_material_cascade() {
             .semantic_flags(ids[1])
             .contains(SemanticsFlags::CONFIRM_REQUIRED)
     );
+}
+
+#[test]
+fn text_area_uses_the_sandbox_text_capability() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    let source = "template Main { text_area label=notes; text-area text=alias; }";
+    let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
+    policy.allowed_tags = SandboxTags::BOX;
+    let error = draft
+        .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+        .unwrap_err();
+    assert_eq!(error[0].kind, ValidationKind::Tag);
+
+    policy.allowed_tags = SandboxTags::TEXT;
+    let mounted = mount(source, &mut tree, &mut store, &policy);
+    let fields = tree.children(mounted.root());
+    assert_eq!(tree.kind(fields[0]), Some(&NodeKind::Text("notes".into())));
+    assert_eq!(tree.kind(fields[1]), Some(&NodeKind::Text("alias".into())));
 }
 
 #[test]

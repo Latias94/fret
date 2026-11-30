@@ -54,7 +54,11 @@ impl MountedNode {
         fn session_compatibility(&self, next: &Self, ancestor_reset: bool, positional: bool, reload: bool) -> SessionCompatibility = {
             use SessionCompatibility::*;
             let same = if reload { !positional && next.identity.ordinal.is_none() } else { self.identity == next.identity && self.span == next.span };
-            if same && !ancestor_reset && self.tag == next.tag && self.writes == next.writes { Preserve } else { Reset }
+            if same && !ancestor_reset && self.tag == next.tag && self.writes == next.writes && self.text_edit == next.text_edit {
+                Preserve
+            } else {
+                Reset
+            }
         };
         pub(super) fn properties(&self) -> impl Iterator<Item = (usize, &Property)> = self.props.iter()
             .chain(&self.active).enumerate().filter(|(_, Property(_, _, states, _))| self.state.contains(*states));

@@ -14,7 +14,7 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
             style.focusable = true;
         }),
     );
-    tree.set_text_input(root, true);
+    tree.set_text_input(root, Some(Default::default()));
     tree.set_focus(Some(root));
     let _ = tree.set_text_selection_utf16(root, [0, 2]);
     let command = Modifiers::PRIMARY;
@@ -112,7 +112,7 @@ fn a_shortcut_blocking_layer_prevents_native_clipboard_and_ime_on_background_foc
             style.focusable = true;
         }),
     );
-    tree.set_text_input(root, true);
+    tree.set_text_input(root, Some(Default::default()));
     tree.set_focus(Some(root));
     let _ = tree.set_text_selection_utf16(root, [0, 7]);
     assert_eq!(tree.copy_selection(root), Some("private"));
@@ -153,7 +153,7 @@ fn escaped_text_input_passes_copy_cut_and_paste_shortcuts_to_the_keymap() {
             style.focusable = true;
         }),
     );
-    tree.set_text_input(root, true);
+    tree.set_text_input(root, Some(Default::default()));
     tree.set_focus(Some(root));
     let _ = tree.dispatch_input(
         root,
@@ -235,7 +235,7 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
         }),
     );
     tree.set_bounds(editor, Rect::new(0.0, 0.0, 80.0, 24.0));
-    tree.set_text_input(editor, true);
+    tree.set_text_input(editor, Some(Default::default()));
     tree.open_layer(
         root,
         Layer::new(editor, LayerKind::Popover).with(|layer| {
@@ -297,7 +297,7 @@ fn primary_clipboard_and_select_all_accept_physical_keys_without_accepting_the_o
     use fret_core::PhysicalKey;
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Text("sample".into()), NodeStyle::default());
-    tree.set_text_input(root, true);
+    tree.set_text_input(root, Some(Default::default()));
     tree.set_focus(Some(root));
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
     let key = |letter, modifiers| InputEvent::KeyDown {

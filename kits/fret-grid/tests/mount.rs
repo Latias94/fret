@@ -321,7 +321,7 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
             }),
         );
         tree.append_child(slot, editor).unwrap();
-        tree.set_text_input(editor, true);
+        tree.set_text_input(editor, Some(Default::default()));
         tree.set_write_bindings(
             editor,
             &[(

@@ -13,10 +13,12 @@ pub use reconcile::{
     MountedBlueprint, mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
 };
 pub use style::canonical_property;
+pub(crate) use style::is_text_tag;
 
 use std::sync::Arc;
 
 use fret_core::layout::ViewportMetrics;
+use fret_core::text::TextEditConfig;
 use fret_core::{ActionId, EventKind, NodeId, PseudoState, WriteBinding};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -69,7 +71,7 @@ data_records! {
     [] struct MountedNode {
         identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>,
         state: PseudoState, forced: Option<PseudoState>, active: Vec<Property>, effects: Option<Box<Effects>>,
-        max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
+        text_edit: Option<TextEditConfig>, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
     }
 }
 

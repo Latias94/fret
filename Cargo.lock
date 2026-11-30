@@ -1120,6 +1120,7 @@ dependencies = [
  "smol_str 0.3.7",
  "taffy",
  "thiserror 2.0.21",
+ "ttf-noto-sans",
  "unicode-segmentation",
 ]
 

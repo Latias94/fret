@@ -193,7 +193,7 @@ fn reloading_a_table_resets_all_cell_subtrees_before_restoring_focus() {
             }),
         );
         ui.tree.append_child(slot, editor).unwrap();
-        ui.tree.set_text_input(editor, true);
+        ui.tree.set_text_input(editor, Some(Default::default()));
         ui.tree.set_write_bindings(
             editor,
             &[(
@@ -531,7 +531,7 @@ fn recycling_a_data_row_for_a_group_does_not_delete_a_recycled_cell() {
     let child = ui.tree.spawn(NodeKind::Box, Default::default());
     ui.tree.append_child(old_cell, child).unwrap();
     ui.tree.set_text(old_cell, "Old").unwrap();
-    ui.tree.set_text_input(old_cell, true);
+    ui.tree.set_text_input(old_cell, Some(Default::default()));
 
     table.table.set_rows([Row::new("two")].into()).unwrap();
     table.table.set_group_by(Some("group".into()));
@@ -605,7 +605,7 @@ fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
                 commit: CommitPolicy::Enter,
             };
             tree.set_write_bindings(node, &[("value".into(), binding)]);
-            tree.set_text_input(node, true);
+            tree.set_text_input(node, Some(Default::default()));
         }
     };
     let pinned_rows = ["one".into()];

@@ -1532,6 +1532,77 @@ fn mounted_text_input_gates_reads_and_applies_each_commit_policy() {
 }
 
 #[test]
+fn declarative_text_editors_apply_multiline_and_primary_enter_submit() {
+    use fret_core::UiAction;
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let path = store.key::<SmolStr>("note");
+    let _ = store.set_typed(path, "draft".into());
+    let source = r#"
+        template Main {
+            text_area label=notes;
+            text-area "alias";
+            text_input text=message multiline=#true;
+            text_input "line";
+            text_area "override" multiline=#false;
+            text_area bind:value="{note}" commit=enter primary-enter-submit=#true;
+        }
+    "#;
+    let mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mount.root();
+    let fields = tree.children(root).to_vec();
+    let enter = |tree: &mut UiTree, modifiers| {
+        let _ = tree.dispatch_input(
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Enter, modifiers),
+                repeat: false,
+            },
+        );
+    };
+    for (&field, expected) in
+        fields
+            .iter()
+            .zip(["notes\n", "alias\n", "message\n", "line", "override"])
+    {
+        tree.set_focus(Some(field));
+        assert!(tree.is_text_editing(field));
+        enter(&mut tree, Modifiers::default());
+        assert_eq!(tree.kind(field), Some(&NodeKind::Text(expected.into())));
+        if expected.ends_with('\n') {
+            enter(&mut tree, Modifiers::PRIMARY);
+            assert!(tree.is_text_editing(field));
+            assert_eq!(tree.kind(field), Some(&NodeKind::Text(expected.into())));
+        }
+    }
+
+    let field = fields[5];
+    tree.set_focus(Some(field));
+    enter(&mut tree, Modifiers::default());
+    assert_eq!(tree.kind(field), Some(&NodeKind::Text("draft\n".into())));
+    assert!(store.drain_actions(&mut tree).is_empty());
+    enter(&mut tree, Modifiers::PRIMARY);
+    assert_eq!(
+        store.drain_actions(&mut tree),
+        [UiAction::SetPath {
+            source: field,
+            path: path.id(),
+            value: UiValue::Str("draft\n".into()),
+            phase: EditPhase::Commit,
+            source_kind: ChangeSource::Keyboard,
+        }]
+    );
+}
+
+#[test]
 fn retagging_a_composing_editor_keeps_its_key_and_discards_only_the_draft() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -1580,9 +1651,9 @@ fn reload_only_migrates_compatible_keyed_editor_sessions() {
         layout::{Size, ViewportMetrics, layout_tree},
     };
 
-    let field = |identity: &str, path: &str, policy: &str| {
+    let field = |identity: &str, path: &str, policy: &str, options: &str| {
         format!(
-            r#"text_input {identity} bind:value="{{{path}}}" commit={policy} width=100 height=30 overflow=scroll {{
+            r#"text_input {identity} bind:value="{{{path}}}" commit={policy} {options} width=100 height=30 overflow=scroll {{
             box width=10 height=120 flex-shrink=0;
         }}"#
         )
@@ -1590,11 +1661,28 @@ fn reload_only_migrates_compatible_keyed_editor_sessions() {
     let document = |fields: &[String]| {
         parse_blueprint(&format!("template Main {{\n{}\n}}", fields.join("\n"))).unwrap()
     };
-    for (identity, target, policy, insert, preserves) in [
-        ("", "width", "blur", true, false),
-        ("id=field", "width", "blur", true, true),
-        ("id=field", "opacity", "blur", false, false),
-        ("id=field", "width", "enter", false, false),
+    for (identity, target, policy, options, insert, preserves) in [
+        ("", "width", "blur", "", true, false),
+        ("id=field", "width", "blur", "", true, true),
+        ("id=field", "opacity", "blur", "", false, false),
+        ("id=field", "width", "enter", "", false, false),
+        (
+            "id=field",
+            "width",
+            "blur",
+            "multiline=#false primary-enter-submit=#false",
+            false,
+            true,
+        ),
+        ("id=field", "width", "blur", "multiline=#true", false, false),
+        (
+            "id=field",
+            "width",
+            "blur",
+            "primary-enter-submit=#true",
+            false,
+            false,
+        ),
     ] {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
@@ -1605,11 +1693,12 @@ fn reload_only_migrates_compatible_keyed_editor_sessions() {
         let mut mounted = mount_blueprint(
             &mut tree,
             &mut store,
-            document(&[field(identity, "width", "blur")]),
+            document(&[field(identity, "width", "blur", "")]),
             "Main",
             None,
         )
         .unwrap();
+        let _ = mounted.take_delta(&mut store);
         let root = mounted.root();
         let id = tree.children(root)[0];
         layout_tree(
@@ -1633,12 +1722,16 @@ fn reload_only_migrates_compatible_keyed_editor_sessions() {
             },
         );
         assert_eq!(tree.text_edit(id).unwrap().draft(), "宽度草中文");
-        let mut revised = vec![field(identity, target, policy)];
+        let mut revised = vec![field(identity, target, policy, options)];
         if insert {
-            revised.insert(0, field("", "opacity", "blur"));
+            revised.insert(0, field("", "opacity", "blur", ""));
         }
         patch_blueprint(&mut tree, &mut store, &mut mounted, document(&revised)).unwrap();
-        assert_eq!(tree.children(root)[usize::from(preserves)], id);
+        assert_eq!(tree.children(root)[usize::from(insert && preserves)], id);
+        assert_eq!(
+            mounted.take_delta(&mut store).sessions_reset.contains(&id),
+            !preserves
+        );
         if preserves {
             assert_eq!(tree.focused(), Some(id));
             assert_eq!(tree.text_edit(id).unwrap().draft(), "宽度草中文");
@@ -1659,6 +1752,12 @@ fn reload_only_migrates_compatible_keyed_editor_sessions() {
             };
             assert_eq!(tree.kind(id), Some(&NodeKind::Text(expected.into())));
         }
+        let config = tree.text_edit(id).unwrap().config().unwrap();
+        assert_eq!(config.multiline, options == "multiline=#true");
+        assert_eq!(
+            config.submit_on_primary_enter,
+            options == "primary-enter-submit=#true"
+        );
         assert!(tree.drain_actions().next().is_none());
         assert_eq!(store.get_typed(width).unwrap(), "宽度");
         assert_eq!(store.get_typed(opacity).unwrap(), "透明度");

@@ -2,6 +2,7 @@
 
 mod cache;
 mod edit;
+mod geometry;
 mod ime;
 
 pub use cache::{GlyphFont, SemanticTextRun, TextLayoutCache, semantic_text_runs};
@@ -16,9 +17,12 @@ use fret_render::{Color, DrawCmd, DrawList, Rect};
 use parley::{BoundingBox, Layout};
 use smol_str::SmolStr;
 
+use geometry::EditViewport;
+pub(crate) use geometry::TextPresentation;
 pub use parley::fontique::Blob;
 pub use parley::{
-    Alignment, FontData, FontWeight, GenericFamily, InlineBox, InlineBoxKind, VerticalAlign,
+    Affinity, Alignment, FontData, FontWeight, GenericFamily, InlineBox, InlineBoxKind,
+    VerticalAlign,
 };
 
 use crate::{
@@ -177,13 +181,39 @@ impl ResolvedTextStyle<'_> {
 }
 
 records! {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    /// Behavior for an authored text input.
+    pub struct TextEditConfig {
+        pub multiline: bool,
+        pub submit_on_primary_enter: bool,
+        pub mask: char,
+    }
     #[derive()]
     struct Composition { marked: Range<usize>, replaced: String, selection: [usize; 2] }
     #[derive(Default)]
     /// Sparse editor state. Offsets in the draft are UTF-8 byte indices.
     pub struct TextEditState {
-        enabled: bool, draft: SmolStr, original: Option<SmolStr>, selection: [usize; 2],
-        composition: Option<Composition>, published: bool, geometry: Mutex<Option<(Arc<TextLayout>, Rect, f32)>>,
+        config: Option<TextEditConfig>, draft: SmolStr, original: Option<SmolStr>, selection: [usize; 2],
+        affinity: [Affinity; 2], preferred_x: Option<f32>,
+        composition: Option<Composition>, published: bool, viewport: Mutex<EditViewport>,
+    }
+}
+
+impl Default for TextEditConfig {
+    fn default() -> Self {
+        Self {
+            multiline: false,
+            submit_on_primary_enter: false,
+            mask: '●',
+        }
+    }
+}
+
+impl TextEditConfig {
+    pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
+        edit(&mut self);
+        self
     }
 }
 accessors! {

@@ -1,0 +1,337 @@
+use fret_core::layout::{Length, ViewportMetrics, layout_tree_with_text};
+use fret_core::paint::extract_draw_list;
+use fret_core::semantics::{SemanticsFlags, SemanticsNode};
+use fret_core::text::{TextEditConfig, TextLayoutCache};
+use fret_core::{
+    ChangeSource, CommitPolicy, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
+    NodeId, NodeKind, NodeStyle, PathId, UiAction, UiTree, Utf16Range, WriteBinding,
+};
+use fret_render::{DrawCmd, DrawList, Rect};
+
+fn editor(tree: &mut UiTree, value: &str, multiline: bool, width: f32, height: f32) -> NodeId {
+    let id = tree.spawn(
+        NodeKind::Text(value.into()),
+        NodeStyle::default().with(|style| {
+            style.focusable = true;
+            style.width = Length::Px(width);
+            style.height = Length::Px(height);
+        }),
+    );
+    tree.set_text_input(
+        id,
+        Some(TextEditConfig::default().with(|config| config.multiline = multiline)),
+    );
+    assert!(tree.set_focus_in(id, id));
+    id
+}
+
+fn solve(tree: &mut UiTree, text: &mut TextLayoutCache) {
+    layout_tree_with_text(tree, ViewportMetrics::new((340.0, 240.0)), text, 1.0);
+}
+
+fn key(tree: &mut UiTree, root: NodeId, key: KeyCode, modifiers: Modifiers) {
+    assert!(
+        tree.dispatch_input(
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(key, modifiers),
+                repeat: false,
+            }
+        )
+        .consumed
+    );
+}
+
+fn caret(tree: &UiTree, id: NodeId, text: &mut TextLayoutCache) -> Rect {
+    let byte = tree.text_edit(id).unwrap().caret_utf16();
+    tree.bounds_for_range_utf16(id, Utf16Range::new(byte, byte), text)
+        .unwrap()
+}
+
+#[test]
+fn secret_glyphs_and_utf16_geometry_use_the_same_grapheme_map() {
+    let mut tree = UiTree::new();
+    let field = editor(&mut tree, "Ae\u{301}💖Z", false, 160.0, 50.0);
+    let mut text = TextLayoutCache::new();
+    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+    let mut draw = DrawList::new();
+    solve(&mut tree, &mut text);
+    extract_draw_list(&tree, field, &mut text, 1.0, &mut draw);
+    let unmasked_first = draw.glyphs()[0].key;
+
+    let sample = editor(&mut tree, "●●●●", false, 160.0, 50.0);
+    solve(&mut tree, &mut text);
+    extract_draw_list(&tree, sample, &mut text, 1.0, &mut draw);
+    let expected: Vec<_> = draw.glyphs().iter().map(|glyph| glyph.key).collect();
+    assert_eq!(expected.len(), 4);
+    assert_ne!(expected[0], unmasked_first);
+    assert_ne!(expected[0].glyph_id, 0);
+
+    tree.set_semantics(
+        field,
+        Some(SemanticsNode::default().with(|node| node.flags = SemanticsFlags::SECRET)),
+    );
+    assert!(tree.set_focus_in(field, field));
+    solve(&mut tree, &mut text);
+    extract_draw_list(&tree, field, &mut text, 1.0, &mut draw);
+    assert!(draw.glyphs().iter().map(|glyph| glyph.key).eq(expected));
+    assert_eq!(tree.text_edit(field).unwrap().draft(), "Ae\u{301}💖Z");
+
+    let mut last_x = -1.0;
+    for utf16 in [0, 1, 3, 5, 6] {
+        assert!(tree.set_text_selection_utf16(field, [utf16; 2]));
+        let at = caret(&tree, field, &mut text);
+        assert!(at.x > last_x);
+        last_x = at.x;
+        let point = [at.x, at.y + at.height * 0.5];
+        assert_eq!(
+            tree.char_index_for_point_utf16(field, point, &mut text),
+            Some(utf16)
+        );
+        assert_eq!(tree.ime_query(field, &mut text).unwrap().cursor_area, at);
+    }
+    assert!(tree.set_text_selection_utf16(field, [1, 5]));
+    assert!(tree.copy_selection(field).is_none());
+    extract_draw_list(&tree, field, &mut text, 1.0, &mut draw);
+    let expected = tree
+        .bounds_for_range_utf16(field, Utf16Range::new(1, 5), &mut text)
+        .unwrap();
+    assert!(draw.commands().iter().any(|cmd| matches!(cmd, DrawCmd::SdfQuad { bounds, fill, .. } if *bounds == expected && fill.a == 0.25)));
+}
+
+#[test]
+fn long_single_line_input_clips_glyphs_and_reveals_its_caret_at_both_edges() {
+    let mut tree = UiTree::new();
+    let field = editor(&mut tree, "", false, 100.0, 25.0);
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
+    for _ in 0..80 {
+        assert!(
+            tree.dispatch_input(field, InputEvent::TextCommit("x".into()))
+                .consumed
+        );
+    }
+    solve(&mut tree, &mut text);
+    assert_eq!(tree.text_edit(field).unwrap().draft().len(), 80);
+    let end = caret(&tree, field, &mut text);
+    assert!(end.x > 95.0 && end.x + end.width <= 100.0);
+    let mut draw = DrawList::new();
+    extract_draw_list(&tree, field, &mut text, 1.0, &mut draw);
+    assert!(
+        matches!(draw.commands().first(), Some(DrawCmd::PushClip(clip)) if *clip == tree.bounds(field).unwrap())
+    );
+    assert!(draw.glyphs()[0].x < -100.0);
+
+    key(&mut tree, field, KeyCode::Home, Modifiers::default());
+    assert_eq!(tree.text_edit(field).unwrap().caret(), 0);
+    assert_eq!(caret(&tree, field, &mut text).x, 0.0);
+    assert!(tree.paste_text(field, "one\r\ntwo\nthree\r", ChangeSource::Keyboard));
+    assert!(
+        tree.text_edit(field)
+            .unwrap()
+            .draft()
+            .starts_with("onetwothree")
+    );
+}
+
+#[test]
+fn visual_arrows_cross_hebrew_and_arabic_in_screen_order() {
+    let mut tree = UiTree::new();
+    let mut text = TextLayoutCache::new();
+    for font in [
+        font_test_data::AHEM,
+        font_test_data::NOTOSERIFHEBREW_AUTOHINT_METRICS,
+    ] {
+        assert!(text.register_font_bytes(font) > 0);
+    }
+    for value in ["ABC אבג", "ABC سلام"] {
+        let field = editor(&mut tree, value, false, 200.0, 36.0);
+        solve(&mut tree, &mut text);
+        let full = value.encode_utf16().count();
+        assert!(tree.set_text_selection_utf16(field, [full; 2]));
+        let left = caret(&tree, field, &mut text);
+        key(
+            &mut tree,
+            field,
+            KeyCode::Arrow(NavDirection::Right),
+            Modifiers::default(),
+        );
+        let right = caret(&tree, field, &mut text);
+        assert!(
+            right.x > left.x && tree.text_edit(field).unwrap().caret_utf16() < full,
+            "{value}"
+        );
+        key(
+            &mut tree,
+            field,
+            KeyCode::Arrow(NavDirection::Left),
+            Modifiers::default(),
+        );
+        assert_eq!(caret(&tree, field, &mut text), left);
+    }
+}
+
+#[test]
+fn editing_reveals_the_caret_inside_an_outer_scroll_view() {
+    use fret_core::layout::{FlexDirection, Overflow};
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(100.0);
+            style.height = Length::Px(35.0);
+            style.overflow = Overflow::Scroll;
+            style.flex_direction = FlexDirection::Column;
+        }),
+    );
+    let input = editor(
+        &mut tree,
+        "one\ntwo\nthree\nfour\nfive\nlast",
+        true,
+        100.0,
+        132.0,
+    );
+    tree.style_mut(input, |style| style.flex_shrink = 0.0)
+        .unwrap();
+    tree.append_child(root, input).unwrap();
+    assert!(tree.set_focus_in(root, input));
+    assert!(tree.set_text_selection_utf16(input, [0; 2]));
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
+    solve(&mut tree, &mut text);
+    assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+    key(
+        &mut tree,
+        root,
+        KeyCode::End,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    );
+    solve(&mut tree, &mut text);
+    let point = caret(&tree, input, &mut text);
+    assert!(point.y >= 0.0 && point.y + point.height <= 35.1);
+    assert!(tree.scroll_offset(root)[1] > 45.0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn command_backspace_removes_only_the_prefix_of_the_visual_line() {
+    let mut tree = UiTree::new();
+    let input = editor(&mut tree, "one\ntwo three", true, 190.0, 80.0);
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
+    solve(&mut tree, &mut text);
+    assert!(tree.set_text_selection_utf16(input, [8; 2]));
+    key(&mut tree, input, KeyCode::Backspace, Modifiers::PRIMARY);
+    assert_eq!(tree.text_edit(input).unwrap().draft(), "one\nthree");
+}
+
+#[test]
+fn multiline_visual_end_preserves_upstream_affinity_at_a_wrap() {
+    let mut tree = UiTree::new();
+    let field = editor(&mut tree, "aa aa aa", true, 53.0, 100.0);
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
+    solve(&mut tree, &mut text);
+    let lines: Vec<_> = text.semantic_lines(&tree, field).collect();
+    assert!(lines.len() > 1);
+    assert!(tree.set_text_selection_utf16(field, [1; 2]));
+    key(&mut tree, field, KeyCode::End, Modifiers::default());
+    assert_eq!(tree.text_edit(field).unwrap().caret(), lines[0].0.end);
+    let position = caret(&tree, field, &mut text);
+    assert!(position.y < lines[1].1.y);
+    assert_eq!(
+        tree.ime_query(field, &mut text).unwrap().cursor_area,
+        position
+    );
+}
+
+#[test]
+fn multiline_navigation_keeps_column_across_empty_lines_and_pages() {
+    let mut tree = UiTree::new();
+    let field = editor(
+        &mut tree,
+        "ABCD\n\nWXYZ\n1234\nZYXW\nABCD\nQRST",
+        true,
+        100.0,
+        65.0,
+    );
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
+    solve(&mut tree, &mut text);
+    assert!(tree.set_text_selection_utf16(field, [3; 2]));
+    let x = caret(&tree, field, &mut text).x;
+    for expected in [5, 9] {
+        key(
+            &mut tree,
+            field,
+            KeyCode::Arrow(NavDirection::Down),
+            Modifiers::default(),
+        );
+        assert_eq!(tree.text_edit(field).unwrap().caret(), expected);
+    }
+    assert_eq!(caret(&tree, field, &mut text).x, x);
+    for expected in [5, 3] {
+        key(
+            &mut tree,
+            field,
+            KeyCode::Arrow(NavDirection::Up),
+            Modifiers::default(),
+        );
+        assert_eq!(tree.text_edit(field).unwrap().caret(), expected);
+    }
+    for _ in 0..2 {
+        key(&mut tree, field, KeyCode::PageDown, Modifiers::default());
+    }
+    let end_page = tree.text_edit(field).unwrap().caret();
+    assert!(end_page > 16);
+    let visible = caret(&tree, field, &mut text);
+    assert_eq!(visible.x, x);
+    assert!(visible.y + visible.height <= 65.0);
+    key(&mut tree, field, KeyCode::PageUp, Modifiers::default());
+    assert!(tree.text_edit(field).unwrap().caret() < end_page);
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    key(&mut tree, field, KeyCode::Home, ctrl);
+    assert_eq!(tree.text_edit(field).unwrap().caret(), 0);
+    key(&mut tree, field, KeyCode::End, ctrl);
+    assert_eq!(
+        tree.text_edit(field).unwrap().caret(),
+        tree.text_edit(field).unwrap().draft().len()
+    );
+}
+
+#[test]
+fn multiline_enter_inserts_and_primary_enter_can_submit() {
+    let mut tree = UiTree::new();
+    let field = editor(&mut tree, "one", true, 100.0, 60.0);
+    tree.set_text_input(
+        field,
+        Some(TextEditConfig::default().with(|config| {
+            config.multiline = true;
+            config.submit_on_primary_enter = true;
+        })),
+    );
+    tree.set_write_bindings(
+        field,
+        &[(
+            "value".into(),
+            WriteBinding {
+                path: PathId(1),
+                commit: CommitPolicy::Enter,
+            },
+        )],
+    );
+    key(&mut tree, field, KeyCode::Enter, Modifiers::default());
+    assert!(tree.paste_text(field, "two", ChangeSource::Keyboard));
+    assert_eq!(tree.text_edit(field).unwrap().draft(), "one\ntwo");
+    assert!(tree.pending_actions().is_empty());
+    key(&mut tree, field, KeyCode::Enter, Modifiers::PRIMARY);
+    assert!(
+        matches!(tree.pending_actions(), [UiAction::SetPath { value, phase: EditPhase::Commit, .. }] if value.as_str() == Some("one\ntwo"))
+    );
+}

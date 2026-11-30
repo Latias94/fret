@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
+use fret_core::text::TextEditConfig;
 use fret_core::{PseudoState, WriteBinding};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
-use super::style::{Rule, Theme, coerce_kind, parse_literal, prop_name};
+use super::style::{Rule, Theme, coerce_kind, parse_literal, prop_name, text_input_multiline};
 use super::{
     CustomTagSpec, Desired, Identity, MountedNode, Program, Property, PropertyValue, Template,
     WriteBindings, canonical_property, is_flow,
@@ -30,6 +31,28 @@ use UiValue::{Bool, List, Null, Object};
 
 type Locals = SmallVec<[SmolStr; 4]>;
 type TagSpec = Option<CustomTagSpec>;
+
+impl Node {
+    fn text_edit_config(&self) -> Result<Option<TextEditConfig>> {
+        let Some(multiline) = text_input_multiline(&self.tag) else {
+            return Ok(None);
+        };
+        let mut config = TextEditConfig::default().with(|config| config.multiline = multiline);
+        for entry in self.entries.iter() {
+            let (name, bound) = prop_name(&self.tag, entry.field());
+            let option = match name {
+                "multiline" => &mut config.multiline,
+                "primary-enter-submit" => &mut config.submit_on_primary_enter,
+                _ => continue,
+            };
+            match (bound, &entry.value) {
+                (false, Literal(Bool(value))) => *option = *value,
+                _ => return fail(entry.span, format!("`{name}` requires a literal boolean")),
+            }
+        }
+        Ok(Some(config))
+    }
+}
 
 impl Program {
     pub(super) fn compile(
@@ -194,6 +217,7 @@ impl Program {
     }
     fn validate_element(&mut self, node: &Node, locals: &[SmolStr], depth: usize) -> Checked<()> {
         node.validate_host_slot()?;
+        node.text_edit_config()?;
         if node.tag == "use" {
             let callee = self.source.qualified(node)?;
             self.compile_template(&callee, node.require_arg(0)?.span, depth + 1)?;
@@ -619,6 +643,7 @@ impl Expansion<'_> {
     ) -> Checked<Desired> {
         let mut props = Vec::new();
         let key = node.key();
+        let text_edit = node.text_edit_config()?;
         let spec = self.program.custom_tag(&node.tag);
         let namespace = self.program.source.namespace(node.span.file_id);
         let class = node.text("class").unwrap_or_default();
@@ -660,7 +685,8 @@ impl Expansion<'_> {
             if matches!(
                 field,
                 "class" | "id" | "key" | "commit" | "theme" | "fallback"
-            ) {
+            ) || text_edit.is_some() && matches!(field, "multiline" | "primary-enter-submit")
+            {
                 continue;
             }
             if let Some(event) = field.strip_prefix("on-") {
@@ -733,6 +759,7 @@ impl Expansion<'_> {
                 forced: None,
                 active: Vec::new(),
                 effects: None,
+                text_edit,
                 max_string_bytes,
                 writes,
                 host_container: node.tag == "host_slot" || spec.is_some(),

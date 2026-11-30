@@ -49,7 +49,11 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 
 ### Core Visual & Interactive Tags
 - **Containers** include `box`, `scroll_view` (or `scroll-view`, auto-sets `overflow="scroll"`), and `host_slot id="..."`.
-- **Text & Actions**: `text`, `button` (focusable), `text_input` (or `text-input`, editable + focusable)
+- **Text & Actions** include `text` and the focusable `button`.
+- `text_input` (or `text-input`) defaults to single-line editing. `text_area` (or `text-area`) defaults to multiline editing. Both are focusable.
+  - Set `multiline=#true` or `multiline=#false` on the editor to select the mode.
+  - Enter inserts a newline in multiline mode. Set `primary-enter-submit=#true` on the editor to submit with Command+Enter on macOS or Control+Enter on other platforms. With `bind:value` and `commit="enter"`, this shortcut commits the draft.
+  - Both options take KDL boolean literals on the element.
 - **Focusable Controls**: `toggle`, `dropdown`, `drag_number` (plus external primitives mounted via `Widgets`)
 - **Media & Engine Seams**:
   - `sprite` / `nine_slice`: `texture="{...}"` (alias `atlas`), `uv="{...}"`, `nine-slice="{...}"` (left, right, top, bottom), `tint`
@@ -60,7 +64,7 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 - `if "{cond}" { ... }` — conditional subtree mounting/unmounting
 - `for item="row" in="{items}" key="id" { ... }` — keyed list reconciliation (always provide a stable `key`!)
 - `use "TemplateName" prop=val { ... }` / `use "ui::Button" { ... }` — template instantiation with optional `slot "<name>"`
-- Give interactive nodes an explicit `id="..."`. Sibling flow nodes require distinct IDs when present. A row key also identifies a single root when its loop has an `id` or a distinct direct source path among siblings. On source reload, focus, scroll, IME drafts, and gestures migrate when the explicit identity, tag, and write bindings match and the enclosing scope survives. A positional `slot` resets sessions in its projected children on reload. Runtime flow or theme refreshes can also preserve unchanged unkeyed sessions.
+- Give interactive nodes an explicit `id="..."`. Sibling flow nodes require distinct IDs when present. A row key also identifies a single root when its loop has an `id` or a distinct direct source path among siblings. On source reload, focus, scroll, IME drafts, and gestures migrate when the explicit identity, tag, write bindings, and editor configuration match and the enclosing scope survives. A positional `slot` resets sessions in its projected children on reload. Runtime flow or theme refreshes can also preserve unchanged unkeyed sessions.
 
 ### Third-Party Extension Tags (`CustomTagSpec`)
 External crates register `CustomTagSpec { tag, props }` at mount time to validate custom tags with `SourceSpan` diagnostics and receive incremental `MountDelta` updates.
@@ -99,7 +103,7 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
 | `color` | `text-color` | All nodes |
 | `align` | `align-items` | All nodes |
 | `atlas` | `texture` | `sprite`, `nine_slice`, `viewport` |
-| `text`, `label` | `value` | `text`, `button`, `text_input` / `text-input` |
+| `text`, `label` | `value` | `text`, `button`, `text_input` / `text-input`, `text_area` / `text-area` |
 
 ### Supported Style & Text Properties
 - **Layout (`taffy 0.16`)**: `display` (`none|flex|grid`), `overflow` (`visible|clip|hidden|scroll`), `clip-children` (`#true|#false`), `width`, `height`, `direction` (`ltr|rtl|inherit`), `flex-direction` (`row|column|row-reverse|column-reverse`), `flex-wrap` (`wrap|no-wrap|wrap-reverse`), `flex-grow`, `flex-shrink`, `align-items` (`start|center|end|stretch`), `justify-content` (`start|center|end|space-between|space-around|space-evenly`), `position` (`relative|absolute`), `gap`, `border-width`, and edge groups `padding`, `margin`, `inset` with `-start`, `-end`, `-top`, `-bottom`, `-left`, `-right`.

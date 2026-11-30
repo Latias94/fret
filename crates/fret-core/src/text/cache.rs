@@ -1,6 +1,8 @@
 use std::{fmt, ops::Range, sync::Arc};
 
-use fret_render::{DrawList, FontResolver, FontScope, FontSource, GlyphKey, PositionedGlyph, Rect};
+use fret_render::{
+    DrawCmd, DrawList, FontResolver, FontScope, FontSource, GlyphKey, PositionedGlyph, Rect,
+};
 use parley::fontique::{Collection, CollectionOptions, Synthesis};
 use parley::style::BaselineShift;
 use parley::{
@@ -13,8 +15,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     Alignment, Blob, Brush, FontData, GenericFamily, GlyphRunPaint, InlineBoxKind,
-    ResolvedTextStyle, RichText, TextContent, TextDirection, TextLayout, TextStyle, logical_rect,
-    paint_mark, positive_or,
+    ResolvedTextStyle, RichText, TextContent, TextDirection, TextLayout, TextPresentation,
+    TextStyle, geometry::MaskMap, logical_rect, paint_mark, positive_or,
 };
 use crate::{
     NodeId, NodeKind, RemovalCursor, TreeId, UiTree,
@@ -38,6 +40,8 @@ records! {
     #[derive(Default)]
     pub(super) struct CachedTextLayout {
         font_rev: Option<u64>, text: String, pub(super) style: TextStyle, pub(super) layout: Arc<TextLayout>,
+        presentation: TextPresentation, pub(super) mask: Option<Arc<MaskMap>>,
+        pub(super) text_x: [f32; 2],
         rich: Option<Arc<RichText>>, runs: Vec<GlyphRunPaint>,
         content_widths: Option<ContentWidths>,
         intrinsic_sizes: [Option<(f32, f32)>; 2], line_width: Option<WidthKey>,
@@ -61,6 +65,17 @@ impl CachedTextLayout {
     fn break_lines(&mut self, width: WidthKey) {
         if self.line_width != Some(width) {
             Arc::make_mut(&mut self.layout).break_all_lines(width.map(f32::from_bits));
+            let scale = self.layout.scale();
+            self.text_x = self.layout.lines().fold(
+                [0.0, self.layout.full_width() / scale],
+                |[lo, hi], line| {
+                    let m = line.metrics();
+                    [
+                        lo.min(m.inline_min_coord / scale),
+                        hi.max(m.inline_max_coord / scale),
+                    ]
+                },
+            );
             self.line_width = Some(width);
         }
     }
@@ -146,9 +161,13 @@ impl TextShaper {
         &mut self,
         entry: &mut CachedTextLayout,
         content: TextContent<'_>,
-        style: ResolvedTextStyle<'_>,
+        mut style: ResolvedTextStyle<'_>,
         scale: f32,
+        presentation: TextPresentation,
     ) {
+        if presentation.single_line {
+            style.wrap = false;
+        }
         let (style, scale) = style.normalized(scale);
         let (text, rich) = match content {
             TextContent::Plain(text) => (text, None),
@@ -159,9 +178,18 @@ impl TextShaper {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
-        if same_rich && entry.matches(text, style, scale, self.font_db_rev) {
+        if (same_rich || presentation.mask.is_some())
+            && entry.presentation == presentation
+            && entry.matches(text, style, scale, self.font_db_rev)
+        {
             return;
         }
+        let masked = presentation
+            .mask
+            .map(|mask| MaskMap::build(text, mask, presentation.single_line));
+        let source = text;
+        let text = masked.as_ref().map_or(text, |(visual, _)| visual.as_str());
+        let rich = rich.filter(|_| masked.is_none());
         let mut builder = self
             .scratch
             .ranged_builder(&mut self.fonts, text, scale, true);
@@ -225,8 +253,10 @@ impl TextShaper {
         layout.set_alignment(style.alignment, Default::default());
 
         entry.font_rev = Some(self.font_db_rev);
+        entry.presentation = presentation;
+        entry.mask = masked.map(|(_, offsets)| Arc::new(offsets));
         entry.rich = rich.cloned();
-        text.clone_into(&mut entry.text);
+        source.clone_into(&mut entry.text);
         entry.style = style.to_cached();
         entry.content_widths = None;
         entry.intrinsic_sizes = [None; 2];
@@ -342,7 +372,13 @@ impl TextLayoutCache {
         }
         let (bounds, style) = tree.text_layout_inputs(id);
         let entry = self.entries.entry(id).or_default();
-        self.shaper.prepare(entry, content, style, self.scale);
+        self.shaper.prepare(
+            entry,
+            content,
+            style,
+            self.scale,
+            tree.text_presentation(id),
+        );
         entry.break_lines(entry.width_key(Some(bounds.width), entry.layout.scale()));
         Some((entry, bounds))
     }
@@ -350,8 +386,23 @@ impl TextLayoutCache {
     pub(super) fn refresh_editor(&mut self, tree: &UiTree, id: NodeId) -> Option<()> {
         let edit = tree.text_edit(id)?;
         let (entry, bounds) = self.geometry(tree, id)?;
-        edit.set_geometry(entry, bounds);
+        edit.set_geometry(
+            entry,
+            bounds,
+            tree.focused() == Some(id) && tree.selection_edit(id).is_some(),
+        );
         Some(())
+    }
+
+    pub(crate) fn reveal_focused_editor(&mut self, tree: &mut UiTree, root: NodeId, id: NodeId) {
+        if !tree.can_interact_in(root, id, Interaction::Read) || tree.selection_edit(id).is_none() {
+            return;
+        }
+        let _ = self.refresh_editor(tree, id);
+        if let Some(caret) = tree.text_edit(id).and_then(|edit| edit.caret_to_reveal()) {
+            tree.reveal_in_scroll_ancestors(root, id, caret);
+            tree.reconcile_active_pointer_hover();
+        }
     }
 
     /// Shaped line byte ranges and bounds relative to the node's layout box.
@@ -363,6 +414,7 @@ impl TextLayoutCache {
         let outer = tree.bounds(id).unwrap_or_default();
         self.geometry(tree, id)
             .into_iter()
+            .filter(|(entry, _)| entry.mask.is_none())
             .flat_map(move |(entry, content)| {
                 let origin = content.translated([-outer.x, -outer.y]);
                 entry.layout.lines().map(move |line| {
@@ -437,6 +489,7 @@ impl TextLayoutCache {
             let width = entry.width_key(max_width, entry.layout.scale());
             let (style, scale) = style.normalized(scale);
             (entry.glyph_width == Some(width) && entry.rich.is_none()
+                && entry.presentation == TextPresentation::default()
                 && entry.matches(text, style, scale, self.shaper.font_db_rev)).then_some(&entry.glyphs)
         };
         /// Returns the visual-order glyphs for a node at `max_width` in logical pixels.
@@ -447,7 +500,7 @@ impl TextLayoutCache {
         pub fn shape_glyph_runs(
             &mut self, node: NodeId, text: &str, style: ResolvedTextStyle<'_>,
             max_width: Option<f32>, scale: f32,
-        ) -> &[PositionedGlyph] = &self.shape(node, text.into(), style, max_width, scale).glyphs;
+        ) -> &[PositionedGlyph] = &self.shape(node, text.into(), style, max_width, scale, TextPresentation::default()).glyphs;
         pub(crate) fn may_paint(&self, tree: &UiTree, id: NodeId, offset: [f32; 2], clip: Rect, scale: f32) -> bool = {
             let NodeKind::Text(value) = &tree.kinds[id] else { return true; };
             let (bounds, style) = tree.text_layout_inputs(id);
@@ -455,9 +508,11 @@ impl TextLayoutCache {
             let margin = 2.0 * style.font_size.max(DEFAULT_ROOT_FONT_SIZE);
             if y - margin >= clip.y + clip.height { return false; }
             // Above the clip, multiline text may extend below its allocated box.
-            let (style, scale) = style.normalized(scale);
+            let presentation = tree.text_presentation(id);
+            let (mut style, scale) = style.normalized(scale);
+            style.wrap &= !presentation.single_line;
             self.entries.get(&id).filter(|entry| {
-                entry.matches(value, style, scale, self.font_db_rev())
+                entry.presentation == presentation && entry.matches(value, style, scale, self.font_db_rev())
                     && entry.line_width == Some(entry.width_key(Some(bounds.width), scale))
             }).is_none_or(|entry| y + entry.layout.height() / scale + margin > clip.y)
         };
@@ -479,8 +534,28 @@ impl TextLayoutCache {
         available_width: AvailableSpace,
         scale: f32,
     ) -> (f32, f32) {
+        self.measure_presented(
+            node,
+            content.into(),
+            style,
+            available_width,
+            scale,
+            TextPresentation::default(),
+        )
+    }
+
+    pub(crate) fn measure_presented(
+        &mut self,
+        node: NodeId,
+        content: TextContent<'_>,
+        style: ResolvedTextStyle<'_>,
+        available_width: AvailableSpace,
+        scale: f32,
+        presentation: TextPresentation,
+    ) -> (f32, f32) {
         let entry = self.entries.entry(node).or_default();
-        self.shaper.prepare(entry, content.into(), style, scale);
+        self.shaper
+            .prepare(entry, content, style, scale, presentation);
         entry.measure(available_width)
     }
 
@@ -491,9 +566,11 @@ impl TextLayoutCache {
         style: ResolvedTextStyle<'_>,
         max_width: Option<f32>,
         scale: f32,
+        presentation: TextPresentation,
     ) -> &mut CachedTextLayout {
         let entry = self.entries.entry(node).or_default();
-        self.shaper.prepare(entry, content, style, scale);
+        self.shaper
+            .prepare(entry, content, style, scale, presentation);
         let scale = entry.layout.scale();
         let width = entry.width_key(max_width, scale);
         entry.break_lines(width);
@@ -553,14 +630,28 @@ impl TextLayoutCache {
         out: &mut DrawList,
     ) {
         let (bounds, style) = tree.text_layout_inputs(id);
-        let entry = self.shape(id, content, style, Some(bounds.width), scale);
+        let presentation = tree.text_presentation(id);
+        let entry = self.shape(id, content, style, Some(bounds.width), scale, presentation);
         let color = tree.styles[id].text_color.modulate_alpha(opacity);
-        let origin = (bounds.x, bounds.y);
-        if let Some(edit) = tree.text_edit(id) {
-            let show_selection = (edit.is_editing()
-                || tree.focused() == Some(id) && tree.selection_edit(id).is_some())
-                && tree.can_interact_in(root, id, Interaction::Read);
-            edit.paint(entry, bounds, color, show_selection, out);
+        let edit = tree.text_edit(id);
+        let show_selection = edit.is_some_and(|edit| {
+            edit.is_editing() || tree.focused() == Some(id) && tree.selection_edit(id).is_some()
+        }) && tree.can_interact_in(root, id, Interaction::Read);
+        let [sx, sy] = edit.map_or([0.0; 2], |edit| {
+            edit.set_geometry(entry, bounds, show_selection)
+        });
+        let origin = (bounds.x - sx, bounds.y - sy);
+        let editor_overflow = edit.is_some_and(|edit| {
+            (edit.config().is_some() || show_selection)
+                && ([sx, sy] != [0.0; 2]
+                    || entry.layout.full_width() / entry.layout.scale() > bounds.width
+                    || entry.layout.height() / entry.layout.scale() > bounds.height)
+        });
+        if editor_overflow {
+            out.push(DrawCmd::PushClip(bounds));
+        }
+        if let Some(edit) = edit.filter(|_| show_selection) {
+            edit.paint(color, out);
         }
         if entry.runs.is_empty() && !entry.glyphs.is_empty() && color.a > 0.0 {
             out.push_glyph_run_at(&entry.glyphs, color, origin);
@@ -576,6 +667,9 @@ impl TextLayoutCache {
                 line.y += bounds.y;
                 paint_mark(out, line, color);
             }
+        }
+        if editor_overflow {
+            out.push(DrawCmd::PopClip);
         }
     }
 }

@@ -144,7 +144,7 @@ impl Widgets {
                     tree.set_write_bindings(id, &[("value".into(), binding)]);
                 }
                 tree.set_cursor(id, Some(CursorIcon::Text));
-                tree.set_text_input(id, true);
+                tree.set_text_input(id, Some(Default::default()));
                 return Ok(());
             }
             Primitive::DragNumber(mut number) => {

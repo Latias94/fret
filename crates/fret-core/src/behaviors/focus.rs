@@ -1,11 +1,11 @@
 use std::iter::successors;
 
-use fret_render::Rect;
+use fret_render::{Affine2d, Rect};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{LayerKind, axis_overflow, rect_axes};
+use super::{LayerKind, rect_axes};
 use crate::{
     ActiveInputDevice, NodeId, NodeStyle, PseudoState, SeatId, UiTree,
     input::{ChangeSource, CommitPolicy, CueTrigger, NavDirection},
@@ -268,6 +268,9 @@ impl UiTree {
             }
             if primary && (changed || cause == FocusCause::Pointer) {
                 self.focus_text(root, id);
+            }
+            if changed || cause == FocusCause::Navigated {
+                self.reveal_in_scroll_ancestors(root, id, self.bounds[id]);
             }
         }
         true
@@ -606,28 +609,54 @@ impl UiTree {
         (bounds.width > 0.0 && bounds.height > 0.0).then_some(bounds)
     }
     fn navigate_to(&mut self, root: NodeId, seat: SeatId, next: Option<NodeId>) -> bool {
-        let Some(next) = next else { return false };
-        if !self.focus_in(root, seat, Some(next), FocusCause::Navigated) {
-            return false;
+        next.is_some_and(|id| self.focus_in(root, seat, Some(id), FocusCause::Navigated))
+    }
+
+    /// Reveals a rectangle in the same untransformed layout coordinates as [`Self::bounds`].
+    pub(crate) fn reveal_in_scroll_ancestors(
+        &mut self,
+        root: NodeId,
+        id: NodeId,
+        local_rect: Rect,
+    ) {
+        let Some(boundary) = self
+            .ancestors(id)
+            .find(|&node| node == root || self.layers.surface(node) == Some(root))
+        else {
+            return;
+        };
+
+        let mut node = id;
+        let mut transform = Affine2d::IDENTITY;
+        while let Some(parent) = self.route_parent(node).filter(|_| node != boundary) {
+            if let Some(local) = self.local_affine(node) {
+                transform = local.compose(transform);
+            }
+            if self.styles[parent].overflow == Overflow::Scroll {
+                let view = rect_axes(self.bounds[parent]);
+                let scroll = self.scroll_offset(parent).map(|offset| -offset);
+                let item = rect_axes(transform.bounds(local_rect).translated(scroll));
+                let delta = std::array::from_fn(|axis| {
+                    let [view_start, view_extent] = view[axis];
+                    let [item_start, item_extent] = item[axis];
+                    let start = item_start - view_start;
+                    let end = start + item_extent - view_extent;
+                    // Move just enough to fit the smaller interval inside the larger one.
+                    if start.is_finite() && end.is_finite() {
+                        0.0_f32.clamp(start.min(end), start.max(end))
+                    } else {
+                        0.0
+                    }
+                });
+                self.scroll_by(parent, delta, true);
+            }
+            // Project the original rectangle into the next viewport using the clamped offset.
+            let offset = self.scroll_offset(parent);
+            if offset != [0.0; 2] {
+                transform = Affine2d::translation(offset.map(|offset| -offset)).compose(transform);
+            }
+            node = parent;
         }
-        let mut node = next;
-        while let Some(id) = self.scroll_parent(node, None) {
-            node = id;
-            let Some(item_world) = self.node_to_surface(next) else {
-                break;
-            };
-            let Some(view_inverse) = self.node_inverse(id) else {
-                continue;
-            };
-            let view = rect_axes(self.bounds[id]);
-            let item = rect_axes(view_inverse.compose(item_world).bounds(self.bounds[next]));
-            let delta = std::array::from_fn(|i| {
-                let [before, after] = axis_overflow(view[i], item[i]);
-                if before > 0.0 { -before } else { after }
-            });
-            self.scroll_by(id, delta, true);
-        }
-        true
     }
 }
 

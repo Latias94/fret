@@ -48,7 +48,7 @@ fn recycling_suspends_input_before_binding_the_next_key() {
     pool.reconcile(&mut tree, [1], |_, _| {});
     let node = pool.get(&1).unwrap();
     tree.set_text(node, "row 0").unwrap();
-    tree.set_text_input(node, true);
+    tree.set_text_input(node, Some(Default::default()));
     tree.set_focus(Some(node));
     let _ = tree.dispatch_input(
         node,
@@ -126,7 +126,7 @@ fn recycling_a_container_cancels_descendant_blur_edits_and_clears_nested_scroll(
     tree.append_child(root, fallback).unwrap();
     tree.append_child(slot, scroller).unwrap();
     tree.append_child(scroller, field).unwrap();
-    tree.set_text_input(field, true);
+    tree.set_text_input(field, Some(Default::default()));
     tree.set_write_bindings(
         field,
         &[(
