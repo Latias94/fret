@@ -20,13 +20,13 @@ use winit::window::{WindowAttributes, WindowId};
 use super::NativeKey;
 #[cfg(feature = "vello")]
 use super::gpu::VectorFrame;
-use super::gpu::gpu_error;
+use super::gpu::{GpuRecovery, gpu_error};
 use super::input::{ime_input, mouse_button, refresh_input_layout, surface_input};
 use super::key::input_modifiers;
-use super::window::{live_window, native_drop_target, window_attributes};
+use super::window::{WindowGpu, live_window, native_drop_target, window_attributes};
 use super::{
-    HostApp, HostCommand, HostError, HostEvent, HostSession, HostedSurface, LockOwner,
-    RedrawPolicy, Surfaces, restore_surface,
+    DeviceErrorState, HostApp, HostCommand, HostError, HostEvent, HostSession, HostedSurface,
+    LockOwner, RedrawPolicy, Surfaces, restore_surface,
 };
 use crate::a11y::GraftTarget;
 use crate::dock::{
@@ -57,7 +57,20 @@ pub(super) struct Driver<A> {
     pub(super) session: HostSession,
     pub(super) app: A,
     pub(super) check_popup_lifetimes: bool,
-    pub(super) gpu_retry_at: Option<Instant>,
+    pub(super) gpu_recovery: GpuRecovery,
+}
+
+fn validate_submission(
+    errors: &DeviceErrorState,
+    validate: impl FnOnce() -> Option<HostError>,
+) -> Result<bool, HostError> {
+    let Some(error) = errors.if_live(validate) else {
+        return Ok(false);
+    };
+    if errors.is_lost() {
+        return Ok(false);
+    }
+    error.map_or(Ok(true), Err)
 }
 
 fn finish_presentation<H>(
@@ -327,7 +340,7 @@ impl<A: HostApp> Driver<A> {
         }
 
         fn redraw(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) -> Result<(), HostError> {
-            if self.session.gpu.as_ref().is_some_and(|gpu| gpu.errors.is_lost()) {
+            if self.session.gpu.as_ref().is_none_or(|gpu| gpu.errors.is_lost()) {
                 return Ok(());
             }
             if self.sync_popup(id).is_none() {
@@ -346,7 +359,16 @@ impl<A: HostApp> Driver<A> {
             let Some(surface) = window.pending.map(|(id, _)| id).or(window.active) else {
                 return Ok(());
             };
-            let (frame, suboptimal) = match window.surface.get_current_texture() {
+            let Some(graphics) = &window.gpu else {
+                let instance = host.instance.as_ref().expect("active GPU instance");
+                let surface = instance.create_surface(window.window.clone()).map_err(gpu_error)?;
+                let size = window.window.inner_size();
+                if let Some(graphics) = WindowGpu::new(surface, gpu, size)? {
+                    window.install_gpu(graphics, size);
+                }
+                return Ok(());
+            };
+            let (frame, suboptimal) = match graphics.surface.get_current_texture() {
                 Acquire::Success(frame) => (frame, false),
                 Acquire::Suboptimal(frame) => (frame, true),
                 Acquire::Timeout => {
@@ -356,14 +378,11 @@ impl<A: HostApp> Driver<A> {
                 Acquire::Occluded => return Ok(()),
                 status @ (Acquire::Outdated | Acquire::Lost) => {
                     if gpu.errors.is_lost() { return Ok(()); }
-                    let size = window.window.inner_size();
                     if matches!(status, Acquire::Lost) {
-                        let surface = host.instance.create_surface(window.window.clone()).map_err(gpu_error)?;
-                        let config = super::window::surface_config(&surface, gpu, size)?;
-                        window.surface = surface;
-                        window.reset_gpu(gpu, config);
+                        window.gpu = None;
+                        window.window.request_redraw();
                     } else {
-                        window.resize(gpu, size);
+                        window.resize(Some(gpu), window.window.inner_size());
                     }
                     return Ok(());
                 }
@@ -386,6 +405,7 @@ impl<A: HostApp> Driver<A> {
                 ui.layout_with_app(surface, input, &mut self.app);
             }
             let redraw = self.app.before_frame(surface, ui, gpu, &mut encoder, screen, dt);
+            if gpu.errors.is_lost() { return Ok(()); }
             #[cfg(feature = "vello")]
             let mut prepass = host.vectors.get_or_insert_with(|| {
                 fret_wgpu::VelloLayerRenderer::new(&gpu.device, &gpu.queue)
@@ -405,12 +425,13 @@ impl<A: HostApp> Driver<A> {
             ui.step_with_app(surface, input, &mut self.app)?;
             window.extracted = Some(surface);
             window.set_ui_cursor(ui.tree.cursor_icon());
+            let graphics = window.gpu.as_mut().expect("acquired window surface");
             ui.frame_stats = renderer.prepare_with_resolver(
-                &mut window.pass, &gpu.queue, &ui.list,
-                PassTargetKey::new(window.config.format, None, 1), screen, &ui.text,
+                &mut graphics.pass, &gpu.queue, &ui.list,
+                PassTargetKey::new(graphics.config.format, None, 1), screen, &ui.text,
             )?;
             let extent = [frame.texture.width(), frame.texture.height()];
-            renderer.prepare_layers(&mut window.pass, &mut encoder, extent, fret_wgpu::BackdropSource::Clear(wgpu::Color::BLACK))?;
+            renderer.prepare_layers(&mut graphics.pass, &mut encoder, extent, fret_wgpu::BackdropSource::Clear(wgpu::Color::BLACK))?;
             let view = frame.texture.create_view(&Default::default());
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -422,14 +443,15 @@ impl<A: HostApp> Driver<A> {
                     })],
                     ..Default::default()
                 });
-                renderer.render_screen(&window.pass, &mut pass, extent)?;
+                renderer.render_screen(&graphics.pass, &mut pass, extent)?;
             }
             let _submission = gpu.queue.submit([encoder.finish()]);
             // A rejected command buffer can still return a submission index.
-            if let Some(error) = validation.and_then(|scope| pollster::block_on(scope.pop())) {
-                return Err(gpu_error(error));
+            if !validate_submission(&gpu.errors, || {
+                validation.and_then(|scope| pollster::block_on(scope.pop())).map(gpu_error)
+            })? {
+                return Ok(());
             }
-            if gpu.errors.is_lost() { return Ok(()); }
             #[cfg(feature = "vello")]
             {
                 prepass.submitted(&_submission);
@@ -437,9 +459,10 @@ impl<A: HostApp> Driver<A> {
             }
             window.window.pre_present_notify();
             gpu.queue.present(frame);
+            if gpu.errors.is_lost() { return Ok(()); }
             let stats = ui.frame_stats;
             if suboptimal {
-                window.resize(gpu, window.window.inner_size());
+                window.resize(Some(gpu), window.window.inner_size());
             }
             if redraw == RedrawPolicy::Continuous || ui.tree.has_active_animations() {
                 window.window.request_redraw();
@@ -757,7 +780,12 @@ impl<A: HostApp> Driver<A> {
         {
             self.session.native.remove(&window.window.id());
             drop(window);
-            if let Some(gpu) = self.session.gpu.as_mut() {
+            if let Some(gpu) = self
+                .session
+                .gpu
+                .as_mut()
+                .filter(|gpu| !gpu.errors.is_lost())
+            {
                 gpu.renderer.reclaim_unused_glyph_pages();
             }
         }
@@ -771,27 +799,45 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
-    fn recover_gpu(&mut self) {
-        if self.session.exiting {
-            self.gpu_retry_at = None;
-            return;
+    pub(super) fn recover_gpu(&mut self, now: Instant) -> Result<(), HostError> {
+        if self.gpu_recovery.deadline().is_none()
+            && let Some(device) = self.session.lost_gpu().cloned()
+        {
+            let retirements: Vec<_> = self.session.dock.retirement_tickets().collect();
+            for ticket in retirements {
+                self.finish_retirement(ticket);
+            }
+            if self.session.exiting {
+                return Ok(());
+            }
+            let reason = device.latest();
+            let reason = reason.as_deref().unwrap_or("device lost");
+            self.gpu_error(reason);
+            self.gpu_recovery.begin(device, now, reason)?;
         }
-        match self.session.recover_gpu(&mut self.app) {
-            Ok(()) => self.gpu_retry_at = None,
+        if self.session.exiting {
+            return Ok(());
+        }
+        let Some(device) = self.gpu_recovery.take_due(now) else {
+            return Ok(());
+        };
+        match self.session.recover_gpu(&mut self.app, &device) {
+            Ok(()) => self.gpu_recovery.recovered(Instant::now()),
             Err(error) => {
-                if self.gpu_retry_at.is_none() {
-                    self.gpu_error(&error.to_string());
-                }
-                self.gpu_retry_at = Some(Instant::now() + Duration::from_secs(1));
+                let reason = error.to_string();
+                self.gpu_recovery
+                    .schedule(device, Instant::now(), &reason)?;
+                self.gpu_error(&reason);
             }
         }
+        Ok(())
     }
 }
 
 impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
     records! {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-            if self.session.gpu.is_some() {
+            if self.session.windows.contains_key(&HostWindowId::PRIMARY) {
                 return;
             }
             let config = self.session.config.clone();
@@ -849,21 +895,14 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 error,
                 lost,
             } => {
-                if self
-                    .session
-                    .gpu
-                    .as_ref()
-                    .is_none_or(|gpu| !std::sync::Arc::ptr_eq(&gpu.errors, &device))
+                // Terminal callbacks wake the loop. The recovery path also sees losses reported
+                // before an event-loop proxy was attached, and handles each device once.
+                if !lost
+                    && self.session.gpu.as_ref().is_some_and(|gpu| {
+                        !gpu.errors.is_lost() && std::sync::Arc::ptr_eq(&gpu.errors, &device)
+                    })
                 {
-                    return;
-                }
-                self.gpu_error(&error);
-                if lost && device.is_lost() {
-                    let retirements: Vec<_> = self.session.dock.retirement_tickets().collect();
-                    for ticket in retirements {
-                        self.finish_retirement(ticket);
-                    }
-                    self.recover_gpu();
+                    self.gpu_error(&error);
                 }
             }
         }
@@ -883,7 +922,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
             }
             match event {
                 WindowEvent::RedrawRequested => {
-                    if let Err(error) = self.redraw(event_loop, id) {
+                    if let Err(error) = self.redraw(event_loop, id) && self.session.lost_gpu().is_none() {
                         if !self.close_popup_at(event_loop, id) {
                             self.drop_frame(event_loop, id);
                         }
@@ -892,11 +931,13 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 }
                 WindowEvent::Moved(_) => self.sync_popups(event_loop, id),
                 WindowEvent::Resized(size) => {
-                    window.resize(self.session.gpu.as_ref().expect("window GPU"), size);
+                    window.resize(self.session.gpu.as_ref(), size);
                 }
                 WindowEvent::ScaleFactorChanged { scale_factor, inner_size_writer } => {
-                    let gpu = self.session.gpu.as_ref().expect("window GPU");
-                    window.scale_factor_changed(scale_factor, inner_size_writer, &gpu.device);
+                    let limit = self.session.gpu.as_ref().filter(|gpu| !gpu.errors.is_lost())
+                        .map(|gpu| gpu.device.limits().max_texture_dimension_2d);
+                    window.scale_factor_changed(scale_factor, inner_size_writer, limit);
+                    self.sync_popups(event_loop, id);
                 }
                 WindowEvent::Occluded(false) => window.window.request_redraw(),
                 WindowEvent::CloseRequested if window.popup.is_some() => {
@@ -1048,21 +1089,24 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     .and_then(|surface| host.surfaces.get(&surface)).is_none_or(|(ui, _)| ui.tree.drag_session().is_none()))) {
                 self.cancel_drag(event_loop);
             }
+            if let Some(gpu) = self.session.gpu.as_ref().filter(|gpu| !gpu.errors.is_lost()) {
+                let _ = gpu.device.poll(wgpu::PollType::Poll);
+            }
+            if let Err(error) = self.recover_gpu(Instant::now()) {
+                self.gpu_error(&error.to_string());
+                self.session.fatal = Some(error);
+                self.session.shutdown(event_loop);
+            }
             if self.session.exiting && self.session.windows.is_empty() {
                 event_loop.exit();
                 return;
             }
-            if self.gpu_retry_at.is_some_and(|retry| retry <= Instant::now()) {
-                self.recover_gpu();
-            }
-            if let Some(gpu) = &self.session.gpu {
-                let _ = gpu.device.poll(wgpu::PollType::Poll);
-            }
             let draining = self.session.windows.values().any(|window| window.retiring);
             let interval = if draining { Some(4) } else if hovering_files { Some(16) } else { None };
             let now = Instant::now();
+            let gpu_retry = self.gpu_recovery.deadline().filter(|_| !self.session.exiting);
             let mut deadline = interval.map(|ms| now + Duration::from_millis(ms))
-                .into_iter().chain(self.gpu_retry_at).min();
+                .into_iter().chain(gpu_retry).min();
             let host = &mut self.session;
             for window in host.windows.values_mut().filter(|w| !w.retiring && !w.coordinates.pixels.contains(&0)) {
                 let Some((_, ui)) = window.active_surface(&mut host.surfaces) else { continue; };
@@ -1078,3 +1122,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
 #[cfg(test)]
 #[path = "../../tests/support/native_drag.rs"]
 mod native_drag;
+
+#[cfg(test)]
+#[path = "../../tests/support/native_gpu_submission.rs"]
+mod native_gpu_submission;

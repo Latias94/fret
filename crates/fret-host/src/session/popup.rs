@@ -71,6 +71,12 @@ struct Frame {
     size: PhysicalSize<u32>,
 }
 
+impl Frame {
+    fn needs_resize(self, previous: Self, size_after_dpi: Option<PhysicalSize<u32>>) -> bool {
+        self.size != previous.size || size_after_dpi.is_some_and(|size| size != self.size)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Target {
     anchor: Rect,
@@ -86,6 +92,7 @@ pub(super) struct PopupWindow {
     owner_surface: SurfaceId,
     target: Target,
     frame: Frame,
+    pub(super) dpi_resize_pending: bool,
 }
 
 impl PopupWindow {
@@ -178,6 +185,7 @@ impl<A: HostApp> Driver<A> {
             owner_surface,
             target,
             frame,
+            dpi_resize_pending: false,
         });
         self.check_popup_lifetimes = true;
         Ok(())
@@ -295,18 +303,22 @@ impl<A: HostApp> Driver<A> {
             window.coordinates.set_zoom(zoom);
             window.extracted = None;
         }
+        if target.scale != popup.target.scale || target.area != popup.target.area {
+            window.extracted = None;
+        }
         if frame.position != popup.frame.position {
             window.window.set_outer_position(frame.position);
         }
-        if frame.size != popup.frame.size
+        let size_after_dpi = popup.dpi_resize_pending.then(|| window.window.inner_size());
+        if frame.needs_resize(popup.frame, size_after_dpi)
             && let Some(size) = window.window.request_inner_size(frame.size)
-            && let Some(gpu) = &host.gpu
         {
-            window.resize(gpu, size);
+            window.resize(host.gpu.as_ref(), size);
         }
         let popup = window.popup.as_mut()?;
         popup.target = target;
         popup.frame = frame;
+        popup.dpi_resize_pending = false;
         Some(())
     }
 }
@@ -361,13 +373,7 @@ fn popup_target(
 ) -> Option<Target> {
     let anchor = anchor_bounds(ui, request.anchor)?;
     let origin = owner.window.inner_position().ok()?;
-    let scale = owner.coordinates.scale() as f32;
-    let anchor = Rect::new(
-        origin.x as f32 + anchor.x * scale,
-        origin.y as f32 + anchor.y * scale,
-        anchor.width * scale,
-        anchor.height * scale,
-    );
+    let anchor = physical_anchor(anchor, origin, owner.coordinates.scale() as f32);
     let center = [
         anchor.x + anchor.width * 0.5,
         anchor.y + anchor.height * 0.5,
@@ -396,6 +402,15 @@ fn popup_target(
         monitor,
         monitor_bounds,
     })
+}
+
+fn physical_anchor(anchor: Rect, origin: PhysicalPosition<i32>, scale: f32) -> Rect {
+    Rect::new(
+        origin.x as f32 + anchor.x * scale,
+        origin.y as f32 + anchor.y * scale,
+        anchor.width * scale,
+        anchor.height * scale,
+    )
 }
 
 fn anchor_bounds(ui: &HostedSurface, anchor: NodeId) -> Option<Rect> {

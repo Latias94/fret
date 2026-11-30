@@ -54,6 +54,7 @@ pub(super) struct Gpu {
     renderer: WgpuUiRenderer,
     pass: UiPassState,
     target: PassTargetKey,
+    clear: wgpu::Color,
     material_layout: wgpu::PipelineLayout,
     reusable_shader: Option<(MaterialId, String)>,
 }
@@ -74,7 +75,13 @@ impl Gpu {
     pub fn new(adapter: &wgpu::Adapter, color_format: wgpu::TextureFormat) -> Result<Self> {
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
         let renderer = WgpuUiRenderer::new(&device);
-        let pass = renderer.create_pass_state();
+        let mut pass = renderer.create_pass_state();
+        let encoding = if color_format.is_srgb() {
+            ColorTransfer::Linear
+        } else {
+            ColorTransfer::Srgb
+        };
+        pass.set_target_encoding(encoding);
         let material_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("HUD material layout"),
             bind_group_layouts: &renderer.material_layouts().map(Some),
@@ -86,6 +93,7 @@ impl Gpu {
             renderer,
             pass,
             target: PassTargetKey::new(color_format, None, 1),
+            clear: clear_color(encoding),
             material_layout,
             reusable_shader: None,
         })
@@ -277,17 +285,11 @@ impl Gpu {
         )?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let size = [view.texture().width(), view.texture().height()];
-        let clear = wgpu::Color {
-            r: 0.004,
-            g: 0.009,
-            b: 0.017,
-            a: 1.0,
-        };
         self.renderer.prepare_layers(
             &mut self.pass,
             &mut encoder,
             size,
-            fret_wgpu::BackdropSource::Clear(clear),
+            fret_wgpu::BackdropSource::Clear(self.clear),
         )?;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -296,7 +298,7 @@ impl Gpu {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
+                        load: wgpu::LoadOp::Clear(self.clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -308,6 +310,27 @@ impl Gpu {
         hud.report_frame(stats.batch_breaks);
         Ok(stats)
     }
+}
+
+fn clear_color(encoding: ColorTransfer) -> wgpu::Color {
+    let mut rgb = [0.004_f64, 0.009, 0.017];
+    if encoding == ColorTransfer::Srgb {
+        rgb = rgb.map(|value| 1.055 * value.powf(1.0 / 2.4) - 0.055);
+    }
+    let [r, g, b] = rgb;
+    wgpu::Color { r, g, b, a: 1.0 }
+}
+
+#[cfg(test)]
+#[test]
+fn software_srgb_clear_matches_the_hardware_srgb_display_bytes() {
+    let clear = clear_color(ColorTransfer::Srgb);
+    assert_eq!(
+        [clear.r, clear.g, clear.b].map(|channel| (channel * 255.0).round() as u8),
+        [13, 24, 35]
+    );
+    let clear = clear_color(ColorTransfer::Linear);
+    assert_eq!([clear.r, clear.g, clear.b], [0.004, 0.009, 0.017]);
 }
 
 fn instance_glow(source: &str) -> Option<InstanceGlow> {

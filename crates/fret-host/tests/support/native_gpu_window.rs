@@ -51,11 +51,11 @@ fn native_extents_clamp_each_axis_and_preserve_a_suspended_viewport() {
 }
 
 #[test]
-fn fractional_dpi_requests_physical_size_without_multiplying_by_ui_zoom() {
+fn fractional_dpi_only_overrides_the_platform_size_to_clamp_to_the_device_limit() {
     let mut coordinates = SurfaceCoordinates::new([800, 450], 1.25, 1.25);
     assert_eq!(
-        coordinates.change_dpi(1.5, 4096),
-        Some(PhysicalSize::new(960, 540))
+        coordinates.change_dpi(1.5, PhysicalSize::new(800, 450), Some(4096)),
+        None
     );
     assert_eq!(coordinates.pixels, [800, 450]);
     assert_eq!(coordinates.zoom(), 1.25);
@@ -65,14 +65,34 @@ fn fractional_dpi_requests_physical_size_without_multiplying_by_ui_zoom() {
     coordinates.pixels = clamped_pixels(PhysicalSize::new(900, 480), 4096);
     assert_eq!(coordinates.surface().logical_size(), (480.0, 256.0));
     assert_eq!(
-        coordinates.change_dpi(8.0, 4096),
+        coordinates.change_dpi(8.0, PhysicalSize::new(900, 480), Some(4096)),
         Some(PhysicalSize::new(4096, 2560))
     );
 
+    let mut clamped = SurfaceCoordinates::new([4096, 1000], 2.0, 1.25);
+    assert_eq!(
+        clamped.change_dpi(1.0, PhysicalSize::new(10_000, 1000), Some(4096)),
+        Some(PhysicalSize::new(4096, 500))
+    );
+
     let mut minimized = SurfaceCoordinates::new([0, 0], 1.0, 1.25);
-    assert_eq!(minimized.change_dpi(2.0, 4096), None);
+    assert_eq!(
+        minimized.change_dpi(2.0, PhysicalSize::new(0, 0), Some(4096)),
+        None
+    );
     assert_eq!(minimized.scale(), 2.5);
     assert_eq!(minimized.pixels, [0, 0]);
+}
+
+#[test]
+fn popup_dpi_can_change_even_when_the_platform_size_writer_is_disabled() {
+    let mut coordinates = SurfaceCoordinates::new([900, 480], 1.5, 1.25);
+    assert_eq!(
+        coordinates.change_dpi(8.0, PhysicalSize::new(900, 480), None),
+        None
+    );
+    assert_eq!(coordinates.scale(), 10.0);
+    assert_eq!(coordinates.pixels, [900, 480]);
 }
 
 #[test]

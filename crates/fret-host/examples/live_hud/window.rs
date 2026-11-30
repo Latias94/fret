@@ -6,10 +6,9 @@ use fret_core::input::PointerPhase;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use fret_core::{ActiveInputDevice, NavDirection};
 use fret_core::{InputEvent, Modifiers, PointerButton, PointerId};
-use fret_host::session::NativeKey;
-use fret_render::UiSurface;
+use fret_host::session::{NativeKey, SurfaceCoordinates};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
     ElementState, Ime, Modifiers as NativeModifiers, MouseButton, MouseScrollDelta, WindowEvent,
 };
@@ -44,8 +43,10 @@ struct App {
 struct Windowed {
     window: Arc<Window>,
     instance: wgpu::Instance,
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
+    coordinates: SurfaceCoordinates,
+    inner_size: PhysicalSize<u32>,
     live: Live,
     cursor: Option<PhysicalPosition<f64>>,
     modifiers: NativeModifiers,
@@ -93,7 +94,24 @@ impl ApplicationHandler<()> for App {
         };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => state.resize(),
+            WindowEvent::Resized(size) => state.resize(size),
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                mut inner_size_writer,
+            } => {
+                let limit = (!state.window.is_maximized()
+                    && state.window.fullscreen().is_none()
+                    && state.window.is_minimized() != Some(true))
+                .then(|| state.texture_limit());
+                if let Some(size) =
+                    state
+                        .coordinates
+                        .change_dpi(scale_factor, state.inner_size, limit)
+                {
+                    let _ = inner_size_writer.request_inner_size(size);
+                }
+                state.window.request_redraw();
+            }
             WindowEvent::Occluded(false) => state.window.request_redraw(),
             WindowEvent::RedrawRequested => {
                 if let Err(error) = state.redraw() {
@@ -267,6 +285,10 @@ impl Windowed {
             config.format = format;
         }
         let gpu = Gpu::new(&adapter, config.format)?;
+        let limit = gpu.device.limits().max_texture_dimension_2d;
+        let [width, height] = renderable_size(size, limit);
+        config.width = width.max(1);
+        config.height = height.max(1);
         surface.configure(&gpu.device, &config);
         let live = Live::new(gpu, root, move || {
             let _ = proxy.send_event(());
@@ -282,11 +304,14 @@ impl Windowed {
             }
         };
         window.request_redraw();
+        let coordinates = SurfaceCoordinates::new([width, height], window.scale_factor(), 1.0);
         Ok(Self {
             window,
             instance,
-            surface,
+            surface: Some(surface),
             config,
+            coordinates,
+            inner_size: size,
             live,
             cursor: None,
             modifiers: NativeModifiers::default(),
@@ -304,8 +329,7 @@ impl Windowed {
     }
 
     fn logical(&self, position: PhysicalPosition<f64>) -> [f32; 2] {
-        let point = position.to_logical::<f32>(self.window.scale_factor());
-        [point.x, point.y]
+        self.coordinates.logical([position.x, position.y])
     }
 
     fn pointer(&mut self, phase: PointerPhase) {
@@ -325,31 +349,44 @@ impl Windowed {
         self.window.request_redraw();
     }
 
-    fn resize(&mut self) {
-        let size = self.window.inner_size();
-        if size.width > 0 && size.height > 0 {
-            self.config.width = size.width;
-            self.config.height = size.height;
-            self.surface.configure(&self.live.gpu.device, &self.config);
+    fn texture_limit(&self) -> u32 {
+        self.live.gpu.device.limits().max_texture_dimension_2d
+    }
+
+    fn resize(&mut self, size: PhysicalSize<u32>) {
+        self.inner_size = size;
+        let [width, height] = renderable_size(size, self.texture_limit());
+        self.coordinates.pixels = [width, height];
+        if width > 0
+            && height > 0
+            && let Some(surface) = &self.surface
+        {
+            self.config.width = width;
+            self.config.height = height;
+            surface.configure(&self.live.gpu.device, &self.config);
             self.window.request_redraw();
         }
     }
 
     fn redraw(&mut self) -> Result<()> {
-        let size = self.window.inner_size();
-        if size.width == 0 || size.height == 0 {
+        if self.inner_size.width == 0 || self.inner_size.height == 0 {
             return Ok(());
         }
-        let (frame, suboptimal) = match self.surface.get_current_texture() {
+        let Some(surface) = &self.surface else {
+            self.surface = Some(self.instance.create_surface(self.window.clone())?);
+            self.resize(self.window.inner_size());
+            return Ok(());
+        };
+        let (frame, suboptimal) = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
             wgpu::CurrentSurfaceTexture::Outdated => {
-                self.resize();
+                self.resize(self.window.inner_size());
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface = self.instance.create_surface(self.window.clone())?;
-                self.resize();
+                self.surface = None;
+                self.window.request_redraw();
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Timeout => {
@@ -359,12 +396,7 @@ impl Windowed {
             wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
             wgpu::CurrentSurfaceTexture::Validation => return Err("invalid HUD surface".into()),
         };
-        let scale = self.window.scale_factor() as f32;
-        let surface = UiSurface::ScreenOverlay {
-            width: self.config.width as f32 / scale,
-            height: self.config.height as f32 / scale,
-            scale_factor: scale,
-        };
+        let surface = self.coordinates.surface();
         let view = frame.texture.create_view(&Default::default());
         self.live
             .gpu
@@ -381,10 +413,31 @@ impl Windowed {
         self.window.pre_present_notify();
         self.live.gpu.queue.present(frame);
         if suboptimal {
-            self.resize();
+            self.resize(self.window.inner_size());
         } else if self.live.hud.needs_redraw() {
             self.window.request_redraw();
         }
         Ok(())
+    }
+}
+
+fn renderable_size(size: PhysicalSize<u32>, limit: u32) -> [u32; 2] {
+    [size.width.min(limit), size.height.min(limit)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpi_updates_preserve_the_last_drawable_extent_until_platform_resize() {
+        let mut coordinates = SurfaceCoordinates::new([1000, 690], 1.25, 1.0);
+        let old_size = PhysicalSize::new(1000, 690);
+        assert_eq!(coordinates.change_dpi(1.5, old_size, Some(4096)), None);
+        assert_eq!(coordinates.pixels, [1000, 690]);
+        assert_eq!(coordinates.logical([150.0, 300.0]), [100.0, 200.0]);
+        coordinates.pixels = renderable_size(PhysicalSize::new(10_000, 828), 4096);
+        assert_eq!(coordinates.pixels, [4096, 828]);
+        assert_eq!(coordinates.surface().logical_size().1, 552.0);
     }
 }

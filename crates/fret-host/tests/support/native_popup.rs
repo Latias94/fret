@@ -1,4 +1,6 @@
-use super::{HostedSurface, NativePopup, anchor_bounds, popup_dismissals};
+use super::{
+    HostedSurface, NativePopup, anchor_bounds, physical_anchor, popup_dismissals, popup_frame,
+};
 use crate::dock::{Dockspace, HostWindowId, PresentationOutcome, PresentationReceipt, SurfaceId};
 use crate::session::{HostApp, driver::suspend_surface, frame_input};
 use fret_core::behaviors::{KeepLifecycle, Layer, LayerKind, Placement, PlacementSide};
@@ -10,6 +12,32 @@ use fret_data::patch::{MountedBlueprint, mount_blueprint};
 use fret_data::{DataStore, parse_blueprint};
 use fret_render::{Color, Rect, UiSurface};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
+
+#[test]
+fn owner_dpi_repositions_the_popup_and_its_measured_size_wins_over_the_platform() {
+    let origin = PhysicalPosition::new(100, 200);
+    let anchor = Rect::new(40.0, 20.0, 40.0, 16.0);
+    let area = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+    let [before, after] = [1.0, 1.5].map(|scale| {
+        popup_frame(
+            physical_anchor(anchor, origin, scale),
+            [100.0, 50.0],
+            area,
+            scale,
+            Placement::default(),
+        )
+        .unwrap()
+    });
+    assert_eq!(before.position, PhysicalPosition::new(140, 236));
+    assert_eq!(after.position, PhysicalPosition::new(160, 254));
+    assert_eq!(before.size, PhysicalSize::new(100, 50));
+    assert_eq!(after.size, PhysicalSize::new(150, 75));
+
+    assert!(after.needs_resize(before, None));
+    assert!(after.needs_resize(after, Some(PhysicalSize::new(160, 80))));
+    assert!(!after.needs_resize(after, Some(after.size)));
+    assert!(!after.needs_resize(after, None));
+}
 
 #[test]
 fn a_measured_popup_can_outgrow_its_owner_and_fit_a_negative_coordinate_monitor() {

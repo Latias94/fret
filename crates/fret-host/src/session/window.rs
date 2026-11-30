@@ -58,18 +58,25 @@ records! {
 }
 
 impl SurfaceCoordinates {
-    fn change_dpi(&mut self, dpi: f64, limit: u32) -> Option<PhysicalSize<u32>> {
+    /// Updates the DPI while retaining the last physical extent until a resize event.
+    /// Returns a clamped physical size when the estimated platform proposal exceeds `limit`.
+    pub fn change_dpi(
+        &mut self,
+        dpi: f64,
+        size: PhysicalSize<u32>,
+        limit: Option<u32>,
+    ) -> Option<PhysicalSize<u32>> {
         let previous_dpi = self.dpi;
         *self = Self::new(self.pixels, dpi, self.zoom);
-        let [width, height] = self.pixels;
-        if self.dpi == previous_dpi || width == 0 || height == 0 {
+        let limit = limit?;
+        if self.dpi == previous_dpi || size.width == 0 || size.height == 0 {
             return None;
         }
-        let proposed = PhysicalSize::new(width, height)
-            .to_logical::<f64>(previous_dpi)
-            .to_physical(self.dpi);
+        // Winit's writer exposes only a setter. Estimate its proposal from the last client size.
+        let proposed = size.to_logical::<f64>(previous_dpi).to_physical(self.dpi);
         let [width, height] = clamped_pixels(proposed, limit);
-        Some(PhysicalSize::new(width.max(1), height.max(1)))
+        (width != proposed.width || height != proposed.height)
+            .then_some(PhysicalSize::new(width.max(1), height.max(1)))
     }
 }
 
@@ -82,7 +89,7 @@ fn clamped_pixels(size: PhysicalSize<u32>, limit: u32) -> [u32; 2] {
     [size.width.min(limit), size.height.min(limit)]
 }
 
-pub(super) fn surface_config(
+fn surface_config(
     surface: &wgpu::Surface<'_>,
     gpu: &SharedGpuContext,
     size: PhysicalSize<u32>,
@@ -127,6 +134,34 @@ fn native_pass(renderer: &WgpuUiRenderer, format: wgpu::TextureFormat) -> UiPass
 
 fn configured_pixels(size: PhysicalSize<u32>, config: &wgpu::SurfaceConfiguration) -> [u32; 2] {
     [size.width.min(config.width), size.height.min(config.height)]
+}
+
+pub(super) struct WindowGpu {
+    pub(super) pass: UiPassState,
+    pub(super) surface: wgpu::Surface<'static>,
+    pub(super) config: wgpu::SurfaceConfiguration,
+}
+
+impl WindowGpu {
+    pub(super) fn new(
+        surface: wgpu::Surface<'static>,
+        gpu: &SharedGpuContext,
+        size: PhysicalSize<u32>,
+    ) -> Result<Option<Self>, HostError> {
+        if gpu.errors.is_lost() {
+            return Ok(None);
+        }
+        let config = surface_config(&surface, gpu, size)?;
+        Ok(gpu.errors.if_live(|| {
+            surface.configure(&gpu.device, &config);
+            let pass = native_pass(&gpu.renderer, config.format);
+            Self {
+                pass,
+                surface,
+                config,
+            }
+        }))
+    }
 }
 
 pub(super) struct CaretClock(Instant);
@@ -206,8 +241,8 @@ impl ImeCache {
 
 records! {
     pub(super) struct NativeWindow {
-        pub(super) window: Arc<Window>, pub(super) surface: wgpu::Surface<'static>, pub(super) config: wgpu::SurfaceConfiguration,
-        pub(super) pass: UiPassState, pub(super) coordinates: SurfaceCoordinates, pub(super) accesskit: Adapter,
+        pub(super) window: Arc<Window>, pub(super) gpu: Option<WindowGpu>, inner_size: PhysicalSize<u32>,
+        pub(super) coordinates: SurfaceCoordinates, pub(super) accesskit: Adapter,
         pub(super) a11y: Accessibility, pub(super) clipboard: Option<arboard::Clipboard>, pub(super) modifiers: NativeModifiers,
         pub(super) cursor: Option<PhysicalPosition<f64>>, pub(super) lock: LockOwner, pub(super) frame: Option<Instant>,
         pub(super) caret_clock: CaretClock,
@@ -227,12 +262,11 @@ records! {
 
 impl NativeWindow {
     accessors! {
-        fn new(window: Arc<Window>, surface: wgpu::Surface<'static>, config: wgpu::SurfaceConfiguration, size: PhysicalSize<u32>,
-            accesskit: Adapter, gpu: &SharedGpuContext) -> Self = {
-            let coordinates = SurfaceCoordinates::new(configured_pixels(size, &config), window.scale_factor(), 1.0);
-            let pass = native_pass(&gpu.renderer, config.format);
+        fn new(window: Arc<Window>, accesskit: Adapter) -> Self = {
+            let inner_size = window.inner_size();
+            let coordinates = SurfaceCoordinates::new([inner_size.width, inner_size.height], window.scale_factor(), 1.0);
             Self {
-                window, surface, config, coordinates, accesskit, pass,
+                window, gpu: None, inner_size, coordinates, accesskit,
                 a11y: Accessibility::default(),
                 clipboard: None, modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
                 caret_clock: CaretClock::new(Instant::now()), ime: ImeCache::default(),
@@ -283,14 +317,20 @@ impl NativeWindow {
         }
     }
 
-    pub(super) fn resize(&mut self, gpu: &SharedGpuContext, size: PhysicalSize<u32>) {
-        let [width, height] = clamped_pixels(size, gpu.device.limits().max_texture_dimension_2d);
+    pub(super) fn resize(&mut self, gpu: Option<&SharedGpuContext>, size: PhysicalSize<u32>) {
+        self.inner_size = size;
+        let limit = gpu.map_or(u32::MAX, |gpu| gpu.device.limits().max_texture_dimension_2d);
+        let [width, height] = clamped_pixels(size, limit);
         self.coordinates.pixels = [width, height];
         self.extracted = None;
-        if width > 0 && height > 0 && !gpu.errors.is_lost() {
-            self.config.width = width;
-            self.config.height = height;
-            self.surface.configure(&gpu.device, &self.config);
+        if let Some((gpu, graphics)) = gpu.zip(self.gpu.as_mut())
+            && width > 0
+            && height > 0
+            && !gpu.errors.is_lost()
+        {
+            graphics.config.width = width;
+            graphics.config.height = height;
+            graphics.surface.configure(&gpu.device, &graphics.config);
             self.window.request_redraw();
         }
     }
@@ -299,13 +339,21 @@ impl NativeWindow {
         &mut self,
         scale_factor: f64,
         mut inner_size_writer: InnerSizeWriter,
-        device: &wgpu::Device,
+        limit: Option<u32>,
     ) {
-        let limit = device.limits().max_texture_dimension_2d;
-        if let Some(size) = self.coordinates.change_dpi(scale_factor, limit)
-            && !self.window.is_maximized()
-            && self.window.fullscreen().is_none()
-            && self.window.is_minimized() != Some(true)
+        let limit = if let Some(popup) = &mut self.popup {
+            popup.dpi_resize_pending = true;
+            None
+        } else {
+            limit.filter(|_| {
+                !self.window.is_maximized()
+                    && self.window.fullscreen().is_none()
+                    && self.window.is_minimized() != Some(true)
+            })
+        };
+        if let Some(size) = self
+            .coordinates
+            .change_dpi(scale_factor, self.inner_size, limit)
         {
             // Winit applies the request after the callback. Configure on the actual Resized event.
             let _ = inner_size_writer.request_inner_size(size);
@@ -315,11 +363,10 @@ impl NativeWindow {
         self.window.request_redraw();
     }
 
-    pub(super) fn reset_gpu(&mut self, gpu: &SharedGpuContext, config: wgpu::SurfaceConfiguration) {
-        self.surface.configure(&gpu.device, &config);
-        self.pass = native_pass(&gpu.renderer, config.format);
-        self.coordinates.pixels = configured_pixels(self.window.inner_size(), &config);
-        self.config = config;
+    pub(super) fn install_gpu(&mut self, graphics: WindowGpu, size: PhysicalSize<u32>) {
+        self.inner_size = size;
+        self.coordinates.pixels = configured_pixels(size, &graphics.config);
+        self.gpu = Some(graphics);
         self.extracted = None;
         self.window.request_redraw();
     }
@@ -486,17 +533,18 @@ impl HostSession {
         ) -> Result<(), HostError> {
             let window = Arc::new(event_loop.create_window(attributes)?);
             let proxy = self.proxy.as_ref().expect("running host").clone();
-            let accesskit = Adapter::with_event_loop_proxy(event_loop, &window, proxy.clone());
-            let surface = self.instance.create_surface(window.clone()).map_err(gpu_error)?;
-            self.ensure_gpu(Some(&surface), Some(proxy))?;
-            let gpu = self.gpu.as_ref().expect("host GPU initialized");
-            let size = window.inner_size();
-            let config = surface_config(&surface, gpu, size)?;
-            surface.configure(&gpu.device, &config);
-            self.native.insert(window.id(), id);
-            self.windows.insert(
-                id, NativeWindow::new(window, surface, config, size, accesskit, gpu),
-            );
+            let accesskit = Adapter::with_event_loop_proxy(event_loop, &window, proxy);
+            let mut window = NativeWindow::new(window, accesskit);
+            if let Some(instance) = &self.instance && self.lost_gpu().is_none() {
+                let surface = instance.create_surface(Arc::clone(&window.window)).map_err(gpu_error)?;
+                self.ensure_gpu(Some(&surface))?;
+                let size = window.inner_size;
+                if let Some(gpu) = &self.gpu && let Some(graphics) = WindowGpu::new(surface, gpu, size)? {
+                    window.install_gpu(graphics, size);
+                }
+            }
+            self.native.insert(window.window.id(), id);
+            self.windows.insert(id, window);
             Ok(())
         }
 
@@ -509,13 +557,12 @@ impl HostSession {
             window.window.set_visible(false);
             window.set_lock(LockOwner::None);
             let proxy = self.proxy.as_ref().expect("running host").clone();
-            let gpu = self.gpu.as_ref().expect("live GPU");
-            if gpu.errors.is_lost() {
-                let _ = proxy.send_event(HostEvent::GpuDrained(ticket));
-            } else {
+            if let Some(gpu) = self.gpu.as_ref().filter(|gpu| !gpu.errors.is_lost()) {
                 gpu.queue.on_submitted_work_done(move || {
                     let _ = proxy.send_event(HostEvent::GpuDrained(ticket));
                 });
+            } else {
+                let _ = proxy.send_event(HostEvent::GpuDrained(ticket));
             }
         }
 

@@ -37,6 +37,7 @@ use winit::event_loop::{EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
 use self::driver::{Driver, MouseDrag};
+use self::gpu::GpuOwnership;
 use self::window::{NativeWindow, Windows, live_window};
 use crate::a11y::{Accessibility, ActionResult};
 use crate::dock::{
@@ -297,6 +298,11 @@ pub trait HostApp {
 
     accessors! {
         fn ready(&mut self, _proxy: EventLoopProxy<HostEvent>) -> () = ();
+        /// Supplies the engine's replacement GPU after a shared device is lost, including at startup.
+        /// Called on the native event loop. The replacement must support every live window.
+        /// Install the engine's callbacks with a fresh observer before returning the replacement.
+        /// Return `None` if the device is unavailable. The host retries with a bounded backoff.
+        fn recover_shared_gpu(&mut self, _lost: &DeviceErrorState) -> Option<SharedGpuConfig> = None;
         /// Rebuilds application-owned device resources before the next frame on the replacement GPU.
         fn on_gpu_recovered(&mut self, _gpu: &mut SharedGpuContext) -> () = ();
         /// Returns true to consume an event before the surface handles it.
@@ -336,7 +342,7 @@ records! {
         file_pointer_connection: Option<x11rb::rust_connection::RustConnection>,
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         cursor_window: Option<HostWindowId>,
-        instance: wgpu::Instance, startup_gpu: Option<SharedGpuConfig>, gpu: Option<SharedGpuContext>,
+        instance: Option<wgpu::Instance>, gpu: Option<SharedGpuContext>, gpu_ownership: GpuOwnership,
         #[cfg(feature = "vello")]
         vectors: Option<fret_wgpu::VelloLayerRenderer>,
         proxy: Option<EventLoopProxy<HostEvent>>, next_window: u64, fatal: Option<HostError>,
@@ -368,16 +374,13 @@ accessors! {
 impl HostSession {
     accessors! {
         pub fn new(config: HostConfig, primary: HostedSurface) -> Self =
-            Self::with_instance(config, primary, wgpu::Instance::default());
-        /// Starts the window host on an application-owned GPU. After device loss the host
-        /// requests a replacement using the supplied requirements and calls `on_gpu_recovered`.
+            Self::with_ownership(config, primary, GpuOwnership::Owned(Default::default()));
+        /// Starts the window host on an application-owned GPU. Recovery takes its replacement from
+        /// [`HostApp::recover_shared_gpu`] and requires the original device features and limits.
         pub fn with_gpu(config: HostConfig, primary: HostedSurface, gpu: SharedGpuConfig) -> Result<Self, HostError> = {
-            gpu.validate()?;
-            let mut session = Self::with_instance(config, primary, gpu.instance.clone());
-            session.startup_gpu = Some(gpu);
-            Ok(session)
+            Ok(Self::with_ownership(config, primary, GpuOwnership::external(gpu)?))
         };
-        fn with_instance(config: HostConfig, primary: HostedSurface, instance: wgpu::Instance) -> Self = Self {
+        fn with_ownership(config: HostConfig, primary: HostedSurface, gpu_ownership: GpuOwnership) -> Self = Self {
             config, surfaces: HashMap::from([(SurfaceId::ROOT, (primary, KeepLifecycle::Keep))]),
             windows: HashMap::new(), native: HashMap::new(), dock: Dockspace::default(),
             drag: MouseDrag::default(),
@@ -385,7 +388,7 @@ impl HostSession {
             file_pointer_connection: None,
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             cursor_window: None,
-            instance, startup_gpu: None, gpu: None, proxy: None,
+            instance: Some(gpu_ownership.initial_instance()), gpu_ownership, gpu: None, proxy: None,
             #[cfg(feature = "vello")]
             vectors: None,
             next_window: 2, fatal: None, exiting: false,
@@ -413,7 +416,7 @@ impl HostSession {
             session: self,
             app,
             check_popup_lifetimes: false,
-            gpu_retry_at: None,
+            gpu_recovery: Default::default(),
         };
         events.run_app(&mut handler)?;
         handler.session.fatal.map_or(Ok(()), Err)
