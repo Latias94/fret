@@ -2,8 +2,7 @@ use std::sync::Arc;
 
 use font_test_data::AHEM;
 use fret_core::layout::{
-    Display, EdgeInsets, FlexDirection, Length, Overflow, Position, Size, ViewportMetrics,
-    layout_tree,
+    Display, EdgeInsets, FlexDirection, LayoutPass, Length, Overflow, Position, ViewportMetrics,
 };
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
@@ -34,7 +33,9 @@ fn semantic_lines_resolve_colliding_node_ids_and_reject_retired_nodes() {
     let foreign = second.spawn(NodeKind::Text("BBBB".into()), NodeStyle::default());
     assert_eq!(id, foreign);
     for tree in [&mut first, &mut second] {
-        tree.set_bounds(id, Rect::new(0.0, 0.0, 200.0, 30.0));
+        tree.node_mut(id)
+            .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 200.0, 30.0)))
+            .unwrap();
     }
     let mut cache = ahem();
     let mut paint_cache = PaintCache::new();
@@ -65,7 +66,9 @@ fn semantic_lines_resolve_colliding_node_ids_and_reject_retired_nodes() {
 fn custom_material_vertex_count_survives_payload_and_material_updates() {
     let mut tree = UiTree::new();
     let id = tree.spawn(NodeKind::custom(MaterialId(1)), NodeStyle::default());
-    tree.set_bounds(id, Rect::new(0.0, 0.0, 20.0, 20.0));
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 20.0, 20.0)))
+        .unwrap();
     let mut text = TextLayoutCache::new();
     let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
@@ -77,9 +80,16 @@ fn custom_material_vertex_count_survives_payload_and_material_updates() {
             ..
         }]
     ));
-    tree.set_custom_vertex_count(id, 48).unwrap();
-    tree.set_material_parameters(id, Some(&[3, 2, 1])).unwrap();
-    assert!(tree.apply_property(id, "material", &2_i32.into()));
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_custom_vertex_count(48))
+        .unwrap();
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_material_parameters(Some(&[3, 2, 1])))
+        .unwrap();
+    assert!(
+        tree.node_mut(id)
+            .is_ok_and(|mut node| node.apply_property("material", &2_i32.into()))
+    );
     extract_draw_list(&tree, id, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
@@ -90,8 +100,12 @@ fn custom_material_vertex_count_survives_payload_and_material_updates() {
             ..
         }] if list.material_payload(*payload) == Some(&[3, 2, 1])
     ));
-    tree.set_material_parameters(id, None).unwrap();
-    tree.set_custom_vertex_count(id, 0).unwrap();
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_material_parameters(None))
+        .unwrap();
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_custom_vertex_count(0))
+        .unwrap();
     extract_draw_list(&tree, id, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
@@ -113,7 +127,9 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
         }),
     );
     let all = Rect::new(0.0, 0.0, 80.0, 60.0);
-    tree.set_bounds(root, all);
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(all))
+        .unwrap();
     let nine_slice = NineSliceInsets::all(3.0);
     let sprite = tree.spawn(
         NodeKind::Sprite {
@@ -135,7 +151,8 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
         NodeStyle::default(),
     );
     let custom = tree.spawn(NodeKind::custom(MaterialId(3)), NodeStyle::default());
-    tree.set_material_parameters(custom, Some(&[1, 2, 3]))
+    tree.node_mut(custom)
+        .and_then(|mut node| node.set_material_parameters(Some(&[1, 2, 3])))
         .unwrap();
     let hidden = tree.spawn(
         NodeKind::Box,
@@ -150,10 +167,14 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
         }),
     );
     tree.append_child(hidden, hidden_child).unwrap();
-    tree.set_bounds(hidden_child, all);
+    tree.node_mut(hidden_child)
+        .and_then(|mut node| node.set_bounds(all))
+        .unwrap();
     for node in [sprite, viewport, hidden, custom] {
         tree.append_child(root, node).unwrap();
-        tree.set_bounds(node, all);
+        tree.node_mut(node)
+            .and_then(|mut node| node.set_bounds(all))
+            .unwrap();
     }
     let mut cache = TextLayoutCache::new();
     let mut paint_cache = PaintCache::new();
@@ -167,10 +188,13 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
         DrawCmd::Sprite { paint: Some(paint), tint, .. },
         DrawCmd::PopClip
     ] if bounds.bounds == all && list.texture_paint(*paint).and_then(|record| record.nine_slice) == Some(nine_slice) && tint.a == 0.5 && list.material_payload(*payload) == Some(&[1, 2, 3])));
-    assert_eq!(tree.hit_test(root, 10.0, 10.0), Some(sprite));
+    assert_eq!(tree.hit_test(root, [10.0, 10.0]), Some(sprite));
 
-    tree.style_mut(sprite, |style| style.z_index = -1).unwrap();
-    tree.style_mut(root, |style| style.clip_children = false)
+    tree.node_mut(sprite)
+        .and_then(|mut node| node.edit_style(|style| style.z_index = -1))
+        .unwrap();
+    tree.node_mut(root)
+        .and_then(|mut node| node.edit_style(|style| style.clip_children = false))
         .unwrap();
     assert!(tree.remove_subtree(viewport));
     extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
@@ -178,7 +202,7 @@ fn paints_visible_siblings_in_z_order_with_balanced_child_clips() {
         list.commands(),
         [DrawCmd::Sprite { .. }, DrawCmd::CustomMaterial { .. }]
     ));
-    assert_eq!(tree.hit_test(root, 10.0, 10.0), Some(custom));
+    assert_eq!(tree.hit_test(root, [10.0, 10.0]), Some(custom));
 }
 
 #[test]
@@ -190,7 +214,9 @@ fn translates_cached_glyph_origins_after_a_local_bounds_change() {
             style.background = Color::WHITE;
         }),
     );
-    tree.set_bounds(text, Rect::new(10.0, 15.0, 50.0, 24.0));
+    tree.node_mut(text)
+        .and_then(|mut node| node.set_bounds(Rect::new(10.0, 15.0, 50.0, 24.0)))
+        .unwrap();
     let mut cache = ahem();
     let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
@@ -209,7 +235,9 @@ fn translates_cached_glyph_origins_after_a_local_bounds_change() {
     assert_eq!(glyph.x, 10.0);
     assert!(glyph.y > 15.0);
     let capacities = list.capacities();
-    tree.set_bounds(text, Rect::new(25.0, 22.0, 50.0, 24.0));
+    tree.node_mut(text)
+        .and_then(|mut node| node.set_bounds(Rect::new(25.0, 22.0, 50.0, 24.0)))
+        .unwrap();
     extract_draw_list(&tree, text, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert_eq!(list.glyphs()[0].key, glyph.key);
     assert_eq!(list.glyphs()[0].x, glyph.x + 15.0);
@@ -267,11 +295,19 @@ fn opacity_groups_reconcile_through_cached_scopes_and_restore_siblings() {
     tree.append_child(root, viewport).unwrap();
     let rect = Rect::new(0.0, 0.0, 64.0, 32.0);
     for node in [root, branch] {
-        tree.set_bounds(node, rect);
+        tree.node_mut(node)
+            .and_then(|mut node| node.set_bounds(rect))
+            .unwrap();
     }
-    tree.set_bounds(glyph, Rect::new(0.0, 0.0, 24.0, 24.0));
-    tree.set_bounds(sprite, Rect::new(32.0, 0.0, 16.0, 16.0));
-    tree.set_bounds(viewport, Rect::new(96.0, 0.0, 24.0, 24.0));
+    tree.node_mut(glyph)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 24.0, 24.0)))
+        .unwrap();
+    tree.node_mut(sprite)
+        .and_then(|mut node| node.set_bounds(Rect::new(32.0, 0.0, 16.0, 16.0)))
+        .unwrap();
+    tree.node_mut(viewport)
+        .and_then(|mut node| node.set_bounds(Rect::new(96.0, 0.0, 24.0, 24.0)))
+        .unwrap();
     let mut cache = ahem();
     let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
@@ -297,12 +333,17 @@ fn opacity_groups_reconcile_through_cached_scopes_and_restore_siblings() {
     let capacity = list.capacities().0;
 
     tree.clear_dirty();
-    assert!(tree.apply_property(branch, "opacity", &UiValue::F64(0.0)));
+    assert!(
+        tree.node_mut(branch)
+            .is_ok_and(|mut node| node.apply_property("opacity", &UiValue::F64(0.0)))
+    );
     assert_eq!(tree.dirty_flags(branch), DirtyFlags::PAINT);
     let mut style = tree.style(branch).unwrap();
     for opacity in [0.0, f32::NAN, -1.0] {
         style.opacity = opacity;
-        tree.set_style(branch, style.clone()).unwrap();
+        tree.node_mut(branch)
+            .and_then(|mut node| node.set_style(style.clone()))
+            .unwrap();
         extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
         assert!(list.is_balanced());
         assert!(list.glyphs().is_empty());
@@ -312,7 +353,10 @@ fn opacity_groups_reconcile_through_cached_scopes_and_restore_siblings() {
         ] if tint.a == 0.5));
     }
 
-    assert!(tree.apply_property(branch, "opacity", &UiValue::F64(0.5)));
+    assert!(
+        tree.node_mut(branch)
+            .is_ok_and(|mut node| node.apply_property("opacity", &UiValue::F64(0.5)))
+    );
     extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert_eq!(list.commands(), commands);
     assert_eq!(list.capacities().0, capacity);
@@ -342,7 +386,7 @@ fn overflow_modes_update_cached_paint_clips_and_hit_testing() {
         }),
     );
     tree.append_child(root, child).unwrap();
-    let view = ViewportMetrics::new((100.0, 100.0));
+    let view = ViewportMetrics::new([100.0, 100.0]);
     let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
     let mut cache = TextLayoutCache::new();
@@ -355,30 +399,40 @@ fn overflow_modes_update_cached_paint_clips_and_hit_testing() {
     ] {
         let mut style = tree.style(root).unwrap();
         (style.overflow_x, style.overflow_y) = (overflow, overflow);
-        tree.set_style(root, style).unwrap();
-        layout_tree(&mut tree, view, |_, _, _, _, _| Size::ZERO);
+        tree.node_mut(root)
+            .and_then(|mut node| node.set_style(style))
+            .unwrap();
+        tree.layout(LayoutPass::new(view));
         extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
-        assert_eq!(tree.hit_test(root, 24.0, 5.0), Some(child));
+        assert_eq!(tree.hit_test(root, [24.0, 5.0]), Some(child));
         if overflow == Overflow::Visible {
-            assert_eq!(tree.hit_test(root, 40.0, 5.0), Some(child));
+            assert_eq!(tree.hit_test(root, [40.0, 5.0]), Some(child));
             assert!(matches!(list.commands(), [DrawCmd::SdfQuad { .. }]));
         } else {
-            assert_eq!(tree.hit_test(root, 40.0, 5.0), None);
+            assert_eq!(tree.hit_test(root, [40.0, 5.0]), None);
             assert!(matches!(list.commands(), [
                 DrawCmd::PushClip(bounds), DrawCmd::SdfQuad { .. }, DrawCmd::PopClip,
             ] if Some(bounds.bounds) == tree.bounds(root)));
         }
     }
 
-    assert!(tree.apply_property(root, "clip-children", &UiValue::Bool(true)));
-    tree.set_bounds(root, Rect::default());
+    assert!(
+        tree.node_mut(root)
+            .is_ok_and(|mut node| node.apply_property("clip-children", &UiValue::Bool(true)))
+    );
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::default()))
+        .unwrap();
     extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert!(list.commands().is_empty());
-    assert_eq!(tree.hit_test(root, 24.0, 5.0), None);
-    assert!(tree.apply_property(root, "clip-children", &UiValue::Bool(false)));
+    assert_eq!(tree.hit_test(root, [24.0, 5.0]), None);
+    assert!(
+        tree.node_mut(root)
+            .is_ok_and(|mut node| node.apply_property("clip-children", &UiValue::Bool(false)))
+    );
     extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(list.commands(), [DrawCmd::SdfQuad { .. }]));
-    assert_eq!(tree.hit_test(root, 24.0, 5.0), Some(child));
+    assert_eq!(tree.hit_test(root, [24.0, 5.0]), Some(child));
 }
 
 #[test]
@@ -434,13 +488,11 @@ fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
         tree.append_child(parent, id).unwrap();
         (id, y)
     });
-    layout_tree(
-        &mut tree,
-        ViewportMetrics::new((160.0, 80.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 80.0])));
     for (id, y) in badges {
-        tree.set_bounds(id, Rect::new(8.0, y, 10.0, 10.0));
+        tree.node_mut(id)
+            .and_then(|mut node| node.set_bounds(Rect::new(8.0, y, 10.0, 10.0)))
+            .unwrap();
     }
 
     let mut cache = ahem();
@@ -454,15 +506,15 @@ fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
     ] {
         let delta = scroll - tree.scroll_offset(root)[1];
         if delta != 0.0 {
-            let _ = tree.dispatch_input(
+            let _ = tree.dispatch(
                 root,
                 InputEvent::Wheel {
                     id: PointerId::Mouse,
-                    x: 5.0,
-                    y: 5.0,
                     delta: [0.0, delta],
                     modifiers: Default::default(),
+                    point: [5.0, 5.0],
                 },
+                Default::default(),
             );
         }
         assert_eq!(tree.scroll_offset(root), [0.0, scroll]);
@@ -501,26 +553,38 @@ fn clipped_branches_preserve_visible_glyph_overflow_and_focused_editor_geometry(
             style.focusable = true;
         }),
     );
-    tree.set_text_style(
-        label,
-        Some(TextStyle::default().with(|style| {
-            style.wrap = false;
-        })),
-    )
-    .unwrap();
+    tree.node_mut(label)
+        .and_then(|mut node| {
+            node.set_text_style(Some(TextStyle::default().with(|style| {
+                style.wrap = false;
+            })))
+        })
+        .unwrap();
     tree.append_child(root, label).unwrap();
     tree.append_child(root, hidden).unwrap();
     tree.append_child(hidden, editor).unwrap();
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 80.0, 80.0));
-    tree.set_bounds(label, Rect::new(-32.0, 0.0, 16.0, 20.0));
-    tree.set_bounds(hidden, Rect::new(0.0, 90.0, 60.0, 40.0));
-    tree.set_bounds(editor, Rect::new(0.0, 90.0, 60.0, 40.0));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 80.0, 80.0)))
+        .unwrap();
+    tree.node_mut(label)
+        .and_then(|mut node| node.set_bounds(Rect::new(-32.0, 0.0, 16.0, 20.0)))
+        .unwrap();
+    tree.node_mut(hidden)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 90.0, 60.0, 40.0)))
+        .unwrap();
+    tree.node_mut(editor)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 90.0, 60.0, 40.0)))
+        .unwrap();
     tree.set_text_input(
         editor,
         Some(fret_core::text::TextEditConfig::default().with(|config| config.multiline = true)),
     );
     tree.set_focus(Some(editor));
-    let _ = tree.dispatch_input(root, InputEvent::TextCommit("\nA".into()));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::TextCommit("\nA".into()),
+        Default::default(),
+    );
     let mut cache = ahem();
     let range = fret_core::Utf16Range::new(2, 3);
     let before = tree
@@ -572,15 +636,20 @@ fn a_clipped_focused_read_only_editor_refreshes_selection_geometry() {
         }),
     );
     tree.append_child(root, editor).unwrap();
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 80.0, 80.0));
-    tree.set_bounds(editor, Rect::new(0.0, 200.0, 60.0, 30.0));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 80.0, 80.0)))
+        .unwrap();
+    tree.node_mut(editor)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 200.0, 60.0, 30.0)))
+        .unwrap();
     tree.set_text_input(editor, Some(Default::default()));
-    tree.set_semantics(
-        editor,
-        Some(SemanticsNode::default().with(|node| {
-            node.flags = SemanticsFlags::READ_ONLY;
-        })),
-    );
+    tree.node_mut(editor)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.flags = SemanticsFlags::READ_ONLY;
+            })))
+        })
+        .unwrap();
     tree.set_focus(Some(editor));
     let mut cache = ahem();
     let range = fret_core::Utf16Range::new(0, 1);
@@ -597,7 +666,9 @@ fn a_clipped_focused_read_only_editor_refreshes_selection_geometry() {
         &mut list,
     );
     assert!(list.glyphs().is_empty());
-    tree.set_bounds(editor, Rect::new(0.0, 240.0, 60.0, 30.0));
+    tree.node_mut(editor)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 240.0, 60.0, 30.0)))
+        .unwrap();
     assert_eq!(
         tree.bounds_for_range_utf16(editor, range, &mut cache),
         Some(old.translated([0.0, 40.0]))
@@ -630,20 +701,16 @@ fn a_narrow_clip_survives_a_large_scroll_translation() {
         }),
     );
     tree.append_child(root, child).unwrap();
-    layout_tree(
-        &mut tree,
-        ViewportMetrics::new((8.0, 1.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
-    let _ = tree.dispatch_input(
+    tree.layout(LayoutPass::new(ViewportMetrics::new([8.0, 1.0])));
+    let _ = tree.dispatch(
         root,
         InputEvent::Wheel {
             id: PointerId::Mouse,
-            x: 0.5,
-            y: 0.5,
             delta: [0.0, y],
             modifiers: Default::default(),
+            point: [0.5, 0.5],
         },
+        Default::default(),
     );
     assert_eq!(tree.scroll_offset(root), [0.0, y]);
     let mut list = DrawList::new();
@@ -711,18 +778,24 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
     }
     tree.append_child(panel, effect).unwrap();
     for id in [root, bad_shadow, overlay] {
-        tree.set_bounds(id, Rect::new(0.0, 0.0, 200.0, 100.0));
+        tree.node_mut(id)
+            .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 200.0, 100.0)))
+            .unwrap();
     }
-    tree.set_bounds(panel, Rect::new(-100.0, 0.0, 20.0, 20.0));
-    tree.set_bounds(effect, Rect::new(-90.0, 0.0, 20.0, 20.0));
-    tree.set_transform(
-        panel,
-        Transform2d {
-            translate: [200.0, 0.0],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    tree.node_mut(panel)
+        .and_then(|mut node| node.set_bounds(Rect::new(-100.0, 0.0, 20.0, 20.0)))
+        .unwrap();
+    tree.node_mut(effect)
+        .and_then(|mut node| node.set_bounds(Rect::new(-90.0, 0.0, 20.0, 20.0)))
+        .unwrap();
+    tree.node_mut(panel)
+        .and_then(|mut node| {
+            node.set_transform(Transform2d {
+                translate: [200.0, 0.0],
+                ..Default::default()
+            })
+        })
+        .unwrap();
     tree.open_layer(root, Layer::new(overlay, LayerKind::Persistent))
         .unwrap();
     let mut cache = TextLayoutCache::new();
@@ -763,10 +836,10 @@ fn transformed_clips_layers_and_opacity_share_the_paint_order() {
         list.commands()
     );
     let with_overlay = list.commands().to_vec();
-    assert_eq!(tree.hit_test(root, 115.0, 5.0), Some(overlay));
+    assert_eq!(tree.hit_test(root, [115.0, 5.0]), Some(overlay));
     assert!(tree.close_layer(overlay));
-    assert_eq!(tree.hit_test(root, 115.0, 5.0), Some(effect));
-    assert_ne!(tree.hit_test(root, 125.0, 5.0), Some(effect));
+    assert_eq!(tree.hit_test(root, [115.0, 5.0]), Some(effect));
+    assert_ne!(tree.hit_test(root, [125.0, 5.0]), Some(effect));
     extract_draw_list(&tree, root, &mut cache, &mut paint_cache, 1.0, &mut list);
     assert_eq!(list.commands(), &with_overlay[..with_overlay.len() - 1]);
 }
@@ -784,10 +857,16 @@ fn only_floating_overlay_roots_extract_backdrop_blur() {
         .spawn_child(surface, NodeKind::Box, style.clone())
         .unwrap();
     let dialog = tree.spawn(NodeKind::Box, style);
-    tree.set_bounds(surface, Rect::new(0.0, 0.0, 180.0, 120.0));
-    tree.set_bounds(card, Rect::new(5.0, 5.0, 80.0, 70.0));
+    tree.node_mut(surface)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 180.0, 120.0)))
+        .unwrap();
+    tree.node_mut(card)
+        .and_then(|mut node| node.set_bounds(Rect::new(5.0, 5.0, 80.0, 70.0)))
+        .unwrap();
     let floating = Rect::new(38.0, 24.0, 100.0, 70.0);
-    tree.set_bounds(dialog, floating);
+    tree.node_mut(dialog)
+        .and_then(|mut node| node.set_bounds(floating))
+        .unwrap();
     tree.open_layer(surface, Layer::new(dialog, LayerKind::Modal))
         .unwrap();
     let mut list = DrawList::new();

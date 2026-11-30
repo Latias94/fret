@@ -116,7 +116,9 @@ impl Tables {
                     sem.role = SemanticsRole::Auto;
                 }
                 sem.size_of_set = None;
-                tree.set_semantics(root, Some(sem));
+                tree.node_mut(root)
+                    .and_then(|mut node| node.set_semantics(Some(sem)))
+                    .unwrap_or_default();
             }
         }
     }
@@ -331,7 +333,9 @@ impl MountedTable {
         let mut sem = current.cloned().unwrap_or_default();
         sem.role = SemanticsRole::Table;
         sem.size_of_set = Some(count);
-        tree.set_semantics(self.root, Some(sem));
+        tree.node_mut(self.root)
+            .and_then(|mut node| node.set_semantics(Some(sem)))
+            .unwrap_or_default();
         self.defaulted_role |= role == SemanticsRole::Auto;
     }
 
@@ -354,7 +358,9 @@ impl MountedTable {
             if !live_column || !within(tree, resize.divider, self.root) {
                 self.cancel_resize(tree);
             } else if resize.captured(tree) {
-                if let InputEvent::PointerMove { id, x, .. } = *event
+                if let InputEvent::PointerMove {
+                    id, point: [x, _], ..
+                } = *event
                     && id == resize.pointer
                 {
                     resize.apply(&mut self.table, x);
@@ -368,7 +374,7 @@ impl MountedTable {
                     id, button: PointerButton::Primary, ..
                 } if id == pointer && response.target == Some(resize.divider)
                     && tree.pointer_capture(id).is_none());
-                if commit && let InputEvent::PointerUp { x, .. } = *event {
+                if commit && let InputEvent::PointerUp { point: [x, _], .. } = *event {
                     resize.apply(&mut self.table, x);
                     self.resize = None;
                 } else {
@@ -383,8 +389,8 @@ impl MountedTable {
         }
         let InputEvent::PointerDown {
             id,
-            x,
             button: PointerButton::Primary,
+            point: [x, _],
             ..
         } = *event
         else {

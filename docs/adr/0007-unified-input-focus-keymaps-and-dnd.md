@@ -19,17 +19,18 @@ In-game HUDs, 3D diegetic panels, and multi-viewport GPU editors (`nara` + `dock
   - Hit-testing follows reverse paint order across `LayerStack`: **Persistent layers (toasts)** → **Active overlays/modals (top-to-bottom)** → **Main root tree**.
   - A parent skips child descent ONLY if it clips (`clip_children || overflow != Overflow::Visible`) AND the point lies outside its rect; unclipped containers always test children first (supporting floating badges/popups).
   - Transformed nodes use a `SparseSecondaryMap` for local transforms and cached inverse affines. Test each clip in its inverse-transformed local bounds.
-- **`UiTree::dispatch_input(&mut self, root: NodeId, event: InputEvent) -> InputResponse`**:
-  - `InputResponse { consumed: bool, accepts_text: bool, target: Option<NodeId>, viewport_hit: Option<(NodeId, [f32; 2])>, cursor: CursorIcon, pointer_lock: Option<bool> }`, where `CursorIcon` covers standard pointer, resize (`EwResize`, `NsResize`, `NeswResize`, `NwseResize`, `ColResize`, `RowResize`, `Move`), and status (`NotAllowed`, `Wait`, `Progress`, `Help`, `Copy`, `ZoomIn`, `ZoomOut`) cursors.
+- **`UiTree::dispatch(&mut self, root: NodeId, event: InputEvent, options: DispatchOptions<'_>) -> InputResponse`**:
+  - Pointer positions and deltas use `[f32; 2]`. `InputResponse` reports `consumed`, `accepts_text`, `target`, `viewport_hit`, and `pointer_lock`. `UiTree::cursor_icon(pointer)` is the authoritative cursor after dispatch and controller updates.
   - **`InputEvent::PointerLeave { id: PointerId }`**: cleanly clears hover chains when a pointer exits a window or a 3D ray leaves a `WorldSpace3D` panel without faking off-screen coordinates.
   - Non-touch pointers retain their last surface-local positions until leave or cancel. Geometry and
-    layer changes reconcile hover and the cursor at those positions. `pointer-enter` and
-    `pointer-leave` actions fire on changed nodes without synthesizing pointer movement or clicks.
+    layer changes queue reconciliation at those positions. Layout or dispatch publishes the
+    result, or the caller can explicitly reconcile before reading the cursor. `pointer-enter`
+    and `pointer-leave` actions fire without synthesizing pointer movement or clicks.
   - **On-demand scheduling queries**: `UiTree::has_dirty_visuals(&self) -> bool` and `UiTree::has_active_animations(&self) -> bool` let standalone desktop/WebGPU/mobile hosts sleep cleanly at 0% GPU when idle.
   - A composite press marks its activation chain `:active`. Release over a different child of the same activation owner still clicks. Secondary press cancels drags and cancellable captures. Drag and scrub travel defaults to 4 logical pixels for mouse and 8 for touch.
   - **Capture-release non-leakage**: On `PointerUp`, compute `consumed = was_captured || target.is_some()` BEFORE clearing capture so releasing a UI drag never leaks a stray click into the 3D scene.
   - **Overlay occlusion**: Modal and menu shields consume outside presses and wheels. Non-modal popovers leave background input available. Persistent layers share ordinary hit-testing, and tooltips pass input through.
-  - **Interactive `Viewport` handoff**: Hitting `NodeKind::Viewport { interactive: true, uv, .. }` focuses the pane and returns content-local `(x, y)` (excluding letterbox margins) so the host engine routes orbit/picking cleanly.
+  - **Interactive `Viewport` handoff**: Hitting `NodeKind::Viewport { interactive: true, uv, .. }` focuses the pane and returns content-local `[x, y]` (excluding letterbox margins) so the host engine routes orbit/picking cleanly.
 
 ### 2. Zero-Closure Dispatch & `PointerCapture`
 Using a reusable `ancestor_path: SmallVec<[NodeId; 16]>` (zero closures, zero heap allocs):
@@ -38,16 +39,18 @@ Using a reusable `ancestor_path: SmallVec<[NodeId; 16]>` (zero closures, zero he
 3. **Target phase.** Run built-in primitive interaction. Hover reconciliation tracks the visual route independently.
 4. **Bubble phase.** Walk toward the root for focus acquisition, scroll, and actions until handled, stopped by `stop-propagation`, or reaching a layer boundary.
 
-Hit-testing respects each corner radius. `NodeStyle::hit_slop` expands the local hit shape inside ancestor clips. It resolves percentages against the corresponding box dimension and leaves layout, paint, and visual inspection bounds unchanged. `hit_test_with` and `dispatch_input_with_hit_filter` borrow a caller predicate that receives the original node-local coordinates. Hosts supplying custom shapes can refresh them with `reconcile_pointer_hover_with_hit_filter` after geometry changes.
+Hit-testing respects each corner radius. `NodeStyle::hit_slop` expands the local hit shape inside ancestor clips. It resolves percentages against the corresponding box dimension and leaves layout, paint, and visual inspection bounds unchanged. `hit_test_with` and `DispatchOptions::hit_filter` borrow a caller predicate that receives the original node-local coordinates. The dispatch can also borrow `DispatchOptions::drop_allowed` to veto a drop independently. Hosts supplying custom shapes can refresh them with `reconcile_pointer_hover_with_hit_filter` after geometry changes.
 
-`UiTree::can_interact_in(root, id, intent)` is the shared eligibility check for dispatched input,
-capture, clipboard, IME, and semantic actions. It checks routed reachability, hidden and disabled
-ancestors, active modal and focus scopes, and read-only restrictions for edits. An open menu can
-allow semantic activation of its own anchor to close it.
+`NodeEligibility` defines local rules for visibility, geometric picking, focus, and semantics.
+`UiTree::can_interact_in(root, id, intent)` adds routed reachability, ancestor availability,
+modal and focus scopes, and read-only restrictions for edits. An open menu can allow semantic
+activation of its own anchor to close it. Lifecycle transitions retire scoped input state together
+so a stale release or IME event cannot act on the next target.
 - **Multi-Touch & `PointerCapture`**:
   - `PointerId::{Mouse, Touch(u64), Pen(u64), Ray(u32)}` + `SmallVec<[PointerCapture; 4]>` and `pointer_hovers` stored directly on `UiTree`.
   - `PointerMove` carries both `(x, y)` and relative `delta: [f32; 2]` (enabling pointer-locked infinite `DragNumber` scrubbing and 3D viewport orbit).
   - After core dispatch, a controller can acquire explicit capture on the same `PointerDown`. The active explicit capture retains ownership against other node targets until release or cancellation. The host applies the final pointer lock request after controllers run.
+  - An edit gesture uses `capture_edit_pointer`. Becoming read-only cancels that capture and consumes the matching late release without disturbing ordinary navigation or scene captures.
   - Auto-release captures on `PointerUp`, `PointerCancel`, `WindowBlur`, `Escape` (emitting `EditPhase::Cancel` if `cancel_on_escape`), and `UiTree::remove_subtree`.
 
 ### 3. Seamless Multi-Device Modality, `FocusScope` & `SpatialNav`
@@ -78,14 +81,14 @@ allow semantic activation of its own anchor to close it.
 - **OS file drag-and-drop.** A `DropTarget` accepts file paths by including `DragKindId::EXTERNAL_FILES`. `ExternalFileHover` updates `:drag-over` at the local coordinates and `ExternalFileLeave` clears it. `ExternalFileDrop` picks the current eligible target and queues one `UiAction::ExternalFileDrop` with the complete path list. The application owns file IO. The desktop host groups winit notifications at the event batch boundary and converts the sampled client coordinates using the surface scale and zoom.
   Winit 0.30 supplies native file drag notifications on macOS, Windows, and X11. An embedding host can also translate platform file drag events directly into the hostless input API.
 - **Hostless Audio & Haptic Cues (`UiCue`)**:
-  - `UiTree::drain_cues()` publishes `UiCue` separately from editing and Undo. Its `seat: SeatId` identifies the controller that caused a focus, activation, boundary, or other cue. `.fret` style and element `cue-*` rules configure sound and haptics. Controllers handling their own interactions pass the event's seat to `emit_cue`.
+  - Cues are opt-in through `UiTree::set_cue_capacity`. `UiTree::drain_cues()` publishes the bounded queue separately from editing and Undo. Its `seat: SeatId` identifies the controller that caused a focus, activation, boundary, or other cue. `.fret` style and element `cue-*` rules configure sound and haptics. Controllers handling their own interactions pass the event's seat to `emit_cue`.
 
 ### 5. Anchored Layers and Tooltips
 
 - Link cascading menus with `Layer::parent_layer`. Pointer routing can reach the ancestor menus in a group, and the hover corridor from a trigger to the near submenu edge preserves the trigger during diagonal movement. Escape, backdrop press or wheel, and window blur have independent dismissal policies. Backdrop and blur close the group and recover focus. `click_through_dismiss` routes the same press to the newly exposed target.
 - A trapping layer can nominate an `initial_focus` descendant. An empty modal focuses its container and keeps sequential navigation inside the dialog until dismissal.
 - `Layer::placement` measures the popup with Taffy outside the anchor's layout flow. Both axes support flip, slide, and resize, with a viewport margin and cross-axis alignment. The resulting offset follows anchor movement after scroll, transforms, and layout, and is shared by painting, hit-testing, and accessibility.
-- `UiTree::set_tooltip` registers retained content for a hover trigger. `tick_tooltips` advances dwell with a caller-provided clock. Warm transfer shows the next tooltip immediately, and pointer press, wheel, key press, or blur clears it. Native hosts can use the animation scheduling hook to advance pending dwell.
+- `UiTree::set_tooltip` registers retained content for a hover trigger. `tick_tooltips` advances dwell for the specified surface using a caller-provided clock. Warm transfer shows the next tooltip immediately on that surface. Pointer press, wheel, key press, or blur clears only that surface's tooltip. Native hosts can use the animation scheduling hook to advance pending dwell.
 - `fret-host` accepts a `NativePopup` with a distinct content surface and an owner anchor. It uses the anchor monitor's desktop working area and retires the popup when the owner surface or anchor goes away. Native positioning needs global window coordinates. Compositors such as Wayland can use the in-tree popup path when those coordinates are unavailable.
 
 ## Consequences

@@ -81,9 +81,8 @@ impl CurveEditor {
         }
         if let InputEvent::PointerDown {
             id,
-            x,
-            y,
             button: PointerButton::Primary,
+            point: [x, y],
         } = *event
             && let Some(index) = self.hit_point(bounds, [x, y])
             && let Some(capture) = claim_press(tree, self.node, id, false)
@@ -161,22 +160,27 @@ impl CurveEditor {
         for (bytes, value) in payload.as_chunks_mut::<4>().0.iter_mut().zip(parameters) {
             *bytes = value.to_ne_bytes();
         }
-        tree.set_material_parameters(self.node, Some(&payload))
+        tree.node_mut(self.node)
+            .and_then(|mut node| node.set_material_parameters(Some(&payload)))
             .unwrap();
         let [x, y] = self.points[self.selected];
-        tree.set_semantics(
-            self.node,
-            Some(SemanticsNode::new(SemanticsRole::Custom).with(|node| {
-                node.label = Some("Curve editor".into());
-                node.value =
-                    Some(format!("Point {} of 3, X {x:.3}, Y {y:.3}", self.selected + 1).into());
-                node.numeric = Some(SemanticsNumeric {
-                    value: f64::from(y),
-                    min: 0.0,
-                    max: 1.0,
-                    step: f64::from(STEP),
-                });
-            })),
-        );
+        tree.node_mut(self.node)
+            .and_then(|mut node| {
+                node.set_semantics(Some(SemanticsNode::new(SemanticsRole::Custom).with(
+                    |node| {
+                        node.label = Some("Curve editor".into());
+                        node.value = Some(
+                            format!("Point {} of 3, X {x:.3}, Y {y:.3}", self.selected + 1).into(),
+                        );
+                        node.numeric = Some(SemanticsNumeric {
+                            value: f64::from(y),
+                            min: 0.0,
+                            max: 1.0,
+                            step: f64::from(STEP),
+                        });
+                    },
+                )))
+            })
+            .unwrap();
     }
 }

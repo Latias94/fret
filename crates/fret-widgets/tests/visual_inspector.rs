@@ -1,5 +1,5 @@
 use fret_core::input::{KeyCode, KeyStroke, Modifiers, PhysicalKey};
-use fret_core::layout::{Display, Length, Size, ViewportMetrics, layout_tree};
+use fret_core::layout::{Display, LayoutPass, Length, Size, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::semantics::SemanticsFlags;
 use fret_core::text::TextLayoutCache;
@@ -58,16 +58,16 @@ impl Scene {
         self.inspector
             .flush(&mut self.tree, &mut self.store)
             .unwrap();
-        layout_tree(
-            &mut self.tree,
-            ViewportMetrics::new((640.0, 600.0)),
-            |_, kind, _, known, _| {
-                let text = kind.text_content().is_some();
-                Size {
-                    width: known.width.unwrap_or(if text { 32.0 } else { 0.0 }),
-                    height: known.height.unwrap_or(if text { 14.0 } else { 0.0 }),
-                }
-            },
+        self.tree.layout(
+            LayoutPass::new(ViewportMetrics::new([640.0, 600.0])).with_measure(
+                &mut |_, kind, _, known, _| {
+                    let text = kind.text_content().is_some();
+                    Size {
+                        width: known.width.unwrap_or(if text { 32.0 } else { 0.0 }),
+                        height: known.height.unwrap_or(if text { 14.0 } else { 0.0 }),
+                    }
+                },
+            ),
         );
     }
 
@@ -104,7 +104,7 @@ impl Scene {
         ]) {
             assert!(!self.send(event.clone()));
             assert_eq!(
-                self.tree.dispatch_input(root, event).target,
+                self.tree.dispatch(root, event, Default::default()).target,
                 Some(button.id)
             );
         }
@@ -125,7 +125,7 @@ impl Scene {
         let bounds = self.tree.visual_bounds(self.target).unwrap();
         let point = [bounds.x + 20.0, bounds.y + 20.0];
         assert_ne!(
-            self.tree.hit_test(root, point[0], point[1]),
+            self.tree.hit_test(root, [point[0], point[1]]),
             Some(self.target)
         );
         for event in pointer_click(point) {
@@ -163,8 +163,16 @@ fn pointer_click([x, y]: [f32; 2]) -> [InputEvent; 2] {
     let id = PointerId::Mouse;
     let button = PointerButton::Primary;
     [
-        InputEvent::PointerDown { id, x, y, button },
-        InputEvent::PointerUp { id, x, y, button },
+        InputEvent::PointerDown {
+            id,
+            button,
+            point: [x, y],
+        },
+        InputEvent::PointerUp {
+            id,
+            button,
+            point: [x, y],
+        },
     ]
 }
 

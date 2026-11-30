@@ -73,7 +73,8 @@ fn navigation_only_nodes_can_be_unnamed_and_command_targets_still_need_labels() 
     let mut ui = tester();
     let container = ui.tree.children(ui.root())[0];
     ui.tree
-        .style_mut(container, |style| style.overflow_y = Overflow::Scroll)
+        .node_mut(container)
+        .and_then(|mut node| node.edit_style(|style| style.overflow_y = Overflow::Scroll))
         .unwrap();
     let child = ui.tree.spawn(NodeKind::Box, NodeStyle::default());
     ui.tree.append_child(container, child).unwrap();
@@ -135,7 +136,7 @@ fn checked_pointer_gestures_cannot_take_an_existing_mouse_capture() {
     let bounds = ui.tree.visual_bounds(button).unwrap();
     let x = bounds.x + bounds.width * 0.5;
     let y = bounds.y + bounds.height * 0.5;
-    assert_eq!(ui.tree.hit_test(ui.root(), x, y), Some(button));
+    assert_eq!(ui.tree.hit_test(ui.root(), [x, y]), Some(button));
 
     let capture = PointerCapture {
         id: PointerId::Mouse,
@@ -209,7 +210,7 @@ fn viewport_changes_refresh_retained_paint() {
     let mut ui =
         FretTester::mount(parse_blueprint(source).unwrap(), "Test", (96.0, 64.0), &[]).unwrap();
     let first = ui.pump(Duration::ZERO).unwrap();
-    let viewport = ViewportMetrics::new((144.0, 64.0));
+    let viewport = ViewportMetrics::new([144.0, 64.0]);
     ui.set_viewport(viewport);
     let resized = ui.pump(Duration::ZERO).unwrap();
     let node = ui.tree.children(ui.root())[0];

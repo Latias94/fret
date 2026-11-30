@@ -2,7 +2,7 @@ use fret_core::{
     ActionId, ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, KeyBinding, KeyChord,
     KeyCode, KeyStroke, NavDirection, NodeId, NodeKind, NodeStyle, PathId, PointerButton,
     PointerId, PseudoState, Transform2d, UiAction, UiTree, UiValue,
-    layout::{EdgeInsets, FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree},
+    layout::{EdgeInsets, FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics},
     semantics::{Orientation, SemanticActionRequest, SemanticsActions as A, SemanticsRole},
 };
 use fret_render::Color;
@@ -37,43 +37,37 @@ impl Ui {
     }
 
     fn layout(&mut self) {
-        layout_tree(
-            &mut self.tree,
-            ViewportMetrics::new((320.0, 480.0)),
-            |_, _, _, _, _| Size::ZERO,
-        );
+        self.tree
+            .layout(LayoutPass::new(ViewportMetrics::new([320.0, 480.0])));
         self.widgets.sync_layout(&mut self.tree);
     }
 
     fn send(&mut self, event: InputEvent) -> InputResponse {
         self.widgets
-            .dispatch_input(&mut self.tree, self.root, event)
+            .dispatch(&mut self.tree, self.root, event, Default::default())
     }
 
     fn press(&mut self, x: f32, y: f32) -> InputResponse {
         self.send(InputEvent::PointerDown {
             id: PointerId::Mouse,
-            x,
-            y,
             button: PointerButton::Primary,
+            point: [x, y],
         })
     }
 
     fn release(&mut self, x: f32, y: f32) -> InputResponse {
         self.send(InputEvent::PointerUp {
             id: PointerId::Mouse,
-            x,
-            y,
             button: PointerButton::Primary,
+            point: [x, y],
         })
     }
 
     fn move_to(&mut self, x: f32, y: f32) -> InputResponse {
         self.send(InputEvent::PointerMove {
             id: PointerId::Mouse,
-            x,
-            y,
             delta: [0.0; 2],
+            point: [x, y],
         })
     }
 
@@ -420,13 +414,13 @@ fn split_limits_reference_the_container_even_when_two_caps_prevent_filling_it() 
         }),
     );
     ui.tree
-        .set_transform(
-            id,
-            Transform2d {
+        .node_mut(id)
+        .and_then(|mut node| {
+            node.set_transform(Transform2d {
                 rotation: std::f32::consts::FRAC_PI_4,
                 ..Default::default()
-            },
-        )
+            })
+        })
         .unwrap();
     ui.layout();
     let [first, divider, second]: [NodeId; 3] = ui.tree.children(id).try_into().unwrap();
@@ -479,7 +473,8 @@ fn range_activation_stays_with_the_focused_control_in_a_clickable_container() {
 fn split_divider_and_number_drags_win_over_an_ancestor_touch_scroll() {
     let mut ui = Ui::new();
     ui.tree
-        .style_mut(ui.root, |style| style.overflow_x = Overflow::Scroll)
+        .node_mut(ui.root)
+        .and_then(|mut node| node.edit_style(|style| style.overflow_x = Overflow::Scroll))
         .unwrap();
     let mut config = SplitPane::new(0.5);
     config.divider_style.width = Length::Px(10.0);
@@ -506,16 +501,14 @@ fn split_divider_and_number_drags_win_over_an_ancestor_touch_scroll() {
         let (x, y) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
         let press = ui.send(InputEvent::PointerDown {
             id: touch,
-            x,
-            y,
             button: PointerButton::Primary,
+            point: [x, y],
         });
         assert_eq!(press.target, Some(target));
         let drag = ui.send(InputEvent::PointerMove {
             id: touch,
-            x: x - 30.0,
-            y,
             delta: [-30.0, 0.0],
+            point: [x - 30.0, y],
         });
         assert_eq!(drag.target, Some(target));
         let capture = ui.tree.pointer_capture(touch).unwrap();
@@ -525,9 +518,8 @@ fn split_divider_and_number_drags_win_over_an_ancestor_touch_scroll() {
         assert_eq!(ui.numeric(target), value);
         let _ = ui.send(InputEvent::PointerUp {
             id: touch,
-            x: x - 30.0,
-            y,
             button: PointerButton::Primary,
+            point: [x - 30.0, y],
         });
         assert!(ui.tree.pointer_capture(touch).is_none());
     }
@@ -554,7 +546,10 @@ fn detaching_a_split_part_cancels_the_edit_and_retires_only_its_generated_link()
                 node.label = Some("Editor size".into());
                 node.controls.push(second);
             });
-        ui.tree.set_semantics(divider, Some(semantics));
+        ui.tree
+            .node_mut(divider)
+            .and_then(|mut node| node.set_semantics(Some(semantics)))
+            .unwrap();
 
         assert!(ui.press(105.0, 20.0).consumed);
         assert!(ui.move_to(55.0, 20.0).consumed);
@@ -564,7 +559,8 @@ fn detaching_a_split_part_cancels_the_edit_and_retires_only_its_generated_link()
         ui.tree.detach_subtree(detached).unwrap();
         if detached == first {
             ui.tree
-                .style_mut(first, |style| style.flex_grow = 7.0)
+                .node_mut(first)
+                .and_then(|mut node| node.edit_style(|style| style.flex_grow = 7.0))
                 .unwrap();
         }
         let detached_weight = ui.tree.style(detached).unwrap().flex_grow;
@@ -676,7 +672,10 @@ fn scrollbar_pages_drags_and_tracks_external_scroll_and_layout_changes() {
     assert!(ui.tree.set_scroll_offset(target, [40.0, 300.0]));
     ui.layout();
     assert_eq!(ui.tree.bounds(thumb).unwrap().y, 175.0);
-    ui.tree.set_style(content, sized(220.0, 180.0)).unwrap();
+    ui.tree
+        .node_mut(content)
+        .and_then(|mut node| node.set_style(sized(220.0, 180.0)))
+        .unwrap();
     ui.layout();
     assert_eq!(ui.tree.scroll_offset(target), [40.0, 80.0]);
     let rect = ui.tree.bounds(thumb).unwrap();
@@ -686,7 +685,10 @@ fn scrollbar_pages_drags_and_tracks_external_scroll_and_layout_changes() {
 
     let mut semantics = ui.tree.authored_semantics(id).unwrap().clone();
     semantics.controls.push(content);
-    ui.tree.set_semantics(id, Some(semantics));
+    ui.tree
+        .node_mut(id)
+        .and_then(|mut node| node.set_semantics(Some(semantics)))
+        .unwrap();
     ui.tree.detach_subtree(content).unwrap();
     assert!(ui.tree.remove_subtree(target));
     ui.layout();
@@ -708,15 +710,13 @@ fn transformed_slider_maps_its_track_using_layout_coordinates() {
     );
     assert!(
         ui.tree
-            .set_transform(
-                id,
-                Transform2d {
-                    translate: [40.0, 40.0],
-                    rotation: std::f32::consts::FRAC_PI_2,
-                    origin: [0.0; 2],
-                    ..Default::default()
-                }
-            )
+            .node_mut(id)
+            .and_then(|mut node| node.set_transform(Transform2d {
+                translate: [40.0, 40.0],
+                rotation: std::f32::consts::FRAC_PI_2,
+                origin: [0.0; 2],
+                ..Default::default()
+            }))
             .unwrap()
     );
     ui.layout();

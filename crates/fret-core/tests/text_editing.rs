@@ -1,4 +1,4 @@
-use fret_core::layout::{Length, ViewportMetrics, layout_tree_with_text};
+use fret_core::layout::{LayoutPass, Length, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 use fret_core::text::{TextEditConfig, TextLayoutCache};
@@ -26,17 +26,18 @@ fn editor(tree: &mut UiTree, value: &str, multiline: bool, width: f32, height: f
 }
 
 fn solve(tree: &mut UiTree, text: &mut TextLayoutCache) {
-    layout_tree_with_text(tree, ViewportMetrics::new((340.0, 240.0)), text, 1.0);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([340.0, 240.0])).with_text(text, 1.0));
 }
 
 fn key(tree: &mut UiTree, root: NodeId, key: KeyCode, modifiers: Modifiers) {
     assert!(
-        tree.dispatch_input(
+        tree.dispatch(
             root,
             InputEvent::KeyDown {
                 stroke: KeyStroke::logical(key, modifiers),
                 repeat: false,
-            }
+            },
+            Default::default()
         )
         .consumed
     );
@@ -81,10 +82,13 @@ fn secret_glyphs_and_utf16_geometry_use_the_same_grapheme_map() {
     assert_ne!(expected[0], unmasked_first);
     assert_ne!(expected[0].glyph_id, 0);
 
-    tree.set_semantics(
-        field,
-        Some(SemanticsNode::default().with(|node| node.flags = SemanticsFlags::SECRET)),
-    );
+    tree.node_mut(field)
+        .and_then(|mut node| {
+            node.set_semantics(Some(
+                SemanticsNode::default().with(|node| node.flags = SemanticsFlags::SECRET),
+            ))
+        })
+        .unwrap();
     assert!(tree.set_focus_in(field, field));
     solve(&mut tree, &mut text);
     extract_draw_list(
@@ -135,8 +139,12 @@ fn long_single_line_input_clips_glyphs_and_reveals_its_caret_at_both_edges() {
     assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
     for _ in 0..80 {
         assert!(
-            tree.dispatch_input(field, InputEvent::TextCommit("x".into()))
-                .consumed
+            tree.dispatch(
+                field,
+                InputEvent::TextCommit("x".into()),
+                Default::default()
+            )
+            .consumed
         );
     }
     solve(&mut tree, &mut text);
@@ -167,6 +175,36 @@ fn long_single_line_input_clips_glyphs_and_reveals_its_caret_at_both_edges() {
             .draft()
             .starts_with("onetwothree")
     );
+}
+
+#[test]
+fn switching_an_overflowing_editor_to_rtl_clamps_stale_rightward_pan() {
+    use fret_core::text::{TextDirection, TextStyle};
+
+    let mut tree = UiTree::new();
+    let field = editor(&mut tree, "ABCDEFGHIJKL", false, 40.0, 30.0);
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
+    assert!(tree.set_text_selection_utf16(field, [12; 2]));
+    solve(&mut tree, &mut text);
+    let mut paint = PaintCache::new();
+    let mut draw = DrawList::new();
+    extract_draw_list(&tree, field, &mut text, &mut paint, 1.0, &mut draw);
+    assert!(draw.glyphs()[0].x < -100.0);
+
+    tree.node_mut(field)
+        .and_then(|mut node| {
+            node.set_text_style(Some(
+                TextStyle::default().with(|style| style.direction = TextDirection::Rtl),
+            ))
+        })
+        .unwrap();
+    assert!(tree.set_text_selection_utf16(field, [11; 2]));
+    solve(&mut tree, &mut text);
+    extract_draw_list(&tree, field, &mut text, &mut paint, 1.0, &mut draw);
+
+    assert_eq!(draw.glyphs().last().unwrap().x, 24.0);
+    assert_eq!(caret(&tree, field, &mut text).x, 24.0);
 }
 
 #[test]
@@ -226,7 +264,8 @@ fn editing_reveals_the_caret_inside_an_outer_scroll_view() {
         100.0,
         132.0,
     );
-    tree.style_mut(input, |style| style.flex_shrink = 0.0)
+    tree.node_mut(input)
+        .and_then(|mut node| node.edit_style(|style| style.flex_shrink = 0.0))
         .unwrap();
     tree.append_child(root, input).unwrap();
     assert!(tree.set_focus_in(root, input));
@@ -369,6 +408,32 @@ fn multiline_enter_inserts_and_primary_enter_can_submit() {
     assert!(
         matches!(tree.pending_actions(), [UiAction::SetPath { mode: fret_core::EditMode::Absolute(value), phase: EditPhase::Commit, .. }] if value.as_str() == Some("one\ntwo"))
     );
+}
+
+#[test]
+fn semantic_runs_require_projected_ancestors() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let field = tree
+        .spawn_child(root, NodeKind::Text("Text".into()), NodeStyle::default())
+        .unwrap();
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
+    solve(&mut tree, &mut text);
+    for flag in [SemanticsFlags::HIDDEN, SemanticsFlags::DEBUG_OVERLAY] {
+        assert_eq!(text.semantic_runs(&tree, field).unwrap()[0].bytes, 0..4);
+        tree.node_mut(root)
+            .and_then(|mut node| {
+                node.set_semantics(Some(
+                    SemanticsNode::default().with(|node| node.flags = flag),
+                ))
+            })
+            .unwrap();
+        assert!(text.semantic_runs(&tree, field).is_none(), "{flag:?}");
+        tree.node_mut(root)
+            .and_then(|mut node| node.set_semantics(None))
+            .unwrap();
+    }
 }
 
 #[test]

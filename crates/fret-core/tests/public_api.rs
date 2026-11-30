@@ -1,7 +1,7 @@
 use fret_core::{
     ActionId, ChangeSource, EventKind, NodeKind, NodeStyle, TreeError, UiAction, UiTree,
     behaviors::{KeyframeError, KeyframeTrack, Layer, LayerKind, MotionProperty},
-    layout::{AlignItems, Length, Size, ViewportMetrics, layout_tree},
+    layout::{AlignItems, LayoutPass, Length, ViewportMetrics},
 };
 use fret_render::{Color, Corners, NineSliceInsets, TextureId, UvRect};
 
@@ -12,15 +12,25 @@ fn typed_edits_keep_unrelated_event_routes_and_invalidate_paint() {
     let child = tree
         .spawn_child(root, NodeKind::Text("ready".into()), NodeStyle::default())
         .unwrap();
-    tree.set_key(child, "label").unwrap();
+    tree.node_mut(child)
+        .and_then(|mut node| node.set_key("label"))
+        .unwrap();
     assert_eq!(tree.find_by_key(root, "label"), Some(child));
     assert_eq!(tree.find_by_key(child, "absent"), None);
 
     tree.clear_dirty();
-    tree.set_text_color(child, Color::WHITE).unwrap();
-    tree.set_opacity(child, 0.5).unwrap();
-    tree.set_border(child, 2.0, Color::BLACK).unwrap();
-    tree.set_corners(child, Corners::all(3.0)).unwrap();
+    tree.node_mut(child)
+        .and_then(|mut node| node.set_text_color(Color::WHITE))
+        .unwrap();
+    tree.node_mut(child)
+        .and_then(|mut node| node.set_opacity(0.5))
+        .unwrap();
+    tree.node_mut(child)
+        .and_then(|mut node| node.set_border(2.0, Color::BLACK))
+        .unwrap();
+    tree.node_mut(child)
+        .and_then(|mut node| node.set_corners(Corners::all(3.0)))
+        .unwrap();
     let style = tree.style(child).unwrap();
     assert_eq!(
         (
@@ -56,7 +66,7 @@ fn typed_edits_keep_unrelated_event_routes_and_invalidate_paint() {
         )
     });
     assert_eq!(
-        tree.take_actions(),
+        tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::Trigger {
             source: child,
             action: ActionId(2),
@@ -76,10 +86,10 @@ fn invalid_metrics_and_changed_open_layer_configs_are_handled_explicitly() {
             style.height = Length::Rem(1.0);
         }),
     );
-    let mut metrics = ViewportMetrics::new((f32::NAN, -2.0));
-    assert_eq!(metrics.size, (0.0, 0.0));
+    let mut metrics = ViewportMetrics::new([f32::NAN, -2.0]);
+    assert_eq!(metrics.size, [0.0, 0.0]);
     metrics.root_font_size = f32::INFINITY;
-    layout_tree(&mut tree, metrics, |_, _, _, _, _| Size::ZERO);
+    tree.layout(LayoutPass::new(metrics));
     assert_eq!(tree.bounds(root).unwrap().width, 0.0);
     assert_eq!(tree.bounds(root).unwrap().height, 16.0);
     let floating = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -95,6 +105,105 @@ fn invalid_metrics_and_changed_open_layer_configs_are_handled_explicitly() {
 }
 
 #[test]
+fn node_edits_reject_invalid_geometry_and_dead_or_incompatible_nodes() {
+    use fret_core::{Transform2d, UiValue};
+    use fret_render::{MaterialId, Rect};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let child = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(37.0);
+                style.height = Length::Px(11.0);
+            }),
+        )
+        .unwrap();
+    let viewport = ViewportMetrics::new([90.0, 40.0]);
+    tree.layout(LayoutPass::new(viewport));
+    let bounds = tree.bounds(child).unwrap();
+    let mut node = tree.node_mut(child).unwrap();
+    assert_eq!(
+        node.set_bounds(Rect::new(0.0, 0.0, f32::NAN, 1.0)),
+        Err(TreeError::InvalidGeometry)
+    );
+    assert_eq!(
+        node.set_transform(Transform2d {
+            scale: [f32::INFINITY, 1.0],
+            ..Default::default()
+        }),
+        Err(TreeError::InvalidGeometry)
+    );
+    assert_eq!(
+        node.set_viewport_content_size(Some([80.0, 40.0])),
+        Err(TreeError::NotViewport)
+    );
+    assert_eq!(
+        node.set_material_parameters(Some(&[1, 2])),
+        Err(TreeError::NotCustomMaterial)
+    );
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(!node.apply_property("width", &UiValue::from(Length::Px(invalid))));
+    }
+    assert_eq!(tree.bounds(child), Some(bounds));
+    assert_eq!(tree.style(child).unwrap().width, Length::Px(37.0));
+    assert_eq!(tree.transform(child), None);
+
+    let custom = tree.spawn(NodeKind::custom(MaterialId(1)), NodeStyle::default());
+    assert_eq!(
+        tree.node_mut(custom)
+            .unwrap()
+            .set_material_parameters(Some(&[0; 65])),
+        Err(TreeError::MaterialParametersTooLarge)
+    );
+    assert!(tree.remove_subtree(child));
+    assert!(matches!(tree.node_mut(child), Err(TreeError::MissingNode)));
+}
+
+#[test]
+fn sensory_feedback_is_opt_in_and_drops_new_cues_when_full() {
+    use fret_core::{CueId, CueTrigger, HapticKind, SeatId, input::CueSpec};
+
+    let mut tree = UiTree::new();
+    let source = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_cue(
+        source,
+        CueTrigger::Click,
+        Some(CueSpec {
+            cue: CueId("click".into()),
+            haptic: HapticKind::None,
+        }),
+    );
+    let emit = |tree: &mut UiTree, index: usize| {
+        assert!(tree.emit_cue(
+            source,
+            CueTrigger::Click,
+            ChangeSource::Mouse,
+            SeatId::PRIMARY,
+            [index as f32, 0.0],
+        ));
+    };
+    emit(&mut tree, 0);
+    assert!(tree.drain_cues().next().is_none());
+    tree.set_cue_capacity(usize::MAX);
+    for index in 0..1100 {
+        emit(&mut tree, index);
+    }
+    let queued: Vec<_> = tree
+        .drain_cues()
+        .map(|cue| cue.screen_pos[0] as usize)
+        .collect();
+    assert!(queued.into_iter().eq(0..1024));
+    emit(&mut tree, 1100);
+    assert!(tree.has_input_output());
+    tree.set_cue_capacity(0);
+    emit(&mut tree, 1101);
+    assert!(!tree.has_input_output());
+}
+
+#[test]
 fn asymmetric_nine_slice_and_bottom_left_use_canonical_order_and_alignment() {
     let mut tree = UiTree::new();
     let sprite = tree.spawn(
@@ -105,7 +214,10 @@ fn asymmetric_nine_slice_and_bottom_left_use_canonical_order_and_alignment() {
         },
         NodeStyle::default(),
     );
-    assert!(tree.apply_property(sprite, "nine-slice", &[1.0, 2.0, 3.0, 4.0].into()));
+    assert!(
+        tree.node_mut(sprite)
+            .is_ok_and(|mut node| node.apply_property("nine-slice", &[1.0, 2.0, 3.0, 4.0].into()))
+    );
     assert!(matches!(
         tree.kind(sprite),
         Some(NodeKind::Sprite {
@@ -119,7 +231,9 @@ fn asymmetric_nine_slice_and_bottom_left_use_canonical_order_and_alignment() {
             ..
         })
     ));
-    let _ = tree.apply_property(sprite, "align-items", &"bottom-left".into());
+    let _ = tree
+        .node_mut(sprite)
+        .is_ok_and(|mut node| node.apply_property("align-items", &"bottom-left".into()));
     assert_eq!(tree.style(sprite).unwrap().align_items, AlignItems::END);
 }
 

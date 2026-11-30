@@ -66,7 +66,10 @@ impl FileDrag {
             self.published_at = None;
             let paths = std::mem::take(&mut self.dropped);
             return Some(match self.drop_point.take() {
-                Some([x, y]) => InputEvent::ExternalFileDrop { paths, x, y },
+                Some([x, y]) => InputEvent::ExternalFileDrop {
+                    paths,
+                    point: [x, y],
+                },
                 None => InputEvent::ExternalFileLeave,
             });
         }
@@ -84,8 +87,7 @@ impl FileDrag {
         (std::mem::take(&mut self.hover_changed) || changed).then(|| {
             InputEvent::ExternalFileHover {
                 paths: self.hovered.clone(),
-                x,
-                y,
+                point: [x, y],
             }
         })
     }

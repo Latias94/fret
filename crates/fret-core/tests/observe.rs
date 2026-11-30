@@ -91,7 +91,9 @@ fn semantics_fingerprint_requires_observer_opt_in() {
         NodeKind::Box,
         NodeStyle::default().with(|style| style.background = Color::WHITE),
     );
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 100.0, 100.0));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0)))
+        .unwrap();
     let mut text = TextLayoutCache::new();
     let mut paint = PaintCache::new();
     let mut list = DrawList::new();
@@ -123,26 +125,32 @@ fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
             style.background = Color::BLACK;
         }),
     );
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 100.0, 100.0));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0)))
+        .unwrap();
     let secret = tree.spawn(NodeKind::Text("private text".into()), NodeStyle::default());
-    tree.set_key(secret, "private key").unwrap();
+    tree.node_mut(secret)
+        .and_then(|mut node| node.set_key("private key"))
+        .unwrap();
     tree.append_child(root, secret).unwrap();
-    tree.set_semantics(
-        secret,
-        Some(SemanticsNode::default().with(|node| {
-            node.flags = SemanticsFlags::SECRET;
-            node.value = Some("hidden value".into());
-            node.description = Some("hidden description".into());
-            node.test_id = Some("hidden identifier".into());
-        })),
-    );
+    tree.node_mut(secret)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.flags = SemanticsFlags::SECRET;
+                node.value = Some("hidden value".into());
+                node.description = Some("hidden description".into());
+                node.test_id = Some("hidden identifier".into());
+            })))
+        })
+        .unwrap();
     let debug = tree.spawn(NodeKind::Box, NodeStyle::default());
-    tree.set_semantics(
-        debug,
-        Some(SemanticsNode::default().with(|node| {
-            node.flags = SemanticsFlags::DEBUG_OVERLAY;
-        })),
-    );
+    tree.node_mut(debug)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.flags = SemanticsFlags::DEBUG_OVERLAY;
+            })))
+        })
+        .unwrap();
     tree.append_child(root, debug).unwrap();
     let public = tree.snapshot(SnapshotMode::Public);
     assert_eq!(public.nodes.len(), 2);
@@ -157,13 +165,16 @@ fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
     let mut text = TextLayoutCache::new();
     let mut paint = PaintCache::new();
     extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut out);
-    tree.set_semantics(
-        root,
-        Some(SemanticsNode::default().with(|node| {
-            node.label = Some("paint changed".into());
-        })),
-    );
-    tree.set_background(root, Color::WHITE).unwrap();
+    tree.node_mut(root)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.label = Some("paint changed".into());
+            })))
+        })
+        .unwrap();
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_background(Color::WHITE))
+        .unwrap();
     tree.observe_frame(&out);
     extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut out);
     let trace = trace.lock().unwrap();
@@ -192,7 +203,9 @@ fn resolved_semantics_keep_geometry_and_input_updates_until_a11y_pulls_them() {
     );
     let mut a11y = tree.subscribe_a11y();
     tree.set_click_action(button, Some(fret_core::ActionId(42)));
-    tree.set_bounds(button, Rect::new(1.0, 2.0, 40.0, 16.0));
+    tree.node_mut(button)
+        .and_then(|mut node| node.set_bounds(Rect::new(1.0, 2.0, 40.0, 16.0)))
+        .unwrap();
     tree.clear_dirty();
     assert_eq!(a11y.pull(&tree).unwrap().count(), 1);
     let semantics = tree.semantic_node(button).unwrap();
@@ -269,7 +282,9 @@ fn motion_defers_one_affine_refresh_for_many_transformed_nodes_until_input() {
     let ids: Vec<_> = (0..8)
         .map(|i| {
             let id = tree.spawn(NodeKind::Box, NodeStyle::default());
-            tree.set_bounds(id, Rect::new(0.0, 16.0 * i as f32, 10.0, 10.0));
+            tree.node_mut(id)
+                .and_then(|mut node| node.set_bounds(Rect::new(0.0, 16.0 * i as f32, 10.0, 10.0)))
+                .unwrap();
             tree.append_child(root, id).unwrap();
             tree.set_animation(id, Some(anim.clone()));
             id
@@ -280,13 +295,13 @@ fn motion_defers_one_affine_refresh_for_many_transformed_nodes_until_input() {
     tree.observe_frame(&list);
     let event = InputEvent::PointerMove {
         id: PointerId::Mouse,
-        x: 20.0,
-        y: 5.0,
         delta: [20.0, 0.0],
+        point: [20.0, 5.0],
     };
     for _ in 0..2 {
         assert_eq!(
-            tree.dispatch_input(root, event.clone()).target,
+            tree.dispatch(root, event.clone(), Default::default())
+                .target,
             Some(ids[0])
         );
     }
@@ -303,7 +318,7 @@ fn motion_defers_one_affine_refresh_for_many_transformed_nodes_until_input() {
 
 #[test]
 fn a_layout_solve_with_unchanged_bounds_reuses_input_affines() {
-    use fret_core::layout::{Length, Size, ViewportMetrics, layout_tree};
+    use fret_core::layout::{LayoutPass, Length, ViewportMetrics};
     use fret_core::{InputEvent, PointerId, Transform2d};
 
     let mut tree = UiTree::new();
@@ -316,26 +331,29 @@ fn a_layout_solve_with_unchanged_bounds_reuses_input_affines() {
             style.height = Length::Px(20.0);
         }),
     );
-    tree.set_transform(
-        root,
-        Transform2d {
-            translate: [50.0, 0.0],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let viewport = ViewportMetrics::new((100.0, 100.0));
+    tree.node_mut(root)
+        .and_then(|mut node| {
+            node.set_transform(Transform2d {
+                translate: [50.0, 0.0],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    let viewport = ViewportMetrics::new([100.0, 100.0]);
     let event = InputEvent::PointerMove {
         id: PointerId::Mouse,
-        x: 60.0,
-        y: 10.0,
         delta: [0.0, 0.0],
+        point: [60.0, 10.0],
     };
     let list = DrawList::new();
     for _ in 0..2 {
         tree.mark_dirty(root, DirtyFlags::LAYOUT);
-        layout_tree(&mut tree, viewport, |_, _, _, _, _| Size::ZERO);
-        assert_eq!(tree.dispatch_input(root, event.clone()).target, Some(root));
+        tree.layout(LayoutPass::new(viewport));
+        assert_eq!(
+            tree.dispatch(root, event.clone(), Default::default())
+                .target,
+            Some(root)
+        );
         tree.observe_frame(&list);
     }
     let trace = trace.lock().unwrap();

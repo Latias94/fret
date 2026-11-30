@@ -61,18 +61,21 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
     press(&mut ui, "v", command);
     assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "hi");
     assert!(ui.tree.drain_actions().next().is_none());
-    let _ = ui.tree.dispatch_input(
+    let _ = ui.tree.dispatch(
         root,
         InputEvent::ImePreedit {
             text: "ni".into(),
             selection_utf16: Some(fret_core::Utf16Range::new(2, 2)),
         },
+        Default::default(),
     );
     press(&mut ui, "v", command);
     assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "hini");
-    let _ = ui
-        .tree
-        .dispatch_input(root, InputEvent::TextCommit("你".into()));
+    let _ = ui.tree.dispatch(
+        root,
+        InputEvent::TextCommit("你".into()),
+        Default::default(),
+    );
     press(&mut ui, "v", Modifiers::default());
     assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "hi你v");
 }
@@ -231,7 +234,7 @@ fn escaped_text_input_passes_copy_cut_and_paste_shortcuts_to_the_keymap() {
     );
     tree.set_text_input(root, Some(Default::default()));
     tree.set_focus(Some(root));
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         InputEvent::KeyDown {
             stroke: KeyStroke {
@@ -241,6 +244,7 @@ fn escaped_text_input_passes_copy_cut_and_paste_shortcuts_to_the_keymap() {
             },
             repeat: false,
         },
+        Default::default(),
     );
     assert_eq!(tree.focused(), Some(root));
     assert!(!tree.is_text_editing(root));
@@ -310,7 +314,9 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
             style.focusable = true;
         }),
     );
-    tree.set_bounds(editor, Rect::new(0.0, 0.0, 80.0, 24.0));
+    tree.node_mut(editor)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 80.0, 24.0)))
+        .unwrap();
     tree.set_text_input(editor, Some(Default::default()));
     tree.open_layer(
         root,
@@ -322,9 +328,8 @@ fn pointer_focused_popover_handles_clipboard_and_ime_above_a_modal() {
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
     let down = InputEvent::PointerDown {
         id: PointerId::Mouse,
-        x: 5.0,
-        y: 5.0,
         button: PointerButton::Primary,
+        point: [5.0, 5.0],
     };
     surface_input(&mut ui, &down, |_| None);
     assert_eq!(ui.tree.focused(), Some(editor));

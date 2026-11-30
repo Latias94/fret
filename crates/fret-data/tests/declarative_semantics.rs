@@ -245,7 +245,9 @@ fn reactive_role_name_and_invalid_state_update_semantics_and_cascade() {
 
     let mut runtime = tree.authored_semantics(entry).unwrap().clone();
     runtime.test_id = Some("roughness".into());
-    tree.set_semantics(entry, Some(runtime));
+    tree.node_mut(entry)
+        .and_then(|mut node| node.set_semantics(Some(runtime)))
+        .unwrap();
     tree.set_pseudo_state(entry, PseudoState::INVALID, true);
     let replacement = parse_blueprint("template Main { text_input id=entry; }").unwrap();
     patch_blueprint(&mut tree, &mut store, &mut mounted, replacement).unwrap();

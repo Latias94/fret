@@ -1,5 +1,5 @@
 use fret_core::input::{KeyCode, KeyStroke, Modifiers};
-use fret_core::layout::{FlexDirection, Length, Size, ViewportMetrics, layout_tree};
+use fret_core::layout::{FlexDirection, LayoutPass, Length, ViewportMetrics};
 use fret_core::semantics::{
     HasPopup, SemanticActionRequest, SemanticsActions as A, SemanticsFlags as F, SemanticsRole as R,
 };
@@ -68,18 +68,15 @@ impl MenuUi {
     }
 
     fn layout(&mut self) {
-        layout_tree(
-            &mut self.tree,
-            ViewportMetrics::new((300.0, 160.0)),
-            |_, _, _, _, _| Size::ZERO,
-        );
+        self.tree
+            .layout(LayoutPass::new(ViewportMetrics::new([300.0, 160.0])));
         self.widgets.sync_layout(&mut self.tree);
     }
 
     fn send(&mut self, event: InputEvent) -> InputResponse {
         let response = self
             .widgets
-            .dispatch_input(&mut self.tree, self.root, event);
+            .dispatch(&mut self.tree, self.root, event, Default::default());
         self.layout();
         response
     }
@@ -104,18 +101,16 @@ impl MenuUi {
         assert!(
             self.send(InputEvent::PointerDown {
                 id: PointerId::Mouse,
-                x,
-                y,
-                button: PointerButton::Primary
+                button: PointerButton::Primary,
+                point: [x, y]
             })
             .consumed
         );
         assert!(
             self.send(InputEvent::PointerUp {
                 id: PointerId::Mouse,
-                x,
-                y,
-                button: PointerButton::Primary
+                button: PointerButton::Primary,
+                point: [x, y]
             })
             .consumed
         );
@@ -129,9 +124,8 @@ impl MenuUi {
     fn move_to(&mut self, x: f32, y: f32) -> InputResponse {
         self.send(InputEvent::PointerMove {
             id: PointerId::Mouse,
-            x,
-            y,
             delta: [0.0; 2],
+            point: [x, y],
         })
     }
 
@@ -431,6 +425,43 @@ fn nested_menu_routes_gamepad_and_pointer_and_closes_the_group_on_commit() {
 }
 
 #[test]
+fn clicking_a_hover_opened_submenu_keeps_it_open_for_selection() {
+    let mut ui = MenuUi::new(
+        vec![MenuItem::submenu("More", vec![MenuItem::option("Leaf")])],
+        None,
+    );
+    let anchor = ui.tree.children(ui.popup)[0];
+    let child = ui.tree.children(anchor)[0];
+    let leaf = ui.tree.children(child)[0];
+
+    ui.click(ui.trigger);
+    assert_eq!(ui.hover(anchor).target, Some(anchor));
+    assert!(ui.tree.layers().contains(child));
+    assert_eq!(ui.tree.focused(), Some(leaf));
+    ui.click(anchor);
+    assert!(ui.tree.layers().contains(child));
+    assert!(ui.tree.semantic_flags(anchor).contains(F::EXPANDED));
+    assert_eq!(ui.tree.focused(), Some(leaf));
+    assert!(ui.tree.pending_actions().is_empty());
+
+    ui.click(leaf);
+    assert!(!ui.tree.layers().contains(child));
+    assert!(!ui.tree.layers().contains(ui.popup));
+    assert!(matches!(
+        ui.tree.pending_actions(),
+        [UiAction::SetPath { source, path, mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Mouse }]
+        if *source == ui.trigger && *path == ui.path && value.as_str() == Some("Leaf")
+    ));
+
+    ui.click(ui.trigger);
+    ui.click(anchor);
+    assert!(ui.tree.layers().contains(child));
+    ui.click(anchor);
+    assert!(!ui.tree.layers().contains(child));
+    assert!(ui.tree.layers().contains(ui.popup));
+}
+
+#[test]
 fn hovering_menu_siblings_switches_or_closes_the_nested_branch() {
     let mut ui = MenuUi::new(
         vec![
@@ -502,7 +533,7 @@ fn diagonal_hover_uses_the_core_safe_triangle_instead_of_the_raw_sibling_hit() {
 
     let rect = ui.tree.visual_bounds(sibling).unwrap();
     let (x, y) = (rect.x + rect.width * 0.9, rect.y + rect.height * 0.25);
-    assert_eq!(ui.tree.hit_test(ui.root, x, y), Some(sibling));
+    assert_eq!(ui.tree.hit_test(ui.root, [x, y]), Some(sibling));
     assert_eq!(ui.move_to(x, y).target, Some(anchor));
     assert!(ui.tree.layers().contains(child));
 

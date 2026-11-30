@@ -110,7 +110,7 @@ impl Gpu {
         ui.step(
             SurfaceFrameInput::new(
                 ui.root,
-                ViewportMetrics::new(SURFACE.logical_size()),
+                ViewportMetrics::new(SURFACE.logical_size().into()),
                 1.0,
                 0.0,
             ),
@@ -216,9 +216,9 @@ fn dispatch(
             ..Default::default()
         };
     }
-    let mut response = ui
-        .widgets
-        .dispatch_input(&mut ui.tree, ui.root, event.clone());
+    let mut response =
+        ui.widgets
+            .dispatch(&mut ui.tree, ui.root, event.clone(), Default::default());
     let commands = editor.on_actions(id, ui, Some(&event), &mut response);
     assert!(commands.is_empty(), "unexpected host command {commands:?}");
     assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
@@ -272,9 +272,8 @@ fn press(
         ui,
         InputEvent::PointerDown {
             id: PointerId::Mouse,
-            x,
-            y,
             button: PointerButton::Primary,
+            point: [x, y],
         },
     )
 }
@@ -286,9 +285,8 @@ fn release(editor: &mut Editor, id: SurfaceId, ui: &mut HostedSurface, [x, y]: [
         ui,
         InputEvent::PointerUp {
             id: PointerId::Mouse,
-            x,
-            y,
             button: PointerButton::Primary,
+            point: [x, y],
         },
     );
 }
@@ -311,9 +309,8 @@ fn motion(
         ui,
         InputEvent::PointerMove {
             id: PointerId::Mouse,
-            x,
-            y,
             delta,
+            point: [x, y],
         },
     )
 }
@@ -326,10 +323,9 @@ fn wheel(editor: &mut Editor, id: SurfaceId, ui: &mut HostedSurface, [x, y]: [f3
             ui,
             InputEvent::Wheel {
                 id: PointerId::Mouse,
-                x,
-                y,
                 delta: [0.0, dy],
                 modifiers: Default::default(),
+                point: [x, y]
             }
         )
         .consumed
@@ -380,8 +376,10 @@ fn viewport(editor: &mut Editor, ui: &mut HostedSurface, gpu: &mut Gpu) -> Resul
         assert_eq!(
             ui.tree.hit_test(
                 ui.root,
-                curves.x + curves.width * 0.5,
-                curves.y + curves.height * 0.5,
+                [
+                    curves.x + curves.width * 0.5,
+                    curves.y + curves.height * 0.5
+                ]
             ),
             Some(node),
             "the curve overlay passes pointer input to the viewport"

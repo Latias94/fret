@@ -151,7 +151,7 @@ impl UiTree {
                 self.visual_bounds(anchor),
                 self.layout
                     .view()
-                    .map(|metrics| Rect::new(0.0, 0.0, metrics.size.0, metrics.size.1))
+                    .map(|metrics| Rect::new(0.0, 0.0, metrics.size[0], metrics.size[1]))
                     .or_else(|| self.bounds(surface)),
                 self.bounds(layer.root),
             ) else {

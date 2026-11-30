@@ -2,7 +2,7 @@ use fret_core::{
     ActionId, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, PointerEvents,
     Transform2d, UiTree,
     behaviors::{Layer, LayerKind, Placement},
-    layout::{Length, Size, ViewportMetrics, layout_tree},
+    layout::{LayoutPass, Length, ViewportMetrics},
 };
 use fret_render::{Corners, Rect};
 
@@ -14,11 +14,7 @@ fn fixed(width: f32, height: f32) -> NodeStyle {
 }
 
 fn layout(tree: &mut UiTree) {
-    layout_tree(
-        tree,
-        ViewportMetrics::new((160.0, 120.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 120.0])));
 }
 
 #[test]
@@ -37,14 +33,14 @@ fn collapsed_popover_projects_forward_and_scales_around_its_placed_center() {
         }),
     )
     .unwrap();
-    tree.set_transform(
-        popup,
-        Transform2d {
-            scale: [0.0; 2],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    tree.node_mut(popup)
+        .and_then(|mut node| {
+            node.set_transform(Transform2d {
+                scale: [0.0; 2],
+                ..Default::default()
+            })
+        })
+        .unwrap();
     layout(&mut tree);
     assert_eq!(
         tree.local_bounds(popup),
@@ -56,22 +52,24 @@ fn collapsed_popover_projects_forward_and_scales_around_its_placed_center() {
     );
     assert_eq!(tree.layout_point(popup, [30.0, 40.0]), None);
 
-    tree.set_transform(
-        popup,
-        Transform2d {
-            scale: [0.5; 2],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    tree.node_mut(popup)
+        .and_then(|mut node| {
+            node.set_transform(Transform2d {
+                scale: [0.5; 2],
+                ..Default::default()
+            })
+        })
+        .unwrap();
     tree.reconcile_pointer_hover(root);
     assert_eq!(
         tree.visual_bounds(popup),
         Some(Rect::new(15.0, 30.0, 30.0, 20.0))
     );
-    assert_eq!(tree.hit_test(root, 30.0, 40.0), Some(popup));
+    assert_eq!(tree.hit_test(root, [30.0, 40.0]), Some(popup));
 
-    tree.set_transform(popup, Transform2d::default()).unwrap();
+    tree.node_mut(popup)
+        .and_then(|mut node| node.set_transform(Transform2d::default()))
+        .unwrap();
     tree.reconcile_pointer_hover(root);
     assert_eq!(
         tree.visual_bounds(popup),
@@ -98,21 +96,21 @@ fn rounded_child_clip_rejects_hits_in_its_transformed_cutaway() {
         .spawn_child(panel, NodeKind::Box, fixed(40.0, 40.0))
         .unwrap();
     tree.set_click_action(button, Some(ActionId(7)));
-    tree.set_transform(
-        panel,
-        Transform2d {
-            translate: [12.0, 7.0],
-            rotation: std::f32::consts::FRAC_PI_4,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    tree.node_mut(panel)
+        .and_then(|mut node| {
+            node.set_transform(Transform2d {
+                translate: [12.0, 7.0],
+                rotation: std::f32::consts::FRAC_PI_4,
+                ..Default::default()
+            })
+        })
+        .unwrap();
     layout(&mut tree);
     let world = tree.world_affine(panel).unwrap();
     let [x, y] = world.point([2.0, 2.0]);
-    assert_ne!(tree.hit_test(root, x, y), Some(button));
+    assert_ne!(tree.hit_test(root, [x, y]), Some(button));
     let [x, y] = world.point([20.0, 20.0]);
-    assert_eq!(tree.hit_test(root, x, y), Some(button));
+    assert_eq!(tree.hit_test(root, [x, y]), Some(button));
 }
 
 #[test]
@@ -137,14 +135,17 @@ fn deep_hit_and_tab_walk_on_a_small_native_stack() {
                     }),
                 )
                 .unwrap();
-            tree.set_bounds(leaf, Rect::new(0.0, 0.0, 24.0, 24.0));
-            assert_eq!(tree.hit_test(root, 4.0, 4.0), Some(leaf));
-            let _ = tree.dispatch_input(
+            tree.node_mut(leaf)
+                .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 24.0, 24.0)))
+                .unwrap();
+            assert_eq!(tree.hit_test(root, [4.0, 4.0]), Some(leaf));
+            let _ = tree.dispatch(
                 root,
                 InputEvent::KeyDown {
                     stroke: KeyStroke::logical(KeyCode::Tab, Default::default()),
                     repeat: false,
                 },
+                Default::default(),
             );
             assert_eq!(tree.focused(), Some(leaf));
         })

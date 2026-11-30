@@ -134,7 +134,10 @@ fn settling_is_bounded_even_when_looping_motion_leaves_pixels_unchanged() {
 fn finder_composes_role_label_key_and_test_id_across_public_descendants() {
     let (mut ui, root) = scene(Color::TRANSPARENT);
     let toolbar = child(&mut ui.tree, root, NodeStyle::default());
-    ui.tree.set_key(toolbar, "toolbar").unwrap();
+    ui.tree
+        .node_mut(toolbar)
+        .and_then(|mut node| node.set_key("toolbar"))
+        .unwrap();
     let group = child(&mut ui.tree, toolbar, NodeStyle::default());
     let save = |tree: &mut UiTree, parent, test_id: &str, flags| {
         let id = child(
@@ -145,14 +148,15 @@ fn finder_composes_role_label_key_and_test_id_across_public_descendants() {
             }),
         );
         tree.set_click_action(id, Some(ActionId(1)));
-        tree.set_semantics(
-            id,
-            Some(SemanticsNode::default().with(|node| {
-                node.label = Some("Save".into());
-                node.test_id = Some(test_id.into());
-                node.flags = flags;
-            })),
-        );
+        tree.node_mut(id)
+            .and_then(|mut node| {
+                node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                    node.label = Some("Save".into());
+                    node.test_id = Some(test_id.into());
+                    node.flags = flags;
+                })))
+            })
+            .unwrap();
         id
     };
     let primary = save(&mut ui.tree, group, "primary", SemanticsFlags::empty());
@@ -196,7 +200,10 @@ fn click_accepts_descendant_hits_and_reports_an_occluding_sibling() {
     let (mut ui, root) = scene(Color::TRANSPARENT);
     let bounds = Rect::new(8.0, 8.0, 20.0, 16.0);
     let button = child(&mut ui.tree, root, absolute_style(bounds, Color::WHITE));
-    ui.tree.set_key(button, "button").unwrap();
+    ui.tree
+        .node_mut(button)
+        .and_then(|mut node| node.set_key("button"))
+        .unwrap();
     ui.tree.set_click_action(button, Some(ActionId(1)));
     let face = child(
         &mut ui.tree,
@@ -204,7 +211,7 @@ fn click_accepts_descendant_hits_and_reports_an_occluding_sibling() {
         absolute_style(Rect::new(4.0, 3.0, 12.0, 10.0), Color::BLACK),
     );
     ui.pump(Duration::ZERO);
-    assert_eq!(ui.tree.hit_test(root, 18.0, 16.0), Some(face));
+    assert_eq!(ui.tree.hit_test(root, [18.0, 16.0]), Some(face));
 
     let finder = Finder::Key("button");
     let trigger = |source, action| UiAction::Trigger {
@@ -241,9 +248,12 @@ fn click_requires_one_match_and_checks_the_viewport() {
         root,
         absolute_style(Rect::new(x, 8.0, 8.0, 8.0), Color::BLACK),
     );
-    ui.tree.set_key(outside, "outside").unwrap();
+    ui.tree
+        .node_mut(outside)
+        .and_then(|mut node| node.set_key("outside"))
+        .unwrap();
     ui.pump(Duration::ZERO);
-    assert_eq!(ui.tree.hit_test(root, x + 4.0, 12.0), Some(outside));
+    assert_eq!(ui.tree.hit_test(root, [x + 4.0, 12.0]), Some(outside));
     for (finder, message) in [
         (Finder::Key("missing"), "found 0"),
         (Finder::Role(SemanticsRole::Box), "found 2"),
@@ -274,7 +284,10 @@ fn drag_reports_a_clipped_start_and_dispatches_a_real_drop() {
         root,
         absolute_style(Rect::new(42.0, 6.0, 20.0, 16.0), Color::BLACK),
     );
-    ui.tree.set_key(source, "source").unwrap();
+    ui.tree
+        .node_mut(source)
+        .and_then(|mut node| node.set_key("source"))
+        .unwrap();
     let payload = DragPayload {
         kind: DragKindId(7),
         handle: 42,
@@ -299,7 +312,8 @@ fn drag_reports_a_clipped_start_and_dispatches_a_real_drop() {
     assert_eq!(ui.observe_cached_frame().input_events, 0);
 
     ui.tree
-        .style_mut(clip, |style| style.clip_children = false)
+        .node_mut(clip)
+        .and_then(|mut node| node.edit_style(|style| style.clip_children = false))
         .unwrap();
     ui.pump(Duration::ZERO);
     ui.drag(&finder, delta, true).unwrap();
@@ -321,12 +335,14 @@ fn a11y_invariants_require_an_actionable_label_target_in_the_public_snapshot() {
     let label = child(&mut ui.tree, root, NodeStyle::default());
     let button = child(&mut ui.tree, root, NodeStyle::default());
     ui.tree.set_click_action(button, Some(ActionId(1)));
-    ui.tree.set_semantics(
-        button,
-        Some(SemanticsNode::default().with(|node| {
-            node.labelled_by = Some(label);
-        })),
-    );
+    ui.tree
+        .node_mut(button)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.labelled_by = Some(label);
+            })))
+        })
+        .unwrap();
     let label_with_flags = |flags| {
         Some(SemanticsNode::default().with(|node| {
             node.label = Some("Open".into());
@@ -334,7 +350,9 @@ fn a11y_invariants_require_an_actionable_label_target_in_the_public_snapshot() {
         }))
     };
     ui.tree
-        .set_semantics(label, label_with_flags(SemanticsFlags::HIDDEN));
+        .node_mut(label)
+        .and_then(|mut node| node.set_semantics(label_with_flags(SemanticsFlags::HIDDEN)))
+        .unwrap();
     ui.pump(Duration::ZERO);
     let errors = check_a11y_invariants(&ui.snapshot()).unwrap_err();
     assert!(
@@ -349,7 +367,9 @@ fn a11y_invariants_require_an_actionable_label_target_in_the_public_snapshot() {
     );
 
     ui.tree
-        .set_semantics(label, label_with_flags(SemanticsFlags::empty()));
+        .node_mut(label)
+        .and_then(|mut node| node.set_semantics(label_with_flags(SemanticsFlags::empty())))
+        .unwrap();
     ui.pump(Duration::ZERO);
     check_a11y_invariants(&ui.snapshot()).unwrap();
 }
@@ -369,16 +389,21 @@ fn a11y_invariants_detect_each_unredacted_secret_field_and_edit_action() {
             style.focusable = true;
         }),
     );
-    ui.tree.set_key(secret, "private key").unwrap();
+    ui.tree
+        .node_mut(secret)
+        .and_then(|mut node| node.set_key("private key"))
+        .unwrap();
     ui.tree.set_click_action(secret, Some(ActionId(1)));
-    ui.tree.set_semantics(
-        secret,
-        Some(SemanticsNode::default().with(|node| {
-            node.flags = SemanticsFlags::SECRET;
-            node.value = Some("private value".into());
-            node.actions = A::SET_VALUE;
-        })),
-    );
+    ui.tree
+        .node_mut(secret)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.flags = SemanticsFlags::SECRET;
+                node.value = Some("private value".into());
+                node.actions = A::SET_VALUE;
+            })))
+        })
+        .unwrap();
     ui.tree.set_focus(Some(secret));
     ui.pump(Duration::ZERO);
 
@@ -429,12 +454,14 @@ fn a11y_invariants_detect_each_unredacted_secret_field_and_edit_action() {
 fn real_frame_fingerprints_catch_stale_paint_and_allow_semantics_only_updates() {
     let (mut ui, root) = scene(Color::BLACK);
     let initial = ui.pump(Duration::ZERO);
-    ui.tree.set_semantics(
-        root,
-        Some(SemanticsNode::default().with(|node| {
-            node.label = Some("Updated".into());
-        })),
-    );
+    ui.tree
+        .node_mut(root)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.label = Some("Updated".into());
+            })))
+        })
+        .unwrap();
     let semantics_only = ui.pump(Duration::ZERO);
     assert!(!semantics_only.repainted);
     assert_ne!(
@@ -450,7 +477,10 @@ fn real_frame_fingerprints_catch_stale_paint_and_allow_semantics_only_updates() 
     assert!(reference.repainted);
     check_stale_paint(semantics_only.stats, reference.stats).unwrap();
 
-    ui.tree.set_background(root, Color::WHITE).unwrap();
+    ui.tree
+        .node_mut(root)
+        .and_then(|mut node| node.set_background(Color::WHITE))
+        .unwrap();
     let stale = ui.observe_cached_frame();
     assert_eq!(stale.invalidations, 1);
     assert_eq!(
@@ -533,14 +563,14 @@ fn offscreen_ui_matches_golden() {
         );
         ui.tree.append_child(panel, text).unwrap();
         ui.tree
-            .set_text_style(
-                text,
-                Some(TextStyle::default().with(|style| {
+            .node_mut(text)
+            .and_then(|mut node| {
+                node.set_text_style(Some(TextStyle::default().with(|style| {
                     style.font_family = family.into();
                     style.font_size = Length::Px(size);
                     style.wrap = false;
-                })),
-            )
+                })))
+            })
             .unwrap();
     }
     ui.pump(Duration::ZERO);

@@ -75,7 +75,7 @@ impl UiValue {
 
     pub fn length(&self) -> Option<Length> {
         match self {
-            Self::Length(value) => Some(*value),
+            Self::Length(value) => value.is_finite().then_some(*value),
             Self::Null => Some(Length::Auto),
             Self::Str(value) if value.as_ref() == "auto" => Some(Length::Auto),
             value => value.pixel_scalar().map(Length::Px),

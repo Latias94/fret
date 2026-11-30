@@ -146,9 +146,12 @@ impl Widgets {
                 return Err(TreeError::InvalidChildOrder);
             }
             order.push(row);
-            tree.set_key(row, item.key)?;
+            tree.node_mut(row)
+                .and_then(|mut node| node.set_key(item.key))?;
             tree.set_control_activation(row, true);
-            tree.set_cursor(row, Some(CursorIcon::Pointer));
+            tree.node_mut(row)
+                .and_then(|mut node| node.set_cursor(Some(CursorIcon::Pointer)))
+                .unwrap_or_default();
             let expandable = !item.children.is_empty();
             let indicator = if expandable {
                 config.indicators[usize::from(item.expanded)].clone()
@@ -263,10 +266,9 @@ impl Widgets {
         let Some(Control::Outline(outline)) = self.controls.get(&branch.tree) else {
             return;
         };
-        let _ = tree.set_text(
-            branch.parts.fold,
-            outline.indicators[usize::from(open)].clone(),
-        );
+        let _ = tree
+            .node_mut(branch.parts.fold)
+            .and_then(|mut node| node.set_text(outline.indicators[usize::from(open)].clone()));
     }
 
     pub(super) fn toggle_row(
@@ -488,10 +490,14 @@ impl Widgets {
                 semantics
                     .actions
                     .remove(SemanticAction::EXPAND | SemanticAction::COLLAPSE);
-                tree.set_semantics(header, Some(semantics));
+                tree.node_mut(header)
+                    .and_then(|mut node| node.set_semantics(Some(semantics)))
+                    .unwrap_or_default();
             }
             tree.set_control_activation(branch.parts.fold, false);
-            let _ = tree.set_text(branch.parts.fold, SmolStr::default());
+            let _ = tree
+                .node_mut(branch.parts.fold)
+                .and_then(|mut node| node.set_text(SmolStr::default()));
         }
         if *zone != DropZone::Inside
             && let Some(group) = tree.parent(parent)

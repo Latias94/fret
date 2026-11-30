@@ -7,9 +7,7 @@ use fret_a11y::{Accessibility, ActionResult, GraftTarget};
 use fret_core::{
     ActionId, ChangeSource, EventKind, InputEvent, NodeId, NodeKind, NodeStyle, UiAction, UiTree,
     behaviors::{Layer, LayerKind, Tooltip},
-    layout::{
-        Display, LayoutDirection, Length, Overflow, Position, Size, ViewportMetrics, layout_tree,
-    },
+    layout::{Display, LayoutDirection, LayoutPass, Length, Overflow, Position, ViewportMetrics},
     semantics::{
         HasPopup, LiveRegion, Orientation, SemanticsFlags as F, SemanticsNode, SemanticsRole as R,
     },
@@ -93,6 +91,294 @@ fn box_node(tree: &mut UiTree, parent: Option<NodeId>) -> NodeId {
 }
 
 #[test]
+fn lifecycle_transitions_keep_input_paint_and_accessibility_in_sync() {
+    use fret_core::{
+        PointerButton, PointerId, PseudoState,
+        input::{PointerCapture, PointerPhase},
+        paint::{PaintCache, extract_draw_list},
+    };
+    use fret_render::{Color, DrawCmd, DrawList};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Transition {
+        DisplayNone,
+        SemanticHide,
+        Disable,
+        ReadOnly,
+        Reparent,
+        Remove,
+        Blur,
+        Modal,
+    }
+    use Transition::*;
+
+    let marker = Color::from_linear(0.3, 0.5, 0.7, 1.0);
+    let mouse = PointerId::Mouse;
+    let point = [5.0, 5.0];
+    let size = |style: &mut NodeStyle| {
+        style.width = Length::Px(80.0);
+        style.height = Length::Px(28.0);
+    };
+    for transition in [
+        DisplayNone,
+        SemanticHide,
+        Disable,
+        ReadOnly,
+        Reparent,
+        Remove,
+        Blur,
+        Modal,
+    ] {
+        let mut tree = UiTree::new();
+        let root = box_node(&mut tree, None);
+        let destination = box_node(&mut tree, None);
+        let parent = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default().with(size))
+            .unwrap();
+        let editor = tree
+            .spawn_child(
+                parent,
+                NodeKind::Text("start".into()),
+                NodeStyle::default().with(|style| {
+                    size(style);
+                    style.background = marker;
+                }),
+            )
+            .unwrap();
+        tree.set_text_input(editor, Some(Default::default()));
+        tree.set_text_selectable(editor, true);
+        tree.set_event_actions(editor, &[(EventKind::PointerUp, ActionId(10))]);
+        let mut projection = Projection::new(TreeId::ROOT);
+        assert_eq!(
+            projection.text.register_font_bytes(ttf_noto_sans::REGULAR),
+            1
+        );
+        let layout = |tree: &mut UiTree, text: &mut TextLayoutCache| {
+            tree.layout(LayoutPass::new(ViewportMetrics::new([120.0, 80.0])).with_text(text, 1.0));
+        };
+        layout(&mut tree, &mut projection.text);
+        assert_eq!(tree.hit_test(root, point), Some(editor), "{transition:?}");
+        let press = tree.dispatch(
+            root,
+            PointerPhase::Down(PointerButton::Primary).at(mouse, point),
+            Default::default(),
+        );
+        assert!(press.consumed);
+        assert_eq!(tree.focused(), Some(editor));
+        assert!(tree.capture_edit_pointer(PointerCapture {
+            target: editor,
+            id: mouse,
+            button: PointerButton::Primary,
+            pointer_lock: true,
+            cancel_on_escape: true,
+        }));
+        assert_eq!(tree.take_pointer_lock_request(), Some(true));
+        assert!(
+            tree.dispatch(
+                root,
+                InputEvent::ImePreedit {
+                    text: "仮".into(),
+                    selection_utf16: None,
+                },
+                Default::default(),
+            )
+            .consumed
+        );
+        layout(&mut tree, &mut projection.text);
+        assert_eq!(
+            tree.ime_query(root, &mut projection.text).unwrap().node,
+            editor
+        );
+        assert!(tree.marked_range_utf16(editor).is_some());
+        let initial = projection.update(&mut tree, root);
+        assert_eq!(initial.focus, access_id(editor));
+        assert!(node(&initial, access_id(editor)).supports_action(Action::ReplaceSelectedText));
+        let mut consumer = Tree::new(initial, true);
+        let mut paint = PaintCache::new();
+        let mut draws = DrawList::new();
+        let painted_editor = |tree: &UiTree,
+                              root,
+                              text: &mut TextLayoutCache,
+                              paint: &mut PaintCache,
+                              draws: &mut DrawList| {
+            extract_draw_list(tree, root, text, paint, 1.0, draws);
+            draws
+                .commands()
+                .iter()
+                .any(|command| matches!(command, DrawCmd::SdfQuad { fill, .. } if *fill == marker))
+        };
+        assert!(painted_editor(
+            &tree,
+            root,
+            &mut projection.text,
+            &mut paint,
+            &mut draws
+        ));
+
+        let new_focus = match transition {
+            DisplayNone => {
+                tree.node_mut(parent)
+                    .unwrap()
+                    .edit_style(|style| style.display = Display::None)
+                    .unwrap();
+                None
+            }
+            SemanticHide => {
+                tree.node_mut(parent)
+                    .unwrap()
+                    .set_semantics(Some(
+                        SemanticsNode::default().with(|node| node.flags = F::HIDDEN),
+                    ))
+                    .unwrap();
+                None
+            }
+            Disable => {
+                tree.set_pseudo_state(parent, PseudoState::DISABLED, true);
+                None
+            }
+            ReadOnly => {
+                tree.set_pseudo_state(parent, PseudoState::READ_ONLY, true);
+                Some(editor)
+            }
+            Reparent => {
+                tree.append_child(destination, parent).unwrap();
+                None
+            }
+            Remove => {
+                assert!(tree.remove_subtree(parent));
+                None
+            }
+            Blur => {
+                let response =
+                    tree.dispatch(root, InputEvent::WindowFocus(false), Default::default());
+                assert!(response.consumed);
+                assert_eq!(response.pointer_lock, Some(false));
+                Some(editor)
+            }
+            Modal => {
+                let dialog = tree.spawn(
+                    NodeKind::Box,
+                    NodeStyle::default().with(|style| {
+                        size(style);
+                        style.focusable = true;
+                    }),
+                );
+                tree.open_layer(root, Layer::new(dialog, LayerKind::Modal))
+                    .unwrap();
+                Some(dialog)
+            }
+        };
+        if transition != Blur {
+            assert_eq!(
+                tree.take_pointer_lock_request(),
+                Some(false),
+                "{transition:?}"
+            );
+            assert_eq!(
+                projection.act(
+                    &mut tree,
+                    editor,
+                    Action::ReplaceSelectedText,
+                    Some(ActionData::Value("stale".into()))
+                ),
+                ActionResult::Ignored,
+                "{transition:?}"
+            );
+        }
+        assert_eq!(tree.pointer_capture(mouse), None, "{transition:?}");
+        assert_eq!(tree.focused(), new_focus, "{transition:?}");
+        assert_eq!(tree.marked_range_utf16(editor), None, "{transition:?}");
+        assert_eq!(
+            tree.is_text_editing(editor),
+            transition == Blur,
+            "{transition:?}"
+        );
+        let release = tree.dispatch(
+            root,
+            PointerPhase::Up(PointerButton::Primary).at(mouse, point),
+            Default::default(),
+        );
+        assert!(
+            release.consumed && release.target.is_none(),
+            "{transition:?}"
+        );
+        let content_before_late_ime = tree.kind(editor).cloned();
+        let late_ime = tree.dispatch(
+            root,
+            InputEvent::TextCommit("late".into()),
+            Default::default(),
+        );
+        assert_eq!(late_ime.consumed, transition == Modal, "{transition:?}");
+        assert_eq!(
+            tree.kind(editor),
+            content_before_late_ime.as_ref(),
+            "{transition:?}"
+        );
+        assert!(tree.pending_actions().is_empty(), "{transition:?}");
+
+        layout(&mut tree, &mut projection.text);
+        assert!(
+            tree.ime_query(root, &mut projection.text).is_none(),
+            "{transition:?}"
+        );
+        assert_eq!(
+            tree.hit_test(root, point) == Some(editor),
+            matches!(transition, Disable | ReadOnly | Blur),
+            "{transition:?}"
+        );
+        assert_eq!(
+            painted_editor(&tree, root, &mut projection.text, &mut paint, &mut draws),
+            matches!(transition, Disable | ReadOnly | Blur | Modal),
+            "{transition:?}"
+        );
+        if transition == Reparent {
+            assert_eq!(tree.hit_test(destination, point), Some(editor));
+            assert!(painted_editor(
+                &tree,
+                destination,
+                &mut projection.text,
+                &mut paint,
+                &mut draws
+            ));
+        }
+        if transition == ReadOnly {
+            assert!(tree.set_text_selection_utf16(editor, [0, 5]));
+            assert_eq!(tree.copy_selection(root), Some("start"));
+        }
+        let update = projection.update(&mut tree, root);
+        assert_eq!(
+            update.focus,
+            new_focus
+                .filter(|_| transition != Blur)
+                .map_or(ROOT, access_id),
+            "{transition:?}"
+        );
+        consumer.update_and_process_changes(update, &mut IgnoreChanges);
+        let published = consumer
+            .state()
+            .node_by_tree_local_id(access_id(editor), TreeId::ROOT);
+        assert_eq!(
+            published.is_some(),
+            matches!(transition, Disable | ReadOnly | Blur),
+            "{transition:?}"
+        );
+        if let Some(published) = published {
+            assert_eq!(published.data().is_disabled(), transition == Disable);
+            assert_eq!(
+                published.data().supports_action(Action::SetTextSelection),
+                transition != Disable
+            );
+            assert_eq!(
+                published
+                    .data()
+                    .supports_action(Action::ReplaceSelectedText),
+                transition == Blur
+            );
+        }
+    }
+}
+
+#[test]
 fn vector_icons_project_as_images_when_named() {
     let mut tree = UiTree::new();
     let root = box_node(&mut tree, None);
@@ -111,14 +397,20 @@ fn vector_icons_project_as_images_when_named() {
     let decorative = spawn();
     let named = spawn();
     let linked = spawn();
-    tree.set_semantics(
-        named,
-        Some(SemanticsNode::default().with(|node| node.label = Some("Status".into()))),
-    );
-    tree.set_semantics(
-        linked,
-        Some(SemanticsNode::default().with(|node| node.labelled_by = Some(label))),
-    );
+    tree.node_mut(named)
+        .and_then(|mut node| {
+            node.set_semantics(Some(
+                SemanticsNode::default().with(|node| node.label = Some("Status".into())),
+            ))
+        })
+        .unwrap();
+    tree.node_mut(linked)
+        .and_then(|mut node| {
+            node.set_semantics(Some(
+                SemanticsNode::default().with(|node| node.labelled_by = Some(label)),
+            ))
+        })
+        .unwrap();
 
     let update = Projection::new(TreeId::ROOT).update(&mut tree, root);
     assert_eq!(
@@ -151,12 +443,13 @@ fn modal_scope_blocks_stale_background_requests_and_keeps_its_descendant_overlay
     assert!(tree.trigger(background, &EventKind::Click, ChangeSource::Mouse));
     let modal = box_node(&mut tree, None);
     let anchor = box_node(&mut tree, Some(modal));
-    tree.set_semantics(
-        anchor,
-        Some(SemanticsNode::new(R::Button).with(|sem| {
-            sem.described_by = Some(background);
-        })),
-    );
+    tree.node_mut(anchor)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::new(R::Button).with(|sem| {
+                sem.described_by = Some(background);
+            })))
+        })
+        .unwrap();
     tree.open_layer(root, Layer::new(modal, LayerKind::Modal))
         .unwrap();
     let popup = box_node(&mut tree, None);
@@ -253,16 +546,17 @@ fn reverse_links_follow_scope_visibility_privacy_and_removal_without_touching_si
     let target = box_node(&mut tree, Some(branch));
     let removed = box_node(&mut tree, None);
     assert!(tree.remove_subtree(removed));
-    tree.set_semantics(
-        source,
-        Some(SemanticsNode::new(R::ComboBox).with(|sem| {
-            sem.labelled_by = Some(target);
-            sem.described_by = Some(target);
-            sem.active_descendant = Some(target);
-            sem.controls = vec![stable, target, stable, source, removed];
-            sem.owns = vec![target, target, source];
-        })),
-    );
+    tree.node_mut(source)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::new(R::ComboBox).with(|sem| {
+                sem.labelled_by = Some(target);
+                sem.described_by = Some(target);
+                sem.active_descendant = Some(target);
+                sem.controls = vec![stable, target, stable, source, removed];
+                sem.owns = vec![target, target, source];
+            })))
+        })
+        .unwrap();
     let mut projection = Projection::new(TreeId::ROOT);
     let check = |delta: &TreeUpdate, displayed: bool, active: bool| {
         let projected = node(delta, access_id(source));
@@ -286,10 +580,13 @@ fn reverse_links_follow_scope_visibility_privacy_and_removal_without_touching_si
         (F::SECRET, false, false),
         (F::empty(), true, true),
     ] {
-        tree.set_semantics(
-            target,
-            Some(SemanticsNode::new(R::Option).with(|sem| sem.flags = flags)),
-        );
+        tree.node_mut(target)
+            .and_then(|mut node| {
+                node.set_semantics(Some(
+                    SemanticsNode::new(R::Option).with(|sem| sem.flags = flags),
+                ))
+            })
+            .unwrap();
         let delta = projection.update(&mut tree, root);
         check(&delta, shown, active);
         assert!(
@@ -299,21 +596,28 @@ fn reverse_links_follow_scope_visibility_privacy_and_removal_without_touching_si
                 .any(|(id, _)| *id == access_id(unrelated))
         );
     }
-    tree.style_mut(branch, |style| style.display = Display::None)
+    tree.node_mut(branch)
+        .and_then(|mut node| node.edit_style(|style| style.display = Display::None))
         .unwrap();
     check(&projection.update(&mut tree, root), false, false);
-    tree.style_mut(branch, |style| style.display = Display::Flex)
+    tree.node_mut(branch)
+        .and_then(|mut node| node.edit_style(|style| style.display = Display::Flex))
         .unwrap();
     check(&projection.update(&mut tree, root), true, true);
     assert!(tree.remove_subtree(target));
     check(&projection.update(&mut tree, root), false, false);
 
-    tree.set_semantics(source, None);
+    tree.node_mut(source)
+        .and_then(|mut node| node.set_semantics(None))
+        .unwrap();
     projection.update(&mut tree, root);
-    tree.set_semantics(
-        stable,
-        Some(SemanticsNode::default().with(|sem| sem.flags = F::SECRET)),
-    );
+    tree.node_mut(stable)
+        .and_then(|mut node| {
+            node.set_semantics(Some(
+                SemanticsNode::default().with(|sem| sem.flags = F::SECRET),
+            ))
+        })
+        .unwrap();
     assert!(
         !projection
             .update(&mut tree, root)
@@ -330,25 +634,32 @@ fn projects_live_regions_virtual_collection_metadata_and_new_roles() {
     let list = box_node(&mut tree, Some(root));
     let item = box_node(&mut tree, Some(list));
     let combo = box_node(&mut tree, Some(root));
-    tree.set_semantics(
-        list,
-        Some(SemanticsNode::new(R::ListBox).with(|sem| sem.size_of_set = Some(200))),
-    );
-    tree.set_semantics(
-        item,
-        Some(SemanticsNode::new(R::Option).with(|sem| sem.position_in_set = Some(143))),
-    );
-    tree.set_semantics(
-        combo,
-        Some(SemanticsNode::new(R::ComboBox).with(|sem| {
-            sem.placeholder = Some("Choose a project".into());
-            sem.has_popup = Some(HasPopup::ListBox);
-            sem.orientation = Some(Orientation::Vertical);
-            sem.flags = F::INVALID;
-            sem.controls = vec![list];
-            sem.active_descendant = Some(item);
-        })),
-    );
+    tree.node_mut(list)
+        .and_then(|mut node| {
+            node.set_semantics(Some(
+                SemanticsNode::new(R::ListBox).with(|sem| sem.size_of_set = Some(200)),
+            ))
+        })
+        .unwrap();
+    tree.node_mut(item)
+        .and_then(|mut node| {
+            node.set_semantics(Some(
+                SemanticsNode::new(R::Option).with(|sem| sem.position_in_set = Some(143)),
+            ))
+        })
+        .unwrap();
+    tree.node_mut(combo)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::new(R::ComboBox).with(|sem| {
+                sem.placeholder = Some("Choose a project".into());
+                sem.has_popup = Some(HasPopup::ListBox);
+                sem.orientation = Some(Orientation::Vertical);
+                sem.flags = F::INVALID;
+                sem.controls = vec![list];
+                sem.active_descendant = Some(item);
+            })))
+        })
+        .unwrap();
     let roles: Vec<_> = [
         (R::MultilineTextInput, Role::MultilineTextInput),
         (R::Switch, Role::Switch),
@@ -361,7 +672,9 @@ fn projects_live_regions_virtual_collection_metadata_and_new_roles() {
     .into_iter()
     .map(|(role, expected)| {
         let id = box_node(&mut tree, Some(root));
-        tree.set_semantics(id, Some(SemanticsNode::new(role)));
+        tree.node_mut(id)
+            .and_then(|mut node| node.set_semantics(Some(SemanticsNode::new(role))))
+            .unwrap();
         (id, expected)
     })
     .collect();
@@ -371,13 +684,14 @@ fn projects_live_regions_virtual_collection_metadata_and_new_roles() {
         (status, R::Status, LiveRegion::Polite, "Opening project"),
         (alert, R::Alert, LiveRegion::Assertive, "Connection lost"),
     ] {
-        tree.set_semantics(
-            id,
-            Some(SemanticsNode::new(role).with(|sem| {
-                sem.live = Some(live);
-                sem.label = Some(label.into());
-            })),
-        );
+        tree.node_mut(id)
+            .and_then(|mut node| {
+                node.set_semantics(Some(SemanticsNode::new(role).with(|sem| {
+                    sem.live = Some(live);
+                    sem.label = Some(label.into());
+                })))
+            })
+            .unwrap();
     }
     let mut projection = Projection::new(TreeId::ROOT);
     let initial = projection.update(&mut tree, root);
@@ -411,17 +725,21 @@ fn projects_live_regions_virtual_collection_metadata_and_new_roles() {
         assert_eq!(node.live(), Some(live));
     }
 
-    tree.set_semantics(
-        item,
-        Some(SemanticsNode::new(R::Option).with(|sem| sem.position_in_set = Some(0))),
-    );
-    tree.set_semantics(
-        status,
-        Some(SemanticsNode::new(R::Status).with(|sem| {
-            sem.label = Some("Project opened".into());
-            sem.live = Some(LiveRegion::Polite);
-        })),
-    );
+    tree.node_mut(item)
+        .and_then(|mut node| {
+            node.set_semantics(Some(
+                SemanticsNode::new(R::Option).with(|sem| sem.position_in_set = Some(0)),
+            ))
+        })
+        .unwrap();
+    tree.node_mut(status)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::new(R::Status).with(|sem| {
+                sem.label = Some("Project opened".into());
+                sem.live = Some(LiveRegion::Polite);
+            })))
+        })
+        .unwrap();
     let delta = projection.update(&mut tree, root);
     assert_eq!(delta.nodes.len(), 2);
     assert_eq!(node(&delta, access_id(item)).position_in_set(), None);
@@ -447,13 +765,14 @@ fn collection_members_inherit_counts_from_their_nearest_container() {
         (list, R::ListBox, None, Some(200)),
         (item, R::Option, Some(143), None),
     ] {
-        tree.set_semantics(
-            id,
-            Some(SemanticsNode::new(role).with(|sem| {
-                sem.position_in_set = position;
-                sem.size_of_set = count;
-            })),
-        );
+        tree.node_mut(id)
+            .and_then(|mut node| {
+                node.set_semantics(Some(SemanticsNode::new(role).with(|sem| {
+                    sem.position_in_set = position;
+                    sem.size_of_set = count;
+                })))
+            })
+            .unwrap();
     }
 
     let mut projection = Projection::new(TreeId::ROOT);
@@ -484,7 +803,11 @@ fn collection_members_inherit_counts_from_their_nearest_container() {
 
     for (id, size) in [(table, 13), (row, 6), (list, 250)] {
         let sem = tree.authored_semantics(id).unwrap().clone();
-        tree.set_semantics(id, Some(sem.with(|sem| sem.size_of_set = Some(size))));
+        tree.node_mut(id)
+            .and_then(|mut node| {
+                node.set_semantics(Some(sem.with(|sem| sem.size_of_set = Some(size))))
+            })
+            .unwrap();
     }
     let delta = projection.update(&mut tree, root);
     assert!(
@@ -503,10 +826,11 @@ fn native_and_grafted_focus_follow_window_activation() {
         let mut tree = UiTree::new();
         let root = box_node(&mut tree, None);
         let target = box_node(&mut tree, Some(root));
-        tree.style_mut(target, |style| style.focusable = true)
+        tree.node_mut(target)
+            .and_then(|mut node| node.edit_style(|style| style.focusable = true))
             .unwrap();
         assert!(tree.set_focus_in(root, target));
-        let _ = tree.dispatch_input(root, InputEvent::WindowFocus(false));
+        let _ = tree.dispatch(root, InputEvent::WindowFocus(false), Default::default());
         let mut projection = Projection::new(tree_id);
         let mut initial = projection.updates(&mut tree, root).into_iter();
         let native = initial.next().unwrap();
@@ -535,7 +859,7 @@ fn native_and_grafted_focus_follow_window_activation() {
         );
 
         for active in [true, false, true] {
-            let _ = tree.dispatch_input(root, InputEvent::WindowFocus(active));
+            let _ = tree.dispatch(root, InputEvent::WindowFocus(active), Default::default());
             let updates = projection.updates(&mut tree, root);
             let focus = if active { access_id(target) } else { ROOT };
             if let Some(graft) = graft {
@@ -577,36 +901,41 @@ fn native_and_grafted_focus_follow_window_activation() {
 fn scroll_routes_in_logical_pixels_and_preserves_descendant_projections() {
     let mut tree = UiTree::new();
     let root = box_node(&mut tree, None);
-    tree.style_mut(root, |style| {
-        style.width = Length::Px(100.0);
-        style.height = Length::Px(50.0);
-        style.direction = LayoutDirection::Rtl;
-        style.overflow_x = Overflow::Scroll;
-        style.overflow_y = Overflow::Scroll;
-    })
-    .unwrap();
+    tree.node_mut(root)
+        .and_then(|mut node| {
+            node.edit_style(|style| {
+                style.width = Length::Px(100.0);
+                style.height = Length::Px(50.0);
+                style.direction = LayoutDirection::Rtl;
+                style.overflow_x = Overflow::Scroll;
+                style.overflow_y = Overflow::Scroll;
+            })
+        })
+        .unwrap();
     let content = box_node(&mut tree, Some(root));
-    tree.style_mut(content, |style| {
-        style.width = Length::Px(300.0);
-        style.height = Length::Px(300.0);
-        style.flex_shrink = 0.0;
-    })
-    .unwrap();
+    tree.node_mut(content)
+        .and_then(|mut node| {
+            node.edit_style(|style| {
+                style.width = Length::Px(300.0);
+                style.height = Length::Px(300.0);
+                style.flex_shrink = 0.0;
+            })
+        })
+        .unwrap();
     let item = box_node(&mut tree, Some(content));
-    tree.style_mut(item, |style| {
-        style.position = Position::Absolute;
-        style.inset.right = Some(Length::Px(0.0));
-        style.inset.top = Length::Px(160.0);
-        style.width = Length::Px(40.0);
-        style.height = Length::Px(20.0);
-    })
-    .unwrap();
+    tree.node_mut(item)
+        .and_then(|mut node| {
+            node.edit_style(|style| {
+                style.position = Position::Absolute;
+                style.inset.right = Some(Length::Px(0.0));
+                style.inset.top = Length::Px(160.0);
+                style.width = Length::Px(40.0);
+                style.height = Length::Px(20.0);
+            })
+        })
+        .unwrap();
     let solve = |tree: &mut UiTree| {
-        layout_tree(
-            tree,
-            ViewportMetrics::new((400.0, 400.0)),
-            |_, _, _, _, _| Size::ZERO,
-        );
+        tree.layout(LayoutPass::new(ViewportMetrics::new([400.0, 400.0])));
     };
     solve(&mut tree);
     let mut projection = Projection::new(TreeId::ROOT);
@@ -705,7 +1034,8 @@ fn scroll_routes_in_logical_pixels_and_preserves_descendant_projections() {
     assert_eq!(tree.scroll_offset(root), [-200.0, 250.0]);
     assert!(projection.updates(&mut tree, root).is_empty());
 
-    tree.style_mut(content, |style| style.height = Length::Px(350.0))
+    tree.node_mut(content)
+        .and_then(|mut node| node.edit_style(|style| style.height = Length::Px(350.0)))
         .unwrap();
     solve(&mut tree);
     let resized = projection.update(&mut tree, root);
@@ -728,10 +1058,15 @@ fn context_menu_blur_and_tooltip_actions_stay_in_the_projected_surface() {
     let surface = box_node(&mut tree, Some(layer));
     let anchor = box_node(&mut tree, Some(surface));
     let tooltip = box_node(&mut tree, None);
-    tree.style_mut(anchor, |style| style.focusable = true)
+    tree.node_mut(anchor)
+        .and_then(|mut node| node.edit_style(|style| style.focusable = true))
         .unwrap();
-    tree.set_bounds(surface, Rect::new(0.0, 0.0, 100.0, 90.0));
-    tree.set_bounds(anchor, Rect::new(10.0, 10.0, 50.0, 20.0));
+    tree.node_mut(surface)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 100.0, 90.0)))
+        .unwrap();
+    tree.node_mut(anchor)
+        .and_then(|mut node| node.set_bounds(Rect::new(10.0, 10.0, 50.0, 20.0)))
+        .unwrap();
     tree.open_layer(window, Layer::new(layer, LayerKind::Popover))
         .unwrap();
     tree.set_event_actions(layer, &[(EventKind::ContextMenu, ActionId(1))]);
@@ -776,7 +1111,7 @@ fn context_menu_blur_and_tooltip_actions_stay_in_the_projected_surface() {
         ActionResult::Handled
     );
     assert!(
-        matches!(tree.take_actions().as_slice(), [UiAction::Trigger {
+        matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger {
         source, action: ActionId(2), source_kind: ChangeSource::Programmatic,
     }] if *source == surface)
     );

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use font_test_data::{AHEM, NOTOSERIFHEBREW_AUTOHINT_METRICS};
 use fret_core::input::{KeyCode, KeyStroke, Modifiers};
 use fret_core::layout::{
-    AvailableSpace, Direction, LayoutDirection, Length, Size, ViewportMetrics, layout_tree,
+    AvailableSpace, Direction, LayoutDirection, LayoutPass, Length, Size, ViewportMetrics,
 };
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
@@ -130,21 +130,21 @@ fn intrinsic_measurement_wraps_without_allocating_positioned_glyphs() {
     assert_eq!(max.0, 128.0);
     assert!(min.1 > max.1 && max.1 > 0.0);
 
-    layout_tree(
-        &mut tree,
-        ViewportMetrics::new((100.0, 100.0)),
-        |id, kind, style, known, available| {
-            let NodeKind::Text(text) = kind else {
-                return Size::ZERO;
-            };
-            let probe = known
-                .width
-                .map(AvailableSpace::Definite)
-                .unwrap_or(available.width);
-            let (width, height) =
-                cache.measure_intrinsic((tree_id, id), text.as_str(), style, probe, 1.0);
-            Size { width, height }
-        },
+    tree.layout(
+        LayoutPass::new(ViewportMetrics::new([100.0, 100.0])).with_measure(
+            &mut |id, kind, style, known, available| {
+                let NodeKind::Text(text) = kind else {
+                    return Size::ZERO;
+                };
+                let probe = known
+                    .width
+                    .map(AvailableSpace::Definite)
+                    .unwrap_or(available.width);
+                let (width, height) =
+                    cache.measure_intrinsic((tree_id, id), text.as_str(), style, probe, 1.0);
+                Size { width, height }
+            },
+        ),
     );
     let bounds = tree.bounds(node).unwrap();
     assert_eq!((bounds.width, bounds.height), (40.0, min.1));
@@ -306,42 +306,48 @@ fn rem_font_tracks_the_viewport_root_font_in_layout_and_paint() {
     let mut tree = UiTree::new();
     let rem = tree.spawn(NodeKind::Text("AA".into()), NodeStyle::default());
     let pixels = tree.spawn(NodeKind::Text("AA".into()), NodeStyle::default());
-    assert!(tree.apply_property(rem, "font-size", &UiValue::Length(Length::Rem(1.5))));
+    assert!(tree.node_mut(rem).is_ok_and(|mut node| {
+        node.apply_property("font-size", &UiValue::Length(Length::Rem(1.5)))
+    }));
     let mut style = TextStyle::default();
     assert!(style.apply_property("font-size", &UiValue::I64(9)));
-    tree.set_text_style(pixels, Some(style)).unwrap();
+    tree.node_mut(pixels)
+        .and_then(|mut node| node.set_text_style(Some(style)))
+        .unwrap();
     let mut cache = TextLayoutCache::new();
     register_ahem(&mut cache);
     let mut list = DrawList::new();
-    let mut view = ViewportMetrics::new((180.0, 80.0));
+    let mut view = ViewportMetrics::new([180.0, 80.0]);
     let tree_id = tree.id();
 
     for (root_font_size, font_size) in [(12.0, 18), (20.0, 30)] {
         view.root_font_size = root_font_size;
-        layout_tree(&mut tree, view, |node, kind, style, _, available| {
-            let NodeKind::Text(text) = kind else {
-                return Size::ZERO;
-            };
-            if root_font_size == 20.0 {
-                assert_eq!(node, rem);
-            }
-            assert_eq!(
-                style.font_size,
-                if node == rem {
-                    f32::from(font_size)
-                } else {
-                    9.0
+        tree.layout(
+            LayoutPass::new(view).with_measure(&mut |node, kind, style, _, available| {
+                let NodeKind::Text(text) = kind else {
+                    return Size::ZERO;
+                };
+                if root_font_size == 20.0 {
+                    assert_eq!(node, rem);
                 }
-            );
-            let (width, height) = cache.measure_intrinsic(
-                (tree_id, node),
-                text.as_str(),
-                style,
-                available.width,
-                1.0,
-            );
-            Size { width, height }
-        });
+                assert_eq!(
+                    style.font_size,
+                    if node == rem {
+                        f32::from(font_size)
+                    } else {
+                        9.0
+                    }
+                );
+                let (width, height) = cache.measure_intrinsic(
+                    (tree_id, node),
+                    text.as_str(),
+                    style,
+                    available.width,
+                    1.0,
+                );
+                Size { width, height }
+            }),
+        );
         assert_eq!(tree.bounds(rem).unwrap().width, 2.0 * f32::from(font_size));
         assert_eq!(tree.bounds(pixels).unwrap().width, 18.0);
         extract_draw_list(
@@ -369,32 +375,45 @@ fn text_measure_and_paint_resolve_layout_direction_and_inherited_locale() {
         }),
     );
     let locale = UiValue::Str("ar-SA".into());
-    assert!(tree.apply_property(node, "text-direction", &UiValue::Str("inherit".into())));
-    assert!(tree.apply_property(node, "locale", &locale));
-    assert!(tree.apply_property(node, "wrap", &UiValue::Bool(false)));
+    assert!(tree.node_mut(node).is_ok_and(|mut node| {
+        node.apply_property("text-direction", &UiValue::Str("inherit".into()))
+    }));
+    assert!(
+        tree.node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("locale", &locale))
+    );
+    assert!(
+        tree.node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("wrap", &UiValue::Bool(false)))
+    );
     let mut cache = TextLayoutCache::new();
     register_ahem(&mut cache);
     let mut list = DrawList::new();
-    let view = ViewportMetrics::new((120.0, 120.0));
+    let view = ViewportMetrics::new([120.0, 120.0]);
     let tree_id = tree.id();
     for expected in ["ar-SA", "es"] {
         if expected == "es" {
-            assert!(tree.apply_property(node, "locale", &UiValue::Null));
+            assert!(
+                tree.node_mut(node)
+                    .is_ok_and(|mut node| node.apply_property("locale", &UiValue::Null))
+            );
             assert_eq!(
                 tree.dirty_flags(node),
                 DirtyFlags::LAYOUT | DirtyFlags::PAINT
             );
         }
-        layout_tree(&mut tree, view, |id, kind, style, _, space| {
-            assert_eq!(style.direction, TextDirection::Rtl);
-            assert_eq!(style.locale.map(|locale| locale.as_str()), Some(expected));
-            let NodeKind::Text(text) = kind else {
-                return Size::ZERO;
-            };
-            let (width, height) =
-                cache.measure_intrinsic((tree_id, id), text.as_str(), style, space.width, 1.0);
-            Size { width, height }
-        });
+        tree.layout(
+            LayoutPass::new(view).with_measure(&mut |id, kind, style, _, space| {
+                assert_eq!(style.direction, TextDirection::Rtl);
+                assert_eq!(style.locale.map(|locale| locale.as_str()), Some(expected));
+                let NodeKind::Text(text) = kind else {
+                    return Size::ZERO;
+                };
+                let (width, height) =
+                    cache.measure_intrinsic((tree_id, id), text.as_str(), style, space.width, 1.0);
+                Size { width, height }
+            }),
+        );
         extract_draw_list(
             &tree,
             node,
@@ -407,7 +426,11 @@ fn text_measure_and_paint_resolve_layout_direction_and_inherited_locale() {
         tree.clear_dirty();
     }
     assert_eq!(tree.text_style(node).unwrap().locale, None);
-    assert!(!tree.apply_property(node, "locale", &UiValue::Null));
+    assert!(
+        !tree
+            .node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("locale", &UiValue::Null))
+    );
     tree.set_root_language(Direction::Ltr, Some("en".into()));
     assert_eq!(
         tree.dirty_flags(node),
@@ -446,7 +469,7 @@ fn text_input(tree: &mut UiTree, text: &str) -> NodeId {
 
 #[test]
 fn canonical_layout_remeasures_with_new_fonts_and_exposes_prepaint_geometry() {
-    use fret_core::layout::{layout_tree_with_text, layout_tree_with_text_and_measure};
+    use fret_core::layout::LayoutPass;
     use fret_render::FontResolver;
 
     let mut tree = UiTree::new();
@@ -456,22 +479,27 @@ fn canonical_layout_remeasures_with_new_fonts_and_exposes_prepaint_geometry() {
         root,
         Some(fret_core::text::TextEditConfig::default().with(|config| config.multiline = true)),
     );
-    tree.style_mut(root, |style| style.width = Length::Px(40.0))
+    tree.node_mut(root)
+        .and_then(|mut node| node.edit_style(|style| style.width = Length::Px(40.0)))
         .unwrap();
-    let metrics = ViewportMetrics::new((180.0, 140.0));
-    layout_tree_with_text(&mut tree, metrics, &mut cache, 1.25);
+    let metrics = ViewportMetrics::new([180.0, 140.0]);
+    tree.layout(LayoutPass::new(metrics).with_text(&mut cache, 1.25));
     let empty_font_height = tree.bounds(root).unwrap().height;
     tree.clear_dirty();
 
     assert_eq!(cache.register_font_bytes(AHEM), 1);
     let custom_probes = std::cell::Cell::new(0);
-    layout_tree_with_text_and_measure(&mut tree, metrics, &mut cache, 1.25, |_, _, _, _, _| {
-        custom_probes.set(custom_probes.get() + 1);
-        Size {
-            width: 100.0,
-            height: 100.0,
-        }
-    });
+    tree.layout(
+        LayoutPass::new(metrics)
+            .with_text(&mut cache, 1.25)
+            .with_measure(&mut |_, _, _, _, _| {
+                custom_probes.set(custom_probes.get() + 1);
+                Size {
+                    width: 100.0,
+                    height: 100.0,
+                }
+            }),
+    );
     let bounds = tree.bounds(root).unwrap();
     assert_eq!(bounds.width, 40.0);
     assert!(bounds.height > empty_font_height);
@@ -509,26 +537,24 @@ fn canonical_layout_remeasures_with_new_fonts_and_exposes_prepaint_geometry() {
 
 #[test]
 fn caller_measure_runs_for_non_text_geometry_and_keeps_known_dimensions() {
-    use fret_core::layout::layout_tree_with_text_and_measure;
+    use fret_core::layout::LayoutPass;
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| style.width = Length::Px(70.0)),
     );
     let mut text = TextLayoutCache::new();
-    layout_tree_with_text_and_measure(
-        &mut tree,
-        ViewportMetrics::new((120.0, 100.0)),
-        &mut text,
-        1.0,
-        |id, _, _, known, _| {
-            assert_eq!(id, root);
-            assert!(known.width.is_none_or(|width| width == 70.0));
-            Size {
-                width: 999.0,
-                height: 34.0,
-            }
-        },
+    tree.layout(
+        LayoutPass::new(ViewportMetrics::new([120.0, 100.0]))
+            .with_text(&mut text, 1.0)
+            .with_measure(&mut |id, _, _, known, _| {
+                assert_eq!(id, root);
+                assert!(known.width.is_none_or(|width| width == 70.0));
+                Size {
+                    width: 999.0,
+                    height: 34.0,
+                }
+            }),
     );
     assert_eq!(tree.bounds(root), Some(Rect::new(0.0, 0.0, 70.0, 34.0)));
 }
@@ -537,15 +563,19 @@ fn caller_measure_runs_for_non_text_geometry_and_keeps_known_dimensions() {
 fn empty_editor_caret_and_ime_bounds_use_the_resolved_font_size() {
     let mut tree = UiTree::new();
     let id = text_input(&mut tree, "");
-    let _ = tree.apply_property(id, "font-size", &UiValue::F64(22.0));
-    let _ = tree.apply_property(id, "padding-left", &UiValue::I64(3));
-    let _ = tree.apply_property(id, "padding-top", &UiValue::I64(4));
-    layout_tree(
-        &mut tree,
-        ViewportMetrics::new((160.0, 100.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
-    tree.set_bounds(id, Rect::new(10.0, 15.0, 120.0, 64.0));
+    let _ = tree
+        .node_mut(id)
+        .is_ok_and(|mut node| node.apply_property("font-size", &UiValue::F64(22.0)));
+    let _ = tree
+        .node_mut(id)
+        .is_ok_and(|mut node| node.apply_property("padding-left", &UiValue::I64(3)));
+    let _ = tree
+        .node_mut(id)
+        .is_ok_and(|mut node| node.apply_property("padding-top", &UiValue::I64(4)));
+    tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 100.0])));
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_bounds(Rect::new(10.0, 15.0, 120.0, 64.0)))
+        .unwrap();
     let mut cache = TextLayoutCache::new();
     let query = tree.ime_query(id, &mut cache).unwrap();
     assert_eq!(query.node, id);
@@ -580,17 +610,23 @@ fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
     let id = text_input(&mut tree, "A");
     tree.append_child(root, id).unwrap();
     assert!(tree.set_focus_in(root, id));
-    let _ = tree.apply_property(id, "wrap", &UiValue::Bool(false));
-    tree.set_bounds(root, Rect::new(0.0, 12.0, 80.0, 6.0));
-    tree.set_bounds(id, Rect::new(10.0, 4.0, 32.0, 60.0));
-    tree.set_transform(
-        id,
-        Transform2d {
-            translate: [5.0, 6.0],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let _ = tree
+        .node_mut(id)
+        .is_ok_and(|mut node| node.apply_property("wrap", &UiValue::Bool(false)));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 12.0, 80.0, 6.0)))
+        .unwrap();
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_bounds(Rect::new(10.0, 4.0, 32.0, 60.0)))
+        .unwrap();
+    tree.node_mut(id)
+        .and_then(|mut node| {
+            node.set_transform(Transform2d {
+                translate: [5.0, 6.0],
+                ..Default::default()
+            })
+        })
+        .unwrap();
     let mut cache = TextLayoutCache::new();
     register_ahem(&mut cache);
     let mut out = DrawList::new();
@@ -607,12 +643,13 @@ fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
         Rect::new(31.0, 12.0, 1.0, 6.0)
     );
 
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         InputEvent::ImePreedit {
             text: "BC".into(),
             selection_utf16: Some(fret_core::Utf16Range::new(0, 0)),
         },
+        Default::default(),
     );
     extract_draw_list(
         &tree,
@@ -700,12 +737,13 @@ fn clipboard_replaces_selection_through_the_binding_with_the_given_source() {
 fn secret_editor_uses_password_ime_and_only_accepts_clipboard_input() {
     let mut tree = UiTree::new();
     let id = text_input(&mut tree, "secret");
-    tree.set_semantics(
-        id,
-        Some(SemanticsNode::default().with(|node| {
-            node.flags = SemanticsFlags::SECRET;
-        })),
-    );
+    tree.node_mut(id)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.flags = SemanticsFlags::SECRET;
+            })))
+        })
+        .unwrap();
     assert_eq!(
         tree.ime_query(id, &mut TextLayoutCache::new())
             .unwrap()
@@ -722,12 +760,13 @@ fn secret_editor_uses_password_ime_and_only_accepts_clipboard_input() {
 
 fn key(tree: &mut UiTree, id: NodeId, key: KeyCode, modifiers: Modifiers) {
     assert!(
-        tree.dispatch_input(
+        tree.dispatch(
             id,
             InputEvent::KeyDown {
                 stroke: KeyStroke::logical(key, modifiers),
                 repeat: false
-            }
+            },
+            Default::default()
         )
         .consumed
     );
@@ -757,11 +796,16 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
         text: text.into(),
         selection_utf16,
     };
-    let _ = tree.dispatch_input(id, preedit("ni", Some(fret_core::Utf16Range::new(0, 2))));
+    let _ = tree.dispatch(
+        id,
+        preedit("ni", Some(fret_core::Utf16Range::new(0, 2))),
+        Default::default(),
+    );
     assert!(!tree.paste_text(id, "external", ChangeSource::Keyboard));
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         id,
         preedit("你好😀", Some(fret_core::Utf16Range::new(2, 4))),
+        Default::default(),
     );
     assert_eq!(
         tree.marked_range_utf16(id),
@@ -783,7 +827,11 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
         tree.text_for_range_utf16(id, fret_core::Utf16Range::new(0, 6)),
         Some("漢你好😀字")
     );
-    assert_eq!(tree.set_text(id, "external"), Err(TreeError::TextComposing));
+    assert_eq!(
+        tree.node_mut(id)
+            .and_then(|mut node| node.set_text("external")),
+        Err(TreeError::TextComposing)
+    );
     assert!(!tree.replace_text_in_range_utf16(
         id,
         id,
@@ -791,7 +839,11 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
         "external",
         ChangeSource::Programmatic
     ));
-    assert!(!tree.apply_property(id, "value", &UiValue::Str("update".into())));
+    assert!(
+        !tree
+            .node_mut(id)
+            .is_ok_and(|mut node| node.apply_property("value", &UiValue::Str("update".into())))
+    );
     assert!(tree.drain_actions().next().is_none());
 
     key(&mut tree, id, KeyCode::Escape, Modifiers::default());
@@ -805,8 +857,12 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
     assert!(tree.wants_keyboard(id));
     assert!(tree.drain_actions().next().is_none());
 
-    let _ = tree.dispatch_input(id, preedit("北京", None));
-    let _ = tree.dispatch_input(id, InputEvent::TextCommit("北京".into()));
+    let _ = tree.dispatch(id, preedit("北京", None), Default::default());
+    let _ = tree.dispatch(
+        id,
+        InputEvent::TextCommit("北京".into()),
+        Default::default(),
+    );
     assert_eq!(tree.marked_range_utf16(id), None);
     assert_eq!(
         tree.selected_range_utf16(id),
@@ -828,15 +884,17 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
 fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
     let mut tree = UiTree::new();
     let id = text_input(&mut tree, "A 👩‍🚀 B\nCD");
-    tree.set_bounds(id, Rect::new(10.0, 15.0, 220.0, 80.0));
-    tree.set_transform(
-        id,
-        Transform2d {
-            translate: [5.0, 10.0],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_bounds(Rect::new(10.0, 15.0, 220.0, 80.0)))
+        .unwrap();
+    tree.node_mut(id)
+        .and_then(|mut node| {
+            node.set_transform(Transform2d {
+                translate: [5.0, 10.0],
+                ..Default::default()
+            })
+        })
+        .unwrap();
     let mut cache = TextLayoutCache::new();
     register_ahem(&mut cache);
     let mut out = DrawList::new();
@@ -893,23 +951,23 @@ fn editor_moves_by_grapheme_word_and_line_and_exposes_surface_geometry() {
     );
 
     let point = [rect.x + 1.0, rect.y + 1.0];
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         id,
         InputEvent::PointerDown {
             id: PointerId::Mouse,
-            x: point[0],
-            y: point[1],
             button: PointerButton::Primary,
+            point: [point[0], point[1]],
         },
+        Default::default(),
     );
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         id,
         InputEvent::PointerMove {
             id: PointerId::Mouse,
-            x: point[0] + 30.0,
-            y: point[1],
             delta: [30.0, 0.0],
+            point: [point[0] + 30.0, point[1]],
         },
+        Default::default(),
     );
     assert_eq!(
         tree.selected_range_utf16(id),
@@ -969,19 +1027,19 @@ fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
     let mut cache = TextLayoutCache::new();
     register_ahem(&mut cache);
     let tree_id = tree.id();
-    layout_tree(
-        &mut tree,
-        ViewportMetrics::new((140.0, 80.0)),
-        |id, kind, style, _, _| {
-            let (width, height) = cache.measure_intrinsic(
-                (tree_id, id),
-                kind.text_content().unwrap(),
-                style,
-                AvailableSpace::MaxContent,
-                2.0,
-            );
-            Size { width, height }
-        },
+    tree.layout(
+        LayoutPass::new(ViewportMetrics::new([140.0, 80.0])).with_measure(
+            &mut |id, kind, style, _, _| {
+                let (width, height) = cache.measure_intrinsic(
+                    (tree_id, id),
+                    kind.text_content().unwrap(),
+                    style,
+                    AvailableSpace::MaxContent,
+                    2.0,
+                );
+                Size { width, height }
+            },
+        ),
     );
     assert_eq!(tree.bounds(id).unwrap().width, 24.0 + 30.0 + 16.0);
     {
@@ -1024,12 +1082,13 @@ fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
 fn read_only_text_allows_selection_and_copy_without_any_edit_path() {
     let mut tree = UiTree::new();
     let field = text_input(&mut tree, "A😀B");
-    tree.set_semantics(
-        field,
-        Some(SemanticsNode::default().with(|node| {
-            node.flags = SemanticsFlags::READ_ONLY;
-        })),
-    );
+    tree.node_mut(field)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.flags = SemanticsFlags::READ_ONLY;
+            })))
+        })
+        .unwrap();
     tree.set_text_editing(field, true);
     assert!(!tree.is_text_editing(field));
     let source = ChangeSource::Keyboard;
@@ -1045,22 +1104,28 @@ fn read_only_text_allows_selection_and_copy_without_any_edit_path() {
         source
     ));
     assert!(tree.ime_query(field, &mut TextLayoutCache::new()).is_none());
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         field,
         InputEvent::ImePreedit {
             text: "中".into(),
             selection_utf16: None,
         },
+        Default::default(),
     );
-    let _ = tree.dispatch_input(field, InputEvent::TextCommit("漢".into()));
+    let _ = tree.dispatch(
+        field,
+        InputEvent::TextCommit("漢".into()),
+        Default::default(),
+    );
     assert!(
         !tree
-            .dispatch_input(
+            .dispatch(
                 field,
                 InputEvent::KeyDown {
                     stroke: KeyStroke::logical(KeyCode::Backspace, Modifiers::default()),
                     repeat: false,
-                }
+                },
+                Default::default()
             )
             .consumed
     );
@@ -1088,14 +1153,19 @@ fn read_only_editor_paints_focus_and_ignores_pointer_selection_when_unfocused_or
     let field = text_input(&mut tree, "ABCD");
     tree.append_child(root, field).unwrap();
     assert!(tree.set_focus_in(root, field));
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 200.0, 80.0));
-    tree.set_bounds(field, Rect::new(0.0, 0.0, 90.0, 24.0));
-    tree.set_semantics(
-        field,
-        Some(SemanticsNode::default().with(|node| {
-            node.flags = SemanticsFlags::READ_ONLY;
-        })),
-    );
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 200.0, 80.0)))
+        .unwrap();
+    tree.node_mut(field)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 90.0, 24.0)))
+        .unwrap();
+    tree.node_mut(field)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.flags = SemanticsFlags::READ_ONLY;
+            })))
+        })
+        .unwrap();
     let (mut cache, _, _) = setup();
     let mut list = DrawList::new();
     for (selection, expected_alpha) in [([1, 3], 0.25), ([1, 1], 1.0)] {
@@ -1139,9 +1209,10 @@ fn read_only_editor_paints_focus_and_ignores_pointer_selection_when_unfocused_or
             } else {
                 fret_core::input::PointerPhase::Up
             };
-            let _ = tree.dispatch_input(
+            let _ = tree.dispatch(
                 root,
                 phase(PointerButton::Primary).at(PointerId::Mouse, [2.0, 2.0]),
+                Default::default(),
             );
         }
     };
@@ -1157,7 +1228,8 @@ fn read_only_editor_paints_focus_and_ignores_pointer_selection_when_unfocused_or
     );
 
     tree.set_focus(None);
-    tree.style_mut(field, |style| style.focusable = false)
+    tree.node_mut(field)
+        .and_then(|mut node| node.edit_style(|style| style.focusable = false))
         .unwrap();
     click(&mut tree);
     assert_eq!(tree.focused(), None);
@@ -1193,12 +1265,13 @@ fn reparenting_under_read_only_cancels_the_edit_without_blur_commit() {
     tree.append_child(branch, background).unwrap();
     assert!(tree.set_focus_in(root, editor));
     tree.append_child(root, read_only).unwrap();
-    tree.set_semantics(
-        read_only,
-        Some(SemanticsNode::default().with(|node| {
-            node.flags = SemanticsFlags::READ_ONLY;
-        })),
-    );
+    tree.node_mut(read_only)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.flags = SemanticsFlags::READ_ONLY;
+            })))
+        })
+        .unwrap();
     for (id, path) in [(editor, 1), (background, 2)] {
         tree.set_write_bindings(
             id,
@@ -1253,12 +1326,13 @@ fn unfocused_programmatic_edits_cancel_when_ancestry_becomes_unavailable() {
                 "draft",
                 ChangeSource::Programmatic
             ));
-            tree.set_semantics(
-                blocked,
-                Some(SemanticsNode::default().with(|node| {
-                    node.flags = flag;
-                })),
-            );
+            tree.node_mut(blocked)
+                .and_then(|mut node| {
+                    node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                        node.flags = flag;
+                    })))
+                })
+                .unwrap();
             if reparent {
                 assert!(tree.is_text_editing(editor));
                 tree.append_child(blocked, branch).unwrap();

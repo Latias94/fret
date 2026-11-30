@@ -47,7 +47,13 @@ pub(super) struct NumberDraft {
     description: Option<SmolStr>,
     error: Option<SmolStr>,
     conflict: bool,
-    live: Option<UiValue>,
+    live: Option<NumberPreview>,
+}
+
+#[derive(Debug)]
+struct NumberPreview {
+    requested: UiValue,
+    applied: Option<UiValue>,
 }
 
 impl Widgets {
@@ -179,10 +185,11 @@ impl Widgets {
             let value = self
                 .number_drafts
                 .get(&id)
-                .filter(|draft| !draft.conflict)
-                .and_then(|draft| draft.live.as_ref())
-                .unwrap_or(&number.value);
-            number.semantics(tree, id, value);
+                .and_then(NumberDraft::preview)
+                .and_then(|preview| {
+                    number.coerce(preview.applied.as_ref().unwrap_or(&preview.requested))
+                });
+            number.semantics(tree, id, value.as_ref().unwrap_or(&number.value));
         }
     }
 
@@ -205,12 +212,14 @@ impl Widgets {
             && previous != label
             && matches!(tree.kind(previous), Some(NodeKind::Text(_)))
         {
-            let _ = tree.set_text(previous, "");
+            let _ = tree
+                .node_mut(previous)
+                .and_then(|mut node| node.set_text(""));
         }
         if let Some(draft) = self.number_drafts.get(&id) {
             draft.publish(tree, id, Some(label));
         } else {
-            let _ = tree.set_text(label, "");
+            let _ = tree.node_mut(label).and_then(|mut node| node.set_text(""));
         }
         true
     }
@@ -229,8 +238,8 @@ impl Widgets {
         {
             return false;
         }
-        let value = if value == UiValue::Null {
-            value
+        let display = if value == UiValue::Null {
+            UiValue::Null
         } else {
             let Some(value) = number.coerce(&value) else {
                 return false;
@@ -238,16 +247,58 @@ impl Widgets {
             value
         };
         if let Some(draft) = self.number_drafts.get_mut(&id) {
+            let changed = match draft.preview() {
+                Some(preview) => preview
+                    .applied
+                    .as_ref()
+                    .map_or(preview.requested != display, |applied| *applied != value),
+                None => number.value != display,
+            };
             // An explicit mixed update can report changed host baselines behind the same display.
-            if *draft.live.as_ref().unwrap_or(&number.value) != value || value == UiValue::Null {
-                number.value = value;
+            if changed || display == UiValue::Null {
+                number.value = display;
                 number.semantics(tree, id, &number.value);
                 draft.conflict = true;
                 draft.publish(tree, id, self.number_feedback.get(&id).copied());
             }
         } else {
-            number.value = value;
+            number.value = display;
             number.show(tree, id);
+        }
+        true
+    }
+
+    pub(crate) fn has_number_draft(&self, id: NodeId) -> bool {
+        self.number_drafts.contains_key(&id)
+    }
+
+    pub(crate) fn acknowledge_number_preview(
+        &mut self,
+        tree: &mut UiTree,
+        id: NodeId,
+        requested: &UiValue,
+        applied: &UiValue,
+    ) -> bool {
+        if !self.has_number_draft(id) || !self.owns_tree(tree) {
+            return false;
+        }
+        self.cancel_interrupted_number(tree);
+        let Some(draft) = self.number_drafts.get_mut(&id) else {
+            return false;
+        };
+        let Some(Control::Number(number)) = self.controls.get(&id) else {
+            return false;
+        };
+        let Some(preview) = draft.live.as_mut() else {
+            return false;
+        };
+        if &preview.requested == requested
+            && let Some(display) = number.coerce(applied)
+        {
+            preview.applied = Some(applied.clone());
+            if !draft.conflict {
+                number.semantics(tree, id, &display);
+            }
         }
         true
     }
@@ -306,7 +357,7 @@ impl Widgets {
                         let locked = !self.number_drafts.contains_key(&id)
                             && distance > 0.0
                             && distance >= f64::from(tree.gesture_slop(pointer))
-                            && tree.capture_pointer(PointerCapture {
+                            && tree.capture_edit_pointer(PointerCapture {
                                 id: pointer,
                                 button: PointerButton::Primary,
                                 target: id,
@@ -325,8 +376,9 @@ impl Widgets {
                                 source,
                             );
                             number.preview_scrub(tree, id, &base, delta, origin, source);
-                            tree.set_cursor(id, Some(CursorIcon::Grabbing));
-                            response.cursor = CursorIcon::Grabbing;
+                            tree.node_mut(id)
+                                .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grabbing)))
+                                .unwrap_or_default();
                             Some(NumberMode::Scrub {
                                 pointer,
                                 base,
@@ -369,12 +421,11 @@ impl Widgets {
                                 EditPhase::Commit,
                                 pointer.source(),
                             );
-                            tree.set_cursor(id, Some(CursorIcon::Grab));
+                            tree.node_mut(id)
+                                .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grab)))
+                                .unwrap_or_default();
                         } else {
                             number.cancel_scrub(tree, id, base, pointer.source());
-                        }
-                        if target == Some(id) {
-                            response.cursor = CursorIcon::Grab;
                         }
                         None
                     } else {
@@ -494,7 +545,9 @@ impl Widgets {
                     1.0
                 };
                 let value = number.scrub_value(&base, delta);
-                let _ = tree.set_text(id, label(&value));
+                let _ = tree
+                    .node_mut(id)
+                    .and_then(|mut node| node.set_text(label(&value)));
             }
             response.consumed = true;
         }
@@ -543,7 +596,11 @@ impl Widgets {
                 if let Ok(Some(value)) = &result
                     && in_edit
                     && !draft.conflict
-                    && draft.live.as_ref().unwrap_or(&number.value) != value
+                    && draft
+                        .live
+                        .as_ref()
+                        .map_or(&number.value, |preview| &preview.requested)
+                        != value
                 {
                     if draft.live.is_none() {
                         emit(
@@ -555,7 +612,10 @@ impl Widgets {
                             source,
                         );
                     }
-                    draft.live = Some(value.clone());
+                    draft.live = Some(NumberPreview {
+                        requested: value.clone(),
+                        applied: None,
+                    });
                     number.semantics(tree, id, value);
                     emit(
                         tree,
@@ -581,7 +641,9 @@ impl Widgets {
                 if tree.is_text_editing(id) {
                     Some(NumberMode::Type)
                 } else {
-                    tree.set_cursor(id, Some(CursorIcon::Grab));
+                    tree.node_mut(id)
+                        .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grab)))
+                        .unwrap_or_default();
                     None
                 }
             }
@@ -644,13 +706,17 @@ impl DragNumber {
             max,
             step: self.step_size(),
         });
-        tree.set_semantics(id, Some(node));
+        let _ = tree
+            .node_mut(id)
+            .and_then(|mut target| target.set_semantics(Some(node)));
         tree.set_pseudo_state(id, PseudoState::INDETERMINATE, *value == UiValue::Null);
     }
 
     pub(super) fn show(&self, tree: &mut UiTree, id: NodeId) {
         if matches!(tree.kind(id), Some(NodeKind::Text(_))) {
-            let _ = tree.set_text(id, self.label());
+            let _ = tree
+                .node_mut(id)
+                .and_then(|mut node| node.set_text(self.label()));
             self.semantics(tree, id, &self.value);
         }
     }
@@ -788,7 +854,9 @@ impl DragNumber {
         self.value = base;
         if matches!(tree.kind(id), Some(NodeKind::Text(_))) {
             self.show(tree, id);
-            tree.set_cursor(id, Some(CursorIcon::Grab));
+            tree.node_mut(id)
+                .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grab)))
+                .unwrap_or_default();
         }
         emit(tree, id, self.path, mode, EditPhase::Cancel, source);
     }
@@ -822,11 +890,17 @@ fn start_number_typing(
         live: None,
     });
     let _ = tree.set_text_selection_utf16(id, [0, units]);
-    tree.set_cursor(id, Some(CursorIcon::Text));
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_cursor(Some(CursorIcon::Text)))
+        .unwrap_or_default();
     Some(NumberMode::Type)
 }
 
 impl NumberDraft {
+    fn preview(&self) -> Option<&NumberPreview> {
+        self.live.as_ref().filter(|_| !self.conflict)
+    }
+
     fn publish(&self, tree: &mut UiTree, id: NodeId, label: Option<NodeId>) {
         let conflict = "Value changed externally. Press Enter to apply your edit or Escape to use the latest value.";
         let message = match (&self.error, self.conflict) {
@@ -838,11 +912,15 @@ impl NumberDraft {
         if let Some(label) =
             label.filter(|&label| matches!(tree.kind(label), Some(NodeKind::Text(_))))
         {
-            let _ = tree.set_text(label, message.as_deref().unwrap_or_default());
+            let _ = tree
+                .node_mut(label)
+                .and_then(|mut node| node.set_text(message.as_deref().unwrap_or_default()));
         }
         if let Some(mut node) = tree.authored_semantics(id).cloned() {
             node.description = message.or_else(|| self.description.clone());
-            tree.set_semantics(id, Some(node));
+            let _ = tree
+                .node_mut(id)
+                .and_then(|mut target| target.set_semantics(Some(node)));
         }
     }
 
@@ -851,7 +929,9 @@ impl NumberDraft {
         self.conflict = false;
         self.publish(tree, id, label);
         if matches!(tree.kind(id), Some(NodeKind::Text(_))) {
-            tree.set_cursor(id, Some(CursorIcon::Grab));
+            tree.node_mut(id)
+                .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grab)))
+                .unwrap_or_default();
         }
     }
 }

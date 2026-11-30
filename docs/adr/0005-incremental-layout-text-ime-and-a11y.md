@@ -17,7 +17,7 @@ UI frameworks frequently degrade in both latency and maintainability when they w
   - Replace raw pixel-only layout dimensions with a compact `Copy` `Length` enum: `Auto | Px(f32) | Percent(f32) | Vw(f32) | Vh(f32) | Vmin(f32) | Vmax(f32) | Rem(f32) | SafeInset(SafeEdge, f32)`.
   - `Length::Percent(50.0)` represents `50%`, in the same units as the viewport-relative variants.
   - `NodeStyle` applies min and max dimensions and aspect ratio through Taffy. A contained incremental solve uses the outer size already assigned by its parent.
-  - `layout_tree` takes `ViewportMetrics { size: (f32, f32), safe_area: Edges<f32>, root_font_size: f32 }` (supporting mobile notches, console TV 5–10% overscan, and 10-foot UI scaling).
+  - `UiTree::layout(LayoutPass::new(metrics))` uses `ViewportMetrics { size: [f32; 2], safe_area: Edges<f32>, root_font_size: f32 }` for logical size, mobile notches, TV overscan, and root font scaling. `UiTree::node_mut(id)` borrows a live node for fallible style and geometry edits.
   - Track a 1-byte `UnitFlags` column on `UiTree` so viewport/safe-area/rem changes re-sync ONLY nodes using viewport-relative units.
 - **Native RTL Layout**:
   - `NodeStyle::direction: LayoutDirection` (`Inherit | Ltr | Rtl`) resolves down from `UiTree::root_direction` and passes directly into `taffy::Style::direction` (`taffy 0.16` natively mirrors Flex Row, Grid alignment, and scroll gutters).
@@ -36,7 +36,7 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 - **Pure-Data Rich Text Boundary (M4)**: Expose a compact data-only `RichText` (`Vec<TextSpan>` for per-range color/weight/size/underline + `parley::InlineBox` slots for inline game button/currency icons) directly over `parley::RangedBuilder`. Markup parsers (Markdown, BBCode, game dialogue tags) and syntax highlighters (`tree-sitter`/`syntect`) stay strictly outside core and feed `Vec<TextSpan>` into Fret.
 - Separate lightweight intrinsic metric measurement (`min_content` / `max_content`) from glyph emission so Taffy probe passes never construct glyph run vectors.
 - The reusable `TextLayoutCache` keys entries by `(TreeId, NodeId)` and evicts layouts by an estimated byte budget. Shaped ellipses are shared. Editor geometry is installed only with mutable tree access, while paint, IME queries, and accessibility can project it without mutating the retained edit.
-- `layout_tree_with_text` invalidates measurements when the font scope or scale changes. Editor geometry, inline boxes, and semantic lines resolve on demand at the computed content width. Extraction stamps the text cache's namespace and font revision on the `DrawList`. [ADR-0004](./0004-drawlist-and-lean-wgpu-pipeline.md)
+- `LayoutPass::with_text` invalidates measurements when the font scope or scale changes. `LayoutPass::with_measure` can supply non-text measurements during the same solve. Editor geometry, inline boxes, and semantic lines resolve on demand at the computed content width. Extraction stamps the text cache's namespace and font revision on the `DrawList`. [ADR-0004](./0004-drawlist-and-lean-wgpu-pipeline.md)
 - Forward `parley/complex-scripts` through an opt-in Cargo feature `complex-scripts` on `fret-core` (re-exported by `fret-data`/`fret-widgets`/`fret-host`, default OFF) so CJK/SEA hosts enable ICU4X dictionary segmentation through Fret's dependency surface without depending on `parley` directly.
 
 ### 3. UTF-16 IME, Host Query & Clipboard Helpers (`fret-core::text`)

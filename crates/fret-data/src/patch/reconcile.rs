@@ -526,7 +526,7 @@ impl MountedBlueprint {
                 tree.append_child(parent, id)?;
                 if node.identity.ordinal.is_none() {
                     let key = node.identity.key.clone();
-                    tree.set_key(id, key)?;
+                    tree.node_mut(id).and_then(|mut node| node.set_key(key))?;
                 }
                 id
             };
@@ -570,7 +570,9 @@ impl MountedBlueprint {
                     .flags
                     .set(SemanticsFlags::CONFIRM_REQUIRED, required);
             }
-            tree.set_semantics(id, Some(semantics));
+            tree.node_mut(id)
+                .and_then(|mut node| node.set_semantics(Some(semantics)))
+                .unwrap_or_default();
             tree.set_event_actions(id, &item.actions);
             tree.set_write_bindings(id, &node.writes);
             self.reconcile(tree, store, id, item.children, reset, resets)?;

@@ -267,6 +267,18 @@ impl AnimationPlayer {
 }
 
 impl MotionState {
+    fn prune_idle(&mut self, id: NodeId) {
+        let node = &self.nodes[&id];
+        if node.player.is_some() || node.transitions.iter().any(|track| track.running.is_some()) {
+            self.active.insert(id);
+        } else {
+            self.active.remove(&id);
+            if node.transitions.is_empty() {
+                self.nodes.remove(&id);
+            }
+        }
+    }
+
     fn retarget(&mut self, id: NodeId, prop: MotionProperty, from: Sample, to: Sample) -> bool {
         let transition = self
             .nodes
@@ -360,15 +372,12 @@ impl UiTree {
                 running,
             });
         }
-        let empty = node.transitions.is_empty() && node.player.is_none();
         for track in old {
             if let Some((values, _)) = track.running {
                 self.apply_motion(id, track.property, values[1], false);
             }
         }
-        if empty {
-            self.motion.remove(id);
-        }
+        self.motion.prune_idle(id);
     }
     pub fn set_animation(&mut self, id: NodeId, animation: Option<Animation>) {
         if self.kind(id).is_none() {
@@ -386,10 +395,10 @@ impl UiTree {
                 sampled: None,
             };
             player.tick(self, id, 0.0);
-            self.motion.active.insert(id);
             player
         });
         self.motion.nodes.entry(id).or_default().player = player;
+        self.motion.prune_idle(id);
     }
     /// Advances running motion and reports whether the frame changed or motion remains active.
     #[must_use]
@@ -408,17 +417,23 @@ impl UiTree {
                 }
             }
             // Timelines win over transitions on the same node.
-            busy |= node.player.as_mut().is_some_and(|p| p.tick(self, id, dt));
+            if let Some(player) = &mut node.player {
+                busy |= player.tick(self, id, dt);
+                if !player.animation.looping && !player.running(reduced) {
+                    node.player = None;
+                }
+            }
             busy |= running;
-            node.player.is_some() || running
+            let keep_active = node.player.is_some() || running;
+            if !keep_active && node.transitions.is_empty() {
+                nodes.remove(&id);
+            }
+            keep_active
         });
         self.motion.nodes = nodes;
         self.motion.active = active;
         self.reconcile_active_pointer_hover();
-        if let Some(root) = self.input.root {
-            busy |= self.tick_tooltips(root, dt);
-        }
-        busy
+        busy | self.tick_all_tooltips(dt)
     }
     fn apply_motion(
         &mut self,
@@ -482,5 +497,45 @@ impl KeyframeTrack {
             return Some(mix(from, self.property.value(to)?, t));
         }
         Some(from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{NodeKind, NodeStyle, UiTree};
+
+    use super::{Animation, Curve, MotionProperty, TransitionSpec};
+
+    #[test]
+    fn finished_or_cleared_motion_does_not_retain_empty_node_records() {
+        let mut tree = UiTree::new();
+        let finished = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let cleared = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let animation = Animation {
+            duration: 1.0,
+            curve: Curve::Linear,
+            looping: false,
+            essential: false,
+            tracks: Vec::new(),
+        };
+        tree.set_animation(finished, Some(animation.clone()));
+        tree.set_animation(cleared, Some(animation));
+        tree.set_animation(cleared, None);
+        tree.set_transitions(
+            cleared,
+            &[(
+                MotionProperty::Opacity,
+                TransitionSpec {
+                    duration: 0.0,
+                    curve: Curve::Linear,
+                },
+            )],
+        );
+        assert!(!tree.motion.nodes.contains_key(&cleared));
+        assert!(!tree.motion.active.contains(&cleared));
+        assert!(tree.has_active_animations());
+        let _ = tree.tick_animations(1.0);
+        assert!(tree.motion.nodes.is_empty());
+        assert!(tree.motion.active.is_empty());
     }
 }

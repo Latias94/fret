@@ -318,7 +318,11 @@ impl Editor {
         let viewport = find(&primary, "viewport")?;
         primary
             .tree
-            .set_viewport_content_size(viewport, Some(scene::EXTENT.map(|n| n as f32)));
+            .node_mut(viewport)
+            .and_then(|mut node| {
+                node.set_viewport_content_size(Some(scene::EXTENT.map(|n| n as f32)))
+            })
+            .unwrap_or_default();
         let hierarchy = Hierarchy::new(&primary, &mount, find(&primary, "hierarchy_list")?)?;
         let objects: Vec<_> = (0..GROUPS * GROUP_SIZE).map(SceneObject::new).collect();
         let inspector = BuiltInspector::from_reflect(
@@ -714,26 +718,38 @@ fn style_inspector(
     ui.widgets
         .bind_theme(&ui.tree, &mut ui.store, inspector.root, paths);
     let tree = &mut ui.tree;
-    let _ = tree.apply_property(inspector.root, "gap", &UiValue::F64(8.0));
+    let _ = tree
+        .node_mut(inspector.root)
+        .is_ok_and(|mut node| node.apply_property("gap", &UiValue::F64(8.0)));
     for category in ["Transform", "Rendering"] {
         let (header, content) = inspector
             .category_nodes(category)
             .expect("reflected category");
-        let _ = tree.apply_property(header, "padding", &UiValue::F64(6.0));
-        let _ = tree.apply_property(content, "gap", &UiValue::F64(3.0));
+        let _ = tree
+            .node_mut(header)
+            .is_ok_and(|mut node| node.apply_property("padding", &UiValue::F64(6.0)));
+        let _ = tree
+            .node_mut(content)
+            .is_ok_and(|mut node| node.apply_property("gap", &UiValue::F64(3.0)));
     }
     for (field, row) in &inspector.field_nodes {
-        let _ = tree.apply_property(*row, "height", &UiValue::F64(30.0));
-        let _ = tree.apply_property(*row, "padding-start", &UiValue::F64(7.0));
-        let _ = tree.apply_property(*row, "align-items", &UiValue::Str("center".into()));
-        let _ = tree.apply_property(
-            *row,
-            "justify-content",
-            &UiValue::Str("space-between".into()),
-        );
+        let _ = tree
+            .node_mut(*row)
+            .is_ok_and(|mut node| node.apply_property("height", &UiValue::F64(30.0)));
+        let _ = tree
+            .node_mut(*row)
+            .is_ok_and(|mut node| node.apply_property("padding-start", &UiValue::F64(7.0)));
+        let _ = tree.node_mut(*row).is_ok_and(|mut node| {
+            node.apply_property("align-items", &UiValue::Str("center".into()))
+        });
+        let _ = tree.node_mut(*row).is_ok_and(|mut node| {
+            node.apply_property("justify-content", &UiValue::Str("space-between".into()))
+        });
         if let Some(path) = ui.store.find_path(field) {
             for &editor in inspector.editor_nodes(path) {
-                let _ = tree.apply_property(editor, "padding", &UiValue::F64(5.0));
+                let _ = tree
+                    .node_mut(editor)
+                    .is_ok_and(|mut node| node.apply_property("padding", &UiValue::F64(5.0)));
             }
         }
     }

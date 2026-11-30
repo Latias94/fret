@@ -1,5 +1,5 @@
 use fret_core::behaviors::{FocusCause, FocusRecovery, Layer, LayerKind};
-use fret_core::layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree};
+use fret_core::layout::{FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics};
 use fret_core::{
     ActiveInputDevice, InputEvent, NavDirection, NodeId, NodeKind, NodeStyle, SeatId, Transform2d,
     UiTree,
@@ -20,7 +20,9 @@ fn boxed(tree: &mut UiTree, parent: Option<NodeId>, style: NodeStyle, bounds: Re
     if let Some(parent) = parent {
         tree.append_child(parent, node).unwrap();
     }
-    tree.set_bounds(node, bounds);
+    tree.node_mut(node)
+        .and_then(|mut node| node.set_bounds(bounds))
+        .unwrap();
     node
 }
 
@@ -51,26 +53,26 @@ fn programmatic_focus_reveals_through_transformed_scrollers_up_to_the_surface_ro
         focus_style(),
         Rect::new(90.0, 105.0, 20.0, 10.0),
     );
-    tree.set_transform(
-        inner,
-        Transform2d {
-            translate: [0.0, 10.0],
-            scale: [2.0; 2],
-            origin: [0.0; 2],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    tree.set_transform(
-        item,
-        Transform2d {
-            translate: [5.0; 2],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    tree.node_mut(inner)
+        .and_then(|mut node| {
+            node.set_transform(Transform2d {
+                translate: [0.0, 10.0],
+                scale: [2.0; 2],
+                origin: [0.0; 2],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    tree.node_mut(item)
+        .and_then(|mut node| {
+            node.set_transform(Transform2d {
+                translate: [5.0; 2],
+                ..Default::default()
+            })
+        })
+        .unwrap();
 
-    assert_ne!(tree.hit_test(root, 80.0, 30.0), Some(item));
+    assert_ne!(tree.hit_test(root, [80.0, 30.0]), Some(item));
     assert!(tree.set_focus_in(root, item));
     assert_eq!(tree.focused(), Some(item));
     assert_eq!(tree.scroll_offset(inner), [35.0, 30.0]);
@@ -80,7 +82,7 @@ fn programmatic_focus_reveals_through_transformed_scrollers_up_to_the_surface_ro
         tree.visual_bounds(item),
         Some(Rect::new(60.0, 20.0, 40.0, 20.0))
     );
-    assert_eq!(tree.hit_test(root, 80.0, 30.0), Some(item));
+    assert_eq!(tree.hit_test(root, [80.0, 30.0]), Some(item));
 }
 
 #[test]
@@ -117,7 +119,7 @@ fn restored_focus_reveals_an_offscreen_recovery_target() {
     assert_eq!(tree.focused(), Some(target));
     assert_eq!(tree.focus_cause(), FocusCause::Restored);
     assert_eq!(tree.scroll_offset(root), [0.0, 60.0]);
-    assert_eq!(tree.hit_test(root, 5.0, 35.0), Some(target));
+    assert_eq!(tree.hit_test(root, [5.0, 35.0]), Some(target));
 }
 
 #[test]
@@ -163,7 +165,7 @@ fn opening_a_menu_reveals_its_initial_focus_inside_the_layer() {
     assert_eq!(tree.focused(), Some(item));
     assert_eq!(tree.scroll_offset(menu), [0.0, 30.0]);
     assert_eq!(tree.scroll_offset(background), [0.0; 2]);
-    assert_eq!(tree.hit_test(root, 5.0, 60.0), Some(item));
+    assert_eq!(tree.hit_test(root, [5.0, 60.0]), Some(item));
 }
 
 #[test]
@@ -185,26 +187,23 @@ fn gamepad_focus_for_another_seat_reveals_a_clipped_item() {
     });
     let first = tree.spawn_child(root, NodeKind::Box, item.clone()).unwrap();
     let target = tree.spawn_child(root, NodeKind::Box, item).unwrap();
-    layout_tree(
-        &mut tree,
-        ViewportMetrics::new((30.0, 30.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([30.0, 30.0])));
 
     let seat = SeatId(1);
     assert!(tree.set_focus_for_seat(root, seat, first));
     assert_eq!(tree.scroll_offset(root), [0.0; 2]);
-    let response = tree.dispatch_input(
+    let response = tree.dispatch(
         root,
         InputEvent::Navigate {
             seat,
             direction: NavDirection::Down,
             device: ActiveInputDevice::Gamepad,
         },
+        Default::default(),
     );
     assert!(response.consumed);
     assert_eq!(tree.focused_for_seat(seat), Some(target));
     assert_eq!(tree.focused(), None);
     assert_eq!(tree.scroll_offset(root), [0.0, 40.0]);
-    assert_eq!(tree.hit_test(root, 5.0, 25.0), Some(target));
+    assert_eq!(tree.hit_test(root, [5.0, 25.0]), Some(target));
 }

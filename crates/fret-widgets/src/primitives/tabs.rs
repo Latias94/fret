@@ -86,7 +86,9 @@ impl TabPage {
         semantics.size_of_set = Some(len);
         semantics.controls.clear();
         semantics.controls.extend(self.panel);
-        tree.set_semantics(self.header, Some(semantics));
+        tree.node_mut(self.header)
+            .and_then(|mut node| node.set_semantics(Some(semantics)))
+            .unwrap_or_default();
     }
 }
 
@@ -109,7 +111,9 @@ impl TabSet {
             .unwrap_or_else(|| SemanticsNode::new(SemanticsRole::Tabs));
         semantics.orientation = Some(self.orientation);
         semantics.size_of_set = Some(self.pages.len());
-        tree.set_semantics(self.strip, Some(semantics));
+        tree.node_mut(self.strip)
+            .and_then(|mut node| node.set_semantics(Some(semantics)))
+            .unwrap_or_default();
         for (index, page) in self.pages.iter().enumerate() {
             page.sync_semantics(tree, index, self.pages.len());
         }
@@ -160,12 +164,14 @@ impl Widgets {
         config: Tabs,
     ) -> Result<TabSet, TreeError> {
         let vertical = config.orientation == Orientation::Vertical;
-        tree.style_mut(root, |style| {
-            style.flex_direction = if vertical {
-                FlexDirection::Row
-            } else {
-                FlexDirection::Column
-            };
+        tree.node_mut(root).and_then(|mut node| {
+            node.edit_style(|style| {
+                style.flex_direction = if vertical {
+                    FlexDirection::Row
+                } else {
+                    FlexDirection::Column
+                };
+            })
         })?;
         let strip_style = if vertical {
             column()
@@ -486,13 +492,14 @@ fn spawn_panel(
         NodeKind::Box,
         column().with(|style| style.display = display),
     )?;
-    tree.set_semantics(
-        panel,
-        Some(
-            SemanticsNode::new(SemanticsRole::TabPanel)
-                .with(|semantics| semantics.labelled_by = Some(header)),
-        ),
-    );
+    tree.node_mut(panel)
+        .and_then(|mut node| {
+            node.set_semantics(Some(
+                SemanticsNode::new(SemanticsRole::TabPanel)
+                    .with(|semantics| semantics.labelled_by = Some(header)),
+            ))
+        })
+        .unwrap_or_default();
     Ok(panel)
 }
 

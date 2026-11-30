@@ -20,12 +20,13 @@ fn field(tree: &mut UiTree, value: &str, multiline: bool) -> NodeId {
 
 fn key(tree: &mut UiTree, root: NodeId, stroke: KeyStroke) {
     assert!(
-        tree.dispatch_input(
+        tree.dispatch(
             root,
             InputEvent::KeyDown {
                 stroke,
                 repeat: false,
             },
+            Default::default()
         )
         .consumed
     );
@@ -59,19 +60,24 @@ fn redo(tree: &mut UiTree, root: NodeId) {
 
 fn commit(tree: &mut UiTree, root: NodeId, text: &str) {
     assert!(
-        tree.dispatch_input(root, InputEvent::TextCommit(text.into()))
-            .consumed
+        tree.dispatch(
+            root,
+            InputEvent::TextCommit(text.into()),
+            Default::default()
+        )
+        .consumed
     );
 }
 
 fn preedit(tree: &mut UiTree, root: NodeId, text: &str) {
     assert!(
-        tree.dispatch_input(
+        tree.dispatch(
             root,
             InputEvent::ImePreedit {
                 text: text.into(),
                 selection_utf16: Some(Utf16Range::new(0, 0)),
             },
+            Default::default()
         )
         .consumed
     );
@@ -191,7 +197,9 @@ fn history_evicts_old_edits_at_the_entry_and_byte_limits() {
 fn undo_and_ime_cancel_restore_visual_affinity_at_a_soft_wrap() {
     let mut tree = UiTree::new();
     let id = field(&mut tree, "aa aa aa", true);
-    tree.set_bounds(id, Rect::new(0.0, 0.0, 53.0, 100.0));
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 53.0, 100.0)))
+        .unwrap();
     assert!(tree.set_focus_in(id, id));
     let mut text = TextLayoutCache::new();
     assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
@@ -235,7 +243,9 @@ fn external_text_replacement_invalidates_only_that_editors_history() {
     undo(&mut tree, root);
     assert_eq!(draft(&tree, second), "secondb");
 
-    tree.set_text(second, "外").unwrap();
+    tree.node_mut(second)
+        .and_then(|mut node| node.set_text("外"))
+        .unwrap();
     redo(&mut tree, root);
     undo(&mut tree, root);
     assert_eq!(draft(&tree, second), "外");
@@ -346,9 +356,15 @@ fn pointer_and_programmatic_blur_commit_preedit_after_escape_cancels() {
         let next = field(&mut tree, "", false);
         tree.append_child(root, id).unwrap();
         tree.append_child(root, next).unwrap();
-        tree.set_bounds(root, Rect::new(0.0, 0.0, 180.0, 30.0));
-        tree.set_bounds(id, Rect::new(0.0, 0.0, 90.0, 30.0));
-        tree.set_bounds(next, Rect::new(90.0, 0.0, 90.0, 30.0));
+        tree.node_mut(root)
+            .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 180.0, 30.0)))
+            .unwrap();
+        tree.node_mut(id)
+            .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 90.0, 30.0)))
+            .unwrap();
+        tree.node_mut(next)
+            .and_then(|mut node| node.set_bounds(Rect::new(90.0, 0.0, 90.0, 30.0)))
+            .unwrap();
         bind(&mut tree, id, policy);
         assert!(tree.set_focus_in(root, id));
         assert!(tree.set_text_selection_utf16(id, [3, 1]));
@@ -364,14 +380,14 @@ fn pointer_and_programmatic_blur_commit_preedit_after_escape_cancels() {
         preedit(&mut tree, root, "北京");
         assert_actions(&mut tree, id, &[]);
         if pointer {
-            let _ = tree.dispatch_input(
+            let _ = tree.dispatch(
                 root,
                 InputEvent::PointerDown {
                     id: PointerId::Mouse,
-                    x: 120.0,
-                    y: 15.0,
                     button: PointerButton::Primary,
+                    point: [120.0, 15.0],
                 },
+                Default::default(),
             );
         } else {
             assert!(tree.set_focus_in(root, next));
@@ -402,7 +418,7 @@ fn window_blur_ends_preedit_and_rejects_late_text_and_commands() {
     preedit(&mut tree, field, "仮");
     assert_eq!(draft(&tree, field), "仮b");
     assert!(
-        tree.dispatch_input(field, InputEvent::WindowFocus(false))
+        tree.dispatch(field, InputEvent::WindowFocus(false), Default::default())
             .consumed
     );
     assert!(tree.is_text_editing(field));
@@ -423,13 +439,13 @@ fn window_blur_ends_preedit_and_rejects_late_text_and_commands() {
             repeat: false,
         },
     ] {
-        assert!(!tree.dispatch_input(field, event).consumed);
+        assert!(!tree.dispatch(field, event, Default::default()).consumed);
     }
     assert_eq!(
         tree.selected_range_utf16(field),
         Some(Utf16Range::new(0, 1))
     );
-    let _ = tree.dispatch_input(field, InputEvent::WindowFocus(true));
+    let _ = tree.dispatch(field, InputEvent::WindowFocus(true), Default::default());
     commit(&mut tree, field, "確");
     assert_eq!(draft(&tree, field), "確b");
 }
@@ -439,10 +455,13 @@ fn secret_range_reads_word_keys_and_undo_do_not_expose_history() {
     use fret_core::semantics::{SemanticsFlags, SemanticsNode};
     let mut tree = UiTree::new();
     let field = field(&mut tree, "abc def", false);
-    tree.set_semantics(
-        field,
-        Some(SemanticsNode::default().with(|node| node.flags = SemanticsFlags::SECRET)),
-    );
+    tree.node_mut(field)
+        .and_then(|mut node| {
+            node.set_semantics(Some(
+                SemanticsNode::default().with(|node| node.flags = SemanticsFlags::SECRET),
+            ))
+        })
+        .unwrap();
     assert!(tree.set_focus_in(field, field));
     assert_eq!(
         tree.text_for_range_utf16(field, Utf16Range::new(0, 3)),
@@ -467,8 +486,8 @@ fn secret_range_reads_word_keys_and_undo_do_not_expose_history() {
         KeyStroke::logical(KeyCode::Backspace, word),
     );
     assert_eq!(draft(&tree, field), "abc d");
-    let _ = tree.dispatch_input(field, InputEvent::WindowFocus(false));
-    let _ = tree.dispatch_input(field, InputEvent::WindowFocus(true));
+    let _ = tree.dispatch(field, InputEvent::WindowFocus(false), Default::default());
+    let _ = tree.dispatch(field, InputEvent::WindowFocus(true), Default::default());
     undo(&mut tree, field);
     assert_eq!(draft(&tree, field), "abc d");
     commit(&mut tree, field, "Z");
@@ -476,6 +495,41 @@ fn secret_range_reads_word_keys_and_undo_do_not_expose_history() {
     assert!(tree.set_focus_in(field, field));
     undo(&mut tree, field);
     assert_eq!(draft(&tree, field), "abc dZ");
+}
+
+#[test]
+fn enter_clears_secret_undo_and_redo_without_discarding_the_draft() {
+    use fret_core::semantics::{SemanticsFlags, SemanticsNode};
+
+    for policy in [CommitPolicy::Enter, CommitPolicy::Blur] {
+        let mut tree = UiTree::new();
+        let field = field(&mut tree, "a", false);
+        tree.node_mut(field)
+            .and_then(|mut node| {
+                node.set_semantics(Some(
+                    SemanticsNode::default().with(|node| node.flags = SemanticsFlags::SECRET),
+                ))
+            })
+            .unwrap();
+        bind(&mut tree, field, policy);
+        assert!(tree.set_focus_in(field, field));
+        commit(&mut tree, field, "b");
+        assert!(tree.paste_text(field, "c", ChangeSource::Keyboard));
+        undo(&mut tree, field);
+        assert_eq!(draft(&tree, field), "ab");
+
+        press(&mut tree, field, KeyCode::Enter);
+        assert_eq!(tree.is_text_editing(field), policy == CommitPolicy::Blur);
+        tree.set_text_editing(field, true);
+        redo(&mut tree, field);
+        assert_eq!(draft(&tree, field), "ab", "{policy:?}");
+        undo(&mut tree, field);
+        assert_eq!(draft(&tree, field), "ab", "{policy:?}");
+
+        commit(&mut tree, field, "d");
+        undo(&mut tree, field);
+        assert_eq!(draft(&tree, field), "ab", "{policy:?}");
+    }
 }
 
 #[test]
@@ -489,12 +543,13 @@ fn every_single_line_insertion_strips_breaks_and_preserves_ime_selection() {
     assert!(tree.paste_text(id, text, ChangeSource::Keyboard));
     assert_eq!(draft(&tree, id), "A💖BA💖B");
     assert!(
-        tree.dispatch_input(
+        tree.dispatch(
             id,
             InputEvent::ImePreedit {
                 text: text.into(),
                 selection_utf16: Some(Utf16Range::new(4, 6)),
-            }
+            },
+            Default::default()
         )
         .consumed
     );
@@ -534,12 +589,13 @@ fn unknown_editor_shortcuts_do_not_move_or_delete_text() {
     ] {
         assert!(
             !tree
-                .dispatch_input(
+                .dispatch(
                     id,
                     InputEvent::KeyDown {
                         stroke: KeyStroke::logical(code, unsupported),
                         repeat: false
-                    }
+                    },
+                    Default::default()
                 )
                 .consumed
         );

@@ -761,7 +761,7 @@ impl DataStore {
                 let binding = &mut subs.bindings[id];
                 match (binding.prop.as_str(), binding.pending, &binding.previous) {
                     ("value", None | Some(Unchanged), Some(value)) => {
-                        let patched = tree.apply_property(binding.node, "value", value);
+                        let patched = tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property("value", value));
                         stats.bindings_patched += usize::from(patched);
                     }
                     ("value", ..) => binding.enqueue(id, &mut subs.work, Forced),
@@ -781,7 +781,7 @@ impl DataStore {
                 if !binding.animated {
                     let introduces_material = binding.prop == "material"
                         && !matches!(tree.kind(binding.node), Some(NodeKind::Custom { .. }));
-                    let patched = tree.apply_property(binding.node, &binding.prop, &value);
+                    let patched = tree.node_mut(binding.node).is_ok_and(|mut node| node.apply_property(&binding.prop, &value));
                     stats.bindings_patched += usize::from(patched);
                     if patched && introduces_material { promoted.push((binding.node, binding.owner)); }
                 }
@@ -802,7 +802,7 @@ impl DataStore {
                     .and_then(|binding| binding.previous.as_ref())
                     .or_else(|| self.mounts.get(&owner)?.changes.prop(node, "vertex-count"));
                 if let Some(count) = count {
-                    stats.bindings_patched += usize::from(tree.apply_property(node, "vertex-count", count));
+                    stats.bindings_patched += usize::from(tree.node_mut(node).is_ok_and(|mut node| node.apply_property("vertex-count", count)));
                 }
             }
             stats

@@ -67,7 +67,7 @@ fn hosted_frames_measure_new_and_resized_custom_leaves_before_extracting_paint()
     let root = mount.root();
     let mut app = ChartApp { mount };
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
-    let input = SurfaceFrameInput::new(root, ViewportMetrics::new((180.0, 180.0)), 2.0, 0.0);
+    let input = SurfaceFrameInput::new(root, ViewportMetrics::new([180.0, 180.0]), 2.0, 0.0);
 
     ui.layout_with_app(CHART_SURFACE, input, &mut app);
     assert!(ui.tree.children(root).is_empty());

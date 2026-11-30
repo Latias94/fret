@@ -131,7 +131,7 @@ records! {
         /// A focused editor received the key and can accept its native text as a follow-up event.
         pub accepts_text: bool,
         pub target: Option<NodeId>, pub viewport_hit: Option<(NodeId, [f32; 2])>,
-        pub cursor: CursorIcon, pub pointer_lock: Option<bool>,
+        pub pointer_lock: Option<bool>,
     }
     #[derive(Clone, PartialEq, Copy, Eq)]
     pub struct PointerCapture {
@@ -284,7 +284,7 @@ macro_rules! input_events {
         #[derive(Debug, Clone, PartialEq)]
         #[non_exhaustive]
         pub enum InputEvent {
-            $($event { id: PointerId, x: f32, y: f32, $($arg: $ty),+ },)*
+            $($event { id: PointerId, point: [f32; 2], $($arg: $ty),+ },)*
             $($other)*
         }
 
@@ -292,14 +292,14 @@ macro_rules! input_events {
         pub enum PointerPhase { $($phase($($ty),+),)* }
         impl PointerPhase {
             fn event(self) -> EventKind { match self { $(Self::$phase(..) => EventKind::$event,)* } }
-            pub fn at(self, id: PointerId, [x, y]: [f32; 2]) -> InputEvent {
-                match self { $(Self::$phase($($arg),+) => InputEvent::$event { id, x, y, $($arg),+ },)* }
+            pub fn at(self, id: PointerId, point: [f32; 2]) -> InputEvent {
+                match self { $(Self::$phase($($arg),+) => InputEvent::$event { id, point, $($arg),+ },)* }
             }
         }
         impl InputEvent {
             fn pointer(&self) -> Option<PointerInput> {
                 match *self {
-                    $(Self::$event { id, x, y, $($arg),+ } => Some(PointerInput { id, point: [x, y], phase: PointerPhase::$phase($($arg),+) }),)*
+                    $(Self::$event { id, point, $($arg),+ } => Some(PointerInput { id, point, phase: PointerPhase::$phase($($arg),+) }),)*
                     _ => None,
                 }
             }
@@ -342,8 +342,8 @@ input_events! {
     other {
         PointerLeave { id: PointerId },
         PointerCancel { id: PointerId },
-        ExternalFileHover { paths: Vec<PathBuf>, x: f32, y: f32 },
-        ExternalFileDrop { paths: Vec<PathBuf>, x: f32, y: f32 },
+        ExternalFileHover { paths: Vec<PathBuf>, point: [f32; 2] },
+        ExternalFileDrop { paths: Vec<PathBuf>, point: [f32; 2] },
         ExternalFileLeave,
         WindowFocus(bool),
         KeyDown { stroke: KeyStroke, repeat: bool },
@@ -369,6 +369,7 @@ impl InputEvent {
 }
 
 type InputPath = SmallVec<[NodeId; 16]>;
+const MAX_PENDING_CUES: usize = 1024;
 type DropHit = (NodeId, DropZone);
 pub type DropAllowed<'a> =
     dyn Fn(&UiTree, Option<NodeId>, NodeId, &DragPayload, DropZone) -> bool + 'a;
@@ -377,6 +378,23 @@ pub type DropAllowed<'a> =
 struct InputFilters<'a> {
     drop: &'a DropAllowed<'a>,
     hit: Option<&'a HitFilter<'a>>,
+}
+
+/// Caller policies used together for the duration of one input dispatch.
+#[derive(Clone, Copy, Default)]
+pub struct DispatchOptions<'a> {
+    pub drop_allowed: Option<&'a DropAllowed<'a>>,
+    pub hit_filter: Option<&'a HitFilter<'a>>,
+}
+
+impl std::fmt::Debug for DispatchOptions<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DispatchOptions")
+            .field("drop_allowed", &self.drop_allowed.is_some())
+            .field("hit_filter", &self.hit_filter.is_some())
+            .finish()
+    }
 }
 
 records! {
@@ -390,7 +408,7 @@ records! {
     #[derive(Clone, Copy)]
     struct Press { point: [f32; 2], owner: NodeId, count: u8, shifted: bool }
     #[derive(Clone, Copy)]
-    struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll> }
+    struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, edit: bool }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ButtonState { Held, Suppressed, AwaitRelease, }
     #[derive(Clone, Copy)]
@@ -402,7 +420,7 @@ records! {
     #[derive(Default)]
     pub(crate) struct InputState {
         captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(PointerId, InputPath); 4]>, hover_path: InputPath,
-        pointer_positions: SmallVec<[PointerPosition; 4]>, hover_dirty: bool, cursor: CursorIcon,
+        pointer_positions: SmallVec<[PointerPosition; 4]>, hover_dirty: bool,
         gesture_slop: GestureSlop,
         gestures: gestures::GestureClock,
         buttons: SmallVec<[ButtonPress; 4]>, ancestor_path: InputPath,
@@ -412,7 +430,7 @@ records! {
         drag: Option<DragSession>,
         drag_preview: Option<NodeId>, drag_over: Option<DropHit>,
         file_hover: Option<files::FileHover>,
-        cues: Vec<UiCue>, actions: Vec<UiAction>, keymap: Keymap,
+        cues: Vec<UiCue>, cue_capacity: usize, actions: Vec<UiAction>, keymap: Keymap,
         pub(crate) activity: u64, pub(crate) root: Option<NodeId>, mouse_drift: [f32; 2],
         activation: Option<NodeId>, control_key: Option<NodeId>, navigation: Option<NavDirection>, pointer_lock: Option<bool>,
     }
@@ -442,22 +460,47 @@ impl UiTree {
             self.input.nodes.get_mut(id)
         }
     }
+    fn prune_input_node(&mut self, id: NodeId) {
+        if self.input.nodes.get(id).is_some_and(|node| {
+            node.context.is_none()
+                && node.cues.is_empty()
+                && node.actions.is_empty()
+                && node.bindings.is_empty()
+                && node.capture.is_empty()
+                && !node.owns_activation
+                && !node.touch_drag
+                && node.control_keys.is_empty()
+                && node.action_string_limit.is_none()
+        }) {
+            self.input.nodes.remove(id);
+        }
+    }
     accessors! {
         pub fn set_cue(&mut self, id: NodeId, trigger: CueTrigger, cue: Option<CueSpec>) -> () = {
             if let Some(node) = self.input_node(id, cue.is_some()) {
                 node.cues.retain(|(kind, _)| *kind != trigger);
                 node.cues.extend(cue.map(|cue| (trigger, cue)));
             }
+            self.prune_input_node(id);
         };
-        /// Queues the node's configured cue for an interaction handled by a controller.
+        /// Enables collection of up to `capacity` pending cues. Zero disables collection.
+        /// Capacity is capped at 1024. Excess cues are dropped in arrival order.
+        pub fn set_cue_capacity(&mut self, capacity: usize) -> () = {
+            self.input.cue_capacity = capacity.min(MAX_PENDING_CUES);
+            if capacity == 0 { self.input.cues = Vec::new(); }
+            else { self.input.cues.truncate(self.input.cue_capacity); }
+        };
+        /// Attempts to queue the node's cue and reports whether one was configured.
         #[must_use]
         pub fn emit_cue(&mut self, source: NodeId, trigger: CueTrigger, source_kind: ChangeSource, seat: SeatId, screen_pos: [f32; 2]) -> bool = {
             let cue = self.input.nodes.get(source).and_then(|node| node.cues.iter().find(|(kind, _)| *kind == trigger));
             let Some((_, cue)) = cue else { return false };
-            self.input.cues.push(UiCue { source, trigger, cue: cue.cue.clone(), haptic: cue.haptic, source_kind, seat, screen_pos });
+            if self.input.cues.len() < self.input.cue_capacity {
+                self.input.cues.push(UiCue { source, trigger, cue: cue.cue.clone(), haptic: cue.haptic, source_kind, seat, screen_pos });
+            }
             true
         };
-        pub fn drain_cues(&mut self) -> Vec<UiCue> = std::mem::take(&mut self.input.cues);
+        pub fn drain_cues(&mut self) -> std::vec::Drain<'_, UiCue> = self.input.cues.drain(..);
         pub fn emit_action(&mut self, action: UiAction) -> () = {
             // Check on admission so a queued write stays bounded after its source is removed.
             if let UiAction::SetPath { source, mode, .. } = &action {
@@ -471,8 +514,6 @@ impl UiTree {
             self.input.actions.push(action);
         };
         pub fn drain_actions(&mut self) -> std::vec::Drain<'_, UiAction> = self.input.actions.drain(..);
-        #[must_use]
-        pub fn take_actions(&mut self) -> Vec<UiAction> = std::mem::take(&mut self.input.actions);
         pub fn retain_actions(&mut self, keep: impl FnMut(&UiAction) -> bool) -> () = self.input.actions.retain(keep);
         pub fn pending_actions(&self) -> &[UiAction] = &self.input.actions;
         pub fn has_input_output(&self) -> bool = !self.input.actions.is_empty() || !self.input.cues.is_empty();
@@ -488,6 +529,7 @@ impl UiTree {
         /// Sets the byte limit for strings in SetPath actions emitted by this node.
         pub fn set_action_string_limit(&mut self, id: NodeId, limit: Option<usize>) -> () = {
             if let Some(node) = self.input_node(id, limit.is_some()) { node.action_string_limit = limit; }
+            self.prune_input_node(id);
         };
         pub fn set_click_action(&mut self, id: NodeId, action: Option<ActionId>) -> () = {
             if self.event_action(id, &EventKind::Click) != action
@@ -495,6 +537,7 @@ impl UiTree {
                 node.actions.retain(|(name, _)| *name != EventKind::Click);
                 node.actions.extend(action.map(|action| (EventKind::Click, action)));
                 self.mark_semantics(id);
+                self.prune_input_node(id);
             }
         };
         fn cancel_bound_edits(&mut self, source: NodeId, source_kind: ChangeSource) -> () = {
@@ -532,6 +575,7 @@ impl UiTree {
             list.clear();
             list.extend(items.iter().cloned());
         }
+        self.prune_input_node(id);
     }
     accessors! {
         pub(crate) fn event_action(&self, id: NodeId, event: &EventKind) -> Option<ActionId> =
@@ -565,10 +609,12 @@ impl UiTree {
         /// Gives a control first claim on activation and pointer gestures over its ancestors.
         pub fn set_control_activation(&mut self, id: NodeId, enabled: bool) -> () = {
             if let Some(node) = self.input_node(id, enabled) { node.owns_activation = enabled; }
+            if !enabled { self.prune_input_node(id); }
         };
         /// Reserves touch motion for a control's drag before ancestor scrolling.
         pub fn set_touch_drag(&mut self, id: NodeId, enabled: bool) -> () = {
             if let Some(node) = self.input_node(id, enabled) { node.touch_drag = enabled; }
+            if !enabled { self.prune_input_node(id); }
         };
         fn owns_activation(&self, id: NodeId) -> bool = self.is_text_input(id) || self.is_text_selectable(id)
             || self.input.nodes.get(id).is_some_and(|node| node.owns_activation);
@@ -636,53 +682,18 @@ impl UiTree {
         }) || cue
             || editing
     }
-    accessors! {
-        #[must_use]
-        pub fn dispatch_input(&mut self, root: NodeId, event: InputEvent) -> InputResponse =
-            self.dispatch_input_with_drop(root, event, &|_, _, _, _, _| true);
-    }
-    /// Rechecks the host's drop policy before highlighting a target and before emitting a drop.
+    /// Routes one surface-local input with the caller's current hit and drop policies.
     #[must_use]
-    pub fn dispatch_input_with_drop(
+    pub fn dispatch(
         &mut self,
         root: NodeId,
         event: InputEvent,
-        drop_allowed: &DropAllowed<'_>,
+        options: DispatchOptions<'_>,
     ) -> InputResponse {
-        self.dispatch(
-            root,
-            event,
-            InputFilters {
-                drop: drop_allowed,
-                hit: None,
-            },
-        )
-    }
-
-    /// Refines pointer hit-testing with a caller predicate for this dispatch.
-    #[must_use]
-    pub fn dispatch_input_with_hit_filter(
-        &mut self,
-        root: NodeId,
-        event: InputEvent,
-        hit: Option<&HitFilter<'_>>,
-    ) -> InputResponse {
-        self.dispatch(
-            root,
-            event,
-            InputFilters {
-                drop: &|_, _, _, _, _| true,
-                hit,
-            },
-        )
-    }
-
-    fn dispatch(
-        &mut self,
-        root: NodeId,
-        event: InputEvent,
-        filters: InputFilters<'_>,
-    ) -> InputResponse {
+        let filters = InputFilters {
+            drop: options.drop_allowed.unwrap_or(&|_, _, _, _, _| true),
+            hit: options.hit_filter,
+        };
         self.track_observation(|stats| stats.input_events += 1);
         let seat = event.seat();
         let primary = seat == SeatId::PRIMARY;
@@ -698,6 +709,7 @@ impl UiTree {
         let mut path = std::mem::take(&mut self.input.ancestor_path);
         path.clear();
         let pointer = event.pointer();
+        let window_blurred = matches!(event, InputEvent::WindowFocus(false));
         let cancel_tooltip = matches!(
             event,
             InputEvent::PointerDown { .. }
@@ -706,7 +718,6 @@ impl UiTree {
                 | InputEvent::ExternalFileDrop { .. }
                 | InputEvent::KeyDown { .. }
                 | InputEvent::Cancel { .. }
-                | InputEvent::WindowFocus(false)
         );
         let mut response = if let Some(pointer) = pointer {
             self.pointer(root, pointer, &mut path, filters)
@@ -740,12 +751,14 @@ impl UiTree {
                     }
                     InputResponse::default()
                 }
-                InputEvent::ExternalFileHover { paths, x, y } => {
-                    self.hover_external_files(root, [x, y], &paths, filters.hit)
-                }
-                InputEvent::ExternalFileDrop { paths, x, y } => {
-                    self.drop_external_files(root, [x, y], paths, filters.hit)
-                }
+                InputEvent::ExternalFileHover {
+                    paths,
+                    point: [x, y],
+                } => self.hover_external_files(root, [x, y], &paths, filters.hit),
+                InputEvent::ExternalFileDrop {
+                    paths,
+                    point: [x, y],
+                } => self.drop_external_files(root, [x, y], paths, filters.hit),
                 InputEvent::ExternalFileLeave => self.leave_external_files(root),
                 event => self.dispatch_keys(root, event, &mut path),
             }
@@ -759,15 +772,37 @@ impl UiTree {
         if primary {
             if cancel_tooltip {
                 self.cancel_tooltip(root);
-            } else if pointer.is_some() || self.has_tooltip_work() {
+            } else if !window_blurred && (pointer.is_some() || self.has_tooltip_work()) {
                 let _ = self.tick_tooltips(root, 0.0);
             }
-            self.refresh_mouse_cursor(root);
             response.pointer_lock = self.take_pointer_lock_request();
         }
-        if pointer.is_some_and(|pointer| pointer.id == PointerId::Mouse) {
-            response.cursor = self.cursor_icon();
-        }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NodeKind, NodeStyle};
+
+    #[test]
+    fn clearing_input_configuration_releases_the_last_sparse_entry() {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.set_key_context(node, None);
+        tree.set_control_keys(node, ControlKeys::empty());
+        assert!(tree.input.nodes.get(node).is_none());
+
+        tree.set_key_context(node, Some(ContextTag("panel".into())));
+        tree.set_control_keys(node, ControlKeys::EDGES);
+        tree.set_key_context(node, None);
+        assert!(tree.has_control_keys(node));
+        tree.set_control_keys(node, ControlKeys::empty());
+        assert!(tree.input.nodes.get(node).is_none());
+
+        tree.set_key_context(node, Some(ContextTag("panel".into())));
+        tree.set_key_context(node, None);
+        assert!(tree.input.nodes.get(node).is_none());
     }
 }

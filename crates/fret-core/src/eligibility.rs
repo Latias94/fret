@@ -1,0 +1,132 @@
+//! The node-local part of layout, presentation, and interaction eligibility.
+
+use crate::{
+    NodeId, NodeKind, PointerEvents, PseudoState, UiTree,
+    behaviors::{Interaction, LayerKind},
+    layout::Display,
+    semantics::SemanticsFlags as Flags,
+};
+
+/// Eligibility of one retained node before applying a surface's focus and layer scope.
+#[derive(Debug, Clone, Copy)]
+pub struct NodeEligibility {
+    presentation: Flags,
+    pointer_events: PointerEvents,
+    exiting: bool,
+    tooltip: bool,
+}
+
+impl NodeEligibility {
+    /// The node participates in paint. Opacity and clips still determine pixel coverage.
+    pub fn is_painted(self) -> bool {
+        !self.presentation.contains(Flags::HIDDEN)
+    }
+
+    pub fn is_focus_eligible(self) -> bool {
+        self.is_painted() && !self.exiting && !self.tooltip && !self.is_disabled()
+    }
+
+    /// Whether the node's own shape participates in geometric picking.
+    /// Disabled nodes remain obstacles but cannot activate or capture.
+    pub fn is_pointer_hittable(self) -> bool {
+        self.is_pointer_branch() && self.pointer_events == PointerEvents::Auto
+    }
+
+    pub fn is_cursor_visible(self) -> bool {
+        self.is_pointer_branch()
+    }
+
+    /// A disabled target still occupies geometry from which an enabled ancestor can scroll.
+    pub fn is_scroll_passthrough(self) -> bool {
+        self.is_pointer_branch()
+    }
+
+    pub fn is_a11y_projected(self) -> bool {
+        Self::projects_semantics(self.semantic_flags())
+    }
+
+    /// Projects flags already resolved for a branch, including ancestor presentation.
+    pub fn projects_semantics(flags: Flags) -> bool {
+        !flags.intersects(Flags::HIDDEN | Flags::DEBUG_OVERLAY)
+    }
+
+    /// Whether a projected semantic node can receive interaction.
+    pub fn semantics_allow_interaction(flags: Flags) -> bool {
+        Self::projects_semantics(flags) && !flags.contains(Flags::DISABLED)
+    }
+
+    pub(crate) fn is_inspectable(self) -> bool {
+        self.is_painted() && !self.presentation.contains(Flags::DEBUG_OVERLAY)
+    }
+
+    pub(crate) fn is_pointer_branch(self) -> bool {
+        self.is_painted()
+            && !self.exiting
+            && !self.tooltip
+            && self.pointer_events != PointerEvents::None
+    }
+
+    pub(crate) fn allows(self, intent: Interaction) -> bool {
+        self.is_focus_eligible()
+            && match intent {
+                Interaction::Pointer => self.is_pointer_branch(),
+                Interaction::Edit => !self.is_read_only(),
+                _ => true,
+            }
+    }
+
+    pub(crate) fn is_read_only(self) -> bool {
+        self.presentation.contains(Flags::READ_ONLY)
+    }
+
+    pub(crate) fn is_disabled(self) -> bool {
+        self.presentation.contains(Flags::DISABLED)
+    }
+
+    pub(crate) fn presentation_flags(self) -> Flags {
+        self.presentation
+    }
+
+    pub(crate) fn semantic_flags(self) -> Flags {
+        let mut flags = self.presentation;
+        flags.set(Flags::HIDDEN, self.exiting || !self.is_painted());
+        flags
+    }
+}
+
+impl UiTree {
+    pub fn eligibility(&self, id: NodeId) -> NodeEligibility {
+        let mut presentation = self
+            .authored_semantics(id)
+            .map_or(Flags::empty(), |node| node.flags);
+        let style = self.styles.flags.get(id);
+        if style.is_none_or(|style| style.display == Display::None) || self.layers.is_closed(id) {
+            presentation.insert(Flags::HIDDEN);
+        }
+        let state = self.pseudo_state(id);
+        presentation.set(Flags::DISABLED, state.contains(PseudoState::DISABLED));
+        presentation.set(Flags::READ_ONLY, state.contains(PseudoState::READ_ONLY));
+        NodeEligibility {
+            presentation,
+            pointer_events: style.map_or(PointerEvents::None, |style| style.pointer_events),
+            exiting: state.contains(PseudoState::EXITING),
+            tooltip: self.layers.is_layer_root(id)
+                && self
+                    .layers
+                    .layer(id)
+                    .is_some_and(|layer| layer.kind == LayerKind::Tooltip),
+        }
+    }
+
+    pub(crate) fn is_text_selection_visible(&self, root: NodeId, id: NodeId) -> bool {
+        self.focused() == Some(id)
+            && self.selection_edit(id).is_some()
+            && self.can_interact_in(root, id, Interaction::Read)
+    }
+
+    pub(crate) fn text_is_painted(&self, id: NodeId) -> bool {
+        self.kind(id)
+            .is_some_and(|kind| matches!(kind, NodeKind::Text(_) | NodeKind::RichText(_)))
+            && self.eligibility(id).is_painted()
+    }
+}

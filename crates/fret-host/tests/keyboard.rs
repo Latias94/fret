@@ -48,7 +48,7 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
             modifiers,
             is_synthetic,
         }
-        .dispatch(|event| widgets.dispatch_input(tree, root, event));
+        .dispatch(|event| widgets.dispatch(tree, root, event, Default::default()));
     };
     let mut press = |tree: &mut UiTree, key, text, modifiers| {
         route(tree, key, text, modifiers, false, ElementState::Pressed);
@@ -112,12 +112,13 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
         ElementState::Pressed,
     );
     assert!(tree.drain_actions().next().is_none());
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         InputEvent::ImePreedit {
             text: "ni".into(),
             selection_utf16: Some(fret_core::Utf16Range::new(2, 2)),
         },
+        Default::default(),
     );
     route(
         &mut tree,
@@ -128,7 +129,11 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
         ElementState::Pressed,
     );
     assert_eq!(tree.text_edit(root).unwrap().draft(), format!("{prefix}ni"));
-    let _ = tree.dispatch_input(root, InputEvent::TextCommit("你".into()));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::TextCommit("你".into()),
+        Default::default(),
+    );
     tree.set_focus(None);
     route(
         &mut tree,
@@ -208,7 +213,7 @@ fn physical_primary_shortcuts_work_on_non_latin_layouts_and_shift_case_matches()
             right_alt: false,
             is_synthetic: false,
         }
-        .dispatch(|event| tree.dispatch_input(root, event));
+        .dispatch(|event| tree.dispatch(root, event, Default::default()));
     };
     press("Z", None, ctrl_shift);
     for (logical, letter) in [("с", b'c'), ("м", b'v'), ("ф", b'a'), ("я", b'z')] {
@@ -254,7 +259,7 @@ fn modified_dead_key_uses_unmodified_ascii_for_shortcuts_without_committing() {
         right_alt: false,
         is_synthetic: false,
     }
-    .dispatch(|event| tree.dispatch_input(root, event));
+    .dispatch(|event| tree.dispatch(root, event, Default::default()));
     assert!(matches!(
         tree.pending_actions(),
         [UiAction::Trigger {

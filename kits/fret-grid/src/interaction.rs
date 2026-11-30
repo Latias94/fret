@@ -197,7 +197,9 @@ impl Grid {
                 sem.role = SemanticsRole::Auto;
             }
             sem.size_of_set = None;
-            tree.set_semantics(root.node, Some(sem));
+            tree.node_mut(root.node)
+                .and_then(|mut node| node.set_semantics(Some(sem)))
+                .unwrap_or_default();
         }
         self.slots.pool.reconcile(tree, [], change);
         self.slots.targets.clear();
@@ -225,7 +227,9 @@ impl Grid {
         let mut sem = current.cloned().unwrap_or_default();
         sem.role = SemanticsRole::ListBox;
         sem.size_of_set = size;
-        tree.set_semantics(parent, Some(sem));
+        tree.node_mut(parent)
+            .and_then(|mut node| node.set_semantics(Some(sem)))
+            .unwrap_or_default();
     }
 
     pub(super) fn preserve_collection_role(&mut self, parent: NodeId) {
@@ -502,7 +506,8 @@ fn set_slot_geometry(tree: &mut UiTree, node: NodeId, tile: &GridTile) -> Result
         style.inset = inset;
         style.width = width;
         style.height = height;
-        tree.set_style(node, style)?;
+        tree.node_mut(node)
+            .and_then(|mut node| node.set_style(style))?;
     }
     Ok(())
 }

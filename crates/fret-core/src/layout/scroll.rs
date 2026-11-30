@@ -291,10 +291,34 @@ impl UiTree {
     }
 
     pub(crate) fn cancel_surface_scroll(&mut self, root: NodeId) -> bool {
+        self.retire_scroll_tracks(|tree, id, _| {
+            tree.is_within(id, root) || tree.layers.surface(tree.routed_root(id)) == Some(root)
+        })
+    }
+
+    pub(crate) fn stop_unheld_scroll_in(&mut self, root: NodeId) {
+        self.retire_scroll_tracks(|tree, id, track| !track.held && tree.is_within(id, root));
+    }
+
+    pub(crate) fn stop_blocked_scroll(&mut self, root: NodeId) {
+        self.retire_scroll_tracks(|tree, id, _| {
+            tree.surface_ancestors(id).any(|node| node == root)
+                && !tree.can_interact_in(root, id, crate::behaviors::Interaction::Pointer)
+        });
+    }
+
+    fn retire_scroll_tracks(
+        &mut self,
+        matches: impl Fn(&Self, NodeId, &ScrollTrack) -> bool,
+    ) -> bool {
+        let retired: smallvec::SmallVec<[_; 8]> = self
+            .scroll_motion
+            .tracks
+            .iter()
+            .filter_map(|(&id, track)| matches(self, id, track).then_some(id))
+            .collect();
         let mut changed = false;
-        while let Some(id) = self.scroll_motion.tracks.keys().copied().find(|&id| {
-            self.is_within(id, root) || self.layers.surface(self.routed_root(id)) == Some(root)
-        }) {
+        for id in retired {
             changed |= self.stop_scroll_motion(id);
         }
         changed

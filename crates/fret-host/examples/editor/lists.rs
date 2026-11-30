@@ -113,7 +113,10 @@ impl VirtualRows {
                         ..EdgeInsets::default()
                     };
                 });
-                ui.tree.set_style(node, style).expect("pooled row layout");
+                ui.tree
+                    .node_mut(node)
+                    .and_then(|mut node| node.set_style(style))
+                    .expect("pooled row layout");
             }
         }
     }
@@ -259,7 +262,9 @@ impl Hierarchy {
                             ..EdgeInsets::ZERO
                         };
                     });
-                    tree.set_style(row, style).expect("sector row layout");
+                    tree.node_mut(row)
+                        .and_then(|mut node| node.set_style(style))
+                        .expect("sector row layout");
                     let fret_widgets::TreeRowParts { fold, label, .. } =
                         widgets.tree_row_parts(row).expect("sector row parts");
                     text_style(tree, fold, 13.0, colors.accent);
@@ -281,7 +286,8 @@ impl Hierarchy {
 
 fn set_selected(tree: &mut UiTree, row: NodeId, selected: bool, color: Color) {
     tree.set_pseudo_state(row, PseudoState::SELECTED, selected);
-    tree.set_background(row, if selected { color } else { Color::TRANSPARENT })
+    tree.node_mut(row)
+        .and_then(|mut node| node.set_background(if selected { color } else { Color::TRANSPARENT }))
         .expect("sector row color");
 }
 
@@ -372,17 +378,17 @@ impl Console {
         let (variable, colors) = (self.variable, self.colors);
         self.rows
             .sync(ui, ScrollAnchor::End, 3, |tree, _, node, key| {
-                tree.set_style(
-                    node,
-                    NodeStyle::default().with(|style| {
-                        style.padding = EdgeInsets {
-                            start: Length::Px(10.0),
-                            top: Length::Px(3.0),
-                            ..EdgeInsets::ZERO
-                        };
-                    }),
-                )
-                .expect("log row padding");
+                tree.node_mut(node)
+                    .and_then(|mut node| {
+                        node.set_style(NodeStyle::default().with(|style| {
+                            style.padding = EdgeInsets {
+                                start: Length::Px(10.0),
+                                top: Length::Px(3.0),
+                                ..EdgeInsets::ZERO
+                            };
+                        }))
+                    })
+                    .expect("log row padding");
                 log_label(tree, node, key, variable, colors);
             });
     }
@@ -421,22 +427,26 @@ fn log_label(tree: &mut UiTree, node: NodeId, key: usize, variable: bool, colors
     } else {
         ""
     };
-    tree.set_kind(
-        node,
-        NodeKind::Text(format!("{:06}    {message}{detail}", key + 1).into()),
-    )
-    .expect("log row content");
+    tree.node_mut(node)
+        .and_then(|mut node| {
+            node.set_kind(NodeKind::Text(
+                format!("{:06}    {message}{detail}", key + 1).into(),
+            ))
+        })
+        .expect("log row content");
     text_style(tree, node, 13.0, color);
 }
 
 fn text_style(tree: &mut UiTree, node: NodeId, size: f32, color: Color) {
-    let _ = tree.apply_property(node, "text-color", &fret_core::UiValue::Color(color));
-    tree.set_text_style(
-        node,
-        Some(TextStyle::default().with(|style| {
-            style.font_size = Length::Px(size);
-            style.wrap = false;
-        })),
-    )
-    .expect("list text style");
+    let _ = tree
+        .node_mut(node)
+        .is_ok_and(|mut node| node.apply_property("text-color", &fret_core::UiValue::Color(color)));
+    tree.node_mut(node)
+        .and_then(|mut node| {
+            node.set_text_style(Some(TextStyle::default().with(|style| {
+                style.font_size = Length::Px(size);
+                style.wrap = false;
+            })))
+        })
+        .expect("list text style");
 }

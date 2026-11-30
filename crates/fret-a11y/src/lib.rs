@@ -14,7 +14,7 @@ use accesskit::{
     TreeInfo, TreeUpdate,
 };
 use fret_core::{
-    NodeId, UiTree,
+    NodeEligibility, NodeId, UiTree,
     behaviors::{Interaction, LayerKind},
     semantics::{
         A11yChange, A11yCursor, SemanticActionRequest, SemanticScroll, SemanticsActions as A,
@@ -25,7 +25,6 @@ use fret_core::{
 use fret_render::Rect;
 use text::PublishedText;
 
-const EXCLUDED: F = F::HIDDEN.union(F::DEBUG_OVERLAY);
 const INHERITED_FLAGS: F = F::SECRET
     .union(F::DISABLED)
     .union(F::READ_ONLY)
@@ -68,14 +67,14 @@ struct ProjectionScope {
 
 impl ProjectionScope {
     fn new(tree: &UiTree, surface: NodeId, semantics: &mut SemanticsProjection<'_>) -> Self {
-        let mut enabled = |id| !semantics.flags(id).intersects(EXCLUDED | F::DISABLED);
+        let mut enabled = |id| NodeEligibility::semantics_allow_interaction(semantics.flags(id));
         let Some(modal) = tree
             .surface_layers(surface)
             .rfind(|layer| layer.kind == LayerKind::Modal && enabled(layer.root))
         else {
             let roots: Vec<_> = std::iter::once(surface)
                 .chain(tree.surface_layers(surface).map(|layer| layer.root))
-                .filter(|&id| !semantics.flags(id).intersects(EXCLUDED))
+                .filter(|&id| NodeEligibility::projects_semantics(semantics.flags(id)))
                 .collect();
             let root_set = roots.iter().copied().collect();
             return Self {
@@ -103,7 +102,7 @@ impl ProjectionScope {
                     }
                     let mut within = |id| {
                         ancestors(tree, id).any(|node| included.contains(&node))
-                            && !semantics.flags(id).intersects(EXCLUDED)
+                            && NodeEligibility::projects_semantics(semantics.flags(id))
                     };
                     if within(owner)
                         || owner == surface
@@ -149,7 +148,7 @@ impl ProjectionScope {
         if Some(id) == self.modal {
             semantic.flags.insert(F::MODAL);
         }
-        (!semantic.flags.intersects(EXCLUDED)).then_some(semantic)
+        NodeEligibility::projects_semantics(semantic.flags).then_some(semantic)
     }
 
     fn parent(&self, tree: &UiTree, id: NodeId) -> Option<NodeId> {
@@ -193,7 +192,7 @@ impl ProjectionPass<'_> {
         if Some(id) == self.scope.modal {
             flags.insert(F::MODAL);
         }
-        (!flags.intersects(EXCLUDED)).then_some(flags)
+        NodeEligibility::projects_semantics(flags).then_some(flags)
     }
 
     fn node(&mut self, id: NodeId) -> Option<SemanticsNode> {
@@ -432,7 +431,7 @@ impl Accessibility {
             .filter(|id| {
                 self.nodes
                     .get(id)
-                    .is_some_and(|node| !node.flags.contains(F::DISABLED))
+                    .is_some_and(|node| NodeEligibility::semantics_allow_interaction(node.flags))
             })
             .map_or(ROOT, access_id)
     }
@@ -516,7 +515,7 @@ impl Accessibility {
                 .copied()
                 .filter(|&child| {
                     !tree.layers().is_layer_root(child)
-                        && !pass.semantics.flags(child).intersects(EXCLUDED)
+                        && NodeEligibility::projects_semantics(pass.semantics.flags(child))
                 })
                 .collect();
             let inherited_actions =
@@ -555,7 +554,7 @@ impl Accessibility {
                     .filter(|edit| edit.draft() == text.value.as_ref())
                 {
                     node.set_text_selection(text.selection(edit));
-                    if !semantic.flags.contains(F::DISABLED)
+                    if NodeEligibility::semantics_allow_interaction(semantic.flags)
                         && (semantic.actions.contains(A::EDIT_TEXT)
                             || semantic.flags.contains(F::READ_ONLY))
                     {
@@ -912,7 +911,7 @@ fn project_links(
     }
     if let Some(target) = semantic
         .active_descendant
-        .filter(|&target| flags(target).is_some_and(|flags| !flags.contains(F::DISABLED)))
+        .filter(|&target| flags(target).is_some_and(NodeEligibility::semantics_allow_interaction))
     {
         node.set_active_descendant(access_id(target));
     }

@@ -1,0 +1,85 @@
+use fret_render::{Color, Corners, Rect};
+use smol_str::SmolStr;
+
+use crate::{CursorIcon, UiValue, semantics::SemanticsNode, text::TextStyle};
+
+use super::{NodeId, NodeKind, NodeStyle, Transform2d, TreeError, UiTree};
+
+/// Exclusive access to a live node. Every edit uses the tree's invalidation and lifecycle rules.
+#[derive(Debug)]
+pub struct NodeMut<'a> {
+    tree: &'a mut UiTree,
+    id: NodeId,
+}
+
+impl UiTree {
+    /// Borrows a retained node or reports that its ID is no longer live.
+    pub fn node_mut(&mut self, id: NodeId) -> Result<NodeMut<'_>, TreeError> {
+        self.kind(id).ok_or(TreeError::MissingNode)?;
+        Ok(NodeMut { tree: self, id })
+    }
+}
+
+macro_rules! node_setters {
+    ($($name:ident($($parameter:ident: $ty:ty),* $(,)?) -> $out:ty;)+) => {
+        impl NodeMut<'_> {
+            $(pub fn $name(&mut self, $($parameter: $ty),*) -> Result<$out, TreeError> {
+                self.tree.$name(self.id, $($parameter),*)
+            })+
+        }
+    };
+}
+
+node_setters! {
+    set_style(style: NodeStyle) -> ();
+    set_kind(kind: NodeKind) -> ();
+    set_key(key: impl Into<SmolStr>) -> ();
+    set_text(text: impl Into<SmolStr>) -> ();
+    set_text_style(style: Option<TextStyle>) -> ();
+    set_background(color: Color) -> ();
+    set_text_color(color: Color) -> ();
+    set_opacity(opacity: f32) -> ();
+    set_border(width: f32, color: Color) -> ();
+    set_corners(corners: Corners) -> ();
+    set_material_parameters(payload: Option<&[u8]>) -> ();
+    set_custom_vertex_count(count: u32) -> ();
+    set_transform(transform: Transform2d) -> bool;
+    set_viewport_content_size(size: Option<[f32; 2]>) -> ();
+}
+
+impl NodeMut<'_> {
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
+    pub fn edit_style(&mut self, edit: impl FnOnce(&mut NodeStyle)) -> Result<(), TreeError> {
+        self.tree.style_mut(self.id, edit)
+    }
+
+    /// Returns whether a declarative property changed. Unknown or invalid values are ignored.
+    #[must_use]
+    pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool {
+        self.tree.apply_property(self.id, name, value)
+    }
+
+    pub fn set_bounds(&mut self, bounds: Rect) -> Result<(), TreeError> {
+        if ![bounds.x, bounds.y, bounds.width, bounds.height]
+            .into_iter()
+            .all(f32::is_finite)
+        {
+            return Err(TreeError::InvalidGeometry);
+        }
+        self.tree.set_bounds(self.id, bounds);
+        Ok(())
+    }
+
+    pub fn set_semantics(&mut self, semantics: Option<SemanticsNode>) -> Result<(), TreeError> {
+        self.tree.set_semantics(self.id, semantics);
+        Ok(())
+    }
+
+    pub fn set_cursor(&mut self, cursor: Option<CursorIcon>) -> Result<(), TreeError> {
+        self.tree.set_cursor(self.id, cursor);
+        Ok(())
+    }
+}

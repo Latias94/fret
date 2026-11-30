@@ -152,7 +152,8 @@ fn scene() -> (UiTree, NodeId) {
                     style.text_color = Color::WHITE;
                 }),
             );
-            tree.set_text_style(label, Some(style.clone()))
+            tree.node_mut(label)
+                .and_then(|mut node| node.set_text_style(Some(style.clone())))
                 .expect("tile label style");
         }
     }

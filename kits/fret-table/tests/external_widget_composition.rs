@@ -95,7 +95,10 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
         .unwrap();
     let mut semantics = ui.tree.authored_semantics(toggle).cloned().unwrap();
     semantics.label = Some("Snap".into());
-    ui.tree.set_semantics(toggle, Some(semantics));
+    ui.tree
+        .node_mut(toggle)
+        .and_then(|mut node| node.set_semantics(Some(semantics)))
+        .unwrap();
     ui.pump(Duration::ZERO).unwrap();
 
     let field = number.field();

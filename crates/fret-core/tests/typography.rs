@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 use font_test_data::{AHEM, NOTOSERIF_AUTOHINT_SHAPING, NOTOSERIFHEBREW_AUTOHINT_METRICS};
-use fret_core::layout::{
-    AvailableSpace, Direction, Length, ViewportMetrics, layout_tree_with_text,
-};
+use fret_core::layout::{AvailableSpace, Direction, LayoutPass, Length, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::{
     InlineBox, InlineBoxKind, RichText, TextEditConfig, TextLayoutCache, TextStyle, VerticalAlign,
@@ -25,7 +23,7 @@ fn text_node(tree: &mut UiTree, value: &str, width: f32) -> NodeId {
 }
 
 fn solve(tree: &mut UiTree, cache: &mut TextLayoutCache) {
-    layout_tree_with_text(tree, ViewportMetrics::new((200.0, 100.0)), cache, 1.0);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])).with_text(cache, 1.0));
 }
 
 #[test]
@@ -46,14 +44,15 @@ fn line_height_and_letter_spacing_update_measurement_and_glyph_positions() {
     assert_eq!(draw.glyphs()[1].x - draw.glyphs()[0].x, 16.0);
     assert_eq!(tree.bounds(node).unwrap().height, 32.0);
 
-    assert!(tree.apply_property(node, "line-height", &UiValue::I64(24)));
-    assert!(tree.apply_property(node, "letter-spacing", &UiValue::F64(4.0)));
-    layout_tree_with_text(
-        &mut tree,
-        ViewportMetrics::new((200.0, 100.0)),
-        &mut cache,
-        2.0,
+    assert!(
+        tree.node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("line-height", &UiValue::I64(24)))
     );
+    assert!(
+        tree.node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("letter-spacing", &UiValue::F64(4.0)))
+    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])).with_text(&mut cache, 2.0));
     extract_draw_list(
         &tree,
         node,
@@ -84,7 +83,7 @@ fn italic_uses_parleys_font_synthesis_when_the_font_has_only_a_regular_face() {
     );
     let regular = draw.glyphs()[0].key.font_id;
 
-    assert!(tree.apply_property(node, "font-style", &UiValue::Str("italic".into())));
+    assert!(tree.node_mut(node).is_ok_and(|mut node| node.apply_property("font-style", &UiValue::Str("italic".into()))));
     solve(&mut tree, &mut cache);
     extract_draw_list(
         &tree,
@@ -173,8 +172,14 @@ fn max_lines_limits_height_and_paint_while_semantics_keep_all_lines() {
     let mut tree = UiTree::new();
     let node = text_node(&mut tree, "AA AA AA AA", 52.0);
     let mut draw = DrawList::new();
-    assert!(tree.apply_property(node, "line-height", &UiValue::I64(20)));
-    assert!(tree.apply_property(node, "max-lines", &UiValue::I64(2)));
+    assert!(
+        tree.node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("line-height", &UiValue::I64(20)))
+    );
+    assert!(
+        tree.node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("max-lines", &UiValue::I64(2)))
+    );
     solve(&mut tree, &mut cache);
     extract_draw_list(
         &tree,
@@ -187,7 +192,9 @@ fn max_lines_limits_height_and_paint_while_semantics_keep_all_lines() {
     assert_eq!(tree.bounds(node).unwrap().height, 40.0);
     let glyphs = draw.glyphs().to_vec();
 
-    assert!(tree.apply_property(node, "text-overflow", &UiValue::Str("ellipsis".into())));
+    assert!(tree.node_mut(node).is_ok_and(|mut node| {
+        node.apply_property("text-overflow", &UiValue::Str("ellipsis".into()))
+    }));
     solve(&mut tree, &mut cache);
     extract_draw_list(
         &tree,
@@ -230,7 +237,10 @@ fn max_lines_limits_height_and_paint_while_semantics_keep_all_lines() {
     );
     tree.set_text_selectable(node, false);
 
-    assert!(tree.apply_property(node, "max-lines", &UiValue::Null));
+    assert!(
+        tree.node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("max-lines", &UiValue::Null))
+    );
     solve(&mut tree, &mut cache);
     extract_draw_list(
         &tree,
@@ -243,8 +253,13 @@ fn max_lines_limits_height_and_paint_while_semantics_keep_all_lines() {
     assert_eq!(tree.bounds(node).unwrap().height, 80.0);
     assert!(draw.glyphs().iter().all(|glyph| glyph.key != marker.key));
 
-    tree.set_kind(node, NodeKind::Text("AA\n".into())).unwrap();
-    assert!(tree.apply_property(node, "max-lines", &UiValue::I64(1)));
+    tree.node_mut(node)
+        .and_then(|mut node| node.set_kind(NodeKind::Text("AA\n".into())))
+        .unwrap();
+    assert!(
+        tree.node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("max-lines", &UiValue::I64(1)))
+    );
     solve(&mut tree, &mut cache);
     extract_draw_list(
         &tree,
@@ -328,8 +343,13 @@ fn ellipsis_preserves_the_position_of_visible_inline_boxes() {
         NodeStyle::default().with(|style| style.width = Length::Px(42.0)),
     );
     let mut cache = font_cache(AHEM);
-    assert!(tree.apply_property(node, "wrap", &UiValue::Bool(false)));
-    assert!(tree.apply_property(node, "text-overflow", &UiValue::Str("ellipsis".into())));
+    assert!(
+        tree.node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("wrap", &UiValue::Bool(false)))
+    );
+    assert!(tree.node_mut(node).is_ok_and(|mut node| {
+        node.apply_property("text-overflow", &UiValue::Str("ellipsis".into()))
+    }));
     solve(&mut tree, &mut cache);
     let boxes: Vec<_> = cache.inline_boxes(&tree, node).collect();
     let [(id, bounds)] = boxes.as_slice() else {
@@ -348,7 +368,8 @@ fn ellipsis_preserves_the_position_of_visible_inline_boxes() {
     assert_eq!(draw.glyphs().len(), 2);
     assert_eq!(draw.glyphs()[1].x, bounds.x + bounds.width);
 
-    tree.style_mut(node, |style| style.width = Length::Px(41.0))
+    tree.node_mut(node)
+        .and_then(|mut node| node.edit_style(|style| style.width = Length::Px(41.0)))
         .unwrap();
     solve(&mut tree, &mut cache);
     assert!(cache.inline_boxes(&tree, node).next().is_none());
@@ -374,14 +395,20 @@ fn multiline_editor_still_paints_and_positions_the_caret_in_full_text() {
     let mut tree = UiTree::new();
     let value = "AA AA AA";
     let node = text_node(&mut tree, value, 52.0);
-    tree.style_mut(node, |style| style.focusable = true)
+    tree.node_mut(node)
+        .and_then(|mut node| node.edit_style(|style| style.focusable = true))
         .unwrap();
     tree.set_text_input(
         node,
         Some(TextEditConfig::default().with(|config| config.multiline = true)),
     );
-    assert!(tree.apply_property(node, "text-overflow", &UiValue::Str("ellipsis".into())));
-    assert!(tree.apply_property(node, "max-lines", &UiValue::I64(1)));
+    assert!(tree.node_mut(node).is_ok_and(|mut node| {
+        node.apply_property("text-overflow", &UiValue::Str("ellipsis".into()))
+    }));
+    assert!(
+        tree.node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("max-lines", &UiValue::I64(1)))
+    );
     assert!(tree.set_focus_in(node, node));
     solve(&mut tree, &mut cache);
     let bounds = tree.bounds(node).unwrap();
@@ -422,7 +449,10 @@ fn plain_and_rich_leaf_glyphs_respect_axis_overflow() {
                 s.overflow_x = Overflow::Clip;
             }),
         );
-        assert!(tree.apply_property(node, "wrap", &UiValue::Bool(false)));
+        assert!(
+            tree.node_mut(node)
+                .is_ok_and(|mut node| node.apply_property("wrap", &UiValue::Bool(false)))
+        );
         solve(&mut tree, &mut cache);
         let mut draw = DrawList::new();
         extract_draw_list(

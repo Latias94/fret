@@ -187,18 +187,20 @@ impl RangeControl {
         config: SplitPane,
     ) -> Result<Self, TreeError> {
         let vertical = config.orientation == Orientation::Vertical;
-        tree.style_mut(id, |style| {
-            if style.display != Display::None {
-                style.display = Display::Flex;
-            }
-            style.flex_direction = if vertical {
-                FlexDirection::Column
-            } else {
-                FlexDirection::Row
-            };
-            style.flex_wrap = FlexWrap::NoWrap;
-            style.focusable = false;
-            style.tab_index = None;
+        tree.node_mut(id).and_then(|mut node| {
+            node.edit_style(|style| {
+                if style.display != Display::None {
+                    style.display = Display::Flex;
+                }
+                style.flex_direction = if vertical {
+                    FlexDirection::Column
+                } else {
+                    FlexDirection::Row
+                };
+                style.flex_wrap = FlexWrap::NoWrap;
+                style.focusable = false;
+                style.tab_index = None;
+            })
         })?;
         let ratio = finite(config.ratio, 0.5).clamp(0.0, 1.0);
         let min = config
@@ -261,7 +263,9 @@ impl RangeControl {
             } else {
                 CursorIcon::ColResize
             };
-            tree.set_cursor(divider, Some(cursor));
+            tree.node_mut(divider)
+                .and_then(|mut node| node.set_cursor(Some(cursor)))
+                .unwrap_or_default();
         }
         let control = Self::SplitPane(Split {
             panes: [first, second],
@@ -428,7 +432,9 @@ impl RangeControl {
                 _ => {}
             }
         }
-        tree.set_semantics(focus, Some(semantics));
+        tree.node_mut(focus)
+            .and_then(|mut node| node.set_semantics(Some(semantics)))
+            .unwrap_or_default();
     }
 
     pub(super) fn cancel_if_capture_lost(&mut self, tree: &mut UiTree, id: NodeId) {
@@ -471,8 +477,7 @@ impl RangeControl {
             && let InputEvent::PointerUp {
                 id: pointer,
                 button: PointerButton::Primary,
-                x,
-                y,
+                point: [x, y],
             } = *event
             && pointer == drag.pointer
             && response.target == Some(focus)
@@ -504,8 +509,7 @@ impl RangeControl {
             InputEvent::PointerDown {
                 id: pointer,
                 button: PointerButton::Primary,
-                x,
-                y,
+                point: [x, y],
             } if !captured_before && self.drag().is_none() => {
                 if let Some(hit) = response
                     .target
@@ -515,7 +519,9 @@ impl RangeControl {
                 }
             }
             InputEvent::PointerMove {
-                id: pointer, x, y, ..
+                id: pointer,
+                point: [x, y],
+                ..
             } if captured_before => {
                 if let Some(mut drag) = *self.drag()
                     && drag.surface == root
@@ -826,7 +832,8 @@ impl Track {
         track_style: NodeStyle,
         thumb_style: NodeStyle,
     ) -> Result<Self, TreeError> {
-        tree.style_mut(id, |style| style.focusable = true)?;
+        tree.node_mut(id)
+            .and_then(|mut node| node.edit_style(|style| style.focusable = true))?;
         tree.set_control_activation(id, true);
         tree.set_touch_drag(id, true);
         let non_focusable = |style: &mut NodeStyle| {
@@ -879,7 +886,9 @@ impl Track {
             ),
         };
         // The thumb is absolute, so moving it never changes the surrounding layout.
-        tree.set_bounds(self.thumb, rect);
+        tree.node_mut(self.thumb)
+            .and_then(|mut node| node.set_bounds(rect))
+            .unwrap_or_default();
     }
 
     fn coordinate(&self, tree: &UiTree, point: [f32; 2]) -> Option<f32> {
@@ -992,9 +1001,11 @@ impl Split {
                 old_size != size || style.flex_grow != grow
             });
             if changed && is_part(tree, id, pane) {
-                let _ = tree.style_mut(pane, |style| {
-                    *axis_length_mut(style, self.orientation) = size;
-                    style.flex_grow = grow;
+                let _ = tree.node_mut(pane).and_then(|mut node| {
+                    node.edit_style(|style| {
+                        *axis_length_mut(style, self.orientation) = size;
+                        style.flex_grow = grow;
+                    })
                 });
             }
         }

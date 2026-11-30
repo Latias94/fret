@@ -32,19 +32,27 @@ impl CursorIcon {
 }
 
 impl UiTree {
-    pub fn set_cursor(&mut self, id: NodeId, cursor: Option<CursorIcon>) {
+    pub(crate) fn set_cursor(&mut self, id: NodeId, cursor: Option<CursorIcon>) {
         if self.kind(id).is_some() && self.styles.set_interaction_cursor(id, cursor) {
             self.invalidate_pointer_geometry();
         }
     }
 
-    /// Current mouse cursor after dispatch or synthetic hover reconciliation.
-    pub fn cursor_icon(&self) -> CursorIcon {
-        self.input.cursor
+    /// Current cursor for a pointer after dispatch or synthetic hover reconciliation.
+    pub fn cursor_icon(&self, id: PointerId) -> CursorIcon {
+        let position = self.input.pointer_positions.iter().find(|p| p.id == id);
+        self.pointer_cursor(id, position)
     }
 
     pub(crate) fn invalidate_pointer_geometry(&mut self) {
         self.input.hover_dirty = true;
+    }
+
+    pub(crate) fn pointer_surfaces(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.input
+            .pointer_positions
+            .iter()
+            .map(|pointer| pointer.root)
     }
 
     /// Publishes pending hover, cursor, and capture changes at a frame boundary.
@@ -134,7 +142,6 @@ impl UiTree {
                 self.hover_at(root, id, point, hit);
             }
         }
-        self.refresh_mouse_cursor(root);
     }
 
     pub(super) fn remember_pointer(
@@ -225,19 +232,7 @@ impl UiTree {
                 Some((p.id, id, p.point))
             })
     }
-    pub(super) fn refresh_mouse_cursor(&mut self, root: NodeId) {
-        let id = PointerId::Mouse;
-        let position = self.input.pointer_positions.iter().find(|p| p.id == id);
-        let (root, hit) = position.map_or((root, None), |p| (p.root, p.hit));
-        self.input.cursor = self.pointer_cursor(root, id, hit);
-    }
-
-    pub(super) fn pointer_cursor(
-        &self,
-        root: NodeId,
-        id: PointerId,
-        hit: Option<NodeId>,
-    ) -> CursorIcon {
+    fn pointer_cursor(&self, id: PointerId, position: Option<&PointerPosition>) -> CursorIcon {
         use CursorIcon::{Crosshair, Default, Grabbing, Pointer, Text};
         if self.pointer_drag(id).is_some() {
             return Grabbing;
@@ -248,7 +243,10 @@ impl UiTree {
         {
             return Grabbing;
         }
-        let Some(target) = hit.filter(|&id| self.kind(id).is_some()) else {
+        let Some(&PointerPosition { root, hit, .. }) = position else {
+            return Default;
+        };
+        let Some(target) = hit.filter(|&id| self.eligibility(id).is_cursor_visible()) else {
             return Default;
         };
         if !self.can_interact_in(root, target, Interaction::Pointer) {

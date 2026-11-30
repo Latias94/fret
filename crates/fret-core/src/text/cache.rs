@@ -35,7 +35,6 @@ use super::{
 };
 use crate::{
     NodeId, NodeKind, RemovalCursor, SeatId, TreeId, UiTree,
-    behaviors::Interaction,
     layout::{AvailableSpace, DEFAULT_ROOT_FONT_SIZE, Length},
     tree::{accessors, records},
 };
@@ -97,16 +96,14 @@ impl CachedTextLayout {
 
     fn set_line_width(&mut self, width: WidthKey) {
         let scale = self.layout.scale();
-        self.text_x =
-            self.layout
-                .lines()
-                .fold([0.0, self.layout.full_width() / scale], |[lo, hi], line| {
-                    let metrics = line.metrics();
-                    [
-                        lo.min((metrics.inline_min_coord + metrics.offset) / scale),
-                        hi.max((metrics.inline_max_coord + metrics.offset) / scale),
-                    ]
-                });
+        self.text_x = self.layout.lines().fold([0.0, 0.0], |[lo, hi], line| {
+            let metrics = line.metrics();
+            let left = metrics.inline_min_coord + metrics.offset;
+            [
+                lo.min(left / scale),
+                hi.max((left + metrics.advance) / scale),
+            ]
+        });
         self.line_width = Some(width);
     }
 
@@ -715,7 +712,7 @@ impl TextLayoutCache {
         let edit = tree.text_edit(id)?;
         let (entry, content) = self.geometry(tree, id, false)?;
         let geometry = entry.edit_geometry(content);
-        let scroll = edit.project_scroll(&geometry, tree.text_selection_visible(root, id));
+        let scroll = edit.project_scroll(&geometry, tree.is_text_selection_visible(root, id));
         self.entries.discard_transient();
         Some((geometry, content, scroll))
     }
@@ -732,7 +729,7 @@ impl TextLayoutCache {
     }
 
     pub(crate) fn reveal_focused_editor(&mut self, tree: &mut UiTree, root: NodeId, id: NodeId) {
-        if !tree.can_interact_in(root, id, Interaction::Read) || tree.selection_edit(id).is_none() {
+        if !tree.is_text_selection_visible(root, id) {
             return;
         }
         let Some((geometry, content, scroll)) = self.editor_view(tree, root, id) else {
@@ -780,6 +777,12 @@ impl TextLayoutCache {
     /// Full logical text runs with character geometry relative to the node's layout box.
     /// Private text never leaves the text cache through this projection.
     pub fn semantic_runs(&mut self, tree: &UiTree, id: NodeId) -> Option<Vec<SemanticTextRun>> {
+        if tree
+            .surface_ancestors(id)
+            .any(|ancestor| !tree.eligibility(ancestor).is_a11y_projected())
+        {
+            return None;
+        }
         let outer = tree.bounds(id).unwrap_or_default();
         let (entry, content) = self.geometry(tree, id, false)?;
         let runs = entry.mask.is_none().then(|| {
@@ -792,7 +795,7 @@ impl TextLayoutCache {
                         .unwrap_or_else(|| tree.interaction_root(id));
                     edit.project_scroll(
                         &entry.edit_geometry(content),
-                        tree.text_selection_visible(root, id),
+                        tree.is_text_selection_visible(root, id),
                     )
                 });
             let origin = content.translated([-outer.x - sx, -outer.y - sy]);
@@ -1059,6 +1062,9 @@ impl TextLayoutCache {
         opacity: f32,
         out: &mut DrawList,
     ) {
+        if !tree.text_is_painted(id) {
+            return;
+        }
         let (bounds, style) = tree.text_layout_inputs(id);
         let presentation = tree.text_presentation(id);
         let edit = tree.text_edit(id);
@@ -1071,7 +1077,7 @@ impl TextLayoutCache {
             edit.is_some(),
         );
         let color = tree.styles.visual[id].text_color.modulate_alpha(opacity);
-        let show_selection = tree.text_selection_visible(root, id);
+        let show_selection = tree.is_text_selection_visible(root, id);
         let selection_geometry = edit.filter(|_| show_selection).map(|edit| {
             let geometry = entry.edit_geometry(bounds);
             let scroll = edit.project_scroll(&geometry, true);

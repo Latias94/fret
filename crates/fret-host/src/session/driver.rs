@@ -102,7 +102,7 @@ pub(super) fn drain_actions(
     for action in ui.store.drain_actions(&mut ui.tree) {
         app.unhandled_action(surface, action);
     }
-    let cues = ui.tree.drain_cues();
+    let cues = ui.tree.drain_cues().collect::<Vec<_>>();
     if !cues.is_empty() {
         app.on_cues(surface, &cues);
     }
@@ -424,7 +424,7 @@ impl<A: HostApp> Driver<A> {
             let renderer = &mut gpu.renderer;
             ui.step_with_app(surface, input, &mut self.app)?;
             window.extracted = Some(surface);
-            window.set_ui_cursor(ui.tree.cursor_icon());
+            window.set_ui_cursor(ui.tree.cursor_icon(PointerId::Mouse));
             let graphics = window.gpu.as_mut().expect("acquired window surface");
             ui.frame_stats = renderer.prepare_with_resolver(
                 &mut graphics.pass, &gpu.queue, &ui.list,
@@ -505,7 +505,7 @@ impl<A: HostApp> Driver<A> {
             if response
                 .pointer_lock.is_some_and(|lock| !window.pointer_lock(lock))
             {
-                response = ui.widgets.dispatch_input(&mut ui.tree, ui.root, MOUSE_CANCEL);
+                response = ui.widgets.dispatch(&mut ui.tree, ui.root, MOUSE_CANCEL, Default::default());
                 commands.extend(drain_actions(
                     &mut self.app, surface, ui, Some(&MOUSE_CANCEL), &mut response,
                 ));
@@ -513,7 +513,7 @@ impl<A: HostApp> Driver<A> {
             }
             if matches!(event, Some(InputEvent::PointerMove { .. } | InputEvent::PointerDown { .. }
                 | InputEvent::PointerUp { .. } | InputEvent::PointerLeave { .. } | InputEvent::Wheel { .. })) {
-                window.set_ui_cursor(response.cursor);
+                window.set_ui_cursor(ui.tree.cursor_icon(PointerId::Mouse));
             }
             window.window.request_redraw();
             response.accepts_text &= response.target == ui.tree.focused();
@@ -755,7 +755,7 @@ impl HostSession {
                 self.passthrough(id, false);
             }
             let (window, _, ui) = self.active_mut(id)?;
-            let response = ui.widgets.dispatch_input(&mut ui.tree, ui.root, MOUSE_CANCEL);
+            let response = ui.widgets.dispatch(&mut ui.tree, ui.root, MOUSE_CANCEL, Default::default());
             if response.pointer_lock == Some(false) { window.pointer_lock(false); }
             window.extracted = None;
             window.window.request_redraw();

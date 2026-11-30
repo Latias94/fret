@@ -4,8 +4,10 @@
 //! `fret-core` never owns a window, event loop, or GPU device.
 
 pub mod behaviors;
+mod eligibility;
 pub mod input;
 pub mod layout;
+mod lifecycle;
 pub mod observe;
 pub mod paint;
 mod removals;
@@ -16,18 +18,19 @@ pub mod text;
 pub mod tree;
 pub mod value;
 
+pub use eligibility::NodeEligibility;
 pub use input::{
     ActionId, ActionInterner, ActiveInputDevice, CaptureIntercept, CaptureRule, ChangeSource,
-    CommitPolicy, CueId, CueTrigger, CursorIcon, DragPreview, EditMode, EditPhase, EventKind,
-    GestureSlop, HapticKind, HitFilter, InputEvent, InputResponse, KeyBinding, KeyChord, KeyCode,
-    KeyStroke, Keymap, Modifiers, NavDirection, PhysicalKey, PointerButton, PointerId, Ray3,
-    SeatId, UiAction, UiCue, ValueEdit, WorldUiHit, WorldUiQuad, WriteBinding,
+    CommitPolicy, CueId, CueTrigger, CursorIcon, DispatchOptions, DragPreview, EditMode, EditPhase,
+    EventKind, GestureSlop, HapticKind, HitFilter, InputEvent, InputResponse, KeyBinding, KeyChord,
+    KeyCode, KeyStroke, Keymap, Modifiers, NavDirection, PhysicalKey, PointerButton, PointerId,
+    Ray3, SeatId, UiAction, UiCue, ValueEdit, WorldUiHit, WorldUiQuad, WriteBinding,
     ray_plane_to_ui_point,
 };
 pub use removals::{RemovalCursor, RemovalLagged};
 pub use text::{ImePurpose, ImeQuery, Utf16Range};
 pub use tree::{
-    DirtyFlags, NodeId, NodeKind, NodeStyle, PointerEvents, PseudoState, Transform2d, TreeError,
-    TreeId, UiTree,
+    DirtyFlags, NodeId, NodeKind, NodeMut, NodeStyle, PointerEvents, PseudoState, Transform2d,
+    TreeError, TreeId, UiTree,
 };
 pub use value::{PathId, UiValue};

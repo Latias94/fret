@@ -32,7 +32,11 @@ fn tree_tokens_are_mirrored_before_expansion_and_binding_flush() {
         seat: fret_core::SeatId::PRIMARY,
         device,
     };
-    let _ = tree.dispatch_input(root, confirm(ActiveInputDevice::Gamepad));
+    let _ = tree.dispatch(
+        root,
+        confirm(ActiveInputDevice::Gamepad),
+        Default::default(),
+    );
     tree.set_reduced_motion(true);
     let mut mounted = mount_blueprint(
         &mut tree,
@@ -57,7 +61,11 @@ fn tree_tokens_are_mirrored_before_expansion_and_binding_flush() {
         );
     }
 
-    let _ = tree.dispatch_input(root, confirm(ActiveInputDevice::Keyboard));
+    let _ = tree.dispatch(
+        root,
+        confirm(ActiveInputDevice::Keyboard),
+        Default::default(),
+    );
     tree.set_reduced_motion(false);
     let rejected = source.replace("{pad}", "{ui.input.device}");
     assert!(
@@ -87,7 +95,11 @@ fn tree_tokens_are_mirrored_before_expansion_and_binding_flush() {
         Some(&UiValue::Bool(true))
     );
 
-    let _ = tree.dispatch_input(root, confirm(ActiveInputDevice::Gamepad));
+    let _ = tree.dispatch(
+        root,
+        confirm(ActiveInputDevice::Gamepad),
+        Default::default(),
+    );
     assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
     assert_eq!(
         mounted.active_prop(&store, prompt, "value"),
@@ -115,37 +127,40 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
         }
     "#;
     let mut tree = UiTree::new();
+    tree.set_cue_capacity(128);
     let mut store = DataStore::new();
     let mut mounted = mount(source, &mut tree, &mut store);
     let root = mounted.root();
     let target = tree.children(root)[0];
-    tree.set_bounds(target, Rect::new(0.0, 0.0, 30.0, 30.0));
-    let _ = tree.dispatch_input(
+    tree.node_mut(target)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 30.0, 30.0)))
+        .unwrap();
+    let _ = tree.dispatch(
         root,
         InputEvent::PointerMove {
             id: PointerId::Mouse,
-            x: 4.0,
-            y: 4.0,
             delta: [8.0, 0.0],
+            point: [4.0, 4.0],
         },
+        Default::default(),
     );
     tree.set_focus(Some(target));
     let confirm = InputEvent::Confirm {
         seat: fret_core::SeatId::PRIMARY,
         device: ActiveInputDevice::Gamepad,
     };
-    let _ = tree.dispatch_input(root, confirm.clone());
+    let _ = tree.dispatch(root, confirm.clone(), Default::default());
     tree.set_pseudo_state(target, PseudoState::DISABLED, true);
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         InputEvent::PointerDown {
             id: PointerId::Mouse,
-            x: 4.0,
-            y: 4.0,
             button: PointerButton::Primary,
+            point: [4.0, 4.0],
         },
+        Default::default(),
     );
-    let cues = tree.drain_cues();
+    let cues = tree.drain_cues().collect::<Vec<_>>();
     let contents: Vec<_> = cues
         .iter()
         .map(|cue| (cue.source, cue.trigger, cue.cue.0.as_str(), cue.haptic))
@@ -195,9 +210,9 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
     .unwrap();
     tree.set_focus(Some(target));
     tree.reconcile_pointer_hover(root);
-    tree.drain_cues();
-    let _ = tree.dispatch_input(root, confirm);
-    assert!(tree.drain_cues().is_empty());
+    drop(tree.drain_cues());
+    let _ = tree.dispatch(root, confirm, Default::default());
+    assert!(tree.drain_cues().next().is_none());
 }
 
 #[test]
@@ -376,6 +391,7 @@ fn authored_null_cue_clears_a_runtime_cue_on_a_retained_button() {
     use fret_core::input::{CueId, CueSpec};
 
     let mut tree = UiTree::new();
+    tree.set_cue_capacity(128);
     let mut store = DataStore::new();
     let mut mounted = mount(
         r#"template Main { button id=field "Open"; }"#,
@@ -397,7 +413,7 @@ fn authored_null_cue_clears_a_runtime_cue_on_a_retained_button() {
         seat: fret_core::SeatId::PRIMARY,
         device: ActiveInputDevice::Keyboard,
     };
-    let _ = tree.dispatch_input(root, confirm.clone());
+    let _ = tree.dispatch(root, confirm.clone(), Default::default());
     assert_eq!(tree.drain_cues().len(), 1);
     let replacement = r#"template Main { button id=field "Open" cue-click=#null; }"#;
     patch_blueprint(
@@ -408,6 +424,6 @@ fn authored_null_cue_clears_a_runtime_cue_on_a_retained_button() {
     )
     .unwrap();
     assert_eq!(tree.children(root), &[button]);
-    let _ = tree.dispatch_input(root, confirm);
-    assert!(tree.drain_cues().is_empty());
+    let _ = tree.dispatch(root, confirm, Default::default());
+    assert!(tree.drain_cues().next().is_none());
 }

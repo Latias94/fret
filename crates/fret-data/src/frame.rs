@@ -3,10 +3,7 @@
 use fret_core::{
     NodeId, NodeKind, UiTree,
     behaviors::Placement,
-    layout::{
-        AvailableSpace, Size, ViewportMetrics, layout_popup_tree_with_text_and_measure,
-        layout_tree_with_text_and_measure,
-    },
+    layout::{AvailableSpace, LayoutPass, Size, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
     text::{ResolvedTextStyle, TextLayoutCache},
 };
@@ -47,7 +44,7 @@ impl SurfaceFrameInput {
         self,
         tree: &mut UiTree,
         text: &mut TextLayoutCache,
-        measure: impl FnMut(
+        mut measure: impl FnMut(
             NodeId,
             &NodeKind,
             ResolvedTextStyle<'_>,
@@ -55,19 +52,13 @@ impl SurfaceFrameInput {
             Size<AvailableSpace>,
         ) -> Size<f32>,
     ) {
+        let mut pass = LayoutPass::new(self.viewport)
+            .with_text(text, self.scale)
+            .with_measure(&mut measure);
         if let Some(placement) = self.popup {
-            layout_popup_tree_with_text_and_measure(
-                tree,
-                self.viewport,
-                self.root,
-                placement,
-                text,
-                self.scale,
-                measure,
-            );
-        } else {
-            layout_tree_with_text_and_measure(tree, self.viewport, text, self.scale, measure);
+            pass = pass.for_popup(self.root, placement);
         }
+        tree.layout(pass);
     }
 }
 

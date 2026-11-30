@@ -378,7 +378,7 @@ mod tests {
                 right_alt: true,
                 is_synthetic: false,
             }
-            .dispatch_on(os, |event| tree.dispatch_input(node, event));
+            .dispatch_on(os, |event| tree.dispatch(node, event, Default::default()));
         }
         assert_eq!(tree.text_edit(node).unwrap().draft(), "@€{}[]\\|~|");
     }
@@ -444,7 +444,7 @@ mod tests {
                     right_alt,
                     is_synthetic: false,
                 }
-                .dispatch_on(os, |event| tree.dispatch_input(node, event));
+                .dispatch_on(os, |event| tree.dispatch(node, event, Default::default()));
 
                 assert_eq!(
                     tree.text_edit(node).unwrap().draft(),
@@ -453,7 +453,7 @@ mod tests {
                 );
                 assert!(
                     matches!(
-                        tree.take_actions().as_slice(),
+                        tree.drain_actions().collect::<Vec<_>>().as_slice(),
                         [UiAction::Trigger {
                             action: ActionId(1),
                             ..
@@ -545,7 +545,7 @@ mod tests {
                 } else {
                     false
                 };
-                let response = tree.dispatch_input(node, event);
+                let response = tree.dispatch(node, event, Default::default());
                 if key_down {
                     accepted = response.accepts_text;
                 }
@@ -570,7 +570,9 @@ mod tests {
                 right_alt: false,
                 is_synthetic: false,
             }
-            .dispatch_on("macos", |event| tree.dispatch_input(node, event));
+            .dispatch_on("macos", |event| {
+                tree.dispatch(node, event, Default::default())
+            });
         }
         assert_eq!(tree.text_edit(node).unwrap().draft(), "typedéå");
     }

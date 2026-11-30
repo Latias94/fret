@@ -137,18 +137,19 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
     use SemanticsActions as A;
     let mut tree = UiTree::new();
     let root = spawn_box(&mut tree);
-    tree.set_semantics(
-        root,
-        Some(SemanticsNode::default().with(|node| {
-            node.actions = A::all();
-            node.numeric = Some(SemanticsNumeric {
-                value: 5.0,
-                min: 0.0,
-                max: 10.0,
-                step: 1.0,
-            });
-        })),
-    );
+    tree.node_mut(root)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.actions = A::all();
+                node.numeric = Some(SemanticsNumeric {
+                    value: 5.0,
+                    min: 0.0,
+                    max: 10.0,
+                    step: 1.0,
+                });
+            })))
+        })
+        .unwrap();
     tree.set_event_actions(
         root,
         &[
@@ -274,8 +275,12 @@ fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
     let peer = spawn_box(&mut tree);
     tree.append_child(root, peer).unwrap();
     tree.set_click_action(peer, Some(ActionId(8)));
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 120.0, 100.0));
-    tree.set_bounds(menu, Rect::new(0.0, 0.0, 80.0, 24.0));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 120.0, 100.0)))
+        .unwrap();
+    tree.node_mut(menu)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 80.0, 24.0)))
+        .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
@@ -304,18 +309,19 @@ fn modal_and_focus_scope_block_every_background_semantic_request() {
     let mut tree = UiTree::new();
     let root = spawn_box(&mut tree);
     let field = spawn_input(&mut tree, root, "before");
-    tree.set_semantics(
-        field,
-        Some(SemanticsNode::default().with(|node| {
-            node.actions = SemanticsActions::all();
-            node.numeric = Some(SemanticsNumeric {
-                value: 4.0,
-                min: 0.0,
-                max: 10.0,
-                step: 1.0,
-            });
-        })),
-    );
+    tree.node_mut(field)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.actions = SemanticsActions::all();
+                node.numeric = Some(SemanticsNumeric {
+                    value: 4.0,
+                    min: 0.0,
+                    max: 10.0,
+                    step: 1.0,
+                });
+            })))
+        })
+        .unwrap();
     let trap = spawn_box(&mut tree);
     let inside = spawn_input(&mut tree, trap, "inside");
     tree.append_child(root, trap).unwrap();

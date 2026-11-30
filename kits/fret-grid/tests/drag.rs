@@ -1,7 +1,7 @@
 use fret_core::{
     InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, UiAction, UiTree, UiValue,
     input::{DropZone, PointerPhase},
-    layout::{Length, Overflow, Size, ViewportMetrics, layout_tree},
+    layout::{LayoutPass, Length, Overflow, ViewportMetrics},
 };
 use fret_data::{DataStore, parse_blueprint, patch::mount_blueprint_with_tags};
 use fret_grid::{
@@ -59,27 +59,37 @@ fn surface(grid: &mut Grid) -> (UiTree, NodeId) {
 
 fn layout(grid: &mut Grid, tree: &mut UiTree, root: NodeId) {
     grid.sync_nodes(tree, root, &[], |_, _| {}).unwrap();
-    layout_tree(tree, ViewportMetrics::new((80.0, 60.0)), |_, _, _, _, _| {
-        Size::ZERO
-    });
+    tree.layout(LayoutPass::new(ViewportMetrics::new([80.0, 60.0])));
 }
 
 fn start_drag(tree: &mut UiTree, root: NodeId, start: [f32; 2]) {
     assert!(
-        tree.dispatch_input(root, PointerPhase::Down(PRIMARY).at(POINTER, start))
-            .consumed
+        tree.dispatch(
+            root,
+            PointerPhase::Down(PRIMARY).at(POINTER, start),
+            Default::default()
+        )
+        .consumed
     );
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         PointerPhase::Move([8.0, 0.0]).at(POINTER, [start[0] + 8.0, start[1]]),
+        Default::default(),
     );
     assert!(tree.drag_session().is_some());
 }
 
 fn route(tree: &mut UiTree, root: NodeId, destination: &Grid, source: &Grid, event: InputEvent) {
-    let _ = tree.dispatch_input_with_drop(root, event, &|_, _, target, payload, zone| {
-        destination.allows_drop_from(source, target, payload, zone)
-    });
+    let _ = tree.dispatch(
+        root,
+        event,
+        fret_core::DispatchOptions {
+            drop_allowed: Some(&|_, _, target, payload, zone| {
+                destination.allows_drop_from(source, target, payload, zone)
+            }),
+            ..Default::default()
+        },
+    );
 }
 
 fn take_drop(tree: &mut UiTree) -> UiAction {
@@ -115,12 +125,19 @@ fn responsive_reorder_applies_after_release_and_survives_cancel_and_veto() {
         );
         assert_eq!(keys(&grid), [10, 20, 30]);
         if cancel {
-            let _ = tree.dispatch_input(root, InputEvent::PointerCancel { id: POINTER });
+            let _ = tree.dispatch(
+                root,
+                InputEvent::PointerCancel { id: POINTER },
+                Default::default(),
+            );
         } else {
-            let _ = tree.dispatch_input_with_drop(
+            let _ = tree.dispatch(
                 root,
                 PointerPhase::Up(PRIMARY).at(POINTER, at),
-                &|_, _, _, _, _| false,
+                fret_core::DispatchOptions {
+                    drop_allowed: Some(&|_, _, _, _, _| false),
+                    ..Default::default()
+                },
             );
         }
         assert!(tree.drain_actions().next().is_none());
@@ -168,7 +185,11 @@ fn start_transfer(
     destination
         .resume_drag_session(destination_root, session, [5.0, 5.0])
         .unwrap();
-    let _ = tree.dispatch_input(root, PointerPhase::Up(PRIMARY).at(POINTER, [5.0, 5.0]));
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Up(PRIMARY).at(POINTER, [5.0, 5.0]),
+        Default::default(),
+    );
 }
 
 #[test]
@@ -353,11 +374,7 @@ fn sibling_mounted_grids_transfer_items_in_one_tree() {
         grid.set_viewport([80.0, 60.0]).unwrap();
         grid.sync_nodes(&mut tree, id, &[], |_, _| {}).unwrap();
     }
-    layout_tree(
-        &mut tree,
-        ViewportMetrics::new((160.0, 60.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 60.0])));
 
     let item_node = grids.get(origin).unwrap().node(GridSlot::Item(1)).unwrap();
     let from = tree.visual_bounds(item_node).unwrap();

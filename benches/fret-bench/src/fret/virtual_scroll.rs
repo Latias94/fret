@@ -3,7 +3,7 @@ use std::ops::Range;
 use fret_bench::{B4_X_STEP, B4_Y_STEP, Report, measure, sample, scroll_offset};
 use fret_core::{
     NodeId, NodeKind, NodeStyle, UiTree,
-    layout::{EdgeInsets, Length, Position, Size, ViewportMetrics, layout_tree},
+    layout::{EdgeInsets, LayoutPass, Length, Position, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
     text::TextLayoutCache,
 };
@@ -94,9 +94,9 @@ impl VirtualView {
                 0.2
             };
             self.tree
-                .set_style(
-                    node,
-                    NodeStyle::default().with(|style| {
+                .node_mut(node)
+                .and_then(|mut node| {
+                    node.set_style(NodeStyle::default().with(|style| {
                         style.position = Position::Absolute;
                         style.width = Length::Px(self.column_width as f32);
                         style.height = Length::Px((rows.prefix(row + 1) - row_top) as f32);
@@ -106,15 +106,14 @@ impl VirtualView {
                             ..EdgeInsets::default()
                         };
                         style.background = Color::from_linear(shade, 0.25, 0.35, 1.0);
-                    }),
-                )
+                    }))
+                })
                 .expect("pooled cell geometry");
         }
-        layout_tree(
-            &mut self.tree,
-            ViewportMetrics::new((WIDTH as f32, HEIGHT as f32)),
-            |_, _, _, _, _| Size::ZERO,
-        );
+        self.tree.layout(LayoutPass::new(ViewportMetrics::new([
+            WIDTH as f32,
+            HEIGHT as f32,
+        ])));
         extract_draw_list(
             &self.tree,
             self.root,

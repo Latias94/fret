@@ -219,7 +219,7 @@ impl HostedSurface {
 fn frame_input(root: NodeId, surface: UiSurface, dt: f32) -> SurfaceFrameInput {
     SurfaceFrameInput::new(
         root,
-        ViewportMetrics::new(surface.logical_size()),
+        ViewportMetrics::new(surface.logical_size().into()),
         surface.scale_factor(),
         dt,
     )

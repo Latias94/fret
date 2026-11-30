@@ -58,7 +58,7 @@ impl UiTree {
             .any(|node| self.input.gestures.inactive_windows.contains(&node))
     }
 
-    pub(super) fn change_window_focus(&mut self, root: NodeId, active: bool) {
+    pub(crate) fn change_window_focus(&mut self, root: NodeId, active: bool) {
         let live = self.kind(root).is_some();
         let windows = &mut self.input.gestures.inactive_windows;
         let changed = if active {
@@ -138,12 +138,12 @@ impl UiTree {
         press.count == 2
     }
 
-    pub(super) fn break_click_sequence_in(&mut self, root: NodeId) {
+    pub(crate) fn break_click_sequence_in(&mut self, root: NodeId) {
         if self
             .input
             .gestures
             .last_click
-            .is_some_and(|click| click.surface == root)
+            .is_some_and(|click| click.surface == root || self.is_within(click.press.owner, root))
         {
             self.input.gestures.last_click = None;
         }

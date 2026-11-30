@@ -20,7 +20,9 @@ fn child(tree: &mut UiTree, root: NodeId, x: f32) -> NodeId {
             }),
         )
         .unwrap();
-    tree.set_bounds(node, Rect::new(x, 0.0, 10.0, 10.0));
+    tree.node_mut(node)
+        .and_then(|mut node| node.set_bounds(Rect::new(x, 0.0, 10.0, 10.0)))
+        .unwrap();
     node
 }
 
@@ -60,6 +62,7 @@ fn set_cue(tree: &mut UiTree, node: NodeId, trigger: CueTrigger) {
 #[test]
 fn two_gamepads_navigate_and_activate_independent_traps_in_one_tree() {
     let mut tree = UiTree::new();
+    tree.set_cue_capacity(128);
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let left = tree
         .spawn_child(root, NodeKind::Box, NodeStyle::default())
@@ -90,7 +93,7 @@ fn two_gamepads_navigate_and_activate_independent_traps_in_one_tree() {
     }
 
     assert_eq!(
-        tree.dispatch_input(root, navigate(P2, NavDirection::Right))
+        tree.dispatch(root, navigate(P2, NavDirection::Right), Default::default())
             .target,
         Some(d)
     );
@@ -103,7 +106,7 @@ fn two_gamepads_navigate_and_activate_independent_traps_in_one_tree() {
     assert!(!tree.focus_visible());
     assert!(tree.focus_visible_for_seat(P2));
     assert_eq!(
-        tree.dispatch_input(root, navigate(P1, NavDirection::Right))
+        tree.dispatch(root, navigate(P1, NavDirection::Right), Default::default())
             .target,
         Some(b)
     );
@@ -112,14 +115,20 @@ fn two_gamepads_navigate_and_activate_independent_traps_in_one_tree() {
     assert!(tree.pseudo_state(d).contains(PseudoState::FOCUS_VISIBLE));
     assert!(!tree.pseudo_state(c).contains(PseudoState::FOCUSED));
     assert_eq!(
-        tree.dispatch_input(root, navigate(P1, NavDirection::Right))
+        tree.dispatch(root, navigate(P1, NavDirection::Right), Default::default())
             .target,
         Some(b)
     );
-    assert_eq!(tree.dispatch_input(root, confirm(P2)).target, Some(d));
-    assert_eq!(tree.dispatch_input(root, confirm(P1)).target, Some(b));
     assert_eq!(
-        tree.take_actions(),
+        tree.dispatch(root, confirm(P2), Default::default()).target,
+        Some(d)
+    );
+    assert_eq!(
+        tree.dispatch(root, confirm(P1), Default::default()).target,
+        Some(b)
+    );
+    assert_eq!(
+        tree.drain_actions().collect::<Vec<_>>(),
         [
             UiAction::Trigger {
                 source: d,
@@ -133,7 +142,7 @@ fn two_gamepads_navigate_and_activate_independent_traps_in_one_tree() {
             },
         ]
     );
-    let cues = tree.drain_cues();
+    let cues = tree.drain_cues().collect::<Vec<_>>();
     assert_eq!(
         cues.iter()
             .map(|cue| (cue.seat, cue.source, cue.trigger, cue.source_kind))
@@ -155,16 +164,21 @@ fn shared_focus_keeps_the_other_seats_visibility_and_primary_cursor() {
     let button = child(&mut tree, root, 0.0);
     tree.set_click_action(button, Some(ActionId(4)));
     let point = [5.0, 5.0];
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point),
+        Default::default(),
     );
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point),
+        Default::default(),
     );
     assert!(tree.set_focus_for_seat(root, P2, button));
-    assert!(tree.dispatch_input(root, confirm(P2)).consumed);
+    assert!(
+        tree.dispatch(root, confirm(P2), Default::default())
+            .consumed
+    );
     let state = tree.pseudo_state(button);
     assert!(
         state.contains(PseudoState::FOCUSED | PseudoState::FOCUS_VISIBLE | PseudoState::HOVERED)
@@ -191,12 +205,13 @@ fn cancel_routes_to_the_requesting_seat_without_cancelling_primary_ime_or_captur
     assert!(tree.set_focus_in(root, editor));
     assert!(tree.set_focus_for_seat(root, P2, controller));
     assert!(
-        tree.dispatch_input(
+        tree.dispatch(
             root,
             InputEvent::ImePreedit {
                 text: "中文".into(),
                 selection_utf16: None
-            }
+            },
+            Default::default()
         )
         .consumed
     );
@@ -209,13 +224,13 @@ fn cancel_routes_to_the_requesting_seat_without_cancelling_primary_ime_or_captur
     };
     assert!(tree.capture_pointer(capture));
     assert_eq!(tree.take_pointer_lock_request(), Some(true));
-    let response = tree.dispatch_input(root, cancel(P2));
+    let response = tree.dispatch(root, cancel(P2), Default::default());
     assert!(response.consumed);
     assert_eq!(response.target, Some(controller));
     assert!(tree.marked_range_utf16(editor).is_some());
     assert_eq!(tree.pointer_capture(PointerId::Mouse), Some(capture));
     assert_eq!(
-        tree.take_actions(),
+        tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::Trigger {
             source: controller,
             action: ActionId(9),
@@ -274,7 +289,10 @@ fn dispatch_from_the_outer_surface_expands_focus_recovery_to_its_siblings() {
     let item = child(&mut tree, panel, 0.0);
     let other = child(&mut tree, root, 40.0);
     assert!(tree.set_focus_for_seat(panel, P2, item));
-    assert_eq!(tree.dispatch_input(root, confirm(P2)).target, Some(item));
+    assert_eq!(
+        tree.dispatch(root, confirm(P2), Default::default()).target,
+        Some(item)
+    );
     assert!(tree.remove_subtree(panel));
     assert_eq!(tree.focused_for_seat(P2), Some(other));
 }
@@ -291,7 +309,10 @@ fn opening_an_outer_modal_moves_focus_from_a_subsurface() {
     tree.open_layer(root, Layer::new(modal, LayerKind::Modal))
         .unwrap();
     assert_eq!(tree.focused_for_seat(P2), Some(inside));
-    assert_eq!(tree.dispatch_input(root, confirm(P2)).target, Some(inside));
+    assert_eq!(
+        tree.dispatch(root, confirm(P2), Default::default()).target,
+        Some(inside)
+    );
     assert!(tree.close_layer(modal));
     assert_eq!(tree.focused_for_seat(P2), Some(item));
 }

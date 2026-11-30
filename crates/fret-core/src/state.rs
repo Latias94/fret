@@ -4,7 +4,8 @@ use bitflags::bitflags;
 use smallvec::SmallVec;
 
 use crate::{
-    DirtyFlags, NodeId, UiTree, observe::InvalidationCause, semantics::SemanticsFlags as F,
+    DirtyFlags, NodeId, UiTree, lifecycle::Transition, observe::InvalidationCause,
+    semantics::SemanticsFlags as F,
 };
 
 bitflags! {
@@ -80,9 +81,7 @@ impl UiTree {
             }
         }
         let changed = self.update_pseudo(id, state);
-        if self.retire_pseudo_input(id, changed) {
-            self.invalidate_pointer_geometry();
-        }
+        self.retire_pseudo_input(id, changed);
         local_changed || !changed.is_empty()
     }
 
@@ -104,7 +103,10 @@ impl UiTree {
     pub(crate) fn state_parent_changed(&mut self, id: NodeId, previous: Option<NodeId>) {
         let count = self.focus_within.get(id).copied().unwrap_or_default();
         self.move_focus_within(previous, self.state_parent(id), count);
-        self.refresh_pseudo_sources(id);
+        let changed = self.refresh_pseudo_sources(id);
+        if changed.contains(P::READ_ONLY) && self.pseudo_state(id).contains(P::READ_ONLY) {
+            self.on_lifecycle_transition(Transition::NodeReadOnly(id));
+        }
     }
 
     pub(crate) fn refresh_pseudo_sources(&mut self, id: NodeId) -> P {
@@ -113,9 +115,7 @@ impl UiTree {
 
     pub(crate) fn refresh_text_pseudo(&mut self, id: NodeId) {
         let changed = self.refresh_pseudo_sources(id);
-        if self.retire_pseudo_input(id, changed) {
-            self.invalidate_pointer_geometry();
-        }
+        self.retire_pseudo_input(id, changed);
     }
 
     fn resolve_pseudo_sources(&self, id: NodeId, state: P) -> P {
@@ -177,9 +177,6 @@ impl UiTree {
         if changed.contains(P::DISABLED) && !self.layers.roots_on(id).is_empty() {
             self.invalidate_paint_order();
         }
-        if changed.contains(P::READ_ONLY) && state.contains(P::READ_ONLY) {
-            let _ = self.cancel_text_editing(id);
-        }
         if changed.contains(P::EXITING)
             && let Some(parent) = self.route_parent(id)
         {
@@ -194,13 +191,17 @@ impl UiTree {
             return false;
         }
         let entered = self.pseudo_state(id) & input;
-        if entered.contains(P::DISABLED) {
-            self.suspend_input(id);
+        let transition = if entered.contains(P::DISABLED) {
+            Some(Transition::NodeDisabled(id))
         } else if entered.contains(P::EXITING) {
-            self.cancel_text_edits_in(id);
-            self.close_layers_in_except(id, Some(id));
-            self.recover_focus(id);
-            self.remove_subtree_input(id);
+            Some(Transition::NodeExiting(id))
+        } else if entered.contains(P::READ_ONLY) {
+            Some(Transition::NodeReadOnly(id))
+        } else {
+            None
+        };
+        if let Some(transition) = transition {
+            self.on_lifecycle_transition(transition);
         }
         self.invalidate_pointer_geometry();
         true

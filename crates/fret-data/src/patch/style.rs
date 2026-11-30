@@ -363,18 +363,26 @@ pub(super) fn refresh_node(
         let _ = tree.cancel_text_editing(id);
     }
     if !is_text || !editing {
-        tree.set_kind(id, kind).expect("mounted node");
+        tree.node_mut(id)
+            .and_then(|mut node| node.set_kind(kind))
+            .expect("mounted node");
     }
-    tree.set_style(id, style).expect("mounted node");
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_style(style))
+        .expect("mounted node");
     if is_text {
-        tree.set_text_style(id, Some(text)).expect("mounted node");
+        tree.node_mut(id)
+            .and_then(|mut node| node.set_text_style(Some(text)))
+            .expect("mounted node");
         tree.set_text_input(id, node.text_edit);
         tree.set_text_selectable(id, node.text_selectable);
     }
     let active = store.mount_changes(mount).expect("active mount");
     let disabled = find_prop(&values, "disabled");
     if disabled.is_some() || find_prop(active.props(id), "disabled").is_some() {
-        let _ = tree.apply_property(id, "disabled", disabled.unwrap_or(&Null));
+        let _ = tree
+            .node_mut(id)
+            .is_ok_and(|mut node| node.apply_property("disabled", disabled.unwrap_or(&Null)));
     }
     for &(name, property) in TRANSFORM_PROPERTIES {
         if !animation_changed && effects.animates(property) {
@@ -382,7 +390,9 @@ pub(super) fn refresh_node(
         }
         let (old, value) = (find_prop(active.props(id), name), find_prop(&values, name));
         if old != value || animation_changed && old_effects.animates(property) {
-            let _ = tree.apply_property(id, name, value.unwrap_or(&Null));
+            let _ = tree
+                .node_mut(id)
+                .is_ok_and(|mut node| node.apply_property(name, value.unwrap_or(&Null)));
         }
     }
     if initialize {

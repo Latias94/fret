@@ -7,12 +7,31 @@ use super::{
 use crate::{NodeId, UiTree, behaviors::Interaction};
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct TouchScroll {
+pub(super) enum TouchScroll {
+    Pending { start: [f32; 2] },
+    Active(ScrollSample),
+}
+
+impl TouchScroll {
+    pub(super) fn lift(self, now: f64) -> Option<[f32; 2]> {
+        let Self::Active(sample) = self else {
+            return None;
+        };
+        Some(if now - sample.at < 0.10 {
+            sample.velocity
+        } else {
+            [0.0; 2]
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ScrollSample {
     at: f64,
     velocity: [f32; 2],
 }
 
-impl TouchScroll {
+impl ScrollSample {
     fn sample(self, at: f64, delta: [f32; 2]) -> Self {
         let seconds = (at - self.at) as f32;
         let dt = if seconds > 0.0 {
@@ -32,14 +51,6 @@ impl TouchScroll {
             })
         };
         Self { at, velocity }
-    }
-
-    pub(super) fn lift(self, now: f64) -> [f32; 2] {
-        if now - self.at < 0.10 {
-            self.velocity
-        } else {
-            [0.0; 2]
-        }
     }
 }
 
@@ -111,32 +122,38 @@ impl UiTree {
         if !matches!(id, PointerId::Touch(_)) {
             return None;
         }
-        if let Some(touch) = capture.touch_scroll {
-            let delta = delta.map(|v| -v);
-            self.touch_scroll(capture.spec.target, delta);
-            let sampled = touch.sample(self.input_time(), delta);
-            if let Some(capture) = self.input.captures.iter_mut().find(|c| c.spec.id == id) {
-                capture.touch_scroll = Some(sampled);
+        let start = match capture.touch_scroll {
+            Some(TouchScroll::Active(sample)) => {
+                let delta = delta.map(|value| -value);
+                self.touch_scroll(capture.spec.target, delta);
+                let sampled = sample.sample(self.input_time(), delta);
+                if let Some(capture) = self.input.captures.iter_mut().find(|c| c.spec.id == id) {
+                    capture.touch_scroll = Some(TouchScroll::Active(sampled));
+                }
+                return Some(InputResponse::routed(Some(capture.spec.target), true));
             }
-            return Some(InputResponse::routed(Some(capture.spec.target), true));
-        }
-        let press = capture.press?;
-        if press.count > 0
-            && self
-                .routed_ancestors(root, capture.spec.target)
-                .any(|node| {
-                    self.selection_edit(node).is_some()
-                        || self.input.drag_sources.contains_key(&node)
-                        || self
-                            .input
-                            .nodes
-                            .get(node)
-                            .is_some_and(|input| input.touch_drag)
-                })
-        {
-            return None;
-        }
-        let offset = [press.point[0] - point[0], press.point[1] - point[1]];
+            Some(TouchScroll::Pending { start }) => start,
+            None => {
+                let press = capture.press?;
+                if self
+                    .routed_ancestors(root, capture.spec.target)
+                    .take_while(|&node| !self.styles.flags[node].scrolls())
+                    .any(|node| {
+                        self.selection_edit(node).is_some()
+                            || self.input.drag_sources.contains_key(&node)
+                            || self
+                                .input
+                                .nodes
+                                .get(node)
+                                .is_some_and(|input| input.touch_drag)
+                    })
+                {
+                    return None;
+                }
+                press.point
+            }
+        };
+        let offset = [start[0] - point[0], start[1] - point[1]];
         let distance = offset[0].hypot(offset[1]);
         if !distance.is_finite() || distance <= self.gesture_slop(id) {
             return None;
@@ -176,6 +193,7 @@ impl UiTree {
             if !moved {
                 self.touch_scroll(target, offset);
             }
+            self.hover_at(root, id, point, None);
             let at = self.input_time();
             self.set_capture(
                 id,
@@ -187,10 +205,11 @@ impl UiTree {
                     },
                     surface: root,
                     press: None,
-                    touch_scroll: Some(TouchScroll {
+                    touch_scroll: Some(TouchScroll::Active(ScrollSample {
                         at,
                         velocity: [0.0; 2],
-                    }),
+                    })),
+                    edit: false,
                 }),
             );
             return Some(InputResponse::routed(Some(target), true));

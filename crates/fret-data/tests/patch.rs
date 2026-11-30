@@ -222,7 +222,9 @@ fn row_constants_do_not_register_dead_bindings() {
     let id = tree.children(mounted.root())[0];
     assert_eq!(tree.kind(id), Some(&NodeKind::Text("6: label".into())));
     tree.set_text_editing(id, true);
-    tree.set_text(id, "draft").unwrap();
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_text("draft"))
+        .unwrap();
     tree.set_text_editing(id, false);
     store.flush(&mut tree);
     assert_eq!(tree.kind(id), Some(&NodeKind::Text("draft".into())));
@@ -367,7 +369,11 @@ fn changing_a_keyed_slots_name_replaces_its_projected_identity() {
         mount_blueprint(&mut tree, &mut store, source("title"), "Main", None).unwrap();
     let label = tree.children(mounted.root())[0];
     tree.set_focus(Some(label));
-    let _ = tree.dispatch_input(mounted.root(), InputEvent::TextCommit(" draft".into()));
+    let _ = tree.dispatch(
+        mounted.root(),
+        InputEvent::TextCommit(" draft".into()),
+        Default::default(),
+    );
     assert_eq!(
         tree.kind(label),
         Some(&NodeKind::Text("title draft".into()))
@@ -395,7 +401,11 @@ fn positional_slots_reset_keyed_descendants_on_reload() {
     let field = tree.children(mounted.root())[0];
     mounted.take_delta(&mut store);
     tree.set_focus(Some(field));
-    let _ = tree.dispatch_input(mounted.root(), InputEvent::TextCommit(" draft".into()));
+    let _ = tree.dispatch(
+        mounted.root(),
+        InputEvent::TextCommit(" draft".into()),
+        Default::default(),
+    );
     assert_eq!(
         tree.kind(field),
         Some(&NodeKind::Text("original draft".into()))
@@ -419,7 +429,7 @@ fn mouse_motion_retakes_the_shared_device_token_after_keyboard_input_in_another_
     let device = store.path("ui.input.device");
     store.flush(&mut left);
     assert_eq!(store.get(device).and_then(UiValue::as_str), Some("mouse"));
-    let _ = right.dispatch_input(
+    let _ = right.dispatch(
         right_root,
         InputEvent::KeyDown {
             stroke: KeyStroke {
@@ -429,6 +439,7 @@ fn mouse_motion_retakes_the_shared_device_token_after_keyboard_input_in_another_
             },
             repeat: false,
         },
+        Default::default(),
     );
     store.flush(&mut right);
     assert_eq!(
@@ -436,9 +447,10 @@ fn mouse_motion_retakes_the_shared_device_token_after_keyboard_input_in_another_
         Some("keyboard")
     );
     for delta in [0.0, 1.0] {
-        let _ = left.dispatch_input(
+        let _ = left.dispatch(
             left_root,
             PointerPhase::Move([delta, 0.0]).at(PointerId::Mouse, [10.0 + delta, 10.0]),
+            Default::default(),
         );
         store.flush(&mut left);
         assert_eq!(
@@ -446,9 +458,10 @@ fn mouse_motion_retakes_the_shared_device_token_after_keyboard_input_in_another_
             Some("keyboard")
         );
     }
-    let _ = left.dispatch_input(
+    let _ = left.dispatch(
         left_root,
         PointerPhase::Move([4.0, 0.0]).at(PointerId::Mouse, [15.0, 10.0]),
+        Default::default(),
     );
     store.flush(&mut left);
     assert_eq!(store.get(device).and_then(UiValue::as_str), Some("mouse"));
@@ -469,7 +482,9 @@ fn edited_text_restores_literal_and_constant_expression_values_after_reload() {
     let id = tree.children(mount.root())[0];
     for (input, expected) in [(r#""{2 + 2}""#, "4"), ("final", "final")] {
         tree.set_text_editing(id, true);
-        tree.set_text(id, "draft").unwrap();
+        tree.node_mut(id)
+            .and_then(|mut node| node.set_text("draft"))
+            .unwrap();
         patch_blueprint(&mut tree, &mut store, &mut mount, source(input)).unwrap();
         assert_eq!(tree.kind(id), Some(&NodeKind::Text("draft".into())));
         tree.set_text_editing(id, false);
@@ -1082,7 +1097,9 @@ fn mount_reload_and_pseudo_refresh_evaluate_each_changed_binding_once() {
     assert_eq!(tree.kind(id), Some(&NodeKind::Text("[first]".into())));
     assert_eq!(formats.swap(0, Ordering::Relaxed), 1);
     tree.set_text_editing(id, true);
-    tree.set_text(id, "draft").unwrap();
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_text("draft"))
+        .unwrap();
     tree.set_text_editing(id, false);
     patch_blueprint(&mut tree, &mut store, &mut mounted, source("second")).unwrap();
     assert_eq!(tree.kind(id), Some(&NodeKind::Text("[second]".into())));
@@ -1339,8 +1356,12 @@ fn hot_reload_of_500_nodes_keeps_focus_and_state() {
     };
     assert!(!tree.edit_bound_value(focused, "value", edit(CommitPolicy::Change)));
     assert!(tree.set_text_selection_utf16(focused, [0, 7]));
-    let _ = tree.dispatch_input(mounted.root(), InputEvent::TextCommit("saved".into()));
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
+        mounted.root(),
+        InputEvent::TextCommit("saved".into()),
+        Default::default(),
+    );
+    let _ = tree.dispatch(
         mounted.root(),
         InputEvent::KeyDown {
             stroke: KeyStroke {
@@ -1350,13 +1371,18 @@ fn hot_reload_of_500_nodes_keeps_focus_and_state() {
             },
             repeat: false,
         },
+        Default::default(),
     );
     assert!(store.drain_actions(&mut tree).is_empty());
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.kind(focused), Some(&NodeKind::Text("saved".into())));
     tree.set_text_editing(focused, true);
     assert!(tree.set_text_selection_utf16(focused, [0, 5]));
-    let _ = tree.dispatch_input(mounted.root(), InputEvent::TextCommit("draft".into()));
+    let _ = tree.dispatch(
+        mounted.root(),
+        InputEvent::TextCommit("draft".into()),
+        Default::default(),
+    );
     let tab = store
         .find_path(&mounted.namespace().qualify("tab"))
         .unwrap();
@@ -1472,18 +1498,23 @@ fn mounted_text_input_gates_reads_and_applies_each_commit_policy() {
         let next = tree.children(root)[1];
         tree.set_focus(Some(input));
         assert!(tree.wants_keyboard(root));
-        let _ = tree.dispatch_input(
+        let _ = tree.dispatch(
             root,
             InputEvent::ImePreedit {
                 text: "中文".into(),
                 selection_utf16: Some(fret_core::Utf16Range::new(1, 2)),
             },
+            Default::default(),
         );
         let _ = store.set(path, UiValue::Str("外部".into()));
         mounted.flush(&mut tree, &mut store).unwrap();
         assert_eq!(tree.text_edit(input).unwrap().draft(), "初中文");
         assert!(store.drain_actions(&mut tree).is_empty());
-        let _ = tree.dispatch_input(root, InputEvent::TextCommit("中".into()));
+        let _ = tree.dispatch(
+            root,
+            InputEvent::TextCommit("中".into()),
+            Default::default(),
+        );
         let edit = |store: &mut DataStore, tree: &mut UiTree, expected| {
             let actions = store.drain_actions(tree);
             if expected {
@@ -1503,7 +1534,7 @@ fn mounted_text_input_gates_reads_and_applies_each_commit_policy() {
             }
         };
         edit(&mut store, &mut tree, after_edit);
-        let _ = tree.dispatch_input(
+        let _ = tree.dispatch(
             root,
             InputEvent::KeyDown {
                 stroke: KeyStroke {
@@ -1513,9 +1544,10 @@ fn mounted_text_input_gates_reads_and_applies_each_commit_policy() {
                 },
                 repeat: false,
             },
+            Default::default(),
         );
         edit(&mut store, &mut tree, after_enter);
-        let moved = tree.dispatch_input(
+        let moved = tree.dispatch(
             root,
             InputEvent::KeyDown {
                 stroke: KeyStroke {
@@ -1525,6 +1557,7 @@ fn mounted_text_input_gates_reads_and_applies_each_commit_policy() {
                 },
                 repeat: false,
             },
+            Default::default(),
         );
         assert_eq!(moved.target, Some(next));
         edit(&mut store, &mut tree, after_blur);
@@ -1563,12 +1596,13 @@ fn declarative_text_editors_apply_multiline_and_primary_enter_submit() {
     let root = mount.root();
     let fields = tree.children(root).to_vec();
     let enter = |tree: &mut UiTree, modifiers| {
-        let _ = tree.dispatch_input(
+        let _ = tree.dispatch(
             root,
             InputEvent::KeyDown {
                 stroke: KeyStroke::logical(KeyCode::Enter, modifiers),
                 repeat: false,
             },
+            Default::default(),
         );
     };
     for (&field, expected) in
@@ -1609,7 +1643,7 @@ fn declarative_text_editors_apply_multiline_and_primary_enter_submit() {
 fn declarative_text_selection_stays_read_only_across_reload() {
     use fret_core::{
         input::{PointerButton, PointerId, PointerPhase},
-        layout::{Size, ViewportMetrics, layout_tree},
+        layout::{LayoutPass, ViewportMetrics},
     };
 
     let mut tree = UiTree::new();
@@ -1633,24 +1667,25 @@ fn declarative_text_selection_stays_read_only_across_reload() {
     let root = mount.root();
     let prose = tree.children(root)[0];
     let select_all = |tree: &mut UiTree| {
-        tree.dispatch_input(
+        tree.dispatch(
             root,
             InputEvent::KeyDown {
                 stroke: KeyStroke::logical(KeyCode::Character("a".into()), Modifiers::PRIMARY),
                 repeat: false,
             },
+            Default::default(),
         )
         .consumed
     };
     let select = |tree: &mut UiTree| {
-        layout_tree(
-            tree,
-            ViewportMetrics::new((100.0, 30.0)),
-            |_, _, _, _, _| Size::ZERO,
-        );
+        tree.layout(LayoutPass::new(ViewportMetrics::new([100.0, 30.0])));
         let button = PointerButton::Primary;
         for phase in [PointerPhase::Down(button), PointerPhase::Up(button)] {
-            let _ = tree.dispatch_input(root, phase.at(PointerId::Mouse, [5.0, 5.0]));
+            let _ = tree.dispatch(
+                root,
+                phase.at(PointerId::Mouse, [5.0, 5.0]),
+                Default::default(),
+            );
         }
         assert!(select_all(tree));
         assert_eq!(tree.copy_selection(root), Some("Read this"));
@@ -1670,7 +1705,7 @@ fn declarative_text_selection_stays_read_only_across_reload() {
         },
         InputEvent::TextCommit("type".into()),
     ] {
-        assert!(!tree.dispatch_input(root, event).accepts_text);
+        assert!(!tree.dispatch(root, event, Default::default()).accepts_text);
     }
     assert_eq!(tree.kind(prose), Some(&NodeKind::Text("Read this".into())));
     assert_eq!(tree.copy_selection(root), Some("Read this"));
@@ -1712,7 +1747,7 @@ fn declarative_double_click_routes_a_trigger_to_the_authored_row() {
     use fret_core::{
         UiAction,
         input::{PointerButton, PointerId, PointerPhase},
-        layout::{Size, ViewportMetrics, layout_tree},
+        layout::{LayoutPass, ViewportMetrics},
     };
 
     let source = parse_blueprint(
@@ -1732,15 +1767,15 @@ fn declarative_double_click_routes_a_trigger_to_the_authored_row() {
     let root = mount.root();
     let row = tree.children(root)[0];
     let label = tree.children(row)[0];
-    layout_tree(
-        &mut tree,
-        ViewportMetrics::new((100.0, 30.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([100.0, 30.0])));
     let button = PointerButton::Primary;
     let click = |tree: &mut UiTree| {
         for phase in [PointerPhase::Down(button), PointerPhase::Up(button)] {
-            let response = tree.dispatch_input(root, phase.at(PointerId::Mouse, [5.0, 5.0]));
+            let response = tree.dispatch(
+                root,
+                phase.at(PointerId::Mouse, [5.0, 5.0]),
+                Default::default(),
+            );
             assert_eq!(response.target, Some(label));
         }
     };
@@ -1778,12 +1813,13 @@ fn retagging_a_composing_editor_keeps_its_key_and_discards_only_the_draft() {
     let root = mounted.root();
     let field = tree.children(root)[0];
     tree.set_focus(Some(field));
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         InputEvent::ImePreedit {
             text: "終点".into(),
             selection_utf16: Some(fret_core::Utf16Range::new(1, 2)),
         },
+        Default::default(),
     );
     assert_eq!(
         tree.marked_range_utf16(field),
@@ -1808,7 +1844,7 @@ fn reload_only_migrates_compatible_keyed_editor_sessions() {
     use fret_core::{
         PointerId,
         input::PointerPhase,
-        layout::{Size, ViewportMetrics, layout_tree},
+        layout::{LayoutPass, ViewportMetrics},
     };
 
     let field = |identity: &str, path: &str, policy: &str, options: &str| {
@@ -1861,26 +1897,28 @@ fn reload_only_migrates_compatible_keyed_editor_sessions() {
         let _ = mounted.take_delta(&mut store);
         let root = mounted.root();
         let id = tree.children(root)[0];
-        layout_tree(
-            &mut tree,
-            ViewportMetrics::new((120.0, 100.0)),
-            |_, _, _, _, _| Size::ZERO,
-        );
+        tree.layout(LayoutPass::new(ViewportMetrics::new([120.0, 100.0])));
         let bounds = tree.bounds(id).unwrap();
-        let _ = tree.dispatch_input(
+        let _ = tree.dispatch(
             root,
             PointerPhase::Wheel([0.0, 12.0], Default::default())
                 .at(PointerId::Mouse, [bounds.x + 1.0, bounds.y + 1.0]),
+            Default::default(),
         );
         assert_eq!(tree.scroll_offset(id), [0.0, 12.0]);
         tree.set_focus(Some(id));
-        let _ = tree.dispatch_input(root, InputEvent::TextCommit("草".into()));
-        let _ = tree.dispatch_input(
+        let _ = tree.dispatch(
+            root,
+            InputEvent::TextCommit("草".into()),
+            Default::default(),
+        );
+        let _ = tree.dispatch(
             root,
             InputEvent::ImePreedit {
                 text: "中文".into(),
                 selection_utf16: Some(fret_core::Utf16Range::new(1, 2)),
             },
+            Default::default(),
         );
         assert_eq!(tree.text_edit(id).unwrap().draft(), "宽度草中文");
         let mut revised = vec![field(identity, target, policy, options)];
@@ -2075,12 +2113,13 @@ fn keyed_for_rows_keep_their_editor_when_reordered() {
     .unwrap();
     let original = tree.children(mount.root())[0];
     tree.set_focus(Some(original));
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         mount.root(),
         InputEvent::ImePreedit {
             text: "中文".into(),
             selection_utf16: None,
         },
+        Default::default(),
     );
     let _ = store.set(rows, UiValue::List([row(2, "b"), row(1, "a")].into()));
     mount.flush(&mut tree, &mut store).unwrap();
@@ -2137,12 +2176,13 @@ fn recovering_focus_skips_every_positional_field_reused_by_a_patch() {
     let root = mount.root();
     let width = tree.children(root)[0];
     tree.set_focus(Some(width));
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         InputEvent::ImePreedit {
             text: "输入".into(),
             selection_utf16: None,
         },
+        Default::default(),
     );
     let revised = source.replace(
         "template Main {",
@@ -2157,7 +2197,11 @@ fn recovering_focus_skips_every_positional_field_reused_by_a_patch() {
     .unwrap();
     assert_eq!(tree.children(root)[0], width);
     assert_eq!(tree.focused(), None);
-    let _ = tree.dispatch_input(root, InputEvent::TextCommit("输入".into()));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::TextCommit("输入".into()),
+        Default::default(),
+    );
     assert!(store.drain_actions(&mut tree).is_empty());
     assert_eq!(tree.kind(width), Some(&NodeKind::Text("opacity".into())));
 }
@@ -2243,24 +2287,26 @@ fn input_and_motion_tokens_follow_activity_across_shared_trees() {
     let mut hud_mount = mount(&mut store, &mut hud);
     let root = hud_mount.root();
     let input = hud.children(root)[0];
-    let _ = hud.dispatch_input(
+    let _ = hud.dispatch(
         root,
         InputEvent::Confirm {
             seat: fret_core::SeatId::PRIMARY,
             device: Keyboard,
         },
+        Default::default(),
     );
     hud_mount.flush(&mut hud, &mut store).unwrap();
 
     let mut world = UiTree::new();
     let mut world_mount = mount(&mut store, &mut world);
     world.set_reduced_motion(true);
-    let _ = world.dispatch_input(
+    let _ = world.dispatch(
         world_mount.root(),
         InputEvent::Confirm {
             seat: fret_core::SeatId::PRIMARY,
             device: Gamepad,
         },
+        Default::default(),
     );
     world_mount.flush(&mut world, &mut store).unwrap();
     let mut idle = UiTree::new();
@@ -2273,12 +2319,13 @@ fn input_and_motion_tokens_follow_activity_across_shared_trees() {
     );
 
     hud.set_focus(Some(input));
-    let _ = hud.dispatch_input(
+    let _ = hud.dispatch(
         root,
         InputEvent::ImePreedit {
             text: "中文".into(),
             selection_utf16: None,
         },
+        Default::default(),
     );
     for _ in 0..3 {
         world_mount.flush(&mut world, &mut store).unwrap();
@@ -2330,14 +2377,19 @@ fn cancelling_a_live_text_session_never_targets_the_replacement_binding() {
         )],
     );
     tree.set_focus(Some(field));
-    let _ = tree.dispatch_input(root, InputEvent::TextCommit(" live".into()));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::TextCommit(" live".into()),
+        Default::default(),
+    );
     assert_eq!(store.drain_actions(&mut tree).len(), 2);
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         InputEvent::ImePreedit {
             text: "中文".into(),
             selection_utf16: None,
         },
+        Default::default(),
     );
     let revised = source.replace("{width}", "{opacity}");
     patch_blueprint(
@@ -2382,9 +2434,13 @@ fn reusing_positional_slots_releases_capture_and_cancels_their_drag() {
     .unwrap();
     let root = mount.root();
     let [draggable, captured, keyed]: [_; 3] = tree.children(root).try_into().unwrap();
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 120.0, 40.0));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 120.0, 40.0)))
+        .unwrap();
     for (i, node) in [draggable, captured, keyed].into_iter().enumerate() {
-        tree.set_bounds(node, Rect::new(i as f32 * 40.0, 0.0, 40.0, 40.0));
+        tree.node_mut(node)
+            .and_then(|mut node| node.set_bounds(Rect::new(i as f32 * 40.0, 0.0, 40.0, 40.0)))
+            .unwrap();
     }
     tree.set_drag_source(
         draggable,
@@ -2396,8 +2452,16 @@ fn reusing_positional_slots_releases_capture_and_cancels_their_drag() {
     );
     let touch = PointerId::Touch(1);
     let primary = PointerButton::Primary;
-    let _ = tree.dispatch_input(root, PointerPhase::Down(primary).at(touch, [4.0, 4.0]));
-    let _ = tree.dispatch_input(root, PointerPhase::Move([12.0, 0.0]).at(touch, [16.0, 4.0]));
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Down(primary).at(touch, [4.0, 4.0]),
+        Default::default(),
+    );
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Move([12.0, 0.0]).at(touch, [16.0, 4.0]),
+        Default::default(),
+    );
     assert_eq!(tree.drag_session().unwrap().pointer(), touch);
     for (id, target, pointer_lock) in [
         (PointerId::Mouse, captured, true),
@@ -2412,9 +2476,10 @@ fn reusing_positional_slots_releases_capture_and_cancels_their_drag() {
         }));
     }
     assert_eq!(tree.take_pointer_lock_request(), Some(true));
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         PointerPhase::Move([5.0, 0.0]).at(PointerId::Mouse, [45.0, 4.0]),
+        Default::default(),
     );
     assert!(tree.pseudo_state(captured).contains(PseudoState::HOVERED));
     mount.take_delta(&mut store);
@@ -2440,8 +2505,12 @@ fn reusing_positional_slots_releases_capture_and_cancels_their_drag() {
         [draggable, captured]
     );
     assert!(
-        tree.dispatch_input(root, PointerPhase::Up(primary).at(touch, [300.0, 4.0]))
-            .consumed
+        tree.dispatch(
+            root,
+            PointerPhase::Up(primary).at(touch, [300.0, 4.0]),
+            Default::default()
+        )
+        .consumed
     );
 }
 
@@ -2461,8 +2530,14 @@ fn reloading_the_source_of_a_transferred_drag_suppresses_the_foreign_drop() {
     let root = mount.root();
     let node = source.children(root)[0];
     let bounds = Rect::new(0.0, 0.0, 40.0, 40.0);
-    source.set_bounds(root, bounds);
-    source.set_bounds(node, bounds);
+    source
+        .node_mut(root)
+        .and_then(|mut node| node.set_bounds(bounds))
+        .unwrap();
+    source
+        .node_mut(node)
+        .and_then(|mut node| node.set_bounds(bounds))
+        .unwrap();
     let kind = DragKindId(5);
     source.set_drag_source(
         node,
@@ -2474,15 +2549,23 @@ fn reloading_the_source_of_a_transferred_drag_suppresses_the_foreign_drop() {
     );
     let pointer = PointerId::Mouse;
     let button = PointerButton::Primary;
-    let _ = source.dispatch_input(root, PointerPhase::Down(button).at(pointer, [4.0, 4.0]));
-    let _ = source.dispatch_input(
+    let _ = source.dispatch(
+        root,
+        PointerPhase::Down(button).at(pointer, [4.0, 4.0]),
+        Default::default(),
+    );
+    let _ = source.dispatch(
         root,
         PointerPhase::Move([12.0, 0.0]).at(pointer, [16.0, 4.0]),
+        Default::default(),
     );
     let drag = source.take_drag_session().unwrap();
 
     let drop = target.spawn(NodeKind::Box, Default::default());
-    target.set_bounds(drop, bounds);
+    target
+        .node_mut(drop)
+        .and_then(|mut node| node.set_bounds(bounds))
+        .unwrap();
     target.set_drop_target(
         drop,
         Some(DropTarget {
@@ -2491,14 +2574,19 @@ fn reloading_the_source_of_a_transferred_drag_suppresses_the_foreign_drop() {
         }),
     );
     target.resume_drag_session(drop, drag, [8.0, 8.0]).unwrap();
-    let _ = target.dispatch_input(drop, PointerPhase::Move([1.0, 0.0]).at(pointer, [9.0, 8.0]));
+    let _ = target.dispatch(
+        drop,
+        PointerPhase::Move([1.0, 0.0]).at(pointer, [9.0, 8.0]),
+        Default::default(),
+    );
     assert!(target.drag_over().is_some());
     target.reset_interactive_state(drop);
     assert!(target.drag_over().is_none());
     assert!(target.drag_session().is_some());
-    let _ = target.dispatch_input(
+    let _ = target.dispatch(
         drop,
         PointerPhase::Move([1.0, 0.0]).at(pointer, [10.0, 8.0]),
+        Default::default(),
     );
     assert!(target.drag_over().is_some());
 
@@ -2546,12 +2634,13 @@ fn a_positional_ancestor_resets_even_keyed_descendant_sessions() {
         tree.set_focus(Some(input));
         let other_seat = fret_core::SeatId(1);
         assert!(tree.set_focus_for_seat(root, other_seat, input));
-        let _ = tree.dispatch_input(
+        let _ = tree.dispatch(
             root,
             InputEvent::ImePreedit {
                 text: "入力".into(),
                 selection_utf16: None,
             },
+            Default::default(),
         );
         assert!(tree.marked_range_utf16(input).is_some());
         patch_blueprint(
@@ -2572,7 +2661,7 @@ fn a_positional_ancestor_resets_even_keyed_descendant_sessions() {
 
 #[test]
 fn runtime_flow_and_theme_refreshes_keep_unkeyed_sessions() {
-    use fret_core::layout::{Size, ViewportMetrics, layout_tree};
+    use fret_core::layout::{LayoutPass, ViewportMetrics};
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let show = store.key::<bool>("show");
@@ -2597,27 +2686,25 @@ fn runtime_flow_and_theme_refreshes_keep_unkeyed_sessions() {
     .unwrap();
     let root = mount.root();
     let [input, scroll]: [_; 2] = tree.children(root).try_into().unwrap();
-    layout_tree(
-        &mut tree,
-        ViewportMetrics::new((120.0, 80.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([120.0, 80.0])));
     let bounds = tree.bounds(scroll).unwrap();
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         fret_core::input::PointerPhase::Wheel([0.0, 10.0], Default::default()).at(
             fret_core::PointerId::Mouse,
             [bounds.x + 1.0, bounds.y + 1.0],
         ),
+        Default::default(),
     );
     assert_eq!(tree.scroll_offset(scroll), [0.0, 10.0]);
     tree.set_focus(Some(input));
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         InputEvent::ImePreedit {
             text: "草稿".into(),
             selection_utf16: None,
         },
+        Default::default(),
     );
     let draft = tree.text_edit(input).unwrap().draft().to_owned();
     assert!(draft.contains("草稿"));
@@ -3036,7 +3123,7 @@ fn local_if_toggles_and_computed_lifetimes_allocate_independently_of_other_paths
 #[test]
 fn authored_hud_can_pass_through_and_style_a_composite_press() {
     use fret_core::input::{PointerButton, PointerId, PointerPhase};
-    use fret_core::layout::{Size, ViewportMetrics, layout_tree};
+    use fret_core::layout::{LayoutPass, ViewportMetrics};
     use fret_render::{Color, Rect};
     let doc = |stop| {
         parse_blueprint(&format!(r##"
@@ -3056,11 +3143,7 @@ fn authored_hud_can_pass_through_and_style_a_composite_press() {
     let mut mount = mount_blueprint(&mut tree, &mut store, doc(true), "Main", None).unwrap();
     let root = mount.root();
     let trigger = tree.children(tree.children(root)[0])[0];
-    layout_tree(
-        &mut tree,
-        ViewportMetrics::new((100.0, 60.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([100.0, 60.0])));
     assert_eq!(tree.bounds(trigger), Some(Rect::new(0.0, 0.0, 45.0, 20.0)));
     let pointer = PointerId::Mouse;
     let down = PointerPhase::Down(PointerButton::Primary);
@@ -3068,26 +3151,26 @@ fn authored_hud_can_pass_through_and_style_a_composite_press() {
     let wheel = PointerPhase::Wheel([0.0, 16.0], Default::default());
     assert!(
         !tree
-            .dispatch_input(root, down.at(pointer, [70.0, 15.0]))
+            .dispatch(root, down.at(pointer, [70.0, 15.0]), Default::default())
             .consumed
     );
     assert!(
         !tree
-            .dispatch_input(root, up.at(pointer, [70.0, 15.0]))
+            .dispatch(root, up.at(pointer, [70.0, 15.0]), Default::default())
             .consumed
     );
     assert!(
         !tree
-            .dispatch_input(root, wheel.at(pointer, [9.0, 10.0]))
+            .dispatch(root, wheel.at(pointer, [9.0, 10.0]), Default::default())
             .consumed
     );
-    let _ = tree.dispatch_input(root, down.at(pointer, [9.0, 10.0]));
+    let _ = tree.dispatch(root, down.at(pointer, [9.0, 10.0]), Default::default());
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(
         tree.style(trigger).unwrap().background,
         Color::from_srgb8(51, 102, 153, 255)
     );
-    let _ = tree.dispatch_input(root, up.at(pointer, [24.0, 10.0]));
+    let _ = tree.dispatch(root, up.at(pointer, [24.0, 10.0]), Default::default());
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.style(trigger).unwrap().background, Color::TRANSPARENT);
     let actions = store.drain_actions(&mut tree);
@@ -3096,7 +3179,7 @@ fn authored_hud_can_pass_through_and_style_a_composite_press() {
     );
     patch_blueprint(&mut tree, &mut store, &mut mount, doc(false)).unwrap();
     assert!(
-        tree.dispatch_input(root, wheel.at(pointer, [9.0, 10.0]))
+        tree.dispatch(root, wheel.at(pointer, [9.0, 10.0]), Default::default())
             .consumed
     );
 }

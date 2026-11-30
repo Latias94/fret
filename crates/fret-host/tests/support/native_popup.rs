@@ -169,15 +169,19 @@ fn anchor_must_stay_visible_on_the_original_surface() {
     let anchor = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.append_child(root, anchor).unwrap();
     let rect = Rect::new(40.0, 20.0, 100.0, 32.0);
-    tree.set_bounds(anchor, rect);
+    tree.node_mut(anchor)
+        .and_then(|mut node| node.set_bounds(rect))
+        .unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
     assert_eq!(anchor_bounds(&ui, anchor), Some(rect));
     ui.tree
-        .style_mut(root, |style| style.display = Display::None)
+        .node_mut(root)
+        .and_then(|mut node| node.edit_style(|style| style.display = Display::None))
         .unwrap();
     assert_eq!(anchor_bounds(&ui, anchor), None);
     ui.tree
-        .style_mut(root, |style| style.display = Display::Flex)
+        .node_mut(root)
+        .and_then(|mut node| node.edit_style(|style| style.display = Display::Flex))
         .unwrap();
     ui.tree.append_child(other, anchor).unwrap();
     assert_eq!(anchor_bounds(&ui, anchor), None);
@@ -188,10 +192,15 @@ fn anchor_must_stay_visible_on_the_original_surface() {
         .open_layer(root, Layer::new(menu, LayerKind::Menu))
         .unwrap();
     assert_eq!(anchor_bounds(&ui, anchor), Some(rect));
-    ui.tree.set_semantics(
-        root,
-        Some(SemanticsNode::default().with(|semantics| semantics.flags = SemanticsFlags::DISABLED)),
-    );
+    ui.tree
+        .node_mut(root)
+        .and_then(|mut node| {
+            node.set_semantics(Some(
+                SemanticsNode::default()
+                    .with(|semantics| semantics.flags = SemanticsFlags::DISABLED),
+            ))
+        })
+        .unwrap();
     assert_eq!(anchor_bounds(&ui, anchor), None);
 }
 

@@ -215,7 +215,9 @@ fn rounded_tree_clips_cover_child_quads_glyphs_sprites_and_external_textures() {
     );
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    tree.set_bounds(root, Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32)))
+        .unwrap();
     let mut panels = Vec::new();
     for (x, y, kind, color) in [
         (8, 8, NodeKind::Box, RED),
@@ -267,17 +269,21 @@ fn rounded_tree_clips_cover_child_quads_glyphs_sprites_and_external_textures() {
             )
             .unwrap();
         let bounds = Rect::new(x as f32, y as f32, 48.0, 48.0);
-        tree.set_bounds(panel, bounds);
-        tree.set_bounds(child, bounds);
-        if matches!(tree.kind(child), Some(NodeKind::Text(_))) {
-            tree.set_text_style(
-                child,
-                Some(TextStyle::default().with(|style| {
-                    style.font_size = Length::Px(48.0);
-                    style.wrap = false;
-                })),
-            )
+        tree.node_mut(panel)
+            .and_then(|mut node| node.set_bounds(bounds))
             .unwrap();
+        tree.node_mut(child)
+            .and_then(|mut node| node.set_bounds(bounds))
+            .unwrap();
+        if matches!(tree.kind(child), Some(NodeKind::Text(_))) {
+            tree.node_mut(child)
+                .and_then(|mut node| {
+                    node.set_text_style(Some(TextStyle::default().with(|style| {
+                        style.font_size = Length::Px(48.0);
+                        style.wrap = false;
+                    })))
+                })
+                .unwrap();
         }
         panels.push((panel, x, y));
     }
@@ -285,13 +291,16 @@ fn rounded_tree_clips_cover_child_quads_glyphs_sprites_and_external_textures() {
     let mut list = DrawList::new();
     for radius in [0.0, 20.0] {
         for &(panel, _, _) in &panels {
-            tree.style_mut(panel, |style| {
-                style.corners = Corners {
-                    top_left: radius,
-                    ..Corners::default()
-                };
-            })
-            .unwrap();
+            tree.node_mut(panel)
+                .and_then(|mut node| {
+                    node.edit_style(|style| {
+                        style.corners = Corners {
+                            top_left: radius,
+                            ..Corners::default()
+                        };
+                    })
+                })
+                .unwrap();
         }
         extract_draw_list(
             &tree,

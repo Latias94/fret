@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fret_core::input::KeyCode;
-use fret_core::layout::{ViewportMetrics, layout_tree_with_text};
+use fret_core::layout::{LayoutPass, ViewportMetrics};
 use fret_core::observe::{CoreFrameStats, UiObserver};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache};
@@ -199,7 +199,7 @@ impl Hud {
         {
             return Ok((consumed, None));
         }
-        let response = self.tree.dispatch_input(root, event);
+        let response = self.tree.dispatch(root, event, Default::default());
         let mut forwarded = None;
         while !self.tree.pending_actions().is_empty() {
             for action in self.tree.drain_actions().collect::<Vec<_>>() {
@@ -326,11 +326,13 @@ impl Hud {
         {
             if let Some([r, g, b]) = self.glow {
                 let bytes = [progress, r, g, b, 1.0].map(f32::to_ne_bytes);
-                self.tree
-                    .set_material_parameters(node, Some(bytes.as_flattened()))?;
+                self.tree.node_mut(node).and_then(|mut node| {
+                    node.set_material_parameters(Some(bytes.as_flattened()))
+                })?;
             } else {
-                self.tree
-                    .set_material_parameters(node, Some(&progress.to_ne_bytes()))?;
+                self.tree.node_mut(node).and_then(|mut node| {
+                    node.set_material_parameters(Some(&progress.to_ne_bytes()))
+                })?;
             }
         }
         if let Some(visual) = &mut self.visual {
@@ -366,9 +368,10 @@ impl Hud {
     }
 
     fn layout(&mut self, surface: UiSurface) {
-        let metrics = ViewportMetrics::new(surface.logical_size());
+        let metrics = ViewportMetrics::new(surface.logical_size().into());
         let scale = surface.scale_factor();
-        layout_tree_with_text(&mut self.tree, metrics, &mut self.text, scale);
+        self.tree
+            .layout(LayoutPass::new(metrics).with_text(&mut self.text, scale));
     }
 }
 

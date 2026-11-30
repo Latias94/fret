@@ -121,7 +121,7 @@ impl PaintOrder {
                     continue;
                 }
             };
-            if tree.availability_flags(id).contains(SemanticsFlags::HIDDEN) {
+            if !tree.eligibility(id).is_painted() {
                 continue;
             }
             let start = self.nodes.len();

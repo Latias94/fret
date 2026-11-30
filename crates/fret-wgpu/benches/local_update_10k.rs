@@ -7,7 +7,7 @@ mod native {
     use std::{sync::Arc, time::Instant};
 
     use fret_core::layout::{
-        Display, EdgeInsets, GridTrack, Length, Position, ViewportMetrics, layout_tree_with_text,
+        Display, EdgeInsets, GridTrack, LayoutPass, Length, Position, ViewportMetrics,
     };
     use fret_core::paint::{PaintCache, extract_draw_list};
     use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
@@ -37,12 +37,15 @@ mod native {
             parse_blueprint(r#"template Main { box display=grid width="{width}"; }"#).unwrap();
         let mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
         let grid = tree.children(mount.root())[0];
-        tree.style_mut(grid, |style| {
-            assert_eq!(style.display, Display::Grid);
-            style.grid_template_columns =
-                vec![GridTrack::length(Length::Px(25.0)), GridTrack::fr(1.0)];
-        })
-        .unwrap();
+        tree.node_mut(grid)
+            .and_then(|mut node| {
+                node.edit_style(|style| {
+                    assert_eq!(style.display, Display::Grid);
+                    style.grid_template_columns =
+                        vec![GridTrack::length(Length::Px(25.0)), GridTrack::fr(1.0)];
+                })
+            })
+            .unwrap();
         let _ = store.set_typed(width, 100);
         assert_eq!(store.flush(&mut tree).bindings_patched, 1);
         tree.clear_dirty();
@@ -151,14 +154,19 @@ mod native {
         let labels = ["A", "AA"].map(Arc::<str>::from);
         let (path, edited) = if edit_text {
             let parent = tree.parent(label).unwrap();
-            tree.style_mut(parent, |style| style.clip_children = true)
+            tree.node_mut(parent)
+                .and_then(|mut node| node.edit_style(|style| style.clip_children = true))
                 .unwrap();
-            tree.style_mut(label, |style| {
-                style.width = Length::Auto;
-                style.height = Length::Auto;
-            })
-            .unwrap();
-            tree.set_text_style(label, Some(text_style.clone()))
+            tree.node_mut(label)
+                .and_then(|mut node| {
+                    node.edit_style(|style| {
+                        style.width = Length::Auto;
+                        style.height = Length::Auto;
+                    })
+                })
+                .unwrap();
+            tree.node_mut(label)
+                .and_then(|mut node| node.set_text_style(Some(text_style.clone())))
                 .unwrap();
             ("tile.label", label)
         } else {
@@ -217,11 +225,9 @@ mod native {
                 };
                 let _ = store.set(path, value);
                 store.flush(&mut tree);
-                layout_tree_with_text(
-                    &mut tree,
-                    ViewportMetrics::new((logical, logical)),
-                    &mut text_cache,
-                    1.0,
+                tree.layout(
+                    LayoutPass::new(ViewportMetrics::new([logical, logical]))
+                        .with_text(&mut text_cache, 1.0),
                 );
                 extract_draw_list(
                     &tree,

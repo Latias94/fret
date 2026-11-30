@@ -8,7 +8,7 @@ use fret_core::{
     NodeStyle, PointerButton, PointerEvents, PointerId, Ray3, UiAction, UiTree, WorldUiHit,
     WorldUiQuad,
     input::{CueTrigger, HapticKind, PointerPhase, UiCue},
-    layout::{Direction, EdgeInsets, Length, Position, ViewportMetrics, layout_tree_with_text},
+    layout::{Direction, EdgeInsets, LayoutPass, Length, Position, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
     ray_plane_to_ui_point,
     text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
@@ -91,11 +91,9 @@ impl Layer {
 
     fn extract(&mut self, surface: UiSurface) {
         let scale = surface.scale_factor();
-        layout_tree_with_text(
-            &mut self.tree,
-            ViewportMetrics::new(surface.logical_size()),
-            &mut self.text,
-            scale,
+        self.tree.layout(
+            LayoutPass::new(ViewportMetrics::new(surface.logical_size().into()))
+                .with_text(&mut self.text, scale),
         );
         extract_draw_list(
             &self.tree,
@@ -130,8 +128,8 @@ impl Layer {
     fn click(&mut self, pointer: PointerId, point: [f32; 2]) -> bool {
         let down = PointerPhase::Down(PointerButton::Primary).at(pointer, point);
         let up = PointerPhase::Up(PointerButton::Primary).at(pointer, point);
-        let press = self.tree.dispatch_input(self.root, down);
-        let release = self.tree.dispatch_input(self.root, up);
+        let press = self.tree.dispatch(self.root, down, Default::default());
+        let release = self.tree.dispatch(self.root, up, Default::default());
         press.consumed || release.consumed
     }
 }
@@ -213,6 +211,7 @@ impl Hud {
     ) -> Result<Self> {
         let mut store = DataStore::new();
         let mut tree = UiTree::new();
+        tree.set_cue_capacity(64);
         for (name, value) in [
             ("hud.atlas", UiValue::Texture(HUD_ATLAS)),
             ("hud.card_uv", UiValue::Vec4([0.0, 0.0, 0.5, 1.0])),
@@ -233,7 +232,9 @@ impl Hud {
             parse_blueprint(&assets.hud).map_err(|error| format!("{HUD_SOURCE} ({error})"))?;
         let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "SandboxHud", None)?;
         let root = mounted.root();
-        tree.style_mut(root, |style| style.pointer_events = PointerEvents::BoxNone)?;
+        tree.node_mut(root).and_then(|mut node| {
+            node.edit_style(|style| style.pointer_events = PointerEvents::BoxNone)
+        })?;
         let mut layer = Layer::new(renderer, tree, root);
         let hebrew = Blob::new(Arc::new(assets.hebrew));
         if layer
@@ -299,22 +300,23 @@ impl Hud {
         let mut particle_params = [[0.0; 4], accent.to_array()];
         particle_params[0][0] = self.burst_age / BURST;
         let tree = &mut self.layer.tree;
-        tree.set_material_parameters(self.cooldown_node, Some(&ready.to_ne_bytes()))
+        tree.node_mut(self.cooldown_node)
+            .and_then(|mut node| node.set_material_parameters(Some(&ready.to_ne_bytes())))
             .expect("cooldown payload");
-        tree.set_material_parameters(
-            self.particle_node,
-            Some(bytemuck::bytes_of(&particle_params)),
-        )
-        .expect("particle payload");
-        tree.set_custom_vertex_count(
-            self.particle_node,
-            if self.burst_age < BURST {
-                6 * PARTICLES
-            } else {
-                0
-            },
-        )
-        .expect("particle geometry");
+        tree.node_mut(self.particle_node)
+            .and_then(|mut node| {
+                node.set_material_parameters(Some(bytemuck::bytes_of(&particle_params)))
+            })
+            .expect("particle payload");
+        tree.node_mut(self.particle_node)
+            .and_then(|mut node| {
+                node.set_custom_vertex_count(if self.burst_age < BURST {
+                    6 * PARTICLES
+                } else {
+                    0
+                })
+            })
+            .expect("particle geometry");
         self.layer.extract(surface);
     }
 }
@@ -357,14 +359,14 @@ fn label(
 ) -> NodeId {
     style.text_color = color;
     let id = child(tree, parent, NodeKind::Text(text.into()), style);
-    tree.set_text_style(
-        id,
-        Some(TextStyle::default().with(|style| {
-            style.font_size = Length::Px(size);
-            style.wrap = false;
-        })),
-    )
-    .unwrap();
+    tree.node_mut(id)
+        .and_then(|mut node| {
+            node.set_text_style(Some(TextStyle::default().with(|style| {
+                style.font_size = Length::Px(size);
+                style.wrap = false;
+            })))
+        })
+        .unwrap();
     id
 }
 
@@ -883,13 +885,21 @@ impl Sandbox {
             } else {
                 "Pause rotation"
             };
-            self.panel.tree.set_text(self.button, text).unwrap();
+            self.panel
+                .tree
+                .node_mut(self.button)
+                .and_then(|mut node| node.set_text(text))
+                .unwrap();
             let color = if self.paused {
                 Color::from_linear(0.95, 0.53, 0.24, 1.0)
             } else {
                 ACCENT
             };
-            self.panel.tree.set_background(self.button, color).unwrap();
+            self.panel
+                .tree
+                .node_mut(self.button)
+                .and_then(|mut node| node.set_background(color))
+                .unwrap();
         }
         consumed
     }
@@ -907,7 +917,10 @@ impl Sandbox {
             },
         };
         let layer = &mut self.hud.layer;
-        let consumed = layer.tree.dispatch_input(layer.root, event).consumed;
+        let consumed = layer
+            .tree
+            .dispatch(layer.root, event, Default::default())
+            .consumed;
         self.drain_hud_input();
         consumed
     }

@@ -1,6 +1,6 @@
 use fret_core::{
     NodeKind, NodeStyle, UiTree,
-    layout::{Length, Overflow, Position, Size, ViewportMetrics, layout_tree},
+    layout::{LayoutPass, Length, Overflow, Position, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
     text::{TextEditConfig, TextLayoutCache, TextStyle},
 };
@@ -80,16 +80,20 @@ fn auto_isolation_applies_background_and_text_opacity_once() {
             (root, label)
         };
         let bounds = Rect::new(8.0, 8.0, 96.0, 32.0);
-        tree.set_bounds(root, bounds);
-        tree.set_bounds(label, bounds);
-        tree.set_text_style(
-            label,
-            Some(TextStyle::default().with(|style| {
-                style.font_family = "Ahem".into();
-                style.font_size = Length::Px(16.0);
-            })),
-        )
-        .unwrap();
+        tree.node_mut(root)
+            .and_then(|mut node| node.set_bounds(bounds))
+            .unwrap();
+        tree.node_mut(label)
+            .and_then(|mut node| node.set_bounds(bounds))
+            .unwrap();
+        tree.node_mut(label)
+            .and_then(|mut node| {
+                node.set_text_style(Some(TextStyle::default().with(|style| {
+                    style.font_family = "Ahem".into();
+                    style.font_size = Length::Px(16.0);
+                })))
+            })
+            .unwrap();
         extract_draw_list(
             &tree,
             root,
@@ -274,15 +278,14 @@ fn scrolled_hairline_keeps_coverage_and_clipped_input_loses_its_ring() {
     let mut text = TextLayoutCache::new();
     for scale_factor in [1.0, 1.25, 1.5] {
         let extent = SIDE as f32 / scale_factor;
-        tree.style_mut(hairline, |style| {
-            style.inset.top = Length::Px(33.0 / scale_factor - 0.25 + 16.125);
-        })
-        .unwrap();
-        layout_tree(
-            &mut tree,
-            ViewportMetrics::new((extent, 64.0)),
-            |_, _, _, _, _| Size::ZERO,
-        );
+        tree.node_mut(hairline)
+            .and_then(|mut node| {
+                node.edit_style(|style| {
+                    style.inset.top = Length::Px(33.0 / scale_factor - 0.25 + 16.125);
+                })
+            })
+            .unwrap();
+        tree.layout(LayoutPass::new(ViewportMetrics::new([extent, 64.0])));
         let _ = tree.set_scroll_offset(viewport, [0.0, 32.0]);
         if tree.focused() != Some(input) {
             assert!(tree.set_focus_in(viewport, input));

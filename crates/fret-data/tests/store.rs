@@ -202,7 +202,10 @@ fn pre_applied_bindings_cancel_pending_work_for_their_property() {
 
     let value = UiValue::Str("updated".into());
     let _ = store.set(path, value.clone());
-    assert!(tree.apply_property(seeded, "value", &value));
+    assert!(
+        tree.node_mut(seeded)
+            .is_ok_and(|mut node| node.apply_property("value", &value))
+    );
     store.replace_bindings(&tree, seeded, binding(Some(value)));
     store.replace_bindings(&tree, waiting, binding(None));
     assert_eq!(
@@ -229,12 +232,18 @@ fn pre_applied_selectors_compare_against_the_seeded_selection() {
     store.flush(&mut tree);
 
     let _ = store.set(path, UiValue::I64(2));
-    assert!(tree.apply_property(node, "focusable", &UiValue::Bool(true)));
+    assert!(
+        tree.node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("focusable", &UiValue::Bool(true)))
+    );
     store.replace_bindings(&tree, node, binding(Some(UiValue::Bool(true))));
     assert_eq!(store.flush(&mut tree), FlushStats::default());
 
     let _ = store.set(path, UiValue::I64(1));
-    assert!(tree.apply_property(node, "focusable", &UiValue::Bool(false)));
+    assert!(
+        tree.node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("focusable", &UiValue::Bool(false)))
+    );
     store.replace_bindings(&tree, node, binding(Some(UiValue::Bool(false))));
     let _ = store.set(path, UiValue::I64(2));
     assert_eq!(

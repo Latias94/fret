@@ -4,7 +4,7 @@ use fret_core::behaviors::{
     Tooltip, compute_placement,
 };
 use fret_core::input::PointerPhase;
-use fret_core::layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree};
+use fret_core::layout::{FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
 use fret_core::{
@@ -27,7 +27,9 @@ fn boxed(tree: &mut UiTree, parent: Option<NodeId>, rect: Rect) -> NodeId {
             style.focusable = true;
         }),
     );
-    tree.set_bounds(id, rect);
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_bounds(rect))
+        .unwrap();
     if let Some(parent) = parent {
         tree.append_child(parent, id).unwrap();
     }
@@ -40,7 +42,7 @@ fn send(
     phase: PointerPhase,
     point: [f32; 2],
 ) -> fret_core::InputResponse {
-    tree.dispatch_input(root, phase.at(MOUSE, point))
+    tree.dispatch(root, phase.at(MOUSE, point), Default::default())
 }
 
 fn actions(tree: &mut UiTree) -> Vec<ActionId> {
@@ -67,13 +69,18 @@ fn unavailable_surface_layers_neither_paint_nor_handle_input() {
         let mut tree = UiTree::new();
         let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 100.0, 100.0));
         let popup = boxed(&mut tree, None, Rect::new(30.0, 30.0, 40.0, 40.0));
-        tree.style_mut(root, |style| style.display = display)
+        tree.node_mut(root)
+            .and_then(|mut node| node.edit_style(|style| style.display = display))
             .unwrap();
-        tree.set_semantics(
-            root,
-            Some(SemanticsNode::default().with(|node| node.flags = flags)),
-        );
-        tree.style_mut(popup, |style| style.background = Color::WHITE)
+        tree.node_mut(root)
+            .and_then(|mut node| {
+                node.set_semantics(Some(
+                    SemanticsNode::default().with(|node| node.flags = flags),
+                ))
+            })
+            .unwrap();
+        tree.node_mut(popup)
+            .and_then(|mut node| node.edit_style(|style| style.background = Color::WHITE))
             .unwrap();
         tree.set_event_actions(popup, &[(EventKind::Dismiss, ActionId(1))]);
         tree.open_layer(
@@ -92,23 +99,24 @@ fn unavailable_surface_layers_neither_paint_nor_handle_input() {
                 .intersects(F::HIDDEN | F::DISABLED)
         );
         assert_ne!(tree.inspect_hit_test(root, [40.0, 40.0]), Some(popup));
-        assert_eq!(tree.hit_test(root, 40.0, 40.0), None);
+        assert_eq!(tree.hit_test(root, [40.0, 40.0]), None);
         assert!(!send(&mut tree, root, PointerPhase::Down(PRIMARY), [5.0, 5.0]).consumed);
         assert!(!tree.wants_keyboard(root));
         assert!(
             !tree
-                .dispatch_input(
+                .dispatch(
                     root,
                     InputEvent::KeyDown {
                         stroke: KeyStroke::logical(KeyCode::Escape, Modifiers::default()),
                         repeat: false,
-                    }
+                    },
+                    Default::default()
                 )
                 .consumed
         );
         assert!(
             !tree
-                .dispatch_input(root, InputEvent::WindowFocus(false))
+                .dispatch(root, InputEvent::WindowFocus(false), Default::default())
                 .consumed
         );
         assert!(tree.layers().contains(popup));
@@ -119,12 +127,15 @@ fn unavailable_surface_layers_neither_paint_nor_handle_input() {
         let mut draw = DrawList::new();
         extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut draw);
         assert!(draw.commands().is_empty());
-        tree.set_semantics(root, None);
-        tree.style_mut(root, |style| style.display = Display::Flex)
+        tree.node_mut(root)
+            .and_then(|mut node| node.set_semantics(None))
+            .unwrap();
+        tree.node_mut(root)
+            .and_then(|mut node| node.edit_style(|style| style.display = Display::Flex))
             .unwrap();
         extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut draw);
         assert!(matches!(draw.commands(), [DrawCmd::SdfQuad { .. }]));
-        assert_eq!(tree.hit_test(root, 40.0, 40.0), Some(popup));
+        assert_eq!(tree.hit_test(root, [40.0, 40.0]), Some(popup));
     }
 }
 
@@ -399,7 +410,7 @@ fn wheel_outside_and_window_blur_dismiss_light_layers() {
     );
     assert!(!tree.layers().contains(popup));
     tree.open_layer(root, menu).unwrap();
-    let _ = tree.dispatch_input(root, InputEvent::WindowFocus(false));
+    let _ = tree.dispatch(root, InputEvent::WindowFocus(false), Default::default());
     assert!(!tree.layers().contains(popup) && tree.layers().contains(persistent));
     assert_eq!(actions(&mut tree), [ActionId(1), ActionId(1)]);
 }
@@ -472,18 +483,15 @@ fn positioned_popover_uses_measured_content_and_follows_scroll_transform_and_res
         }),
     )
     .unwrap();
-    let solve = |tree: &mut UiTree, w, h| {
-        layout_tree(tree, ViewportMetrics::new((w, h)), |_, _, _, _, _| {
-            Size::ZERO
-        })
-    };
+    let solve =
+        |tree: &mut UiTree, w, h| tree.layout(LayoutPass::new(ViewportMetrics::new([w, h])));
     solve(&mut tree, 140.0, 120.0);
     assert_eq!(tree.parent(popup), Some(anchor));
     assert_eq!(
         tree.visual_bounds(popup),
         Some(Rect::new(0.0, 55.0, 50.0, 34.0))
     );
-    assert_eq!(tree.hit_test(root, 5.0, 58.0), Some(first));
+    assert_eq!(tree.hit_test(root, [5.0, 58.0]), Some(first));
     let response = send(
         &mut tree,
         root,
@@ -492,18 +500,18 @@ fn positioned_popover_uses_measured_content_and_follows_scroll_transform_and_res
     );
     assert!(response.consumed);
     assert_eq!(tree.visual_bounds(popup).unwrap().y, 35.0);
-    tree.set_transform(
-        anchor,
-        Transform2d {
-            translate: [18.0, 0.0],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    tree.node_mut(anchor)
+        .and_then(|mut node| {
+            node.set_transform(Transform2d {
+                translate: [18.0, 0.0],
+                ..Default::default()
+            })
+        })
+        .unwrap();
     tree.reconcile_pointer_hover(root);
     assert_eq!(tree.visual_bounds(popup).unwrap().x, 18.0);
-    assert_eq!(tree.hit_test(root, 22.0, 38.0), Some(first));
-    assert_ne!(tree.hit_test(root, 5.0, 58.0), Some(first));
+    assert_eq!(tree.hit_test(root, [22.0, 38.0]), Some(first));
+    assert_ne!(tree.hit_test(root, [5.0, 58.0]), Some(first));
     let mut list = DrawList::new();
     extract_draw_list(
         &tree,
@@ -592,7 +600,7 @@ fn tooltip_waits_through_jitter_transfers_warm_and_cancels_without_stealing_hove
     send(&mut tree, root, mv, [13.0, 5.0]);
     assert!(tree.tick_tooltips(root, 0.16));
     assert!(hovered(&tree, a) && tree.layers().contains(popup_a));
-    assert_eq!(tree.hit_test(root, 6.0, 36.0), Some(root));
+    assert_eq!(tree.hit_test(root, [6.0, 36.0]), Some(root));
     send(&mut tree, root, mv, [55.0, 5.0]);
     assert!(hovered(&tree, b) && tree.layers().contains(popup_b));
     assert!(!tree.layers().contains(popup_a));
@@ -605,13 +613,17 @@ fn tooltip_waits_through_jitter_transfers_warm_and_cancels_without_stealing_hove
         },
     ] {
         assert!(tree.layers().contains(popup_b));
-        let _ = tree.dispatch_input(root, cancel);
+        let _ = tree.dispatch(root, cancel, Default::default());
         assert!(!tree.layers().contains(popup_b));
         assert!(!tree.tick_tooltips(root, 1.0));
         send(&mut tree, root, PointerPhase::Up(PRIMARY), [55.0, 5.0]);
         send(&mut tree, root, mv, [75.0, 5.0]);
         assert!(tree.tick_tooltips(root, 0.5));
     }
-    let _ = tree.dispatch_input(root, InputEvent::PointerLeave { id: MOUSE });
+    let _ = tree.dispatch(
+        root,
+        InputEvent::PointerLeave { id: MOUSE },
+        Default::default(),
+    );
     assert!(!tree.layers().contains(popup_b));
 }

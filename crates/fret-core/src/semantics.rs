@@ -10,7 +10,6 @@ use crate::{
     ChangeSource, DirtyFlags, EditMode, EditPhase, EventKind, NodeId, NodeKind, PseudoState,
     SeatId, UiTree, UiValue,
     behaviors::{Interaction, LayerKind},
-    layout::Display,
     observe::InvalidationCause,
     state::SEMANTIC_STATES,
     text::TextEditState,
@@ -240,7 +239,7 @@ impl UiTree {
         #[must_use]
         pub fn activate_semantic(&mut self, root: NodeId, id: NodeId) -> bool = self.semantic_action_allowed(root, id, A::ACTIVATE)
             && self.trigger(id, &EventKind::Click, ChangeSource::Programmatic);
-        pub fn set_semantics(&mut self, id: NodeId, semantics: Option<SemanticsNode>) -> () = {
+        pub(crate) fn set_semantics(&mut self, id: NodeId, semantics: Option<SemanticsNode>) -> () = {
             let current = self.authored_semantics(id);
             if self.kind(id).is_none() || current == semantics.as_ref() { return; }
             let flags = |node: Option<&SemanticsNode>| node.map_or(F::empty(), |n| n.flags);
@@ -259,45 +258,31 @@ impl UiTree {
             self.invalidate(id, dirty, InvalidationCause::Semantics);
             let pseudo = if changed.is_empty() { PseudoState::empty() } else { self.refresh_pseudo_sources(id) };
             let input_changed = if hidden_changed && next.contains(F::HIDDEN) {
-                self.suspend_input(id);
+                self.on_lifecycle_transition(crate::lifecycle::Transition::NodeHidden(id));
                 true
             } else {
                 self.retire_pseudo_input(id, pseudo) || hidden_changed
             };
             if input_changed {
                 self.invalidate_pointer_geometry();
-                self.reconcile_active_pointer_hover();
             }
             if changed.contains(F::SECRET) { self.invalidate_text_presentation(id); }
             if changed.intersects(F::DEBUG_OVERLAY | F::HIDDEN) && let Some(parent) = self.parent(id) { self.mark_semantics(parent); }
         };
         pub fn semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
             let mut flags = self.surface_ancestors(id).skip(1).fold(self.own_semantic_flags(id), |flags, parent| {
-                flags | self.interaction_flags(parent).intersection(projection::PRESENTATION_FLAGS)
+                flags | self.eligibility(parent).semantic_flags().intersection(projection::PRESENTATION_FLAGS)
             });
             // A layer changes routing ancestry while retaining its owner's privacy.
             if std::iter::successors(self.parent(id), |&node| self.parent(node))
                 .any(|node| self.authored_semantics(node).is_some_and(|sem| sem.flags.contains(F::SECRET))) { flags.insert(F::SECRET); }
             flags
         };
-        pub(crate) fn availability_flags(&self, id: NodeId) -> SemanticsFlags = {
-            let mut flags = self.authored_semantics(id).map_or(F::empty(), |node| node.flags);
-            if self.styles.flags.get(id).is_none_or(|style| style.display == Display::None) || self.layers().is_closed(id) { flags.insert(F::HIDDEN); }
-            let state = self.pseudo_state(id);
-            flags.set(F::DISABLED, state.contains(PseudoState::DISABLED));
-            flags.set(F::READ_ONLY, state.contains(PseudoState::READ_ONLY));
-            flags
-        };
-        pub(crate) fn interaction_flags(&self, id: NodeId) -> SemanticsFlags = {
-            let mut flags = self.availability_flags(id);
-            if self.pseudo_state(id).contains(PseudoState::EXITING) { flags.insert(F::HIDDEN); }
-            flags
-        };
         pub(crate) fn has_presentation_flag(&self, id: NodeId, flags: SemanticsFlags) -> bool =
-            self.surface_ancestors(id).any(|node| self.availability_flags(node).intersects(flags));
+            self.surface_ancestors(id).any(|node| self.eligibility(node).presentation_flags().intersects(flags));
         fn own_semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
             let state = self.pseudo_state(id);
-            let mut flags = self.interaction_flags(id);
+            let mut flags = self.eligibility(id).semantic_flags();
             for (pseudo, flag) in SEMANTIC_STATES {
                 if state.contains(pseudo) { flags.insert(flag); }
             }

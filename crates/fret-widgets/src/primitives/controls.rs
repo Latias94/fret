@@ -1,14 +1,14 @@
 use fret_core::EventKind;
 use std::{collections::BTreeSet, iter::successors};
 
-use fret_core::input::{ControlKeys, CursorIcon, DragPayload, DropAllowed, KeyCode, KeyStroke};
+use fret_core::input::{ControlKeys, CursorIcon, DragPayload, KeyCode, KeyStroke};
 use fret_core::layout::{FlexDirection, Overflow};
 use fret_core::semantics::{
     SemanticActionRequest, SemanticsActions as SemanticAction, SemanticsRole,
 };
 use fret_core::{
-    ChangeSource, CueTrigger, EditMode, EditPhase, InputEvent, InputResponse, NodeId, NodeKind,
-    NodeStyle, PointerId, PseudoState, SeatId, TreeError, UiTree, UiValue,
+    ChangeSource, CueTrigger, DispatchOptions, EditMode, EditPhase, InputEvent, InputResponse,
+    NodeId, NodeKind, NodeStyle, PointerId, PseudoState, SeatId, TreeError, UiTree, UiValue,
 };
 use smol_str::SmolStr;
 
@@ -122,14 +122,18 @@ impl Widgets {
                 if let Some(action) = action {
                     tree.set_click_action(id, Some(action));
                 }
-                tree.set_cursor(id, Some(CursorIcon::Pointer));
+                tree.node_mut(id)
+                    .and_then(|mut node| node.set_cursor(Some(CursorIcon::Pointer)))
+                    .unwrap_or_default();
                 return Ok(());
             }
             Primitive::TextInput { binding, .. } => {
                 if let Some(binding) = binding {
                     tree.set_write_bindings(id, &[("value".into(), binding)]);
                 }
-                tree.set_cursor(id, Some(CursorIcon::Text));
+                tree.node_mut(id)
+                    .and_then(|mut node| node.set_cursor(Some(CursorIcon::Text)))
+                    .unwrap_or_default();
                 tree.set_text_input(id, Some(Default::default()));
                 return Ok(());
             }
@@ -145,13 +149,18 @@ impl Widgets {
                         .coerce(&number.value)
                         .unwrap_or_else(|| number.range.zero());
                 }
-                tree.set_text(id, number.label())?;
-                tree.set_cursor(id, Some(CursorIcon::Grab));
+                tree.node_mut(id)
+                    .and_then(|mut node| node.set_text(number.label()))?;
+                tree.node_mut(id)
+                    .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grab)))
+                    .unwrap_or_default();
                 Control::Number(number)
             }
             Primitive::Toggle(toggle) => {
                 toggle.show(tree, id);
-                tree.set_cursor(id, Some(CursorIcon::Pointer));
+                tree.node_mut(id)
+                    .and_then(|mut node| node.set_cursor(Some(CursorIcon::Pointer)))
+                    .unwrap_or_default();
                 Control::Toggle(toggle)
             }
             Primitive::Slider(config) => Control::Range(RangeControl::slider(tree, id, *config)?),
@@ -165,7 +174,9 @@ impl Widgets {
             Primitive::TreeView(config) => Control::Outline(self.mount_outline(tree, id, config)?),
             Primitive::Tabs(config) => Control::Tabs(self.mount_tabs(tree, id, config)?),
             Primitive::Viewport { content_size, .. } => {
-                tree.set_viewport_content_size(id, content_size);
+                tree.node_mut(id)
+                    .and_then(|mut node| node.set_viewport_content_size(content_size))
+                    .unwrap_or_default();
                 return Ok(());
             }
             _ => return Ok(()),
@@ -254,7 +265,7 @@ impl Widgets {
         }
         for label in clear_feedback {
             if matches!(tree.kind(label), Some(NodeKind::Text(_))) {
-                let _ = tree.set_text(label, "");
+                let _ = tree.node_mut(label).and_then(|mut node| node.set_text(""));
             }
         }
         self.sync_dropdown_semantics(tree);
@@ -357,28 +368,20 @@ impl Widgets {
             },
             _ => {
                 self.kind(id) == Some(WidgetKind::TextInput)
-                    && tree.apply_property(id, "value", &value)
+                    && tree
+                        .node_mut(id)
+                        .is_ok_and(|mut node| node.apply_property("value", &value))
             }
         }
     }
 
     #[must_use]
-    pub fn dispatch_input(
+    pub fn dispatch(
         &mut self,
         tree: &mut UiTree,
         root: NodeId,
         event: InputEvent,
-    ) -> InputResponse {
-        self.dispatch_input_with_drop(tree, root, event, &|_, _, _, _, _| true)
-    }
-
-    #[must_use]
-    pub fn dispatch_input_with_drop(
-        &mut self,
-        tree: &mut UiTree,
-        root: NodeId,
-        event: InputEvent,
-        drop_allowed: &DropAllowed<'_>,
+        options: DispatchOptions<'_>,
     ) -> InputResponse {
         use InputEvent::*;
         if !self.owns_tree(tree) {
@@ -421,9 +424,18 @@ impl Widgets {
                 });
                 !branch.is_some_and(|group| {
                     successors(Some(target), |&id| tree.parent(id)).any(|id| id == group)
-                }) && drop_allowed(tree, source, target, payload, zone)
+                }) && options
+                    .drop_allowed
+                    .is_none_or(|allowed| allowed(tree, source, target, payload, zone))
             };
-        let mut response = tree.dispatch_input_with_drop(root, event.clone(), &allowed);
+        let mut response = tree.dispatch(
+            root,
+            event.clone(),
+            DispatchOptions {
+                drop_allowed: Some(&allowed),
+                ..options
+            },
+        );
         let source = event_source(tree, &event);
         let activation = tree.input_activation();
         if seat == SeatId::PRIMARY
@@ -700,6 +712,8 @@ pub(super) fn is_cancel(event: &InputEvent) -> bool {
 impl Toggle {
     fn show(&self, tree: &mut UiTree, id: NodeId) {
         tree.set_pseudo_state(id, PseudoState::CHECKED, self.checked);
-        let _ = tree.set_text(id, self.indicators[usize::from(self.checked)].clone());
+        let _ = tree
+            .node_mut(id)
+            .and_then(|mut node| node.set_text(self.indicators[usize::from(self.checked)].clone()));
     }
 }

@@ -91,8 +91,8 @@ type WriteBindings = SmallVec<[(SmolStr, WriteBinding); 1]>;
 pub fn set_environment(store: &mut DataStore, view: ViewportMetrics, breakpoint: &str) {
     let number = |value: f32| F64(value.into());
     for (name, value) in [
-        ("$env.vw", number(view.size.0)),
-        ("$env.vh", number(view.size.1)),
+        ("$env.vw", number(view.size[0])),
+        ("$env.vh", number(view.size[1])),
         ("$env.safe-top", number(view.safe_area.top)),
         ("$env.safe-right", number(view.safe_area.right)),
         ("$env.safe-bottom", number(view.safe_area.bottom)),

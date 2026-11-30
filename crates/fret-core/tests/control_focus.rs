@@ -1,6 +1,6 @@
 use fret_core::behaviors::{FocusScope, Layer, LayerKind};
 use fret_core::input::{ControlKeys, KeyBinding, KeyChord};
-use fret_core::layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree};
+use fret_core::layout::{FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics};
 use fret_core::semantics::{SemanticsActions, SemanticsFlags};
 use fret_core::{
     ActionId, ActiveInputDevice, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
@@ -20,12 +20,13 @@ fn node(tree: &mut UiTree, parent: Option<NodeId>, focusable: bool) -> NodeId {
 }
 
 fn key(tree: &mut UiTree, root: NodeId, key: KeyCode, modifiers: Modifiers) -> bool {
-    tree.dispatch_input(
+    tree.dispatch(
         root,
         InputEvent::KeyDown {
             stroke: KeyStroke::logical(key, modifiers),
             repeat: false,
         },
+        Default::default(),
     )
     .consumed
 }
@@ -65,7 +66,8 @@ fn roving_scope_uses_one_tab_stop_and_remembers_the_last_interacted_member() {
     assert_eq!(tree.focused(), Some(a));
     assert!(key(&mut tree, root, KeyCode::Tab, back));
     assert_eq!(tree.focused(), Some(before));
-    tree.style_mut(a, |s| s.display = fret_core::layout::Display::None)
+    tree.node_mut(a)
+        .and_then(|mut node| node.edit_style(|s| s.display = fret_core::layout::Display::None))
         .unwrap();
     assert!(key(&mut tree, root, KeyCode::Tab, Modifiers::default()));
     assert_eq!(tree.focused(), Some(b));
@@ -83,7 +85,8 @@ fn tab_leaves_a_roving_scope_from_an_unlisted_descendant_in_both_directions() {
         let non_member = node(&mut tree, Some(auxiliary), true);
         let after = node(&mut tree, Some(root), true);
         for (id, tab_index) in [before, group, after].into_iter().zip(ranks) {
-            tree.style_mut(id, |style| style.tab_index = tab_index)
+            tree.node_mut(id)
+                .and_then(|mut node| node.edit_style(|style| style.tab_index = tab_index))
                 .unwrap();
         }
         tree.set_focus_scope(
@@ -146,7 +149,7 @@ fn control_key_claim_respects_focused_path_keymaps_and_text_editing() {
         device: ActiveInputDevice::Gamepad,
         seat: SeatId::PRIMARY,
     };
-    assert!(tree.dispatch_input(root, gamepad).consumed);
+    assert!(tree.dispatch(root, gamepad, Default::default()).consumed);
     assert_eq!(tree.input_control_key(), Some(group));
     assert_eq!(tree.focused(), Some(row));
 
@@ -164,12 +167,13 @@ fn control_key_claim_respects_focused_path_keymaps_and_text_editing() {
         matches!(tree.pending_actions(), [UiAction::Trigger { action: ActionId(9), source, .. }] if *source == row)
     );
     assert!(tree.set_focus_in(root, field));
-    let response = tree.dispatch_input(
+    let response = tree.dispatch(
         root,
         InputEvent::KeyDown {
             stroke: KeyStroke::logical(KeyCode::Character("o".into()), Modifiers::default()),
             repeat: false,
         },
+        Default::default(),
     );
     assert!(response.accepts_text);
     assert_eq!(tree.input_control_key(), None);
@@ -190,17 +194,16 @@ fn keyboard_scroll_pages_and_moves_to_axis_edges() {
         }),
     );
     let content = node(&mut tree, Some(root), false);
-    tree.style_mut(content, |s| {
-        s.width = Length::Px(300.0);
-        s.height = Length::Px(400.0);
-        s.flex_shrink = 0.0;
-    })
-    .unwrap();
-    layout_tree(
-        &mut tree,
-        ViewportMetrics::new((100.0, 100.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    tree.node_mut(content)
+        .and_then(|mut node| {
+            node.edit_style(|s| {
+                s.width = Length::Px(300.0);
+                s.height = Length::Px(400.0);
+                s.flex_shrink = 0.0;
+            })
+        })
+        .unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([100.0, 100.0])));
     assert!(tree.set_focus_in(root, root));
     for (code, y) in [
         (KeyCode::PageDown, 100.0),
@@ -230,10 +233,18 @@ fn modal_focus_and_escape_and_backdrop_are_independent() {
         let dialog = node(&mut tree, None, false);
         let first = node(&mut tree, Some(dialog), true);
         let initial = node(&mut tree, Some(dialog), true);
-        tree.set_bounds(root, Rect::new(0.0, 0.0, 150.0, 150.0));
-        tree.set_bounds(dialog, Rect::new(30.0, 30.0, 90.0, 90.0));
-        tree.set_bounds(first, Rect::new(32.0, 40.0, 80.0, 20.0));
-        tree.set_bounds(initial, Rect::new(32.0, 65.0, 80.0, 20.0));
+        tree.node_mut(root)
+            .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 150.0, 150.0)))
+            .unwrap();
+        tree.node_mut(dialog)
+            .and_then(|mut node| node.set_bounds(Rect::new(30.0, 30.0, 90.0, 90.0)))
+            .unwrap();
+        tree.node_mut(first)
+            .and_then(|mut node| node.set_bounds(Rect::new(32.0, 40.0, 80.0, 20.0)))
+            .unwrap();
+        tree.node_mut(initial)
+            .and_then(|mut node| node.set_bounds(Rect::new(32.0, 65.0, 80.0, 20.0)))
+            .unwrap();
         let layer = Layer::new(dialog, LayerKind::Modal).with(|layer| {
             layer.dismiss_on_escape = escape;
             layer.dismiss_on_backdrop = backdrop;
@@ -248,14 +259,14 @@ fn modal_focus_and_escape_and_backdrop_are_independent() {
             assert_eq!(tree.focused(), Some(trigger));
             tree.open_layer(root, layer).unwrap();
         }
-        let response = tree.dispatch_input(
+        let response = tree.dispatch(
             root,
             InputEvent::PointerDown {
                 id: PointerId::Mouse,
-                x: 5.0,
-                y: 5.0,
                 button: PointerButton::Primary,
+                point: [5.0, 5.0],
             },
+            Default::default(),
         );
         assert!(response.consumed);
         assert_eq!(tree.layers().contains(dialog), !backdrop);

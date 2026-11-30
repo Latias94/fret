@@ -65,7 +65,7 @@ records! {
     pub enum SafeEdge { Top, Right, Bottom, Left, InlineStart, InlineEnd, }
     #[derive(Clone, Copy, PartialEq)]
     pub struct ViewportMetrics {
-        pub size: (f32, f32), pub safe_area: Edges<f32>, pub root_font_size: f32,
+        pub size: [f32; 2], pub safe_area: Edges<f32>, pub root_font_size: f32,
     }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
     pub enum LayoutDirection { #[default] Inherit, Ltr, Rtl, }
@@ -81,7 +81,7 @@ pub(crate) const DEFAULT_ROOT_FONT_SIZE: f32 = 16.0;
 
 impl ViewportMetrics {
     accessors! {
-        pub fn new(size: (f32, f32)) -> Self = Self { size, safe_area: Edges::default(), root_font_size: DEFAULT_ROOT_FONT_SIZE }.normalized();
+        pub fn new(size: [f32; 2]) -> Self = Self { size, safe_area: Edges::default(), root_font_size: DEFAULT_ROOT_FONT_SIZE }.normalized();
     }
 }
 
@@ -95,7 +95,7 @@ impl ViewportMetrics {
             }
         };
         Self {
-            size: (extent(self.size.0), extent(self.size.1)),
+            size: self.size.map(extent),
             safe_area: self.safe_area.map(extent),
             root_font_size: if self.root_font_size.is_finite() && self.root_font_size > 0.0 {
                 self.root_font_size
@@ -143,7 +143,7 @@ impl UiTree {
         let viewport = self
             .layout
             .viewport
-            .unwrap_or_else(|| ViewportMetrics::new((0.0, 0.0)));
+            .unwrap_or_else(|| ViewportMetrics::new([0.0, 0.0]));
         let units = Cell::default();
         let resolve = |edge: Length, extent| {
             edge.to_taffy((viewport, direction, &units), LengthPercentageAuto::auto())
@@ -177,7 +177,23 @@ bitflags! {
 }
 
 impl Length {
-    accessors! { fn absolute(self) -> bool = !matches!(self, Self::Auto | Self::Percent(_)); }
+    pub(crate) fn is_finite(self) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::Px(value)
+            | Self::Percent(value)
+            | Self::Vw(value)
+            | Self::Vh(value)
+            | Self::Vmin(value)
+            | Self::Vmax(value)
+            | Self::Rem(value)
+            | Self::SafeInset(_, value) => value.is_finite(),
+        }
+    }
+
+    fn absolute(self) -> bool {
+        !matches!(self, Self::Auto | Self::Percent(_)) && self.is_finite()
+    }
 
     fn to_taffy<T: From<LengthPercentage>>(
         self,
@@ -186,7 +202,10 @@ impl Length {
     ) -> T {
         use Direction::{Ltr, Rtl};
         use SafeEdge::*;
-        let (width, height) = view.size;
+        if !self.is_finite() {
+            return automatic;
+        }
+        let [width, height] = view.size;
         let (px, flags) = match self {
             Self::Auto => return automatic,
             Self::Px(px) => return LengthPercentage::length(px).into(),
@@ -207,7 +226,11 @@ impl Length {
             }
         };
         units.set(units.get() | flags);
-        LengthPercentage::length(px).into()
+        if px.is_finite() {
+            LengthPercentage::length(px).into()
+        } else {
+            automatic
+        }
     }
 }
 
@@ -587,99 +610,96 @@ impl UiTree {
     }
 }
 
-/// Lays out the pending branches in surface-local logical pixels.
-///
-/// The viewport supplies available space for parentless nodes. `measure` returns the
-/// intrinsic content size of a leaf for Taffy's known dimensions and available space.
-/// Mark a leaf with [`DirtyFlags::LAYOUT`] when external measurement inputs, such as
-/// its font revision, change. Text and style mutations invalidate it automatically.
-pub fn layout_tree(
-    tree: &mut UiTree,
-    metrics: ViewportMetrics,
-    mut measure: impl FnMut(
+type MeasureLeaf<'a> = dyn FnMut(
         NodeId,
         &NodeKind,
         ResolvedTextStyle<'_>,
         Size<Option<f32>>,
         Size<AvailableSpace>,
-    ) -> Size<f32>,
-) {
-    if tree.layout.text_input.take().is_some() {
-        tree.invalidate_text_measurements();
+    ) -> Size<f32>
+    + 'a;
+
+/// Options for an incremental layout pass in logical pixels.
+pub struct LayoutPass<'a> {
+    metrics: ViewportMetrics,
+    text: Option<(&'a mut TextLayoutCache, f32)>,
+    popup: Option<(NodeId, Placement)>,
+    measure: Option<&'a mut MeasureLeaf<'a>>,
+}
+
+impl std::fmt::Debug for LayoutPass<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LayoutPass")
+            .field("metrics", &self.metrics)
+            .field("popup", &self.popup)
+            .field("scale", &self.text.as_ref().map(|(_, scale)| scale))
+            .finish_non_exhaustive()
     }
-    layout_surface(
-        tree,
-        metrics,
-        None,
-        |id, kind, style, known, available, _| measure(id, kind, style, known, available),
-        |_, _| {},
-    );
 }
 
-/// Lays out dirty branches using native text measurement and current font metrics.
-pub fn layout_tree_with_text(
-    tree: &mut UiTree,
-    metrics: ViewportMetrics,
-    text: &mut TextLayoutCache,
-    scale: f32,
-) {
-    layout_tree_with_text_and_measure(tree, metrics, text, scale, |_, _, _, _, _| Size::ZERO);
+impl<'a> LayoutPass<'a> {
+    pub fn new(metrics: ViewportMetrics) -> Self {
+        Self {
+            metrics,
+            text: None,
+            popup: None,
+            measure: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_text(mut self, cache: &'a mut TextLayoutCache, scale: f32) -> Self {
+        self.text = Some((cache, scale));
+        self
+    }
+
+    /// Measures a native popup against its monitor's logical working area.
+    #[must_use]
+    pub fn for_popup(mut self, root: NodeId, placement: Placement) -> Self {
+        self.popup = Some((root, placement));
+        self
+    }
+
+    /// Measures leaves not handled by native text layout. Mark the leaf with
+    /// [`DirtyFlags::LAYOUT`] when external measurement inputs change.
+    #[must_use]
+    pub fn with_measure(mut self, measure: &'a mut MeasureLeaf<'a>) -> Self {
+        self.measure = Some(measure);
+        self
+    }
 }
 
-/// Uses native text for text leaves and a caller measure for other leaf kinds.
-pub fn layout_tree_with_text_and_measure(
-    tree: &mut UiTree,
-    metrics: ViewportMetrics,
-    text: &mut TextLayoutCache,
-    scale: f32,
-    measure: impl FnMut(
-        NodeId,
-        &NodeKind,
-        ResolvedTextStyle<'_>,
-        Size<Option<f32>>,
-        Size<AvailableSpace>,
-    ) -> Size<f32>,
-) {
-    layout_with_text(tree, metrics, None, text, scale, measure);
-}
-
-/// Measures a native popup root against the monitor's logical working area.
-pub fn layout_popup_tree_with_text(
-    tree: &mut UiTree,
-    metrics: ViewportMetrics,
-    root: NodeId,
-    placement: Placement,
-    text: &mut TextLayoutCache,
-    scale: f32,
-) {
-    layout_popup_tree_with_text_and_measure(
-        tree,
-        metrics,
-        root,
-        placement,
-        text,
-        scale,
-        |_, _, _, _, _| Size::ZERO,
-    );
-}
-
-/// Measures a native popup with the same text and custom leaf measurement as a regular surface.
-pub fn layout_popup_tree_with_text_and_measure(
-    tree: &mut UiTree,
-    metrics: ViewportMetrics,
-    root: NodeId,
-    placement: Placement,
-    text: &mut TextLayoutCache,
-    scale: f32,
-    measure: impl FnMut(
-        NodeId,
-        &NodeKind,
-        ResolvedTextStyle<'_>,
-        Size<Option<f32>>,
-        Size<AvailableSpace>,
-    ) -> Size<f32>,
-) {
-    layout_with_text(tree, metrics, Some((root, placement)), text, scale, measure);
+impl UiTree {
+    /// Lays out pending branches and publishes the resulting input geometry.
+    pub fn layout(&mut self, pass: LayoutPass<'_>) {
+        let LayoutPass {
+            metrics,
+            popup,
+            text,
+            mut measure,
+        } = pass;
+        let measure = |id, kind: &NodeKind, style: ResolvedTextStyle<'_>, known, available| {
+            measure.as_deref_mut().map_or(Size::ZERO, |measure| {
+                measure(id, kind, style, known, available)
+            })
+        };
+        if let Some((cache, scale)) = text {
+            layout_with_text(self, metrics, popup, cache, scale, measure);
+        } else {
+            if self.layout.text_input.take().is_some() {
+                self.invalidate_text_measurements();
+            }
+            let mut measure = measure;
+            layout_surface(
+                self,
+                metrics,
+                popup,
+                |id, kind, style, known, available, _| measure(id, kind, style, known, available),
+                |_, _| {},
+            );
+        }
+    }
 }
 
 fn layout_with_text(
@@ -799,7 +819,7 @@ fn layout_surface(
         &mut resolved,
         cold,
     );
-    let (width, height) = metrics.size;
+    let [width, height] = metrics.size;
     let viewport = Size { width, height };
     let (locale, font_size) = (tree.root_locale.as_ref(), metrics.root_font_size);
     let LayoutState {
@@ -961,8 +981,8 @@ mod tests {
         let descendant = tree
             .spawn_child(moved, NodeKind::Box, fixed(5.0, 8.0))
             .unwrap();
-        let metrics = ViewportMetrics::new((200.0, 100.0));
-        layout_tree(&mut tree, metrics, |_, _, _, _, _| Size::ZERO);
+        let metrics = ViewportMetrics::new([200.0, 100.0]);
+        tree.layout(LayoutPass::new(metrics));
         assert_eq!(tree.bounds(descendant).unwrap().x, 80.0);
 
         tree.style_mut(moved, |style| style.inset.start = Length::Px(7.0))

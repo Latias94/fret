@@ -235,7 +235,9 @@ fn focus_label(tree: &mut UiTree, parent: NodeId, label: SmolStr) -> Result<Node
         }),
     )?;
     tree.set_control_activation(node, true);
-    tree.set_cursor(node, Some(CursorIcon::Pointer));
+    tree.node_mut(node)
+        .and_then(|mut node| node.set_cursor(Some(CursorIcon::Pointer)))
+        .unwrap_or_default();
     Ok(node)
 }
 
@@ -248,7 +250,7 @@ fn column() -> NodeStyle {
 fn set_display(tree: &mut UiTree, id: NodeId, display: Display) {
     if let Some(mut style) = tree.style(id) {
         style.display = display;
-        let _ = tree.set_style(id, style);
+        let _ = tree.node_mut(id).and_then(|mut node| node.set_style(style));
     }
 }
 
@@ -261,13 +263,14 @@ fn set_semantics(tree: &mut UiTree, id: NodeId, role: SemanticsRole, label: Opti
         | SemanticsRole::Option => SemanticAction::ACTIVATE,
         _ => SemanticAction::empty(),
     };
-    tree.set_semantics(
-        id,
-        Some(SemanticsNode::new(role).with(|node| {
-            node.label = label;
-            node.actions = actions;
-        })),
-    );
+    tree.node_mut(id)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::new(role).with(|node| {
+                node.label = label;
+                node.actions = actions;
+            })))
+        })
+        .unwrap_or_default();
 }
 
 fn set_expanded(tree: &mut UiTree, id: NodeId, expanded: bool) {
@@ -275,6 +278,8 @@ fn set_expanded(tree: &mut UiTree, id: NodeId, expanded: bool) {
         node.flags.set(SemanticsFlags::EXPANDED, expanded);
         node.actions.set(SemanticAction::EXPAND, !expanded);
         node.actions.set(SemanticAction::COLLAPSE, expanded);
-        tree.set_semantics(id, Some(node));
+        let _ = tree
+            .node_mut(id)
+            .and_then(|mut target| target.set_semantics(Some(node)));
     }
 }

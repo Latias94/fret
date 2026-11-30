@@ -1,6 +1,4 @@
-use fret_core::layout::{
-    EdgeInsets, Length, Overflow, Position, Size, ViewportMetrics, layout_tree,
-};
+use fret_core::layout::{EdgeInsets, LayoutPass, Length, Overflow, Position, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
 use fret_core::{NodeId, NodeKind, NodeStyle, Transform2d, UiTree, UiValue};
@@ -9,7 +7,9 @@ use fret_render::{BlendMode, Color, DrawCmd, DrawList, MaterialId, QuadDecoratio
 fn child_box(tree: &mut UiTree, parent: NodeId, bounds: Rect, fill: Color) -> NodeId {
     let style = NodeStyle::default().with(|style| style.background = fill);
     let id = tree.spawn_child(parent, NodeKind::Box, style).unwrap();
-    tree.set_bounds(id, bounds);
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_bounds(bounds))
+        .unwrap();
     id
 }
 
@@ -26,8 +26,12 @@ fn auto_isolates_a_container_background_and_its_only_overlapping_child() {
     let label = tree
         .spawn_child(group, NodeKind::Text("Save".into()), NodeStyle::default())
         .unwrap();
-    tree.set_bounds(group, Rect::new(0.0, 0.0, 100.0, 32.0));
-    tree.set_bounds(label, Rect::new(8.0, 4.0, 80.0, 24.0));
+    tree.node_mut(group)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 100.0, 32.0)))
+        .unwrap();
+    tree.node_mut(label)
+        .and_then(|mut node| node.set_bounds(Rect::new(8.0, 4.0, 80.0, 24.0)))
+        .unwrap();
     let mut text = super::ahem();
     let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
@@ -39,7 +43,9 @@ fn auto_isolates_a_container_background_and_its_only_overlapping_child() {
         DrawCmd::PopLayer,
     ] if color.a == 1.0));
 
-    tree.set_bounds(label, Rect::new(120.0, 4.0, 80.0, 24.0));
+    tree.node_mut(label)
+        .and_then(|mut node| node.set_bounds(Rect::new(120.0, 4.0, 80.0, 24.0)))
+        .unwrap();
     extract_draw_list(&tree, group, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(list.commands(), [
         DrawCmd::SdfQuad { opacity: 0.5, .. },
@@ -57,7 +63,9 @@ fn auto_isolates_overlapping_commands_from_a_single_node() {
             style.background = Color::WHITE;
         }),
     );
-    tree.set_bounds(node, Rect::new(0.0, 0.0, 40.0, 40.0));
+    tree.node_mut(node)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 40.0, 40.0)))
+        .unwrap();
     let mut text = TextLayoutCache::new();
     let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
@@ -76,7 +84,8 @@ fn auto_isolates_overlapping_commands_from_a_single_node() {
         ]
     ));
 
-    tree.style_mut(node, |style| style.background = Color::TRANSPARENT)
+    tree.node_mut(node)
+        .and_then(|mut node| node.edit_style(|style| style.background = Color::TRANSPARENT))
         .unwrap();
     extract_draw_list(&tree, node, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
@@ -92,23 +101,28 @@ fn non_finite_decoration_does_not_cull_a_visible_shadow() {
         NodeKind::Box,
         NodeStyle::default().with(|style| style.clip_children = true),
     );
-    tree.set_bounds(clip, Rect::new(0.0, 0.0, 40.0, 40.0));
+    tree.node_mut(clip)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 40.0, 40.0)))
+        .unwrap();
     let child = child_box(
         &mut tree,
         clip,
         Rect::new(48.0, 8.0, 16.0, 16.0),
         Color::WHITE,
     );
-    tree.style_mut(child, |style| {
-        style.decoration = Some(QuadDecoration {
-            shadow_offset: [-16.0, f32::NAN],
-            shadow_spread: f32::INFINITY,
-            ring_width: f32::INFINITY,
-            ring_color: Color::WHITE,
-            ..Default::default()
-        });
-    })
-    .unwrap();
+    tree.node_mut(child)
+        .and_then(|mut node| {
+            node.edit_style(|style| {
+                style.decoration = Some(QuadDecoration {
+                    shadow_offset: [-16.0, f32::NAN],
+                    shadow_spread: f32::INFINITY,
+                    ring_width: f32::INFINITY,
+                    ring_color: Color::WHITE,
+                    ..Default::default()
+                });
+            })
+        })
+        .unwrap();
 
     let mut list = DrawList::new();
     extract_draw_list(
@@ -140,7 +154,9 @@ fn auto_isolates_overlapping_children_and_folds_opacity_when_they_only_touch() {
         NodeStyle::default().with(|s| s.opacity = 0.5),
     );
     let group = Rect::new(4.0, 6.0, 80.0, 48.0);
-    tree.set_bounds(root, group);
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(group))
+        .unwrap();
     let translucent = Color::from_linear(0.0, 1.0, 0.0, 0.75);
     child_box(
         &mut tree,
@@ -160,7 +176,9 @@ fn auto_isolates_overlapping_children_and_folds_opacity_when_they_only_touch() {
         Rect::new(24.0, 6.0, 20.0, 32.0),
         translucent,
     );
-    tree.set_opacity(moved, 0.75).unwrap();
+    tree.node_mut(moved)
+        .and_then(|mut node| node.set_opacity(0.75))
+        .unwrap();
 
     let mut text = TextLayoutCache::new();
     let mut paint_cache = PaintCache::new();
@@ -172,7 +190,9 @@ fn auto_isolates_overlapping_children_and_folds_opacity_when_they_only_touch() {
         DrawCmd::SdfQuad { fill, opacity: 0.375, .. },
     ] if *fill == translucent));
 
-    tree.set_bounds(moved, Rect::new(23.0, 6.0, 20.0, 12.0));
+    tree.node_mut(moved)
+        .and_then(|mut node| node.set_bounds(Rect::new(23.0, 6.0, 20.0, 12.0)))
+        .unwrap();
     extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(list.commands(), [
         DrawCmd::PushLayer { bounds, opacity: 0.5, blend_mode: BlendMode::SrcOver },
@@ -182,7 +202,9 @@ fn auto_isolates_overlapping_children_and_folds_opacity_when_they_only_touch() {
         DrawCmd::PopLayer,
     ] if *bounds == group && *fill == translucent));
 
-    tree.set_opacity(root, 1.0).unwrap();
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_opacity(1.0))
+        .unwrap();
     extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
@@ -202,7 +224,9 @@ fn a_wide_branch_isolates_only_when_rows_overlap_under_inherited_opacity() {
         NodeStyle::default().with(|s| s.opacity = 0.5),
     );
     let panel = Rect::new(1.0, 2.0, 40.0, 100.0);
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 50.0, 120.0));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 50.0, 120.0)))
+        .unwrap();
     let branch = child_box(&mut tree, root, panel, Color::TRANSPARENT);
     let mut rows = Vec::new();
     for row in 0..12 {
@@ -221,7 +245,9 @@ fn a_wide_branch_isolates_only_when_rows_overlap_under_inherited_opacity() {
             .all(|draw| matches!(draw, DrawCmd::SdfQuad { opacity: 0.5, .. }))
     );
 
-    tree.set_bounds(rows[11], Rect::new(2.0, 89.0, 16.0, 8.0));
+    tree.node_mut(rows[11])
+        .and_then(|mut node| node.set_bounds(Rect::new(2.0, 89.0, 16.0, 8.0)))
+        .unwrap();
     extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(list.commands(), [
         DrawCmd::PushLayer { bounds, opacity: 0.5, blend_mode: BlendMode::SrcOver },
@@ -239,7 +265,9 @@ fn auto_isolation_accounts_for_transformed_overflow_and_child_clips() {
         NodeStyle::default().with(|s| s.opacity = 0.5),
     );
     let group = Rect::new(0.0, 0.0, 25.0, 50.0);
-    tree.set_bounds(root, group);
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(group))
+        .unwrap();
     let wrapper = child_box(
         &mut tree,
         root,
@@ -274,7 +302,9 @@ fn auto_isolation_accounts_for_transformed_overflow_and_child_clips() {
         translate: [22.0, 0.0],
         ..Default::default()
     };
-    tree.set_transform(moved, transform).unwrap();
+    tree.node_mut(moved)
+        .and_then(|mut node| node.set_transform(transform))
+        .unwrap();
     extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
@@ -296,7 +326,9 @@ fn auto_isolation_accounts_for_transformed_overflow_and_child_clips() {
         ] if *bounds == group
     ));
 
-    tree.set_opacity(wrapper, 0.0).unwrap();
+    tree.node_mut(wrapper)
+        .and_then(|mut node| node.set_opacity(0.0))
+        .unwrap();
     extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
         list.commands(),
@@ -306,8 +338,11 @@ fn auto_isolation_accounts_for_transformed_overflow_and_child_clips() {
             ..
         }]
     ));
-    tree.set_opacity(wrapper, 1.0).unwrap();
-    tree.style_mut(wrapper, |style| style.clip_children = true)
+    tree.node_mut(wrapper)
+        .and_then(|mut node| node.set_opacity(1.0))
+        .unwrap();
+    tree.node_mut(wrapper)
+        .and_then(|mut node| node.edit_style(|style| style.clip_children = true))
         .unwrap();
     extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     assert!(matches!(
@@ -336,25 +371,29 @@ fn nested_explicit_and_blend_layers_restore_their_parent_opacity() {
             style.background = Color::WHITE;
         }),
     );
-    assert!(tree.apply_property(outer, "isolation", &UiValue::Str("isolate".into())));
+    assert!(tree.node_mut(outer).is_ok_and(|mut node| node.apply_property("isolation", &UiValue::Str("isolate".into()))));
     let outer_bounds = Rect::new(10.0, 12.0, 64.0, 48.0);
-    tree.set_bounds(outer, outer_bounds);
+    tree.node_mut(outer)
+        .and_then(|mut node| node.set_bounds(outer_bounds))
+        .unwrap();
     let offset = [100.0, -12.0];
-    tree.set_transform(
-        outer,
-        Transform2d {
-            translate: offset,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    tree.node_mut(outer)
+        .and_then(|mut node| {
+            node.set_transform(Transform2d {
+                translate: offset,
+                ..Default::default()
+            })
+        })
+        .unwrap();
     let branch = child_box(
         &mut tree,
         outer,
         Rect::new(20.0, 22.0, 30.0, 25.0),
         Color::TRANSPARENT,
     );
-    tree.set_opacity(branch, 0.5).unwrap();
+    tree.node_mut(branch)
+        .and_then(|mut node| node.set_opacity(0.5))
+        .unwrap();
     let inner_bounds = Rect::new(22.0, 24.0, 8.0, 8.0);
     let inner = tree
         .spawn_child(
@@ -363,9 +402,13 @@ fn nested_explicit_and_blend_layers_restore_their_parent_opacity() {
             NodeStyle::default(),
         )
         .unwrap();
-    tree.set_bounds(inner, inner_bounds);
-    assert!(tree.apply_property(inner, "blend-mode", &UiValue::Str("screen".into())));
-    tree.set_opacity(inner, 0.5).unwrap();
+    tree.node_mut(inner)
+        .and_then(|mut node| node.set_bounds(inner_bounds))
+        .unwrap();
+    assert!(tree.node_mut(inner).is_ok_and(|mut node| node.apply_property("blend-mode", &UiValue::Str("screen".into()))));
+    tree.node_mut(inner)
+        .and_then(|mut node| node.set_opacity(0.5))
+        .unwrap();
     child_box(
         &mut tree,
         branch,
@@ -415,7 +458,7 @@ fn pruning_a_layer_child_clip_preserves_the_scroll_scope_and_following_siblings(
             style.overflow_y = Overflow::Scroll;
         }),
     );
-    assert!(tree.apply_property(root, "isolation", &UiValue::Str("isolate".into())));
+    assert!(tree.node_mut(root).is_ok_and(|mut node| node.apply_property("isolation", &UiValue::Str("isolate".into()))));
     let absolute = |left, top| {
         NodeStyle::default().with(|style| {
             style.position = Position::Absolute;
@@ -439,7 +482,7 @@ fn pruning_a_layer_child_clip_preserves_the_scroll_scope_and_following_siblings(
             }),
         )
         .unwrap();
-    assert!(tree.apply_property(panel, "isolation", &UiValue::Str("isolate".into())));
+    assert!(tree.node_mut(panel).is_ok_and(|mut node| node.apply_property("isolation", &UiValue::Str("isolate".into()))));
     tree.spawn_child(
         panel,
         NodeKind::Box,
@@ -452,11 +495,7 @@ fn pruning_a_layer_child_clip_preserves_the_scroll_scope_and_following_siblings(
         absolute(0.0, 40.0).with(|style| style.background = Color::WHITE),
     )
     .unwrap();
-    layout_tree(
-        &mut tree,
-        ViewportMetrics::new((50.0, 50.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([50.0, 50.0])));
     assert!(tree.set_scroll_offset(root, [0.0, 10.0]));
 
     let mut list = DrawList::new();

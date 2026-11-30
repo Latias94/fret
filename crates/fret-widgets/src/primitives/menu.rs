@@ -98,6 +98,7 @@ struct Level {
     rows: Vec<Row>,
     typeahead: Typeahead,
     reveal_after_layout: Option<SeatId>,
+    hover_opened: bool,
 }
 
 #[derive(Debug)]
@@ -115,7 +116,9 @@ impl Widgets {
         config: Dropdown,
     ) -> Result<Menu, TreeError> {
         let label = text_child(tree, id, SmolStr::default())?;
-        tree.set_cursor(id, Some(CursorIcon::Pointer));
+        tree.node_mut(id)
+            .and_then(|mut node| node.set_cursor(Some(CursorIcon::Pointer)))
+            .unwrap_or_default();
         tree.set_control_keys(
             id,
             ControlKeys::KEYBOARD_ONLY
@@ -194,10 +197,7 @@ impl Widgets {
         {
             return false;
         }
-        let intent = if matches!(
-            source,
-            ChangeSource::Mouse | ChangeSource::Touch | ChangeSource::Pen | ChangeSource::Ray3D
-        ) {
+        let intent = if is_pointer_source(source) {
             Interaction::Pointer
         } else {
             Interaction::Activate
@@ -282,6 +282,9 @@ impl Widgets {
             if let Some(Control::Menu(menu)) = self.controls.get_mut(&owner)
                 && menu.open_level(tree, root, layer, None, source, seat)
             {
+                if let Some(level) = menu.levels.get_mut(&layer) {
+                    level.hover_opened = true;
+                }
                 return;
             }
         }
@@ -389,14 +392,15 @@ impl Menu {
             .iter()
             .filter(|item| !matches!(item.kind, ItemKind::Separator))
             .count();
-        tree.set_semantics(
-            layer,
-            Some(
-                SemanticsNode::new(if listbox { R::ListBox } else { R::Menu }).with(|node| {
-                    node.size_of_set = Some(size);
-                }),
-            ),
-        );
+        tree.node_mut(layer)
+            .and_then(|mut node| {
+                node.set_semantics(Some(
+                    SemanticsNode::new(if listbox { R::ListBox } else { R::Menu }).with(|node| {
+                        node.size_of_set = Some(size);
+                    }),
+                ))
+            })
+            .unwrap_or_default();
         let mut rows = Vec::with_capacity(items.len());
         let mut order = Vec::with_capacity(size);
         let mut position = 0;
@@ -455,31 +459,29 @@ impl Menu {
             };
             if enabled {
                 tree.set_control_activation(node, true);
-                tree.set_cursor(node, Some(CursorIcon::Pointer));
+                tree.node_mut(node)?.set_cursor(Some(CursorIcon::Pointer))?;
                 order.push(node);
             }
             if !separator {
                 position += 1;
                 targets.insert(node, Target::Option(owner, rows.len()));
             }
-            tree.set_semantics(
-                node,
-                Some(SemanticsNode::new(role).with(|sem| {
-                    sem.flags.set(F::DISABLED, disabled);
-                    sem.actions.set(A::ACTIVATE, enabled);
-                    if !separator {
-                        sem.label = Some(label.clone());
-                        sem.position_in_set = Some(position);
-                        sem.size_of_set = Some(size);
-                    }
-                    if let ItemKind::Submenu(child) = kind {
-                        sem.has_popup = Some(HasPopup::Menu);
-                        sem.controls.push(child);
-                        sem.actions
-                            .set(A::EXPAND, enabled && self.can_open(tree, child));
-                    }
-                })),
-            );
+            let semantics = SemanticsNode::new(role).with(|sem| {
+                sem.flags.set(F::DISABLED, disabled);
+                sem.actions.set(A::ACTIVATE, enabled);
+                if !separator {
+                    sem.label = Some(label.clone());
+                    sem.position_in_set = Some(position);
+                    sem.size_of_set = Some(size);
+                }
+                if let ItemKind::Submenu(child) = kind {
+                    sem.has_popup = Some(HasPopup::Menu);
+                    sem.controls.push(child);
+                    sem.actions
+                        .set(A::EXPAND, enabled && self.can_open(tree, child));
+                }
+            });
+            tree.node_mut(node)?.set_semantics(Some(semantics))?;
             rows.push(Row { node, label, kind });
         }
         roving(tree, layer, &order, order.first().copied());
@@ -499,7 +501,9 @@ impl Menu {
             .and_then(|item| self.row(item))
             .map(|row| row.label.clone())
             .unwrap_or_default();
-        let _ = tree.set_text(self.label, text.clone());
+        let _ = tree
+            .node_mut(self.label)
+            .and_then(|mut node| node.set_text(text.clone()));
         let mut sem = tree.authored_semantics(id).cloned().unwrap_or_default();
         sem.role = if self.listbox { R::ComboBox } else { R::Button };
         sem.has_popup = Some(if self.listbox {
@@ -516,7 +520,9 @@ impl Menu {
         sem.actions.set(A::ACTIVATE, open || can_open);
         sem.actions.set(A::EXPAND, !open && can_open);
         sem.actions.set(A::COLLAPSE, open);
-        tree.set_semantics(id, Some(sem));
+        tree.node_mut(id)
+            .and_then(|mut node| node.set_semantics(Some(sem)))
+            .unwrap_or_default();
     }
 
     pub(super) fn set_value(&mut self, tree: &mut UiTree, id: NodeId, value: &UiValue) -> bool {
@@ -617,11 +623,13 @@ impl Menu {
         style.display = Display::Flex;
         style.width = Length::Px(bounds.width);
         style.height = Length::Auto;
-        let _ = tree.set_style(layer, style);
+        let _ = tree
+            .node_mut(layer)
+            .and_then(|mut node| node.set_style(style));
         for row in &level.rows {
             if !matches!(row.kind, ItemKind::Separator) {
-                let _ = tree.style_mut(row.node, |style| {
-                    style.height = Length::Px(bounds.height.max(1.0))
+                let _ = tree.node_mut(row.node).and_then(|mut node| {
+                    node.edit_style(|style| style.height = Length::Px(bounds.height.max(1.0)))
                 });
             }
         }
@@ -650,12 +658,15 @@ impl Menu {
             popup.hide_on_close = true;
         });
         if tree.open_layer(root, popup).is_err() {
-            let _ = tree.set_style(layer, previous);
+            let _ = tree
+                .node_mut(layer)
+                .and_then(|mut node| node.set_style(previous));
             return false;
         }
         let _ = tree.set_focus_for_seat(root, seat, target);
         if let Some(level) = self.levels.get_mut(&layer) {
             level.reveal_after_layout = Some(seat);
+            level.hover_opened = false;
         }
         control_cue(tree, anchor, CueTrigger::Open, source, seat);
         true
@@ -703,6 +714,14 @@ impl Menu {
                 true
             }
             ItemKind::Submenu(layer) if tree.layers().contains(layer) => {
+                if is_pointer_source(source)
+                    && self
+                        .levels
+                        .get_mut(&layer)
+                        .is_some_and(|level| std::mem::take(&mut level.hover_opened))
+                {
+                    return true;
+                }
                 close_popup(tree, layer, source, seat)
             }
             ItemKind::Submenu(layer) => self.open_level(tree, root, layer, None, source, seat),
@@ -813,14 +832,18 @@ impl Menu {
             sem.flags.set(F::EXPANDED, open);
             sem.actions.set(A::EXPAND, expandable);
             sem.actions.set(A::COLLAPSE, open);
-            tree.set_semantics(anchor, Some(sem));
+            tree.node_mut(anchor)
+                .and_then(|mut node| node.set_semantics(Some(sem)))
+                .unwrap_or_default();
         }
         if let Some(sem) = tree.authored_semantics(layer)
             && sem.active_descendant != active
         {
             let mut sem = sem.clone();
             sem.active_descendant = active;
-            tree.set_semantics(layer, Some(sem));
+            tree.node_mut(layer)
+                .and_then(|mut node| node.set_semantics(Some(sem)))
+                .unwrap_or_default();
         }
     }
 }
@@ -932,6 +955,13 @@ fn close_popup(tree: &mut UiTree, layer: NodeId, source: ChangeSource, seat: Sea
         control_cue(tree, anchor, CueTrigger::Close, source, seat);
     }
     true
+}
+
+fn is_pointer_source(source: ChangeSource) -> bool {
+    matches!(
+        source,
+        ChangeSource::Mouse | ChangeSource::Touch | ChangeSource::Pen | ChangeSource::Ray3D
+    )
 }
 
 fn close_child_popup(

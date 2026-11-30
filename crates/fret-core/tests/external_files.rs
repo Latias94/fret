@@ -18,10 +18,18 @@ fn external_file_hover_moves_and_clears_and_drop_rechecks_the_live_target() {
     let label = tree
         .spawn_child(first, NodeKind::Box, NodeStyle::default())
         .unwrap();
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 180.0, 40.0));
-    tree.set_bounds(first, Rect::new(0.0, 0.0, 40.0, 40.0));
-    tree.set_bounds(final_zone, Rect::new(50.0, 0.0, 40.0, 40.0));
-    tree.set_bounds(label, Rect::new(2.0, 2.0, 20.0, 20.0));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 180.0, 40.0)))
+        .unwrap();
+    tree.node_mut(first)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 40.0, 40.0)))
+        .unwrap();
+    tree.node_mut(final_zone)
+        .and_then(|mut node| node.set_bounds(Rect::new(50.0, 0.0, 40.0, 40.0)))
+        .unwrap();
+    tree.node_mut(label)
+        .and_then(|mut node| node.set_bounds(Rect::new(2.0, 2.0, 20.0, 20.0)))
+        .unwrap();
     let zone = DropTarget {
         accepts: [DragKindId::EXTERNAL_FILES].into_iter().collect(),
         vertical_zones: false,
@@ -34,41 +42,50 @@ fn external_file_hover_moves_and_clears_and_drop_rechecks_the_live_target() {
     ];
     let hover = || InputEvent::ExternalFileHover {
         paths: paths.to_vec(),
-        x: 5.0,
-        y: 5.0,
+        point: [5.0, 5.0],
     };
-    assert_eq!(tree.dispatch_input(root, hover()).target, Some(first));
+    assert_eq!(
+        tree.dispatch(root, hover(), Default::default()).target,
+        Some(first)
+    );
     assert!(tree.pseudo_state(first).contains(PseudoState::DRAG_OVER));
     assert!(tree.pending_actions().is_empty());
     assert!(
-        tree.dispatch_input(root, InputEvent::ExternalFileLeave)
+        tree.dispatch(root, InputEvent::ExternalFileLeave, Default::default())
             .consumed
     );
     assert!(!tree.pseudo_state(first).contains(PseudoState::DRAG_OVER));
 
-    let _ = tree.dispatch_input(root, hover());
+    let _ = tree.dispatch(root, hover(), Default::default());
     let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.open_layer(root, Layer::new(modal, LayerKind::Modal))
         .unwrap();
     assert!(!tree.pseudo_state(first).contains(PseudoState::DRAG_OVER));
     let drop = |x| InputEvent::ExternalFileDrop {
         paths: paths.to_vec(),
-        x,
-        y: 5.0,
+        point: [x, 5.0],
     };
-    assert!(tree.dispatch_input(root, drop(5.0)).target.is_none());
+    assert!(
+        tree.dispatch(root, drop(5.0), Default::default())
+            .target
+            .is_none()
+    );
     assert!(tree.pending_actions().is_empty());
     assert!(tree.close_layer(modal));
 
-    let _ = tree.dispatch_input(root, hover());
+    let _ = tree.dispatch(root, hover(), Default::default());
     tree.set_pseudo_state(first, PseudoState::DISABLED, true);
     assert!(!tree.pseudo_state(first).contains(PseudoState::DRAG_OVER));
-    assert!(tree.dispatch_input(root, drop(5.0)).target.is_none());
+    assert!(
+        tree.dispatch(root, drop(5.0), Default::default())
+            .target
+            .is_none()
+    );
     assert!(tree.pending_actions().is_empty());
     tree.set_pseudo_state(first, PseudoState::DISABLED, false);
-    let _ = tree.dispatch_input(root, hover());
+    let _ = tree.dispatch(root, hover(), Default::default());
     assert_eq!(
-        tree.dispatch_input(root, drop(60.0)).target,
+        tree.dispatch(root, drop(60.0), Default::default()).target,
         Some(final_zone)
     );
     assert!(!tree.pseudo_state(first).contains(PseudoState::DRAG_OVER));
@@ -78,7 +95,7 @@ fn external_file_hover_moves_and_clears_and_drop_rechecks_the_live_target() {
             .contains(PseudoState::DRAG_OVER)
     );
     assert_eq!(
-        tree.take_actions(),
+        tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::ExternalFileDrop {
             target: final_zone,
             paths: paths.to_vec()

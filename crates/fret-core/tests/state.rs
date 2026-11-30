@@ -30,18 +30,26 @@ fn disabled_cascade_keeps_local_sources_and_only_dirties_changed_nodes() {
         .spawn_child(field, NodeKind::Text("Name".into()), NodeStyle::default())
         .unwrap();
     let sibling = child(&mut tree, root);
-    tree.set_semantics(
-        form,
-        Some(SemanticsNode::default().with(|sem| sem.flags = F::DISABLED)),
-    );
+    tree.node_mut(form)
+        .and_then(|mut node| {
+            node.set_semantics(Some(
+                SemanticsNode::default().with(|sem| sem.flags = F::DISABLED),
+            ))
+        })
+        .unwrap();
     assert_eq!(dirty_pseudos(&mut tree), [form, field, label]);
     assert!(tree.pseudo_state(label).contains(P::DISABLED));
     assert!(!tree.pseudo_state(sibling).contains(P::DISABLED));
 
-    assert!(tree.apply_property(field, "disabled", &UiValue::Bool(true)));
+    assert!(
+        tree.node_mut(field)
+            .is_ok_and(|mut node| node.apply_property("disabled", &UiValue::Bool(true)))
+    );
     assert!(dirty_pseudos(&mut tree).is_empty());
     let mut a11y = tree.subscribe_a11y();
-    tree.set_semantics(form, None);
+    tree.node_mut(form)
+        .and_then(|mut node| node.set_semantics(None))
+        .unwrap();
     assert_eq!(dirty_pseudos(&mut tree), [form]);
     assert!(tree.pseudo_state(label).contains(P::DISABLED));
     assert!(tree.semantic_flags(label).contains(F::DISABLED));
@@ -50,7 +58,10 @@ fn disabled_cascade_keeps_local_sources_and_only_dirties_changed_nodes() {
         [(form, A11yChange::Full)]
     );
 
-    assert!(tree.apply_property(field, "disabled", &UiValue::Bool(false)));
+    assert!(
+        tree.node_mut(field)
+            .is_ok_and(|mut node| node.apply_property("disabled", &UiValue::Bool(false)))
+    );
     assert_eq!(dirty_pseudos(&mut tree), [field, label]);
     assert!(!tree.semantic_flags(label).contains(F::DISABLED));
 
@@ -110,13 +121,14 @@ fn semantic_states_remain_independent_and_read_only_keeps_focus_and_copy() {
         .spawn_child(root, NodeKind::Text("value".into()), NodeStyle::default())
         .unwrap();
     let role = SemanticsRole::from_name("spinbutton").unwrap();
-    tree.set_semantics(
-        field,
-        Some(SemanticsNode::new(role).with(|node| {
-            node.described_by = Some(description);
-            node.flags = F::INVALID;
-        })),
-    );
+    tree.node_mut(field)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::new(role).with(|node| {
+                node.described_by = Some(description);
+                node.flags = F::INVALID;
+            })))
+        })
+        .unwrap();
     tree.set_text_input(field, Some(Default::default()));
     assert!(tree.set_focus_in(root, field));
     assert!(tree.is_text_editing(field));
@@ -183,11 +195,15 @@ fn opening_and_exiting_a_layer_tracks_focus_without_intercepting_input_during_ex
     let popup = child(&mut tree, owner);
     let item = child(&mut tree, popup);
     for id in [root, background, popup, item] {
-        tree.set_bounds(id, Rect::new(0.0, 0.0, 20.0, 20.0));
+        tree.node_mut(id)
+            .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 20.0, 20.0)))
+            .unwrap();
     }
-    tree.style_mut(background, |style| style.focusable = true)
+    tree.node_mut(background)
+        .and_then(|mut node| node.edit_style(|style| style.focusable = true))
         .unwrap();
-    tree.style_mut(popup, |style| style.background = Color::WHITE)
+    tree.node_mut(popup)
+        .and_then(|mut node| node.edit_style(|style| style.background = Color::WHITE))
         .unwrap();
     assert!(tree.set_focus_in(root, item));
     assert!(tree.pseudo_state(owner).contains(P::FOCUS_WITHIN));
@@ -197,7 +213,7 @@ fn opening_and_exiting_a_layer_tracks_focus_without_intercepting_input_during_ex
     assert!(tree.pseudo_state(root).contains(P::FOCUS_WITHIN));
     assert!(tree.pseudo_state(popup).contains(P::OPEN | P::FOCUS_WITHIN));
     assert!(!tree.pseudo_state(owner).contains(P::FOCUS_WITHIN));
-    assert_eq!(tree.hit_test(root, 5.0, 5.0), Some(item));
+    assert_eq!(tree.hit_test(root, [5.0, 5.0]), Some(item));
 
     tree.set_pseudo_state(popup, P::EXITING, true);
     assert!(tree.pseudo_state(popup).contains(P::OPEN | P::EXITING));
@@ -207,7 +223,7 @@ fn opening_and_exiting_a_layer_tracks_focus_without_intercepting_input_during_ex
             .intersects(P::DISABLED | P::FOCUS_WITHIN)
     );
     assert_eq!(tree.focused(), Some(background));
-    assert_eq!(tree.hit_test(root, 5.0, 5.0), Some(background));
+    assert_eq!(tree.hit_test(root, [5.0, 5.0]), Some(background));
     assert!(!tree.can_interact_in(root, item, Interaction::Focus));
     assert!(tree.semantic_flags(item).contains(F::HIDDEN));
     assert!(tree.semantic_node(item).unwrap().actions.is_empty());

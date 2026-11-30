@@ -59,7 +59,7 @@ impl UiTree {
         InputResponse::routed(target, false)
     }
 
-    pub(super) fn leave_external_files(&mut self, root: NodeId) -> InputResponse {
+    pub(crate) fn leave_external_files(&mut self, root: NodeId) -> InputResponse {
         let over = self.input.file_hover.filter(|hover| hover.root == root);
         if over.is_some() {
             self.set_file_hover(None);

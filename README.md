@@ -86,7 +86,7 @@ template "PlayerHud" {
 ```mermaid
 flowchart LR
   Input["InputEvent / 3D Ray"] --> Tree["UiTree + DataStore"]
-  Tree -->|"layout_tree_with_text + extract_draw_list"| DrawList["Reusable DrawList"]
+  Tree -->|"layout(LayoutPass) + extract_draw_list"| DrawList["Reusable DrawList"]
   DrawList -->|"renderer.prepare_with_resolver"| PassState["Per-Surface UiPassState"]
   PassState -->|"renderer.render_screen / renderer.render_with_projection"| Pass["Engine wgpu::RenderPass"]
 ```

@@ -1,8 +1,6 @@
 use fret_core::behaviors::{FocusCause, SelectionMode};
 use fret_core::input::{KeyBinding, KeyChord, KeyCode, KeyStroke, Modifiers};
-use fret_core::layout::{
-    Display, FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree,
-};
+use fret_core::layout::{Display, FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics};
 use fret_core::semantics::{SemanticsActions as A, SemanticsFlags as F, SemanticsRole};
 use fret_core::{
     ActionId, ActiveInputDevice, InputEvent, InputResponse, NavDirection, NodeId, NodeKind,
@@ -51,7 +49,7 @@ impl Ui {
 
     fn send(&mut self, event: InputEvent) -> InputResponse {
         self.widgets
-            .dispatch_input(&mut self.tree, self.root, event)
+            .dispatch(&mut self.tree, self.root, event, Default::default())
     }
 
     fn key(&mut self, key: KeyCode, modifiers: Modifiers) -> InputResponse {
@@ -345,17 +343,16 @@ fn home_end_and_page_keys_use_the_scroll_viewport_and_reveal_the_row() {
     {
         let group = ui.widgets.tree_row_parts(row).unwrap().group;
         ui.tree
-            .style_mut(group, |style| style.flex_shrink = 0.0)
+            .node_mut(group)
+            .and_then(|mut node| node.edit_style(|style| style.flex_shrink = 0.0))
             .unwrap();
         ui.tree
-            .style_mut(row, |style| style.height = Length::Px(height))
+            .node_mut(row)
+            .and_then(|mut node| node.edit_style(|style| style.height = Length::Px(height)))
             .unwrap();
     }
-    layout_tree(
-        &mut ui.tree,
-        ViewportMetrics::new((180.0, 200.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    ui.tree
+        .layout(LayoutPass::new(ViewportMetrics::new([180.0, 200.0])));
     assert_eq!(ui.tree.scroll_limit(outline), [0.0, 80.0]);
     assert!(ui.tree.set_focus_in(ui.root, rows[0]));
     ui.focus_after(KeyCode::PageDown, PLAIN, rows[3]);

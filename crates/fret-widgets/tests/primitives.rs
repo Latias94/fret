@@ -4,7 +4,7 @@ use fret_core::{
     PseudoState, UiAction, UiTree, UiValue, WriteBinding,
     behaviors::{KeepLifecycle, SelectionMode},
     input::{CueId, CueSpec, CueTrigger, DragKindId, KeyCode, KeyStroke, Modifiers, PhysicalKey},
-    layout::{Display, FlexDirection, Length, Size, ViewportMetrics, layout_tree},
+    layout::{Display, FlexDirection, LayoutPass, Length, Size, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
     semantics::{HasPopup, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
@@ -149,11 +149,14 @@ fn widget_dispatch_prunes_widgets_and_outline_rows_after_removal_lag() {
     }
     assert!(ui.tree.drain_removals(&mut probe).is_err());
 
-    let _ = ui.widgets.dispatch_input_with_drop(
+    let _ = ui.widgets.dispatch(
         &mut ui.tree,
         ui.root,
         InputEvent::WindowFocus(true),
-        &|_, _, _, _, _| true,
+        fret_core::DispatchOptions {
+            drop_allowed: Some(&|_, _, _, _, _| true),
+            ..Default::default()
+        },
     );
 
     assert_eq!(ui.widgets.kind(menu), None);
@@ -193,42 +196,40 @@ impl Ui {
     }
 
     fn layout(&mut self) {
-        layout_tree(
-            &mut self.tree,
-            ViewportMetrics::new((240.0, 320.0)),
-            |_, kind, _, _, _| {
-                let units = match kind {
-                    NodeKind::Text(text) => text.chars().count(),
-                    _ => 0,
-                };
-                Size {
-                    width: 8.0 * units as f32,
-                    height: 20.0,
-                }
-            },
+        self.tree.layout(
+            LayoutPass::new(ViewportMetrics::new([240.0, 320.0])).with_measure(
+                &mut |_, kind, _, _, _| {
+                    let units = match kind {
+                        NodeKind::Text(text) => text.chars().count(),
+                        _ => 0,
+                    };
+                    Size {
+                        width: 8.0 * units as f32,
+                        height: 20.0,
+                    }
+                },
+            ),
         );
     }
 
     fn send(&mut self, event: InputEvent) -> InputResponse {
         self.widgets
-            .dispatch_input(&mut self.tree, self.root, event)
+            .dispatch(&mut self.tree, self.root, event, Default::default())
     }
 
     fn press(&mut self, [x, y]: [f32; 2]) -> InputResponse {
         self.send(InputEvent::PointerDown {
             id: PointerId::Mouse,
-            x,
-            y,
             button: PointerButton::Primary,
+            point: [x, y],
         })
     }
 
     fn release(&mut self, [x, y]: [f32; 2]) -> InputResponse {
         self.send(InputEvent::PointerUp {
             id: PointerId::Mouse,
-            x,
-            y,
             button: PointerButton::Primary,
+            point: [x, y],
         })
     }
 
@@ -286,6 +287,7 @@ fn center(rect: Rect) -> [f32; 2] {
 #[test]
 fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
     let mut ui = Ui::new();
+    ui.tree.set_cue_capacity(128);
     let mut store = DataStore::new();
     let text = ui.node(NodeKind::Text("Label".into()), fixed(80.0, 20.0));
     let insets = NineSliceInsets::all(3.0);
@@ -376,7 +378,10 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
             source_kind: ChangeSource::Mouse
         }]
     );
-    assert_eq!(ui.tree.drain_cues()[0].trigger, CueTrigger::Click);
+    assert_eq!(
+        ui.tree.drain_cues().next().unwrap().trigger,
+        CueTrigger::Click
+    );
     ui.click(input);
     assert!(ui.tree.is_text_editing(input));
     ui.send(InputEvent::TextCommit("猫".into()));
@@ -395,10 +400,9 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
     assert!(
         ui.send(InputEvent::Wheel {
             id: PointerId::Mouse,
-            x,
-            y,
             delta: [0.0, 15.0],
             modifiers: Default::default(),
+            point: [x, y]
         })
         .consumed
     );
@@ -456,17 +460,15 @@ fn number_scrubs_with_pointer_lock_and_one_undo_step_then_types_or_cancels() {
     let [x, y] = center(ui.tree.bounds(number).unwrap());
     let forward = |dx| InputEvent::PointerMove {
         id: PointerId::Mouse,
-        x: x + dx,
-        y,
         delta: [dx, 0.0],
+        point: [x + dx, y],
     };
     ui.press([x, y]);
     assert_eq!(ui.send(forward(5.0)).pointer_lock, Some(true));
     let other = ui.send(InputEvent::PointerUp {
         id: PointerId::Mouse,
-        x,
-        y,
         button: PointerButton::Secondary,
+        point: [x, y],
     });
     assert_eq!(other.pointer_lock, None);
     assert_eq!(
@@ -613,9 +615,8 @@ fn mixed_number_scrubs_each_host_baseline_and_types_one_absolute_value() {
     };
     let motion = |dx| InputEvent::PointerMove {
         id: PointerId::Mouse,
-        x: x + dx,
-        y,
         delta: [dx, 0.0],
+        point: [x + dx, y],
     };
     for cancel in [true, false] {
         ui.press([x, y]);
@@ -1041,6 +1042,7 @@ fn second_seat_selects_dropdown_and_receives_open_close_and_value_cues() {
     use fret_core::{HapticKind, SeatId};
 
     let mut ui = Ui::new();
+    ui.tree.set_cue_capacity(128);
     let primary = ui.spawn(
         Primitive::Button {
             label: "Player one".into(),
@@ -1105,7 +1107,7 @@ fn second_seat_selects_dropdown_and_receives_open_close_and_value_cues() {
         ui.tree.semantic_node(dropdown).unwrap().value.as_deref(),
         Some("B")
     );
-    let cues = ui.tree.drain_cues();
+    let cues = ui.tree.drain_cues().collect::<Vec<_>>();
     assert_eq!(
         cues.iter()
             .map(|cue| (cue.source, cue.trigger, cue.seat))
@@ -1180,9 +1182,8 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     ui.press(from);
     ui.send(InputEvent::PointerMove {
         id: PointerId::Mouse,
-        x: to[0],
-        y: to[1],
         delta: [to[0] - from[0], to[1] - from[1]],
+        point: [to[0], to[1]],
     });
     assert!(ui.tree.drag_session().is_some());
     assert!(!ui.tree.pseudo_state(b).contains(PseudoState::DRAG_OVER));
@@ -1193,9 +1194,8 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     ui.press(from);
     ui.send(InputEvent::PointerMove {
         id: PointerId::Mouse,
-        x: to[0],
-        y: to[1],
         delta: [to[0] - from[0], to[1] - from[1]],
+        point: [to[0], to[1]],
     });
     assert!(ui.tree.pseudo_state(c).contains(PseudoState::DRAG_OVER));
     ui.release(to);
@@ -1234,7 +1234,8 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     let first = ui.widgets.tab_panel(tabs, 0).unwrap();
     assert!(
         ui.tree
-            .apply_property(first, "display", &UiValue::Str("grid".into()))
+            .node_mut(first)
+            .is_ok_and(|mut node| node.apply_property("display", &UiValue::Str("grid".into())))
     );
     let second = ui.widgets.tab_panel(tabs, 1).unwrap();
     let parked = ui.tree.parent(second).unwrap();
@@ -1356,9 +1357,8 @@ fn nested_control_owns_activation_and_scrubbing_until_its_tab_is_suspended() {
     ui.press([x, y]);
     let moved = ui.send(InputEvent::PointerMove {
         id: PointerId::Mouse,
-        x: x + 8.0,
-        y,
         delta: [8.0, 0.0],
+        point: [x + 8.0, y],
     });
     assert_eq!(moved.pointer_lock, Some(true));
     assert!(ui.tree.drag_session().is_none());
@@ -1415,9 +1415,8 @@ fn recycling_a_row_aborts_its_number_before_rebinding() {
     assert_eq!(
         ui.send(InputEvent::PointerMove {
             id: PointerId::Mouse,
-            x: x + 6.0,
-            y,
-            delta: [6.0, 0.0]
+            delta: [6.0, 0.0],
+            point: [x + 6.0, y]
         })
         .pointer_lock,
         Some(true)

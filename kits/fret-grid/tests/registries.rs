@@ -545,7 +545,11 @@ fn associate_text_fields(tester: &mut FretTester) {
                 .cloned()
                 .unwrap_or_default();
             metadata.label = Some(label.as_ref().into());
-            tester.tree.set_semantics(node.id, Some(metadata));
+            tester
+                .tree
+                .node_mut(node.id)
+                .and_then(|mut node| node.set_semantics(Some(metadata)))
+                .unwrap();
         }
     }
     for field in snapshot
@@ -564,7 +568,11 @@ fn associate_text_fields(tester: &mut FretTester) {
             .cloned()
             .unwrap_or_default();
         metadata.labelled_by = Some(label.id);
-        tester.tree.set_semantics(field.id, Some(metadata));
+        tester
+            .tree
+            .node_mut(field.id)
+            .and_then(|mut node| node.set_semantics(Some(metadata)))
+            .unwrap();
     }
 }
 

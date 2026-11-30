@@ -75,8 +75,7 @@ fn native_file_batch_drops_every_path_at_the_release_point_in_logical_pixels() {
         hover,
         InputEvent::ExternalFileHover {
             paths: paths.to_vec(),
-            x: 20.0,
-            y: 30.0
+            point: [20.0, 30.0]
         }
     );
     assert_eq!(dispatch(&mut ui, metrics, hover).target, Some(zone));
@@ -91,7 +90,7 @@ fn native_file_batch_drops_every_path_at_the_release_point_in_logical_pixels() {
     let event = files.drain(Some([80.0, 20.0])).unwrap();
     assert_eq!(dispatch(&mut ui, metrics, event).target, Some(zone));
     assert!(!files.pending());
-    let actions = ui.tree.take_actions();
+    let actions = ui.tree.drain_actions().collect::<Vec<_>>();
     assert_eq!(
         actions,
         [UiAction::ExternalFileDrop {
@@ -133,13 +132,12 @@ fn wayland_files_reach_the_drop_zone_after_cursor_left_clears_hover() {
         drop,
         InputEvent::ExternalFileDrop {
             paths: paths.to_vec(),
-            x: 20.0,
-            y: 30.0,
+            point: [20.0, 30.0]
         }
     );
     assert_eq!(dispatch(&mut ui, metrics, drop).target, Some(zone));
     assert_eq!(
-        ui.tree.take_actions(),
+        ui.tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::ExternalFileDrop {
             target: zone,
             paths: paths.to_vec(),

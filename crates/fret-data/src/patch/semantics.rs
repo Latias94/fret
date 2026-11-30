@@ -177,7 +177,9 @@ pub(super) fn apply(
         patched += usize::from(changed);
     }
     if patched != 0 {
-        tree.set_semantics(id, Some(node));
+        let _ = tree
+            .node_mut(id)
+            .and_then(|mut target| target.set_semantics(Some(node)));
     }
     patched
 }

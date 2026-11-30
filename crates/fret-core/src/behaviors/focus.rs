@@ -158,26 +158,46 @@ impl UiTree {
             } else {
                 self.focus.seats.forget_scope(id);
             }
-            if let Some(rules) = self.focus_rules_mut(id) {
+            if let Some(rules) = self.focus_rules_mut(id, scope.is_some()) {
                 rules.roving_members.clear();
                 if let Some(scope) = scope.as_ref().filter(|scope| scope.roving) {
                     rules.roving_members.extend(scope.tab_order.iter().copied());
                 }
                 rules.scope = scope;
             }
+            self.prune_focus_rules(id);
         };
         pub fn set_focus_recovery(&mut self, id: NodeId, recovery: FocusRecovery) -> () = {
-            if let Some(rules) = self.focus_rules_mut(id) { rules.recovery = recovery.target; }
+            if let Some(rules) = self.focus_rules_mut(id, recovery.target.is_some()) {
+                rules.recovery = recovery.target;
+                self.prune_focus_rules(id);
+            }
         };
         pub fn set_nav_neighbors(&mut self, id: NodeId, links: Option<NavNeighbors>) -> () = {
-            if let Some(rules) = self.focus_rules_mut(id) { rules.neighbors = links; }
-        };
-        fn focus_rules_mut(&mut self, id: NodeId) -> Option<&mut FocusRules> = {
-            self.kind(id)?;
-            Some(self.focus.rules.entry(id).or_default())
+            if let Some(rules) = self.focus_rules_mut(id, links.is_some()) {
+                rules.neighbors = links;
+                self.prune_focus_rules(id);
+            }
         };
         fn focus_scope(&self, id: NodeId) -> Option<&FocusScope> = self.focus.rules.get(&id)?.scope.as_ref();
         fn scopes(&self, id: NodeId) -> impl Iterator<Item = (NodeId, &FocusScope)> = self.ancestors(id).filter_map(|id| Some((id, self.focus_scope(id)?)));
+    }
+
+    fn focus_rules_mut(&mut self, id: NodeId, create: bool) -> Option<&mut FocusRules> {
+        if create {
+            self.kind(id)?;
+            Some(self.focus.rules.entry(id).or_default())
+        } else {
+            self.focus.rules.get_mut(&id)
+        }
+    }
+
+    fn prune_focus_rules(&mut self, id: NodeId) {
+        if self.focus.rules.get(&id).is_some_and(|rules| {
+            rules.scope.is_none() && rules.recovery.is_none() && rules.neighbors.is_none()
+        }) {
+            self.focus.rules.remove(&id);
+        }
     }
     pub(crate) fn update_focus_candidate(&mut self, id: NodeId) {
         if self.can_focus(id) {
@@ -235,8 +255,14 @@ impl UiTree {
     }
 
     pub fn clear_focus_for_seat(&mut self, seat: SeatId) {
-        if let Some(surface) = self.focus_surface(seat) {
-            self.focus_in(surface, seat, None, FocusCause::Programmatic);
+        let surface = self.focus_surface(seat);
+        if surface.is_some() || self.focused_for_seat(seat).is_some() {
+            self.focus_in(
+                surface.unwrap_or_default(),
+                seat,
+                None,
+                FocusCause::Programmatic,
+            );
         }
     }
 
@@ -375,7 +401,6 @@ impl UiTree {
             self.can_interact_for_seat(root, SeatId::PRIMARY, id, intent);
         /// Checks interaction using the specified seat's focus trap.
         pub fn can_interact_for_seat(&self, root: NodeId, seat: SeatId, id: NodeId, intent: Interaction) -> bool = {
-            use crate::semantics::SemanticsFlags as F;
             let scope = match intent {
                 Interaction::Pointer => None,
                 Interaction::Restore => self.keyboard_layer(root, Some(id)),
@@ -385,18 +410,11 @@ impl UiTree {
             let anchor = intent == Interaction::Activate && self.top_interactive_overlay(root)
                 .is_some_and(|l| l.kind == LayerKind::Menu && self.layers.is_menu_anchor(l.root, id));
             let (mut reachable, mut scoped) = (false, scope.is_none() || anchor);
-            let mut blocked = F::HIDDEN | F::DISABLED;
-            blocked.set(F::READ_ONLY, intent == Interaction::Edit);
-            (intent != Interaction::Edit || !self.interaction_flags(root).contains(F::READ_ONLY))
+            (intent != Interaction::Edit || !self.eligibility(root).is_read_only())
                 && self.is_available(root) && self.ancestors(id).all(|node| {
-                if self.layers.surface(node) == Some(root) {
-                    if self.layers.layer(node).is_some_and(|layer| layer.kind == LayerKind::Tooltip) { return false; }
-                    reachable = true;
-                }
-                reachable |= node == root;
+                reachable |= node == root || self.layers.surface(node) == Some(root);
                 scoped |= scope == Some(node);
-                !self.interaction_flags(node).intersects(blocked)
-                    && (intent != Interaction::Pointer || self.styles.flags[node].pointer_events != crate::PointerEvents::None)
+                self.eligibility(node).allows(intent)
             }) && reachable && scoped
         };
         fn pointer_layer_allows(&self, root: NodeId, id: NodeId) -> bool = {
@@ -419,9 +437,8 @@ impl UiTree {
                 .filter(|&id| self.ancestors(id).all(|node| self.available_style(node).is_some()))
                 .and_then(|id| self.scopes(id).find(|(_, scope)| scope.trap)).map(|(id, _)| id).or(layer)
         };
-        fn available_style(&self, id: NodeId) -> Option<&NodeFlags> = self.styles.flags.get(id).filter(|_| {
-            !self.interaction_flags(id).intersects(crate::semantics::SemanticsFlags::HIDDEN | crate::semantics::SemanticsFlags::DISABLED)
-        });
+        fn available_style(&self, id: NodeId) -> Option<&NodeFlags> =
+            self.styles.flags.get(id).filter(|_| self.eligibility(id).is_focus_eligible());
         fn is_focusable(&self, id: NodeId, scope: NodeId, surface: NodeId, seat: SeatId) -> bool = self.can_focus(id)
             && self.is_within(id, scope) && self.can_interact_for_seat(surface, seat, id, Interaction::Focus);
         pub(super) fn focused_in(&self, root: NodeId, seat: SeatId) -> Option<NodeId> = self.focused_for_seat(seat).filter(|&id| self.is_within(id, root));
@@ -799,5 +816,30 @@ impl UiTree {
         fn tab_rank(&self, id: NodeId) -> i32 = self.styles.tab_indices.get(id).copied().filter(|&i| i > 0).unwrap_or(i32::MAX);
         fn can_focus(&self, id: NodeId) -> bool = self.styles.flags.get(id).is_some_and(|style| self.styles.tab_indices.get(id).map_or(style.focusable(), |&index| index >= 0));
         pub(crate) fn accepts_focus(&self, id: NodeId) -> bool = self.styles.flags.get(id).is_some_and(|style| style.focusable() || style.autofocus() || self.can_focus(id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NodeKind, NodeStyle};
+
+    #[test]
+    fn clearing_rules_releases_the_sparse_entry_only_after_the_last_rule() {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.set_focus_scope(node, None);
+        tree.set_focus_recovery(node, FocusRecovery::default());
+        tree.set_nav_neighbors(node, None);
+        assert!(tree.focus.rules.is_empty());
+
+        tree.set_focus_scope(node, Some(FocusScope::default()));
+        tree.set_focus_recovery(node, FocusRecovery { target: Some(node) });
+        tree.set_nav_neighbors(node, Some(NavNeighbors::default()));
+        tree.set_focus_scope(node, None);
+        tree.set_focus_recovery(node, FocusRecovery::default());
+        assert!(tree.focus.rules[&node].neighbors.is_some());
+        tree.set_nav_neighbors(node, None);
+        assert!(tree.focus.rules.is_empty());
     }
 }

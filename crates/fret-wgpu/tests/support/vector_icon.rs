@@ -1,6 +1,6 @@
 use fret_core::{
     NodeKind, NodeStyle, UiTree, UiValue,
-    layout::{EdgeInsets, Length, Position, ViewportMetrics, layout_tree_with_text},
+    layout::{EdgeInsets, LayoutPass, Length, Position, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
     text::{TextLayoutCache, TextStyle},
 };
@@ -42,11 +42,9 @@ fn icon_edges_keep_geometric_coverage_on_srgb_with_text_tuning() {
         .unwrap();
     }
     let mut text = TextLayoutCache::new();
-    layout_tree_with_text(
-        &mut tree,
-        ViewportMetrics::new(SURFACE.logical_size()),
-        &mut text,
-        SURFACE.scale_factor(),
+    tree.layout(
+        LayoutPass::new(ViewportMetrics::new(SURFACE.logical_size().into()))
+            .with_text(&mut text, SURFACE.scale_factor()),
     );
     let mut list = DrawList::new();
     extract_draw_list(
@@ -138,14 +136,14 @@ fn vector_icon_shares_text_batch_and_rasterizes_stroke_and_fill_at_each_dpi() {
             absolute_style(40.0, 4.0, 22.0, 24.0, super::RED),
         )
         .unwrap();
-    tree.set_text_style(
-        label,
-        Some(TextStyle::default().with(|style| {
-            style.font_family = "Ahem".into();
-            style.font_size = Length::Px(16.0);
-        })),
-    )
-    .unwrap();
+    tree.node_mut(label)
+        .and_then(|mut node| {
+            node.set_text_style(Some(TextStyle::default().with(|style| {
+                style.font_family = "Ahem".into();
+                style.font_size = Length::Px(16.0);
+            })))
+        })
+        .unwrap();
 
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
@@ -174,11 +172,9 @@ fn vector_icon_shares_text_batch_and_rasterizes_stroke_and_fill_at_each_dpi() {
     };
     for scale in [1, 2] {
         let surface = surface(scale);
-        layout_tree_with_text(
-            &mut tree,
-            ViewportMetrics::new(surface.logical_size()),
-            &mut text,
-            surface.scale_factor(),
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new(surface.logical_size().into()))
+                .with_text(&mut text, surface.scale_factor()),
         );
         extract_draw_list(
             &tree,
@@ -235,7 +231,10 @@ fn vector_icon_shares_text_batch_and_rasterizes_stroke_and_fill_at_each_dpi() {
 
     // Re-extracting a tint change retains the immutable icon and hence the mask.
     let tint = Color::from_linear(0.0, 1.0, 0.0, 0.5);
-    assert!(tree.apply_property(icon_node, "color", &UiValue::Color(tint)));
+    assert!(
+        tree.node_mut(icon_node)
+            .is_ok_and(|mut node| node.apply_property("color", &UiValue::Color(tint)))
+    );
     let hidpi = surface(2);
     extract_draw_list(
         &tree,

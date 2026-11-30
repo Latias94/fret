@@ -4,7 +4,7 @@ use fret_core::{
     CommitPolicy, InputEvent, InputResponse, NodeId, NodeKind, PointerButton, PointerId, UiTree,
     UiValue, WriteBinding,
     input::{DragKindId, DragPayload, KeyCode, KeyStroke, Modifiers, PointerPhase},
-    layout::{Size, ViewportMetrics, layout_tree},
+    layout::{LayoutPass, Size, ViewportMetrics},
     semantics::SemanticsRole,
 };
 use fret_data::{
@@ -92,7 +92,9 @@ impl Fixture {
     }
 
     fn resize_input(&mut self, event: InputEvent, start: bool) -> InputResponse {
-        let mut response = self.tree.dispatch_input(self.mounted.root(), event.clone());
+        let mut response =
+            self.tree
+                .dispatch(self.mounted.root(), event.clone(), Default::default());
         let table = self.tables.get_mut(self.id).unwrap();
         let divider = start.then_some((self.divider, "name"));
         table.handle_resize_input(&mut self.tree, divider, &event, &mut response);
@@ -113,11 +115,8 @@ fn reusing_a_positional_table_cancels_its_rust_divider_resize() {
         .table
         .set_columns([ColumnDef::new("name", 40.0)].into())
         .unwrap();
-    layout_tree(
-        &mut ui.tree,
-        ViewportMetrics::new((240.0, 120.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    ui.tree
+        .layout(LayoutPass::new(ViewportMetrics::new([240.0, 120.0])));
     let bounds = ui.tree.bounds(ui.divider).unwrap();
     let point = [bounds.x + 2.0, bounds.y + 2.0];
     let width = |ui: &Fixture| {
@@ -223,9 +222,11 @@ fn reloading_a_table_resets_all_cell_subtrees_before_restoring_focus() {
         }),
     );
     ui.tree.set_focus(Some(first));
-    let _ = ui
-        .tree
-        .dispatch_input(ui.mounted.root(), InputEvent::TextCommit(" draft".into()));
+    let _ = ui.tree.dispatch(
+        ui.mounted.root(),
+        InputEvent::TextCommit(" draft".into()),
+        Default::default(),
+    );
     assert_eq!(
         ui.tree.kind(first),
         Some(&NodeKind::Text("original draft".into()))
@@ -240,7 +241,7 @@ fn reloading_a_table_resets_all_cell_subtrees_before_restoring_focus() {
         assert!(!ui.tree.is_text_editing(editor));
     }
     assert!(ui.tree.pending_actions().is_empty());
-    assert!(ui.tree.drain_cues().is_empty());
+    assert!(ui.tree.drain_cues().next().is_none());
 }
 
 fn row(key: &str) -> TableRowKey {
@@ -585,7 +586,10 @@ fn recycling_a_data_row_for_a_group_does_not_delete_a_recycled_cell() {
     let old_cell = table.cell_node(&cell("one", "name")).unwrap();
     let child = ui.tree.spawn(NodeKind::Box, Default::default());
     ui.tree.append_child(old_cell, child).unwrap();
-    ui.tree.set_text(old_cell, "Old").unwrap();
+    ui.tree
+        .node_mut(old_cell)
+        .and_then(|mut node| node.set_text("Old"))
+        .unwrap();
     ui.tree.set_text_input(old_cell, Some(Default::default()));
 
     table.table.set_rows([Row::new("two")].into()).unwrap();
@@ -613,7 +617,9 @@ fn recycling_a_data_row_for_a_group_does_not_delete_a_recycled_cell() {
             }) => {
                 assert_eq!(node, old_cell);
                 assert!(!tree.is_text_editing(node));
-                assert!(tree.apply_property(node, "value", &UiValue::Str("New".into())));
+                assert!(tree.node_mut(node).is_ok_and(|mut node| {
+                    node.apply_property("value", &UiValue::Str("New".into()))
+                }));
             }
             _ => {}
         })
@@ -651,9 +657,13 @@ fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
                 ("Second", value)
             };
             if previous.is_none() {
-                tree.set_text(node, text).unwrap();
+                tree.node_mut(node)
+                    .and_then(|mut node| node.set_text(text))
+                    .unwrap();
             } else {
-                let _ = tree.apply_property(node, "value", &UiValue::Str(text.into()));
+                let _ = tree
+                    .node_mut(node)
+                    .is_ok_and(|mut node| node.apply_property("value", &UiValue::Str(text.into())));
             }
             let binding = WriteBinding {
                 path,
@@ -674,9 +684,11 @@ fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
     let node = table.cell_node(&cell("one", "name")).unwrap();
     let root = ui.mounted.root();
     ui.tree.set_focus(Some(node));
-    let _ = ui
-        .tree
-        .dispatch_input(root, InputEvent::TextCommit(" draft".into()));
+    let _ = ui.tree.dispatch(
+        root,
+        InputEvent::TextCommit(" draft".into()),
+        Default::default(),
+    );
     table.reconcile_nodes(&mut ui.tree, &first, bind).unwrap();
     assert_eq!(ui.tree.focused(), Some(node));
     assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "First draft");
@@ -690,7 +702,7 @@ fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
     assert_eq!(ui.tree.focused(), None);
     assert!(!ui.tree.is_text_editing(node));
     assert_eq!(ui.tree.kind(node), Some(&NodeKind::Text("Second".into())));
-    let _ = ui.tree.dispatch_input(
+    let _ = ui.tree.dispatch(
         root,
         InputEvent::KeyDown {
             stroke: KeyStroke {
@@ -700,6 +712,7 @@ fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
             },
             repeat: false,
         },
+        Default::default(),
     );
     assert!(ui.tree.drain_actions().next().is_none());
 }
@@ -716,13 +729,13 @@ fn divider_captures_outside_the_hit_area_clamps_and_cancels() {
         .table
         .set_columns(vec![column])
         .unwrap();
-    layout_tree(
-        &mut ui.tree,
-        ViewportMetrics::new((120.0, 120.0)),
-        |_, _, _, _, _| Size {
-            width: 0.0,
-            height: 0.0,
-        },
+    ui.tree.layout(
+        LayoutPass::new(ViewportMetrics::new([120.0, 120.0])).with_measure(&mut |_, _, _, _, _| {
+            Size {
+                width: 0.0,
+                height: 0.0,
+            }
+        }),
     );
     let bounds = ui.tree.visual_bounds(ui.divider).unwrap();
     let [x, y] = [

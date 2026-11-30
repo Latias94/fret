@@ -4,7 +4,7 @@ use std::sync::Arc;
 use super::{
     ButtonPress, ButtonState, Capture, CaptureIntercept, CueTrigger, GestureSlop, InputFilters,
     InputPath, InputResponse, PointerButton, PointerCapture, PointerId, PointerInput, PointerPhase,
-    take_by,
+    capture::TouchScroll, take_by,
 };
 use crate::{
     NodeId, PseudoState, SeatId, UiTree,
@@ -34,6 +34,16 @@ impl UiTree {
     /// Claims the pointer for a gesture without inheriting an implicit click or drag.
     #[must_use]
     pub fn capture_pointer(&mut self, spec: PointerCapture) -> bool {
+        self.capture_pointer_with_intent(spec, false)
+    }
+
+    /// Claims the pointer for an edit gesture that ends when the target becomes read-only.
+    #[must_use]
+    pub fn capture_edit_pointer(&mut self, spec: PointerCapture) -> bool {
+        self.capture_pointer_with_intent(spec, true)
+    }
+
+    fn capture_pointer_with_intent(&mut self, spec: PointerCapture, edit: bool) -> bool {
         let surface = self.interaction_root(spec.target);
         if self.pointer_drag(spec.id).is_some()
             || self.capture(spec.id).is_some_and(|capture| {
@@ -41,6 +51,7 @@ impl UiTree {
                     || capture.press.is_none() && capture.spec.target != spec.target
             })
             || !self.can_interact_in(surface, spec.target, Interaction::Pointer)
+            || edit && !self.can_interact_in(surface, spec.target, Interaction::Edit)
         {
             return false;
         }
@@ -61,6 +72,7 @@ impl UiTree {
                 surface,
                 press: None,
                 touch_scroll: None,
+                edit,
             }),
         );
         true
@@ -76,7 +88,7 @@ impl UiTree {
             return false;
         };
         self.set_capture(id, None);
-        self.suppress(id, capture.spec.button);
+        self.retire_button(id, capture.spec.button);
         self.reconcile_active_pointer_hover();
         true
     }
@@ -128,6 +140,18 @@ impl UiTree {
         );
     }
 
+    pub(crate) fn cancel_edit_captures_in(&mut self, root: NodeId) {
+        self.cancel_captures(
+            |tree, capture| {
+                capture.edit
+                    && tree
+                        .surface_ancestors(capture.spec.target)
+                        .any(|ancestor| ancestor == root)
+            },
+            false,
+        );
+    }
+
     fn cancel_secondary_gesture(&mut self, root: NodeId, id: PointerId) -> bool {
         let pointer = self
             .drag_session()
@@ -160,13 +184,24 @@ impl UiTree {
             surface: old.and_then(|p| p.surface).or(self.input.root),
         });
     }
+    pub(super) fn retire_button(&mut self, id: PointerId, button: PointerButton) {
+        if matches!(id, PointerId::Touch(_)) {
+            self.release_buttons(id);
+            self.forget_pointer(id);
+        } else {
+            self.suppress(id, button);
+        }
+    }
     pub(super) fn cancel_pointer(&mut self, id: PointerId, escape: bool) -> InputResponse {
         let drag = self.pointer_drag(id).is_some() && self.end_drag(true).is_some();
         let target = self.set_capture(id, None).map(|c| {
-            self.suppress(id, c.spec.button);
-            if c.touch_scroll.is_some() {
+            self.retire_button(id, c.spec.button);
+            if matches!(c.touch_scroll, Some(TouchScroll::Active(_))) {
                 self.stop_scroll_motion(c.spec.target);
-            } else if c.press.is_none() && (!escape || c.spec.cancel_on_escape) {
+            } else if c.touch_scroll.is_none()
+                && c.press.is_none()
+                && (!escape || c.spec.cancel_on_escape)
+            {
                 self.cancel_bound_edits(c.spec.target, id.source());
             }
             c.spec.target
@@ -183,14 +218,11 @@ impl UiTree {
             .copied()
         {
             self.cancel_pointer(c.spec.id, escape);
-            if c.press.is_none() && matches!(c.spec.id, PointerId::Touch(_)) {
-                self.release_buttons(c.spec.id);
-            }
             released = true;
         }
         released
     }
-    pub(super) fn clear_pointers(&mut self, root: NodeId, escape: bool) -> bool {
+    pub(crate) fn clear_pointers(&mut self, root: NodeId, escape: bool) -> bool {
         let captures: smallvec::SmallVec<[_; 4]> = self
             .input
             .captures
@@ -214,6 +246,9 @@ impl UiTree {
                 self.release_buttons(id);
             }
             self.clear_hovers(Some(root));
+            self.input.buttons.retain(|press| {
+                press.surface != Some(root) || !matches!(press.key.0, PointerId::Touch(_))
+            });
         }
         released
     }
@@ -234,13 +269,6 @@ impl UiTree {
         self.cancel_target_input(root, true);
     }
     accessors! {
-        /// Closes attached layers and retires input for a suspended subtree.
-        pub fn suspend_input(&mut self, root: NodeId) -> () = {
-            self.cancel_text_edits_in(root);
-            self.close_layers_in(root);
-            self.recover_focus(root);
-            self.remove_subtree_input(root);
-        };
         pub(crate) fn cancel_unavailable_input(&mut self) -> () = {
             if let Some(surface) = self.drag_surface() {
                 let blocked = |id| !self.can_interact_in(surface, id, Interaction::Pointer);
@@ -254,6 +282,7 @@ impl UiTree {
         };
         fn capture_available(&self, capture: Capture) -> bool = {
             self.can_interact_in(capture.surface, capture.spec.target, Interaction::Pointer)
+                && (!capture.edit || self.can_interact_in(capture.surface, capture.spec.target, Interaction::Edit))
         };
         pub(super) fn pointer_owned_elsewhere(&self, root: NodeId, id: PointerId) -> bool = {
             self.capture(id).is_some_and(|capture| capture.surface != root)
@@ -325,7 +354,11 @@ impl UiTree {
         };
         let stored = self.capture(id);
         let capture = stored
-            .filter(|c| !passthrough || c.press.is_none())
+            .filter(|c| {
+                !passthrough
+                    || c.press.is_none()
+                        && !matches!(c.touch_scroll, Some(TouchScroll::Pending { .. }))
+            })
             .map(|c| c.spec);
         let drag = self.pointer_drag(id);
         let held = drag
@@ -345,6 +378,20 @@ impl UiTree {
             && let Some(response) = self.route_drag(root, event, filters)
         {
             return response;
+        }
+        if let Some((capture, scroll)) = stored.and_then(|c| Some((c, c.touch_scroll?))) {
+            if releases {
+                self.set_capture(id, None);
+                if let Some(velocity) = scroll.lift(self.input_time()) {
+                    self.release_touch_scroll(capture.spec.target, velocity);
+                }
+                return InputResponse::routed(None, true);
+            }
+            if matches!(phase, Move(_)) {
+                return self
+                    .route_touch_scroll(root, event, capture)
+                    .unwrap_or_else(|| InputResponse::routed(None, true));
+            }
         }
         let source = id.source();
         let (mut hit, mut shield) = self.layer_hit::<false>(root, point, filters.hit);
@@ -388,12 +435,9 @@ impl UiTree {
         if passthrough {
             response.consumed = shield || capture.is_some();
         }
-        let press = releases.then(|| self.set_capture(id, None)).flatten();
-        if let Some(capture) = press
-            && let Some(touch) = capture.touch_scroll
-        {
-            self.release_touch_scroll(capture.spec.target, touch.lift(self.input_time()));
-        }
+        let press = releases
+            .then(|| self.set_capture(id, None).and_then(|capture| capture.press))
+            .flatten();
         let touch = matches!(id, PointerId::Touch(_));
         if !touch || matches!(phase, Move(_)) || releases {
             let hover = if releases {
@@ -403,9 +447,6 @@ impl UiTree {
             };
             self.hover_at(root, id, point, hover);
         }
-        if id != PointerId::Mouse {
-            response.cursor = self.pointer_cursor(root, id, hit);
-        }
         let Some(target) = target else {
             if !shield && matches!(phase, Down(PointerButton::Primary)) {
                 self.blur_pointer_focus(root);
@@ -414,7 +455,8 @@ impl UiTree {
         };
         self.route(root, target, path);
         if let Some(disabled) = self.disabled_in(path) {
-            if let Some(delta) = wheel {
+            let scroll_passthrough = self.eligibility(target).is_scroll_passthrough();
+            if let Some(delta) = wheel.filter(|_| scroll_passthrough) {
                 let enabled = path
                     .iter()
                     .rposition(|id| self.locally_disabled(*id))
@@ -430,6 +472,7 @@ impl UiTree {
                     point,
                 );
                 if touch
+                    && scroll_passthrough
                     && capture.is_none()
                     && let Some(scroll) = path.iter().copied().find(|&node| {
                         self.styles.flags[node].scrolls()
@@ -437,6 +480,7 @@ impl UiTree {
                     })
                 {
                     self.stop_scroll_motion(scroll);
+                    self.hover_at(root, id, point, None);
                     self.set_capture(
                         id,
                         Some(Capture {
@@ -448,14 +492,9 @@ impl UiTree {
                                 cancel_on_escape: false,
                             },
                             surface: root,
-                            // An inert press can hand over to scrolling without activating anything.
-                            press: Some(super::Press {
-                                point,
-                                owner: disabled,
-                                count: 0,
-                                shifted: false,
-                            }),
-                            touch_scroll: None,
+                            press: None,
+                            touch_scroll: Some(TouchScroll::Pending { start: point }),
+                            edit: false,
                         }),
                     );
                 }
@@ -466,7 +505,10 @@ impl UiTree {
         if !self.can_interact_in(root, target, Interaction::Pointer) {
             return InputResponse::routed(None, shield);
         }
-        if !stored.is_some_and(|capture| capture.press.is_none()) {
+        if !stored.is_some_and(|capture| {
+            capture.press.is_none()
+                && !matches!(capture.touch_scroll, Some(TouchScroll::Pending { .. }))
+        }) {
             let event = if matches!(phase, Wheel(..)) {
                 CaptureIntercept::WHEEL
             } else {
@@ -538,6 +580,7 @@ impl UiTree {
                         surface: root,
                         press: Some(press),
                         touch_scroll: None,
+                        edit: false,
                     }),
                 );
                 self.start_text_selection(
@@ -567,10 +610,7 @@ impl UiTree {
             }
             _ => self.bubble(path, &phase.event(), source),
         };
-        if let Some((press, hit)) = press
-            .and_then(|c| c.press)
-            .filter(|press| press.count > 0)
-            .zip(hit)
+        if let Some((press, hit)) = press.zip(hit)
             && self.can_interact_in(root, hit, Interaction::Pointer)
         {
             path.clear();
@@ -641,6 +681,15 @@ impl UiTree {
                 let buttons = &mut self.input.buttons;
                 let old = take_by(buttons, |p| p.key == press);
                 if matches!(phase, Up(_)) {
+                    if old.is_none()
+                        && matches!(id, PointerId::Touch(_))
+                        && self
+                            .capture(id)
+                            .is_none_or(|capture| capture.spec.button != button)
+                    {
+                        self.forget_pointer(id);
+                        return true;
+                    }
                     return old.is_some_and(|p| p.state != ButtonState::Held);
                 }
                 buttons.push(ButtonPress {

@@ -1,7 +1,5 @@
 use crate::{
-    NodeId, PointerEvents, PseudoState, UiTree,
-    behaviors::LayerKind,
-    layout::Display,
+    NodeId, UiTree,
     semantics::SemanticsFlags,
     tree::{accessors, records},
 };
@@ -127,7 +125,7 @@ impl UiTree {
 
     accessors! {
         /// Hit-tests the tree and its layers in reverse paint order.
-        pub fn hit_test(&self, root: NodeId, x: f32, y: f32) -> Option<NodeId> = self.hit_test_with(root, [x, y], None);
+        pub fn hit_test(&self, root: NodeId, point: [f32; 2]) -> Option<NodeId> = self.hit_test_with(root, point, None);
         pub fn hit_test_with(&self, root: NodeId, point: [f32; 2], filter: Option<&HitFilter<'_>>) -> Option<NodeId> =
             self.layer_hit::<false>(root, point, filter).0;
         /// Picks the frontmost visible node, including visual-only nodes.
@@ -149,10 +147,7 @@ impl UiTree {
         let mut shield = None;
         for layer in self.surface_layers(root).rev() {
             if !INSPECT
-                && (layer.kind == LayerKind::Tooltip
-                    || self
-                        .interaction_flags(layer.root)
-                        .intersects(SemanticsFlags::HIDDEN | SemanticsFlags::DISABLED)
+                && (!self.eligibility(layer.root).is_focus_eligible()
                     || shield
                         .is_some_and(|group| self.layers().menu_group(layer.root) != Some(group)))
             {
@@ -219,21 +214,12 @@ impl UiTree {
                     continue;
                 }
             };
-            let Some(style) = self.styles.flags.get(id) else {
-                continue;
-            };
-            let flags = self
-                .authored_semantics(id)
-                .map_or(SemanticsFlags::empty(), |node| node.flags);
-            if style.display == Display::None
-                || flags.contains(SemanticsFlags::HIDDEN)
-                || if INSPECT {
-                    flags.contains(SemanticsFlags::DEBUG_OVERLAY)
-                } else {
-                    style.pointer_events == PointerEvents::None
-                        || self.pseudo_state(id).contains(PseudoState::EXITING)
-                }
-            {
+            let eligibility = self.eligibility(id);
+            if if INSPECT {
+                !eligibility.is_inspectable()
+            } else {
+                !eligibility.is_pointer_branch()
+            } {
                 continue;
             }
             let Some(inverse) = world.inverse(1e-6) else {
@@ -242,7 +228,7 @@ impl UiTree {
             let local = inverse.point(point);
             let box_rect = self.local_bounds(id).unwrap_or_default();
             let bounds = Rect::new(0.0, 0.0, box_rect.width, box_rect.height);
-            if INSPECT || style.pointer_events == PointerEvents::Auto {
+            if INSPECT || eligibility.is_pointer_hittable() {
                 pending.push(Visit::Target(id, local, bounds));
             }
             if self.child_clip_shape(id, bounds).is_some_and(|shape| {

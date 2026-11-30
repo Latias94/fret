@@ -1,7 +1,7 @@
 use fret_core::{
     CursorIcon, NodeId, PseudoState, UiTree,
     input::{PointerId, PointerPhase},
-    layout::{Length, Overflow, OverscrollBehavior, ViewportMetrics, layout_tree_with_text},
+    layout::{LayoutPass, Length, Overflow, OverscrollBehavior, ViewportMetrics},
     text::{FontStyle, LineHeight, TextLayoutCache, TextOverflow},
 };
 use fret_data::{DataStore, UiValue, blueprint::parse_blueprint, patch::mount_blueprint};
@@ -123,17 +123,10 @@ fn layout_cursor_and_typography_properties_reach_the_core_style_paths() {
     assert_eq!(typography.max_lines.unwrap().get(), 2);
 
     let mut text = TextLayoutCache::new();
-    layout_tree_with_text(
-        &mut tree,
-        ViewportMetrics::new((500.0, 400.0)),
-        &mut text,
-        1.0,
-    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([500.0, 400.0])).with_text(&mut text, 1.0));
     let input = PointerPhase::Move([5.0, 5.0]).at(PointerId::Mouse, [5.0, 5.0]);
-    assert_eq!(
-        tree.dispatch_input(root, input).cursor,
-        CursorIcon::EwResize
-    );
+    let _ = tree.dispatch(root, input, Default::default());
+    assert_eq!(tree.cursor_icon(PointerId::Mouse), CursorIcon::EwResize);
 
     assert!(store.set_typed(ratio, 1.5));
     assert!(store.set_typed(cursor, "pointer".into()));
@@ -147,7 +140,7 @@ fn layout_cursor_and_typography_properties_reach_the_core_style_paths() {
     );
     assert_eq!(tree.text_style(node).unwrap().max_lines.unwrap().get(), 3);
     tree.reconcile_pointer_hover(root);
-    assert_eq!(tree.cursor_icon(), CursorIcon::Pointer);
+    assert_eq!(tree.cursor_icon(PointerId::Mouse), CursorIcon::Pointer);
 }
 
 #[test]
@@ -219,12 +212,7 @@ fn authored_decorations_update_an_existing_quad_without_changing_layout() {
     let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
     let id = tree.children(mount.root())[0];
     let mut text = TextLayoutCache::new();
-    layout_tree_with_text(
-        &mut tree,
-        ViewportMetrics::new((240.0, 120.0)),
-        &mut text,
-        1.0,
-    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 120.0])).with_text(&mut text, 1.0));
     let bounds = tree.bounds(id).unwrap();
     let mut list = DrawList::new();
     extract_draw_list(

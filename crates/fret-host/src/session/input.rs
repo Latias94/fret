@@ -98,7 +98,7 @@ records! {
     }
     pub(super) fn surface_input(ui: &mut HostedSurface, event: &InputEvent, clipboard: impl FnOnce(Option<&str>) -> Option<String>) -> InputResponse {
         if clipboard_key(ui, event, clipboard) { InputResponse { consumed: true, ..Default::default() } }
-        else { ui.widgets.dispatch_input(&mut ui.tree, ui.root, event.clone()) }
+        else { ui.widgets.dispatch(&mut ui.tree, ui.root, event.clone(), Default::default()) }
     }
     fn clipboard_key(ui: &mut HostedSurface, event: &InputEvent, clipboard: impl FnOnce(Option<&str>) -> Option<String>) -> bool {
         use fret_core::ChangeSource::Keyboard;

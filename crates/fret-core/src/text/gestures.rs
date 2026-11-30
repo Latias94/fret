@@ -1,7 +1,7 @@
 use parley::{Affinity, Selection};
 
 use super::{TextEditState, geometry::Caret};
-use crate::{DirtyFlags, NodeId, UiTree, behaviors::Interaction};
+use crate::{DirtyFlags, NodeId, UiTree};
 
 #[derive(Debug, Clone, Copy)]
 enum SelectionUnit {
@@ -40,17 +40,14 @@ impl UiTree {
             self.text_edits.remove(id);
         }
         self.refresh_text_pseudo(id);
-        self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
+        self.mark_dirty(
+            id,
+            DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
+        );
     }
 
     pub fn is_text_selectable(&self, id: NodeId) -> bool {
         self.text_edit(id).is_some_and(TextEditState::selectable)
-    }
-
-    pub(crate) fn text_selection_visible(&self, root: NodeId, id: NodeId) -> bool {
-        self.focused() == Some(id)
-            && self.selection_edit(id).is_some()
-            && self.can_interact_in(root, id, Interaction::Read)
     }
 
     pub(crate) fn start_text_selection(
@@ -103,7 +100,7 @@ impl UiTree {
     }
 
     fn pointer_selection_edit(&self, root: NodeId, id: NodeId) -> Option<&TextEditState> {
-        if self.focused() != Some(id) || !self.can_interact_in(root, id, Interaction::Read) {
+        if !self.is_text_selection_visible(root, id) {
             return None;
         }
         self.selection_edit(id).filter(|edit| !edit.composing())

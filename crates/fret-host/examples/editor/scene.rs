@@ -83,11 +83,13 @@ impl Camera {
         };
         if self.drag.is_some() || hit {
             response.consumed = true;
-            response.cursor = if self.drag.is_some() {
+        }
+        if let Ok(mut viewport) = tree.node_mut(viewport) {
+            let _ = viewport.set_cursor(Some(if self.drag.is_some() {
                 CursorIcon::Grabbing
             } else {
                 CursorIcon::Grab
-            };
+            }));
         }
         changed
     }

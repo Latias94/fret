@@ -1,6 +1,6 @@
 use fret_core::input::PointerPhase;
 use fret_core::layout::{
-    Length, Overflow, OverscrollBehavior, Position, Size, ViewportMetrics, layout_tree,
+    LayoutPass, Length, Overflow, OverscrollBehavior, Position, ViewportMetrics,
 };
 use fret_core::{
     InputEvent, Modifiers, NodeId, NodeKind, NodeStyle, PointerButton, PointerEvents, PointerId,
@@ -13,11 +13,7 @@ use fret_core::{
 use fret_render::{Color, DrawCmd, DrawList};
 
 fn layout(tree: &mut UiTree) {
-    layout_tree(
-        tree,
-        ViewportMetrics::new((200.0, 200.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 200.0])));
 }
 
 fn box_size(width: f32, height: f32) -> NodeStyle {
@@ -49,10 +45,13 @@ fn shrinking_content_and_growing_viewport_reclamp_existing_scroll() {
     assert!(tree.set_scroll_offset(root, [300.0, 380.0]));
     assert_eq!(tree.scroll_offset(root), [150.0, 350.0]);
 
-    tree.set_style(content, box_size(110.0, 120.0)).unwrap();
+    tree.node_mut(content)
+        .and_then(|mut node| node.set_style(box_size(110.0, 120.0)))
+        .unwrap();
     layout(&mut tree);
     assert_eq!(tree.scroll_offset(root), [10.0, 70.0]);
-    tree.style_mut(root, |style| style.height = Length::Px(140.0))
+    tree.node_mut(root)
+        .and_then(|mut node| node.edit_style(|style| style.height = Length::Px(140.0)))
         .unwrap();
     layout(&mut tree);
     assert_eq!(tree.scroll_offset(root), [10.0, 0.0]);
@@ -119,19 +118,23 @@ fn exhausted_contained_scroll_consumes_wheel_and_shift_wheel_moves_horizontal_ax
         .at(PointerId::Mouse, [10.0, 10.0])
     };
     assert!(
-        tree.dispatch_input(root, wheel([0.0, 25.0], false))
+        tree.dispatch(root, wheel([0.0, 25.0], false), Default::default())
             .consumed
     );
     assert_eq!(tree.scroll_offset(root), [0.0; 2]);
-    assert!(tree.dispatch_input(root, wheel([0.0, 25.0], true)).consumed);
+    assert!(
+        tree.dispatch(root, wheel([0.0, 25.0], true), Default::default())
+            .consumed
+    );
     assert_eq!(tree.scroll_offset(inner), [25.0, 50.0]);
-    tree.style_mut(inner, |style| {
-        style.overscroll_behavior = OverscrollBehavior::Auto
-    })
-    .unwrap();
+    tree.node_mut(inner)
+        .and_then(|mut node| {
+            node.edit_style(|style| style.overscroll_behavior = OverscrollBehavior::Auto)
+        })
+        .unwrap();
     assert!(tree.set_scroll_offset(inner, [25.0, 40.0]));
     assert!(
-        tree.dispatch_input(root, wheel([0.0, 25.0], false))
+        tree.dispatch(root, wheel([0.0, 25.0], false), Default::default())
             .consumed
     );
     assert_eq!(tree.scroll_offset(inner), [25.0, 50.0]);
@@ -161,8 +164,8 @@ fn horizontal_clip_keeps_vertical_overflow_in_the_draw_and_hit_paths() {
     assert_eq!(tree.scroll_limit(root), [100.0, 0.0]);
     assert!(tree.set_scroll_offset(root, [10.0, 70.0]));
     assert_eq!(tree.scroll_offset(root), [10.0, 0.0]);
-    assert_eq!(tree.hit_test(root, 10.0, 60.0), Some(child));
-    assert_eq!(tree.hit_test(root, 105.0, 50.0), None);
+    assert_eq!(tree.hit_test(root, [10.0, 60.0]), Some(child));
+    assert_eq!(tree.hit_test(root, [105.0, 50.0]), None);
     let mut list = DrawList::new();
     extract_draw_list(
         &tree,
@@ -203,8 +206,12 @@ fn translated_scroll_clip_culls_quads_in_surface_space() {
         translate: [x, y],
         ..Default::default()
     };
-    tree.set_transform(root, translate(12.0, 8.0)).unwrap();
-    tree.set_transform(content, translate(0.0, 20.0)).unwrap();
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_transform(translate(12.0, 8.0)))
+        .unwrap();
+    tree.node_mut(content)
+        .and_then(|mut node| node.set_transform(translate(0.0, 20.0)))
+        .unwrap();
     assert!(tree.set_scroll_offset(root, [0.0, 60.0]));
 
     let mut text = TextLayoutCache::new();
@@ -227,8 +234,12 @@ fn translated_scroll_clip_culls_quads_in_surface_space() {
         [Color::WHITE]
     );
 
-    tree.set_transform(first, translate(0.0, 60.0)).unwrap();
-    tree.set_transform(second, translate(0.0, -60.0)).unwrap();
+    tree.node_mut(first)
+        .and_then(|mut node| node.set_transform(translate(0.0, 60.0)))
+        .unwrap();
+    tree.node_mut(second)
+        .and_then(|mut node| node.set_transform(translate(0.0, -60.0)))
+        .unwrap();
     assert_eq!(
         painted(&tree, &mut text, &mut paint, &mut list),
         [Color::BLACK]
@@ -240,19 +251,25 @@ fn swipe(tree: &mut UiTree, root: NodeId, points: &[f32]) {
     let button = PointerButton::Primary;
     let start = points[0];
     assert!(
-        tree.dispatch_input(root, PointerPhase::Down(button).at(id, [8.0, start]))
-            .consumed
+        tree.dispatch(
+            root,
+            PointerPhase::Down(button).at(id, [8.0, start]),
+            Default::default()
+        )
+        .consumed
     );
     for pair in points.windows(2) {
         let _ = tree.tick_caret(0.016);
-        let _ = tree.dispatch_input(
+        let _ = tree.dispatch(
             root,
             PointerPhase::Move([0.0, pair[1] - pair[0]]).at(id, [8.0, pair[1]]),
+            Default::default(),
         );
     }
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         PointerPhase::Up(button).at(id, [8.0, *points.last().unwrap()]),
+        Default::default(),
     );
 }
 
@@ -301,14 +318,32 @@ fn touch_scroll_uses_slop_then_decays_and_springs_back_without_exposing_invalid_
 fn min_max_and_aspect_ratio_size_boxes_through_taffy() {
     let mut tree = UiTree::new();
     let min = tree.spawn(NodeKind::Box, NodeStyle::default());
-    assert!(tree.apply_property(min, "width", &Length::Px(30.0).into()));
-    assert!(tree.apply_property(min, "min-width", &Length::Rem(2.5).into()));
-    assert!(tree.apply_property(min, "min-height", &Length::Px(18.0).into()));
+    assert!(
+        tree.node_mut(min)
+            .is_ok_and(|mut node| node.apply_property("width", &Length::Px(30.0).into()))
+    );
+    assert!(
+        tree.node_mut(min)
+            .is_ok_and(|mut node| node.apply_property("min-width", &Length::Rem(2.5).into()))
+    );
+    assert!(
+        tree.node_mut(min)
+            .is_ok_and(|mut node| node.apply_property("min-height", &Length::Px(18.0).into()))
+    );
     let max = tree.spawn(NodeKind::Box, box_size(180.0, 20.0));
-    assert!(tree.apply_property(max, "max-width", &Length::Vw(50.0).into()));
+    assert!(
+        tree.node_mut(max)
+            .is_ok_and(|mut node| node.apply_property("max-width", &Length::Vw(50.0).into()))
+    );
     let ratio = tree.spawn(NodeKind::Box, NodeStyle::default());
-    assert!(tree.apply_property(ratio, "width", &Length::Px(180.0).into()));
-    assert!(tree.apply_property(ratio, "aspect-ratio", &2.0.into()));
+    assert!(
+        tree.node_mut(ratio)
+            .is_ok_and(|mut node| node.apply_property("width", &Length::Px(180.0).into()))
+    );
+    assert!(
+        tree.node_mut(ratio)
+            .is_ok_and(|mut node| node.apply_property("aspect-ratio", &2.0.into()))
+    );
     let vertical = tree.spawn(
         NodeKind::Box,
         box_size(40.0, 90.0).with(|style| style.max_height = Length::Px(32.0)),
@@ -327,46 +362,98 @@ fn wheel_without_a_scrollable_hit_can_pass_through() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, box_size(40.0, 30.0));
     layout(&mut tree);
-    let response = tree.dispatch_input(
+    let response = tree.dispatch(
         root,
         InputEvent::Wheel {
             id: PointerId::Mouse,
-            x: 5.0,
-            y: 5.0,
             delta: [0.0, 10.0],
             modifiers: Modifiers::default(),
+            point: [5.0, 5.0],
         },
+        Default::default(),
     );
     assert!(!response.consumed);
 }
 
 #[test]
 fn disabled_descendant_does_not_swallow_scroll_gestures() {
+    use fret_core::{ActionId, CueId, CueTrigger, EventKind, PseudoState, input::CueSpec};
+
     let mut tree = UiTree::new();
-    let root = viewport(&mut tree, 100.0, 60.0);
+    let root = tree.spawn(NodeKind::Box, box_size(100.0, 60.0));
+    let scroll = viewport(&mut tree, 100.0, 60.0);
+    tree.append_child(root, scroll).unwrap();
     let child = tree
-        .spawn_child(root, NodeKind::Box, box_size(100.0, 400.0))
+        .spawn_child(scroll, NodeKind::Box, box_size(100.0, 400.0))
         .unwrap();
-    tree.set_pseudo_state(child, fret_core::PseudoState::DISABLED, true);
+    tree.set_pseudo_state(child, PseudoState::DISABLED, true);
+    for node in [root, scroll, child] {
+        tree.set_event_actions(
+            node,
+            &[
+                (EventKind::PointerDown, ActionId(1)),
+                (EventKind::PointerEnter, ActionId(2)),
+                (EventKind::PointerMove, ActionId(3)),
+                (EventKind::PointerUp, ActionId(4)),
+                (EventKind::Click, ActionId(5)),
+            ],
+        );
+        for trigger in [CueTrigger::Hover, CueTrigger::Click] {
+            tree.set_cue(
+                node,
+                trigger,
+                Some(CueSpec {
+                    cue: CueId("unexpected".into()),
+                    haptic: Default::default(),
+                }),
+            );
+        }
+    }
     layout(&mut tree);
-    assert_eq!(tree.hit_test(root, 8.0, 40.0), Some(child));
+    assert_eq!(tree.hit_test(root, [8.0, 40.0]), Some(child));
     assert!(
-        tree.dispatch_input(
+        tree.dispatch(
             root,
             PointerPhase::Wheel([0.0, 15.0], Modifiers::default())
-                .at(PointerId::Mouse, [8.0, 40.0])
+                .at(PointerId::Mouse, [8.0, 40.0]),
+            Default::default()
         )
         .consumed
     );
-    assert_eq!(tree.scroll_offset(root), [0.0, 15.0]);
-    swipe(&mut tree, root, &[55.0, 32.0]);
-    assert_eq!(tree.scroll_offset(root), [0.0, 38.0]);
+    let primary = PointerButton::Primary;
+    for (finger, end, offset, scroll_target) in
+        [(1, 52.0, 15.0, None), (2, 32.0, 38.0, Some(scroll))]
+    {
+        let id = PointerId::Touch(finger);
+        for (phase, y, target) in [
+            (PointerPhase::Down(primary), 55.0, Some(child)),
+            (PointerPhase::Move([0.0, -2.0]), 53.0, None),
+            (PointerPhase::Move([0.0, end - 53.0]), end, scroll_target),
+            (PointerPhase::Up(primary), end, None),
+        ] {
+            let response = tree.dispatch(root, phase.at(id, [8.0, y]), Default::default());
+            assert!(response.consumed, "{phase:?}");
+            assert_eq!(response.target, target, "{phase:?}");
+            for node in [root, scroll, child] {
+                assert!(
+                    !tree
+                        .pseudo_state(node)
+                        .intersects(PseudoState::ACTIVE | PseudoState::HOVERED),
+                    "{node:?} received interaction state from {phase:?}"
+                );
+            }
+            assert_eq!(tree.pointer_press_count(id), None, "{phase:?}");
+            assert!(!tree.has_input_output(), "{phase:?}");
+        }
+        assert!(tree.pointer_capture(id).is_none());
+        assert_eq!(tree.scroll_offset(scroll), [0.0, offset]);
+    }
     assert!(
         !tree.has_active_animations(),
         "slop crossing alone creates no flick"
     );
     assert!(!tree.tick_animations(0.07));
-    assert_eq!(tree.scroll_offset(root), [0.0, 38.0]);
+    assert_eq!(tree.scroll_offset(scroll), [0.0, 38.0]);
 }
 
 #[test]
@@ -378,12 +465,17 @@ fn touch_overscroll_holds_on_zero_delta_and_unwinds_before_reverse_scroll() {
         .unwrap();
     layout(&mut tree);
     let id = PointerId::Touch(5);
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         PointerPhase::Down(PointerButton::Primary).at(id, [8.0, 20.0]),
+        Default::default(),
     );
     let step = |tree: &mut UiTree, dy, y| {
-        let _ = tree.dispatch_input(root, PointerPhase::Move([0.0, dy]).at(id, [8.0, y]));
+        let _ = tree.dispatch(
+            root,
+            PointerPhase::Move([0.0, dy]).at(id, [8.0, y]),
+            Default::default(),
+        );
         tree.visual_bounds(child).unwrap().y
     };
     let displaced = step(&mut tree, 20.0, 40.0);
@@ -424,20 +516,28 @@ fn reveal_skips_hidden_nodes_and_preserves_motion_on_other_axes() {
     assert!(tree.has_active_animations());
     assert!(!tree.scroll_into_view(root, item));
     assert!(tree.has_active_animations());
-    tree.style_mut(item, |s| {
-        s.inset.top = Length::Px(200.0);
-    })
-    .unwrap();
+    tree.node_mut(item)
+        .and_then(|mut node| {
+            node.edit_style(|s| {
+                s.inset.top = Length::Px(200.0);
+            })
+        })
+        .unwrap();
     layout(&mut tree);
-    tree.style_mut(item, |s| s.display = Display::None).unwrap();
+    tree.node_mut(item)
+        .and_then(|mut node| node.edit_style(|s| s.display = Display::None))
+        .unwrap();
     assert!(!tree.scroll_into_view(root, item));
-    tree.style_mut(item, |s| s.display = Display::Flex).unwrap();
-    tree.set_semantics(
-        item,
-        Some(
-            fret_core::semantics::SemanticsNode::default()
-                .with(|s| s.flags.insert(fret_core::semantics::SemanticsFlags::HIDDEN)),
-        ),
-    );
+    tree.node_mut(item)
+        .and_then(|mut node| node.edit_style(|s| s.display = Display::Flex))
+        .unwrap();
+    tree.node_mut(item)
+        .and_then(|mut node| {
+            node.set_semantics(Some(
+                fret_core::semantics::SemanticsNode::default()
+                    .with(|s| s.flags.insert(fret_core::semantics::SemanticsFlags::HIDDEN)),
+            ))
+        })
+        .unwrap();
     assert!(!tree.scroll_into_view(root, item));
 }

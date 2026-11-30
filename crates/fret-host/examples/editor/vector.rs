@@ -65,14 +65,14 @@ impl CurveOverlay {
             }) = tree.kind(node)
                 && *previous != uv
             {
-                let _ = tree.set_kind(
-                    node,
-                    NodeKind::Viewport {
-                        texture,
-                        uv,
-                        interactive: *interactive,
-                    },
-                );
+                let viewport = NodeKind::Viewport {
+                    texture,
+                    uv,
+                    interactive: *interactive,
+                };
+                let _ = tree
+                    .node_mut(node)
+                    .and_then(|mut node| node.set_kind(viewport));
             }
         }
         Ok(())

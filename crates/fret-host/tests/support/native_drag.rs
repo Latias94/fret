@@ -16,11 +16,17 @@ const CHILD: HostWindowId = HostWindowId(2);
 fn ordinary_drag_can_drop_on_the_same_tree_after_moving_windows() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 100.0, 40.0));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 100.0, 40.0)))
+        .unwrap();
     let source = tree.spawn(NodeKind::Box, NodeStyle::default());
     let target = tree.spawn(NodeKind::Box, NodeStyle::default());
-    tree.set_bounds(source, Rect::new(0.0, 0.0, 30.0, 40.0));
-    tree.set_bounds(target, Rect::new(40.0, 0.0, 30.0, 40.0));
+    tree.node_mut(source)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 30.0, 40.0)))
+        .unwrap();
+    tree.node_mut(target)
+        .and_then(|mut node| node.set_bounds(Rect::new(40.0, 0.0, 30.0, 40.0)))
+        .unwrap();
     tree.append_child(root, source).unwrap();
     tree.append_child(root, target).unwrap();
     let kind = DragKindId(7);
@@ -41,8 +47,16 @@ fn ordinary_drag_can_drop_on_the_same_tree_after_moving_windows() {
     );
     let button = PointerButton::Primary;
     let pointer = PointerId::Mouse;
-    let _ = tree.dispatch_input(root, Mouse::Down(button).at(pointer, [5.0, 5.0]));
-    let _ = tree.dispatch_input(root, Mouse::Move([45.0, 0.0]).at(pointer, [50.0, 5.0]));
+    let _ = tree.dispatch(
+        root,
+        Mouse::Down(button).at(pointer, [5.0, 5.0]),
+        Default::default(),
+    );
+    let _ = tree.dispatch(
+        root,
+        Mouse::Move([45.0, 0.0]).at(pointer, [50.0, 5.0]),
+        Default::default(),
+    );
     assert!(tree.drag_session().is_some());
 
     let mut drag = MouseDrag {
@@ -53,7 +67,11 @@ fn ordinary_drag_can_drop_on_the_same_tree_after_moving_windows() {
     assert!(drag.take(Some(HostWindowId::PRIMARY)).is_none());
     assert!(matches!(drag.active, Some((CHILD, Drag::Attached { .. }))));
 
-    let _ = tree.dispatch_input(root, Mouse::Up(button).at(pointer, [50.0, 5.0]));
+    let _ = tree.dispatch(
+        root,
+        Mouse::Up(button).at(pointer, [50.0, 5.0]),
+        Default::default(),
+    );
     assert!(matches!(
         tree.drain_actions().next(),
         Some(UiAction::DragDrop { source: Some(origin), target: hit, payload, .. })
@@ -93,14 +111,21 @@ fn only_available_overlays_on_the_destination_surface_block_a_native_drag() {
         (modal, SemanticsFlags::DISABLED),
         (root, SemanticsFlags::HIDDEN),
     ] {
-        ui.tree.set_semantics(
-            node,
-            Some(SemanticsNode::default().with(|semantics| semantics.flags = flags)),
-        );
+        ui.tree
+            .node_mut(node)
+            .and_then(|mut node| {
+                node.set_semantics(Some(
+                    SemanticsNode::default().with(|semantics| semantics.flags = flags),
+                ))
+            })
+            .unwrap();
         ui.tree.open_layer(root, layer).unwrap();
         assert!(ui.tree.layers().contains(modal));
         assert!(!has_active_overlay(&ui));
-        ui.tree.set_semantics(node, None);
+        ui.tree
+            .node_mut(node)
+            .and_then(|mut node| node.set_semantics(None))
+            .unwrap();
         assert!(has_active_overlay(&ui));
         let _ = ui.tree.close_layer(modal);
     }

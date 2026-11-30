@@ -2,7 +2,7 @@ use fret_core::{
     ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, NavDirection, NodeId, NodeKind,
     NodeStyle, PathId, PointerButton, PointerId, PseudoState, UiAction, UiTree, UiValue,
     input::{GestureSlop, KeyCode, KeyStroke, Modifiers, PointerPhase},
-    layout::{FlexDirection, Length, Size, ViewportMetrics, layout_tree},
+    layout::{FlexDirection, LayoutPass, Length, ViewportMetrics},
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsNumeric, SemanticsRole},
 };
 use fret_widgets::{DragNumber, Primitive, Widgets, primitives::NumberRange};
@@ -56,11 +56,7 @@ impl NumberUi {
                 control_style,
             )
             .unwrap();
-        layout_tree(
-            &mut tree,
-            ViewportMetrics::new((200.0, 80.0)),
-            |_, _, _, _, _| Size::ZERO,
-        );
+        tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 80.0])));
         assert!(tree.set_focus_in(root, id));
         Self {
             tree,
@@ -72,7 +68,7 @@ impl NumberUi {
 
     fn send(&mut self, event: InputEvent) -> InputResponse {
         self.widgets
-            .dispatch_input(&mut self.tree, self.root, event)
+            .dispatch(&mut self.tree, self.root, event, Default::default())
     }
 
     fn key(&mut self, key: KeyCode) -> InputResponse {
@@ -491,10 +487,12 @@ fn touch_number_scrub_wins_against_ancestor_scroll() {
         1.0,
     );
     ui.tree
-        .style_mut(ui.id, |style| style.flex_shrink = 0.0)
+        .node_mut(ui.id)
+        .and_then(|mut node| node.edit_style(|style| style.flex_shrink = 0.0))
         .unwrap();
     ui.tree
-        .style_mut(ui.root, |s| s.overflow_y = Overflow::Scroll)
+        .node_mut(ui.root)
+        .and_then(|mut node| node.edit_style(|s| s.overflow_y = Overflow::Scroll))
         .unwrap();
     ui.tree
         .spawn_child(
@@ -506,11 +504,8 @@ fn touch_number_scrub_wins_against_ancestor_scroll() {
             }),
         )
         .unwrap();
-    layout_tree(
-        &mut ui.tree,
-        ViewportMetrics::new((200.0, 80.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    ui.tree
+        .layout(LayoutPass::new(ViewportMetrics::new([200.0, 80.0])));
     assert!(ui.tree.scroll_limit(ui.root)[1] > 0.0);
     assert!(ui.tree.set_scroll_offset(ui.root, [0.0, 12.0]));
     let finger = PointerId::Touch(7);

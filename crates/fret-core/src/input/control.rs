@@ -59,6 +59,9 @@ impl UiTree {
         if let Some(node) = self.input_node(id, !keys.is_empty()) {
             node.control_keys = keys;
         }
+        if keys.is_empty() {
+            self.prune_input_node(id);
+        }
     }
 
     pub(super) fn has_control_keys(&self, id: NodeId) -> bool {

@@ -11,9 +11,25 @@ use fret_render::{Color, Rect};
 fn click(tree: &mut UiTree, root: NodeId, x: f32, y: f32) -> Option<NodeId> {
     let id = PointerId::Mouse;
     let button = PointerButton::Primary;
-    let _ = tree.dispatch_input(root, InputEvent::PointerDown { id, x, y, button });
-    tree.dispatch_input(root, InputEvent::PointerUp { id, x, y, button })
-        .target
+    let _ = tree.dispatch(
+        root,
+        InputEvent::PointerDown {
+            id,
+            button,
+            point: [x, y],
+        },
+        Default::default(),
+    );
+    tree.dispatch(
+        root,
+        InputEvent::PointerUp {
+            id,
+            button,
+            point: [x, y],
+        },
+        Default::default(),
+    )
+    .target
 }
 
 #[test]
@@ -21,25 +37,35 @@ fn pointer_events_respect_unclipped_overflow_and_structure_dirties_a11y() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let child = tree.spawn(NodeKind::Box, NodeStyle::default());
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 10.0, 10.0));
-    tree.set_bounds(child, Rect::new(12.0, 0.0, 10.0, 10.0));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 10.0, 10.0)))
+        .unwrap();
+    tree.node_mut(child)
+        .and_then(|mut node| node.set_bounds(Rect::new(12.0, 0.0, 10.0, 10.0)))
+        .unwrap();
     let mut a11y = tree.subscribe_a11y();
     tree.append_child(root, child).unwrap();
-    assert_eq!(tree.hit_test(root, 15.0, 5.0), Some(child));
+    assert_eq!(tree.hit_test(root, [15.0, 5.0]), Some(child));
     tree.clear_dirty();
     assert!(a11y.pull(&tree).unwrap().any(|(id, _)| id == root));
     let mut style = tree.style(root).unwrap();
     style.pointer_events = PointerEvents::BoxNone;
-    tree.set_style(root, style.clone()).unwrap();
-    assert_eq!(tree.hit_test(root, 2.0, 5.0), None);
-    assert_eq!(tree.hit_test(root, 15.0, 5.0), Some(child));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_style(style.clone()))
+        .unwrap();
+    assert_eq!(tree.hit_test(root, [2.0, 5.0]), None);
+    assert_eq!(tree.hit_test(root, [15.0, 5.0]), Some(child));
     style.pointer_events = PointerEvents::None;
-    tree.set_style(root, style.clone()).unwrap();
-    assert_eq!(tree.hit_test(root, 15.0, 5.0), None);
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_style(style.clone()))
+        .unwrap();
+    assert_eq!(tree.hit_test(root, [15.0, 5.0]), None);
     style.pointer_events = PointerEvents::Auto;
     style.clip_children = true;
-    tree.set_style(root, style).unwrap();
-    assert_eq!(tree.hit_test(root, 15.0, 5.0), None);
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_style(style))
+        .unwrap();
+    assert_eq!(tree.hit_test(root, [15.0, 5.0]), None);
     let mut a11y = tree.subscribe_a11y();
     assert!(tree.remove_subtree(child));
     assert!(a11y.pull(&tree).unwrap().any(|(id, _)| id == root));
@@ -57,12 +83,16 @@ fn dirty_invalidation_stays_local_to_mutated_node() {
 
     assert!(tree.dirty_nodes().is_empty());
 
-    tree.set_text(label_a, "A2").unwrap();
+    tree.node_mut(label_a)
+        .and_then(|mut node| node.set_text("A2"))
+        .unwrap();
     assert_eq!(tree.dirty_nodes(), &[label_a]);
     assert!(tree.dirty_flags(label_b).is_empty());
 
     tree.clear_dirty();
-    tree.set_text(label_a, "A2").unwrap();
+    tree.node_mut(label_a)
+        .and_then(|mut node| node.set_text("A2"))
+        .unwrap();
     assert!(tree.dirty_nodes().is_empty());
 }
 
@@ -71,10 +101,14 @@ fn background_updates_only_invalidate_paint() {
     let mut tree = UiTree::new();
     let node = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.clear_dirty();
-    tree.set_background(node, Color::WHITE).unwrap();
+    tree.node_mut(node)
+        .and_then(|mut node| node.set_background(Color::WHITE))
+        .unwrap();
     assert_eq!(tree.dirty_flags(node), DirtyFlags::PAINT);
     tree.clear_dirty();
-    tree.set_background(node, Color::WHITE).unwrap();
+    tree.node_mut(node)
+        .and_then(|mut node| node.set_background(Color::WHITE))
+        .unwrap();
     assert!(tree.dirty_nodes().is_empty());
 }
 
@@ -89,8 +123,12 @@ fn hit_test_and_action_dispatch_work_without_closures() {
         }),
     );
     tree.append_child(root, btn).unwrap();
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 400.0, 300.0));
-    tree.set_bounds(btn, Rect::new(20.0, 20.0, 120.0, 40.0));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 400.0, 300.0)))
+        .unwrap();
+    tree.node_mut(btn)
+        .and_then(|mut node| node.set_bounds(Rect::new(20.0, 20.0, 120.0, 40.0)))
+        .unwrap();
     tree.set_click_action(btn, Some(ActionId(7)));
 
     let hit = click(&mut tree, root, 40.0, 35.0);
@@ -122,7 +160,9 @@ fn disabled_ancestor_blocks_click_and_preserves_existing_focus() {
     tree.append_child(root, branch).unwrap();
     tree.append_child(branch, leaf).unwrap();
     for node in [root, branch, leaf] {
-        tree.set_bounds(node, Rect::new(0.0, 0.0, 15.0, 15.0));
+        tree.node_mut(node)
+            .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 15.0, 15.0)))
+            .unwrap();
         tree.set_click_action(node, Some(ActionId(1)));
     }
     tree.set_focus(Some(root));
@@ -151,7 +191,9 @@ fn clicks_focus_the_nearest_candidate_independently_of_the_bubbled_action() {
     tree.append_child(root, parent).unwrap();
     tree.append_child(parent, leaf).unwrap();
     for node in [root, parent, leaf] {
-        tree.set_bounds(node, Rect::new(0.0, 0.0, 15.0, 15.0));
+        tree.node_mut(node)
+            .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 15.0, 15.0)))
+            .unwrap();
     }
     tree.set_click_action(root, Some(ActionId(7)));
     assert_eq!(click(&mut tree, root, 5.0, 5.0), Some(leaf));
@@ -251,7 +293,9 @@ fn removing_dirty_siblings_repairs_the_remaining_queue_indexes() {
     assert!(tree.remove_subtree(tail));
     assert_eq!(tree.dirty_nodes(), &[middle]);
     tree.clear_dirty();
-    tree.set_background(middle, Color::WHITE).unwrap();
+    tree.node_mut(middle)
+        .and_then(|mut node| node.set_background(Color::WHITE))
+        .unwrap();
     assert_eq!(tree.dirty_nodes(), &[middle]);
 }
 
@@ -261,22 +305,40 @@ fn leaving_text_ends_editing_and_reenables_value_updates() {
     let node = tree.spawn(NodeKind::Text("draft".into()), NodeStyle::default());
     tree.set_text_editing(node, true);
     let value = UiValue::Str("the current value of a long text binding".into());
-    assert!(!tree.apply_property(node, "value", &value));
+    assert!(
+        !tree
+            .node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("value", &value))
+    );
 
-    tree.set_kind(node, NodeKind::Box).unwrap();
+    tree.node_mut(node)
+        .and_then(|mut node| node.set_kind(NodeKind::Box))
+        .unwrap();
     assert!(!tree.is_text_editing(node));
-    tree.set_text(node, "").unwrap();
-    assert!(tree.apply_property(node, "value", &value));
+    tree.node_mut(node)
+        .and_then(|mut node| node.set_text(""))
+        .unwrap();
+    assert!(
+        tree.node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("value", &value))
+    );
     let (Some(NodeKind::Text(actual)), UiValue::Str(expected)) = (tree.kind(node), &value) else {
         panic!("value binding must write a text value");
     };
     assert!(Arc::ptr_eq(&Arc::<str>::from(actual.clone()), expected));
     tree.clear_dirty();
-    assert!(!tree.apply_property(node, "value", &value));
+    assert!(
+        !tree
+            .node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("value", &value))
+    );
     assert!(tree.dirty_nodes().is_empty());
 
     tree.set_text_editing(node, true);
-    assert!(tree.apply_property(node, "material", &UiValue::I64(42)));
+    assert!(
+        tree.node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("material", &UiValue::I64(42)))
+    );
     assert!(!tree.is_text_editing(node));
 }
 
@@ -284,16 +346,23 @@ fn leaving_text_ends_editing_and_reenables_value_updates() {
 fn unrendered_nodes_do_not_hit_and_only_clipping_stops_their_children() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    assert_eq!(tree.hit_test(root, 0.0, 0.0), None);
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 0.0, 10.0));
-    assert_eq!(tree.hit_test(root, 0.0, 5.0), None);
+    assert_eq!(tree.hit_test(root, [0.0, 0.0]), None);
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 0.0, 10.0)))
+        .unwrap();
+    assert_eq!(tree.hit_test(root, [0.0, 5.0]), None);
 
     let child = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.append_child(root, child).unwrap();
-    tree.set_bounds(child, Rect::new(0.0, 0.0, 10.0, 10.0));
-    assert_eq!(tree.hit_test(root, 0.0, 5.0), Some(child));
-    assert!(tree.apply_property(root, "overflow", &UiValue::Str("scroll".into())));
-    assert_eq!(tree.hit_test(root, 0.0, 5.0), None);
+    tree.node_mut(child)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 10.0, 10.0)))
+        .unwrap();
+    assert_eq!(tree.hit_test(root, [0.0, 5.0]), Some(child));
+    assert!(
+        tree.node_mut(root)
+            .is_ok_and(|mut node| node.apply_property("overflow", &UiValue::Str("scroll".into())))
+    );
+    assert_eq!(tree.hit_test(root, [0.0, 5.0]), None);
 }
 
 #[test]
@@ -311,7 +380,10 @@ fn clipping_style_changes_remain_dirty_until_a11y_acknowledges() {
     ] {
         tree.clear_dirty();
         let mut a11y = tree.subscribe_a11y();
-        assert!(tree.apply_property(node, name, &value));
+        assert!(
+            tree.node_mut(node)
+                .is_ok_and(|mut node| node.apply_property(name, &value))
+        );
         assert!(tree.style(node).unwrap().clips_children());
         assert_eq!(tree.semantic_node(node).unwrap().role, role);
         assert!(tree.dirty_flags(node).contains(DirtyFlags::A11Y));
@@ -320,10 +392,16 @@ fn clipping_style_changes_remain_dirty_until_a11y_acknowledges() {
             a11y.pull(&tree).unwrap().collect::<Vec<_>>(),
             [(node, A11yChange::Full)]
         );
-        assert!(!tree.apply_property(node, name, &value));
+        assert!(
+            !tree
+                .node_mut(node)
+                .is_ok_and(|mut node| node.apply_property(name, &value))
+        );
         assert!(!a11y.has_pending(&tree));
 
-        tree.set_style(node, NodeStyle::default()).unwrap();
+        tree.node_mut(node)
+            .and_then(|mut node| node.set_style(NodeStyle::default()))
+            .unwrap();
         assert_eq!(tree.style(node).unwrap().overflow_y, Overflow::Visible);
         assert!(!tree.style(node).unwrap().clips_children());
         assert_eq!(tree.semantic_node(node).unwrap().role, SemanticsRole::Box);
@@ -369,20 +447,33 @@ fn grid_property_updates_reuse_tracks_and_mark_exact_dirty_flags() {
         ),
     ] {
         tree.clear_dirty();
-        assert!(tree.apply_property(node, name, &value));
+        assert!(
+            tree.node_mut(node)
+                .is_ok_and(|mut node| node.apply_property(name, &value))
+        );
         assert_eq!(tree.dirty_nodes(), &[node]);
         assert_eq!(tree.dirty_flags(node), flags, "{name}");
         let style = tree.style(node).unwrap();
         assert_eq!(style.grid_template_rows, rows);
         assert_eq!(style.grid_template_columns, columns);
         tree.clear_dirty();
-        assert!(!tree.apply_property(node, name, &value));
+        assert!(
+            !tree
+                .node_mut(node)
+                .is_ok_and(|mut node| node.apply_property(name, &value))
+        );
         assert!(tree.dirty_nodes().is_empty());
     }
     assert_eq!(tree.style(node).unwrap().width, Length::Px(45.0));
     assert_eq!(tree.style(node).unwrap().tab_index, None);
-    assert!(!tree.apply_property(node, "padding-", &UiValue::I64(45)));
+    assert!(
+        !tree
+            .node_mut(node)
+            .is_ok_and(|mut node| node.apply_property("padding-", &UiValue::I64(45)))
+    );
     assert_eq!(tree.style(node).unwrap().padding, EdgeInsets::ZERO);
-    tree.style_mut(node, |_| {}).unwrap();
+    tree.node_mut(node)
+        .and_then(|mut node| node.edit_style(|_| {}))
+        .unwrap();
     assert!(tree.dirty_flags(node).is_empty());
 }

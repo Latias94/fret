@@ -33,13 +33,14 @@ fn focusable_child(tree: &mut UiTree, parent: NodeId) -> NodeId {
 }
 
 fn key(widgets: &mut Widgets, tree: &mut UiTree, root: NodeId, key: KeyCode) -> InputResponse {
-    widgets.dispatch_input(
+    widgets.dispatch(
         tree,
         root,
         InputEvent::KeyDown {
             stroke: KeyStroke::logical(key, Default::default()),
             repeat: false,
         },
+        Default::default(),
     )
 }
 
@@ -113,7 +114,7 @@ fn vertical_manual_navigation_moves_focus_until_activation_and_uses_one_tab_stop
     assert!(tree.semantic_flags(four).contains(SemanticsFlags::SELECTED));
     assert!(!tree.semantic_flags(one).contains(SemanticsFlags::SELECTED));
     assert_eq!(
-        tree.take_actions(),
+        tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::SetPath {
             source: tabs,
             path,
@@ -150,7 +151,7 @@ fn automatic_gamepad_navigation_moves_the_originating_seat_and_selects() {
     let seat = SeatId(2);
     assert!(tree.set_focus_in(root, one));
     assert!(tree.set_focus_for_seat(root, seat, one));
-    let response = widgets.dispatch_input(
+    let response = widgets.dispatch(
         &mut tree,
         root,
         InputEvent::Navigate {
@@ -158,13 +159,14 @@ fn automatic_gamepad_navigation_moves_the_originating_seat_and_selects() {
             device: ActiveInputDevice::Gamepad,
             seat,
         },
+        Default::default(),
     );
     assert!(response.consumed);
     assert_eq!(tree.focused_for_seat(seat), Some(two));
     assert_eq!(tree.focused(), Some(one));
     assert_eq!(widgets.selected_tab(tabs), Some(1));
     assert_eq!(
-        tree.take_actions(),
+        tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::SetPath {
             source: tabs,
             path,
@@ -230,7 +232,7 @@ fn closing_selected_tab_hands_off_header_and_panel_focus_and_reindexes_semantics
     assert_eq!(panel.role, SemanticsRole::TabPanel);
     assert_eq!(panel.labelled_by, Some(three));
     assert_eq!(
-        tree.take_actions(),
+        tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::SetPath {
             source: tabs,
             path,
@@ -246,7 +248,7 @@ fn closing_selected_tab_hands_off_header_and_panel_focus_and_reindexes_semantics
     assert_eq!(tree.focused(), Some(three));
     assert_eq!(header(&widgets, tabs, 1), four);
     assert_eq!(
-        tree.take_actions(),
+        tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::SetPath {
             source: tabs,
             path,
@@ -293,14 +295,14 @@ fn closing_at_the_end_prefers_the_previous_tab_then_recovers_outside_the_list() 
     assert!(widgets.close_tab(&mut tree, tabs, 1));
     assert_eq!(widgets.selected_tab(tabs), Some(0));
     assert_eq!(tree.focused(), Some(first));
-    let _ = tree.take_actions();
+    drop(tree.drain_actions());
 
     assert!(widgets.close_tab(&mut tree, tabs, 0));
     assert_eq!(widgets.selected_tab(tabs), None);
     assert_eq!(tree.focused(), Some(outside));
     assert_eq!(widgets.tab_header(tabs, 0), None);
     assert_eq!(
-        tree.take_actions(),
+        tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::SetPath {
             source: tabs,
             path: PathId(10),
@@ -338,7 +340,8 @@ fn closing_the_only_enabled_tab_clears_selection_and_restores_each_seat_outside_
     let outside = focusable_child(&mut tree, root);
     let [disabled, current, hidden] = std::array::from_fn(|i| header(&widgets, tabs, i));
     tree.set_pseudo_state(disabled, PseudoState::DISABLED, true);
-    tree.style_mut(hidden, |style| style.display = Display::None)
+    tree.node_mut(hidden)
+        .and_then(|mut node| node.edit_style(|style| style.display = Display::None))
         .unwrap();
     let panel = widgets.tab_panel(tabs, 1).unwrap();
     let field = focusable_child(&mut tree, panel);
@@ -366,7 +369,7 @@ fn closing_the_only_enabled_tab_clears_selection_and_restores_each_seat_outside_
     assert_eq!(tree.focused(), Some(outside));
     assert_eq!(tree.focus_cause(), FocusCause::Restored);
     assert_eq!(
-        tree.take_actions(),
+        tree.drain_actions().collect::<Vec<_>>(),
         [UiAction::SetPath {
             source: tabs,
             path,

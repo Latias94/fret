@@ -16,7 +16,6 @@ use crate::{
     DirtyFlags, NodeId, NodeKind, UiTree,
     behaviors::Interaction,
     input::{ChangeSource, CommitPolicy, EditMode, EditPhase, KeyCode, KeyStroke, NavDirection},
-    semantics::SemanticsFlags,
     tree::accessors,
     value::{UiValue, update},
 };
@@ -401,7 +400,7 @@ impl UiTree {
     accessors! {
         pub(super) fn active_text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edit(id).filter(|edit| edit.is_editing());
         pub(crate) fn selection_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edit(id).filter(|edit|
-            edit.is_editing() || edit.selectable || edit.config.is_some() && self.semantic_flags(id).contains(SemanticsFlags::READ_ONLY));
+            edit.is_editing() || edit.selectable || edit.config.is_some() && self.eligibility(id).is_read_only());
         pub(super) fn secret_text(&self, id: NodeId) -> bool = self.text_presentation(id).is_masked();
         fn clipboard_selection(&self, root: NodeId) -> Option<(NodeId, Range<usize>, &str)> = {
             let id = self.focused()?;
@@ -535,10 +534,17 @@ impl UiTree {
                 if mods.shortcut() && !mods.primary() {
                     return false;
                 }
-                return self
+                let handled = self
                     .write_binding(id, "value")
                     .is_some_and(|b| b.commit == CommitPolicy::Blur)
                     || self.finish_text(id, Some(CommitPolicy::Enter), source);
+                if handled
+                    && self.secret_text(id)
+                    && let Some(edit) = self.text_edits.get_mut(id)
+                {
+                    edit.history.clear();
+                }
+                return handled;
             }
             Backspace | Delete if edit.is_editing() => {
                 if mods.shortcut() && !(word_modifier || mac_command && stroke.key == Backspace) {

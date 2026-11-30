@@ -66,7 +66,14 @@ struct Field {
     meta: FieldMeta,
     editors: Vec<NodeId>,
     swatch: Option<NodeId>,
-    edit: Option<(NodeId, Value)>,
+    edit: Option<FieldEdit>,
+}
+
+#[derive(Debug)]
+struct FieldEdit {
+    owner: NodeId,
+    before: Value,
+    last_live: Option<Value>,
 }
 
 /// Builds the editor for a schema using current values from the store.
@@ -139,6 +146,7 @@ impl BuiltInspector {
                     tree,
                     widgets,
                     &object.get_field(&field.meta.path).unwrap_or_default(),
+                    None,
                 );
             }
         }
@@ -152,7 +160,8 @@ impl BuiltInspector {
         widgets: &mut Widgets,
         schema: &UiSchema,
     ) -> Result<(), TreeError> {
-        tree.set_key(self.root, format_smolstr!("inspector:{}", schema.type_name))?;
+        tree.node_mut(self.root)
+            .and_then(|mut node| node.set_key(format_smolstr!("inspector:{}", schema.type_name)))?;
         spawn_node(tree, self.root, NodeKind::Text(schema.type_name.clone()))?;
         for meta in &schema.fields {
             let parent = if let Some(name) = &meta.category {
@@ -161,7 +170,8 @@ impl BuiltInspector {
                 self.root
             };
             let row = spawn_node(tree, parent, NodeKind::Box)?;
-            tree.set_key(row, meta.path.clone())?;
+            tree.node_mut(row)
+                .and_then(|mut node| node.set_key(meta.path.clone()))?;
             spawn_node(tree, row, NodeKind::Text(meta.label.clone()))?;
             let path = store.path(&meta.path);
             let field = Field::spawn(
@@ -268,7 +278,9 @@ impl BuiltInspector {
                     widgets.suspend(tree, category.content);
                     Display::None
                 };
-                let _ = tree.set_style(category.content, style);
+                let _ = tree
+                    .node_mut(category.content)
+                    .and_then(|mut node| node.set_style(style));
             }
             return None;
         }
@@ -293,12 +305,18 @@ impl BuiltInspector {
         let before = field
             .edit
             .as_ref()
-            .map_or_else(|| current.clone(), |(_, before)| before.clone());
+            .map_or_else(|| current.clone(), |edit| edit.before.clone());
         let result = field.edit(object, source, axis, phase, mode, &current);
         if phase != EditPhase::Begin {
             let canonical = result.as_ref().map_or(&current, |(value, _)| value);
             let _ = store.set(path, canonical.clone());
-            field.show(tree, widgets, canonical);
+            let preview = match (phase, mode, &result) {
+                (EditPhase::Live, EditMode::Absolute(requested), Some(_)) => {
+                    Some((source, requested))
+                }
+                _ => None,
+            };
+            field.show(tree, widgets, canonical, preview);
         }
         let (value, phase) = result?;
         Some(InspectorAction::Applied {
@@ -321,9 +339,16 @@ impl BuiltInspector {
         widgets: &mut Widgets,
         object: &dyn UiReflect,
     ) {
-        for field in self.fields.iter().filter(|field| field.edit.is_none()) {
+        for field in &self.fields {
+            if field
+                .edit
+                .as_ref()
+                .is_some_and(|edit| !widgets.has_number_draft(edit.owner))
+            {
+                continue;
+            }
             let value = object.get_field(&field.meta.path).unwrap_or_default();
-            field.show(tree, widgets, &value);
+            field.show(tree, widgets, &value, None);
             if store.origin(field.path) == Some(PathOrigin::Host) {
                 let _ = store.set(field.path, value);
             }
@@ -399,73 +424,115 @@ impl Field {
         mode: &EditMode,
         current: &Value,
     ) -> Option<(Value, EditPhase)> {
-        if self
-            .edit
-            .as_ref()
-            .is_some_and(|(owner, _)| *owner != source)
-        {
+        if self.edit.as_ref().is_some_and(|edit| edit.owner != source) {
             return None;
         }
         if phase == EditPhase::Begin {
             if self.edit.is_some() {
                 return None;
             }
-            self.edit = Some((source, current.clone()));
+            self.edit = Some(FieldEdit {
+                owner: source,
+                before: current.clone(),
+                last_live: None,
+            });
             return Some((current.clone(), phase));
         }
         let finished = matches!(phase, EditPhase::Commit | EditPhase::Cancel)
             .then(|| self.edit.take())
             .flatten();
         let next = match (phase, mode) {
-            (EditPhase::Cancel, _) => Some(finished.as_ref()?.1.clone()),
+            (EditPhase::Cancel, _) => self.rollback_value(axis, current, finished.as_ref()?),
             (_, EditMode::Absolute(value)) => {
                 edited_value(&self.meta.kind, current, axis, value.clone())
             }
             (_, EditMode::RelativeDelta(_)) => {
-                let baseline = &self.edit.as_ref().or(finished.as_ref())?.1;
-                let delta_base = if self.editors.len() > 1 {
-                    Value::F64(components(baseline)[axis].into())
-                } else {
-                    baseline.clone()
-                };
-                mode.apply_to(&delta_base)
+                let baseline = &self.edit.as_ref().or(finished.as_ref())?.before;
+                mode.apply_to(&self.editor_value(axis, baseline))
                     .and_then(|value| edited_value(&self.meta.kind, current, axis, value))
             }
         };
         let name = self.meta.path.as_str();
         let accepted =
             next.filter(|value| *value == *current || object.set_field(name, value.clone()));
-        if let Some(value) = accepted {
-            let value = object.get_field(name).unwrap_or(value);
-            let phase = if phase == EditPhase::Cancel
-                && finished.is_some_and(|(_, before)| value != before)
-            {
+        if let Some(requested) = accepted {
+            let value = object.get_field(name).unwrap_or_else(|| requested.clone());
+            let phase = if phase == EditPhase::Cancel && value != requested {
                 EditPhase::Commit
             } else {
                 phase
             };
+            if phase == EditPhase::Live
+                && let Some(edit) = &mut self.edit
+            {
+                edit.last_live = Some(value.clone());
+            }
             Some((value, phase))
         } else {
             finished.map(|_| (current.clone(), EditPhase::Commit))
         }
     }
 
-    fn show(&self, tree: &mut UiTree, widgets: &mut Widgets, value: &Value) {
+    fn rollback_value(&self, axis: usize, current: &Value, edit: &FieldEdit) -> Option<Value> {
+        let last = edit.last_live.as_ref().unwrap_or(&edit.before);
+        let numeric = self.editors.len() > 1
+            || matches!(
+                self.meta.kind,
+                FieldKind::Float { .. } | FieldKind::Int { .. }
+            );
+        if !numeric || current == last {
+            return Some(edit.before.clone());
+        }
+        if self.editor_value(axis, current) != self.editor_value(axis, last) {
+            return Some(current.clone());
+        }
+        edited_value(
+            &self.meta.kind,
+            current,
+            axis,
+            self.editor_value(axis, &edit.before),
+        )
+    }
+
+    fn editor_value(&self, axis: usize, value: &Value) -> Value {
+        if self.editors.len() > 1 {
+            Value::F64(f64::from(components(value)[axis]))
+        } else {
+            value.clone()
+        }
+    }
+
+    fn show(
+        &self,
+        tree: &mut UiTree,
+        widgets: &mut Widgets,
+        value: &Value,
+        preview: Option<(NodeId, &Value)>,
+    ) {
         if let Some(swatch) = self.swatch {
             let background = match value {
                 Value::Color(color) => *color,
                 _ => Default::default(),
             };
-            let _ = tree.set_background(swatch, background);
+            let _ = tree
+                .node_mut(swatch)
+                .and_then(|mut node| node.set_background(background));
         }
         if self.meta.read_only {
-            let _ = tree.set_text(self.editors[0], display(value));
-        } else if self.editors.len() > 1 {
-            for (&node, channel) in self.editors.iter().zip(components(value)) {
-                let _ = widgets.set_value(tree, node, Value::F64(channel.into()));
-            }
+            let _ = tree
+                .node_mut(self.editors[0])
+                .and_then(|mut node| node.set_text(display(value)));
         } else {
-            let _ = widgets.set_value(tree, self.editors[0], value.clone());
+            for (axis, &node) in self.editors.iter().enumerate() {
+                let value = self.editor_value(axis, value);
+                if let Some((source, requested)) = preview
+                    && source == node
+                    && widgets.acknowledge_number_preview(tree, node, requested, &value)
+                {
+                    continue;
+                }
+                let _ = widgets.set_value(tree, node, value);
+            }
         }
     }
 }
@@ -686,18 +753,20 @@ impl VisualInspector {
         let namespace = MountId(format_smolstr!("fret.visual.{sequence}"));
         let panel = mount_blueprint(tree, store, blueprint, "VisualInspector", Some(namespace))?;
         let root = panel.root();
-        tree.set_semantics(root, Some(debug_semantics()));
+        tree.node_mut(root)
+            .and_then(|mut node| node.set_semantics(Some(debug_semantics())))
+            .unwrap_or_default();
         let mut style = tree.style(root).unwrap_or_default();
         style.width = Length::Px(318.0);
         style.flex_direction = FlexDirection::Column;
-        tree.set_style(root, style)?;
-        tree.set_transform(
-            root,
-            Transform2d {
+        tree.node_mut(root)
+            .and_then(|mut node| node.set_style(style))?;
+        tree.node_mut(root).and_then(|mut node| {
+            node.set_transform(Transform2d {
                 translate: [16.0, 54.0],
                 ..Default::default()
-            },
-        )?;
+            })
+        })?;
         let colors = [
             [230, 176, 99],
             [241, 220, 139],
@@ -717,7 +786,9 @@ impl VisualInspector {
                     style.border_width = 1.0;
                 }),
             );
-            tree.set_semantics(node, Some(debug_semantics()));
+            tree.node_mut(node)
+                .and_then(|mut node| node.set_semantics(Some(debug_semantics())))
+                .unwrap_or_default();
             tree.open_layer(surface, visual_layer(node))?;
             *outline = node;
         }
@@ -786,10 +857,9 @@ impl VisualInspector {
                 true
             }
             PointerDown {
-                x,
-                y,
                 button: PointerButton::Primary,
                 id,
+                point: [x, y],
             } if self.picking => {
                 self.clear_preview(tree, store, mounted);
                 self.selected = tree.inspect_hit_test(root, [x, y]);
@@ -832,7 +902,8 @@ impl VisualInspector {
         } else {
             Display::Flex
         };
-        tree.style_mut(self.root(), |style| style.display = display)?;
+        tree.node_mut(self.root())
+            .and_then(|mut node| node.edit_style(|style| style.display = display))?;
         self.picking = enabled;
         self.sync_outline(tree)?;
         if !enabled {
@@ -877,17 +948,17 @@ impl VisualInspector {
                 style.display = Display::Flex;
                 style.width = Length::Px(rect.width);
                 style.height = Length::Px(rect.height);
-                tree.set_transform(
-                    id,
-                    Transform2d {
+                tree.node_mut(id).and_then(|mut node| {
+                    node.set_transform(Transform2d {
                         translate: [rect.x, rect.y],
                         ..Default::default()
-                    },
-                )?;
+                    })
+                })?;
             } else {
                 style.display = Display::None;
             }
-            tree.set_style(id, style)?;
+            tree.node_mut(id)
+                .and_then(|mut node| node.set_style(style))?;
             if rects.is_some() {
                 tree.open_layer(self.surface, visual_layer(id))?;
             }

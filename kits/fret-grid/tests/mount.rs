@@ -67,7 +67,9 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
             ..
         } = change
         {
-            tree.set_text(node, format!("Asset {key}")).unwrap();
+            tree.node_mut(node)
+                .and_then(|mut node| node.set_text(format!("Asset {key}")))
+                .unwrap();
         }
     })
     .unwrap();
@@ -358,7 +360,11 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
         }),
     );
     tree.set_focus(Some(first));
-    let _ = tree.dispatch_input(mount.root(), InputEvent::TextCommit(" draft".into()));
+    let _ = tree.dispatch(
+        mount.root(),
+        InputEvent::TextCommit(" draft".into()),
+        Default::default(),
+    );
     assert_eq!(
         tree.kind(first),
         Some(&NodeKind::Text("original draft".into()))
@@ -379,5 +385,5 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
     assert_eq!(tree.kind(first), Some(&NodeKind::Text("original".into())));
     assert!(!tree.is_text_editing(first) && !tree.is_text_editing(second));
     assert!(tree.pending_actions().is_empty());
-    assert!(tree.drain_cues().is_empty());
+    assert!(tree.drain_cues().next().is_none());
 }

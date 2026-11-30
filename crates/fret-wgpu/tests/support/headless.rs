@@ -8,7 +8,7 @@ use std::{
 use fret_core::{
     DirtyFlags, NodeId, PointerButton, PointerId, PseudoState, UiTree,
     input::PointerPhase,
-    layout::{ViewportMetrics, layout_tree_with_text},
+    layout::{LayoutPass, ViewportMetrics},
     observe::{CoreFrameStats, SnapshotMode, SnapshotNode, UiObserver, UiSnapshot},
     paint::{PaintCache, extract_draw_list},
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
@@ -66,7 +66,7 @@ impl Headless {
         Self {
             tree,
             root,
-            viewport: ViewportMetrics::new(size),
+            viewport: ViewportMetrics::new(size.into()),
             elapsed: Duration::ZERO,
             text,
             paint_cache: PaintCache::new(),
@@ -130,13 +130,13 @@ impl Headless {
         ];
         if warn_if_missed {
             let [x, y] = start;
-            let (width, height) = self.viewport.size;
+            let [width, height] = self.viewport.size;
             if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
                 return Err(format!(
                     "{finder:?} ({target:?}) missed at {start:?} outside the viewport"
                 ));
             }
-            let hit = self.tree.hit_test(self.root, x, y);
+            let hit = self.tree.hit_test(self.root, [x, y]);
             let mut path = successors(hit, |&id| {
                 self.tree
                     .parent(id)
@@ -151,9 +151,11 @@ impl Headless {
 
         let button = PointerButton::Primary;
         let mut send = |phase: PointerPhase, point| {
-            let _ = self
-                .tree
-                .dispatch_input(self.root, phase.at(PointerId::Mouse, point));
+            let _ = self.tree.dispatch(
+                self.root,
+                phase.at(PointerId::Mouse, point),
+                Default::default(),
+            );
         };
         send(PointerPhase::Down(button), start);
         let end = if let Some(delta) = delta {
@@ -171,7 +173,8 @@ impl Headless {
     pub(super) fn pump(&mut self, dt: Duration) -> Frame {
         self.elapsed += dt;
         let motion_busy = self.tree.tick_animations(dt.as_secs_f32());
-        layout_tree_with_text(&mut self.tree, self.viewport, &mut self.text, 1.0);
+        self.tree
+            .layout(LayoutPass::new(self.viewport).with_text(&mut self.text, 1.0));
         let repainted = !self.painted
             || self.tree.dirty_nodes().iter().any(|&id| {
                 self.tree

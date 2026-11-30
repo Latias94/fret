@@ -1,6 +1,6 @@
 use fret_core::{
     ActiveInputDevice, ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, NodeId,
-    NodeKind, NodeStyle, PathId, PointerButton, PointerId, UiAction, UiTree,
+    NodeKind, NodeStyle, PathId, PointerButton, PointerId, PseudoState, UiAction, UiTree,
     input::{KeyCode, KeyStroke, Modifiers},
     layout::Display,
 };
@@ -20,6 +20,7 @@ const LARGE_INT: i64 = (1 << 53) + 1;
 struct Object {
     values: HashMap<&'static str, Value>,
     rejected_write: Option<(&'static str, Value)>,
+    quantize_gain: bool,
 }
 
 impl Object {
@@ -40,6 +41,7 @@ impl Object {
                 ("serial", Value::I64(42)),
             ]),
             rejected_write: None,
+            quantize_gain: false,
         }
     }
 }
@@ -78,7 +80,12 @@ impl UiReflect for Object {
         if std::mem::discriminant(current) != std::mem::discriminant(&value) {
             return false;
         }
-        *current = value;
+        *current = match value {
+            Value::F64(value) if path == "gain" && self.quantize_gain => {
+                Value::F64(f64::from(value as f32))
+            }
+            value => value,
+        };
         true
     }
 }
@@ -131,6 +138,15 @@ impl Fixture {
         routed
     }
 
+    fn refresh(&mut self) {
+        self.inspector.refresh(
+            &mut self.tree,
+            &mut self.store,
+            &mut self.widgets,
+            &self.object,
+        );
+    }
+
     #[track_caller]
     fn assert_edits<const N: usize>(
         &mut self,
@@ -177,8 +193,12 @@ impl Fixture {
     }
 
     fn send(&mut self, event: InputEvent) -> InputResponse {
-        self.widgets
-            .dispatch_input(&mut self.tree, self.inspector.root, event)
+        self.widgets.dispatch(
+            &mut self.tree,
+            self.inspector.root,
+            event,
+            Default::default(),
+        )
     }
 
     fn confirm(&mut self, node: NodeId) {
@@ -194,8 +214,13 @@ impl Fixture {
 
     fn set_editor_bounds(&mut self, node: NodeId) {
         self.tree
-            .set_bounds(self.inspector.root, Rect::new(0.0, 0.0, 320.0, 240.0));
-        self.tree.set_bounds(node, Rect::new(0.0, 0.0, 80.0, 20.0));
+            .node_mut(self.inspector.root)
+            .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 320.0, 240.0)))
+            .unwrap();
+        self.tree
+            .node_mut(node)
+            .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 80.0, 20.0)))
+            .unwrap();
     }
 
     fn open_menu(&mut self, node: NodeId) -> NodeId {
@@ -214,16 +239,14 @@ impl Fixture {
         self.set_editor_bounds(node);
         let press = self.send(InputEvent::PointerDown {
             id: PointerId::Mouse,
-            x: 10.0,
-            y: 10.0,
             button: PointerButton::Primary,
+            point: [10.0, 10.0],
         });
         assert_eq!(press.target, Some(node));
         let motion = self.send(InputEvent::PointerMove {
             id: PointerId::Mouse,
-            x: 60.0,
-            y: 10.0,
             delta: [50.0, 0.0],
+            point: [60.0, 10.0],
         });
         assert_eq!(motion.pointer_lock, Some(true));
         let baselines = self.assert_edits(
@@ -243,9 +266,8 @@ impl Fixture {
     fn release_scrub(&mut self) -> InputResponse {
         self.send(InputEvent::PointerUp {
             id: PointerId::Mouse,
-            x: 60.0,
-            y: 10.0,
             button: PointerButton::Primary,
+            point: [60.0, 10.0],
         })
     }
 
@@ -414,15 +436,240 @@ fn aggregates_numeric_phases_on_the_original_path_and_refreshes_after_host_undo(
     fixture.assert_value("position", &edited);
 
     assert!(fixture.object.set_field("position", before));
-    fixture.inspector.refresh(
-        &mut fixture.tree,
-        &mut fixture.store,
-        &mut fixture.widgets,
-        &fixture.object,
-    );
+    fixture.refresh();
     fixture.assert_value("position", &original);
     assert_eq!(fixture.tree.kind(node), Some(&NodeKind::Text("4".into())));
     assert!(fixture.drain().is_empty());
+}
+
+#[test]
+fn reflected_f32_live_echo_preserves_decimal_drafts_through_blur() {
+    let mut fixture = Fixture::new();
+    let node = fixture.editor("position", 1);
+    let path = fixture.path("position");
+    let original = Value::Vec3([3.0, 4.0, 5.0]);
+    fixture.confirm(node);
+
+    for (text, rounded) in [("0.1", 0.1), ("0.3", 0.3), ("1.2", 1.2)] {
+        let previous = fixture.tree.text_edit(node).unwrap().draft().len();
+        assert!(fixture.tree.set_text_selection_utf16(node, [0, previous]));
+        assert!(fixture.send(InputEvent::TextCommit(text.into())).consumed);
+        let applied = Value::Vec3([3.0, rounded, 5.0]);
+        if text == "0.1" {
+            assert_eq!(
+                fixture.assert_edits(
+                    node,
+                    path,
+                    ChangeSource::Keyboard,
+                    [
+                        (EditPhase::Begin, original.clone()),
+                        (EditPhase::Live, applied.clone()),
+                    ],
+                ),
+                [original.clone(), original.clone()]
+            );
+        } else {
+            assert_eq!(
+                fixture.assert_edits(
+                    node,
+                    path,
+                    ChangeSource::Keyboard,
+                    [(EditPhase::Live, applied.clone())],
+                ),
+                std::slice::from_ref(&original)
+            );
+        }
+        fixture.assert_value("position", &applied);
+        fixture.refresh();
+        assert_eq!(fixture.tree.text_edit(node).unwrap().draft(), text);
+        let semantics = fixture.tree.semantic_node(node).unwrap();
+        assert_eq!(semantics.numeric.unwrap().value, f64::from(rounded));
+        assert!(semantics.description.is_none());
+        assert!(
+            fixture
+                .send(key(KeyCode::Arrow(fret_core::NavDirection::Left)))
+                .consumed
+        );
+        assert!(fixture.drain().is_empty());
+    }
+
+    assert!(fixture.send(key(KeyCode::Tab)).consumed);
+    assert_ne!(fixture.tree.focused(), Some(node));
+    assert_eq!(
+        fixture.assert_edits(
+            node,
+            path,
+            ChangeSource::Keyboard,
+            [(EditPhase::Commit, Value::Vec3([3.0, 1.2, 5.0]))],
+        ),
+        [original]
+    );
+    fixture.assert_value("position", &Value::Vec3([3.0, 1.2, 5.0]));
+}
+
+#[test]
+fn adjacent_external_inspector_values_conflict_and_survive_escape() {
+    let requested = 0.1_f64;
+    let rounded = 0.1_f32;
+    for (quantize, applied, external) in [
+        (false, requested, f64::from_bits(requested.to_bits() + 1)),
+        (
+            true,
+            f64::from(rounded),
+            f64::from(f32::from_bits(rounded.to_bits() + 1)),
+        ),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.object.quantize_gain = quantize;
+        let node = fixture.editor("gain", 0);
+        let path = fixture.path("gain");
+        let original = Value::F64(0.5);
+        fixture.confirm(node);
+        assert!(fixture.send(InputEvent::TextCommit("0.1".into())).consumed);
+        fixture.assert_edits(
+            node,
+            path,
+            ChangeSource::Keyboard,
+            [
+                (EditPhase::Begin, original.clone()),
+                (EditPhase::Live, Value::F64(applied)),
+            ],
+        );
+        assert!(
+            fixture
+                .tree
+                .semantic_node(node)
+                .unwrap()
+                .description
+                .is_none()
+        );
+
+        assert!(fixture.object.set_field("gain", Value::F64(external)));
+        fixture.refresh();
+        let semantics = fixture.tree.semantic_node(node).unwrap();
+        assert!(
+            semantics
+                .description
+                .unwrap()
+                .contains("Value changed externally")
+        );
+        assert_eq!(semantics.numeric.unwrap().value, external);
+        assert_eq!(fixture.tree.text_edit(node).unwrap().draft(), "0.1");
+        fixture.assert_value("gain", &Value::F64(external));
+
+        assert!(fixture.send(key(KeyCode::Escape)).consumed);
+        assert_eq!(
+            fixture.assert_edits(
+                node,
+                path,
+                ChangeSource::Keyboard,
+                [(EditPhase::Cancel, Value::F64(external))],
+            ),
+            [original]
+        );
+        fixture.assert_value("gain", &Value::F64(external));
+        assert!(
+            fixture
+                .tree
+                .semantic_node(node)
+                .unwrap()
+                .description
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn canceling_an_inspector_draft_preserves_external_changes_to_other_axes() {
+    let mut fixture = Fixture::new();
+    let node = fixture.editor("position", 1);
+    let path = fixture.path("position");
+    let original = Value::Vec3([3.0, 4.0, 5.0]);
+    fixture.confirm(node);
+    assert!(fixture.send(InputEvent::TextCommit("0.3".into())).consumed);
+    fixture.assert_edits(
+        node,
+        path,
+        ChangeSource::Keyboard,
+        [
+            (EditPhase::Begin, original.clone()),
+            (EditPhase::Live, Value::Vec3([3.0, 0.3, 5.0])),
+        ],
+    );
+    assert!(
+        fixture
+            .object
+            .set_field("position", Value::Vec3([7.0, 0.3, 5.0]))
+    );
+    fixture.refresh();
+    assert!(
+        fixture
+            .tree
+            .semantic_node(node)
+            .unwrap()
+            .description
+            .is_none()
+    );
+
+    assert!(fixture.send(key(KeyCode::Escape)).consumed);
+    let restored = Value::Vec3([7.0, 4.0, 5.0]);
+    assert_eq!(
+        fixture.assert_edits(
+            node,
+            path,
+            ChangeSource::Keyboard,
+            [(EditPhase::Cancel, restored.clone())],
+        ),
+        [original]
+    );
+    fixture.assert_value("position", &restored);
+}
+
+#[test]
+fn making_an_active_scrub_read_only_releases_capture_and_rolls_back_once() {
+    for inherited in [false, true] {
+        let mut fixture = Fixture::new();
+        let (node, path, original, _) = fixture.scrub_position();
+        assert_eq!(
+            fixture
+                .tree
+                .pointer_capture(PointerId::Mouse)
+                .unwrap()
+                .target,
+            node
+        );
+        let target = if inherited {
+            fixture.inspector.root
+        } else {
+            node
+        };
+        fixture
+            .tree
+            .set_pseudo_state(target, PseudoState::READ_ONLY, true);
+        assert!(fixture.tree.pointer_capture(PointerId::Mouse).is_none());
+        assert_eq!(fixture.tree.take_pointer_lock_request(), Some(false));
+
+        fixture.widgets.prune(&mut fixture.tree);
+        assert_eq!(
+            fixture.assert_edits(
+                node,
+                path,
+                ChangeSource::Programmatic,
+                [(EditPhase::Cancel, original.clone())],
+            ),
+            std::slice::from_ref(&original)
+        );
+        fixture.assert_value("position", &original);
+        assert_eq!(fixture.tree.kind(node), Some(&NodeKind::Text("4".into())));
+        assert!(!fixture.tree.is_text_editing(node));
+
+        fixture
+            .tree
+            .set_pseudo_state(target, PseudoState::READ_ONLY, false);
+        assert!(fixture.release_scrub().consumed);
+        assert!(!fixture.tree.is_text_editing(node));
+        assert!(fixture.drain().is_empty());
+    }
 }
 
 #[test]
@@ -665,12 +912,15 @@ fn collapsing_a_category_cancels_its_number_transaction() {
 fn externally_replacing_a_number_cancels_its_edit_without_replacing_the_new_kind() {
     let mut fixture = Fixture::new();
     let (node, path, original, _) = fixture.scrub_position();
-    fixture.tree.set_kind(node, NodeKind::Box).unwrap();
+    fixture
+        .tree
+        .node_mut(node)
+        .and_then(|mut node| node.set_kind(NodeKind::Box))
+        .unwrap();
     let response = fixture.send(InputEvent::PointerMove {
         id: PointerId::Mouse,
-        x: 65.0,
-        y: 10.0,
         delta: [5.0, 0.0],
+        point: [65.0, 10.0],
     });
     assert_eq!(response.pointer_lock, Some(false));
     fixture.assert_edits(

@@ -98,15 +98,19 @@ pub(super) fn captured_input(
     let held = tree.pointer_capture(capture.id) == Some(capture);
     let routed = response.target == Some(capture.target);
     match *event {
-        InputEvent::PointerMove { id, x, y, delta } if id == capture.id && routed && held => {
-            CapturedInput::Move {
-                point: [x, y],
-                delta,
-            }
-        }
-        InputEvent::PointerUp { id, x, y, button }
-            if id == capture.id && button == capture.button && routed && !held =>
-        {
+        InputEvent::PointerMove {
+            id,
+            delta,
+            point: [x, y],
+        } if id == capture.id && routed && held => CapturedInput::Move {
+            point: [x, y],
+            delta,
+        },
+        InputEvent::PointerUp {
+            id,
+            button,
+            point: [x, y],
+        } if id == capture.id && button == capture.button && routed && !held => {
             CapturedInput::Release([x, y])
         }
         InputEvent::PointerCancel { id } if id == capture.id => CapturedInput::Cancel,
@@ -215,7 +219,9 @@ impl DragNumber {
                 let field = tree.spawn(NodeKind::Text(self.value.to_string().into()), style);
                 tree.append_child(container, field).unwrap();
                 tree.set_control_activation(field, true);
-                tree.set_cursor(field, Some(CursorIcon::Grab));
+                tree.node_mut(field)
+                    .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grab)))
+                    .unwrap();
                 tree.set_cue(
                     field,
                     CueTrigger::Click,
@@ -247,7 +253,9 @@ impl DragNumber {
             Some(Edit::Scrub(scrub)) => self.scrub_input(tree, field, scrub, event, response, now),
             Some(Edit::Text) if tree.is_text_editing(field) => self.edit = Some(Edit::Text),
             Some(Edit::Text) => {
-                tree.set_cursor(field, Some(CursorIcon::Grab));
+                tree.node_mut(field)
+                    .and_then(|mut node| node.set_cursor(Some(CursorIcon::Grab)))
+                    .unwrap();
                 let enter = matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Enter);
                 if enter
                     && response.target == Some(field)
@@ -269,9 +277,8 @@ impl DragNumber {
             None if response.target == Some(field) => match *event {
                 InputEvent::PointerDown {
                     id,
-                    x,
-                    y,
                     button: PointerButton::Primary,
+                    point: [x, y],
                 } => {
                     if let Some(capture) = claim_press(tree, field, id, id == PointerId::Mouse) {
                         self.edit = Some(Edit::Scrub(Scrub {
@@ -384,7 +391,9 @@ impl DragNumber {
         tree.set_text_editing(field, true);
         let end = self.value.to_string().len();
         assert!(tree.set_text_selection_utf16(field, [0, end]));
-        tree.set_cursor(field, Some(CursorIcon::Text));
+        tree.node_mut(field)
+            .and_then(|mut node| node.set_cursor(Some(CursorIcon::Text)))
+            .unwrap();
         self.edit = Some(Edit::Text);
         self.last_click = None;
         true
@@ -450,7 +459,9 @@ impl DragNumber {
 
     fn show_value(&self, tree: &mut UiTree, field: NodeId) {
         if tree.kind(field).is_some() {
-            tree.set_text(field, self.value.to_string()).unwrap();
+            tree.node_mut(field)
+                .and_then(|mut node| node.set_text(self.value.to_string()))
+                .unwrap();
             self.publish_semantics(tree, field, None);
         }
     }
@@ -469,7 +480,9 @@ impl DragNumber {
             max: MAX,
             step: STEP,
         });
-        tree.set_semantics(field, Some(semantics));
+        tree.node_mut(field)
+            .and_then(|mut node| node.set_semantics(Some(semantics)))
+            .unwrap();
     }
 
     fn emit(

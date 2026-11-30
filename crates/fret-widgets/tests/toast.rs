@@ -74,7 +74,9 @@ fn visible_toasts_supply_native_live_region_priority_and_message() {
         let (visible, toast) = queue.visible().next().unwrap();
         assert_eq!(visible, id);
         let node = tree.spawn(NodeKind::Box, NodeStyle::default());
-        tree.set_semantics(node, Some(toast.semantics()));
+        tree.node_mut(node)
+            .and_then(|mut node| node.set_semantics(Some(toast.semantics())))
+            .unwrap();
         let semantics = tree.semantic_node(node).unwrap();
         assert_eq!(semantics.role, role);
         assert_eq!(semantics.live, Some(live));

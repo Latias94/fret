@@ -9,7 +9,7 @@ use std::{
 use fret_core::{
     InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiAction, UiTree,
     input::{PointerPhase, UiCue},
-    layout::{ViewportMetrics, layout_tree_with_text},
+    layout::{LayoutPass, ViewportMetrics},
     observe::{CoreFrameStats, SnapshotMode, UiObserver, UiSnapshot},
     paint::{PaintCache, extract_draw_list_unobserved},
     text::{Blob, GenericFamily, TextLayoutCache},
@@ -110,6 +110,7 @@ impl FretTester {
     pub fn new(mut tree: UiTree, store: DataStore, root: NodeId, size: (f32, f32)) -> Self {
         let observed = Arc::new(Mutex::new(CoreFrameStats::default()));
         tree.set_observer(Some(Arc::new(Observer(Arc::clone(&observed)))));
+        tree.set_cue_capacity(256);
         let mut text = TextLayoutCache::new();
         let fonts = text.font_collection_mut();
         let registered = fonts.register_fonts(Blob::new(Arc::new(ttf_noto_sans::REGULAR)), None);
@@ -123,7 +124,7 @@ impl FretTester {
             #[cfg(feature = "widgets")]
             widgets: Widgets::default(),
             root,
-            viewport: ViewportMetrics::new(size),
+            viewport: ViewportMetrics::new(size.into()),
             elapsed: Duration::ZERO,
             text,
             paint_cache: PaintCache::new(),
@@ -198,7 +199,8 @@ impl FretTester {
 
     /// Resolves geometry without advancing time or reporting a frame.
     pub fn layout(&mut self) {
-        layout_tree_with_text(&mut self.tree, self.viewport, &mut self.text, 1.0);
+        self.tree
+            .layout(LayoutPass::new(self.viewport).with_text(&mut self.text, 1.0));
     }
 
     pub fn text_cache(&mut self) -> &mut TextLayoutCache {
@@ -260,9 +262,9 @@ impl FretTester {
         #[cfg(feature = "widgets")]
         let response = self
             .widgets
-            .dispatch_input(&mut self.tree, self.root, event);
+            .dispatch(&mut self.tree, self.root, event, Default::default());
         #[cfg(not(feature = "widgets"))]
-        let response = self.tree.dispatch_input(self.root, event);
+        let response = self.tree.dispatch(self.root, event, Default::default());
         response
     }
 
@@ -319,9 +321,9 @@ impl FretTester {
                     hit: Some(capture.target),
                 });
             }
-            let (width, height) = self.viewport.size;
+            let [width, height] = self.viewport.size;
             let hit = ((0.0..width).contains(&x) && (0.0..height).contains(&y))
-                .then(|| self.tree.hit_test(self.root, x, y))
+                .then(|| self.tree.hit_test(self.root, [x, y]))
                 .flatten();
             let hits_target = successors(hit, |&id| {
                 self.tree

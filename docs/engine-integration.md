@@ -110,9 +110,10 @@ while preserving an active draft. When a conflict is visible, Enter applies a va
 Escape displays the latest host value. `Widgets::set_number_feedback_label` connects error and
 conflict messages to a caller-owned inline text node.
 
-Drain `UiTree::drain_cues()` independently. Resolve `CueId` in the engine's sound bank and map
-`HapticKind` to the active input device. Keep game mutations in actions. This lets replay and
-automation suppress feedback while still exercising the same UI actions.
+Opt in with `UiTree::set_cue_capacity` and drain `UiTree::drain_cues()` independently. Resolve
+`CueId` in the engine's sound bank and map `HapticKind` to the active input device. Keep game
+mutations in actions. This lets replay and automation suppress feedback while still exercising
+the same UI actions.
 
 ### 3. Step gameplay or the editor model
 
@@ -126,9 +127,9 @@ multiple windows share a model.
 ### 4. Sync and render
 
 1. Run `UiSurfaceRuntime::step` with the logical `ViewportMetrics`, physical scale, elapsed time,
-   and mounted blueprints. It flushes the mounts and Rust bindings, advances motion, calls
-   `layout_tree_with_text`, and extracts a draw list when the frame changes. Use
-   `layout_tree_with_text_and_measure` to supply intrinsic sizes for custom non-text leaves.
+   and mounted blueprints. It flushes the mounts and Rust bindings, advances motion, lays out
+   with `LayoutPass::with_text`, and extracts a draw list when the frame changes. When driving
+   `UiTree::layout` directly, add `LayoutPass::with_measure` for custom non-text leaves.
 2. Call `WgpuUiRenderer::prepare_with_resolver` with the target key, logical `UiSurface`, and
    the `TextLayoutCache` as the `FontResolver`. The list carries a `FontScope` containing the
    cache namespace and revision. To share a manual font database across lists, allocate a

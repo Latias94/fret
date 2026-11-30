@@ -6,7 +6,7 @@ use std::sync::{
 use fret_core::{
     DirtyFlags, NodeId, NodeKind, NodeStyle, PseudoState, TreeError, UiTree,
     behaviors::{Layer, LayerKind},
-    layout::{Length, Size, ViewportMetrics, layout_tree},
+    layout::{LayoutPass, Length, ViewportMetrics},
     observe::{CoreFrameStats, InvalidationCause, UiObserver},
 };
 
@@ -104,11 +104,7 @@ fn remove_children_detaches_anchored_layers_and_coalesces_parent_invalidation() 
     )
     .unwrap();
     let layout = |tree: &mut UiTree| {
-        layout_tree(
-            tree,
-            ViewportMetrics::new((200.0, 200.0)),
-            |_, _, _, _, _| Size::ZERO,
-        );
+        tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 200.0])));
     };
     layout(&mut tree);
     assert!(tree.bounds(parent).unwrap().height > 0.0);

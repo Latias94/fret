@@ -99,7 +99,7 @@ fn drag_number_locks_on_press_and_coalesces_outside_updates_into_one_undo() {
             cancel_on_escape: true,
         })
     );
-    assert_eq!(ui.tree.hit_test(ui.root(), OUTSIDE[0], OUTSIDE[1]), None);
+    assert_eq!(ui.tree.hit_test(ui.root(), [OUTSIDE[0], OUTSIDE[1]]), None);
     for (dx, value) in [(8.0, 14.0), (4.0, 16.0)] {
         // A locked host can report the same absolute coordinates for successive relative deltas.
         let response = number_input(

@@ -4,7 +4,7 @@ use fret_core::{
     ActionId, ChangeSource, CommitPolicy, EventKind, InputEvent, Modifiers, NodeId, NodeKind,
     NodeStyle, PathId, PointerButton, PointerId, UiAction, UiTree, Utf16Range, WriteBinding,
     input::PointerPhase,
-    layout::{Length, ViewportMetrics, layout_tree_with_text},
+    layout::{LayoutPass, Length, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
     text::{RichText, TextEditConfig, TextLayoutCache},
 };
@@ -13,7 +13,7 @@ use fret_render::{DrawCmd, DrawList, Rect};
 fn view(tree: &mut UiTree) -> TextLayoutCache {
     let mut text = TextLayoutCache::new();
     assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
-    layout_tree_with_text(tree, ViewportMetrics::new((340.0, 200.0)), &mut text, 1.0);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([340.0, 200.0])).with_text(&mut text, 1.0));
     text
 }
 
@@ -29,7 +29,11 @@ fn click(tree: &mut UiTree, surface: NodeId, point: [f32; 2]) {
         PointerPhase::Down(PointerButton::Primary),
         PointerPhase::Up(PointerButton::Primary),
     ] {
-        let _ = tree.dispatch_input(surface, phase.at(PointerId::Mouse, point));
+        let _ = tree.dispatch(
+            surface,
+            phase.at(PointerId::Mouse, point),
+            Default::default(),
+        );
     }
 }
 
@@ -62,15 +66,21 @@ fn pointer_selection_uses_the_current_origin_after_an_ancestor_moves() {
         )
         .unwrap();
     tree.set_text_selectable(text, true);
-    tree.set_bounds(root, Rect::new(0.0, 0.0, 120.0, 60.0));
-    tree.set_bounds(text, Rect::new(10.0, 5.0, 90.0, 30.0));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 120.0, 60.0)))
+        .unwrap();
+    tree.node_mut(text)
+        .and_then(|mut node| node.set_bounds(Rect::new(10.0, 5.0, 90.0, 30.0)))
+        .unwrap();
     let local = tree.local_bounds(text).unwrap();
     let mut cache = TextLayoutCache::new();
     assert_eq!(cache.register_font_bytes(font_test_data::AHEM), 1);
     cache.refresh_editor(&mut tree, root, text).unwrap();
     assert_eq!(tree.focused(), None);
 
-    tree.set_bounds(root, Rect::new(160.0, 10.0, 120.0, 60.0));
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(160.0, 10.0, 120.0, 60.0)))
+        .unwrap();
     assert_eq!(tree.local_bounds(text), Some(local));
     click(&mut tree, root, [203.0, 24.0]);
     assert_eq!(tree.focused(), Some(text));
@@ -91,7 +101,7 @@ fn double_and_triple_click_select_a_word_and_hard_line_and_shift_extends() {
     click(&mut tree, id, point);
     assert_eq!(tree.copy_selection(id), Some("beta"));
     assert!(matches!(
-        tree.take_actions().as_slice(),
+        tree.drain_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger {
             action: ActionId(7),
             ..
@@ -121,8 +131,12 @@ fn double_click_requires_a_completed_click_within_time_distance_and_target() {
     let other = tree
         .spawn_child(root, NodeKind::Box, NodeStyle::default())
         .unwrap();
-    tree.set_bounds(row, Rect::new(0.0, 0.0, 90.0, 20.0));
-    tree.set_bounds(other, Rect::new(0.0, 20.0, 90.0, 20.0));
+    tree.node_mut(row)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 90.0, 20.0)))
+        .unwrap();
+    tree.node_mut(other)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 20.0, 90.0, 20.0)))
+        .unwrap();
     tree.set_event_actions(row, &[(EventKind::DoubleClick, ActionId(22))]);
     click(&mut tree, root, [2.0, 10.0]);
     let _ = tree.tick_caret(0.6);
@@ -131,12 +145,17 @@ fn double_click_requires_a_completed_click_within_time_distance_and_target() {
     click(&mut tree, root, [14.0, 30.0]);
     click(&mut tree, root, [14.0, 10.0]);
     let down = PointerPhase::Down(PointerButton::Primary);
-    let _ = tree.dispatch_input(root, down.at(PointerId::Mouse, [14.0, 10.0]));
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
+        root,
+        down.at(PointerId::Mouse, [14.0, 10.0]),
+        Default::default(),
+    );
+    let _ = tree.dispatch(
         root,
         InputEvent::PointerCancel {
             id: PointerId::Mouse,
         },
+        Default::default(),
     );
     assert!(tree.pending_actions().is_empty());
     click(&mut tree, root, [14.0, 10.0]);
@@ -163,7 +182,7 @@ fn rich_prose_can_drag_and_copy_selection_without_entering_an_edit_session() {
         (PointerPhase::Move([end[0] - start[0], 0.0]), end),
         (PointerPhase::Up(PointerButton::Primary), end),
     ] {
-        let _ = tree.dispatch_input(root, phase.at(PointerId::Mouse, point));
+        let _ = tree.dispatch(root, phase.at(PointerId::Mouse, point), Default::default());
     }
     assert_eq!(tree.focused(), Some(root));
     assert_eq!(tree.copy_selection(root), Some("rich"));
@@ -171,7 +190,7 @@ fn rich_prose_can_drag_and_copy_selection_without_entering_an_edit_session() {
     assert!(tree.cut_selection(root, ChangeSource::Keyboard).is_none());
     assert!(
         !tree
-            .dispatch_input(root, InputEvent::TextCommit("z".into()))
+            .dispatch(root, InputEvent::TextCommit("z".into()), Default::default())
             .consumed
     );
     tree.set_text_editing(root, true);
@@ -205,7 +224,7 @@ fn os_blur_keeps_the_session_and_paints_an_inactive_selection() {
     assert!(tree.set_text_selection_utf16(root, [7, 12]));
     let mut text = view(&mut tree);
     assert!(has_mark(&tree, root, &mut text, 0.25));
-    let _ = tree.dispatch_input(root, InputEvent::WindowFocus(false));
+    let _ = tree.dispatch(root, InputEvent::WindowFocus(false), Default::default());
     assert!(!tree.window_has_focus(root));
     assert!(tree.is_text_editing(root));
     assert_eq!(tree.focused(), Some(root));
@@ -214,7 +233,7 @@ fn os_blur_keeps_the_session_and_paints_an_inactive_selection() {
     assert!(tree.pending_actions().is_empty());
     assert!(has_mark(&tree, root, &mut text, 0.12));
     assert!(!has_mark(&tree, root, &mut text, 0.25));
-    let _ = tree.dispatch_input(root, InputEvent::WindowFocus(true));
+    let _ = tree.dispatch(root, InputEvent::WindowFocus(true), Default::default());
     assert!(tree.window_has_focus(root));
     assert_eq!(tree.copy_selection(root), Some("draft"));
     assert!(has_mark(&tree, root, &mut text, 0.25));
@@ -232,7 +251,7 @@ fn virtual_caret_clock_blinks_resets_on_edits_and_respects_reduced_motion() {
     assert!(tree.tick_caret(0.25));
     assert!(!has_mark(&tree, root, &mut text, 1.0));
     assert!(
-        tree.dispatch_input(root, InputEvent::TextCommit("b".into()))
+        tree.dispatch(root, InputEvent::TextCommit("b".into()), Default::default())
             .consumed
     );
     assert!(has_mark(&tree, root, &mut text, 1.0));
@@ -241,7 +260,7 @@ fn virtual_caret_clock_blinks_resets_on_edits_and_respects_reduced_motion() {
     assert!(tree.caret_redraw_after(root).is_none());
     assert!(!tree.tick_caret(80.0));
     assert!(has_mark(&tree, root, &mut text, 1.0));
-    let _ = tree.dispatch_input(root, InputEvent::WindowFocus(false));
+    let _ = tree.dispatch(root, InputEvent::WindowFocus(false), Default::default());
     assert!(!has_mark(&tree, root, &mut text, 1.0));
 }
 
@@ -260,8 +279,12 @@ fn disabled_background_and_non_primary_presses_break_double_click_sequences() {
         .spawn_child(root, NodeKind::Box, NodeStyle::default())
         .unwrap();
     tree.set_pseudo_state(disabled, PseudoState::DISABLED, true);
-    tree.set_bounds(row, Rect::new(0.0, 0.0, 20.0, 20.0));
-    tree.set_bounds(disabled, Rect::new(21.0, 0.0, 20.0, 20.0));
+    tree.node_mut(row)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 20.0, 20.0)))
+        .unwrap();
+    tree.node_mut(disabled)
+        .and_then(|mut node| node.set_bounds(Rect::new(21.0, 0.0, 20.0, 20.0)))
+        .unwrap();
     tree.set_event_actions(row, &[(EventKind::DoubleClick, ActionId(6))]);
     for (button, point, shift) in [
         (PointerButton::Primary, [22.0, 5.0], false),
@@ -277,12 +300,12 @@ fn disabled_background_and_non_primary_presses_break_double_click_sequences() {
             ..Default::default()
         });
         for phase in [PointerPhase::Down(button), PointerPhase::Up(button)] {
-            let _ = tree.dispatch_input(root, phase.at(PointerId::Mouse, point));
+            let _ = tree.dispatch(root, phase.at(PointerId::Mouse, point), Default::default());
         }
         tree.set_input_modifiers(Modifiers::default());
         click(&mut tree, root, [19.0, 5.0]);
         assert!(
-            tree.take_actions().is_empty(),
+            tree.drain_actions().collect::<Vec<_>>().is_empty(),
             "{button:?}, {point:?}, {shift}"
         );
     }
@@ -323,7 +346,6 @@ fn selectable_text_clicks_before_paint_and_leaves_global_navigation_available() 
             }),
         )
         .unwrap();
-    tree.set_text_selectable(id, true);
     let next = tree
         .spawn_child(
             root,
@@ -345,7 +367,10 @@ fn selectable_text_clicks_before_paint_and_leaves_global_navigation_available() 
         allow_in_text_input: false,
         repeat: false,
     });
-    let _text = view(&mut tree);
+    let mut text = view(&mut tree);
+    tree.clear_dirty();
+    tree.set_text_selectable(id, true);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([340.0, 200.0])).with_text(&mut text, 1.0));
     tree.set_input_modifiers(Modifiers {
         shift: true,
         ..Default::default()
@@ -358,29 +383,31 @@ fn selectable_text_clicks_before_paint_and_leaves_global_navigation_available() 
         "selection owns the pointer activation"
     );
     assert!(
-        tree.dispatch_input(
+        tree.dispatch(
             root,
             InputEvent::KeyDown {
                 stroke: command,
                 repeat: false
-            }
+            },
+            Default::default()
         )
         .consumed
     );
     assert!(matches!(
-        tree.take_actions().as_slice(),
+        tree.drain_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger {
             action: ActionId(9),
             ..
         }]
     ));
     assert!(
-        tree.dispatch_input(
+        tree.dispatch(
             root,
             InputEvent::KeyDown {
                 stroke: KeyStroke::logical(KeyCode::PageDown, Modifiers::default()),
                 repeat: false
-            }
+            },
+            Default::default()
         )
         .consumed
     );
@@ -388,19 +415,87 @@ fn selectable_text_clicks_before_paint_and_leaves_global_navigation_available() 
     assert!(tree.set_scroll_offset(root, [0.0; 2]));
     assert!(tree.set_text_selection_utf16(id, [0, 4]));
     assert!(
-        tree.dispatch_input(
+        tree.dispatch(
             root,
             InputEvent::Navigate {
                 direction: NavDirection::Down,
                 device: ActiveInputDevice::Gamepad,
                 seat: SeatId::PRIMARY
-            }
+            },
+            Default::default()
         )
         .consumed
     );
     assert_eq!(tree.focused(), Some(next));
     let selection = tree.selected_range_utf16(id).unwrap();
     assert_eq!(selection.start, selection.end);
+}
+
+#[test]
+fn shift_home_and_end_extend_text_before_scrolling_the_ancestor() {
+    use fret_core::{KeyCode, KeyStroke, layout::Overflow};
+
+    for editing in [false, true] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(160.0);
+                style.height = Length::Px(40.0);
+                style.overflow_x = Overflow::Scroll;
+            }),
+        );
+        let prose = tree
+            .spawn_child(
+                root,
+                NodeKind::Text("Read this".into()),
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(260.0);
+                    style.flex_shrink = 0.0;
+                    style.focusable = editing;
+                }),
+            )
+            .unwrap();
+        if editing {
+            tree.set_text_input(prose, Some(TextEditConfig::default()));
+        } else {
+            tree.set_text_selectable(prose, true);
+        }
+        let _text = view(&mut tree);
+        assert!(tree.set_focus_in(root, prose));
+        assert_eq!(tree.is_text_editing(prose), editing);
+        assert!(tree.set_scroll_offset(root, [32.0, 0.0]));
+        let press = |tree: &mut UiTree, key, shift| {
+            assert!(
+                tree.dispatch(
+                    root,
+                    InputEvent::KeyDown {
+                        stroke: KeyStroke::logical(
+                            key,
+                            Modifiers {
+                                shift,
+                                ..Default::default()
+                            },
+                        ),
+                        repeat: false,
+                    },
+                    Default::default()
+                )
+                .consumed
+            );
+        };
+        for (key, selection) in [(KeyCode::Home, "Read"), (KeyCode::End, " this")] {
+            assert!(tree.set_text_selection_utf16(prose, [4; 2]));
+            press(&mut tree, key, true);
+            assert_eq!(tree.copy_selection(root), Some(selection));
+            assert_eq!(tree.scroll_offset(root), [32.0, 0.0]);
+        }
+        if !editing {
+            press(&mut tree, KeyCode::Home, false);
+            assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+            assert_eq!(tree.copy_selection(root), Some(" this"));
+        }
+    }
 }
 
 #[test]
@@ -449,6 +544,6 @@ fn visual_arrow_skips_an_internal_caret_in_a_styled_grapheme() {
         ),
         repeat: false,
     };
-    assert!(tree.dispatch_input(root, move_right).consumed);
+    assert!(tree.dispatch(root, move_right, Default::default()).consumed);
     assert_eq!(tree.copy_selection(root), Some("e\u{301}"));
 }

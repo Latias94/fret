@@ -52,8 +52,14 @@ fn frame_updates_mounts_and_rust_bindings_prunes_widgets_and_reuses_clean_paint(
     let box_node = tree
         .spawn_child(persistent, NodeKind::Box, NodeStyle::default())
         .unwrap();
-    assert!(tree.apply_property(box_node, "width", &UiValue::from(20_i32)));
-    assert!(tree.apply_property(box_node, "height", &UiValue::from(20_i32)));
+    assert!(
+        tree.node_mut(box_node)
+            .is_ok_and(|mut node| node.apply_property("width", &UiValue::from(20_i32)))
+    );
+    assert!(
+        tree.node_mut(box_node)
+            .is_ok_and(|mut node| node.apply_property("height", &UiValue::from(20_i32)))
+    );
     store.replace_bindings(
         &tree,
         box_node,
@@ -63,7 +69,7 @@ fn frame_updates_mounts_and_rust_bindings_prunes_widgets_and_reuses_clean_paint(
             None,
         )],
     );
-    let input = SurfaceFrameInput::new(root, ViewportMetrics::new((120.0, 100.0)), 1.0, 0.0);
+    let input = SurfaceFrameInput::new(root, ViewportMetrics::new([120.0, 100.0]), 1.0, 0.0);
     let mut step = || {
         let frame = SurfaceFrame {
             tree: &mut tree,
@@ -136,7 +142,7 @@ fn frame_paints_the_sliders_post_layout_thumb_and_reuses_the_settled_draw_list()
         .unwrap();
     let track = tree.children(root)[0];
     let thumb = tree.children(track)[0];
-    let input = SurfaceFrameInput::new(root, ViewportMetrics::new((120.0, 24.0)), 1.0, 0.0);
+    let input = SurfaceFrameInput::new(root, ViewportMetrics::new([120.0, 24.0]), 1.0, 0.0);
     let mut paint = || {
         let frame = SurfaceFrame {
             tree: &mut tree,

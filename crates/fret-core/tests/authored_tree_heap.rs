@@ -1,6 +1,6 @@
 use allocation_counter::measure;
 use fret_core::layout::{
-    EdgeInsets, FlexDirection, GridTrack, Length, Size, ViewportMetrics, layout_tree,
+    EdgeInsets, FlexDirection, GridTrack, LayoutPass, Length, ViewportMetrics,
 };
 use fret_core::{NodeId, NodeKind, NodeStyle, UiTree, UiValue};
 use fret_render::{Color, Corners, QuadDecoration};
@@ -40,11 +40,7 @@ fn authored_tree_retains_measurable_heap_before_and_after_layout() {
     assert_eq!(tree.len(), NODE_COUNT);
 
     let first_layout = measure(|| {
-        layout_tree(
-            &mut tree,
-            ViewportMetrics::new((2_400.0, 1_600.0)),
-            |_, _, _, _, _| Size::ZERO,
-        );
+        tree.layout(LayoutPass::new(ViewportMetrics::new([2_400.0, 1_600.0])));
         tree.clear_dirty();
     });
     assert!(tree.bounds(root).is_some_and(|bounds| bounds.height > 0.0));
@@ -90,16 +86,34 @@ fn hot_style_setters_do_not_clone_authored_grid_tracks_or_decoration() {
             });
         }),
     );
-    assert!(tree.apply_property(root, "margin-left", &UiValue::Length(Length::Px(0.0))));
-    assert!(tree.apply_property(root, "margin-left", &UiValue::Null));
+    assert!(tree.node_mut(root).is_ok_and(|mut node| {
+        node.apply_property("margin-left", &UiValue::Length(Length::Px(0.0)))
+    }));
+    assert!(
+        tree.node_mut(root)
+            .is_ok_and(|mut node| node.apply_property("margin-left", &UiValue::Null))
+    );
 
     let setter_allocations = measure(|| {
-        tree.set_opacity(root, 0.5).unwrap();
-        tree.set_corners(root, Corners::all(2.0)).unwrap();
-        tree.set_border(root, 1.0, Color::BLACK).unwrap();
-        assert!(tree.apply_property(root, "background", &UiValue::Color(Color::WHITE)));
-        assert!(tree.apply_property(root, "margin-left", &UiValue::Length(Length::Px(0.0))));
-        assert!(tree.apply_property(root, "margin-left", &UiValue::Null));
+        tree.node_mut(root)
+            .and_then(|mut node| node.set_opacity(0.5))
+            .unwrap();
+        tree.node_mut(root)
+            .and_then(|mut node| node.set_corners(Corners::all(2.0)))
+            .unwrap();
+        tree.node_mut(root)
+            .and_then(|mut node| node.set_border(1.0, Color::BLACK))
+            .unwrap();
+        assert!(tree.node_mut(root).is_ok_and(|mut node| {
+            node.apply_property("background", &UiValue::Color(Color::WHITE))
+        }));
+        assert!(tree.node_mut(root).is_ok_and(|mut node| {
+            node.apply_property("margin-left", &UiValue::Length(Length::Px(0.0)))
+        }));
+        assert!(
+            tree.node_mut(root)
+                .is_ok_and(|mut node| node.apply_property("margin-left", &UiValue::Null))
+        );
     });
     let style = tree.style(root).unwrap();
     assert_eq!(style.grid_template_columns.len(), 64);

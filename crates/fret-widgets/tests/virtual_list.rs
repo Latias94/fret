@@ -49,15 +49,18 @@ fn recycling_suspends_input_before_binding_the_next_key() {
     let mut pool = NodePool::default();
     pool.reconcile(&mut tree, [1], |_, _| {});
     let node = pool.get(&1).unwrap();
-    tree.set_text(node, "row 0").unwrap();
+    tree.node_mut(node)
+        .and_then(|mut node| node.set_text("row 0"))
+        .unwrap();
     tree.set_text_input(node, Some(Default::default()));
     tree.set_focus(Some(node));
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         node,
         fret_core::InputEvent::ImePreedit {
             text: "old".into(),
             selection_utf16: None,
         },
+        Default::default(),
     );
     assert!(tree.marked_range_utf16(node).is_some());
     assert!(tree.capture_pointer(PointerCapture {
@@ -92,7 +95,7 @@ fn recycling_suspends_input_before_binding_the_next_key() {
 fn recycling_a_container_cancels_descendant_blur_edits_and_clears_nested_scroll() {
     use fret_core::{
         CommitPolicy, InputEvent, PathId, WriteBinding,
-        layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree},
+        layout::{FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics},
     };
     use fret_render::Rect;
 
@@ -139,25 +142,25 @@ fn recycling_a_container_cancels_descendant_blur_edits_and_clears_nested_scroll(
             },
         )],
     );
-    layout_tree(
-        &mut tree,
-        ViewportMetrics::new((120.0, 100.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([120.0, 100.0])));
     let Rect { x, y, .. } = tree.bounds(scroller).unwrap();
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         scroller,
         InputEvent::Wheel {
             id: PointerId::Mouse,
-            x: x + 1.0,
-            y: y + 1.0,
             delta: [0.0, 12.0],
             modifiers: Default::default(),
+            point: [x + 1.0, y + 1.0],
         },
+        Default::default(),
     );
     assert_eq!(tree.scroll_offset(scroller), [0.0, 12.0]);
     tree.set_focus(Some(field));
-    let _ = tree.dispatch_input(root, InputEvent::TextCommit(" draft".into()));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::TextCommit(" draft".into()),
+        Default::default(),
+    );
     assert_eq!(
         tree.kind(field),
         Some(&NodeKind::Text("original draft".into()))
@@ -280,7 +283,9 @@ fn hundred_thousand_rows_keep_only_the_window_resident() {
                         assert_eq!(tree.key(node), Some(previous.to_string().as_str()));
                     }
                     tree.append_child(root, node).unwrap();
-                    tree.set_key(node, key.to_string()).unwrap();
+                    tree.node_mut(node)
+                        .and_then(|mut node| node.set_key(key.to_string()))
+                        .unwrap();
                 }
             },
         );
@@ -307,12 +312,15 @@ fn virtual_item_set_metadata_tracks_insertions_and_recycling() {
                    axis: &VirtualAxis,
                    frame: &ScrollFrame,
                    prefix| {
-        tree.set_semantics(
-            root,
-            Some(SemanticsNode::new(SemanticsRole::ListBox).with(|sem| {
-                sem.size_of_set = Some(axis.item_count());
-            })),
-        );
+        tree.node_mut(root)
+            .and_then(|mut node| {
+                node.set_semantics(Some(SemanticsNode::new(SemanticsRole::ListBox).with(
+                    |sem| {
+                        sem.size_of_set = Some(axis.item_count());
+                    },
+                )))
+            })
+            .unwrap();
         let plan = axis.plan(frame, 0, &[], &[]);
         pool.reconcile(
             tree,
@@ -322,7 +330,9 @@ fn virtual_item_set_metadata_tracks_insertions_and_recycling() {
                     if tree.parent(node) != Some(root) {
                         tree.append_child(root, node).unwrap();
                     }
-                    tree.set_text(node, key.to_string()).unwrap();
+                    tree.node_mut(node)
+                        .and_then(|mut node| node.set_text(key.to_string()))
+                        .unwrap();
                 }
             },
         );

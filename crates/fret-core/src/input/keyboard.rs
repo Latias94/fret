@@ -75,7 +75,9 @@ impl UiTree {
                 || self.routed_ancestors(root, id).any(|node| self.has_control_keys(node) || self.styles.flags[node].scrolls()))]
             .into_iter().flatten().any(|id| self.can_interact_in(root, id, Interaction::Restore));
         pub fn set_key_context(&mut self, id: NodeId, context: Option<ContextTag>) -> () = {
-            if let Some(node) = self.input_node(id, context.is_some()) { node.context = context; }
+            let has_context = context.is_some();
+            if let Some(node) = self.input_node(id, has_context) { node.context = context; }
+            if !has_context { self.prune_input_node(id); }
             self.reset_key_chord();
         };
         pub(crate) fn reset_key_chord(&mut self) -> () = self.input.keymap.pending = None;
@@ -141,21 +143,10 @@ impl UiTree {
         let mut accepts_text = false;
         let consumed = match event {
             WindowFocus(false) => {
-                if let Some(id) = editing {
-                    self.blur_editor_ime(root, id);
-                } else if let Some(id) = selectable {
-                    self.blur_text(id, source);
-                }
-                if target.is_some() || self.focus_surface(seat) == Some(root) {
-                    self.reset_key_chord();
-                }
-                self.change_window_focus(root, false);
-                editing.is_some()
-                    | (self.drag_surface() == Some(root) && self.end_drag(true).is_some())
-                    | self.clear_pointers(root, false)
-                    | self.cancel_surface_scroll(root)
-                    | self.leave_external_files(root).consumed
-                    | self.dismiss_blurred_layers(root, source)
+                self.on_lifecycle_transition(crate::lifecycle::Transition::WindowBlurred {
+                    root,
+                    source,
+                })
             }
             WindowFocus(true) => {
                 self.change_window_focus(root, true);
@@ -234,6 +225,9 @@ impl UiTree {
                     true
                 } else if editing.is_none()
                     && (target.is_some() && self.claim_control_key(path, &stroke, true)
+                        || stroke.modifiers.shift
+                            && matches!(stroke.key, Arrow(_) | KeyCode::Home | KeyCode::End)
+                            && selectable.is_some_and(|id| self.edit_text_key(root, id, &stroke))
                         || self.scroll_key(path, &stroke))
                 {
                     true
@@ -241,13 +235,6 @@ impl UiTree {
                     let plain = !stroke.modifiers.shortcut();
                     match (&stroke.key, plain, editing) {
                         (Tab, true, _) => self.tab_focus(root, stroke.modifiers.shift),
-                        (Arrow(_) | KeyCode::Home | KeyCode::End, _, None)
-                            if stroke.modifiers.shift
-                                && selectable
-                                    .is_some_and(|id| self.edit_text_key(root, id, &stroke)) =>
-                        {
-                            true
-                        }
                         (Arrow(_), true, None)
                             if target.is_some_and(|id| self.interactive_viewport(id)) =>
                         {

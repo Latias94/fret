@@ -7,8 +7,8 @@ use fret_bench::{
 use fret_core::{
     InputEvent, NodeId, NodeKind, NodeStyle, PointerId, UiTree,
     layout::{
-        Direction, Display, FlexDirection, GridTrack, Length, Overflow, Size, ViewportMetrics,
-        layout_tree, layout_tree_with_text,
+        Direction, Display, FlexDirection, GridTrack, LayoutPass, Length, Overflow, Size,
+        ViewportMetrics,
     },
     paint::{PaintCache, extract_draw_list},
     text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
@@ -62,7 +62,7 @@ fn text_cache() -> TextLayoutCache {
 }
 
 fn layout_with_text(tree: &mut UiTree, text: &mut TextLayoutCache, viewport: (f32, f32)) {
-    layout_tree_with_text(tree, ViewportMetrics::new(viewport), text, 1.0);
+    tree.layout(LayoutPass::new(ViewportMetrics::new(viewport.into())).with_text(text, 1.0));
 }
 
 fn selection() -> Report {
@@ -118,8 +118,8 @@ fn selection() -> Report {
     let mut text = TextLayoutCache::new();
     let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
-    let viewport = ViewportMetrics::new(VIEWPORT);
-    let layout = |tree: &mut UiTree| layout_tree(tree, viewport, |_, _, _, _, _| Size::ZERO);
+    let viewport = ViewportMetrics::new(VIEWPORT.into());
+    let layout = |tree: &mut UiTree| tree.layout(LayoutPass::new(viewport));
     layout(&mut tree);
     extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
     tree.clear_dirty();
@@ -195,7 +195,8 @@ fn resize() -> Report {
                     style.text_color = Color::WHITE;
                 }),
             );
-            tree.set_text_style(label, Some(text_style.clone()))
+            tree.node_mut(label)
+                .and_then(|mut node| node.set_text_style(Some(text_style.clone())))
                 .expect("benchmark label style");
             text_nodes.push(label);
         }
@@ -228,7 +229,7 @@ fn resize() -> Report {
     } else {
         960.0
     };
-    let metrics = ViewportMetrics::new((width, 768.0));
+    let metrics = ViewportMetrics::new([width, 768.0]);
     let style = text_style.resolve(Direction::Ltr, None, metrics.root_font_size);
     let tree_id = tree.id();
     report.resize_probes = Some(["changed width", "retained width"].map(|phase| {
@@ -237,21 +238,23 @@ fn resize() -> Report {
             glyph_cache_queries: text_nodes.len(),
             ..Default::default()
         };
-        layout_tree(&mut tree, metrics, |id, kind, style, known, available| {
-            let Some(label) = kind.text_content() else {
-                return Size::ZERO;
-            };
-            if let (Some(width), Some(height)) = (known.width, known.height) {
-                return Size { width, height };
-            }
-            probe.leaf_measurements += 1;
-            let (width, height) =
-                text.measure_intrinsic((tree_id, id), label, style, available.width, 1.0);
-            Size {
-                width: known.width.unwrap_or(width),
-                height: known.height.unwrap_or(height),
-            }
-        });
+        tree.layout(LayoutPass::new(metrics).with_measure(
+            &mut |id, kind, style, known, available| {
+                let Some(label) = kind.text_content() else {
+                    return Size::ZERO;
+                };
+                if let (Some(width), Some(height)) = (known.width, known.height) {
+                    return Size { width, height };
+                }
+                probe.leaf_measurements += 1;
+                let (width, height) =
+                    text.measure_intrinsic((tree_id, id), label, style, available.width, 1.0);
+                Size {
+                    width: known.width.unwrap_or(width),
+                    height: known.height.unwrap_or(height),
+                }
+            },
+        ));
         probe.glyph_cache_hits = text_nodes
             .iter()
             .filter(|&&id| {
@@ -381,22 +384,26 @@ fn reload_frame() -> impl FnMut(usize) -> Measurement {
         .expect("bound editor source");
 
     layout_with_text(&mut tree, &mut text_cache(), (960.0, 768.0));
-    let _ = tree.dispatch_input(
+    let _ = tree.dispatch(
         root,
         InputEvent::Wheel {
             id: PointerId::Mouse,
-            x: 8.0,
-            y: 8.0,
             delta: [0.0, 240.0],
             modifiers: Default::default(),
+            point: [8.0, 8.0],
         },
+        Default::default(),
     );
     let scroll = tree.scroll_offset(scroller);
     assert_eq!(scroll, [0.0, 240.0]);
     tree.set_focus(Some(editor));
     tree.set_text_editing(editor, true);
     assert!(tree.set_text_selection_utf16(editor, [0, 5]));
-    let _ = tree.dispatch_input(root, InputEvent::TextCommit("draft".into()));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::TextCommit("draft".into()),
+        Default::default(),
+    );
     mount.take_delta(&mut store);
     tree.clear_dirty();
 

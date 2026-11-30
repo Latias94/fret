@@ -494,7 +494,9 @@ impl<K: Eq + Hash> NodePool<K> {
             sem.role = role;
             sem.position_in_set = position;
             sem.size_of_set = child_count;
-            tree.set_semantics(node, Some(sem));
+            tree.node_mut(node)
+                .and_then(|mut node| node.set_semantics(Some(sem)))
+                .unwrap_or_default();
         }
         Some(node)
     }

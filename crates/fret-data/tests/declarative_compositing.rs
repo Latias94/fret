@@ -1,4 +1,4 @@
-use fret_core::layout::{Size, ViewportMetrics, layout_tree};
+use fret_core::layout::{LayoutPass, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
 use fret_core::{DirtyFlags, NodeId, PseudoState, UiTree};
@@ -40,11 +40,7 @@ fn compositing_properties_cascade_and_bind_into_the_draw_list() {
         (style.isolation, style.blend_mode),
         (Isolation::Isolate, BlendMode::Multiply)
     );
-    layout_tree(
-        &mut tree,
-        ViewportMetrics::new((100.0, 60.0)),
-        |_, _, _, _, _| Size::ZERO,
-    );
+    tree.layout(LayoutPass::new(ViewportMetrics::new([100.0, 60.0])));
     let mut text = TextLayoutCache::new();
     let mut list = DrawList::new();
     extract_draw_list(

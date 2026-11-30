@@ -1651,18 +1651,26 @@ fn shared_atlas_isolates_font_namespaces_and_revisions() {
                 style.text_color = Color::WHITE;
             }),
         );
-        tree.set_text_style(node, Some(style.clone())).unwrap();
+        tree.node_mut(node)
+            .and_then(|mut node| node.set_text_style(Some(style.clone())))
+            .unwrap();
         (tree, node)
     };
     let (mut tree_a, label_a) = label();
     let (mut tree_b, label_b) = label();
     let extract = |tree: &mut UiTree, node, text: &mut TextLayoutCache, list: &mut DrawList| {
         let bounds = Rect::new(8.0, 16.0, 96.0, 96.0);
-        tree.set_bounds(node, bounds);
+        tree.node_mut(node)
+            .and_then(|mut node| node.set_bounds(bounds))
+            .unwrap();
         extract_draw_list(tree, node, text, &mut PaintCache::new(), 1.0, list);
         // Align the pen so the two fonts also collide in the same subpixel bin.
         let glyph = list.glyphs()[0];
-        tree.set_bounds(node, bounds.translated([8.0 - glyph.x, 64.0 - glyph.y]));
+        tree.node_mut(node)
+            .and_then(|mut node| {
+                node.set_bounds(bounds.translated([8.0 - glyph.x, 64.0 - glyph.y]))
+            })
+            .unwrap();
         extract_draw_list(tree, node, text, &mut PaintCache::new(), 1.0, list);
     };
     extract(&mut tree_a, label_a, &mut text_a, &mut list_a);
