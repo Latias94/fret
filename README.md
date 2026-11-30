@@ -86,9 +86,9 @@ template "PlayerHud" {
 ```mermaid
 flowchart LR
   Input["InputEvent / 3D Ray"] --> Tree["UiTree + DataStore"]
-  Tree -->|"layout_tree + extract_draw_list"| DrawList["Reusable DrawList"]
-  DrawList -->|"renderer.prepare_with_fonts"| PassState["Per-Surface UiPassState"]
-  PassState -->|"renderer.render(&mut pass)"| Pass["Engine wgpu::RenderPass"]
+  Tree -->|"layout_tree_with_text + extract_draw_list"| DrawList["Reusable DrawList"]
+  DrawList -->|"renderer.prepare_with_resolver"| PassState["Per-Surface UiPassState"]
+  PassState -->|"renderer.render_screen / renderer.render_with_projection"| Pass["Engine wgpu::RenderPass"]
 ```
 
 Your game engine keeps full ownership of the window, event loop, fixed-timestep simulation, MSAA/HDR render graph, and 3D picking arbitration (`PointerEvents` / `WorldUiHit`).

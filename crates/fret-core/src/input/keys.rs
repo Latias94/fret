@@ -94,13 +94,17 @@ impl KeyStroke {
         }
         match (&self.key, &event.key) {
             (KeyCode::Character(a), KeyCode::Character(b)) => {
-                a.eq_ignore_ascii_case(b)
-                    || a.chars()
-                        .flat_map(char::to_lowercase)
-                        .eq(b.chars().flat_map(char::to_lowercase))
+                a.eq_ignore_ascii_case(b) || folded(a.chars()).eq(folded(b.chars()))
             }
-            (KeyCode::Character(text), KeyCode::Dead(Some(mark))) => text.chars().eq([*mark]),
+            (KeyCode::Character(text), KeyCode::Dead(Some(mark))) => {
+                folded(text.chars()).eq(folded([*mark]))
+            }
+            (KeyCode::Dead(Some(a)), KeyCode::Dead(Some(b))) => folded([*a]).eq(folded([*b])),
             _ => self.key == event.key,
         }
     }
+}
+
+fn folded(chars: impl IntoIterator<Item = char>) -> impl Iterator<Item = char> {
+    chars.into_iter().flat_map(char::to_lowercase)
 }

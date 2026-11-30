@@ -25,7 +25,7 @@ use fret_data::{
     },
     store::FlushStats,
 };
-use fret_render::Color;
+use fret_render::{Color, MaterialId};
 use smol_str::SmolStr;
 
 #[test]
@@ -65,6 +65,72 @@ fn typed_key_mismatch_and_retired_mount_reject_without_modifying_the_store() {
         None
     );
     assert_eq!(store.get_typed(key), Some(3));
+}
+
+#[test]
+fn material_is_applied_before_the_authored_vertex_count() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let source = parse_blueprint(
+        r#"
+        style ".mesh" { material 2; vertex-count 12; }
+        template Main {
+            box material=1 vertex-count=48
+            box class=mesh vertex-count=24
+        }
+        "#,
+    )
+    .unwrap();
+    let mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    for (&node, (material, vertex_count)) in
+        tree.children(mount.root()).iter().zip([(1, 48), (2, 24)])
+    {
+        assert_eq!(
+            tree.kind(node),
+            Some(&NodeKind::Custom {
+                material: MaterialId(material),
+                vertex_count
+            })
+        );
+    }
+}
+
+#[test]
+fn a_late_bound_material_uses_the_latest_vertex_count() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let material = store.key::<i64>("mesh");
+    let count = store.key::<i64>("count");
+    let _ = store.set_typed(count, 12);
+    let source = parse_blueprint(
+        r#"template Main {
+            box material="{mesh}" vertex-count=48
+            box material="{mesh}" vertex-count="{count}"
+        }"#,
+    )
+    .unwrap();
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let [literal, reactive]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
+    assert_eq!(tree.kind(reactive), Some(&NodeKind::Box));
+
+    assert!(store.set_typed(count, 30));
+    store.flush(&mut tree);
+    assert!(store.set_typed(material, 3));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(
+        tree.kind(literal),
+        Some(&NodeKind::Custom {
+            material: MaterialId(3),
+            vertex_count: 48
+        })
+    );
+    assert_eq!(
+        tree.kind(reactive),
+        Some(&NodeKind::Custom {
+            material: MaterialId(3),
+            vertex_count: 30
+        })
+    );
 }
 
 #[test]
@@ -2432,6 +2498,183 @@ fn extern_contracts_are_global_and_live_until_the_last_mount_releases_them() {
     b.unmount(&mut tree, &mut store);
     assert!(store.try_key::<bool>("score").is_ok());
     assert!(store.set_typed(wrong, true));
+}
+
+#[test]
+fn dropping_a_mount_releases_its_contracts_and_discards_queued_bindings() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let namespace = MountId("dropped".into());
+    let score = store.key::<i64>("score");
+    let visible = store.key::<bool>("visible");
+    let label = store.key::<SmolStr>("label");
+    let _ = store.set_typed(score, 7);
+    let _ = store.set_typed(visible, true);
+    let _ = store.set_typed(label, "before".into());
+    let document = |initial| {
+        parse_blueprint(&format!(
+            r#"
+            extern score i64 read-only=#true
+            state count {initial}
+            computed total "count * 2"
+            tokens {{ tone 1; }}
+            theme alternate {{ tone 5; }}
+            template Main {{
+                text "{{label}}"
+                if "{{visible}}" {{ text theme=alternate "{{$tone}}"; }}
+            }}
+        "#
+        ))
+        .unwrap()
+    };
+    let mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        document(2),
+        "Main",
+        Some(namespace.clone()),
+    )
+    .unwrap();
+    let stale = tree.children(mount.root())[0];
+    let paths = ["count", "total", "$tone", "$theme::alternate::$tone"]
+        .map(|name| store.find_path(&namespace.qualify(name)).unwrap());
+    assert_eq!(
+        paths.map(|id| store.get(id).and_then(UiValue::as_i64)),
+        [Some(2), Some(4), Some(1), Some(5)]
+    );
+    let peer = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(r#"template Main { text "{label}"; }"#).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let live = tree.children(peer.root())[0];
+    let action = fret_core::UiAction::SetPath {
+        source: live,
+        path: score.id(),
+        value: UiValue::I64(8),
+        phase: EditPhase::Commit,
+        source_kind: ChangeSource::Programmatic,
+    };
+    assert!(store.route_action(tree.id(), action.clone()).is_none());
+    assert!(store.set_typed(label, "after".into()));
+    drop(mount);
+
+    assert_eq!(store.route_action(tree.id(), action.clone()), Some(action));
+    assert!(store.try_key::<bool>("score").is_ok());
+    assert_eq!(store.get_typed(score), Some(7));
+    assert_eq!(paths.map(|id| store.get(id)), [Some(&UiValue::Null); 4]);
+    assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
+    assert_eq!(tree.kind(stale), Some(&NodeKind::Text("before".into())));
+    assert_eq!(tree.kind(live), Some(&NodeKind::Text("after".into())));
+
+    let fresh =
+        mount_blueprint(&mut tree, &mut store, document(9), "Main", Some(namespace)).unwrap();
+    assert_eq!(store.get(paths[0]), Some(&UiValue::I64(9)));
+    assert_eq!(tree.kind(tree.children(fresh.root())[0]), tree.kind(live));
+}
+
+#[test]
+fn remove_tree_retires_mounts_and_preserves_other_trees() {
+    let mut tree = UiTree::new();
+    let mut other = UiTree::new();
+    let mut store = DataStore::new();
+    let namespace = MountId("retired".into());
+    let score = store.key::<i64>("score");
+    let _ = store.set_typed(score, 7);
+    let document = || {
+        parse_blueprint(
+            r#"
+        state count 2
+        extern score i64 read-only=#true
+        template Main { text "{score}"; }
+    "#,
+        )
+        .unwrap()
+    };
+    let mut retired = mount_blueprint(
+        &mut tree,
+        &mut store,
+        document(),
+        "Main",
+        Some(namespace.clone()),
+    )
+    .unwrap();
+    let mut live = mount_blueprint(&mut other, &mut store, document(), "Main", None).unwrap();
+    let local = store.find_path(&namespace.qualify("count")).unwrap();
+    let stale = tree.children(retired.root())[0];
+    let kept = other.children(live.root())[0];
+    assert!(store.set_typed(score, 9));
+    store.remove_tree(tree.id());
+
+    assert_eq!(store.get(local), Some(&UiValue::Null));
+    assert_eq!(retired.active_prop(&store, stale, "value"), None);
+    assert_eq!(retired.take_delta(&mut store), MountDelta::default());
+    assert!(!retired.force_pseudo(&mut tree, &mut store, stale, Some(PseudoState::HOVERED)));
+    assert!(!retired.set_transition_value(
+        &mut tree,
+        &mut store,
+        stale,
+        "value",
+        Some(UiValue::I64(10))
+    ));
+    assert_eq!(
+        retired.flush(&mut tree, &mut store).unwrap(),
+        FlushStats::default()
+    );
+    assert!(patch_blueprint(&mut tree, &mut store, &mut retired, document()).is_err());
+    assert_eq!(store.flush(&mut tree), FlushStats::default());
+    assert_eq!(tree.kind(stale), Some(&NodeKind::Text("7".into())));
+    assert_eq!(
+        live.flush(&mut other, &mut store).unwrap().bindings_patched,
+        1
+    );
+    assert_eq!(other.kind(kept), Some(&NodeKind::Text("9".into())));
+    assert!(store.try_key::<bool>("score").is_err());
+
+    store.remove_tree(other.id());
+    assert!(store.is_host_source(score.id()));
+    assert!(store.try_key::<bool>("score").is_ok());
+    mount_blueprint(&mut other, &mut store, document(), "Main", Some(namespace)).unwrap();
+    assert_eq!(store.get(local), Some(&UiValue::I64(2)));
+}
+
+#[test]
+fn removing_the_last_binding_keeps_the_mount_and_its_structural_watches() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let visible = store.key::<bool>("visible");
+    let label = store.key::<SmolStr>("label");
+    let _ = store.set_typed(visible, true);
+    let _ = store.set_typed(label, "present".into());
+    let document = parse_blueprint(
+        r#"
+        extern label string
+        template Main { if "{visible}" { text "{label}"; } }
+    "#,
+    )
+    .unwrap();
+    let mut mount = mount_blueprint(&mut tree, &mut store, document, "Main", None).unwrap();
+    assert_eq!(tree.children(mount.root()).len(), 1);
+    assert!(store.set_typed(visible, false));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.children(mount.root()).is_empty());
+    assert!(store.try_key::<bool>("label").is_err());
+
+    assert!(store.set_typed(visible, true));
+    mount.flush(&mut tree, &mut store).unwrap();
+    let node = tree.children(mount.root())[0];
+    assert_eq!(tree.kind(node), Some(&NodeKind::Text("present".into())));
+    assert!(tree.remove_subtree(node));
+    store.flush(&mut tree);
+    assert!(store.try_key::<bool>("label").is_err());
+    assert!(store.set_typed(visible, false));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(store.set_typed(visible, true));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(mount.root()).len(), 1);
 }
 
 #[test]

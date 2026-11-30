@@ -275,3 +275,20 @@ fn dispatch_from_the_outer_surface_expands_focus_recovery_to_its_siblings() {
     assert!(tree.remove_subtree(panel));
     assert_eq!(tree.focused_for_seat(P2), Some(other));
 }
+
+#[test]
+fn opening_an_outer_modal_moves_focus_from_a_subsurface() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let sub = child(&mut tree, root, 0.0);
+    let item = child(&mut tree, sub, 0.0);
+    let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let inside = child(&mut tree, modal, 40.0);
+    assert!(tree.set_focus_for_seat(sub, P2, item));
+    tree.open_layer(root, Layer::new(modal, LayerKind::Modal))
+        .unwrap();
+    assert_eq!(tree.focused_for_seat(P2), Some(inside));
+    assert_eq!(tree.dispatch_input(root, confirm(P2)).target, Some(inside));
+    assert!(tree.close_layer(modal));
+    assert_eq!(tree.focused_for_seat(P2), Some(item));
+}

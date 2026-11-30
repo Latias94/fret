@@ -108,10 +108,14 @@ impl UiTree {
         pub(crate) fn is_within(&self, node: NodeId, root: NodeId) -> bool = self.ancestors(node).any(|id| id == root);
         pub(crate) fn route_parent(&self, node: NodeId) -> Option<NodeId> = self.parent(node).filter(|_| !self.layers.is_layer_root(node));
         pub(crate) fn routed_root(&self, id: NodeId) -> NodeId = self.ancestors(id).last().unwrap_or(id);
-        pub(crate) fn interaction_root(&self, id: NodeId) -> NodeId = self.input.root.unwrap_or_else(|| {
+        pub(crate) fn interaction_root(&self, id: NodeId) -> NodeId = {
             let root = self.routed_root(id);
-            self.layers.surface(root).unwrap_or(root)
-        });
+            self.layers.surface(root).or_else(|| self.input.root.filter(|&surface| self.is_within(id, surface))).unwrap_or(root)
+        };
+        pub(crate) fn surface_ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ =
+            successors(Some(id), |&node| self.layers.surface(node).or_else(|| self.route_parent(node)));
+        pub(crate) fn is_available(&self, id: NodeId) -> bool = self.surface_ancestors(id)
+            .all(|node| self.available_style(node).is_some());
         /// Returns the system keyboard and accessibility focus.
         pub fn focused(&self) -> Option<NodeId> = self.focused_for_seat(SeatId::PRIMARY);
         pub fn focused_for_seat(&self, seat: SeatId) -> Option<NodeId> = self.focus.seats.get(seat)?.target;
@@ -214,7 +218,11 @@ impl UiTree {
         id: Option<NodeId>,
         cause: FocusCause,
     ) -> bool {
-        let intent = if cause == FocusCause::Restored {
+        let enters_popover = cause == FocusCause::Pointer
+            && self.top_popover(root, id).is_some_and(|popup| {
+                self.top_popover(root, self.focused_for_seat(seat)) != Some(popup)
+            });
+        let intent = if cause == FocusCause::Restored || enters_popover {
             Interaction::Restore
         } else {
             Interaction::Focus
@@ -312,12 +320,13 @@ impl UiTree {
                 _ => self.focus_trap_in(root, self.keyboard_layer(root, Some(id)), seat),
             };
             if intent == Interaction::Pointer && !self.pointer_layer_allows(root, id) { return false; }
-            let anchor = intent == Interaction::Activate && self.layers.top_overlay(root)
+            let anchor = intent == Interaction::Activate && self.top_interactive_overlay(root)
                 .is_some_and(|l| l.kind == LayerKind::Menu && l.anchor == Some(id));
             let (mut reachable, mut scoped) = (false, scope.is_none() || anchor);
             let mut blocked = F::HIDDEN | F::DISABLED;
             blocked.set(F::READ_ONLY, intent == Interaction::Edit);
-            !self.availability_flags(root).intersects(blocked) && self.ancestors(id).all(|node| {
+            (intent != Interaction::Edit || !self.availability_flags(root).contains(F::READ_ONLY))
+                && self.is_available(root) && self.ancestors(id).all(|node| {
                 if self.layers.surface(node) == Some(root) {
                     if self.layers.layer(node).is_some_and(|layer| layer.kind == LayerKind::Tooltip) { return false; }
                     reachable = true;
@@ -329,20 +338,20 @@ impl UiTree {
             }) && reachable && scoped
         };
         fn pointer_layer_allows(&self, root: NodeId, id: NodeId) -> bool = {
-            let overlay = self.layers.paint_order_in(root).rev().find(|layer| layer.kind != LayerKind::Tooltip
-                && (layer.kind.traps_focus() || self.is_within(id, layer.root)));
+            let overlay = self.interactive_layers(root).rfind(|layer| layer.kind.traps_focus() || self.is_within(id, layer.root));
             overlay.is_none_or(|layer| self.layer_contains_hit(layer, id))
         };
         pub(crate) fn focus_trap(&self, root: NodeId, seat: SeatId) -> Option<NodeId> =
             self.focus_trap_in(root, self.keyboard_layer(root, self.focused_for_seat(seat)), seat);
-        fn top_popover(&self, root: NodeId, target: Option<NodeId>) -> Option<NodeId> = self.layers.top_overlay(root)
+        fn top_popover(&self, root: NodeId, target: Option<NodeId>) -> Option<NodeId> = self.top_interactive_overlay(root)
             .filter(|l| l.kind == LayerKind::Popover && !l.block_shortcuts
                 && target.is_some_and(|id| self.is_within(id, l.root))).map(|l| l.root);
         fn keyboard_layer(&self, root: NodeId, target: Option<NodeId>) -> Option<NodeId> = {
-            let blocking = self.layers.input_scope(root)?;
+            let blocking = self.layer_input_scope(root)?;
             Some(self.top_popover(root, target).unwrap_or(blocking))
         };
         fn focus_trap_in(&self, root: NodeId, layer: Option<NodeId>, seat: SeatId) -> Option<NodeId> = {
+            if !self.is_available(root) { return None; }
             self.focused_for_seat(seat).filter(|&id| self.is_within(id, root) || self.layers.surface(self.routed_root(id)) == Some(root))
                 .filter(|&id| layer.is_none_or(|scope| self.is_within(id, scope)) || self.top_popover(root, Some(id)).is_some())
                 .filter(|&id| self.ancestors(id).all(|node| self.available_style(node).is_some()))
@@ -423,8 +432,7 @@ impl UiTree {
         reset: impl Fn(NodeId) -> bool,
     ) {
         let layer = self
-            .layers
-            .input_scope(root)
+            .layer_input_scope(root)
             .filter(|&id| !self.is_within(id, unavailable));
         let parent = self.route_parent(unavailable);
         let scope = parent

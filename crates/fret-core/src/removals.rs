@@ -13,6 +13,11 @@ use smallvec::SmallVec;
 use crate::{NodeId, TreeId, UiTree};
 
 type CursorPositions = Mutex<SmallVec<[Weak<AtomicU64>; 1]>>;
+const MAX_REMOVALS: usize = 4096;
+
+/// Removal history expired. Reconcile the subscriber's tracked nodes against the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemovalLagged;
 
 /// Records which removals a subscriber has read from one tree.
 #[derive(Debug)]
@@ -50,7 +55,7 @@ impl Removals {
         }
     }
 
-    // Compaction runs once per removed subtree. Unread IDs stay available to slower cursors.
+    // Compaction runs once per removed subtree. The ring caps unread history.
     pub(crate) fn begin(&mut self) -> bool {
         if Arc::weak_count(&self.readers) == 0 && self.nodes.is_empty() {
             return false;
@@ -61,7 +66,7 @@ impl Removals {
             let Some(next) = reader.upgrade() else {
                 return false;
             };
-            floor = floor.min(next.load(Ordering::Relaxed));
+            floor = floor.min(next.load(Ordering::Relaxed).max(self.start));
             true
         });
         self.nodes.drain(..(floor - self.start) as usize);
@@ -70,6 +75,10 @@ impl Removals {
     }
 
     pub(crate) fn push(&mut self, node: NodeId) {
+        if self.nodes.len() == MAX_REMOVALS {
+            self.nodes.pop_front();
+            self.start += 1;
+        }
         self.nodes.push_back(node);
     }
 }
@@ -81,22 +90,30 @@ impl UiTree {
     }
 
     /// Reads unseen removals without waiting. A cursor from another tree yields no items.
+    /// If history expired, the cursor advances to the end and the caller must prune its own cache.
     pub fn drain_removals<'a>(
         &'a self,
         cursor: &'a mut RemovalCursor,
-    ) -> impl Iterator<Item = NodeId> + 'a {
+    ) -> Result<impl Iterator<Item = NodeId> + 'a, RemovalLagged> {
         let start = if cursor.tree == self.id() {
-            (cursor.next.load(Ordering::Relaxed) - self.removals.start) as usize
+            let next = cursor.next.load(Ordering::Relaxed);
+            let Some(offset) = next.checked_sub(self.removals.start) else {
+                let end = self.removals.start + self.removals.nodes.len() as u64;
+                cursor.next.store(end, Ordering::Relaxed);
+                return Err(RemovalLagged);
+            };
+            offset as usize
         } else {
             self.removals.nodes.len()
         };
-        self.removals
+        Ok(self
+            .removals
             .nodes
             .iter()
             .skip(start)
             .copied()
             .inspect(|_| {
                 cursor.next.fetch_add(1, Ordering::Relaxed);
-            })
+            }))
     }
 }

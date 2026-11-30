@@ -25,7 +25,7 @@ use super::input::{ime_input, mouse_button, refresh_input_layout, surface_input}
 use super::window::{live_window, native_drop_target, window_attributes};
 use super::{
     HostApp, HostCommand, HostError, HostEvent, HostSession, HostedSurface, LockOwner,
-    RedrawPolicy, restore_surface,
+    RedrawPolicy, Surfaces, restore_surface,
 };
 use crate::a11y::GraftTarget;
 use crate::dock::{
@@ -55,6 +55,7 @@ records! {
 pub(super) struct Driver<A> {
     pub(super) session: HostSession,
     pub(super) app: A,
+    pub(super) check_popup_lifetimes: bool,
 }
 
 fn finish_presentation<H>(
@@ -95,6 +96,41 @@ pub(super) fn drain_actions(
         .take_pointer_lock_request()
         .or(response.pointer_lock);
     commands
+}
+
+pub(super) fn suspend_surface(
+    app: &mut impl HostApp,
+    surfaces: &mut Surfaces,
+    surface: SurfaceId,
+) -> Vec<HostCommand> {
+    let Some((ui, lifecycle)) = surfaces.get_mut(&surface) else {
+        return Vec::new();
+    };
+    ui.suspend();
+    let commands = drain_actions(app, surface, ui, None, &mut InputResponse::default());
+    match lifecycle {
+        KeepLifecycle::Release => ui.list = DrawList::new(),
+        KeepLifecycle::Destroy => {
+            ui.store.remove_tree(ui.tree.id());
+            surfaces.remove(&surface);
+        }
+        KeepLifecycle::Keep => {}
+    }
+    commands
+}
+
+fn has_active_overlay(ui: &HostedSurface) -> bool {
+    use fret_core::{behaviors::LayerKind, semantics::SemanticsFlags};
+
+    ui.tree.surface_layers(ui.root).any(|layer| {
+        matches!(
+            layer.kind,
+            LayerKind::Popover | LayerKind::Menu | LayerKind::Modal
+        ) && !ui
+            .tree
+            .semantic_flags(layer.root)
+            .intersects(SemanticsFlags::HIDDEN | SemanticsFlags::DISABLED)
+    })
 }
 
 impl<A: HostApp> Driver<A> {
@@ -203,26 +239,19 @@ impl<A: HostApp> Driver<A> {
             let Some(CloseOutcome::Approved(surfaces)) = self.session.dock.resolve_close(&plan, decision)
             else { return; };
             self.session.clear_drag(event_loop, Some(plan.window()));
-            for surface in surfaces { self.suspend(event_loop, surface, true); }
+            for surface in surfaces {
+                if let Some((_, lifecycle)) = self.session.surfaces.get_mut(&surface) {
+                    *lifecycle = KeepLifecycle::Destroy;
+                }
+                self.suspend(event_loop, surface);
+            }
             if plan.window() == HostWindowId::PRIMARY { self.session.shutdown(event_loop); }
             else { self.session.retire(event_loop, plan.window()); }
             self.sync_popups(event_loop, plan.window());
         }
-        pub(super) fn suspend(&mut self, event_loop: &ActiveEventLoop, surface: SurfaceId, closed: bool) {
-            if let Some((ui, lifecycle)) = self.session.surfaces.get_mut(&surface) {
-                ui.suspend();
-                let commands = drain_actions(&mut self.app, surface, ui, None, &mut InputResponse::default());
-                let lifecycle = if closed { KeepLifecycle::Destroy } else { *lifecycle };
-                match lifecycle {
-                    KeepLifecycle::Release => ui.list = DrawList::new(),
-                    KeepLifecycle::Destroy => {
-                        ui.store.remove_tree(ui.tree.id());
-                        self.session.surfaces.remove(&surface);
-                    }
-                    KeepLifecycle::Keep => {}
-                }
-                self.commands(event_loop, commands);
-            }
+        pub(super) fn suspend(&mut self, event_loop: &ActiveEventLoop, surface: SurfaceId) {
+            let commands = suspend_surface(&mut self.app, &mut self.session.surfaces, surface);
+            self.commands(event_loop, commands);
         }
 
         fn settle_frame(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId, surface: SurfaceId) {
@@ -237,7 +266,7 @@ impl<A: HostApp> Driver<A> {
             if self.session.windows[&id].active != Some(surface) { self.session.clear_drag(event_loop, Some(id)); }
             let previous = self.session.windows.get_mut(&id).expect("presented window").show(Some(surface));
             if let Some(previous) = previous.filter(|&old| old != surface) {
-                self.suspend(event_loop, previous, false);
+                self.suspend(event_loop, previous);
             }
             if let Some(PresentationOutcome::Presented { bindings, .. }) = moved {
                 for binding in bindings {
@@ -492,7 +521,7 @@ impl<A: HostApp> Driver<A> {
             let point = window.point(cursor)?;
             let surface = window.active?;
             let (ui, _) = host.surfaces.get(&surface)?;
-            if ui.tree.layers().top_overlay(ui.root).is_some() || window.lock != LockOwner::None { return None; }
+            if window.lock != LockOwner::None || has_active_overlay(ui) { return None; }
             let clearance = self.app.pointer_clearance(surface, ui, point);
             let destination = match host.drag.active {
                 Some((source, Drag::Floating(_))) => host.dock.destination_through(source, surface, clearance),
@@ -712,6 +741,9 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 return;
             };
             window.accesskit.process_event(&window.window, &event);
+            if matches!(&event, WindowEvent::Focused(_) | WindowEvent::Resized(_) | WindowEvent::Occluded(_)) {
+                self.check_popup_lifetimes = true;
+            }
             match event {
                 WindowEvent::RedrawRequested => {
                     if let Err(error) = self.redraw(event_loop, id) {
@@ -756,6 +788,8 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 WindowEvent::CursorEntered { .. } => {
                     window.cursor_entered = true;
+                    #[cfg(target_os = "linux")]
+                    window.files.cursor_entered();
                     self.session.cursor_window = Some(id);
                 }
                 WindowEvent::CursorMoved { position, .. } => {
@@ -778,6 +812,11 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     let preserve_cursor = matches!(self.session.drag.active, Some((owner, Drag::Floating(_))) if owner == id);
                     #[cfg(any(target_os = "macos", target_os = "windows"))]
                     let preserve_cursor = false;
+                    #[cfg(target_os = "linux")]
+                    if matches!(window.window.window_handle().map(|handle| handle.as_raw()), Ok(RawWindowHandle::Wayland(_))) {
+                        let point = window.cursor.and_then(|cursor| window.point(cursor));
+                        window.files.cursor_left(point);
+                    }
                     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                     {
                         window.cursor_entered = false;
@@ -866,6 +905,10 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
             }
         }
         fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+            // A popup can gain focus in the same event batch that its owner loses it.
+            if std::mem::take(&mut self.check_popup_lifetimes) {
+                self.dismiss_inactive_popups(event_loop);
+            }
             let hovering_files = self.dispatch_file_batch(event_loop);
             let host = &self.session;
             if host.drag.released && let Some((source, Drag::Floating(surface))) = host.drag.active {

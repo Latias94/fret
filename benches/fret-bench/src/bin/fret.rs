@@ -1,16 +1,17 @@
 use std::{fmt::Write as _, sync::Arc};
 
 use fret_bench::{
-    B5_WIDTHS, B6_DIAMONDS, B6_SEEDS, Report, ResizeProbe, measure, print_reports, sample, wanted,
+    B5_WIDTHS, B6_DIAMONDS, B6_SEEDS, Measurement, Report, ResizeProbe, measure, print_reports,
+    sample, wanted,
 };
 use fret_core::{
     InputEvent, NodeId, NodeKind, NodeStyle, PointerId, UiTree,
     layout::{
-        AvailableSpace, Direction, Display, FlexDirection, GridTrack, Length, Overflow, Size,
-        ViewportMetrics, layout_tree,
+        Direction, Display, FlexDirection, GridTrack, Length, Overflow, Size, ViewportMetrics,
+        layout_tree, layout_tree_with_text,
     },
     paint::extract_draw_list,
-    text::{Blob, GenericFamily, ResolvedTextStyle, TextContent, TextLayoutCache, TextStyle},
+    text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
 };
 use fret_data::{
     DataStore, UiValue,
@@ -61,29 +62,7 @@ fn text_cache() -> TextLayoutCache {
 }
 
 fn layout_with_text(tree: &mut UiTree, text: &mut TextLayoutCache, viewport: (f32, f32)) {
-    layout_tree(
-        tree,
-        ViewportMetrics::new(viewport),
-        |id, kind, style, known, available| {
-            let Some(content) = kind.text_content() else {
-                return Size::ZERO;
-            };
-            measure_label(text, id, content, style, known.width, available.width)
-        },
-    );
-}
-
-fn measure_label(
-    text: &mut TextLayoutCache,
-    id: NodeId,
-    content: TextContent<'_>,
-    style: ResolvedTextStyle<'_>,
-    known: Option<f32>,
-    available: AvailableSpace,
-) -> Size<f32> {
-    let probe = known.map_or(available, AvailableSpace::Definite);
-    let (width, height) = text.measure_intrinsic(id, content, style, probe, 1.0);
-    Size { width, height }
+    layout_tree_with_text(tree, ViewportMetrics::new(viewport), text, 1.0);
 }
 
 fn selection() -> Report {
@@ -259,8 +238,15 @@ fn resize() -> Report {
             let Some(label) = kind.text_content() else {
                 return Size::ZERO;
             };
+            if let (Some(width), Some(height)) = (known.width, known.height) {
+                return Size { width, height };
+            }
             probe.leaf_measurements += 1;
-            measure_label(&mut text, id, label, style, known.width, available.width)
+            let (width, height) = text.measure_intrinsic(id, label, style, available.width, 1.0);
+            Size {
+                width: known.width.unwrap_or(width),
+                height: known.height.unwrap_or(height),
+            }
         });
         probe.glyph_cache_hits = text_nodes
             .iter()
@@ -358,6 +344,14 @@ template Main {{
 }
 
 fn reload() -> Report {
+    sample(
+        "B7",
+        "KDL parse and in-place blueprint patch of one color rule across 500 keyed authored nodes",
+        reload_frame(),
+    )
+}
+
+fn reload_frame() -> impl FnMut(usize) -> Measurement {
     let sources = ["#304050", "#405060"].map(reload_source);
     let colors = [
         Color::from_srgb8(48, 64, 80, 255),
@@ -377,7 +371,9 @@ fn reload() -> Report {
     let scroller = tree.children(root)[0];
     let children = tree.children(scroller).to_vec();
     let editor = children[20];
-    let field = store.find_path("field").expect("bound editor source");
+    let field = store
+        .find_path(&mount.namespace().qualify("field"))
+        .expect("bound editor source");
 
     layout_with_text(&mut tree, &mut text_cache(), (960.0, 768.0));
     let _ = tree.dispatch_input(
@@ -398,35 +394,43 @@ fn reload() -> Report {
     mount.take_delta(&mut store);
     tree.clear_dirty();
 
-    sample(
-        "B7",
-        "KDL parse and in-place blueprint patch of one color rule across 500 keyed authored nodes",
-        |frame| {
-            let revision = (frame + 1) % sources.len();
-            let measurement = measure(|| {
-                let blueprint = parse_blueprint(&sources[revision]).expect("edited reload source");
-                patch_blueprint(&mut tree, &mut store, &mut mount, blueprint)
-                    .expect("patch live fixture");
-                None
-            });
-            let delta = mount.take_delta(&mut store);
-            assert!(delta.spawned.is_empty() && delta.removed.is_empty());
-            assert_eq!(delta.props_changed, [children[0]]);
-            assert_eq!(
-                tree.style(children[0]).unwrap().background,
-                colors[revision]
-            );
-            assert_eq!(mount.root(), root);
-            assert_eq!(tree.children(root), [scroller]);
-            assert_eq!(tree.children(scroller), children);
-            assert_eq!(tree.focused(), Some(editor));
-            assert_eq!(tree.scroll_offset(scroller), scroll);
-            let edit = tree.text_edit(editor).expect("live editor");
-            assert!(edit.is_editing());
-            assert_eq!(edit.draft(), "draft");
-            assert_eq!(store.get(field).and_then(UiValue::as_str), Some("saved"));
-            tree.clear_dirty();
-            measurement
-        },
-    )
+    move |frame| {
+        let revision = (frame + 1) % sources.len();
+        let measurement = measure(|| {
+            let blueprint = parse_blueprint(&sources[revision]).expect("edited reload source");
+            patch_blueprint(&mut tree, &mut store, &mut mount, blueprint)
+                .expect("patch live fixture");
+            None
+        });
+        let delta = mount.take_delta(&mut store);
+        assert!(delta.spawned.is_empty() && delta.removed.is_empty());
+        assert_eq!(delta.props_changed, [children[0]]);
+        assert_eq!(
+            tree.style(children[0]).unwrap().background,
+            colors[revision]
+        );
+        assert_eq!(mount.root(), root);
+        assert_eq!(tree.children(root), [scroller]);
+        assert_eq!(tree.children(scroller), children);
+        assert_eq!(tree.focused(), Some(editor));
+        assert_eq!(tree.scroll_offset(scroller), scroll);
+        let edit = tree.text_edit(editor).expect("live editor");
+        assert!(edit.is_editing());
+        assert_eq!(edit.draft(), "draft");
+        assert_eq!(store.get(field).and_then(UiValue::as_str), Some("saved"));
+        tree.clear_dirty();
+        measurement
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reload_frame;
+
+    #[test]
+    fn b7_reload_preserves_mount_local_state() {
+        let mut frame = reload_frame();
+        frame(0);
+        frame(1);
+    }
 }

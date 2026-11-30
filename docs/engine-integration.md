@@ -123,7 +123,8 @@ multiple windows share a model.
    `set_font_scope`. Advance the revision after changing the faces or synthesis for those IDs.
 3. Record with `renderer.render_screen(&pass_state, &mut pass)` for an overlay or offscreen
    surface. Pass the camera view-projection matrix to `render_with_projection` for `WorldSpace3D`,
-   where Fret also applies the surface model matrix. Submit and present through the engine.
+   where Fret also applies the surface model matrix. Both calls return `Result<(), RenderError>`.
+   Submit and present through the engine after successful recording.
 
 Record the scene and every texture producer before the consumer UI pass. Load an existing scene
 color attachment for an overlay. For world-space UI, use the scene depth attachment and a compatible
@@ -136,11 +137,12 @@ the retained list for each rendered frame to pick up changes to referenced resou
 On a cache hit, prepare reports zero instance and atlas upload bytes. A static world panel can
 render with a new camera projection directly. Pass a new `WorldSpace3D` model matrix or
 pixels-per-unit to prepare to update only uniforms. Gamma, HDR white scale, and target encoding
-are read at render time and also preserve prepared geometry. Call
-`StagingUploadToken::submitted` with the submission of the encoder used by `prepare_with_staging`
-to make the uploaded frame eligible for reuse. On WebGPU (`wasm32`), use
-`TextLayoutCache::register_font_bytes` to register a bundled font. Instrument incremental work with
-`CoreFrameStats`, `UiSnapshot`, and renderer `FrameStats` before adding a cache.
+are read at render time and also preserve prepared geometry. With `prepare_with_staging`, finish
+the staging belt, submit the upload encoder, and call `StagingUploadToken::submitted` with its
+submission index. Recall the belt after submission. Then record the UI pass in another encoder and
+submit it on the same queue. On WebGPU (`wasm32`), use `TextLayoutCache::register_font_bytes` to
+register a bundled font. Instrument incremental work with `CoreFrameStats`, `UiSnapshot`, and
+renderer `FrameStats` before adding a cache.
 [Performance rules](adr/0010-performance-registries-and-non-goals.md)
 
 ## Zero-copy texture producers and consumers
@@ -153,13 +155,16 @@ uses MSAA. Bind that ID to a `Viewport` or emit a `DrawCmd::ExternalTexture`.
 use fret_render::{AlphaMode, ColorTransfer, TextureId};
 use fret_wgpu::ExternalTextureDesc;
 
-renderer.register_external_texture(TextureId(42), ExternalTextureDesc {
-    view: resolve_target.create_view(&Default::default()),
-    transfer: ColorTransfer::Linear,
-    alpha: AlphaMode::Straight,
-    filter: wgpu::FilterMode::Linear,
-    owner: Some(pool_lease.clone()),
-});
+renderer.register_external_texture(
+    TextureId(42),
+    ExternalTextureDesc::new(
+        resolve_target.create_view(&Default::default()),
+        ColorTransfer::Linear,
+        AlphaMode::Straight,
+        wgpu::FilterMode::Linear,
+    )
+    .with_owner(pool_lease.clone()),
+);
 ```
 
 The `transfer` describes the samples returned by the view. A hardware-decoding sRGB view returns
@@ -187,7 +192,7 @@ for the selected BCP 47 tag. On locale switches or catalog replacement, advance 
 flush the mount so localizations and logical edges update together.
 
 ```rust,ignore
-use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
+use fluent_bundle::{FluentArgs, FluentResource, concurrent::FluentBundle};
 use fret_core::layout::Direction;
 use fret_data::{UiValue, i18n::{L10nRequest, Localizer}};
 

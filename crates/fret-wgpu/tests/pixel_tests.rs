@@ -96,7 +96,9 @@ fn render_pixels(
     let mut encoder = device.create_command_encoder(&Default::default());
     let readback = record_pixels(device, &mut encoder, target, depth, |pass| {
         for projection in projections {
-            renderer.render_with_projection(state, pass, projection);
+            renderer
+                .render_with_projection(state, pass, projection)
+                .unwrap();
         }
     });
     let submission = queue.submit([encoder.finish()]);
@@ -729,7 +731,9 @@ fn uniform_only_settings_reuse_geometry_and_change_rendered_pixels() {
     let capture = |renderer: &WgpuUiRenderer, state: &UiPassState| -> Vec<[u16; 4]> {
         let mut encoder = device.create_command_encoder(&Default::default());
         let recorded = record_pixels(&device, &mut encoder, target, None, |pass| {
-            renderer.render_with_projection(state, pass, projection());
+            renderer
+                .render_with_projection(state, pass, projection())
+                .unwrap();
         });
         read_pixels(&device, queue.submit([encoder.finish()]), &recorded)
     };
@@ -783,63 +787,83 @@ fn uniform_only_settings_reuse_geometry_and_change_rendered_pixels() {
 }
 
 #[test]
-fn only_submitted_staging_uploads_can_be_reused() {
+fn only_submitted_staging_uploads_can_be_drawn_or_reused() {
     let (device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device);
-    let mut state = renderer.create_pass_state();
     let mut belt = wgpu::util::StagingBelt::new(device.clone(), 1024);
-    let mut list = DrawList::new();
-    list.push(quad(Rect::new(4.0, 4.0, 16.0, 16.0), RED));
-    let mut uploaded = None;
-    let mut initial = Vec::new();
-    for submit in [false, true] {
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let frame = renderer
-            .prepare_with_staging(
-                &mut state,
-                &list,
-                TARGET,
-                SURFACE,
-                &font_resolver(|_| None),
-                InstanceUpload {
-                    queue: &queue,
-                    encoder: &mut encoder,
-                    belt: &mut belt,
-                },
-            )
-            .unwrap();
-        belt.finish();
-        let bytes = frame.stats().instance_upload_bytes;
-        assert!(bytes > 0);
-        if submit {
-            assert_eq!(uploaded, Some(bytes));
-            let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-                renderer.render_with_projection(frame.pass_state(), pass, projection())
-            });
-            let submission = queue.submit([encoder.finish()]);
-            frame.submitted(&submission);
-            belt.recall();
-            initial = read_pixels(&device, submission, &readback);
-        }
-        uploaded = Some(bytes);
-    }
-    assert_eq!(at(&initial, 8, 8), [255, 0, 0, 255]);
-    assert_no_upload(
-        renderer
+    let bounds = Rect::new(4.0, 4.0, 16.0, 16.0);
+    for unresolved_font in [false, true] {
+        let mut state = renderer.create_pass_state();
+        let mut list = DrawList::new();
+        list.push(quad(bounds, GREEN));
+        let initial = renderer
             .prepare(&mut state, &queue, &list, TARGET, SURFACE)
-            .unwrap(),
-    );
-    assert_eq!(
-        render_pixels(
-            &device,
-            &queue,
-            &renderer,
-            &state,
-            [projection()],
-            (TARGET, None)
-        ),
-        initial,
-    );
+            .unwrap();
+        assert!(initial.instance_upload_bytes > 0);
+        queue.submit([]);
+
+        list.clear();
+        list.push(quad(bounds, RED));
+        if unresolved_font {
+            list.push_glyph_run(
+                &[positioned_glyph(font_test_data::AHEM, 'A', 16, 256.0, 24.0)],
+                Color::WHITE,
+            );
+        }
+        for submit in [false, true] {
+            {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let frame = renderer
+                    .prepare_with_staging(
+                        &mut state,
+                        &list,
+                        TARGET,
+                        SURFACE,
+                        &font_resolver(|_| None),
+                        InstanceUpload {
+                            queue: &queue,
+                            encoder: &mut encoder,
+                            belt: &mut belt,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(
+                    frame.stats().instance_upload_bytes,
+                    initial.instance_upload_bytes
+                );
+                belt.finish();
+                if submit {
+                    frame.submitted(&queue.submit([encoder.finish()]));
+                    belt.recall();
+                }
+            }
+
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let readback = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
+                if submit {
+                    renderer
+                        .render_with_projection(&state, pass, projection())
+                        .unwrap();
+                } else {
+                    assert!(matches!(
+                        renderer.render_screen(&state, pass),
+                        Err(RenderError::StagingUploadNotSubmitted)
+                    ));
+                    assert!(matches!(
+                        renderer.render_with_projection(&state, pass, projection()),
+                        Err(RenderError::StagingUploadNotSubmitted)
+                    ));
+                }
+            });
+            let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
+            let expected = if submit { [255, 0, 0, 255] } else { [0; 4] };
+            assert_eq!(at(&pixels, 8, 8), expected);
+        }
+        let retry = renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap();
+        assert_eq!(retry.instance_upload_bytes > 0, unresolved_font);
+    }
 }
 
 #[test]
@@ -940,13 +964,19 @@ fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission
 
     let mut encoder = device.create_command_encoder(&Default::default());
     let a = record_pixels(&device, &mut encoder, screen_target, None, |pass| {
-        renderer.render_with_projection(&screen, pass, projection())
+        renderer
+            .render_with_projection(&screen, pass, projection())
+            .unwrap()
     });
     let b = record_pixels(&device, &mut encoder, msaa_target, Some(1.0), |pass| {
-        renderer.render_with_projection(&msaa, pass, projection())
+        renderer
+            .render_with_projection(&msaa, pass, projection())
+            .unwrap()
     });
     let c = record_pixels(&device, &mut encoder, hdr_target, None, |pass| {
-        renderer.render_with_projection(&hdr, pass, projection())
+        renderer
+            .render_with_projection(&hdr, pass, projection())
+            .unwrap()
     });
     let submission = queue.submit([encoder.finish()]);
     let a = read_pixels(&device, submission.clone(), &a);
@@ -1265,7 +1295,9 @@ fn atlas_eviction_keeps_other_prepared_and_recorded_surface_tiles() {
     }
     let mut encoder = device.create_command_encoder(&Default::default());
     let pixels = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render_with_projection(&a, pass, projection())
+        renderer
+            .render_with_projection(&a, pass, projection())
+            .unwrap()
     });
     drop(a);
     for font_id in 65..97 {
@@ -1822,6 +1854,19 @@ fn culled_materials_are_revalidated_when_unregistered_or_incompatible_with_the_p
     assert!(
         matches!(renderer.prepare(&mut state, &queue, &list, WORLD_TARGET, surface), Err(RenderError::WorldMaterialRequiresShaderClip(id)) if id == material)
     );
+
+    list.clear();
+    list.push(DrawCmd::CustomMaterial {
+        bounds: Rect::new(4.0, 4.0, 8.0, 8.0),
+        material,
+        uniform_bytes: [0; 64],
+        uniform_len: 0,
+        opacity: 1.0,
+        vertex_count: 0,
+    });
+    assert!(
+        matches!(renderer.prepare(&mut state, &queue, &list, WORLD_TARGET, surface), Err(RenderError::WorldMaterialRequiresShaderClip(id)) if id == material)
+    );
 }
 
 #[test]
@@ -1881,7 +1926,9 @@ fn target_encoding_is_per_state_and_preserves_premultiplied_alpha() {
     ]
     .map(|(state, target)| {
         record_pixels(&device, &mut encoder, target, None, |pass| {
-            renderer.render_with_projection(state, pass, projection())
+            renderer
+                .render_with_projection(state, pass, projection())
+                .unwrap()
         })
     });
     let submission = queue.submit([encoder.finish()]);
@@ -2569,13 +2616,17 @@ fn texture_view_update_reuses_geometry_and_leases_follow_the_recorded_pass() {
 
     let mut encoder = device.create_command_encoder(&Default::default());
     let before = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render_with_projection(&state, pass, projection())
+        renderer
+            .render_with_projection(&state, pass, projection())
+            .unwrap()
     });
     assert!(renderer.update_external_texture(id, texture_desc(&green)));
     assert_eq!(renderer.external_texture_count(), 1);
     assert!(red_lease.upgrade().is_some());
     let after = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render_with_projection(&state, pass, projection())
+        renderer
+            .render_with_projection(&state, pass, projection())
+            .unwrap()
     });
     assert_eq!(state.last_stats(), stats);
     let submission = queue.submit([encoder.finish()]);
@@ -2590,7 +2641,9 @@ fn texture_view_update_reuses_geometry_and_leases_follow_the_recorded_pass() {
     assert!(renderer.update_external_texture(id, texture_desc(&red).with_owner(owner)));
     let mut encoder = device.create_command_encoder(&Default::default());
     record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render_with_projection(&state, pass, projection())
+        renderer
+            .render_with_projection(&state, pass, projection())
+            .unwrap()
     });
     assert!(renderer.update_external_texture(id, texture_desc(&green)));
     assert!(discarded_lease.upgrade().is_some());
@@ -2633,10 +2686,14 @@ fn texture_mode_changes_keep_previous_and_new_prepared_descriptors_coherent() {
         .unwrap();
     let mut encoder = device.create_command_encoder(&Default::default());
     let old = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render_with_projection(&older, pass, projection())
+        renderer
+            .render_with_projection(&older, pass, projection())
+            .unwrap()
     });
     let new = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
-        renderer.render_with_projection(&newer, pass, projection())
+        renderer
+            .render_with_projection(&newer, pass, projection())
+            .unwrap()
     });
     let submission = queue.submit([encoder.finish()]);
     let old = read_pixels(&device, submission.clone(), &old);

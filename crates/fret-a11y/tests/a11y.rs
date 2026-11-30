@@ -45,6 +45,45 @@ fn spawn_box(tree: &mut UiTree) -> NodeId {
     tree.spawn(NodeKind::Box, NodeStyle::default())
 }
 
+#[test]
+fn layers_are_not_published_while_their_surface_is_hidden_or_disabled() {
+    for (display, flags) in [
+        (Display::None, SemanticsFlags::empty()),
+        (Display::Flex, SemanticsFlags::HIDDEN),
+        (Display::Flex, SemanticsFlags::DISABLED),
+    ] {
+        let mut tree = UiTree::new();
+        let root = spawn_box(&mut tree);
+        let popup = spawn_box(&mut tree);
+        let item = spawn_input(&mut tree, popup, "inside");
+        tree.style_mut(root, |style| style.display = display)
+            .unwrap();
+        tree.set_semantics(
+            root,
+            Some(SemanticsNode::default().with(|node| node.flags = flags)),
+        );
+        tree.open_layer(root, Layer::new(popup, LayerKind::Modal))
+            .unwrap();
+        let mut bridge = Accessibility::default();
+        bridge.set_active(true);
+        let mut text = TextLayoutCache::new();
+
+        let unavailable = update(&mut bridge, &mut tree, root, &mut text);
+        assert!(!contains(&unavailable, popup) && !contains(&unavailable, item));
+        assert_eq!(unavailable.focus, AccessId(0));
+        assert_eq!(
+            bridge.action(&mut tree, request(item, Action::Focus, None)),
+            ActionResult::Ignored
+        );
+
+        tree.style_mut(root, |style| style.display = Display::Flex)
+            .unwrap();
+        tree.set_semantics(root, None);
+        let available = update(&mut bridge, &mut tree, root, &mut text);
+        assert!(contains(&available, popup) && contains(&available, item));
+    }
+}
+
 fn spawn_input(tree: &mut UiTree, parent: NodeId, value: &str) -> NodeId {
     let input = tree.spawn(
         NodeKind::Text(value.into()),

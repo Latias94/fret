@@ -8,7 +8,7 @@ use std::{
 use fret_core::{
     DirtyFlags, NodeId, PointerButton, PointerId, PseudoState, UiTree,
     input::PointerPhase,
-    layout::{Size, ViewportMetrics, layout_tree},
+    layout::{ViewportMetrics, layout_tree_with_text},
     observe::{CoreFrameStats, SnapshotMode, SnapshotNode, UiObserver, UiSnapshot},
     paint::extract_draw_list,
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
@@ -165,20 +165,7 @@ impl Headless {
     pub(super) fn pump(&mut self, dt: Duration) -> Frame {
         self.elapsed += dt;
         let motion_busy = self.tree.tick_animations(dt.as_secs_f32());
-        layout_tree(
-            &mut self.tree,
-            self.viewport,
-            |id, kind, style, known, space| {
-                let (width, height) = kind.text_content().map_or((0.0, 0.0), |content| {
-                    self.text
-                        .measure_intrinsic(id, content, style, space.width, 1.0)
-                });
-                Size {
-                    width: known.width.unwrap_or(width),
-                    height: known.height.unwrap_or(height),
-                }
-            },
-        );
+        layout_tree_with_text(&mut self.tree, self.viewport, &mut self.text, 1.0);
         let repainted = !self.painted
             || self.tree.dirty_nodes().iter().any(|&id| {
                 self.tree

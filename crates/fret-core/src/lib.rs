@@ -21,7 +21,7 @@ pub use input::{
     Keymap, Modifiers, NavDirection, PhysicalKey, PointerButton, PointerId, Ray3, SeatId, UiAction,
     UiCue, ValueEdit, WorldUiHit, WorldUiQuad, WriteBinding, ray_plane_to_ui_point,
 };
-pub use removals::RemovalCursor;
+pub use removals::{RemovalCursor, RemovalLagged};
 pub use text::{ImePurpose, ImeQuery, Utf16Range};
 pub use tree::{
     DirtyFlags, NodeId, NodeKind, NodeStyle, PointerEvents, PseudoState, Transform2d, TreeError,

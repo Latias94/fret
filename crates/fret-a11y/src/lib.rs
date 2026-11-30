@@ -187,7 +187,7 @@ impl Accessibility {
         if initial {
             self.reset();
         }
-        let layers = tree.layers().paint_order_in(root).map(|layer| layer.root);
+        let layers = tree.surface_layers(root).map(|layer| layer.root);
         let roots: Vec<_> = std::iter::once(root)
             .chain(layers.filter(|&id| id != root))
             .filter(|&id| !tree.semantic_flags(id).intersects(EXCLUDED))

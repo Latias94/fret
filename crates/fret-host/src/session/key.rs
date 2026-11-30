@@ -61,21 +61,24 @@ impl NativeKey<'_> {
             .key_without_modifiers
             .as_ref()
             .and_then(|key| match key {
-                Key::Character(text) if text.is_ascii() && !text.is_empty() => Some(text.as_str()),
+                Key::Character(text) if !text.is_empty() => Some(text.as_str()),
                 _ => None,
             });
         let printable = self
             .text
             .filter(|text| text.chars().any(|ch| !ch.is_control()));
         let mods = self.modifiers;
+        // Winit can report AltGr text with Ctrl/Alt already cleared. If Alt is
+        // present, require right Alt and a changed character to distinguish it from shortcuts.
         let alt_graph = !macos
             && mods.alt
             && !mods.meta
-            && !matches!(self.key, Key::Dead(_))
-            && printable.is_some_and(|text| {
-                mods.ctrl
-                    || self.right_alt
-                    || plain.is_none_or(|base| !base.eq_ignore_ascii_case(text))
+            && self.right_alt
+            && matches!(self.key, Key::Character(_))
+            && plain.zip(printable).is_some_and(|(base, text)| {
+                base.chars()
+                    .flat_map(char::to_lowercase)
+                    .ne(text.chars().flat_map(char::to_lowercase))
             });
         let modifiers = if alt_graph {
             Modifiers {
@@ -86,10 +89,12 @@ impl NativeKey<'_> {
             mods
         };
         let key = match self.key {
-            Key::Dead(mark) if mods.shortcut() && !alt_graph => {
+            Key::Dead(mark) if mods.shortcut() => {
                 let mark = plain
-                    .filter(|text| text.len() == 1)
-                    .and_then(|text| text.chars().next())
+                    .and_then(|text| {
+                        let mut chars = text.chars();
+                        chars.next().filter(|_| chars.next().is_none())
+                    })
                     .or(*mark);
                 KeyCode::Dead(mark)
             }
@@ -125,6 +130,7 @@ impl NativeKey<'_> {
             repeat: self.repeat,
         });
         if response.accepts_text
+            && !matches!(self.key, Key::Dead(_))
             && (alt_graph || !mods.ctrl && !mods.meta && (macos || !mods.alt))
             && let Some(text) = printable
         {
@@ -304,7 +310,8 @@ records! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fret_core::{NodeKind, NodeStyle, UiTree};
+    use fret_core::input::{KeyBinding, KeyChord};
+    use fret_core::{ActionId, NodeKind, NodeStyle, UiAction, UiTree};
     use winit::keyboard::{KeyCode as K, PhysicalKey as W};
 
     #[test]
@@ -313,11 +320,11 @@ mod tests {
         let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
         tree.set_text_input(node, true);
         tree.set_focus(Some(node));
-        for (text, base, ctrl, right_alt, physical) in [
-            ("@", "q", true, false, K::KeyQ),
-            ("€", "e", false, true, K::KeyE),
-            ("{", "7", false, false, K::Digit7),
-            ("}[]\\|~", "0", true, true, K::Digit0),
+        for (text, base, ctrl, alt, right_alt, physical) in [
+            ("@", "q", false, false, false, K::KeyQ),
+            ("€", "e", false, true, true, K::KeyE),
+            ("{", "7", true, true, true, K::Digit7),
+            ("}[]\\|~", "0", true, true, true, K::Digit0),
         ] {
             let physical_key = native_physical_key(W::Code(physical));
             assert_eq!(physical_key, PhysicalKey::from_ascii(base.as_bytes()[0]));
@@ -330,7 +337,7 @@ mod tests {
                 text: Some(text),
                 modifiers: Modifiers {
                     ctrl,
-                    alt: true,
+                    alt,
                     ..Default::default()
                 },
                 right_alt,
@@ -339,5 +346,137 @@ mod tests {
             .dispatch_on(false, |event| tree.dispatch_input(node, event));
         }
         assert_eq!(tree.text_edit(node).unwrap().draft(), "@€{}[]\\|~");
+    }
+
+    #[test]
+    fn windows_and_linux_alt_shortcuts_keep_their_modifiers_in_an_editor() {
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let alt_shift = Modifiers { shift: true, ..alt };
+        let ctrl_alt = Modifiers { ctrl: true, ..alt };
+        for (base, text, modifiers, right_alt) in [
+            (None, " ", alt, false),
+            (None, " ", alt, true),
+            (Some("1"), "!", alt_shift, false),
+            (Some("/"), "?", alt_shift, false),
+            (Some("é"), "é", alt, false),
+            (Some("é"), "£", alt, false),
+            (Some("é"), "É", alt, true),
+            (Some("3"), "3", ctrl_alt, false),
+            (Some("8"), "[", ctrl_alt, false),
+        ] {
+            let (key, unmodified, command) = match base {
+                Some(base) => (
+                    Key::Character(text.into()),
+                    Key::Character(base.into()),
+                    KeyCode::Character(base.into()),
+                ),
+                None => (
+                    Key::Named(NamedKey::Space),
+                    Key::Named(NamedKey::Space),
+                    KeyCode::Space,
+                ),
+            };
+            let mut tree = UiTree::new();
+            let node = tree.spawn(NodeKind::Text("typed".into()), NodeStyle::default());
+            tree.set_text_input(node, true);
+            tree.set_focus(Some(node));
+            tree.keymap_mut().bind(KeyBinding {
+                chord: KeyChord::Single(KeyStroke::logical(command, modifiers)),
+                context: None,
+                action: ActionId(1),
+                layer: 0,
+                allow_in_text_input: true,
+                repeat: false,
+            });
+            NativeKey {
+                key: &key,
+                key_without_modifiers: Some(unmodified),
+                physical_key: None,
+                state: ElementState::Pressed,
+                repeat: false,
+                text: Some(text),
+                modifiers,
+                right_alt,
+                is_synthetic: false,
+            }
+            .dispatch_on(false, |event| tree.dispatch_input(node, event));
+
+            assert_eq!(tree.text_edit(node).unwrap().draft(), "typed", "{key:?}");
+            assert!(
+                matches!(
+                    tree.take_actions().as_slice(),
+                    [UiAction::Trigger {
+                        action: ActionId(1),
+                        ..
+                    }]
+                ),
+                "{key:?} with {modifiers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_option_dead_keys_reach_the_editor_without_committing_the_accent() {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Text("typed".into()), NodeStyle::default());
+        tree.set_text_input(node, true);
+        tree.set_focus(Some(node));
+        let option = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        for (base, accent) in [('e', '´'), ('u', '¨'), ('i', 'ˆ'), ('n', '˜'), ('`', '`')] {
+            let mut accepted = false;
+            let mut text = [0; 4];
+            NativeKey {
+                key: &Key::Dead(Some(accent)),
+                key_without_modifiers: Some(Key::Character(base.to_string().into())),
+                physical_key: PhysicalKey::from_ascii(base as u8),
+                state: ElementState::Pressed,
+                repeat: false,
+                text: Some(accent.encode_utf8(&mut text)),
+                modifiers: option,
+                right_alt: false,
+                is_synthetic: false,
+            }
+            .dispatch_on(true, |event| {
+                let key_down = if let InputEvent::KeyDown { stroke, .. } = &event {
+                    assert_eq!(stroke.key, KeyCode::Dead(Some(base)));
+                    assert_eq!(stroke.modifiers, option);
+                    true
+                } else {
+                    false
+                };
+                let response = tree.dispatch_input(node, event);
+                if key_down {
+                    accepted = response.accepts_text;
+                }
+                response
+            });
+            assert!(
+                accepted,
+                "the focused editor offered to accept text for {base}"
+            );
+            assert_eq!(tree.text_edit(node).unwrap().draft(), "typed", "{base}");
+        }
+
+        for (text, modifiers) in [("é", Modifiers::default()), ("å", option)] {
+            NativeKey {
+                key: &Key::Character(text.into()),
+                key_without_modifiers: Some(Key::Character("a".into())),
+                physical_key: PhysicalKey::from_ascii(b'a'),
+                state: ElementState::Pressed,
+                repeat: false,
+                text: Some(text),
+                modifiers,
+                right_alt: false,
+                is_synthetic: false,
+            }
+            .dispatch_on(true, |event| tree.dispatch_input(node, event));
+        }
+        assert_eq!(tree.text_edit(node).unwrap().draft(), "typedéå");
     }
 }

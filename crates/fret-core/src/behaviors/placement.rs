@@ -64,19 +64,16 @@ impl Placement {
         })
     }
 
-    pub(crate) fn limit(self, size: [f32; 2], viewport: Rect) -> [f32; 2] {
+    pub(crate) fn max_size(self, viewport: Rect) -> [Option<f32>; 2] {
         let view = self.inner_view(viewport);
         let resize = [
             PlacementAdjustments::RESIZE_X,
             PlacementAdjustments::RESIZE_Y,
         ];
         std::array::from_fn(|axis| {
-            let extent = finite(size[axis]).max(0.0);
-            if self.adjustments.contains(resize[axis]) {
-                extent.min(view[axis][1])
-            } else {
-                extent
-            }
+            self.adjustments
+                .contains(resize[axis])
+                .then_some(view[axis][1])
         })
     }
 }
@@ -99,7 +96,12 @@ pub fn compute_placement(
     let cross = 1 - axis;
     let anchor = rect_axes(anchor).map(|[start, extent]| [finite(start), finite(extent).max(0.0)]);
     let view = placement.inner_view(viewport);
-    let size = placement.limit(size, viewport);
+    let max_size = placement.max_size(viewport);
+    let size: [f32; 2] = std::array::from_fn(|i| {
+        finite(size[i])
+            .max(0.0)
+            .min(max_size[i].unwrap_or(f32::MAX))
+    });
     let [start, extent] = anchor[axis];
     let gap = finite(placement.gap);
     let (near, far) = (start - size[axis] - gap, start + extent + gap);

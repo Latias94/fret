@@ -137,11 +137,13 @@ pub(super) fn render_offscreen<'a>(
             })],
             ..Default::default()
         });
-        renderer.render_with_projection(
-            &state,
-            &mut pass,
-            ortho_projection(width as f32, height as f32),
-        );
+        renderer
+            .render_with_projection(
+                &state,
+                &mut pass,
+                ortho_projection(width as f32, height as f32),
+            )
+            .unwrap();
     }
     let row_bytes = width * 4;
     let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;

@@ -177,7 +177,7 @@ impl HostedSurface {
     }
 
     fn suspend(&mut self) {
-        self.focused = self.tree.focused();
+        self.focused = self.tree.focused().or(self.focused);
         self.widgets.suspend(&mut self.tree, self.root);
         self.tree.set_focus(None);
     }
@@ -339,7 +339,11 @@ impl HostSession {
         let proxy = events.create_proxy();
         self.proxy = Some(proxy.clone());
         app.ready(proxy);
-        let mut handler = Driver { session: self, app };
+        let mut handler = Driver {
+            session: self,
+            app,
+            check_popup_lifetimes: false,
+        };
         events.run_app(&mut handler)?;
         handler.session.fatal.map_or(Ok(()), Err)
     }

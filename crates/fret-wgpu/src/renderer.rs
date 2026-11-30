@@ -189,6 +189,8 @@ pub enum RenderError {
     InstanceBufferFull,
     #[error("the queue could not stage the instance upload")]
     InstanceUploadFailed,
+    #[error("the staging upload must be submitted before drawing this pass state")]
+    StagingUploadNotSubmitted,
     #[error("surface size and scale must be finite and positive")]
     InvalidSurface,
     #[error("pass state belongs to a different renderer")]
@@ -230,8 +232,9 @@ pub struct InstanceUpload<'a> {
     pub belt: &'a mut wgpu::util::StagingBelt,
 }
 
-/// A staged frame awaiting submission of the encoder that recorded its upload.
-/// Dropping it leaves the frame ineligible for upload reuse.
+/// A prepared frame awaiting acknowledgement of its staging submission.
+/// To abandon the frame, drop the token and discard the upload encoder. The pass state
+/// must be prepared again before it can draw.
 #[derive(Debug)]
 #[must_use = "submit the upload encoder and acknowledge its submission"]
 pub struct StagingUploadToken<'a> {
@@ -243,17 +246,10 @@ impl StagingUploadToken<'_> {
         self.state.last_stats()
     }
 
-    /// Borrows the prepared pass for recording after the upload in the same encoder.
-    pub fn pass_state(&self) -> &UiPassState {
-        self.state
-    }
-
     /// Acknowledges the caller's submission of the encoder containing the upload.
     pub fn submitted(self, _submission: &wgpu::SubmissionIndex) {
-        if let Some(frame) = &mut self.state.prepared
-            && frame.reuse == PrepareReuse::PendingSubmission
-        {
-            frame.reuse = PrepareReuse::Ready;
+        if let Some(frame) = &mut self.state.prepared {
+            frame.awaiting_staging_submission = false;
         }
     }
 }
@@ -313,19 +309,13 @@ struct PrepareSignature {
     target: PassTargetKey,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PrepareReuse {
-    Ready,
-    PendingSubmission,
-    UnresolvedFont,
-}
-
 #[derive(Debug)]
 struct PreparedPass {
     queue: wgpu::Queue,
     signature: PrepareSignature,
     surface: UiSurface,
-    reuse: PrepareReuse,
+    awaiting_staging_submission: bool,
+    unresolved_font: bool,
     atlas_revision: u64,
     consulted_atlas: bool,
     viewport_size: [f32; 2],
@@ -670,7 +660,7 @@ impl WgpuUiRenderer {
                     .write_buffer_with(buffer, 0, size)
                     .ok_or(RenderError::InstanceUploadFailed)?;
                 write_instances(upload.slice(..), instances, permutation);
-                Ok(PrepareReuse::Ready)
+                Ok(())
             },
         )
     }
@@ -689,8 +679,8 @@ impl WgpuUiRenderer {
         Ok((stats, state.geometry.batcher.trace()))
     }
 
-    /// Records the instance upload into the caller's encoder before the UI pass.
-    /// Acknowledge submission with [`StagingUploadToken::submitted`] to enable reuse.
+    /// Records the instance upload into the caller's encoder.
+    /// Submit that encoder and call [`StagingUploadToken::submitted`] before recording a draw.
     pub fn prepare_with_staging<'state>(
         &mut self,
         state: &'state mut UiPassState,
@@ -709,9 +699,12 @@ impl WgpuUiRenderer {
             |buffer, size, instances, permutation| {
                 let mut view = upload.belt.write_buffer(upload.encoder, buffer, 0, size);
                 write_instances(view.slice(..), instances, permutation);
-                Ok(PrepareReuse::PendingSubmission)
+                Ok(())
             },
         )?;
+        if let Some(frame) = &mut state.prepared {
+            frame.awaiting_staging_submission = true;
+        }
         Ok(StagingUploadToken { state })
     }
 
@@ -727,7 +720,7 @@ impl WgpuUiRenderer {
             NonZeroU64,
             &[QuadInstance],
             &[u32],
-        ) -> Result<PrepareReuse, RenderError>,
+        ) -> Result<(), RenderError>,
     ) -> Result<FrameStats, RenderError> {
         if !Arc::ptr_eq(&state.renderer_id, &self.id) {
             return Err(RenderError::ForeignPassState);
@@ -760,7 +753,8 @@ impl WgpuUiRenderer {
             return Err(RenderError::InvalidSurface);
         }
         if let Some(frame) = state.prepared.as_mut().filter(|frame| {
-            frame.reuse == PrepareReuse::Ready
+            !frame.awaiting_staging_submission
+                && !frame.unresolved_font
                 && frame.queue == *queue
                 && frame.signature == signature
                 && (!frame.consulted_atlas || frame.atlas_revision == atlas_revision)
@@ -783,7 +777,8 @@ impl WgpuUiRenderer {
             surface,
             atlas_revision,
             consulted_atlas: false,
-            reuse: PrepareReuse::Ready,
+            awaiting_staging_submission: false,
+            unresolved_font: false,
             viewport_size,
             pixel_extent: viewport_size.map(|size| size.floor() as u32),
         };
@@ -835,7 +830,7 @@ impl WgpuUiRenderer {
             );
         }
         if let Some(size) = NonZeroU64::new(size) {
-            pass.reuse = upload(
+            upload(
                 &state.instances_buffer,
                 size,
                 &geometry.instances,
@@ -843,9 +838,7 @@ impl WgpuUiRenderer {
             )
             .inspect_err(|_| pins.clear())?;
         }
-        if unresolved_font.get() {
-            pass.reuse = PrepareReuse::UnresolvedFont;
-        }
+        pass.unresolved_font = unresolved_font.get();
         stats.instance_upload_bytes = size;
         stats.atlas_upload_bytes = self.atlas.flush(queue);
         self.pipelines
@@ -1087,15 +1080,15 @@ impl WgpuUiRenderer {
                     {
                         return Err(RenderError::MissingMaterialBindGroup(material));
                     }
+                    if !registered.shader_clipped && pass.signature.world_space {
+                        return Err(RenderError::WorldMaterialRequiresShaderClip(material));
+                    }
                     if vertex_count == 0 {
                         continue;
                     }
                     let scissor = if registered.shader_clipped {
                         None
                     } else {
-                        if pass.signature.world_space {
-                            return Err(RenderError::WorldMaterialRequiresShaderClip(material));
-                        }
                         let Some(scissor) = material_scissor(clip, scale, pass.pixel_extent) else {
                             continue;
                         };
@@ -1175,43 +1168,54 @@ impl WgpuUiRenderer {
     }
 
     /// Records a screen overlay or offscreen surface using its prepared logical extent.
+    /// Returns [`RenderError::StagingUploadNotSubmitted`] while a staging submission is pending.
     pub fn render_screen(
         &self,
         state: &UiPassState,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> Result<(), RenderError> {
-        if !Arc::ptr_eq(&self.id, &state.renderer_id) {
-            return Err(RenderError::ForeignPassState);
-        }
-        if let Some(frame) = &state.prepared {
-            if frame.signature.world_space {
-                return Err(RenderError::ProjectionRequired);
-            }
-            let (width, height) = frame.signature.logical_size;
-            self.render_with_projection(state, pass, ortho_projection(width, height));
-        }
-        Ok(())
+        self.record(state, pass, None)
     }
 
     /// Records this state inside the caller's active pass with a caller-provided projection.
     /// For world panels pass the camera projection times view matrix.
     /// A prepared state can be drawn with several projections in the same submission.
+    /// Returns [`RenderError::StagingUploadNotSubmitted`] while a staging submission is pending.
     /// Custom hardware scissors use a full-sized, orthographic 2D viewport and reset to its extent.
     pub fn render_with_projection(
         &self,
         state: &UiPassState,
         pass: &mut wgpu::RenderPass<'_>,
         projection: Matrix,
-    ) {
-        let Some(frame) = state
-            .prepared
-            .as_ref()
-            .filter(|_| Arc::ptr_eq(&self.id, &state.renderer_id))
-        else {
-            return;
+    ) -> Result<(), RenderError> {
+        self.record(state, pass, Some(projection))
+    }
+
+    fn record(
+        &self,
+        state: &UiPassState,
+        pass: &mut wgpu::RenderPass<'_>,
+        projection: Option<Matrix>,
+    ) -> Result<(), RenderError> {
+        if !Arc::ptr_eq(&self.id, &state.renderer_id) {
+            return Err(RenderError::ForeignPassState);
+        }
+        let Some(frame) = &state.prepared else {
+            return Ok(());
+        };
+        if frame.awaiting_staging_submission {
+            return Err(RenderError::StagingUploadNotSubmitted);
+        }
+        let projection = match projection {
+            Some(matrix) => matrix,
+            None if frame.signature.world_space => return Err(RenderError::ProjectionRequired),
+            None => {
+                let (width, height) = frame.signature.logical_size;
+                ortho_projection(width, height)
+            }
         };
         if state.resources.is_empty() {
-            return;
+            return Ok(());
         }
         let view_proj = frame
             .world_from_pixels()
@@ -1311,6 +1315,7 @@ impl WgpuUiRenderer {
         if active_scissor.is_some() {
             pass.set_scissor_rect(0, 0, width, height);
         }
+        Ok(())
     }
 }
 

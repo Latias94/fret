@@ -1,9 +1,11 @@
-use super::{HostedSurface, anchor_bounds, popup_frame};
+use super::{HostedSurface, anchor_bounds, popup_dismissals, popup_frame};
 use crate::dock::{Dockspace, HostWindowId, PresentationOutcome, PresentationReceipt, SurfaceId};
-use fret_core::behaviors::{Placement, PlacementSide};
+use crate::session::{HostApp, driver::suspend_surface, frame_input};
+use fret_core::behaviors::{KeepLifecycle, Layer, LayerKind, Placement, PlacementSide};
 use fret_core::layout::{Display, Length};
+use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 use fret_core::{NodeKind, NodeStyle, UiTree};
-use fret_render::{Rect, UiSurface};
+use fret_render::{Color, Rect, UiSurface};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 #[test]
@@ -71,6 +73,18 @@ fn anchor_must_stay_visible_on_the_original_surface() {
         .unwrap();
     ui.tree.append_child(other, anchor).unwrap();
     assert_eq!(anchor_bounds(&ui, anchor), None);
+
+    let menu = ui.tree.spawn(NodeKind::Box, NodeStyle::default());
+    ui.tree.append_child(menu, anchor).unwrap();
+    ui.tree
+        .open_layer(root, Layer::new(menu, LayerKind::Menu))
+        .unwrap();
+    assert_eq!(anchor_bounds(&ui, anchor), Some(rect));
+    ui.tree.set_semantics(
+        root,
+        Some(SemanticsNode::default().with(|semantics| semantics.flags = SemanticsFlags::DISABLED)),
+    );
+    assert_eq!(anchor_bounds(&ui, anchor), None);
 }
 
 #[test]
@@ -98,4 +112,98 @@ fn dropped_popup_first_frame_does_not_admit_a_window_or_reserve_its_surface() {
         })
     ));
     assert_eq!(dock.window(surface), Some(retry));
+}
+
+#[test]
+fn native_popup_family_survives_focus_entering_the_popup_until_focus_leaves() {
+    let owner = HostWindowId::PRIMARY;
+    let popup = HostWindowId(2);
+    let submenu = HostWindowId(3);
+    let other = HostWindowId(4);
+    let other_popup = HostWindowId(5);
+    let popups = [(popup, owner), (submenu, popup), (other_popup, other)];
+
+    for focused in [owner, popup, submenu] {
+        assert_eq!(
+            popup_dismissals(&popups, Some(focused), |_| true),
+            [other_popup]
+        );
+    }
+    assert_eq!(
+        popup_dismissals(&popups, Some(other), |_| true),
+        [popup, submenu]
+    );
+    assert_eq!(
+        popup_dismissals(&popups, None, |_| true),
+        [popup, submenu, other_popup]
+    );
+}
+
+#[test]
+fn minimizing_the_owner_dismisses_even_its_focused_popup_descendants() {
+    let owner = HostWindowId::PRIMARY;
+    let popup = HostWindowId(2);
+    let submenu = HostWindowId(3);
+    assert_eq!(
+        popup_dismissals(&[(popup, owner), (submenu, popup)], Some(submenu), |id| {
+            id != owner
+        }),
+        [popup, submenu]
+    );
+}
+
+#[test]
+fn closing_a_popup_applies_its_surface_lifecycle() {
+    struct App;
+    impl HostApp for App {}
+
+    let id = SurfaceId(4);
+    let screen = UiSurface::ScreenOverlay {
+        width: 90.0,
+        height: 60.0,
+        scale_factor: 1.0,
+    };
+    for (lifecycle, retained_paint) in [
+        (KeepLifecycle::Keep, Some(true)),
+        (KeepLifecycle::Release, Some(false)),
+        (KeepLifecycle::Destroy, None),
+    ] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.focusable = true;
+                style.width = Length::Px(40.0);
+                style.height = Length::Px(20.0);
+                style.background = Color::from_srgb8(40, 82, 100, 255);
+            }),
+        );
+        tree.set_focus(Some(root));
+        let tree_id = tree.id();
+        let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+        ui.step(frame_input(root, screen, 0.0), None).unwrap();
+        let paint = ui.draw_list().commands().to_vec();
+        assert!(!paint.is_empty());
+        let mut surfaces = [(id, (ui, lifecycle))].into_iter().collect();
+
+        let _ = suspend_surface(&mut App, &mut surfaces, id);
+
+        let Some(retained_paint) = retained_paint else {
+            assert!(!surfaces.contains_key(&id));
+            continue;
+        };
+        let (ui, _) = &surfaces[&id];
+        assert_eq!(ui.tree.id(), tree_id);
+        assert_eq!(ui.tree.focused(), None);
+        assert_eq!(ui.focused, Some(root));
+        if retained_paint {
+            assert_eq!(ui.draw_list().commands(), paint);
+        } else {
+            assert!(ui.draw_list().commands().is_empty());
+        }
+
+        // Closing a reopened popup before its first presentation keeps the remembered focus.
+        let _ = suspend_surface(&mut App, &mut surfaces, id);
+        assert_eq!(surfaces[&id].0.focused, Some(root));
+    }
 }

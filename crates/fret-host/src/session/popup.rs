@@ -15,6 +15,7 @@ use super::{HostApp, HostError, HostedSurface, restore_surface};
 use crate::dock::{HostWindowId, SurfaceId};
 
 /// Presents an application-supplied popup surface in a borderless native window.
+/// It closes when its owner minimizes or focus leaves the owner and its popups.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NativePopup {
     pub owner: HostWindowId,
@@ -86,7 +87,7 @@ impl<A: HostApp> Driver<A> {
         let owner = host
             .windows
             .get(&request.owner)
-            .filter(|owner| !owner.retiring)
+            .filter(|owner| !owner.retiring && owner.window.is_minimized() != Some(true))
             .ok_or(HostError::PopupUnavailable)?;
         let owner_surface = owner.active.ok_or(HostError::PopupUnavailable)?;
         let owner_ui = &host
@@ -97,6 +98,7 @@ impl<A: HostApp> Driver<A> {
         let target =
             popup_target(owner, owner_ui, request, None).ok_or(HostError::PopupUnavailable)?;
         let zoom = owner.coordinates.zoom();
+        #[cfg(target_os = "windows")]
         let owner_window = owner.window.clone();
         let registered = host.surfaces.contains_key(&request.surface);
         if !restore_surface(&mut self.app, &mut host.surfaces, request.surface) {
@@ -118,7 +120,11 @@ impl<A: HostApp> Driver<A> {
                 event_loop,
                 request.surface,
                 id,
-                Some(popup_attributes(&owner_window, frame)),
+                Some(popup_attributes(
+                    frame,
+                    #[cfg(target_os = "windows")]
+                    &owner_window,
+                )),
             )?;
             Ok(frame)
         });
@@ -143,6 +149,7 @@ impl<A: HostApp> Driver<A> {
             target,
             frame,
         });
+        self.check_popup_lifetimes = true;
         Ok(())
     }
 
@@ -176,9 +183,34 @@ impl<A: HostApp> Driver<A> {
         self.drop_frame(event_loop, id);
         self.session.dock.quiesce(id);
         self.session.retire(event_loop, id);
-        self.suspend(event_loop, popup.request.surface, true);
+        self.suspend(event_loop, popup.request.surface);
         self.sync_popups(event_loop, id);
+        self.check_popup_lifetimes = true;
         true
+    }
+
+    pub(super) fn dismiss_inactive_popups(&mut self, event_loop: &ActiveEventLoop) {
+        let windows = &self.session.windows;
+        let popups: Vec<_> = windows
+            .iter()
+            .filter_map(|(&id, window)| {
+                let popup = window.popup.as_ref().filter(|_| !window.retiring)?;
+                Some((id, popup.request.owner))
+            })
+            .collect();
+        if popups.is_empty() {
+            return;
+        }
+        let focused = windows.iter().find_map(|(&id, window)| {
+            (!window.retiring && window.window.has_focus()).then_some(id)
+        });
+        for id in popup_dismissals(&popups, focused, |owner| {
+            windows
+                .get(&owner)
+                .is_some_and(|owner| !owner.retiring && owner.window.is_minimized() != Some(true))
+        }) {
+            self.close_popup_at(event_loop, id);
+        }
     }
 
     pub(super) fn sync_popups(&mut self, event_loop: &ActiveEventLoop, owner: HostWindowId) {
@@ -244,6 +276,29 @@ impl<A: HostApp> Driver<A> {
         popup.frame = frame;
         Some(())
     }
+}
+
+fn popup_dismissals(
+    popups: &[(HostWindowId, HostWindowId)],
+    focused: Option<HostWindowId>,
+    owner_available: impl Fn(HostWindowId) -> bool,
+) -> Vec<HostWindowId> {
+    let ancestors = |window| {
+        successors(Some(window), |&window| {
+            popups
+                .iter()
+                .find_map(|&(popup, owner)| (window == popup).then_some(owner))
+        })
+    };
+    let focused_owner = focused.and_then(|window| ancestors(window).last());
+    popups
+        .iter()
+        .filter_map(|&(popup, owner)| {
+            let mut owners = ancestors(owner);
+            (owners.clone().last() != focused_owner || !owners.all(&owner_available))
+                .then_some(popup)
+        })
+        .collect()
 }
 
 fn measure(ui: &mut HostedSurface, target: &Target, placement: Placement) -> Option<Frame> {
@@ -327,11 +382,10 @@ fn anchor_bounds(ui: &HostedSurface, anchor: NodeId) -> Option<Rect> {
     let flags = SemanticsFlags::HIDDEN | SemanticsFlags::DISABLED;
     let tree = &ui.tree;
     let routed_root = successors(Some(anchor), |&node| tree.parent(node))
-        .find(|&node| node == ui.root || tree.layers().contains(node))?;
+        .find(|&node| node == ui.root || tree.layers().is_layer_root(node))?;
     (routed_root == ui.root
         || tree
-            .layers()
-            .paint_order_in(ui.root)
+            .surface_layers(ui.root)
             .any(|layer| layer.root == routed_root))
     .then_some(())?;
     if tree.semantic_flags(ui.root).intersects(flags)
@@ -353,7 +407,10 @@ fn monitor_bounds(monitor: &MonitorHandle) -> Rect {
     )
 }
 
-fn popup_attributes(_owner: &Window, frame: Frame) -> WindowAttributes {
+fn popup_attributes(
+    frame: Frame,
+    #[cfg(target_os = "windows")] owner: &Window,
+) -> WindowAttributes {
     let attributes = Window::default_attributes()
         .with_visible(false)
         .with_active(false)
@@ -368,9 +425,9 @@ fn popup_attributes(_owner: &Window, frame: Frame) -> WindowAttributes {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let attributes = attributes.with_skip_taskbar(true);
         if let Ok(RawWindowHandle::Win32(handle)) =
-            _owner.window_handle().map(|handle| handle.as_raw())
+            owner.window_handle().map(|handle| handle.as_raw())
         {
-            return attributes.with_owner_window(handle.hwnd.get() as _);
+            return attributes.with_owner_window(handle.hwnd.get());
         }
         attributes
     }

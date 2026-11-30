@@ -32,6 +32,25 @@ fn resolved(style: &TextStyle) -> ResolvedTextStyle<'_> {
     style.resolve(Direction::Ltr, None, 16.0)
 }
 
+#[test]
+fn rejecting_invalid_font_data_preserves_the_warmed_font_scope_and_glyphs() {
+    let mut cache = TextLayoutCache::new();
+    assert_eq!(cache.register_font_bytes(AHEM), 1);
+    let mut tree = UiTree::new();
+    let id = tree.spawn(NodeKind::Text("test".into()), NodeStyle::default());
+    let style = TextStyle::default();
+    let glyphs = cache
+        .shape_glyph_runs(id, "test", resolved(&style), None, 1.0)
+        .to_vec();
+    let scope = cache.font_scope();
+    assert_eq!(cache.register_font_bytes(b"broken font"), 0);
+    assert_eq!(cache.font_scope(), scope);
+    assert_eq!(
+        cache.glyphs(id, "test", resolved(&style), None, 1.0),
+        Some(glyphs.as_slice())
+    );
+}
+
 fn setup() -> (TextLayoutCache, NodeId, TextStyle) {
     let mut cache = TextLayoutCache::new();
     register_ahem(&mut cache);
@@ -533,6 +552,7 @@ fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
     );
     let id = text_input(&mut tree, "A");
     tree.append_child(root, id).unwrap();
+    assert!(tree.set_focus_in(root, id));
     let _ = tree.apply_property(id, "wrap", &UiValue::Bool(false));
     tree.set_bounds(root, Rect::new(0.0, 12.0, 80.0, 6.0));
     tree.set_bounds(id, Rect::new(10.0, 4.0, 32.0, 60.0));
@@ -1007,6 +1027,7 @@ fn read_only_editor_paints_focus_and_ignores_pointer_selection_when_unfocused_or
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let field = text_input(&mut tree, "ABCD");
     tree.append_child(root, field).unwrap();
+    assert!(tree.set_focus_in(root, field));
     tree.set_bounds(root, Rect::new(0.0, 0.0, 200.0, 80.0));
     tree.set_bounds(field, Rect::new(0.0, 0.0, 90.0, 24.0));
     tree.set_semantics(
@@ -1096,6 +1117,7 @@ fn reparenting_under_read_only_cancels_the_edit_without_blur_commit() {
     tree.append_child(root, branch).unwrap();
     tree.append_child(branch, editor).unwrap();
     tree.append_child(branch, background).unwrap();
+    assert!(tree.set_focus_in(root, editor));
     tree.append_child(root, read_only).unwrap();
     tree.set_semantics(
         read_only,

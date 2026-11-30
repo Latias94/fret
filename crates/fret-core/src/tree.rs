@@ -255,8 +255,8 @@ node_style! {
         grid_template_rows: Vec<GridTrack> = Vec::new(),
         grid_template_columns: Vec<GridTrack> = Vec::new(),
         align_items: AlignItems = AlignItems::default() => "align-items" | "align" =>
-            parse_enum!(v, AlignItems, "start" | "bottom-left" => START,
-                "center" => CENTER, "end" => END, "stretch" => STRETCH),
+            parse_enum!(v, AlignItems, "start" => START, "center" => CENTER,
+                "end" | "bottom-left" => END, "stretch" => STRETCH),
         align_self: Option<AlignSelf> = None,
         justify_content: JustifyContent = JustifyContent::default() => "justify-content" =>
             parse_enum!(v, JustifyContent, "start" => START, "center" => CENTER, "end" => END,
@@ -638,15 +638,13 @@ impl UiTree {
             let previous = self.routed_root(child);
             let next = parent.filter(|_| !self.layers.is_layer_root(child))
                 .map_or(child, |parent| self.routed_root(parent));
-            let leaves_branch = old.is_some() && previous != next;
-            if leaves_branch { self.close_layers_in(child); }
-            let focused: SmallVec<[_; 1]> = if old.is_some() {
-                self.focused_seats().filter(|&(_, id)| self.is_within(id, child)).map(|(seat, id)| {
-                    let surface = self.focus_surface(seat).unwrap_or_else(|| self.interaction_root(child));
-                    (seat, id, surface, self.focus_trap(surface, seat))
-                }).collect()
-            } else { SmallVec::new() };
-            if leaves_branch {
+            let retires_sessions = previous != next || parent.is_some_and(|id| !self.is_available(id));
+            if retires_sessions { self.close_layers_in(child); }
+            let focused: SmallVec<[_; 1]> = self.focused_seats().filter(|&(_, id)| self.is_within(id, child)).map(|(seat, id)| {
+                let surface = self.focus_surface(seat).unwrap_or_else(|| self.interaction_root(child));
+                (seat, id, surface, self.focus_trap(surface, seat))
+            }).collect();
+            if retires_sessions {
                 self.cancel_text_edits_in(child);
                 self.remove_subtree_input(child);
             } else if old.is_some() {
@@ -660,13 +658,12 @@ impl UiTree {
             self.invalidate_affines();
             self.children_changed(old.into_iter().chain(parent));
             self.mark_dirty(child, Dirty::ALL);
-            if old.is_some() { self.cancel_occluded_input(); }
-            let blocked = SemanticsFlags::READ_ONLY | SemanticsFlags::DISABLED | SemanticsFlags::HIDDEN;
-            if self.ancestors(child).skip(1).any(|id| self.availability_flags(id).intersects(blocked)) {
+            if !retires_sessions && old.is_some() { self.cancel_unavailable_input(); }
+            if !retires_sessions && parent.is_some_and(|id| self.semantic_flags(id).contains(SemanticsFlags::READ_ONLY)) {
                 self.cancel_text_edits_in(child);
             }
             for (seat, id, surface, trap) in focused {
-                let loses_focus = leaves_branch || trap.is_some_and(|scope| !self.is_within(id, scope))
+                let loses_focus = retires_sessions || trap.is_some_and(|scope| !self.is_within(id, scope))
                     || !self.can_interact_for_seat(surface, seat, id, Interaction::Focus);
                 if loses_focus {
                     if seat == SeatId::PRIMARY { let _ = self.cancel_text_editing(id); }
@@ -909,6 +906,7 @@ impl UiTree {
         flags.set(Dirty::A11Y, changed.intersects(SEMANTIC_PSEUDO));
         self.invalidate(id, flags, InvalidationCause::Interaction);
         if changed.contains(PseudoState::DISABLED) {
+            self.invalidate_paint_order();
             if enabled {
                 self.suspend_input(id);
             }

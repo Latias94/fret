@@ -33,7 +33,7 @@ pub(super) struct Solve<'a> {
     pub(super) styles: &'a SecondaryMap<NodeId, NodeStyle>,
     pub(super) viewport: ViewportMetrics,
     pub(super) root_direction: Direction,
-    pub(super) capped: Option<(NodeId, Size<f32>)>,
+    pub(super) capped: Option<(NodeId, Size<Option<f32>>)>,
     pub(super) measure: &'a mut Measure<'a>,
 }
 
@@ -52,9 +52,7 @@ impl Solve<'_> {
         let (mut style, _) = self.styles[id].to_taffy(direction, self.viewport, grid);
         if let Some((_, size)) = self.capped.filter(|(root, _)| *root == id) {
             use taffy::prelude::{auto, length};
-            style.size = size.map(length);
-            style.min_size = auto();
-            style.max_size = auto();
+            style.max_size = size.map(|cap| cap.map_or_else(auto, length));
         }
         style
     }

@@ -7,8 +7,8 @@ use smol_str::{SmolStr, format_smolstr};
 
 use super::style::{Rule, Theme, coerce_kind, parse_literal, prop_name};
 use super::{
-    CustomTagSpec, Definitions, Desired, Identity, MountedNode, Program, Property, PropertyValue,
-    Template, WriteBindings, canonical_property, is_flow,
+    CustomTagSpec, Desired, Identity, MountedNode, Program, Property, PropertyValue, Template,
+    WriteBindings, canonical_property, is_flow,
 };
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, PropExpr, SourceSpan as Span,
@@ -20,7 +20,7 @@ use crate::macros::accessors;
 use crate::motion;
 use crate::motion::Effect;
 use crate::sandbox::{Checked, Sandbox, SandboxLimit};
-use crate::store::{Computed, DataStore, Extern};
+use crate::store::{Computed, DataStore, Definitions, Extern};
 use crate::value::{
     MountId, PathId, PathOrigin, PathPrivacy, UiValue, ValueKey, ValueKind, is_system_token,
     token_path,
@@ -34,9 +34,14 @@ type TagSpec = Option<CustomTagSpec>;
 impl Program {
     pub(super) fn compile(
         source: Arc<UiBlueprint>,
+        template: &str,
+        store: &DataStore,
         custom_tags: &[CustomTagSpec],
         sandbox: Option<Sandbox>,
     ) -> Checked<Self> {
+        if let Some(sandbox) = &sandbox {
+            sandbox.validate(&source, store, template)?;
+        }
         let keyframes = motion::keyframes(&source)?;
         let mut program = Self {
             source: source.clone(),

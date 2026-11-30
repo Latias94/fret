@@ -69,7 +69,7 @@ impl UiTree {
     accessors! {
         pub fn keymap(&self) -> &Keymap = &self.input.keymap;
         pub fn keymap_mut(&mut self) -> &mut Keymap = &mut self.input.keymap;
-        pub fn wants_keyboard(&self, root: NodeId) -> bool = [self.layers().input_scope(root),
+        pub fn wants_keyboard(&self, root: NodeId) -> bool = [self.layer_input_scope(root),
             self.focused().filter(|&id| self.is_text_editing(id) || self.interactive_viewport(id))]
             .into_iter().flatten().any(|id| self.can_interact_in(root, id, Interaction::Restore));
         pub fn set_key_context(&mut self, id: NodeId, context: Option<ContextTag>) -> () = {
@@ -108,8 +108,7 @@ impl UiTree {
             self.route(root, id, path);
         }
         let shortcuts = !self
-            .layers()
-            .paint_order_in(root)
+            .interactive_layers(root)
             .any(|layer| layer.block_shortcuts);
         let editor = target
             .filter(|_| primary)
@@ -132,10 +131,9 @@ impl UiTree {
         let consumed = match event {
             WindowFocus(false) => {
                 self.reset_key_chord();
-                self.focused()
-                    .is_some_and(|id| self.finish_text(id, Some(CommitPolicy::Blur), source))
-                    | self.end_drag(true).is_some()
-                    | self.clear_pointers(false)
+                target.is_some_and(|id| self.finish_text(id, Some(CommitPolicy::Blur), source))
+                    | (self.drag_surface() == Some(root) && self.end_drag(true).is_some())
+                    | self.clear_pointers(root, false)
                     | self.leave_external_files(root).consumed
                     | self.dismiss_blurred_layers(root, source)
             }
@@ -153,16 +151,15 @@ impl UiTree {
             TextCommit(text) => editing.is_some_and(|id| self.commit_text(root, id, &text, source)),
             _ if cancel => {
                 primary
-                    && (self.end_drag(true).is_some()
+                    && ((self.drag_surface() == Some(root) && self.end_drag(true).is_some())
                         || self.input.keymap.pending.take().is_some()
                         || editing
                             .filter(|_| composing)
                             .is_some_and(|id| self.preedit_text(root, id, "", None))
-                        || self.clear_pointers(true)
+                        || self.clear_pointers(root, true)
                         || editing.is_some_and(|id| self.finish_text(id, None, source)))
                     || self
-                        .layers()
-                        .top_overlay(root)
+                        .top_interactive_overlay(root)
                         .filter(|layer| {
                             layer.light_dismiss
                                 && (primary

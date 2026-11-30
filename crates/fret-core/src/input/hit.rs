@@ -86,7 +86,7 @@ impl UiTree {
         point: [f32; 2],
         hit: Option<NodeId>,
     ) -> Option<NodeId> {
-        let layer = self.layers().top_overlay(root)?;
+        let layer = self.top_interactive_overlay(root)?;
         let anchor = layer.anchor.filter(|_| layer.parent_layer.is_some())?;
         if hit.is_some_and(|hit| self.is_within(hit, layer.root)) {
             return None;
@@ -138,14 +138,20 @@ impl UiTree {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> (Option<NodeId>, bool) {
-        if !point.into_iter().all(f32::is_finite) {
+        if !point.into_iter().all(f32::is_finite)
+            || (!INSPECT && !self.is_available(root))
+            || (INSPECT && self.semantic_flags(root).contains(SemanticsFlags::HIDDEN))
+        {
             return (None, false);
         }
         let hit = |id| self.hit_branch::<INSPECT>(id, point, self.node_inverse(id)?, filter);
         let mut shield = None;
-        for layer in self.layers().paint_order_in(root).rev() {
+        for layer in self.surface_layers(root).rev() {
             if !INSPECT
                 && (layer.kind == LayerKind::Tooltip
+                    || self
+                        .availability_flags(layer.root)
+                        .intersects(SemanticsFlags::HIDDEN | SemanticsFlags::DISABLED)
                     || shield
                         .is_some_and(|group| self.layers().menu_group(layer.root) != Some(group)))
             {
@@ -232,9 +238,30 @@ impl UiTree {
                 (0.0..=size[0]).contains(&hit_x)
                     && (0.0..=size[1]).contains(&hit_y)
                     && rounded_hit(style.corners, size, [hit_x, hit_y])
+                    && (inside || self.hit_slop_visible(root))
             };
             (hit && filter.is_none_or(|filter| filter(root, local))).then_some(root)
         })
+    }
+
+    fn hit_slop_visible(&self, id: NodeId) -> bool {
+        let Some(mut visible) = self.visual_bounds(id) else {
+            return false;
+        };
+        for clip in self
+            .ancestors(id)
+            .skip(1)
+            .filter(|&node| self.styles[node].clips_children())
+        {
+            let Some(overlap) = self
+                .visual_bounds(clip)
+                .and_then(|clip| clip.intersection(visible))
+            else {
+                return false;
+            };
+            visible = overlap;
+        }
+        true
     }
 }
 

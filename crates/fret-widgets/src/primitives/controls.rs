@@ -192,21 +192,40 @@ impl Widgets {
             return;
         }
         self.cancel_interrupted_number(tree);
-        if let Some(cursor) = &mut self.removals {
-            let mut outlines = BTreeSet::new();
-            for id in tree.drain_removals(cursor) {
-                self.kinds.remove(&id);
-                self.controls.remove(&id);
-                if let Some(Target::Row(branch)) = self.targets.remove(&id)
-                    && tree.kind(branch.tree).is_some()
-                {
-                    outlines.insert(branch.tree);
+        let Some(cursor) = &mut self.removals else {
+            return;
+        };
+        let live = |id| tree.kind(id).is_some();
+        match tree.drain_removals(cursor) {
+            Ok(removed) => {
+                let mut outlines = BTreeSet::new();
+                for id in removed {
+                    self.kinds.remove(&id);
+                    self.controls.remove(&id);
+                    if let Some(Target::Row(branch)) = self.targets.remove(&id)
+                        && live(branch.tree)
+                    {
+                        outlines.insert(branch.tree);
+                    }
+                }
+                for id in outlines {
+                    if let Some(Control::Outline(outline)) = self.controls.get_mut(&id) {
+                        outline.rows.retain(|_, row| live(*row));
+                    }
                 }
             }
-            for id in outlines {
-                if let Some(Control::Outline(outline)) = self.controls.get_mut(&id) {
-                    outline.rows.retain(|_, row| tree.kind(*row).is_some());
-                }
+            Err(_) => {
+                self.kinds.retain(|&id, _| live(id));
+                self.targets.retain(|&id, _| live(id));
+                self.controls.retain(|&id, control| {
+                    if !live(id) {
+                        return false;
+                    }
+                    if let Control::Outline(outline) = control {
+                        outline.rows.retain(|_, row| live(*row));
+                    }
+                    true
+                });
             }
         }
     }
@@ -307,7 +326,7 @@ impl Widgets {
         if !self.owns_tree(tree) {
             return InputResponse::default();
         }
-        self.cancel_interrupted_number(tree);
+        self.prune(tree);
         let seat = event.seat();
         let focus = tree.focused_for_seat(seat);
         let composing = focus.is_some_and(|id| tree.marked_range_utf16(id).is_some());
@@ -725,7 +744,6 @@ pub(super) fn is_cancel(event: &InputEvent) -> bool {
         InputEvent::Cancel { .. }
             | InputEvent::KeyDown {
                 stroke: fret_core::input::KeyStroke {
-                    physical_key: None,
                     key: KeyCode::Escape,
                     ..
                 },

@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use fret_render::DrawCmd::{PopClip, PopTransform, PushClip, PushTransform};
 use fret_render::{Affine2d, DrawCmd, DrawList, Rect};
 
-use crate::layout::Display;
+use crate::semantics::SemanticsFlags;
 use crate::text::TextLayoutCache;
 use crate::tree::accessors;
 use crate::{NodeId, NodeKind, NodeStyle, UiTree};
@@ -54,9 +54,12 @@ impl PaintScratch {
 
         self.stack.clear();
         self.order.clear();
+        self.root = Some(root);
+        if tree.semantic_flags(root).contains(SemanticsFlags::HIDDEN) {
+            return;
+        }
         let overlays = tree
-            .layers()
-            .paint_order_in(root)
+            .surface_layers(root)
             .rev()
             .map(|layer| layer.root)
             .filter(|&id| id != root);
@@ -71,7 +74,7 @@ impl PaintScratch {
                 }
             };
             let style = &tree.styles[id];
-            if style.display == Display::None {
+            if tree.availability_flags(id).contains(SemanticsFlags::HIDDEN) {
                 continue;
             }
             let start = self.order.len();
@@ -97,7 +100,6 @@ impl PaintScratch {
                 });
             }
         }
-        self.root = Some(root);
     }
 }
 

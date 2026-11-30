@@ -57,6 +57,7 @@ impl UiTree {
         pub fn drag_session(&self) -> Option<&DragSession> = self.input.drag.as_ref();
         pub fn drag_over(&self) -> Option<(NodeId, DropZone)> = self.input.drag_over;
         pub(super) fn pointer_drag(&self, id: PointerId) -> Option<&DragSession> = self.drag_session().filter(|drag| drag.pointer == id);
+        pub(super) fn drag_surface(&self) -> Option<NodeId> = self.layers().surface(self.input.drag_preview?);
         pub(super) fn local_drag_source(&self, drag: &DragSession) -> Option<NodeId> =
             (self.id() == drag.origin && self.kind(drag.source).is_some()).then_some(drag.source);
         fn move_drag_preview(&mut self, [x, y]: [f32; 2]) -> () = {
@@ -168,7 +169,7 @@ impl UiTree {
             let _ = self.remove_subtree(preview);
             return Err(drag);
         }
-        self.set_capture(drag.pointer, None, None);
+        self.set_capture(drag.pointer, None);
         self.track_button(drag.pointer, PointerPhase::Down(PointerButton::Primary));
         self.input.drag_preview = Some(preview);
         self.input.drag = Some(drag);

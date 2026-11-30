@@ -53,6 +53,137 @@ fn actions(tree: &mut UiTree) -> Vec<ActionId> {
 }
 
 #[test]
+fn unavailable_surface_layers_neither_paint_nor_handle_input() {
+    use fret_core::{
+        layout::Display,
+        semantics::{SemanticsFlags as F, SemanticsNode},
+    };
+
+    for (display, flags) in [
+        (Display::None, F::empty()),
+        (Display::Flex, F::HIDDEN),
+        (Display::Flex, F::DISABLED),
+    ] {
+        let mut tree = UiTree::new();
+        let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let popup = boxed(&mut tree, None, Rect::new(30.0, 30.0, 40.0, 40.0));
+        tree.style_mut(root, |style| style.display = display)
+            .unwrap();
+        tree.set_semantics(
+            root,
+            Some(SemanticsNode::default().with(|node| node.flags = flags)),
+        );
+        tree.style_mut(popup, |style| style.background = Color::WHITE)
+            .unwrap();
+        tree.set_event_actions(popup, &[(EventKind::Dismiss, ActionId(1))]);
+        tree.open_layer(
+            root,
+            layer(popup, LayerKind::Modal).with(|layer| {
+                layer.light_dismiss = true;
+                layer.block_shortcuts = true;
+            }),
+        )
+        .unwrap();
+
+        assert!(
+            tree.semantic_flags(popup)
+                .intersects(F::HIDDEN | F::DISABLED)
+        );
+        assert_ne!(tree.inspect_hit_test(root, [40.0, 40.0]), Some(popup));
+        assert_eq!(tree.hit_test(root, 40.0, 40.0), None);
+        assert!(!send(&mut tree, root, PointerPhase::Down(PRIMARY), [5.0, 5.0]).consumed);
+        assert!(!tree.wants_keyboard(root));
+        assert!(
+            !tree
+                .dispatch_input(
+                    root,
+                    InputEvent::KeyDown {
+                        stroke: KeyStroke::logical(KeyCode::Escape, Modifiers::default()),
+                        repeat: false,
+                    }
+                )
+                .consumed
+        );
+        assert!(
+            !tree
+                .dispatch_input(root, InputEvent::WindowFocus(false))
+                .consumed
+        );
+        assert!(tree.layers().contains(popup));
+        assert!(tree.pending_actions().is_empty());
+
+        let mut text = TextLayoutCache::new();
+        let mut draw = DrawList::new();
+        extract_draw_list(&tree, root, &mut text, 1.0, &mut draw);
+        assert!(draw.commands().is_empty());
+        tree.set_semantics(root, None);
+        tree.style_mut(root, |style| style.display = Display::Flex)
+            .unwrap();
+        extract_draw_list(&tree, root, &mut text, 1.0, &mut draw);
+        assert!(matches!(draw.commands(), [DrawCmd::SdfQuad { .. }]));
+        assert_eq!(tree.hit_test(root, 40.0, 40.0), Some(popup));
+    }
+}
+
+#[test]
+fn closing_a_non_blocking_layer_cascades_through_descendants_and_restores_focus() {
+    let mut tree = UiTree::new();
+    let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 160.0, 140.0));
+    let outside = boxed(&mut tree, Some(root), Rect::new(0.0, 0.0, 10.0, 10.0));
+    let outer = boxed(&mut tree, None, Rect::new(10.0, 10.0, 40.0, 40.0));
+    let anchor = boxed(&mut tree, Some(outer), Rect::new(10.0, 10.0, 20.0, 20.0));
+    let child = boxed(&mut tree, None, Rect::new(35.0, 35.0, 40.0, 40.0));
+    let surface = boxed(&mut tree, Some(outer), Rect::new(15.0, 15.0, 20.0, 20.0));
+    let persistent = boxed(&mut tree, Some(outer), Rect::new(60.0, 60.0, 20.0, 20.0));
+    let nested = boxed(&mut tree, None, Rect::new(70.0, 70.0, 20.0, 20.0));
+    assert!(tree.set_focus_in(root, outside));
+    tree.open_layer(root, layer(outer, LayerKind::Popover))
+        .unwrap();
+    assert!(tree.set_focus_in(root, anchor));
+    tree.open_layer(
+        root,
+        layer(child, LayerKind::Modal).with(|layer| layer.anchor = Some(anchor)),
+    )
+    .unwrap();
+    tree.open_layer(root, layer(persistent, LayerKind::Persistent))
+        .unwrap();
+    tree.open_layer(surface, layer(nested, LayerKind::Persistent))
+        .unwrap();
+    assert_eq!(tree.focused(), Some(child));
+
+    assert!(tree.close_layer(outer));
+    assert!(tree.layers().paint_order().next().is_none());
+    assert_eq!(tree.focused(), Some(outside));
+}
+
+#[test]
+fn clicking_a_popover_can_take_focus_from_a_non_modal_trap() {
+    use fret_core::behaviors::FocusScope;
+
+    let mut tree = UiTree::new();
+    let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 160.0, 140.0));
+    let trap = boxed(&mut tree, Some(root), Rect::new(0.0, 0.0, 30.0, 30.0));
+    let inside = boxed(&mut tree, Some(trap), Rect::new(0.0, 0.0, 20.0, 20.0));
+    let popup = boxed(&mut tree, None, Rect::new(35.0, 35.0, 40.0, 40.0));
+    tree.set_focus_scope(
+        trap,
+        Some(FocusScope {
+            trap: true,
+            ..Default::default()
+        }),
+    );
+    assert!(tree.set_focus_in(root, inside));
+    tree.open_layer(root, layer(popup, LayerKind::Popover))
+        .unwrap();
+    assert_eq!(tree.focused(), Some(inside));
+    assert_eq!(
+        send(&mut tree, root, PointerPhase::Down(PRIMARY), [40.0, 40.0]).target,
+        Some(popup)
+    );
+    assert_eq!(tree.focused(), Some(popup));
+}
+
+#[test]
 fn cascading_menu_routes_to_ancestors_and_closes_the_entire_group_in_one_press() {
     let mut tree = UiTree::new();
     let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0));

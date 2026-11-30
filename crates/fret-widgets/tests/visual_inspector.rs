@@ -1,4 +1,4 @@
-use fret_core::input::{KeyCode, KeyStroke, Modifiers};
+use fret_core::input::{KeyCode, KeyStroke, Modifiers, PhysicalKey};
 use fret_core::layout::{Display, Length, Size, ViewportMetrics, layout_tree};
 use fret_core::paint::extract_draw_list;
 use fret_core::semantics::SemanticsFlags;
@@ -305,16 +305,6 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
         scene.tree.style(target).unwrap().padding
     );
 
-    assert_eq!(scene.click("Pick"), VisualAction::Handled);
-    assert!(scene.send(InputEvent::KeyDown {
-        stroke: KeyStroke {
-            physical_key: None,
-            key: KeyCode::Escape,
-            modifiers: Modifiers::default()
-        },
-        repeat: false,
-    }));
-    assert_eq!(scene.inspector.selected(), Some(target));
     assert_eq!(scene.click("Close"), VisualAction::Close);
     scene
         .inspector
@@ -328,6 +318,28 @@ fn visual_inspector_picks_previews_patches_and_exports_an_authored_node() {
     assert!(scene.tree.layers().paint_order().next().is_none());
     assert!(scene.tree.kind(panel).is_none());
     assert_eq!(scene.tree.parent(child), Some(target));
+}
+
+#[test]
+fn hardware_escape_cancels_visual_inspector_picking() {
+    let mut scene = Scene::new();
+    scene.pick_target();
+    let panel = scene.inspector.root();
+    assert_eq!(scene.click("Pick"), VisualAction::Handled);
+    assert_eq!(scene.tree.style(panel).unwrap().display, Display::None);
+
+    assert!(scene.send(InputEvent::KeyDown {
+        stroke: KeyStroke {
+            key: KeyCode::Escape,
+            modifiers: Modifiers::default(),
+            physical_key: Some(PhysicalKey(0x29)),
+        },
+        repeat: false,
+    }));
+
+    assert_eq!(scene.tree.style(panel).unwrap().display, Display::Flex);
+    assert!(scene.tree.layers().contains(panel));
+    assert_eq!(scene.inspector.selected(), Some(scene.target));
 }
 
 #[test]

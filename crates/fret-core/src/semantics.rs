@@ -136,7 +136,12 @@ impl UiTree {
                 Some(node) => self.semantics.insert(id, node),
                 None => self.semantics.remove(id),
             };
-            self.invalidate(id, DirtyFlags::A11Y, InvalidationCause::Semantics);
+            let mut dirty = DirtyFlags::A11Y;
+            if changed.intersects(F::HIDDEN | F::DISABLED) {
+                self.invalidate_paint_order();
+                dirty |= DirtyFlags::PAINT | DirtyFlags::HIT;
+            }
+            self.invalidate(id, dirty, InvalidationCause::Semantics);
             if next.intersects(changed & (F::HIDDEN | F::DISABLED)) { self.suspend_input(id); }
             if next.intersects(changed & F::READ_ONLY) { self.cancel_text_edits_in(id); }
             if changed.intersects(F::HIDDEN | F::DISABLED | F::READ_ONLY) {
@@ -147,7 +152,7 @@ impl UiTree {
         };
         pub fn semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
             let inherited = F::DISABLED | F::READ_ONLY | F::AGENT_HIDDEN | F::DEBUG_OVERLAY | F::HIDDEN;
-            let mut flags = self.ancestors(id).skip(1).fold(self.own_semantic_flags(id), |flags, parent| {
+            let mut flags = self.surface_ancestors(id).skip(1).fold(self.own_semantic_flags(id), |flags, parent| {
                 flags | self.availability_flags(parent).intersection(inherited)
             });
             // A layer changes routing ancestry while retaining its owner's privacy.
@@ -164,7 +169,7 @@ impl UiTree {
         fn own_semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
             let state = self.pseudo_state(id);
             let mut flags = self.availability_flags(id);
-            let modal = self.layers().surface(id).and_then(|root| self.layers().top_overlay(root))
+            let modal = self.layers().surface(id).and_then(|root| self.top_interactive_overlay(root))
                 .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
             for (enabled, flag) in [
                 (state.contains(PseudoState::CHECKED), F::CHECKED),

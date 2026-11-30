@@ -1317,8 +1317,129 @@ fn reparenting_to_a_detached_container_retires_capture_editing_and_focus() {
     assert_eq!(tree.take_pointer_lock_request(), Some(false));
     assert!(!tree.is_text_editing(editor));
     assert_eq!(tree.kind(editor), Some(&NodeKind::Text("original".into())));
-    tree.set_focus(Some(editor));
-    assert_eq!(tree.focused(), None);
+    assert!(!tree.set_focus_in(root, editor));
+}
+
+#[test]
+fn attaching_a_standalone_session_or_moving_it_under_a_disabled_sibling_retires_it() {
+    use fret_core::semantics::{SemanticsFlags as F, SemanticsNode};
+
+    for already_attached in [false, true] {
+        let mut tree = UiTree::new();
+        let owner = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let blocked = child(&mut tree, owner, Rect::new(25.0, 0.0, 20.0, 20.0));
+        tree.set_semantics(
+            blocked,
+            Some(SemanticsNode::default().with(|sem| sem.flags = F::DISABLED)),
+        );
+        let branch = tree.spawn(NodeKind::Text("original".into()), NodeStyle::default());
+        tree.set_bounds(branch, Rect::new(0.0, 0.0, 20.0, 20.0));
+        if already_attached {
+            tree.append_child(owner, branch).unwrap();
+        }
+        let surface = if already_attached { owner } else { branch };
+        let overlay = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.open_layer(
+            surface,
+            Layer::new(overlay, LayerKind::Popover).with(|layer| layer.anchor = Some(branch)),
+        )
+        .unwrap();
+        tree.set_text_input(branch, true);
+        assert!(tree.set_focus_in(surface, branch));
+        assert!(tree.capture_pointer(PointerCapture {
+            id: PointerId::Mouse,
+            target: branch,
+            button: PointerButton::Primary,
+            pointer_lock: true,
+            cancel_on_escape: true,
+        }));
+        let _ = tree.dispatch_input(
+            surface,
+            InputEvent::ImePreedit {
+                text: "仮".into(),
+                selection_utf16: None,
+            },
+        );
+        assert!(tree.marked_range_utf16(branch).is_some());
+
+        let destination = if already_attached { blocked } else { owner };
+        tree.append_child(destination, branch).unwrap();
+        assert_eq!(tree.focused(), None);
+        assert_eq!(tree.pointer_capture(PointerId::Mouse), None);
+        assert!(!tree.is_text_editing(branch));
+        assert!(!tree.layers().contains(overlay));
+        assert_eq!(tree.kind(branch), Some(&NodeKind::Text("original".into())));
+    }
+}
+
+#[test]
+fn foreign_surface_pointer_events_cannot_cancel_or_replace_a_capture() {
+    use fret_core::input::PointerPhase;
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let other = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let button = child(&mut tree, root, Rect::new(0.0, 0.0, 30.0, 30.0));
+    let foreign = child(&mut tree, other, Rect::new(0.0, 0.0, 30.0, 30.0));
+    tree.set_click_action(button, Some(ActionId(1)));
+    tree.set_click_action(foreign, Some(ActionId(2)));
+
+    let id = PointerId::Mouse;
+    assert_eq!(
+        tree.dispatch_input(root, down(id, 5.0, 5.0)).target,
+        Some(button)
+    );
+    for event in [
+        PointerPhase::Move([6.0, 0.0]).at(id, [5.0, 5.0]),
+        InputEvent::PointerCancel { id },
+        InputEvent::WindowFocus(false),
+        down(id, 5.0, 5.0),
+        up(id, 5.0, 5.0),
+    ] {
+        assert!(!tree.dispatch_input(other, event).consumed);
+        assert_eq!(tree.pointer_capture(id).unwrap().target, button);
+    }
+    assert!(tree.dispatch_input(root, up(id, 5.0, 5.0)).consumed);
+    assert!(matches!(
+        tree.pending_actions(),
+        [UiAction::Trigger {
+            action: ActionId(1),
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn a_modified_dead_key_matches_its_unmodified_letter_regardless_of_case() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mods = Modifiers {
+        alt: true,
+        shift: true,
+        ..Default::default()
+    };
+    tree.keymap_mut().bind(KeyBinding {
+        chord: KeyChord::Single(KeyStroke::logical(KeyCode::Character("é".into()), mods)),
+        action: ActionId(43),
+        context: None,
+        allow_in_text_input: false,
+        layer: 0,
+        repeat: false,
+    });
+    let response = tree.dispatch_input(
+        root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Dead(Some('É')), mods),
+            repeat: false,
+        },
+    );
+    assert!(response.consumed);
+    assert!(matches!(
+        tree.pending_actions(),
+        [UiAction::Trigger {
+            action: ActionId(43),
+            ..
+        }]
+    ));
 }
 
 #[test]

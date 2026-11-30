@@ -15,7 +15,7 @@ use crate::{
 
 impl UiTree {
     accessors! {
-        fn capture(&self, id: PointerId) -> Option<Capture> = self.input.captures.iter().find(|c| c.spec.id == id).copied();
+        pub(super) fn capture(&self, id: PointerId) -> Option<Capture> = self.input.captures.iter().find(|c| c.spec.id == id).copied();
         pub fn pointer_capture(&self, id: PointerId) -> Option<PointerCapture> = Some(self.capture(id)?.spec);
         /// Sets the logical-pixel travel required to begin drag and scrub gestures.
         pub fn set_gesture_slop(&mut self, slop: GestureSlop) -> () = {
@@ -33,15 +33,13 @@ impl UiTree {
     /// Claims the pointer for a gesture without inheriting an implicit click or drag.
     #[must_use]
     pub fn capture_pointer(&mut self, spec: PointerCapture) -> bool {
+        let surface = self.interaction_root(spec.target);
         if self.pointer_drag(spec.id).is_some()
             || self.capture(spec.id).is_some_and(|capture| {
-                capture.press.is_none() && capture.spec.target != spec.target
+                capture.surface != surface
+                    || capture.press.is_none() && capture.spec.target != spec.target
             })
-            || !self.can_interact_in(
-                self.interaction_root(spec.target),
-                spec.target,
-                Interaction::Pointer,
-            )
+            || !self.can_interact_in(surface, spec.target, Interaction::Pointer)
         {
             return false;
         }
@@ -55,23 +53,22 @@ impl UiTree {
                 }
                 _ => true,
             });
-        self.set_capture(spec.id, Some(spec), None);
+        self.set_capture(
+            spec.id,
+            Some(Capture {
+                spec,
+                surface,
+                press: None,
+                touch_scroll: false,
+            }),
+        );
         true
     }
-    pub(super) fn set_capture(
-        &mut self,
-        id: PointerId,
-        spec: Option<PointerCapture>,
-        press: Option<Press>,
-    ) -> Option<Capture> {
+    pub(super) fn set_capture(&mut self, id: PointerId, next: Option<Capture>) -> Option<Capture> {
         let captures = &mut self.input.captures;
         let old = take_by(captures, |c| c.spec.id == id);
-        captures.extend(spec.map(|spec| Capture {
-            spec,
-            press,
-            touch_scroll: false,
-        }));
-        if spec.is_some_and(|c| c.pointer_lock) {
+        captures.extend(next);
+        if next.is_some_and(|c| c.spec.pointer_lock) {
             self.input.pointer_lock = Some(true);
         } else if old.is_some_and(|c| c.spec.pointer_lock)
             && !captures.iter().any(|c| c.spec.pointer_lock)
@@ -81,15 +78,8 @@ impl UiTree {
         if let Some(old) = old {
             self.set_press_state(old, false);
         }
-        if let Some(spec) = spec {
-            self.set_press_state(
-                Capture {
-                    spec,
-                    press,
-                    touch_scroll: false,
-                },
-                true,
-            );
+        if let Some(capture) = next {
+            self.set_press_state(capture, true);
         }
         old
     }
@@ -122,12 +112,16 @@ impl UiTree {
         );
     }
 
-    fn cancel_secondary_gesture(&mut self, id: PointerId) -> bool {
-        let pointer = self.drag_session().map(|drag| drag.pointer()).or_else(|| {
-            self.pointer_capture(id)
-                .filter(|capture| capture.cancel_on_escape)
-                .map(|capture| capture.id)
-        });
+    fn cancel_secondary_gesture(&mut self, root: NodeId, id: PointerId) -> bool {
+        let pointer = self
+            .drag_session()
+            .filter(|_| self.drag_surface() == Some(root))
+            .map(|drag| drag.pointer())
+            .or_else(|| {
+                self.pointer_capture(id)
+                    .filter(|capture| capture.cancel_on_escape)
+                    .map(|capture| capture.id)
+            });
         if let Some(pointer) = pointer {
             self.cancel_pointer(pointer, false);
             self.suppress(id, PointerButton::Secondary);
@@ -147,7 +141,7 @@ impl UiTree {
     }
     pub(super) fn cancel_pointer(&mut self, id: PointerId, escape: bool) -> InputResponse {
         let drag = self.pointer_drag(id).is_some() && self.end_drag(true).is_some();
-        let target = self.set_capture(id, None, None).map(|c| {
+        let target = self.set_capture(id, None).map(|c| {
             self.suppress(id, c.spec.button);
             if !escape || c.spec.cancel_on_escape {
                 self.cancel_bound_edits(c.spec.target, id.source());
@@ -167,26 +161,44 @@ impl UiTree {
         {
             self.cancel_pointer(c.spec.id, escape);
             if c.press.is_none() && matches!(c.spec.id, PointerId::Touch(_)) {
-                self.release_buttons(Some(c.spec.id));
+                self.release_buttons(c.spec.id);
             }
             released = true;
         }
         released
     }
-    pub(super) fn clear_pointers(&mut self, escape: bool) -> bool {
-        let released = self.cancel_captures(|_, _| true, escape);
+    pub(super) fn clear_pointers(&mut self, root: NodeId, escape: bool) -> bool {
+        let captures: smallvec::SmallVec<[_; 4]> = self
+            .input
+            .captures
+            .iter()
+            .filter(|capture| capture.surface == root)
+            .map(|capture| capture.spec.id)
+            .collect();
+        let released = self.cancel_captures(|_, capture| capture.surface == root, escape);
         if !escape {
-            self.input.pointer_positions.clear();
-            self.clear_pointer_hovers();
-            self.release_buttons(None);
+            for id in captures {
+                self.release_buttons(id);
+            }
+            while let Some(id) = self
+                .input
+                .pointer_positions
+                .iter()
+                .find(|p| p.root == root)
+                .map(|p| p.id)
+            {
+                self.forget_pointer(id);
+                self.release_buttons(id);
+            }
+            self.clear_hovers(Some(root));
         }
         released
     }
-    pub(super) fn release_buttons(&mut self, pointer: Option<PointerId>) {
+    pub(super) fn release_buttons(&mut self, pointer: PointerId) {
         self.input
             .buttons
             .retain_mut(|&mut ((id, _), ref mut state)| {
-                if pointer.is_some_and(|pointer| pointer != id) {
+                if pointer != id {
                     return true;
                 }
                 let suppressed = *state != ButtonState::Held;
@@ -208,11 +220,23 @@ impl UiTree {
             self.recover_focus(root);
             self.remove_subtree_input(root);
         };
-        pub(crate) fn cancel_occluded_input(&mut self) -> () = {
-            let blocked = |tree: &Self, id| !tree.can_interact_in(tree.interaction_root(id), id, Interaction::Pointer);
-            if self.drag_session().and_then(|drag| self.local_drag_source(drag)).is_some_and(|id| blocked(self, id)) { self.end_drag(true); }
-            if self.drag_over().is_some_and(|(id, _)| blocked(self, id)) { self.set_drag_over(None); }
-            self.cancel_captures(|tree, c| blocked(tree, c.spec.target), false);
+        pub(crate) fn cancel_unavailable_input(&mut self) -> () = {
+            if let Some(surface) = self.drag_surface() {
+                let blocked = |id| !self.can_interact_in(surface, id, Interaction::Pointer);
+                if !self.is_available(surface) || self.drag_session().and_then(|drag| self.local_drag_source(drag)).is_some_and(blocked) {
+                    self.end_drag(true);
+                } else if self.drag_over().is_some_and(|(id, _)| blocked(id)) {
+                    self.set_drag_over(None);
+                }
+            }
+            self.cancel_captures(|tree, capture| !tree.capture_available(capture), false);
+        };
+        fn capture_available(&self, capture: Capture) -> bool = {
+            self.can_interact_in(capture.surface, capture.spec.target, Interaction::Pointer)
+        };
+        pub(super) fn pointer_owned_elsewhere(&self, root: NodeId, id: PointerId) -> bool = {
+            self.capture(id).is_some_and(|capture| capture.surface != root)
+                || self.pointer_drag(id).is_some() && self.drag_surface() != Some(root)
         };
     }
     pub(crate) fn cancel_target_input(&mut self, root: NodeId, subtree: bool) {
@@ -246,6 +270,9 @@ impl UiTree {
     ) -> InputResponse {
         use PointerPhase::*;
         let PointerInput { id, point, phase } = event;
+        if self.pointer_owned_elsewhere(root, id) {
+            return InputResponse::default();
+        }
         let previous = self
             .input
             .pointer_positions
@@ -262,7 +289,9 @@ impl UiTree {
         if self.track_button(id, phase) {
             return InputResponse::routed(None, true);
         }
-        if matches!(phase, Down(PointerButton::Secondary)) && self.cancel_secondary_gesture(id) {
+        if matches!(phase, Down(PointerButton::Secondary))
+            && self.cancel_secondary_gesture(root, id)
+        {
             return InputResponse::routed(None, true);
         }
         let passthrough = match phase {
@@ -278,11 +307,8 @@ impl UiTree {
         let held = drag
             .map(|_| PointerButton::Primary)
             .or(stored.map(|c| c.spec.button));
-        let anchor = drag
-            .and_then(|drag| self.local_drag_source(drag))
-            .or(capture.map(|c| c.target));
         let releases = matches!(phase, Up(button) if held.is_none_or(|held| held == button));
-        if anchor.is_some_and(|id| !self.can_interact_in(root, id, Interaction::Pointer)) {
+        if stored.is_some_and(|capture| !self.capture_available(capture)) {
             self.cancel_pointer(id, false);
             if let Up(button) = phase
                 && releases
@@ -305,8 +331,7 @@ impl UiTree {
             hit = Some(safe);
         }
         if let Some(layer) = self
-            .layers()
-            .top_overlay(root)
+            .top_interactive_overlay(root)
             .filter(|layer| layer.light_dismiss)
             && matches!(phase, Down(_) | Wheel(_))
             && capture.is_none()
@@ -328,7 +353,7 @@ impl UiTree {
         if passthrough {
             response.consumed = shield || capture.is_some();
         }
-        let press = releases.then(|| self.set_capture(id, None, None)).flatten();
+        let press = releases.then(|| self.set_capture(id, None)).flatten();
         let touch = matches!(id, PointerId::Touch(_));
         if !touch || matches!(phase, Move(_)) || releases {
             let hover = if releases {
@@ -420,7 +445,15 @@ impl UiTree {
                     cancel_on_escape: false,
                 };
                 let owner = self.activation_owner(path).unwrap_or(target);
-                self.set_capture(id, Some(spec), Some(Press { point, owner }));
+                self.set_capture(
+                    id,
+                    Some(Capture {
+                        spec,
+                        surface: root,
+                        press: Some(Press { point, owner }),
+                        touch_scroll: false,
+                    }),
+                );
                 self.select_text_at(root, target, point, false);
             }
         }

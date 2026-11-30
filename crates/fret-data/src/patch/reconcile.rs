@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use fret_core::semantics::SemanticsFlags;
 use fret_core::{ActionId, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeId, UiTree};
@@ -10,8 +10,8 @@ use smol_str::{SmolStr, format_smolstr};
 use super::expand::{Expansion, Scope};
 use super::style::{find_prop, kind, refresh_node};
 use super::{
-    CustomTagSpec, Definitions, Desired, MountDelta, MountOwnership, MountedNode, Program,
-    Property, PropertyValue, ThemeStack, canonical_property,
+    CustomTagSpec, Desired, MountDelta, MountOwnership, MountedNode, Program, Property,
+    PropertyValue, ThemeStack, canonical_property,
 };
 use crate::blueprint::{
     BlueprintEntry as Entry, Parsed as Result, SourceSpan as Span, SpanCheck, UiBlueprint, edges,
@@ -40,8 +40,8 @@ impl From<PatchError> for ValidationIssue {
         }
     }
 }
-use crate::store::{DataStore, FlushStats, MountToken, StoreId, next_id};
-use crate::value::{MountId, PathId, UiValue};
+use crate::store::{DataStore, DroppedMounts, FlushStats, MountToken, StoreId, next_id};
+use crate::value::{MountId, UiValue};
 
 data_records! {
     [PartialEq, Eq] enum Change { Spawned, Properties, Removed, }
@@ -75,6 +75,7 @@ data_records! { [Default] pub(crate) struct MountChanges {
 impl MountChanges {
     accessors! {
         pub(super) fn props(&self, id: NodeId) -> &[(SmolStr, UiValue)] = self.values.get(&id).map_or(&[], |props| props.as_slice());
+        pub(crate) fn prop(&self, id: NodeId, name: &str) -> Option<&UiValue> = find_prop(self.props(id), name);
         fn changed(&mut self, id: NodeId) -> () = { self.pending.entry(id).or_insert(Change::Properties); };
     }
     pub(super) fn replace(&mut self, id: NodeId, values: ActiveProps, effects_changed: bool) {
@@ -105,13 +106,26 @@ impl MountChanges {
 
 data_records! {
     /// The compiled source and retained node identities for one mounted template.
+    ///
+    /// Dropping the handle schedules store cleanup for the next flush, mount, or path update.
+    /// Call [`Self::unmount`] to also remove the subtree from its owning tree.
     [] pub struct MountedBlueprint {
         tree: TreeId, store: StoreId, root: NodeId, template: SmolStr, namespace: MountId, program: Program,
         nodes: SparseSecondaryMap<NodeId, MountedNode>, token: MountToken, themes: ThemeStack,
-        tokens: FxHashSet<PathId>, scoped_tokens: FxHashSet<PathId>, definitions: Definitions,
-        unmounted: bool,
+        dropped_mounts: Weak<DroppedMounts>,
     }
 }
+
+impl Drop for MountedBlueprint {
+    fn drop(&mut self) {
+        if self.root != NodeId::default()
+            && let Some(dropped) = self.dropped_mounts.upgrade()
+        {
+            dropped.push(self.token, self.nodes.keys());
+        }
+    }
+}
+
 impl MountedBlueprint {
     accessors! {
         pub fn root(&self) -> NodeId = self.root;
@@ -141,7 +155,7 @@ impl MountedBlueprint {
         /// Returns the authored value after the latest binding flush. Edge shorthands expose their longhands.
         pub fn active_prop(&self, store: &DataStore, id: NodeId, prop: &str) -> Option<UiValue> = {
             self.check_store(store).ok()?;
-            find_prop(store.mount_changes(self.token)?.props(id), canonical_property(self.tag(id)?, prop)).cloned()
+            store.mount_changes(self.token)?.prop(id, canonical_property(self.tag(id)?, prop)).cloned()
         };
         /// Returns applicable motion or cue declarations in ascending cascade order.
         pub fn style_declarations(&self, id: NodeId, name: &str) -> impl Iterator<Item = &[Entry]> =
@@ -160,9 +174,9 @@ impl MountedBlueprint {
         };
         /// Returns the host's confirmation prompt for a sandboxed action.
         pub fn action_confirmation(&self, store: &DataStore, action: ActionId) -> Option<&str> =
-            { self.check_store(store).ok()?; self.sandbox()?.confirmation(store.action_interner().resolve(action)?) };
+            { self.check_store(store).ok()?; store.mount_changes(self.token)?; self.sandbox()?.confirmation(store.action_interner().resolve(action)?) };
         pub fn take_delta(&self, store: &mut DataStore) -> MountDelta = {
-            if self.unmounted || self.check_store(store).is_err() { return MountDelta::default(); }
+            if self.check_store(store).is_err() || store.mount_changes(self.token).is_none() { return MountDelta::default(); }
             store.mount_changes_mut(self.token).take_delta()
         };
     }
@@ -193,8 +207,9 @@ impl MountChanges {
 }
 
 impl MountedBlueprint {
-    pub(crate) fn ensure_mounted(&self) -> Checked<()> {
-        if self.unmounted {
+    pub(crate) fn ensure_mounted(&self, store: &DataStore) -> Checked<()> {
+        self.check_store(store)?;
+        if store.mount_changes(self.token).is_none() {
             return Err(ValidationIssue {
                 kind: ValidationKind::Unmounted,
                 span: Span::default(),
@@ -205,7 +220,7 @@ impl MountedBlueprint {
     }
     pub fn flush(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<FlushStats> {
         self.check_owner(tree, store)?;
-        if self.unmounted {
+        if store.mount_changes(self.token).is_none() {
             return Ok(FlushStats::default());
         }
         self.ensure_root(tree)?;
@@ -256,7 +271,7 @@ impl MountedBlueprint {
         #[must_use]
         pub fn force_pseudo(&mut self, tree: &mut UiTree, store: &mut DataStore,
             id: NodeId, forced: Option<PseudoState>) -> bool = {
-            if self.check_owner(tree, store).is_err() || tree.kind(id).is_none() { return false; }
+            if self.check_owner(tree, store).is_err() || store.mount_changes(self.token).is_none() || tree.kind(id).is_none() { return false; }
             let Some(node) = self.nodes.get_mut(id) else { return false };
             node.forced = forced;
             if node.sync_pseudo(tree.pseudo_state(id)) {
@@ -268,7 +283,7 @@ impl MountedBlueprint {
         pub fn set_themes(&mut self, tree: &mut UiTree, store: &mut DataStore,
             names: impl IntoIterator<Item = SmolStr>) -> Result<()> = {
             self.check_owner(tree, store)?;
-            self.ensure_mounted()?;
+            self.ensure_mounted(store)?;
             let themes: ThemeStack = names.into_iter().collect();
             if self.themes != themes {
                 self.apply(tree, store, None, Some(themes))?;
@@ -279,7 +294,7 @@ impl MountedBlueprint {
         #[must_use]
         pub fn set_transition_value(&mut self, tree: &mut UiTree, store: &mut DataStore,
             id: NodeId, property: &str, value: Option<UiValue>) -> bool = {
-            if self.check_owner(tree, store).is_err() || tree.kind(id).is_none() { return false; }
+            if self.check_owner(tree, store).is_err() || store.mount_changes(self.token).is_none() || tree.kind(id).is_none() { return false; }
             let Some(node) = self.nodes.get_mut(id) else { return false };
             let prop = canonical_property(&node.tag, property);
             let position = node.active.iter().position(|Property(name, _, _, _)| name == prop);
@@ -293,23 +308,16 @@ impl MountedBlueprint {
             true
         };
         /// Removes the mount from its owning tree and returns its final delta.
-        /// A different owner yields an empty delta.
+        /// A different owner or a retired mount yields an empty delta.
         pub fn unmount(&mut self, tree: &mut UiTree, store: &mut DataStore) -> MountDelta = {
-            if self.check_owner(tree, store).is_err() || self.unmounted { return MountDelta::default(); }
-            self.unmounted = true;
-            store.watch(self.token, FxHashSet::default());
+            if self.check_owner(tree, store).is_err() || store.mount_changes(self.token).is_none() { return MountDelta::default(); }
             let root = std::mem::take(&mut self.root);
             self.remove(tree, store, root);
-            let Definitions { externs, state, computed } = std::mem::take(&mut self.definitions);
-            let _ = store.replace_computed(computed.into_iter().map(|id| (id, None)));
-            for id in state.into_iter().chain(self.tokens.drain()).chain(self.scoped_tokens.drain()) { store.reset_source(id); }
-            for path in externs { store.release_extern(path); }
             for (id, node) in self.nodes.drain() {
                 store.mount_changes_mut(self.token).remove(id, node.host_container);
                 store.unsubscribe_node(tree.id(), id);
             }
-            store.release_namespace(&self.namespace);
-            store.remove_mount(tree.id(), self.token).map_or_else(MountDelta::default, |mut changes| changes.take_delta())
+            store.remove_mount(self.token).map_or_else(MountDelta::default, |mut changes| changes.take_delta())
         };
         fn apply(&mut self, tree: &mut UiTree, store: &mut DataStore,
             replacement: Option<(Program, &FxHashSet<SmolStr>)>, themes: Option<ThemeStack>) -> Checked<FlushStats> = {
@@ -317,45 +325,42 @@ impl MountedBlueprint {
             let program = replacement.as_ref().map_or(&self.program, |(program, _)| program);
             let namespace = &self.namespace;
             let next_themes = themes.as_deref().unwrap_or(&self.themes);
+            let mut sources = std::mem::take(store.mount_sources_mut(self.token));
             let names = self.themes.iter().chain(next_themes).map(SmolStr::as_str);
             let rebuild = replacement.is_some()
                 || program.sandbox.is_some()
                 || themes.is_none()
                 || store.has_structural_reads(self.token)
-                || !self.scoped_tokens.is_empty()
+                || !sources.scoped_tokens.is_empty()
                 || program.rules(names).next().is_some();
-            let mounting = self.root == NodeId::default();
-            if mounting && !store.claim_namespace(namespace) {
-                return Err(invalid(Span::default(), "mount namespace is already in use").into());
-            }
             let prepared = store.transaction(|store| {
                 store.sync_tree_tokens(tree);
                 store.sync_localizer();
                 let tokens = (themes.is_some() || replacement.is_some())
-                    .then(|| program.install_tokens(next_themes, store, namespace, &self.tokens)).transpose()?;
+                    .then(|| program.install_tokens(next_themes, store, namespace, &sources.tokens)).transpose()?;
                 let mut expansion = Expansion { program, store, namespace, themes: next_themes,
                     watched: FxHashSet::default(), scoped_tokens: FxHashSet::default(), visits: 0, bindings: 0 };
-                let definitions = replacement.as_ref().map(|(_, writes)| expansion.install(&self.definitions, writes)).transpose()?;
+                let definitions = replacement.as_ref().map(|(_, writes)| expansion.install(&sources.definitions, writes)).transpose()?;
                 let derived = expansion.store.settle(definitions.as_ref().map(|defs| &defs.computed))?;
                 let desired = if rebuild {
                     let template = program.template(&self.template, Span::default())?;
                     let nodes = expansion.children(&Scope::default(), template, 1)?;
-                    for &id in self.scoped_tokens.difference(&expansion.scoped_tokens) { expansion.store.reset_source(id); }
-                    Some((nodes, expansion.watched, expansion.scoped_tokens))
+                    for &id in sources.scoped_tokens.difference(&expansion.scoped_tokens) { expansion.store.reset_source(id); }
+                    sources.scoped_tokens = expansion.scoped_tokens;
+                    Some((nodes, expansion.watched))
                 } else { None };
-                Ok((tokens, definitions, desired, derived))
+                if let Some(defs) = definitions { sources.definitions = defs; }
+                if let Some(tokens) = tokens { sources.tokens = tokens; }
+                Ok((desired, derived))
             });
-            if mounting && prepared.is_err() { store.release_namespace(namespace); }
-            let (tokens, definitions, desired, derived) = prepared?;
-            if let Some(defs) = definitions { self.definitions = defs; }
-            if let Some(tokens) = tokens { self.tokens = tokens; }
+            *store.mount_sources_mut(self.token) = sources;
+            let (desired, derived) = prepared?;
             if let Some(themes) = themes { self.themes = themes; }
             store.sync_tree_language(tree);
-            let Some((desired, watched, scoped_tokens)) = desired else {
+            let Some((desired, watched)) = desired else {
                 return Ok(self.flush_changes(tree, store, derived));
             };
             store.watch(self.token, watched);
-            self.scoped_tokens = scoped_tokens;
             store.mount_changes_mut(self.token).structural_dirty = false;
             self.nodes.retain(|id, node| {
                 if tree.kind(id).is_some() { return true; }
@@ -363,7 +368,7 @@ impl MountedBlueprint {
                 store.unsubscribe_node(tree.id(), id);
                 false
             });
-            if mounting {
+            if self.root == NodeId::default() {
                 self.root = tree.spawn(NodeKind::Box, NodeStyle::default().with(|style| {
                     style.pointer_events = fret_core::PointerEvents::BoxNone;
                 }));
@@ -556,17 +561,18 @@ accessors! {
     pub(crate) fn mount_internal(tree: &mut UiTree, store: &mut DataStore, source: Arc<UiBlueprint>,
         template: &str, namespace: Option<MountId>, custom_tags: &[CustomTagSpec], sandbox: Option<Sandbox>) -> Checked<MountedBlueprint> = {
         let owner = next_id();
+        let token = MountToken(owner);
+        let namespace = namespace.unwrap_or_else(|| MountId(format_smolstr!("fret.mount.{owner}")));
+        let program = Program::compile(source, template, store, custom_tags, sandbox)?;
+        let dropped_mounts = store.register_mount(tree.id(), token, &namespace)
+            .ok_or_else(|| invalid(Span::default(), "mount namespace is already in use"))?;
         let mut mounted = MountedBlueprint {
-            tree: tree.id(), store: store.id(), root: NodeId::default(), template: template.into(),
-            namespace: namespace.unwrap_or_else(|| MountId(format_smolstr!("fret.mount.{owner}"))),
-            program: Program { custom_tags: custom_tags.to_vec(), ..Program::default() },
-            nodes: SparseSecondaryMap::new(), token: MountToken(owner), themes: ThemeStack::new(),
-            tokens: FxHashSet::default(), scoped_tokens: FxHashSet::default(), definitions: Definitions::default(),
-            unmounted: false,
+            tree: tree.id(), store: store.id(), root: NodeId::default(), template: template.into(), namespace,
+            program: Program::default(),
+            nodes: SparseSecondaryMap::new(), token, themes: ThemeStack::new(), dropped_mounts,
         };
-        store.register_mount(mounted.token);
-        if let Err(error) = patch_draft(tree, store, &mut mounted, source, sandbox, &FxHashSet::default()) {
-            store.remove_mount(tree.id(), mounted.token);
+        if let Err(error) = mounted.apply(tree, store, Some((program, &FxHashSet::default())), None) {
+            mounted.unmount(tree, store);
             return Err(error);
         }
         Ok(mounted)
@@ -574,10 +580,9 @@ accessors! {
     pub(crate) fn patch_draft(tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,
         source: Arc<UiBlueprint>, sandbox: Option<Sandbox>, writes: &FxHashSet<SmolStr>) -> Checked<()> = {
         mounted.check_owner(tree, store)?;
-        mounted.ensure_mounted()?;
+        mounted.ensure_mounted(store)?;
         let sandbox = mounted.sandbox().cloned().or(sandbox);
-        if let Some(sandbox) = &sandbox { sandbox.validate(&source, store, &mounted.template)?; }
-        let program = Program::compile(source, &mounted.program.custom_tags, sandbox)?;
+        let program = Program::compile(source, &mounted.template, store, &mounted.program.custom_tags, sandbox)?;
         mounted.apply(tree, store, Some((program, writes)), None).map(|_| ())
     };
 }

@@ -4,4 +4,5 @@ fn retained_runtime_types_are_send_and_sync() {
     assert_send_sync::<fret_widgets::primitives::Widgets>();
     assert_send_sync::<fret_widgets::BuiltInspector>();
     assert_send_sync::<fret_widgets::inspector::VisualInspector>();
+    assert_send_sync::<fret_widgets::UiSurfaceRuntime<'_>>();
 }

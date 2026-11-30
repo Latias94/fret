@@ -19,7 +19,7 @@ use fret_data::{
     parse_blueprint,
     patch::{MountedBlueprint, mount_blueprint},
 };
-use fret_render::{Color, Corners, DrawCmd, DrawList, MaterialId, TextureId, UiSurface};
+use fret_render::{Color, Corners, DrawList, MaterialId, TextureId, UiSurface};
 use fret_wgpu::{
     AlphaMode, ColorTransfer, ExternalTextureDesc, FrameStats, MaterialDesc, PassTargetKey,
     UiPassState, WgpuUiRenderer, renderer::QUAD_SHADER_PRELUDE,
@@ -185,6 +185,7 @@ struct Hud {
     mounted: MountedBlueprint,
     cooldown_node: NodeId,
     particle_node: NodeId,
+    #[cfg(not(target_arch = "wasm32"))]
     particle_material: MaterialId,
     cooling_path: PathId,
     accent_path: PathId,
@@ -245,6 +246,7 @@ impl Hud {
             layer,
             store,
             mounted,
+            #[cfg(not(target_arch = "wasm32"))]
             particle_material: particles,
             cooling_path,
             cooldown: 0.0,
@@ -990,11 +992,9 @@ impl Sandbox {
                 wgpu::LoadOp::Clear(BACKGROUND),
             );
             self.cube.render(&mut pass, 1);
-            self.renderer.render_with_projection(
-                &self.panel.pass,
-                &mut pass,
-                projection.to_cols_array_2d(),
-            );
+            self.renderer
+                .render_with_projection(&self.panel.pass, &mut pass, projection.to_cols_array_2d())
+                .expect("render world panel");
         }
         {
             let mut pass = render_pass(&mut encoder, output, None, wgpu::LoadOp::Load);
@@ -1068,7 +1068,7 @@ mod native {
 
     use super::*;
     use fret_core::PseudoState;
-    use fret_render::Rect;
+    use fret_render::{DrawCmd, Rect};
     use winit::application::ApplicationHandler;
     use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
     use winit::event::{ElementState, MouseButton, WindowEvent};

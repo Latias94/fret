@@ -195,12 +195,15 @@ fn local_update(
     let mut text = text_cache();
     let mut list = DrawList::new();
     let mut render_frame = |alternate: bool, check_allocations: bool| {
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut upload_encoder = device.create_command_encoder(&Default::default());
         let attachment = |load| color_attachment(&target, load);
-        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(attachment(wgpu::LoadOp::Clear(wgpu::Color::BLACK)))],
-            ..Default::default()
-        }));
+        // Record the host clear before sampling so the encoder allocates its command storage first.
+        drop(
+            upload_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(attachment(wgpu::LoadOp::Clear(wgpu::Color::BLACK)))],
+                ..Default::default()
+            }),
+        );
         let mut frame_stats = FrameStats::default();
         let mut bindings_patched = 0;
         let mut upload = None;
@@ -219,7 +222,7 @@ fn local_update(
                     &text,
                     InstanceUpload {
                         queue,
-                        encoder: &mut encoder,
+                        encoder: &mut upload_encoder,
                         belt: &mut belt,
                     },
                 )
@@ -229,19 +232,19 @@ fn local_update(
             belt.finish();
             Some(totals(frame_stats))
         });
-        let uploaded = upload.expect("recorded UI upload");
+        let submission = queue.submit([upload_encoder.finish()]);
+        upload.expect("recorded UI upload").submitted(&submission);
+        belt.recall();
+
+        let mut draw_encoder = device.create_command_encoder(&Default::default());
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(attachment(wgpu::LoadOp::Load))],
                 ..Default::default()
             });
-            renderer
-                .render_screen(uploaded.pass_state(), &mut pass)
-                .unwrap();
+            renderer.render_screen(&state, &mut pass).unwrap();
         }
-        let submission = queue.submit([encoder.finish()]);
-        uploaded.submitted(&submission);
-        belt.recall();
+        let submission = queue.submit([draw_encoder.finish()]);
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),

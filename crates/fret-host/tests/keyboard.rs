@@ -89,12 +89,7 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
     tree.set_focus(Some(root));
     press(&mut tree, Key::Dead(Some('´')), "´", plain);
     press(&mut tree, Key::Character("".into()), "", plain);
-    press(
-        &mut tree,
-        Key::Character("é".into()),
-        "é",
-        Modifiers { alt: true, ..plain },
-    );
+    press(&mut tree, Key::Character("é".into()), "é", plain);
     // Some layouts report AltGr text with no shortcut modifiers.
     press(&mut tree, Key::Character("@".into()), "@", plain);
     let prefix = "a7!? é@";

@@ -10,6 +10,7 @@ pub(super) struct FileDrag {
     hovered: Vec<PathBuf>,
     hover_changed: bool,
     published_at: Option<[f32; 2]>,
+    cursor_left_at: Option<[f32; 2]>,
     dropped: Vec<PathBuf>,
     drop_point: Option<[f32; 2]>,
 }
@@ -22,6 +23,18 @@ impl FileDrag {
 
     pub(super) fn leave(&mut self) {
         self.hovered.clear();
+        self.cursor_left_at = None;
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(super) fn cursor_left(&mut self, point: Option<[f32; 2]>) {
+        // Wayland can clear the mouse position before delivering the file drop.
+        self.cursor_left_at = point.or_else(|| self.published_at.filter(|_| self.is_hovering()));
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(super) fn cursor_entered(&mut self) {
+        self.cursor_left_at = None;
     }
 
     pub(super) fn needs_drop_point(&self) -> bool {
@@ -30,7 +43,7 @@ impl FileDrag {
 
     pub(super) fn drop_file(&mut self, path: PathBuf, point: Option<[f32; 2]>) {
         if self.needs_drop_point() {
-            self.drop_point = point;
+            self.drop_point = point.or(self.cursor_left_at);
             self.leave();
         }
         self.dropped.push(path);
@@ -41,7 +54,10 @@ impl FileDrag {
     }
 
     pub(super) fn pending(&self) -> bool {
-        self.is_hovering() || self.published_at.is_some() || !self.dropped.is_empty()
+        self.is_hovering()
+            || self.published_at.is_some()
+            || self.cursor_left_at.is_some()
+            || !self.dropped.is_empty()
     }
 
     // Winit delivers one event per file. Publish the complete list once per native batch.
@@ -54,7 +70,11 @@ impl FileDrag {
                 None => InputEvent::ExternalFileLeave,
             });
         }
-        let Some([x, y]) = point.filter(|_| self.is_hovering()) else {
+        let hovering = self.is_hovering();
+        if !hovering {
+            self.cursor_left_at = None;
+        }
+        let Some([x, y]) = point.filter(|_| hovering) else {
             return self
                 .published_at
                 .take()
@@ -87,7 +107,6 @@ impl HostSession {
         #[cfg(target_os = "linux")]
         {
             use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            use x11rb::protocol::xproto::ConnectionExt;
 
             let xid = match window.window.window_handle().ok()?.as_raw() {
                 RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok(),
@@ -95,18 +114,7 @@ impl HostSession {
                 _ => None,
             };
             if let Some(xid) = xid {
-                if self.file_pointer_connection.is_none() {
-                    self.file_pointer_connection = Some(x11rb::connect(None).ok()?.0);
-                }
-                let connection = self.file_pointer_connection.as_ref()?;
-                let position = connection.query_pointer(xid).ok()?.reply().ok()?;
-                if !position.same_screen {
-                    return None;
-                }
-                let cursor = winit::dpi::PhysicalPosition::new(
-                    f64::from(position.win_x),
-                    f64::from(position.win_y),
-                );
+                let cursor = x11_pointer(&mut self.file_pointer_connection, xid)?;
                 return window.point(cursor);
             }
         }
@@ -114,6 +122,35 @@ impl HostSession {
             .cursor
             .filter(|_| window.cursor_entered)
             .and_then(|cursor| window.point(cursor))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_pointer(
+    connection: &mut Option<x11rb::rust_connection::RustConnection>,
+    xid: u32,
+) -> Option<winit::dpi::PhysicalPosition<f64>> {
+    use x11rb::errors::ReplyError;
+    use x11rb::protocol::xproto::ConnectionExt;
+
+    if connection.is_none() {
+        *connection = Some(x11rb::connect(None).ok()?.0);
+    }
+    let position = connection
+        .as_ref()?
+        .query_pointer(xid)
+        .map_err(ReplyError::from)
+        .and_then(|cookie| cookie.reply());
+    match position {
+        Ok(position) if position.same_screen => Some(winit::dpi::PhysicalPosition::new(
+            f64::from(position.win_x),
+            f64::from(position.win_y),
+        )),
+        Err(ReplyError::ConnectionError(_)) => {
+            *connection = None;
+            None
+        }
+        _ => None,
     }
 }
 

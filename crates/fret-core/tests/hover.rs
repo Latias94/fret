@@ -243,3 +243,64 @@ fn newly_covering_sibling_retires_stationary_capture_without_clicking() {
     let _ = tree.dispatch_input(root, PointerPhase::Up(primary).at(MOUSE, [5.0, 5.0]));
     assert!(tree.pending_actions().is_empty());
 }
+
+#[test]
+fn stationary_hover_stays_frozen_during_a_locked_explicit_capture() {
+    use fret_core::{CursorIcon, PointerEvents, input::PointerCapture};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let control = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.pointer_events = PointerEvents::BoxNone;
+            }),
+        )
+        .unwrap();
+    let label = tree
+        .spawn_child(control, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let covering = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    for id in [control, label] {
+        tree.set_bounds(id, Rect::new(0.0, 0.0, 20.0, 20.0));
+    }
+    tree.set_bounds(covering, Rect::new(20.0, 0.0, 20.0, 20.0));
+    tree.set_event_actions(control, &[(EventKind::PointerLeave, ActionId(1))]);
+    tree.set_event_actions(covering, &[(EventKind::PointerEnter, ActionId(2))]);
+    hover(&mut tree, root, [5.0, 5.0]);
+    assert!(hovered(&tree, control));
+    let capture = PointerCapture {
+        id: MOUSE,
+        target: control,
+        button: PointerButton::Primary,
+        pointer_lock: true,
+        cancel_on_escape: true,
+    };
+    assert!(tree.capture_pointer(capture));
+    tree.set_transform(
+        covering,
+        Transform2d {
+            translate: [-20.0, 0.0],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for _ in 0..2 {
+        tree.reconcile_pointer_hover(root);
+        assert_eq!(tree.pointer_capture(MOUSE), Some(capture));
+        assert_eq!(tree.cursor_icon(), CursorIcon::Grabbing);
+        assert!(hovered(&tree, control));
+        assert!(!hovered(&tree, covering));
+        assert!(tree.pending_actions().is_empty());
+    }
+    let _ = tree.dispatch_input(
+        root,
+        PointerPhase::Up(PointerButton::Primary).at(MOUSE, [5.0, 5.0]),
+    );
+    assert!(hovered(&tree, covering));
+    assert!(!hovered(&tree, control));
+}

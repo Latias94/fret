@@ -7,8 +7,7 @@ mod native {
     use std::{sync::Arc, time::Instant};
 
     use fret_core::layout::{
-        AvailableSpace, Display, EdgeInsets, GridTrack, Length, Position, Size, ViewportMetrics,
-        layout_tree,
+        Display, EdgeInsets, GridTrack, Length, Position, ViewportMetrics, layout_tree_with_text,
     };
     use fret_core::paint::extract_draw_list;
     use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
@@ -185,7 +184,7 @@ mod native {
         let mut allocated = 0;
         let mut max_draw_calls = 0;
         for frame in 0..WARMUP + SAMPLES {
-            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut upload_encoder = device.create_command_encoder(&Default::default());
             let color_attachment = |load| wgpu::RenderPassColorAttachment {
                 view: &target,
                 depth_slice: None,
@@ -195,13 +194,15 @@ mod native {
                     store: wgpu::StoreOp::Store,
                 },
             };
-            // The host owns target clearing, submission, and recycling completed mapped uploads.
-            drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(color_attachment(wgpu::LoadOp::Clear(
-                    wgpu::Color::BLACK,
-                )))],
-                ..Default::default()
-            }));
+            // Record the host clear before sampling so the encoder allocates its command storage first.
+            drop(
+                upload_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(color_attachment(wgpu::LoadOp::Clear(
+                        wgpu::Color::BLACK,
+                    )))],
+                    ..Default::default()
+                }),
+            );
             let alternate = frame.is_multiple_of(2);
             let start = Instant::now();
             let mut upload = None;
@@ -215,25 +216,11 @@ mod native {
                 };
                 let _ = store.set(path, value);
                 store.flush(&mut tree);
-                layout_tree(
+                layout_tree_with_text(
                     &mut tree,
                     ViewportMetrics::new((logical, logical)),
-                    |id, kind, style, known, available| {
-                        if edit_text
-                            && id == edited
-                            && let Some(content) = kind.text_content()
-                        {
-                            let width = known
-                                .width
-                                .map(AvailableSpace::Definite)
-                                .unwrap_or(available.width);
-                            let (width, height) =
-                                text_cache.measure_intrinsic(id, content, style, width, 1.0);
-                            Size { width, height }
-                        } else {
-                            Size::ZERO
-                        }
-                    },
+                    &mut text_cache,
+                    1.0,
                 );
                 extract_draw_list(&tree, root, &mut text_cache, 1.0, &mut list);
                 tree.clear_dirty();
@@ -246,7 +233,7 @@ mod native {
                         &text_cache,
                         InstanceUpload {
                             queue: &queue,
-                            encoder: &mut encoder,
+                            encoder: &mut upload_encoder,
                             belt: &mut belt,
                         },
                     )
@@ -261,19 +248,19 @@ mod native {
                 allocated += allocation.count_total;
                 max_draw_calls = max_draw_calls.max(stats.draw_calls);
             }
-            let uploaded = upload.expect("recorded UI upload");
+            let submission = queue.submit([upload_encoder.finish()]);
+            upload.expect("recorded UI upload").submitted(&submission);
+            belt.recall();
+
+            let mut draw_encoder = device.create_command_encoder(&Default::default());
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     color_attachments: &[Some(color_attachment(wgpu::LoadOp::Load))],
                     ..Default::default()
                 });
-                renderer
-                    .render_screen(uploaded.pass_state(), &mut pass)
-                    .unwrap();
+                renderer.render_screen(&ui_pass, &mut pass).unwrap();
             }
-            let submission = queue.submit([encoder.finish()]);
-            uploaded.submitted(&submission);
-            belt.recall();
+            let submission = queue.submit([draw_encoder.finish()]);
             device
                 .poll(wgpu::PollType::Wait {
                     submission_index: Some(submission),

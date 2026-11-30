@@ -143,6 +143,42 @@ fn preview(tree: &UiTree) -> NodeId {
 }
 
 #[test]
+fn unrelated_surface_input_does_not_disrupt_a_drag_or_capture() {
+    let (mut tree, root, source, target) = fixture();
+    let other = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let other_item = child(&mut tree, other, 0.0);
+    down(&mut tree, root);
+    assert_eq!(motion(&mut tree, root, 80.0, 5.0).target, Some(target));
+    assert!(tree.pseudo_state(source).contains(PseudoState::HOVERED));
+    assert!(!tree.pseudo_state(target).contains(PseudoState::HOVERED));
+    tree.reconcile_pointer_hover(root);
+    assert_eq!(tree.drag_over(), Some((target, DropZone::Before)));
+    assert!(tree.pseudo_state(source).contains(PseudoState::HOVERED));
+    assert!(!tree.pseudo_state(target).contains(PseudoState::HOVERED));
+
+    let spec = fret_core::input::PointerCapture {
+        id: PointerId::Mouse,
+        target: other_item,
+        button: PointerButton::Primary,
+        pointer_lock: true,
+        cancel_on_escape: true,
+    };
+    assert!(tree.capture_pointer(spec));
+    let _ = tree.dispatch_input(other, InputEvent::WindowFocus(false));
+    assert!(tree.pointer_capture(PointerId::Mouse).is_none());
+    assert!(tree.drag_session().is_some());
+    assert_eq!(
+        motion(&mut tree, other, 12.0, 5.0),
+        InputResponse::default()
+    );
+    assert!(tree.drag_session().is_some());
+    assert!(up(&mut tree, root, 80.0, 5.0, PointerButton::Primary).consumed);
+    assert!(
+        matches!(tree.pending_actions(), [UiAction::DragDrop { source: Some(from), target: to, .. }] if *from == source && *to == target)
+    );
+}
+
+#[test]
 fn pointer_drag_routes_through_the_preview_and_emits_a_reparent_command() {
     let (mut tree, root, source, target) = fixture();
     let label = child(&mut tree, target, 70.0);

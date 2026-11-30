@@ -337,7 +337,7 @@ impl BlueprintDraft {
         pub fn apply(&mut self, tree: &mut UiTree, store: &mut DataStore, mounted: &mut MountedBlueprint,
             policy: &SandboxPolicy, ops: impl IntoIterator<Item = PatchOp>) -> Result<(), Vec<ValidationIssue>> = {
             let stage = || -> Checked<()> {
-                mounted.ensure_mounted()?;
+                mounted.ensure_mounted(store)?;
                 if !Arc::ptr_eq(&self.source, mounted.source()) {
                     return Err(issue(ValidationKind::StaleDraft, Span::default(), "draft source has changed"));
                 }

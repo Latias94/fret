@@ -113,6 +113,13 @@ impl TextShaper {
         }
     }
 
+    fn bump_font_revision(&mut self) {
+        self.font_db_rev = self
+            .font_db_rev
+            .checked_add(1)
+            .expect("font revisions exhausted");
+    }
+
     fn intern(&mut self, run: &Run<'_, Brush>) -> u32 {
         let face = run.font();
         let coords = run.normalized_coords().iter().map(|coord| coord.to_bits());
@@ -293,16 +300,25 @@ impl TextLayoutCache {
     /// Releases cached layouts for nodes retired since the previous frame.
     pub fn prune_removed(&mut self, tree: &UiTree) {
         if let Some(cursor) = &mut self.removals {
-            for node in tree.drain_removals(cursor) {
-                self.entries.remove(&node);
+            match tree.drain_removals(cursor) {
+                Ok(removed) => {
+                    for node in removed {
+                        self.entries.remove(&node);
+                    }
+                }
+                Err(_) => self.entries.retain(|id, _| tree.kind(*id).is_some()),
             }
         }
     }
 
     /// Registers bundled fonts as sans-serif fallbacks and returns the number of accepted faces.
     pub fn register_font_bytes(&mut self, bytes: &[u8]) -> usize {
-        let fonts = self.font_collection_mut();
+        let fonts = &mut self.shaper.fonts.collection;
         let registered = fonts.register_fonts(Blob::new(Arc::new(bytes.to_vec())), None);
+        let count = registered.iter().map(|(_, faces)| faces.len()).sum();
+        if count == 0 {
+            return 0;
+        }
         let families: SmallVec<[_; 4]> = registered
             .iter()
             .map(|(id, _)| *id)
@@ -313,7 +329,8 @@ impl TextLayoutCache {
             })
             .collect();
         fonts.append_generic_families(GenericFamily::SansSerif, families.into_iter());
-        registered.iter().map(|(_, faces)| faces.len()).sum()
+        self.shaper.bump_font_revision();
+        count
     }
 
     fn geometry(&mut self, tree: &UiTree, id: NodeId) -> Option<(&CachedTextLayout, Rect)> {
@@ -408,7 +425,7 @@ impl TextLayoutCache {
         /// Accesses the font database for registration and fallback configuration.
         /// Existing layouts are invalidated on their next use.
         pub fn font_collection_mut(&mut self) -> &mut Collection = {
-            self.shaper.font_db_rev = self.shaper.font_db_rev.checked_add(1).expect("font revisions exhausted");
+            self.shaper.bump_font_revision();
             &mut self.shaper.fonts.collection
         };
         /// Returns glyphs matching the current text, style, width, scale, and font revision.

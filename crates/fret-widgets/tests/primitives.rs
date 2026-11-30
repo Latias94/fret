@@ -3,7 +3,7 @@ use fret_core::{
     NavDirection, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, PseudoState, UiAction,
     UiTree, UiValue, WriteBinding,
     behaviors::{KeepLifecycle, SelectionMode},
-    input::{CueId, CueSpec, CueTrigger, DragKindId, KeyCode, KeyStroke, Modifiers},
+    input::{CueId, CueSpec, CueTrigger, DragKindId, KeyCode, KeyStroke, Modifiers, PhysicalKey},
     layout::{Display, FlexDirection, Length, Size, ViewportMetrics, layout_tree},
     paint::extract_draw_list,
     text::TextLayoutCache,
@@ -99,6 +99,69 @@ fn registry_rejects_overlapping_node_keys_from_a_foreign_tree() {
         ),
         Err(fret_core::TreeError::ForeignTree)
     );
+}
+
+#[test]
+fn widget_dispatch_prunes_external_removals() {
+    let mut ui = Ui::new();
+    let retired = ui.spawn(Primitive::Box, NodeStyle::default());
+    assert!(ui.tree.remove_subtree(retired));
+    let live = ui.spawn(Primitive::Box, NodeStyle::default());
+    assert_eq!(ui.widgets.kind(retired), Some(WidgetKind::Box));
+
+    let _ = ui.send(InputEvent::WindowFocus(true));
+
+    assert_eq!(ui.widgets.kind(retired), None);
+    assert_eq!(ui.widgets.kind(live), Some(WidgetKind::Box));
+}
+
+#[test]
+fn widget_dispatch_prunes_widgets_and_outline_rows_after_removal_lag() {
+    let mut ui = Ui::new();
+    let menu = ui.spawn(
+        Primitive::Dropdown(Dropdown {
+            options: vec!["Choice".into()],
+            selected: None,
+            path: None,
+        }),
+        NodeStyle::default(),
+    );
+    let items = ["retired", "live"].map(|key| TreeItem {
+        key: key.into(),
+        label: key.into(),
+        expanded: false,
+        children: vec![],
+    });
+    let outline = ui.spawn(
+        Primitive::TreeView(TreeView::new(items.into(), SelectionMode::Single)),
+        NodeStyle::default(),
+    );
+    let retired = ui.widgets.tree_row(outline, "retired").unwrap();
+    let live = ui.widgets.tree_row(outline, "live").unwrap();
+    let retired_group = ui.widgets.tree_row_parts(retired).unwrap().group;
+    let mut probe = ui.tree.removal_cursor();
+    assert!(ui.tree.remove_subtree(menu));
+    assert!(ui.tree.remove_subtree(retired_group));
+    for _ in 0..8_192 {
+        let transient = ui.tree.spawn(NodeKind::Box, NodeStyle::default());
+        assert!(ui.tree.remove_subtree(transient));
+    }
+    assert!(ui.tree.drain_removals(&mut probe).is_err());
+
+    let _ = ui.widgets.dispatch_input_with_drop(
+        &mut ui.tree,
+        ui.root,
+        InputEvent::WindowFocus(true),
+        &|_, _, _, _, _| true,
+    );
+
+    assert_eq!(ui.widgets.kind(menu), None);
+    assert_eq!(ui.widgets.dropdown_layer(menu), None);
+    assert_eq!(ui.widgets.kind(outline), Some(WidgetKind::TreeView));
+    assert_eq!(ui.widgets.tree_row(outline, "retired"), None);
+    assert_eq!(ui.widgets.tree_row_parts(retired), None);
+    assert_eq!(ui.widgets.tree_row(outline, "live"), Some(live));
+    assert!(ui.widgets.tree_row_parts(live).is_some());
 }
 
 impl Ui {
@@ -482,6 +545,59 @@ fn number_scrubs_with_pointer_lock_and_one_undo_step_then_types_or_cancels() {
             ..
         })
     ));
+}
+
+#[test]
+fn hardware_escape_cancels_typed_drag_number() {
+    let mut ui = Ui::new();
+    let path = DataStore::new().path("gain");
+    let number = ui.spawn(
+        Primitive::DragNumber(DragNumber {
+            value: UiValue::F64(2.0),
+            range: NumberRange::Float {
+                min: 0.0,
+                max: 10.0,
+            },
+            speed: 0.5,
+            path: Some(path),
+        }),
+        fixed(100.0, 20.0),
+    );
+    ui.layout();
+    ui.click(number);
+    assert!(ui.send(InputEvent::TextCommit("9.25".into())).consumed);
+    assert!(
+        ui.send(InputEvent::KeyDown {
+            stroke: KeyStroke {
+                key: KeyCode::Escape,
+                modifiers: Modifiers::default(),
+                physical_key: Some(PhysicalKey(0x29)),
+            },
+            repeat: false,
+        })
+        .consumed
+    );
+
+    let actions = ui.tree.pending_actions();
+    assert!(
+        matches!(
+            actions,
+            [
+                UiAction::SetPath { phase: EditPhase::Begin, .. },
+                UiAction::SetPath { phase: EditPhase::Live, value: UiValue::F64(9.25), .. },
+                UiAction::SetPath {
+                    source,
+                    path: actual,
+                    phase: EditPhase::Cancel,
+                    value: UiValue::F64(2.0),
+                    source_kind: ChangeSource::Keyboard,
+                },
+            ] if *source == number && *actual == path
+        ),
+        "{actions:?}"
+    );
+    assert!(!ui.tree.is_text_editing(number));
+    assert_eq!(ui.tree.kind(number), Some(&NodeKind::Text("2".into())));
 }
 
 #[test]

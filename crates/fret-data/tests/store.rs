@@ -156,6 +156,36 @@ fn reused_node_slots_drop_the_old_subscription_before_adding_a_new_one() {
 }
 
 #[test]
+fn lagged_removals_prune_retired_bindings_and_keep_live_ones() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let gone = store.key::<i64>("gone");
+    let kept = store.key::<i64>("kept");
+    let [retired, live] = [gone, kept].map(|key| {
+        let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+        let expr = Arc::new(CompiledExpr::Direct(key.id()));
+        store.replace_bindings(&tree, node, [("value".into(), expr, None)]);
+        node
+    });
+    store.flush(&mut tree);
+    let mut cursor = tree.removal_cursor();
+    assert!(tree.remove_subtree(retired));
+    for _ in 0..8192 {
+        let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+        assert!(tree.remove_subtree(node));
+    }
+    assert!(tree.drain_removals(&mut cursor).is_err());
+
+    assert!(store.set_typed(gone, 1));
+    assert!(store.set_typed(kept, 2));
+    assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
+    assert_eq!(tree.kind(live), Some(&NodeKind::Text("2".into())));
+    assert!(tree.remove_subtree(live));
+    assert!(store.set_typed(kept, 3));
+    assert_eq!(store.flush(&mut tree), FlushStats::default());
+}
+
+#[test]
 fn pre_applied_bindings_cancel_pending_work_for_their_property() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();

@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 
 use fret_core::input::{DragKindId, DropTarget};
-use fret_core::{InputEvent, NodeKind, NodeStyle, PseudoState, UiAction, UiTree, layout::Length};
+use fret_core::{
+    InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PseudoState, UiAction, UiTree,
+    layout::Length,
+};
 use fret_data::DataStore;
 use fret_widgets::Widgets;
 
@@ -9,8 +12,7 @@ use super::FileDrag;
 use crate::session::input::{refresh_input_layout, surface_input};
 use crate::session::{HostedSurface, SurfaceCoordinates};
 
-#[test]
-fn native_file_batch_drops_every_path_at_the_release_point_in_logical_pixels() {
+fn file_drop_surface() -> (HostedSurface, NodeId) {
     let mut tree = UiTree::new();
     let root = tree.spawn(
         NodeKind::Box,
@@ -36,14 +38,27 @@ fn native_file_batch_drops_every_path_at_the_release_point_in_logical_pixels() {
             vertical_zones: false,
         }),
     );
-    let mut ui = HostedSurface::new(tree, DataStore::new(), Widgets::default(), root);
+    (
+        HostedSurface::new(tree, DataStore::new(), Widgets::default(), root),
+        zone,
+    )
+}
+
+fn dispatch(
+    ui: &mut HostedSurface,
+    metrics: SurfaceCoordinates,
+    event: InputEvent,
+) -> InputResponse {
+    refresh_input_layout(ui, &event, None, |ui| ui.layout(metrics.surface())).unwrap();
+    surface_input(ui, &event, |_| {
+        panic!("a file drag must never use the clipboard")
+    })
+}
+
+#[test]
+fn native_file_batch_drops_every_path_at_the_release_point_in_logical_pixels() {
+    let (mut ui, zone) = file_drop_surface();
     let metrics = SurfaceCoordinates::new([270, 180], 2.0, 1.5);
-    let dispatch = |ui: &mut HostedSurface, event| {
-        refresh_input_layout(ui, &event, None, |ui| ui.layout(metrics.surface())).unwrap();
-        surface_input(ui, &event, |_| {
-            panic!("a file drag must never use the clipboard")
-        })
-    };
     let mut files = FileDrag::default();
     let paths = [PathBuf::from("outline.fret"), PathBuf::from("花.png")];
     for path in &paths {
@@ -59,17 +74,17 @@ fn native_file_batch_drops_every_path_at_the_release_point_in_logical_pixels() {
             y: 30.0
         }
     );
-    assert_eq!(dispatch(&mut ui, hover).target, Some(zone));
+    assert_eq!(dispatch(&mut ui, metrics, hover).target, Some(zone));
     assert!(ui.tree.pseudo_state(zone).contains(PseudoState::DRAG_OVER));
     assert!(files.drain(Some(point)).is_none());
 
     files.leave();
-    assert!(dispatch(&mut ui, files.drain(None).unwrap()).consumed);
+    assert!(dispatch(&mut ui, metrics, files.drain(None).unwrap()).consumed);
     assert!(!ui.tree.pseudo_state(zone).contains(PseudoState::DRAG_OVER));
     files.drop_file(paths[0].clone(), Some(point));
     files.drop_file(paths[1].clone(), Some([80.0, 20.0]));
     let event = files.drain(Some([80.0, 20.0])).unwrap();
-    assert_eq!(dispatch(&mut ui, event).target, Some(zone));
+    assert_eq!(dispatch(&mut ui, metrics, event).target, Some(zone));
     assert!(!files.pending());
     let actions = ui.tree.take_actions();
     assert_eq!(
@@ -84,6 +99,90 @@ fn native_file_batch_drops_every_path_at_the_release_point_in_logical_pixels() {
         serde_json::from_str::<Vec<UiAction>>(&json).unwrap(),
         actions
     );
+}
+
+#[test]
+fn wayland_files_reach_the_drop_zone_after_cursor_left_clears_hover() {
+    let (mut ui, zone) = file_drop_surface();
+    let metrics = SurfaceCoordinates::new([270, 180], 2.0, 1.5);
+    let paths = [PathBuf::from("outline.fret"), PathBuf::from("花.png")];
+    let mut files = FileDrag::default();
+    for path in &paths {
+        files.hover(path.clone());
+    }
+    let hover = files.drain(Some([12.0, 18.0])).unwrap();
+    assert_eq!(dispatch(&mut ui, metrics, hover).target, Some(zone));
+    assert!(ui.tree.pseudo_state(zone).contains(PseudoState::DRAG_OVER));
+
+    files.cursor_left(Some(metrics.logical([60.0, 90.0])));
+    let leave = files.drain(None).unwrap();
+    assert_eq!(leave, InputEvent::ExternalFileLeave);
+    let _ = dispatch(&mut ui, metrics, leave);
+    assert!(!ui.tree.pseudo_state(zone).contains(PseudoState::DRAG_OVER));
+
+    for path in &paths {
+        files.drop_file(path.clone(), None);
+    }
+    let drop = files.drain(None).unwrap();
+    assert_eq!(
+        drop,
+        InputEvent::ExternalFileDrop {
+            paths: paths.to_vec(),
+            x: 20.0,
+            y: 30.0,
+        }
+    );
+    assert_eq!(dispatch(&mut ui, metrics, drop).target, Some(zone));
+    assert_eq!(
+        ui.tree.take_actions(),
+        [UiAction::ExternalFileDrop {
+            target: zone,
+            paths: paths.to_vec(),
+        }]
+    );
+    assert!(!files.pending());
+}
+
+#[test]
+fn wayland_cursor_leave_point_expires_on_cancel_reentry_or_idle_batch() {
+    for clear in [
+        FileDrag::leave,
+        FileDrag::cursor_entered,
+        |files: &mut FileDrag| {
+            assert!(files.drain(None).is_none());
+        },
+    ] {
+        let mut files = FileDrag::default();
+        files.cursor_left(Some([20.0, 30.0]));
+        assert!(files.pending());
+        clear(&mut files);
+        files.drop_file(PathBuf::from("unlocated.fret"), None);
+        assert_eq!(files.drain(None), Some(InputEvent::ExternalFileLeave));
+        assert!(!files.pending());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn x11_file_pointer_evicts_a_disconnected_socket() {
+    use std::os::unix::net::UnixStream;
+
+    use x11rb::protocol::xproto::Setup;
+    use x11rb::rust_connection::{DefaultStream, RustConnection};
+
+    let (client, server) = UnixStream::pair().unwrap();
+    let (stream, _) = DefaultStream::from_unix_stream(client).unwrap();
+    let setup = Setup {
+        resource_id_base: 0x0010_0000,
+        resource_id_mask: 0x000f_ffff,
+        maximum_request_length: u16::MAX,
+        ..Default::default()
+    };
+    let mut connection = Some(RustConnection::for_connected_stream(stream, setup).unwrap());
+    drop(server);
+
+    assert_eq!(super::x11_pointer(&mut connection, 42), None);
+    assert!(connection.is_none());
 }
 
 #[cfg(unix)]

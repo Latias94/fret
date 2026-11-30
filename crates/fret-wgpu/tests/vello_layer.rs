@@ -458,7 +458,8 @@ fn record_composite(
             }),
             ..Default::default()
         });
-        ui.render_with_projection(state, &mut pass, projection);
+        ui.render_with_projection(state, &mut pass, projection)
+            .unwrap();
     }
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Vello composite readback"),

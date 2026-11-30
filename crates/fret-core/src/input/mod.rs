@@ -352,7 +352,7 @@ records! {
     #[derive(Clone, Copy)]
     struct Press { point: [f32; 2], owner: NodeId }
     #[derive(Clone, Copy)]
-    struct Capture { spec: PointerCapture, press: Option<Press>, touch_scroll: bool }
+    struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: bool }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ButtonState { Held, Suppressed, AwaitRelease, }
     #[derive(Clone, Copy)]
@@ -653,14 +653,18 @@ impl UiTree {
         } else {
             match event {
                 InputEvent::PointerCancel { id } => {
-                    self.forget_pointer(id);
-                    let response = self.cancel_pointer(id, false);
-                    self.release_buttons(Some(id));
-                    response
+                    if self.pointer_owned_elsewhere(root, id) {
+                        InputResponse::default()
+                    } else {
+                        self.forget_pointer(id);
+                        let response = self.cancel_pointer(id, false);
+                        self.release_buttons(id);
+                        response
+                    }
                 }
                 InputEvent::PointerLeave { id } => {
-                    self.forget_pointer(id);
-                    if self.pointer_drag(id).is_some() {
+                    self.forget_pointer_in(root, id);
+                    if self.drag_surface() == Some(root) && self.pointer_drag(id).is_some() {
                         self.set_drag_over(None);
                     }
                     InputResponse::default()

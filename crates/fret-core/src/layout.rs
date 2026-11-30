@@ -8,7 +8,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use slotmap::SecondaryMap;
 use taffy::geometry::Point;
-use taffy::prelude::{Style, TaffyMaxContent, auto, length};
+use taffy::prelude::{Style, auto, length};
 use taffy::style::{Contain, Dimension, LengthPercentage, LengthPercentageAuto};
 use taffy::{compute_leaf_layout, compute_root_layout};
 
@@ -662,39 +662,25 @@ fn layout_surface(
             .layers
             .placement(root)
             .or(popup.filter(|(node, _)| *node == root));
-        let available = if popup.is_some() {
-            Size::MAX_CONTENT
-        } else {
-            available.map(AvailableSpace::Definite)
-        };
+        let capped = popup.map(|(_, placement)| {
+            let [width, height] = placement.max_size(Rect::new(0.0, 0.0, width, height));
+            (root, Size { width, height })
+        });
+        let available = capped.map_or_else(
+            || available.map(AvailableSpace::Definite),
+            |(_, size)| {
+                size.map(|cap| cap.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite))
+            },
+        );
         let mut solve = Solve {
             nodes,
             styles: &tree.styles,
             viewport: metrics,
             root_direction: direction,
-            capped: None,
+            capped,
             measure: &mut leaf,
         };
         compute_root_layout(&mut solve, taffy_id(root), available);
-        if let Some((_, placement)) = popup {
-            let natural = solve.nodes[root].measured.size;
-            let limit = placement.limit(
-                [natural.width, natural.height],
-                Rect::new(0.0, 0.0, width, height),
-            );
-            if limit != [natural.width, natural.height] {
-                solve.nodes[root].cache.clear();
-                solve.capped = Some((
-                    root,
-                    Size {
-                        width: limit[0],
-                        height: limit[1],
-                    },
-                ));
-                compute_root_layout(&mut solve, taffy_id(root), available);
-                solve.nodes[root].cache.clear();
-            }
-        }
         if parent.is_some() {
             // The enclosing layout still owns the boundary's outer rectangle.
             let Rect { x, y, .. } = tree.bounds[root];

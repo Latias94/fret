@@ -1,7 +1,12 @@
-use super::{Drag, HostWindowId, Mouse, MouseDrag, PointerButton, PointerId, SurfaceId};
+use super::{
+    Drag, HostWindowId, HostedSurface, Mouse, MouseDrag, PointerButton, PointerId, SurfaceId,
+    has_active_overlay,
+};
 use fret_core::{
     NodeKind, NodeStyle, UiAction, UiTree,
+    behaviors::{Layer, LayerKind},
     input::{DragKindId, DragPayload, DropTarget},
+    semantics::{SemanticsFlags, SemanticsNode},
 };
 use fret_render::Rect;
 
@@ -68,6 +73,40 @@ fn floating_drag_stays_with_its_native_passthrough_window() {
 }
 
 #[test]
+fn only_available_overlays_on_the_destination_surface_block_a_native_drag() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let other = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let menu = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.open_layer(other, Layer::new(menu, LayerKind::Menu))
+        .unwrap();
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    assert!(!has_active_overlay(&ui));
+
+    let layer = Layer::new(modal, LayerKind::Modal);
+    ui.tree.open_layer(root, layer).unwrap();
+    assert!(has_active_overlay(&ui));
+    let _ = ui.tree.close_layer(modal);
+
+    for (node, flags) in [
+        (modal, SemanticsFlags::DISABLED),
+        (root, SemanticsFlags::HIDDEN),
+    ] {
+        ui.tree.set_semantics(
+            node,
+            Some(SemanticsNode::default().with(|semantics| semantics.flags = flags)),
+        );
+        ui.tree.open_layer(root, layer).unwrap();
+        assert!(ui.tree.layers().contains(modal));
+        assert!(!has_active_overlay(&ui));
+        ui.tree.set_semantics(node, None);
+        assert!(has_active_overlay(&ui));
+        let _ = ui.tree.close_layer(modal);
+    }
+}
+
+#[test]
 fn raw_release_only_survives_for_the_drag_it_ended() {
     let mut drag = MouseDrag::default();
     drag.note_release();
@@ -84,7 +123,7 @@ fn raw_release_only_survives_for_the_drag_it_ended() {
 
 #[test]
 fn first_frame_and_tab_switch_route_pointer_lock_to_the_presented_surface() {
-    use super::{HostApp, HostedSurface, InputResponse, drain_actions, finish_presentation};
+    use super::{HostApp, InputResponse, drain_actions, finish_presentation};
     use fret_core::input::PointerCapture;
 
     #[derive(Default)]

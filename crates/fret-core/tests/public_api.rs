@@ -119,7 +119,7 @@ fn asymmetric_nine_slice_and_bottom_left_use_canonical_order_and_alignment() {
         })
     ));
     let _ = tree.apply_property(sprite, "align-items", &"bottom-left".into());
-    assert_eq!(tree.style(sprite).unwrap().align_items, AlignItems::START);
+    assert_eq!(tree.style(sprite).unwrap().align_items, AlignItems::END);
 }
 
 #[test]

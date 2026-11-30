@@ -339,3 +339,82 @@ fn hit_slop_resolves_logical_units_and_stops_at_the_ancestor_clip() {
     assert_eq!(tree.hit_test(root, 39.0, 10.0), Some(button));
     assert_eq!(tree.hit_test(root, 41.0, 10.0), None);
 }
+
+#[test]
+fn entirely_clipped_out_item_cannot_steal_hits_with_slop() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let behind = child(&mut tree, root, Rect::new(0.0, 0.0, 60.0, 20.0));
+    let scroll = child(&mut tree, root, Rect::new(0.0, 0.0, 40.0, 20.0));
+    tree.style_mut(scroll, |style| {
+        style.overflow = Overflow::Scroll;
+        style.pointer_events = PointerEvents::BoxNone;
+    })
+    .unwrap();
+    let row = child(&mut tree, scroll, Rect::new(42.0, 0.0, 10.0, 20.0));
+    tree.style_mut(row, |style| style.hit_slop.start = Length::Px(10.0))
+        .unwrap();
+    assert_eq!(tree.hit_test(root, 39.0, 10.0), Some(behind));
+    assert_eq!(tree.hit_test(root, 41.0, 10.0), Some(behind));
+
+    tree.set_bounds(row, Rect::new(38.0, 0.0, 10.0, 20.0));
+    assert_eq!(tree.hit_test(root, 33.0, 10.0), Some(row));
+    assert_eq!(tree.hit_test(root, 41.0, 10.0), Some(behind));
+}
+
+#[test]
+fn touch_scroll_respects_propagation_explicit_capture_and_the_editor() {
+    for mode in ["stop", "capture", "editor"] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(80.0);
+                style.height = Length::Px(25.0);
+                style.overflow = Overflow::Scroll;
+                style.flex_direction = FlexDirection::Column;
+            }),
+        );
+        let leaf = tree
+            .spawn_child(
+                root,
+                NodeKind::Text("editor".into()),
+                NodeStyle::default().with(|style| {
+                    style.height = Length::Px(100.0);
+                    style.flex_shrink = 0.0;
+                    style.stop_propagation = mode == "stop";
+                    style.focusable = mode == "editor";
+                }),
+            )
+            .unwrap();
+        if mode == "editor" {
+            tree.set_text_input(leaf, true);
+        }
+        layout_tree(
+            &mut tree,
+            ViewportMetrics::new((80.0, 25.0)),
+            |_, _, _, _, _| Size::ZERO,
+        );
+        let id = PointerId::Touch(7);
+        let _ = tree.dispatch_input(
+            root,
+            PointerPhase::Down(PointerButton::Primary).at(id, [4.0, 21.0]),
+        );
+        if mode == "editor" {
+            assert!(tree.is_text_editing(leaf));
+        }
+        if mode == "capture" {
+            assert!(tree.capture_pointer(fret_core::input::PointerCapture {
+                id,
+                target: leaf,
+                button: PointerButton::Primary,
+                pointer_lock: false,
+                cancel_on_escape: false,
+            }));
+        }
+        let motion = tree.dispatch_input(root, PointerPhase::Move([0.0, -16.0]).at(id, [4.0, 5.0]));
+        assert_eq!(motion.target, Some(leaf), "{mode}");
+        assert_eq!(tree.scroll_offset(root), [0.0; 2], "{mode}");
+        assert_eq!(tree.pointer_capture(id).unwrap().target, leaf);
+    }
+}

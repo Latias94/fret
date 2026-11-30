@@ -31,7 +31,7 @@ use crate::macros::{accessors, data_records};
 use crate::motion::{Effect, Effects};
 use crate::sandbox::Sandbox;
 use crate::store::{DataStore, Extern};
-use crate::value::{PathId, PathInterner, PathOrigin, UiValue, ValueKind};
+use crate::value::{PathInterner, PathOrigin, UiValue, ValueKind};
 use UiValue::{F64, Str};
 
 type ThemeStack = SmallVec<[SmolStr; 4]>;
@@ -82,10 +82,6 @@ impl CustomTagSpec {
 struct Property(SmolStr, PropertyValue, PseudoState, Option<Span>);
 type EventActions = SmallVec<[(EventKind, ActionId); 2]>;
 type WriteBindings = SmallVec<[(SmolStr, WriteBinding); 1]>;
-
-data_records! {
-    [Default] struct Definitions { externs: Vec<PathId>, state: FxHashSet<PathId>, computed: FxHashSet<PathId> }
-}
 
 /// Publishes the host's viewport and breakpoint. Reduced motion is mirrored from the tree.
 pub fn set_environment(store: &mut DataStore, view: ViewportMetrics, breakpoint: &str) {

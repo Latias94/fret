@@ -79,6 +79,13 @@ impl UiTree {
             return Some(InputResponse::routed(Some(capture.spec.target), true));
         }
         let press = capture.press?;
+        if self.is_text_editing(capture.spec.target)
+            || self
+                .focused()
+                .is_some_and(|id| id == press.owner && self.is_text_editing(id))
+        {
+            return None;
+        }
         let offset = [press.point[0] - point[0], press.point[1] - point[1]];
         let distance = offset[0].hypot(offset[1]);
         if !distance.is_finite() || distance <= self.gesture_slop(id) {
@@ -92,19 +99,20 @@ impl UiTree {
             {
                 self.set_capture(
                     id,
-                    Some(PointerCapture {
-                        target,
-                        button: PointerButton::Primary,
-                        ..capture.spec
+                    Some(Capture {
+                        spec: PointerCapture {
+                            target,
+                            button: PointerButton::Primary,
+                            ..capture.spec
+                        },
+                        surface: root,
+                        press: None,
+                        touch_scroll: true,
                     }),
-                    None,
                 );
-                if let Some(capture) = self.input.captures.iter_mut().find(|c| c.spec.id == id) {
-                    capture.touch_scroll = true;
-                }
                 return Some(InputResponse::routed(Some(target), true));
             }
-            if target == root {
+            if target == root || self.styles[target].stop_propagation {
                 break;
             }
             scroll = self.route_parent(target);

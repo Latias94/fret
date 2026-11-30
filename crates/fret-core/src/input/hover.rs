@@ -22,13 +22,28 @@ impl UiTree {
     }
 
     pub(crate) fn reconcile_active_pointer_hover(&mut self) {
-        if self.input.hover_dirty {
-            if let Some(root) = self.input.root {
-                self.reconcile_pointer_hover(root);
-            } else {
-                self.refresh_layer_placements();
-                self.input.hover_dirty = false;
+        if !self.input.hover_dirty {
+            return;
+        }
+        let mut roots = smallvec::SmallVec::<[NodeId; 4]>::new();
+        for root in self
+            .input
+            .pointer_positions
+            .iter()
+            .map(|p| p.root)
+            .chain(self.input.root)
+        {
+            if !roots.contains(&root) {
+                roots.push(root);
             }
+        }
+        self.refresh_layer_placements();
+        self.reconcile_pointer_state();
+        if !roots.is_empty() {
+            self.refresh_affines();
+        }
+        for root in roots {
+            self.reconcile_hover_in(root, None);
         }
     }
 
@@ -44,14 +59,29 @@ impl UiTree {
         filter: Option<&HitFilter<'_>>,
     ) {
         self.refresh_layer_placements();
-        self.input.hover_dirty = false;
-        self.cancel_occluded_input();
-        let positions = self.input.pointer_positions.clone();
+        self.reconcile_pointer_state();
         self.refresh_affines();
+        self.reconcile_hover_in(root, filter);
+    }
+
+    fn reconcile_pointer_state(&mut self) {
+        self.input.hover_dirty = false;
+        self.cancel_unavailable_input();
+    }
+
+    fn reconcile_hover_in(&mut self, root: NodeId, filter: Option<&HitFilter<'_>>) {
+        let positions = self.input.pointer_positions.clone();
         self.reconcile_file_hover(root, filter);
         for position in positions.into_iter().filter(|p| p.root == root) {
             let PointerPosition { id, point, .. } = position;
+            let capture = self.capture(id);
+            if self.pointer_drag(id).is_some() || capture.is_some_and(|c| c.press.is_none()) {
+                continue;
+            }
             if position.filtered && filter.is_none() {
+                if capture.is_some() {
+                    continue;
+                }
                 let old = self
                     .input
                     .hovers
@@ -62,7 +92,7 @@ impl UiTree {
                 continue;
             }
             let hit = self.layer_hit::<false>(root, point, filter).0;
-            if let Some(capture) = self.pointer_capture(id)
+            if let Some(capture) = capture.map(|capture| capture.spec)
                 && self
                     .input
                     .hovers
@@ -79,7 +109,9 @@ impl UiTree {
             {
                 self.cancel_pointer(id, false);
             }
-            self.hover_at(root, id, point, hit);
+            if self.pointer_capture(id).is_none() {
+                self.hover_at(root, id, point, hit);
+            }
         }
         self.refresh_mouse_cursor(root);
     }
@@ -110,6 +142,18 @@ impl UiTree {
     pub(super) fn forget_pointer(&mut self, id: PointerId) {
         self.input.pointer_positions.retain(|p| p.id != id);
         self.update_hover(id, InputPath::new(), [0.0; 2]);
+    }
+
+    pub(super) fn forget_pointer_in(&mut self, root: NodeId, id: PointerId) {
+        if !self
+            .input
+            .pointer_positions
+            .iter()
+            .any(|p| p.id == id && p.root != root)
+            && !self.pointer_owned_elsewhere(root, id)
+        {
+            self.forget_pointer(id);
+        }
     }
 
     pub(super) fn hover_at(
@@ -153,6 +197,12 @@ impl UiTree {
     }
     pub(super) fn refresh_mouse_cursor(&mut self, root: NodeId) {
         let id = PointerId::Mouse;
+        let root = self
+            .input
+            .pointer_positions
+            .iter()
+            .find(|p| p.id == id)
+            .map_or(root, |p| p.root);
         let hit = self
             .input
             .hovers

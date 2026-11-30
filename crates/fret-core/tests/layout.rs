@@ -7,6 +7,56 @@ use fret_core::{DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree, UiValue};
 use fret_render::Rect;
 
 #[test]
+fn popup_maximum_width_reflows_text_and_flex_without_freezing_height() {
+    use fret_core::behaviors::Placement;
+    use fret_core::layout::{FlexWrap, layout_popup_tree_with_text};
+    use fret_core::text::TextLayoutCache;
+
+    let mut tree = UiTree::new();
+    let text_node = tree.spawn(
+        NodeKind::Text("xx xx xx xx xx".into()),
+        NodeStyle::default(),
+    );
+    tree.set_text_style(
+        text_node,
+        Some(TextStyle::default().with(|style| style.wrap = true)),
+    )
+    .unwrap();
+    let flex = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.flex_wrap = FlexWrap::Wrap),
+    );
+    let rows = (0..3)
+        .map(|_| {
+            let node = fixed_box(&mut tree, 30.0, 15.0);
+            tree.append_child(flex, node).unwrap();
+            node
+        })
+        .collect::<Vec<_>>();
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(font_test_data::AHEM), 1);
+    let solve = |tree: &mut UiTree, text: &mut TextLayoutCache, id, width| {
+        layout_popup_tree_with_text(
+            tree,
+            ViewportMetrics::new((width, 220.0)),
+            id,
+            Placement::default(),
+            text,
+            1.0,
+        );
+        tree.bounds(id).unwrap()
+    };
+    let natural = solve(&mut tree, &mut text, text_node, 320.0);
+    let wrapped = solve(&mut tree, &mut text, text_node, 85.0);
+    assert!(natural.width > 85.0 && wrapped.width <= 85.0);
+    assert!(wrapped.height >= 2.0 * natural.height);
+    assert_eq!(solve(&mut tree, &mut text, flex, 320.0).height, 15.0);
+    let wrapped = solve(&mut tree, &mut text, flex, 70.0);
+    assert_eq!(wrapped.height, 30.0);
+    assert_eq!(tree.bounds(rows[2]).unwrap().y, 15.0);
+}
+
+#[test]
 fn responsive_units_and_logical_edges_use_viewport_metrics_and_taffy_rtl() {
     let mut tree = UiTree::new();
     let root = tree.spawn(

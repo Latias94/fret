@@ -306,12 +306,20 @@ pub(super) fn refresh_node(
     }
     let mut bindings = SmallVec::<[_; 2]>::new();
     let mut values = ActiveProps::new();
-    let resolved = ordinary.into_iter().rev().map(|(name, prop, seed)| {
-        (
-            name,
-            prop.resolve(store, name == "value" && editing, seed, max_bytes),
-        )
-    });
+    let material = ordinary
+        .iter()
+        .position(|(name, _, _)| *name == "material")
+        .map(|index| ordinary.remove(index));
+    let resolved =
+        material
+            .into_iter()
+            .chain(ordinary.into_iter().rev())
+            .map(|(name, prop, seed)| {
+                (
+                    name,
+                    prop.resolve(store, name == "value" && editing, seed, max_bytes),
+                )
+            });
     for (name, (value, expr)) in resolved.chain(edges_resolved) {
         let _ = kind.apply_property(name, &value);
         let _ = style.apply_property(name, &value);
