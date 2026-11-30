@@ -1,14 +1,19 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, iter::successors};
 
-use fret_core::behaviors::{NavNeighbors, NavTarget, RowKey, SelectionMode, SelectionModel};
-use fret_core::input::{CursorIcon, DragKindId, DragPayload, DropTarget, DropZone};
-use fret_core::layout::Display;
+use fret_core::behaviors::{Interaction, RowKey, SelectionMode, SelectionModel, SelectionOp};
+use fret_core::input::{
+    ControlKeys, CursorIcon, DragKindId, DragPayload, DropTarget, DropZone, KeyCode, KeyStroke,
+};
+use fret_core::layout::{Display, Overflow};
 use fret_core::semantics::{SemanticsActions as SemanticAction, SemanticsFlags, SemanticsRole};
-use fret_core::{NavDirection, NodeId, NodeKind, NodeStyle, TreeError, UiAction, UiTree};
+use fret_core::{
+    NavDirection, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeError, UiAction, UiTree,
+};
 use smol_str::SmolStr;
 
 use super::{
-    Control, Target, Widgets, column, set_display, set_expanded, set_semantics, spawn, text_child,
+    Control, Target, Typeahead, Widgets, column, roving, set_display, set_expanded, set_semantics,
+    spawn, text_child,
 };
 
 #[derive(Debug)]
@@ -74,6 +79,43 @@ pub(super) struct Outline {
     pub(super) selection: SelectionModel,
     pub(super) rows: HashMap<RowKey, NodeId>,
     indicators: [SmolStr; 2],
+    typeahead: Typeahead,
+}
+
+impl Outline {
+    pub(super) fn update_selection(
+        &mut self,
+        tree: &mut UiTree,
+        update: impl FnOnce(&mut SelectionModel),
+    ) {
+        let prior: Vec<_> = self.selection.iter().cloned().collect();
+        update(&mut self.selection);
+        for key in prior.iter().chain(self.selection.iter()) {
+            if let Some(&row) = self.rows.get(key) {
+                tree.set_pseudo_state(row, PseudoState::SELECTED, self.selection.contains(key));
+            }
+        }
+    }
+
+    fn select_range(
+        &mut self,
+        tree: &mut UiTree,
+        rows: &[NodeId],
+        [from, to]: [NodeId; 2],
+        all: bool,
+    ) {
+        let Some((from, to)) = tree.key(from).zip(tree.key(to)) else {
+            return;
+        };
+        let (from, to) = (SmolStr::new(from), SmolStr::new(to));
+        let order = row_keys(tree, rows.iter().copied());
+        self.update_selection(tree, |selection| {
+            if all || !selection.anchor().is_some_and(|key| order.contains(key)) {
+                selection.select(from, &[], SelectionOp::Replace);
+            }
+            selection.select(to, &order, SelectionOp::Extend);
+        });
+    }
 }
 
 impl Widgets {
@@ -84,6 +126,7 @@ impl Widgets {
         config: TreeView,
     ) -> Result<Outline, TreeError> {
         let mut rows = HashMap::new();
+        let mut order = Vec::new();
         let mut work = vec![(root, config.items.into_iter())];
         while let Some((parent, items)) = work.last_mut() {
             let Some(item) = items.next() else {
@@ -102,6 +145,7 @@ impl Widgets {
             if rows.insert(item.key.clone(), row).is_some() {
                 return Err(TreeError::InvalidChildOrder);
             }
+            order.push(row);
             tree.set_key(row, item.key)?;
             tree.set_control_activation(row, true);
             tree.set_cursor(row, Some(CursorIcon::Pointer));
@@ -135,14 +179,6 @@ impl Widgets {
                     };
                 }),
             )?;
-            tree.set_nav_neighbors(
-                row,
-                Some(NavNeighbors {
-                    left: NavTarget::Block,
-                    right: NavTarget::Block,
-                    ..Default::default()
-                }),
-            );
             self.targets.insert(
                 row,
                 Target::Row(Branch {
@@ -176,10 +212,23 @@ impl Widgets {
             }
             work.push((children, item.children.into_iter()));
         }
+        let mut keys = ControlKeys::HORIZONTAL
+            | ControlKeys::VERTICAL
+            | ControlKeys::EDGES
+            | ControlKeys::PAGE
+            | ControlKeys::TYPEAHEAD
+            | ControlKeys::ASTERISK;
+        keys.set(
+            ControlKeys::SELECT_ALL,
+            config.selection == SelectionMode::Multiple,
+        );
+        tree.set_control_keys(root, keys);
+        roving(tree, root, &order, order.first().copied());
         Ok(Outline {
             selection: SelectionModel::new(config.selection),
             rows,
             indicators: config.indicators,
+            typeahead: Typeahead::default(),
         })
     }
 
@@ -250,17 +299,127 @@ impl Widgets {
         true
     }
 
-    pub(super) fn fold_key(
+    /// Handles a key claimed by this outline for the focused seat.
+    #[must_use]
+    pub fn outline_key(
         &mut self,
         tree: &mut UiTree,
-        row: NodeId,
-        direction: NavDirection,
+        root: NodeId,
+        outline: NodeId,
+        stroke: &KeyStroke,
+        seat: SeatId,
     ) -> bool {
-        match direction {
-            NavDirection::Left => self.toggle_row(tree, row, Some(false)),
-            NavDirection::Right => self.toggle_row(tree, row, Some(true)),
-            _ => false,
+        use KeyCode::{Arrow, Character, End, Home, PageDown, PageUp};
+        use NavDirection::{Down, Left, Right, Up};
+
+        if !self.owns_tree(tree) || !tree.window_has_focus(root) {
+            return false;
         }
+        let Some(row) = tree.focused_for_seat(seat) else {
+            return false;
+        };
+        let Some(Target::Row(branch)) = self.targets.get(&row).copied() else {
+            return false;
+        };
+        if branch.tree != outline
+            || !tree.can_interact_for_seat(root, seat, row, Interaction::Focus)
+            || !successors(Some(row), |&node| tree.parent(node)).any(|id| id == outline)
+        {
+            return false;
+        }
+        let all = stroke.primary_letter(b'a');
+        if stroke.modifiers.shortcut() && !all {
+            return false;
+        }
+        let key = &stroke.key;
+        if let Arrow(direction @ (Left | Right)) = key
+            && !tree.children(branch.parts.children).is_empty()
+        {
+            let open = *direction == Right;
+            if self.is_tree_row_expanded(tree, row) != open {
+                return self.toggle_row(tree, row, Some(open));
+            }
+        }
+
+        let eligible = |tree: &UiTree, id| {
+            matches!(self.targets.get(&id), Some(Target::Row(branch)) if branch.tree == outline)
+                && tree.can_interact_for_seat(root, seat, id, Interaction::Focus)
+        };
+        if matches!(key, Character(text) if text == "*") {
+            if let Some(parent) = tree.parent(branch.parts.group) {
+                let siblings: Vec<_> = child_rows(tree, parent)
+                    .filter(|&(_, children)| !tree.children(children).is_empty())
+                    .map(|(row, _)| row)
+                    .filter(|&row| eligible(tree, row) && !self.is_tree_row_expanded(tree, row))
+                    .collect();
+                for sibling in siblings {
+                    self.toggle_row(tree, sibling, Some(true));
+                }
+            }
+            return true;
+        }
+
+        let Some(Control::Outline(state)) = self.controls.get_mut(&outline) else {
+            return false;
+        };
+        let visible = || row_ids(tree, outline, true).filter(|&id| eligible(tree, id));
+        if all {
+            if state.selection.mode != SelectionMode::Multiple {
+                return false;
+            }
+            let rows: Vec<_> = visible().collect();
+            if let Some((&first, &last)) = rows.first().zip(rows.last()) {
+                state.select_range(tree, &rows, [first, last], true);
+            }
+            return true;
+        }
+
+        let next = match key {
+            Arrow(Left) => tree
+                .parent(branch.parts.group)
+                .filter(|&parent| parent != outline)
+                .and_then(|children| tree.parent(children))
+                .and_then(|group| tree.children(group).first().copied())
+                .filter(|&parent| eligible(tree, parent)),
+            Arrow(Right) => child_rows(tree, branch.parts.children)
+                .map(|(child, _)| child)
+                .find(|&child| eligible(tree, child)),
+            Arrow(Up) => visible().take_while(|&id| id != row).last(),
+            Arrow(Down) => visible().skip_while(|&id| id != row).nth(1),
+            Home => visible().next(),
+            End => visible().last(),
+            PageUp | PageDown => {
+                let rows: Vec<_> = visible().collect();
+                rows.iter()
+                    .position(|&id| id == row)
+                    .and_then(|index| page_row(tree, root, &rows, index, *key == PageUp))
+            }
+            Character(text) if !text.is_empty() && text.chars().all(|ch| !ch.is_control()) => {
+                let rows: Vec<_> = visible().collect();
+                let labels = rows.iter().enumerate().filter_map(|(index, &id)| {
+                    let label = tree.authored_semantics(id)?.label.as_deref()?;
+                    Some((index, label))
+                });
+                let index = rows.iter().position(|&id| id == row);
+                state
+                    .typeahead
+                    .find(text, tree.input_time(), index, labels)
+                    .and_then(|index| rows.get(index).copied())
+            }
+            _ => return false,
+        };
+        if let Some(next) = next.filter(|&id| id != row) {
+            let extend = stroke.modifiers.shift
+                && !matches!(key, Character(_))
+                && state.selection.mode == SelectionMode::Multiple;
+            let range = extend.then(|| visible().collect::<Vec<_>>());
+            if tree.navigate_focus_for_seat(root, seat, next)
+                && let Some(rows) = range
+            {
+                state.select_range(tree, &rows, [row, next], false);
+            }
+        }
+        true
     }
 
     /// Applies an accepted local TreeView drop after the host validates the move.
@@ -346,25 +505,97 @@ impl Widgets {
             self.update_indicator(tree, *branch, open);
             set_expanded(tree, header, open);
         }
+        let order: Vec<_> = row_ids(tree, from.tree, false).collect();
+        roving(tree, from.tree, &order, None);
         true
     }
 }
 
 pub(super) fn visible_rows(tree: &UiTree, root: NodeId) -> Vec<RowKey> {
-    let mut keys = Vec::new();
-    let mut groups: Vec<_> = tree.children(root).iter().rev().copied().collect();
-    while let Some(group) = groups.pop() {
-        if let [row, children] = tree.children(group) {
-            if let Some(key) = tree.key(*row) {
-                keys.push(key.into());
+    row_keys(tree, row_ids(tree, root, true))
+}
+
+fn row_keys(tree: &UiTree, rows: impl Iterator<Item = NodeId>) -> Vec<RowKey> {
+    rows.filter_map(|row| tree.key(row).map(SmolStr::new))
+        .collect()
+}
+
+fn child_rows(tree: &UiTree, parent: NodeId) -> impl Iterator<Item = (NodeId, NodeId)> + '_ {
+    tree.children(parent).iter().filter_map(|&group| {
+        let &[row, children] = tree.children(group) else {
+            return None;
+        };
+        tree.key(row).is_some().then_some((row, children))
+    })
+}
+
+fn row_ids(tree: &UiTree, root: NodeId, visible: bool) -> impl Iterator<Item = NodeId> + '_ {
+    let available = |id| {
+        !tree
+            .semantic_flags(id)
+            .intersects(SemanticsFlags::HIDDEN | SemanticsFlags::DISABLED)
+    };
+    let mut stack = vec![child_rows(tree, root)];
+    std::iter::from_fn(move || {
+        while let Some(siblings) = stack.last_mut() {
+            let Some((row, children)) = siblings.next() else {
+                stack.pop();
+                continue;
+            };
+            if !tree.children(children).is_empty() && (!visible || available(children)) {
+                stack.push(child_rows(tree, children));
             }
-            if tree
-                .style(*children)
-                .is_some_and(|style| style.display != Display::None)
-            {
-                groups.extend(tree.children(*children).iter().rev().copied());
+            if !visible || available(row) {
+                return Some(row);
             }
         }
+        None
+    })
+}
+
+fn page_row(
+    tree: &UiTree,
+    root: NodeId,
+    rows: &[NodeId],
+    index: usize,
+    backwards: bool,
+) -> Option<NodeId> {
+    let row = rows[index];
+    let boundary = |id| id == root || tree.layers().is_layer_root(id);
+    let viewport = successors(tree.parent(row), |&id| {
+        (!boundary(id)).then(|| tree.parent(id)).flatten()
+    })
+    .find(|&id| {
+        boundary(id)
+            || tree
+                .style(id)
+                .is_some_and(|style| style.clip_children || style.overflow_y != Overflow::Visible)
+    })?;
+    let page = tree.bounds(viewport)?.height;
+    let origin = tree.bounds(row)?.y;
+    let reaches_page = |id| {
+        tree.bounds(id).is_some_and(|bounds| {
+            if backwards {
+                origin - bounds.y >= page
+            } else {
+                bounds.y - origin >= page
+            }
+        })
+    };
+    if backwards {
+        let before = &rows[..index];
+        before
+            .iter()
+            .rev()
+            .copied()
+            .find(|&id| reaches_page(id))
+            .or_else(|| before.first().copied())
+    } else {
+        let after = &rows[index + 1..];
+        after
+            .iter()
+            .copied()
+            .find(|&id| reaches_page(id))
+            .or_else(|| after.last().copied())
     }
-    keys
 }

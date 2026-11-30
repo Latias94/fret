@@ -3,18 +3,23 @@
 mod controls;
 mod menu;
 mod number;
+mod range;
+mod tabs;
 mod theme;
 mod tree_view;
+mod typeahead;
 
-pub use menu::Dropdown;
+pub use menu::{Dropdown, MenuItem};
 pub use number::{DragNumber, NumberRange};
+pub use range::{ScrollBar, Slider, SplitPane};
+pub use tabs::{Tab, TabActivation, Tabs};
 pub use theme::WidgetThemePaths;
 pub use tree_view::{TreeItem, TreeRowParts, TreeView};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use fret_core::behaviors::{FocusScope, KeepLifecycle, NavNeighbors, NavTarget, RovingFocus};
-use fret_core::input::{CursorIcon, Modifiers};
+use fret_core::behaviors::FocusScope;
+use fret_core::input::CursorIcon;
 use fret_core::layout::{Display, FlexDirection};
 use fret_core::semantics::{
     SemanticsActions as SemanticAction, SemanticsFlags, SemanticsNode, SemanticsRole,
@@ -23,19 +28,19 @@ use fret_core::{
     ActionId, ChangeSource, EditMode, EditPhase, NodeId, NodeKind, NodeStyle, PathId,
     PointerEvents, RemovalCursor, TreeError, UiAction, UiTree, WriteBinding,
 };
-use fret_render::{NineSliceInsets, TextureId, UvRect};
+use fret_render::{TextureId, UvRect};
 use smol_str::SmolStr;
 
 use self::menu::Menu;
 use self::number::{NumberDraft, NumberMode};
+use self::range::RangeControl;
+use self::tabs::TabSet;
 use self::tree_view::{Branch, Outline};
+use self::typeahead::Typeahead;
 
 /// The 12 canonical orthogonal widget primitives supported by Fret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WidgetKind {
-    Box,
-    Text,
-    Sprite,
     Button,
     TextInput,
     ScrollView,
@@ -45,13 +50,13 @@ pub enum WidgetKind {
     TreeView,
     Tabs,
     Viewport,
+    Slider,
+    SplitPane,
+    ScrollBar,
 }
 
 impl WidgetKind {
     pub const ALL: [Self; 12] = [
-        Self::Box,
-        Self::Text,
-        Self::Sprite,
         Self::Button,
         Self::TextInput,
         Self::ScrollView,
@@ -61,19 +66,15 @@ impl WidgetKind {
         Self::TreeView,
         Self::Tabs,
         Self::Viewport,
+        Self::Slider,
+        Self::SplitPane,
+        Self::ScrollBar,
     ];
 }
 
 /// Data used to mount a primitive. Apply visual styles through `NodeStyle` and tokens.
 #[derive(Debug)]
 pub enum Primitive {
-    Box,
-    Text(SmolStr),
-    Sprite {
-        texture: TextureId,
-        uv: UvRect,
-        nine_slice: Option<NineSliceInsets>,
-    },
     Button {
         label: SmolStr,
         action: Option<ActionId>,
@@ -94,6 +95,9 @@ pub enum Primitive {
         interactive: bool,
         content_size: Option<[f32; 2]>,
     },
+    Slider(Box<Slider>),
+    SplitPane(Box<SplitPane>),
+    ScrollBar(Box<ScrollBar>),
 }
 
 #[derive(Debug)]
@@ -124,41 +128,13 @@ impl Toggle {
 }
 
 #[derive(Debug)]
-pub struct Tab {
-    pub label: SmolStr,
-    pub lifecycle: KeepLifecycle,
-}
-
-#[derive(Debug)]
-pub struct Tabs {
-    pub items: Vec<Tab>,
-    pub selected: usize,
-    pub path: Option<PathId>,
-}
-
-#[derive(Debug)]
-struct TabPage {
-    header: NodeId,
-    panel: Option<NodeId>,
-    lifecycle: KeepLifecycle,
-    display: Display,
-}
-
-#[derive(Debug)]
-struct TabSet {
-    pages: Vec<TabPage>,
-    selected: Option<usize>,
-    parking: NodeId,
-    path: Option<PathId>,
-}
-
-#[derive(Debug)]
 enum Control {
     Number(DragNumber),
     Toggle(Toggle),
     Menu(Menu),
     Outline(Outline),
     Tabs(TabSet),
+    Range(RangeControl),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -176,64 +152,31 @@ pub struct Widgets {
     removals: Option<RemovalCursor>,
     kinds: HashMap<NodeId, WidgetKind>,
     controls: HashMap<NodeId, Control>,
+    ranges: HashSet<NodeId>,
+    range_drags: HashSet<NodeId>,
     targets: HashMap<NodeId, Target>,
     number: Option<(NodeId, NumberMode)>,
     number_drafts: HashMap<NodeId, NumberDraft>,
     number_feedback: HashMap<NodeId, NodeId>,
-    modifiers: Modifiers,
     next_drag_handle: u64,
 }
 
 impl Widgets {
-    fn owns_tree(&self, tree: &UiTree) -> bool {
+    pub(crate) fn owns_tree(&self, tree: &UiTree) -> bool {
         self.tree_id.is_none_or(|id| id == tree.id())
     }
 }
 
-fn roving(tree: &mut UiTree, root: NodeId, order: &[NodeId], vertical: bool) {
+fn roving(tree: &mut UiTree, root: NodeId, order: &[NodeId], active: Option<NodeId>) {
     tree.set_focus_scope(
         root,
         Some(FocusScope {
             tab_order: order.to_vec(),
-            remember_last: true,
+            roving: true,
+            last_focused: active,
             ..Default::default()
         }),
     );
-    for (index, &id) in order.iter().enumerate() {
-        let target = |backwards| {
-            RovingFocus::step_index(
-                order.len(),
-                Some(index),
-                fret_core::behaviors::FocusStep {
-                    direction: if backwards {
-                        fret_core::behaviors::FocusDirection::Backward
-                    } else {
-                        fret_core::behaviors::FocusDirection::Forward
-                    },
-                    wrap: true,
-                },
-            )
-            .filter(|&neighbor| neighbor != index)
-            .map_or(NavTarget::Block, |neighbor| {
-                NavTarget::Node(order[neighbor])
-            })
-        };
-        let (before, after) = (target(true), target(false));
-        let links = if vertical {
-            NavNeighbors {
-                up: before,
-                down: after,
-                ..Default::default()
-            }
-        } else {
-            NavNeighbors {
-                left: before,
-                right: after,
-                ..Default::default()
-            }
-        };
-        tree.set_nav_neighbors(id, Some(links));
-    }
 }
 
 fn emit(

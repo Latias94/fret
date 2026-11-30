@@ -234,7 +234,7 @@ fn exiting_an_empty_modal_restores_focus_before_the_layer_closes() {
     assert!(tree.set_focus_in(surface, trigger));
     tree.open_layer(surface, Layer::new(modal, LayerKind::Modal))
         .unwrap();
-    assert_eq!(tree.focused(), None);
+    assert_eq!(tree.focused(), Some(modal));
 
     tree.set_pseudo_state(modal, P::EXITING, true);
     assert_eq!(tree.focused(), Some(trigger));

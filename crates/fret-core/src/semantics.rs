@@ -29,6 +29,7 @@ records! {
         #[default] Auto, Box, Text, TextInput, Button, Image, Viewport, Custom, ScrollView,
         CheckBox, ListBox, Option, Tree, TreeItem, Tabs, Tab, TabPanel, SpinButton, Dialog,
         ComboBox, MultilineTextInput, Switch, Slider, RadioButton, Table, Row, Cell, Alert, Status,
+        Menu, MenuItem, MenuItemCheckBox, Separator, Splitter, ScrollBar,
     }
     #[derive(Clone, Copy, Eq, PartialEq, Hash)]
     pub enum LiveRegion { Polite, Assertive }
@@ -141,9 +142,15 @@ impl SemanticsRole {
             "combobox" | "combo-box" => Self::ComboBox,
             "switch" => Self::Switch,
             "slider" => Self::Slider,
+            "separator" => Self::Separator,
+            "splitter" => Self::Splitter,
+            "scrollbar" | "scroll-bar" => Self::ScrollBar,
             "radio" | "radio-button" => Self::RadioButton,
             "listbox" | "list-box" => Self::ListBox,
             "option" => Self::Option,
+            "menu" => Self::Menu,
+            "menuitem" | "menu-item" => Self::MenuItem,
+            "menuitemcheckbox" | "menu-item-checkbox" => Self::MenuItemCheckBox,
             "tree" => Self::Tree,
             "treeitem" | "tree-item" => Self::TreeItem,
             "tablist" | "tabs" => Self::Tabs,
@@ -211,7 +218,7 @@ impl UiTree {
             if action.intersects(NAVIGATION_ACTIONS) {
                 return self.semantic_navigation_target(root, id, action).is_some();
             }
-            let intent = if action == A::ACTIVATE { Interaction::Activate } else if action.intersects(A::EDIT_TEXT | A::SET_VALUE | A::INCREMENT | A::DECREMENT) {
+            let intent = if matches!(action, A::ACTIVATE | A::COLLAPSE) { Interaction::Activate } else if action.intersects(A::EDIT_TEXT | A::SET_VALUE | A::INCREMENT | A::DECREMENT) {
                 Interaction::Edit
             } else { Interaction::Focus };
             self.can_interact_in(root, id, intent) && self.semantic_node(id).is_some_and(|node| node.actions.contains(action))
@@ -284,7 +291,8 @@ impl UiTree {
             let modal = self.layers().surface(id).and_then(|root| self.top_interactive_overlay(root))
                 .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
             for (enabled, flag) in [
-                (self.style(id).is_some_and(accepts_focus) || self.is_text_selectable(id), F::FOCUSABLE),
+                (self.style(id).is_some_and(accepts_focus) || self.is_text_selectable(id)
+                    || self.is_modal_container(id) || state.contains(PseudoState::FOCUSED), F::FOCUSABLE),
                 (modal, F::MODAL),
             ] { if enabled { flags.insert(flag); } }
             flags

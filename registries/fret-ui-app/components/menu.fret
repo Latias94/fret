@@ -3,7 +3,7 @@
 // under `menu-items`, in the order of the supplied items. Cues are separate and optional
 // for the host to resolve `@fret-ui/app/cues/menu-select`.
 // For an overlay, position `menu-panel` with floating=#true and logical offset_start /
-// offset_top. Register it as LayerKind::Menu with light_dismiss and block_shortcuts.
+// offset_top. Register it as LayerKind::Menu with dismissal policies and block_shortcuts.
 
 style ".app-menu" {
     width "100%"

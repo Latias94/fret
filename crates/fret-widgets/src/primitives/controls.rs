@@ -1,9 +1,8 @@
 use fret_core::EventKind;
-use std::{collections::BTreeSet, iter::successors, sync::Arc};
+use std::{collections::BTreeSet, iter::successors};
 
-use fret_core::behaviors::KeepLifecycle;
-use fret_core::input::{CursorIcon, DragPayload, DropAllowed, KeyCode, Modifiers};
-use fret_core::layout::{Display, FlexDirection, Overflow};
+use fret_core::input::{ControlKeys, CursorIcon, DragPayload, DropAllowed, KeyCode, KeyStroke};
+use fret_core::layout::{FlexDirection, Overflow};
 use fret_core::semantics::{
     SemanticActionRequest, SemanticsActions as SemanticAction, SemanticsRole,
 };
@@ -13,10 +12,9 @@ use fret_core::{
 };
 use smol_str::SmolStr;
 
-use super::tree_view::visible_rows;
 use super::{
-    Control, NumberMode, NumberRange, Primitive, TabPage, TabSet, Tabs, Target, Toggle, WidgetKind,
-    Widgets, column, emit, focus_label, roving, set_display, set_semantics, spawn,
+    Control, NumberMode, NumberRange, Primitive, RangeControl, Target, Toggle, WidgetKind, Widgets,
+    emit, set_semantics, spawn,
 };
 
 impl Widgets {
@@ -32,9 +30,6 @@ impl Widgets {
         }
         use Primitive::*;
         let widget = match &primitive {
-            Box => WidgetKind::Box,
-            Text(_) => WidgetKind::Text,
-            Sprite { .. } => WidgetKind::Sprite,
             Button { .. } => WidgetKind::Button,
             TextInput { .. } => WidgetKind::TextInput,
             ScrollView => WidgetKind::ScrollView,
@@ -44,20 +39,14 @@ impl Widgets {
             TreeView(_) => WidgetKind::TreeView,
             Tabs(_) => WidgetKind::Tabs,
             Viewport { .. } => WidgetKind::Viewport,
+            Slider(_) => WidgetKind::Slider,
+            SplitPane(_) => WidgetKind::SplitPane,
+            ScrollBar(_) => WidgetKind::ScrollBar,
         };
         let kind = match &primitive {
-            Text(text) | Button { label: text, .. } | TextInput { value: text, .. } => {
+            Button { label: text, .. } | TextInput { value: text, .. } => {
                 NodeKind::Text(text.clone())
             }
-            Sprite {
-                texture,
-                uv,
-                nine_slice,
-            } => NodeKind::Sprite {
-                texture: *texture,
-                uv: *uv,
-                nine_slice: *nine_slice,
-            },
             Viewport {
                 texture,
                 uv,
@@ -78,6 +67,7 @@ impl Widgets {
                 | DragNumber(_)
                 | Toggle(_)
                 | Dropdown(_)
+                | ScrollView
                 | Viewport {
                     interactive: true,
                     ..
@@ -100,18 +90,13 @@ impl Widgets {
         use SemanticsRole as Role;
         let role = match widget {
             WidgetKind::Button => Role::Button,
-            WidgetKind::Dropdown => Role::ComboBox,
             WidgetKind::Toggle => Role::CheckBox,
             WidgetKind::TreeView => Role::Tree,
-            WidgetKind::Tabs => Role::Tabs,
             WidgetKind::DragNumber => Role::SpinButton,
             _ => Role::Auto,
         };
         if role != Role::Auto {
             set_semantics(tree, id, role, None);
-        }
-        if let Some(Control::Menu(menu)) = self.controls.get(&id) {
-            menu.show(tree, id);
         }
         self.update_number_semantics(tree, id);
         Ok(id)
@@ -149,6 +134,10 @@ impl Widgets {
                 return Ok(());
             }
             Primitive::DragNumber(mut number) => {
+                tree.set_control_keys(
+                    id,
+                    ControlKeys::VERTICAL | ControlKeys::PAGE | ControlKeys::EDGES,
+                );
                 number.range = number.range.normalized();
                 if number.value != UiValue::Null {
                     number.value = number
@@ -164,6 +153,13 @@ impl Widgets {
                 tree.set_cursor(id, Some(CursorIcon::Pointer));
                 Control::Toggle(toggle)
             }
+            Primitive::Slider(config) => Control::Range(RangeControl::slider(tree, id, *config)?),
+            Primitive::SplitPane(config) => {
+                Control::Range(RangeControl::split_pane(tree, id, *config)?)
+            }
+            Primitive::ScrollBar(config) => {
+                Control::Range(RangeControl::scroll_bar(tree, id, *config)?)
+            }
             Primitive::Dropdown(config) => Control::Menu(self.mount_menu(tree, id, config)?),
             Primitive::TreeView(config) => Control::Outline(self.mount_outline(tree, id, config)?),
             Primitive::Tabs(config) => Control::Tabs(self.mount_tabs(tree, id, config)?),
@@ -173,6 +169,9 @@ impl Widgets {
             }
             _ => return Ok(()),
         };
+        if matches!(control, Control::Range(_)) {
+            self.ranges.insert(id);
+        }
         self.controls.insert(id, control);
         Ok(())
     }
@@ -196,6 +195,7 @@ impl Widgets {
             return;
         }
         self.cancel_interrupted_number(tree);
+        self.cancel_interrupted_ranges(tree);
         let Some(cursor) = &mut self.removals else {
             return;
         };
@@ -207,6 +207,7 @@ impl Widgets {
                 for id in removed {
                     self.kinds.remove(&id);
                     self.controls.remove(&id);
+                    self.ranges.remove(&id);
                     self.number_drafts.remove(&id);
                     if let Some(label) = self
                         .number_feedback
@@ -230,6 +231,7 @@ impl Widgets {
             Err(_) => {
                 self.kinds.retain(|&id, _| live(id));
                 self.targets.retain(|&id, _| live(id));
+                self.ranges.retain(|&id| live(id));
                 self.number_drafts.retain(|&id, _| live(id));
                 self.number_feedback.retain(|&id, label| {
                     let keep = live(id) && live(*label);
@@ -277,11 +279,46 @@ impl Widgets {
             self.cancel_number(tree, id);
         }
         tree.suspend_input(root);
+        self.cancel_interrupted_ranges(tree);
         self.sync_dropdown_semantics(tree);
     }
 
     pub fn kind(&self, id: NodeId) -> Option<WidgetKind> {
         self.kinds.get(&id).copied()
+    }
+
+    /// Synchronizes derived control geometry after a caller-managed layout pass.
+    pub fn sync_layout(&mut self, tree: &mut UiTree) {
+        if self.owns_tree(tree) {
+            self.sync_menu_layout(tree);
+            for id in &self.ranges {
+                if let Some(Control::Range(control)) = self.controls.get(id) {
+                    control.sync_layout(tree, *id);
+                }
+            }
+        }
+    }
+
+    fn range_owner(&self, tree: &UiTree, target: NodeId) -> Option<NodeId> {
+        if self.ranges.is_empty() {
+            return None;
+        }
+        successors(Some(target), |&node| {
+            (!tree.layers().is_layer_root(node))
+                .then(|| tree.parent(node))
+                .flatten()
+        })
+        .find(|node| self.ranges.contains(node))
+    }
+
+    fn cancel_interrupted_ranges(&mut self, tree: &mut UiTree) {
+        self.range_drags.retain(|id| {
+            let Some(Control::Range(control)) = self.controls.get_mut(id) else {
+                return false;
+            };
+            control.cancel_if_capture_lost(tree, *id);
+            control.is_dragging()
+        });
     }
 
     /// Updates a value from host state. Numeric drafts retain their text and surface conflicts.
@@ -307,18 +344,10 @@ impl Widgets {
                 toggle.show(tree, id);
                 true
             }
-            Some(Control::Menu(menu)) => {
-                let selected = value
-                    .as_str()
-                    .and_then(|text| menu.config.options.iter().position(|option| option == text));
-                if selected.is_none() && value != UiValue::Null {
-                    return false;
-                }
-                menu.config.selected = selected;
-                menu.show(tree, id);
-                menu.sync_popup_semantics(tree, id);
-                true
-            }
+            Some(Control::Menu(menu)) => menu.set_value(tree, id, &value),
+            Some(Control::Range(control)) => value
+                .as_f64()
+                .is_some_and(|value| control.set_value(tree, id, value)),
             Some(Control::Tabs(_)) => match value {
                 UiValue::I64(index) => {
                     usize::try_from(index).is_ok_and(|index| self.select_tab(tree, id, index))
@@ -376,12 +405,13 @@ impl Widgets {
         } else {
             None
         };
-        if let KeyDown { stroke, .. } | KeyUp { stroke } = &event {
-            self.modifiers = stroke.modifiers;
-        }
-        if matches!(event, WindowFocus(false)) {
-            self.modifiers = Modifiers::default();
-        }
+        let captured = match event {
+            PointerDown { id, .. }
+            | PointerUp { id, .. }
+            | PointerMove { id, .. }
+            | PointerCancel { id } => tree.pointer_capture(id).map(|capture| capture.target),
+            _ => None,
+        };
         let allowed =
             |tree: &UiTree, source: Option<NodeId>, target, payload: &DragPayload, zone| {
                 let branch = source.and_then(|id| match self.targets.get(&id) {
@@ -410,21 +440,61 @@ impl Widgets {
         {
             response.consumed |= self.activate(tree, root, id, source, seat);
         }
-        if let Some(direction) = tree.input_navigation() {
-            let focused = tree.focused_for_seat(seat);
-            if let Some(id) = focus.filter(|id| Some(*id) == focused) {
-                response.consumed |= self.fold_key(tree, id, direction);
-            } else if let Some(&Target::Tab(tabs, index)) =
-                focused.and_then(|id| self.targets.get(&id))
-                && let Some(old) = focus.and_then(|id| self.targets.get(&id))
-                && matches!(old, Target::Tab(group, _) if *group == tabs)
-            {
-                self.activate_tab(tree, tabs, index, source, seat);
+        if let Some(id) = tree.input_control_key() {
+            match &event {
+                KeyDown { stroke, .. } => {
+                    response.consumed |= self.control_key(tree, root, id, stroke, seat)
+                }
+                Navigate { direction, .. } => {
+                    let stroke = KeyStroke::logical(KeyCode::Arrow(*direction), Default::default());
+                    response.consumed |= self.control_key(tree, root, id, &stroke, seat);
+                }
+                _ => {}
+            }
+            response.target = tree.focused_for_seat(seat);
+        }
+        let pointer = matches!(
+            &event,
+            PointerDown { .. } | PointerMove { .. } | PointerUp { .. } | PointerCancel { .. }
+        );
+        let target = tree
+            .input_control_key()
+            .or_else(|| pointer.then_some(captured.or(response.target)).flatten());
+        if let Some(target) = target
+            && let Some(owner) = self.range_owner(tree, target)
+            && let Some(Control::Range(control)) = self.controls.get_mut(&owner)
+        {
+            let captured_before = captured == Some(control.focus_target(owner));
+            control.input(tree, root, owner, &event, captured_before, &mut response);
+            if control.is_dragging() {
+                self.range_drags.insert(owner);
+            } else {
+                self.range_drags.remove(&owner);
             }
         }
+        self.cancel_interrupted_ranges(tree);
         self.sync_dropdown_semantics(tree);
         response.pointer_lock = tree.take_pointer_lock_request().or(response.pointer_lock);
         response
+    }
+
+    fn control_key(
+        &mut self,
+        tree: &mut UiTree,
+        root: NodeId,
+        id: NodeId,
+        stroke: &KeyStroke,
+        seat: SeatId,
+    ) -> bool {
+        match self.controls.get(&id) {
+            Some(Control::Number(_)) => self.number_key(tree, root, id, stroke, seat),
+            Some(Control::Outline(_)) => self.outline_key(tree, root, id, stroke, seat),
+            Some(Control::Range(_)) => false,
+            _ if matches!(self.targets.get(&id), Some(Target::Tab(..))) => {
+                self.tabs_key(tree, root, id, stroke, seat)
+            }
+            _ => self.menu_key(tree, root, id, stroke, seat),
+        }
     }
 
     fn activate(
@@ -436,30 +506,8 @@ impl Widgets {
         seat: SeatId,
     ) -> bool {
         match self.targets.get(&id).copied() {
-            Some(Target::Option(owner, index)) => {
-                let Some(Control::Menu(menu)) = self.controls.get_mut(&owner) else {
-                    return false;
-                };
-                let changed = menu.config.selected.replace(index) != Some(index);
-                menu.show(tree, owner);
-                if tree.close_layer(menu.layer) {
-                    control_cue(tree, owner, CueTrigger::Close, source, seat);
-                }
-                menu.sync_popup_semantics(tree, owner);
-                emit(
-                    tree,
-                    owner,
-                    menu.config.path,
-                    EditMode::Absolute(UiValue::Str(Arc::from(
-                        menu.config.options[index].as_str(),
-                    ))),
-                    EditPhase::Commit,
-                    source,
-                );
-                if changed {
-                    control_cue(tree, owner, CueTrigger::ValueChange, source, seat);
-                }
-                true
+            Some(Target::Option(owner, _)) => {
+                self.activate_menu_item(tree, root, id, owner, source, seat)
             }
             Some(Target::Tab(owner, index)) => self.activate_tab(tree, owner, index, source, seat),
             Some(Target::Fold(row)) => self.toggle_row(tree, row, None),
@@ -470,33 +518,22 @@ impl Widgets {
                 let Some(Control::Outline(outline)) = self.controls.get_mut(&branch.tree) else {
                     return false;
                 };
-                let extend = seat == SeatId::PRIMARY && self.modifiers.shift;
+                let modifiers = tree.input_modifiers();
+                let extend = seat == SeatId::PRIMARY && modifiers.shift;
                 let order = if extend {
-                    visible_rows(tree, branch.tree)
+                    super::tree_view::visible_rows(tree, branch.tree)
                 } else {
                     Vec::new()
                 };
-                let prior: Vec<_> = outline.selection.iter().cloned().collect();
-                outline.selection.select(
-                    key,
-                    &order,
-                    if extend {
-                        fret_core::behaviors::SelectionOp::Extend
-                    } else if seat == SeatId::PRIMARY && self.modifiers.primary() {
-                        fret_core::behaviors::SelectionOp::Toggle
-                    } else {
-                        fret_core::behaviors::SelectionOp::Replace
-                    },
-                );
-                for key in prior.iter().chain(outline.selection.iter()) {
-                    if let Some(&row) = outline.rows.get(key) {
-                        tree.set_pseudo_state(
-                            row,
-                            PseudoState::SELECTED,
-                            outline.selection.contains(key),
-                        );
-                    }
-                }
+                use fret_core::behaviors::SelectionOp;
+                let mode = if extend {
+                    SelectionOp::Extend
+                } else if seat == SeatId::PRIMARY && modifiers.primary() {
+                    SelectionOp::Toggle
+                } else {
+                    SelectionOp::Replace
+                };
+                outline.update_selection(tree, |selection| selection.select(key, &order, mode));
                 true
             }
             None => match self.controls.get_mut(&id) {
@@ -514,19 +551,7 @@ impl Widgets {
                     control_cue(tree, id, CueTrigger::ValueChange, source, seat);
                     true
                 }
-                Some(Control::Menu(menu)) => {
-                    if !menu.open(tree, root, id, seat) {
-                        return false;
-                    }
-                    menu.sync_popup_semantics(tree, id);
-                    let trigger = if tree.layers().contains(menu.layer) {
-                        CueTrigger::Open
-                    } else {
-                        CueTrigger::Close
-                    };
-                    control_cue(tree, id, trigger, source, seat);
-                    true
-                }
+                Some(Control::Menu(_)) => self.activate_menu_trigger(tree, root, id, source, seat),
                 _ => false,
             },
         }
@@ -569,10 +594,18 @@ impl Widgets {
                         &EventKind::Collapse
                     },
                     source,
-                ) || self.toggle_row(tree, id, Some(expand))
+                ) || self.set_menu_expanded(tree, root, id, expand, source, SeatId::PRIMARY)
+                    || self.toggle_row(tree, id, Some(expand))
             }
             SemanticAction::INCREMENT | SemanticAction::DECREMENT | SemanticAction::SET_VALUE => {
-                if matches!(self.number, Some((node, NumberMode::Scrub { .. })) if node == id)
+                if let Some(owner) = self.range_owner(tree, id)
+                    && let Some(Control::Range(control)) = self.controls.get_mut(&owner)
+                    && control.focus_target(owner) == id
+                {
+                    return control.can_edit(tree, root, owner, SeatId::PRIMARY)
+                        && numeric.is_some_and(|value| control.semantic_value(tree, owner, value));
+                }
+                if matches!(self.number, Some((node, _)) if node == id)
                     || self.number_drafts.contains_key(&id)
                 {
                     return false;
@@ -582,9 +615,12 @@ impl Widgets {
                         tree.edit_semantic_value(root, id, action, UiValue::F64(value))
                     });
                 };
+                if !matches!(tree.kind(id), Some(NodeKind::Text(_))) || tree.is_text_editing(id) {
+                    return false;
+                }
                 let next = match action {
-                    SemanticAction::INCREMENT => number.scrub_value(&number.value, 1.0),
-                    SemanticAction::DECREMENT => number.scrub_value(&number.value, -1.0),
+                    SemanticAction::INCREMENT => number.step_value(1),
+                    SemanticAction::DECREMENT => number.step_value(-1),
                     _ => {
                         let Some(value) = numeric.filter(|v| v.is_finite()) else {
                             return false;
@@ -597,7 +633,7 @@ impl Widgets {
                         }
                     }
                 };
-                if next == number.value || tree.is_text_editing(id) {
+                if next == number.value {
                     return false;
                 }
                 number.value = next;
@@ -615,153 +651,6 @@ impl Widgets {
             }
             _ => false,
         }
-    }
-
-    fn mount_tabs(
-        &mut self,
-        tree: &mut UiTree,
-        root: NodeId,
-        config: Tabs,
-    ) -> Result<TabSet, TreeError> {
-        let strip = spawn(tree, Some(root), NodeKind::Box, NodeStyle::default())?;
-        let parking = spawn(
-            tree,
-            Some(root),
-            NodeKind::Box,
-            NodeStyle::default().with(|style| {
-                style.display = Display::None;
-            }),
-        )?;
-        let selected =
-            (!config.items.is_empty()).then(|| config.selected.min(config.items.len() - 1));
-        let mut tabs = TabSet {
-            pages: Vec::with_capacity(config.items.len()),
-            selected,
-            parking,
-            path: config.path,
-        };
-        for (index, tab) in config.items.into_iter().enumerate() {
-            let header = focus_label(tree, strip, tab.label)?;
-            set_semantics(tree, header, SemanticsRole::Tab, None);
-            self.targets.insert(header, Target::Tab(root, index));
-            let active = selected == Some(index);
-            tree.set_pseudo_state(header, PseudoState::SELECTED, active);
-            let panel = if active || tab.lifecycle != KeepLifecycle::Destroy {
-                let parent = if !active && tab.lifecycle == KeepLifecycle::Release {
-                    parking
-                } else {
-                    root
-                };
-                Some(spawn(
-                    tree,
-                    Some(parent),
-                    NodeKind::Box,
-                    column().with(|style| {
-                        style.display = if active { Display::Flex } else { Display::None };
-                    }),
-                )?)
-            } else {
-                None
-            };
-            tabs.pages.push(TabPage {
-                header,
-                panel,
-                lifecycle: tab.lifecycle,
-                display: Display::Flex,
-            });
-        }
-        let order: Vec<_> = tabs.pages.iter().map(|page| page.header).collect();
-        roving(tree, strip, &order, false);
-        Ok(tabs)
-    }
-
-    pub fn tab_panel(&self, root: NodeId, index: usize) -> Option<NodeId> {
-        match self.controls.get(&root)? {
-            Control::Tabs(tabs) => tabs.pages.get(index)?.panel,
-            _ => None,
-        }
-    }
-
-    pub fn selected_tab(&self, root: NodeId) -> Option<usize> {
-        match self.controls.get(&root)? {
-            Control::Tabs(tabs) => tabs.selected,
-            _ => None,
-        }
-    }
-
-    fn select_tab(&mut self, tree: &mut UiTree, root: NodeId, index: usize) -> bool {
-        let Some(Control::Tabs(tabs)) = self.controls.get_mut(&root) else {
-            return false;
-        };
-        if index >= tabs.pages.len() || tabs.selected == Some(index) {
-            return false;
-        }
-        if tree.kind(root).is_none() {
-            return false;
-        }
-        let page = &mut tabs.pages[index];
-        let panel = page
-            .panel
-            .filter(|&panel| tree.kind(panel).is_some())
-            .unwrap_or_else(|| tree.spawn(NodeKind::Box, column()));
-        if tree.append_child(root, panel).is_err() {
-            return false;
-        }
-        page.panel = Some(panel);
-        set_display(tree, panel, page.display);
-        tree.set_pseudo_state(page.header, PseudoState::SELECTED, true);
-        let parking = tabs.parking;
-        let mut retired = None;
-        if let Some(old) = tabs.selected.replace(index) {
-            let old = &mut tabs.pages[old];
-            tree.set_pseudo_state(old.header, PseudoState::SELECTED, false);
-            if let Some(panel) = old.panel {
-                if let Some(style) = tree.style(panel) {
-                    old.display = style.display;
-                }
-                retired = Some((panel, old.lifecycle));
-                if old.lifecycle == KeepLifecycle::Destroy {
-                    old.display = Display::Flex;
-                    old.panel = None;
-                }
-            }
-        }
-        if let Some((panel, lifecycle)) = retired {
-            if lifecycle == KeepLifecycle::Destroy {
-                let _ = self.remove(tree, panel);
-            } else {
-                self.suspend(tree, panel);
-                set_display(tree, panel, Display::None);
-                if lifecycle == KeepLifecycle::Release {
-                    let _ = tree.append_child(parking, panel);
-                }
-            }
-        }
-        true
-    }
-
-    fn activate_tab(
-        &mut self,
-        tree: &mut UiTree,
-        root: NodeId,
-        index: usize,
-        source: ChangeSource,
-        seat: SeatId,
-    ) -> bool {
-        if self.select_tab(tree, root, index)
-            && let Some(Control::Tabs(tabs)) = self.controls.get(&root)
-        {
-            emit(
-                tree,
-                root,
-                tabs.path,
-                EditMode::Absolute(UiValue::I64(index as i64)),
-                EditPhase::Commit,
-                source,
-            );
-            control_cue(tree, root, CueTrigger::ValueChange, source, seat);
-        }
-        true
     }
 }
 

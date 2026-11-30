@@ -18,6 +18,40 @@ fn children<const N: usize>(tree: &UiTree, parent: NodeId) -> [NodeId; N] {
 }
 
 #[test]
+fn authored_modal_autofocus_skips_disabled_targets_and_accepts_explicit_override() {
+    use fret_core::behaviors::{Layer, LayerKind};
+    use fret_core::{NodeKind, NodeStyle};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let modal = mount(
+        r#"
+        template Main {
+            button "Cancel"
+            button "Disabled" disabled=#true autofocus=#true
+            text_input "Title" autofocus=#true
+        }
+        "#,
+        &mut tree,
+        &mut store,
+    );
+    let dialog = modal.root();
+    let [cancel, _, title] = children(&tree, dialog);
+    tree.open_layer(surface, Layer::new(dialog, LayerKind::Modal))
+        .unwrap();
+    assert_eq!(tree.focused(), Some(title));
+    assert!(tree.is_text_editing(title));
+    assert!(tree.close_layer(dialog));
+    tree.open_layer(
+        surface,
+        Layer::new(dialog, LayerKind::Modal).with(|layer| layer.initial_focus = Some(cancel)),
+    )
+    .unwrap();
+    assert_eq!(tree.focused(), Some(cancel));
+}
+
+#[test]
 fn links_stay_within_each_mount_template_instance_and_keyed_row() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();

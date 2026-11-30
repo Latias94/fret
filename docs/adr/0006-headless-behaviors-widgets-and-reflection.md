@@ -20,8 +20,10 @@ Borrowing `vercel-ui`'s `foundation/<job>/` decomposition (in pure Rust data str
 - **Zero-cost Observer / Snapshot Hook** (~200 LOC): Optional callback hook + `UiSnapshot` export for deterministic headless tests and AI/editor automation without a separate diagnostics crate.
 
 ### 2. Strictly ≤ 12 Orthogonal Primitives (`fret-widgets`)
-`WidgetKind` is locked to 12 primitives:
-`Box`, `Text`, `Sprite` (with 9-slice), `Button`, `TextInput`, `ScrollView`, `DragNumber` (Unity-style drag-scrubbing numeric input), `Toggle`, `Dropdown`, `TreeView`, `Tabs`, `Viewport` (zero-copy `ExternalTexture` slot).
+`WidgetKind` is locked to 12 interactive primitives:
+`Button`, `TextInput`, `ScrollView`, `DragNumber`, `Toggle`, `Dropdown`, `TreeView`, `Tabs`, `Viewport`, `Slider`, `SplitPane`, and `ScrollBar`.
+- Mount `Box`, `Text`, and `Sprite` directly through `UiTree`. `ToastQueue` manages notification lifetime and live priority independently of its presentation.
+- Hosts that run layout directly call `Widgets::sync_layout` before input, paint, or accessibility projection. The hosted and headless frame entry points synchronize track and thumb geometry after layout.
 - Visual themes and composite components (cards, badges, RPG health bars, editor chrome) are authored as **external `.fret` templates + style assets**, NOT hardcoded Rust design-system crates inside this repository.
 
 ### 3. Virtualization & Reflection Inspector (`fret-widgets`)
@@ -30,5 +32,5 @@ Borrowing `vercel-ui`'s `foundation/<job>/` decomposition (in pure Rust data str
 
 ## Consequences
 
-- `fret-widgets` stays ≤ 5,000 LOC permanently.
+- `fret-widgets` retains the 12-primitive cap and follows the advisory LOC target in ADR-0001.
 - Vertical domain kits (Game UI Kit, Workbench/Node/Gizmo Kit) and styled themes live cleanly as external `.fret` asset packages or separate downstream crates.

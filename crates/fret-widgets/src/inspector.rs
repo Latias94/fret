@@ -1,6 +1,6 @@
 //! Reflection-driven property editors and the live `.fret` visual inspector.
 
-use crate::primitives::{DragNumber, Dropdown, NumberRange, Primitive, Widgets};
+use crate::primitives::{DragNumber, Dropdown, MenuItem, NumberRange, Primitive, Widgets};
 use fret_core::{
     ActionId, CommitPolicy, EditMode, EditPhase, InputEvent, InputResponse, NodeId, NodeKind,
     NodeStyle, PathId, PointerButton, PointerEvents, PointerId, PseudoState, Transform2d,
@@ -76,8 +76,11 @@ pub fn build_inspector(
     widgets: &mut Widgets,
     schema: &UiSchema,
 ) -> Result<BuiltInspector, InspectorError> {
+    if !widgets.owns_tree(tree) {
+        return Err(TreeError::ForeignTree.into());
+    }
     validate_paths(store, schema)?;
-    let root = widgets.spawn(tree, None, Primitive::Box, column())?;
+    let root = tree.spawn(NodeKind::Box, column());
     let mut inspector = BuiltInspector {
         root,
         field_nodes: Vec::with_capacity(schema.fields.len()),
@@ -150,21 +153,16 @@ impl BuiltInspector {
         schema: &UiSchema,
     ) -> Result<(), TreeError> {
         tree.set_key(self.root, format_smolstr!("inspector:{}", schema.type_name))?;
-        spawn(
-            tree,
-            widgets,
-            self.root,
-            Primitive::Text(schema.type_name.clone()),
-        )?;
+        spawn_node(tree, self.root, NodeKind::Text(schema.type_name.clone()))?;
         for meta in &schema.fields {
             let parent = if let Some(name) = &meta.category {
                 self.category(tree, widgets, name)?.content
             } else {
                 self.root
             };
-            let row = spawn(tree, widgets, parent, Primitive::Box)?;
+            let row = spawn_node(tree, parent, NodeKind::Box)?;
             tree.set_key(row, meta.path.clone())?;
-            spawn(tree, widgets, row, Primitive::Text(meta.label.clone()))?;
+            spawn_node(tree, row, NodeKind::Text(meta.label.clone()))?;
             let path = store.path(&meta.path);
             let field = Field::spawn(
                 tree,
@@ -197,13 +195,13 @@ impl BuiltInspector {
         if let Some(&category) = self.categories.get(name) {
             return Ok(category);
         }
-        let section = widgets.spawn(tree, Some(self.root), Primitive::Box, column())?;
+        let section = tree.spawn_child(self.root, NodeKind::Box, column())?;
         let button = Primitive::Button {
             label: name.clone(),
             action: Some(self.category_action),
         };
-        let header = spawn(tree, widgets, section, button)?;
-        let content = widgets.spawn(tree, Some(section), Primitive::Box, column())?;
+        let header = widgets.spawn(tree, Some(section), button, NodeStyle::default())?;
+        let content = tree.spawn_child(section, NodeKind::Box, column())?;
         let category = Category { header, content };
         self.categories.insert(name.clone(), category);
         Ok(category)
@@ -351,13 +349,13 @@ impl Field {
                     _ => Default::default(),
                 };
             });
-            Some(widgets.spawn(tree, Some(row), Primitive::Box, style)?)
+            Some(tree.spawn_child(row, NodeKind::Box, style)?)
         } else {
             None
         };
         let mut editors = Vec::new();
         if meta.read_only {
-            editors.push(spawn(tree, widgets, row, Primitive::Text(display(value)))?);
+            editors.push(spawn_node(tree, row, NodeKind::Text(display(value)))?);
         } else if let Some((labels, speed)) = component_labels(&meta.kind) {
             let range = if swatch.is_some() {
                 NumberRange::Float { min: 0.0, max: 1.0 }
@@ -369,17 +367,19 @@ impl Field {
             };
             let values = components(value);
             for (axis, &label) in labels.iter().enumerate() {
-                let cell = spawn(tree, widgets, row, Primitive::Box)?;
-                spawn(tree, widgets, cell, Primitive::Text(label.into()))?;
-                editors.push(spawn(
+                let cell = spawn_node(tree, row, NodeKind::Box)?;
+                spawn_node(tree, cell, NodeKind::Text(label.into()))?;
+                editors.push(widgets.spawn(
                     tree,
-                    widgets,
-                    cell,
+                    Some(cell),
                     number(path, Value::F64(values[axis].into()), speed, range),
+                    NodeStyle::default(),
                 )?);
             }
+        } else if let Some(primitive) = scalar(&meta.kind, path, value) {
+            editors.push(widgets.spawn(tree, Some(row), primitive, NodeStyle::default())?);
         } else {
-            editors.push(spawn(tree, widgets, row, scalar(&meta.kind, path, value))?);
+            editors.push(spawn_node(tree, row, NodeKind::Text(display(value)))?);
         }
         Ok(Self {
             path,
@@ -470,13 +470,8 @@ impl Field {
     }
 }
 
-fn spawn(
-    tree: &mut UiTree,
-    widgets: &mut Widgets,
-    parent: NodeId,
-    primitive: Primitive,
-) -> Result<NodeId, TreeError> {
-    widgets.spawn(tree, Some(parent), primitive, NodeStyle::default())
+fn spawn_node(tree: &mut UiTree, parent: NodeId, kind: NodeKind) -> Result<NodeId, TreeError> {
+    tree.spawn_child(parent, kind, NodeStyle::default())
 }
 
 fn column() -> NodeStyle {
@@ -575,8 +570,8 @@ fn edited_value(kind: &FieldKind, current: &Value, axis: usize, value: Value) ->
     })
 }
 
-fn scalar(kind: &FieldKind, path: PathId, value: &Value) -> Primitive {
-    match kind {
+fn scalar(kind: &FieldKind, path: PathId, value: &Value) -> Option<Primitive> {
+    Some(match kind {
         FieldKind::Bool => {
             Primitive::Toggle(crate::Toggle::new(*value == Value::Bool(true), Some(path)))
         }
@@ -610,14 +605,14 @@ fn scalar(kind: &FieldKind, path: PathId, value: &Value) -> Primitive {
             }),
         },
         FieldKind::Enum(options) => Primitive::Dropdown(Dropdown {
-            options: options.clone(),
+            items: options.iter().cloned().map(MenuItem::option).collect(),
             selected: options
                 .iter()
                 .position(|option| Some(option.as_str()) == value.as_str()),
             path: Some(path),
         }),
-        _ => Primitive::Text(display(value)),
-    }
+        _ => return None,
+    })
 }
 
 fn number(path: PathId, value: Value, speed: f32, range: NumberRange) -> Primitive {

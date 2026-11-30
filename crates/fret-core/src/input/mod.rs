@@ -1,6 +1,7 @@
 //! Host-agnostic input events, change provenance, `UiAction` queue, and 3D raycast projection.
 
 mod capture;
+mod control;
 mod drag;
 mod files;
 mod gestures;
@@ -11,6 +12,7 @@ mod keys;
 mod pointer;
 
 pub use capture::{CaptureIntercept, CaptureRule};
+pub use control::ControlKeys;
 pub use drag::{DragPreview, DragSession};
 pub use hit::{HitFilter, Ray3, WorldUiHit, WorldUiQuad, ray_plane_to_ui_point};
 pub use keyboard::Keymap;
@@ -383,7 +385,7 @@ records! {
         context: Option<ContextTag>, cues: SmallVec<[(CueTrigger, CueSpec); 2]>, cursor: Option<CursorIcon>,
         actions: SmallVec<[(EventKind, ActionId); 2]>, bindings: SmallVec<[(SmolStr, WriteBinding); 1]>,
         capture: SmallVec<[CaptureRule; 1]>,
-        owns_activation: bool, action_string_limit: Option<usize>,
+        owns_activation: bool, control_keys: ControlKeys, action_string_limit: Option<usize>,
     }
     #[derive(Clone, Copy)]
     struct Press { point: [f32; 2], owner: NodeId, count: u8 }
@@ -410,7 +412,7 @@ records! {
         file_hover: Option<files::FileHover>,
         cues: Vec<UiCue>, actions: Vec<UiAction>, keymap: Keymap,
         pub(crate) activity: u64, pub(crate) root: Option<NodeId>, mouse_drift: [f32; 2],
-        activation: Option<NodeId>, navigation: Option<NavDirection>, pointer_lock: Option<bool>,
+        activation: Option<NodeId>, control_key: Option<NodeId>, navigation: Option<NavDirection>, pointer_lock: Option<bool>,
     }
 }
 
@@ -474,6 +476,8 @@ impl UiTree {
         pub fn has_input_output(&self) -> bool = !self.input.actions.is_empty() || !self.input.cues.is_empty();
         /// The enabled node activated by the most recent input dispatch.
         pub fn input_activation(&self) -> Option<NodeId> = self.input.activation;
+        /// Controller that claimed the current key or directional navigation event.
+        pub fn input_control_key(&self) -> Option<NodeId> = self.input.control_key;
         /// The navigation direction remaining after keymap and IME interception.
         pub fn input_navigation(&self) -> Option<NavDirection> = self.input.navigation;
         pub fn take_pointer_lock_request(&mut self) -> Option<bool> = self.input.pointer_lock.take();
@@ -681,6 +685,7 @@ impl UiTree {
         }
         self.sync_focus_surface(root, seat);
         self.input.activation = None;
+        self.input.control_key = None;
         self.input.navigation = None;
         self.reconcile_active_pointer_hover();
         self.refresh_affines();

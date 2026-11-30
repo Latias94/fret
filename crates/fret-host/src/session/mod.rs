@@ -125,6 +125,7 @@ impl HostedSurface {
     /// Resolves layout with native text measurement and the default intrinsic sizes.
     pub fn layout(&mut self, surface: UiSurface) {
         frame_input(self.root, surface, 0.0).layout(&mut self.tree, &mut self.text);
+        self.widgets.sync_layout(&mut self.tree);
     }
 
     /// Resolves layout with the application's intrinsic measurement hook.
@@ -136,6 +137,7 @@ impl HostedSurface {
     ) {
         input.root = self.root;
         input.layout_with_measure(&mut self.tree, &mut self.text, app_measure(app, surface));
+        self.widgets.sync_layout(&mut self.tree);
     }
 
     pub fn draw_list(&self) -> &DrawList {
@@ -149,21 +151,7 @@ impl HostedSurface {
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
-        let Self {
-            tree,
-            store,
-            text,
-            widgets,
-            list,
-            ..
-        } = self;
-        let frame = SurfaceFrame {
-            tree,
-            store,
-            text,
-            draw_list: list,
-        };
-        Ok(UiSurfaceRuntime { frame, widgets }.step(input, mounts)?)
+        Ok(self.widget_frame().step(input, mounts)?)
     }
 
     /// Resolves the application's mounts, advances time, and extracts paint with its measurements.
@@ -177,7 +165,7 @@ impl HostedSurface {
         let mounts = app.frame_mounts(surface);
         self.widgets.prune(&mut self.tree);
         self.flush_mounts(mounts)?;
-        Ok(self.frame().finish(input, app_measure(app, surface)))
+        Ok(self.widget_frame().finish(input, app_measure(app, surface)))
     }
 
     fn flush_mounts<'mount>(
@@ -195,6 +183,18 @@ impl HostedSurface {
             store: &mut self.store,
             text: &mut self.text,
             draw_list: &mut self.list,
+        }
+    }
+
+    fn widget_frame(&mut self) -> UiSurfaceRuntime<'_> {
+        UiSurfaceRuntime {
+            frame: SurfaceFrame {
+                tree: &mut self.tree,
+                store: &mut self.store,
+                text: &mut self.text,
+                draw_list: &mut self.list,
+            },
+            widgets: &mut self.widgets,
         }
     }
 

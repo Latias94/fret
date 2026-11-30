@@ -6,12 +6,14 @@
 pub mod inspector;
 pub mod primitives;
 mod runtime;
+mod toast;
 pub mod virtual_list;
 
 pub use inspector::{BuiltInspector, VisualInspector, build_inspector};
 pub use primitives::{
-    DragNumber, Dropdown, Primitive, Tabs, Toggle, TreeItem, TreeRowParts, TreeView, WidgetKind,
-    WidgetThemePaths, Widgets,
+    DragNumber, Dropdown, MenuItem, Primitive, ScrollBar, Slider, SplitPane, Tab, TabActivation,
+    Tabs, Toggle, TreeItem, TreeRowParts, TreeView, WidgetKind, WidgetThemePaths, Widgets,
 };
 pub use runtime::UiSurfaceRuntime;
+pub use toast::{Toast, ToastId, ToastQueue};
 pub use virtual_list::{NodePool, VirtualAxis};

@@ -1,0 +1,251 @@
+use fret_core::behaviors::{FocusScope, Layer, LayerKind};
+use fret_core::input::{ControlKeys, KeyBinding, KeyChord};
+use fret_core::layout::{FlexDirection, Length, Overflow, Size, ViewportMetrics, layout_tree};
+use fret_core::semantics::{SemanticsActions, SemanticsFlags};
+use fret_core::{
+    ActionId, ActiveInputDevice, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
+    NodeKind, NodeStyle, PointerButton, PointerId, SeatId, UiAction, UiTree,
+};
+use fret_render::Rect;
+
+fn node(tree: &mut UiTree, parent: Option<NodeId>, focusable: bool) -> NodeId {
+    let id = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.focusable = focusable),
+    );
+    if let Some(parent) = parent {
+        tree.append_child(parent, id).unwrap();
+    }
+    id
+}
+
+fn key(tree: &mut UiTree, root: NodeId, key: KeyCode, modifiers: Modifiers) -> bool {
+    tree.dispatch_input(
+        root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(key, modifiers),
+            repeat: false,
+        },
+    )
+    .consumed
+}
+
+#[test]
+fn roving_scope_uses_one_tab_stop_and_remembers_the_last_interacted_member() {
+    let mut tree = UiTree::new();
+    let root = node(&mut tree, None, false);
+    let before = node(&mut tree, Some(root), true);
+    let group = node(&mut tree, Some(root), false);
+    let a = node(&mut tree, Some(group), true);
+    let b = node(&mut tree, Some(group), true);
+    let after = node(&mut tree, Some(root), true);
+    tree.set_focus_scope(
+        group,
+        Some(FocusScope {
+            roving: true,
+            tab_order: vec![a, b],
+            last_focused: Some(b),
+            ..Default::default()
+        }),
+    );
+    assert!(tree.set_focus_in(root, before));
+    assert!(key(&mut tree, root, KeyCode::Tab, Modifiers::default()));
+    assert_eq!(tree.focused(), Some(b));
+    assert!(key(&mut tree, root, KeyCode::Tab, Modifiers::default()));
+    assert_eq!(tree.focused(), Some(after));
+    assert!(tree.set_focus_in(root, a));
+    assert!(key(&mut tree, root, KeyCode::Tab, Modifiers::default()));
+    assert_eq!(tree.focused(), Some(after));
+
+    let back = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    assert!(key(&mut tree, root, KeyCode::Tab, back));
+    assert_eq!(tree.focused(), Some(a));
+    assert!(key(&mut tree, root, KeyCode::Tab, back));
+    assert_eq!(tree.focused(), Some(before));
+    tree.style_mut(a, |s| s.display = fret_core::layout::Display::None)
+        .unwrap();
+    assert!(key(&mut tree, root, KeyCode::Tab, Modifiers::default()));
+    assert_eq!(tree.focused(), Some(b));
+}
+
+#[test]
+fn control_key_claim_respects_focused_path_keymaps_and_text_editing() {
+    let mut tree = UiTree::new();
+    let root = node(&mut tree, None, false);
+    let group = node(&mut tree, Some(root), false);
+    let row = node(&mut tree, Some(group), true);
+    let field = tree.spawn(
+        NodeKind::Text("one two".into()),
+        NodeStyle::default().with(|style| style.focusable = true),
+    );
+    tree.append_child(group, field).unwrap();
+    tree.set_text_input(field, Some(Default::default()));
+    tree.set_control_keys(
+        group,
+        ControlKeys::VERTICAL | ControlKeys::TYPEAHEAD | ControlKeys::ALT_DOWN,
+    );
+    assert!(tree.set_focus_in(root, row));
+    assert!(tree.wants_keyboard(root));
+    let other = node(&mut tree, None, true);
+    assert!(!tree.wants_keyboard(other));
+    let down = KeyCode::Arrow(NavDirection::Down);
+    let alt = Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    assert!(key(&mut tree, root, down.clone(), alt));
+    assert_eq!(tree.input_control_key(), Some(group));
+    let gamepad = InputEvent::Navigate {
+        direction: NavDirection::Down,
+        device: ActiveInputDevice::Gamepad,
+        seat: SeatId::PRIMARY,
+    };
+    assert!(tree.dispatch_input(root, gamepad).consumed);
+    assert_eq!(tree.input_control_key(), Some(group));
+    assert_eq!(tree.focused(), Some(row));
+
+    tree.keymap_mut().bind(KeyBinding {
+        chord: KeyChord::Single(KeyStroke::logical(down.clone(), Modifiers::default())),
+        context: None,
+        action: ActionId(9),
+        layer: 0,
+        allow_in_text_input: false,
+        repeat: true,
+    });
+    assert!(key(&mut tree, root, down, Modifiers::default()));
+    assert_eq!(tree.input_control_key(), None);
+    assert!(
+        matches!(tree.pending_actions(), [UiAction::Trigger { action: ActionId(9), source, .. }] if *source == row)
+    );
+    assert!(tree.set_focus_in(root, field));
+    let response = tree.dispatch_input(
+        root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Character("o".into()), Modifiers::default()),
+            repeat: false,
+        },
+    );
+    assert!(response.accepts_text);
+    assert_eq!(tree.input_control_key(), None);
+}
+
+#[test]
+fn keyboard_scroll_pages_and_moves_to_axis_edges() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|s| {
+            s.width = Length::Px(100.0);
+            s.height = Length::Px(100.0);
+            s.flex_direction = FlexDirection::Column;
+            s.overflow_x = Overflow::Scroll;
+            s.overflow_y = Overflow::Scroll;
+            s.focusable = true;
+        }),
+    );
+    let content = node(&mut tree, Some(root), false);
+    tree.style_mut(content, |s| {
+        s.width = Length::Px(300.0);
+        s.height = Length::Px(400.0);
+        s.flex_shrink = 0.0;
+    })
+    .unwrap();
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((100.0, 100.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    assert!(tree.set_focus_in(root, root));
+    for (code, y) in [
+        (KeyCode::PageDown, 100.0),
+        (KeyCode::End, 300.0),
+        (KeyCode::PageUp, 200.0),
+        (KeyCode::Home, 0.0),
+    ] {
+        assert!(key(&mut tree, root, code, Modifiers::default()));
+        assert_eq!(tree.scroll_offset(root), [0.0, y]);
+    }
+    let horizontal = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    assert!(key(&mut tree, root, KeyCode::PageDown, horizontal));
+    assert_eq!(tree.scroll_offset(root), [100.0, 0.0]);
+    assert!(key(&mut tree, root, KeyCode::End, horizontal));
+    assert_eq!(tree.scroll_offset(root), [200.0, 0.0]);
+}
+
+#[test]
+fn modal_focus_and_escape_and_backdrop_are_independent() {
+    for (escape, backdrop) in [(false, true), (true, false), (false, false), (true, true)] {
+        let mut tree = UiTree::new();
+        let root = node(&mut tree, None, false);
+        let trigger = node(&mut tree, Some(root), true);
+        let dialog = node(&mut tree, None, false);
+        let first = node(&mut tree, Some(dialog), true);
+        let initial = node(&mut tree, Some(dialog), true);
+        tree.set_bounds(root, Rect::new(0.0, 0.0, 150.0, 150.0));
+        tree.set_bounds(dialog, Rect::new(30.0, 30.0, 90.0, 90.0));
+        tree.set_bounds(first, Rect::new(32.0, 40.0, 80.0, 20.0));
+        tree.set_bounds(initial, Rect::new(32.0, 65.0, 80.0, 20.0));
+        let layer = Layer::new(dialog, LayerKind::Modal).with(|layer| {
+            layer.dismiss_on_escape = escape;
+            layer.dismiss_on_backdrop = backdrop;
+            layer.initial_focus = Some(initial);
+        });
+        assert!(tree.set_focus_in(root, trigger));
+        tree.open_layer(root, layer).unwrap();
+        assert_eq!(tree.focused(), Some(initial));
+        assert!(key(&mut tree, root, KeyCode::Escape, Modifiers::default()));
+        assert_eq!(tree.layers().contains(dialog), !escape);
+        if escape {
+            assert_eq!(tree.focused(), Some(trigger));
+            tree.open_layer(root, layer).unwrap();
+        }
+        let response = tree.dispatch_input(
+            root,
+            InputEvent::PointerDown {
+                id: PointerId::Mouse,
+                x: 5.0,
+                y: 5.0,
+                button: PointerButton::Primary,
+            },
+        );
+        assert!(response.consumed);
+        assert_eq!(tree.layers().contains(dialog), !backdrop);
+        if backdrop {
+            assert_eq!(tree.focused(), Some(trigger));
+        }
+    }
+}
+
+#[test]
+fn empty_modal_has_a_focusable_container_even_with_a_stale_autofocus_target() {
+    let mut tree = UiTree::new();
+    let root = node(&mut tree, None, false);
+    let trigger = node(&mut tree, Some(root), true);
+    let dialog = node(&mut tree, None, false);
+    assert!(tree.set_focus_in(root, trigger));
+    tree.open_layer(
+        root,
+        Layer::new(dialog, LayerKind::Modal).with(|layer| {
+            layer.initial_focus = Some(trigger);
+        }),
+    )
+    .unwrap();
+    assert_eq!(tree.focused(), Some(dialog));
+    let semantics = tree.semantic_node(dialog).unwrap();
+    assert!(
+        semantics
+            .flags
+            .contains(SemanticsFlags::FOCUSABLE | SemanticsFlags::MODAL)
+    );
+    assert!(semantics.actions.contains(SemanticsActions::FOCUS));
+    assert!(key(&mut tree, root, KeyCode::Tab, Modifiers::default()));
+    assert_eq!(tree.focused(), Some(dialog));
+    assert!(tree.close_layer(dialog));
+    assert_eq!(tree.focused(), Some(trigger));
+}

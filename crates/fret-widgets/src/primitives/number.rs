@@ -1,4 +1,5 @@
-use fret_core::input::{CursorIcon, PointerCapture};
+use fret_core::behaviors::Interaction;
+use fret_core::input::{CursorIcon, KeyStroke, PointerCapture};
 use fret_core::semantics::{SemanticsActions as SemanticAction, SemanticsNumeric};
 use fret_core::{
     ChangeSource, CueTrigger, EditMode, EditPhase, InputEvent, InputResponse, KeyCode,
@@ -29,7 +30,8 @@ pub struct DragNumber {
 pub(super) enum NumberMode {
     Press {
         pointer: PointerId,
-        delta: [f64; 2],
+        travel: [f64; 2],
+        delta: f64,
     },
     Scrub {
         pointer: PointerId,
@@ -48,6 +50,59 @@ pub(super) struct NumberDraft {
 }
 
 impl Widgets {
+    /// Applies a step or endpoint key claimed by the focused spin button.
+    pub(super) fn number_key(
+        &mut self,
+        tree: &mut UiTree,
+        root: NodeId,
+        id: NodeId,
+        stroke: &KeyStroke,
+        seat: SeatId,
+    ) -> bool {
+        if stroke.modifiers.shortcut()
+            || tree.focused_for_seat(seat) != Some(id)
+            || !matches!(tree.kind(id), Some(NodeKind::Text(_)))
+            || tree.is_text_editing(id)
+            || self.number_drafts.contains_key(&id)
+            || self.number.as_ref().is_some_and(|(node, _)| *node == id)
+            || !tree.can_interact_for_seat(root, seat, id, Interaction::Edit)
+        {
+            return false;
+        }
+        let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
+            return false;
+        };
+        use KeyCode::{Arrow, End, Home, PageDown, PageUp};
+        use NavDirection::{Down, Up};
+        use NumberRange::{Float, Integer};
+        let value = match (&stroke.key, number.range) {
+            (Arrow(Up), _) => number.step_value(1),
+            (Arrow(Down), _) => number.step_value(-1),
+            (PageUp, _) => number.step_value(10),
+            (PageDown, _) => number.step_value(-10),
+            (Home, Integer { min, .. }) => UiValue::I64(min),
+            (End, Integer { max, .. }) => UiValue::I64(max),
+            (Home, Float { min, .. }) => UiValue::F64(min),
+            (End, Float { max, .. }) => UiValue::F64(max),
+            _ => return false,
+        };
+        if value != number.value {
+            let source = tree.active_input_device_for_seat(seat).source();
+            number.value = value;
+            number.show(tree, id);
+            emit(
+                tree,
+                id,
+                number.path,
+                EditMode::Absolute(number.value.clone()),
+                EditPhase::Commit,
+                source,
+            );
+            control_cue(tree, id, CueTrigger::ValueChange, source, seat);
+        }
+        true
+    }
+
     pub(super) fn cancel_number(&mut self, tree: &mut UiTree, id: NodeId) {
         let active = self.number.as_ref().is_some_and(|(node, _)| *node == id);
         let mode = if active {
@@ -173,8 +228,14 @@ impl Widgets {
         if let Some((id, mode)) = self.number.take()
             && let Some(Control::Number(number)) = self.controls.get_mut(&id)
         {
+            let read_only = tree.pseudo_state(id).contains(PseudoState::READ_ONLY);
             let next = match mode {
-                NumberMode::Press { pointer, mut delta } => {
+                NumberMode::Press { .. } if read_only => None,
+                NumberMode::Press {
+                    pointer,
+                    mut travel,
+                    mut delta,
+                } => {
                     let capture = tree.pointer_capture(pointer);
                     if matches!(event, PointerUp { id, button: PointerButton::Primary, .. } if *id == pointer)
                     {
@@ -193,12 +254,15 @@ impl Widgets {
                     } = event
                         && *moving == pointer
                     {
-                        for (acc, step) in delta.iter_mut().zip(step) {
+                        for (acc, step) in travel.iter_mut().zip(step) {
                             if step.is_finite() {
                                 *acc += f64::from(*step);
                             }
                         }
-                        let distance = delta[0].hypot(delta[1]);
+                        if step[0].is_finite() {
+                            delta += scrub_motion(tree, step[0]);
+                        }
+                        let distance = travel[0].hypot(travel[1]);
                         let locked = !self.number_drafts.contains_key(&id)
                             && distance > 0.0
                             && distance >= f64::from(tree.gesture_slop(pointer))
@@ -220,19 +284,27 @@ impl Widgets {
                                 EditPhase::Begin,
                                 source,
                             );
-                            number.preview_scrub(tree, id, &base, delta[0], origin, source);
+                            number.preview_scrub(tree, id, &base, delta, origin, source);
                             tree.set_cursor(id, Some(CursorIcon::Grabbing));
                             response.cursor = CursorIcon::Grabbing;
                             Some(NumberMode::Scrub {
                                 pointer,
                                 base,
-                                delta: delta[0],
+                                delta,
                             })
                         } else {
-                            Some(NumberMode::Press { pointer, delta })
+                            Some(NumberMode::Press {
+                                pointer,
+                                travel,
+                                delta,
+                            })
                         }
                     } else {
-                        Some(NumberMode::Press { pointer, delta })
+                        Some(NumberMode::Press {
+                            pointer,
+                            travel,
+                            delta,
+                        })
                     }
                 }
                 NumberMode::Scrub {
@@ -247,7 +319,7 @@ impl Widgets {
                             .pointer_capture(pointer)
                             .is_some_and(|capture| capture.target == id)
                     {
-                        if release {
+                        if release && !read_only {
                             let mode = number.scrub_edit(&base, delta);
                             emit(
                                 tree,
@@ -273,9 +345,10 @@ impl Widgets {
                         } = event
                             && *moving == pointer
                             && dx.is_finite()
+                            && !read_only
                         {
                             let previous = number.scrub_edit(&base, delta);
-                            delta += f64::from(*dx);
+                            delta += scrub_motion(tree, *dx);
                             number.preview_scrub(
                                 tree,
                                 id,
@@ -315,6 +388,7 @@ impl Widgets {
             && let Some(id) = target
             && matches!(self.controls.get(&id), Some(Control::Number(_)))
             && matches!(tree.kind(id), Some(NodeKind::Text(_)))
+            && !tree.pseudo_state(id).contains(PseudoState::READ_ONLY)
             && tree
                 .pointer_capture(*pointer)
                 .is_some_and(|capture| capture.target == id)
@@ -323,7 +397,8 @@ impl Widgets {
                 id,
                 NumberMode::Press {
                     pointer: *pointer,
-                    delta: [0.0; 2],
+                    travel: [0.0; 2],
+                    delta: 0.0,
                 },
             ));
         } else if let Some(id) = activation.filter(|&id| Some(id) != finished)
@@ -488,7 +563,7 @@ impl DragNumber {
             value,
             min,
             max,
-            step: f64::from(self.speed.abs()),
+            step: self.step_size(),
         });
         tree.set_semantics(id, Some(node));
         tree.set_pseudo_state(id, PseudoState::INDETERMINATE, self.value == UiValue::Null);
@@ -565,11 +640,33 @@ impl DragNumber {
         }
     }
 
+    fn step_size(&self) -> f64 {
+        let speed = f64::from(self.speed.abs());
+        if !speed.is_finite() || speed == 0.0 {
+            return 0.0;
+        }
+        match self.range {
+            NumberRange::Integer { .. } => speed.round().max(1.0),
+            NumberRange::Float { .. } => speed,
+        }
+    }
+
+    pub(super) fn step_value(&self, steps: i32) -> UiValue {
+        if self.value == UiValue::Null {
+            return UiValue::Null;
+        }
+        self.value_after_delta(&self.value, self.step_size() * f64::from(steps))
+    }
+
     pub(super) fn scrub_value(&self, base: &UiValue, delta: f64) -> UiValue {
-        let increment = self.scrub_delta(delta);
+        self.value_after_delta(base, self.scrub_delta(delta))
+    }
+
+    fn value_after_delta(&self, base: &UiValue, increment: f64) -> UiValue {
         match (self.range, base) {
             (NumberRange::Integer { min, max }, UiValue::I64(base)) => {
-                UiValue::I64(base.saturating_add(increment as i64).clamp(min, max))
+                let value = i128::from(*base).saturating_add(increment as i128);
+                UiValue::I64(value.clamp(i128::from(min), i128::from(max)) as i64)
             }
             (NumberRange::Float { min, max }, UiValue::F64(base)) => {
                 UiValue::F64((base + increment).clamp(min, max))
@@ -616,6 +713,16 @@ impl DragNumber {
         }
         emit(tree, id, self.path, mode, EditPhase::Cancel, source);
     }
+}
+
+fn scrub_motion(tree: &UiTree, dx: f32) -> f64 {
+    let modifiers = tree.input_modifiers();
+    let scale = match (modifiers.shift, modifiers.alt) {
+        (true, false) => 0.1,
+        (false, true) => 10.0,
+        _ => 1.0,
+    };
+    f64::from(dx) * scale
 }
 
 fn start_number_typing(

@@ -39,7 +39,10 @@ fn frame_updates_mounts_and_rust_bindings_prunes_widgets_and_reuses_clean_paint(
         .spawn(
             &mut tree,
             Some(temporary),
-            Primitive::Text("ephemeral".into()),
+            Primitive::Button {
+                label: "ephemeral".into(),
+                action: None,
+            },
             NodeStyle::default(),
         )
         .unwrap();
@@ -100,4 +103,58 @@ fn frame_updates_mounts_and_rust_bindings_prunes_widgets_and_reuses_clean_paint(
         )
     );
     assert!(!tree.has_dirty_visuals());
+}
+
+#[test]
+fn frame_paints_the_sliders_post_layout_thumb_and_reuses_the_settled_draw_list() {
+    use fret_core::layout::Length;
+    use fret_widgets::Slider;
+
+    let mut tree = UiTree::new();
+    let mut widgets = Widgets::default();
+    let mut store = DataStore::new();
+    let mut text = TextLayoutCache::new();
+    let mut list = DrawList::new();
+    let mut slider = Slider::new(0.75, 0.0, 1.0);
+    slider.thumb_style.background = Color::WHITE;
+    let root = widgets
+        .spawn(
+            &mut tree,
+            None,
+            Primitive::Slider(Box::new(slider)),
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(120.0);
+                style.height = Length::Px(24.0);
+            }),
+        )
+        .unwrap();
+    let track = tree.children(root)[0];
+    let thumb = tree.children(track)[0];
+    let input = SurfaceFrameInput::new(root, ViewportMetrics::new((120.0, 24.0)), 1.0, 0.0);
+    let mut paint = || {
+        let frame = SurfaceFrame {
+            tree: &mut tree,
+            store: &mut store,
+            text: &mut text,
+            draw_list: &mut list,
+        };
+        let report = UiSurfaceRuntime {
+            frame,
+            widgets: &mut widgets,
+        }
+        .step(input, [])
+        .unwrap();
+        (
+            report.repainted,
+            tree.bounds(thumb).unwrap(),
+            list.commands().to_vec(),
+        )
+    };
+    let (repainted, bounds, commands) = paint();
+    assert!(repainted);
+    assert!((bounds.x - 78.0).abs() < 0.001);
+    assert!(commands.iter().any(|command| matches!(command, DrawCmd::SdfQuad { bounds: rect, fill, .. } if *rect == bounds && *fill == Color::WHITE)));
+    let (repainted, again, _) = paint();
+    assert!(!repainted);
+    assert_eq!(again, bounds);
 }

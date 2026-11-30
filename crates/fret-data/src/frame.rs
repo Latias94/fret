@@ -109,7 +109,7 @@ impl SurfaceFrame<'_> {
     ) -> Result<SurfaceFrameResult, BlueprintError> {
         self.flush(mounts)?;
         prune_controllers(self.tree);
-        Ok(self.finish(input, |_, _, _, _, _| Size::ZERO))
+        Ok(self.finish(input, |_, _, _, _, _| Size::ZERO, |_| {}))
     }
 
     /// Advances time, lays out, and paints after bindings and controller state have been updated.
@@ -123,9 +123,11 @@ impl SurfaceFrame<'_> {
             Size<Option<f32>>,
             Size<AvailableSpace>,
         ) -> Size<f32>,
+        after_layout: impl FnOnce(&mut UiTree),
     ) -> SurfaceFrameResult {
         let motion_busy = self.tree.tick_animations(input.delta_seconds);
         input.layout_with_measure(self.tree, self.text, measure);
+        after_layout(self.tree);
         let repainted = input.force_extract
             || self.tree.has_dirty_visuals()
             || self.draw_list.font_scope() != self.text.font_scope();

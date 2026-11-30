@@ -4,7 +4,7 @@ use std::iter::successors;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use super::{FocusCause, Placement};
+use super::{FocusCause, Interaction, Placement};
 use crate::{
     ChangeSource, CueTrigger, DirtyFlags, NodeId, PseudoState, SeatId, TreeError, UiTree,
     layout::Display,
@@ -21,7 +21,10 @@ records! {
     pub struct Layer {
         pub root: NodeId, pub kind: LayerKind, pub anchor: Option<NodeId>,
         pub parent_layer: Option<NodeId>, pub placement: Option<Placement>,
-        pub light_dismiss: bool, pub click_through_dismiss: bool,
+        pub dismiss_on_escape: bool, pub dismiss_on_backdrop: bool, pub dismiss_on_blur: bool,
+        pub click_through_dismiss: bool,
+        /// Optional first focus target within a trapping layer.
+        pub initial_focus: Option<NodeId>,
         pub block_shortcuts: bool, pub hide_on_close: bool,
     }
     #[derive(Default)]
@@ -64,8 +67,11 @@ impl Layer {
             anchor: None,
             parent_layer: None,
             placement: None,
-            light_dismiss: false,
+            dismiss_on_escape: false,
+            dismiss_on_backdrop: false,
+            dismiss_on_blur: false,
             click_through_dismiss: false,
+            initial_focus: None,
             block_shortcuts: false,
             hide_on_close: false,
         }
@@ -94,6 +100,9 @@ impl LayerStack {
         };
         pub(crate) fn layer(&self, root: NodeId) -> Option<Layer> = self.open.iter().find(|entry| entry.layer.root == root).map(|entry| entry.layer);
         pub(crate) fn menu_group(&self, root: NodeId) -> Option<NodeId> = self.open.iter().find(|entry| entry.layer.root == root && entry.layer.kind == LayerKind::Menu).map(|entry| entry.menu_group);
+        pub(crate) fn is_menu_anchor(&self, menu: NodeId, id: NodeId) -> bool = self.menu_group(menu).is_some_and(|group| {
+            self.open.iter().any(|entry| entry.layer.kind == LayerKind::Menu && entry.menu_group == group && entry.layer.anchor == Some(id))
+        });
         pub fn paint_order(&self) -> impl DoubleEndedIterator<Item = Layer> + '_ = self.open.iter().map(|entry| entry.layer);
         pub fn paint_order_in(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ =
             self.open.iter().filter(move |entry| entry.surface == surface).map(|entry| entry.layer);
@@ -113,6 +122,8 @@ impl UiTree {
         pub fn layers(&self) -> &LayerStack = &self.layers;
         /// Returns the surface that presents an open layer root.
         pub fn layer_surface(&self, root: NodeId) -> Option<NodeId> = self.layers.surface(root);
+        pub(crate) fn is_modal_container(&self, id: NodeId) -> bool =
+            self.layers.contains(id) && self.layers.layer(id).is_some_and(|layer| layer.kind == LayerKind::Modal);
         /// Layers presented on an available surface, in paint order.
         pub fn surface_layers(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ = {
             let available = !self.has_presentation_flag(surface, F::HIDDEN | F::DISABLED);
@@ -220,7 +231,28 @@ impl UiTree {
             self.remove_subtree_input(id);
         } else if layer.kind.traps_focus() {
             for seat in seats {
-                self.focus_layer(surface, id, seat, |_| true);
+                let focused = layer
+                    .initial_focus
+                    .filter(|&child| {
+                        self.is_within(child, id)
+                            && self.can_interact_for_seat(
+                                surface,
+                                seat,
+                                child,
+                                Interaction::Restore,
+                            )
+                    })
+                    .or_else(|| {
+                        (layer.kind == LayerKind::Modal)
+                            .then(|| self.autofocus_in(surface, id, seat))
+                            .flatten()
+                    })
+                    .is_some_and(|child| {
+                        self.focus_in(surface, seat, Some(child), FocusCause::Restored)
+                    });
+                if !focused {
+                    self.focus_layer(surface, id, seat, |_| true);
+                }
             }
         }
         self.reconcile_pointer_hover(surface);
@@ -448,7 +480,7 @@ impl UiTree {
         let mut changed = false;
         while let Some(layer) = {
             let mut layers = self.interactive_layers(surface);
-            layers.rfind(|layer| layer.kind.paint_rank() == 0 && layer.light_dismiss)
+            layers.rfind(|layer| layer.kind.paint_rank() == 0 && layer.dismiss_on_blur)
         } {
             changed |= self.dismiss_layer(layer, source, SeatId::PRIMARY, true);
         }

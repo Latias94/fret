@@ -1,7 +1,7 @@
 // Args: open, title, description, trigger_label. Slots: trigger, body, footer.
 // For an anchored overlay, use floating=#true and feed logical offset_start / offset_top
 // from compute_placement relative to the containing block. Register `popover-panel` as
-// LayerKind::Popover with light_dismiss=true. The dismiss action clears `open`.
+// LayerKind::Popover with the desired dismissal policies. The dismiss action clears `open`.
 
 style ".app-popover" {
     width "100%"

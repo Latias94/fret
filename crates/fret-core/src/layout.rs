@@ -765,6 +765,9 @@ fn layout_surface(
         if parent.is_some() {
             // The enclosing layout still owns the boundary's outer rectangle.
             nodes[root].cache.clear();
+            if tree.scroll_offsets.get(root).is_some() {
+                clamp_scroll.push(root);
+            }
             let Rect { x, y, .. } = tree.bounds[root];
             stack.extend(
                 nodes[root]

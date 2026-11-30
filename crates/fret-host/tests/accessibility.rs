@@ -261,7 +261,10 @@ fn accessibility_can_close_an_open_dropdown_via_only_its_trigger() {
             &mut tree,
             Some(root),
             Primitive::Dropdown(Dropdown {
-                options: vec!["One".into(), "Two".into()],
+                items: vec![
+                    fret_widgets::MenuItem::option("One"),
+                    fret_widgets::MenuItem::option("Two"),
+                ],
                 selected: Some(0),
                 path: None,
             }),

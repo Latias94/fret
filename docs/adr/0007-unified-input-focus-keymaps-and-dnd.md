@@ -57,7 +57,8 @@ allow semantic activation of its own anchor to close it.
   - Mirror active device into `DataStore` path `"ui.input.device"` (`PathOrigin::Token`) so `.fret` HUDs reactively swap button prompts.
   - Switching to `Keyboard`/`Gamepad` sets `focus_visible = true` and suppresses stale `:hover`.
 - **`FocusScope` & `FocusRecovery`**:
-  - Sparse `focus_scopes: SecondaryMap<NodeId, FocusScope { trap, remember_last, tab_order, last_focused }>` integrated with `LayerStack` modal layers.
+  - Sparse `FocusScope` records retain modal traps, optional tab order, and remembered focus alongside the `LayerStack`.
+  - A roving scope contributes its active member to sequential navigation. It tracks that member per seat and falls back to the first eligible member when the active one becomes unavailable.
   - Deterministic recovery on `remove_subtree` / `Display::None` / `DISABLED`: explicit recovery target → nearest live focusable node to `last_focus_rect` inside the active `FocusScope` → `focus_history` → `None`.
 - **Scoped `SpatialNav`**:
   - Sparse `nav_links: SecondaryMap<NodeId, NavNeighbors { up, down, left, right }>` (`NavTarget::{Auto, Block, Node(NodeId), Key(SmolStr)}`).
@@ -69,6 +70,7 @@ allow semantic activation of its own anchor to close it.
   - Logical character bindings compare case-insensitively. Use `KeyStroke::physical` for a USB HID key position and `Modifiers::PRIMARY` for Command on macOS or Control on Windows and Linux.
   - Native keyboard routing offers AltGr text to the editor and preserves modified dead keys for shortcuts. Native touch moves carry per-contact logical deltas. The host resolves pending layout before picking.
   - Automatically bypassed during active IME preedit (`marked_range.is_some()`), suppressed below modal `block_shortcuts` layers, and gated during `TextEditState::is_editing` for unmodified keys; scored by `(layer, context_depth, registration_index)`.
+  - A retained `ControlKeys` declaration lets a focused controller claim individual navigation and command keys after the keymap. Text editing and input capture retain priority, and Tab remains in the core focus traversal.
 - **Host-Neutral Transfer Drag-and-Drop (`DragSession`, M4/M5)**:
   - `DragPayload { kind: DragKindId, handle: u64, text: Option<SmolStr> }`, `DropZone::{Inside, Before, After}`, sparse drag sources and drop targets, and an optional `DragPreview` configuration that follows the session. The preview layer passes pointer input through.
   - Detachable via `take_drag_session` / `resume_drag_session` so `fret-host` can hand an active drag seamlessly across `dockspace` tear-out OS windows.
@@ -80,7 +82,8 @@ allow semantic activation of its own anchor to close it.
 
 ### 5. Anchored Layers and Tooltips
 
-- Link cascading menus with `Layer::parent_layer`. Pointer routing can reach the ancestor menus in a group, and the hover corridor from a trigger to the near submenu edge preserves the trigger during diagonal movement. Outside light dismissal closes the group and recovers focus. `click_through_dismiss` routes the same press to the newly exposed target. Outside wheels and window focus loss also close light-dismiss layers.
+- Link cascading menus with `Layer::parent_layer`. Pointer routing can reach the ancestor menus in a group, and the hover corridor from a trigger to the near submenu edge preserves the trigger during diagonal movement. Escape, backdrop press or wheel, and window blur have independent dismissal policies. Backdrop and blur close the group and recover focus. `click_through_dismiss` routes the same press to the newly exposed target.
+- A trapping layer can nominate an `initial_focus` descendant. An empty modal focuses its container and keeps sequential navigation inside the dialog until dismissal.
 - `Layer::placement` measures the popup with Taffy outside the anchor's layout flow. Both axes support flip, slide, and resize, with a viewport margin and cross-axis alignment. The resulting offset follows anchor movement after scroll, transforms, and layout, and is shared by painting, hit-testing, and accessibility.
 - `UiTree::set_tooltip` registers retained content for a hover trigger. `tick_tooltips` advances dwell with a caller-provided clock. Warm transfer shows the next tooltip immediately, and pointer press, wheel, key press, or blur clears it. Native hosts can use the animation scheduling hook to advance pending dwell.
 - `fret-host` accepts a `NativePopup` with a distinct content surface and an owner anchor. It uses the anchor monitor's desktop working area and retires the popup when the owner surface or anchor goes away. Native positioning needs global window coordinates. Compositors such as Wayland can use the in-tree popup path when those coordinates are unavailable.

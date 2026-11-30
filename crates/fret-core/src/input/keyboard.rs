@@ -69,8 +69,10 @@ impl UiTree {
     accessors! {
         pub fn keymap(&self) -> &Keymap = &self.input.keymap;
         pub fn keymap_mut(&mut self) -> &mut Keymap = &mut self.input.keymap;
+        /// Reports whether the surface needs first refusal on keyboard input.
         pub fn wants_keyboard(&self, root: NodeId) -> bool = [self.layer_input_scope(root),
-            self.focused().filter(|&id| self.is_text_editing(id) || self.interactive_viewport(id))]
+            self.focused().filter(|&id| self.is_text_editing(id) || self.interactive_viewport(id)
+                || self.routed_ancestors(root, id).any(|node| self.has_control_keys(node) || self.styles[node].scrolls()))]
             .into_iter().flatten().any(|id| self.can_interact_in(root, id, Interaction::Restore));
         pub fn set_key_context(&mut self, id: NodeId, context: Option<ContextTag>) -> () = {
             if let Some(node) = self.input_node(id, context.is_some()) { node.context = context; }
@@ -171,7 +173,7 @@ impl UiTree {
                     || self
                         .top_interactive_overlay(root)
                         .filter(|layer| {
-                            layer.light_dismiss
+                            layer.dismiss_on_escape
                                 && (primary
                                     || scope == Some(layer.root)
                                     || target.is_some_and(|id| self.is_within(id, layer.root)))
@@ -185,7 +187,14 @@ impl UiTree {
             _ if path.is_empty() => false,
             Confirm { .. } => activate(self),
             Navigate { direction, .. } => {
-                self.navigate_input(root, seat, direction, editing.is_some())
+                target.is_some()
+                    && editing.is_none()
+                    && self.claim_control_key(
+                        path,
+                        &KeyStroke::logical(Arrow(direction), Default::default()),
+                        false,
+                    )
+                    || self.navigate_input(root, seat, direction, editing.is_some())
             }
             KeyDown { stroke, repeat } if stroke.key != Modifier => {
                 if editing.is_some_and(|id| self.edit_history_key(root, id, &stroke)) {
@@ -209,6 +218,11 @@ impl UiTree {
                     {
                         self.trigger_id(source, action, ChangeSource::Keyboard);
                     }
+                    true
+                } else if editing.is_none()
+                    && (target.is_some() && self.claim_control_key(path, &stroke, true)
+                        || self.scroll_key(path, &stroke))
+                {
                     true
                 } else {
                     let plain = !stroke.modifiers.shortcut();

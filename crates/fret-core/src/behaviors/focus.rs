@@ -29,12 +29,17 @@ records! {
     #[derive(Default)]
     pub struct FocusScope {
         pub trap: bool, pub remember_last: bool, pub tab_order: Vec<NodeId>, pub last_focused: Option<NodeId>,
+        /// Includes only the active member of `tab_order` in sequential navigation.
+        pub roving: bool,
     }
     #[derive(Default)]
-    struct FocusRules { scope: Option<FocusScope>, recovery: Option<NodeId>, neighbors: Option<NavNeighbors> }
+    struct FocusRules {
+        scope: Option<FocusScope>, roving_members: FxHashSet<NodeId>,
+        recovery: Option<NodeId>, neighbors: Option<NavNeighbors>,
+    }
     #[derive(Default)]
     pub(crate) struct FocusState {
-        seats: FocusSeats, candidates: FxHashSet<NodeId>, rules: FxHashMap<NodeId, FocusRules>,
+        seats: FocusSeats, candidates: FxHashSet<NodeId>, autofocus: FxHashSet<NodeId>, rules: FxHashMap<NodeId, FocusRules>,
     }
 }
 
@@ -140,16 +145,26 @@ impl UiTree {
                 else { self.focus.seats.get(seat)?.remembered.get(&scope).copied().filter(|_| rule.remember_last) }
             });
             let next = remembered.filter(|&id| self.is_focusable(id, scope, surface, seat) && eligible(id))
-                .or_else(|| self.tab_candidate(scope, None, false, true, eligible));
+                .or_else(|| self.tab_candidate(scope, None, false, true, seat, &eligible))
+                .or_else(|| (self.is_modal_container(scope) && eligible(scope)).then_some(scope));
             self.focus_in(surface, seat, next, FocusCause::Restored);
         };
         pub fn set_focus_scope(&mut self, id: NodeId, mut scope: Option<FocusScope>) -> () = {
-            if let Some(scope) = scope.as_mut().filter(|scope| scope.remember_last) {
-                scope.last_focused = self.focused_in(id, SeatId::PRIMARY).or(scope.last_focused);
+            if let Some(scope) = scope.as_mut().filter(|scope| scope.remember_last || scope.roving) {
+                scope.last_focused = self.focused_in(id, SeatId::PRIMARY)
+                    .filter(|child| !scope.roving || scope.tab_order.contains(child))
+                    .or(scope.last_focused)
+                    .or_else(|| self.focus_scope(id)?.last_focused);
             } else {
                 self.focus.seats.forget_scope(id);
             }
-            if let Some(rules) = self.focus_rules_mut(id) { rules.scope = scope; }
+            if let Some(rules) = self.focus_rules_mut(id) {
+                rules.roving_members.clear();
+                if let Some(scope) = scope.as_ref().filter(|scope| scope.roving) {
+                    rules.roving_members.extend(scope.tab_order.iter().copied());
+                }
+                rules.scope = scope;
+            }
         };
         pub fn set_focus_recovery(&mut self, id: NodeId, recovery: FocusRecovery) -> () = {
             if let Some(rules) = self.focus_rules_mut(id) { rules.recovery = recovery.target; }
@@ -170,6 +185,36 @@ impl UiTree {
         } else {
             self.focus.candidates.remove(&id);
         }
+        if self.styles[id].autofocus {
+            self.focus.autofocus.insert(id);
+        } else {
+            self.focus.autofocus.remove(&id);
+        }
+    }
+
+    pub(crate) fn autofocus_in(
+        &self,
+        surface: NodeId,
+        scope: NodeId,
+        seat: SeatId,
+    ) -> Option<NodeId> {
+        if self.focus.autofocus.is_empty() {
+            return None;
+        }
+        let mut pending: SmallVec<[NodeId; 16]> = SmallVec::new();
+        pending.extend(self.inline_children(scope).rev());
+        while let Some(id) = pending.pop() {
+            let Some(style) = self.available_style(id) else {
+                continue;
+            };
+            if style.autofocus
+                && self.can_interact_for_seat(surface, seat, id, Interaction::Restore)
+            {
+                return Some(id);
+            }
+            pending.extend(self.inline_children(id).rev());
+        }
+        None
     }
     /// Focuses a target within the given surface and begins editing there when allowed.
     #[must_use]
@@ -181,6 +226,12 @@ impl UiTree {
     #[must_use]
     pub fn set_focus_for_seat(&mut self, root: NodeId, seat: SeatId, id: NodeId) -> bool {
         self.focus_in(root, seat, Some(id), FocusCause::Programmatic)
+    }
+
+    /// Moves focus for a controller's keyboard or gamepad navigation.
+    #[must_use]
+    pub fn navigate_focus_for_seat(&mut self, root: NodeId, seat: SeatId, id: NodeId) -> bool {
+        self.focus_in(root, seat, Some(id), FocusCause::Navigated)
     }
 
     pub fn clear_focus_for_seat(&mut self, seat: SeatId) {
@@ -300,9 +351,12 @@ impl UiTree {
         while let Some(root) = next {
             next = self.route_parent(root);
             if let Some(FocusRules {
-                scope: Some(scope), ..
+                scope: Some(scope),
+                roving_members,
+                ..
             }) = self.focus.rules.get_mut(&root)
-                && scope.remember_last
+                && (scope.roving && roving_members.contains(&id)
+                    || !scope.roving && scope.remember_last)
             {
                 if seat == SeatId::PRIMARY {
                     scope.last_focused = Some(id);
@@ -327,7 +381,7 @@ impl UiTree {
             };
             if intent == Interaction::Pointer && !self.pointer_layer_allows(root, id) { return false; }
             let anchor = intent == Interaction::Activate && self.top_interactive_overlay(root)
-                .is_some_and(|l| l.kind == LayerKind::Menu && l.anchor == Some(id));
+                .is_some_and(|l| l.kind == LayerKind::Menu && self.layers.is_menu_anchor(l.root, id));
             let (mut reachable, mut scoped) = (false, scope.is_none() || anchor);
             let mut blocked = F::HIDDEN | F::DISABLED;
             blocked.set(F::READ_ONLY, intent == Interaction::Edit);
@@ -376,7 +430,7 @@ impl UiTree {
         };
         pub(crate) fn tab_focus(&mut self, root: NodeId, backwards: bool) -> bool = {
             let (scope, current, trap) = self.navigation(root, SeatId::PRIMARY);
-            self.navigate_to(root, SeatId::PRIMARY, self.tab_candidate(scope, current, backwards, trap, |id| self.can_interact_in(root, id, Interaction::Focus))) || trap
+            self.navigate_to(root, SeatId::PRIMARY, self.tab_candidate(scope, current, backwards, trap, SeatId::PRIMARY, &|id| self.can_interact_in(root, id, Interaction::Focus))) || trap
         };
         fn scroll_parent(&self, node: NodeId, scope: Option<NodeId>) -> Option<NodeId> = self.ancestors(node)
             .skip(1).take_while(|&id| Some(id) != scope).find(|&id| self.styles[id].scrolls());
@@ -476,26 +530,61 @@ impl UiTree {
     pub(crate) fn remove_focus_node(&mut self, id: NodeId) {
         self.layers.roots.remove(&id);
         self.focus.candidates.remove(&id);
+        self.focus.autofocus.remove(&id);
         self.focus.rules.remove(&id);
         self.focus.seats.remove_node(id);
     }
-    fn walk_tab(&self, id: NodeId, visit: &mut impl FnMut(NodeId, i32, bool)) {
+    fn walk_tab(
+        &self,
+        id: NodeId,
+        seat: SeatId,
+        eligible: &impl Fn(NodeId) -> bool,
+        visit: &mut impl FnMut(NodeId, i32, bool),
+    ) {
         let Some(style) = self.available_style(id) else {
             return;
         };
         let rank = tab_rank(style);
-        if let Some(scope) = self.focus_scope(id)
-            && !scope.tab_order.is_empty()
+        if let Some(rules) = self.focus.rules.get(&id)
+            && let Some(scope) = rules.scope.as_ref()
+            && (scope.roving || !scope.tab_order.is_empty())
         {
-            for &child in scope.tab_order.iter().filter(|&&child| {
-                self.is_within(child, id) && self.available_style(child).is_some_and(can_focus)
-            }) {
-                visit(child, rank, true);
+            let available = |child| {
+                self.is_within(child, id)
+                    && self.available_style(child).is_some_and(can_focus)
+                    && eligible(child)
+            };
+            if scope.roving {
+                let active = if seat == SeatId::PRIMARY {
+                    scope.last_focused
+                } else {
+                    self.focus
+                        .seats
+                        .get(seat)
+                        .and_then(|focus| focus.remembered.get(&id).copied())
+                        .or(scope.last_focused)
+                };
+                let active = active
+                    .filter(|child| rules.roving_members.contains(child) && available(*child))
+                    .or_else(|| {
+                        scope
+                            .tab_order
+                            .iter()
+                            .copied()
+                            .find(|&child| available(child))
+                    });
+                if let Some(child) = active {
+                    visit(child, rank, true);
+                }
+            } else {
+                for &child in scope.tab_order.iter().filter(|&&child| available(child)) {
+                    visit(child, rank, true);
+                }
             }
         } else {
             visit(id, rank, can_focus(style));
             for child in self.inline_children(id) {
-                self.walk_tab(child, visit);
+                self.walk_tab(child, seat, eligible, visit);
             }
         }
     }
@@ -505,16 +594,27 @@ impl UiTree {
         current: Option<NodeId>,
         backwards: bool,
         wrap: bool,
-        eligible: impl Fn(NodeId) -> bool,
+        seat: SeatId,
+        eligible: &impl Fn(NodeId) -> bool,
     ) -> Option<NodeId> {
         let rank_of = |id| tab_rank(&self.styles[id]);
         let current_rank = current.map(|id| {
-            let authored = self.scopes(id).find(|(_, s)| s.tab_order.contains(&id));
-            rank_of(authored.map_or(id, |(root, _)| root))
+            let authored = self.ancestors(id).find(|root| {
+                self.focus.rules.get(root).is_some_and(|rules| {
+                    rules.scope.as_ref().is_some_and(|scope| {
+                        if scope.roving {
+                            rules.roving_members.contains(&id)
+                        } else {
+                            scope.tab_order.contains(&id)
+                        }
+                    })
+                })
+            });
+            rank_of(authored.unwrap_or(id))
         });
         let mut best = None;
         let mut passed_current = false;
-        self.walk_tab(scope, &mut |id, rank, focusable| {
+        self.walk_tab(scope, seat, eligible, &mut |id, rank, focusable| {
             let here = current == Some(id);
             passed_current |= here;
             let wraps = here
@@ -539,7 +639,7 @@ impl UiTree {
     ) -> bool {
         let (scope, current, trap) = self.navigation(root, seat);
         let Some(from) = current else {
-            let next = self.tab_candidate(scope, None, false, true, |id| {
+            let next = self.tab_candidate(scope, None, false, true, seat, &|id| {
                 self.can_interact_for_seat(root, seat, id, Interaction::Focus)
             });
             return self.navigate_to(root, seat, next) || trap;
@@ -612,7 +712,7 @@ impl UiTree {
         (bounds.width > 0.0 && bounds.height > 0.0).then_some(bounds)
     }
     fn navigate_to(&mut self, root: NodeId, seat: SeatId, next: Option<NodeId>) -> bool {
-        next.is_some_and(|id| self.focus_in(root, seat, Some(id), FocusCause::Navigated))
+        next.is_some_and(|id| self.navigate_focus_for_seat(root, seat, id))
     }
 
     /// Reveals a rectangle in the same untransformed layout coordinates as [`Self::bounds`].
@@ -671,5 +771,5 @@ impl UiTree {
 accessors! {
     fn tab_rank(style: &NodeStyle) -> i32 = style.tab_index.filter(|&i| i > 0).unwrap_or(i32::MAX);
     fn can_focus(style: &NodeStyle) -> bool = style.tab_index.map_or(style.focusable, |index| index >= 0);
-    pub(crate) fn accepts_focus(style: &NodeStyle) -> bool = style.focusable || can_focus(style);
+    pub(crate) fn accepts_focus(style: &NodeStyle) -> bool = style.focusable || style.autofocus || can_focus(style);
 }

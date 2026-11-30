@@ -390,7 +390,9 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
     tree.open_layer(
         root,
         Layer::new(menu, LayerKind::Menu).with(|layer| {
-            layer.light_dismiss = true;
+            layer.dismiss_on_escape = true;
+            layer.dismiss_on_backdrop = true;
+            layer.dismiss_on_blur = true;
         }),
     )
     .unwrap();
@@ -401,7 +403,9 @@ fn removing_ancestor_of_layer_restores_return_focus_and_modal_respects_inner_tra
     tree.open_layer(
         root,
         Layer::new(popover, LayerKind::Popover).with(|layer| {
-            layer.light_dismiss = true;
+            layer.dismiss_on_escape = true;
+            layer.dismiss_on_backdrop = true;
+            layer.dismiss_on_blur = true;
         }),
     )
     .unwrap();
@@ -589,7 +593,7 @@ fn resetting_anchors_restores_saved_focus_or_focuses_the_exposed_modal() {
     let empty_modal = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.open_layer(root, layer(empty_modal, LayerKind::Modal, Some(anchor)))
         .unwrap();
-    assert_eq!(tree.focused(), None);
+    assert_eq!(tree.focused(), Some(empty_modal));
     tree.reset_interactive_subtrees([anchor]);
     assert!(!tree.layers().contains(empty_modal));
     assert_eq!(tree.focused(), Some(first));

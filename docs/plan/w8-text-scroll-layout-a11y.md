@@ -1,6 +1,6 @@
 # Plan `W8`: Production Text Editing, Multi-Line `TextArea`, Scroll & Layout Completeness, Full `fret-a11y` & WAI-ARIA Primitives Overhaul
 
-- **Status**: `[NEXT]`
+- **Status**: `[DONE]`
 - **Prerequisite**: `W7-Prep` (`[DONE]`), `W7` (`[DONE]`)
 - **Owning ADRs**: [ADR-0005](../adr/0005-incremental-layout-text-ime-and-a11y.md), [ADR-0007](../adr/0007-unified-input-focus-keymaps-and-dnd.md), [ADR-0009](../adr/0009-extension-boundaries-testing-macros-and-ecosystem.md), [ADR-0011](../adr/0011-design-system-ui-state-and-composability.md)
 - **Reference Patterns**: `repo-ref/xilem/masonry` (`text_area.rs`, `portal.rs`, `text_accessibility.rs`), `repo-ref/slint/internal/core` (`items/text.rs`, `items/flickable.rs`, `accessibility/accesskit_tree.rs`), `repo-ref/godot` (`line_edit.cpp`, `text_edit.cpp`, `scroll_container.cpp`), `repo-ref/aria-practices`, `repo-ref/base-ui`

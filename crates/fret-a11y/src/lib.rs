@@ -920,6 +920,12 @@ fn role(semantic: &SemanticsNode) -> Role {
         R::Cell => Role::Cell,
         R::Alert => Role::Alert,
         R::Status => Role::Status,
+        R::Menu => Role::Menu,
+        R::MenuItem => Role::MenuItem,
+        R::MenuItemCheckBox => Role::MenuItemCheckBox,
+        R::Separator => Role::Splitter,
+        R::Splitter => Role::Splitter,
+        R::ScrollBar => Role::ScrollBar,
         _ => Role::GenericContainer,
     }
 }
@@ -996,7 +1002,10 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
     if flags.contains(F::MIXED) {
         node.set_toggled(Toggled::Mixed);
     } else if flags.contains(F::CHECKED)
-        || matches!(role, Role::CheckBox | Role::RadioButton | Role::Switch)
+        || matches!(
+            role,
+            Role::CheckBox | Role::RadioButton | Role::Switch | Role::MenuItemCheckBox
+        )
     {
         let toggled = if flags.contains(F::CHECKED) {
             Toggled::True

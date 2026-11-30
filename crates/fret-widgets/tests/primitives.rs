@@ -95,7 +95,7 @@ fn registry_rejects_overlapping_node_keys_from_a_foreign_tree() {
         a.widgets.spawn(
             &mut b.tree,
             Some(b.root),
-            Primitive::Box,
+            Primitive::ScrollView,
             NodeStyle::default()
         ),
         Err(fret_core::TreeError::ForeignTree)
@@ -105,15 +105,15 @@ fn registry_rejects_overlapping_node_keys_from_a_foreign_tree() {
 #[test]
 fn widget_dispatch_prunes_external_removals() {
     let mut ui = Ui::new();
-    let retired = ui.spawn(Primitive::Box, NodeStyle::default());
+    let retired = ui.spawn(Primitive::ScrollView, NodeStyle::default());
     assert!(ui.tree.remove_subtree(retired));
-    let live = ui.spawn(Primitive::Box, NodeStyle::default());
-    assert_eq!(ui.widgets.kind(retired), Some(WidgetKind::Box));
+    let live = ui.spawn(Primitive::ScrollView, NodeStyle::default());
+    assert_eq!(ui.widgets.kind(retired), Some(WidgetKind::ScrollView));
 
     let _ = ui.send(InputEvent::WindowFocus(true));
 
     assert_eq!(ui.widgets.kind(retired), None);
-    assert_eq!(ui.widgets.kind(live), Some(WidgetKind::Box));
+    assert_eq!(ui.widgets.kind(live), Some(WidgetKind::ScrollView));
 }
 
 #[test]
@@ -121,7 +121,7 @@ fn widget_dispatch_prunes_widgets_and_outline_rows_after_removal_lag() {
     let mut ui = Ui::new();
     let menu = ui.spawn(
         Primitive::Dropdown(Dropdown {
-            options: vec!["Choice".into()],
+            items: vec![fret_widgets::MenuItem::option("Choice")],
             selected: None,
             path: None,
         }),
@@ -168,17 +168,13 @@ fn widget_dispatch_prunes_widgets_and_outline_rows_after_removal_lag() {
 impl Ui {
     fn new() -> Self {
         let mut tree = UiTree::new();
-        let mut widgets = Widgets::default();
-        let root = widgets
-            .spawn(
-                &mut tree,
-                None,
-                Primitive::Box,
-                fixed(240.0, 320.0).with(|style| {
-                    style.flex_direction = FlexDirection::Column;
-                }),
-            )
-            .unwrap();
+        let widgets = Widgets::default();
+        let root = tree.spawn(
+            NodeKind::Box,
+            fixed(240.0, 320.0).with(|style| {
+                style.flex_direction = FlexDirection::Column;
+            }),
+        );
         Self {
             tree,
             widgets,
@@ -190,6 +186,10 @@ impl Ui {
         self.widgets
             .spawn(&mut self.tree, Some(self.root), primitive, style)
             .unwrap()
+    }
+
+    fn node(&mut self, kind: NodeKind, style: NodeStyle) -> NodeId {
+        self.tree.spawn_child(self.root, kind, style).unwrap()
     }
 
     fn layout(&mut self) {
@@ -287,10 +287,10 @@ fn center(rect: Rect) -> [f32; 2] {
 fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
     let mut ui = Ui::new();
     let mut store = DataStore::new();
-    let text = ui.spawn(Primitive::Text("Label".into()), fixed(80.0, 20.0));
+    let text = ui.node(NodeKind::Text("Label".into()), fixed(80.0, 20.0));
     let insets = NineSliceInsets::all(3.0);
-    let sprite = ui.spawn(
-        Primitive::Sprite {
+    let sprite = ui.node(
+        NodeKind::Sprite {
             texture: TextureId(10),
             uv: UvRect::FULL,
             nine_slice: Some(insets),
@@ -327,13 +327,8 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
         }),
     );
     let row = ui
-        .widgets
-        .spawn(
-            &mut ui.tree,
-            Some(scroll),
-            Primitive::Box,
-            fixed(80.0, 90.0),
-        )
+        .tree
+        .spawn_child(scroll, NodeKind::Box, fixed(80.0, 90.0))
         .unwrap();
     let uv = UvRect {
         u0: 0.25,
@@ -350,10 +345,10 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
         },
         fixed(120.0, 120.0),
     );
+    for id in [ui.root, text, sprite] {
+        assert_eq!(ui.widgets.kind(id), None);
+    }
     for (id, kind) in [
-        (ui.root, WidgetKind::Box),
-        (text, WidgetKind::Text),
-        (sprite, WidgetKind::Sprite),
         (button, WidgetKind::Button),
         (input, WidgetKind::TextInput),
         (scroll, WidgetKind::ScrollView),
@@ -670,7 +665,7 @@ fn numeric_draft_keeps_invalid_text_and_surfaces_the_latest_host_update() {
         }),
         fixed(100.0, 20.0),
     );
-    let feedback = ui.spawn(Primitive::Text("".into()), fixed(200.0, 20.0));
+    let feedback = ui.node(NodeKind::Text("".into()), fixed(200.0, 20.0));
     assert!(
         ui.widgets
             .set_number_feedback_label(&mut ui.tree, number, feedback)
@@ -733,7 +728,7 @@ fn removing_an_unfocused_number_draft_clears_its_external_feedback_label() {
         }),
         fixed(100.0, 20.0),
     );
-    let feedback = ui.spawn(Primitive::Text("".into()), fixed(200.0, 20.0));
+    let feedback = ui.node(NodeKind::Text("".into()), fixed(200.0, 20.0));
     assert!(
         ui.widgets
             .set_number_feedback_label(&mut ui.tree, number, feedback)
@@ -864,7 +859,11 @@ fn dropdown_exposes_collection_size_and_tracks_focus_separately_from_selection()
     let mut ui = Ui::new();
     let dropdown = ui.spawn(
         Primitive::Dropdown(Dropdown {
-            options: vec!["A".into(), "B".into(), "C".into()],
+            items: vec![
+                fret_widgets::MenuItem::option("A"),
+                fret_widgets::MenuItem::option("B"),
+                fret_widgets::MenuItem::option("C"),
+            ],
             selected: Some(1),
             path: None,
         }),
@@ -937,11 +936,15 @@ fn dropdown_exposes_collection_size_and_tracks_focus_separately_from_selection()
 #[test]
 fn dropdown_roves_gamepad_focus_flips_and_returns_focus_to_its_trigger() {
     let mut ui = Ui::new();
-    ui.spawn(Primitive::Box, fixed(110.0, 280.0));
+    ui.node(NodeKind::Box, fixed(110.0, 280.0));
     let path = DataStore::new().path("choice");
     let dropdown = ui.spawn(
         Primitive::Dropdown(Dropdown {
-            options: vec!["A".into(), "B".into(), "C".into()],
+            items: vec![
+                fret_widgets::MenuItem::option("A"),
+                fret_widgets::MenuItem::option("B"),
+                fret_widgets::MenuItem::option("C"),
+            ],
             selected: Some(0),
             path: Some(path),
         }),
@@ -999,7 +1002,10 @@ fn second_seat_selects_dropdown_and_receives_open_close_and_value_cues() {
     );
     let dropdown = ui.spawn(
         Primitive::Dropdown(Dropdown {
-            options: vec!["A".into(), "B".into()],
+            items: vec![
+                fret_widgets::MenuItem::option("A"),
+                fret_widgets::MenuItem::option("B"),
+            ],
             selected: Some(0),
             path: None,
         }),
@@ -1168,10 +1174,10 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
             .map(|lifecycle| Tab {
                 label: format!("{lifecycle:?}").into(),
                 lifecycle,
+                closable: false,
             })
             .collect(),
-            selected: 0,
-            path: None,
+            ..Tabs::default()
         }),
         NodeStyle::default(),
     );
@@ -1196,11 +1202,10 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     assert_eq!(ui.tree.parent(second), Some(parked));
     let mut store = DataStore::new();
     let label = ui
-        .widgets
-        .spawn(
-            &mut ui.tree,
-            Some(third),
-            Primitive::Text("Temporary".into()),
+        .tree
+        .spawn_child(
+            third,
+            NodeKind::Text("Temporary".into()),
             Default::default(),
         )
         .unwrap();
@@ -1230,14 +1235,15 @@ fn nested_control_owns_activation_and_scrubbing_until_its_tab_is_suspended() {
                 Tab {
                     label: "One".into(),
                     lifecycle: KeepLifecycle::Keep,
+                    closable: false,
                 },
                 Tab {
                     label: "Two".into(),
                     lifecycle: KeepLifecycle::Release,
+                    closable: false,
                 },
             ],
-            selected: 0,
-            path: None,
+            ..Tabs::default()
         }),
         NodeStyle::default(),
     );

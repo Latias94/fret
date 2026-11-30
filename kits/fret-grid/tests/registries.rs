@@ -1000,7 +1000,9 @@ fn app_bindings_focus_dismissal_and_cues_keep_their_contracts() {
     assert_trigger(&tester, &output.actions, panel, "fret-ui-app.menu.dismiss");
     assert!(tester.tree.layers().contains(panel));
     assert!(tester.tree.close_layer(panel));
-    layer.light_dismiss = true;
+    layer.dismiss_on_escape = true;
+    layer.dismiss_on_backdrop = true;
+    layer.dismiss_on_blur = true;
     tester.tree.open_layer(tester.root(), layer).unwrap();
     tester.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, [1.0, 1.0]));
     let output = tester.take_output();

@@ -35,7 +35,7 @@ such as a gizmo drag, armed weapon, and camera orbit. On transition into capture
 viewport right-click, use a four-logical-pixel motion threshold to choose between camera orbit
 and a context menu.
 
-When `tree.wants_keyboard()` becomes true, release held gameplay bindings. Route keys and IME
+When `tree.wants_keyboard(root)` becomes true, release held gameplay bindings. Route keys and IME
 to Fret while it wants the keyboard, and always forward raw key releases to the engine's held-key
 tracker. Dispatch shortcuts and editing commands before offering native printable text. A
 `TextCommit` from the window system carries committed IME text. On adapters with separate key

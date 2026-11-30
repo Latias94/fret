@@ -249,7 +249,10 @@ fn modal_stack_restores_each_seat_and_removal_recovers_only_the_affected_focus()
     let upper = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.open_layer(root, Layer::new(upper, LayerKind::Modal))
         .unwrap();
-    assert!(tree.focused_seats().next().is_none());
+    assert_eq!(
+        tree.focused_seats().collect::<Vec<_>>(),
+        [(P1, upper), (P2, upper)]
+    );
     assert!(tree.close_layer(upper));
     assert_eq!(tree.focused_seats().collect::<Vec<_>>(), [(P1, c), (P2, d)]);
     assert!(tree.close_layer(lower));

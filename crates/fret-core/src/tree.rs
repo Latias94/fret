@@ -274,6 +274,8 @@ node_style! {
     }
     PAINT_A11Y => {
         focusable: bool = false => "focusable" => typed_value!(v, Bool)?,
+        /// Nominates a default focus target when an enclosing modal opens.
+        autofocus: bool = false => "autofocus" => typed_value!(v, Bool)?,
         tab_index: Option<i32> = None => "tab-index" =>
             if *v == UiValue::Null { None } else { Some(v.pixel_scalar()? as i32) },
     }
@@ -1020,6 +1022,8 @@ impl UiTree {
         pub(crate) fn world_inverse(&self, id: NodeId, parent: Affine2d) -> Option<Affine2d> =
             self.cached_inverse(id).unwrap_or_else(|| Some(self.local_inverse(id)?.compose(parent)));
         pub(crate) fn node_to_surface(&self, id: NodeId) -> Option<Affine2d> = self.node_inverse(id)?.inverse(0.0);
+        /// Converts a surface point to the coordinate space returned by [`Self::bounds`].
+        pub fn layout_point(&self, id: NodeId, point: [f32; 2]) -> Option<[f32; 2]> = Some(self.node_inverse(id)?.point(point));
         pub fn visual_bounds(&self, id: NodeId) -> Option<Rect> =
             Some(self.node_to_surface(id)?.bounds(self.bounds(id)?));
         pub(crate) fn center(&self, id: NodeId) -> [f32; 2] = {

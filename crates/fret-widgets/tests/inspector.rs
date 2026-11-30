@@ -292,7 +292,6 @@ fn builds_typed_editors_and_collapses_categories_in_place() {
         ("mode", 1, Dropdown),
         ("name", 1, TextInput),
         ("tint", 4, DragNumber),
-        ("serial", 1, Text),
     ] {
         let editors = fixture.inspector.editor_nodes(fixture.path(path));
         assert_eq!(editors.len(), count);
@@ -302,6 +301,9 @@ fn builds_typed_editors_and_collapses_categories_in_place() {
                 .all(|&node| fixture.widgets.kind(node) == Some(kind))
         );
     }
+    let serial = fixture.editor("serial", 0);
+    assert_eq!(fixture.widgets.kind(serial), None);
+    assert!(matches!(fixture.tree.kind(serial), Some(NodeKind::Text(_))));
     assert!(
         matches!(fixture.tree.kind(fixture.editor("count", 0)), Some(NodeKind::Text(value)) if value == LARGE_INT.to_string().as_str())
     );

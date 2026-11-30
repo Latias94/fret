@@ -36,7 +36,8 @@ impl GestureClock {
 }
 
 impl UiTree {
-    pub(super) fn input_time(&self) -> f64 {
+    /// Current virtual input time in seconds, advanced by [`Self::tick_caret`].
+    pub fn input_time(&self) -> f64 {
         self.input.gestures.now
     }
 
@@ -45,7 +46,8 @@ impl UiTree {
         self.input.gestures.modifiers = modifiers;
     }
 
-    pub(super) fn input_modifiers(&self) -> Modifiers {
+    /// Modifiers used for the current pointer gesture.
+    pub fn input_modifiers(&self) -> Modifiers {
         self.input.gestures.modifiers
     }
 

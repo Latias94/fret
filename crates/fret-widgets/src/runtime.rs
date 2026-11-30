@@ -1,4 +1,8 @@
-use fret_core::UiTree;
+use fret_core::{
+    NodeId, NodeKind, UiTree,
+    layout::{AvailableSpace, Size},
+    text::ResolvedTextStyle,
+};
 use fret_data::{
     BlueprintError,
     frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult},
@@ -16,12 +20,30 @@ pub struct UiSurfaceRuntime<'a> {
 
 impl UiSurfaceRuntime<'_> {
     pub fn step<'mount>(
-        self,
+        mut self,
         input: SurfaceFrameInput,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
     ) -> Result<SurfaceFrameResult, BlueprintError> {
         self.widgets.prune(self.frame.tree);
-        self.frame
-            .step(input, mounts, |tree: &mut UiTree| self.widgets.prune(tree))
+        self.frame.flush(mounts)?;
+        self.widgets.prune(self.frame.tree);
+        Ok(self.finish(input, |_, _, _, _, _| Size::ZERO))
+    }
+
+    /// Advances time and presents a frame after the caller has flushed its mounts.
+    pub fn finish(
+        self,
+        input: SurfaceFrameInput,
+        measure: impl FnMut(
+            NodeId,
+            &NodeKind,
+            ResolvedTextStyle<'_>,
+            Size<Option<f32>>,
+            Size<AvailableSpace>,
+        ) -> Size<f32>,
+    ) -> SurfaceFrameResult {
+        self.frame.finish(input, measure, |tree: &mut UiTree| {
+            self.widgets.sync_layout(tree)
+        })
     }
 }

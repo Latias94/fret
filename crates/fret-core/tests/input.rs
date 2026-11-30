@@ -466,7 +466,9 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
     tree.open_layer(
         root,
         Layer::new(modal, LayerKind::Modal).with(|layer| {
-            layer.light_dismiss = true;
+            layer.dismiss_on_escape = true;
+            layer.dismiss_on_backdrop = true;
+            layer.dismiss_on_blur = true;
             layer.block_shortcuts = true;
         }),
     )
@@ -657,7 +659,9 @@ fn layer_changes_clear_old_hover_chains_and_suppress_closed_capture_releases() {
     tree.open_layer(
         root,
         Layer::new(menu, LayerKind::Menu).with(|layer| {
-            layer.light_dismiss = true;
+            layer.dismiss_on_escape = true;
+            layer.dismiss_on_backdrop = true;
+            layer.dismiss_on_blur = true;
         }),
     )
     .unwrap();
@@ -875,7 +879,9 @@ fn empty_preedit_and_aborted_chord_allow_edit_keys_inside_modal() {
     tree.open_layer(
         root,
         Layer::new(popup, LayerKind::Popover).with(|layer| {
-            layer.light_dismiss = true;
+            layer.dismiss_on_escape = true;
+            layer.dismiss_on_backdrop = true;
+            layer.dismiss_on_blur = true;
         }),
     )
     .unwrap();

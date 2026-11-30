@@ -15,6 +15,8 @@ impl UiTree {
     accessors! {
         pub(super) fn capture(&self, id: PointerId) -> Option<Capture> = self.input.captures.iter().find(|c| c.spec.id == id).copied();
         pub fn pointer_capture(&self, id: PointerId) -> Option<PointerCapture> = Some(self.capture(id)?.spec);
+        /// Consecutive click count on the active implicit press for this pointer.
+        pub fn pointer_press_count(&self, id: PointerId) -> Option<u8> = Some(self.capture(id)?.press?.count);
         /// Sets the logical-pixel travel required to begin drag and scrub gestures.
         pub fn set_gesture_slop(&mut self, slop: GestureSlop) -> () = {
             let valid = |value: f32, fallback| if value.is_finite() && value >= 0.0 { value } else { fallback };
@@ -60,6 +62,21 @@ impl UiTree {
                 touch_scroll: None,
             }),
         );
+        true
+    }
+
+    /// Releases a controller-owned capture and consumes its outstanding button release.
+    #[must_use]
+    pub fn release_pointer_capture(&mut self, id: PointerId, owner: NodeId) -> bool {
+        let Some(capture) = self
+            .capture(id)
+            .filter(|capture| capture.spec.target == owner)
+        else {
+            return false;
+        };
+        self.set_capture(id, None);
+        self.suppress(id, capture.spec.button);
+        self.reconcile_active_pointer_hover();
         true
     }
     pub(super) fn set_capture(&mut self, id: PointerId, next: Option<Capture>) -> Option<Capture> {
@@ -332,7 +349,7 @@ impl UiTree {
         }
         if let Some(layer) = self
             .top_interactive_overlay(root)
-            .filter(|layer| layer.light_dismiss)
+            .filter(|layer| layer.dismiss_on_backdrop)
             && matches!(phase, Down(_) | Wheel(..))
             && capture.is_none()
             && hit.is_none_or(|hit| !self.layer_contains_hit(layer, hit))

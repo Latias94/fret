@@ -79,7 +79,9 @@ fn unavailable_surface_layers_neither_paint_nor_handle_input() {
         tree.open_layer(
             root,
             layer(popup, LayerKind::Modal).with(|layer| {
-                layer.light_dismiss = true;
+                layer.dismiss_on_escape = true;
+                layer.dismiss_on_backdrop = true;
+                layer.dismiss_on_blur = true;
                 layer.block_shortcuts = true;
             }),
         )
@@ -210,7 +212,9 @@ fn cascading_menu_routes_to_ancestors_and_closes_the_entire_group_in_one_press()
             layer(popup, LayerKind::Menu).with(|layer| {
                 layer.anchor = Some(anchor);
                 layer.parent_layer = parent_layer;
-                layer.light_dismiss = true;
+                layer.dismiss_on_escape = true;
+                layer.dismiss_on_backdrop = true;
+                layer.dismiss_on_blur = true;
             }),
         )
         .unwrap();
@@ -291,7 +295,9 @@ fn popovers_allow_background_clicks_and_click_through_dismiss_activates_in_one_c
     tree.open_layer(
         root,
         layer(popup, LayerKind::Menu).with(|layer| {
-            layer.light_dismiss = true;
+            layer.dismiss_on_escape = true;
+            layer.dismiss_on_backdrop = true;
+            layer.dismiss_on_blur = true;
             layer.click_through_dismiss = true;
         }),
     )
@@ -316,7 +322,9 @@ fn wheel_outside_and_window_blur_dismiss_light_layers() {
     tree.open_layer(root, layer(persistent, LayerKind::Persistent))
         .unwrap();
     let menu = layer(popup, LayerKind::Menu).with(|layer| {
-        layer.light_dismiss = true;
+        layer.dismiss_on_escape = true;
+        layer.dismiss_on_backdrop = true;
+        layer.dismiss_on_blur = true;
     });
     tree.open_layer(root, menu).unwrap();
     assert!(
