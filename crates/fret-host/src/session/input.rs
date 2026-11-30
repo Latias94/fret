@@ -114,11 +114,19 @@ records! {
         let intent = if paste || cut { Interaction::Edit } else { Interaction::Read };
         if !ui.tree.can_interact_in(ui.root, id, intent) { return false; }
         if ui.tree.marked_range_utf16(id).is_some() { return true; }
-        if paste {
-            if let Some(text) = clipboard(None) { let _ = ui.tree.paste_text(ui.root, &text, Keyboard); }
+        let changed = if paste {
+            clipboard(None).is_some_and(|text| {
+                let before = ui.tree.kind(id).cloned();
+                ui.tree.paste_text(ui.root, &text, Keyboard) && ui.tree.kind(id) != before.as_ref()
+            })
         } else if let Some(text) = ui.tree.copy_selection(ui.root)
             && clipboard(Some(text)).is_some() && cut {
-            ui.tree.cut_selection(ui.root, Keyboard);
+            ui.tree.cut_selection(ui.root, Keyboard).is_some()
+        } else {
+            false
+        };
+        if changed {
+            ui.widgets.sync_number_draft(&mut ui.tree, id, Keyboard);
         }
         true
     }

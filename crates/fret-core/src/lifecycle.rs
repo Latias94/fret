@@ -23,6 +23,7 @@ pub(crate) enum Transition<'a> {
         new_parent: Option<NodeId>,
     },
     NodeRemoved(NodeId),
+    NodesRemoved(&'a [NodeId]),
     WindowBlurred {
         root: NodeId,
         source: ChangeSource,
@@ -77,7 +78,9 @@ impl UiTree {
                 self.reset_scroll(id);
                 self.invalidate_pointer_geometry();
             }
-            Transition::SubtreesRecycled(roots) => self.retire_recycled_subtrees(roots),
+            Transition::SubtreesRecycled(roots) | Transition::NodesRemoved(roots) => {
+                self.retire_subtrees(roots, matches!(transition, Transition::SubtreesRecycled(_)));
+            }
             Transition::NodeReparented {
                 root,
                 old_parent,

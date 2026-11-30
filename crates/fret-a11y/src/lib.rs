@@ -498,26 +498,33 @@ impl Accessibility {
             if old_parent != parent {
                 work.rebuild(old_parent.into_iter().chain(parent));
             }
-            if let Some(old) = &old {
-                work.rebuild(
-                    old.children
-                        .iter()
-                        .copied()
-                        .filter(|&child| semantic.is_none() || tree.parent(child) != Some(id)),
-                );
+            let children: Vec<_> = if semantic.is_some() {
+                tree.children(id)
+                    .iter()
+                    .copied()
+                    .filter(|&child| {
+                        !tree.layers().is_layer_root(child)
+                            && NodeEligibility::projects_semantics(pass.semantics.flags(child))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if let Some(old) = &old
+                && !old.children.is_empty()
+                && old.children != children
+            {
+                let projected = (children.len().min(old.children.len()) > INLINE_CHILD_LIMIT)
+                    .then(|| children.iter().copied().collect::<HashSet<_>>());
+                work.rebuild(old.children.iter().copied().filter(|child| {
+                    !projected
+                        .as_ref()
+                        .map_or_else(|| children.contains(child), |set| set.contains(child))
+                }));
             }
             let Some(semantic) = semantic else {
                 continue;
             };
-            let children: Vec<_> = tree
-                .children(id)
-                .iter()
-                .copied()
-                .filter(|&child| {
-                    !tree.layers().is_layer_root(child)
-                        && NodeEligibility::projects_semantics(pass.semantics.flags(child))
-                })
-                .collect();
             let inherited_actions =
                 A::SHOW_CONTEXT_MENU | A::SCROLL_INTO_VIEW | A::SET_SCROLL_OFFSET;
             let cascade = snapshot

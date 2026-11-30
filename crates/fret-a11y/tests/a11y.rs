@@ -8,7 +8,7 @@ use fret_a11y::accesskit::{
 use fret_a11y::{Accessibility, ActionResult, GraftTarget};
 use fret_core::{
     ActionId, ChangeSource, CommitPolicy, EditMode, EditPhase, InputEvent, NodeId, NodeKind,
-    NodeStyle, PathId, UiAction, UiTree, UiValue, WriteBinding,
+    NodeStyle, PathId, PseudoState, UiAction, UiTree, UiValue, WriteBinding,
     behaviors::{Layer, LayerKind},
     layout::Display,
     paint::{PaintCache, extract_draw_list},
@@ -684,6 +684,103 @@ fn a_lagged_projection_rebuilds_against_the_latest_topology() {
     let delta = update(&mut bridge, &tree, root, &mut text);
     assert!(!contains(&delta, root) && !contains(&delta, stable));
     assert_eq!(node(&delta, access_id(new)).value(), Some("next"));
+}
+
+#[test]
+fn a_lagged_projection_reattaches_children_when_shown_again() {
+    use fret_core::semantics::A11yLagged;
+
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let [stable, no_display, hidden, debug, exiting, popup] = std::array::from_fn(|_| {
+        tree.spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap()
+    });
+    let descendant = tree
+        .spawn_child(no_display, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let mut text = TextLayoutCache::new();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let initial = update(&mut bridge, &tree, root, &mut text);
+    let window = window_id(&initial);
+    let mut consumer = Tree::new(initial, true);
+    let mut witness = tree.subscribe_a11y();
+    let children = |consumer: &Tree, parent| {
+        consumer
+            .state()
+            .node_by_tree_local_id(parent, TreeId::ROOT)
+            .unwrap()
+            .children()
+            .map(|child| child.locate().0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        children(&consumer, access_id(root)),
+        [stable, no_display, hidden, debug, exiting, popup].map(access_id)
+    );
+
+    tree.node_mut(no_display)
+        .and_then(|mut node| node.edit_style(|style| style.display = Display::None))
+        .unwrap();
+    for (child, flags) in [
+        (hidden, SemanticsFlags::HIDDEN),
+        (debug, SemanticsFlags::DEBUG_OVERLAY),
+    ] {
+        tree.node_mut(child)
+            .and_then(|mut node| {
+                node.set_semantics(Some(SemanticsNode::default().with(|sem| sem.flags = flags)))
+            })
+            .unwrap();
+    }
+    tree.set_pseudo_state(exiting, PseudoState::EXITING, true);
+    tree.open_layer(root, Layer::new(popup, LayerKind::Popover))
+        .unwrap();
+    assert!(tree.close_layer(popup));
+    for offset in 1..=8192 {
+        tree.node_mut(stable)
+            .and_then(|mut node| node.set_bounds(Rect::new(offset as f32, 0.0, 0.0, 0.0)))
+            .unwrap();
+    }
+    assert!(matches!(witness.pull(&tree), Err(A11yLagged)));
+
+    let snapshot = update(&mut bridge, &tree, root, &mut text);
+    consumer.update_and_process_changes(snapshot, &mut IgnoreChanges);
+    assert_eq!(children(&consumer, access_id(root)), [access_id(stable)]);
+    for id in [no_display, descendant, hidden, debug, exiting, popup] {
+        assert!(
+            consumer
+                .state()
+                .node_by_tree_local_id(access_id(id), TreeId::ROOT)
+                .is_none()
+        );
+    }
+
+    tree.node_mut(no_display)
+        .and_then(|mut node| node.edit_style(|style| style.display = Display::Flex))
+        .unwrap();
+    for child in [hidden, debug] {
+        tree.node_mut(child)
+            .and_then(|mut node| node.set_semantics(None))
+            .unwrap();
+    }
+    tree.set_pseudo_state(exiting, PseudoState::EXITING, false);
+    let shown = update(&mut bridge, &tree, root, &mut text);
+    consumer.update_and_process_changes(shown, &mut IgnoreChanges);
+    assert_eq!(
+        children(&consumer, access_id(root)),
+        [stable, no_display, hidden, debug, exiting].map(access_id)
+    );
+    assert_eq!(
+        children(&consumer, access_id(no_display)),
+        [access_id(descendant)]
+    );
+
+    tree.open_layer(root, Layer::new(popup, LayerKind::Popover))
+        .unwrap();
+    let reopened = update(&mut bridge, &tree, root, &mut text);
+    consumer.update_and_process_changes(reopened, &mut IgnoreChanges);
+    assert_eq!(children(&consumer, window), [root, popup].map(access_id));
 }
 
 #[test]

@@ -177,6 +177,40 @@ fn slider_jumps_tracks_drag_outside_and_publishes_one_edit_transaction() {
 }
 
 #[test]
+fn read_only_slider_retires_capture_and_cancels_its_drag() {
+    let mut ui = Ui::new();
+    let path = PathId(1);
+    let mut config = Slider::new(20.0, 0.0, 100.0);
+    config.path = Some(path);
+    let id = ui.spawn(Primitive::Slider(Box::new(config)), sized(116.0, 24.0));
+    ui.layout();
+
+    assert!(ui.press(83.0, 12.0).consumed);
+    assert_eq!(ui.numeric(id), 75.0);
+    assert_eq!(
+        ui.tree.pointer_capture(PointerId::Mouse).unwrap().target,
+        id
+    );
+    ui.tree.set_pseudo_state(id, PseudoState::READ_ONLY, true);
+    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+
+    ui.widgets.prune(&mut ui.tree);
+    assert_eq!(ui.numeric(id), 20.0);
+    assert_eq!(
+        ui.edits(id, path),
+        [
+            (EditPhase::Begin, 20.0, ChangeSource::Mouse),
+            (EditPhase::Live, 75.0, ChangeSource::Mouse),
+            (EditPhase::Cancel, 20.0, ChangeSource::Mouse),
+        ]
+    );
+    let late = ui.release(350.0, 12.0);
+    assert!(late.consumed);
+    assert_eq!(late.target, None);
+    assert!(ui.edits(id, path).is_empty());
+}
+
+#[test]
 fn detaching_a_slider_thumb_rolls_back_the_edit_and_clears_both_active_states() {
     let mut ui = Ui::new();
     let path = PathId(4);
@@ -357,6 +391,43 @@ fn split_pane_drag_clamps_both_panes_and_double_click_resets_the_divider() {
         ui.edits(id, path),
         [(EditPhase::Commit, 0.65, ChangeSource::Programmatic)]
     );
+}
+
+#[test]
+fn inherited_read_only_retires_split_divider_capture_and_cancels_its_drag() {
+    let mut ui = Ui::new();
+    let path = PathId(2);
+    let mut config = SplitPane::new(0.5);
+    config.path = Some(path);
+    config.divider_style.width = Length::Px(10.0);
+    let id = ui.spawn(Primitive::SplitPane(Box::new(config)), sized(210.0, 60.0));
+    ui.layout();
+    let divider = ui.tree.children(id)[1];
+
+    assert!(ui.press(105.0, 20.0).consumed);
+    assert!(ui.move_to(55.0, 20.0).consumed);
+    assert_eq!(ui.numeric(divider), 0.25);
+    assert_eq!(
+        ui.tree.pointer_capture(PointerId::Mouse).unwrap().target,
+        divider
+    );
+    ui.tree.set_pseudo_state(id, PseudoState::READ_ONLY, true);
+    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+
+    ui.widgets.prune(&mut ui.tree);
+    assert_eq!(ui.numeric(divider), 0.5);
+    assert_eq!(
+        ui.edits(id, path),
+        [
+            (EditPhase::Begin, 0.5, ChangeSource::Mouse),
+            (EditPhase::Live, 0.25, ChangeSource::Mouse),
+            (EditPhase::Cancel, 0.5, ChangeSource::Mouse),
+        ]
+    );
+    let late = ui.release(350.0, 20.0);
+    assert!(late.consumed);
+    assert_eq!(late.target, None);
+    assert!(ui.edits(id, path).is_empty());
 }
 
 #[test]
@@ -642,6 +713,12 @@ fn scrollbar_pages_drags_and_tracks_external_scroll_and_layout_changes() {
     assert!(ui.press(8.0, 130.0).consumed);
     assert!(ui.move_to(200.0, 155.0).consumed);
     assert_eq!(ui.tree.scroll_offset(target), [40.0, 200.0]);
+    ui.tree.set_pseudo_state(id, PseudoState::READ_ONLY, true);
+    assert_eq!(
+        ui.tree.pointer_capture(PointerId::Mouse).unwrap().target,
+        id
+    );
+    ui.tree.set_pseudo_state(id, PseudoState::READ_ONLY, false);
     let _ = ui.send(InputEvent::PointerCancel {
         id: PointerId::Mouse,
     });

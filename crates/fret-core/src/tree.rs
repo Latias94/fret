@@ -584,9 +584,7 @@ impl UiTree {
         let Some(children) = self.child_lists.get(parent).cloned() else {
             return Ok(0);
         };
-        for &child in &children {
-            self.on_lifecycle_transition(Transition::NodeRemoved(child));
-        }
+        self.on_lifecycle_transition(Transition::NodesRemoved(&children));
         let remaining = self.child_lists.remove(parent).unwrap_or_default();
         self.nonzero_z_children.remove(parent);
         let removed = remaining.len();

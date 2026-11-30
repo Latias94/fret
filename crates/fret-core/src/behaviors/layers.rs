@@ -565,7 +565,7 @@ impl UiTree {
         }
     }
 
-    pub(crate) fn retire_recycled_subtrees(&mut self, roots: &[NodeId]) {
+    pub(crate) fn retire_subtrees(&mut self, roots: &[NodeId], recycle: bool) {
         let mut pending: SmallVec<[_; 8]> = SmallVec::from_slice(roots);
         let mut reset = FxHashSet::default();
         loop {
@@ -600,7 +600,9 @@ impl UiTree {
             .collect();
         for &id in &reset {
             let _ = self.cancel_text_editing(id);
-            self.reset_scroll(id);
+            if recycle {
+                self.reset_scroll(id);
+            }
         }
         let recoveries =
             self.close_layers_where(None, LayerClose::Cancel, |_, id| reset.contains(&id));

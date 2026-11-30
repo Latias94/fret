@@ -4,8 +4,10 @@ use std::sync::{
 };
 
 use fret_core::{
-    DirtyFlags, NodeId, NodeKind, NodeStyle, PseudoState, TreeError, UiTree,
-    behaviors::{Layer, LayerKind},
+    CueId, CueTrigger, DirtyFlags, HapticKind, NodeId, NodeKind, NodeStyle, PseudoState, SeatId,
+    TreeError, UiTree,
+    behaviors::{FocusRecovery, Layer, LayerKind},
+    input::CueSpec,
     layout::{LayoutPass, Length, ViewportMetrics},
     observe::{CoreFrameStats, InvalidationCause, UiObserver},
 };
@@ -131,4 +133,72 @@ fn remove_children_detaches_anchored_layers_and_coalesces_parent_invalidation() 
     assert_eq!(tree.remove_children(branch), Err(TreeError::MissingNode));
     layout(&mut tree);
     assert_eq!(tree.bounds(parent).unwrap().height, 0.0);
+}
+
+#[test]
+fn remove_children_recovers_focus_once_outside_the_entire_batch() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let parent = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let focusable = NodeStyle::default().with(|style| style.focusable = true);
+    let first = tree
+        .spawn_child(parent, NodeKind::Text("first".into()), focusable.clone())
+        .unwrap();
+    let second = tree
+        .spawn_child(parent, NodeKind::Text("second".into()), focusable.clone())
+        .unwrap();
+    let external = tree.spawn_child(root, NodeKind::Box, focusable).unwrap();
+    tree.set_focus_recovery(
+        first,
+        FocusRecovery {
+            target: Some(second),
+        },
+    );
+    tree.set_focus_recovery(
+        second,
+        FocusRecovery {
+            target: Some(first),
+        },
+    );
+    tree.set_cue_capacity(8);
+    for id in [first, second, external] {
+        tree.set_cue(
+            id,
+            CueTrigger::Focus,
+            Some(CueSpec {
+                cue: CueId("focus".into()),
+                haptic: HapticKind::None,
+            }),
+        );
+    }
+    tree.set_text_input(first, Some(Default::default()));
+    tree.set_text_input(second, Some(Default::default()));
+    assert!(tree.set_focus_in(root, first));
+    assert!(tree.is_text_editing(first));
+    assert!(
+        tree.pseudo_state(parent)
+            .contains(PseudoState::FOCUS_WITHIN)
+    );
+    assert_eq!(
+        tree.drain_cues().map(|cue| cue.source).collect::<Vec<_>>(),
+        [first]
+    );
+
+    assert_eq!(tree.remove_children(parent), Ok(2));
+
+    assert!(tree.kind(first).is_none() && tree.kind(second).is_none());
+    assert_eq!(tree.focused(), Some(external));
+    assert!(
+        !tree
+            .pseudo_state(parent)
+            .contains(PseudoState::FOCUS_WITHIN)
+    );
+    assert_eq!(
+        tree.drain_cues().map(|cue| cue.source).collect::<Vec<_>>(),
+        [external]
+    );
+    tree.clear_focus_for_seat(SeatId::PRIMARY);
+    assert!(!tree.pseudo_state(root).contains(PseudoState::FOCUS_WITHIN));
 }

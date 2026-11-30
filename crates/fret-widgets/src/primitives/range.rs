@@ -530,7 +530,7 @@ impl RangeControl {
                     let point = [x, y];
                     if !drag.active
                         && distance(drag.start, point) > tree.gesture_slop(pointer)
-                        && capture(tree, focus, pointer)
+                        && self.capture_drag_pointer(tree, focus, pointer)
                     {
                         drag.active = true;
                         *self.drag() = Some(drag);
@@ -625,10 +625,10 @@ impl RangeControl {
                 let Some(coordinate) = track.coordinate(tree, point) else {
                     return false;
                 };
-                if !capture(tree, id, pointer) {
+                drag.grab = (hit == track.thumb).then_some(coordinate);
+                if !self.capture_drag_pointer(tree, id, pointer) {
                     return false;
                 }
-                drag.grab = (hit == track.thumb).then_some(coordinate);
                 drag.active = true;
             }
             _ => return false,
@@ -639,6 +639,20 @@ impl RangeControl {
             self.move_drag(tree, id, drag, point);
         }
         true
+    }
+
+    fn capture_drag_pointer(&self, tree: &mut UiTree, target: NodeId, pointer: PointerId) -> bool {
+        let spec = PointerCapture {
+            id: pointer,
+            button: PointerButton::Primary,
+            target,
+            pointer_lock: false,
+            cancel_on_escape: true,
+        };
+        match self {
+            Self::Slider(..) | Self::SplitPane(_) => tree.capture_edit_pointer(spec),
+            Self::ScrollBar(..) => tree.capture_pointer(spec),
+        }
     }
 
     fn move_drag(&mut self, tree: &mut UiTree, id: NodeId, drag: Drag, point: [f32; 2]) {
@@ -1024,16 +1038,6 @@ const RANGE_KEYS: ControlKeys = ControlKeys::HORIZONTAL
     .union(ControlKeys::VERTICAL)
     .union(ControlKeys::EDGES)
     .union(ControlKeys::PAGE);
-
-fn capture(tree: &mut UiTree, target: NodeId, id: PointerId) -> bool {
-    tree.capture_pointer(PointerCapture {
-        id,
-        button: PointerButton::Primary,
-        target,
-        pointer_lock: false,
-        cancel_on_escape: true,
-    })
-}
 
 fn fill_style() -> NodeStyle {
     NodeStyle::default().with(|style| {

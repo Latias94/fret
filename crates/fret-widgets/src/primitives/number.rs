@@ -502,6 +502,26 @@ impl Widgets {
         }
     }
 
+    /// Updates live preview and validation after a host changes the focused number's text.
+    /// Other editors, inactive drafts, and IME preedit are ignored.
+    pub fn sync_number_draft(&mut self, tree: &mut UiTree, id: NodeId, source: ChangeSource) {
+        if !self.owns_tree(tree)
+            || tree.focused() != Some(id)
+            || !tree.is_text_editing(id)
+            || tree.marked_range_utf16(id).is_some()
+        {
+            return;
+        }
+        if let Some(Control::Number(number)) = self.controls.get(&id)
+            && let Some(draft) = self.number_drafts.get_mut(&id)
+            && let Some(NodeKind::Text(text)) = tree.kind(id)
+        {
+            let result = draft.parse(number, text);
+            let feedback = self.number_feedback.get(&id).copied();
+            draft.update(tree, id, number, result, source, feedback);
+        }
+    }
+
     fn update_number_draft(
         &mut self,
         tree: &mut UiTree,
@@ -555,11 +575,7 @@ impl Widgets {
         let Some(NodeKind::Text(text)) = tree.kind(id) else {
             return None;
         };
-        let parsed = if text == &draft.initial && text == "—" {
-            Ok(None)
-        } else {
-            number.parse(text).map(Some)
-        };
+        let parsed = draft.parse(number, text);
         let feedback = self.number_feedback.get(&id).copied();
         match parsed {
             Ok(value) if confirm || !in_edit && !draft.conflict => {
@@ -593,45 +609,7 @@ impl Widgets {
                 None
             }
             result => {
-                if let Ok(Some(value)) = &result
-                    && in_edit
-                    && !draft.conflict
-                    && draft
-                        .live
-                        .as_ref()
-                        .map_or(&number.value, |preview| &preview.requested)
-                        != value
-                {
-                    if draft.live.is_none() {
-                        emit(
-                            tree,
-                            id,
-                            number.path,
-                            EditMode::Absolute(number.value.clone()),
-                            EditPhase::Begin,
-                            source,
-                        );
-                    }
-                    draft.live = Some(NumberPreview {
-                        requested: value.clone(),
-                        applied: None,
-                    });
-                    number.semantics(tree, id, value);
-                    emit(
-                        tree,
-                        id,
-                        number.path,
-                        EditMode::Absolute(value.clone()),
-                        EditPhase::Live,
-                        source,
-                    );
-                    control_cue(tree, id, CueTrigger::ValueChange, source, SeatId::PRIMARY);
-                }
-                let error = result.err();
-                if draft.error != error {
-                    draft.error = error;
-                    draft.publish(tree, id, feedback);
-                }
+                draft.update(tree, id, number, result, source, feedback);
                 if !in_edit && confirm {
                     tree.set_text_editing(id, true);
                     if let Some(selection) = selection {
@@ -897,6 +875,64 @@ fn start_number_typing(
 }
 
 impl NumberDraft {
+    fn parse(&self, number: &DragNumber, text: &str) -> Result<Option<UiValue>, SmolStr> {
+        if text == "—" && self.initial == "—" {
+            Ok(None)
+        } else {
+            number.parse(text).map(Some)
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut UiTree,
+        id: NodeId,
+        number: &DragNumber,
+        result: Result<Option<UiValue>, SmolStr>,
+        source: ChangeSource,
+        feedback: Option<NodeId>,
+    ) {
+        if let Ok(Some(value)) = &result
+            && tree.is_text_editing(id)
+            && !self.conflict
+            && self
+                .live
+                .as_ref()
+                .map_or(&number.value, |preview| &preview.requested)
+                != value
+        {
+            if self.live.is_none() {
+                emit(
+                    tree,
+                    id,
+                    number.path,
+                    EditMode::Absolute(number.value.clone()),
+                    EditPhase::Begin,
+                    source,
+                );
+            }
+            self.live = Some(NumberPreview {
+                requested: value.clone(),
+                applied: None,
+            });
+            number.semantics(tree, id, value);
+            emit(
+                tree,
+                id,
+                number.path,
+                EditMode::Absolute(value.clone()),
+                EditPhase::Live,
+                source,
+            );
+            control_cue(tree, id, CueTrigger::ValueChange, source, SeatId::PRIMARY);
+        }
+        let error = result.err();
+        if self.error != error {
+            self.error = error;
+            self.publish(tree, id, feedback);
+        }
+    }
+
     fn preview(&self) -> Option<&NumberPreview> {
         self.live.as_ref().filter(|_| !self.conflict)
     }

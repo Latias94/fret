@@ -81,6 +81,117 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
 }
 
 #[test]
+fn native_clipboard_updates_a_typing_drag_numbers_live_edit_and_validation() {
+    use fret_core::{
+        ChangeSource, EditMode, EditPhase, PathId, PseudoState, UiAction, UiValue,
+        layout::{LayoutPass, ViewportMetrics},
+        semantics::SemanticsFlags,
+    };
+    use fret_widgets::{DragNumber, Primitive, Widgets, primitives::NumberRange};
+
+    let mut tree = UiTree::new();
+    let mut widgets = Widgets::default();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let path = PathId(7);
+    let id = widgets
+        .spawn(
+            &mut tree,
+            Some(root),
+            Primitive::DragNumber(DragNumber {
+                value: UiValue::I64(10),
+                range: NumberRange::Integer { min: 0, max: 100 },
+                speed: 1.0,
+                path: Some(path),
+            }),
+            NodeStyle::default(),
+        )
+        .unwrap();
+    let feedback = tree
+        .spawn_child(root, NodeKind::Text("".into()), NodeStyle::default())
+        .unwrap();
+    assert!(widgets.set_number_feedback_label(&mut tree, id, feedback));
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 60.0])));
+    assert!(tree.set_focus_in(root, id));
+    let mut ui = HostedSurface::new(tree, Default::default(), widgets, root);
+    let key = |code, modifiers| InputEvent::KeyDown {
+        stroke: KeyStroke::logical(code, modifiers),
+        repeat: false,
+    };
+    let enter = key(KeyCode::Enter, Modifiers::default());
+    let paste_key = key(KeyCode::Character("v".into()), Modifiers::PRIMARY);
+    let cut = key(KeyCode::Character("x".into()), Modifiers::PRIMARY);
+    let paste = |ui: &mut HostedSurface, text: &str| {
+        surface_input(ui, &paste_key, |write| {
+            assert_eq!(write, None);
+            Some(text.into())
+        })
+        .consumed
+    };
+    let edit = |phase, value| UiAction::SetPath {
+        source: id,
+        path,
+        mode: EditMode::Absolute(UiValue::I64(value)),
+        phase,
+        source_kind: ChangeSource::Keyboard,
+    };
+    let assert_draft = |ui: &HostedSurface, text, value, error: Option<&str>| {
+        assert_eq!(ui.tree.focused(), Some(id));
+        assert!(ui.tree.is_text_editing(id));
+        assert_eq!(ui.tree.text_edit(id).unwrap().draft(), text);
+        let semantics = ui.tree.semantic_node(id).unwrap();
+        assert_eq!(semantics.numeric.unwrap().value, value);
+        assert_eq!(
+            semantics.flags.contains(SemanticsFlags::INVALID),
+            error.is_some()
+        );
+        assert_eq!(semantics.description.as_deref(), error);
+        assert_eq!(
+            ui.tree.pseudo_state(id).contains(PseudoState::INVALID),
+            error.is_some()
+        );
+        assert_eq!(
+            ui.tree.kind(feedback),
+            Some(&NodeKind::Text(error.unwrap_or_default().into()))
+        );
+    };
+
+    assert!(surface_input(&mut ui, &enter, |_| None).consumed);
+    assert_draft(&ui, "10", 10.0, None);
+    assert!(paste(&mut ui, "42"));
+    assert_eq!(
+        ui.tree.drain_actions().collect::<Vec<_>>(),
+        [edit(EditPhase::Begin, 10), edit(EditPhase::Live, 42)]
+    );
+    assert_draft(&ui, "42", 42.0, None);
+
+    assert!(ui.tree.set_text_selection_utf16(id, [0, 2]));
+    assert!(paste(&mut ui, "43x"));
+    assert!(ui.tree.drain_actions().next().is_none());
+    assert_draft(&ui, "43x", 42.0, Some("Enter a valid integer."));
+
+    assert!(ui.tree.set_text_selection_utf16(id, [2, 3]));
+    assert!(
+        surface_input(&mut ui, &cut, |write| {
+            assert_eq!(write, Some("x"));
+            Some(String::new())
+        })
+        .consumed
+    );
+    assert_eq!(
+        ui.tree.drain_actions().collect::<Vec<_>>(),
+        [edit(EditPhase::Live, 43)]
+    );
+    assert_draft(&ui, "43", 43.0, None);
+
+    assert!(surface_input(&mut ui, &enter, |_| None).consumed);
+    assert!(!ui.tree.is_text_editing(id));
+    assert_eq!(
+        ui.tree.drain_actions().collect::<Vec<_>>(),
+        [edit(EditPhase::Commit, 43)]
+    );
+}
+
+#[test]
 fn unfocused_native_clipboard_leaves_the_preserved_editor_untouched() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Text("typed".into()), NodeStyle::default());

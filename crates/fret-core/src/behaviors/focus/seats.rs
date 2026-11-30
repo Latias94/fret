@@ -50,6 +50,10 @@ impl FocusSeats {
         for focus in std::iter::once(&mut self.primary).chain(self.additional.values_mut()) {
             focus.history.retain(|old| *old != id);
             focus.remembered.remove(&id);
+            if focus.target == Some(id) {
+                focus.target = None;
+                focus.visible = false;
+            }
             if focus.surface == Some(id) {
                 focus.surface = None;
             }
@@ -60,5 +64,29 @@ impl FocusSeats {
         for focus in self.additional.values_mut() {
             focus.remembered.remove(&scope);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use slotmap::SlotMap;
+
+    use super::*;
+
+    #[test]
+    fn removing_a_stale_focus_target_does_not_lose_the_seat_surface() {
+        let mut nodes = SlotMap::<NodeId, ()>::with_key();
+        let surface = nodes.insert(());
+        let target = nodes.insert(());
+        let mut seats = FocusSeats::default();
+        let seat = seats.get_mut(SeatId(1));
+        seat.surface = Some(surface);
+        seat.target = Some(target);
+
+        seats.remove_node(target);
+
+        let seat = seats.get(SeatId(1)).unwrap();
+        assert_eq!(seat.target, None);
+        assert_eq!(seat.surface, Some(surface));
     }
 }
