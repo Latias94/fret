@@ -14,12 +14,21 @@ refactor fearlessly to canonical types with zero backwards-compatibility shims.
 
 ```bash
 cargo fmt --all -- --check
+cargo fmt --manifest-path kits/Cargo.toml --all -- --check
 cargo test --workspace
+cargo test -p fret-data --features atlas
 cargo test -p fret-wgpu --features vello
+cargo test -p fret-host --features vello
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p fret-data --all-targets --features atlas -- -D warnings
 cargo clippy -p fret-wgpu --all-targets --features vello -- -D warnings
+cargo clippy -p fret-host --all-targets --features vello -- -D warnings
 cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-a11y -p fret-data -p fret-wgpu -p fret-widgets
+cargo check --target wasm32-unknown-unknown -p fret-data --features atlas
 cargo check --target wasm32-unknown-unknown -p fret-wgpu --features vello
+cargo run -p fret-wgpu --example embedded_3d_sandbox -- --headless
+cargo run -p fret-host --example editor --features vello -- --headless
+cargo run --release -p fret-host --example live_hud -- --headless
 python3 tools/check_boundaries.py
 ```
 
@@ -55,5 +64,6 @@ Prompt template:
 | `W7` (`Input, Hover, DnD & Overlays`) | [`docs/plan/w7-input-hover-overlays.md`](./plan/w7-input-hover-overlays.md) | `[DONE]` | Stationary-cursor hover pass, HUD passthrough, capture phase, rounded/custom hit-testing and `hit_slop`, international keyboard and touch delta, cascading submenus, non-modal popovers, native overflow popups, headless tooltips, OS multi-file drops, and `SeatId` focus and cues |
 | `W8` (`Text, Scroll, A11y & ARIA`) | [`docs/plan/w8-text-scroll-layout-a11y.md`](./plan/w8-text-scroll-layout-a11y.md) | `[DONE]` | W7/W7-Prep review closure (Part 0), password bullet masking, caret-into-view, BiDi visual caret/`Affinity`/multi-line `TextArea`, multi-click/Undo/window-blur preservation, `min/max`/`aspect_ratio`/`HostApp::measure`, scroll clamping/`overscroll-behavior`/touch inertia, `u16` `PseudoState` + cascading `:disabled`/`:focus-within` + `EditMode` relative/absolute + `.fret` A11y linking, full `fret-a11y` (stable `TextRun`s, `LiveRegion`, modal inertness), and WAI-ARIA primitives overhaul (`Slider`, `SplitPane`, `ScrollBar`, `ToastQueue`, true roving tabindex) |
 | `W9` (`Render, Compositing & GPU`) | [`docs/plan/w9-render-atlas-gpu-resilience.md`](./plan/w9-render-atlas-gpu-resilience.md) | `[DONE]` | W8 review closure (Part 0), `fret-host` sRGB fix, shared-GPU injection & Device-Lost recovery, dynamic `1024²` `GlyphAtlas` + X-only subpixel + luminance-aware text gamma, fractional-DPI pixel snapping, rounded/oriented clips, rich shadows/rim/focus-ring/gradients & `NodeKind::Icon`, single-quad opacity & rotated/3D AA fixes, pre-pass isolated Group Opacity (`SaveLayer`), `ExternalTexture`/`BoundsTree` & `VelloLayerRenderer` hardening |
-| `W10` (`.fret` Language, Motion & Assets`) | [`docs/plan/w10-fret-language-motion-assets.md`](./plan/w10-fret-language-motion-assets.md) | `[NEXT]` | W9 review closure (Part 0), dynamic color/length coercion, reactive `Null` reset, inline-vs-pseudo cascade & `class:*`, template `param` defaults, aliased `$token`/theme composition, expression overhaul (`$token-4`, `Length` math, `t()`, `{{}}`, short-circuit, `??`, formatting, `alpha`/`mix`, `for` two-way `bind:`, `on-*` args, lazy hidden subtrees), exit animations & physical velocity `Spring`, FSEvents/Windows-retry hot-reload, pending assets, RTL mirroring & `fret-bindgen` |
+| `W9-Refactor` (`Mid-Layer Hardening`) | [`docs/plan/w9-refactor-architecture-hardening.md`](./plan/w9-refactor-architecture-hardening.md) | `[NEXT]` | Fearless mid-layer refactor closing all W9 review findings at the root: explicit `GpuOwnership::{Owned, External}` & Vulkan/DX12-safe `Surface`/`Instance` recreation (`fret-host`), explicit render contracts (`GlyphMaskKind`, perceptual sRGB lightness, strict SVG 1.1 parser, multi-pass `BackdropBlur` + parent-scene capture + coverage replacement, HDR `Screen`/`Multiply`, unified `ScreenSnapContext`, `dpdx(p)` thin-line AA, `Isolation::Auto` self-paint overlap, bounded `GlyphAtlas`, `renderer.rs` split, `Cargo.toml` exclude), and `fret-core` invariant hubs (`NodeEligibility` + `on_lifecycle_transition`) + residual W8 closure & adversarial matrix tests |
+| `W10` (`.fret` Language, Motion & Assets`) | [`docs/plan/w10-fret-language-motion-assets.md`](./plan/w10-fret-language-motion-assets.md) | `[PLANNED]` | Dynamic color/length coercion, reactive `Null` reset, inline-vs-pseudo cascade & `class:*`, template `param` defaults, aliased `$token`/theme composition, expression overhaul (`$token-4`, `Length` math, `t()`, `{{}}`, short-circuit, `??`, formatting, `alpha`/`mix`, `for` two-way `bind:`, `on-*` args, lazy hidden subtrees), exit animations & physical velocity `Spring`, FSEvents/Windows-retry hot-reload, pending assets, RTL mirroring & `fret-bindgen` |
 | `W11` (`Docking, Kits, Reflect & v0.1.0`) | [`docs/plan/w11-docking-kits-reflect-v010.md`](./plan/w11-docking-kits-reflect-v010.md) | `[PLANNED]` | Production multi-window `Dockspace` P0 fixes & `serde` workspace layout tree, live OS `ThemeChanged`/env sync, rich clipboard, reusable `EditHistory` Undo stack, `VisualInspector` wireframe/heatmap/batch overlay, `kits/` P0/P1 fixes (`fret-table`, `fret-grid`, `fret-test`, `fret-derive`), recursive `UiReflect` + multi-selection Mixed `BuiltInspector`, and final `v0.1.0` public launch |
