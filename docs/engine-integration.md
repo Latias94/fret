@@ -260,12 +260,13 @@ publish only a successful validation and patch transaction. [Sandbox ADR](adr/00
 ## Custom GPU passes
 
 Use `MaterialDesc` with the renderer's globals and instance layouts in groups 0 and 1. Prefix
-your WGSL source with the renderer's `QUAD_SHADER_PRELUDE`. Group 2 can carry
-caller textures, storage buffers, or animation data. For many four-vertex quads, use a batchable
-pipeline and preserve the shader clip. For particles, set the custom draw's `vertex_count` to six
-vertices per particle and pull attributes with `vertex_index` in one additive draw. The renderer
-preserves paint order for this draw. Use premultiplied blend inputs where the pipeline requires
-them. [Extension ADR](adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
+your WGSL source with `fret_render::QUAD_SHADER_PRELUDE` for offline validation and pipeline
+creation. The same constant is available at `fret_wgpu::renderer::QUAD_SHADER_PRELUDE`.
+Group 2 can carry caller textures, storage buffers, or animation data. For many four-vertex quads,
+use a batchable pipeline and preserve the shader clip. For particles, set the custom draw's
+`vertex_count` to six vertices per particle and pull attributes with `vertex_index` in one additive
+draw. The renderer preserves paint order for this draw. Use premultiplied blend inputs where the
+pipeline requires them. [Extension ADR](adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)
 
 Spine2D and Live2D can render into external textures before the UI pass. This supports their
 native multi-slot compositing and masks. A caller with one compatible interleaved material can

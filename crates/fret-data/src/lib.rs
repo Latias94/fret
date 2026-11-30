@@ -1,6 +1,8 @@
 //! Reactive data, declarative KDL blueprints, and reflection for Fret.
 
 pub mod asset;
+#[cfg(feature = "atlas")]
+pub mod atlas;
 pub mod blueprint;
 pub mod expr;
 pub mod i18n;

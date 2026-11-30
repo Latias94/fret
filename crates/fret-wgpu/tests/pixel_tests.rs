@@ -1229,7 +1229,7 @@ fn target_encoding_is_per_state_and_preserves_premultiplied_alpha() {
         let pixels = read_pixels(&device, submission.clone(), buffer);
         for x in [8, 28, 48, 68] {
             let [b, g, r, a] = at(&pixels, x, 8);
-            assert_eq!(a, 128);
+            assert!(a.abs_diff(128) <= 1);
             assert!([b, g, r].into_iter().all(|c| c.abs_diff(gray) <= 1));
         }
         assert!(
@@ -2042,10 +2042,16 @@ fn a_hundred_shader_clipped_material_quads_share_one_draw_and_apply_opacity() {
         [projection()],
         (TARGET, None),
     );
-    assert_eq!(at(&pixels, 6, 10), [128, 0, 0, 128]);
     assert_eq!(at(&pixels, 96, 13), [0; 4]);
-    assert_eq!(at(&pixels, 6, 20), [0, 0, 128, 128]);
-    assert_eq!(at(&pixels, 96, 100), [0, 0, 128, 128]);
+    // A half-intensity UNORM channel can round to 127 or 128 across backends.
+    for (x, y, channel) in [(6, 10, 0), (6, 20, 2), (96, 100, 2)] {
+        let mut pixel = at(&pixels, x, y);
+        assert!(pixel[channel].abs_diff(128) <= 1);
+        assert!(pixel[3].abs_diff(128) <= 1);
+        pixel[channel] = 0;
+        pixel[3] = 0;
+        assert_eq!(pixel, [0; 4]);
+    }
 
     let depthless = PassTargetKey {
         depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
@@ -2078,7 +2084,9 @@ fn a_hundred_shader_clipped_material_quads_share_one_draw_and_apply_opacity() {
         [projection()],
         (WORLD_TARGET, Some(1.0)),
     );
-    assert_eq!(at(&pixels, 6, 10), [128, 0, 0, 128]);
+    let [r, g, b, a] = at(&pixels, 6, 10);
+    assert_eq!([g, b], [0; 2]);
+    assert!(r.abs_diff(128) <= 1 && a.abs_diff(128) <= 1);
 }
 
 #[test]
@@ -2204,7 +2212,9 @@ fn vertex_pulled_particles_use_group_two_additive_blending_and_paint_order() {
         (TARGET, None),
     );
     assert_eq!(at(&pixels, 12, 12), [0, 0, 255, 255]);
-    assert_eq!(at(&pixels, 26, 24), [64, 128, 0, 255]);
+    let [r, g, b, a] = at(&pixels, 26, 24);
+    assert_eq!([r, b, a], [64, 0, 255]);
+    assert!(g.abs_diff(128) <= 1);
     assert_eq!(at(&pixels, 26, 29), [64, 0, 0, 255]);
     assert_eq!(at(&pixels, 34, 24), [0; 4]);
 }

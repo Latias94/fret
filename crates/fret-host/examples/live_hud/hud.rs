@@ -11,9 +11,10 @@ use fret_core::{
     UiAction, UiTree,
 };
 use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, load_blueprint};
+use fret_data::atlas::{AtlasPage, AtlasSprite, ResourceMap};
 use fret_data::patch::{MountedBlueprint, mount_blueprint, patch_blueprint};
 use fret_data::{DataStore, UiBlueprint, UiValue};
-use fret_host::hot_reload::{AtlasPage, AtlasSprite, FsAssetProvider, ResourceMap};
+use fret_host::hot_reload::FsAssetProvider;
 use fret_host::session::NativeKey;
 use fret_render::{DrawList, MaterialId, TextureId, UiSurface};
 use fret_widgets::inspector::{VisualAction, VisualInspector};

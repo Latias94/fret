@@ -1190,7 +1190,7 @@ impl Widgets {
                         } else {
                             None
                         }
-                    } else if !capture.is_some_and(|capture| capture.target == id) {
+                    } else if capture.is_none_or(|capture| capture.target != id) {
                         None
                     } else if let PointerMove {
                         id: moving,
@@ -1246,9 +1246,9 @@ impl Widgets {
                     let release = matches!(event, PointerUp { id, button: PointerButton::Primary, .. } if *id == pointer)
                         && target == Some(id);
                     if release
-                        || !tree
+                        || tree
                             .pointer_capture(pointer)
-                            .is_some_and(|capture| capture.target == id)
+                            .is_none_or(|capture| capture.target != id)
                     {
                         finish_number(
                             tree,

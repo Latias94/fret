@@ -482,7 +482,7 @@ records! {
     }
     #[cfg(target_os = "windows")]
     fn native_drop_target(host: &HostSession, _source: HostWindowId) -> Option<(HostWindowId, PhysicalPosition<f64>)> {
-        use winsafe::{GetCursorPos, HWND, prelude::Handle};
+        use winsafe::{GetCursorPos, HWND};
         let cursor = GetCursorPos().ok()?;
         let native = HWND::WindowFromPoint(cursor)?;
         let (&id, _) = host.windows.iter().find(|(_, w)| !w.retiring && matches!(

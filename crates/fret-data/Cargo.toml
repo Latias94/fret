@@ -16,6 +16,7 @@ description = "Declarative .fret KDL asset parser, PathId reactive DataStore, Co
 workspace = true
 
 [features]
+atlas = ["dep:serde", "dep:serde_json"]
 complex-scripts = ["fret-core/complex-scripts"]
 
 [dependencies]
@@ -23,6 +24,8 @@ fret-core = { workspace = true }
 fret-render = { workspace = true }
 kdl = { workspace = true }
 rustc-hash = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { version = "1", optional = true }
 slotmap = { workspace = true }
 smallvec = { workspace = true }
 smol_str = { workspace = true }

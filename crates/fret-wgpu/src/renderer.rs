@@ -18,12 +18,13 @@ use thiserror::Error;
 use crate::atlas::{FontSource, GlyphAtlas, GlyphRaster, MAX_GLYPH_Q4};
 use crate::batch::{BatchBreak, BatchKey, Batcher, Bounds, Pipeline};
 
+pub use fret_render::QUAD_SHADER_PRELUDE;
+pub use resources::ExternalTextureDesc;
 pub(crate) use resources::texture_binding;
 use resources::{
     BuiltinShaders, Globals, PipelineSet, TextureBinding, TextureSlot, Uniforms, buffer_layout,
     instance_buffer, texture_layout,
 };
-pub use resources::{ExternalTextureDesc, QUAD_SHADER_PRELUDE};
 
 const SIMPLE_PRIMITIVE_FLAG: u32 = 1;
 const IDENTITY: Matrix = [
