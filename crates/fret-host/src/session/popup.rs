@@ -3,6 +3,7 @@ use std::iter::successors;
 use fret_core::NodeId;
 use fret_core::behaviors::{Placement, compute_placement};
 use fret_core::semantics::SemanticsFlags;
+use fret_data::frame::SurfaceFrameInput;
 use fret_render::{Rect, UiSurface};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event_loop::ActiveEventLoop;
@@ -26,6 +27,43 @@ pub struct NativePopup {
     pub working_area: Option<Rect>,
 }
 
+impl NativePopup {
+    fn frame_input(self, root: NodeId, area: Rect, scale: f32, dt: f32) -> SurfaceFrameInput {
+        let screen = UiSurface::ScreenOverlay {
+            width: area.width / scale,
+            height: area.height / scale,
+            scale_factor: scale,
+        };
+        let mut input = super::frame_input(root, screen, dt);
+        input.popup = Some(self.placement);
+        input
+    }
+
+    fn measure(
+        self,
+        ui: &mut HostedSurface,
+        app: &mut impl HostApp,
+        anchor: Rect,
+        area: Rect,
+        scale: f32,
+    ) -> Option<Frame> {
+        ui.store.flush(&mut ui.tree);
+        ui.layout_with_app(
+            self.surface,
+            self.frame_input(ui.root, area, scale, 0.0),
+            app,
+        );
+        let size = ui.tree.bounds(ui.root)?;
+        popup_frame(
+            anchor,
+            [size.width, size.height],
+            area,
+            scale,
+            self.placement,
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Frame {
     position: PhysicalPosition<i32>,
@@ -41,16 +79,6 @@ struct Target {
     scale: f32,
 }
 
-impl Target {
-    fn screen(&self) -> UiSurface {
-        UiSurface::ScreenOverlay {
-            width: self.area.width / self.scale,
-            height: self.area.height / self.scale,
-            scale_factor: self.scale,
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(super) struct PopupWindow {
     request: NativePopup,
@@ -60,10 +88,9 @@ pub(super) struct PopupWindow {
 }
 
 impl PopupWindow {
-    pub(super) fn frame_input(&self, root: NodeId, dt: f32) -> fret_data::frame::SurfaceFrameInput {
-        let mut input = super::frame_input(root, self.target.screen(), dt);
-        input.popup = Some(self.request.placement);
-        input
+    pub(super) fn frame_input(&self, root: NodeId, dt: f32) -> SurfaceFrameInput {
+        self.request
+            .frame_input(root, self.target.area, self.target.scale, dt)
     }
 }
 
@@ -104,14 +131,16 @@ impl<A: HostApp> Driver<A> {
         if !restore_surface(&mut self.app, &mut host.surfaces, request.surface) {
             return Err(HostError::PopupUnavailable);
         }
-        let frame = measure(
+        let frame = request.measure(
             &mut host
                 .surfaces
                 .get_mut(&request.surface)
                 .expect("popup restored")
                 .0,
-            &target,
-            request.placement,
+            &mut self.app,
+            target.anchor,
+            target.area,
+            target.scale,
         );
         let id = HostWindowId(host.next_window);
         host.next_window += 1;
@@ -257,7 +286,10 @@ impl<A: HostApp> Driver<A> {
         let window = host.windows.get_mut(&id)?;
         let popup = window.popup.as_ref()?;
         let ui = &mut host.surfaces.get_mut(&popup.request.surface)?.0;
-        let frame = measure(ui, &target, popup.request.placement)?;
+        let frame =
+            popup
+                .request
+                .measure(ui, &mut self.app, target.anchor, target.area, target.scale)?;
         if window.coordinates.zoom() != zoom {
             window.coordinates.set_zoom(zoom);
             window.extracted = None;
@@ -299,19 +331,6 @@ fn popup_dismissals(
                 .then_some(popup)
         })
         .collect()
-}
-
-fn measure(ui: &mut HostedSurface, target: &Target, placement: Placement) -> Option<Frame> {
-    ui.store.flush(&mut ui.tree);
-    ui.layout_with_placement(target.screen(), Some(placement));
-    let size = ui.tree.bounds(ui.root)?;
-    popup_frame(
-        target.anchor,
-        [size.width, size.height],
-        target.area,
-        target.scale,
-        placement,
-    )
 }
 
 fn popup_frame(

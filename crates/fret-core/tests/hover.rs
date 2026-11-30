@@ -32,7 +32,7 @@ fn wheel_updates_stationary_hover_cursor_and_only_changed_ancestry() {
         NodeStyle::default().with(|style| {
             style.width = Length::Px(50.0);
             style.height = Length::Px(20.0);
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
             style.flex_direction = FlexDirection::Column;
         }),
     );
@@ -65,8 +65,10 @@ fn wheel_updates_stationary_hover_cursor_and_only_changed_ancestry() {
     hover(&mut tree, root, [5.0, 5.0]);
     assert_eq!(tree.cursor_icon(), CursorIcon::Grab);
     assert!(hovered(&tree, first));
-    let scrolled =
-        tree.dispatch_input(root, PointerPhase::Wheel([0.0, 20.0]).at(MOUSE, [5.0, 5.0]));
+    let scrolled = tree.dispatch_input(
+        root,
+        PointerPhase::Wheel([0.0, 20.0], Default::default()).at(MOUSE, [5.0, 5.0]),
+    );
     assert_eq!(tree.scroll_offset(root), [0.0, 20.0]);
     assert_eq!(scrolled.cursor, CursorIcon::Help);
     assert!(hovered(&tree, root) && hovered(&tree, second));

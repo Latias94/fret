@@ -8,7 +8,6 @@ use super::{
 use crate::{
     NodeId, PseudoState, SeatId, UiTree,
     behaviors::{FocusCause, Interaction, accepts_focus},
-    layout::Overflow,
     tree::accessors,
 };
 
@@ -58,7 +57,7 @@ impl UiTree {
                 spec,
                 surface,
                 press: None,
-                touch_scroll: false,
+                touch_scroll: None,
             }),
         );
         true
@@ -142,7 +141,9 @@ impl UiTree {
         let drag = self.pointer_drag(id).is_some() && self.end_drag(true).is_some();
         let target = self.set_capture(id, None).map(|c| {
             self.suppress(id, c.spec.button);
-            if c.press.is_none() && (!escape || c.spec.cancel_on_escape) {
+            if c.touch_scroll.is_some() {
+                self.stop_scroll_motion(c.spec.target);
+            } else if c.press.is_none() && (!escape || c.spec.cancel_on_escape) {
                 self.cancel_bound_edits(c.spec.target, id.source());
             }
             c.spec.target
@@ -294,7 +295,7 @@ impl UiTree {
             return InputResponse::routed(None, true);
         }
         let passthrough = match phase {
-            Wheel(_) => true,
+            Wheel(..) => true,
             Down(button) | Up(button) => button != PointerButton::Primary,
             Move(_) => false,
         };
@@ -332,7 +333,7 @@ impl UiTree {
         if let Some(layer) = self
             .top_interactive_overlay(root)
             .filter(|layer| layer.light_dismiss)
-            && matches!(phase, Down(_) | Wheel(_))
+            && matches!(phase, Down(_) | Wheel(..))
             && capture.is_none()
             && hit.is_none_or(|hit| !self.layer_contains_hit(layer, hit))
         {
@@ -353,6 +354,11 @@ impl UiTree {
             response.consumed = shield || capture.is_some();
         }
         let press = releases.then(|| self.set_capture(id, None)).flatten();
+        if let Some(capture) = press
+            && let Some(touch) = capture.touch_scroll
+        {
+            self.release_touch_scroll(capture.spec.target, touch.lift(self.input_time()));
+        }
         let touch = matches!(id, PointerId::Touch(_));
         if !touch || matches!(phase, Move(_)) || releases {
             let hover = if releases {
@@ -389,7 +395,7 @@ impl UiTree {
             return InputResponse::routed(None, shield);
         }
         if !stored.is_some_and(|capture| capture.press.is_none()) {
-            let event = if matches!(phase, Wheel(_)) {
+            let event = if matches!(phase, Wheel(..)) {
                 CaptureIntercept::WHEEL
             } else {
                 CaptureIntercept::POINTER
@@ -436,6 +442,11 @@ impl UiTree {
                 self.blur_pointer_focus(root);
             }
             if capture.is_none() && (!viewport || self.input.drag_sources.contains_key(&target)) {
+                if touch {
+                    for &id in path.iter() {
+                        self.stop_scroll_motion(id);
+                    }
+                }
                 let spec = PointerCapture {
                     id,
                     button: PointerButton::Primary,
@@ -451,7 +462,7 @@ impl UiTree {
                         spec,
                         surface: root,
                         press: Some(press),
-                        touch_scroll: false,
+                        touch_scroll: None,
                     }),
                 );
                 self.start_text_selection(
@@ -467,10 +478,14 @@ impl UiTree {
             self.extend_text_selection(root, target, point);
         }
         response.consumed |= match phase {
-            Wheel(delta) => path.iter().any(|&id| {
-                (self.styles[id].overflow == Overflow::Scroll && self.scroll_by(id, delta, false))
-                    || self.trigger(id, &EventKind::Wheel, source)
-            }),
+            Wheel([x, y], modifiers) => {
+                let delta = if modifiers.shift && x == 0.0 {
+                    [y, 0.0]
+                } else {
+                    [x, y]
+                };
+                self.route_wheel(path, delta, source)
+            }
             Down(PointerButton::Secondary)
                 if self.bubble(path, &EventKind::ContextMenu, source) =>
             {
@@ -492,6 +507,40 @@ impl UiTree {
             }
         }
         response
+    }
+
+    fn route_wheel(
+        &mut self,
+        path: &[NodeId],
+        mut delta: [f32; 2],
+        source: crate::ChangeSource,
+    ) -> bool {
+        delta = delta.map(|step| if step.is_finite() { step } else { 0.0 });
+        let mut consumed = false;
+        for &id in path {
+            let mut scrolled = false;
+            if self.styles[id].scrolls() {
+                let before = self.scroll_offset(id);
+                scrolled = self.stop_scroll_motion(id) | self.scroll_by(id, delta, false);
+                let after = self.scroll_offset(id);
+                for i in 0..2 {
+                    delta[i] -= after[i] - before[i];
+                }
+                if self.scroll_contains(id, delta) {
+                    let axes = self.styles[id].scroll_axes();
+                    delta = std::array::from_fn(|i| if axes[i] { 0.0 } else { delta[i] });
+                    consumed = true;
+                }
+            }
+            if !scrolled && self.trigger(id, &EventKind::Wheel, source) {
+                return true;
+            }
+            consumed |= scrolled;
+            if consumed && delta.into_iter().all(|step| step.abs() < 0.01) {
+                break;
+            }
+        }
+        consumed
     }
 
     fn stop_pointer_bubble(&self, path: &mut InputPath) {

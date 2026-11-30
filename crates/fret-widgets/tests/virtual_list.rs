@@ -106,7 +106,7 @@ fn recycling_a_container_cancels_descendant_blur_edits_and_clears_nested_scroll(
             style.width = Length::Px(80.0);
             style.height = Length::Px(30.0);
             style.flex_direction = FlexDirection::Column;
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
         }),
     );
     let field = tree.spawn(
@@ -150,6 +150,7 @@ fn recycling_a_container_cancels_descendant_blur_edits_and_clears_nested_scroll(
             x: x + 1.0,
             y: y + 1.0,
             delta: [0.0, 12.0],
+            modifiers: Default::default(),
         },
     );
     assert_eq!(tree.scroll_offset(scroller), [0.0, 12.0]);

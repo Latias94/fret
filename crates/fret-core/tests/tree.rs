@@ -312,7 +312,7 @@ fn clipping_style_changes_remain_dirty_until_a11y_acknowledges() {
         assert!(!tree.has_a11y_dirty());
 
         tree.set_style(node, NodeStyle::default()).unwrap();
-        assert_eq!(tree.style(node).unwrap().overflow, Overflow::Visible);
+        assert_eq!(tree.style(node).unwrap().overflow_y, Overflow::Visible);
         assert!(!tree.style(node).unwrap().clips_children());
         assert_eq!(tree.semantic_node(node).unwrap().role, SemanticsRole::Box);
         assert!(tree.dirty_flags(node).contains(DirtyFlags::A11Y));

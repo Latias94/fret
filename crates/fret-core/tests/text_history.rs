@@ -1,8 +1,8 @@
 use fret_core::text::{TextEditConfig, TextLayoutCache};
 use fret_core::{
-    ChangeSource, CommitPolicy, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
-    NodeId, NodeKind, NodeStyle, PathId, PhysicalKey, PointerButton, PointerId, UiAction, UiTree,
-    Utf16Range, WriteBinding,
+    ChangeSource, CommitPolicy, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers,
+    NavDirection, NodeId, NodeKind, NodeStyle, PathId, PhysicalKey, PointerButton, PointerId,
+    UiAction, UiTree, Utf16Range, WriteBinding,
 };
 use fret_render::Rect;
 
@@ -267,7 +267,7 @@ fn assert_actions(tree: &mut UiTree, id: NodeId, changes: &[(EditPhase, &str, Ch
                 UiAction::SetPath {
                     source: id,
                     path: PathId(7),
-                    value: value.into(),
+                    mode: EditMode::Absolute(value.into()),
                     phase,
                     source_kind,
                 }

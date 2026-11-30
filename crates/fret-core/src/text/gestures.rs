@@ -39,6 +39,7 @@ impl UiTree {
         if !selectable && edit.config().is_none() && !edit.is_editing() {
             self.text_edits.remove(id);
         }
+        self.refresh_text_pseudo(id);
         self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
     }
 

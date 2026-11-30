@@ -248,7 +248,7 @@ fn contained_edit_remeasures_only_the_changed_branch() {
     .unwrap();
     let scroller = fixed_box(&mut tree, 150.0, 50.0);
     tree.style_mut(scroller, |style| {
-        style.overflow = Overflow::Scroll;
+        (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
         style.padding = EdgeInsets::all(Length::Px(2.0));
     })
     .unwrap();

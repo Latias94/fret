@@ -138,6 +138,7 @@ impl UiTree {
                 editing.is_some()
                     | (self.drag_surface() == Some(root) && self.end_drag(true).is_some())
                     | self.clear_pointers(root, false)
+                    | self.cancel_surface_scroll(root)
                     | self.leave_external_files(root).consumed
                     | self.dismiss_blurred_layers(root, source)
             }

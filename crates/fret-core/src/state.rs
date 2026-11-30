@@ -1,0 +1,243 @@
+use std::iter::successors;
+
+use bitflags::bitflags;
+use smallvec::SmallVec;
+
+use crate::{
+    DirtyFlags, NodeId, UiTree, observe::InvalidationCause, semantics::SemanticsFlags as F,
+};
+
+bitflags! {
+    /// Interaction and appearance states of a retained node.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+    pub struct PseudoState: u16 {
+        const HOVERED       = 1 << 0;
+        const ACTIVE        = 1 << 1;
+        const FOCUSED       = 1 << 2;
+        const FOCUS_VISIBLE = 1 << 3;
+        const DISABLED      = 1 << 4;
+        const DRAG_OVER     = 1 << 5;
+        const CHECKED       = 1 << 6;
+        const SELECTED      = 1 << 7;
+        const FOCUS_WITHIN  = 1 << 8;
+        const INVALID       = 1 << 9;
+        const READ_ONLY     = 1 << 10;
+        const INDETERMINATE = 1 << 11;
+        const OPEN          = 1 << 12;
+        const EXITING       = 1 << 13;
+    }
+}
+
+use PseudoState as P;
+
+pub(crate) const SEMANTIC_STATES: [(P, F); 7] = [
+    (P::DISABLED, F::DISABLED),
+    (P::READ_ONLY, F::READ_ONLY),
+    (P::CHECKED, F::CHECKED),
+    (P::SELECTED, F::SELECTED),
+    (P::INDETERMINATE, F::MIXED),
+    (P::OPEN, F::EXPANDED),
+    (P::INVALID, F::INVALID),
+];
+
+const INHERITED: P = P::DISABLED.union(P::READ_ONLY);
+const FROM_SOURCES: P = INHERITED
+    .union(P::CHECKED)
+    .union(P::SELECTED)
+    .union(P::INDETERMINATE)
+    .union(P::OPEN)
+    .union(P::INVALID);
+const SEMANTIC: P = FROM_SOURCES.union(P::FOCUSED).union(P::EXITING);
+
+impl UiTree {
+    /// Sets local state. Authored semantics and ancestor state can also contribute effective bits.
+    /// `FOCUS_WITHIN` follows the focus of all seats.
+    pub fn set_pseudo_state(&mut self, id: NodeId, flags: P, enabled: bool) {
+        self.set_local_pseudo(id, flags, enabled);
+    }
+
+    pub(crate) fn set_local_pseudo(&mut self, id: NodeId, flags: P, enabled: bool) -> bool {
+        if self.kind(id).is_none() {
+            return false;
+        }
+        let sourced = flags & FROM_SOURCES;
+        let mut state = self.pseudo_state(id);
+        state.set(flags - FROM_SOURCES - P::FOCUS_WITHIN, enabled);
+
+        let mut local_changed = false;
+        if !sourced.is_empty() {
+            let previous = self.local_pseudo.get(id).copied().unwrap_or_default();
+            let mut local = previous;
+            local.set(sourced, enabled);
+            local_changed = local != previous;
+            if local_changed {
+                if local.is_empty() {
+                    self.local_pseudo.remove(id);
+                } else {
+                    self.local_pseudo.insert(id, local);
+                }
+                state = self.resolve_pseudo_sources(id, state);
+            }
+        }
+        let changed = self.update_pseudo(id, state);
+        if self.retire_pseudo_input(id, changed) {
+            self.reconcile_active_pointer_hover();
+        }
+        local_changed || !changed.is_empty()
+    }
+
+    pub(crate) fn locally_disabled(&self, id: NodeId) -> bool {
+        self.pseudo_state(id).contains(P::DISABLED)
+            && (self
+                .local_pseudo
+                .get(id)
+                .is_some_and(|p| p.contains(P::DISABLED))
+                || self
+                    .authored_semantics(id)
+                    .is_some_and(|s| s.flags.contains(F::DISABLED)))
+    }
+
+    pub(crate) fn state_parent(&self, id: NodeId) -> Option<NodeId> {
+        self.layers.surface(id).or_else(|| self.route_parent(id))
+    }
+
+    pub(crate) fn state_parent_changed(&mut self, id: NodeId, previous: Option<NodeId>) {
+        let count = self.focus_within.get(id).copied().unwrap_or_default();
+        self.move_focus_within(previous, self.state_parent(id), count);
+        self.refresh_pseudo_sources(id);
+    }
+
+    pub(crate) fn refresh_pseudo_sources(&mut self, id: NodeId) -> P {
+        self.update_pseudo(id, self.resolve_pseudo_sources(id, self.pseudo_state(id)))
+    }
+
+    pub(crate) fn refresh_text_pseudo(&mut self, id: NodeId) {
+        let changed = self.refresh_pseudo_sources(id);
+        if self.retire_pseudo_input(id, changed) {
+            self.reconcile_active_pointer_hover();
+        }
+    }
+
+    fn resolve_pseudo_sources(&self, id: NodeId, state: P) -> P {
+        let mut effective = state - FROM_SOURCES;
+        effective |= self.local_pseudo.get(id).copied().unwrap_or_default();
+        if let Some(semantics) = self.authored_semantics(id) {
+            for (pseudo, flag) in SEMANTIC_STATES {
+                if semantics.flags.contains(flag) {
+                    effective.insert(pseudo);
+                }
+            }
+        }
+        if let Some(parent) = self.state_parent(id) {
+            effective |= self.pseudo_state(parent) & INHERITED;
+        }
+        if self.is_text_selectable(id) && !self.is_text_input(id) {
+            effective.insert(P::READ_ONLY);
+        }
+        if self.layers.contains(id) {
+            effective.insert(P::OPEN);
+        }
+        effective
+    }
+
+    fn update_pseudo(&mut self, id: NodeId, state: P) -> P {
+        let changed = self.write_pseudo(id, state);
+        if changed.intersects(INHERITED) {
+            let mut pending = SmallVec::<[NodeId; 16]>::new();
+            self.push_state_children(id, &mut pending);
+            while let Some(child) = pending.pop() {
+                let state = self.resolve_pseudo_sources(child, self.pseudo_state(child));
+                if self.write_pseudo(child, state).intersects(INHERITED) {
+                    self.push_state_children(child, &mut pending);
+                }
+            }
+        }
+        changed
+    }
+
+    fn push_state_children(&self, id: NodeId, pending: &mut SmallVec<[NodeId; 16]>) {
+        pending.extend(self.inline_children(id));
+        pending.extend_from_slice(self.layers.roots_on(id));
+    }
+
+    fn write_pseudo(&mut self, id: NodeId, state: P) -> P {
+        let changed = self.pseudo_state(id) ^ state;
+        if changed.is_empty() {
+            return changed;
+        }
+        if state.is_empty() {
+            self.pseudo.remove(id);
+        } else {
+            self.pseudo.insert(id, state);
+        }
+        self.pseudo_dirty.insert(id);
+        let mut dirty = DirtyFlags::PAINT;
+        dirty.set(DirtyFlags::A11Y, changed.intersects(SEMANTIC));
+        self.invalidate(id, dirty, InvalidationCause::Interaction);
+        if changed.contains(P::DISABLED) && !self.layers.roots_on(id).is_empty() {
+            self.invalidate_paint_order();
+        }
+        if changed.contains(P::READ_ONLY) && state.contains(P::READ_ONLY) {
+            let _ = self.cancel_text_editing(id);
+        }
+        if changed.contains(P::EXITING)
+            && let Some(parent) = self.route_parent(id)
+        {
+            self.mark_semantics(parent);
+        }
+        changed
+    }
+
+    pub(crate) fn retire_pseudo_input(&mut self, id: NodeId, changed: P) -> bool {
+        let input = changed & (INHERITED | P::EXITING);
+        if input.is_empty() {
+            return false;
+        }
+        let entered = self.pseudo_state(id) & input;
+        if entered.contains(P::DISABLED) {
+            self.suspend_input(id);
+        } else if entered.contains(P::EXITING) {
+            self.cancel_text_edits_in(id);
+            self.close_layers_in_except(id, Some(id));
+            self.recover_focus(id);
+            self.remove_subtree_input(id);
+        }
+        self.invalidate_pointer_geometry();
+        true
+    }
+
+    pub(crate) fn move_focus_within(
+        &mut self,
+        old: Option<NodeId>,
+        new: Option<NodeId>,
+        count: usize,
+    ) {
+        if old == new || count == 0 {
+            return;
+        }
+        let chain = |start| successors(start, |&id| self.state_parent(id));
+        let mut old: SmallVec<[NodeId; 16]> = chain(old).collect();
+        let mut new: SmallVec<[NodeId; 16]> = chain(new).collect();
+        // A shared ancestor keeps the same count and never needs a cascade update.
+        while old.last().is_some() && old.last() == new.last() {
+            old.pop();
+            new.pop();
+        }
+        for (nodes, add) in [(old, false), (new, true)] {
+            for id in nodes {
+                let before = self.focus_within.get(id).copied().unwrap_or_default();
+                let after = if add { before + count } else { before - count };
+                if after == 0 {
+                    self.focus_within.remove(id);
+                } else {
+                    self.focus_within.insert(id, after);
+                }
+                if (before == 0) != (after == 0) {
+                    let mut state = self.pseudo_state(id);
+                    state.set(P::FOCUS_WITHIN, after > 0);
+                    self.write_pseudo(id, state);
+                }
+            }
+        }
+    }
+}

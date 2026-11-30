@@ -6,9 +6,10 @@ use smallvec::SmallVec;
 
 use super::{FocusCause, Placement};
 use crate::{
-    ChangeSource, CueTrigger, DirtyFlags, NodeId, SeatId, TreeError, UiTree,
+    ChangeSource, CueTrigger, DirtyFlags, NodeId, PseudoState, SeatId, TreeError, UiTree,
     layout::Display,
     observe::InvalidationCause,
+    semantics::SemanticsFlags as F,
     tree::{accessors, records},
 };
 
@@ -29,6 +30,7 @@ records! {
         open: Vec<OpenLayer>,
         // Closed layers retain their routing boundary until removal.
         pub(super) roots: FxHashMap<NodeId, Option<NodeId>>,
+        by_surface: FxHashMap<NodeId, SmallVec<[NodeId; 2]>>,
     }
 }
 
@@ -97,6 +99,7 @@ impl LayerStack {
             self.open.iter().filter(move |entry| entry.surface == surface).map(|entry| entry.layer);
         pub fn contains(&self, root: NodeId) -> bool = self.surface(root).is_some();
         pub(crate) fn surface(&self, root: NodeId) -> Option<NodeId> = self.roots.get(&root).copied().flatten();
+        pub(crate) fn roots_on(&self, surface: NodeId) -> &[NodeId] = self.by_surface.get(&surface).map_or(&[], |roots| roots.as_slice());
         pub fn is_layer_root(&self, root: NodeId) -> bool = self.roots.contains_key(&root);
         pub(crate) fn is_closed(&self, root: NodeId) -> bool = self.roots.get(&root) == Some(&None);
         pub fn top_overlay(&self, surface: NodeId) -> Option<Layer> = self.overlay(surface, |_| true);
@@ -110,13 +113,14 @@ impl UiTree {
         pub fn layers(&self) -> &LayerStack = &self.layers;
         /// Layers presented on an available surface, in paint order.
         pub fn surface_layers(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ = {
-            let available = self.is_available(surface);
+            let available = !self.has_presentation_flag(surface, F::HIDDEN | F::DISABLED);
             self.layers.paint_order_in(surface).filter(move |_| available)
         };
-        pub(crate) fn interactive_layers(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ =
-            self.surface_layers(surface).filter(|layer| layer.kind != LayerKind::Tooltip && self.available_layer(layer.root));
-        fn available_layer(&self, root: NodeId) -> bool = !self.availability_flags(root)
-            .intersects(crate::semantics::SemanticsFlags::HIDDEN | crate::semantics::SemanticsFlags::DISABLED);
+        pub(crate) fn interactive_layers(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ = {
+            let available = self.is_available(surface);
+            self.layers.paint_order_in(surface).filter(move |layer| available && layer.kind != LayerKind::Tooltip
+                && !self.interaction_flags(layer.root).intersects(F::HIDDEN | F::DISABLED))
+        };
         pub(crate) fn top_interactive_overlay(&self, surface: NodeId) -> Option<Layer> =
             self.interactive_layers(surface).rfind(|layer| layer.kind.paint_rank() == 0);
         pub(crate) fn layer_input_scope(&self, surface: NodeId) -> Option<NodeId> =
@@ -190,7 +194,9 @@ impl UiTree {
             })
             .collect();
         self.cancel_presses_in(id);
+        let state_parent = self.state_parent(id);
         self.layers.roots.insert(id, Some(surface));
+        self.layers.by_surface.entry(surface).or_default().push(id);
         let entry = OpenLayer {
             layer,
             surface,
@@ -201,6 +207,7 @@ impl UiTree {
         let index =
             stack.partition_point(|entry| entry.layer.kind.paint_rank() <= layer.kind.paint_rank());
         stack.insert(index, entry);
+        self.state_parent_changed(id, state_parent);
         if layer.placement.is_some() {
             self.reparent_layer_layout(id, None);
         }
@@ -222,7 +229,7 @@ impl UiTree {
         if !self.layers.contains(root) {
             return false;
         }
-        let recoveries = self.close_layers_where(|_, id| id == root);
+        let recoveries = self.close_layers_where(None, |_, id| id == root);
         self.restore_layer_focus(recoveries, |_| true);
         self.reconcile_active_pointer_hover();
         true
@@ -230,12 +237,7 @@ impl UiTree {
     fn close_layer_at(&mut self, index: usize, recoveries: &mut LayerRecoveries) {
         let root = self.layers.open[index].layer.root;
         let surface = self.layers.open[index].surface;
-        let blocking = self
-            .layers
-            .overlay(surface, |layer| {
-                layer.block_shortcuts || layer.kind.traps_focus()
-            })
-            .is_some_and(|layer| layer.root == root);
+        let blocking = self.layer_is_blocking(surface, root, false);
         let affected: SmallVec<[_; 1]> = self
             .focus_seats()
             .filter_map(|seat| {
@@ -252,6 +254,15 @@ impl UiTree {
             ..
         } = self.layers.open.remove(index);
         self.layers.roots.insert(root, None);
+        if let std::collections::hash_map::Entry::Occupied(mut roots) =
+            self.layers.by_surface.entry(surface)
+        {
+            roots.get_mut().retain(|id| *id != root);
+            if roots.get().is_empty() {
+                roots.remove();
+            }
+        }
+        self.state_parent_changed(root, Some(surface));
         if layer.placement.is_some() {
             self.set_layer_offset(root, [0.0; 2]);
             self.reparent_layer_layout(root, self.parent(root));
@@ -338,12 +349,51 @@ impl UiTree {
         self.invalidate(root, dirty, InvalidationCause::Interaction);
         self.reset_key_chord();
     }
+
+    fn layer_is_blocking(&self, surface: NodeId, root: NodeId, starting_exit: bool) -> bool {
+        self.layers
+            .overlay(surface, |layer| {
+                (layer.block_shortcuts || layer.kind.traps_focus())
+                    && (starting_exit && layer.root == root
+                        || !self.pseudo_state(layer.root).contains(PseudoState::EXITING))
+            })
+            .is_some_and(|layer| layer.root == root)
+    }
+
     pub(crate) fn close_layers_in(&mut self, root: NodeId) {
+        self.close_layers_in_except(root, None);
+    }
+    pub(crate) fn close_layers_in_except(&mut self, root: NodeId, keep: Option<NodeId>) {
         let inside =
             |tree: &Self, id| successors(Some(id), |&id| tree.parent(id)).any(|id| id == root);
-        let mut recoveries = self.close_layers_where(inside);
+        let mut recoveries = self.close_layers_where(keep, inside);
         for recovery in &mut recoveries {
             recovery.focus.target = recovery.focus.target.filter(|&id| !inside(self, id));
+        }
+        if let Some(entry) =
+            keep.and_then(|root| self.layers.open.iter().find(|l| l.layer.root == root))
+        {
+            let surface = entry.surface;
+            let blocking = self.layer_is_blocking(surface, root, true);
+            for &focus in &entry.return_focus {
+                let focused = self.focused_for_seat(focus.seat);
+                let idle = blocking
+                    && focused.is_none()
+                    && self.focus_surface(focus.seat) == Some(surface);
+                if !idle && !focused.is_some_and(|id| self.is_within(id, root)) {
+                    continue;
+                }
+                let target = focus.target.filter(|&id| !inside(self, id));
+                if let Some(recovery) = recoveries.iter_mut().find(|r| r.focus.seat == focus.seat) {
+                    recovery.focus.target = recovery.focus.target.or(target);
+                } else {
+                    recoveries.push(LayerRecovery {
+                        surface,
+                        focus: ReturnFocus { target, ..focus },
+                    });
+                }
+            }
+            self.reset_key_chord();
         }
         self.restore_layer_focus(recoveries, |_| true);
     }
@@ -403,12 +453,17 @@ impl UiTree {
         changed
     }
 
-    fn close_layers_where(&mut self, matches: impl Fn(&Self, NodeId) -> bool) -> LayerRecoveries {
+    fn close_layers_where(
+        &mut self,
+        keep: Option<NodeId>,
+        matches: impl Fn(&Self, NodeId) -> bool,
+    ) -> LayerRecoveries {
         let mut closing = SmallVec::<[NodeId; 4]>::new();
         loop {
             let count = closing.len();
             for entry in &self.layers.open {
-                if !closing.contains(&entry.layer.root)
+                if keep != Some(entry.layer.root)
+                    && !closing.contains(&entry.layer.root)
                     && [
                         Some(entry.layer.root),
                         entry.layer.anchor,
@@ -491,7 +546,7 @@ impl UiTree {
             let _ = self.cancel_text_editing(id);
             self.reset_scroll(id);
         }
-        let recoveries = self.close_layers_where(|_, id| reset.contains(&id));
+        let recoveries = self.close_layers_where(None, |_, id| reset.contains(&id));
         for &(seat, _, _) in &focused {
             if self
                 .focused_for_seat(seat)

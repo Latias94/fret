@@ -1,8 +1,9 @@
 use fret_core::input::{CursorIcon, PointerCapture};
 use fret_core::semantics::{SemanticsActions as SemanticAction, SemanticsNumeric};
 use fret_core::{
-    ChangeSource, CueTrigger, EditPhase, InputEvent, InputResponse, NavDirection, NodeId, NodeKind,
-    PathId, PointerButton, PointerId, SeatId, UiTree, UiValue,
+    ChangeSource, CueTrigger, EditMode, EditPhase, InputEvent, InputResponse, KeyCode,
+    NavDirection, NodeId, NodeKind, PathId, PointerButton, PointerId, PseudoState, SeatId, UiTree,
+    UiValue,
 };
 use smol_str::{SmolStr, format_smolstr};
 
@@ -17,6 +18,7 @@ pub enum NumberRange {
 
 #[derive(Debug)]
 pub struct DragNumber {
+    /// The committed display value. Use `UiValue::Null` for mixed host-owned values.
     pub value: UiValue,
     pub range: NumberRange,
     pub speed: f32,
@@ -34,36 +36,36 @@ pub(super) enum NumberMode {
         base: UiValue,
         delta: f64,
     },
-    Type {
-        base: UiValue,
-    },
+    Type,
+}
+
+#[derive(Debug)]
+pub(super) struct NumberDraft {
+    initial: SmolStr,
+    description: Option<SmolStr>,
+    error: Option<SmolStr>,
+    conflict: bool,
 }
 
 impl Widgets {
     pub(super) fn cancel_number(&mut self, tree: &mut UiTree, id: NodeId) {
-        if self.number.as_ref().is_some_and(|(node, _)| *node == id) {
-            let Some((_, mode)) = self.number.take() else {
-                return;
-            };
-            let base = match mode {
-                NumberMode::Press { .. } => return,
-                NumberMode::Scrub { base, .. } | NumberMode::Type { base } => base,
-            };
-            if let Some(Control::Number(number)) = self.controls.get_mut(&id) {
-                if matches!(tree.kind(id), Some(NodeKind::Text(_))) {
-                    finish_number(tree, id, number, None, base, ChangeSource::Programmatic);
-                } else {
-                    number.value = base;
-                    emit(
-                        tree,
-                        id,
-                        number.path,
-                        number.value.clone(),
-                        EditPhase::Cancel,
-                        ChangeSource::Programmatic,
-                    );
-                }
-            }
+        let active = self.number.as_ref().is_some_and(|(node, _)| *node == id);
+        let mode = if active {
+            self.number.take().map(|(_, mode)| mode)
+        } else {
+            None
+        };
+        let draft = self.number_drafts.remove(&id);
+        let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
+            return;
+        };
+        if let Some(NumberMode::Scrub { base, .. }) = mode {
+            number.cancel_scrub(tree, id, base, ChangeSource::Programmatic);
+        }
+        if let Some(draft) = draft {
+            let _ = tree.cancel_text_editing(id);
+            draft.close(tree, id, self.number_feedback.get(&id).copied());
+            number.show(tree, id);
         }
     }
 
@@ -89,17 +91,84 @@ impl Widgets {
         }
     }
 
+    /// Sends numeric draft feedback to a caller-owned text node, which can be styled inline.
+    #[must_use]
+    pub fn set_number_feedback_label(
+        &mut self,
+        tree: &mut UiTree,
+        id: NodeId,
+        label: NodeId,
+    ) -> bool {
+        if !self.owns_tree(tree)
+            || self.kind(id) != Some(super::WidgetKind::DragNumber)
+            || id == label
+            || !matches!(tree.kind(label), Some(NodeKind::Text(_)))
+        {
+            return false;
+        }
+        if let Some(previous) = self.number_feedback.insert(id, label)
+            && previous != label
+            && matches!(tree.kind(previous), Some(NodeKind::Text(_)))
+        {
+            let _ = tree.set_text(previous, "");
+        }
+        if let Some(draft) = self.number_drafts.get(&id) {
+            draft.publish(tree, id, Some(label));
+        } else {
+            let _ = tree.set_text(label, "");
+        }
+        true
+    }
+
+    pub(super) fn set_number_value(
+        &mut self,
+        tree: &mut UiTree,
+        id: NodeId,
+        value: UiValue,
+    ) -> bool {
+        let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
+            return false;
+        };
+        if !matches!(tree.kind(id), Some(NodeKind::Text(_)))
+            || matches!(self.number, Some((node, NumberMode::Scrub { .. })) if node == id)
+        {
+            return false;
+        }
+        let value = if value == UiValue::Null {
+            value
+        } else {
+            let Some(value) = number.coerce(&value) else {
+                return false;
+            };
+            value
+        };
+        if let Some(draft) = self.number_drafts.get_mut(&id) {
+            // An explicit mixed update can report changed host baselines behind the same display.
+            if value != number.value || value == UiValue::Null {
+                number.value = value;
+                number.semantics(tree, id);
+                draft.conflict = true;
+                draft.publish(tree, id, self.number_feedback.get(&id).copied());
+            }
+        } else {
+            number.value = value;
+            number.show(tree, id);
+        }
+        true
+    }
+
     pub(super) fn update_number(
         &mut self,
         tree: &mut UiTree,
         event: &InputEvent,
-        target: Option<NodeId>,
         activation: Option<NodeId>,
         composing: bool,
+        selection: Option<[usize; 2]>,
         response: &mut InputResponse,
     ) {
         use InputEvent::*;
         let source = event_source(tree, event);
+        let target = response.target;
         let mut finished = None;
         if let Some((id, mode)) = self.number.take()
             && let Some(Control::Number(number)) = self.controls.get_mut(&id)
@@ -111,7 +180,7 @@ impl Widgets {
                     {
                         if activation == Some(id) {
                             response.consumed = true;
-                            Some(start_number_typing(tree, id, number, source))
+                            start_number_typing(tree, id, &mut self.number_drafts)
                         } else {
                             None
                         }
@@ -130,7 +199,8 @@ impl Widgets {
                             }
                         }
                         let distance = delta[0].hypot(delta[1]);
-                        let locked = distance > 0.0
+                        let locked = !self.number_drafts.contains_key(&id)
+                            && distance > 0.0
                             && distance >= f64::from(tree.gesture_slop(pointer))
                             && tree.capture_pointer(PointerCapture {
                                 id: pointer,
@@ -141,16 +211,16 @@ impl Widgets {
                             });
                         if locked {
                             let base = number.value.clone();
+                            let origin = number.scrub_edit(&base, 0.0);
                             emit(
                                 tree,
                                 id,
                                 number.path,
-                                base.clone(),
+                                origin.clone(),
                                 EditPhase::Begin,
                                 source,
                             );
-                            let value = number.scrub_value(&base, delta[0]);
-                            number_live(tree, id, number, value, source);
+                            number.preview_scrub(tree, id, &base, delta[0], origin, source);
                             tree.set_cursor(id, Some(CursorIcon::Grabbing));
                             response.cursor = CursorIcon::Grabbing;
                             Some(NumberMode::Scrub {
@@ -177,18 +247,20 @@ impl Widgets {
                             .pointer_capture(pointer)
                             .is_some_and(|capture| capture.target == id)
                     {
-                        finish_number(
-                            tree,
-                            id,
-                            number,
-                            if release {
-                                Some(number.value.clone())
-                            } else {
-                                None
-                            },
-                            base,
-                            pointer.source(),
-                        );
+                        if release {
+                            let mode = number.scrub_edit(&base, delta);
+                            emit(
+                                tree,
+                                id,
+                                number.path,
+                                mode,
+                                EditPhase::Commit,
+                                pointer.source(),
+                            );
+                            tree.set_cursor(id, Some(CursorIcon::Grab));
+                        } else {
+                            number.cancel_scrub(tree, id, base, pointer.source());
+                        }
                         if target == Some(id) {
                             response.cursor = CursorIcon::Grab;
                         }
@@ -202,9 +274,16 @@ impl Widgets {
                             && *moving == pointer
                             && dx.is_finite()
                         {
+                            let previous = number.scrub_edit(&base, delta);
                             delta += f64::from(*dx);
-                            let value = number.scrub_value(&base, delta);
-                            number_live(tree, id, number, value, pointer.source());
+                            number.preview_scrub(
+                                tree,
+                                id,
+                                &base,
+                                delta,
+                                previous,
+                                pointer.source(),
+                            );
                         }
                         Some(NumberMode::Scrub {
                             pointer,
@@ -213,55 +292,8 @@ impl Widgets {
                         })
                     }
                 }
-                NumberMode::Type { base } => {
-                    let in_edit = tree.is_text_editing(id);
-                    let confirm = matches!(event, Confirm { .. }) && activation == Some(id);
-                    if !composing
-                        && in_edit
-                        && response.target == Some(id)
-                        && let Navigate {
-                            direction: direction @ (NavDirection::Left | NavDirection::Right),
-                            ..
-                        } = event
-                    {
-                        let value = number.scrub_value(
-                            &number.value,
-                            if *direction == NavDirection::Left {
-                                -1.0
-                            } else {
-                                1.0
-                            },
-                        );
-                        if value != number.value {
-                            tree.set_text_editing(id, false);
-                            number_live(tree, id, number, value, source);
-                            tree.set_text_editing(id, true);
-                        }
-                        response.consumed = true;
-                    }
-                    if !in_edit || (confirm && !composing) {
-                        let escaped =
-                            is_cancel(event) && !composing || matches!(event, WindowFocus(false));
-                        let value = (!escaped)
-                            .then(|| match tree.kind(id) {
-                                Some(NodeKind::Text(text)) => number.parse(text),
-                                _ => None,
-                            })
-                            .flatten();
-                        finish_number(tree, id, number, value, base, source);
-                        None
-                    } else {
-                        if tree.marked_range_utf16(id).is_none()
-                            && let Some(edit) = tree.text_edit(id)
-                            && let Some(value) = number.parse(edit.draft())
-                            && number.value != value
-                        {
-                            number.value = value.clone();
-                            number.semantics(tree, id);
-                            emit(tree, id, number.path, value, EditPhase::Live, source);
-                        }
-                        Some(NumberMode::Type { base })
-                    }
+                NumberMode::Type => {
+                    self.update_number_draft(tree, id, event, composing, selection, response)
                 }
             };
             self.number = next.map(|mode| (id, mode));
@@ -270,7 +302,12 @@ impl Widgets {
             }
             finished = Some(id);
         }
-        if let PointerDown {
+        if let Some(id) =
+            target.filter(|id| is_cancel(event) && self.number_drafts.contains_key(id))
+        {
+            self.cancel_number(tree, id);
+            response.consumed = true;
+        } else if let PointerDown {
             id: pointer,
             button: PointerButton::Primary,
             ..
@@ -290,11 +327,110 @@ impl Widgets {
                 },
             ));
         } else if let Some(id) = activation.filter(|&id| Some(id) != finished)
-            && let Some(Control::Number(number)) = self.controls.get(&id)
+            && matches!(self.controls.get(&id), Some(Control::Number(_)))
             && matches!(tree.kind(id), Some(NodeKind::Text(_)))
         {
-            self.number = Some((id, start_number_typing(tree, id, number, source)));
+            self.number =
+                start_number_typing(tree, id, &mut self.number_drafts).map(|mode| (id, mode));
+            response.consumed |= self.number.is_some();
+        }
+    }
+
+    fn update_number_draft(
+        &mut self,
+        tree: &mut UiTree,
+        id: NodeId,
+        event: &InputEvent,
+        composing: bool,
+        selection: Option<[usize; 2]>,
+        response: &mut InputResponse,
+    ) -> Option<NumberMode> {
+        let in_edit = tree.is_text_editing(id);
+        if !in_edit && !composing && is_cancel(event) {
+            self.cancel_number(tree, id);
+            return None;
+        }
+        if tree.marked_range_utf16(id).is_some() {
+            return Some(NumberMode::Type);
+        }
+        let confirm = !composing
+            && (matches!(event, InputEvent::Confirm { .. }) && tree.input_activation() == Some(id)
+                || !in_edit
+                    && response.target == Some(id)
+                    && matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Enter));
+        let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
+            return None;
+        };
+        if !composing
+            && in_edit
+            && response.target == Some(id)
+            && let InputEvent::Navigate {
+                direction: direction @ (NavDirection::Left | NavDirection::Right),
+                ..
+            } = event
+        {
+            if let Some(edit) = tree.text_edit(id)
+                && let Ok(base) = number.parse(edit.draft())
+            {
+                let delta = if *direction == NavDirection::Left {
+                    -1.0
+                } else {
+                    1.0
+                };
+                let value = number.scrub_value(&base, delta);
+                let _ = tree.set_text(id, label(&value));
+            }
             response.consumed = true;
+        }
+        let draft = self.number_drafts.get_mut(&id)?;
+        let Some(NodeKind::Text(text)) = tree.kind(id) else {
+            return None;
+        };
+        let parsed = if text == &draft.initial && (!confirm || text == "—") {
+            Ok(None)
+        } else {
+            number.parse(text).map(Some)
+        };
+        let feedback = self.number_feedback.get(&id).copied();
+        match parsed {
+            Ok(value) if confirm || !in_edit && !draft.conflict => {
+                tree.set_text_editing(id, false);
+                self.number_drafts.remove(&id)?.close(tree, id, feedback);
+                if let Some(value) = value.filter(|value| *value != number.value) {
+                    number.value = value;
+                    let source = event_source(tree, event);
+                    emit(
+                        tree,
+                        id,
+                        number.path,
+                        EditMode::Absolute(number.value.clone()),
+                        EditPhase::Commit,
+                        source,
+                    );
+                    control_cue(tree, id, CueTrigger::ValueChange, source, SeatId::PRIMARY);
+                }
+                number.show(tree, id);
+                None
+            }
+            result => {
+                let error = result.err();
+                if draft.error != error {
+                    draft.error = error;
+                    draft.publish(tree, id, feedback);
+                }
+                if !in_edit && confirm {
+                    tree.set_text_editing(id, true);
+                    if let Some(selection) = selection {
+                        let _ = tree.set_text_selection_utf16(id, selection);
+                    }
+                }
+                if tree.is_text_editing(id) {
+                    Some(NumberMode::Type)
+                } else {
+                    tree.set_cursor(id, Some(CursorIcon::Grab));
+                    None
+                }
+            }
         }
     }
 }
@@ -335,24 +471,38 @@ impl NumberRange {
 
 impl DragNumber {
     pub(super) fn semantics(&self, tree: &mut UiTree, id: NodeId) {
-        let (value, min, max) = match (self.range, &self.value) {
+        let numeric = match (self.range, &self.value) {
             (NumberRange::Integer { min, max }, UiValue::I64(value)) => {
-                (*value as f64, min as f64, max as f64)
+                Some((*value as f64, min as f64, max as f64))
             }
-            (NumberRange::Float { min, max }, UiValue::F64(value)) => (*value, min, max),
-            _ => return,
+            (NumberRange::Float { min, max }, UiValue::F64(value)) => Some((*value, min, max)),
+            _ => None,
         };
-        let step = self.speed.abs() as f64;
         let mut node = tree.authored_semantics(id).cloned().unwrap_or_default();
-        node.actions |=
-            SemanticAction::SET_VALUE | SemanticAction::INCREMENT | SemanticAction::DECREMENT;
-        node.numeric = Some(SemanticsNumeric {
+        node.actions.insert(SemanticAction::SET_VALUE);
+        node.actions.set(
+            SemanticAction::INCREMENT | SemanticAction::DECREMENT,
+            numeric.is_some(),
+        );
+        node.numeric = numeric.map(|(value, min, max)| SemanticsNumeric {
             value,
             min,
             max,
-            step,
+            step: f64::from(self.speed.abs()),
         });
         tree.set_semantics(id, Some(node));
+        tree.set_pseudo_state(id, PseudoState::INDETERMINATE, self.value == UiValue::Null);
+    }
+
+    pub(super) fn show(&self, tree: &mut UiTree, id: NodeId) {
+        if matches!(tree.kind(id), Some(NodeKind::Text(_))) {
+            let _ = tree.set_text(id, self.label());
+            self.semantics(tree, id);
+        }
+    }
+
+    pub(super) fn label(&self) -> SmolStr {
+        label(&self.value)
     }
     pub(super) fn coerce(&self, value: &UiValue) -> Option<UiValue> {
         use NumberRange::{Float, Integer};
@@ -371,102 +521,159 @@ impl DragNumber {
         })
     }
 
-    fn parse(&self, text: &str) -> Option<UiValue> {
+    fn parse(&self, text: &str) -> Result<UiValue, SmolStr> {
         let text = text.trim();
-        let value = match self.range {
-            NumberRange::Integer { .. } => UiValue::I64(text.parse().ok()?),
-            NumberRange::Float { .. } => UiValue::F64(text.parse().ok()?),
-        };
-        self.coerce(&value)
-    }
-
-    pub(super) fn label(&self) -> SmolStr {
-        match self.value {
-            UiValue::I64(value) => format_smolstr!("{value}"),
-            UiValue::F64(value) => format_smolstr!("{value}"),
-            _ => SmolStr::default(),
+        match self.range {
+            NumberRange::Integer { min, max } => {
+                use std::num::IntErrorKind::{NegOverflow, PosOverflow};
+                match text.parse::<i64>() {
+                    Ok(value) if value < min => Err(format_smolstr!("Minimum is {min}.")),
+                    Ok(value) if value > max => Err(format_smolstr!("Maximum is {max}.")),
+                    Ok(value) => Ok(UiValue::I64(value)),
+                    Err(error) if *error.kind() == NegOverflow => {
+                        Err(format_smolstr!("Minimum is {min}."))
+                    }
+                    Err(error) if *error.kind() == PosOverflow => {
+                        Err(format_smolstr!("Maximum is {max}."))
+                    }
+                    Err(_) => Err("Enter a valid integer.".into()),
+                }
+            }
+            NumberRange::Float { min, max } => match text.parse::<f64>() {
+                Ok(value) if value.is_finite() && value < min => {
+                    Err(format_smolstr!("Minimum is {min}."))
+                }
+                Ok(value) if value.is_finite() && value > max => {
+                    Err(format_smolstr!("Maximum is {max}."))
+                }
+                Ok(value) if value.is_finite() => Ok(UiValue::F64(value)),
+                _ => Err("Enter a valid number.".into()),
+            },
         }
     }
 
-    pub(super) fn scrub_value(&self, base: &UiValue, delta: f64) -> UiValue {
-        let increment = delta
+    fn scrub_delta(&self, delta: f64) -> f64 {
+        let delta = delta
             * f64::from(if self.speed.is_finite() {
                 self.speed
             } else {
                 0.0
             });
+        match self.range {
+            NumberRange::Integer { .. } => delta.round(),
+            NumberRange::Float { .. } => delta,
+        }
+    }
+
+    pub(super) fn scrub_value(&self, base: &UiValue, delta: f64) -> UiValue {
+        let increment = self.scrub_delta(delta);
         match (self.range, base) {
-            (NumberRange::Integer { min, max }, UiValue::I64(base)) => UiValue::I64(
-                base.saturating_add(increment.round() as i64)
-                    .clamp(min, max),
-            ),
+            (NumberRange::Integer { min, max }, UiValue::I64(base)) => {
+                UiValue::I64(base.saturating_add(increment as i64).clamp(min, max))
+            }
             (NumberRange::Float { min, max }, UiValue::F64(base)) => {
                 UiValue::F64((base + increment).clamp(min, max))
             }
             _ => self.range.zero(),
         }
     }
+
+    fn scrub_edit(&self, base: &UiValue, delta: f64) -> EditMode {
+        if *base == UiValue::Null {
+            EditMode::RelativeDelta(self.scrub_delta(delta))
+        } else {
+            EditMode::Absolute(self.scrub_value(base, delta))
+        }
+    }
+
+    fn preview_scrub(
+        &mut self,
+        tree: &mut UiTree,
+        id: NodeId,
+        base: &UiValue,
+        delta: f64,
+        previous: EditMode,
+        source: ChangeSource,
+    ) {
+        let mode = self.scrub_edit(base, delta);
+        if mode == previous {
+            return;
+        }
+        if let EditMode::Absolute(value) = &mode {
+            self.value = value.clone();
+            self.show(tree, id);
+        }
+        emit(tree, id, self.path, mode, EditPhase::Live, source);
+        control_cue(tree, id, CueTrigger::ValueChange, source, SeatId::PRIMARY);
+    }
+
+    fn cancel_scrub(&mut self, tree: &mut UiTree, id: NodeId, base: UiValue, source: ChangeSource) {
+        let mode = self.scrub_edit(&base, 0.0);
+        self.value = base;
+        if matches!(tree.kind(id), Some(NodeKind::Text(_))) {
+            self.show(tree, id);
+            tree.set_cursor(id, Some(CursorIcon::Grab));
+        }
+        emit(tree, id, self.path, mode, EditPhase::Cancel, source);
+    }
 }
 
 fn start_number_typing(
     tree: &mut UiTree,
     id: NodeId,
-    number: &DragNumber,
-    source: ChangeSource,
-) -> NumberMode {
+    drafts: &mut std::collections::HashMap<NodeId, NumberDraft>,
+) -> Option<NumberMode> {
     tree.set_text_editing(id, true);
-    let units = number.label().encode_utf16().count();
+    let edit = tree.text_edit(id).filter(|edit| edit.is_editing())?;
+    let units = edit.draft().encode_utf16().count();
+    drafts.entry(id).or_insert_with(|| NumberDraft {
+        initial: edit.draft().into(),
+        description: tree
+            .authored_semantics(id)
+            .and_then(|node| node.description.clone()),
+        error: None,
+        conflict: false,
+    });
     let _ = tree.set_text_selection_utf16(id, [0, units]);
     tree.set_cursor(id, Some(CursorIcon::Text));
-    let base = number.value.clone();
-    emit(
-        tree,
-        id,
-        number.path,
-        base.clone(),
-        EditPhase::Begin,
-        source,
-    );
-    NumberMode::Type { base }
+    Some(NumberMode::Type)
 }
 
-fn number_live(
-    tree: &mut UiTree,
-    id: NodeId,
-    number: &mut DragNumber,
-    value: UiValue,
-    source: ChangeSource,
-) {
-    if number.value != value {
-        number.value = value.clone();
-        number.semantics(tree, id);
-        let _ = tree.set_text(id, number.label());
-        emit(tree, id, number.path, value, EditPhase::Live, source);
-        control_cue(tree, id, CueTrigger::ValueChange, source, SeatId::PRIMARY);
+impl NumberDraft {
+    fn publish(&self, tree: &mut UiTree, id: NodeId, label: Option<NodeId>) {
+        let conflict = "Value changed externally. Press Enter to apply your edit or Escape to use the latest value.";
+        let message = match (&self.error, self.conflict) {
+            (Some(error), true) => Some(format_smolstr!("{error} {conflict}")),
+            (None, true) => Some(conflict.into()),
+            (error, false) => error.clone(),
+        };
+        tree.set_pseudo_state(id, PseudoState::INVALID, self.error.is_some());
+        if let Some(label) =
+            label.filter(|&label| matches!(tree.kind(label), Some(NodeKind::Text(_))))
+        {
+            let _ = tree.set_text(label, message.as_deref().unwrap_or_default());
+        }
+        if let Some(mut node) = tree.authored_semantics(id).cloned() {
+            node.description = message.or_else(|| self.description.clone());
+            tree.set_semantics(id, Some(node));
+        }
+    }
+
+    fn close(mut self, tree: &mut UiTree, id: NodeId, label: Option<NodeId>) {
+        self.error = None;
+        self.conflict = false;
+        self.publish(tree, id, label);
+        if matches!(tree.kind(id), Some(NodeKind::Text(_))) {
+            tree.set_cursor(id, Some(CursorIcon::Grab));
+        }
     }
 }
 
-fn finish_number(
-    tree: &mut UiTree,
-    id: NodeId,
-    number: &mut DragNumber,
-    value: Option<UiValue>,
-    base: UiValue,
-    source: ChangeSource,
-) {
-    tree.set_text_editing(id, false);
-    let phase = if value.is_some() {
-        EditPhase::Commit
-    } else {
-        EditPhase::Cancel
-    };
-    let changed = value.as_ref().is_some_and(|value| *value != number.value);
-    number.value = value.unwrap_or(base);
-    number.semantics(tree, id);
-    let _ = tree.set_text(id, number.label());
-    tree.set_cursor(id, Some(CursorIcon::Grab));
-    emit(tree, id, number.path, number.value.clone(), phase, source);
-    if changed {
-        control_cue(tree, id, CueTrigger::ValueChange, source, SeatId::PRIMARY);
+fn label(value: &UiValue) -> SmolStr {
+    match value {
+        UiValue::I64(value) => format_smolstr!("{value}"),
+        UiValue::F64(value) => format_smolstr!("{value}"),
+        UiValue::Null => "—".into(),
+        _ => SmolStr::default(),
     }
 }

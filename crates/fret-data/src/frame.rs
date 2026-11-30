@@ -1,11 +1,14 @@
 //! Hostless frame processing shared by embedded surfaces and headless harnesses.
 
 use fret_core::{
-    NodeId, UiTree,
+    NodeId, NodeKind, UiTree,
     behaviors::Placement,
-    layout::{ViewportMetrics, layout_popup_tree_with_text, layout_tree_with_text},
+    layout::{
+        AvailableSpace, Size, ViewportMetrics, layout_popup_tree_with_text_and_measure,
+        layout_tree_with_text_and_measure,
+    },
     paint::extract_draw_list,
-    text::TextLayoutCache,
+    text::{ResolvedTextStyle, TextLayoutCache},
 };
 use fret_render::DrawList;
 
@@ -36,17 +39,34 @@ impl SurfaceFrameInput {
 
     /// Resolves layout without advancing the frame clock or extracting paint.
     pub fn layout(self, tree: &mut UiTree, text: &mut TextLayoutCache) {
+        self.layout_with_measure(tree, text, |_, _, _, _, _| Size::ZERO);
+    }
+
+    /// Resolves layout using caller-provided intrinsic sizes for non-text leaves.
+    pub fn layout_with_measure(
+        self,
+        tree: &mut UiTree,
+        text: &mut TextLayoutCache,
+        measure: impl FnMut(
+            NodeId,
+            &NodeKind,
+            ResolvedTextStyle<'_>,
+            Size<Option<f32>>,
+            Size<AvailableSpace>,
+        ) -> Size<f32>,
+    ) {
         if let Some(placement) = self.popup {
-            layout_popup_tree_with_text(
+            layout_popup_tree_with_text_and_measure(
                 tree,
                 self.viewport,
                 self.root,
                 placement,
                 text,
                 self.scale,
+                measure,
             );
         } else {
-            layout_tree_with_text(tree, self.viewport, text, self.scale);
+            layout_tree_with_text_and_measure(tree, self.viewport, text, self.scale, measure);
         }
     }
 }
@@ -89,8 +109,23 @@ impl SurfaceFrame<'_> {
     ) -> Result<SurfaceFrameResult, BlueprintError> {
         self.flush(mounts)?;
         prune_controllers(self.tree);
+        Ok(self.finish(input, |_, _, _, _, _| Size::ZERO))
+    }
+
+    /// Advances time, lays out, and paints after bindings and controller state have been updated.
+    pub fn finish(
+        self,
+        input: SurfaceFrameInput,
+        measure: impl FnMut(
+            NodeId,
+            &NodeKind,
+            ResolvedTextStyle<'_>,
+            Size<Option<f32>>,
+            Size<AvailableSpace>,
+        ) -> Size<f32>,
+    ) -> SurfaceFrameResult {
         let motion_busy = self.tree.tick_animations(input.delta_seconds);
-        input.layout(self.tree, self.text);
+        input.layout_with_measure(self.tree, self.text, measure);
         let repainted = input.force_extract
             || self.tree.has_dirty_visuals()
             || self.draw_list.font_scope() != self.text.font_scope();
@@ -106,9 +141,9 @@ impl SurfaceFrame<'_> {
             self.tree.observe_frame(self.draw_list);
         }
         self.tree.clear_dirty();
-        Ok(SurfaceFrameResult {
+        SurfaceFrameResult {
             repainted,
             motion_busy,
-        })
+        }
     }
 }

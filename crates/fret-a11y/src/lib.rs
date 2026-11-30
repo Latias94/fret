@@ -291,10 +291,8 @@ impl Accessibility {
             let origin = [rect.x, rect.y];
             let spatial = spatial(tree, id, rect, parent);
             let semantic = semantic_in_scope(tree, roots, id);
-            let geometry_container = tree.transform(id).is_some()
-                || tree
-                    .style(id)
-                    .is_some_and(|style| style.overflow == fret_core::layout::Overflow::Scroll);
+            let geometry_container =
+                tree.transform(id).is_some() || tree.style(id).is_some_and(|style| style.scrolls());
             if change == A11yChange::Transform
                 && self.nodes.get(&id).is_some_and(|old| {
                     old.parent == parent

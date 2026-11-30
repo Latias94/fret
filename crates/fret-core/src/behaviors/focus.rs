@@ -9,7 +9,6 @@ use super::{LayerKind, rect_axes};
 use crate::{
     ActiveInputDevice, NodeId, NodeStyle, PseudoState, SeatId, UiTree,
     input::{ChangeSource, CommitPolicy, CueTrigger, NavDirection},
-    layout::Overflow,
     tree::{accessors, records},
 };
 
@@ -113,7 +112,7 @@ impl UiTree {
             self.layers.surface(root).or_else(|| self.input.root.filter(|&surface| self.is_within(id, surface))).unwrap_or(root)
         };
         pub(crate) fn surface_ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ =
-            successors(Some(id), |&node| self.layers.surface(node).or_else(|| self.route_parent(node)));
+            successors(Some(id), |&node| self.state_parent(node));
         pub(crate) fn is_available(&self, id: NodeId) -> bool = self.surface_ancestors(id)
             .all(|node| self.available_style(node).is_some());
         /// Returns the system keyboard and accessibility focus.
@@ -244,6 +243,7 @@ impl UiTree {
         };
         let changed = old != id;
         if changed {
+            self.move_focus_within(old, id, 1);
             if primary {
                 self.reset_key_chord();
             }
@@ -331,7 +331,7 @@ impl UiTree {
             let (mut reachable, mut scoped) = (false, scope.is_none() || anchor);
             let mut blocked = F::HIDDEN | F::DISABLED;
             blocked.set(F::READ_ONLY, intent == Interaction::Edit);
-            (intent != Interaction::Edit || !self.availability_flags(root).contains(F::READ_ONLY))
+            (intent != Interaction::Edit || !self.interaction_flags(root).contains(F::READ_ONLY))
                 && self.is_available(root) && self.ancestors(id).all(|node| {
                 if self.layers.surface(node) == Some(root) {
                     if self.layers.layer(node).is_some_and(|layer| layer.kind == LayerKind::Tooltip) { return false; }
@@ -339,7 +339,7 @@ impl UiTree {
                 }
                 reachable |= node == root;
                 scoped |= scope == Some(node);
-                !self.availability_flags(node).intersects(blocked)
+                !self.interaction_flags(node).intersects(blocked)
                     && (intent != Interaction::Pointer || self.styles[node].pointer_events != crate::PointerEvents::None)
             }) && reachable && scoped
         };
@@ -364,7 +364,7 @@ impl UiTree {
                 .and_then(|id| self.scopes(id).find(|(_, scope)| scope.trap)).map(|(id, _)| id).or(layer)
         };
         fn available_style(&self, id: NodeId) -> Option<&NodeStyle> = self.style(id).filter(|_| {
-            !self.availability_flags(id).intersects(crate::semantics::SemanticsFlags::HIDDEN | crate::semantics::SemanticsFlags::DISABLED)
+            !self.interaction_flags(id).intersects(crate::semantics::SemanticsFlags::HIDDEN | crate::semantics::SemanticsFlags::DISABLED)
         });
         fn is_focusable(&self, id: NodeId, scope: NodeId, surface: NodeId, seat: SeatId) -> bool = self.style(id).is_some_and(can_focus)
             && self.is_within(id, scope) && self.can_interact_for_seat(surface, seat, id, Interaction::Focus);
@@ -379,7 +379,7 @@ impl UiTree {
             self.navigate_to(root, SeatId::PRIMARY, self.tab_candidate(scope, current, backwards, trap, |id| self.can_interact_in(root, id, Interaction::Focus))) || trap
         };
         fn scroll_parent(&self, node: NodeId, scope: Option<NodeId>) -> Option<NodeId> = self.ancestors(node)
-            .skip(1).take_while(|&id| Some(id) != scope).find(|&id| self.styles[id].overflow == Overflow::Scroll);
+            .skip(1).take_while(|&id| Some(id) != scope).find(|&id| self.styles[id].scrolls());
     }
     fn nearest_focus(
         &self,
@@ -603,10 +603,10 @@ impl UiTree {
         let mut bounds = self.visual_bounds(node)?;
         for parent in self.ancestors(node).skip(1) {
             let style = &self.styles[parent];
-            let shared_scroller =
-                style.overflow == Overflow::Scroll && self.is_within(from, parent);
+            let shared_scroller = style.scrolls() && self.is_within(from, parent);
             if style.clips_children() && !shared_scroller {
-                bounds = bounds.intersection(self.visual_bounds(parent)?)?;
+                let clip = crate::layout::scroll::clip_rect(self.bounds[parent], style.clip_axes());
+                bounds = bounds.intersection(self.node_to_surface(parent)?.bounds(clip))?;
             }
         }
         (bounds.width > 0.0 && bounds.height > 0.0).then_some(bounds)
@@ -621,21 +621,22 @@ impl UiTree {
         root: NodeId,
         id: NodeId,
         local_rect: Rect,
-    ) {
+    ) -> bool {
         let Some(boundary) = self
             .ancestors(id)
             .find(|&node| node == root || self.layers.surface(node) == Some(root))
         else {
-            return;
+            return false;
         };
 
+        let mut changed = false;
         let mut node = id;
         let mut transform = Affine2d::IDENTITY;
         while let Some(parent) = self.route_parent(node).filter(|_| node != boundary) {
             if let Some(local) = self.local_affine(node) {
                 transform = local.compose(transform);
             }
-            if self.styles[parent].overflow == Overflow::Scroll {
+            if self.styles[parent].scrolls() {
                 let view = rect_axes(self.bounds[parent]);
                 let scroll = self.scroll_offset(parent).map(|offset| -offset);
                 let item = rect_axes(transform.bounds(local_rect).translated(scroll));
@@ -651,7 +652,10 @@ impl UiTree {
                         0.0
                     }
                 });
-                self.scroll_by(parent, delta, true);
+                if delta != [0.0; 2] {
+                    changed |= self.stop_scroll_motion(parent);
+                    changed |= self.scroll_by(parent, delta, true);
+                }
             }
             // Project the original rectangle into the next viewport using the clamped offset.
             let offset = self.scroll_offset(parent);
@@ -660,6 +664,7 @@ impl UiTree {
             }
             node = parent;
         }
+        changed
     }
 }
 

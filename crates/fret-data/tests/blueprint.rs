@@ -1,5 +1,5 @@
 use fret_core::{
-    ChangeSource, CommitPolicy, EditPhase, UiAction, UiTree, ValueEdit,
+    ChangeSource, CommitPolicy, EditMode, EditPhase, UiAction, UiTree, ValueEdit,
     layout::{Length, SafeEdge},
 };
 use fret_data::blueprint::{PropExpr, SourceSpan, parse_blueprint, parse_blueprint_with_file_id};
@@ -304,7 +304,7 @@ template Main { use Form field="{player.name}"; }
         field,
         "value",
         ValueEdit {
-            value: UiValue::Str("updated".into()),
+            mode: EditMode::Absolute(UiValue::Str("updated".into())),
             phase: EditPhase::Commit,
             trigger: CommitPolicy::Change,
             source_kind: ChangeSource::Keyboard,

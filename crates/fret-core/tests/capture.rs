@@ -84,7 +84,10 @@ fn capture_runs_outer_first_then_intercepts_pointer_key_and_wheel_before_the_tar
         },
         repeat: false,
     };
-    for event in [key, PointerPhase::Wheel([0.0, 20.0]).at(mouse, [5.0, 5.0])] {
+    for event in [
+        key,
+        PointerPhase::Wheel([0.0, 20.0], Default::default()).at(mouse, [5.0, 5.0]),
+    ] {
         let response = tree.dispatch_input(root, event);
         assert!(response.consumed && response.target == Some(pane));
         assert_eq!(
@@ -108,7 +111,7 @@ fn touch_slop_distinguishes_clicking_a_child_from_scrolling_its_parent() {
         NodeStyle::default().with(|style| {
             style.width = Length::Px(50.0);
             style.height = Length::Px(25.0);
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
             style.flex_direction = FlexDirection::Column;
         }),
     );
@@ -347,7 +350,7 @@ fn entirely_clipped_out_item_cannot_steal_hits_with_slop() {
     let behind = child(&mut tree, root, Rect::new(0.0, 0.0, 60.0, 20.0));
     let scroll = child(&mut tree, root, Rect::new(0.0, 0.0, 40.0, 20.0));
     tree.style_mut(scroll, |style| {
-        style.overflow = Overflow::Scroll;
+        (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
         style.pointer_events = PointerEvents::BoxNone;
     })
     .unwrap();
@@ -371,7 +374,7 @@ fn touch_scroll_respects_propagation_explicit_capture_and_the_editor() {
             NodeStyle::default().with(|style| {
                 style.width = Length::Px(80.0);
                 style.height = Length::Px(25.0);
-                style.overflow = Overflow::Scroll;
+                (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
                 style.flex_direction = FlexDirection::Column;
             }),
         );

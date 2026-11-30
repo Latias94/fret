@@ -309,7 +309,7 @@ impl UiTree {
         pub fn reduced_motion(&self) -> bool = self.motion.reduced;
         pub fn motion_preference_revision(&self) -> u64 = self.motion.preference_revision;
         /// Reports motion that still needs frame ticks under the current motion preference.
-        pub fn has_active_animations(&self) -> bool = self.has_tooltip_work() || self.motion.active.iter().any(|id| {
+        pub fn has_active_animations(&self) -> bool = self.scroll_motion.running() || self.has_tooltip_work() || self.motion.active.iter().any(|id| {
             let node = &self.motion.nodes[id];
             node.transitions.iter().any(|track| track.running.is_some())
                 || node.player.as_ref().is_some_and(|player| player.running(self.motion.reduced))
@@ -383,7 +383,7 @@ impl UiTree {
         let mut nodes = std::mem::take(&mut self.motion.nodes);
         let mut active = std::mem::take(&mut self.motion.active);
         let (dt, reduced) = (finite(delta_seconds).max(0.0), self.reduced_motion());
-        let mut busy = false;
+        let mut busy = self.tick_scroll_motion(dt);
         active.retain(|&id| {
             let node = nodes.get_mut(&id).expect("active motion");
             let mut running = false;

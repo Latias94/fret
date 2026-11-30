@@ -6,6 +6,7 @@
 
 mod expand;
 mod reconcile;
+mod semantics;
 mod style;
 
 pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
@@ -67,6 +68,7 @@ data_records! {
     [] struct Desired {
         node: MountedNode, actions: EventActions,
         confirmation: Option<bool>, seeds: Vec<Option<UiValue>>, children: Vec<Self>, positional: bool,
+        link_scope: usize, explicit_id: bool, has_links: bool,
     }
     [] struct MountedNode {
         identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>,

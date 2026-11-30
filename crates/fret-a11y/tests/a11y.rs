@@ -7,8 +7,8 @@ use fret_a11y::accesskit::{
 };
 use fret_a11y::{Accessibility, ActionResult, GraftTarget};
 use fret_core::{
-    ActionId, ChangeSource, CommitPolicy, EditPhase, InputEvent, NodeId, NodeKind, NodeStyle,
-    PathId, UiAction, UiTree, UiValue, WriteBinding,
+    ActionId, ChangeSource, CommitPolicy, EditMode, EditPhase, InputEvent, NodeId, NodeKind,
+    NodeStyle, PathId, UiAction, UiTree, UiValue, WriteBinding,
     behaviors::{Layer, LayerKind},
     layout::Display,
     paint::extract_draw_list,
@@ -321,7 +321,7 @@ fn scroll_and_transform_project_incrementally_across_ten_thousand_text_rows() {
             style.width = Length::Px(128.0);
             style.height = Length::Px(80.0);
             style.flex_direction = FlexDirection::Column;
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
         }),
     );
     let rows: Vec<_> = (0..10_000)
@@ -376,6 +376,7 @@ fn scroll_and_transform_project_incrementally_across_ten_thousand_text_rows() {
             x: 5.0,
             y: 5.0,
             delta: [0.0, 1.0],
+            modifiers: Default::default(),
         },
     );
     assert_eq!(tree.scroll_offset(root), [0.0, 1.0]);
@@ -548,7 +549,7 @@ fn scroll_updates_preserve_child_topology_and_labels_in_the_same_frame() {
             style.width = Length::Px(100.0);
             style.height = Length::Px(50.0);
             style.flex_direction = FlexDirection::Column;
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
         }),
     )
     .unwrap();
@@ -581,6 +582,7 @@ fn scroll_updates_preserve_child_topology_and_labels_in_the_same_frame() {
                 x: 5.0,
                 y: 5.0,
                 delta: [0.0, delta],
+                modifiers: Default::default(),
             },
         );
         assert_eq!(tree.scroll_offset(panel), [0.0, offset]);
@@ -1134,7 +1136,7 @@ fn dispatches_programmatic_actions_and_protects_ime_preedit() {
         [UiAction::SetPath {
             source: input,
             path: binding.path,
-            value: UiValue::Str("after 🦀".into()),
+            mode: EditMode::Absolute(UiValue::Str("after 🦀".into())),
             phase: EditPhase::Commit,
             source_kind: ChangeSource::Programmatic,
         }]
@@ -1212,7 +1214,7 @@ fn numeric_actions_validate_capabilities_and_publish_programmatic_binding_change
         &[UiAction::SetPath {
             source: number,
             path: PathId(7),
-            value: UiValue::F64(10.0),
+            mode: EditMode::Absolute(UiValue::F64(10.0)),
             phase: EditPhase::Commit,
             source_kind: ChangeSource::Programmatic,
         }]

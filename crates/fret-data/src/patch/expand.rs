@@ -6,6 +6,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
+use super::semantics::SemanticProperty;
 use super::style::{Rule, Theme, coerce_kind, parse_literal, prop_name, text_input_multiline};
 use super::{
     CustomTagSpec, Desired, Identity, MountedNode, Program, Property, PropertyValue, Template,
@@ -315,6 +316,7 @@ pub(super) struct Scope<'a> {
     group: SmolStr,
     theme: Option<&'a str>,
     row_key: Option<&'a ValueKey>,
+    link_scope: usize,
     positional: bool,
     locals: &'a [(&'a str, Expr)],
     slots: Option<(&'a Self, &'a [Node])>,
@@ -322,7 +324,8 @@ pub(super) struct Scope<'a> {
 impl<'a> Scope<'a> {
     accessors! {
         fn child(&'a self, group: SmolStr) -> Self = Self {
-            outer: Some(self), group, theme: self.theme, slots: self.slots, positional: self.positional, ..Self::default()
+            outer: Some(self), group, theme: self.theme, slots: self.slots, positional: self.positional,
+            link_scope: self.link_scope, ..Self::default()
         };
         fn lookup<'p>(&self, path: &'p str) -> Option<(&Expr, &'p str)> = {
             if token_path(path) { return None; }
@@ -350,6 +353,8 @@ pub(super) struct Expansion<'a> {
     pub(super) scoped_tokens: FxHashSet<PathId>,
     pub(super) visits: usize,
     pub(super) bindings: usize,
+    pub(super) link_scope: usize,
+    pub(super) has_links: bool,
 }
 impl Expansion<'_> {
     fn bind(&mut self, scope: &Scope<'_>, entry: &Entry) -> Checked<Expr> {
@@ -421,6 +426,10 @@ impl Expansion<'_> {
         fn visit(&mut self, span: Span) -> Checked<()> = {
             self.visits += 1;
             self.program.check_limit(SandboxLimit::Nodes, self.visits, span)
+        };
+        fn new_link_scope(&mut self) -> usize = {
+            self.link_scope += 1;
+            self.link_scope
         };
         fn evaluate(&mut self, expr: &Expr, span: Span) -> Checked<UiValue> = {
             let max_bytes = self.program.string_limit().unwrap_or(usize::MAX);
@@ -590,6 +599,7 @@ impl Expansion<'_> {
                     child.locals = &args;
                     child.outer = None;
                     child.slots = Some((scope, children));
+                    child.link_scope = self.new_link_scope();
                     children = program.template(&source.qualified(node)?, node.span)?;
                 }
                 _ => {
@@ -646,6 +656,7 @@ impl Expansion<'_> {
             let child = Scope {
                 locals: &locals,
                 row_key: stable.then_some(&value),
+                link_scope: self.new_link_scope(),
                 ..scope.child(group)
             };
             self.expand(&child, &node.children, out, depth)?;
@@ -769,6 +780,12 @@ impl Expansion<'_> {
         } else {
             Vec::new()
         };
+        let has_links = props.iter().any(|Property(name, ..)| {
+            SemanticProperty::RELATIONS
+                .iter()
+                .any(|field| name == field.name())
+        });
+        self.has_links |= has_links;
         Ok(Desired {
             node: MountedNode {
                 identity,
@@ -790,14 +807,19 @@ impl Expansion<'_> {
             seeds,
             children: self.children(scope, &node.children, depth + 1)?,
             positional: scope.positional,
+            link_scope: scope.link_scope,
+            explicit_id: node.text("id").is_some_and(|id| !id.is_empty()),
+            has_links,
         })
     }
     accessors! {
         fn check_edge_bindings(&mut self, props: &[Property]) -> Checked<()> = {
             let mut cost: FxHashMap<&str, (usize, usize)> = FxHashMap::default();
             for Property(name, value, _, span) in props {
-                let (PropertyValue::Bound(expr), Some((group, sides))) = (value, edges(name)) else { continue; };
+                let PropertyValue::Bound(expr) = value else { continue; };
                 let span = span.unwrap_or_default();
+                if name == "overflow" { self.count_binding(span)?; }
+                let Some((group, sides)) = edges(name) else { continue; };
                 let ops = expr.op_count(&mut |_| 1) + 1;
                 for (i, &side) in sides.iter().enumerate().filter(|(_, side)| name == group || name == **side) {
                     if i != 0 && name == group { self.count_binding(span)?; }
@@ -831,7 +853,8 @@ impl Expansion<'_> {
             };
             let value = match spec.and_then(|spec| spec.kind(name)) {
                 Some(kind) => coerce_kind(value, kind),
-                None if !matches!(entry.value, Literal(_)) && typed_property(name) => parse_literal(&value).unwrap_or(value),
+                None if matches!(name, "min-width" | "max-width" | "min-height" | "max-height" | "line-height" | "letter-spacing")
+                    || !matches!(entry.value, Literal(_)) && typed_property(name) => parse_literal(&value).unwrap_or(value),
                 None => value,
             };
             Ok(PropertyValue::Literal(value))

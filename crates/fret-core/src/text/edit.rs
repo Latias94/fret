@@ -16,7 +16,7 @@ use super::{
 use crate::{
     DirtyFlags, NodeId, NodeKind, UiTree,
     behaviors::Interaction,
-    input::{ChangeSource, CommitPolicy, EditPhase, KeyCode, KeyStroke, NavDirection},
+    input::{ChangeSource, CommitPolicy, EditMode, EditPhase, KeyCode, KeyStroke, NavDirection},
     layout::Length,
     semantics::SemanticsFlags,
     tree::accessors,
@@ -76,8 +76,7 @@ impl TextEditState {
     }
     pub(super) fn replace(&mut self, range: Range<usize>, text: &str) {
         let caret = EditSelection::at(range.start + text.len());
-        if self.draft[range.clone()] != *text {
-            self.draft = replace_text(&self.draft, range, text);
+        if replace_text(&mut self.draft, range, text) {
             self.invalidate_geometry();
         }
         self.restore_selection(caret);
@@ -99,14 +98,14 @@ impl TextEditState {
         changed
     }
 
-    fn replay_history(&mut self, direction: HistoryDirection) -> bool {
-        let Some((range, text, selection)) = self.history.step(direction) else {
-            return false;
-        };
-        self.draft = replace_text(&self.draft, range, text);
+    fn replay_history(&mut self, direction: HistoryDirection) -> Option<bool> {
+        let (range, text, selection) = self.history.step(direction)?;
+        let changed = replace_text(&mut self.draft, range, text);
+        if changed {
+            self.invalidate_geometry();
+        }
         self.restore_selection(selection);
-        self.invalidate_geometry();
-        true
+        Some(changed)
     }
     pub(super) fn set_geometry(
         &self,
@@ -202,12 +201,13 @@ impl UiTree {
                 let Some(edit) = self.text_state_mut(id) else { return; };
                 edit.config = config;
                 *edit.viewport.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = EditViewport::default();
-                if self.focused() == Some(id) { self.focus_text(self.interaction_root(id), id); }
             } else if let Some(edit) = self.text_edits.get_mut(id).filter(|edit| edit.selectable) {
                 edit.config = None;
             } else {
                 self.text_edits.remove(id);
             }
+            self.refresh_text_pseudo(id);
+            if config.is_some() && self.focused() == Some(id) { self.focus_text(self.interaction_root(id), id); }
             self.mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y);
         };
         pub(super) fn text_state_mut(&mut self, id: NodeId) -> Option<&mut TextEditState> = {
@@ -306,7 +306,7 @@ impl UiTree {
             true
         };
         fn text_action(&mut self, id: NodeId, binding: crate::WriteBinding, phase: EditPhase, source: ChangeSource, text: SmolStr) -> () =
-            self.emit_action(binding.action(id, UiValue::Str(text.into()), phase, source));
+            self.emit_action(binding.action(id, EditMode::Absolute(UiValue::Str(text.into())), phase, source));
     }
     fn publish_text_change(&mut self, id: NodeId, source: ChangeSource) {
         use CommitPolicy::{Change, Session};
@@ -479,9 +479,11 @@ impl UiTree {
             return false;
         };
         edit.pending_ime_commit = false;
-        if edit.replay_history(direction) {
+        if let Some(changed) = edit.replay_history(direction) {
             self.sync_text_draft(id);
-            self.publish_text_change(id, ChangeSource::Keyboard);
+            if changed {
+                self.publish_text_change(id, ChangeSource::Keyboard);
+            }
         }
         true
     }
@@ -691,8 +693,12 @@ impl TextEditState {
     }
 }
 
-fn replace_text(draft: &str, range: Range<usize>, text: &str) -> SmolStr {
-    format_smolstr!("{}{text}{}", &draft[..range.start], &draft[range.end..])
+fn replace_text(draft: &mut SmolStr, range: Range<usize>, text: &str) -> bool {
+    if draft[range.clone()] == *text {
+        return false;
+    }
+    *draft = format_smolstr!("{}{text}{}", &draft[..range.start], &draft[range.end..]);
+    true
 }
 
 fn grapheme_floor(text: &str, index: usize) -> usize {

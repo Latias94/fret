@@ -1,7 +1,7 @@
 use fret_core::{
-    ActionId, ActiveInputDevice, ChangeSource, CommitPolicy, EditPhase, InputEvent, InputResponse,
-    NavDirection, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, PseudoState, UiAction,
-    UiTree, UiValue, WriteBinding,
+    ActionId, ActiveInputDevice, ChangeSource, CommitPolicy, EditMode, EditPhase, InputEvent,
+    InputResponse, NavDirection, NodeId, NodeKind, NodeStyle, PointerButton, PointerId,
+    PseudoState, UiAction, UiTree, UiValue, WriteBinding,
     behaviors::{KeepLifecycle, SelectionMode},
     input::{CueId, CueSpec, CueTrigger, DragKindId, KeyCode, KeyStroke, Modifiers, PhysicalKey},
     layout::{Display, FlexDirection, Length, Size, ViewportMetrics, layout_tree},
@@ -389,7 +389,7 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
         [UiAction::SetPath {
             source: input,
             path,
-            value: UiValue::Str("a猫".into()),
+            mode: EditMode::Absolute(UiValue::Str("a猫".into())),
             phase: EditPhase::Commit,
             source_kind: ChangeSource::Keyboard,
         }]
@@ -401,7 +401,8 @@ fn box_text_sprite_button_input_scroll_and_viewport_use_the_shared_tree() {
             id: PointerId::Mouse,
             x,
             y,
-            delta: [0.0, 15.0]
+            delta: [0.0, 15.0],
+            modifiers: Default::default(),
         })
         .consumed
     );
@@ -485,7 +486,7 @@ fn number_scrubs_with_pointer_lock_and_one_undo_step_then_types_or_cancels() {
         let UiAction::SetPath {
             source,
             path: actual,
-            value: UiValue::F64(value),
+            mode: EditMode::Absolute(UiValue::F64(value)),
             phase,
             ..
         } = action
@@ -531,20 +532,294 @@ fn number_scrubs_with_pointer_lock_and_one_undo_step_then_types_or_cancels() {
     assert_eq!(ui.tree.kind(number), Some(&NodeKind::Text("9.25".into())));
     let actions = store.drain_actions(&mut ui.tree);
     assert!(matches!(
-        actions.first(),
-        Some(UiAction::SetPath {
-            phase: EditPhase::Begin,
-            ..
-        })
-    ));
-    assert!(matches!(
-        actions.last(),
-        Some(UiAction::SetPath {
+        actions.as_slice(),
+        [UiAction::SetPath {
             phase: EditPhase::Commit,
-            value: UiValue::F64(9.25),
+            mode: EditMode::Absolute(UiValue::F64(9.25)),
             ..
-        })
+        }]
     ));
+}
+
+#[test]
+fn mixed_number_scrubs_each_host_baseline_and_types_one_absolute_value() {
+    let mut ui = Ui::new();
+    let mut store = DataStore::new();
+    let path = store.path("selection.roughness");
+    let number = ui.spawn(
+        Primitive::DragNumber(DragNumber {
+            value: UiValue::Null,
+            range: NumberRange::Float { min: 0.0, max: 1.0 },
+            speed: 0.025,
+            path: Some(path),
+        }),
+        fixed(100.0, 20.0),
+    );
+    ui.layout();
+    assert_eq!(ui.tree.kind(number), Some(&NodeKind::Text("—".into())));
+    assert!(
+        ui.tree
+            .pseudo_state(number)
+            .contains(PseudoState::INDETERMINATE)
+    );
+    assert!(ui.tree.semantic_node(number).unwrap().numeric.is_none());
+    let [x, y] = center(ui.tree.bounds(number).unwrap());
+    let mut values = [0.20, 0.60];
+    let mut baseline = None;
+    let mut undo = Vec::new();
+    let mut drain = |tree: &mut UiTree, expected: &[(EditPhase, f64)], result: [f64; 2]| {
+        let actions = store.drain_actions(tree);
+        assert_eq!(actions.len(), expected.len());
+        for (action, &(expected_phase, expected_delta)) in actions.into_iter().zip(expected) {
+            let UiAction::SetPath {
+                source,
+                path: actual,
+                mode: EditMode::RelativeDelta(delta),
+                phase,
+                ..
+            } = action
+            else {
+                panic!("expected a relative edit, got {action:?}");
+            };
+            assert_eq!((source, actual, phase), (number, path, expected_phase));
+            assert!((delta - expected_delta).abs() < 1e-8);
+            match phase {
+                EditPhase::Begin => baseline = Some(values),
+                EditPhase::Live => values = baseline.unwrap().map(|value| value + delta),
+                EditPhase::Commit => {
+                    let before = baseline.take().unwrap();
+                    values = before.map(|value| value + delta);
+                    undo.push(before);
+                }
+                EditPhase::Cancel => values = baseline.take().unwrap(),
+            }
+        }
+        assert!(
+            values
+                .into_iter()
+                .zip(result)
+                .all(|(actual, expected)| (actual - expected).abs() < 1e-8)
+        );
+        assert_eq!(store.get(path), Some(&UiValue::Null));
+    };
+    let motion = |dx| InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        x: x + dx,
+        y,
+        delta: [dx, 0.0],
+    };
+    for cancel in [true, false] {
+        ui.press([x, y]);
+        assert_eq!(ui.send(motion(4.0)).pointer_lock, Some(true));
+        drain(
+            &mut ui.tree,
+            &[(EditPhase::Begin, 0.0), (EditPhase::Live, 0.10)],
+            [0.30, 0.70],
+        );
+        ui.send(motion(2.0));
+        drain(&mut ui.tree, &[(EditPhase::Live, 0.15)], [0.35, 0.75]);
+        if cancel {
+            assert_eq!(ui.key(KeyCode::Escape).pointer_lock, Some(false));
+            drain(&mut ui.tree, &[(EditPhase::Cancel, 0.0)], [0.20, 0.60]);
+            ui.release([x, y]);
+        } else {
+            assert_eq!(ui.release([x, y]).pointer_lock, Some(false));
+            drain(&mut ui.tree, &[(EditPhase::Commit, 0.15)], [0.35, 0.75]);
+        }
+    }
+    assert_eq!(undo, [[0.20, 0.60]]);
+    assert_eq!(ui.tree.kind(number), Some(&NodeKind::Text("—".into())));
+
+    ui.click(number);
+    assert!(ui.send(InputEvent::TextCommit("0.42".into())).consumed);
+    assert!(ui.tree.pending_actions().is_empty());
+    assert!(ui.key(KeyCode::Enter).consumed);
+    let actions = store.drain_actions(&mut ui.tree);
+    let [
+        UiAction::SetPath {
+            mode: EditMode::Absolute(UiValue::F64(value)),
+            phase: EditPhase::Commit,
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("expected one absolute commit, got {actions:?}");
+    };
+    values.fill(*value);
+    assert_eq!(values, [0.42, 0.42]);
+    assert!(
+        !ui.tree
+            .pseudo_state(number)
+            .contains(PseudoState::INDETERMINATE)
+    );
+}
+
+#[test]
+fn numeric_draft_keeps_invalid_text_and_surfaces_the_latest_host_update() {
+    let mut ui = Ui::new();
+    let mut store = DataStore::new();
+    let path = store.key::<f64>("roughness");
+    assert!(store.set_typed(path, 0.2));
+    let number = ui.spawn(
+        Primitive::DragNumber(DragNumber {
+            value: UiValue::F64(0.2),
+            range: NumberRange::Float { min: 0.0, max: 1.0 },
+            speed: 0.025,
+            path: Some(path.id()),
+        }),
+        fixed(100.0, 20.0),
+    );
+    let feedback = ui.spawn(Primitive::Text("".into()), fixed(200.0, 20.0));
+    assert!(
+        ui.widgets
+            .set_number_feedback_label(&mut ui.tree, number, feedback)
+    );
+    ui.layout();
+    ui.click(number);
+    assert!(ui.send(InputEvent::TextCommit("12..5".into())).consumed);
+    assert!(ui.key(KeyCode::Enter).consumed);
+    assert!(ui.tree.is_text_editing(number));
+    assert_eq!(ui.tree.kind(number), Some(&NodeKind::Text("12..5".into())));
+    assert!(
+        ui.tree
+            .pseudo_state(number)
+            .contains(PseudoState::INVALID | PseudoState::FOCUSED)
+    );
+    assert_eq!(
+        ui.tree.kind(feedback),
+        Some(&NodeKind::Text("Enter a valid number.".into()))
+    );
+    assert!(store.drain_actions(&mut ui.tree).is_empty());
+
+    assert!(ui.tree.set_text_selection_utf16(number, [0, 5]));
+    assert!(ui.send(InputEvent::TextCommit("1.20".into())).consumed);
+    assert_eq!(
+        ui.tree.kind(feedback),
+        Some(&NodeKind::Text("Maximum is 1.".into()))
+    );
+    for external in [0.6, 0.8] {
+        assert!(store.set_typed(path, external));
+        assert!(
+            ui.widgets
+                .set_value(&mut ui.tree, number, UiValue::F64(external))
+        );
+    }
+    let semantics = ui.tree.semantic_node(number).unwrap();
+    assert!(
+        semantics
+            .description
+            .unwrap()
+            .contains("Value changed externally")
+    );
+    assert_eq!(ui.tree.kind(number), Some(&NodeKind::Text("1.20".into())));
+    assert!(ui.key(KeyCode::Escape).consumed);
+    assert_eq!(ui.tree.kind(number), Some(&NodeKind::Text("0.8".into())));
+    assert_eq!(ui.tree.kind(feedback), Some(&NodeKind::Text("".into())));
+    assert!(!ui.tree.pseudo_state(number).contains(PseudoState::INVALID));
+    assert!(store.drain_actions(&mut ui.tree).is_empty());
+    assert_eq!(store.get_typed(path), Some(0.8));
+}
+
+#[test]
+fn removing_an_unfocused_number_draft_clears_its_external_feedback_label() {
+    let mut ui = Ui::new();
+    let number = ui.spawn(
+        Primitive::DragNumber(DragNumber {
+            value: UiValue::F64(0.2),
+            range: NumberRange::Float { min: 0.0, max: 1.0 },
+            speed: 0.025,
+            path: None,
+        }),
+        fixed(100.0, 20.0),
+    );
+    let feedback = ui.spawn(Primitive::Text("".into()), fixed(200.0, 20.0));
+    assert!(
+        ui.widgets
+            .set_number_feedback_label(&mut ui.tree, number, feedback)
+    );
+    ui.layout();
+    ui.click(number);
+    assert!(ui.send(InputEvent::TextCommit("12..5".into())).consumed);
+    ui.click(feedback);
+    assert_eq!(ui.tree.focused(), None);
+    assert_eq!(
+        ui.tree.kind(feedback),
+        Some(&NodeKind::Text("Enter a valid number.".into()))
+    );
+    assert!(ui.tree.remove_subtree(number));
+    ui.widgets.prune(&mut ui.tree);
+    assert_eq!(ui.tree.kind(feedback), Some(&NodeKind::Text("".into())));
+}
+
+#[test]
+fn compatible_reload_preserves_a_conflicted_number_draft_until_explicit_commit() {
+    use fret_data::{
+        blueprint::parse_blueprint,
+        patch::{mount_blueprint, patch_blueprint},
+    };
+
+    let mut ui = Ui::new();
+    let mut store = DataStore::new();
+    let path = store.path("selection.roughness");
+    let source = |width| {
+        parse_blueprint(&format!(
+            "template Main {{ host_slot id=tools width={width} height=28; }}"
+        ))
+        .unwrap()
+    };
+    let mut mount = mount_blueprint(&mut ui.tree, &mut store, source(100), "Main", None).unwrap();
+    ui.tree.append_child(ui.root, mount.root()).unwrap();
+    let slot = mount.host_slot("tools").unwrap();
+    let number = ui
+        .widgets
+        .spawn(
+            &mut ui.tree,
+            Some(slot),
+            Primitive::DragNumber(DragNumber {
+                value: UiValue::Null,
+                range: NumberRange::Float { min: 0.0, max: 1.0 },
+                speed: 0.025,
+                path: Some(path),
+            }),
+            fixed(100.0, 20.0),
+        )
+        .unwrap();
+    let peer = ui.spawn(
+        Primitive::Button {
+            label: "Peer".into(),
+            action: None,
+        },
+        fixed(80.0, 24.0),
+    );
+    ui.layout();
+    ui.click(number);
+    assert!(ui.send(InputEvent::TextCommit("0.42".into())).consumed);
+    assert!(ui.widgets.set_value(&mut ui.tree, number, UiValue::Null));
+    assert!(
+        ui.tree
+            .semantic_node(number)
+            .unwrap()
+            .description
+            .unwrap()
+            .contains("Value changed externally")
+    );
+
+    patch_blueprint(&mut ui.tree, &mut store, &mut mount, source(120)).unwrap();
+    assert_eq!(mount.host_slot("tools"), Some(slot));
+    assert_eq!(ui.tree.focused(), Some(number));
+    assert_eq!(ui.tree.text_edit(number).unwrap().draft(), "0.42");
+    ui.layout();
+    ui.click(peer);
+    assert!(ui.tree.pending_actions().is_empty());
+    assert_eq!(ui.tree.kind(number), Some(&NodeKind::Text("0.42".into())));
+    ui.click(number);
+    assert!(ui.key(KeyCode::Enter).consumed);
+    assert!(matches!(
+        store.drain_actions(&mut ui.tree).as_slice(),
+        [UiAction::SetPath { source, path: target, mode: EditMode::Absolute(UiValue::F64(0.42)), phase: EditPhase::Commit, .. }]
+            if *source == number && *target == path
+    ));
+    assert!(ui.tree.semantic_node(number).unwrap().description.is_none());
 }
 
 #[test]
@@ -578,24 +853,7 @@ fn hardware_escape_cancels_typed_drag_number() {
         .consumed
     );
 
-    let actions = ui.tree.pending_actions();
-    assert!(
-        matches!(
-            actions,
-            [
-                UiAction::SetPath { phase: EditPhase::Begin, .. },
-                UiAction::SetPath { phase: EditPhase::Live, value: UiValue::F64(9.25), .. },
-                UiAction::SetPath {
-                    source,
-                    path: actual,
-                    phase: EditPhase::Cancel,
-                    value: UiValue::F64(2.0),
-                    source_kind: ChangeSource::Keyboard,
-                },
-            ] if *source == number && *actual == path
-        ),
-        "{actions:?}"
-    );
+    assert!(ui.tree.pending_actions().is_empty());
     assert!(!ui.tree.is_text_editing(number));
     assert_eq!(ui.tree.kind(number), Some(&NodeKind::Text("2".into())));
 }
@@ -637,7 +895,7 @@ fn dropdown_roves_gamepad_focus_flips_and_returns_focus_to_its_trigger() {
     assert_eq!(ui.tree.style(menu).unwrap().display, Display::None);
     assert_eq!(ui.tree.focused(), Some(dropdown));
     assert!(
-        matches!(ui.tree.pending_actions(), [UiAction::SetPath { source, value, source_kind: ChangeSource::Gamepad, .. }] if *source == dropdown && value.as_str() == Some("C"))
+        matches!(ui.tree.pending_actions(), [UiAction::SetPath { source, mode: EditMode::Absolute(value), source_kind: ChangeSource::Gamepad, .. }] if *source == dropdown && value.as_str() == Some("C"))
     );
     ui.tree.drain_actions().for_each(drop);
     ui.confirm();
@@ -740,7 +998,7 @@ fn toggle_tree_view_and_tabs_keep_typed_state_and_node_identity() {
     assert_eq!(ui.tree.kind(toggle), Some(&NodeKind::Text("yes".into())));
     assert!(ui.tree.pseudo_state(toggle).contains(PseudoState::CHECKED));
     assert!(
-        matches!(ui.tree.drain_actions().next(), Some(UiAction::SetPath { source, value: UiValue::Bool(true), .. }) if source == toggle)
+        matches!(ui.tree.drain_actions().next(), Some(UiAction::SetPath { source, mode: EditMode::Absolute(UiValue::Bool(true)), .. }) if source == toggle)
     );
 
     let item = |key: &str, children| TreeItem {
@@ -953,7 +1211,7 @@ fn nested_control_owns_activation_and_scrubbing_until_its_tab_is_suspended() {
     ui.layout();
     ui.click(toggle);
     assert!(
-        matches!(ui.tree.pending_actions(), [UiAction::SetPath { source, value: UiValue::Bool(true), .. }] if *source == toggle)
+        matches!(ui.tree.pending_actions(), [UiAction::SetPath { source, mode: EditMode::Absolute(UiValue::Bool(true)), .. }] if *source == toggle)
     );
     ui.tree.drain_actions().for_each(drop);
 
@@ -977,7 +1235,7 @@ fn nested_control_owns_activation_and_scrubbing_until_its_tab_is_suspended() {
         (EditPhase::Cancel, original),
     ]) {
         assert!(
-            matches!(action, UiAction::SetPath { source, phase, value: UiValue::I64(actual), .. } if source == number && phase == expected && actual == value)
+            matches!(action, UiAction::SetPath { source, phase, mode: EditMode::Absolute(UiValue::I64(actual)), .. } if source == number && phase == expected && actual == value)
         );
     }
     assert_eq!(
@@ -1039,7 +1297,7 @@ fn recycling_a_row_aborts_its_number_before_rebinding() {
         ui.tree.drain_actions().next(),
         Some(UiAction::SetPath {
             phase: EditPhase::Cancel,
-            value: UiValue::F64(2.0),
+            mode: EditMode::Absolute(UiValue::F64(2.0)),
             ..
         })
     ));
@@ -1099,7 +1357,7 @@ fn secondary_press_reverts_drag_number_and_releases_pointer_lock() {
             },
             UiAction::SetPath {
                 phase: EditPhase::Cancel,
-                value: UiValue::F64(10.0),
+                mode: EditMode::Absolute(UiValue::F64(10.0)),
                 ..
             }
         ]

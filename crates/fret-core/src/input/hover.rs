@@ -2,6 +2,35 @@ use super::{CueTrigger, CursorIcon, HitFilter, InputPath, PointerId, PointerPosi
 use crate::EventKind;
 use crate::{NodeId, PseudoState, SeatId, UiTree, behaviors::Interaction};
 
+impl CursorIcon {
+    pub(crate) fn from_css_name(name: &str) -> Option<Self> {
+        use CursorIcon::*;
+        Some(match name {
+            "default" => Default,
+            "pointer" => Pointer,
+            "text" => Text,
+            "crosshair" => Crosshair,
+            "grab" => Grab,
+            "grabbing" => Grabbing,
+            "ew-resize" => EwResize,
+            "ns-resize" => NsResize,
+            "nesw-resize" => NeswResize,
+            "nwse-resize" => NwseResize,
+            "col-resize" => ColResize,
+            "row-resize" => RowResize,
+            "move" => Move,
+            "not-allowed" => NotAllowed,
+            "wait" => Wait,
+            "progress" => Progress,
+            "help" => Help,
+            "copy" => Copy,
+            "zoom-in" => ZoomIn,
+            "zoom-out" => ZoomOut,
+            _ => return None,
+        })
+    }
+}
+
 impl UiTree {
     pub fn set_cursor(&mut self, id: NodeId, cursor: Option<CursorIcon>) {
         if let Some(node) = self.input_node(id, cursor.is_some())
@@ -233,7 +262,13 @@ impl UiTree {
             return Default;
         };
         self.routed_ancestors(root, target)
-            .find_map(|id| self.input.nodes.get(id)?.cursor)
+            .find_map(|id| {
+                self.input
+                    .nodes
+                    .get(id)
+                    .and_then(|node| node.cursor)
+                    .or(self.styles[id].cursor)
+            })
             .unwrap_or_else(|| {
                 if self.is_text_editing(target) || self.is_text_selectable(target) {
                     Text

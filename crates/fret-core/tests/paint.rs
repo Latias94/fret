@@ -317,7 +317,7 @@ fn overflow_modes_update_cached_paint_clips_and_hit_testing() {
         Overflow::Visible,
     ] {
         let mut style = tree.style(root).unwrap().clone();
-        style.overflow = overflow;
+        (style.overflow_x, style.overflow_y) = (overflow, overflow);
         tree.set_style(root, style).unwrap();
         layout_tree(&mut tree, view, |_, _, _, _, _| Size::ZERO);
         extract_draw_list(&tree, root, &mut cache, 1.0, &mut list);
@@ -353,7 +353,7 @@ fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
             style.width = Length::Px(160.0);
             style.height = Length::Px(80.0);
             style.flex_direction = FlexDirection::Column;
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
         }),
     );
     let rows: Vec<_> = (0..10_000)
@@ -423,6 +423,7 @@ fn clipped_scroll_view_culls_rows_and_keeps_visible_overflow() {
                     x: 5.0,
                     y: 5.0,
                     delta: [0.0, delta],
+                    modifiers: Default::default(),
                 },
             );
         }
@@ -553,7 +554,7 @@ fn a_narrow_clip_survives_a_large_scroll_translation() {
         NodeStyle::default().with(|style| {
             style.width = Length::Px(8.0);
             style.height = Length::Px(1.0);
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
         }),
     );
     let y = 16_777_216.0;
@@ -583,6 +584,7 @@ fn a_narrow_clip_survives_a_large_scroll_translation() {
             x: 0.5,
             y: 0.5,
             delta: [0.0, y],
+            modifiers: Default::default(),
         },
     );
     assert_eq!(tree.scroll_offset(root), [0.0, y]);

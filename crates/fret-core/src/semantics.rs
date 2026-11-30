@@ -8,10 +8,11 @@ use slotmap::{Key, KeyData};
 use smol_str::SmolStr;
 
 use crate::{
-    ChangeSource, DirtyFlags, EditPhase, NodeId, NodeKind, PseudoState, UiTree, UiValue,
+    ChangeSource, DirtyFlags, EditMode, EditPhase, NodeId, NodeKind, PseudoState, UiTree, UiValue,
     behaviors::{Interaction, LayerKind, accepts_focus},
-    layout::{Display, Overflow},
+    layout::Display,
     observe::InvalidationCause,
+    state::SEMANTIC_STATES,
     text::TextEditState,
     tree::{accessors, records},
 };
@@ -42,7 +43,7 @@ records! {
         pub role: SemanticsRole, pub label: Option<SmolStr>, pub value: Option<SmolStr>,
         pub description: Option<SmolStr>, pub test_id: Option<SmolStr>, pub flags: SemanticsFlags,
         pub actions: SemanticsActions, pub numeric: Option<SemanticsNumeric>,
-        pub labelled_by: Option<NodeId>, pub source_span: Option<SourceSpan>,
+        pub labelled_by: Option<NodeId>, pub described_by: Option<NodeId>, pub source_span: Option<SourceSpan>,
     }
 }
 
@@ -62,6 +63,7 @@ bitflags! {
         const AGENT_HIDDEN = 1 << 10;
         const CONFIRM_REQUIRED = 1 << 11;
         const DEBUG_OVERLAY = 1 << 12;
+        const INVALID = 1 << 13;
     }
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct SemanticsActions: u8 {
@@ -73,6 +75,34 @@ bitflags! {
         const DECREMENT = 1 << 5;
         const EXPAND = 1 << 6;
         const COLLAPSE = 1 << 7;
+    }
+}
+
+impl SemanticsRole {
+    /// Resolves a role name as used by authored UI.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "auto" => Self::Auto,
+            "box" | "generic" => Self::Box,
+            "text" | "label" => Self::Text,
+            "textbox" | "text-input" => Self::TextInput,
+            "button" => Self::Button,
+            "img" | "image" => Self::Image,
+            "viewport" => Self::Viewport,
+            "custom" => Self::Custom,
+            "scroll-view" => Self::ScrollView,
+            "checkbox" | "check-box" => Self::CheckBox,
+            "listbox" | "list-box" => Self::ListBox,
+            "option" => Self::Option,
+            "tree" => Self::Tree,
+            "treeitem" | "tree-item" => Self::TreeItem,
+            "tablist" | "tabs" => Self::Tabs,
+            "tab" => Self::Tab,
+            "tabpanel" | "tab-panel" => Self::TabPanel,
+            "spinbutton" | "spin-button" => Self::SpinButton,
+            "dialog" => Self::Dialog,
+            _ => return None,
+        })
     }
 }
 
@@ -92,7 +122,7 @@ impl SemanticsNode {
 
     accessors! {
         pub(crate) fn hash(&self, hash: &mut impl Hasher) -> () = (
-            (self.role, self.flags, self.actions, self.labelled_by, self.source_span),
+            (self.role, self.flags, self.actions, self.labelled_by, self.described_by, self.source_span),
             (&self.label, &self.value, &self.description, &self.test_id),
             self.numeric.map(|n| [n.value, n.min, n.max, n.step].map(f64::to_bits)),
         ).hash(hash);
@@ -137,14 +167,20 @@ impl UiTree {
                 None => self.semantics.remove(id),
             };
             let mut dirty = DirtyFlags::A11Y;
-            if changed.intersects(F::HIDDEN | F::DISABLED) {
+            let hidden_changed = changed.contains(F::HIDDEN);
+            if hidden_changed {
                 self.invalidate_paint_order();
                 dirty |= DirtyFlags::PAINT | DirtyFlags::HIT;
             }
             self.invalidate(id, dirty, InvalidationCause::Semantics);
-            if next.intersects(changed & (F::HIDDEN | F::DISABLED)) { self.suspend_input(id); }
-            if next.intersects(changed & F::READ_ONLY) { self.cancel_text_edits_in(id); }
-            if changed.intersects(F::HIDDEN | F::DISABLED | F::READ_ONLY) {
+            let pseudo = if changed.is_empty() { PseudoState::empty() } else { self.refresh_pseudo_sources(id) };
+            let input_changed = if hidden_changed && next.contains(F::HIDDEN) {
+                self.suspend_input(id);
+                true
+            } else {
+                self.retire_pseudo_input(id, pseudo) || hidden_changed
+            };
+            if input_changed {
                 self.invalidate_pointer_geometry();
                 self.reconcile_active_pointer_hover();
             }
@@ -152,9 +188,9 @@ impl UiTree {
             if changed.intersects(F::DEBUG_OVERLAY | F::HIDDEN) && let Some(parent) = self.parent(id) { self.mark_semantics(parent); }
         };
         pub fn semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
-            let inherited = F::DISABLED | F::READ_ONLY | F::AGENT_HIDDEN | F::DEBUG_OVERLAY | F::HIDDEN;
+            let inherited = F::AGENT_HIDDEN | F::DEBUG_OVERLAY | F::HIDDEN;
             let mut flags = self.surface_ancestors(id).skip(1).fold(self.own_semantic_flags(id), |flags, parent| {
-                flags | self.availability_flags(parent).intersection(inherited)
+                flags | self.interaction_flags(parent).intersection(inherited)
             });
             // A layer changes routing ancestry while retaining its owner's privacy.
             if std::iter::successors(self.parent(id), |&node| self.parent(node))
@@ -164,18 +200,27 @@ impl UiTree {
         pub(crate) fn availability_flags(&self, id: NodeId) -> SemanticsFlags = {
             let mut flags = self.authored_semantics(id).map_or(F::empty(), |node| node.flags);
             if self.style(id).is_none_or(|style| style.display == Display::None) || self.layers().is_closed(id) { flags.insert(F::HIDDEN); }
-            if self.pseudo_state(id).contains(PseudoState::DISABLED) { flags.insert(F::DISABLED); }
-            if self.is_text_selectable(id) && !self.is_text_input(id) { flags.insert(F::READ_ONLY); }
+            let state = self.pseudo_state(id);
+            flags.set(F::DISABLED, state.contains(PseudoState::DISABLED));
+            flags.set(F::READ_ONLY, state.contains(PseudoState::READ_ONLY));
             flags
         };
+        pub(crate) fn interaction_flags(&self, id: NodeId) -> SemanticsFlags = {
+            let mut flags = self.availability_flags(id);
+            if self.pseudo_state(id).contains(PseudoState::EXITING) { flags.insert(F::HIDDEN); }
+            flags
+        };
+        pub(crate) fn has_presentation_flag(&self, id: NodeId, flags: SemanticsFlags) -> bool =
+            self.surface_ancestors(id).any(|node| self.availability_flags(node).intersects(flags));
         fn own_semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
             let state = self.pseudo_state(id);
-            let mut flags = self.availability_flags(id);
+            let mut flags = self.interaction_flags(id);
+            for (pseudo, flag) in SEMANTIC_STATES {
+                if state.contains(pseudo) { flags.insert(flag); }
+            }
             let modal = self.layers().surface(id).and_then(|root| self.top_interactive_overlay(root))
                 .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
             for (enabled, flag) in [
-                (state.contains(PseudoState::CHECKED), F::CHECKED),
-                (state.contains(PseudoState::SELECTED), F::SELECTED),
                 (self.style(id).is_some_and(accepts_focus) || self.is_text_selectable(id), F::FOCUSABLE),
                 (modal, F::MODAL),
             ] { if enabled { flags.insert(flag); } }
@@ -188,7 +233,7 @@ impl UiTree {
                 return false;
             }
             self.write_binding(id, "value").is_some_and(|binding| {
-                self.emit_action(binding.action(id, value, EditPhase::Commit, ChangeSource::Programmatic));
+                self.emit_action(binding.action(id, EditMode::Absolute(value), EditPhase::Commit, ChangeSource::Programmatic));
                 true
             })
         };
@@ -204,7 +249,7 @@ impl UiTree {
         if node.role == R::Auto {
             node.role = match kind {
                 _ if click => R::Button,
-                NodeKind::Box if self.style(id)?.overflow == Overflow::Scroll => R::ScrollView,
+                NodeKind::Box if self.style(id)?.scrolls() => R::ScrollView,
                 NodeKind::Box => R::Box,
                 NodeKind::Text(_) if input => R::TextInput,
                 NodeKind::Text(_) | NodeKind::RichText(_) => R::Text,

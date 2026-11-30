@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use accesskit::{Action, ActionData, ActionRequest, Node, NodeId as AccessId, TreeId, TreeUpdate};
 use fret_core::{
-    ActionId, ChangeSource, CommitPolicy, EditPhase, NodeId, NodeKind, NodeStyle, PathId, UiAction,
-    UiTree, UiValue, WriteBinding,
+    ActionId, ChangeSource, CommitPolicy, EditMode, EditPhase, NodeId, NodeKind, NodeStyle, PathId,
+    UiAction, UiTree, UiValue, WriteBinding,
     behaviors::{Layer, LayerKind},
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsNode, SemanticsNumeric},
     text::{Blob, GenericFamily, TextLayoutCache},
@@ -211,7 +211,7 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
                         UiAction::SetPath {
                             source: root,
                             path: PathId(7),
-                            value: UiValue::F64(numeric.unwrap()),
+                            mode: EditMode::Absolute(UiValue::F64(numeric.unwrap())),
                             phase: EditPhase::Commit,
                             source_kind: ChangeSource::Programmatic,
                         }

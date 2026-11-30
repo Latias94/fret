@@ -7,7 +7,8 @@ use fret_core::{
 use fret_render::Rect;
 
 fn scroll_style() -> NodeStyle {
-    NodeStyle::default().with(|style| style.overflow = Overflow::Scroll)
+    NodeStyle::default()
+        .with(|style| (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll))
 }
 
 fn focus_style() -> NodeStyle {

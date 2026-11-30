@@ -312,7 +312,8 @@ fn wheel(editor: &mut Editor, id: SurfaceId, ui: &mut HostedSurface, [x, y]: [f3
                 id: PointerId::Mouse,
                 x,
                 y,
-                delta: [0.0, dy]
+                delta: [0.0, dy],
+                modifiers: Default::default(),
             }
         )
         .consumed

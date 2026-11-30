@@ -323,7 +323,7 @@ fn wheel_outside_and_window_blur_dismiss_light_layers() {
         send(
             &mut tree,
             root,
-            PointerPhase::Wheel([0.0, 5.0]),
+            PointerPhase::Wheel([0.0, 5.0], Default::default()),
             [80.0, 70.0]
         )
         .consumed
@@ -351,7 +351,7 @@ fn positioned_popover_uses_measured_content_and_follows_scroll_transform_and_res
         NodeStyle::default().with(|style| {
             style.width = Length::Px(80.0);
             style.height = Length::Px(100.0);
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
             style.flex_direction = FlexDirection::Column;
             style.flex_shrink = 0.0;
         }),
@@ -418,7 +418,7 @@ fn positioned_popover_uses_measured_content_and_follows_scroll_transform_and_res
     let response = send(
         &mut tree,
         root,
-        PointerPhase::Wheel([0.0, 20.0]),
+        PointerPhase::Wheel([0.0, 20.0], Default::default()),
         [65.0, 80.0],
     );
     assert!(response.consumed);
@@ -520,7 +520,7 @@ fn tooltip_waits_through_jitter_transfers_warm_and_cancels_without_stealing_hove
     assert!(!tree.layers().contains(popup_a));
     for cancel in [
         PointerPhase::Down(PRIMARY).at(MOUSE, [55.0, 5.0]),
-        PointerPhase::Wheel([0.0, 5.0]).at(MOUSE, [62.0, 5.0]),
+        PointerPhase::Wheel([0.0, 5.0], Default::default()).at(MOUSE, [62.0, 5.0]),
         InputEvent::KeyDown {
             stroke: KeyStroke::logical(KeyCode::Escape, Modifiers::default()),
             repeat: false,

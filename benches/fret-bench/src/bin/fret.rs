@@ -84,7 +84,7 @@ fn selection() -> Report {
             style.width = Length::Px(VIEWPORT.0);
             style.height = Length::Px(VIEWPORT.1);
             style.flex_direction = FlexDirection::Column;
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
         }),
     );
     let rows: Vec<_> = (0..ROWS)
@@ -383,6 +383,7 @@ fn reload_frame() -> impl FnMut(usize) -> Measurement {
             x: 8.0,
             y: 8.0,
             delta: [0.0, 240.0],
+            modifiers: Default::default(),
         },
     );
     let scroll = tree.scroll_offset(scroller);

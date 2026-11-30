@@ -40,7 +40,7 @@ struct PaintContext {
 }
 
 // A node, its subtree's exclusive end, and whether its child scope clips.
-type PaintNode = (NodeId, usize, Option<bool>);
+type PaintNode = (NodeId, usize, Option<[bool; 2]>);
 
 impl PaintScratch {
     accessors! {
@@ -55,7 +55,7 @@ impl PaintScratch {
         self.stack.clear();
         self.order.clear();
         self.root = Some(root);
-        if tree.semantic_flags(root).contains(SemanticsFlags::HIDDEN) {
+        if tree.has_presentation_flag(root, SemanticsFlags::HIDDEN) {
             return;
         }
         let overlays = tree
@@ -78,7 +78,7 @@ impl PaintScratch {
                 continue;
             }
             let start = self.order.len();
-            let children_clip = (!tree.children(id).is_empty()).then(|| style.clips_children());
+            let children_clip = (!tree.children(id).is_empty()).then(|| style.clip_axes());
             self.order.push((id, start + 1, children_clip));
             if children_clip.is_none() {
                 continue;
@@ -163,8 +163,13 @@ pub fn extract_draw_list_unobserved(
         let opacity = ctx.opacity * 0.0_f32.max(style.opacity).min(1.0);
         let bounds = tree.bounds[id];
         let drawable = bounds.width > 0.0 && bounds.height > 0.0;
-        let clip = children_clip == Some(true);
-        if opacity == 0.0 || (clip && !drawable) {
+        let clip_axes = children_clip.unwrap_or([false; 2]);
+        let clip = clip_axes.into_iter().any(|axis| axis);
+        let clip_bounds = crate::layout::scroll::clip_rect(bounds, clip_axes);
+        if opacity == 0.0
+            || clip_axes[0] && bounds.width <= 0.0
+            || clip_axes[1] && bounds.height <= 0.0
+        {
             index = end;
             continue;
         }
@@ -193,16 +198,17 @@ pub fn extract_draw_list_unobserved(
             pruned_clip |= text;
         }
         if clip {
-            if active_clip.is_some() && intersection.is_none() {
+            let scissor = clip_bounds.translated(ctx.offset);
+            if active_clip.is_some_and(|current| current.intersection(scissor).is_none()) {
                 pruned_clip = true;
                 index = end;
                 continue;
             }
-            out.push(PushClip(bounds));
+            out.push(PushClip(clip_bounds));
         }
         let branch = children_clip.is_some();
         let scroll = (has_transforms && branch)
-            .then(|| tree.scroll_offset(id))
+            .then(|| tree.visual_scroll_offset(id))
             .filter(|v| *v != [0.0; 2]);
         if let Some(scroll) = scroll {
             let translation = Affine2d::translation(scroll.map(|v| -v));
@@ -217,7 +223,10 @@ pub fn extract_draw_list_unobserved(
             });
             ctx.opacity = opacity;
             if clip {
-                ctx.clip = intersection.or(Some(surface));
+                let scissor = clip_bounds.translated(ctx.offset);
+                ctx.clip = active_clip
+                    .and_then(|parent| parent.intersection(scissor))
+                    .or(Some(scissor));
             }
             ctx.transformed |= local.is_some();
             let [x, y] = scroll.unwrap_or_default();

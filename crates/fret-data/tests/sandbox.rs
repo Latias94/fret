@@ -1,8 +1,8 @@
 use std::cell::Cell;
 
 use fret_core::{
-    ActionId, ChangeSource, EditPhase, NodeKind, NodeStyle, PseudoState, UiAction, UiTree,
-    layout::Direction, semantics::SemanticsFlags,
+    ActionId, ChangeSource, EditMode, EditPhase, NodeKind, NodeStyle, PseudoState, UiAction,
+    UiTree, layout::Direction, semantics::SemanticsFlags,
 };
 use fret_data::{
     ActionPermission, BlueprintDraft, BlueprintEntry, DataStore, MountId, NodeAddress, PatchOp,
@@ -857,7 +857,7 @@ fn prop_edits_replace_aliases_and_clear_replaced_write_bindings() {
         [UiAction::SetPath {
             source: id,
             path,
-            value: value.clone(),
+            mode: EditMode::Absolute(value.clone()),
             phase: EditPhase::Commit,
             source_kind: ChangeSource::Programmatic,
         }]
@@ -1145,7 +1145,7 @@ fn action_routing_rejects_oversized_strings_from_sandboxed_editors() {
         let action = UiAction::SetPath {
             source,
             path,
-            value: UiValue::Str("x".repeat(size).into()),
+            mode: EditMode::Absolute(UiValue::Str("x".repeat(size).into())),
             phase: EditPhase::Commit,
             source_kind: ChangeSource::Programmatic,
         };
@@ -1188,7 +1188,7 @@ fn overridden_read_binding_keeps_the_sandbox_write_limit_after_removal() {
                     UiAction::SetPath {
                         source: input,
                         path,
-                        value: UiValue::Str(large.clone().into()),
+                        mode: EditMode::Absolute(UiValue::Str(large.clone().into())),
                         phase: EditPhase::Commit,
                         source_kind: ChangeSource::Programmatic,
                     }
@@ -1209,7 +1209,7 @@ fn overridden_read_binding_keeps_the_sandbox_write_limit_after_removal() {
         let actions = store.drain_actions(&mut tree);
         if host {
             assert!(
-                matches!(actions.as_slice(), [UiAction::SetPath { source, path: target, value, .. }]
+                matches!(actions.as_slice(), [UiAction::SetPath { source, path: target, mode: EditMode::Absolute(value), .. }]
                 if *source == input && *target == path && value.as_str() == Some("allowed"))
             );
         } else {
@@ -1315,12 +1315,12 @@ fn nested_strings_are_bounded_in_action_queue_and_direct_store_routing() {
         let action = UiAction::SetPath {
             source,
             path,
-            value: UiValue::List(
+            mode: EditMode::Absolute(UiValue::List(
                 [UiValue::Object(
                     std::collections::BTreeMap::from([(key, value)]).into(),
                 )]
                 .into(),
-            ),
+            )),
             phase: EditPhase::Commit,
             source_kind: ChangeSource::Programmatic,
         };

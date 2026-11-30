@@ -952,7 +952,7 @@ fn app_bindings_focus_dismissal_and_cues_keep_their_contracts() {
     let input = tester.tree.focused().unwrap();
     tester.dispatch(InputEvent::TextCommit("X".into()));
     let output = tester.take_output();
-    assert!(output.actions.iter().any(|action| matches!(action, UiAction::SetPath { source, path: write, value, .. }
+    assert!(output.actions.iter().any(|action| matches!(action, UiAction::SetPath { source, path: write, mode: fret_core::EditMode::Absolute(value), .. }
         if *source == input && *write == path && value.as_str().is_some_and(|text| text.contains('X')))));
     assert!(output.cues.is_empty());
     tester.pump(Duration::ZERO).unwrap();

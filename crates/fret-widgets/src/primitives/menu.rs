@@ -42,7 +42,7 @@ impl Widgets {
             NodeKind::Box,
             column().with(|style| {
                 style.display = Display::None;
-                style.overflow = Overflow::Scroll;
+                (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
             }),
         )?;
         let mut options = Vec::with_capacity(config.options.len());

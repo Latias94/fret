@@ -28,7 +28,7 @@ See [ADR-0002](./adr/0002-three-tier-state-and-reactive-bindings.md), [ADR-0003]
 3. **Flow, composition & bindings**:
    - `if "{cond}"`, keyed `for item="row" in="{list}" key="id"`, `use "<Template>"`, `slot "<name>"`.
    - One-way `prop="{expr}"` compiles once to `CompiledExpr` (`Direct`, `Format`, RPN `StackOps`, or `Localize`).
-   - Two-way `bind:prop="{path}"` with optional `commit="change|blur|enter"`, emitting `UiAction::SetPath { source, path, value, phase, source_kind }`.
+   - Two-way `bind:prop="{path}"` with optional `commit="change|blur|enter"`, emitting `UiAction::SetPath { source, path, mode, phase, source_kind }`.
    - Typed Rust handles & zero-dep macros: `PathKey<T>`, `UiValueCodec`, `ActionInterner`, `fret_paths!`/`fret_actions!`/`fret_schema!` (`macro_rules!`, zero `syn`/`quote` in core), and `UiBlueprint::extract_manifest()` with `SourceSpan`.
    - External widget & ecosystem conventions ([ADR-0009](./adr/0009-extension-boundaries-testing-macros-and-ecosystem.md)): `MountedBlueprint::take_delta(&mut store)` + `CustomTagSpec`, 36-token Canonical Semantic Token Contract (`surface.*`, `text.*`, `accent.*`, `border.*`, `status.*`, `space.*`, `radius.*`, `font.*`), `@<pkg>/<rel-path>` `AssetUri`s, and `<pkg>.<action>` naming.
 4. **Hostless seams**:

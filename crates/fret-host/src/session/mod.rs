@@ -20,12 +20,12 @@ use std::sync::Arc;
 
 use accesskit::TreeId;
 use accesskit_winit::Event as AccessEvent;
-use fret_core::behaviors::{KeepLifecycle, Placement};
+use fret_core::behaviors::KeepLifecycle;
 use fret_core::input::{DragKindId, DragPayload};
-use fret_core::layout::ViewportMetrics;
+use fret_core::layout::{AvailableSpace, Size, ViewportMetrics};
 use fret_core::semantics::SemanticActionRequest;
-use fret_core::text::TextLayoutCache;
-use fret_core::{InputEvent, InputResponse, NodeId, UiAction, UiCue, UiTree};
+use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
+use fret_core::{InputEvent, InputResponse, NodeId, NodeKind, UiAction, UiCue, UiTree};
 use fret_data::DataStore;
 use fret_data::frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult};
 use fret_data::patch::MountedBlueprint;
@@ -122,15 +122,20 @@ impl HostedSurface {
         };
     }
 
-    /// Runs the same sizing path used by a native frame, also usable by headless callers.
+    /// Resolves layout with native text measurement and the default intrinsic sizes.
     pub fn layout(&mut self, surface: UiSurface) {
-        self.layout_with_placement(surface, None);
+        frame_input(self.root, surface, 0.0).layout(&mut self.tree, &mut self.text);
     }
 
-    fn layout_with_placement(&mut self, surface: UiSurface, popup: Option<Placement>) {
-        let mut input = frame_input(self.root, surface, 0.0);
-        input.popup = popup;
-        input.layout(&mut self.tree, &mut self.text);
+    /// Resolves layout with the application's intrinsic measurement hook.
+    pub fn layout_with_app(
+        &mut self,
+        surface: SurfaceId,
+        mut input: SurfaceFrameInput,
+        app: &mut impl HostApp,
+    ) {
+        input.root = self.root;
+        input.layout_with_measure(&mut self.tree, &mut self.text, app_measure(app, surface));
     }
 
     pub fn draw_list(&self) -> &DrawList {
@@ -161,19 +166,36 @@ impl HostedSurface {
         Ok(UiSurfaceRuntime { frame, widgets }.step(input, mounts)?)
     }
 
+    /// Resolves the application's mounts, advances time, and extracts paint with its measurements.
+    pub fn step_with_app(
+        &mut self,
+        surface: SurfaceId,
+        mut input: SurfaceFrameInput,
+        app: &mut impl HostApp,
+    ) -> Result<SurfaceFrameResult, HostError> {
+        input.root = self.root;
+        let mounts = app.frame_mounts(surface);
+        self.widgets.prune(&mut self.tree);
+        self.flush_mounts(mounts)?;
+        Ok(self.frame().finish(input, app_measure(app, surface)))
+    }
+
     fn flush_mounts<'mount>(
         &mut self,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
     ) -> Result<(), HostError> {
+        self.frame().flush(mounts)?;
+        self.widgets.prune(&mut self.tree);
+        Ok(())
+    }
+
+    fn frame(&mut self) -> SurfaceFrame<'_> {
         SurfaceFrame {
             tree: &mut self.tree,
             store: &mut self.store,
             text: &mut self.text,
             draw_list: &mut self.list,
         }
-        .flush(mounts)?;
-        self.widgets.prune(&mut self.tree);
-        Ok(())
     }
 
     fn suspend(&mut self) {
@@ -196,6 +218,21 @@ fn frame_input(root: NodeId, surface: UiSurface, dt: f32) -> SurfaceFrameInput {
         surface.scale_factor(),
         dt,
     )
+}
+
+fn app_measure(
+    app: &mut impl HostApp,
+    surface: SurfaceId,
+) -> impl FnMut(
+    NodeId,
+    &NodeKind,
+    ResolvedTextStyle<'_>,
+    Size<Option<f32>>,
+    Size<AvailableSpace>,
+) -> Size<f32> {
+    move |node, kind, style, known, available| {
+        app.measure(surface, node, kind, style, known, available)
+    }
 }
 
 records! {
@@ -235,6 +272,23 @@ pub trait HostApp {
     /// Mounts whose bindings the host resolves before input and during a surface frame.
     fn frame_mounts(&mut self, _id: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
         std::iter::empty()
+    }
+
+    /// Returns the intrinsic content size of a non-text leaf in logical pixels.
+    ///
+    /// Taffy may probe with different constraints. Use a definite `available.width` to measure
+    /// height at the content width. Mark the node with [`fret_core::DirtyFlags::LAYOUT`] when
+    /// application-owned measurement inputs change. The default returns zero.
+    fn measure(
+        &mut self,
+        _surface: SurfaceId,
+        _node: NodeId,
+        _kind: &NodeKind,
+        _style: ResolvedTextStyle<'_>,
+        _known: Size<Option<f32>>,
+        _available: Size<AvailableSpace>,
+    ) -> Size<f32> {
+        Size::ZERO
     }
 
     accessors! {

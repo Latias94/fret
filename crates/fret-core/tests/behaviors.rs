@@ -42,7 +42,7 @@ fn navigation_prefers_scrollers_and_obeys_links_scopes_and_focus_recovery() {
     let scope = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
         }),
     );
     tree.append_child(root, scope).unwrap();
@@ -260,7 +260,7 @@ fn a_scroll_view_reveals_unclipped_overflow_from_nested_layout_children() {
         NodeStyle::default().with(|style| {
             style.width = Length::Px(100.0);
             style.height = Length::Px(100.0);
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
         }),
     );
     let wrapper = tree.spawn(
@@ -306,6 +306,7 @@ fn a_scroll_view_reveals_unclipped_overflow_from_nested_layout_children() {
             x: 5.0,
             y: 95.0,
             delta: [f32::NAN, f32::NEG_INFINITY],
+            modifiers: Default::default(),
         },
     );
     assert_eq!(tree.scroll_offset(root), [0.0, 60.0]);
@@ -316,6 +317,7 @@ fn a_scroll_view_reveals_unclipped_overflow_from_nested_layout_children() {
             x: 5.0,
             y: 95.0,
             delta: [0.0, -100.0],
+            modifiers: Default::default(),
         },
     );
     assert_eq!(tree.scroll_offset(root), [0.0; 2]);
@@ -521,7 +523,7 @@ fn scroll_ignores_non_finite_axes_without_discarding_the_other_axis() {
         NodeStyle::default().with(|style| {
             style.width = Length::Px(20.0);
             style.height = Length::Px(20.0);
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
         }),
     );
     let overflow = tree.spawn(
@@ -549,6 +551,7 @@ fn scroll_ignores_non_finite_axes_without_discarding_the_other_axis() {
                 x: 5.0,
                 y: 5.0,
                 delta,
+                modifiers: Default::default(),
             },
         );
         assert_eq!(tree.scroll_offset(root), expected);
@@ -598,7 +601,7 @@ fn spatial_navigation_skips_clipped_sibling_rows_and_reveals_in_nested_scrollers
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let from = child(&mut tree, root, Rect::new(0.0, 0.0, 10.0, 10.0));
     let scroll_style = NodeStyle::default().with(|style| {
-        style.overflow = Overflow::Scroll;
+        (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
     });
     let sibling = tree.spawn(NodeKind::Box, scroll_style.clone());
     tree.append_child(root, sibling).unwrap();

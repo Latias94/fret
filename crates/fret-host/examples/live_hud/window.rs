@@ -5,7 +5,7 @@ use std::time::Instant;
 use fret_core::input::PointerPhase;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use fret_core::{ActiveInputDevice, NavDirection};
-use fret_core::{InputEvent, PointerButton, PointerId};
+use fret_core::{InputEvent, Modifiers, PointerButton, PointerId};
 use fret_host::session::NativeKey;
 use fret_render::UiSurface;
 use winit::application::ApplicationHandler;
@@ -155,7 +155,16 @@ impl ApplicationHandler<()> for App {
                         state.logical(PhysicalPosition::new(-position.x, -position.y))
                     }
                 };
-                state.pointer(PointerPhase::Wheel(delta));
+                let keys = state.modifiers.state();
+                state.pointer(PointerPhase::Wheel(
+                    delta,
+                    Modifiers {
+                        shift: keys.shift_key(),
+                        ctrl: keys.control_key(),
+                        alt: keys.alt_key(),
+                        meta: keys.super_key(),
+                    },
+                ));
             }
             WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers,
             WindowEvent::KeyboardInput {

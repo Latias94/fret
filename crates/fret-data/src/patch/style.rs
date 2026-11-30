@@ -24,6 +24,7 @@ use crate::value::{PathId, UiValue, ValueKind, is_system_token};
 use UiValue::{I64, Null};
 
 type Specificity = (bool, usize, usize, bool, u32);
+pub(super) const OVERFLOW_AXES: [&str; 2] = ["overflow-x", "overflow-y"];
 
 data_records! { [] pub(super) struct Selector {
     tag: SmolStr, parts: Vec<(bool, SmolStr)>, pub(super) states: PseudoState, pub(super) specificity: Specificity,
@@ -39,10 +40,16 @@ impl Selector {
                 "active" => PseudoState::ACTIVE,
                 "focus" => PseudoState::FOCUSED,
                 "focus-visible" => PseudoState::FOCUS_VISIBLE,
+                "focus-within" => PseudoState::FOCUS_WITHIN,
                 "disabled" => PseudoState::DISABLED,
                 "drag-over" => PseudoState::DRAG_OVER,
                 "checked" => PseudoState::CHECKED,
                 "selected" => PseudoState::SELECTED,
+                "invalid" => PseudoState::INVALID,
+                "read-only" => PseudoState::READ_ONLY,
+                "indeterminate" => PseudoState::INDETERMINATE,
+                "open" => PseudoState::OPEN,
+                "exiting" => PseudoState::EXITING,
                 _ => return None,
             };
         }
@@ -253,11 +260,9 @@ pub(super) fn refresh_node(
         matches!(tag, "toggle" | "dropdown" | "drag_number") || tag != "text" && is_text;
     let mut style = NodeStyle::default().with(|style| {
         style.focusable = focusable;
-        style.overflow = if matches!(tag, "scroll_view" | "scroll-view") {
-            Overflow::Scroll
-        } else {
-            Overflow::Visible
-        };
+        if matches!(tag, "scroll_view" | "scroll-view") {
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
+        }
     });
     let mut text = TextStyle::default().with(|style| {
         style.direction = TextDirection::Inherit;
@@ -266,12 +271,17 @@ pub(super) fn refresh_node(
     let mut effects = Effects::default();
     let mut edges_resolved = FxHashMap::default();
     let max_bytes = node.max_string_bytes.unwrap_or(usize::MAX);
+    let mut overflow = [None, None];
     let mut ordinary = SmallVec::<[_; 8]>::new();
     for (index, Property(name, prop, _, _)) in node.properties() {
         let name = name.as_str();
         let seed = seeds.get_mut(index).and_then(Option::take);
         if let PropertyValue::Declaration(_, effect) = prop {
             effects.apply(effect);
+        } else if name == "overflow" {
+            overflow = [Some((index, prop, seed.clone())), Some((index, prop, seed))];
+        } else if let Some(axis) = OVERFLOW_AXES.iter().position(|&axis| axis == name) {
+            overflow[axis] = Some((index, prop, seed));
         } else if let Some((group, sides)) = edges(name) {
             let incoming = prop.resolve(store, false, seed, max_bytes);
             let shorthand = name == group;
@@ -311,6 +321,16 @@ pub(super) fn refresh_node(
     }
     let mut bindings = SmallVec::<[_; 2]>::new();
     let mut values = ActiveProps::new();
+    let [x, y] = overflow;
+    let x = x.map(|(index, prop, seed)| (index, prop.resolve(store, false, seed, max_bytes)));
+    let y = y.map(|(index, prop, seed)| match &x {
+        Some((other, value)) if *other == index => value.clone(),
+        _ => prop.resolve(store, false, seed, max_bytes),
+    });
+    let overflow = OVERFLOW_AXES
+        .into_iter()
+        .zip([x.map(|(_, value)| value), y])
+        .filter_map(|(name, value)| Some((name, value?)));
     let material = ordinary
         .iter()
         .position(|(name, _, _)| *name == "material")
@@ -325,7 +345,7 @@ pub(super) fn refresh_node(
                     prop.resolve(store, name == "value" && editing, seed, max_bytes),
                 )
             });
-    for (name, (value, expr)) in resolved.chain(edges_resolved) {
+    for (name, (value, expr)) in resolved.chain(edges_resolved).chain(overflow) {
         let _ = kind.apply_property(name, &value);
         let _ = style.apply_property(name, &value);
         let _ = text.apply_property(name, &value);

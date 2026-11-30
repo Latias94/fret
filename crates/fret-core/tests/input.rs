@@ -778,6 +778,7 @@ fn modal_shield_cancels_capture_without_routing_to_overlay() {
         x: 5.0,
         y: 5.0,
         delta: [0.0, 8.0],
+        modifiers: Modifiers::default(),
     };
     for event in [motion.clone(), wheel, motion.clone(), up(id, 5.0, 5.0)] {
         let response = tree.dispatch_input(root, event);
@@ -1599,7 +1600,7 @@ fn passive_hud_wheel_and_non_primary_buttons_pass_through_without_blurring() {
         NodeStyle::default().with(|style| {
             style.width = Length::Px(90.0);
             style.height = Length::Px(20.0);
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
             style.flex_direction = FlexDirection::Column;
         }),
     );
@@ -1622,7 +1623,7 @@ fn passive_hud_wheel_and_non_primary_buttons_pass_through_without_blurring() {
         |_, _, _, _, _| Size::ZERO,
     );
     let mouse = PointerId::Mouse;
-    let wheel = |y| PointerPhase::Wheel([0.0, 20.0]).at(mouse, [5.0, y]);
+    let wheel = |y| PointerPhase::Wheel([0.0, 20.0], Default::default()).at(mouse, [5.0, y]);
     let passive = tree.dispatch_input(root, wheel(5.0));
     assert_eq!(passive.target, Some(text));
     assert!(!passive.consumed);

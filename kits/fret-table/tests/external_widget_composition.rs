@@ -4,8 +4,8 @@ mod support;
 use std::time::Duration;
 
 use fret_core::{
-    ChangeSource, EditPhase, InputEvent, InputResponse, KeyCode, NodeId, NodeKind, NodeStyle,
-    PointerButton, PointerId, PseudoState, UiAction, UiValue,
+    ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, KeyCode, NodeId, NodeKind,
+    NodeStyle, PointerButton, PointerId, PseudoState, UiAction, UiValue,
     input::PointerPhase,
     layout::Length,
     semantics::{SemanticActionRequest, SemanticsActions},
@@ -222,7 +222,7 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
             |(value, source_kind)| UiAction::SetPath {
                 source: toggle,
                 path: snap.id(),
-                value: UiValue::Bool(value),
+                mode: EditMode::Absolute(UiValue::Bool(value)),
                 phase: EditPhase::Commit,
                 source_kind,
             }

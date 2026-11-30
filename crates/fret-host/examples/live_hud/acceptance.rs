@@ -296,7 +296,7 @@ pub(super) fn run(repository: &Path) -> Result<()> {
     let note = live.hud.node("note").ok_or("no HUD note")?;
     let point = center(&live.hud, log)?;
     live.hud.dispatch(
-        PointerPhase::Wheel([0.0, 24.0]).at(PointerId::Mouse, point),
+        PointerPhase::Wheel([0.0, 24.0], Default::default()).at(PointerId::Mouse, point),
         now,
     )?;
     let scroll = live.hud.tree.scroll_offset(log);

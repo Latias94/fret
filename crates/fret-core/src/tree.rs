@@ -17,14 +17,15 @@ use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 
 use crate::behaviors::{FocusState, Interaction, LayerStack, MotionProperty, MotionState};
-use crate::input::{InputState, SeatId};
+use crate::input::{CursorIcon, InputState, SeatId};
 use crate::layout::{
     AlignItems, AlignSelf, Direction, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack,
-    JustifyContent, LayoutDirection, LayoutState, Length, Overflow, Position,
+    JustifyContent, LayoutDirection, LayoutState, Length, Overflow, OverscrollBehavior, Position,
 };
 use crate::observe::{InvalidationCause, Observation};
 use crate::removals::Removals;
-use crate::semantics::{A11yChange, SemanticsFlags, SemanticsNode};
+use crate::semantics::{A11yChange, SemanticsNode};
+pub use crate::state::PseudoState;
 use crate::{
     paint::PaintScratch,
     text::{RichText, TextContent, TextEditState, TextStyle},
@@ -73,25 +74,6 @@ const TOPOLOGY_DIRTY: Dirty = Dirty::ALL.difference(Dirty::STYLE);
 const PAINT_HIT: Dirty = Dirty::PAINT.union(Dirty::HIT);
 const PAINT_A11Y: Dirty = Dirty::PAINT.union(Dirty::A11Y);
 const TEXT_LAYOUT: Dirty = Dirty::LAYOUT.union(Dirty::PAINT);
-
-bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-    pub struct PseudoState: u8 {
-        const HOVERED       = 1 << 0;
-        const ACTIVE        = 1 << 1;
-        const FOCUSED       = 1 << 2;
-        const FOCUS_VISIBLE = 1 << 3;
-        const DISABLED      = 1 << 4;
-        const DRAG_OVER     = 1 << 5;
-        const CHECKED       = 1 << 6;
-        const SELECTED      = 1 << 7;
-    }
-}
-
-const SEMANTIC_PSEUDO: PseudoState = PseudoState::DISABLED
-    .union(PseudoState::FOCUSED)
-    .union(PseudoState::CHECKED)
-    .union(PseudoState::SELECTED);
 
 records! {
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -215,6 +197,10 @@ macro_rules! node_style {
             fn update_property(&mut self, name: &str, $value: &UiValue) -> Option<Dirty> {
                 let (changed, flags) = match name {
                     $($($($name => (update(&mut self.$field, $read), $base),)?)+)+
+                    "overflow" => {
+                        let overflow = parse_overflow($value)?;
+                        (update(&mut self.overflow_x, overflow) | update(&mut self.overflow_y, overflow), Dirty::ALL)
+                    },
                     _ => (self.update_edges(name, $value)?, STYLE_LAYOUT),
                 };
                 Some(if changed { flags } else { Dirty::empty() })
@@ -231,18 +217,34 @@ macro_rules! parse_enum {
 
 pub(crate) use parse_enum;
 
+fn parse_overflow(value: &UiValue) -> Option<Overflow> {
+    if *value == UiValue::Null {
+        return Some(Overflow::Visible);
+    }
+    Some(
+        parse_enum!(value, Overflow, "visible" => Visible, "clip" => Clip, "hidden" => Hidden, "scroll" => Scroll),
+    )
+}
+
 node_style! {
     v;
     Dirty::ALL => {
         display: Display = Display::default() => "display" =>
             parse_enum!(v, Display, "none" => None, "flex" => Flex, "grid" => Grid),
-        overflow: Overflow = Overflow::Visible => "overflow" =>
-            parse_enum!(v, Overflow, "visible" => Visible, "clip" => Clip, "hidden" => Hidden, "scroll" => Scroll),
+        overflow_x: Overflow = Overflow::Visible => "overflow-x" => parse_overflow(v)?,
+        overflow_y: Overflow = Overflow::Visible => "overflow-y" => parse_overflow(v)?,
         clip_children: bool = false => "clip-children" => typed_value!(v, Bool)?,
     }
     STYLE_LAYOUT => {
         width: Length = Length::Auto => "width" => v.length()?,
         height: Length = Length::Auto => "height" => v.length()?,
+        min_width: Length = Length::Auto => "min-width" => v.length()?,
+        min_height: Length = Length::Auto => "min-height" => v.length()?,
+        max_width: Length = Length::Auto => "max-width" => v.length()?,
+        max_height: Length = Length::Auto => "max-height" => v.length()?,
+        aspect_ratio: Option<f32> = None => "aspect-ratio" => if *v == UiValue::Null { None } else {
+            Some(v.pixel_scalar().filter(|ratio| ratio.is_finite() && *ratio > 0.0)?)
+        },
         direction: LayoutDirection = LayoutDirection::Inherit => "direction" =>
             parse_enum!(v, LayoutDirection, "ltr" => Ltr, "rtl" => Rtl, "inherit" => Inherit),
         flex_direction: FlexDirection = FlexDirection::default() => "flex-direction" =>
@@ -282,6 +284,10 @@ node_style! {
         corners: Corners = Corners::default() => "radius" => Corners::all(v.pixel_scalar()?.max(0.0)),
     }
     Dirty::HIT => {
+        overscroll_behavior: OverscrollBehavior = OverscrollBehavior::Auto => "overscroll-behavior" =>
+            parse_enum!(v, OverscrollBehavior, "auto" => Auto, "contain" => Contain),
+        cursor: Option<CursorIcon> = None => "cursor" =>
+            if *v == UiValue::Null || v.as_str() == Some("auto") { None } else { Some(CursorIcon::from_css_name(v.as_str()?)?) },
         stop_propagation: bool = false => "stop-propagation" => typed_value!(v, Bool)?,
         /// Expands the node's pointer target in local coordinates without affecting layout or paint.
         hit_slop: EdgeInsets = EdgeInsets::ZERO,
@@ -301,10 +307,13 @@ node_style! {
 
 impl NodeStyle {
     accessors! {
-        pub fn clips_children(&self) -> bool = self.clip_children || self.overflow != Overflow::Visible;
+        pub fn clips_children(&self) -> bool = self.clip_axes().into_iter().any(|axis| axis);
+        pub fn scrolls(&self) -> bool = self.scroll_axes().into_iter().any(|axis| axis);
+        pub(crate) fn scroll_axes(&self) -> [bool; 2] = [self.overflow_x, self.overflow_y].map(|overflow| overflow == Overflow::Scroll);
+        pub(crate) fn clip_axes(&self) -> [bool; 2] = [self.overflow_x, self.overflow_y].map(|overflow| self.clip_children || overflow != Overflow::Visible);
         pub(crate) fn painted_border(&self) -> NineSliceInsets = self.paint_border.unwrap_or(NineSliceInsets::all(self.border_width));
-        fn paint_order_key(&self) -> (Display, i32, bool) = (self.display, self.z_index, self.clips_children());
-        fn hit_shape_key(&self) -> (PointerEvents, Corners, EdgeInsets) = (self.pointer_events, self.corners, self.hit_slop);
+        fn paint_order_key(&self) -> (Display, i32, [bool; 2]) = (self.display, self.z_index, self.clip_axes());
+        fn hit_shape_key(&self) -> (PointerEvents, Corners, EdgeInsets, Option<CursorIcon>) = (self.pointer_events, self.corners, self.hit_slop, self.cursor);
         /// Applies a named style property shared by declarative and runtime updates.
         #[must_use]
         pub fn apply_property(&mut self, name: &str, value: &UiValue) -> bool = self.update_property(name, value).is_some();
@@ -417,17 +426,19 @@ tree_columns! {
         pub(crate) bounds: NodeMap<Rect> => bounds -> Option<Rect> [copied],
         pub(crate) text_styles: NodeMap<TextStyle> => text_style -> Option<&TextStyle>,
         pub(crate) material_parameters: NodeMap<MaterialParameters>,
-        pseudo: NodeMap<PseudoState> => pseudo_state -> PseudoState [copied, unwrap_or_default],
+        pub(crate) pseudo: NodeMap<PseudoState> => pseudo_state -> PseudoState [copied, unwrap_or_default],
+        pub(crate) local_pseudo: SparseSecondaryMap<NodeId, PseudoState>,
+        pub(crate) focus_within: SparseSecondaryMap<NodeId, usize>,
         transforms: SparseSecondaryMap<NodeId, Transform2d> => transform -> Option<Transform2d> [copied],
         pub(crate) layer_offsets: NodeMap<[f32; 2]>,
         world_inv_affine: SparseSecondaryMap<NodeId, Option<Affine2d>>,
-        scroll_offsets: NodeMap<[f32; 2]> => scroll_offset -> [f32; 2] [copied, unwrap_or_default],
+        pub(crate) scroll_offsets: NodeMap<[f32; 2]> => scroll_offset -> [f32; 2] [copied, unwrap_or_default],
         viewport_contents: NodeMap<[f32; 2]>,
         pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
         pub(crate) a11y_dirty: SparseSecondaryMap<NodeId, A11yChange>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
     }
-    sets { pseudo_dirty, pub(crate) finished_editing, }
+    sets { pub(crate) pseudo_dirty, pub(crate) finished_editing, }
     fields {
         pub(crate) links: SlotMap<NodeId, NodeLinks>,
         dirty: NodeMap<(Dirty, usize)>,
@@ -440,6 +451,7 @@ tree_columns! {
         pub(crate) layers: LayerStack,
         pub(crate) input: InputState,
         pub(crate) motion: MotionState,
+        pub(crate) scroll_motion: crate::layout::scroll::ScrollMotion,
         pub(crate) tooltips: crate::behaviors::tooltip::TooltipState,
         pub(crate) observation: Option<Observation>,
         pub(crate) removals: Removals,
@@ -448,7 +460,11 @@ tree_columns! {
     }
 }
 
-fn set_sparse<T: PartialEq>(column: &mut NodeMap<T>, id: NodeId, value: Option<T>) -> bool {
+pub(crate) fn set_sparse<T: PartialEq>(
+    column: &mut NodeMap<T>,
+    id: NodeId,
+    value: Option<T>,
+) -> bool {
     let Some(value) = value else {
         return column.remove(id).is_some();
     };
@@ -495,6 +511,7 @@ impl UiTree {
             self.reset_scroll(id);
         };
         pub(crate) fn reset_scroll(&mut self, id: NodeId) -> () = {
+            self.stop_scroll_motion(id);
             let scrolled = self.scroll_offsets.remove(id).is_some();
             self.spatial_changed(id, scrolled);
         };
@@ -516,7 +533,7 @@ impl UiTree {
         };
         pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) -> () = self.invalidate(id, flags, InvalidationCause::Mutation);
         pub fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> = self.set_kind(id, NodeKind::Text(text.into()));
-        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.layer_offsets.is_empty();
+        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.layer_offsets.is_empty() || self.scroll_motion.has_overshoot();
         pub(crate) fn invalidate_affines(&mut self) -> () = self.affines_dirty = !self.transforms.is_empty();
         pub(crate) fn invalidate_paint_order(&mut self) -> () = {
             self.dirty_visuals = true;
@@ -661,9 +678,11 @@ impl UiTree {
                 self.cancel_presses_in(child);
                 self.clear_hovers(Some(child));
             }
+            let state_parent = self.state_parent(child);
             self.unlink(child, old);
             self.links[child].parent = parent;
             if let Some(parent) = parent { self.links[parent].children.push(child); }
+            self.state_parent_changed(child, state_parent);
             if self.layers.placement(child).is_none() { self.layout.reparent(child, parent); }
             self.invalidate_affines();
             self.children_changed(old.into_iter().chain(parent));
@@ -673,9 +692,6 @@ impl UiTree {
                 self.invalidate_text_presentation(child);
             }
             if !retires_sessions && old.is_some() { self.cancel_unavailable_input(); }
-            if !retires_sessions && parent.is_some_and(|id| self.semantic_flags(id).contains(SemanticsFlags::READ_ONLY)) {
-                self.cancel_text_edits_in(child);
-            }
             for (seat, id, surface, trap) in focused {
                 let loses_focus = retires_sessions || trap.is_some_and(|scope| !self.is_within(id, scope))
                     || !self.can_interact_for_seat(surface, seat, id, Interaction::Focus);
@@ -703,6 +719,7 @@ impl UiTree {
             self.remove_input_node(curr);
             self.remove_focus_node(curr);
             self.motion.remove(curr);
+            self.stop_scroll_motion(curr);
             self.layout.remove(curr);
             self.clear_columns(curr);
             if record_removals {
@@ -795,6 +812,7 @@ impl UiTree {
                     _ => {
                         self.text_edits.remove(id);
                         self.finished_editing.insert(id);
+                        self.refresh_text_pseudo(id);
                     }
                 }
             }
@@ -853,10 +871,7 @@ impl UiTree {
             Err(_) => return false,
         }
         if prop == "disabled" {
-            let disabled = *value == UiValue::Bool(true);
-            let changed = self.pseudo_state(id).contains(PseudoState::DISABLED) != disabled;
-            self.set_pseudo_state(id, PseudoState::DISABLED, disabled);
-            return changed;
+            return self.set_local_pseudo(id, PseudoState::DISABLED, *value == UiValue::Bool(true));
         }
         if let Some(property) = MotionProperty::from_name(prop) {
             let changed = self.animate_property(id, property, value);
@@ -908,28 +923,6 @@ impl UiTree {
             self.reconcile_active_pointer_hover();
         }
         !flags.is_empty()
-    }
-    pub fn set_pseudo_state(&mut self, id: NodeId, flag: PseudoState, enabled: bool) {
-        let previous = self.pseudo_state(id);
-        let mut state = previous;
-        state.set(flag, enabled);
-        let changed = state ^ previous;
-        if changed.is_empty() || !self.links.contains_key(id) {
-            return;
-        }
-        set_sparse(&mut self.pseudo, id, (!state.is_empty()).then_some(state));
-        self.pseudo_dirty.insert(id);
-        let mut flags = Dirty::PAINT;
-        flags.set(Dirty::A11Y, changed.intersects(SEMANTIC_PSEUDO));
-        self.invalidate(id, flags, InvalidationCause::Interaction);
-        if changed.contains(PseudoState::DISABLED) {
-            self.invalidate_paint_order();
-            if enabled {
-                self.suspend_input(id);
-            }
-            self.invalidate_pointer_geometry();
-            self.reconcile_active_pointer_hover();
-        }
     }
     pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags, cause: InvalidationCause) {
         if let Some((entry, index)) = self.dirty.get_mut(id).filter(|_| !flags.is_empty()) {
@@ -1047,25 +1040,15 @@ impl UiTree {
             let size = size.filter(|v| v.iter().all(|v| v.is_finite() && *v > 0.0));
             if set_sparse(&mut self.viewport_contents, id, size) { self.mark_dirty(id, PAINT_HIT); }
         };
-        pub(crate) fn scroll_by(&mut self, id: NodeId, delta: [f32; 2], reveal: bool) -> bool = {
-            let Some(bounds) = self.bounds(id) else { return false; };
-            let previous = self.scroll_offset(id);
-            let sum = std::array::from_fn(|i| {
-                let sum = previous[i] + delta[i];
-                if sum.is_finite() { sum } else { previous[i] }
-            });
-            let fallback = if reveal { sum } else { previous };
-            let limit = self.layout.scroll_limit(id, bounds).unwrap_or(fallback);
-            let offset = std::array::from_fn(|i| sum[i].clamp(limit[i].min(0.0), limit[i].max(0.0)));
-            let changed = set_sparse(&mut self.scroll_offsets, id, (offset != [0.0; 2]).then_some(offset));
-            self.spatial_changed(id, changed)
-        };
     }
     pub(crate) fn node_inverse(&self, id: NodeId) -> Option<Affine2d> {
         let mut inverse = Affine2d::IDENTITY;
         for node in self.ancestors(id) {
-            if let Some(&scroll) = self.scroll_offsets.get(node).filter(|_| node != id) {
-                inverse = inverse.compose(Affine2d::translation(scroll));
+            if node != id {
+                let scroll = self.visual_scroll_offset(node);
+                if scroll != [0.0; 2] {
+                    inverse = inverse.compose(Affine2d::translation(scroll));
+                }
             }
             if let Some(world) = self.cached_inverse(node) {
                 return Some(inverse.compose(world?));
@@ -1075,7 +1058,7 @@ impl UiTree {
         Some(inverse)
     }
 
-    fn spatial_changed(&mut self, id: NodeId, changed: bool) -> bool {
+    pub(crate) fn spatial_changed(&mut self, id: NodeId, changed: bool) -> bool {
         if changed {
             self.invalidate_affines();
             self.a11y_dirty

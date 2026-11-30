@@ -97,6 +97,18 @@ original value and discard that transaction. A standalone commit can record one 
 immediately. Use the reflected path and object identity as the transaction key. The editor's
 `UiReflect` inspector shows this flow. [Editor](../crates/fret-host/examples/editor/mod.rs)
 
+`SetPath.mode` is `EditMode::Absolute(value)` for a replacement or `EditMode::RelativeDelta(delta)`
+for a cumulative numeric change. Snapshot each selected object's value on `Begin` and apply
+every `Live` or `Commit` delta to that snapshot. Apply domain bounds per object and restore each
+snapshot on `Cancel`. `DataStore` forwards host edits and applies the same relative session to a
+single UI-local numeric path. A newer store write supersedes an open UI-local relative session.
+
+Use `UiValue::Null` with `DragNumber` to display a mixed host selection. Typed numbers emit a
+single absolute commit after validation. `Widgets::set_value` imports an external host update
+while preserving an active draft. When a conflict is visible, Enter applies a valid draft and
+Escape displays the latest host value. `Widgets::set_number_feedback_label` connects error and
+conflict messages to a caller-owned inline text node.
+
 Drain `UiTree::drain_cues()` independently. Resolve `CueId` in the engine's sound bank and map
 `HapticKind` to the active input device. Keep game mutations in actions. This lets replay and
 automation suppress feedback while still exercising the same UI actions.

@@ -116,7 +116,10 @@ impl Workspace {
                 InspectorAction::Applied {
                     action:
                         UiAction::SetPath {
-                            path, value, phase, ..
+                            path,
+                            mode: fret_core::EditMode::Absolute(value),
+                            phase,
+                            ..
                         },
                     before,
                 } => {

@@ -1,6 +1,6 @@
 use fret_core::{
-    ActiveInputDevice, ChangeSource, EditPhase, InputEvent, InputResponse, NodeId, NodeKind,
-    NodeStyle, PathId, PointerButton, PointerId, UiAction, UiTree,
+    ActiveInputDevice, ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, NodeId,
+    NodeKind, NodeStyle, PathId, PointerButton, PointerId, UiAction, UiTree,
     input::{KeyCode, KeyStroke, Modifiers},
     layout::Display,
 };
@@ -151,7 +151,7 @@ impl Fixture {
                 UiAction::SetPath {
                     source,
                     path,
-                    value,
+                    mode: EditMode::Absolute(value),
                     phase,
                     source_kind
                 }
@@ -170,7 +170,7 @@ impl Fixture {
         self.tree.emit_action(UiAction::SetPath {
             source: self.editor(name, axis),
             path: self.path(name),
-            value,
+            mode: EditMode::Absolute(value),
             phase,
             source_kind: ChangeSource::Mouse,
         });
@@ -578,7 +578,7 @@ fn collapsing_a_category_cancels_its_number_transaction() {
             action: UiAction::SetPath {
                 source: node,
                 path,
-                value: original.clone(),
+                mode: EditMode::Absolute(original.clone()),
                 phase: EditPhase::Cancel,
                 source_kind: ChangeSource::Programmatic,
             },
@@ -623,7 +623,7 @@ fn forwards_an_edit_from_outside_the_inspector_on_the_same_path() {
     let action = UiAction::SetPath {
         source,
         path: fixture.path("position"),
-        value: Value::Vec3([0.0; 3]),
+        mode: EditMode::Absolute(Value::Vec3([0.0; 3])),
         phase: EditPhase::Commit,
         source_kind: ChangeSource::Programmatic,
     };

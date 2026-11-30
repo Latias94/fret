@@ -228,10 +228,6 @@ impl NativeWindow {
         }
     }
 
-    pub(super) fn layout_ui(&self, ui: &mut HostedSurface) {
-        self.frame_input(ui, 0.0).layout(&mut ui.tree, &mut ui.text);
-    }
-
     pub(super) fn frame_input(&self, ui: &HostedSurface, dt: f32) -> SurfaceFrameInput {
         if let Some(popup) = &self.popup {
             popup.frame_input(ui.root, dt)

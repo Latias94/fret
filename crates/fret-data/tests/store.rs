@@ -4,8 +4,8 @@ use std::sync::{
 };
 
 use fret_core::{
-    ActionId, ChangeSource, DirtyFlags, EditPhase, NodeKind, NodeStyle, UiAction, UiTree,
-    layout::Direction,
+    ActionId, ChangeSource, CommitPolicy, DirtyFlags, EditMode, EditPhase, NodeKind, NodeStyle,
+    UiAction, UiTree, ValueEdit, WriteBinding, layout::Direction,
 };
 use fret_data::{
     DataStore, MountId, PathId, PathOrigin, UiValue,
@@ -338,7 +338,7 @@ fn action_drain_applies_qualified_local_state_and_preserves_host_events() {
     let edit = |path, value, phase| UiAction::SetPath {
         source: node,
         path,
-        value,
+        mode: EditMode::Absolute(value),
         phase,
         source_kind: ChangeSource::Keyboard,
     };
@@ -370,6 +370,52 @@ fn action_drain_applies_qualified_local_state_and_preserves_host_events() {
     assert_eq!(store.revision(local), Some(3));
     assert_eq!(store.get_typed(host), Some(3));
     assert_eq!(store.get(token), Some(&UiValue::Null));
+}
+
+#[test]
+fn relative_local_edits_use_one_baseline_and_respect_an_external_write() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let path = store.path_with_origin("offset", PathOrigin::Local);
+    let start = (1_i64 << 53) + 1;
+    assert!(store.set(path, start.into()));
+    tree.set_write_bindings(
+        node,
+        &[(
+            "value".into(),
+            WriteBinding {
+                path,
+                commit: CommitPolicy::Session,
+            },
+        )],
+    );
+    let edit = |tree: &mut UiTree, store: &mut DataStore, phase, delta, expected: i64| {
+        assert!(tree.edit_bound_value(
+            node,
+            "value",
+            ValueEdit {
+                mode: EditMode::RelativeDelta(delta),
+                phase,
+                trigger: CommitPolicy::Session,
+                source_kind: ChangeSource::Mouse,
+            }
+        ));
+        assert!(store.drain_actions(tree).is_empty());
+        assert_eq!(store.get(path), Some(&UiValue::I64(expected)));
+    };
+    edit(&mut tree, &mut store, EditPhase::Begin, 0.0, start);
+    edit(&mut tree, &mut store, EditPhase::Live, 1.0, start + 1);
+    edit(&mut tree, &mut store, EditPhase::Live, 2.0, start + 2);
+    edit(&mut tree, &mut store, EditPhase::Cancel, 0.0, start);
+    edit(&mut tree, &mut store, EditPhase::Begin, 0.0, start);
+    edit(&mut tree, &mut store, EditPhase::Live, 4.0, start + 4);
+    edit(&mut tree, &mut store, EditPhase::Commit, 4.0, start + 4);
+
+    edit(&mut tree, &mut store, EditPhase::Begin, 0.0, start + 4);
+    edit(&mut tree, &mut store, EditPhase::Live, -1.0, start + 3);
+    assert!(store.set(path, 42_i64.into()));
+    edit(&mut tree, &mut store, EditPhase::Cancel, 0.0, 42);
 }
 
 #[test]

@@ -16,7 +16,7 @@ use crate::{
 };
 use UiValue::{Bool, I64, Null, Str};
 use fret_core::{
-    ActionInterner, EditPhase, NodeId, NodeKind, RemovalCursor, TreeId, UiAction, UiTree,
+    ActionInterner, EditMode, EditPhase, NodeId, NodeKind, RemovalCursor, TreeId, UiAction, UiTree,
     layout::Direction,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -158,6 +158,13 @@ use Refresh::{Forced, Toggle, Unchanged};
 type BindingInput = (SmolStr, Arc<Expr>, Option<UiValue>);
 type BoundExpression = (Arc<Expr>, Option<UiValue>);
 type Readers = SmallVec<[(BindingId, usize); 2]>;
+
+struct RelativeEdit {
+    owner: (TreeId, NodeId),
+    baseline: UiValue,
+    revision: u64,
+}
+
 pub(crate) fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
@@ -315,6 +322,7 @@ pub struct DataStore {
     id: StoreId,
     state: StoreState,
     trees: FxHashMap<TreeId, TreeSubscriptions>,
+    relative_edits: FxHashMap<PathId, RelativeEdit>,
     scratch: EvalScratch,
     journal: Option<Journal>,
     mounts: FxHashMap<MountToken, MountRuntime>,
@@ -326,7 +334,7 @@ impl Default for DataStore {
         fn default() -> Self = Self {
             id: StoreId(next_id()), trees: FxHashMap::default(), scratch: EvalScratch::default(),
             journal: None, mounts: FxHashMap::default(), watches: FxHashMap::default(),
-            dropped_mounts: Arc::default(),
+            dropped_mounts: Arc::default(), relative_edits: FxHashMap::default(),
             state: StoreState {
                 values: vec![I64(0)], environment: Environment { locale_revision: Some(None), ..Environment::default() },
                 paths: vec![PathState { origin: Token, initialized: true, ..PathState::default() }],
@@ -678,15 +686,27 @@ impl DataStore {
             };
         /// Routes one action after any host-owned action consumers have inspected it.
         pub fn route_action(&mut self, tree: TreeId, action: UiAction) -> Option<UiAction> = {
-            let UiAction::SetPath { source, path, ref value, phase, .. } = action else { return Some(action); };
+            let UiAction::SetPath { source, path, ref mode, phase, .. } = action else { return Some(action); };
             self.reap_dropped_mounts();
-            let limit = self.trees.get(&tree).and_then(|tree| tree.nodes.get(source)).and_then(|node| node.max_string_bytes);
-            let oversized = limit.is_some_and(|max| !value.strings_fit(max));
-            if !self.is_writable(path) || oversized { return None; }
-            if phase == EditPhase::Cancel && *value == Null { return (self.origin(path) == Some(Host)).then_some(action); }
-            if !self.accepts(path, ValueKind::from(value)) { return None; }
-            if self.origin(path) == Some(Host) { return Some(action); }
-            if let UiAction::SetPath { value, .. } = action { let _ = self.set(path, value); }
+            if !self.is_writable(path) { return None; }
+            let host = self.origin(path) == Some(Host);
+            match mode {
+                EditMode::RelativeDelta(delta) => {
+                    if !delta.is_finite() { return None; }
+                    if host { return Some(action); }
+                    self.route_relative_edit(path, (tree, source), phase, mode);
+                }
+                EditMode::Absolute(Null) if phase == EditPhase::Cancel => {
+                    if host { return Some(action); }
+                    self.route_relative_edit(path, (tree, source), phase, mode);
+                }
+                EditMode::Absolute(value) => {
+                    let limit = self.trees.get(&tree).and_then(|tree| tree.nodes.get(source)).and_then(|node| node.max_string_bytes);
+                    if limit.is_some_and(|max| !value.strings_fit(max)) || !self.accepts(path, ValueKind::from(value)) { return None; }
+                    if host { return Some(action); }
+                    if let UiAction::SetPath { mode: EditMode::Absolute(value), .. } = action { let _ = self.set(path, value); }
+                }
+            }
             None
         };
         pub(crate) fn evaluate_derived(&mut self, tree: &mut UiTree) -> usize = {
@@ -813,9 +833,64 @@ impl DataStore {
             }
         };
     }
+    fn route_relative_edit(
+        &mut self,
+        path: PathId,
+        owner: (TreeId, NodeId),
+        phase: EditPhase,
+        mode: &EditMode,
+    ) {
+        let Some(revision) = self.revision(path) else {
+            return;
+        };
+        if phase == EditPhase::Begin {
+            let Some(baseline) = self.get(path).filter(|value| {
+                matches!(value, UiValue::I64(_)) || value.as_f64().is_some_and(f64::is_finite)
+            }) else {
+                return;
+            };
+            self.relative_edits.insert(
+                path,
+                RelativeEdit {
+                    owner,
+                    baseline: baseline.clone(),
+                    revision,
+                },
+            );
+            return;
+        }
+        let Some(edit) = self
+            .relative_edits
+            .get(&path)
+            .filter(|edit| edit.owner == owner)
+        else {
+            return;
+        };
+        if revision != edit.revision {
+            self.relative_edits.remove(&path);
+            return;
+        }
+        let value = match phase {
+            EditPhase::Cancel => Some(edit.baseline.clone()),
+            _ => mode.apply_to(&edit.baseline),
+        };
+        if phase != EditPhase::Live {
+            self.relative_edits.remove(&path);
+        }
+        if let Some(value) = value {
+            let _ = self.set(path, value);
+            if let Some(revision) = self.revision(path)
+                && let Some(edit) = self.relative_edits.get_mut(&path)
+            {
+                edit.revision = revision;
+            }
+        }
+    }
+
     /// Releases a retired tree's mounts, subscriptions, and pending binding work.
     pub fn remove_tree(&mut self, tree: TreeId) {
         self.trees.remove(&tree);
+        self.relative_edits.retain(|_, edit| edit.owner.0 != tree);
         let mounts: Vec<_> = self
             .mounts
             .iter()
@@ -871,6 +946,7 @@ impl DataStore {
         } = definitions;
         let _ = self.replace_computed_internal(computed.into_iter().map(|path| (path, None)));
         for path in state.into_iter().chain(tokens).chain(scoped_tokens) {
+            self.relative_edits.remove(&path);
             self.reset_source(path);
         }
         for path in externs {

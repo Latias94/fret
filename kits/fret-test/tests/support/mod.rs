@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use fret_core::{
-    ChangeSource, CueId, CueTrigger, CursorIcon, EditPhase, HapticKind, InputEvent, InputResponse,
-    KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, PathId, PointerButton, PointerId, UiAction,
-    UiTree, UiValue,
+    ChangeSource, CueId, CueTrigger, CursorIcon, EditMode, EditPhase, HapticKind, InputEvent,
+    InputResponse, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, PathId, PointerButton,
+    PointerId, UiAction, UiTree, UiValue,
     input::{CueSpec, PointerCapture},
     layout::Length,
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsNumeric, SemanticsRole},
@@ -44,7 +44,7 @@ pub(super) fn number_edits(
             let UiAction::SetPath {
                 source: node,
                 path: target,
-                value: UiValue::F64(value),
+                mode: EditMode::Absolute(UiValue::F64(value)),
                 phase,
                 source_kind,
             } = action
@@ -483,7 +483,7 @@ impl DragNumber {
         tree.emit_action(UiAction::SetPath {
             source: field,
             path: self.path,
-            value: UiValue::F64(value),
+            mode: EditMode::Absolute(UiValue::F64(value)),
             phase,
             source_kind: source,
         });

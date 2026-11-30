@@ -8,8 +8,8 @@ use fret_core::semantics::{
     SemanticActionRequest, SemanticsActions as SemanticAction, SemanticsRole,
 };
 use fret_core::{
-    ChangeSource, CueTrigger, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle,
-    PseudoState, SeatId, TreeError, UiTree, UiValue,
+    ChangeSource, CueTrigger, EditMode, EditPhase, InputEvent, InputResponse, NodeId, NodeKind,
+    NodeStyle, PseudoState, SeatId, TreeError, UiTree, UiValue,
 };
 use smol_str::SmolStr;
 
@@ -84,7 +84,7 @@ impl Widgets {
                 }
         );
         if matches!(primitive, ScrollView) {
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
         }
         if matches!(primitive, TreeView(_) | Tabs(_)) {
             style.flex_direction = FlexDirection::Column;
@@ -149,9 +149,11 @@ impl Widgets {
             }
             Primitive::DragNumber(mut number) => {
                 number.range = number.range.normalized();
-                number.value = number
-                    .coerce(&number.value)
-                    .unwrap_or_else(|| number.range.zero());
+                if number.value != UiValue::Null {
+                    number.value = number
+                        .coerce(&number.value)
+                        .unwrap_or_else(|| number.range.zero());
+                }
                 tree.set_text(id, number.label())?;
                 tree.set_cursor(id, Some(CursorIcon::Grab));
                 Control::Number(number)
@@ -196,12 +198,21 @@ impl Widgets {
             return;
         };
         let live = |id| tree.kind(id).is_some();
+        let mut clear_feedback = Vec::new();
         match tree.drain_removals(cursor) {
             Ok(removed) => {
                 let mut outlines = BTreeSet::new();
                 for id in removed {
                     self.kinds.remove(&id);
                     self.controls.remove(&id);
+                    self.number_drafts.remove(&id);
+                    if let Some(label) = self
+                        .number_feedback
+                        .remove(&id)
+                        .filter(|&label| live(label))
+                    {
+                        clear_feedback.push(label);
+                    }
                     if let Some(Target::Row(branch)) = self.targets.remove(&id)
                         && live(branch.tree)
                     {
@@ -217,6 +228,14 @@ impl Widgets {
             Err(_) => {
                 self.kinds.retain(|&id, _| live(id));
                 self.targets.retain(|&id, _| live(id));
+                self.number_drafts.retain(|&id, _| live(id));
+                self.number_feedback.retain(|&id, label| {
+                    let keep = live(id) && live(*label);
+                    if !keep && live(*label) {
+                        clear_feedback.push(*label);
+                    }
+                    keep
+                });
                 self.controls.retain(|&id, control| {
                     if !live(id) {
                         return false;
@@ -226,6 +245,11 @@ impl Widgets {
                     }
                     true
                 });
+            }
+        }
+        for label in clear_feedback {
+            if matches!(tree.kind(label), Some(NodeKind::Text(_))) {
+                let _ = tree.set_text(label, "");
             }
         }
     }
@@ -240,6 +264,15 @@ impl Widgets {
         {
             self.cancel_number(tree, *node);
         }
+        let drafts: Vec<_> = self
+            .number_drafts
+            .keys()
+            .copied()
+            .filter(|&id| successors(Some(id), |&node| tree.parent(node)).any(|node| node == root))
+            .collect();
+        for id in drafts {
+            self.cancel_number(tree, id);
+        }
         tree.suspend_input(root);
     }
 
@@ -247,31 +280,21 @@ impl Widgets {
         self.kinds.get(&id).copied()
     }
 
-    /// Updates an idle value from host state. Interactive edits keep their own draft.
+    /// Updates a value from host state. Numeric drafts retain their text and surface conflicts.
+    /// Call with `Null` for numbers whose host-owned values differ, including changed mixed values.
     #[must_use]
     pub fn set_value(&mut self, tree: &mut UiTree, id: NodeId, value: UiValue) -> bool {
         if !self.owns_tree(tree) {
             return false;
         }
         self.cancel_interrupted_number(tree);
-        if self
-            .number
-            .as_ref()
-            .is_some_and(|(node, mode)| *node == id && !matches!(mode, NumberMode::Press { .. }))
-            || tree.is_text_editing(id)
-            || tree.kind(id).is_none()
-        {
+        if self.kind(id) == Some(WidgetKind::DragNumber) {
+            return self.set_number_value(tree, id, value);
+        }
+        if tree.is_text_editing(id) || tree.kind(id).is_none() {
             return false;
         }
         match self.controls.get_mut(&id) {
-            Some(Control::Number(number)) if matches!(tree.kind(id), Some(NodeKind::Text(_))) => {
-                let Some(value) = number.coerce(&value) else {
-                    return false;
-                };
-                number.value = value;
-                number.semantics(tree, id);
-                tree.set_text(id, number.label()).is_ok()
-            }
             Some(Control::Toggle(toggle)) => {
                 let UiValue::Bool(value) = value else {
                     return false;
@@ -330,6 +353,24 @@ impl Widgets {
         let seat = event.seat();
         let focus = tree.focused_for_seat(seat);
         let composing = focus.is_some_and(|id| tree.marked_range_utf16(id).is_some());
+        let selection = if matches!(&event, KeyDown { stroke, .. } if stroke.key == KeyCode::Enter)
+            && let Some(id) = focus
+                .filter(|&id| matches!(self.number, Some((node, NumberMode::Type)) if node == id))
+            && let Some(range) = tree.selected_range_utf16(id)
+            && let Some(edit) = tree.text_edit(id)
+        {
+            let caret = edit.caret_utf16();
+            Some([
+                if caret == range.start {
+                    range.end
+                } else {
+                    range.start
+                },
+                caret,
+            ])
+        } else {
+            None
+        };
         if let KeyDown { stroke, .. } | KeyUp { stroke } = &event {
             self.modifiers = stroke.modifiers;
         }
@@ -353,9 +394,9 @@ impl Widgets {
             self.update_number(
                 tree,
                 &event,
-                response.target,
                 activation,
                 composing,
+                selection,
                 &mut response,
             );
         }
@@ -402,7 +443,9 @@ impl Widgets {
                     tree,
                     owner,
                     menu.config.path,
-                    UiValue::Str(Arc::from(menu.config.options[index].as_str())),
+                    EditMode::Absolute(UiValue::Str(Arc::from(
+                        menu.config.options[index].as_str(),
+                    ))),
                     EditPhase::Commit,
                     source,
                 );
@@ -457,7 +500,7 @@ impl Widgets {
                         tree,
                         id,
                         toggle.path,
-                        UiValue::Bool(toggle.checked),
+                        EditMode::Absolute(UiValue::Bool(toggle.checked)),
                         EditPhase::Commit,
                         source,
                     );
@@ -519,7 +562,9 @@ impl Widgets {
                 ) || self.toggle_row(tree, id, Some(expand))
             }
             SemanticAction::INCREMENT | SemanticAction::DECREMENT | SemanticAction::SET_VALUE => {
-                if matches!(self.number, Some((node, NumberMode::Scrub { .. })) if node == id) {
+                if matches!(self.number, Some((node, NumberMode::Scrub { .. })) if node == id)
+                    || self.number_drafts.contains_key(&id)
+                {
                     return false;
                 }
                 let Some(Control::Number(number)) = self.controls.get_mut(&id) else {
@@ -546,13 +591,12 @@ impl Widgets {
                     return false;
                 }
                 number.value = next;
-                let _ = tree.set_text(id, number.label());
-                number.semantics(tree, id);
+                number.show(tree, id);
                 emit(
                     tree,
                     id,
                     number.path,
-                    number.value.clone(),
+                    EditMode::Absolute(number.value.clone()),
                     EditPhase::Commit,
                     source,
                 );
@@ -701,7 +745,7 @@ impl Widgets {
                 tree,
                 root,
                 tabs.path,
-                UiValue::I64(index as i64),
+                EditMode::Absolute(UiValue::I64(index as i64)),
                 EditPhase::Commit,
                 source,
             );

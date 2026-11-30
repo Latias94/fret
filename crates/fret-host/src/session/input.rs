@@ -3,14 +3,13 @@ use std::collections::HashMap;
 use fret_core::behaviors::Interaction;
 use fret_core::input::PointerPhase as Mouse;
 use fret_core::{CursorIcon, InputEvent, InputResponse, PointerButton, PointerId};
+use fret_data::frame::SurfaceFrameInput;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, Ime, MouseButton, Touch, TouchPhase};
 use winit::window::CursorIcon as WinitCursor;
 
-use super::HostError;
-use super::{HostedSurface, SurfaceCoordinates};
-use crate::dock::{accessors, records};
-use fret_data::patch::MountedBlueprint;
+use super::{HostApp, HostError, HostedSurface, SurfaceCoordinates};
+use crate::dock::{SurfaceId, accessors, records};
 
 accessors! {
     pub(super) fn cursor_icon(icon: CursorIcon) -> WinitCursor = match icon {
@@ -86,14 +85,14 @@ impl TouchPositions {
 }
 
 records! {
-    pub(super) fn refresh_input_layout<'mount>(ui: &mut HostedSurface, event: &InputEvent,
-        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>, layout: impl FnOnce(&mut HostedSurface)) -> Result<(), HostError> {
+    pub(super) fn refresh_input_layout(ui: &mut HostedSurface, event: &InputEvent,
+        surface: SurfaceId, input: SurfaceFrameInput, app: &mut impl HostApp) -> Result<(), HostError> {
         use InputEvent::*;
         if matches!(event, PointerDown { .. } | PointerUp { .. } | PointerMove { .. } | Wheel { .. }
             | ExternalFileHover { .. } | ExternalFileDrop { .. }
             | KeyDown { .. } | Navigate { .. }) {
-            ui.flush_mounts(mounts)?;
-            layout(ui);
+            ui.flush_mounts(app.frame_mounts(surface))?;
+            ui.layout_with_app(surface, input, app);
         }
         Ok(())
     }

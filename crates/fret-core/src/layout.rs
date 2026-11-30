@@ -42,6 +42,7 @@ impl BoxModel {
 }
 
 mod grid;
+pub(crate) mod scroll;
 mod solve;
 use solve::{LayoutNode, Solve, has_enclosing_solve, taffy_id};
 
@@ -49,6 +50,9 @@ records! {
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
     /// Positions a node relative to its parent or the viewport for a root.
     pub enum Position { #[default] Relative, Absolute, }
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    /// Whether an exhausted scroll view passes motion to outer scroll views.
+    pub enum OverscrollBehavior { #[default] Auto, Contain }
     #[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
     /// A logical length. `Percent` and viewport-relative units use CSS percentages.
     pub enum Length {
@@ -218,15 +222,27 @@ impl NodeStyle {
             width: length_auto(self.width),
             height: length_auto(self.height),
         };
-        let (limits, contain) = if self.layout_boundary() {
-            (size, Contain::LAYOUT)
+        let contain = if self.layout_boundary() {
+            Contain::LAYOUT
         } else {
-            (auto(), Contain::NONE)
+            Contain::NONE
         };
-        let overflow = match (self.overflow, self.clip_children) {
-            (Overflow::Visible, true) => Overflow::Hidden,
-            (overflow, _) => overflow,
+        let limits = |width, height| {
+            Size { width, height }.map(|value: Length| value.to_taffy(context, auto()))
         };
+        let min_size = limits(self.min_width, self.min_height);
+        let max_size = limits(self.max_width, self.max_height);
+        let overflow = Point {
+            x: self.overflow_x,
+            y: self.overflow_y,
+        }
+        .map(|overflow| {
+            if self.clip_children && overflow == Overflow::Visible {
+                Overflow::Hidden
+            } else {
+                overflow
+            }
+        });
         let gap = percentage(self.gap);
         let tracks = |tracks: &[GridTrack]| {
             if include_grid {
@@ -238,10 +254,13 @@ impl NodeStyle {
         let style = Style {
             size: size.map(Dimension::from),
             direction,
-            min_size: limits,
-            max_size: limits,
+            min_size,
+            max_size,
+            aspect_ratio: self
+                .aspect_ratio
+                .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
             contain,
-            overflow: Point::ZERO.map(|_| overflow),
+            overflow,
             display: self.display,
             flex_direction: self.flex_direction,
             flex_wrap: self.flex_wrap,
@@ -267,7 +286,7 @@ impl NodeStyle {
     }
 
     fn layout_boundary(&self) -> bool {
-        self.clips_children() && self.width.absolute() && self.height.absolute()
+        self.clip_axes() == [true; 2] && self.width.absolute() && self.height.absolute()
     }
 
     fn layout_units(&self, direction: Direction, viewport: ViewportMetrics) -> UnitFlags {
@@ -540,14 +559,34 @@ pub fn layout_popup_tree_with_text(
     text: &mut TextLayoutCache,
     scale: f32,
 ) {
-    layout_with_text(
+    layout_popup_tree_with_text_and_measure(
         tree,
         metrics,
-        Some((root, placement)),
+        root,
+        placement,
         text,
         scale,
         |_, _, _, _, _| Size::ZERO,
     );
+}
+
+/// Measures a native popup with the same text and custom leaf measurement as a regular surface.
+pub fn layout_popup_tree_with_text_and_measure(
+    tree: &mut UiTree,
+    metrics: ViewportMetrics,
+    root: NodeId,
+    placement: Placement,
+    text: &mut TextLayoutCache,
+    scale: f32,
+    measure: impl FnMut(
+        NodeId,
+        &NodeKind,
+        ResolvedTextStyle<'_>,
+        Size<Option<f32>>,
+        Size<AvailableSpace>,
+    ) -> Size<f32>,
+) {
+    layout_with_text(tree, metrics, Some((root, placement)), text, scale, measure);
 }
 
 fn layout_with_text(
@@ -658,6 +697,7 @@ fn layout_surface(
     } = layout;
     let candidates = if resize { &*roots } else { &*solve_roots };
     let mut bounds_changed = false;
+    let mut clamp_scroll = smallvec::SmallVec::<[NodeId; 8]>::new();
     for &root in candidates {
         let parent = nodes[root].parent;
         if has_enclosing_solve(nodes, root, candidates) {
@@ -694,8 +734,15 @@ fn layout_surface(
             .placement(root)
             .or(popup.filter(|(node, _)| *node == root));
         let capped = popup.map(|(_, placement)| {
-            let [width, height] = placement.max_size(Rect::new(0.0, 0.0, width, height));
-            (root, Size { width, height })
+            let [limited_width, limited_height] =
+                placement.max_size(Rect::new(0.0, 0.0, width, height));
+            (
+                root,
+                Size {
+                    width: limited_width,
+                    height: limited_height,
+                },
+            )
         });
         let available = capped.map_or_else(
             || available.map(AvailableSpace::Definite),
@@ -703,17 +750,20 @@ fn layout_surface(
                 size.map(|cap| cap.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite))
             },
         );
+        let fixed_root = parent.map(|_| (root, nodes[root].measured.size));
         let mut solve = Solve {
             nodes,
             styles: &tree.styles,
             viewport: metrics,
             root_direction: direction,
             capped,
+            fixed_root,
             measure: &mut leaf,
         };
         compute_root_layout(&mut solve, taffy_id(root), available);
         if parent.is_some() {
             // The enclosing layout still owns the boundary's outer rectangle.
+            nodes[root].cache.clear();
             let Rect { x, y, .. } = tree.bounds[root];
             stack.extend(
                 nodes[root]
@@ -735,11 +785,17 @@ fn layout_surface(
                     .insert(node, crate::semantics::A11yChange::Full);
                 tree.dirty_visuals = true;
             }
+            if tree.scroll_offsets.get(node).is_some() {
+                clamp_scroll.push(node);
+            }
             stack.extend(nodes[node].children.iter().map(|&child| (child, position)));
         }
     }
     layout.viewport = Some(metrics);
     layout.pending.clear();
+    for node in clamp_scroll {
+        tree.reclamp_scroll(node);
+    }
     if bounds_changed {
         tree.invalidate_affines();
     }

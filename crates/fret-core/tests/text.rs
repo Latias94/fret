@@ -652,7 +652,7 @@ fn clipboard_replaces_selection_through_the_binding_with_the_given_source() {
         [("AB", Keyboard), ("A界", Programmatic)].map(|(text, source_kind)| UiAction::SetPath {
             source: id,
             path,
-            value: UiValue::Str(text.into()),
+            mode: fret_core::EditMode::Absolute(UiValue::Str(text.into())),
             phase: EditPhase::Commit,
             source_kind,
         })
@@ -780,7 +780,7 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
         [UiAction::SetPath {
             source: id,
             path: binding.path,
-            value: UiValue::Str("漢北京字".into()),
+            mode: fret_core::EditMode::Absolute(UiValue::Str("漢北京字".into())),
             phase: EditPhase::Commit,
             source_kind: ChangeSource::Keyboard,
         }]

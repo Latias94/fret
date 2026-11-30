@@ -20,14 +20,14 @@ use fret_core::semantics::{
     SemanticsActions as SemanticAction, SemanticsFlags, SemanticsNode, SemanticsRole,
 };
 use fret_core::{
-    ActionId, ChangeSource, EditPhase, NodeId, NodeKind, NodeStyle, PathId, PointerEvents,
-    RemovalCursor, TreeError, UiAction, UiTree, UiValue, WriteBinding,
+    ActionId, ChangeSource, EditMode, EditPhase, NodeId, NodeKind, NodeStyle, PathId,
+    PointerEvents, RemovalCursor, TreeError, UiAction, UiTree, WriteBinding,
 };
 use fret_render::{NineSliceInsets, TextureId, UvRect};
 use smol_str::SmolStr;
 
 use self::menu::Menu;
-use self::number::NumberMode;
+use self::number::{NumberDraft, NumberMode};
 use self::tree_view::{Branch, Outline};
 
 /// The 12 canonical orthogonal widget primitives supported by Fret.
@@ -178,6 +178,8 @@ pub struct Widgets {
     controls: HashMap<NodeId, Control>,
     targets: HashMap<NodeId, Target>,
     number: Option<(NodeId, NumberMode)>,
+    number_drafts: HashMap<NodeId, NumberDraft>,
+    number_feedback: HashMap<NodeId, NodeId>,
     modifiers: Modifiers,
     next_drag_handle: u64,
 }
@@ -238,7 +240,7 @@ fn emit(
     tree: &mut UiTree,
     source: NodeId,
     path: Option<PathId>,
-    value: UiValue,
+    mode: EditMode,
     phase: EditPhase,
     source_kind: ChangeSource,
 ) {
@@ -246,7 +248,7 @@ fn emit(
         tree.emit_action(UiAction::SetPath {
             source,
             path,
-            value,
+            mode,
             phase,
             source_kind,
         });

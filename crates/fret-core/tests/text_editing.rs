@@ -180,7 +180,7 @@ fn editing_reveals_the_caret_inside_an_outer_scroll_view() {
         NodeStyle::default().with(|style| {
             style.width = Length::Px(100.0);
             style.height = Length::Px(35.0);
-            style.overflow = Overflow::Scroll;
+            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
             style.flex_direction = FlexDirection::Column;
         }),
     );
@@ -332,6 +332,6 @@ fn multiline_enter_inserts_and_primary_enter_can_submit() {
     assert!(tree.pending_actions().is_empty());
     key(&mut tree, field, KeyCode::Enter, Modifiers::PRIMARY);
     assert!(
-        matches!(tree.pending_actions(), [UiAction::SetPath { value, phase: EditPhase::Commit, .. }] if value.as_str() == Some("one\ntwo"))
+        matches!(tree.pending_actions(), [UiAction::SetPath { mode: fret_core::EditMode::Absolute(value), phase: EditPhase::Commit, .. }] if value.as_str() == Some("one\ntwo"))
     );
 }

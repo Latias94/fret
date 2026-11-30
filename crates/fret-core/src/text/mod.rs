@@ -6,11 +6,13 @@ mod geometry;
 mod gestures;
 mod history;
 mod ime;
+mod typography;
 
 pub use cache::{GlyphFont, SemanticTextRun, TextLayoutCache, semantic_text_runs};
 pub use ime::{ImePurpose, ImeQuery, Utf16Range};
 
 use std::{
+    num::NonZeroU32,
     ops::Range,
     sync::{Arc, Mutex},
 };
@@ -24,9 +26,10 @@ pub(crate) use geometry::TextPresentation;
 use gestures::SelectionGesture;
 pub use parley::fontique::Blob;
 pub use parley::{
-    Affinity, Alignment, FontData, FontWeight, GenericFamily, InlineBox, InlineBoxKind,
-    VerticalAlign,
+    Affinity, Alignment, FontData, FontStyle, FontWeight, GenericFamily, InlineBox, InlineBoxKind,
+    LineHeight, VerticalAlign,
 };
+pub use typography::TextOverflow;
 
 use crate::{
     layout::{DEFAULT_ROOT_FONT_SIZE, Direction, Length},
@@ -127,6 +130,22 @@ text_styles! {
             _ => Length::Px(value.pixel_scalar()?),
         },
     font_weight: FontWeight = FontWeight::NORMAL; "font-weight" => FontWeight::new(value.pixel_scalar()?),
+    font_style: FontStyle = FontStyle::Normal; "font-style" =>
+        parse_enum!(value, FontStyle, "normal" => Normal, "italic" => Italic),
+    /// Native font metrics by default. A numeric property specifies logical pixels.
+    line_height: LineHeight = LineHeight::NORMAL; "line-height" => typography::line_height(value)?,
+    /// Extra space between characters, in logical pixels. Negative values tighten spacing.
+    letter_spacing: f32 = 0.0; "letter-spacing" => match value.as_str() {
+        Some("normal") => 0.0,
+        _ => value.pixel_scalar()?,
+    },
+    /// Requests the OpenType `tnum` feature from the selected font.
+    tabular_nums: bool = false; "tabular-nums" => value.as_bool()?,
+    text_overflow: TextOverflow = TextOverflow::Clip; "text-overflow" =>
+        parse_enum!(value, TextOverflow, "clip" => Clip, "ellipsis" => Ellipsis),
+    /// Limits measured height and display lines. Editable and selectable text can scroll through
+    /// the full layout, which also supplies accessibility text.
+    max_lines: Option<NonZeroU32> = None; "max-lines" => typography::max_lines(value)?,
     /// Enables soft wrapping. Explicit line breaks are always preserved.
     wrap: bool = true; "wrap" => match value { UiValue::Bool(wrap) => *wrap, _ => return None },
     alignment: Alignment = Alignment::Start; "text-align" =>
@@ -179,6 +198,10 @@ impl TextStyle {
 impl ResolvedTextStyle<'_> {
     fn normalized(mut self, scale: f32) -> (Self, f32) {
         self.font_size = positive_or(self.font_size, 0.0);
+        self.line_height = typography::normalize_line_height(self.line_height);
+        if !self.letter_spacing.is_finite() {
+            self.letter_spacing = 0.0;
+        }
         (self, positive_or(scale, 1.0))
     }
 }

@@ -47,7 +47,7 @@ fn surface(grid: &mut Grid) -> (UiTree, NodeId) {
     let root = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
-            style.overflow = Overflow::Clip;
+            (style.overflow_x, style.overflow_y) = (Overflow::Clip, Overflow::Clip);
             style.width = Length::Px(80.0);
             style.height = Length::Px(60.0);
         }),

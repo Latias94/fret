@@ -1,0 +1,191 @@
+use fret_core::{
+    NodeId, RemovalCursor, UiTree,
+    semantics::{SemanticsFlags, SemanticsRole},
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use slotmap::SparseSecondaryMap;
+use smallvec::SmallVec;
+use smol_str::SmolStr;
+
+use super::reconcile::MountChanges;
+use crate::value::UiValue;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SemanticProperty {
+    Role,
+    Label,
+    Invalid,
+    LabelledBy,
+    DescribedBy,
+}
+
+impl SemanticProperty {
+    pub(super) const RELATIONS: [Self; 2] = [Self::LabelledBy, Self::DescribedBy];
+    const ALL: [Self; 5] = [
+        Self::Role,
+        Self::Label,
+        Self::Invalid,
+        Self::LabelledBy,
+        Self::DescribedBy,
+    ];
+
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|field| field.name() == name)
+    }
+
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Role => "role",
+            Self::Label => "aria-label",
+            Self::Invalid => "aria-invalid",
+            Self::LabelledBy => "labelled-by",
+            Self::DescribedBy => "described-by",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct LinkScope {
+    targets: FxHashMap<SmolStr, SmallVec<[NodeId; 1]>>,
+    sources: Vec<NodeId>,
+}
+
+impl LinkScope {
+    fn queue(&self, changes: &mut MountChanges) {
+        for &id in &self.sources {
+            for field in SemanticProperty::RELATIONS {
+                if changes.prop(id, field.name()).is_some() {
+                    changes.mark_semantics(id, field);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct LinkIndex {
+    scopes: FxHashMap<usize, LinkScope>,
+    members: SparseSecondaryMap<NodeId, usize>,
+    removals: Option<RemovalCursor>,
+}
+
+impl LinkIndex {
+    pub(super) fn register(
+        &mut self,
+        scope: usize,
+        id: NodeId,
+        name: Option<&SmolStr>,
+        source: bool,
+    ) {
+        if name.is_none() && !source {
+            return;
+        }
+        self.members.insert(id, scope);
+        let scope = self.scopes.entry(scope).or_default();
+        if let Some(name) = name {
+            scope.targets.entry(name.clone()).or_default().push(id);
+        }
+        if source {
+            scope.sources.push(id);
+        }
+    }
+
+    pub(super) fn finish(&mut self, tree: &UiTree, changes: &mut MountChanges) {
+        self.removals = Some(tree.removal_cursor());
+        for scope in self.scopes.values() {
+            scope.queue(changes);
+        }
+    }
+
+    pub(super) fn queue_removals(&mut self, tree: &UiTree, changes: &mut MountChanges) {
+        let Some(cursor) = &mut self.removals else {
+            return;
+        };
+        match tree.drain_removals(cursor) {
+            Ok(removed) => {
+                let affected: FxHashSet<_> =
+                    removed.filter_map(|id| self.members.remove(id)).collect();
+                for scope in affected {
+                    self.scopes[&scope].queue(changes);
+                }
+            }
+            Err(_) => {
+                self.members.retain(|id, _| tree.kind(id).is_some());
+                for scope in self.scopes.values() {
+                    scope.queue(changes);
+                }
+            }
+        }
+    }
+
+    fn resolve(&self, tree: &UiTree, id: NodeId, value: Option<&UiValue>) -> Option<NodeId> {
+        let name = value?.as_str()?.strip_prefix('#')?;
+        let scope = self.scopes.get(self.members.get(id)?)?;
+        let mut matches = scope
+            .targets
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|&id| tree.kind(id).is_some());
+        let target = matches.next()?;
+        (target != id && matches.next().is_none()).then_some(target)
+    }
+}
+
+pub(super) fn apply(
+    tree: &mut UiTree,
+    id: NodeId,
+    fields: &[SemanticProperty],
+    changes: &MountChanges,
+    links: Option<&LinkIndex>,
+) -> usize {
+    if tree.kind(id).is_none() {
+        return 0;
+    }
+    let mut node = tree.authored_semantics(id).cloned().unwrap_or_default();
+    let mut patched = 0;
+    for &field in fields {
+        let value = changes.prop(id, field.name());
+        let changed = match field {
+            SemanticProperty::Role => update(
+                &mut node.role,
+                value
+                    .and_then(UiValue::as_str)
+                    .and_then(SemanticsRole::from_name)
+                    .unwrap_or_default(),
+            ),
+            SemanticProperty::Label => update(
+                &mut node.label,
+                value.and_then(UiValue::as_str).map(SmolStr::new),
+            ),
+            SemanticProperty::Invalid => {
+                let enabled = value == Some(&UiValue::Bool(true));
+                let flag = SemanticsFlags::INVALID;
+                let changed = node.flags.contains(flag) != enabled;
+                node.flags.set(flag, enabled);
+                changed
+            }
+            SemanticProperty::LabelledBy => update(
+                &mut node.labelled_by,
+                links.and_then(|links| links.resolve(tree, id, value)),
+            ),
+            SemanticProperty::DescribedBy => update(
+                &mut node.described_by,
+                links.and_then(|links| links.resolve(tree, id, value)),
+            ),
+        };
+        patched += usize::from(changed);
+    }
+    if patched != 0 {
+        tree.set_semantics(id, Some(node));
+    }
+    patched
+}
+
+fn update<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    if *slot == value {
+        return false;
+    }
+    *slot = value;
+    true
+}

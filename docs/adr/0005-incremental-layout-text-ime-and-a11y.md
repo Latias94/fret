@@ -15,6 +15,7 @@ UI frameworks frequently degrade in both latency and maintainability when they w
 - **Responsive `Length` & `ViewportMetrics`**:
   - Replace raw pixel-only layout dimensions with a compact `Copy` `Length` enum: `Auto | Px(f32) | Percent(f32) | Vw(f32) | Vh(f32) | Vmin(f32) | Vmax(f32) | Rem(f32) | SafeInset(SafeEdge, f32)`.
   - `Length::Percent(50.0)` represents `50%`, in the same units as the viewport-relative variants.
+  - `NodeStyle` applies min and max dimensions and aspect ratio through Taffy. A contained incremental solve uses the outer size already assigned by its parent.
   - `layout_tree` takes `ViewportMetrics { size: (f32, f32), safe_area: Edges<f32>, root_font_size: f32 }` (supporting mobile notches, console TV 5–10% overscan, and 10-foot UI scaling).
   - Track a 1-byte `UnitFlags` column on `UiTree` so viewport/safe-area/rem changes re-sync ONLY nodes using viewport-relative units.
 - **Native RTL Layout**:
@@ -22,6 +23,7 @@ UI frameworks frequently degrade in both latency and maintainability when they w
   - Store logical-aware 4-sided `EdgeInsets` (`start`, `end`, `top`, `bottom` + optional physical overrides `left`, `right` for non-mirroring HUD elements like minimaps/compasses) and resolve to physical `taffy::Rect` inside `to_taffy(resolved_dir, viewport)`.
 - On `DirtyFlags::LAYOUT`, sync only dirty Taffy styles/children and re-solve from the nearest layout containment boundary (viewport or fixed-size scroll/clip container) rather than invalidating the whole window.
 - Invalidate sparse input affines after layout only when bounds change. Paint culls off-screen plain text in clipped containers using font overhang and available layout metrics, preserving visible glyph overflow and focused IME geometry.
+- Scroll views track `overflow_x` and `overflow_y` independently. Each solve reclamps affected scroll offsets to the current content range. `scroll_into_view` propagates through enclosing scrollers up to the supplied surface.
 - Cache leaf text measurements per solve keyed by `(NodeId, known_size_bits, avail_space_key)` invalidated by a node content+font-revision fingerprint.
 - **Explicit ban**: No custom fallback layout solver outside `taffy`.
 

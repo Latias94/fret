@@ -2,9 +2,9 @@
 
 use crate::primitives::{DragNumber, Dropdown, NumberRange, Primitive, Widgets};
 use fret_core::{
-    ActionId, CommitPolicy, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle,
-    PathId, PointerButton, PointerEvents, PointerId, PseudoState, Transform2d, TreeError, UiAction,
-    UiTree, WriteBinding,
+    ActionId, CommitPolicy, EditMode, EditPhase, InputEvent, InputResponse, NodeId, NodeKind,
+    NodeStyle, PathId, PointerButton, PointerEvents, PointerId, PseudoState, Transform2d,
+    TreeError, UiAction, UiTree, WriteBinding,
     behaviors::{Layer, LayerKind},
     input::{KeyCode, KeyStroke},
     layout::{BoxModel, Display, FlexDirection, Length},
@@ -277,7 +277,7 @@ impl BuiltInspector {
         let UiAction::SetPath {
             source,
             path,
-            value,
+            ref mode,
             phase,
             source_kind,
         } = action
@@ -285,13 +285,7 @@ impl BuiltInspector {
             return Some(InspectorAction::Forward(action));
         };
         let Some(&(index, axis)) = self.editors.get(&source) else {
-            return Some(InspectorAction::Forward(UiAction::SetPath {
-                source,
-                path,
-                value,
-                phase,
-                source_kind,
-            }));
+            return Some(InspectorAction::Forward(action));
         };
         let field = &mut self.fields[index];
         if path != field.path || field.meta.read_only || !store.is_host_source(path) {
@@ -302,7 +296,7 @@ impl BuiltInspector {
             .edit
             .as_ref()
             .map_or_else(|| current.clone(), |(_, before)| before.clone());
-        let result = field.edit(object, source, axis, phase, value, &current);
+        let result = field.edit(object, source, axis, phase, mode, &current);
         if phase != EditPhase::Begin {
             let canonical = result.as_ref().map_or(&current, |(value, _)| value);
             let _ = store.set(path, canonical.clone());
@@ -313,7 +307,7 @@ impl BuiltInspector {
             action: UiAction::SetPath {
                 source,
                 path,
-                value,
+                mode: EditMode::Absolute(value),
                 phase,
                 source_kind,
             },
@@ -321,7 +315,7 @@ impl BuiltInspector {
         })
     }
 
-    /// Imports external edits, including Undo and Redo, into idle fields and the store.
+    /// Imports external edits, including Undo and Redo, into fields and the store.
     pub fn refresh(
         &self,
         tree: &mut UiTree,
@@ -402,7 +396,7 @@ impl Field {
         source: NodeId,
         axis: usize,
         phase: EditPhase,
-        value: Value,
+        mode: &EditMode,
         current: &Value,
     ) -> Option<(Value, EditPhase)> {
         if self
@@ -422,10 +416,21 @@ impl Field {
         let finished = matches!(phase, EditPhase::Commit | EditPhase::Cancel)
             .then(|| self.edit.take())
             .flatten();
-        let next = if phase == EditPhase::Cancel {
-            Some(finished.as_ref()?.1.clone())
-        } else {
-            edited_value(&self.meta.kind, current, axis, value)
+        let next = match (phase, mode) {
+            (EditPhase::Cancel, _) => Some(finished.as_ref()?.1.clone()),
+            (_, EditMode::Absolute(value)) => {
+                edited_value(&self.meta.kind, current, axis, value.clone())
+            }
+            (_, EditMode::RelativeDelta(_)) => {
+                let baseline = &self.edit.as_ref().or(finished.as_ref())?.1;
+                let delta_base = if self.editors.len() > 1 {
+                    Value::F64(components(baseline)[axis].into())
+                } else {
+                    baseline.clone()
+                };
+                mode.apply_to(&delta_base)
+                    .and_then(|value| edited_value(&self.meta.kind, current, axis, value))
+            }
         };
         let name = self.meta.path.as_str();
         let accepted =
@@ -460,10 +465,7 @@ impl Field {
                 let _ = widgets.set_value(tree, node, Value::F64(channel.into()));
             }
         } else {
-            let node = self.editors[0];
-            if !tree.is_text_editing(node) {
-                let _ = widgets.set_value(tree, node, value.clone());
-            }
+            let _ = widgets.set_value(tree, self.editors[0], value.clone());
         }
     }
 }

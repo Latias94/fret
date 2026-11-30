@@ -70,6 +70,31 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 ### Third-Party Extension Tags (`CustomTagSpec`)
 External crates register `CustomTagSpec { tag, props }` at mount time to validate custom tags with `SourceSpan` diagnostics and receive incremental `MountDelta` updates.
 
+### Accessibility
+
+```kdl
+template Field {
+    text_input id=control labelled-by="#name" described-by="#hint" aria-invalid="{invalid}"
+    text "Roughness" id=name
+    text "Enter a value from 0 to 1" id=hint
+    button "−" role=button aria-label="Decrease roughness"
+}
+```
+
+`labelled-by` and `described-by` each refer to one explicit `id` with a `#` prefix. A link can point
+forward or across containers in the same template instance and keyed `for` row. Each mount, `use`
+instance, and row has its own scope. Projected slot content links within the scope where it is
+inserted and evaluates expressions in its caller's scope. Missing, ambiguous, and self references
+resolve to an empty link. Mount reconciliation updates the links when targets appear, disappear,
+or change on reload.
+
+`aria-label` sets the accessible name and `aria-invalid` accepts a boolean. `#true` sets the invalid
+semantics flag and matches `:invalid`. `role` accepts `auto`, `box`, `text`, `textbox`, `button`,
+`img`, `viewport`, `custom`, `scroll-view`, `checkbox`, `listbox`, `option`, `tree`, `treeitem`,
+`tablist`, `tab`, `tabpanel`, `spinbutton`, or `dialog`. `auto`, `#null`, and unknown role names leave
+role inference to the tree. All five properties accept one-way expressions. Flush the mount to
+apply reactive changes to its semantic nodes.
+
 ### Attaching Rust Subtrees
 
 Use `host_slot id="viewport_tools"` for a plain host container in a trusted mount, or register a custom tag when the controller needs authored props. Rust children retain their sibling order while the container survives a reload. Removing or retagging a `host_slot` removes its attached subtree and reports the old slot in `MountDelta::removed`. `slot "name"` projects template content and belongs to the blueprint. `MountedBlueprint::check_ownership` reports Rust attachments to ordinary blueprint nodes. Write blueprint-bound values through `DataStore`. [Tree ownership](./adr/0003-fret-kdl-grammar-and-hot-reload.md#3-tree-ownership)
@@ -80,7 +105,7 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
 
 ### One-Way & Two-Way Bindings
 - **One-way**: `value="{player.name}"`, `bg="{is_ready ? '#16a34a' : '#334155'}"`, `text="HP: {player.hp}/{player.max_hp}"`
-- **Two-way**: `bind:value="{crew_note}" commit="change"` (`commit` accepts `"change"`, `"blur"`, or `"enter"`). Emits `UiAction::SetPath { source, path, value, phase, source_kind }`.
+- **Two-way**: `bind:value="{crew_note}" commit="change"` (`commit` accepts `"change"`, `"blur"`, or `"enter"`). Emits `UiAction::SetPath { source, path, mode, phase, source_kind }` with an `EditMode::Absolute` value.
 - **Events**: `on-click="hud.cast"`, `on-change="..."`, `on-submit="..."`, `on-key-down="..."` (use `<pkg>.<action>` namespacing in reusable packages). A container with `pointer-events="box-none"` passes empty space through while its children can receive hits. `stop-propagation=#true` ends pointer bubbling at that container, including wheel events. `on-context-menu` handles a secondary press.
 - `on-double-click="studio.open"` emits a `UiAction::Trigger` on a primary-button double-click.
 
@@ -108,13 +133,21 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
 | `text`, `label` | `value` | `text`, `button`, `text_input` / `text-input`, `text_area` / `text-area` |
 
 ### Supported Style & Text Properties
-- **Layout (`taffy 0.16`)**: `display` (`none|flex|grid`), `overflow` (`visible|clip|hidden|scroll`), `clip-children` (`#true|#false`), `width`, `height`, `direction` (`ltr|rtl|inherit`), `flex-direction` (`row|column|row-reverse|column-reverse`), `flex-wrap` (`wrap|no-wrap|wrap-reverse`), `flex-grow`, `flex-shrink`, `align-items` (`start|center|end|stretch`), `justify-content` (`start|center|end|space-between|space-around|space-evenly`), `position` (`relative|absolute`), `gap`, `border-width`, and edge groups `padding`, `margin`, `inset` with `-start`, `-end`, `-top`, `-bottom`, `-left`, `-right`.
-- **Visual & Hit-Test**: `background` (`bg`), `border-color`, `radius`, `shadow-blur`, `text-color` (`color`), `tint`, `opacity` (`0.0..=1.0`), `pointer-events` (`auto|box-none|none`), `stop-propagation` (`#true|#false`), `z-index`, `focusable` (`#true|#false`), `tab-index`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, `rotation`.
-- **Typography (`parley 0.13`)**: `font-family`, `font-size`, `font-weight`, `text-align`, `text-direction` (`auto|inherit|ltr|rtl`), `locale` (BCP-47, e.g. `"he-IL"`, `"zh-Hans"`).
+- **Layout (`taffy 0.16`)** includes `display` (`none|flex|grid`), `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, and `aspect-ratio` (a positive width-to-height ratio). Flex and positioning properties include `direction` (`ltr|rtl|inherit`), `flex-direction` (`row|column|row-reverse|column-reverse`), `flex-wrap` (`wrap|no-wrap|wrap-reverse`), `flex-grow`, `flex-shrink`, `align-items` (`start|center|end|stretch`), `justify-content` (`start|center|end|space-between|space-around|space-evenly`), `position` (`relative|absolute`), `gap`, `border-width`, and edge groups `padding`, `margin`, `inset` with `-start`, `-end`, `-top`, `-bottom`, `-left`, `-right`.
+- **Overflow** accepts `visible|clip|hidden|scroll`. `overflow` sets both axes. `overflow-x` and `overflow-y` set individual axes. Each axis uses its winning declaration in cascade order, including reactive values. `overscroll-behavior=contain` stops scroll chaining at the container boundary. The default is `auto`. Use `clip-children=#true` to clip children on both axes.
+- **Visual & Hit-Test** properties include `background` (`bg`), `border-color`, `radius`, `shadow-blur`, `text-color` (`color`), `tint`, `opacity` (`0.0..=1.0`), `cursor` (for example `auto`, `pointer`, `text`, `ew-resize`), `pointer-events` (`auto|box-none|none`), `stop-propagation` (`#true|#false`), `z-index`, `focusable` (`#true|#false`), `tab-index`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, and `rotation`.
+- **Typography (`parley 0.13`)** includes `font-family`, `font-size`, `font-weight`, `font-style` (`normal|italic`), `line-height` (`normal` or logical pixels), `letter-spacing` (`normal` or logical pixels, including negative values), `tabular-nums` (`#true|#false`, OpenType `tnum`), `text-overflow` (`clip|ellipsis`), `max-lines` (positive integer or `none`), `text-align`, `text-direction` (`auto|inherit|ltr|rtl`), and `locale` (BCP-47, for example `"he-IL"` or `"zh-Hans"`).
 
 ### Selectors & Pseudo-States
-Selectors match tag (`text`, `button`), class (`.skill`), or combined pseudo-states: `:hover`, `:active`, `:focus`, `:focus-visible`, `:disabled`, `:drag-over`.
-`disabled=#true` sets the disabled state for input, focus, and accessibility. It also accepts a boolean binding.
+
+Selectors combine tags, classes, IDs, and pseudo-states. `text_input:focus:invalid` matches a text
+input when both states are active. The supported pseudo-states are `:hover`, `:active`, `:focus`,
+`:focus-visible`, `:focus-within`, `:disabled`, `:drag-over`, `:checked`, `:selected`, `:invalid`,
+`:read-only`, `:indeterminate`, `:open`, and `:exiting`.
+
+`disabled=#true` sets the disabled state for input, focus, and accessibility. It also accepts a
+boolean binding. Descendants match `:disabled` while an ancestor is disabled. A node matches
+`:focus-within` when it or a descendant holds focus.
 
 ### Motion & Sensory Cues (Inside `style` Blocks; `cue-*` Also Allowed Inline)
 - **Animatable properties (`MotionProperty`)**: `opacity`, `background`/`bg`, `border-color`, `color`/`text-color`, `tint`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, `rotation` (never layout properties — keeps animations strictly in paint!).

@@ -36,6 +36,10 @@ impl GestureClock {
 }
 
 impl UiTree {
+    pub(super) fn input_time(&self) -> f64 {
+        self.input.gestures.now
+    }
+
     /// Updates the modifiers that accompany the next pointer gesture.
     pub fn set_input_modifiers(&mut self, modifiers: Modifiers) {
         self.input.gestures.modifiers = modifiers;

@@ -8,8 +8,8 @@ use std::{
 };
 
 use fret_core::{
-    ActionId, ChangeSource, CommitPolicy, DirtyFlags, EditPhase, InputEvent, NodeKind, PseudoState,
-    UiTree, ValueEdit,
+    ActionId, ChangeSource, CommitPolicy, DirtyFlags, EditMode, EditPhase, InputEvent, NodeKind,
+    PseudoState, UiTree, ValueEdit,
     input::{KeyCode, KeyStroke, Modifiers},
     layout::{Direction, Length, Overflow, SafeEdge},
 };
@@ -660,7 +660,10 @@ fn cascade_applies_after_dirty_clear_and_respects_edge_and_pseudo_specificity() 
     let id = tree.children(mount.root())[0];
     let other = tree.children(second.root())[0];
     let style = tree.style(id).unwrap();
-    assert_eq!(style.overflow, Overflow::Scroll);
+    assert_eq!(
+        (style.overflow_x, style.overflow_y),
+        (Overflow::Scroll, Overflow::Scroll)
+    );
     assert_eq!(
         style.margin.start,
         Length::SafeInset(SafeEdge::InlineStart, 0.0)
@@ -1329,7 +1332,7 @@ fn hot_reload_of_500_nodes_keeps_focus_and_state() {
     tree.set_focus(Some(focused));
     tree.set_pseudo_state(focused, PseudoState::HOVERED | PseudoState::ACTIVE, true);
     let edit = |trigger| ValueEdit {
-        value: UiValue::Str("saved".into()),
+        mode: EditMode::Absolute(UiValue::Str("saved".into())),
         phase: EditPhase::Commit,
         trigger,
         source_kind: ChangeSource::Keyboard,
@@ -1489,7 +1492,7 @@ fn mounted_text_input_gates_reads_and_applies_each_commit_policy() {
                     [UiAction::SetPath {
                         source: input,
                         path,
-                        value: UiValue::Str("初中".into()),
+                        mode: EditMode::Absolute(UiValue::Str("初中".into())),
                         phase: EditPhase::Commit,
                         source_kind: ChangeSource::Keyboard
                     }]
@@ -1595,7 +1598,7 @@ fn declarative_text_editors_apply_multiline_and_primary_enter_submit() {
         [UiAction::SetPath {
             source: field,
             path: path.id(),
-            value: UiValue::Str("draft\n".into()),
+            mode: EditMode::Absolute(UiValue::Str("draft\n".into())),
             phase: EditPhase::Commit,
             source_kind: ChangeSource::Keyboard,
         }]
@@ -1866,7 +1869,8 @@ fn reload_only_migrates_compatible_keyed_editor_sessions() {
         let bounds = tree.bounds(id).unwrap();
         let _ = tree.dispatch_input(
             root,
-            PointerPhase::Wheel([0.0, 12.0]).at(PointerId::Mouse, [bounds.x + 1.0, bounds.y + 1.0]),
+            PointerPhase::Wheel([0.0, 12.0], Default::default())
+                .at(PointerId::Mouse, [bounds.x + 1.0, bounds.y + 1.0]),
         );
         assert_eq!(tree.scroll_offset(id), [0.0, 12.0]);
         tree.set_focus(Some(id));
@@ -2351,7 +2355,7 @@ fn cancelling_a_live_text_session_never_targets_the_replacement_binding() {
             source: field,
             path: width.id(),
             phase: EditPhase::Cancel,
-            value: UiValue::Str("before".into()),
+            mode: EditMode::Absolute(UiValue::Str("before".into())),
             source_kind: ChangeSource::Programmatic,
         }]
     );
@@ -2601,7 +2605,7 @@ fn runtime_flow_and_theme_refreshes_keep_unkeyed_sessions() {
     let bounds = tree.bounds(scroll).unwrap();
     let _ = tree.dispatch_input(
         root,
-        fret_core::input::PointerPhase::Wheel([0.0, 10.0]).at(
+        fret_core::input::PointerPhase::Wheel([0.0, 10.0], Default::default()).at(
             fret_core::PointerId::Mouse,
             [bounds.x + 1.0, bounds.y + 1.0],
         ),
@@ -2741,7 +2745,7 @@ fn extern_contracts_are_global_and_live_until_the_last_mount_releases_them() {
     let action = UiAction::SetPath {
         source: a.root(),
         path: score.id(),
-        value: UiValue::I64(32),
+        mode: EditMode::Absolute(UiValue::I64(32)),
         phase: EditPhase::Commit,
         source_kind: ChangeSource::Programmatic,
     };
@@ -2810,7 +2814,7 @@ fn dropping_a_mount_releases_its_contracts_and_discards_queued_bindings() {
     let action = fret_core::UiAction::SetPath {
         source: live,
         path: score.id(),
-        value: UiValue::I64(8),
+        mode: EditMode::Absolute(UiValue::I64(8)),
         phase: EditPhase::Commit,
         source_kind: ChangeSource::Programmatic,
     };
@@ -3061,7 +3065,7 @@ fn authored_hud_can_pass_through_and_style_a_composite_press() {
     let pointer = PointerId::Mouse;
     let down = PointerPhase::Down(PointerButton::Primary);
     let up = PointerPhase::Up(PointerButton::Primary);
-    let wheel = PointerPhase::Wheel([0.0, 16.0]);
+    let wheel = PointerPhase::Wheel([0.0, 16.0], Default::default());
     assert!(
         !tree
             .dispatch_input(root, down.at(pointer, [70.0, 15.0]))

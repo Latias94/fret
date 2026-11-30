@@ -5,6 +5,7 @@ use std::iter::successors;
 use slotmap::{Key, KeyData, SecondaryMap};
 use smallvec::SmallVec;
 use taffy::prelude::Style;
+use taffy::style::{CompactLength, LengthPercentageAuto};
 use taffy::{
     Cache, CacheTree, DetailedGridInfo, DetailedLayoutInfo, Layout, LayoutContainingBlock,
     LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
@@ -34,6 +35,7 @@ pub(super) struct Solve<'a> {
     pub(super) viewport: ViewportMetrics,
     pub(super) root_direction: Direction,
     pub(super) capped: Option<(NodeId, Size<Option<f32>>)>,
+    pub(super) fixed_root: Option<(NodeId, Size<f32>)>,
     pub(super) measure: &'a mut Measure<'a>,
 }
 
@@ -50,9 +52,31 @@ impl Solve<'_> {
         let id = node_id(id);
         let direction = self.nodes[id].direction.unwrap_or(self.root_direction);
         let (mut style, _) = self.styles[id].to_taffy(direction, self.viewport, grid);
+        if let Some((_, size)) = self.fixed_root.filter(|(root, _)| *root == id) {
+            style.min_size = size.map(LengthPercentageAuto::length);
+            style.max_size = style.min_size;
+            style.size = style.min_size.map(Into::into);
+        }
         if let Some((_, size)) = self.capped.filter(|(root, _)| *root == id) {
-            use taffy::prelude::{auto, length};
-            style.max_size = size.map(|cap| cap.map_or_else(auto, length));
+            let constrain = |authored: LengthPercentageAuto, cap: Option<f32>| {
+                cap.map_or(authored, |cap| {
+                    let raw = authored.into_raw();
+                    let resolved = match raw.tag() {
+                        CompactLength::LENGTH_TAG => raw.value(),
+                        CompactLength::PERCENT_TAG => raw.value() * cap,
+                        _ => cap,
+                    };
+                    LengthPercentageAuto::length(resolved.min(cap))
+                })
+            };
+            style.max_size = style.max_size.zip_map(size, constrain);
+            style.min_size = style.min_size.zip_map(size, |min, cap| {
+                if min.is_auto() {
+                    min
+                } else {
+                    constrain(min, cap)
+                }
+            });
         }
         style
     }

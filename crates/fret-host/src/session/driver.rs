@@ -364,8 +364,10 @@ impl<A: HostApp> Driver<A> {
             }
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             let screen = window.coordinates.surface();
-            if window.extracted != Some(surface) {
-                window.layout_ui(ui);
+            let mut input = window.frame_input(ui, dt);
+            input.force_extract = window.extracted != Some(surface);
+            if input.force_extract {
+                ui.layout_with_app(surface, input, &mut self.app);
             }
             let redraw = self.app.before_frame(surface, ui, gpu, &mut encoder, screen, dt);
             #[cfg(feature = "vello")]
@@ -376,9 +378,7 @@ impl<A: HostApp> Driver<A> {
             self.app.vector_frame(surface, ui, VectorFrame {
                 renderer: &mut gpu.renderer, prepass: &mut prepass, encoder: &mut encoder, screen,
             })?;
-            let mut input = window.frame_input(ui, dt);
-            input.force_extract = window.extracted != Some(surface);
-            ui.step(input, self.app.frame_mounts(surface))?;
+            ui.step_with_app(surface, input, &mut self.app)?;
             window.extracted = Some(surface);
             window.set_ui_cursor(ui.tree.cursor_icon());
             gpu.prepare(ui, window, screen)?;
@@ -471,7 +471,8 @@ impl<A: HostApp> Driver<A> {
             let Some((window, surface, ui)) = self.session.active_mut(id)
             else { return InputResponse::default(); };
             let caret_changed = window.caret_clock.tick(ui, Instant::now());
-            if let Err(error) = refresh_input_layout(ui, &event, self.app.frame_mounts(surface), |ui| window.layout_ui(ui)) {
+            let input = window.frame_input(ui, 0.0);
+            if let Err(error) = refresh_input_layout(ui, &event, surface, input, &mut self.app) {
                 if caret_changed { window.window.request_redraw(); }
                 self.app.on_error(id, &error.to_string());
                 return InputResponse::default();
@@ -889,7 +890,8 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                         }
                     };
                     if window.cursor.and_then(|cursor| window.point(cursor)).is_some() {
-                        self.mouse(event_loop, id, Mouse::Wheel(delta));
+                        let modifiers = input_modifiers(window.modifiers);
+                        self.mouse(event_loop, id, Mouse::Wheel(delta, modifiers));
                     }
                 }
                 WindowEvent::HoveredFile(path) => window.files.hover(path),

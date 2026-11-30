@@ -8,7 +8,8 @@ use smallvec::{SmallVec, smallvec};
 use smol_str::{SmolStr, format_smolstr};
 
 use super::expand::{Expansion, Scope};
-use super::style::{find_prop, kind, refresh_node};
+use super::semantics::{self, LinkIndex, SemanticProperty};
+use super::style::{OVERFLOW_AXES, find_prop, kind, refresh_node};
 use super::{
     CustomTagSpec, Desired, MountDelta, MountOwnership, MountedNode, Program, Property,
     PropertyValue, ThemeStack, canonical_property,
@@ -74,6 +75,7 @@ pub(super) type ActiveProps = SmallVec<[(SmolStr, UiValue); 2]>;
 data_records! { [Default] pub(crate) struct MountChanges {
     pub(crate) structural_dirty: bool,
     values: FxHashMap<NodeId, ActiveProps>, pending: FxHashMap<NodeId, Change>,
+    semantics: FxHashMap<NodeId, SmallVec<[SemanticProperty; 2]>>,
     sessions_reset: FxHashSet<NodeId>,
 } }
 impl MountChanges {
@@ -82,8 +84,24 @@ impl MountChanges {
         pub(crate) fn prop(&self, id: NodeId, name: &str) -> Option<&UiValue> = find_prop(self.props(id), name);
         fn changed(&mut self, id: NodeId) -> () = { self.pending.entry(id).or_insert(Change::Properties); };
     }
+    pub(super) fn mark_semantics(&mut self, id: NodeId, field: SemanticProperty) {
+        let pending = self.semantics.entry(id).or_default();
+        if !pending.contains(&field) {
+            pending.push(field);
+        }
+    }
     pub(super) fn replace(&mut self, id: NodeId, values: ActiveProps, effects_changed: bool) {
-        if self.props(id) != values.as_slice() || effects_changed {
+        let old = self.props(id);
+        if old != values.as_slice() || effects_changed {
+            let changed: SmallVec<[_; 2]> = old
+                .iter()
+                .chain(&values)
+                .filter_map(|(name, _)| SemanticProperty::from_name(name))
+                .filter(|field| find_prop(old, field.name()) != find_prop(&values, field.name()))
+                .collect();
+            for field in changed {
+                self.mark_semantics(id, field);
+            }
             self.changed(id);
             self.values.insert(id, values);
         }
@@ -96,12 +114,16 @@ impl MountChanges {
             && current != value
         {
             current.clone_from(value);
+            if let Some(field) = SemanticProperty::from_name(prop) {
+                self.mark_semantics(id, field);
+            }
             self.changed(id);
         }
     }
     accessors! {
         fn remove(&mut self, id: NodeId, host_container: bool) -> () = {
             self.values.remove(&id);
+            self.semantics.remove(&id);
             self.sessions_reset.remove(&id);
             if self.pending.remove(&id) != Some(Change::Spawned) || host_container { self.pending.insert(id, Change::Removed); }
         };
@@ -116,7 +138,7 @@ data_records! {
     [] pub struct MountedBlueprint {
         tree: TreeId, store: StoreId, root: NodeId, template: SmolStr, namespace: MountId, program: Program,
         nodes: SparseSecondaryMap<NodeId, MountedNode>, token: MountToken, themes: ThemeStack,
-        dropped_mounts: Weak<DroppedMounts>,
+        links: Option<Box<LinkIndex>>, dropped_mounts: Weak<DroppedMounts>,
     }
 }
 
@@ -156,10 +178,18 @@ impl MountedBlueprint {
             Span::default().ensure(self.tree == tree.id(), "mount belongs to a different UI tree")?;
             self.check_store(store)
         };
-        /// Returns the authored value after the latest binding flush. Edge shorthands expose their longhands.
+        /// Returns the authored value after the latest binding flush. Shorthands expose their longhands.
+        /// `overflow` returns a value when both authored axes agree.
         pub fn active_prop(&self, store: &DataStore, id: NodeId, prop: &str) -> Option<UiValue> = {
             self.check_store(store).ok()?;
-            store.mount_changes(self.token)?.prop(id, canonical_property(self.tag(id)?, prop)).cloned()
+            let prop = canonical_property(self.tag(id)?, prop);
+            let changes = store.mount_changes(self.token)?;
+            if prop == "overflow" {
+                let [x, y] = OVERFLOW_AXES;
+                let value = changes.prop(id, x)?;
+                return (changes.prop(id, y) == Some(value)).then(|| value.clone());
+            }
+            changes.prop(id, prop).cloned()
         };
         /// Returns applicable motion or cue declarations in ascending cascade order.
         pub fn style_declarations(&self, id: NodeId, name: &str) -> impl Iterator<Item = &[Entry]> =
@@ -172,7 +202,9 @@ impl MountedBlueprint {
             let node = self.nodes.get(id)?;
             let property = canonical_property(&node.tag, property);
             node.props.iter().rev().find_map(|Property(name, _, states, span)| {
-                let applies = name == property || edges(name).is_some_and(|(group, sides)| name == group && sides.contains(&property));
+                let applies = name == property
+                    || name == "overflow" && OVERFLOW_AXES.contains(&property)
+                    || edges(name).is_some_and(|(group, sides)| name == group && sides.contains(&property));
                 (applies && node.state.contains(*states)).then_some(*span).flatten()
             })
         };
@@ -253,10 +285,29 @@ impl MountedBlueprint {
         store: &mut DataStore,
         derived: usize,
     ) -> FlushStats {
+        if let Some(links) = &mut self.links {
+            links.queue_removals(tree, store.mount_changes_mut(self.token));
+        }
+        self.refresh_semantics(tree, store);
         self.refresh_pseudo(tree, store);
-        let stats = store.flush_bindings(tree, derived, Some(self.token));
+        let mut stats = store.flush_bindings(tree, derived, Some(self.token));
+        stats.bindings_patched += self.refresh_semantics(tree, store);
         self.refresh_pseudo(tree, store);
         stats
+    }
+
+    fn refresh_semantics(&self, tree: &mut UiTree, store: &mut DataStore) -> usize {
+        let changes = store.mount_changes_mut(self.token);
+        if changes.semantics.is_empty() {
+            return 0;
+        }
+        let mut pending = std::mem::take(&mut changes.semantics);
+        let patched = pending
+            .drain()
+            .map(|(id, fields)| semantics::apply(tree, id, &fields, changes, self.links.as_deref()))
+            .sum();
+        changes.semantics = pending;
+        patched
     }
 
     fn refresh_pseudo(&mut self, tree: &mut UiTree, store: &mut DataStore) {
@@ -269,6 +320,7 @@ impl MountedBlueprint {
                 refresh_node(tree, store, id, node, self.token, false, &mut []);
             }
         }
+        self.refresh_semantics(tree, store);
     }
     accessors! {
         /// Previews a cascade state while preserving the tree's actual input state.
@@ -280,6 +332,7 @@ impl MountedBlueprint {
             node.forced = forced;
             if node.sync_pseudo(tree.pseudo_state(id)) {
                 refresh_node(tree, store, id, node, self.token, false, &mut []);
+                self.refresh_semantics(tree, store);
             }
             true
         };
@@ -309,6 +362,7 @@ impl MountedBlueprint {
                 _ => return false,
             }
             refresh_node(tree, store, id, node, self.token, false, &mut []);
+            self.refresh_semantics(tree, store);
             true
         };
         /// Removes the mount from its owning tree and returns its final delta.
@@ -316,6 +370,7 @@ impl MountedBlueprint {
         pub fn unmount(&mut self, tree: &mut UiTree, store: &mut DataStore) -> MountDelta = {
             if self.check_owner(tree, store).is_err() || store.mount_changes(self.token).is_none() { return MountDelta::default(); }
             let root = std::mem::take(&mut self.root);
+            self.links = None;
             self.remove(tree, store, root);
             for (id, node) in self.nodes.drain() {
                 store.mount_changes_mut(self.token).remove(id, node.host_container);
@@ -343,7 +398,8 @@ impl MountedBlueprint {
                 let tokens = (themes.is_some() || replacement.is_some())
                     .then(|| program.install_tokens(next_themes, store, namespace, &sources.tokens)).transpose()?;
                 let mut expansion = Expansion { program, store, namespace, themes: next_themes,
-                    watched: FxHashSet::default(), scoped_tokens: FxHashSet::default(), visits: 0, bindings: 0 };
+                    watched: FxHashSet::default(), scoped_tokens: FxHashSet::default(), visits: 0, bindings: 0,
+                    link_scope: 0, has_links: false };
                 let definitions = replacement.as_ref().map(|(_, writes)| expansion.install(&sources.definitions, writes)).transpose()?;
                 let derived = expansion.store.settle(definitions.as_ref().map(|defs| &defs.computed))?;
                 let desired = if rebuild {
@@ -351,7 +407,7 @@ impl MountedBlueprint {
                     let nodes = expansion.children(&Scope::default(), template, 1)?;
                     for &id in sources.scoped_tokens.difference(&expansion.scoped_tokens) { expansion.store.reset_source(id); }
                     sources.scoped_tokens = expansion.scoped_tokens;
-                    Some((nodes, expansion.watched))
+                    Some((nodes, expansion.watched, expansion.has_links))
                 } else { None };
                 if let Some(defs) = definitions { sources.definitions = defs; }
                 if let Some(tokens) = tokens { sources.tokens = tokens; }
@@ -361,7 +417,7 @@ impl MountedBlueprint {
             let (desired, derived) = prepared?;
             if let Some(themes) = themes { self.themes = themes; }
             store.sync_tree_language(tree);
-            let Some((desired, watched)) = desired else {
+            let Some((desired, watched, has_links)) = desired else {
                 return Ok(self.flush_changes(tree, store, derived));
             };
             store.watch(self.token, watched);
@@ -378,7 +434,11 @@ impl MountedBlueprint {
                 }));
             }
             let mut resets = SessionResets { reload: replacement.is_some(), ..Default::default() };
+            self.links = has_links.then(Box::default);
             self.reconcile(tree, store, self.root, desired, false, &mut resets)?;
+            if let Some(links) = &mut self.links {
+                links.finish(tree, store.mount_changes_mut(self.token));
+            }
             let stats = self.flush_changes(tree, store, derived);
             for (seat, id) in resets.focus {
                 tree.recover_reset_focus(seat, id, |id| resets.nodes.contains(&id)
@@ -473,6 +533,14 @@ impl MountedBlueprint {
             node.state = tree.pseudo_state(id);
             let old = self.nodes.insert(id, node);
             let node = &mut self.nodes[id];
+            if let Some(links) = &mut self.links {
+                links.register(
+                    item.link_scope,
+                    id,
+                    item.explicit_id.then_some(&node.identity.key),
+                    item.has_links,
+                );
+            }
             let changed = old.is_none_or(|old| {
                 node.effects = old.effects;
                 if !reset {
@@ -574,7 +642,7 @@ accessors! {
         let mut mounted = MountedBlueprint {
             tree: tree.id(), store: store.id(), root: NodeId::default(), template: template.into(), namespace,
             program: Program::default(),
-            nodes: SparseSecondaryMap::new(), token, themes: ThemeStack::new(), dropped_mounts,
+            nodes: SparseSecondaryMap::new(), token, themes: ThemeStack::new(), links: None, dropped_mounts,
         };
         if let Err(error) = mounted.apply(tree, store, Some((program, &FxHashSet::default())), None) {
             mounted.unmount(tree, store);

@@ -48,7 +48,7 @@ Because `.fret` templates and `UiSchema` rows are declarative, binding dependenc
 - **Read gating**: Incoming `DataStore` updates skip writing back into a node while `TextEditState::is_editing` is active.
 - **Write path**: All user commands emit a single canonical `UiAction` enum (no legacy flat-struct compat wrapper) tagged with `ChangeSource` (`Mouse | Touch | Gamepad | Keyboard | Programmatic | Agent`) and `EditPhase` (`Begin | Live | Commit | Cancel`) (`vercel-ui`):
   - `UiAction::Trigger { source, action, source_kind }`
-  - `UiAction::SetPath { source, path, value, phase, source_kind }`
+  - `UiAction::SetPath { source, path, mode, phase, source_kind }` carries `EditMode::Absolute` or `EditMode::RelativeDelta`.
   - `UiAction::DragDrop { source, target, payload, zone, source_kind }` (M4)
 - `PathOrigin::Local` writes auto-apply inside `fret-data` before host drain; `PathOrigin::Host` writes are drained once per frame by the host engine, enabling single-transaction Undo/Redo coalescing (`Begin..Live..Commit`) and canonical clamping with zero echo loops.
 - Non-command audio/haptic cues (`cue-hover`, `cue-click`, etc.) drain via a separate `UiTree::drain_cues()` queue ([ADR-0007](./0007-unified-input-focus-keymaps-and-dnd.md)) so sensory feedback never pollutes Undo/Redo or game-command logs.

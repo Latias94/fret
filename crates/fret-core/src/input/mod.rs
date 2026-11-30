@@ -25,7 +25,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    NodeId, NodeKind, PathId, PseudoState, UiTree, UiValue, Utf16Range,
+    NodeId, NodeKind, PathId, UiTree, UiValue, Utf16Range,
     behaviors::{FocusCause, Interaction},
     tree::{accessors, records},
 };
@@ -51,6 +51,14 @@ records! {
     /// Edit lifecycle enabling Undo/Redo coalescing across continuous drags (`ADR-0002`).
     pub enum EditPhase { Begin, Live, #[default] Commit, Cancel, }
 
+    #[derive(Clone, PartialEq, Serialize, Deserialize)]
+    /// Value or numeric change carried by a path edit.
+    pub enum EditMode {
+        Absolute(UiValue),
+        /// Cumulative change from each target's value at `Begin`. `Cancel` restores those values.
+        RelativeDelta(f64),
+    }
+
     #[derive(Clone, PartialEq, Copy, Eq, Default)]
     /// When a two-way property sends its committed value to the store.
     pub enum CommitPolicy {
@@ -62,7 +70,7 @@ records! {
     pub struct WriteBinding { pub path: PathId, pub commit: CommitPolicy, }
     #[derive(Clone, PartialEq)]
     pub struct ValueEdit {
-        pub value: UiValue, pub phase: EditPhase, pub trigger: CommitPolicy, pub source_kind: ChangeSource,
+        pub mode: EditMode, pub phase: EditPhase, pub trigger: CommitPolicy, pub source_kind: ChangeSource,
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
     pub struct Modifiers { pub shift: bool, pub ctrl: bool, pub alt: bool, pub meta: bool, }
@@ -102,7 +110,7 @@ records! {
     #[non_exhaustive]
     pub enum UiAction {
         Trigger { source: NodeId, action: ActionId, source_kind: ChangeSource },
-        SetPath { source: NodeId, path: PathId, value: UiValue, phase: EditPhase, source_kind: ChangeSource },
+        SetPath { source: NodeId, path: PathId, mode: EditMode, phase: EditPhase, source_kind: ChangeSource },
         /// A foreign source has no local node ID. Its identity travels in the payload.
         DragDrop { source: Option<NodeId>, target: NodeId, payload: DragPayload, zone: DropZone, source_kind: ChangeSource },
         ExternalFileDrop { target: NodeId, #[serde(with = "files::paths")] paths: Vec<PathBuf> },
@@ -197,8 +205,35 @@ impl PointerId {
 
 impl WriteBinding {
     accessors! {
-        pub(crate) fn action(self, source: NodeId, value: UiValue, phase: EditPhase, source_kind: ChangeSource) -> UiAction =
-            UiAction::SetPath { source, path: self.path, value, phase, source_kind };
+        pub(crate) fn action(self, source: NodeId, mode: EditMode, phase: EditPhase, source_kind: ChangeSource) -> UiAction =
+            UiAction::SetPath { source, path: self.path, mode, phase, source_kind };
+    }
+}
+
+impl EditMode {
+    /// Resolves the value to apply on `Live` or `Commit` using the caller's baseline.
+    /// Integer deltas round to the nearest integer and saturate when added to an `I64`.
+    pub fn apply_to(&self, baseline: &UiValue) -> Option<UiValue> {
+        let delta = match self {
+            Self::Absolute(value) => return Some(value.clone()),
+            Self::RelativeDelta(delta) => *delta,
+        };
+        if !delta.is_finite() {
+            return None;
+        }
+        match baseline {
+            UiValue::I64(base) => {
+                let value = i128::from(*base).saturating_add(delta.round() as i128);
+                Some(UiValue::I64(
+                    value.clamp(i64::MIN.into(), i64::MAX.into()) as i64
+                ))
+            }
+            UiValue::F64(base) => {
+                let value = base + delta;
+                value.is_finite().then_some(UiValue::F64(value))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -241,28 +276,28 @@ devices! {
 }
 
 macro_rules! input_events {
-    (pointer { $($event:ident => $phase:ident($arg:ident: $ty:ty),)* }
+    (pointer { $($event:ident => $phase:ident($($arg:ident: $ty:ty),+),)* }
      other { $($other:tt)* }) => {
         /// Surface-local input. Hosts map platform events before dispatch.
         #[derive(Debug, Clone, PartialEq)]
         #[non_exhaustive]
         pub enum InputEvent {
-            $($event { id: PointerId, x: f32, y: f32, $arg: $ty },)*
+            $($event { id: PointerId, x: f32, y: f32, $($arg: $ty),+ },)*
             $($other)*
         }
 
         #[derive(Debug, Clone, Copy)]
-        pub enum PointerPhase { $($phase($ty),)* }
+        pub enum PointerPhase { $($phase($($ty),+),)* }
         impl PointerPhase {
-            fn event(self) -> EventKind { match self { $(Self::$phase(_) => EventKind::$event,)* } }
+            fn event(self) -> EventKind { match self { $(Self::$phase(..) => EventKind::$event,)* } }
             pub fn at(self, id: PointerId, [x, y]: [f32; 2]) -> InputEvent {
-                match self { $(Self::$phase($arg) => InputEvent::$event { id, x, y, $arg },)* }
+                match self { $(Self::$phase($($arg),+) => InputEvent::$event { id, x, y, $($arg),+ },)* }
             }
         }
         impl InputEvent {
             fn pointer(&self) -> Option<PointerInput> {
                 match *self {
-                    $(Self::$event { id, x, y, $arg } => Some(PointerInput { id, point: [x, y], phase: PointerPhase::$phase($arg) }),)*
+                    $(Self::$event { id, x, y, $($arg),+ } => Some(PointerInput { id, point: [x, y], phase: PointerPhase::$phase($($arg),+) }),)*
                     _ => None,
                 }
             }
@@ -300,7 +335,7 @@ input_events! {
         PointerMove => Move(delta: [f32; 2]),
         PointerDown => Down(button: PointerButton),
         PointerUp => Up(button: PointerButton),
-        Wheel => Wheel(delta: [f32; 2]),
+        Wheel => Wheel(delta: [f32; 2], modifiers: Modifiers),
     }
     other {
         PointerLeave { id: PointerId },
@@ -353,7 +388,7 @@ records! {
     #[derive(Clone, Copy)]
     struct Press { point: [f32; 2], owner: NodeId, count: u8 }
     #[derive(Clone, Copy)]
-    struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: bool }
+    struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll> }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ButtonState { Held, Suppressed, AwaitRelease, }
     #[derive(Clone, Copy)]
@@ -421,10 +456,13 @@ impl UiTree {
         pub fn drain_cues(&mut self) -> Vec<UiCue> = std::mem::take(&mut self.input.cues);
         pub fn emit_action(&mut self, action: UiAction) -> () = {
             // Check on admission so a queued write stays bounded after its source is removed.
-            if let UiAction::SetPath { source, value, .. } = &action
-                && self.input.nodes.get(*source).and_then(|node| node.action_string_limit)
-                    .is_some_and(|max| !value.strings_fit(max)) {
-                return;
+            if let UiAction::SetPath { source, mode, .. } = &action {
+                match mode {
+                    EditMode::Absolute(value) if self.input.nodes.get(*source).and_then(|node| node.action_string_limit)
+                        .is_some_and(|max| !value.strings_fit(max)) => return,
+                    EditMode::RelativeDelta(delta) if !delta.is_finite() => return,
+                    _ => {}
+                }
             }
             self.input.actions.push(action);
         };
@@ -456,7 +494,7 @@ impl UiTree {
         fn cancel_bound_edits(&mut self, source: NodeId, source_kind: ChangeSource) -> () = {
             if let Some(node) = self.input.nodes.get(source) {
                 self.input.actions.extend(node.bindings.iter().map(|(_, binding)| {
-                    binding.action(source, UiValue::Null, EditPhase::Cancel, source_kind)
+                    binding.action(source, EditMode::Absolute(UiValue::Null), EditPhase::Cancel, source_kind)
                 }));
             }
         };
@@ -505,7 +543,7 @@ impl UiTree {
         if edit.phase != EditPhase::Cancel && binding.commit != edit.trigger {
             return false;
         }
-        self.emit_action(binding.action(source, edit.value, edit.phase, edit.source_kind));
+        self.emit_action(binding.action(source, edit.mode, edit.phase, edit.source_kind));
         true
     }
     accessors! {
@@ -546,7 +584,7 @@ impl UiTree {
         fn bubble(&mut self, path: &[NodeId], event: &EventKind, source: ChangeSource) -> bool =
             path.iter().any(|&id| self.trigger(id, event, source));
         fn disabled_in(&self, path: &[NodeId]) -> Option<NodeId> =
-            path.iter().copied().find(|&id| self.pseudo_state(id).contains(PseudoState::DISABLED));
+            path.iter().copied().find(|&id| self.locally_disabled(id));
         pub(crate) fn interactive_viewport(&self, id: NodeId) -> bool =
             matches!(self.kind(id), Some(NodeKind::Viewport { interactive: true, .. }));
         fn blur_pointer_focus(&mut self, root: NodeId) -> () = {

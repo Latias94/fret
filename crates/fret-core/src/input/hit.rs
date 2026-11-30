@@ -1,5 +1,5 @@
 use crate::{
-    NodeId, PointerEvents, UiTree,
+    NodeId, PointerEvents, PseudoState, UiTree,
     behaviors::LayerKind,
     layout::{Display, EdgeInsets},
     semantics::SemanticsFlags,
@@ -140,7 +140,7 @@ impl UiTree {
     ) -> (Option<NodeId>, bool) {
         if !point.into_iter().all(f32::is_finite)
             || (!INSPECT && !self.is_available(root))
-            || (INSPECT && self.semantic_flags(root).contains(SemanticsFlags::HIDDEN))
+            || (INSPECT && self.has_presentation_flag(root, SemanticsFlags::HIDDEN))
         {
             return (None, false);
         }
@@ -150,7 +150,7 @@ impl UiTree {
             if !INSPECT
                 && (layer.kind == LayerKind::Tooltip
                     || self
-                        .availability_flags(layer.root)
+                        .interaction_flags(layer.root)
                         .intersects(SemanticsFlags::HIDDEN | SemanticsFlags::DISABLED)
                     || shield
                         .is_some_and(|group| self.layers().menu_group(layer.root) != Some(group)))
@@ -158,9 +158,10 @@ impl UiTree {
                 continue;
             }
             if INSPECT
-                && self
-                    .semantic_flags(layer.root)
-                    .intersects(SemanticsFlags::DEBUG_OVERLAY | SemanticsFlags::HIDDEN)
+                && self.has_presentation_flag(
+                    layer.root,
+                    SemanticsFlags::DEBUG_OVERLAY | SemanticsFlags::HIDDEN,
+                )
             {
                 continue;
             }
@@ -196,6 +197,7 @@ impl UiTree {
                 flags.contains(SemanticsFlags::DEBUG_OVERLAY)
             } else {
                 style.pointer_events == PointerEvents::None
+                    || self.pseudo_state(root).contains(PseudoState::EXITING)
             }
         {
             return None;
@@ -205,8 +207,11 @@ impl UiTree {
         let [x, y] = inverse.point(point);
         let inside = drawable && bounds.contains(x, y);
         let mut best = None;
-        if inside || !style.clips_children() {
-            let scroll = self.scroll_offset(root);
+        let [clips_x, clips_y] = style.clip_axes();
+        let in_x = bounds.width > 0.0 && (bounds.x..=bounds.x + bounds.width).contains(&x);
+        let in_y = bounds.height > 0.0 && (bounds.y..=bounds.y + bounds.height).contains(&y);
+        if (!clips_x || in_x) && (!clips_y || in_y) {
+            let scroll = self.visual_scroll_offset(root);
             let child_inverse = Affine2d::translation(scroll).compose(inverse);
             for child in self.inline_children(root).rev() {
                 let z = self.styles[child].z_index;
@@ -253,10 +258,13 @@ impl UiTree {
             .skip(1)
             .filter(|&node| self.styles[node].clips_children())
         {
-            let Some(overlap) = self
-                .visual_bounds(clip)
-                .and_then(|clip| clip.intersection(visible))
-            else {
+            let Some(overlap) = self.node_to_surface(clip).and_then(|world| {
+                let bounds = crate::layout::scroll::clip_rect(
+                    self.bounds[clip],
+                    self.styles[clip].clip_axes(),
+                );
+                world.bounds(bounds).intersection(visible)
+            }) else {
                 return false;
             };
             visible = overlap;

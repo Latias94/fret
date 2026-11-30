@@ -1,15 +1,37 @@
-use super::{HostedSurface, anchor_bounds, popup_dismissals, popup_frame};
+use super::{HostedSurface, NativePopup, anchor_bounds, popup_dismissals};
 use crate::dock::{Dockspace, HostWindowId, PresentationOutcome, PresentationReceipt, SurfaceId};
 use crate::session::{HostApp, driver::suspend_surface, frame_input};
 use fret_core::behaviors::{KeepLifecycle, Layer, LayerKind, Placement, PlacementSide};
-use fret_core::layout::{Display, Length};
+use fret_core::layout::{AvailableSpace, Display, Length, Size};
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
-use fret_core::{NodeKind, NodeStyle, UiTree};
+use fret_core::text::ResolvedTextStyle;
+use fret_core::{NodeId, NodeKind, NodeStyle, UiTree};
 use fret_render::{Color, Rect, UiSurface};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 #[test]
 fn a_measured_popup_can_outgrow_its_owner_and_fit_a_negative_coordinate_monitor() {
+    const POPUP: SurfaceId = SurfaceId(4);
+    struct App;
+    impl HostApp for App {
+        fn measure(
+            &mut self,
+            surface: SurfaceId,
+            _: NodeId,
+            _: &NodeKind,
+            _: ResolvedTextStyle<'_>,
+            _: Size<Option<f32>>,
+            available: Size<AvailableSpace>,
+        ) -> Size<f32> {
+            assert_eq!(surface, POPUP);
+            let width = available.width.into_option().unwrap_or(0.0);
+            Size {
+                width,
+                height: width * 0.25 + 5.0,
+            }
+        }
+    }
+
     let working_area = Rect::new(-1600.0, 40.0, 1600.0, 850.0);
     let anchor = Rect::new(-480.0, 780.0, 65.0, 30.0);
     let placement = Placement {
@@ -23,34 +45,35 @@ fn a_measured_popup_can_outgrow_its_owner_and_fit_a_negative_coordinate_monitor(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
             style.width = Length::Px(340.0);
-            style.height = Length::Px(90.0);
         }),
     );
     let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
     let scale = 1.25;
-    ui.layout_with_placement(
-        UiSurface::ScreenOverlay {
-            width: working_area.width / scale,
-            height: working_area.height / scale,
-            scale_factor: scale,
-        },
-        Some(placement),
-    );
-    let measured = ui.tree.bounds(root).unwrap();
-    let frame = popup_frame(
-        anchor,
-        [measured.width, measured.height],
-        working_area,
-        scale,
+    let request = NativePopup {
+        owner: HostWindowId::PRIMARY,
+        surface: POPUP,
+        anchor: root,
         placement,
-    )
-    .unwrap();
+        working_area: None,
+    };
+    let frame = request
+        .measure(&mut ui, &mut App, anchor, working_area, scale)
+        .unwrap();
     assert_eq!(frame.position, PhysicalPosition::new(-480, 655));
     assert_eq!(frame.size, PhysicalSize::new(425, 112));
     assert!(
         frame.size.width > 300,
         "popup would be clipped to its owner's 300px client area"
     );
+
+    let narrow_area = Rect::new(-780.0, 40.0, 400.0, 850.0);
+    let frame = request
+        .measure(&mut ui, &mut App, anchor, narrow_area, scale)
+        .unwrap();
+    assert_eq!(frame.size, PhysicalSize::new(380, 101));
+    let input = request.frame_input(root, narrow_area, scale, 0.0);
+    ui.step_with_app(POPUP, input, &mut App).unwrap();
+    assert_eq!(ui.tree.bounds(root), Some(Rect::new(0.0, 0.0, 304.0, 81.0)));
 }
 
 #[test]
