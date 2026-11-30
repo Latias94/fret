@@ -788,12 +788,15 @@ impl UiTree {
         let changed = edit(kind);
         if changed == Some(true) {
             let is_text = kind.text_content().is_some();
-            if let NodeKind::Text(text) = kind {
-                if let Some(state) = self.text_edits.get_mut(id) {
-                    state.sync(text.clone());
+            if let Some(state) = self.text_edits.get_mut(id) {
+                match kind {
+                    NodeKind::Text(text) => state.sync(text.clone()),
+                    NodeKind::RichText(rich) if state.selectable() => state.sync(rich.text.clone()),
+                    _ => {
+                        self.text_edits.remove(id);
+                        self.finished_editing.insert(id);
+                    }
                 }
-            } else if self.text_edits.remove(id).is_some() {
-                self.finished_editing.insert(id);
             }
             let mut flags = PAINT_A11Y;
             flags.set(Dirty::LAYOUT, was_text || is_text);

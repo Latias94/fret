@@ -41,6 +41,9 @@ UI frameworks frequently degrade in both latency and maintainability when they w
   - `TextEditConfig` selects single-line or multiline editing. A multiline editor accepts Enter and can submit on Primary+Enter. A single-line paste removes CR and LF.
   - Secret text shapes the configured replacement glyph for each grapheme. The same byte-boundary map drives paint, hit-testing, selections, and UTF-16 candidate geometry. `UiTree::ime_query(root, &mut text)` reports `ImePurpose::Password` for secret editors.
   - An editor pans inside its content box to reveal the caret. Focusing a node or moving an active caret also reveals it in enclosing scroll views.
+  - The focused editor owns Undo and Redo. It retains bounded text deltas with selection and affinity, coalescing adjacent typed graphemes and consecutive deletions. Pasting and committing composition each form their own edit.
+  - Window deactivation preserves the editor session and dims its selection. Changing the focused node commits pending composition under the binding's commit policy. Escape cancels the composition and restores its replaced text and selection. Native IME updates are sent when the effective purpose, enablement, or cursor area changes.
+  - `tick_caret(dt)` advances the virtual caret and multi-click clock. An active caret blinks unless reduced motion is enabled. Selectable plain or rich prose exposes selection and copy without a write session.
   - `copy_selection`, `cut_selection`, and `paste_text` take the surface root and enforce the current interaction scope, editing eligibility, and active preedit rules. Secret fields suppress clipboard export.
 - Reject conflicting accessibility text edits while IME preedit composition is active so CJK composition is never dropped or double-committed.
 

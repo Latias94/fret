@@ -22,6 +22,7 @@ use super::NativeKey;
 use super::gpu::VectorFrame;
 use super::gpu::gpu_error;
 use super::input::{ime_input, mouse_button, refresh_input_layout, surface_input};
+use super::key::input_modifiers;
 use super::window::{live_window, native_drop_target, window_attributes};
 use super::{
     HostApp, HostCommand, HostError, HostEvent, HostSession, HostedSurface, LockOwner,
@@ -264,7 +265,9 @@ impl<A: HostApp> Driver<A> {
                 return;
             }
             if self.session.windows[&id].active != Some(surface) { self.session.clear_drag(event_loop, Some(id)); }
-            let previous = self.session.windows.get_mut(&id).expect("presented window").show(Some(surface));
+            let now = Instant::now();
+            let previous = self.session.windows.get_mut(&id).expect("presented window")
+                .show(Some(surface), &mut self.session.surfaces, now);
             if let Some(previous) = previous.filter(|&old| old != surface) {
                 self.suspend(event_loop, previous);
             }
@@ -276,7 +279,7 @@ impl<A: HostApp> Driver<A> {
                         if binding.surface == surface { host.drag.rebind(source, id); }
                         host.clear_drag(event_loop, Some(source));
                         let window = host.windows.get_mut(&source).expect("presented source");
-                        window.show(None);
+                        window.show(None, &mut host.surfaces, now);
                         window.extracted = None;
                         let next = host.dock.surfaces(source).find(|&next| restore_surface(&mut self.app, &mut host.surfaces, next));
                         window.pending = next.map(|next| (next, None));
@@ -290,11 +293,15 @@ impl<A: HostApp> Driver<A> {
                     self.sync_popups(event_loop, source);
                 }
             }
-            if let Some((ui, _)) = self.session.surfaces.get_mut(&surface)
-                && let Some(focus) = ui.focused.take()
-            {
-                ui.tree.set_focus(Some(focus));
+            if let Some((window, active, ui)) = self.session.active_mut(id) && active == surface {
+                if let Some(focus) = ui.focused.take() {
+                    ui.tree.set_focus(Some(focus));
+                }
+                if ui.tree.has_dirty_visuals() {
+                    window.window.request_redraw();
+                }
             }
+            self.sync_window_input(event_loop, id);
         }
 
         pub(super) fn drop_frame(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
@@ -351,6 +358,10 @@ impl<A: HostApp> Driver<A> {
             let validation = window.pending.is_some().then(|| gpu.device.push_error_scope(wgpu::ErrorFilter::Validation));
             let now = Instant::now();
             let dt = window.frame.replace(now).map_or(0.0, |then| (now - then).as_secs_f32().min(0.1));
+            // The source window owns the clock until a pending presentation is accepted.
+            if window.active == Some(surface) {
+                window.caret_clock.tick(ui, now);
+            }
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             let screen = window.coordinates.surface();
             if window.extracted != Some(surface) {
@@ -459,7 +470,9 @@ impl<A: HostApp> Driver<A> {
         ) -> InputResponse {
             let Some((window, surface, ui)) = self.session.active_mut(id)
             else { return InputResponse::default(); };
+            let caret_changed = window.caret_clock.tick(ui, Instant::now());
             if let Err(error) = refresh_input_layout(ui, &event, self.app.frame_mounts(surface), |ui| window.layout_ui(ui)) {
+                if caret_changed { window.window.request_redraw(); }
                 self.app.on_error(id, &error.to_string());
                 return InputResponse::default();
             }
@@ -584,6 +597,44 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
+    fn sync_window_input(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
+        let Some((window, _, ui)) = self.session.active_mut(id) else {
+            return;
+        };
+        let focused = window.window.has_focus();
+        let modifiers = if focused {
+            input_modifiers(window.modifiers)
+        } else {
+            Default::default()
+        };
+        ui.tree.set_input_modifiers(modifiers);
+        if focused != ui.tree.window_has_focus(ui.root) {
+            self.focus_changed(event_loop, id, focused);
+        }
+    }
+
+    fn focus_changed(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId, focused: bool) {
+        self.check_popup_lifetimes = true;
+        let Some(window) = live_window(&mut self.session.windows, id) else {
+            return;
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        if focused {
+            window.focused_at = Some(Instant::now());
+        }
+        if !focused {
+            window.set_modifiers(NativeModifiers::default(), &mut self.session.surfaces);
+            window.touches.clear();
+            window.files.leave();
+            window.set_lock(LockOwner::None);
+            self.leave_drag_window(event_loop, id);
+        }
+        self.dispatch(event_loop, id, InputEvent::WindowFocus(focused));
+        if !focused && let Some(window) = live_window(&mut self.session.windows, id) {
+            window.disable_ime();
+        }
+    }
+
     fn cancel_drag(&mut self, event_loop: &ActiveEventLoop) {
         if let Some((id, response)) = self.session.clear_drag(event_loop, None) {
             self.actions(event_loop, id, Some(&MOUSE_CANCEL), response);
@@ -680,9 +731,10 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
             }
             let _ = self.session.dock.register(SurfaceId::ROOT, HostWindowId::PRIMARY);
             let window = self.session.windows.get_mut(&HostWindowId::PRIMARY).expect("primary window");
-            window.active = Some(SurfaceId::ROOT);
+            window.show(Some(SurfaceId::ROOT), &mut self.session.surfaces, Instant::now());
             window.window.set_visible(true);
             window.window.request_redraw();
+            self.sync_window_input(event_loop, HostWindowId::PRIMARY);
         }
     }
 
@@ -702,15 +754,17 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     }
                     AccessEventKind::AccessibilityDeactivated => window.a11y.set_active(false),
                     AccessEventKind::ActionRequested(request) => {
-                        let Some((surface, (ui, _))) = window.active.and_then(|surface| {
-                            Some((surface, self.session.surfaces.get_mut(&surface)?))
-                        }) else {
+                        let Some((surface, ui)) = window.active_surface(&mut self.session.surfaces)
+                        else {
                             return;
                         };
+                        let caret_changed = window.caret_clock.tick(ui, Instant::now());
                         let handled =
                             ui.accessibility_action(surface, &mut self.app, &window.a11y, request);
                         if handled {
                             self.actions(event_loop, id, None, InputResponse::default());
+                        } else if caret_changed {
+                            window.window.request_redraw();
                         }
                     }
                 }
@@ -741,7 +795,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 return;
             };
             window.accesskit.process_event(&window.window, &event);
-            if matches!(&event, WindowEvent::Focused(_) | WindowEvent::Resized(_) | WindowEvent::Occluded(_)) {
+            if matches!(&event, WindowEvent::Resized(_) | WindowEvent::Occluded(_)) {
                 self.check_popup_lifetimes = true;
             }
             match event {
@@ -759,6 +813,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 }
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                     window.coordinates.set_dpi(scale_factor);
+                    window.invalidate_ime_area();
                     window.resize(&self.session.gpu.as_ref().expect("window GPU").device, window.window.inner_size());
                 }
                 WindowEvent::Occluded(false) => window.window.request_redraw(),
@@ -774,16 +829,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                     None => {}
                 },
                 WindowEvent::Focused(focused) => {
-                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                    if focused { window.focused_at = Some(Instant::now()); }
-                    if !focused {
-                        window.modifiers = NativeModifiers::default();
-                        window.touches.clear();
-                        window.files.leave();
-                        window.set_lock(LockOwner::None);
-                        self.leave_drag_window(event_loop, id);
-                    }
-                    self.dispatch(event_loop, id, InputEvent::WindowFocus(focused));
+                    self.focus_changed(event_loop, id, focused);
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 WindowEvent::CursorEntered { .. } => {
@@ -859,7 +905,9 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                         self.dispatch(event_loop, id, event);
                     }
                 }
-                WindowEvent::ModifiersChanged(modifiers) => window.modifiers = modifiers,
+                WindowEvent::ModifiersChanged(modifiers) => {
+                    window.set_modifiers(modifiers, &mut self.session.surfaces);
+                }
                 WindowEvent::KeyboardInput {
                     event,
                     is_synthetic,
@@ -878,6 +926,9 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 WindowEvent::Ime(ime) => {
                     if let Some(event) = ime_input(ime) {
                         self.dispatch(event_loop, id, event);
+                    } else if window.invalidate_ime_area() {
+                        // Wayland can activate text input after the first cursor area was sent.
+                        window.window.request_redraw();
                     }
                 }
                 _ => {}
@@ -927,9 +978,16 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
             }
             let draining = self.session.windows.values().any(|window| window.retiring);
             let interval = if draining { Some(4) } else if hovering_files { Some(16) } else { None };
-            event_loop.set_control_flow(interval.map_or(ControlFlow::Wait, |ms| {
-                ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(ms))
-            }));
+            let now = Instant::now();
+            let mut deadline = interval.map(|ms| now + Duration::from_millis(ms));
+            let host = &mut self.session;
+            for window in host.windows.values_mut().filter(|w| !w.retiring && !w.coordinates.pixels.contains(&0)) {
+                let Some((_, ui)) = window.active_surface(&mut host.surfaces) else { continue; };
+                let (changed, caret_deadline) = window.caret_clock.tick_for_wait(ui, now);
+                if changed { window.window.request_redraw(); }
+                deadline = deadline.into_iter().chain(caret_deadline).min();
+            }
+            event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         }
     }
 }

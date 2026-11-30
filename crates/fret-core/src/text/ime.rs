@@ -1,8 +1,12 @@
 use std::ops::Range;
 
 use fret_render::Rect;
+use unicode_segmentation::UnicodeSegmentation;
 
-use super::{Composition, TextLayoutCache, first_line_caret};
+use super::{
+    Composition, TextEditState, TextLayoutCache, first_line_caret,
+    history::{EditKind, EditSelection},
+};
 use crate::{
     NodeId, UiTree,
     behaviors::Interaction,
@@ -35,6 +39,38 @@ records! {
     }
 }
 
+impl TextEditState {
+    fn clear_mark(&mut self) -> bool {
+        let Some(mark) = self.composition.take() else {
+            return false;
+        };
+        self.replace(mark.marked, &mark.replaced);
+        self.restore_selection(mark.selection);
+        true
+    }
+
+    pub(super) fn commit_mark(&mut self, replacement: Option<&str>) -> bool {
+        let Some(mark) = self.composition.take() else {
+            return false;
+        };
+        let text = replacement.unwrap_or(&self.draft[mark.marked.clone()]);
+        let after = EditSelection::at(mark.marked.start + text.len());
+        let changed = self.history.record(
+            mark.marked.start,
+            &mark.replaced,
+            text,
+            [mark.selection, after],
+            EditKind::Isolated,
+        );
+        if let Some(text) = replacement {
+            self.replace(mark.marked, text);
+        } else {
+            self.restore_selection(after);
+        }
+        changed
+    }
+}
+
 impl UiTree {
     /// Sets or clears the composition. The cursor range is UTF-16 relative to `text`.
     pub(crate) fn preedit_text(
@@ -44,43 +80,81 @@ impl UiTree {
         text: &str,
         selected: Option<Utf16Range>,
     ) -> bool {
+        if text.is_empty() {
+            return self.clear_preedit(root, id, true);
+        }
         if !self.can_interact_in(root, id, Interaction::Edit) {
             return false;
         }
         let Some(edit) = self.text_edits.get_mut(id).filter(|edit| edit.is_editing()) else {
             return false;
         };
-        if text.is_empty() {
-            if !edit.clear_mark() {
-                return false;
+        edit.pending_ime_commit = false;
+        let mut mark = edit.composition.take().unwrap_or_else(|| {
+            edit.history.stop_coalescing();
+            let marked = edit.selection();
+            let replaced = edit.draft[marked.clone()].to_owned();
+            Composition {
+                marked,
+                replaced,
+                selection: edit.selection_state(),
             }
-        } else {
-            let mut mark = edit.composition.take().unwrap_or_else(|| {
-                let marked = edit.selection();
-                let replaced = edit.draft[marked.clone()].to_owned();
-                Composition {
-                    marked,
-                    replaced,
-                    selection: edit.selection,
-                }
-            });
-            let start = mark.marked.start;
-            edit.replace(mark.marked, text);
-            mark.marked = start..start + text.len();
-            if let Some(range) = selected.and_then(|range| byte_range(text, range)) {
-                edit.selection = [start + range.start, start + range.end];
-            }
-            edit.composition = Some(mark);
+        });
+        let start = mark.marked.start;
+        edit.replace(mark.marked, text);
+        mark.marked = start..start + text.len();
+        if let Some(range) = selected.and_then(|range| byte_range(text, range)) {
+            edit.selection = [start + range.start, start + range.end];
+        }
+        edit.composition = Some(mark);
+        self.sync_text_draft(id);
+        true
+    }
+
+    pub(crate) fn cancel_preedit(&mut self, root: NodeId, id: NodeId) -> bool {
+        self.clear_preedit(root, id, false)
+    }
+
+    fn clear_preedit(&mut self, root: NodeId, id: NodeId, pending_commit: bool) -> bool {
+        if !self.can_interact_in(root, id, Interaction::Edit) {
+            return false;
+        }
+        let Some(edit) = self.text_edits.get_mut(id).filter(|edit| edit.is_editing()) else {
+            return false;
+        };
+        // Native hosts may clear preedit immediately before the accompanying text commit.
+        edit.pending_ime_commit = pending_commit;
+        edit.history.stop_coalescing();
+        if !edit.clear_mark() {
+            return false;
         }
         self.sync_text_draft(id);
         true
     }
+
+    pub(crate) fn commit_text(
+        &mut self,
+        root: NodeId,
+        id: NodeId,
+        text: &str,
+        source: ChangeSource,
+    ) -> bool {
+        let Some(edit) = self.active_text_edit(id) else {
+            return false;
+        };
+        let range = edit.marked_range().unwrap_or_else(|| edit.selection());
+        let kind = if edit.pending_ime_commit || text.graphemes(true).nth(1).is_some() {
+            EditKind::Isolated
+        } else {
+            EditKind::Typing
+        };
+        self.replace_draft(root, id, range, text, source, kind)
+    }
+
     accessors! {
-        pub(crate) fn commit_text(&mut self, root: NodeId, id: NodeId, text: &str, source: ChangeSource) -> bool =
-            self.active_text_edit(id).map(|edit| edit.marked_range().unwrap_or_else(|| edit.selection()))
-                .is_some_and(|range| self.replace_draft(root, id, range, text, source));
         /// Returns the focused editor's candidate area using the current layout.
         pub fn ime_query(&self, root: NodeId, text: &mut TextLayoutCache) -> Option<ImeQuery> = {
+            if !self.window_has_focus(root) { return None; }
             let node = self.focused()?;
             if !self.can_interact_in(root, node, Interaction::Edit) { return None; }
             let edit = self.active_text_edit(node)?;
@@ -133,7 +207,7 @@ impl UiTree {
                 edit.utf16_byte_range(range).filter(|range| edit.marked_range()
                     .is_none_or(|marked| source == ChangeSource::Keyboard && marked == *range))
             });
-            range.is_some_and(|range| self.replace_draft(root, id, range, text, source))
+            range.is_some_and(|range| self.replace_draft(root, id, range, text, source, EditKind::Isolated))
         };
         /// Returns surface-space geometry for a UTF-16 range using the current layout.
         pub fn bounds_for_range_utf16(&self, id: NodeId, range: Utf16Range, text: &mut TextLayoutCache) -> Option<Rect> = {
@@ -166,7 +240,9 @@ impl UiTree {
             return false;
         };
         let source = ChangeSource::Programmatic;
-        if !self.begin_text(root, id) || !self.replace_draft(root, id, range, replacement, source) {
+        if !self.begin_text(root, id)
+            || !self.replace_draft(root, id, range, replacement, source, EditKind::Isolated)
+        {
             return false;
         }
         let commit = self

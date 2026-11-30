@@ -1,7 +1,7 @@
 use super::{
-    ActionId, ActiveInputDevice, CaptureIntercept, ChangeSource, CommitPolicy, ContextTag,
-    CueTrigger, InputEvent, InputPath, InputResponse, KeyBinding, KeyChord, KeyCode, KeyStroke,
-    NavDirection, SeatId,
+    ActionId, ActiveInputDevice, CaptureIntercept, ChangeSource, ContextTag, CueTrigger,
+    InputEvent, InputPath, InputResponse, KeyBinding, KeyChord, KeyCode, KeyStroke, NavDirection,
+    SeatId,
 };
 use crate::EventKind;
 use crate::{
@@ -89,6 +89,9 @@ impl UiTree {
         use KeyCode::{Arrow, Enter, Escape, Modifier, Space, Tab};
         let seat = event.seat();
         let primary = seat == SeatId::PRIMARY;
+        if let KeyDown { stroke, .. } | KeyUp { stroke } = &event {
+            self.set_input_modifiers(stroke.modifiers);
+        }
         let device = match &event {
             Navigate { device, .. } | Confirm { device, .. } | Cancel { device, .. } => {
                 Some(*device)
@@ -131,31 +134,37 @@ impl UiTree {
         let consumed = match event {
             WindowFocus(false) => {
                 self.reset_key_chord();
-                target.is_some_and(|id| self.finish_text(id, Some(CommitPolicy::Blur), source))
+                self.change_window_focus(root, false);
+                editing.is_some()
                     | (self.drag_surface() == Some(root) && self.end_drag(true).is_some())
                     | self.clear_pointers(root, false)
                     | self.leave_external_files(root).consumed
                     | self.dismiss_blurred_layers(root, source)
             }
-            WindowFocus(true) => target.is_some_and(|id| self.focus_text(root, id)),
+            WindowFocus(true) => {
+                self.change_window_focus(root, true);
+                target.is_some_and(|id| self.focus_text(root, id))
+            }
             ImePreedit {
                 text,
                 selection_utf16,
-            } => editing.is_some_and(|id| {
+            } if self.window_has_focus(root) => editing.is_some_and(|id| {
                 let changed = self.preedit_text(root, id, &text, selection_utf16);
                 if changed {
                     self.reset_key_chord();
                 }
                 changed
             }),
-            TextCommit(text) => editing.is_some_and(|id| self.commit_text(root, id, &text, source)),
+            TextCommit(text) if self.window_has_focus(root) || composing => {
+                editing.is_some_and(|id| self.commit_text(root, id, &text, source))
+            }
             _ if cancel => {
                 primary
                     && ((self.drag_surface() == Some(root) && self.end_drag(true).is_some())
                         || self.input.keymap.pending.take().is_some()
                         || editing
                             .filter(|_| composing)
-                            .is_some_and(|id| self.preedit_text(root, id, "", None))
+                            .is_some_and(|id| self.cancel_preedit(root, id))
                         || self.clear_pointers(root, true)
                         || editing.is_some_and(|id| self.finish_text(id, None, source)))
                     || self
@@ -178,6 +187,9 @@ impl UiTree {
                 self.navigate_input(root, seat, direction, editing.is_some())
             }
             KeyDown { stroke, repeat } if stroke.key != Modifier => {
+                if editing.is_some_and(|id| self.edit_history_key(root, id, &stroke)) {
+                    return InputResponse::routed(target, true);
+                }
                 let input = &mut self.input;
                 let depth = |tag: &ContextTag| {
                     path.iter()

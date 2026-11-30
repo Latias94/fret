@@ -79,7 +79,7 @@ impl UiTree {
             return Some(InputResponse::routed(Some(capture.spec.target), true));
         }
         let press = capture.press?;
-        if self.is_text_editing(capture.spec.target)
+        if self.selection_edit(capture.spec.target).is_some()
             || self
                 .focused()
                 .is_some_and(|id| id == press.owner && self.is_text_editing(id))

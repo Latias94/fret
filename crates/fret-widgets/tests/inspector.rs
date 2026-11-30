@@ -438,7 +438,7 @@ fn text_input_publishes_one_session_until_enter_blur_or_escape() {
     };
     for (finish, phase) in [
         (key(KeyCode::Enter), EditPhase::Commit),
-        (blur_field, EditPhase::Commit),
+        (blur_field.clone(), EditPhase::Commit),
         (InputEvent::WindowFocus(false), EditPhase::Commit),
         (key(KeyCode::Escape), EditPhase::Cancel),
     ] {
@@ -485,7 +485,15 @@ fn text_input_publishes_one_session_until_enter_blur_or_escape() {
         assert_eq!(before, original);
         fixture.assert_value("name", &last);
 
+        let window_blur = matches!(finish, InputEvent::WindowFocus(false));
         assert!(fixture.send(finish).consumed);
+        if window_blur {
+            assert!(fixture.drain().is_empty());
+            assert!(fixture.tree.is_text_editing(node));
+            fixture.assert_value("name", &last);
+            assert!(fixture.send(InputEvent::WindowFocus(true)).consumed);
+            assert!(fixture.send(blur_field.clone()).consumed);
+        }
         let retained = if phase == EditPhase::Cancel {
             &original
         } else {

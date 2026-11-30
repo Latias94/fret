@@ -165,6 +165,7 @@ impl UiTree {
             let mut flags = self.authored_semantics(id).map_or(F::empty(), |node| node.flags);
             if self.style(id).is_none_or(|style| style.display == Display::None) || self.layers().is_closed(id) { flags.insert(F::HIDDEN); }
             if self.pseudo_state(id).contains(PseudoState::DISABLED) { flags.insert(F::DISABLED); }
+            if self.is_text_selectable(id) && !self.is_text_input(id) { flags.insert(F::READ_ONLY); }
             flags
         };
         fn own_semantic_flags(&self, id: NodeId) -> SemanticsFlags = {
@@ -175,7 +176,7 @@ impl UiTree {
             for (enabled, flag) in [
                 (state.contains(PseudoState::CHECKED), F::CHECKED),
                 (state.contains(PseudoState::SELECTED), F::SELECTED),
-                (self.style(id).is_some_and(accepts_focus), F::FOCUSABLE),
+                (self.style(id).is_some_and(accepts_focus) || self.is_text_selectable(id), F::FOCUSABLE),
                 (modal, F::MODAL),
             ] { if enabled { flags.insert(flag); } }
             flags

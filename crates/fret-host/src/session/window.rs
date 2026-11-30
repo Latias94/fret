@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use accesskit_winit::Adapter;
-use fret_core::{CursorIcon, ImePurpose};
+use fret_core::{CursorIcon, ImePurpose, ImeQuery};
 use fret_data::frame::SurfaceFrameInput;
 use fret_render::UiSurface;
 use fret_wgpu::UiPassState;
@@ -17,9 +17,11 @@ use winit::window::{CursorGrabMode, ImePurpose as WinitIme, Window, WindowAttrib
 use super::files::FileDrag;
 use super::gpu::gpu_error;
 use super::input::{TouchPositions, cursor_icon};
+use super::key::input_modifiers;
 use super::popup::PopupWindow;
 use super::{
-    HostConfig, HostError, HostEvent, HostSession, HostedSurface, SharedGpuContext, frame_input,
+    HostConfig, HostError, HostEvent, HostSession, HostedSurface, SharedGpuContext, Surfaces,
+    frame_input,
 };
 use crate::a11y::Accessibility;
 use crate::dock::{
@@ -61,12 +63,89 @@ fn valid_scale(value: f64) -> bool {
     scale > 0.0 && scale.is_finite() && (f64::from(u32::MAX) / value) < f64::from(f32::MAX)
 }
 
+pub(super) struct CaretClock(Instant);
+
+impl CaretClock {
+    fn new(now: Instant) -> Self {
+        Self(now)
+    }
+
+    pub(super) fn tick(&mut self, ui: &mut HostedSurface, now: Instant) -> bool {
+        let previous = std::mem::replace(&mut self.0, now);
+        ui.tree
+            .tick_caret(now.duration_since(previous).as_secs_f32())
+    }
+
+    pub(super) fn tick_for_wait(
+        &mut self,
+        ui: &mut HostedSurface,
+        now: Instant,
+    ) -> (bool, Option<Instant>) {
+        let changed = self.tick(ui, now);
+        let deadline = ui
+            .tree
+            .caret_redraw_after(ui.root)
+            .map(|seconds| now + Duration::from_secs_f32(seconds));
+        (changed, deadline)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ImeUpdate {
+    Allowed(bool),
+    Purpose(WinitIme),
+    CursorArea([f64; 4]),
+}
+
+#[derive(Default)]
+struct ImeCache {
+    last_ime_allowed: bool,
+    last_ime_purpose: WinitIme,
+    last_sent_ime_area: Option<[f64; 4]>,
+}
+
+impl ImeCache {
+    fn sync(&mut self, query: Option<ImeQuery>, zoom: f64, mut send: impl FnMut(ImeUpdate)) {
+        let Some(query) = query else {
+            if std::mem::take(&mut self.last_ime_allowed) {
+                send(ImeUpdate::Allowed(false));
+            }
+            self.invalidate_cursor_area();
+            return;
+        };
+        let purpose = match query.purpose {
+            ImePurpose::Normal => WinitIme::Normal,
+            ImePurpose::Password => WinitIme::Password,
+        };
+        if self.last_ime_purpose != purpose {
+            send(ImeUpdate::Purpose(purpose));
+            self.last_ime_purpose = purpose;
+        }
+        if !self.last_ime_allowed {
+            send(ImeUpdate::Allowed(true));
+            self.last_ime_allowed = true;
+        }
+        let rect = query.cursor_area;
+        let area = [rect.x, rect.y, rect.width, rect.height].map(|value| f64::from(value) * zoom);
+        if self.last_sent_ime_area != Some(area) {
+            send(ImeUpdate::CursorArea(area));
+            self.last_sent_ime_area = Some(area);
+        }
+    }
+
+    fn invalidate_cursor_area(&mut self) -> bool {
+        self.last_sent_ime_area.take().is_some()
+    }
+}
+
 records! {
     pub(super) struct NativeWindow {
         pub(super) window: Arc<Window>, pub(super) surface: wgpu::Surface<'static>, pub(super) config: wgpu::SurfaceConfiguration,
         pub(super) pass: UiPassState, pub(super) coordinates: SurfaceCoordinates, pub(super) accesskit: Adapter,
         pub(super) a11y: Accessibility, pub(super) clipboard: Option<arboard::Clipboard>, pub(super) modifiers: NativeModifiers,
         pub(super) cursor: Option<PhysicalPosition<f64>>, pub(super) lock: LockOwner, pub(super) frame: Option<Instant>,
+        pub(super) caret_clock: CaretClock,
+        ime: ImeCache,
         ui_cursor: CursorIcon,
         pub(super) touches: TouchPositions,
         pub(super) files: FileDrag,
@@ -90,6 +169,7 @@ impl NativeWindow {
                 window, surface, config, coordinates, accesskit,
                 a11y: Accessibility::default(), pass: gpu.renderer.create_pass_state(),
                 clipboard: None, modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
+                caret_clock: CaretClock::new(Instant::now()), ime: ImeCache::default(),
                 ui_cursor: CursorIcon::Default,
                 touches: TouchPositions::default(),
                 files: FileDrag::default(),
@@ -103,13 +183,38 @@ impl NativeWindow {
         };
     }
 
-    pub(super) fn show(&mut self, surface: Option<SurfaceId>) -> Option<SurfaceId> {
+    pub(super) fn show(
+        &mut self,
+        surface: Option<SurfaceId>,
+        surfaces: &mut Surfaces,
+        now: Instant,
+    ) -> Option<SurfaceId> {
+        if let Some((_, ui)) = self.active_surface(surfaces) {
+            self.caret_clock.tick(ui, now);
+        } else {
+            self.caret_clock = CaretClock::new(now);
+        }
         self.a11y.reset();
         self.touches.clear();
         self.files = FileDrag::default();
-        self.window.set_ime_allowed(false);
+        self.disable_ime();
         self.set_lock(LockOwner::None);
         std::mem::replace(&mut self.active, surface)
+    }
+
+    pub(super) fn active_surface<'a>(
+        &self,
+        surfaces: &'a mut Surfaces,
+    ) -> Option<(SurfaceId, &'a mut HostedSurface)> {
+        let surface = self.active?;
+        Some((surface, &mut surfaces.get_mut(&surface)?.0))
+    }
+
+    pub(super) fn set_modifiers(&mut self, modifiers: NativeModifiers, surfaces: &mut Surfaces) {
+        self.modifiers = modifiers;
+        if let Some((_, ui)) = self.active_surface(surfaces) {
+            ui.tree.set_input_modifiers(input_modifiers(modifiers));
+        }
     }
 
     pub(super) fn resize(&mut self, device: &wgpu::Device, size: PhysicalSize<u32>) {
@@ -181,18 +286,29 @@ impl NativeWindow {
         true
     }
 
-    records! {
-        pub(super) fn update_ime(&self, ui: &mut HostedSurface) {
-            let Some(query) = ui.tree.ime_query(ui.root, &mut ui.text) else { self.window.set_ime_allowed(false); return; };
-            self.window.set_ime_purpose(match query.purpose {
-                ImePurpose::Normal => WinitIme::Normal, ImePurpose::Password => WinitIme::Password,
+    pub(super) fn update_ime(&mut self, ui: &mut HostedSurface) {
+        self.sync_ime(ui.tree.ime_query(ui.root, &mut ui.text));
+    }
+
+    pub(super) fn disable_ime(&mut self) {
+        self.sync_ime(None);
+    }
+
+    pub(super) fn invalidate_ime_area(&mut self) -> bool {
+        self.ime.invalidate_cursor_area()
+    }
+
+    fn sync_ime(&mut self, query: Option<ImeQuery>) {
+        let window = &self.window;
+        self.ime
+            .sync(query, self.coordinates.zoom(), |update| match update {
+                ImeUpdate::Allowed(allowed) => window.set_ime_allowed(allowed),
+                ImeUpdate::Purpose(purpose) => window.set_ime_purpose(purpose),
+                ImeUpdate::CursorArea([x, y, width, height]) => window.set_ime_cursor_area(
+                    LogicalPosition::new(x, y),
+                    LogicalSize::new(width, height),
+                ),
             });
-            self.window.set_ime_allowed(true);
-            let rect = query.cursor_area;
-            let [x, y, width, height] = [rect.x, rect.y, rect.width, rect.height]
-                .map(|value| f64::from(value) * self.coordinates.zoom);
-            self.window.set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(width, height));
-        }
     }
 }
 
@@ -300,6 +416,7 @@ impl HostSession {
             let Some(window) = live_window(&mut self.windows, id) else { return; };
             let Some(ticket) = self.dock.begin_retirement(id) else { return; };
             window.retiring = true;
+            window.disable_ime();
             window.window.set_visible(false);
             window.set_lock(LockOwner::None);
             let proxy = self.proxy.as_ref().expect("running host").clone();
@@ -324,3 +441,7 @@ impl HostSession {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/native_text.rs"]
+mod native_text;

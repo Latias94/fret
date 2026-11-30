@@ -3,6 +3,8 @@
 mod cache;
 mod edit;
 mod geometry;
+mod gestures;
+mod history;
 mod ime;
 
 pub use cache::{GlyphFont, SemanticTextRun, TextLayoutCache, semantic_text_runs};
@@ -19,6 +21,7 @@ use smol_str::SmolStr;
 
 use geometry::EditViewport;
 pub(crate) use geometry::TextPresentation;
+use gestures::SelectionGesture;
 pub use parley::fontique::Blob;
 pub use parley::{
     Affinity, Alignment, FontData, FontWeight, GenericFamily, InlineBox, InlineBoxKind,
@@ -190,13 +193,15 @@ records! {
         pub mask: char,
     }
     #[derive()]
-    struct Composition { marked: Range<usize>, replaced: String, selection: [usize; 2] }
+    struct Composition { marked: Range<usize>, replaced: String, selection: history::EditSelection }
     #[derive(Default)]
     /// Sparse editor state. Offsets in the draft are UTF-8 byte indices.
     pub struct TextEditState {
         config: Option<TextEditConfig>, draft: SmolStr, original: Option<SmolStr>, selection: [usize; 2],
+        selectable: bool, selection_gesture: Option<SelectionGesture>,
         affinity: [Affinity; 2], preferred_x: Option<f32>,
         composition: Option<Composition>, published: bool, viewport: Mutex<EditViewport>,
+        history: history::EditHistory, pending_ime_commit: bool,
     }
 }
 

@@ -1603,6 +1603,163 @@ fn declarative_text_editors_apply_multiline_and_primary_enter_submit() {
 }
 
 #[test]
+fn declarative_text_selection_stays_read_only_across_reload() {
+    use fret_core::{
+        input::{PointerButton, PointerId, PointerPhase},
+        layout::{Size, ViewportMetrics, layout_tree},
+    };
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let value = store.key::<SmolStr>("prose");
+    assert!(store.set_typed(value, "Read this".into()));
+    let document = |option: &str| {
+        parse_blueprint(&format!(
+            r#"template Main {{ text id=prose bind:value="{{prose}}" width=100 height=24 {option}; }}"#
+        ))
+        .unwrap()
+    };
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        document("selectable=#true"),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mount.root();
+    let prose = tree.children(root)[0];
+    let select_all = |tree: &mut UiTree| {
+        tree.dispatch_input(
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Character("a".into()), Modifiers::PRIMARY),
+                repeat: false,
+            },
+        )
+        .consumed
+    };
+    let select = |tree: &mut UiTree| {
+        layout_tree(
+            tree,
+            ViewportMetrics::new((100.0, 30.0)),
+            |_, _, _, _, _| Size::ZERO,
+        );
+        let button = PointerButton::Primary;
+        for phase in [PointerPhase::Down(button), PointerPhase::Up(button)] {
+            let _ = tree.dispatch_input(root, phase.at(PointerId::Mouse, [5.0, 5.0]));
+        }
+        assert!(select_all(tree));
+        assert_eq!(tree.copy_selection(root), Some("Read this"));
+    };
+    select(&mut tree);
+    assert!(!tree.is_text_editing(prose));
+    assert_eq!(tree.cut_selection(root, ChangeSource::Keyboard), None);
+    assert!(!tree.paste_text(root, "paste", ChangeSource::Keyboard));
+    for event in [
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Backspace, Modifiers::default()),
+            repeat: false,
+        },
+        InputEvent::ImePreedit {
+            text: "compose".into(),
+            selection_utf16: None,
+        },
+        InputEvent::TextCommit("type".into()),
+    ] {
+        assert!(!tree.dispatch_input(root, event).accepts_text);
+    }
+    assert_eq!(tree.kind(prose), Some(&NodeKind::Text("Read this".into())));
+    assert_eq!(tree.copy_selection(root), Some("Read this"));
+    assert!(tree.drain_actions().next().is_none());
+    assert_eq!(store.get_typed(value).as_deref(), Some("Read this"));
+
+    let error = patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        document(r#"selectable="{enabled}""#),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("`selectable` requires a literal boolean")
+    );
+    assert_eq!(tree.copy_selection(root), Some("Read this"));
+
+    for option in ["selectable=#false", ""] {
+        patch_blueprint(&mut tree, &mut store, &mut mount, document(option)).unwrap();
+        assert_eq!(tree.children(root), &[prose]);
+        assert!(!select_all(&mut tree));
+        assert_eq!(tree.copy_selection(root), None);
+        patch_blueprint(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            document("selectable=#true"),
+        )
+        .unwrap();
+        select(&mut tree);
+    }
+}
+
+#[test]
+fn declarative_double_click_routes_a_trigger_to_the_authored_row() {
+    use fret_core::{
+        UiAction,
+        input::{PointerButton, PointerId, PointerPhase},
+        layout::{Size, ViewportMetrics, layout_tree},
+    };
+
+    let source = parse_blueprint(
+        r#"
+        action "studio.open"
+        template Main {
+            box id=row on-double-click="studio.open" width=100 height=24 {
+                text "Scene" width=80 height=24
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let root = mount.root();
+    let row = tree.children(root)[0];
+    let label = tree.children(row)[0];
+    layout_tree(
+        &mut tree,
+        ViewportMetrics::new((100.0, 30.0)),
+        |_, _, _, _, _| Size::ZERO,
+    );
+    let button = PointerButton::Primary;
+    let click = |tree: &mut UiTree| {
+        for phase in [PointerPhase::Down(button), PointerPhase::Up(button)] {
+            let response = tree.dispatch_input(root, phase.at(PointerId::Mouse, [5.0, 5.0]));
+            assert_eq!(response.target, Some(label));
+        }
+    };
+    click(&mut tree);
+    assert!(store.drain_actions(&mut tree).is_empty());
+    click(&mut tree);
+    let [
+        UiAction::Trigger {
+            source,
+            action,
+            source_kind,
+        },
+    ] = store.drain_actions(&mut tree)[..]
+    else {
+        panic!("expected one double-click trigger");
+    };
+    assert_eq!(source, row);
+    assert_eq!(source_kind, ChangeSource::Mouse);
+    assert_eq!(store.action_interner().resolve(action), Some("studio.open"));
+}
+
+#[test]
 fn retagging_a_composing_editor_keeps_its_key_and_discards_only_the_draft() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();

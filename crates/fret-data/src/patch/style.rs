@@ -349,6 +349,7 @@ pub(super) fn refresh_node(
     if is_text {
         tree.set_text_style(id, Some(text)).expect("mounted node");
         tree.set_text_input(id, node.text_edit);
+        tree.set_text_selectable(id, node.text_selectable);
     }
     let active = store.mount_changes(mount).expect("active mount");
     let disabled = find_prop(&values, "disabled");

@@ -322,8 +322,8 @@ impl HostSession {
         };
         fn active_mut(&mut self, id: HostWindowId) -> Option<(&mut NativeWindow, SurfaceId, &mut HostedSurface)> = {
             let window = live_window(&mut self.windows, id)?;
-            let surface = window.active?;
-            Some((window, surface, &mut self.surfaces.get_mut(&surface)?.0))
+            let (surface, ui) = window.active_surface(&mut self.surfaces)?;
+            Some((window, surface, ui))
         };
         #[must_use]
         pub fn add_tab(&mut self, id: SurfaceId, ui: HostedSurface, lifecycle: KeepLifecycle) -> bool = {

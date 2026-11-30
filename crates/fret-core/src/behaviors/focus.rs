@@ -262,6 +262,9 @@ impl UiTree {
         }
         if let Some(id) = id {
             self.refresh_focus_pseudo(id);
+            if changed && primary {
+                self.reset_caret_blink(id);
+            }
             if changed {
                 self.remember_focus(seat, id);
                 let _ = self.emit_cue(id, CueTrigger::Focus, source, seat, self.center(id));

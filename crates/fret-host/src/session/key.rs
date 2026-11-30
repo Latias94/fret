@@ -26,7 +26,6 @@ impl NativeKey<'_> {
         modifiers: NativeModifiers,
         is_synthetic: bool,
     ) -> NativeKey<'_> {
-        let state = modifiers.state();
         NativeKey {
             key: &event.logical_key,
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -37,12 +36,7 @@ impl NativeKey<'_> {
             state: event.state,
             repeat: event.repeat,
             text: event.text.as_deref(),
-            modifiers: Modifiers {
-                shift: state.shift_key(),
-                ctrl: state.control_key(),
-                alt: state.alt_key(),
-                meta: state.super_key(),
-            },
+            modifiers: input_modifiers(modifiers),
             right_alt: modifiers.ralt_state() == winit::keyboard::ModifiersKeyState::Pressed,
             is_synthetic,
         }
@@ -144,6 +138,16 @@ impl NativeKey<'_> {
             };
             send(InputEvent::TextCommit(text));
         }
+    }
+}
+
+pub(super) fn input_modifiers(modifiers: NativeModifiers) -> Modifiers {
+    let state = modifiers.state();
+    Modifiers {
+        shift: state.shift_key(),
+        ctrl: state.control_key(),
+        alt: state.alt_key(),
+        meta: state.super_key(),
     }
 }
 

@@ -317,6 +317,7 @@ impl UiTree {
         pub fn set_reduced_motion(&mut self, reduced: bool) -> () = {
             if update(&mut self.motion.reduced, reduced) {
                 self.motion.preference_revision = crate::tree::next_identity();
+                if let Some(id) = self.focused() { self.reset_caret_blink(id); }
                 let _ = self.tick_animations(0.0);
             }
         };

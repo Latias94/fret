@@ -33,6 +33,23 @@ type Locals = SmallVec<[SmolStr; 4]>;
 type TagSpec = Option<CustomTagSpec>;
 
 impl Node {
+    fn text_selectable(&self) -> Result<bool> {
+        if self.tag != "text" {
+            return Ok(false);
+        }
+        let mut selectable = false;
+        for entry in self.entries.iter() {
+            match (entry.field(), &entry.value) {
+                ("selectable", Literal(Bool(value))) => selectable = *value,
+                ("selectable" | "bind:selectable", _) => {
+                    return fail(entry.span, "`selectable` requires a literal boolean");
+                }
+                _ => {}
+            }
+        }
+        Ok(selectable)
+    }
+
     fn text_edit_config(&self) -> Result<Option<TextEditConfig>> {
         let Some(multiline) = text_input_multiline(&self.tag) else {
             return Ok(None);
@@ -217,6 +234,7 @@ impl Program {
     }
     fn validate_element(&mut self, node: &Node, locals: &[SmolStr], depth: usize) -> Checked<()> {
         node.validate_host_slot()?;
+        node.text_selectable()?;
         node.text_edit_config()?;
         if node.tag == "use" {
             let callee = self.source.qualified(node)?;
@@ -643,6 +661,7 @@ impl Expansion<'_> {
     ) -> Checked<Desired> {
         let mut props = Vec::new();
         let key = node.key();
+        let text_selectable = node.text_selectable()?;
         let text_edit = node.text_edit_config()?;
         let spec = self.program.custom_tag(&node.tag);
         let namespace = self.program.source.namespace(node.span.file_id);
@@ -686,6 +705,7 @@ impl Expansion<'_> {
                 field,
                 "class" | "id" | "key" | "commit" | "theme" | "fallback"
             ) || text_edit.is_some() && matches!(field, "multiline" | "primary-enter-submit")
+                || node.tag == "text" && field == "selectable"
             {
                 continue;
             }
@@ -760,6 +780,7 @@ impl Expansion<'_> {
                 active: Vec::new(),
                 effects: None,
                 text_edit,
+                text_selectable,
                 max_string_bytes,
                 writes,
                 host_container: node.tag == "host_slot" || spec.is_some(),

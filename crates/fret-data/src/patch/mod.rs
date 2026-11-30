@@ -71,7 +71,7 @@ data_records! {
     [] struct MountedNode {
         identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>,
         state: PseudoState, forced: Option<PseudoState>, active: Vec<Property>, effects: Option<Box<Effects>>,
-        text_edit: Option<TextEditConfig>, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
+        text_edit: Option<TextEditConfig>, text_selectable: bool, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
     }
 }
 

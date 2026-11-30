@@ -486,6 +486,7 @@ impl MountedBlueprint {
                 }
                 reset
                     || retagged
+                    || old.text_selectable != node.text_selectable
                     || old.props != node.props
                     || old.state != node.state
                     || old.max_string_bytes != node.max_string_bytes

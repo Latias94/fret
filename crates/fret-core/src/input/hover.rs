@@ -235,14 +235,14 @@ impl UiTree {
         self.routed_ancestors(root, target)
             .find_map(|id| self.input.nodes.get(id)?.cursor)
             .unwrap_or_else(|| {
-                if self.is_text_editing(target) {
+                if self.is_text_editing(target) || self.is_text_selectable(target) {
                     Text
                 } else if self.interactive_viewport(target) {
                     Crosshair
-                } else if self
-                    .routed_ancestors(root, target)
-                    .any(|id| self.event_action(id, &EventKind::Click).is_some())
-                {
+                } else if self.routed_ancestors(root, target).any(|id| {
+                    self.event_action(id, &EventKind::Click).is_some()
+                        || self.event_action(id, &EventKind::DoubleClick).is_some()
+                }) {
                     Pointer
                 } else {
                     Default

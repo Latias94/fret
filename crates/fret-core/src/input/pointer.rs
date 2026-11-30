@@ -3,8 +3,7 @@ use std::sync::Arc;
 
 use super::{
     ButtonState, Capture, CaptureIntercept, CueTrigger, GestureSlop, InputFilters, InputPath,
-    InputResponse, PointerButton, PointerCapture, PointerId, PointerInput, PointerPhase, Press,
-    take_by,
+    InputResponse, PointerButton, PointerCapture, PointerId, PointerInput, PointerPhase, take_by,
 };
 use crate::{
     NodeId, PseudoState, SeatId, UiTree,
@@ -143,7 +142,7 @@ impl UiTree {
         let drag = self.pointer_drag(id).is_some() && self.end_drag(true).is_some();
         let target = self.set_capture(id, None).map(|c| {
             self.suppress(id, c.spec.button);
-            if !escape || c.spec.cancel_on_escape {
+            if c.press.is_none() && (!escape || c.spec.cancel_on_escape) {
                 self.cancel_bound_edits(c.spec.target, id.source());
             }
             c.spec.target
@@ -429,7 +428,7 @@ impl UiTree {
             let focus = viewport.then_some(target).or_else(|| {
                 path.iter()
                     .copied()
-                    .find(|&id| accepts_focus(&self.styles[id]))
+                    .find(|&id| accepts_focus(&self.styles[id]) || self.is_text_selectable(id))
             });
             if let Some(focus) = focus {
                 self.focus_in(root, SeatId::PRIMARY, Some(focus), FocusCause::Pointer);
@@ -445,20 +444,27 @@ impl UiTree {
                     cancel_on_escape: false,
                 };
                 let owner = self.activation_owner(path).unwrap_or(target);
+                let press = self.new_press(root, id, owner, point);
                 self.set_capture(
                     id,
                     Some(Capture {
                         spec,
                         surface: root,
-                        press: Some(Press { point, owner }),
+                        press: Some(press),
                         touch_scroll: false,
                     }),
                 );
-                self.select_text_at(root, target, point, false);
+                self.start_text_selection(
+                    root,
+                    target,
+                    point,
+                    press.count,
+                    self.input_modifiers().shift,
+                );
             }
         }
-        if matches!(phase, Move(_)) && capture.is_some_and(|c| c.button == PointerButton::Primary) {
-            self.select_text_at(root, target, point, true);
+        if matches!(phase, Move(_)) && stored.is_some_and(|c| c.press.is_some()) {
+            self.extend_text_selection(root, target, point);
         }
         response.consumed |= match phase {
             Wheel(delta) => path.iter().any(|&id| {
@@ -480,6 +486,9 @@ impl UiTree {
             self.stop_pointer_bubble(path);
             if self.activation_owner(path).unwrap_or(hit) == press.owner {
                 self.activate(root, path, source, SeatId::PRIMARY, point);
+                if self.finish_click(root, id, press, point) {
+                    response.consumed |= self.bubble(path, &EventKind::DoubleClick, source);
+                }
             }
         }
         response

@@ -651,7 +651,12 @@ impl TextLayoutCache {
             out.push(DrawCmd::PushClip(bounds));
         }
         if let Some(edit) = edit.filter(|_| show_selection) {
-            edit.paint(color, out);
+            let alpha = if tree.window_has_focus(root) {
+                0.25
+            } else {
+                0.12
+            };
+            edit.paint(color, alpha, tree.caret_is_visible(root, id), out);
         }
         if entry.runs.is_empty() && !entry.glyphs.is_empty() && color.a > 0.0 {
             out.push_glyph_run_at(&entry.glyphs, color, origin);
@@ -663,8 +668,8 @@ impl TextLayoutCache {
             }
             out.push_glyph_run_at(&entry.glyphs[range.clone()], color, origin);
             if let Some(mut line) = *underline {
-                line.x += bounds.x;
-                line.y += bounds.y;
+                line.x += origin.0;
+                line.y += origin.1;
                 paint_mark(out, line, color);
             }
         }

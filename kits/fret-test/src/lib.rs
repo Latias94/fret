@@ -346,6 +346,7 @@ impl FretTester {
     pub fn pump(&mut self, dt: Duration) -> Result<Frame, TestError> {
         self.collect_output();
         self.elapsed = self.elapsed.saturating_add(dt);
+        let _ = self.tree.tick_caret(dt.as_secs_f32());
         let mut input = SurfaceFrameInput::new(self.root, self.viewport, 1.0, dt.as_secs_f32());
         input.force_extract = self.needs_paint;
         let frame = SurfaceFrame {

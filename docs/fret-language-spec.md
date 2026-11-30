@@ -50,6 +50,7 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 ### Core Visual & Interactive Tags
 - **Containers** include `box`, `scroll_view` (or `scroll-view`, auto-sets `overflow="scroll"`), and `host_slot id="..."`.
 - **Text & Actions** include `text` and the focusable `button`.
+  - Use `text "Release notes" selectable=#true` for read-only prose that users can select by dragging or double-clicking and then copy. `selectable` takes a KDL boolean literal and defaults to `#false`.
 - `text_input` (or `text-input`) defaults to single-line editing. `text_area` (or `text-area`) defaults to multiline editing. Both are focusable.
   - Set `multiline=#true` or `multiline=#false` on the editor to select the mode.
   - Enter inserts a newline in multiline mode. Set `primary-enter-submit=#true` on the editor to submit with Command+Enter on macOS or Control+Enter on other platforms. With `bind:value` and `commit="enter"`, this shortcut commits the draft.
@@ -81,6 +82,7 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
 - **One-way**: `value="{player.name}"`, `bg="{is_ready ? '#16a34a' : '#334155'}"`, `text="HP: {player.hp}/{player.max_hp}"`
 - **Two-way**: `bind:value="{crew_note}" commit="change"` (`commit` accepts `"change"`, `"blur"`, or `"enter"`). Emits `UiAction::SetPath { source, path, value, phase, source_kind }`.
 - **Events**: `on-click="hud.cast"`, `on-change="..."`, `on-submit="..."`, `on-key-down="..."` (use `<pkg>.<action>` namespacing in reusable packages). A container with `pointer-events="box-none"` passes empty space through while its children can receive hits. `stop-propagation=#true` ends pointer bubbling at that container, including wheel events. `on-context-menu` handles a secondary press.
+- `on-double-click="studio.open"` emits a `UiAction::Trigger` on a primary-button double-click.
 
 ### Expression Grammar (`CompiledExpr` Static DAG)
 - **Operators** (lowest to highest precedence):

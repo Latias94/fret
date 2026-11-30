@@ -3,6 +3,7 @@
 mod capture;
 mod drag;
 mod files;
+mod gestures;
 mod hit;
 mod hover;
 mod keyboard;
@@ -289,7 +290,7 @@ macro_rules! event_kinds {
 }
 
 event_kinds! {
-    Click => "click", PointerDown => "pointer-down", PointerUp => "pointer-up", PointerMove => "pointer-move",
+    Click => "click", DoubleClick => "double-click", PointerDown => "pointer-down", PointerUp => "pointer-up", PointerMove => "pointer-move",
     PointerEnter => "pointer-enter", PointerLeave => "pointer-leave", Wheel => "wheel", ContextMenu => "context-menu",
     KeyDown => "key-down", KeyUp => "key-up", Cancel => "cancel", Dismiss => "dismiss", Expand => "expand", Collapse => "collapse",
 }
@@ -350,7 +351,7 @@ records! {
         owns_activation: bool, action_string_limit: Option<usize>,
     }
     #[derive(Clone, Copy)]
-    struct Press { point: [f32; 2], owner: NodeId }
+    struct Press { point: [f32; 2], owner: NodeId, count: u8 }
     #[derive(Clone, Copy)]
     struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: bool }
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -364,6 +365,7 @@ records! {
         captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(PointerId, InputPath); 4]>, hover_path: InputPath,
         pointer_positions: SmallVec<[PointerPosition; 4]>, hover_dirty: bool, cursor: CursorIcon,
         gesture_slop: GestureSlop,
+        gestures: gestures::GestureClock,
         buttons: SmallVec<[((PointerId, PointerButton), ButtonState); 4]>, ancestor_path: InputPath,
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
         drag_sources: FxHashMap<NodeId, drag::DragSource>, drag_lifetimes: FxHashMap<NodeId, Arc<()>>,
@@ -518,6 +520,7 @@ impl UiTree {
         pub(crate) fn remove_input_node(&mut self, id: NodeId) -> () = {
             if self.input.root == Some(id) { self.input.root = None; }
             self.input.pointer_positions.retain(|pointer| pointer.root != id);
+            self.input.gestures.remove_node(id);
             self.remove_tooltip(id);
             self.input.nodes.remove(id);
             self.input.drag_sources.remove(&id);
@@ -552,7 +555,8 @@ impl UiTree {
             }
         };
         fn activation_owner(&self, path: &[NodeId]) -> Option<NodeId> = path.iter().copied()
-            .find(|&id| self.owns_activation(id) || self.event_action(id, &EventKind::Click).is_some());
+            .find(|&id| self.owns_activation(id) || self.event_action(id, &EventKind::Click).is_some()
+                || self.event_action(id, &EventKind::DoubleClick).is_some());
     }
     fn activate(
         &mut self,
