@@ -214,6 +214,70 @@ fn positive_half_to_f32(bits: u16) -> f32 {
 }
 
 #[test]
+fn software_srgb_glyphs_keep_the_same_coverage_in_isolated_layers() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let target = TARGET.with_color_format(wgpu::TextureFormat::Rgba8Unorm);
+    state.set_target_encoding(ColorTransfer::Srgb);
+    state.set_glyph_display_transfer(ColorTransfer::Srgb);
+    let font = ttf_noto_sans::REGULAR;
+    let fonts = font_resolver(|_| Some(regular_font(font)));
+    let glyph = positioned_glyph(font, 'O', 24, 5.25, 28.0);
+    let ink = Color::from_srgb8(144, 192, 244, 255);
+    let mut list = DrawList::new();
+    list.push_glyph_run(&[glyph], ink);
+    for (x, opacity) in [(32.0, 1.0), (64.0, 0.99)] {
+        list.push(DrawCmd::PushLayer {
+            opacity,
+            blend_mode: BlendMode::SrcOver,
+            bounds: Rect::new(x, 0.0, 32.0, 32.0),
+        });
+        list.push_glyph_run_at(&[glyph], ink, (x, 0.0));
+        list.push(DrawCmd::PopLayer);
+    }
+    let stats = renderer
+        .prepare_with_resolver(&mut state, &queue, &list, target, SURFACE, &fonts)
+        .unwrap();
+    assert_eq!(stats.glyph_instances, 3);
+    assert_eq!(state.layer_count(), 2);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    renderer
+        .prepare_layers(
+            &mut state,
+            &mut encoder,
+            [SIDE; 2],
+            BackdropSource::Clear(wgpu::Color::TRANSPARENT),
+        )
+        .unwrap();
+    let readback = record_pixels(&device, &mut encoder, target, None, |pass| {
+        renderer
+            .render_screen(&state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+            .unwrap();
+    });
+    let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
+    let mut mid_edges = 0;
+    for y in 0..32 {
+        for x in 0..32 {
+            let direct = at(&pixels, x, y);
+            mid_edges += usize::from((64..192).contains(&direct[3]));
+            for (left, opacity) in [(32, 1.0), (64, 0.99)] {
+                let actual = at(&pixels, x + left, y);
+                let expected = direct.map(|value| (f32::from(value) * opacity).round() as u8);
+                assert!(
+                    actual
+                        .into_iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.abs_diff(b) <= 2),
+                    "opacity {opacity} at ({x}, {y}): observed {actual:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+    assert!(mid_edges > 0, "the fixture must sample antialiased glyphs");
+}
+
+#[test]
 fn hdr_glyph_display_transfer_preserves_white_and_matches_isolated_edges() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();

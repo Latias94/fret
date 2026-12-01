@@ -453,6 +453,11 @@ fn icon_properties_retain_style_across_path_and_stroke_updates() {
         (
             "stroke-width",
             (-1).into(),
+            Some((PATH, IconStyle::Stroke { width: 1.75 })),
+        ),
+        (
+            "stroke-width",
+            UiValue::Null,
             Some((PATH, IconStyle::EvenOddFill)),
         ),
         ("fill-rule", "nonzero".into(), Some((PATH, IconStyle::Fill))),
@@ -496,7 +501,7 @@ fn icon_properties_retain_style_across_path_and_stroke_updates() {
 }
 
 #[test]
-fn icon_styles_survive_replacing_a_native_multi_path_icon() {
+fn native_multi_path_icons_ignore_shared_style_edits_until_the_paths_are_replaced() {
     const PATH: &str = "M4 4H20V20H4Z M8 8H16V16H8Z";
     let icon = Icon::new([
         IconPath::new("M4 4H20V20H4Z", IconStyle::Fill),
@@ -510,16 +515,18 @@ fn icon_styles_survive_replacing_a_native_multi_path_icon() {
     tree.clear_dirty();
     assert!(!apply(&mut tree, "stroke-width", 2.into()));
     assert!(!apply(&mut tree, "fill-rule", "evenodd".into()));
+    assert!(!apply(&mut tree, "stroke-linecap", "square".into()));
+    assert!(!apply(&mut tree, "stroke-linejoin", "bevel".into()));
     assert!(tree.dirty_nodes().is_empty());
     assert!(matches!(tree.kind(node), Some(NodeKind::Icon(retained))
-        if retained.id() == icon.id() && retained.paths() == icon.paths()));
+        if retained == &icon));
 
     assert!(apply(&mut tree, "icon-path", PATH.into()));
     assert!(matches!(tree.kind(node), Some(NodeKind::Icon(icon))
-        if icon.paths() == [IconPath::new(PATH, IconStyle::Stroke { width: 2.0 })]));
-    assert!(apply(&mut tree, "stroke-width", UiValue::Null));
+        if icon.paths() == [IconPath::new(PATH, IconStyle::Fill)]));
+    assert!(apply(&mut tree, "stroke-width", 2.into()));
     assert!(matches!(tree.kind(node), Some(NodeKind::Icon(icon))
-        if icon.paths() == [IconPath::new(PATH, IconStyle::EvenOddFill)]));
+        if icon.paths() == [IconPath::new(PATH, IconStyle::Stroke { width: 2.0 })]));
 }
 
 #[test]

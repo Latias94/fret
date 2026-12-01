@@ -272,6 +272,195 @@ fn translated_and_deeply_inset_padding_clips_share_the_painted_contour() {
 }
 
 #[test]
+fn sharp_inner_border_accepts_a_scissor_only_material() {
+    use fret_render::{BorderWidths, ClipShape};
+
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let material = register_solid_material(
+        &device,
+        &mut renderer,
+        "@test/sharp-inner-border",
+        TARGET,
+        false,
+        true,
+    );
+    let bounds = Rect::new(8.0, 8.0, 32.0, 32.0);
+    let mut list = DrawList::new();
+    list.push(DrawCmd::PushClip(ClipShape::padding_box(
+        bounds,
+        Corners::all(6.0),
+        BorderWidths([8.0, 9.0, 0.0, 3.0]),
+        [true; 2],
+    )));
+    solid_material(&mut list, material, bounds, Color::WHITE, 1.0);
+    list.push(DrawCmd::PopClip);
+    let mut state = renderer.create_pass_state();
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 15, 8), [0; 4]);
+    assert_eq!(at(&pixels, 16, 8), [255; 4]);
+    assert_eq!(at(&pixels, 30, 36), [255; 4]);
+    assert_eq!(at(&pixels, 31, 36), [0; 4]);
+    assert_eq!(at(&pixels, 30, 37), [0; 4]);
+}
+
+#[test]
+fn unscaled_asymmetric_padding_clip_matches_the_painted_edge_alpha() {
+    use fret_render::{BorderWidths, QuadPaint};
+
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let material = register_solid_material(
+        &device,
+        &mut renderer,
+        "@test/unscaled-asymmetric-padding",
+        TARGET,
+        true,
+        true,
+    );
+    let bounds = Rect::new(8.0, 8.0, 48.0, 40.0);
+    let corners = Corners::all(1.0);
+    let border = BorderWidths([1.0, 0.0, 0.0, 0.0]);
+    let mut list = DrawList::new();
+    list.push_quad(
+        bounds,
+        Color::WHITE,
+        border,
+        1.0,
+        QuadPaint {
+            corners,
+            ..Default::default()
+        },
+    );
+    let other = bounds.translated([0.0, 48.0]);
+    let shape = ClipShape::padding_box(other, corners, border, [true; 2]);
+    assert!(shape.resolve(None).outer_boundary().is_none());
+    list.push(DrawCmd::PushClip(shape));
+    solid_material(&mut list, material, other, Color::WHITE, 1.0);
+    list.push(DrawCmd::PopClip);
+    let mut state = renderer.create_pass_state();
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    let outer = at(&pixels, 55, 8)[3];
+    let clipped = at(&pixels, 55, 56)[3];
+    assert!((201..=203).contains(&outer), "outer edge alpha {outer}");
+    assert!(
+        clipped.abs_diff(outer) <= 1,
+        "clip alpha {clipped}, painted alpha {outer}"
+    );
+}
+
+#[test]
+fn deductions_below_binary16_precision_still_select_the_inset_contour() {
+    use fret_render::BorderWidths;
+
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let k = 2.0_f32.powi(-26);
+    let shape = ClipShape::padding_box(
+        Rect::new(0.0, 0.0, 16.0 * k, 16.0 * k),
+        Corners {
+            top_left: 8.0 * k,
+            ..Default::default()
+        },
+        BorderWidths([3.0 * k, 0.0, 0.0, 0.0]),
+        [true; 2],
+    );
+    let contour = shape.resolve(None);
+    assert_eq!(contour.insets, [0; 2]);
+    assert!(contour.is_elliptical());
+    assert!(contour.outer_boundary().is_none());
+    let mut transform = IDENTITY;
+    transform[0][0] = 4.0 / k;
+    transform[1][1] = 4.0 / k;
+    let mut list = DrawList::new();
+    list.push_transform(transform);
+    list.push(DrawCmd::PushClip(shape));
+    list.push(DrawCmd::PopTransform);
+    list.push(quad(Rect::new(0.0, 0.0, 64.0, 64.0), Color::WHITE));
+    list.push(DrawCmd::PopClip);
+    let mut state = renderer.create_pass_state();
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    for ((x, y), inside) in [((13, 17), false), ((24, 17), true)] {
+        let point = [x, y].map(|pixel| (pixel as f32 + 0.5) * k / 4.0);
+        assert_eq!(contour.contains(point), inside);
+        assert_eq!(at(&pixels, x, y)[3] >= 128, inside, "pixel at {x},{y}");
+    }
+}
+
+#[test]
+fn thin_elliptical_padding_radius_survives_axis_scaling() {
+    use fret_render::BorderWidths;
+
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let bounds = Rect::new(8.0, 0.0, 2048.0, 16.0);
+    let shape = ClipShape::padding_box(
+        bounds,
+        Corners {
+            top_left: 5.0 + 1.0 / 1024.0,
+            ..Default::default()
+        },
+        BorderWidths([2.0, 0.0, 5.0, 0.0]),
+        [true; 2],
+    );
+    let mut transform = IDENTITY;
+    transform[1][1] = 4096.0;
+    transform[3][1] = 16.0 - 5.0 * 4096.0;
+    let mut list = DrawList::new();
+    list.push_transform(transform);
+    list.push(DrawCmd::PushClip(shape));
+    list.push(DrawCmd::PopTransform);
+    list.push(quad(Rect::new(0.0, 0.0, 32.0, 32.0), Color::WHITE));
+    list.push(DrawCmd::PopClip);
+    let mut state = renderer.create_pass_state();
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert!(!shape.resolve(None).contains([10.5, 5.0 + 0.5 / 4096.0]));
+    assert_eq!(at(&pixels, 10, 16), [0; 4]);
+    assert_eq!(at(&pixels, 14, 16), [255; 4]);
+    assert_eq!(at(&pixels, 12, 22), [255; 4]);
+}
+
+#[test]
 fn rounded_padding_clip_matches_the_painted_inner_edge_alpha() {
     use fret_render::{BorderWidths, ClipShape, QuadPaint};
 

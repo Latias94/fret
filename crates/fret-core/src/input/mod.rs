@@ -387,6 +387,14 @@ pub type DropAllowed<'a> =
 struct InputFilters<'a> {
     drop: &'a DropAllowed<'a>,
     hit: Option<&'a HitFilter<'a>>,
+    hover: HoverTracking,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoverTracking {
+    Surface,
+    Candidate,
+    Preserve,
 }
 
 /// Caller policies used together for the duration of one input dispatch.
@@ -713,9 +721,20 @@ impl UiTree {
         event: InputEvent,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
+        self.dispatch_input(root, event, options, HoverTracking::Surface)
+    }
+
+    fn dispatch_input(
+        &mut self,
+        root: NodeId,
+        event: InputEvent,
+        options: DispatchOptions<'_>,
+        hover: HoverTracking,
+    ) -> InputResponse {
         let filters = InputFilters {
             drop: options.drop_allowed.unwrap_or(&|_, _, _, _, _| true),
             hit: options.hit_filter,
+            hover,
         };
         self.track_observation(|stats| stats.input_events += 1);
         let seat = event.seat();

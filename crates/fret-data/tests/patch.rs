@@ -1090,6 +1090,39 @@ fn custom_tag_contract_rejects_invalid_mounts_and_patches_atomically() {
 }
 
 #[test]
+fn custom_tag_render_property_names_keep_the_types_declared_by_the_tag() {
+    let tags = [CustomTagSpec::new(
+        "meter",
+        &[
+            CustomPropSpec {
+                name: "fit",
+                kind: ValueKind::Str,
+                required: true,
+            },
+            CustomPropSpec {
+                name: "view-box",
+                kind: ValueKind::I64,
+                required: true,
+            },
+        ],
+    )];
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = mount_blueprint_with_tags(
+        &mut tree,
+        &mut store,
+        parse_blueprint("template Main { meter fit=width view-box=4; }").unwrap(),
+        "Main",
+        None,
+        &tags,
+    )
+    .unwrap();
+    let id = tree.children(mounted.root())[0];
+    assert_eq!(mounted.active_prop(&store, id, "fit"), Some("width".into()));
+    assert_eq!(mounted.active_prop(&store, id, "view-box"), Some(4.into()));
+}
+
+#[test]
 fn custom_props_survive_edge_names_aliases_and_typed_reload() {
     let tags = [CustomTagSpec::new(
         "meter",

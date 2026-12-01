@@ -1,8 +1,13 @@
-use fret_core::layout::{EdgeInsets, LayoutPass, Length, Overflow, Position, ViewportMetrics};
+use fret_core::layout::{
+    EdgeInsets, FlexDirection, LayoutPass, Length, Overflow, Position, ViewportMetrics,
+};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
 use fret_core::{NodeId, NodeKind, NodeStyle, Transform2d, UiTree, UiValue};
-use fret_render::{BlendMode, Color, DrawCmd, DrawList, MaterialId, QuadDecoration, Rect};
+use fret_render::{
+    BlendMode, Color, DrawCmd, DrawList, Icon, IconPath, IconStyle, MaterialId, QuadDecoration,
+    Rect, UiSurface,
+};
 
 fn child_box(tree: &mut UiTree, parent: NodeId, bounds: Rect, fill: Color) -> NodeId {
     let style = NodeStyle::default().with(|style| style.background = fill);
@@ -92,6 +97,82 @@ fn auto_isolates_overlapping_commands_from_a_single_node() {
         list.commands(),
         [DrawCmd::CustomMaterial { opacity: 0.5, .. }]
     ));
+}
+
+#[test]
+fn snapped_siblings_overlap_with_or_without_a_scroll_offset_elsewhere() {
+    let mut tree = UiTree::new();
+    let group = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|s| s.opacity = 0.5),
+    );
+    let scroller = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|s| {
+            s.width = Length::Px(10.0);
+            s.height = Length::Px(10.0);
+            s.overflow_y = Overflow::Scroll;
+            s.flex_direction = FlexDirection::Column;
+        }),
+    );
+    tree.spawn_child(
+        scroller,
+        NodeKind::Box,
+        NodeStyle::default().with(|s| {
+            s.width = Length::Px(8.0);
+            s.height = Length::Px(30.0);
+            s.flex_shrink = 0.0;
+        }),
+    )
+    .unwrap();
+    let surface = UiSurface::ScreenOverlay {
+        width: 64.0,
+        height: 64.0,
+        scale_factor: 1.0,
+    };
+    tree.layout(LayoutPass::new(ViewportMetrics::new([64.0; 2])).for_surface(surface));
+    tree.node_mut(group)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 16.0, 16.0))
+        .unwrap();
+    let first = child_box(
+        &mut tree,
+        group,
+        Rect::new(4.05, 9.05, 0.2, 0.2),
+        Color::BLACK,
+    );
+    child_box(
+        &mut tree,
+        group,
+        Rect::new(4.3, 9.05, 0.2, 0.2),
+        Color::WHITE,
+    );
+    let mut text = TextLayoutCache::new();
+    let mut cache = PaintCache::new();
+    let mut list = DrawList::new();
+    let mut check = |tree: &UiTree| {
+        extract_draw_list(tree, group, &mut text, &mut cache, 1.0, &mut list);
+        assert_eq!(list.commands().len(), 4, "{:?}", list.commands());
+        assert!(matches!(
+            list.commands()[0],
+            DrawCmd::PushLayer { opacity: 0.5, .. }
+        ));
+        assert!(matches!(list.commands()[3], DrawCmd::PopLayer));
+    };
+    check(&tree);
+    assert!(tree.set_scroll_offset(scroller, [0.0, 5.0]));
+    check(&tree);
+
+    // Fit first to land in row 9. Snapping the icon's container first would put it in row 8.
+    let mut node = tree.node_mut(first).unwrap();
+    node.set_kind(NodeKind::Icon(Icon::new([IconPath::new(
+        "M0 0H24V24H0Z",
+        IconStyle::Fill,
+    )])))
+    .unwrap();
+    node.set_background(Color::TRANSPARENT).unwrap();
+    node.set_bounds(Rect::new(4.05, 8.35, 0.2, 0.95)).unwrap();
+    check(&tree);
 }
 
 #[test]

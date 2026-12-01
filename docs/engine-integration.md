@@ -168,8 +168,9 @@ target key so opaque scene geometry can occlude the panel. Set `UiPassState::set
 when the engine places SDR UI white above or below `1.0` in a linear `Rgba16Float`, `Rgb10a2Unorm`,
 or `Rgba32Float` pass. Float32 blending requires the device's `FLOAT32_BLENDABLE` feature.
 Call `UiPassState::set_glyph_display_transfer(ColorTransfer::Srgb)` when linear-light UI blending
-is presented through an sRGB display curve. The same edge compensation applies in the main pass
-and isolated layers. Use `Color::from_srgb8` for author colors and `Color::from_linear` for linear values.
+is presented through an sRGB display curve. The main pass and isolated layers use the same edge
+weights. When the main pass blends in software sRGB, both use the gamma- and contrast-adjusted
+mask directly. Use `Color::from_srgb8` for author colors and `Color::from_linear` for linear values.
 
 Use `tree.has_dirty_visuals()` to skip draw-list extraction when the tree is unchanged. Prepare
 the retained list for each rendered frame to pick up changes to referenced resource registrations.

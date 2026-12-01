@@ -1,7 +1,10 @@
 use fret_render::UiSurface;
 use smallvec::SmallVec;
 
-use super::{DispatchOptions, InputEvent, InputResponse, PointerButton, PointerId, PointerPhase};
+use super::{
+    DispatchOptions, HoverTracking, InputEvent, InputResponse, PointerButton, PointerId,
+    PointerPhase,
+};
 use crate::{NodeId, UiTree};
 
 /// A world ray. The direction need not be normalized, provided scene hits use the same ray.
@@ -150,7 +153,8 @@ pub enum WorldPointerTarget<S> {
 impl UiTree {
     /// Dispatch on one candidate surface during HUD/world/scene arbitration. A surface that
     /// passes a press through relinquishes its button bookkeeping immediately. Only the owner
-    /// will receive a matching release or cancellation from [`WorldPointerRouter`].
+    /// will receive a matching release or cancellation from [`WorldPointerRouter`]. Wheels and
+    /// non-primary buttons can visit several surfaces while hover follows the pointer route.
     #[must_use]
     pub fn dispatch_surface_pointer(
         &mut self,
@@ -158,20 +162,41 @@ impl UiTree {
         event: InputEvent,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
-        let down = match event {
-            InputEvent::PointerDown { id, button, .. } => Some((id, button)),
-            _ => None,
+        let pointer = event.pointer();
+        let hover = match pointer.map(|pointer| pointer.phase) {
+            Some(
+                PointerPhase::Move(_)
+                | PointerPhase::Down(PointerButton::Primary)
+                | PointerPhase::Up(PointerButton::Primary),
+            ) => HoverTracking::Candidate,
+            _ => HoverTracking::Preserve,
         };
-        let response = self.dispatch(root, event, options);
+        let response = self.dispatch_input(root, event, options, hover);
         if !response.consumed
-            && let Some(key) = down
+            && let Some(pointer) = pointer
         {
-            self.input
-                .buttons
-                .retain(|press| press.key != key || press.surface != Some(root));
+            if let PointerPhase::Down(button) = pointer.phase {
+                self.input.buttons.retain(|press| {
+                    press.key != (pointer.id, button) || press.surface != Some(root)
+                });
+            }
+            if matches!(
+                pointer.phase,
+                PointerPhase::Move(_) | PointerPhase::Down(PointerButton::Primary)
+            ) {
+                self.forget_pointer_in(root, pointer.id);
+            }
         }
         response
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WorldPress<S> {
+    button: PointerButton,
+    owner: WorldPointerTarget<S>,
+    // Capture deltas start at the press even when a different surface owns hover.
+    point: [f32; 2],
 }
 
 /// Press ownership for one physical pointer in one presenting window. Keep it through button-up.
@@ -179,7 +204,7 @@ impl UiTree {
 pub struct WorldPointerRouter<S> {
     pointer: PointerId,
     ray_id: u32,
-    buttons: SmallVec<[(PointerButton, WorldPointerTarget<S>); 2]>,
+    buttons: SmallVec<[WorldPress<S>; 2]>,
     last: Option<(WorldPointerTarget<S>, [f32; 2])>,
 }
 
@@ -198,7 +223,7 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         self.pointer
     }
     pub fn owner(&self) -> Option<WorldPointerTarget<S>> {
-        self.buttons.first().map(|&(_, target)| target)
+        self.buttons.first().map(|press| press.owner)
     }
 
     fn id(&self, target: WorldPointerTarget<S>) -> PointerId {
@@ -225,15 +250,19 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         use WorldPointerTarget::{Hud, Panel, Scene};
         let previous = self.owner();
         let released = match phase {
-            PointerPhase::Up(button) => {
-                Some(self.buttons.iter().position(|&(held, _)| held == button)?)
-            }
-            PointerPhase::Down(button) if self.buttons.iter().any(|&(held, _)| held == button) => {
+            PointerPhase::Up(button) => Some(
+                self.buttons
+                    .iter()
+                    .position(|press| press.button == button)?,
+            ),
+            PointerPhase::Down(button)
+                if self.buttons.iter().any(|press| press.button == button) =>
+            {
                 return previous;
             }
             _ => None,
         };
-        if let Some(target) = released.map(|index| self.buttons[index].1).or(previous) {
+        if let Some(target) = released.map(|index| self.buttons[index].owner).or(previous) {
             let point = match target {
                 Panel(id) => {
                     let hit = panels
@@ -249,45 +278,56 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
                 Hud | Scene => screen,
             };
             let consumed = dispatch(target, self.event(target, phase, point));
-            let recipient = if !consumed
+            let (recipient, press_point) = if !consumed
                 && target != Scene
                 && matches!(phase, PointerPhase::Wheel(..) | PointerPhase::Down(_))
             {
                 dispatch(Scene, phase.at(self.pointer, screen));
-                Scene
+                (Scene, screen)
             } else {
-                target
+                (target, point)
             };
+            if !matches!(phase, PointerPhase::Wheel(..)) {
+                for press in self
+                    .buttons
+                    .iter_mut()
+                    .filter(|press| press.owner == target)
+                {
+                    press.point = point;
+                }
+            }
             if let PointerPhase::Down(button) = phase {
-                self.buttons.push((button, recipient));
+                self.buttons.push(WorldPress {
+                    button,
+                    owner: recipient,
+                    point: press_point,
+                });
             }
             if let Some(index) = released {
                 self.buttons.remove(index);
             }
-            if previous == Some(target) && !matches!(phase, PointerPhase::Wheel(..)) {
-                self.last = Some((target, point));
-                if self.owner().is_some_and(|owner| owner != target) {
-                    self.clear_hover(&mut dispatch);
-                }
+            if previous == Some(target) {
+                self.update_hover(target, phase, point, &mut dispatch);
             }
             return Some(recipient);
         }
 
         let mut offer = |target, point| {
             if dispatch(target, self.event(target, phase, point)) || target == Scene {
-                if self.last.is_some_and(|(previous, _)| previous != target) {
-                    self.leave(&mut dispatch);
-                }
-                self.last = Some((target, point));
+                self.update_hover(target, phase, point, &mut dispatch);
                 if let PointerPhase::Down(button) = phase {
-                    self.buttons.push((button, target));
+                    self.buttons.push(WorldPress {
+                        button,
+                        owner: target,
+                        point,
+                    });
                 }
                 true
             } else {
-                let id = self.id(target);
-                dispatch(target, InputEvent::PointerLeave { id });
-                if self.last.is_some_and(|(previous, _)| previous == target) {
-                    self.last = None;
+                if matches!(phase, PointerPhase::Move(_))
+                    && self.last.is_some_and(|(previous, _)| previous == target)
+                {
+                    self.clear_hover(&mut dispatch);
                 }
                 false
             }
@@ -314,6 +354,28 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         Some(Scene)
     }
 
+    fn update_hover(
+        &mut self,
+        target: WorldPointerTarget<S>,
+        phase: PointerPhase,
+        point: [f32; 2],
+        dispatch: &mut impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool,
+    ) {
+        if matches!(
+            phase,
+            PointerPhase::Move(_) | PointerPhase::Down(PointerButton::Primary)
+        ) {
+            if self.last.is_some_and(|(previous, _)| previous != target) {
+                self.clear_hover(dispatch);
+            }
+            self.last = Some((target, point));
+        } else if matches!(phase, PointerPhase::Up(PointerButton::Primary))
+            && self.last.is_some_and(|(previous, _)| previous == target)
+        {
+            self.last = Some((target, point));
+        }
+    }
+
     fn event(
         &self,
         target: WorldPointerTarget<S>,
@@ -323,9 +385,16 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         let phase = match phase {
             PointerPhase::Move(_) => {
                 let previous = self
-                    .last
-                    .filter(|(owner, _)| *owner == target)
-                    .map_or(point, |(_, p)| p);
+                    .buttons
+                    .first()
+                    .filter(|press| press.owner == target)
+                    .map(|press| press.point)
+                    .or_else(|| {
+                        self.last
+                            .filter(|(owner, _)| *owner == target)
+                            .map(|(_, point)| point)
+                    })
+                    .unwrap_or(point);
                 PointerPhase::Move([point[0] - previous[0], point[1] - previous[1]])
             }
             other => other,
@@ -335,7 +404,7 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
 
     /// Clear hover on ordinary pointer exit. A captured gesture can continue outside the window.
     pub fn leave(&mut self, mut dispatch: impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool) {
-        if self.buttons.is_empty() {
+        if self.owner() != self.last.map(|(target, _)| target) {
             self.clear_hover(&mut dispatch);
         }
     }
@@ -355,11 +424,18 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
             self.leave(dispatch);
             return;
         }
+        if self
+            .last
+            .is_some_and(|(target, _)| !self.buttons.iter().any(|press| press.owner == target))
+        {
+            self.clear_hover(&mut dispatch);
+        }
         self.last = None;
-        for (index, &(_, target)) in self.buttons.iter().enumerate() {
+        for (index, press) in self.buttons.iter().enumerate() {
+            let target = press.owner;
             if !self.buttons[..index]
                 .iter()
-                .any(|&(_, prior)| prior == target)
+                .any(|prior| prior.owner == target)
             {
                 dispatch(
                     target,
@@ -376,12 +452,21 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
     pub fn remove_surface(
         &mut self,
         surface: WorldPointerTarget<S>,
-        dispatch: impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool,
+        mut dispatch: impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool,
     ) {
-        if self.last.is_some_and(|(target, _)| target == surface)
-            || self.buttons.iter().any(|&(_, target)| target == surface)
-        {
-            self.cancel(dispatch);
+        let hovered = self.last.is_some_and(|(target, _)| target == surface);
+        let pressed = self.buttons.len();
+        self.buttons.retain(|press| press.owner != surface);
+        if self.buttons.len() != pressed {
+            self.last = self.last.filter(|(target, _)| *target != surface);
+            dispatch(
+                surface,
+                InputEvent::PointerCancel {
+                    id: self.id(surface),
+                },
+            );
+        } else if hovered {
+            self.clear_hover(&mut dispatch);
         }
     }
 }

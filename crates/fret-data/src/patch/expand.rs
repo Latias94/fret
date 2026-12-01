@@ -1353,14 +1353,15 @@ impl Expansion<'_> {
                     {
                         return Err(invalid(entry.span, format!("invalid `{name}` value `{value}`")).into());
                     }
-                    if let Some(kind) = kind.value_kind().filter(|_| value.as_str().is_some()) { coerce_kind(value, kind) }
+                    let value = if let Some(kind) = kind.value_kind().filter(|_| value.as_str().is_some()) { coerce_kind(value, kind) }
                     else if !matches!(entry.value, Literal(_)) && typed_property(name) { parse_literal(&value).unwrap_or(value) }
-                    else { value }
+                    else { value };
+                    if !valid_render_property(name, &value) {
+                        return Err(invalid(entry.span, format!("invalid `{name}` value")).into());
+                    }
+                    value
                 }
             };
-            if !valid_render_property(name, &value) {
-                return Err(invalid(entry.span, format!("invalid `{name}` value")).into());
-            }
             Ok(PropertyValue::Literal(value))
         };
     }

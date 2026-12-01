@@ -2,9 +2,9 @@ use crate::EventKind;
 use std::sync::Arc;
 
 use super::{
-    ButtonPress, ButtonState, Capture, CaptureIntercept, CueTrigger, GestureSlop, InputFilters,
-    InputPath, InputResponse, PointerButton, PointerCapture, PointerId, PointerInput, PointerPhase,
-    capture::TouchScroll, take_by,
+    ButtonPress, ButtonState, Capture, CaptureIntercept, CueTrigger, GestureSlop, HoverTracking,
+    InputFilters, InputPath, InputResponse, PointerButton, PointerCapture, PointerId, PointerInput,
+    PointerPhase, capture::TouchScroll, take_by,
 };
 use crate::{
     NodeId, PseudoState, SeatId, UiTree,
@@ -329,7 +329,16 @@ impl UiTree {
             .iter()
             .find(|p| p.id == id && p.root == root)
             .map(|p| p.point);
-        self.remember_pointer(root, id, point, filters.hit.is_some());
+        let track_position = match filters.hover {
+            HoverTracking::Surface => true,
+            HoverTracking::Candidate => {
+                self.capture(id).is_some() || self.pointer_drag(id).is_some()
+            }
+            HoverTracking::Preserve => false,
+        };
+        if track_position {
+            self.remember_pointer(root, id, point, filters.hit.is_some());
+        }
         if self
             .pointer_drag(id)
             .is_some_and(|drag| drag.lifetime.strong_count() == 0)
@@ -439,7 +448,13 @@ impl UiTree {
             .then(|| self.set_capture(id, None).and_then(|capture| capture.press))
             .flatten();
         let touch = matches!(id, PointerId::Touch(_));
-        if !touch || matches!(phase, Move(_)) || releases {
+        let accepted_candidate = filters.hover == HoverTracking::Candidate && response.consumed;
+        if accepted_candidate && !track_position {
+            self.remember_pointer(root, id, point, filters.hit.is_some());
+        }
+        if (track_position || accepted_candidate)
+            && (!touch || matches!(phase, Move(_)) || releases)
+        {
             let hover = if releases {
                 hit.filter(|_| !touch)
             } else {

@@ -399,7 +399,13 @@ fn clip_axes(clip: bool, overflow: [Overflow; 2]) -> [bool; 2] {
 #[derive(PartialEq)]
 pub(super) struct StyleKeys {
     pub(super) order: (Display, i32, [bool; 2]),
-    pub(super) hit: (PointerEvents, Corners, EdgeInsets, Option<CursorIcon>),
+    pub(super) hit: (
+        PointerEvents,
+        Corners,
+        BorderWidths,
+        EdgeInsets,
+        Option<CursorIcon>,
+    ),
 }
 
 impl StyleColumns {
@@ -410,6 +416,7 @@ impl StyleColumns {
             hit: (
                 flags.pointer_events,
                 self.visual[id].corners,
+                self.painted_border(id),
                 self.hit_slops.get(id).copied().unwrap_or(EdgeInsets::ZERO),
                 self.authored_cursor(id),
             ),

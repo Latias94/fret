@@ -148,6 +148,124 @@ fn push_layer(list: &mut DrawList, bounds: Rect) {
 }
 
 #[test]
+fn only_root_scene_readers_allocate_a_full_attachment() {
+    const SIZE: [u32; 2] = [64, 48];
+    let (mut renderer, queue) = headless_renderer();
+    let mut state = renderer.create_pass_state();
+    let bounds = Rect::new(16.0, 12.0, 32.0, 24.0);
+    let mut list = DrawList::new();
+    list.push(blur(bounds, 4.0));
+    prepare(&mut renderer, &mut state, &queue, &list, SIZE);
+    let unused_scene = attachment_texture(
+        &renderer,
+        "Unused root scene",
+        FORMAT,
+        attachment_extent([1; 2]),
+        Usage::COPY_SRC,
+    );
+    let mut encoder = renderer.device.create_command_encoder(&Default::default());
+    assert!(matches!(
+        renderer.prepare_layers(
+            &mut state,
+            &mut encoder,
+            SIZE,
+            BackdropSource::Copy(&unused_scene)
+        ),
+        Err(RenderError::InvalidBackdropSource)
+    ));
+    renderer
+        .prepare_layers(&mut state, &mut encoder, SIZE, BackdropSource::Clear(GRAY))
+        .unwrap();
+    assert_eq!(
+        state
+            .backdrop
+            .as_ref()
+            .unwrap()
+            .scratch
+            .as_ref()
+            .unwrap()
+            .texture()
+            .size(),
+        attachment_extent(SIZE)
+    );
+    wait(&renderer.device, queue.submit([encoder.finish()]));
+
+    list.clear();
+    list.push(DrawCmd::PushLayer {
+        opacity: 1.0,
+        blend_mode: BlendMode::Multiply,
+        bounds,
+    });
+    list.push_quad(
+        bounds,
+        Color::from_linear(0.5, 0.5, 0.5, 1.0),
+        Default::default(),
+        1.0,
+        Default::default(),
+    );
+    list.push(blur(bounds, 4.0));
+    list.push(DrawCmd::PopLayer);
+    prepare(&mut renderer, &mut state, &queue, &list, SIZE);
+    let mut encoder = renderer.device.create_command_encoder(&Default::default());
+    renderer
+        .prepare_layers(
+            &mut state,
+            &mut encoder,
+            SIZE,
+            BackdropSource::Copy(&unused_scene),
+        )
+        .unwrap();
+    let backdrop = state.backdrop.as_ref().unwrap();
+    assert!(backdrop.scratch.is_none());
+    assert!(backdrop.seeds.is_empty());
+    assert!(backdrop.captures[0].is_some());
+    let buffer = record_samples(
+        &renderer,
+        &state,
+        &mut encoder,
+        SIZE,
+        GRAY,
+        &[[0, 0], [32, 24]],
+    );
+    assert_eq!(
+        read_samples(&renderer.device, queue.submit([encoder.finish()]), &buffer),
+        [[128, 128, 128, 255], [64, 64, 64, 255]]
+    );
+}
+
+#[test]
+fn unsupported_root_prefix_releases_the_backdrop_state() {
+    let (mut renderer, queue) = headless_renderer();
+    let mut state = renderer.create_pass_state();
+    let bounds = Rect::new(0.0, 0.0, 32.0, 32.0);
+    let mut list = DrawList::new();
+    list.push_quad(
+        bounds,
+        Color::WHITE,
+        Default::default(),
+        1.0,
+        Default::default(),
+    );
+    list.push(blur(bounds, 4.0));
+    let target = PassTargetKey::new(FORMAT)
+        .with_depth_format(wgpu::TextureFormat::Depth32Float)
+        .with_depth_compare(wgpu::CompareFunction::Greater);
+    let surface = UiSurface::ScreenOverlay {
+        width: 32.0,
+        height: 32.0,
+        scale_factor: 1.0,
+    };
+    assert!(matches!(
+        renderer.prepare(&mut state, &queue, &list, target, surface),
+        Err(RenderError::UnsupportedBackdropDepthStencil)
+    ));
+    assert!(state.backdrop.is_none());
+    assert!(state.resources.is_empty());
+    prepare(&mut renderer, &mut state, &queue, &list, [32; 2]);
+    assert_eq!(state.backdrop_count(), 1);
+}
+
+#[test]
 fn distinct_backdrop_prepares_preserve_pixels_in_one_submission() {
     const SIZE: [u32; 2] = [96, 128];
     const SAMPLES: [[u32; 2]; 4] = [[48, 16], [48, 56], [48, 100], [12, 16]];

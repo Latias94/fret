@@ -332,7 +332,8 @@ impl UiPassState {
 
     /// Sets the display transfer used to compensate the optical weight of grayscale text edges.
     /// `Linear` is the default. Use `Srgb` for linear blending presented through an sRGB display
-    /// transfer. Attachment encoding and HDR white scale are configured separately.
+    /// transfer. When the root blends in software sRGB, the root and its layers use the
+    /// unwarped edge weights. HDR white scale is configured separately.
     /// Set this before recording the pass, including [`WgpuUiRenderer::prepare_layers`].
     pub fn set_glyph_display_transfer(&mut self, transfer: ColorTransfer) {
         self.glyph_display_transfer = transfer;

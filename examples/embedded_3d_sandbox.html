@@ -42,6 +42,7 @@
     const buttonMasks = [1, 4, 2, 8, 16, 32];
     const point = (event) => {
       const rect = canvas.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return null;
       return [(event.clientX - rect.left) * canvas.width / rect.width,
               (event.clientY - rect.top) * canvas.height / rect.height];
     };
@@ -51,18 +52,29 @@
     };
     for (const phase of ['pointerdown', 'pointermove', 'pointerup']) {
       canvas.addEventListener(phase, (event) => {
+        const xy = point(event);
+        if (!xy) {
+          if (captured.has(event.pointerId)) {
+            demo.pointer_exit(event.pointerType, event.pointerId, true);
+            release(event.pointerId);
+          }
+          return;
+        }
         if (phase === 'pointerdown') canvas.focus({preventScroll: true});
-        const route = type => demo.pointer(event.pointerType, event.pointerId, type, event.button, ...point(event));
+        const route = (type, button) => demo.pointer(event.pointerType, event.pointerId, type, button, ...xy);
         let consumed = false;
         // Pointer Events encode intermediate mouse button transitions as pointermove.
         if (phase === 'pointermove' && captured.has(event.pointerId)) {
-          const mask = buttonMasks[event.button];
-          if ((captured.get(event.pointerId) ^ event.buttons) & mask) {
-            consumed = route((event.buttons & mask) ? 'pointerdown' : 'pointerup');
+          const previous = captured.get(event.pointerId);
+          for (const [type, changed] of [['pointerup', previous & ~event.buttons],
+                                        ['pointerdown', event.buttons & ~previous]]) {
+            for (const [button, mask] of buttonMasks.entries()) {
+              if (changed & mask) consumed = route(type, button) || consumed;
+            }
           }
           captured.set(event.pointerId, event.buttons);
         }
-        consumed = route(phase) || consumed;
+        consumed = route(phase, event.button) || consumed;
         if (phase === 'pointerdown') {
           // Scene gestures also need the physical release, even outside the canvas.
           try {
@@ -87,8 +99,10 @@
     });
     canvas.addEventListener('pointerleave', (event) => demo.pointer_exit(event.pointerType, event.pointerId, false));
     canvas.addEventListener('wheel', (event) => {
+      const xy = point(event);
+      if (!xy) return;
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
-      if (demo.wheel(...point(event), event.deltaX * unit, event.deltaY * unit)) event.preventDefault();
+      if (demo.wheel(...xy, event.deltaX * unit, event.deltaY * unit)) event.preventDefault();
     }, {passive: false});
     function blur() {
       demo.window_focus(false);

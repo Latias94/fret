@@ -95,27 +95,76 @@ fn fret_padding_radii(size: vec2<f32>, radii: vec4<f32>, widths: vec4<f32>) -> F
     return FretRadii(x * factor, y * factor);
 }
 
-fn fret_padding_distance(point: vec2<f32>, size: vec2<f32>, radii: FretRadii) -> f32 {
+// Round down in the same binary16 representation used by the CPU clip ABI.
+fn fret_encode_inset(width: f32) -> u32 {
+    let bits = min(bitcast<u32>(width) & 0x7fffffffu, 0x477fe000u);
+    let exponent = bits >> 23u;
+    if exponent < 103u { return 0u; }
+    if exponent < 113u {
+        return ((bits & 0x7fffffu) | 0x800000u) >> (126u - exponent);
+    }
+    return (bits - (112u << 23u)) >> 13u;
+}
+
+fn fret_decode_inset(encoded: u32) -> f32 {
+    let bits = encoded & 0xffffu;
+    if bits == 0u { return 0.0; }
+    if bits < 0x0400u {
+        let shift = countLeadingZeros(bits) - 21u;
+        return bitcast<f32>(((113u - shift) << 23u) | (((bits << shift) & 0x03ffu) << 13u));
+    }
+    return bitcast<f32>((bits << 13u) + (112u << 23u));
+}
+
+fn fret_padding_contour(point: vec2<f32>, size: vec2<f32>, radii: FretRadii,
+                        pixel_to_local: mat2x2<f32>) -> vec2<f32> {
     let far = size - point;
-    let edge = -min(point, far);
     let dx = vec4<f32>(point.x, far.x, far.x, point.x);
     let dy = vec4<f32>(point.y, point.y, far.y, far.y);
-    var distance = max(edge.x, edge.y);
+    let half_size = size * 0.5;
+    var contour = fret_round_contour(point - half_size, half_size, vec4<f32>(0.0), pixel_to_local);
+    let min_radius = max(1e-6 * max(size.x, size.y), 1e-18);
     for (var i = 0u; i < 4u; i += 1u) {
         let r = vec2<f32>(radii.x[i], radii.y[i]);
         let q = r - vec2<f32>(dx[i], dy[i]);
         if all(r > vec2<f32>(0.0)) && all(q > vec2<f32>(0.0)) {
-            // The normalized ellipse gives the exact zero contour. Scale by its local gradient
-            // so the signed distance agrees with the straight edge at the tangency points.
-            let normal = q / r;
-            let len = length(normal);
-            distance = max(distance, len * (len - 1.0) / length(normal / r));
+            var distance: f32;
+            var normal: vec2<f32>;
+            let shortest = min(r.x, r.y);
+            if shortest <= min_radius {
+                // Scale the normal by the short radius before normalizing it. A thin
+                // ellipse can still cover several device pixels after a transform.
+                let weights = shortest / r;
+                let scaled = q * weights;
+                let span = max(max(scaled.x, scaled.y), 1e-20);
+                let direction = scaled / span;
+                let len = length(direction);
+                let scaled_gradient = direction * weights;
+                let gradient = max(length(scaled_gradient), 1e-20);
+                distance = (span * len - shortest) * (len / gradient);
+                normal = scaled_gradient / gradient;
+            } else {
+                // The normalized ellipse gives the exact zero contour. Its normal gives
+                // the same pixel coverage as the outer contour at coincident circular corners.
+                let unit = q / r;
+                let len = length(unit);
+                let gradient = unit / r;
+                let magnitude = length(gradient);
+                distance = len * (len - 1.0) / magnitude;
+                normal = gradient / magnitude;
+            }
+            if distance > contour.x {
+                let sign_x = select(-1.0, 1.0, i == 1u || i == 2u);
+                let sign_y = select(-1.0, 1.0, i >= 2u);
+                let footprint = normal * vec2<f32>(sign_x, sign_y) * pixel_to_local;
+                contour = vec2<f32>(distance, max(length(footprint), 0.00001));
+            }
         }
     }
-    return distance;
+    return contour;
 }
 
-fn fret_clip_distance(clip: FretClip, local: vec3<f32>) -> f32 {
+fn fret_box_clip_distance(clip: FretClip, local: vec3<f32>) -> f32 {
     // Scaling the SDF by w preserves its zero contour without dividing at the horizon.
     let w = max(local.z, 0.0);
     let size = clip.bounds.zw * w;
@@ -123,10 +172,7 @@ fn fret_clip_distance(clip: FretClip, local: vec3<f32>) -> f32 {
     let edge = -min(point, size - point);
     if (clip.refs.y & 2u) == 0u { return edge.y; }
     if (clip.refs.y & 4u) == 0u { return edge.x; }
-    if all(clip.radii == vec4<f32>(0.0)) { return max(edge.x, edge.y); }
-    let insets = vec4<f32>(unpack2x16float(clip.refs.z), unpack2x16float(clip.refs.w));
-    let radii = fret_padding_radii(clip.bounds.zw, clip.radii, insets);
-    return fret_padding_distance(point, size, FretRadii(radii.x * w, radii.y * w));
+    return max(edge.x, edge.y);
 }
 
 fn fret_clip_coverage(input: FretVertex, handle: u32) -> f32 {
@@ -147,16 +193,23 @@ fn fret_clip_coverage(input: FretVertex, handle: u32) -> f32 {
             let lx = fret_clip_local(clip, dx);
             let ly = fret_clip_local(clip, dy);
             var contour: vec2<f32>;
-            if all(clip.refs.zw == vec2<u32>(0u)) && any(clip.radii > vec4<f32>(0.0)) {
+            if any(clip.radii > vec4<f32>(0.0)) {
                 let point = local.xy / local.z;
-                let half_size = 0.5 * clip.bounds.zw;
                 let footprint = mat2x2<f32>((lx.xy - point * lx.z) / local.z,
                                              (ly.xy - point * ly.z) / local.z);
-                contour = fret_round_contour(point - clip.bounds.xy - half_size, half_size, clip.radii, footprint);
+                if (clip.refs.y & 8u) != 0u {
+                    let insets = vec4<f32>(fret_decode_inset(clip.refs.z), fret_decode_inset(clip.refs.z >> 16u),
+                                           fret_decode_inset(clip.refs.w), fret_decode_inset(clip.refs.w >> 16u));
+                    let radii = fret_padding_radii(clip.bounds.zw, clip.radii, insets);
+                    contour = fret_padding_contour(point - clip.bounds.xy, clip.bounds.zw, radii, footprint);
+                } else {
+                    let half_size = 0.5 * clip.bounds.zw;
+                    contour = fret_round_contour(point - clip.bounds.xy - half_size, half_size, clip.radii, footprint);
+                }
             } else {
-                let distance = fret_clip_distance(clip, local);
-                let gradient = vec2<f32>(fret_clip_distance(clip, local + lx),
-                                         fret_clip_distance(clip, local + ly)) - distance;
+                let distance = fret_box_clip_distance(clip, local);
+                let gradient = vec2<f32>(fret_box_clip_distance(clip, local + lx),
+                                         fret_box_clip_distance(clip, local + ly)) - distance;
                 contour = vec2<f32>(distance, max(length(gradient), 0.00001));
             }
             coverage = min(coverage, clamp(0.5 - contour.x / contour.y, 0.0, 1.0));

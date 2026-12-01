@@ -430,12 +430,9 @@ fn instance_glow(source: &str) -> Option<InstanceGlow> {
         return None;
     };
 
-    Validator::new(
-        ValidationFlags::all(),
-        Capabilities::default() | Capabilities::SHADER_FLOAT16_IN_FLOAT32,
-    )
-    .validate(&module)
-    .ok()?;
+    Validator::new(ValidationFlags::all(), Capabilities::default())
+        .validate(&module)
+        .ok()?;
     let declaration = module.constants.get_span(handle).to_range()?;
     let mut code = source.to_owned();
     code.replace_range(declaration, "");

@@ -34,7 +34,7 @@ pub(crate) struct GpuClip {
     bounds: Rect,
     inverse: [[f32; 4]; 3],
     radii: [f32; 4],
-    // Parent, shaped/clip-x/clip-y bits, and packed left/right, top/bottom insets.
+    // Parent, shaped/clip-x/clip-y/elliptical bits, and packed left/right, top/bottom insets.
     meta: [u32; 4],
 }
 
@@ -109,7 +109,10 @@ impl Geometry {
                 radii,
                 meta: [
                     shaped_parent,
-                    u32::from(shaped) | (u32::from(clip_x) << 1) | (u32::from(clip_y) << 2),
+                    u32::from(shaped)
+                        | (u32::from(clip_x) << 1)
+                        | (u32::from(clip_y) << 2)
+                        | (u32::from(shape.is_elliptical()) << 3),
                     shape.insets[0],
                     shape.insets[1],
                 ],

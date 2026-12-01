@@ -549,7 +549,7 @@ impl WgpuUiRenderer {
                     state.backdrop.as_mut().expect("backdrop state").capture(
                         self,
                         encoder,
-                        (scope.view.texture(), &queue),
+                        (scope.view().texture(), &queue),
                         id,
                         state.geometry.backdrops[id],
                         (scope.target, scale),
@@ -571,7 +571,7 @@ impl WgpuUiRenderer {
                             pixels,
                             scale,
                         ),
-                        texture.view.clone(),
+                        Some(texture.view.clone()),
                         LoadOp::Clear(Color::TRANSPARENT),
                         layer.batches.clone(),
                     );
@@ -585,7 +585,7 @@ impl WgpuUiRenderer {
                             &child,
                         );
                         encoder.copy_texture_to_texture(
-                            child.view.texture().as_image_copy(),
+                            child.view().texture().as_image_copy(),
                             mask.seed.texture().as_image_copy(),
                             attachment_extent(pixels.size),
                         );
@@ -610,7 +610,7 @@ impl WgpuUiRenderer {
         self.record_capture_pass(
             state,
             encoder,
-            &scope.view,
+            scope.view(),
             scope.target,
             scope.load,
             scope.start..end,
@@ -658,7 +658,8 @@ impl WgpuUiRenderer {
 
 pub(super) struct LayerPass {
     pub(super) target: RecordTarget,
-    pub(super) view: wgpu::TextureView,
+    // A root that only visits self-contained layer captures has no attachment of its own.
+    view: Option<wgpu::TextureView>,
     load: LoadOp<Color>,
     start: usize,
     cursor: usize,
@@ -668,7 +669,7 @@ pub(super) struct LayerPass {
 impl LayerPass {
     pub(super) fn new(
         target: RecordTarget,
-        view: wgpu::TextureView,
+        view: Option<wgpu::TextureView>,
         load: LoadOp<Color>,
         batches: Range<usize>,
     ) -> Self {
@@ -680,6 +681,12 @@ impl LayerPass {
             cursor: batches.start,
             end: batches.end,
         }
+    }
+
+    pub(super) fn view(&self) -> &wgpu::TextureView {
+        self.view
+            .as_ref()
+            .expect("scene reader requires an attachment")
     }
 }
 

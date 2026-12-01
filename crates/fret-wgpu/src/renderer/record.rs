@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, PoisonError};
 
-use fret_render::BlendMode;
+use fret_render::{BlendMode, ColorTransfer};
 
 use super::layers::RecordTarget;
 use super::uniforms::Globals;
@@ -185,6 +185,9 @@ impl WgpuUiRenderer {
         let pass = &mut *recording.pass;
         let retained = &mut recording.retained;
         let frame = state.prepared.as_ref().expect("prepared draw batches");
+        // Isolated attachments are linear, but their glyph coverage must match the root blend.
+        let root_blends_in_srgb = state.target_encoding == ColorTransfer::Srgb
+            && !frame.signature.target.color_format().is_srgb();
         let globals = Globals {
             view_proj: target.view_proj,
             local_transform: IDENTITY,
@@ -194,7 +197,7 @@ impl WgpuUiRenderer {
             hdr_white_scale: target.white_scale(),
             flags: Globals::encode_flags(
                 target.encoding() == 2,
-                state.glyph_display_transfer,
+                state.glyph_display_transfer == ColorTransfer::Srgb && !root_blends_in_srgb,
                 frame.signature.world_space && !target.is_layer,
             ),
             primitive_aux_start: state.geometry.instances.extra_start(),

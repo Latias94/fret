@@ -68,6 +68,27 @@ def verify_pointer(page, report):
     if page.evaluate("() => window.readSandboxPanel()") != ready:
         raise RuntimeError("Second panel click did not restore the original fill")
     expect_events("Second world click", [0, 0, 0, 1, 1, 0, 1])
+
+    def move_buttons(buttons, button):
+        canvas.dispatch_event("pointermove", {
+            "pointerId": page.evaluate("window.probePointer"), "pointerType": "mouse",
+            "clientX": 2, "clientY": 2, "buttons": buttons, "button": button,
+        })
+
+    press(2, 2)
+    move_buttons(7, 2)  # Both secondary and middle changed while primary retained capture.
+    move_buttons(1, 2)
+    page.mouse.up()
+    expect_events("Simultaneous changed buttons", [3, 3, 0, 0, 0, 0, 0])
+
+    press(2, 2)
+    canvas.evaluate("c => c.style.height = '0px'")
+    move_buttons(1, -1)
+    if canvas.evaluate("c => c.hasPointerCapture(window.probePointer)"):
+        raise RuntimeError("A zero-height canvas retained pointer capture")
+    canvas.evaluate("c => c.style.height = ''")
+    page.mouse.up()
+    expect_events("Zero-height canvas", [1, 0, 1, 0, 0, 0, 0])
     return counts
 
 

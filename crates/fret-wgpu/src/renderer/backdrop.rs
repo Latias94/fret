@@ -293,6 +293,7 @@ struct Seed {
 
 #[derive(Debug, Default)]
 pub(super) struct BackdropState {
+    reads_root: bool,
     scratch: Option<wgpu::TextureView>,
     prefix_pin: Option<Arc<()>>,
     pub(super) prefix_materials: FxHashMap<usize, Arc<Material>>,
@@ -311,34 +312,27 @@ impl BackdropState {
         main: PassTargetKey,
     ) -> Result<(), RenderError> {
         self.prefix_materials.clear();
+        // Only root draws before a reader of the root scene replay into this attachment.
+        let batches = &geometry.batcher.batches;
+        let last_reader = batches.iter().rposition(|batch| {
+            batch.key.scope == 0
+                && match batch.key.pipeline {
+                    Pipeline::Backdrop(_) => true,
+                    Pipeline::Layer(id) => {
+                        let layer = &geometry.layers.draws[id as usize];
+                        layer.pixels.is_some() && layer.uses_parent_scene()
+                    }
+                    _ => false,
+                }
+        });
+        self.reads_root = last_reader.is_some();
         let key = main.backdrop_prefix();
-        if key == main {
+        let end = last_reader.unwrap_or(0);
+        if key == main || end == 0 {
             self.prefix_pin = None;
             return Ok(());
         }
-        self.prefix_pin = Some(Arc::clone(renderer.pipeline_owners.entry(key).or_default()));
-        renderer
-            .pipelines
-            .entry(key)
-            .or_insert_with(|| renderer.shaders.pipelines(&renderer.device, key));
-
-        // Only root draws before a reader of the root scene replay into this attachment.
-        let batches = &geometry.batcher.batches;
-        let end = batches
-            .iter()
-            .rposition(|batch| {
-                batch.key.scope == 0
-                    && match batch.key.pipeline {
-                        Pipeline::Backdrop(_) => true,
-                        Pipeline::Layer(id) => {
-                            geometry.layers.draws[id as usize].uses_parent_scene()
-                        }
-                        _ => false,
-                    }
-            })
-            .unwrap_or(0);
-        if end > 0
-            && let Some(depth) = main.depth_stencil()
+        if let Some(depth) = main.depth_stencil()
             && (depth.stencil.is_enabled()
                 || depth.bias.is_enabled()
                 || !matches!(
@@ -352,6 +346,11 @@ impl BackdropState {
         {
             return Err(RenderError::UnsupportedBackdropDepthStencil);
         }
+        self.prefix_pin = Some(Arc::clone(renderer.pipeline_owners.entry(key).or_default()));
+        renderer
+            .pipelines
+            .entry(key)
+            .or_insert_with(|| renderer.shaders.pipelines(&renderer.device, key));
         for (index, batch) in batches[..end]
             .iter()
             .enumerate()
@@ -470,12 +469,12 @@ impl BackdropState {
         parent: &LayerPass,
         child: &LayerPass,
     ) {
-        let bindings = || FilterBindings::new(&parent.view, &parent.view);
+        let bindings = || FilterBindings::new(parent.view(), parent.view());
         let seed = self.seeds.entry(id).or_insert_with(|| Seed {
             bindings: bindings(),
             used: false,
         });
-        if seed.bindings.source != parent.view {
+        if &seed.bindings.source != parent.view() {
             seed.bindings = bindings();
         }
         seed.used = true;
@@ -500,7 +499,7 @@ impl BackdropState {
         record_filter(
             encoder,
             &pipelines.copy,
-            &child.view,
+            child.view(),
             binding,
             child.target.pixels.size,
             &mut self.prepass_pins,
@@ -793,38 +792,75 @@ impl WgpuUiRenderer {
     ) -> Result<(), RenderError> {
         let frame = state.prepared.as_ref().expect("prepared backdrop");
         let key = frame.signature.target.backdrop_prefix();
-        if !self.capabilities().backdrop
-            || !self
-                .format_features(key.color_format())
-                .flags
-                .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
-        {
-            return Err(RenderError::UnsupportedBackdropTarget);
-        }
         let projection = screen_projection(frame.signature.logical_size, frame.signature.target);
         let target = RecordTarget {
             key,
             ..RecordTarget::root(state, frame, size, projection)
         };
-        let extent = attachment_extent(size);
+        let backdrop = state.backdrop.as_mut().expect("backdrop state");
+        let (view, load) = if backdrop.reads_root {
+            let (view, load) =
+                self.capture_root_scene(encoder, &mut backdrop.scratch, target, source)?;
+            (Some(view), load)
+        } else {
+            backdrop.scratch = None;
+            (None, LoadOp::Clear(wgpu::Color::TRANSPARENT))
+        };
+        let result = self.record_captures(
+            state,
+            encoder,
+            LayerPass::new(target, view, load, 0..state.resources.len()),
+        );
+        let backdrop = state.backdrop.as_mut().expect("backdrop state");
+        let pins = std::mem::take(&mut backdrop.prepass_pins);
+        if !pins.is_empty() {
+            // A partial capture can still have encoded filters that use these parameters.
+            encoder.on_submitted_work_done(move || drop(pins));
+        }
+        let incomplete = result.is_err();
+        backdrop
+            .seeds
+            .retain(|_, seed| std::mem::take(&mut seed.used) || incomplete);
+        result?;
+        backdrop.attachment_size = Some(size);
+        Ok(())
+    }
+
+    fn capture_root_scene(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scratch: &mut Option<wgpu::TextureView>,
+        target: RecordTarget,
+        source: BackdropSource<'_>,
+    ) -> Result<(wgpu::TextureView, LoadOp<wgpu::Color>), RenderError> {
+        let format = target.key.color_format();
+        if !self.capabilities().backdrop
+            || !self
+                .format_features(format)
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+        {
+            return Err(RenderError::UnsupportedBackdropTarget);
+        }
+        let extent = attachment_extent(target.pixels.size);
         if let BackdropSource::Copy(texture) = source
             && (texture.dimension() != wgpu::TextureDimension::D2
                 || texture.sample_count() != 1
                 || texture.size() != extent
-                || texture.format().remove_srgb_suffix() != key.color_format().remove_srgb_suffix()
+                || texture.format().remove_srgb_suffix() != format.remove_srgb_suffix()
                 || !texture.usage().contains(Usage::COPY_SRC))
         {
             return Err(RenderError::InvalidBackdropSource);
         }
-        let scratch = &mut state.backdrop.as_mut().expect("backdrop state").scratch;
-        if scratch.as_ref().is_none_or(|view| {
-            view.texture().format() != key.color_format() || view.texture().size() != extent
-        }) {
+        if scratch
+            .as_ref()
+            .is_none_or(|view| view.texture().format() != format || view.texture().size() != extent)
+        {
             *scratch = Some(
                 attachment_texture(
                     self,
                     "Fret backdrop capture",
-                    key.color_format(),
+                    format,
                     extent,
                     Usage::RENDER_ATTACHMENT
                         | Usage::COPY_SRC
@@ -846,24 +882,7 @@ impl WgpuUiRenderer {
                 LoadOp::Load
             }
         };
-        let result = self.record_captures(
-            state,
-            encoder,
-            LayerPass::new(target, view, load, 0..state.resources.len()),
-        );
-        let backdrop = state.backdrop.as_mut().expect("backdrop state");
-        let pins = std::mem::take(&mut backdrop.prepass_pins);
-        if !pins.is_empty() {
-            // A partial capture can still have encoded filters that use these parameters.
-            encoder.on_submitted_work_done(move || drop(pins));
-        }
-        let incomplete = result.is_err();
-        backdrop
-            .seeds
-            .retain(|_, seed| std::mem::take(&mut seed.used) || incomplete);
-        result?;
-        backdrop.attachment_size = Some(size);
-        Ok(())
+        Ok((view, load))
     }
 }
 

@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, atomic::AtomicU64},
 };
 
-use crate::{Rect, TextureFit, draw_list::next_id};
+use crate::{PixelSnap, Rect, TextureFit, draw_list::next_id};
 
 static NEXT_ICON: AtomicU64 = AtomicU64::new(0);
 
@@ -108,7 +108,7 @@ pub struct Icon {
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct PathPaint {
-    stroke_width: f32,
+    stroke_width: Option<f32>,
     even_odd_fill: bool,
     line_cap: StrokeLineCap,
     line_join: StrokeLineJoin,
@@ -117,10 +117,8 @@ struct PathPaint {
 
 impl PathPaint {
     fn style(self) -> IconStyle {
-        if self.stroke_width > 0.0 {
-            IconStyle::Stroke {
-                width: self.stroke_width,
-            }
+        if let Some(width) = self.stroke_width {
+            IconStyle::Stroke { width }
         } else if self.even_odd_fill {
             IconStyle::EvenOddFill
         } else {
@@ -130,13 +128,13 @@ impl PathPaint {
 
     fn matches(self, path: &IconPath) -> bool {
         path.style == self.style()
-            && (self.stroke_width == 0.0
+            && (self.stroke_width.is_none()
                 || (path.line_cap, path.line_join) == (self.line_cap, self.line_join))
     }
 
     fn apply(self, path: &mut IconPath) {
         path.style = self.style();
-        (path.line_cap, path.line_join) = if self.stroke_width > 0.0 {
+        (path.line_cap, path.line_join) = if self.stroke_width.is_some() {
             (self.line_cap, self.line_join)
         } else {
             Default::default()
@@ -153,8 +151,10 @@ impl Icon {
         if let [path] = paths.as_ref() {
             paint = PathPaint {
                 stroke_width: match path.style {
-                    IconStyle::Stroke { width } => positive_width(width),
-                    _ => 0.0,
+                    IconStyle::Stroke { width } => {
+                        Some(if width.is_finite() { width } else { 0.0 })
+                    }
+                    _ => None,
                 },
                 even_odd_fill: path.style == IconStyle::EvenOddFill,
                 line_cap: path.line_cap,
@@ -212,10 +212,13 @@ impl Icon {
         self.data.stroke_outset
     }
 
-    /// Bounds the fitted geometry, including stroke overhang, in logical pixels.
+    /// Bounds the fitted and optionally pixel-snapped geometry, including stroke overhang.
     #[must_use]
-    pub fn paint_bounds(&self, bounds: Rect) -> Rect {
-        let fitted = self.fit_rect(bounds);
+    pub fn paint_bounds(&self, bounds: Rect, snap: Option<PixelSnap>) -> Rect {
+        let mut fitted = self.fit_rect(bounds);
+        if let Some(snap) = snap {
+            fitted = snap.rect(fitted);
+        }
         let view_box = self.view_box();
         let outset = self.stroke_outset();
         let pad_x =
@@ -235,7 +238,6 @@ impl Icon {
     #[must_use]
     pub fn set_path_data<'a>(&mut self, paths: impl Iterator<Item = &'a str> + Clone) -> bool {
         let paths = paths.filter(|path| !path.is_empty());
-        self.paint.property_paths = true;
         let previous = self.paths();
         if previous
             .iter()
@@ -245,6 +247,7 @@ impl Icon {
         {
             return false;
         }
+        self.paint.property_paths = true;
         let paths = paths
             .map(|data| {
                 let mut path = IconPath::new(data.to_owned(), IconStyle::Fill);
@@ -256,35 +259,39 @@ impl Icon {
         true
     }
 
+    /// Sets the stroke width. Zero selects the fill rule. Rejects negative and nonfinite widths.
     #[must_use]
     pub fn set_stroke_width(&mut self, width: f32) -> bool {
-        self.paint.stroke_width = positive_width(width);
-        self.refresh_paint()
+        if !width.is_finite() || width < 0.0 {
+            return false;
+        }
+        self.edit_paint(|paint| paint.stroke_width = (width > 0.0).then_some(width))
     }
 
     #[must_use]
     pub fn set_even_odd_fill(&mut self, even_odd: bool) -> bool {
-        self.paint.even_odd_fill = even_odd;
-        self.refresh_paint()
+        self.edit_paint(|paint| paint.even_odd_fill = even_odd)
     }
 
     #[must_use]
     pub fn set_stroke_line_cap(&mut self, cap: StrokeLineCap) -> bool {
-        self.paint.line_cap = cap;
-        self.refresh_paint()
+        self.edit_paint(|paint| paint.line_cap = cap)
     }
 
     #[must_use]
     pub fn set_stroke_line_join(&mut self, join: StrokeLineJoin) -> bool {
-        self.paint.line_join = join;
-        self.refresh_paint()
+        self.edit_paint(|paint| paint.line_join = join)
     }
 
-    fn refresh_paint(&mut self) -> bool {
-        if (!self.paint.property_paths && self.paths().len() > 1)
-            || self.paths().iter().all(|path| self.paint.matches(path))
-        {
+    fn edit_paint(&mut self, edit: impl FnOnce(&mut PathPaint)) -> bool {
+        let multi_path = self.paths().len() > 1;
+        if multi_path && !self.paint.property_paths {
             return false;
+        }
+        let previous = self.paint;
+        edit(&mut self.paint);
+        if self.paths().iter().all(|path| self.paint.matches(path)) {
+            return multi_path && self.paint != previous;
         }
         let mut paths = self.data.paths.clone();
         for path in &mut paths {

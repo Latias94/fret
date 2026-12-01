@@ -4,8 +4,8 @@ use std::cmp::Reverse;
 
 use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer};
 use fret_render::{
-    Affine2d, BlendMode, BorderWidths, ClipShape, DrawCmd, DrawList, Isolation, QuadDecoration,
-    QuadPaint, Rect, TexturePaint,
+    Affine2d, BlendMode, BorderWidths, ClipShape, DrawCmd, DrawList, Icon, Isolation,
+    QuadDecoration, QuadPaint, Rect, TexturePaint,
 };
 use rustc_hash::FxHashMap;
 
@@ -61,7 +61,7 @@ struct PaintScope {
 struct PaintContext {
     opacity: f32,
     clip: Option<Rect>,
-    translation: Option<[f32; 2]>,
+    world: Affine2d,
     layout_origin: Option<[f32; 2]>,
 }
 
@@ -70,12 +70,6 @@ struct PaintNode {
     id: NodeId,
     end: usize,
     has_children: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct PaintBounds {
-    rect: Rect,
-    child_clip: Option<ClipShape>,
 }
 
 impl PaintNode {
@@ -264,7 +258,7 @@ fn extract(
     let mut ctx = PaintContext {
         opacity: 1.0,
         clip: None,
-        translation: Some([0.0; 2]),
+        world: Affine2d::IDENTITY,
         layout_origin: None,
     };
     let mut index = 0;
@@ -380,17 +374,14 @@ fn extract(
         let local = has_transforms
             .then(|| tree.affine_for_bounds(id, bounds))
             .flatten();
-        let translation = ctx.translation.and_then(|[x, y]| match local {
-            Some(affine) => match affine.to_cols_array() {
-                [1.0, 0.0, 0.0, 1.0, dx, dy] => Some([x + dx, y + dy]),
-                _ => None,
-            },
-            None => Some([x, y]),
-        });
+        let world = local.map_or(ctx.world, |local| ctx.world.compose(local));
+        let translation = match world.to_cols_array() {
+            [1.0, 0.0, 0.0, 1.0, x, y] => Some([x, y]),
+            _ => None,
+        };
         let active_clip = translation.and(ctx.clip);
         let mut descendant_clip = active_clip;
-        if let (Some(shape), Some(offset)) = (child_clip, translation) {
-            let world = Affine2d::translation(offset);
+        if let Some(shape) = child_clip.filter(|_| translation.is_some()) {
             let contour = shape.resolve(tree.clip_snap(world));
             descendant_clip = (!contour.is_empty())
                 .then(|| contour.coarse_bounds(world))
@@ -405,10 +396,10 @@ fn extract(
         let branch = index < end;
         let scroll = (has_transforms && branch)
             .then(|| tree.visual_scroll_offset(id))
-            .filter(|v| *v != [0.0; 2]);
+            .filter(|v| *v != [0.0; 2])
+            .map(|v| Affine2d::translation(v.map(|v| -v)));
         let offset = translation.unwrap_or_default();
-        let [x, y] = scroll.unwrap_or_default();
-        let child_offset = [offset[0] - x, offset[1] - y];
+        let child_world = scroll.map_or(world, |scroll| world.compose(scroll));
         let paints_overlay = overlay_bounds(overlay.as_deref(), id, bounds).is_some_and(|rect| {
             active_clip.is_none_or(|clip| clip.intersection(rect.translated(offset)).is_some())
         });
@@ -422,7 +413,7 @@ fn extract(
                         (id, bounds),
                         index..end,
                         (has_transforms, overlay.as_deref()),
-                        [(active_clip, offset), (descendant_clip, child_offset)],
+                        [(active_clip, world), (descendant_clip, child_world)],
                     ));
 
         if let Some(local) = local {
@@ -461,8 +452,7 @@ fn extract(
             && let NodeKind::Icon(icon) = &tree.kinds[id]
             && icon.stroke_outset() > 0.0
         {
-            tree.content_bounds(id).is_some_and(|content| {
-                let paint = icon.paint_bounds(content).translated(offset);
+            icon_paint_bounds(tree, id, icon, world).is_some_and(|paint| {
                 active_clip.is_none_or(|clip| {
                     let fringe = 1.5 / scale_factor.max(f32::MIN_POSITIVE);
                     clip.intersection(paint.outset(BorderWidths::default(), fringe))
@@ -492,8 +482,7 @@ fn extract(
             out.push(PushClip(child_clip));
         }
         if let Some(scroll) = scroll {
-            let translation = Affine2d::translation(scroll.map(|v| -v));
-            out.push_transform(translation.matrix());
+            out.push_transform(scroll.matrix());
         }
         let pops = [
             scroll.is_some(),
@@ -518,7 +507,7 @@ fn extract(
             ctx = PaintContext {
                 opacity,
                 clip: descendant_clip,
-                translation: translation.map(|_| child_offset),
+                world: child_world,
                 layout_origin,
             };
         }
@@ -601,6 +590,29 @@ fn quad_outset(style: &PaintStyle<'_>) -> f32 {
 }
 
 #[inline]
+fn mirror_rtl(tree: &UiTree, id: NodeId) -> bool {
+    tree.styles.rtl_mirrors.contains_key(id) && tree.layout.direction(id).is_rtl()
+}
+
+fn icon_reflection(tree: &UiTree, id: NodeId, content: Rect) -> Option<Affine2d> {
+    mirror_rtl(tree, id).then(|| {
+        Affine2d::from_cols(
+            [-1.0, 0.0],
+            [0.0, 1.0],
+            [2.0 * content.x + content.width, 0.0],
+        )
+    })
+}
+
+fn icon_paint_bounds(tree: &UiTree, id: NodeId, icon: &Icon, world: Affine2d) -> Option<Rect> {
+    let content = tree
+        .content_bounds(id)
+        .filter(|&rect| isolation::has_area(rect))?;
+    let world = icon_reflection(tree, id, content).map_or(world, |mirror| world.compose(mirror));
+    Some(world.bounds(icon.paint_bounds(content, tree.clip_snap(world))))
+}
+
+#[inline]
 fn paint_node(
     tree: &UiTree,
     root: NodeId,
@@ -639,7 +651,6 @@ fn paint_node(
         text_cache.paint(tree, root, (id, bounds), (content, scale), opacity, out);
         return;
     }
-    let mirror = || tree.styles.rtl_mirrors.contains_key(id) && tree.layout.direction(id).is_rtl();
     match *kind {
         NodeKind::Box | NodeKind::Text(_) | NodeKind::RichText(_) => {}
         NodeKind::Icon(ref icon) => {
@@ -650,17 +661,12 @@ fn paint_node(
                 && content.width > 0.0
                 && content.height > 0.0
             {
-                let reflected = mirror();
-                if reflected {
-                    let reflection = Affine2d::from_cols(
-                        [-1.0, 0.0],
-                        [0.0, 1.0],
-                        [2.0 * content.x + content.width, 0.0],
-                    );
+                let reflection = icon_reflection(tree, id, content);
+                if let Some(reflection) = reflection {
                     out.push_transform(reflection.matrix());
                 }
                 out.push_icon(icon, content, color);
-                if reflected {
+                if reflection.is_some() {
                     out.push(PopTransform);
                 }
             }
@@ -670,7 +676,7 @@ fn paint_node(
             mut uv,
             mut nine_slice,
         } if texture.0 != 0 => {
-            if mirror() {
+            if mirror_rtl(tree, id) {
                 std::mem::swap(&mut uv.u0, &mut uv.u1);
                 if let Some(insets) = &mut nine_slice {
                     std::mem::swap(&mut insets.left, &mut insets.right);

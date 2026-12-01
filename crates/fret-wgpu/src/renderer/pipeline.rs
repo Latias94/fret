@@ -194,6 +194,34 @@ impl BuiltinShaders {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn shaders_validate_with_default_naga_capabilities() {
+    use wgpu::naga::{
+        front::wgsl,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+
+    let validate = |name: &str, source: &str| {
+        let module = wgsl::parse_str(source)
+            .unwrap_or_else(|err| panic!("{name}\n{}", err.emit_to_string(source)));
+        Validator::new(ValidationFlags::all(), Capabilities::default())
+            .validate(&module)
+            .unwrap_or_else(|err| panic!("{name}\n{}", err.emit_to_string(source)));
+    };
+    validate("QUAD_SHADER_PRELUDE", fret_render::QUAD_SHADER_PRELUDE);
+    for (name, source) in BuiltinShaders::SOURCES {
+        validate(
+            name,
+            &format!("{FRAME_SHADER_PRELUDE}\n{PRIMITIVE_SHADER_PRELUDE}\n{source}"),
+        );
+    }
+    validate(
+        "Fret Vello resolve",
+        include_str!("../shaders/vello_resolve.wgsl"),
+    );
+}
+
 pub(super) fn pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,

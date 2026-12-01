@@ -576,6 +576,7 @@ impl UiTree {
             let visual = self.styles.visual.get_mut(id).ok_or(TreeError::MissingNode)?;
             if update(&mut visual.border_width, width.max(0.0)) {
                 self.invalidate(id, STYLE_LAYOUT, InvalidationCause::Property);
+                self.invalidate_pointer_geometry();
             }
             self.set_paint_property(id, "border-color", UiValue::Color(color))
         };

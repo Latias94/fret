@@ -6,7 +6,7 @@ use fret_core::{
     ActionId, CursorIcon, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerEvents,
     PointerId, PseudoState, Transform2d, UiAction, UiTree,
 };
-use fret_render::Rect;
+use fret_render::{BorderWidths, Color, Rect};
 
 const MOUSE: PointerId = PointerId::Mouse;
 
@@ -24,6 +24,56 @@ fn hovered(tree: &UiTree, id: NodeId) -> bool {
 
 fn layer(id: NodeId, kind: LayerKind) -> Layer {
     Layer::new(id, kind)
+}
+
+#[test]
+fn border_edits_reconcile_a_stationary_pointer_inside_the_child_clip() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.clip_children = true),
+    );
+    let child = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    for id in [root, child] {
+        tree.node_mut(id)
+            .unwrap()
+            .set_bounds(Rect::new(0.0, 0.0, 40.0, 40.0))
+            .unwrap();
+    }
+    tree.node_mut(child)
+        .unwrap()
+        .set_cursor(Some(CursorIcon::Pointer))
+        .unwrap();
+    hover(&mut tree, root, [4.0, 20.0]);
+    assert!(hovered(&tree, child));
+
+    tree.node_mut(root)
+        .unwrap()
+        .edit_style(|style| {
+            style.paint_border = Some(BorderWidths([5.0, 0.0, 0.0, 0.0]));
+        })
+        .unwrap();
+    tree.reconcile_active_pointer_hover();
+    assert!(!hovered(&tree, child));
+    assert_eq!(tree.cursor_icon(MOUSE), CursorIcon::Default);
+
+    tree.node_mut(root)
+        .unwrap()
+        .edit_style(|style| style.paint_border = None)
+        .unwrap();
+    tree.reconcile_active_pointer_hover();
+    assert!(hovered(&tree, child));
+    assert_eq!(tree.cursor_icon(MOUSE), CursorIcon::Pointer);
+
+    tree.node_mut(root)
+        .unwrap()
+        .set_border(5.0, Color::BLACK)
+        .unwrap();
+    tree.reconcile_active_pointer_hover();
+    assert!(!hovered(&tree, child));
+    assert_eq!(tree.cursor_icon(MOUSE), CursorIcon::Default);
 }
 
 #[test]

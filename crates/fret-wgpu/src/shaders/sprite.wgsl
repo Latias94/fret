@@ -15,7 +15,7 @@ fn slice_axis(t: f32, dst_size: f32, src_size: f32, borders: vec2<f32>, inset_sc
     let dst = weights * min(largest / inset_scale, dst_size / total);
     let src = weights * min(largest, src_size / total);
     let x = t * dst_size;
-    if x < dst.x { return x / dst.x * src.x; }
+    if x < dst.x && dst.x > 0.0 { return x / dst.x * src.x; }
     if x > dst_size - dst.y {
         return src_size - (dst_size - x) / max(dst.y, 0.00001) * src.y;
     }
@@ -48,9 +48,16 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
         let ratio = size / image_size;
         let scale = select(max(ratio.x, ratio.y), min(ratio.x, ratio.y), fit == 1u);
         let fitted = image_size * scale;
-        t = 0.5 + (t - 0.5) * (size / fitted);
-        size = fitted;
-        outside = fit == 1u && (any(t < vec2<f32>(0.0)) || any(t >= vec2<f32>(1.0)));
+        outside = !all(fitted > vec2<f32>(0.0));
+        if !outside {
+            t = 0.5 + (t - 0.5) * size / fitted;
+            size = fitted;
+            if fit == 1u {
+                outside = any(t < vec2<f32>(0.0)) || any(t >= vec2<f32>(1.0));
+                // Letterbox fragments still supply neighbors for the texture gradients.
+                t = clamp(t, vec2<f32>(0.0), vec2<f32>(1.0));
+            }
+        }
     }
     if refs.z != 0u {
         let insets = fret_float_word(fret_aux_record(refs.z));

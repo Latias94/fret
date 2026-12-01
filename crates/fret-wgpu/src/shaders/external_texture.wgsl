@@ -163,7 +163,9 @@ fn scene_layer_paint(input: FretVertex) -> SceneLayerPaint {
     let clip = fret_clip_coverage(input, fret_instances[word + 3u].x);
     if clip == 0.0 { discard; }
     let rect = fret_float_word(word + 2u);
-    let pixel = vec2<i32>(mix(rect.xy, rect.zw, input.unit) * vec2<f32>(textureDimensions(image)));
+    let size = vec2<f32>(textureDimensions(image));
+    let last_pixel = max(vec2<i32>(round(rect.zw * size)) - 1, vec2<i32>(0));
+    let pixel = clamp(vec2<i32>(mix(rect.xy, rect.zw, input.unit) * size), vec2<i32>(0), last_pixel);
     let coverage = clamp(textureLoad(filtered_image, pixel, 0).a, 0.0, 1.0);
     let underlay = fret_target_color(textureLoad(scene_underlay, pixel, 0));
     let final_color = fret_target_color(textureLoad(image, pixel, 0));

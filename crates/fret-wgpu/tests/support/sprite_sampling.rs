@@ -279,6 +279,64 @@ fn hidpi_atlas_keeps_asymmetric_nine_slice_borders_the_same_logical_width() {
 }
 
 #[test]
+fn contained_nine_slice_keeps_mip_gradients_at_zero_left_and_top_edges() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let id = TextureId(1);
+    let atlas = tiled_texture(&device, &queue, [255, 255, 0, 255]);
+    renderer.register_external_texture(id, texture_desc(&atlas));
+    let paint = fret_render::TexturePaint {
+        nine_slice: Some(NineSliceInsets {
+            left: 0.0,
+            right: 2.0,
+            top: 0.0,
+            bottom: 2.0,
+            inset_scale: 2.0,
+        }),
+        ..Default::default()
+    };
+    let mut list = DrawList::new();
+    for (bounds, u1, v1) in [
+        (Rect::new(8.0, 8.0, 8.0, 10.0), 1.0, 0.5),
+        (Rect::new(24.0, 8.0, 10.0, 8.0), 0.5, 1.0),
+    ] {
+        list.push_fitted_sprite(
+            bounds,
+            id,
+            UvRect {
+                u1,
+                v1,
+                ..UvRect::FULL
+            },
+            Color::WHITE,
+            paint,
+            TextureFit::Contain,
+        );
+    }
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    // The odd fitted edges share derivative quads with fragments in the letterbox.
+    for y in 8..18 {
+        for x in 8..34 {
+            let inside = ((8..16).contains(&x) && (11..15).contains(&y))
+                || ((27..31).contains(&x) && (8..16).contains(&y));
+            let expected = if inside { [255, 255, 0, 255] } else { [0; 4] };
+            assert_eq!(at(&pixels, x, y), expected, "pixel ({x}, {y})");
+        }
+    }
+}
+
+#[test]
 fn non_finite_nine_slice_fields_leave_valid_edges_sampling_the_atlas() {
     let (adapter, device, queue) = headless_gpu();
     let atlas = texture(

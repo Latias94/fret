@@ -1,7 +1,7 @@
 use fret_core::{
-    ActionId, EventKind, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerEvents,
-    PointerId, Ray3, UiAction, UiTree, WorldPointerRouter, WorldPointerTarget, WorldUiFace,
-    WorldUiPanel, WorldUiQuad, input::PointerPhase,
+    ActionId, CursorIcon, EventKind, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton,
+    PointerEvents, PointerId, PseudoState, Ray3, UiAction, UiTree, WorldPointerRouter,
+    WorldPointerTarget, WorldUiFace, WorldUiPanel, WorldUiQuad, input::PointerPhase,
 };
 use fret_render::{Rect, UiSurface};
 
@@ -470,4 +470,216 @@ fn passive_hud_secondary_middle_and_wheel_pass_through() {
         Some(Target::Hud)
     );
     assert!(scene.hud.actions().is_empty());
+}
+
+#[test]
+fn passive_hud_retains_hover_and_cursor_through_scene_buttons_and_wheel() {
+    let mut scene = Scene::new();
+    scene.hud.receives(PointerEvents::Auto);
+    scene
+        .hud
+        .tree
+        .node_mut(scene.hud.root)
+        .unwrap()
+        .set_cursor(Some(CursorIcon::Pointer))
+        .unwrap();
+    let mut router = router();
+    let ray = ray(0.0);
+    assert_eq!(scene.route(&mut router, MOVE, ray, None), Some(Target::Hud));
+
+    let wheel = PointerPhase::Wheel([0.0, 10.0], Default::default());
+    for phase in [
+        wheel,
+        PointerPhase::Down(PointerButton::Secondary),
+        wheel,
+        PointerPhase::Up(PointerButton::Secondary),
+        PointerPhase::Down(PointerButton::Middle),
+        PointerPhase::Up(PointerButton::Middle),
+    ] {
+        scene.events.clear();
+        assert_eq!(
+            scene.route(&mut router, phase, ray, None),
+            Some(Target::Scene)
+        );
+        assert!(
+            scene
+                .hud
+                .tree
+                .pseudo_state(scene.hud.root)
+                .contains(PseudoState::HOVERED)
+        );
+        assert_eq!(
+            scene.hud.tree.cursor_icon(PointerId::Mouse),
+            CursorIcon::Pointer
+        );
+        for panel in &scene.panels {
+            assert!(
+                !panel
+                    .tree
+                    .pseudo_state(panel.root)
+                    .contains(PseudoState::HOVERED)
+            );
+            assert_eq!(panel.tree.cursor_icon(RAY), CursorIcon::Default);
+        }
+        assert!(
+            scene
+                .events
+                .iter()
+                .all(|(_, event)| !matches!(event, InputEvent::PointerLeave { .. }))
+        );
+    }
+
+    scene.hud.receives(PointerEvents::BoxNone);
+    scene.events.clear();
+    assert_eq!(
+        scene.route(&mut router, MOVE, ray, None),
+        Some(Target::Panel(1))
+    );
+    assert_eq!(
+        scene.route(&mut router, MOVE, ray, None),
+        Some(Target::Panel(1))
+    );
+    let leaves: Vec<_> = scene
+        .events
+        .iter()
+        .filter(|(_, event)| matches!(event, InputEvent::PointerLeave { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(
+        leaves,
+        [(
+            Target::Hud,
+            InputEvent::PointerLeave {
+                id: PointerId::Mouse
+            }
+        )]
+    );
+}
+
+#[test]
+fn scene_drag_starts_with_the_full_delta_after_a_passive_hud_press() {
+    let mut scene = Scene::new();
+    scene.hud.receives(PointerEvents::Auto);
+    let mut router = router();
+    assert_eq!(
+        scene.route(&mut router, MOVE, ray(0.0), None),
+        Some(Target::Hud)
+    );
+    assert_eq!(
+        scene.route(
+            &mut router,
+            PointerPhase::Down(PointerButton::Middle),
+            ray(0.0),
+            None
+        ),
+        Some(Target::Scene)
+    );
+    scene.events.clear();
+    assert_eq!(
+        scene.route(&mut router, MOVE, ray(0.5), None),
+        Some(Target::Scene)
+    );
+    assert_eq!(
+        scene.events,
+        [
+            (
+                Target::Scene,
+                PointerPhase::Move([3.0, 0.0]).at(PointerId::Mouse, [13.0, 10.0])
+            ),
+            (
+                Target::Hud,
+                InputEvent::PointerLeave {
+                    id: PointerId::Mouse
+                }
+            ),
+        ]
+    );
+    assert!(
+        !scene
+            .hud
+            .tree
+            .pseudo_state(scene.hud.root)
+            .contains(PseudoState::HOVERED)
+    );
+    assert_eq!(
+        scene.route(
+            &mut router,
+            PointerPhase::Up(PointerButton::Middle),
+            ray(0.5),
+            None
+        ),
+        Some(Target::Scene)
+    );
+    assert_eq!(router.owner(), None);
+}
+
+#[test]
+fn a_rejected_move_leaves_no_stationary_hover_on_the_candidate() {
+    let mut scene = Scene::new();
+    let mut router = router();
+    assert_eq!(
+        scene.route(&mut router, MOVE, ray(0.0), None),
+        Some(Target::Panel(1))
+    );
+    scene.hud.receives(PointerEvents::Auto);
+    scene.hud.tree.reconcile_pointer_hover(scene.hud.root);
+    assert!(
+        !scene
+            .hud
+            .tree
+            .pseudo_state(scene.hud.root)
+            .contains(PseudoState::HOVERED)
+    );
+    assert!(
+        scene.panels[1]
+            .tree
+            .pseudo_state(scene.panels[1].root)
+            .contains(PseudoState::HOVERED)
+    );
+}
+
+#[test]
+fn passive_hud_exit_clears_hover_without_cancelling_the_scene_press() {
+    let button = PointerButton::Middle;
+    for retiring in [true, false] {
+        let mut scene = Scene::new();
+        scene.hud.receives(PointerEvents::Auto);
+        let mut router = router();
+        assert_eq!(
+            scene.route(&mut router, MOVE, ray(0.0), None),
+            Some(Target::Hud)
+        );
+        assert_eq!(
+            scene.route(&mut router, PointerPhase::Down(button), ray(0.0), None),
+            Some(Target::Scene)
+        );
+        scene.events.clear();
+        if retiring {
+            router.remove_surface(Target::Hud, |t, e| scene.dispatch(t, e));
+        } else {
+            router.leave(|t, e| scene.dispatch(t, e));
+        }
+        assert_eq!(
+            scene.events,
+            [(
+                Target::Hud,
+                InputEvent::PointerLeave {
+                    id: PointerId::Mouse
+                }
+            )]
+        );
+        assert!(
+            !scene
+                .hud
+                .tree
+                .pseudo_state(scene.hud.root)
+                .contains(PseudoState::HOVERED)
+        );
+        assert_eq!(router.owner(), Some(Target::Scene));
+        assert_eq!(
+            scene.route(&mut router, PointerPhase::Up(button), ray(2.0), None),
+            Some(Target::Scene)
+        );
+        assert_eq!(router.owner(), None);
+    }
 }

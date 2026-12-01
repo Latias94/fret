@@ -2,8 +2,6 @@
 
 use std::hash::{Hash, Hasher};
 
-use half::f16;
-
 use crate::{Affine2d, BorderWidths, Corners, Rect};
 
 /// Snaps local edges in the physical pixels of an axis-aligned surface transform.
@@ -155,15 +153,34 @@ impl ClipShape {
         );
         let mut insets = [0; 2];
         let mut outer_bounds = None;
+        let mut elliptical = false;
         if radii != [0.0; 4] {
             let widths = [left, right, top, bottom];
             if widths == [left; 4] {
                 radii = radii.map(|r| (r - left).max(0.0));
-            } else {
-                // Bounds retain exact widths. Only radius deductions use the packed insets.
-                let half = widths.map(|x| u32::from(f16::from_f32(x.min(65504.0)).to_bits()));
-                insets = [half[0] | half[1] << 16, half[2] | half[3] << 16];
-                outer_bounds = Some(outer);
+            } else if bounds.width > 0.0 && bounds.height > 0.0 {
+                let corner_insets = [
+                    left.max(top),
+                    right.max(top),
+                    right.max(bottom),
+                    left.max(bottom),
+                ];
+                if radii
+                    .into_iter()
+                    .zip(corner_insets)
+                    .all(|(radius, inset)| radius <= inset)
+                {
+                    radii = [0.0; 4];
+                } else {
+                    // Bounds retain exact widths. Only radius deductions use the packed insets.
+                    elliptical = true;
+                    let [l, r, t, b] = widths.map(encode_inset);
+                    insets = [l | r << 16, t | b << 16];
+                    let (rx, ry) = padding_radii(radii, insets);
+                    if padding_scale(bounds, rx, ry) < 1.0 {
+                        outer_bounds = Some(outer);
+                    }
+                }
             }
         }
         ClipContour {
@@ -172,6 +189,7 @@ impl ClipShape {
             insets,
             axes,
             outer_bounds,
+            elliptical,
         }
     }
 
@@ -193,6 +211,7 @@ pub struct ClipContour {
     pub insets: [u32; 2],
     pub axes: [bool; 2],
     outer_bounds: Option<Rect>,
+    elliptical: bool,
 }
 
 impl ClipContour {
@@ -206,8 +225,14 @@ impl ClipContour {
             bounds: self.outer_bounds?,
             outer_bounds: None,
             insets: [0; 2],
+            elliptical: false,
             ..self
         })
+    }
+
+    /// Uses the inset contour calculation even when all packed deductions rounded to zero.
+    pub fn is_elliptical(self) -> bool {
+        self.elliptical
     }
 
     #[inline]
@@ -274,16 +299,8 @@ impl ClipContour {
         if self.radii == [0.0; 4] {
             return true;
         }
-        let [lr, tb] = self.insets;
-        let [left, right, top, bottom] =
-            [lr, lr >> 16, tb, tb >> 16].map(|bits| f16::from_bits(bits as u16).to_f32());
-        let horizontal = [left, right, right, left];
-        let vertical = [top, top, bottom, bottom];
-        let rx: [f32; 4] = std::array::from_fn(|i| (self.radii[i] - horizontal[i]).max(0.0));
-        let ry: [f32; 4] = std::array::from_fn(|i| (self.radii[i] - vertical[i]).max(0.0));
-        let factor = (width / (rx[0] + rx[1]).max(rx[2] + rx[3]))
-            .min(height / (ry[0] + ry[3]).max(ry[1] + ry[2]))
-            .min(1.0);
+        let (rx, ry) = padding_radii(self.radii, self.insets);
+        let factor = padding_scale(self.bounds, rx, ry);
         let dx = [x, width - x, width - x, x];
         let dy = [y, y, height - y, height - y];
         (0..4).all(|i| {
@@ -294,5 +311,104 @@ impl ClipContour {
             let (x, y) = (1.0 - dx[i] / rx, 1.0 - dy[i] / ry);
             x * x + y * y <= 1.0
         })
+    }
+}
+
+fn padding_radii(radii: [f32; 4], [lr, tb]: [u32; 2]) -> ([f32; 4], [f32; 4]) {
+    let [left, right, top, bottom] = [lr, lr >> 16, tb, tb >> 16].map(decode_inset);
+    let horizontal = [left, right, right, left];
+    let vertical = [top, top, bottom, bottom];
+    (
+        std::array::from_fn(|i| (radii[i] - horizontal[i]).max(0.0)),
+        std::array::from_fn(|i| (radii[i] - vertical[i]).max(0.0)),
+    )
+}
+
+fn padding_scale(bounds: Rect, rx: [f32; 4], ry: [f32; 4]) -> f32 {
+    (bounds.width / (rx[0] + rx[1]).max(rx[2] + rx[3]).max(1e-20))
+        .min(bounds.height / (ry[0] + ry[3]).max(ry[1] + ry[2]).max(1e-20))
+        .min(1.0)
+}
+
+// Keep these conversions in sync with fret_encode_inset and fret_decode_inset in WGSL.
+// Round down so an unscaled inner ellipse stays within the painted outer corner.
+fn encode_inset(width: f32) -> u32 {
+    let bits = (width.to_bits() & 0x7fff_ffff).min(0x477f_e000);
+    let exponent = bits >> 23;
+    match exponent {
+        0..=102 => 0,
+        103..=112 => ((bits & 0x7f_ffff) | 0x80_0000) >> (126 - exponent),
+        _ => (bits - (112 << 23)) >> 13,
+    }
+}
+
+fn decode_inset(bits: u32) -> f32 {
+    let bits = bits & 0xffff;
+    let value = if bits == 0 {
+        0
+    } else if bits < 0x0400 {
+        let shift = bits.leading_zeros() - 21;
+        ((113 - shift) << 23) | (((bits << shift) & 0x03ff) << 13)
+    } else {
+        (bits << 13) + (112 << 23)
+    };
+    f32::from_bits(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_insets_round_down_and_saturate() {
+        assert_eq!(encode_inset(-0.0), 0);
+        assert_eq!(encode_inset(f32::MAX), 0x7bff);
+        assert_eq!(decode_inset(0x7bff), 65504.0);
+        assert_eq!(decode_inset(0x3c00), 1.0);
+        assert_eq!(decode_inset(0x0400), 2.0_f32.powi(-14));
+        assert_eq!(decode_inset(0x0001), 2.0_f32.powi(-24));
+        for bits in 1..=0x7bff {
+            let a = decode_inset(bits - 1);
+            let b = decode_inset(bits);
+            assert!(a < b);
+            assert_eq!(encode_inset(b), bits);
+            assert_eq!(encode_inset(b.next_down()), bits - 1);
+        }
+    }
+
+    #[test]
+    fn asymmetric_clip_only_retains_the_contours_it_needs() {
+        let bounds = Rect::new(0.0, 0.0, 48.0, 40.0);
+        let resolve = |widths, radius| {
+            ClipShape::padding_box(
+                bounds,
+                Corners::all(radius),
+                BorderWidths(widths),
+                [true; 2],
+            )
+            .resolve(None)
+        };
+        let sharp = resolve([8.0, 9.0, 0.0, 3.0], 6.0);
+        assert_eq!(sharp.radii, [0.0; 4]);
+        assert_eq!(sharp.insets, [0; 2]);
+        assert!(sharp.outer_boundary().is_none());
+        assert!(sharp.contains([8.0, 0.0]));
+
+        let width = 8.0 + 5.0 / 1024.0;
+        let sharp_fractional = resolve([width, width, 0.0, 0.0], width);
+        assert_eq!(sharp_fractional.radii, [0.0; 4]);
+        assert!(sharp_fractional.contains([width, 0.0]));
+
+        let rounded_fractional = resolve([width, 0.0, 0.0, 0.0], 8.0 + 1.0 / 128.0);
+        assert!(rounded_fractional.outer_boundary().is_none());
+        assert!(!rounded_fractional.contains([width, 0.0]));
+        assert!(rounded_fractional.contains([9.0, 0.0]));
+
+        let rounded = resolve([3.0, 2.0, 1.0, 0.0], 8.0);
+        assert!(rounded.outer_boundary().is_none());
+        assert!(!rounded.contains([3.0, 1.0]));
+
+        let squeezed = resolve([31.0, 0.0, 0.0, 4.0], 20.0);
+        assert_eq!(squeezed.outer_boundary().unwrap().bounds, bounds);
     }
 }

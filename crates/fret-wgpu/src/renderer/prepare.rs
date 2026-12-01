@@ -382,6 +382,7 @@ impl WgpuUiRenderer {
                 .inspect_err(|_| {
                     pins.clear();
                     state.resources.clear();
+                    state.backdrop = None;
                 })?;
         }
         if geometry.layers.active_count == 0 {

@@ -56,21 +56,14 @@ fn sdf_coverage(distance: f32, aa: f32) -> f32 {
     return clamp(0.5 - distance / aa, 0.0, 1.0);
 }
 
-fn padding_coverage(point: vec2<f32>, size: vec2<f32>, radii: FretRadii,
-                    pixel_to_local: mat2x2<f32>) -> f32 {
-    let d = fret_padding_distance(point, size, radii);
-    let gradient = vec2<f32>(fret_padding_distance(point + pixel_to_local[0], size, radii),
-                             fret_padding_distance(point + pixel_to_local[1], size, radii)) - d;
-    return sdf_coverage(d, max(length(gradient), 0.00001));
-}
-
 fn inner_contour_coverage(p: vec2<f32>, half_size: vec2<f32>, radii: FretRadii,
                           elliptical: bool, pixel_to_local: mat2x2<f32>) -> f32 {
-    if !elliptical {
-        let contour = fret_round_contour(p, half_size, radii.x, pixel_to_local);
+    if elliptical {
+        let contour = fret_padding_contour(p + half_size, half_size * 2.0, radii, pixel_to_local);
         return sdf_coverage(contour.x, contour.y);
     }
-    return padding_coverage(p + half_size, half_size * 2.0, radii, pixel_to_local);
+    let contour = fret_round_contour(p, half_size, radii.x, pixel_to_local);
+    return sdf_coverage(contour.x, contour.y);
 }
 
 fn dash_coverage(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, widths: vec4<f32>,
@@ -203,20 +196,25 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     var inner_p = p;
     var inner_radii = FretRadii(radii, radii);
     var inner_coverage = coverage;
-    let elliptical = any(widths != widths.xxxx);
+    let asymmetric = any(widths != widths.xxxx);
+    let elliptical = asymmetric && any(radii > max(widths.xyyx, widths.zzww));
     if any(widths > vec4<f32>(0.0)) {
         inner_size -= 0.5 * (widths.xz + widths.yw);
         inner_p += 0.5 * (widths.yw - widths.xz);
         inner_coverage = 0.0;
         if all(inner_size > vec2<f32>(0.0)) {
-            var insets = widths;
-            if elliptical && any(radii > vec4<f32>(0.0)) {
+            if elliptical {
                 // Match FretClip's packed radius deductions. Straight edges keep the exact widths.
-                let packed = min(widths, vec4<f32>(65504.0));
-                insets = vec4<f32>(unpack2x16float(pack2x16float(packed.xy)),
-                                   unpack2x16float(pack2x16float(packed.zw)));
+                let insets = vec4<f32>(fret_decode_inset(fret_encode_inset(widths.x)),
+                                       fret_decode_inset(fret_encode_inset(widths.y)),
+                                       fret_decode_inset(fret_encode_inset(widths.z)),
+                                       fret_decode_inset(fret_encode_inset(widths.w)));
+                inner_radii = fret_padding_radii(inner_size * 2.0, radii, insets);
+            } else if asymmetric {
+                inner_radii = FretRadii(vec4<f32>(0.0), vec4<f32>(0.0));
+            } else {
+                inner_radii = fret_padding_radii(inner_size * 2.0, radii, widths);
             }
-            inner_radii = fret_padding_radii(inner_size * 2.0, radii, insets);
             inner_coverage = min(inner_contour_coverage(inner_p, inner_size, inner_radii,
                                                         elliptical, pixel_to_local), coverage);
         }
