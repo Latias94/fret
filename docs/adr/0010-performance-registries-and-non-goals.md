@@ -6,7 +6,7 @@
 
 ## Context
 
-As Fret prepares its `0.1.0` runtime release and expands its ecosystem, two long-term risks must be prevented by explicit architectural law:
+As Fret prepares its `0.2.0` runtime release and expands its ecosystem, two long-term risks must be prevented by explicit architectural law:
 1. **Speculative cache complexity**: Hybrid frameworks that reconstruct transient element trees and per-frame buffers on draw (e.g., GPUI's View-retained / Element-immediate model) require intricate cross-frame replay machinery (`reuse_prepaint`, `reuse_paint`, `PathHash` Taffy eviction, tombstone index preservation). Fret's persistent SoA scene graph avoids that entire class of complexity and must keep caching minimal, orthogonal, and profile-proven.
 2. **Scope creep & component-library bloat**: An external `.fret` registry keeps styled widgets, document-engine features, and unrelated renderer niches out of the hostless core.
 

@@ -630,10 +630,8 @@ pub(super) fn refresh_node(
         }
         values.push((name.into(), value));
     }
-    if let (NodeKind::Icon(icon), Some(NodeKind::Icon(previous))) = (&mut kind, tree.kind(id))
-        && icon.paths() == previous.paths()
-    {
-        *icon = previous.clone();
+    if let (NodeKind::Icon(icon), Some(NodeKind::Icon(previous))) = (&mut kind, tree.kind(id)) {
+        icon.reuse_mask(previous);
     }
     style.inline_edge_precedence = edge_order.map(InlineEdgePrecedence::from_order);
     values.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));

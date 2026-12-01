@@ -77,7 +77,7 @@ template Toast {
                 anchor="{presentation == 'floating' ? '#toast' : null}" placement="{placement}" \
                 labelled-by="#toast-title" described-by="#toast-message" {
                 box id=toast-indicator part=indicator class=app-toast-indicator tone="{tone}" {
-                    icon class=app-toast-glyph \
+                    icon class=app-toast-glyph stroke-width=2 \
                         path="{tone == 'success' ? 'm5 12 4 4L19 6' : tone == 'warning' || tone == 'danger' ? 'M12 8v4m0 4h.01' : 'M12 16v-4m0-4h.01'}" \
                         color="{tone == 'success' ? $status.success : tone == 'warning' ? $status.warning : tone == 'danger' ? $status.danger : $status.info}"
                 }
@@ -92,7 +92,7 @@ template Toast {
                 slot actions id=slot-actions {
                     if "{on_dismiss != null}" id=toast-can-dismiss {
                         button id=toast-dismiss part=close class=app-toast-dismiss aria-label="{dismiss_label}" on-click="{on_dismiss}" {
-                            icon "m18 6-12 12M6 6l12 12" class=app-toast-close-icon
+                            icon "m18 6-12 12M6 6l12 12" stroke-width=2 class=app-toast-close-icon
                         }
                     }
                 }

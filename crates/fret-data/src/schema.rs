@@ -51,13 +51,14 @@ impl<'a> PropSchema<'a> {
             | "shadow-spread" | "gradient-angle" | "backdrop-blur" | "shadow-blur"
             | "font-weight" | "flex-grow" | "flex-shrink" | "opacity" | "duration" | "delay"
             | "z-index" | "tab-index" | "translate-x" | "translate-y" | "scale-x" | "scale-y"
-            | "rotation" => Scalar,
+            | "rotation" | "stroke-width" => Scalar,
             "material" | "texture" | "font" | "font-src" | "image" | "src" => Asset,
             "display" => Enum(&["none", "flex", "grid"]),
             "overflow" | "overflow-x" | "overflow-y" => {
                 Enum(&["visible", "clip", "hidden", "scroll"])
             }
             "direction" => Enum(&["inherit", "ltr", "rtl"]),
+            "fill-rule" => Enum(&["evenodd", "nonzero"]),
             "flex-direction" => Enum(&["row", "row-reverse", "column", "column-reverse"]),
             "align-self" => Enum(&["auto", "start", "center", "end", "stretch", "baseline"]),
             "pointer-events" => Enum(&["auto", "none", "box-none", "box-only"]),

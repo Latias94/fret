@@ -56,7 +56,7 @@ template "TreeOutliner" {
                             box id=row part=row class=studio-outliner-row item-key="{item.id}" aria-label="{item.label}" {
                                 if "{item.children != null && len(item.children) > 0}" id=has-children {
                                     box id=fold part=fold class=studio-outliner-fold {
-                                        icon "m9 10 3-3 3 3m-6 4 3 3 3-3" width=16 height=16 color=$text.secondary pointer-events=none
+                                        icon "m9 10 3-3 3 3m-6 4 3 3 3-3" stroke-width=2 width=16 height=16 color=$text.secondary pointer-events=none
                                     }
                                 }
                                 else {

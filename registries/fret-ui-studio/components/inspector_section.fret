@@ -45,7 +45,7 @@ template "InspectorSection" {
         box id=header part=header class=studio-panel-header {
             toggle id=toggle part=toggle class=studio-inspector-toggle role=checkbox aria-label="Show {label}" \
                 bind:checked="{expanded}" cue-click="@fret-ui/studio/cues/click" haptic=light {
-                icon "M9 18l6-6-6-6" id=disclosure width=16 height=16 flex-shrink=0 \
+                icon "M9 18l6-6-6-6" id=disclosure stroke-width=2 width=16 height=16 flex-shrink=0 \
                     rotation="{expanded ? 1.570796 : 0}" color=$text.secondary pointer-events=none
                 text id=title part=title class=studio-panel-title value="{label}" pointer-events=none
             }

@@ -37,7 +37,7 @@ template Select {
         dropdown id=select class=app-select bind:value="{value}" focusable=#false {
             button id=select-trigger part=trigger class="app-input-group app-select-trigger" labelled-by="{label_ref}" aria-label="{label}: {value ?? 'Choose an option'}" {
                 text id=select-value part=label value="{value ?? 'Choose an option'}" font-family=$font.ui font-size=$font.size-md color=$text.primary pointer-events=none
-                icon "M5 9 L12 16 L19 9 L17 9 L12 14 L7 9 Z" width=16 height=16 color=$text.secondary
+                icon "m6 9 6 6 6-6" stroke-width=2 width=16 height=16 color=$text.secondary
             }
             box id=select-options part=popup class=app-select-options {
                 for id=select-option-list item=option in="{options}" key=self {

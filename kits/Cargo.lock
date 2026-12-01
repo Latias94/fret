@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "fret-bindgen"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fret-core",
  "fret-data",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "fret-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bitflags",
  "fret-render",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "fret-data"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fret-core",
  "fret-render",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "fret-derive"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fret-data",
  "fret-render",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "fret-fluent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "allocation-counter",
  "fluent-bundle",
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "fret-grid"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fret-bindgen",
  "fret-core",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "fret-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "serde",
@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "fret-table"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fret-core",
  "fret-data",
@@ -414,7 +414,7 @@ dependencies = [
 
 [[package]]
 name = "fret-test"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "allocation-counter",
  "fret-core",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "fret-wgpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "etagere",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "fret-widgets"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fret-core",
  "fret-data",

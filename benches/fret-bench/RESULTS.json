@@ -11,14 +11,14 @@
     "egui": "0.37.0",
     "gpui": "0.2.2",
     "slint": "1.15.1",
-    "fret": "0.1.0"
+    "fret": "0.2.0"
   },
   "frameworks": {
     "fret": {
       "build": {
-        "cold_seconds": 56.91293216589838,
-        "edit_seconds": 0.7938723750412464,
-        "stripped_bytes": 10590128
+        "cold_seconds": 114.5283203329891,
+        "edit_seconds": 1.3717174157500267,
+        "stripped_bytes": 10590240
       },
       "workloads": [
         {
@@ -29,10 +29,10 @@
           "id": "B1",
           "max_allocations": 0,
           "median_allocations": 0,
-          "median_ms": 0.651042,
-          "p95_ms": 0.753666,
-          "p99_ms": 0.8189160000000001,
-          "rss_bytes": 69124096,
+          "median_ms": 0.886417,
+          "p95_ms": 1.530166,
+          "p99_ms": 1.923666,
+          "rss_bytes": 68747264,
           "samples": 128,
           "scope": "Local fill binding, layout, extraction and wgpu prepare/staging. Render-pass recording, submission and GPU wait outside the sample"
         },
@@ -44,10 +44,10 @@
           "id": "B2",
           "max_allocations": 4,
           "median_allocations": 4,
-          "median_ms": 5.2822499999999994,
-          "p95_ms": 5.5464590000000005,
-          "p99_ms": 5.604417000000001,
-          "rss_bytes": 68419584,
+          "median_ms": 5.9200420000000005,
+          "p95_ms": 7.1093329999999995,
+          "p99_ms": 7.97725,
+          "rss_bytes": 69025792,
           "samples": 128,
           "scope": "Contained A/AA binding, layout, extraction and wgpu prepare/staging. Render-pass recording, submission and GPU wait outside the sample"
         },
@@ -56,10 +56,10 @@
           "id": "B3",
           "max_allocations": 0,
           "median_allocations": 0,
-          "median_ms": 0.21295799999999998,
-          "p95_ms": 0.22949999999999998,
-          "p99_ms": 0.297375,
-          "rss_bytes": 35307520,
+          "median_ms": 0.251542,
+          "p95_ms": 0.362167,
+          "p99_ms": 0.472625,
+          "rss_bytes": 35356672,
           "samples": 128,
           "scope": "Two visible fill updates in a 960 \u00d7 768 clipped ScrollView with 10,000 fixed-height rows; selector flush, layout and visible draw extraction"
         },
@@ -71,10 +71,10 @@
           "id": "B4",
           "max_allocations": 140,
           "median_allocations": 133,
-          "median_ms": 1.0362500000000001,
-          "p95_ms": 1.42925,
-          "p99_ms": 1.6389580000000001,
-          "rss_bytes": 27820032,
+          "median_ms": 1.4243750000000002,
+          "p95_ms": 2.493042,
+          "p99_ms": 3.019333,
+          "rss_bytes": 28033024,
           "samples": 128,
           "scope": "Window planning, NodePool, layout, extraction, and completed wgpu offscreen frame for a 100,000-row list and a dual-axis grid"
         },
@@ -83,9 +83,9 @@
           "id": "B5",
           "max_allocations": 1934,
           "median_allocations": 1934,
-          "median_ms": 0.43937499999999996,
-          "p95_ms": 0.455125,
-          "p99_ms": 0.4947079999999999,
+          "median_ms": 0.485667,
+          "p95_ms": 1.0417919999999998,
+          "p99_ms": 1.302,
           "resize_probes": [
             {
               "glyph_cache_hits": 0,
@@ -100,7 +100,7 @@
               "phase": "retained width"
             }
           ],
-          "rss_bytes": 12582912,
+          "rss_bytes": 12615680,
           "samples": 128,
           "scope": "Taffy layout and draw extraction with Parley text wraps across 500 nested Flex/Grid nodes"
         },
@@ -109,10 +109,10 @@
           "id": "B6",
           "max_allocations": 0,
           "median_allocations": 0,
-          "median_ms": 0.052792,
-          "p95_ms": 0.062,
-          "p99_ms": 0.090833,
-          "rss_bytes": 9830400,
+          "median_ms": 0.063375,
+          "p95_ms": 0.071416,
+          "p99_ms": 0.100167,
+          "rss_bytes": 9895936,
           "samples": 128,
           "scope": "Seed write and eager flush through the 1,000-path DAG with 999 derived evaluations per sample. First-fork equality cutoff checked before warmup"
         },
@@ -121,10 +121,10 @@
           "id": "B7",
           "max_allocations": 2566,
           "median_allocations": 2566,
-          "median_ms": 0.562292,
-          "p95_ms": 0.6085,
-          "p99_ms": 0.699625,
-          "rss_bytes": 18644992,
+          "median_ms": 0.626916,
+          "p95_ms": 1.402875,
+          "p99_ms": 1.565959,
+          "rss_bytes": 19447808,
           "samples": 128,
           "scope": "KDL parse and in-place blueprint patch of one color rule across 500 keyed authored nodes"
         }

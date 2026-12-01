@@ -60,7 +60,7 @@ template "DockTabBar" {
                         if "{tab.closable == true}" id=close-control {
                             button id=close part=close class=studio-dock-close item-key="{tab.id}" \
                                 aria-label="Close {tab.label}" {
-                                icon "M18 6 6 18 M6 6l12 12" width=14 height=14 color=$text.secondary pointer-events=none
+                                icon "M18 6 6 18 M6 6l12 12" stroke-width=2 width=14 height=14 color=$text.secondary pointer-events=none
                             }
                         }
                     }

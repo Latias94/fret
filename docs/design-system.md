@@ -1,4 +1,4 @@
-# Fret Design System & Component Extensibility Spec (`v0.1.0`)
+# Fret Design System & Component Extensibility Spec (`v0.2.0`)
 
 This document is the canonical visual design, orthogonal UI-state, and component-composability specification for Fret's official `.fret` registries — **`registries/fret-ui-app`** (Coss UI / Base UI / shadcn v4 Neutral aesthetic) and **`registries/fret-ui-studio`** (Graphite Pro-Editor aesthetic inspired by Nara Design Kit v0.4, Zed, and Blender — keeping brand accents cleanly token-swappable). Owned by [ADR-0011](./adr/0011-design-system-ui-state-and-composability.md).
 

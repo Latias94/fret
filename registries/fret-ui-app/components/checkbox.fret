@@ -35,7 +35,7 @@ template Checkbox {
     toggle id=checkbox part=control class=app-checkbox role=checkbox labelled-by="#checkbox-label" bind:checked="{checked}" ...rest {
         box id=checkbox-mark part=indicator class=app-checkbox-mark class:filled="{checked != false}" {
             if "{checked != false}" id=checkbox-mark-visible {
-                icon id=checkbox-glyph class=app-checkbox-glyph path="{checked == true ? 'm5 12 4 4L19 6' : 'M5 12h14'}"
+                icon id=checkbox-glyph class=app-checkbox-glyph stroke-width=2 path="{checked == true ? 'm5 12 4 4L19 6' : 'M5 12h14'}"
             }
         }
         text id=checkbox-label part=label class=app-checkbox-label value="{label}" pointer-events=none

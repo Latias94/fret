@@ -117,7 +117,7 @@ template CommandPalette {
             box id=command-palette-anchor part=anchor {
                 slot trigger id=slot-trigger {
                     button id=command-palette-trigger part=trigger class=app-command-button aria-label="{trigger_label}" on-click="{on_open}" {
-                        icon "M4 7h16M4 12h16M4 17h10" class=app-command-icon
+                        icon "M4 7h16M4 12h16M4 17h10" stroke-width=2 class=app-command-icon
                         text value="{trigger_label}" class=app-command-label pointer-events=none
                     }
                 }

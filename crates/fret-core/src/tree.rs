@@ -173,22 +173,23 @@ impl NodeKind {
                     V::Str(path) => path.as_ref(),
                     _ => return None,
                 };
-                let previous = icon.paths();
-                if path.is_empty() {
-                    if previous.is_empty() {
-                        return Some(false);
-                    }
-                    *icon = fret_render::Icon::new([]);
+                icon.update_single_path(Some(path), None, None)
+            }
+            ("stroke-width", Self::Icon(icon)) => {
+                let width = if *value == V::Null {
+                    0.0
                 } else {
-                    if matches!(previous, [item] if item.data == path) {
-                        return Some(false);
-                    }
-                    *icon = fret_render::Icon::new([fret_render::IconPath::new(
-                        path.to_owned(),
-                        fret_render::IconStyle::Fill,
-                    )]);
-                }
-                true
+                    value.pixel_scalar()?
+                };
+                icon.update_single_path(None, Some(width), None)
+            }
+            ("fill-rule", Self::Icon(icon)) => {
+                let even_odd = match (value, value.as_str()) {
+                    (V::Null, _) | (_, Some("nonzero")) => false,
+                    (_, Some("evenodd")) => true,
+                    _ => return None,
+                };
+                icon.update_single_path(None, None, Some(even_odd))
             }
             ("material", kind) => {
                 let material = MaterialId(if *value == V::Null {
@@ -799,8 +800,12 @@ impl UiTree {
         if self.text_edit(id).is_some_and(TextEditState::composing) {
             return Err(TreeError::TextComposing);
         }
-        self.edit_kind(id, |current| Some(update(current, kind)))
-            .map(|_| ())
+        self.edit_kind(id, |current| {
+            let same_icon_mask = matches!((&*current, &kind),
+                (NodeKind::Icon(old), NodeKind::Icon(new)) if old.id() == new.id());
+            Some(update(current, kind) && !same_icon_mask)
+        })
+        .map(|_| ())
     }
     fn edit_kind(
         &mut self,

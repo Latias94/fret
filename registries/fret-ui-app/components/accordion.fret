@@ -36,7 +36,7 @@ template Accordion {
                     button id=accordion-toggle part=trigger class=app-accordion-toggle labelled-by="#accordion-title" \
                         on-click="{on_toggle}" arg="{section.id}" disabled="{section.disabled == true}" {
                         text id=accordion-title part=title class=app-accordion-title value="{section.label}" pointer-events=none
-                        icon "m6 9 6 6 6-6" id=accordion-mark part=indicator class=app-accordion-icon class:expanded="{section.id == expanded}"
+                        icon "m6 9 6 6 6-6" id=accordion-mark part=indicator stroke-width=2 class=app-accordion-icon class:expanded="{section.id == expanded}"
                     }
                     if "{section.id == expanded}" id=accordion-expanded {
                         box id=accordion-body part=content class=app-accordion-body {

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <code>v0.1.0</code> | <code>7 core crates</code> | <code>0 unsafe</code> | <code>0 core proc-macros</code> | <code>5 built-in WGSL</code> | <code>Desktop + WASM/WebGPU</code>
+  <code>v0.2.0</code> | <code>7 core crates</code> | <code>0 unsafe</code> | <code>0 core proc-macros</code> | <code>5 built-in WGSL</code> | <code>Desktop + WASM/WebGPU</code>
 </p>
 
 **Fret** brings the **Unity UI Toolkit / NoesisGUI / RmlUi** paradigm to pure Rust: a single persistent SoA scene graph (`UiTree`), declarative `.fret` (KDL v2) assets, static-DAG reactive bindings (`DataStore`), and a lean `wgpu` instanced renderer that plugs straight into your engine's existing `wgpu::RenderPass` — or runs standalone with multi-window `dockspace` via optional `fret-host`.

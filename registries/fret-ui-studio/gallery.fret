@@ -84,7 +84,7 @@ template "Gallery" {
         use "ToolStrip" id=scene-tools tools="{gallery.tools}" active_key="{gallery.active_tool ?? 'move'}" {
             slot trailing {
                 icon "M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3m12-6 3 3-3 3" \
-                    width=14 height=14 color=$text.secondary pointer-events=none
+                    stroke-width=2 width=14 height=14 color=$text.secondary pointer-events=none
                 text id=coordinates class=studio-gallery-kicker value="LOCAL"
             }
         }
@@ -157,7 +157,7 @@ template "Gallery" {
                 }
                 box id=preview-card part=preview class=studio-gallery-preview {
                     icon "M14 5l2 3h3a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h3l2-3z M12 11a3 3 0 1 0 0 6 3 3 0 0 0 0-6z" \
-                        width=24 height=24 flex-shrink=0 color=$status.info pointer-events=none
+                        stroke-width=1.75 width=24 height=24 flex-shrink=0 color=$status.info pointer-events=none
                     box flex-direction=column {
                         text id=preview-kicker class=studio-gallery-kicker value="ACTIVE CAMERA"
                         text id=preview-name class=studio-gallery-value value="Camera Rig / 50 mm"

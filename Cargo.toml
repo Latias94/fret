@@ -12,7 +12,7 @@ exclude = ["benches/fret-bench", "kits"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
@@ -47,12 +47,12 @@ ttf-noto-sans = "0.1"
 wgpu = "30.0.2"
 winit = "0.30"
 
-fret-render = { version = "0.1.0", path = "crates/fret-render" }
-fret-core = { version = "0.1.0", path = "crates/fret-core" }
-fret-data = { version = "0.1.0", path = "crates/fret-data" }
-fret-wgpu = { version = "0.1.0", path = "crates/fret-wgpu" }
-fret-widgets = { version = "0.1.0", path = "crates/fret-widgets" }
-fret-a11y = { version = "0.1.0", path = "crates/fret-a11y" }
+fret-render = { version = "0.2.0", path = "crates/fret-render" }
+fret-core = { version = "0.2.0", path = "crates/fret-core" }
+fret-data = { version = "0.2.0", path = "crates/fret-data" }
+fret-wgpu = { version = "0.2.0", path = "crates/fret-wgpu" }
+fret-widgets = { version = "0.2.0", path = "crates/fret-widgets" }
+fret-a11y = { version = "0.2.0", path = "crates/fret-a11y" }
 
 [profile.dev.package.taffy]
 opt-level = 3

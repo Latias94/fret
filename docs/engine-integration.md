@@ -1,6 +1,6 @@
 # Embedding Fret in a wgpu engine
 
-This guide targets Fret `0.1.0` and `wgpu 30`. An engine can use `fret-render`, `fret-core`,
+This guide targets Fret `0.2.0` and `wgpu 30`. An engine can use `fret-render`, `fret-core`,
 `fret-data`, `fret-widgets`, and `fret-wgpu` directly. `fret-host` supplies an optional native
 `winit` shell with docking and AccessKit. [Examples](../examples/README.md) · [Contracts](contracts.md)
 

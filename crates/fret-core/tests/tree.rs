@@ -6,7 +6,7 @@ use fret_core::{
     ActionId, ChangeSource, DirtyFlags, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton,
     PointerEvents, PointerId, PseudoState, UiAction, UiTree, UiValue,
 };
-use fret_render::{Color, Rect};
+use fret_render::{Color, Icon, IconPath, IconStyle, Rect};
 
 fn click(tree: &mut UiTree, root: NodeId, x: f32, y: f32) -> Option<NodeId> {
     let id = PointerId::Mouse;
@@ -414,6 +414,112 @@ fn clipping_style_changes_remain_dirty_until_a11y_acknowledges() {
             [(node, A11yChange::Full)]
         );
     }
+}
+
+#[test]
+fn icon_properties_retain_style_across_path_and_stroke_updates() {
+    const PATH: &str = "M4 4H20V20H4Z M8 8H16V16H8Z";
+    const LINE: &str = "M4 12H20";
+    let mut tree = UiTree::new();
+    let icon = Icon::new([]);
+    let mut previous_id = icon.id();
+    let mut previous = None;
+    let node = tree.spawn(NodeKind::Icon(icon), NodeStyle::default());
+
+    for (name, value, expected) in [
+        ("fill-rule", "evenodd".into(), None),
+        ("stroke-width", 2.into(), None),
+        (
+            "icon-path",
+            PATH.into(),
+            Some((PATH, IconStyle::Stroke { width: 2.0 })),
+        ),
+        (
+            "icon-path",
+            LINE.into(),
+            Some((LINE, IconStyle::Stroke { width: 2.0 })),
+        ),
+        (
+            "stroke-width",
+            1.75.into(),
+            Some((LINE, IconStyle::Stroke { width: 1.75 })),
+        ),
+        ("icon-path", UiValue::Null, None),
+        (
+            "icon-path",
+            PATH.into(),
+            Some((PATH, IconStyle::Stroke { width: 1.75 })),
+        ),
+        (
+            "stroke-width",
+            (-1).into(),
+            Some((PATH, IconStyle::EvenOddFill)),
+        ),
+        ("fill-rule", "nonzero".into(), Some((PATH, IconStyle::Fill))),
+        ("stroke-width", 0.into(), Some((PATH, IconStyle::Fill))),
+    ] {
+        tree.clear_dirty();
+        let changed = previous != expected;
+        assert_eq!(
+            tree.node_mut(node).unwrap().apply_property(name, &value),
+            changed,
+            "{name}"
+        );
+        assert_eq!(
+            tree.dirty_flags(node).contains(DirtyFlags::PAINT),
+            changed,
+            "{name}"
+        );
+        let Some(NodeKind::Icon(icon)) = tree.kind(node) else {
+            panic!("expected an icon");
+        };
+        let id = icon.id();
+        assert_eq!(id != previous_id, changed, "{name}");
+        previous_id = id;
+        previous = expected;
+        match expected {
+            Some((data, style)) => {
+                assert_eq!(icon.paths().len(), 1, "{name}");
+                assert_eq!(
+                    (icon.paths()[0].data.as_ref(), icon.paths()[0].style),
+                    (data, style),
+                    "{name}"
+                );
+            }
+            None => assert!(icon.paths().is_empty(), "{name}"),
+        }
+        tree.clear_dirty();
+        assert!(!tree.node_mut(node).unwrap().apply_property(name, &value));
+        assert!(tree.dirty_nodes().is_empty());
+        assert!(matches!(tree.kind(node), Some(NodeKind::Icon(icon)) if icon.id() == id));
+    }
+}
+
+#[test]
+fn icon_styles_survive_replacing_a_native_multi_path_icon() {
+    const PATH: &str = "M4 4H20V20H4Z M8 8H16V16H8Z";
+    let icon = Icon::new([
+        IconPath::new("M4 4H20V20H4Z", IconStyle::Fill),
+        IconPath::new("M4 12H20", IconStyle::Stroke { width: 1.0 }),
+    ]);
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Icon(icon.clone()), NodeStyle::default());
+    let apply =
+        |tree: &mut UiTree, name, value| tree.node_mut(node).unwrap().apply_property(name, &value);
+
+    tree.clear_dirty();
+    assert!(!apply(&mut tree, "stroke-width", 2.into()));
+    assert!(!apply(&mut tree, "fill-rule", "evenodd".into()));
+    assert!(tree.dirty_nodes().is_empty());
+    assert!(matches!(tree.kind(node), Some(NodeKind::Icon(retained))
+        if retained.id() == icon.id() && retained.paths() == icon.paths()));
+
+    assert!(apply(&mut tree, "icon-path", PATH.into()));
+    assert!(matches!(tree.kind(node), Some(NodeKind::Icon(icon))
+        if icon.paths() == [IconPath::new(PATH, IconStyle::Stroke { width: 2.0 })]));
+    assert!(apply(&mut tree, "stroke-width", UiValue::Null));
+    assert!(matches!(tree.kind(node), Some(NodeKind::Icon(icon))
+        if icon.paths() == [IconPath::new(PATH, IconStyle::EvenOddFill)]));
 }
 
 #[test]

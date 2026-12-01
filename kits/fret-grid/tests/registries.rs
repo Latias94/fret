@@ -1543,6 +1543,56 @@ fn app_goldens_use_srgb_without_missing_glyphs() {
 
 #[test]
 #[cfg(feature = "registry-goldens")]
+fn app_checkbox_states_and_toast_dismiss_render_visible_strokes() {
+    const SIZE: [u32; 2] = [320, 144];
+    let mut pack = Pack::read("app");
+    pack.replace(
+        "icon-states.fret",
+        r#"
+        import "themes/light.fret"
+        import "index.fret"
+        state "checked" #false
+        template Fixture {
+            box width=320 height=144 padding=8 gap=8 flex-direction=column bg=$surface.base {
+                use Checkbox checked="{checked}"
+                use Toast open=#true on_dismiss="test.dismiss"
+            }
+        }
+        "#
+        .into(),
+    );
+    let mut tester = mount_gallery(pack.load("icon-states.fret"), SIZE, false);
+    tester.set_scale_factor(2.0).unwrap();
+    let checked = mounted_path(&tester, "checked");
+    let dismiss = keyed(&tester, "toast-dismiss");
+    let [close_icon]: [_; 1] = tester.tree.children(dismiss).try_into().unwrap();
+    let mut renderer = GoldenRenderer::new().unwrap();
+
+    for (state, stroke_y, background_y) in
+        [(UiValue::Bool(true), 8.0, 12.0), (UiValue::Null, 12.0, 8.0)]
+    {
+        assert!(tester.store.set(checked, state));
+        tester.pump(Duration::ZERO).unwrap();
+        let mark = keyed(&tester, "checkbox-glyph");
+        let capture = renderer
+            .capture(&tester, SIZE.map(|side| side * 2))
+            .unwrap();
+        let red_at = |node, x: f32, y: f32| {
+            let bounds = tester.tree.content_bounds(node).unwrap();
+            let x = 2.0 * (bounds.x + x * bounds.width / 24.0);
+            let y = 2.0 * (bounds.y + y * bounds.height / 24.0);
+            capture.image.pixel(x as u32, y as u32).unwrap()[0]
+        };
+        assert!(red_at(mark, 17.0, stroke_y) > 170);
+        assert!(red_at(mark, 17.0, background_y) < 40);
+        assert!(red_at(close_icon, 8.0, 8.0) < 175);
+        assert!(red_at(close_icon, 16.0, 8.0) < 175);
+        assert!(red_at(close_icon, 12.0, 6.0) > 235);
+    }
+}
+
+#[test]
+#[cfg(feature = "registry-goldens")]
 fn studio_goldens_use_srgb() {
     compare_goldens(
         "studio",

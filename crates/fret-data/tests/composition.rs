@@ -5,8 +5,12 @@ use fret_core::{
     ChangeSource, CommitPolicy, EditMode, EditPhase, EventKind, InputEvent, NodeKind, PseudoState,
     UiAction, UiTree, ValueEdit,
 };
-use fret_data::{DataStore, UiValue, blueprint::parse_blueprint, patch::mount_blueprint};
-use fret_render::Color;
+use fret_data::{
+    DataStore, UiValue,
+    blueprint::parse_blueprint,
+    patch::{mount_blueprint, patch_blueprint},
+};
+use fret_render::{Color, IconStyle};
 
 #[test]
 fn a_component_retains_its_root_while_class_attributes_and_action_change() {
@@ -78,6 +82,118 @@ fn a_component_retains_its_root_while_class_attributes_and_action_change() {
     assert!(matches!(&store.drain_actions(&mut tree)[..],
         [UiAction::Trigger { action, payload: Some(UiValue::I64(29)), .. }]
         if store.action_interner().resolve(*action) == Some("rename")));
+}
+
+#[test]
+fn icon_paths_and_paint_follow_bindings_and_stylesheet_reload() {
+    const PATH: &str = "M4 4H20V20H4Z M8 8H16V16H8Z";
+    const LINE: &str = "M4 12H20";
+    let source = |style| {
+        parse_blueprint(&format!(
+            r#"
+            style "icon" {{ {style} }}
+            template Main {{ icon id=glyph path="{{glyph_path}}"; }}
+            "#,
+        ))
+        .unwrap()
+    };
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let path = store.path("glyph_path");
+    let width = store.path("glyph_width");
+    let rule = store.path("glyph_rule");
+    assert!(store.set(path, PATH.into()));
+    assert!(store.set(width, 2.into()));
+    assert!(store.set(rule, "evenodd".into()));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        source(r#"fill-rule "{glyph_rule}"; stroke-width "{glyph_width}";"#),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let node = tree.children(mount.root())[0];
+    let inspect = |tree: &UiTree, data: &str, style| {
+        let Some(NodeKind::Icon(icon)) = tree.kind(node) else {
+            panic!("expected the retained icon");
+        };
+        assert_eq!(icon.paths().len(), 1);
+        assert_eq!(icon.paths()[0].data, data);
+        assert_eq!(icon.paths()[0].style, style);
+        icon.id()
+    };
+    inspect(&tree, PATH, IconStyle::Stroke { width: 2.0 });
+    assert!(store.set(path, LINE.into()));
+    assert!(store.set(width, 1.75.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    inspect(&tree, LINE, IconStyle::Stroke { width: 1.75 });
+    assert!(store.set(width, UiValue::Null));
+    assert!(store.set(path, PATH.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    inspect(&tree, PATH, IconStyle::EvenOddFill);
+    assert!(store.set(rule, "nonzero".into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    inspect(&tree, PATH, IconStyle::Fill);
+
+    assert!(store.set(width, 1.75.into()));
+    let stroke = || source("stroke-width 1.75; fill-rule evenodd;");
+    patch_blueprint(&mut tree, &mut store, &mut mount, stroke()).unwrap();
+    let stroke_id = inspect(&tree, PATH, IconStyle::Stroke { width: 1.75 });
+    patch_blueprint(&mut tree, &mut store, &mut mount, stroke()).unwrap();
+    assert_eq!(
+        inspect(&tree, PATH, IconStyle::Stroke { width: 1.75 }),
+        stroke_id
+    );
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        source(r#"stroke-width "{glyph_width}"; fill-rule nonzero;"#),
+    )
+    .unwrap();
+    assert_eq!(
+        inspect(&tree, PATH, IconStyle::Stroke { width: 1.75 }),
+        stroke_id
+    );
+    assert!(store.set(width, UiValue::Null));
+    mount.flush(&mut tree, &mut store).unwrap();
+    inspect(&tree, PATH, IconStyle::Fill);
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        source("fill-rule evenodd;"),
+    )
+    .unwrap();
+    inspect(&tree, PATH, IconStyle::EvenOddFill);
+    patch_blueprint(&mut tree, &mut store, &mut mount, source("")).unwrap();
+    inspect(&tree, PATH, IconStyle::Fill);
+}
+
+#[test]
+fn icon_fill_rule_rejects_unknown_literals() {
+    for source in [
+        "template Main { icon fill-rule=invalid; }",
+        "style \"icon\" { fill-rule invalid; }; template Main { icon; }",
+    ] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let result = mount_blueprint(
+            &mut tree,
+            &mut store,
+            parse_blueprint(source).unwrap(),
+            "Main",
+            None,
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .message
+                .contains("invalid `fill-rule` value")
+        );
+        assert!(tree.is_empty());
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 # `.fret` Language Reference (KDL v2)
 
-Fret `0.1.0` UI files (`.fret`) use **KDL v2**. `fret-data` has its own borrowing parser with a
+Fret `0.2.0` UI files (`.fret`) use **KDL v2**. `fret-data` has its own borrowing parser with a
 128-level nesting limit and source-located diagnostics. Typed colors and lengths come from Fret's
 property schema rather than the KDL parser.
 Fret reconciles layouts, styles, semantic tokens, motion, cues, localization, and bindings in place
@@ -51,7 +51,9 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 
 ### Core Visual & Interactive Tags
 - **Containers** include `box`, `scroll_view` (or `scroll-view`, auto-sets `overflow="scroll"`), and `host_slot id="..."`.
-- **Text & Actions** include `text` and the focusable `button`. Use `button "Save"` for a label or `button { icon …; text "Save"; }` for a flex container. `icon` takes SVG `d` data as its positional argument or `path=` in a 24×24 view box; `mirror-rtl=#true` mirrors icon and sprite content for RTL layouts.
+- **Text & Actions** include `text` and the focusable `button`. Use `button "Save"` for a label or `button { icon …; text "Save"; }` for a flex container.
+  - `icon` takes SVG `d` data as its positional argument or `path=` in a 24×24 view box. A positive `stroke-width` draws a round stroke using view-box units. A missing or nonpositive width fills the path with `fill-rule=nonzero` by default or `fill-rule=evenodd` for even-odd winding. Both properties work in styles and bindings.
+  - `mirror-rtl=#true` mirrors icon and sprite content for RTL layouts.
   - Use `text "Release notes" selectable=#true` for read-only prose that users can select by dragging or double-clicking and then copy. `selectable` takes a KDL boolean literal and defaults to `#false`.
 - `text_input` (or `text-input`) defaults to single-line editing. `text_area` (or `text-area`) defaults to multiline editing. Both are focusable.
   - Set `multiline=#true` or `multiline=#false` on the editor to select the mode.

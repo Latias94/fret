@@ -62,7 +62,7 @@ template Tooltip {
             slot trigger id=slot-trigger {
                 box id=tooltip-trigger part=trigger class=app-tooltip-trigger focusable=#true \
                     labelled-by="#tooltip-label" described-by="#tooltip-message" {
-                    icon "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M12 16v-4m0-4h.01" class=app-tooltip-icon
+                    icon "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M12 16v-4m0-4h.01" stroke-width=2 class=app-tooltip-icon
                     text id=tooltip-label part=label class=app-tooltip-label value="{trigger_label}"
                 }
             }

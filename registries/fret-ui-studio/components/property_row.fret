@@ -60,11 +60,11 @@ template "PropertyRow" {
         }
         if "{read_only}" id=locked {
             icon "M7 11V8a5 5 0 0 1 10 0v3 M5 11h14v10H5z M12 15v2" id=lock part=lock \
-                width=14 height=14 flex-shrink=0 color=$text.secondary aria-label="Read only"
+                stroke-width=2 width=14 height=14 flex-shrink=0 color=$text.secondary aria-label="Read only"
             if "{on_copy != null}" id=copy-action {
                 button id=copy part=copy class=studio-property-action aria-label="Copy {label}" \
                     on-click="{on_copy}" arg="{action_arg}" {
-                    icon "M8 8h12v12H8z M4 16V4h12" width=14 height=14 color=$text.secondary pointer-events=none
+                    icon "M8 8h12v12H8z M4 16V4h12" stroke-width=2 width=14 height=14 color=$text.secondary pointer-events=none
                 }
             }
         }
@@ -74,7 +74,7 @@ template "PropertyRow" {
         if "{overridden && on_reset != null}" id=reset-action {
             button id=reset part=reset class=studio-property-action disabled="{read_only}" \
                 aria-label="Reset {label} to inherited value" on-click="{on_reset}" arg="{action_arg}" {
-                icon "M3 12a9 9 0 1 1 3 6.7 M3 5v7h7" width=16 height=16 color=$accent.primary pointer-events=none
+                icon "M3 12a9 9 0 1 1 3 6.7 M3 5v7h7" stroke-width=2 width=16 height=16 color=$accent.primary pointer-events=none
             }
         }
         if "{on_keyframe != null}" id=keyframe-action {
@@ -147,7 +147,7 @@ template "AssetReferenceField" {
         aria-label="{label}: {reference == '' ? placeholder : reference}" \
         labelled-by="{label_ref}" described-by="{reason_ref}" on-click="{on_click}" arg="{action_arg}" ...rest {
         icon "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" \
-            id=folder part=icon width=14 height=14 flex-shrink=0 color=$text.secondary pointer-events=none
+            id=folder part=icon stroke-width=2 width=14 height=14 flex-shrink=0 color=$text.secondary pointer-events=none
         text id=reference part=caption class=studio-property-choice \
             value="{reference == '' ? placeholder : reference}" pointer-events=none
     }

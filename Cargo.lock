@@ -1118,7 +1118,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "fret-a11y"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "fret-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "allocation-counter",
  "bitflags 2.13.2",
@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "fret-data"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "allocation-counter",
  "fret-core",
@@ -1165,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "fret-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -1201,7 +1201,7 @@ dependencies = [
 
 [[package]]
 name = "fret-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "serde",
@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "fret-wgpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "allocation-counter",
  "bytemuck",
@@ -1236,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "fret-widgets"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fret-core",
  "fret-data",
