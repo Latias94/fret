@@ -3,7 +3,7 @@
 use std::cell::Cell;
 
 use bitflags::bitflags;
-use fret_render::{FontScope, Rect};
+use fret_render::{FontScope, Rect, UiSurface};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use slotmap::{SecondaryMap, SparseSecondaryMap};
@@ -377,6 +377,7 @@ pub(crate) struct LayoutState {
     // True means the pending node also needs a style sync.
     pending: FxHashMap<NodeId, bool>,
     viewport: Option<ViewportMetrics>,
+    pub(crate) clip_scale: Option<f32>,
     text_input: Option<(FontScope, f32)>,
     popup: Option<(NodeId, Placement)>,
     relative: FxHashMap<NodeId, UnitFlags>,
@@ -592,15 +593,20 @@ impl LayoutState {
 
 impl UiTree {
     pub(crate) fn text_layout_inputs(&self, id: NodeId) -> (Rect, ResolvedTextStyle<'_>) {
+        self.text_layout_inputs_at(id, self.bounds(id).unwrap_or_default())
+    }
+
+    pub(crate) fn text_layout_inputs_at(
+        &self,
+        id: NodeId,
+        outer: Rect,
+    ) -> (Rect, ResolvedTextStyle<'_>) {
         let state = &self.layout;
         let layout = state.nodes[id].measured;
         let font_size = state
             .viewport
             .map_or(DEFAULT_ROOT_FONT_SIZE, |v| v.root_font_size);
-        let bounds = inset_rect(
-            self.bounds(id).unwrap_or_default(),
-            layout.padding + layout.border,
-        );
+        let bounds = inset_rect(outer, layout.padding + layout.border);
         let style = TextStyle::defaulted(self.text_style(id)).resolve(
             state.direction(id),
             self.root_locale.as_ref(),
@@ -613,6 +619,21 @@ impl UiTree {
     pub fn content_bounds(&self, id: NodeId) -> Option<Rect> {
         let layout = self.layout.nodes.get(id)?.measured;
         Some(inset_rect(self.bounds(id)?, layout.padding + layout.border))
+    }
+
+    pub(crate) fn text_content_clip(
+        &self,
+        id: NodeId,
+        outer: Rect,
+    ) -> Option<fret_render::ClipShape> {
+        let layout = self.layout.nodes.get(id)?.measured;
+        let content = layout.padding + layout.border;
+        let border = self.styles.painted_border(id).sanitized();
+        let insets = [content.left, content.right, content.top, content.bottom];
+        let edges = fret_render::BorderWidths(std::array::from_fn(|i| insets[i].max(border.0[i])));
+        (edges != border).then(|| {
+            fret_render::ClipShape::padding_box(outer, Default::default(), edges, [true; 2])
+        })
     }
 
     /// Margin, border, padding, and content boxes in surface coordinates.
@@ -651,8 +672,14 @@ type MeasureLeaf<'a> = dyn FnMut(
 pub struct LayoutPass<'a> {
     metrics: ViewportMetrics,
     text: Option<(&'a mut TextLayoutCache, f32)>,
+    snap: LayoutSnap,
     popup: Option<(NodeId, Placement)>,
     measure: Option<&'a mut MeasureLeaf<'a>>,
+}
+
+enum LayoutSnap {
+    TextScale,
+    Surface(Option<f32>),
 }
 
 impl std::fmt::Debug for LayoutPass<'_> {
@@ -671,6 +698,7 @@ impl<'a> LayoutPass<'a> {
         Self {
             metrics,
             text: None,
+            snap: LayoutSnap::TextScale,
             popup: None,
             measure: None,
         }
@@ -679,6 +707,17 @@ impl<'a> LayoutPass<'a> {
     #[must_use]
     pub fn with_text(mut self, cache: &'a mut TextLayoutCache, scale: f32) -> Self {
         self.text = Some((cache, scale));
+        self
+    }
+
+    /// Match the surface's geometric pixel snapping independently of the text raster scale.
+    /// Without a surface, layout assumes a screen overlay with the scale passed to `with_text`.
+    #[must_use]
+    pub fn for_surface(mut self, surface: UiSurface) -> Self {
+        self.snap = LayoutSnap::Surface(match surface {
+            UiSurface::ScreenOverlay { scale_factor, .. } => Some(scale_factor),
+            _ => None,
+        });
         self
     }
 
@@ -705,8 +744,25 @@ impl UiTree {
             metrics,
             popup,
             text,
+            snap,
             mut measure,
         } = pass;
+        let clip_scale = match snap {
+            LayoutSnap::TextScale => Some(text.as_ref().map_or(1.0, |(_, scale)| *scale)),
+            LayoutSnap::Surface(scale) => scale,
+        }
+        .map(|scale| {
+            if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            }
+        });
+        if self.layout.clip_scale != clip_scale {
+            self.layout.clip_scale = clip_scale;
+            self.dirty_visuals = true;
+            self.invalidate_pointer_geometry();
+        }
         let measure = |id, kind: &NodeKind, style: ResolvedTextStyle<'_>, known, available| {
             measure.as_deref_mut().map_or(Size::ZERO, |measure| {
                 measure(id, kind, style, known, available)

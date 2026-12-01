@@ -1,9 +1,9 @@
 //! Retain clip chains in their own storage buffer, materializing only referenced clips.
 
-use bytemuck::{Pod, Zeroable, cast};
-use fret_render::{ClipShape, Corners, Rect};
+use bytemuck::{Pod, Zeroable};
+use fret_render::{ClipContour, ClipShape, Corners, Rect};
 
-use super::{Bounds, Geometry, IDENTITY, Matrix, affine_xy, transformed_bounds};
+use super::{Bounds, Geometry, IDENTITY, Matrix, affine_xy, snap::planar_affine};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ClipState {
@@ -34,7 +34,7 @@ pub(crate) struct GpuClip {
     bounds: Rect,
     inverse: [[f32; 4]; 3],
     radii: [f32; 4],
-    // Parent index and whether the clip requires a local contour test.
+    // Parent, shaped/clip-x/clip-y bits, and packed left/right, top/bottom insets.
     meta: [u32; 4],
 }
 
@@ -48,21 +48,27 @@ impl Geometry {
     pub(super) fn clip_shape(
         &mut self,
         parent: ClipState,
-        shape: ClipShape,
+        shape: ClipContour,
         transform: usize,
     ) -> ClipState {
-        let local = Bounds::from_rect(shape.bounds);
-        if parent.rect.is_empty() || local.is_empty() || !finite_bounds(local) {
+        let [clip_x, clip_y] = shape.axes;
+        if !clip_x && !clip_y {
+            return parent;
+        }
+        if parent.rect.is_empty()
+            || shape.is_empty()
+            || !finite_bounds(Bounds::from_rect(shape.bounds))
+        {
             return ClipState::EMPTY;
         }
         let matrix = self.transforms[transform];
         let [_, _, z, _] = matrix;
         // The inverse clip applies at every depth. Its planar rectangle bounds the
         // covered surface only when the local z axis leaves surface xy/w unchanged.
-        let transformed = if transform == 0 {
-            Some(local)
-        } else if [z[0], z[1], z[3]] == [0.0; 3] {
-            transformed_bounds(local, matrix).filter(|&bounds| finite_bounds(bounds))
+        let transformed = if [z[0], z[1], z[3]] == [0.0; 3] {
+            planar_affine(matrix)
+                .map(|affine| Bounds::from_rect(shape.coarse_bounds(affine)))
+                .filter(|&bounds| finite_bounds(bounds))
         } else {
             None
         };
@@ -70,7 +76,7 @@ impl Geometry {
         if rect.is_empty() {
             return ClipState::EMPTY;
         }
-        let radii = radii(shape.corners);
+        let radii = shape.radii;
         let shaped = radii != [0.0; 4] || transformed.is_none() || !axis_aligned(matrix);
         let inverse = if shaped {
             let Some(rows) = clip_inverse_rows(matrix) else {
@@ -80,6 +86,20 @@ impl Geometry {
         } else {
             [[0.0; 4]; 3]
         };
+        let mut shaped_parent = parent.shaped_chain;
+        if let Some(outer) = shape.outer_boundary() {
+            self.clip_records.push(ClipRecord {
+                gpu: GpuClip {
+                    rect: rect.as_array(),
+                    bounds: outer.bounds,
+                    inverse,
+                    radii: outer.radii,
+                    meta: [shaped_parent, 0b111, 0, 0],
+                },
+                packed: 0,
+            });
+            shaped_parent = self.clip_records.len() as u32;
+        }
         // The head holds the cumulative rectangle. Ancestors contribute only contour tests.
         self.clip_records.push(ClipRecord {
             gpu: GpuClip {
@@ -87,7 +107,12 @@ impl Geometry {
                 bounds: shape.bounds,
                 inverse,
                 radii,
-                meta: [parent.shaped_chain, u32::from(shaped), 0, 0],
+                meta: [
+                    shaped_parent,
+                    u32::from(shaped) | (u32::from(clip_x) << 1) | (u32::from(clip_y) << 2),
+                    shape.insets[0],
+                    shape.insets[1],
+                ],
             },
             packed: 0,
         });
@@ -109,7 +134,11 @@ impl Geometry {
         if corners == Corners::default() {
             return parent;
         }
-        self.clip_shape(parent, ClipShape::new(bounds, corners), transform)
+        self.clip_shape(
+            parent,
+            ClipShape::new(bounds, corners).resolve(None),
+            transform,
+        )
     }
 
     #[inline]
@@ -139,16 +168,6 @@ impl Geometry {
 
 fn finite_bounds(bounds: Bounds) -> bool {
     bounds.as_array().into_iter().all(f32::is_finite)
-}
-
-fn radii(corners: Corners) -> [f32; 4] {
-    cast::<_, [f32; 4]>(corners).map(|radius| {
-        if radius.is_finite() {
-            radius.max(0.0)
-        } else {
-            0.0
-        }
-    })
 }
 
 fn axis_aligned(matrix: Matrix) -> bool {

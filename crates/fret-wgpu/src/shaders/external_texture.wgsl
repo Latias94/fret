@@ -12,6 +12,7 @@ struct FilterParams {
     extent: vec2<u32>,
 }
 @group(1) @binding(3) var<uniform> blur_params: FilterParams;
+@group(1) @binding(4) var scene_underlay: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> FretVertex {
@@ -62,23 +63,46 @@ fn fs_gaussian(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32>
     return sum / weights;
 }
 
-@fragment
-fn fs_backdrop(input: FretVertex) -> @location(0) vec4<f32> {
+fn backdrop_coverage(input: FretVertex) -> f32 {
     let word = input.instance;
     let refs = fret_instances[word + 3u];
-    let coverage = fret_clip_coverage(input, refs.x) * fret_float_word(word + 1u).a;
+    return fret_clip_coverage(input, refs.x) * fret_float_word(word + 1u).a;
+}
+
+@fragment
+fn fs_backdrop_coverage(input: FretVertex) -> @location(0) vec4<f32> {
+    let coverage = backdrop_coverage(input);
     if coverage == 0.0 { discard; }
-    let pixel = input.position.xy - blur_params.offset;
-    let sharp = load_linear(vec2<i32>(pixel));
+    return vec4<f32>(0.0, 0.0, 0.0, coverage);
+}
+
+fn filtered_backdrop(pixel: vec2<f32>) -> vec4<f32> {
     let stride = blur_params.step.x;
     let sample_pixel = clamp(pixel / stride, vec2<f32>(0.5), ceil(vec2<f32>(blur_params.extent) / stride) - 0.5);
     let uv = sample_pixel / vec2<f32>(textureDimensions(filtered_image));
-    let blurred = textureSampleLevel(filtered_image, image_sampler, uv, 0.0);
-    let composite = mix(sharp, blurred, coverage);
+    return textureSampleLevel(filtered_image, image_sampler, uv, 0.0);
+}
+
+fn backdrop_target_color(color: vec4<f32>) -> vec4<f32> {
     if (fret_globals.flags & FRET_SOFTWARE_SRGB) != 0u {
-        return fret_target_color(vec4<f32>(composite.rgb / fret_globals.hdr_white_scale, composite.a));
+        return fret_target_color(vec4<f32>(color.rgb / fret_globals.hdr_white_scale, color.a));
     }
-    return composite;
+    return color;
+}
+
+@fragment
+fn fs_backdrop(input: FretVertex) -> @location(0) vec4<f32> {
+    let coverage = backdrop_coverage(input);
+    if coverage == 0.0 { discard; }
+    let pixel = input.position.xy - blur_params.offset;
+    return backdrop_target_color(mix(load_linear(vec2<i32>(pixel)), filtered_backdrop(pixel), coverage));
+}
+
+@fragment
+fn fs_backdrop_source(input: FretVertex) -> @location(0) vec4<f32> {
+    let coverage = backdrop_coverage(input);
+    if coverage == 0.0 { discard; }
+    return backdrop_target_color(filtered_backdrop(input.position.xy - blur_params.offset)) * coverage;
 }
 
 const FRET_LAYER_IMAGE: u32 = 4u;
@@ -89,8 +113,13 @@ fn external_sample(input: FretVertex, flags: u32) -> vec4<f32> {
     let dx = dpdx(uv);
     let dy = dpdy(uv);
     if (flags & FRET_LAYER_IMAGE) != 0u {
-        let half_texel = 0.5 / vec2<f32>(textureDimensions(image));
+        let size = vec2<f32>(textureDimensions(image));
+        let half_texel = 0.5 / size;
         uv = clamp(uv, rect.xy + half_texel, rect.zw - half_texel);
+        if (fret_globals.flags & FRET_WORLD_RASTER_FILTER) != 0u {
+            return fret_sample_raster_tile(image, image_sampler, uv * size, rect.xy * size, rect.zw * size,
+                                           dx * size, dy * size);
+        }
     }
     return textureSampleGrad(image, image_sampler, uv, dx, dy);
 }
@@ -115,9 +144,36 @@ fn layer_mask(input: FretVertex) -> vec4<f32> {
 
 @fragment
 fn fs_scene_mask(input: FretVertex) -> @location(0) vec4<f32> {
+    let paint = scene_layer_paint(input);
+    return vec4<f32>(0.0, 0.0, 0.0, paint.coverage);
+}
+
+@fragment
+fn fs_scene_source(input: FretVertex) -> @location(0) vec4<f32> {
+    return scene_layer_paint(input).color;
+}
+
+struct SceneLayerPaint {
+    color: vec4<f32>,
+    coverage: f32,
+}
+
+fn scene_layer_paint(input: FretVertex) -> SceneLayerPaint {
     let word = input.instance;
     let clip = fret_clip_coverage(input, fret_instances[word + 3u].x);
-    return vec4<f32>(0.0, 0.0, 0.0, fret_float_word(word + 1u).a * clip);
+    if clip == 0.0 { discard; }
+    let rect = fret_float_word(word + 2u);
+    let pixel = vec2<i32>(mix(rect.xy, rect.zw, input.unit) * vec2<f32>(textureDimensions(image)));
+    let coverage = clamp(textureLoad(filtered_image, pixel, 0).a, 0.0, 1.0);
+    let underlay = fret_target_color(textureLoad(scene_underlay, pixel, 0));
+    let final_color = fret_target_color(textureLoad(image, pixel, 0));
+    if coverage == 0.0 && all(final_color == underlay) { discard; }
+    // Remove the part of the captured scene that the main attachment still supplies.
+    // A destination-dependent material may attenuate RGB while leaving alpha intact.
+    let ratio = select(vec4<f32>(1.0), final_color / max(underlay, vec4<f32>(1e-20)), underlay > vec4<f32>(0.0));
+    let keep = clamp(min(1.0 - coverage, min(min(ratio.x, ratio.y), min(ratio.z, ratio.w))), 0.0, 1.0);
+    let opacity = clip * fret_float_word(word + 1u).a;
+    return SceneLayerPaint((final_color - underlay * keep) * opacity, (1.0 - keep) * opacity);
 }
 
 @fragment

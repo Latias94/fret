@@ -1,6 +1,5 @@
 use std::mem;
 
-use fret_render::Rect;
 use rustc_hash::FxHashMap;
 
 use super::OverscrollBehavior;
@@ -323,15 +322,4 @@ impl UiTree {
         }
         changed
     }
-}
-
-/// An unbounded clip axis uses finite sentinels for the renderer's rect validation.
-pub(crate) fn clip_rect(bounds: Rect, [x, y]: [bool; 2]) -> Rect {
-    const LIMIT: f32 = 1.0e15;
-    Rect::new(
-        if x { bounds.x } else { -LIMIT },
-        if y { bounds.y } else { -LIMIT },
-        if x { bounds.width } else { 2.0 * LIMIT },
-        if y { bounds.height } else { 2.0 * LIMIT },
-    )
 }

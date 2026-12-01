@@ -91,7 +91,7 @@ template "SandboxHud" {
             }
             text value=(t)"hud.input" height=20 font-size=13 color=$muted
         }
-        nine_slice id="preview" class="preview" texture="{hud.atlas}" uv="{hud.preview_uv}" nine-slice="{hud.insets}" {
+        nine_slice id="preview" class="preview" isolate-layer=#true texture="{hud.atlas}" uv="{hud.preview_uv}" nine-slice="{hud.insets}" {
             text value=(t)"hud.preview" width=320 height=20 font-size=14 color=$muted
             viewport id="preview-image" texture="{hud.viewport}" width=320 height=200
         }

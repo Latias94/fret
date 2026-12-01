@@ -52,30 +52,25 @@ fn pad_projected_vertex(base: FretVertex) -> FretVertex {
     return base;
 }
 
-fn corner_at(p: vec2<f32>, radii: vec4<f32>) -> f32 {
-    return select(select(radii.x, radii.y, p.x >= 0.0),
-                  select(radii.w, radii.z, p.x >= 0.0), p.y >= 0.0);
-}
-
-// Returns the signed distance and the local normal's footprint in one screen pixel.
-fn rounded_rect_contour(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>,
-                        pixel_to_local: mat2x2<f32>) -> vec2<f32> {
-    let radius = clamp(corner_at(p, radii), 0.0, min(half_size.x, half_size.y));
-    let q = abs(p) - half_size + radius;
-    let outside = max(q, vec2<f32>(0.0));
-    let outer_distance = length(outside);
-    let distance = outer_distance + min(max(q.x, q.y), 0.0) - radius;
-    var normal = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), q.x > q.y);
-    if outer_distance > 0.0 {
-        normal = outside / outer_distance;
-    }
-    normal *= select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
-    let aa = max(length(normal * pixel_to_local), 0.00001);
-    return vec2<f32>(distance, aa);
-}
-
 fn sdf_coverage(distance: f32, aa: f32) -> f32 {
     return clamp(0.5 - distance / aa, 0.0, 1.0);
+}
+
+fn padding_coverage(point: vec2<f32>, size: vec2<f32>, radii: FretRadii,
+                    pixel_to_local: mat2x2<f32>) -> f32 {
+    let d = fret_padding_distance(point, size, radii);
+    let gradient = vec2<f32>(fret_padding_distance(point + pixel_to_local[0], size, radii),
+                             fret_padding_distance(point + pixel_to_local[1], size, radii)) - d;
+    return sdf_coverage(d, max(length(gradient), 0.00001));
+}
+
+fn inner_contour_coverage(p: vec2<f32>, half_size: vec2<f32>, radii: FretRadii,
+                          elliptical: bool, pixel_to_local: mat2x2<f32>) -> f32 {
+    if !elliptical {
+        let contour = fret_round_contour(p, half_size, radii.x, pixel_to_local);
+        return sdf_coverage(contour.x, contour.y);
+    }
+    return padding_coverage(p + half_size, half_size * 2.0, radii, pixel_to_local);
 }
 
 fn dash_coverage(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, widths: vec4<f32>,
@@ -94,7 +89,7 @@ fn dash_coverage(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, widths: vec4<f
     let left_end = left_start + left_length;
     let perimeter = left_end + quarter * radii.x;
     let edge = abs(p) - size * 0.5;
-    let q = edge + corner_at(p, radii);
+    let q = edge + fret_corner_radius(p, radii);
     let pos = p + size * 0.5;
     var along: f32;
     if all(q > vec2<f32>(0.0)) {
@@ -132,7 +127,7 @@ fn erf7(input: f32) -> f32 {
 fn blurred_rounded_rect(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, sigma: f32) -> f32 {
     let s = max(sigma * sqrt(2.0), 0.00001);
     let min_edge = min(size.x, size.y);
-    let radius = clamp(corner_at(p, radii), 0.0, 0.5 * min_edge);
+    let radius = clamp(fret_corner_radius(p, radii), 0.0, 0.5 * min_edge);
     let r0 = min(length(vec2<f32>(radius, 1.15 * s)), 0.5 * min_edge);
     let r1 = min(length(vec2<f32>(radius, 2.0 * s)), 0.5 * min_edge);
     let exponent = 2.0 * r1 / max(r0, 0.00001);
@@ -164,7 +159,7 @@ fn styled_shadow_mask(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, blur: f32
     let caster_radii = max(radii + spread, vec4<f32>(0.0));
     let caster_point = p - shift.xy;
     if blur == 0.0 {
-        let contour = rounded_rect_contour(caster_point, 0.5 * caster_size, caster_radii, pixel_to_local);
+        let contour = fret_round_contour(caster_point, 0.5 * caster_size, caster_radii, pixel_to_local);
         return sdf_coverage(contour.x, contour.y);
     }
     return blurred_rounded_rect(caster_point, caster_size, caster_radii, abs(blur));
@@ -200,23 +195,30 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
         radii = min(fret_float_word(base + 1u), vec4<f32>(min(half_size.x, half_size.y)));
         widths = fret_float_word(base + 2u);
     }
-    let contour = rounded_rect_contour(p, half_size, radii, pixel_to_local);
+    let contour = fret_round_contour(p, half_size, radii, pixel_to_local);
     let distance = contour.x;
     let aa = contour.y;
     let coverage = sdf_coverage(distance, aa);
     var inner_size = half_size;
     var inner_p = p;
-    var inner_radii = radii;
+    var inner_radii = FretRadii(radii, radii);
     var inner_coverage = coverage;
+    let elliptical = any(widths != widths.xxxx);
     if any(widths > vec4<f32>(0.0)) {
         inner_size -= 0.5 * (widths.xz + widths.yw);
         inner_p += 0.5 * (widths.yw - widths.xz);
-        inner_radii -= vec4<f32>(max(widths.x, widths.z), max(widths.y, widths.z),
-                                 max(widths.y, widths.w), max(widths.x, widths.w));
         inner_coverage = 0.0;
         if all(inner_size > vec2<f32>(0.0)) {
-            let inner = rounded_rect_contour(inner_p, inner_size, inner_radii, pixel_to_local);
-            inner_coverage = min(sdf_coverage(inner.x, inner.y), coverage);
+            var insets = widths;
+            if elliptical && any(radii > vec4<f32>(0.0)) {
+                // Match FretClip's packed radius deductions. Straight edges keep the exact widths.
+                let packed = min(widths, vec4<f32>(65504.0));
+                insets = vec4<f32>(unpack2x16float(pack2x16float(packed.xy)),
+                                   unpack2x16float(pack2x16float(packed.zw)));
+            }
+            inner_radii = fret_padding_radii(inner_size * 2.0, radii, insets);
+            inner_coverage = min(inner_contour_coverage(inner_p, inner_size, inner_radii,
+                                                        elliptical, pixel_to_local), coverage);
         }
     }
     let blur = style.x;
@@ -248,8 +250,7 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
         if rim_color.a > 0.0 && inner_coverage > 0.0 {
             // A copy shifted down by one pixel leaves the top inner contour uncovered.
             let shifted = inner_p - vec2<f32>(0.0, pixel);
-            let contour = rounded_rect_contour(shifted, inner_size, inner_radii, pixel_to_local);
-            let mask = sdf_coverage(contour.x, contour.y);
+            let mask = inner_contour_coverage(shifted, inner_size, inner_radii, elliptical, pixel_to_local);
             let weight = max(inner_coverage - mask, 0.0);
             rim = (rim_color - fill * rim_color.a) * weight;
         }
@@ -272,14 +273,16 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
         caster = blurred_rounded_rect(p, size, radii, abs(blur));
     }
     // The fill, border, contact band and ring partition the covered area at each edge.
-    var color = fill * inner_coverage + border * border_coverage + rim;
+    var interior = fill * inner_coverage + rim;
     if blur < 0.0 {
         let inset = shadow_color * (1.0 - caster);
-        color = inset * coverage + color * (1.0 - inset.a);
-    } else if shadow_extent > 0.0 {
+        interior = inset * inner_coverage + interior * (1.0 - inset.a);
+    }
+    var color = interior + border * border_coverage;
+    if blur >= 0.0 && shadow_extent > 0.0 {
         let contact = sdf_coverage(distance - pixel, aa) - coverage;
-        let strength = clamp(shadow_extent / pixel, 0.0, 1.0) * shadow_color.a;
-        color.a += strength * max(contact - contact_occluded, 0.0);
+        let strength = clamp(shadow_extent / pixel, 0.0, 1.0);
+        color += shadow_color * (strength * max(contact - contact_occluded, 0.0));
         let exposed = max(1.0 - color.a - ring.a, 0.0);
         color += shadow_color * (caster * exposed);
     }

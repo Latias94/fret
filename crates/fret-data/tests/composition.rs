@@ -10,7 +10,7 @@ use fret_data::{
     blueprint::parse_blueprint,
     patch::{mount_blueprint, patch_blueprint},
 };
-use fret_render::{Color, IconStyle};
+use fret_render::{Color, IconStyle, Rect, StrokeLineCap, StrokeLineJoin};
 
 #[test]
 fn a_component_retains_its_root_while_class_attributes_and_action_change() {
@@ -169,6 +169,99 @@ fn icon_paths_and_paint_follow_bindings_and_stylesheet_reload() {
     inspect(&tree, PATH, IconStyle::EvenOddFill);
     patch_blueprint(&mut tree, &mut store, &mut mount, source("")).unwrap();
     inspect(&tree, PATH, IconStyle::Fill);
+}
+
+#[test]
+fn authored_icons_share_stroke_properties_across_literal_and_bound_paths() {
+    let blueprint = parse_blueprint(
+        r#"
+        style "icon" { stroke-width 2; stroke-linecap "{cap}"; stroke-linejoin bevel; }
+        template Main {
+            icon "M5 8H25" "M5 18H25" view-box="5 8 20 10"
+            icon path="{paths}" view-box="{glyph_box}" stroke-linejoin="{join}"
+        }
+        "#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let paths = store.path("paths");
+    let view_box = store.path("glyph_box");
+    let cap = store.path("cap");
+    let join = store.path("join");
+    let first_paths = || Vec::from([UiValue::from("M5 8H25"), UiValue::from("M5 18H25")]);
+    assert!(store.set(paths, first_paths().into()));
+    assert!(store.set(view_box, [5.0, 8.0, 20.0, 10.0].into()));
+    assert!(store.set(cap, "square".into()));
+    assert!(store.set(join, "miter".into()));
+    let mut mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+    let [literal, bound]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
+    let inspect = |tree: &UiTree, node, bounds, cap, join, svg: &[&str]| {
+        let Some(NodeKind::Icon(icon)) = tree.kind(node) else {
+            panic!("expected an icon");
+        };
+        assert_eq!(icon.view_box(), bounds);
+        assert!(
+            icon.paths()
+                .iter()
+                .map(|path| path.data.as_ref())
+                .eq(svg.iter().copied())
+        );
+        for path in icon.paths() {
+            assert_eq!(path.style, IconStyle::Stroke { width: 2.0 });
+            assert_eq!((path.line_cap, path.line_join), (cap, join));
+        }
+        icon.id()
+    };
+    let bounds = Rect::new(5.0, 8.0, 20.0, 10.0);
+    let svg = ["M5 8H25", "M5 18H25"];
+    let literal_mask = inspect(
+        &tree,
+        literal,
+        bounds,
+        StrokeLineCap::Square,
+        StrokeLineJoin::Bevel,
+        &svg,
+    );
+    let bound_mask = inspect(
+        &tree,
+        bound,
+        bounds,
+        StrokeLineCap::Square,
+        StrokeLineJoin::Miter,
+        &svg,
+    );
+
+    assert!(store.set(cap, "butt".into()));
+    assert!(store.set(join, UiValue::Null));
+    assert!(store.set(
+        paths,
+        Vec::from(["M2 4H16".into(), "M8 4V20".into()]).into()
+    ));
+    assert!(store.set(view_box, [2.0, 4.0, 14.0, 16.0].into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_ne!(
+        literal_mask,
+        inspect(
+            &tree,
+            literal,
+            bounds,
+            StrokeLineCap::Butt,
+            StrokeLineJoin::Bevel,
+            &svg
+        )
+    );
+    assert_ne!(
+        bound_mask,
+        inspect(
+            &tree,
+            bound,
+            Rect::new(2.0, 4.0, 14.0, 16.0),
+            StrokeLineCap::Butt,
+            StrokeLineJoin::Round,
+            &["M2 4H16", "M8 4V20"],
+        )
+    );
 }
 
 #[test]

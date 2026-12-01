@@ -6,12 +6,12 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{BlendMode, QuadDecoration};
+use crate::{BlendMode, ClipShape, QuadDecoration};
 use crate::{
     Icon,
     types::{
         BorderWidths, Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph, Rect,
-        TextureId, UvRect,
+        TextureFit, TextureId, UvRect,
     },
 };
 
@@ -41,26 +41,6 @@ fn push_side_record<T>(table: &mut Vec<T>, record: T) -> NonZeroU32 {
         .expect("draw list side table exhausted");
     table.push(record);
     id
-}
-
-/// A clip in the local coordinates of the transform active when it is pushed.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct ClipShape {
-    pub bounds: Rect,
-    pub corners: Corners,
-}
-
-impl ClipShape {
-    #[must_use]
-    pub const fn new(bounds: Rect, corners: Corners) -> Self {
-        Self { bounds, corners }
-    }
-
-    #[must_use]
-    pub const fn rect(bounds: Rect) -> Self {
-        Self::new(bounds, Corners::all(0.0))
-    }
 }
 
 /// The frame-local source of a draw in the shared glyph atlas pass.
@@ -99,6 +79,12 @@ pub struct TexturePaint {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TexturePaintId(NonZeroU32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct TexturePaintRecord {
+    paint: TexturePaint,
+    fit: TextureFit,
+}
 
 /// Byte range of the material payload inside its draw list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,7 +180,7 @@ pub struct DrawList {
     icons: Vec<Icon>,
     decorations: Vec<QuadDecoration>,
     quad_paint: Vec<QuadPaint>,
-    texture_paint: Vec<TexturePaint>,
+    texture_paint: Vec<TexturePaintRecord>,
     material_bytes: Vec<u8>,
     transforms: Vec<[[f32; 4]; 4]>,
     id: u64,
@@ -305,7 +291,16 @@ impl DrawList {
     }
 
     pub fn texture_paint(&self, id: TexturePaintId) -> Option<&TexturePaint> {
-        self.texture_paint.get(id.0.get() as usize - 1)
+        self.texture_paint
+            .get(id.0.get() as usize - 1)
+            .map(|record| &record.paint)
+    }
+
+    /// Returns the fitting mode recorded for this texture paint.
+    pub fn texture_fit(&self, id: TexturePaintId) -> Option<TextureFit> {
+        self.texture_paint
+            .get(id.0.get() as usize - 1)
+            .map(|record| record.fit)
     }
 
     pub fn material_payload(&self, payload: MaterialPayload) -> Option<&[u8]> {
@@ -353,7 +348,20 @@ impl DrawList {
         tint: Color,
         paint: TexturePaint,
     ) {
-        let paint = self.store_texture_paint(paint);
+        self.push_fitted_sprite(bounds, texture, uv, tint, paint, TextureFit::Fill);
+    }
+
+    /// Records a sprite fitted to `bounds` using the sampled region's aspect ratio.
+    pub fn push_fitted_sprite(
+        &mut self,
+        bounds: Rect,
+        texture: TextureId,
+        uv: UvRect,
+        tint: Color,
+        paint: TexturePaint,
+        fit: TextureFit,
+    ) {
+        let paint = self.store_texture_paint(paint, fit);
         self.push(DrawCmd::Sprite {
             bounds,
             texture,
@@ -371,10 +379,13 @@ impl DrawList {
         tint: Color,
         corners: Corners,
     ) {
-        let paint = self.store_texture_paint(TexturePaint {
-            corners,
-            nine_slice: None,
-        });
+        let paint = self.store_texture_paint(
+            TexturePaint {
+                corners,
+                nine_slice: None,
+            },
+            TextureFit::Fill,
+        );
         self.push(DrawCmd::ExternalTexture {
             bounds,
             texture,
@@ -384,9 +395,14 @@ impl DrawList {
         });
     }
 
-    fn store_texture_paint(&mut self, paint: TexturePaint) -> Option<TexturePaintId> {
-        (paint != TexturePaint::default())
-            .then(|| TexturePaintId(push_side_record(&mut self.texture_paint, paint)))
+    fn store_texture_paint(
+        &mut self,
+        paint: TexturePaint,
+        fit: TextureFit,
+    ) -> Option<TexturePaintId> {
+        let record = TexturePaintRecord { paint, fit };
+        (record != TexturePaintRecord::default())
+            .then(|| TexturePaintId(push_side_record(&mut self.texture_paint, record)))
     }
 
     /// Records a draw with up to 64 bytes of custom shader data.
@@ -546,6 +562,10 @@ impl DrawList {
                 } => {
                     hash_texture(&mut hash, bounds, *texture, uv, tint);
                     paint.is_some().hash(&mut hash);
+                    paint
+                        .and_then(|id| self.texture_fit(id))
+                        .unwrap_or_default()
+                        .hash(&mut hash);
                     if let Some(paint) = paint.and_then(|id| self.texture_paint(id)) {
                         hash.write(bytemuck::bytes_of(&paint.corners));
                         paint.nine_slice.is_some().hash(&mut hash);
@@ -581,7 +601,7 @@ impl DrawList {
                     opacity.to_bits().hash(&mut hash);
                     vertex_count.hash(&mut hash);
                 }
-                DrawCmd::PushClip(shape) => hash.write(bytemuck::bytes_of(shape)),
+                DrawCmd::PushClip(shape) => shape.fingerprint(&mut hash),
                 DrawCmd::PushTransform(id) => {
                     if let Some(matrix) = self.transform(*id) {
                         hash.write(bytemuck::bytes_of(matrix));
@@ -888,7 +908,7 @@ mod tests {
 
     #[test]
     fn icon_commands_retain_paths_and_fingerprint_their_content() {
-        use crate::{IconPath, IconStyle};
+        use crate::{IconPath, IconStyle, StrokeLineCap, StrokeLineJoin};
 
         let bounds = Rect::new(0.0, 0.0, 24.0, 24.0);
         let icon = |data, width| Icon::new([IconPath::new(data, IconStyle::Stroke { width })]);
@@ -912,6 +932,18 @@ mod tests {
             list.push_icon(&replacement, bounds, Color::BLACK);
             assert_eq!(list.commands(), snapshot.commands());
             assert_eq!(list.fingerprint() == fingerprint, unchanged);
+        }
+        let mut view_box = original.clone();
+        assert!(view_box.set_view_box(Rect::new(1.0, 2.0, 24.0, 24.0)));
+        let mut cap = original.clone();
+        assert!(cap.set_stroke_line_cap(StrokeLineCap::Square));
+        let mut join = original.clone();
+        assert!(join.set_stroke_line_join(StrokeLineJoin::Bevel));
+        for changed in [view_box, cap, join] {
+            list.clear();
+            list.push_icon(&changed, bounds, Color::BLACK);
+            assert_ne!(changed.id(), original.id());
+            assert_ne!(list.fingerprint(), fingerprint);
         }
         assert_eq!(snapshot.icons()[0].id(), original.id());
         assert_eq!(snapshot.icons()[0].paths()[0].data, "M3 3L21 21");

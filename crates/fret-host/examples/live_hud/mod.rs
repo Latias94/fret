@@ -124,7 +124,7 @@ impl Live {
         let text = hud::fonts(&mut assets)?;
         let (sprite, page) = hud::atlas(&mut assets)?;
         let shader = gpu.prepare_shader(&mut assets)?;
-        let view = gpu.load_page(&mut assets, &page)?;
+        let view = gpu.load_page(&mut assets, page)?;
         let (material, glow) = gpu.install_shader(shader);
         gpu.install_page(sprite.texture, view);
         let mut hud = Hud::new(blueprint, text, material, sprite)?;
@@ -189,7 +189,7 @@ impl Live {
             .transpose()?;
         let atlas = if self.pending.atlas {
             let (sprite, page) = hud::atlas(&mut self.assets)?;
-            let view = self.gpu.load_page(&mut self.assets, &page)?;
+            let view = self.gpu.load_page(&mut self.assets, page)?;
             Some((sprite, view))
         } else {
             None

@@ -469,6 +469,9 @@ fn parse_node(
             span,
         });
     }
+    if scope == Template && tag == "icon" && position > 1 {
+        combine_icon_path_arguments(&mut entries)?;
+    }
     if let Some(missing) = signature.get(position) {
         let message = match missing {
             Value if tag == "state" => "requires an initial value",
@@ -499,6 +502,44 @@ fn parse_node(
         node.validate_host_slot()?;
     }
     Ok(node)
+}
+
+fn combine_icon_path_arguments(entries: &mut SmallVec<[BlueprintEntry; 6]>) -> Parsed<()> {
+    let is_path =
+        |entry: &BlueprintEntry| entry.name.is_none() && entry.as_str() != Some("...rest");
+    if entries
+        .iter()
+        .filter(|entry| is_path(entry))
+        .take(2)
+        .count()
+        < 2
+    {
+        return Ok(());
+    }
+    let mut last = 0;
+    let paths = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| is_path(entry))
+        .map(|(index, entry)| {
+            last = index;
+            match &entry.value {
+                Literal(V::Str(path)) => Ok(V::Str(path.clone())),
+                _ => fail(
+                    entry.span,
+                    "multiple icon path arguments require literal SVG paths",
+                ),
+            }
+        })
+        .collect::<Parsed<Vec<_>>>()?;
+    entries[last].value = Literal(V::from(paths));
+    let mut index = 0;
+    entries.retain(|entry| {
+        let keep = index == last || !is_path(entry);
+        index += 1;
+        keep
+    });
+    Ok(())
 }
 
 accessors! {

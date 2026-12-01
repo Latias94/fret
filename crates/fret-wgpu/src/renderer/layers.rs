@@ -67,6 +67,7 @@ pub(super) struct RecordTarget {
     pub(super) hdr_white_scale: f32,
     pub(super) target_encoding: ColorTransfer,
     pub(super) is_layer: bool,
+    pub(super) coverage_only: bool,
 }
 
 impl RecordTarget {
@@ -85,6 +86,7 @@ impl RecordTarget {
             hdr_white_scale: state.hdr_white_scale,
             target_encoding: state.target_encoding,
             is_layer: false,
+            coverage_only: false,
         }
     }
 
@@ -101,6 +103,7 @@ impl RecordTarget {
             hdr_white_scale: 1.0,
             target_encoding: ColorTransfer::Linear,
             is_layer: true,
+            coverage_only: false,
         }
     }
 
@@ -138,10 +141,17 @@ pub(super) struct LayerDraw {
     has_content: bool,
     pub(super) opacity: f32,
     backing: Option<wgpu::Extent3d>,
-    pub(super) scene: bool,
+    has_backdrop: bool,
+    needs_parent_scene: bool,
     pub(super) blend_mode: BlendMode,
     pub(super) pixels: Option<PixelRegion>,
     pub(super) batches: Range<usize>,
+}
+
+impl LayerDraw {
+    pub(super) fn uses_parent_scene(&self) -> bool {
+        self.needs_parent_scene
+    }
 }
 
 #[derive(Debug, Default)]
@@ -196,7 +206,9 @@ impl LayerGeometry {
 
     pub(super) fn include_backdrop(&mut self, sample_bounds: Bounds) {
         if let Some(index) = self.current() {
-            self.draws[index].scene = true;
+            let layer = &mut self.draws[index];
+            layer.has_backdrop = true;
+            layer.needs_parent_scene = layer.blend_mode == BlendMode::SrcOver;
             self.include(sample_bounds);
         }
     }
@@ -238,7 +250,8 @@ impl Geometry {
             has_content: false,
             opacity,
             backing: None,
-            scene: false,
+            has_backdrop: false,
+            needs_parent_scene: false,
             blend_mode,
             pixels: None,
             batches: 0..0,
@@ -319,11 +332,15 @@ impl Geometry {
                     ..UvRect::FULL
                 },
             );
-            if layer.scene {
-                self.layers.include_backdrop(Bounds::from_rect(rect));
-            } else {
-                self.layers.include(Bounds::from_rect(rect));
+            let has_backdrop = layer.has_backdrop;
+            let reads_parent = layer.uses_parent_scene();
+            if let Some(parent) = self.layers.current() {
+                let parent = &mut self.layers.draws[parent];
+                parent.has_backdrop |= has_backdrop;
+                parent.needs_parent_scene |=
+                    reads_parent && parent.blend_mode == BlendMode::SrcOver;
             }
+            self.layers.include(Bounds::from_rect(rect));
         }
         Ok(())
     }
@@ -332,6 +349,14 @@ impl Geometry {
 #[derive(Debug)]
 pub(super) struct LayerTexture {
     pub(super) view: wgpu::TextureView,
+    pub(super) binding: wgpu::BindGroup,
+    pub(super) coverage: Option<LayerCoverage>,
+}
+
+#[derive(Debug)]
+pub(super) struct LayerCoverage {
+    view: wgpu::TextureView,
+    seed: wgpu::TextureView,
     pub(super) binding: wgpu::BindGroup,
 }
 
@@ -353,6 +378,8 @@ impl WgpuUiRenderer {
     /// Supply the main attachment's physical size and submit the pre-pass and UI in order.
     /// `source` supplies the preceding scene when any backdrop is visible. With no visible
     /// isolated scopes or backdrop captures, this returns without encoding or allocating resources.
+    /// Root custom materials replayed into a backdrop capture also need a pipeline for the
+    /// single-sampled, depthless scene color target with the main target's cull mode.
     pub fn prepare_layers(
         &self,
         state: &mut UiPassState,
@@ -390,10 +417,10 @@ impl WgpuUiRenderer {
             let layer_target = layer_target.ok_or(RenderError::UnsupportedLayerTarget)?;
             self.validate_attachment_size(pixels.size)?;
             let extent = layer.backing.expect("visible layer backing");
-            if cache
-                .as_ref()
-                .is_none_or(|old| old.view.texture().size() != extent)
-            {
+            if cache.as_ref().is_none_or(|old| {
+                old.view.texture().size() != extent
+                    || old.coverage.is_some() != layer.uses_parent_scene()
+            }) {
                 let texture = attachment_texture(
                     self,
                     "Fret isolated layer",
@@ -402,15 +429,48 @@ impl WgpuUiRenderer {
                     Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING | Usage::COPY_SRC,
                 );
                 let view = texture.create_view(&Default::default());
-                let binding = texture_binding(
-                    &self.device,
-                    &self.textures_layout,
-                    &self.samplers[&TextureSamplerDesc::LINEAR],
-                    &view,
-                );
-                *cache = Some(LayerTexture { view, binding });
+                let bind = |view: &wgpu::TextureView| {
+                    texture_binding(
+                        &self.device,
+                        &self.textures_layout,
+                        &self.samplers[&TextureSamplerDesc::LINEAR],
+                        view,
+                    )
+                };
+                let coverage = layer.uses_parent_scene().then(|| {
+                    let view = attachment_texture(
+                        self,
+                        "Fret scene-backed layer coverage",
+                        layer_target.color_format(),
+                        extent,
+                        Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING,
+                    )
+                    .create_view(&Default::default());
+                    let seed = attachment_texture(
+                        self,
+                        "Fret scene-backed layer underlay",
+                        layer_target.color_format(),
+                        extent,
+                        Usage::COPY_DST | Usage::TEXTURE_BINDING,
+                    )
+                    .create_view(&Default::default());
+                    LayerCoverage {
+                        binding: bind(&view),
+                        view,
+                        seed,
+                    }
+                });
+                let binding = match &coverage {
+                    Some(mask) => self.scene_layer_binding([&view, &mask.view, &mask.seed]),
+                    None => bind(&view),
+                };
+                *cache = Some(LayerTexture {
+                    view,
+                    binding,
+                    coverage,
+                });
             }
-            if !layer.scene {
+            if !layer.has_backdrop {
                 let view = cache
                     .as_ref()
                     .expect("allocated isolated layer")
@@ -451,12 +511,33 @@ impl WgpuUiRenderer {
         let frame = state.prepared.as_ref().expect("prepared layers");
         let scale = frame.signature.scale;
         let queue = frame.queue.clone();
-        let mut parents = Vec::new();
+        let mut parents: Vec<(LayerPass, usize)> = Vec::new();
         loop {
             if scope.cursor >= scope.end {
-                let Some(parent) = parents.pop() else { break };
+                let Some((parent, id)) = parents.pop() else {
+                    break;
+                };
                 let end = scope.end;
                 self.record_scope_prefix(state, encoder, &mut scope, end)?;
+                let texture = &state.layers.as_ref().expect("isolated layers").textures[id];
+                if let Some(mask) = texture
+                    .as_ref()
+                    .and_then(|texture| texture.coverage.as_ref())
+                {
+                    // Preserve untouched samples in the main target. Filter padding belongs
+                    // to the capture, while the actual layer draws determine its coverage.
+                    self.record_capture_pass(
+                        state,
+                        encoder,
+                        &mask.view,
+                        RecordTarget {
+                            coverage_only: true,
+                            ..scope.target
+                        },
+                        LoadOp::Clear(Color::TRANSPARENT),
+                        state.geometry.layers.draws[id].batches.clone(),
+                    )?;
+                }
                 scope = parent;
                 continue;
             }
@@ -476,34 +557,41 @@ impl WgpuUiRenderer {
                 }
                 BatchResources::Layer(id) => {
                     let layer = &state.geometry.layers.draws[id];
-                    if !layer.scene {
+                    if !layer.has_backdrop {
                         continue;
                     }
                     let Some(pixels) = layer.pixels else { continue };
-                    let view = &state.layers.as_ref().expect("isolated layers").textures[id]
+                    let texture = state.layers.as_ref().expect("isolated layers").textures[id]
                         .as_ref()
-                        .expect("allocated layer")
-                        .view;
-                    let child = LayerPass::new(
+                        .expect("allocated layer");
+                    let mut child = LayerPass::new(
                         RecordTarget::layer(
                             self.isolated_layer_target()
                                 .ok_or(RenderError::UnsupportedLayerTarget)?,
                             pixels,
                             scale,
                         ),
-                        view.clone(),
-                        LoadOp::Load,
+                        texture.view.clone(),
+                        LoadOp::Clear(Color::TRANSPARENT),
                         layer.batches.clone(),
                     );
-                    self.record_scope_prefix(state, encoder, &mut scope, index)?;
-                    state.backdrop.as_mut().expect("backdrop state").seed(
-                        self,
-                        encoder,
-                        (id, &queue),
-                        &scope,
-                        &child,
-                    );
-                    parents.push(scope);
+                    if let Some(mask) = &texture.coverage {
+                        self.record_scope_prefix(state, encoder, &mut scope, index)?;
+                        state.backdrop.as_mut().expect("backdrop state").seed(
+                            self,
+                            encoder,
+                            (id, &queue),
+                            &scope,
+                            &child,
+                        );
+                        encoder.copy_texture_to_texture(
+                            child.view.texture().as_image_copy(),
+                            mask.seed.texture().as_image_copy(),
+                            attachment_extent(pixels.size),
+                        );
+                        child.load = LoadOp::Load;
+                    }
+                    parents.push((scope, id));
                     scope = child;
                 }
                 _ => {}

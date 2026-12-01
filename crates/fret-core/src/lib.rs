@@ -24,8 +24,8 @@ pub use input::{
     CommitPolicy, CueId, CueTrigger, CursorIcon, CursorResolver, DispatchOptions, DragPreview,
     EditMode, EditPhase, EventKind, GestureSlop, HapticKind, HitFilter, InputEvent, InputResponse,
     KeyBinding, KeyChord, KeyCode, KeyStroke, Keymap, Modifiers, NavDirection, PhysicalKey,
-    PointerButton, PointerId, Ray3, SeatId, UiAction, UiCue, ValueEdit, WorldUiHit, WorldUiQuad,
-    WriteBinding, ray_plane_to_ui_point,
+    PointerButton, PointerId, Ray3, SeatId, UiAction, UiCue, ValueEdit, WorldPointerRouter,
+    WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel, WorldUiQuad, WriteBinding,
 };
 pub use removals::{RemovalCursor, RemovalLagged};
 pub use text::{ImePurpose, ImeQuery, Utf16Range};

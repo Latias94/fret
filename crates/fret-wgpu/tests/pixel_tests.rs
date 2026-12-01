@@ -318,13 +318,7 @@ fn pipeline(
             topology,
             ..Default::default()
         },
-        depth_stencil: target.depth_format().map(|format| wgpu::DepthStencilState {
-            format,
-            depth_write_enabled: Some(false),
-            depth_compare: target.depth_compare(),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
+        depth_stencil: target.depth_stencil(),
         multisample: wgpu::MultisampleState {
             count: target.sample_count(),
             ..Default::default()

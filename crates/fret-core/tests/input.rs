@@ -8,7 +8,6 @@ use fret_core::{
     ActionId, ActionInterner, ActiveInputDevice, ChangeSource, CommitPolicy, EditPhase, InputEvent,
     NavDirection, NodeId, NodeKind, NodeStyle, PathId, PointerButton, PointerEvents, PointerId,
     PseudoState, Ray3, Transform2d, UiAction, UiTree, WorldUiHit, WorldUiQuad, WriteBinding,
-    ray_plane_to_ui_point,
 };
 use fret_render::{Rect, TextureId};
 
@@ -22,12 +21,12 @@ fn ray_plane_projects_3d_ray_into_ui_pixels() {
         height_px: 200.0,
         pixels_per_unit: 100.0,
     };
-    let hit = ray_plane_to_ui_point(
+    let hit = quad.pick(
         Ray3 {
             origin: [0.0, 0.0, 0.0],
             dir: [0.0, 0.0, -1.0],
         },
-        quad,
+        None,
     );
     assert_eq!(
         hit,
@@ -38,22 +37,23 @@ fn ray_plane_projects_3d_ray_into_ui_pixels() {
             front_facing: true
         })
     );
-    let back = ray_plane_to_ui_point(
-        Ray3 {
-            origin: [0.0, 0.0, -4.0],
-            dir: [0.0, 0.0, 2.0],
-        },
-        quad,
-    )
-    .unwrap();
+    let back = quad
+        .pick(
+            Ray3 {
+                origin: [0.0, 0.0, -4.0],
+                dir: [0.0, 0.0, 2.0],
+            },
+            None,
+        )
+        .unwrap();
     assert_eq!((back.distance, back.front_facing), (1.0, false));
 
-    let miss = ray_plane_to_ui_point(
+    let miss = quad.pick(
         Ray3 {
             origin: [5.0, 0.0, 0.0],
             dir: [0.0, 0.0, -1.0],
         },
-        quad,
+        None,
     );
     assert_eq!(miss, None);
 }
@@ -1015,7 +1015,7 @@ fn ray_epsilon_is_relative_to_basis_and_near_singular_affines_do_not_hit() {
         height_px: 100.0,
         pixels_per_unit: 100.0,
     };
-    let hit = ray_plane_to_ui_point(ray, quad).unwrap();
+    let hit = quad.pick(ray, None).unwrap();
     assert_eq!([hit.x, hit.y], [100.0, 50.0]);
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());

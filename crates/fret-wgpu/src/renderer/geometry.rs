@@ -7,7 +7,7 @@ use fret_render::{Color, DrawCmd, DrawList, FontSource, Rect, TextureId, UvRect}
 use super::instances::{
     GlyphInstance, ImageInstance, MaterialInstance, QuadInstance, unit_opacity,
 };
-use super::snap::{ScreenSnapContext, glyph_raster, material_scissor};
+use super::snap::{glyph_raster, material_scissor, screen_snap};
 use super::{
     BackdropDraw, BatchKey, Bounds, ClipState, FrameStats, Geometry, IDENTITY, LayerState, Matrix,
     Pipeline, PreparedPass, RenderError, ResourceRevisions, WgpuUiRenderer, mul, quad_style,
@@ -45,11 +45,7 @@ impl WgpuUiRenderer {
         let world_space = pass.signature.world_space;
         let snap_screen = pass.signature.snap_screen;
         let mut raster = glyph_raster(scale, IDENTITY, world_space);
-        let screen_snap = |matrix| {
-            snap_screen
-                .then(|| ScreenSnapContext::for_transform(scale, matrix))
-                .flatten()
-        };
+        let screen_snap = |matrix| snap_screen.then(|| screen_snap(scale, matrix)).flatten();
         let mut snap = screen_snap(IDENTITY);
         for cmd in list.commands() {
             let hidden = geometry.layers.is_hidden();
@@ -106,7 +102,10 @@ impl WgpuUiRenderer {
                             && geometry
                                 .clipped_bounds(Bounds::from_rect(bounds), clip, transform)
                                 .is_some();
-                        Some((data, ring_visible))
+                        let ring_scale = snap
+                            .map(|snap| snap.density())
+                            .and_then(|[x, y]| (x == y && x.is_finite() && x > 0.0).then_some(x));
+                        Some((data, ring_visible, ring_scale))
                     } else {
                         None
                     };
@@ -198,7 +197,10 @@ impl WgpuUiRenderer {
                         bounds = snap.rect(bounds);
                     }
                     let sprite = matches!(cmd, DrawCmd::Sprite { .. });
-                    let flags = self.texture_flags(texture, revisions)?;
+                    let mut flags = self.texture_flags(texture, revisions)?;
+                    if sprite && let Some(fit) = paint.and_then(|id| list.texture_fit(id)) {
+                        flags |= (fit as u32) << 3;
+                    }
                     let paint = paint
                         .map(|id| {
                             list.texture_paint(id)
@@ -291,13 +293,16 @@ impl WgpuUiRenderer {
                             }
                         }
                         fret_render::GlyphRunSource::Icon { index, mut bounds } => {
-                            if let Some(snap) = snap {
-                                bounds = snap.rect(bounds);
-                            }
                             let icon = list
                                 .icons()
                                 .get(index as usize)
                                 .ok_or(RenderError::InvalidGlyphRange)?;
+                            bounds = icon.fit_rect(bounds);
+                            let density =
+                                snap.map_or([raster.scale * raster.zoom; 2], |snap| snap.density());
+                            if let Some(snap) = snap {
+                                bounds = snap.rect(bounds);
+                            }
                             pass.consulted_atlas = true;
                             if clip.rect.is_empty() {
                                 continue;
@@ -307,7 +312,7 @@ impl WgpuUiRenderer {
                                 &self.device,
                                 icon,
                                 bounds,
-                                raster,
+                                density,
                                 pins,
                                 |bounds| {
                                     clipped = clipped_bounds(geometry, bounds);
@@ -392,13 +397,10 @@ impl WgpuUiRenderer {
                             }),
                         );
                 }
-                DrawCmd::PushClip(mut shape) => {
+                DrawCmd::PushClip(shape) => {
                     geometry.clips.push(clip);
                     if !hidden {
-                        if let Some(snap) = snap {
-                            shape.bounds = snap.rect(shape.bounds);
-                        }
-                        clip = geometry.clip_shape(clip, shape, transform);
+                        clip = geometry.clip_shape(clip, shape.resolve(snap), transform);
                     }
                     stats.clip_changes += 1;
                 }

@@ -318,6 +318,8 @@ impl WgpuUiRenderer {
                 .or_insert_with(|| self.shaders.pipelines(&self.device, target));
         }
         let mut backdrop_ct = 0;
+        let mut captures_in_layer = false;
+        let mut has_scene_layers = false;
         for (index, batch) in geometry.batcher.batches.iter().enumerate() {
             let batch_target = layer_target
                 .filter(|_| batch.key.scope != 0)
@@ -336,6 +338,8 @@ impl WgpuUiRenderer {
                 }
                 Pipeline::Backdrop(id) => {
                     backdrop_ct += 1;
+                    captures_in_layer |= batch.key.scope != 0;
+                    stats.draw_calls += u32::from(batch_target.sample_count() > 1);
                     BatchResources::Backdrop(id as usize)
                 }
                 Pipeline::Layer(id) => {
@@ -344,7 +348,8 @@ impl WgpuUiRenderer {
                         .bind_batches(id, index, &geometry.batcher.batches);
                     if layer.pixels.is_none() {
                         stats.draw_calls -= 1;
-                    } else if layer.scene {
+                    } else if layer.uses_parent_scene() {
+                        has_scene_layers = true;
                         stats.draw_calls += 1;
                     } else if layer.blend_mode != BlendMode::SrcOver {
                         let mode = layer.blend_mode;
@@ -369,12 +374,15 @@ impl WgpuUiRenderer {
         if backdrop_ct == 0 {
             state.backdrop = None;
         } else {
-            self.ensure_backdrop_pipelines(
-                target,
-                geometry.layers.draws.iter().any(|layer| layer.scene),
-            );
+            self.ensure_backdrop_pipelines(target, captures_in_layer, has_scene_layers);
             let backdrop = state.backdrop.get_or_insert_with(Box::default);
             backdrop.resize(backdrop_ct);
+            backdrop
+                .prepare_prefix(self, geometry, &mut state.revisions, target)
+                .inspect_err(|_| {
+                    pins.clear();
+                    state.resources.clear();
+                })?;
         }
         if geometry.layers.active_count == 0 {
             state.layers = None;

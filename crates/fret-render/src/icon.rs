@@ -6,13 +6,36 @@ use std::{
     sync::{Arc, atomic::AtomicU64},
 };
 
-use crate::draw_list::next_id;
+use crate::{Rect, TextureFit, draw_list::next_id};
 
 static NEXT_ICON: AtomicU64 = AtomicU64::new(0);
 
 /// Process-unique identity of an immutable icon mask. Clones share an identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IconId(u64);
+
+/// Shape at each end of an open stroked subpath.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StrokeLineCap {
+    Butt,
+    #[default]
+    Round,
+    Square,
+}
+
+/// Shape at the intersection of two stroked segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StrokeLineJoin {
+    Miter,
+    #[default]
+    Round,
+    Bevel,
+}
+
+impl StrokeLineJoin {
+    /// Maximum miter length as a multiple of the stroke radius.
+    pub const MITER_LIMIT: f32 = 4.0;
+}
 
 /// How to paint one path in the icon's view box.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,7 +44,7 @@ pub enum IconStyle {
     Fill,
     /// Fill using the even-odd rule.
     EvenOddFill,
-    /// Stroke with round caps and joins. Width uses the 24×24 view box units.
+    /// Stroke in view-box units, with caps and joins specified on the path.
     Stroke { width: f32 },
 }
 
@@ -30,6 +53,8 @@ pub enum IconStyle {
 pub struct IconPath {
     pub data: Cow<'static, str>,
     pub style: IconStyle,
+    pub line_cap: StrokeLineCap,
+    pub line_join: StrokeLineJoin,
 }
 
 impl IconPath {
@@ -37,69 +62,62 @@ impl IconPath {
         Self {
             data: data.into(),
             style,
+            line_cap: StrokeLineCap::Round,
+            line_join: StrokeLineJoin::Round,
         }
+    }
+
+    #[must_use]
+    pub fn with_stroke_style(mut self, line_cap: StrokeLineCap, line_join: StrokeLineJoin) -> Self {
+        self.line_cap = line_cap;
+        self.line_join = line_join;
+        self
+    }
+
+    /// Conservative stroke expansion on either axis, in view-box units.
+    #[must_use]
+    pub fn stroke_outset(&self) -> f32 {
+        let IconStyle::Stroke { width } = self.style else {
+            return 0.0;
+        };
+        let extent = match (self.line_cap, self.line_join) {
+            (_, StrokeLineJoin::Miter) => StrokeLineJoin::MITER_LIMIT,
+            (StrokeLineCap::Square, _) => std::f32::consts::SQRT_2,
+            _ => 1.0,
+        };
+        (positive_width(width) * 0.5 * extent).min(f32::MAX)
     }
 }
 
 #[derive(Debug)]
 struct IconData {
     id: IconId,
+    view_box: Rect,
     paths: Box<[IconPath]>,
+    stroke_outset: f32,
     fingerprint: u64,
 }
 
-/// A reusable monochrome icon in SVG view box `0 0 24 24` coordinates.
-///
-/// Supply the `d` data for each path in paint order and select its fill or stroke.
+/// A reusable monochrome icon with an SVG view box, defaulting to `0 0 24 24`.
 /// Clone the icon to share its geometry and cached atlas mask across nodes and surfaces.
-/// The caller supplies the tint when painting the icon.
 #[derive(Debug, Clone)]
 pub struct Icon {
     data: Arc<IconData>,
-    stroke_width: f32,
-    even_odd_fill: bool,
+    paint: PathPaint,
 }
 
-impl Icon {
-    pub const VIEW_BOX_SIZE: f32 = 24.0;
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct PathPaint {
+    stroke_width: f32,
+    even_odd_fill: bool,
+    line_cap: StrokeLineCap,
+    line_join: StrokeLineJoin,
+    property_paths: bool,
+}
 
-    pub fn new(paths: impl Into<Box<[IconPath]>>) -> Self {
-        let paths = paths.into();
-        let style = match paths.as_ref() {
-            [path] => path.style,
-            _ => IconStyle::Fill,
-        };
-        Self {
-            data: Self::mask_data(paths),
-            stroke_width: match style {
-                IconStyle::Stroke { width } => positive_width(width),
-                _ => 0.0,
-            },
-            even_odd_fill: style == IconStyle::EvenOddFill,
-        }
-    }
-
-    /// Updates the SVG path or paint settings of a single-path icon. `None` keeps the
-    /// current value. An empty path clears the geometry, and a nonpositive width
-    /// restores the selected fill. A multi-path icon keeps painting its original paths
-    /// until a replacement path is supplied. Returns whether the painted paths changed.
-    #[must_use]
-    pub fn update_single_path(
-        &mut self,
-        path: Option<&str>,
-        stroke_width: Option<f32>,
-        even_odd_fill: Option<bool>,
-    ) -> bool {
-        if let Some(width) = stroke_width {
-            self.stroke_width = positive_width(width);
-        }
-        if let Some(even_odd) = even_odd_fill {
-            self.even_odd_fill = even_odd;
-        }
-        if path.is_none() && self.paths().len() > 1 {
-            return false;
-        }
-        let style = if self.stroke_width > 0.0 {
+impl PathPaint {
+    fn style(self) -> IconStyle {
+        if self.stroke_width > 0.0 {
             IconStyle::Stroke {
                 width: self.stroke_width,
             }
@@ -107,46 +125,205 @@ impl Icon {
             IconStyle::EvenOddFill
         } else {
             IconStyle::Fill
-        };
+        }
+    }
 
-        let previous = self.paths();
-        let data = path.unwrap_or_else(|| previous.first().map_or("", |item| item.data.as_ref()));
-        let paths = if data.is_empty() {
-            if previous.is_empty() {
-                return false;
-            }
-            Box::default()
+    fn matches(self, path: &IconPath) -> bool {
+        path.style == self.style()
+            && (self.stroke_width == 0.0
+                || (path.line_cap, path.line_join) == (self.line_cap, self.line_join))
+    }
+
+    fn apply(self, path: &mut IconPath) {
+        path.style = self.style();
+        (path.line_cap, path.line_join) = if self.stroke_width > 0.0 {
+            (self.line_cap, self.line_join)
         } else {
-            if matches!(previous, [item] if item.style == style && path.is_none_or(|data| item.data == data))
-            {
-                return false;
-            }
-            Box::from([IconPath::new(data.to_owned(), style)])
+            Default::default()
         };
-        self.data = Self::mask_data(paths);
+    }
+}
+
+impl Icon {
+    pub const DEFAULT_VIEW_BOX: Rect = Rect::new(0.0, 0.0, 24.0, 24.0);
+
+    pub fn new(paths: impl Into<Box<[IconPath]>>) -> Self {
+        let paths = paths.into();
+        let mut paint = PathPaint::default();
+        if let [path] = paths.as_ref() {
+            paint = PathPaint {
+                stroke_width: match path.style {
+                    IconStyle::Stroke { width } => positive_width(width),
+                    _ => 0.0,
+                },
+                even_odd_fill: path.style == IconStyle::EvenOddFill,
+                line_cap: path.line_cap,
+                line_join: path.line_join,
+                property_paths: false,
+            };
+        }
+        Self {
+            data: Self::mask_data(paths, Self::DEFAULT_VIEW_BOX),
+            paint,
+        }
+    }
+
+    /// Uses the supplied SVG view box. Invalid rectangles leave the view box unchanged.
+    #[must_use]
+    pub fn with_view_box(mut self, view_box: Rect) -> Self {
+        let _ = self.set_view_box(view_box);
+        self
+    }
+
+    /// Changes the view box and invalidates the shared mask if the rectangle changed.
+    #[must_use]
+    pub fn set_view_box(&mut self, view_box: Rect) -> bool {
+        if view_box == self.view_box()
+            || view_box.width <= 0.0
+            || view_box.height <= 0.0
+            || ![
+                view_box.x,
+                view_box.y,
+                view_box.x + view_box.width,
+                view_box.y + view_box.height,
+            ]
+            .into_iter()
+            .all(f32::is_finite)
+        {
+            return false;
+        }
+        self.data = Self::mask_data(self.data.paths.clone(), view_box);
         true
     }
 
-    /// Shares the existing mask identity when a rebuilt icon paints the same paths.
+    pub fn view_box(&self) -> Rect {
+        self.data.view_box
+    }
+
+    /// Fits the view box in the available destination without stretching.
+    #[must_use]
+    pub fn fit_rect(&self, bounds: Rect) -> Rect {
+        let view_box = self.view_box();
+        TextureFit::Contain.fit_rect(bounds, [view_box.width, view_box.height])
+    }
+
+    /// Maximum stroke expansion in view-box units.
+    pub fn stroke_outset(&self) -> f32 {
+        self.data.stroke_outset
+    }
+
+    /// Bounds the fitted geometry, including stroke overhang, in logical pixels.
+    #[must_use]
+    pub fn paint_bounds(&self, bounds: Rect) -> Rect {
+        let fitted = self.fit_rect(bounds);
+        let view_box = self.view_box();
+        let outset = self.stroke_outset();
+        let pad_x =
+            (f64::from(outset) * f64::from(fitted.width) / f64::from(view_box.width)) as f32;
+        let pad_y =
+            (f64::from(outset) * f64::from(fitted.height) / f64::from(view_box.height)) as f32;
+        Rect::new(
+            fitted.x - pad_x,
+            fitted.y - pad_y,
+            fitted.width + 2.0 * pad_x,
+            fitted.height + 2.0 * pad_y,
+        )
+    }
+
+    /// Replaces the path data. All supplied paths share the icon-level paint properties.
+    /// Returns whether the painted paths changed.
+    #[must_use]
+    pub fn set_path_data<'a>(&mut self, paths: impl Iterator<Item = &'a str> + Clone) -> bool {
+        let paths = paths.filter(|path| !path.is_empty());
+        self.paint.property_paths = true;
+        let previous = self.paths();
+        if previous
+            .iter()
+            .map(|path| path.data.as_ref())
+            .eq(paths.clone())
+            && previous.iter().all(|path| self.paint.matches(path))
+        {
+            return false;
+        }
+        let paths = paths
+            .map(|data| {
+                let mut path = IconPath::new(data.to_owned(), IconStyle::Fill);
+                self.paint.apply(&mut path);
+                path
+            })
+            .collect();
+        self.data = Self::mask_data(paths, self.view_box());
+        true
+    }
+
+    #[must_use]
+    pub fn set_stroke_width(&mut self, width: f32) -> bool {
+        self.paint.stroke_width = positive_width(width);
+        self.refresh_paint()
+    }
+
+    #[must_use]
+    pub fn set_even_odd_fill(&mut self, even_odd: bool) -> bool {
+        self.paint.even_odd_fill = even_odd;
+        self.refresh_paint()
+    }
+
+    #[must_use]
+    pub fn set_stroke_line_cap(&mut self, cap: StrokeLineCap) -> bool {
+        self.paint.line_cap = cap;
+        self.refresh_paint()
+    }
+
+    #[must_use]
+    pub fn set_stroke_line_join(&mut self, join: StrokeLineJoin) -> bool {
+        self.paint.line_join = join;
+        self.refresh_paint()
+    }
+
+    fn refresh_paint(&mut self) -> bool {
+        if (!self.paint.property_paths && self.paths().len() > 1)
+            || self.paths().iter().all(|path| self.paint.matches(path))
+        {
+            return false;
+        }
+        let mut paths = self.data.paths.clone();
+        for path in &mut paths {
+            self.paint.apply(path);
+        }
+        self.data = Self::mask_data(paths, self.view_box());
+        true
+    }
+
+    /// Shares the existing mask identity when a rebuilt icon paints the same geometry.
     pub fn reuse_mask(&mut self, previous: &Self) {
-        if self.id() != previous.id() && self.paths() == previous.paths() {
+        if self.id() != previous.id()
+            && self.view_box() == previous.view_box()
+            && self.paths() == previous.paths()
+        {
             self.data.clone_from(&previous.data);
         }
     }
 
-    fn mask_data(paths: Box<[IconPath]>) -> Arc<IconData> {
+    fn mask_data(paths: Box<[IconPath]>, view_box: Rect) -> Arc<IconData> {
         let mut hash = DefaultHasher::new();
+        hash.write(bytemuck::bytes_of(&view_box));
         paths.len().hash(&mut hash);
+        let mut stroke_outset = 0.0_f32;
         for path in &paths {
             path.data.hash(&mut hash);
             std::mem::discriminant(&path.style).hash(&mut hash);
             if let IconStyle::Stroke { width } = path.style {
                 width.to_bits().hash(&mut hash);
+                path.line_cap.hash(&mut hash);
+                path.line_join.hash(&mut hash);
+                stroke_outset = stroke_outset.max(path.stroke_outset());
             }
         }
         Arc::new(IconData {
             id: IconId(next_id(&NEXT_ICON)),
+            view_box,
             paths,
+            stroke_outset,
             fingerprint: hash.finish(),
         })
     }
@@ -166,9 +343,7 @@ impl Icon {
 
 impl PartialEq for Icon {
     fn eq(&self, other: &Self) -> bool {
-        self.id() == other.id()
-            && self.stroke_width == other.stroke_width
-            && self.even_odd_fill == other.even_odd_fill
+        self.id() == other.id() && self.paint == other.paint
     }
 }
 

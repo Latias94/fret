@@ -62,17 +62,32 @@ pick the scene displayed inside it. Test engine gizmos after the HUD, then compa
 for world-space UI and scene meshes.
 
 ```rust,ignore
-use fret_core::input::{Ray3, WorldUiQuad, ray_plane_to_ui_point};
+use fret_core::{WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiPanel, WorldUiQuad};
 
-// ray.dir is normalized. scene_depth is the nearest scene intersection along this ray.
-fn panel_point(ray: Ray3, panel: WorldUiQuad, scene_depth: Option<f32>) -> Option<[f32; 2]> {
-    let hit = ray_plane_to_ui_point(ray, panel)?;
-    (hit.front_facing && scene_depth.is_none_or(|t| hit.distance < t))
-        .then_some([hit.x, hit.y])
-}
+// Keep one router per physical pointer. Give simultaneous rays distinct IDs.
+let mut pointer = WorldPointerRouter::new(platform_pointer, ray_id);
+
+// On each pointer event, use the same UiSurface and culling as render_with_projection.
+let panels = [WorldUiPanel {
+    id: panel_id,
+    quad: WorldUiQuad::from_surface(presented_surface)?,
+    cull: Some(WorldUiFace::Back), // render target uses with_cull_mode(Some(wgpu::Face::Back))
+}];
+pointer.route(phase, hud_logical_xy, ray, nearest_mesh_t, &panels, |target, event| {
+    match target {
+        WorldPointerTarget::Hud => hud.dispatch_surface_pointer(hud_root, event, Default::default()).consumed,
+        WorldPointerTarget::Panel(id) => {
+            let (tree, root) = &mut panel_trees[id];
+            tree.dispatch_surface_pointer(*root, event, Default::default()).consumed
+        }
+        WorldPointerTarget::Scene => { scene.handle_pointer(event); false }
+    }
+});
 ```
 
-Resolve a fresh press once against the HUD, eligible `WorldUiHit` panels, and the nearest scene occluder, sharing the exact same model matrix, facing policy, and ray `t` as rendering. Use `PointerId::Ray` and retain the captured owner through pointer motion, release, or cancellation: while captured, project rays onto the captured panel's **infinite plane** (allowing drag-out without losing capture) and send `PointerCancel` deterministically on parallel rays, window blur, browser `lostpointercapture`, or surface destruction.
+Compute `nearest_mesh_t` with the same ray origin and direction used for panel picking. The router tries the HUD first, then finite panel hits in increasing `t` until a surface consumes the press. Scene geometry wins equal-depth ties. A panel owner receives `PointerId::Ray(ray_id)` and logical positions on its current infinite plane, including positions outside the panel. A parallel ray cancels that gesture once. Forward platform capture loss and window blur to `pointer.cancel(dispatch)`. Call `pointer.remove_surface(target, dispatch)` before destroying a presented surface so its controllers receive the terminal event. On the web, call `setPointerCapture` for scene presses as well as UI presses and route `lostpointercapture` to the same cancel path.
+
+The sandbox uses a right-handed infinite Reverse-Z projection with near depth `1`, a `Depth32Float` attachment cleared to `0`, and `GreaterEqual` for both the opaque cube and the world panel. It prepares the preview's isolated HUD layer after the scene has rendered. The browser probe reads from the presented canvas and that frame's depth texture. [Sandbox](../crates/fret-wgpu/examples/embedded_3d_sandbox.rs) · [DPR 1 and 2 acceptance](../examples/verify_embedded_3d_sandbox.py)
 [Input ADR](adr/0007-unified-input-focus-keymaps-and-dnd.md) | [Foundation Contracts ADR](adr/0012-foundation-contracts-overlays-and-local-actions.md)
 
 ### 2. Drain actions and cues
@@ -122,7 +137,8 @@ multiple windows share a model.
 1. Run `UiSurfaceRuntime::step` with the logical `ViewportMetrics`, physical scale, elapsed time,
    and mounted blueprints. It flushes the mounts and Rust bindings, advances motion, lays out
    with `LayoutPass::with_text`, and extracts a draw list when the frame changes. When driving
-   `UiTree::layout` directly, add `LayoutPass::with_measure` for custom non-text leaves.
+   `UiTree::layout` directly, call `LayoutPass::for_surface(surface)` so hit tests and paint use
+   the same padding-box snap rule. Add `LayoutPass::with_measure` for custom non-text leaves.
 2. Call `WgpuUiRenderer::prepare_with_resolver` with the target key, logical `UiSurface`, and
    the `TextLayoutCache` as the `FontResolver`. The list carries a `FontScope` containing the
    cache namespace and revision. To share a manual font database across lists, allocate a
@@ -130,12 +146,13 @@ multiple windows share a model.
    `set_font_scope`. Advance the revision after changing the faces or synthesis for those IDs.
 3. In the UI encoder call `prepare_layers(&mut pass_state, &mut encoder, attachment_size, source)`
    before opening the main pass. It records isolated groups and any authored screen-space backdrop captures.
-   For **screen-space HUD glass over 4×MSAA + depth 3D targets**, provide the host's resolved 1× scene color texture as `BackdropSource::Copy` (or a clear color); the host owns the pass boundary, `prepare_root_backdrop` records against a 1× depthless `PassTargetKey`, and `BackdropPipelines::composite` targets the main 4×MSAA+depth pass. Perspective world-space panel glass is out of `v0.2.0` scope. With neither effect the call returns without encoding work. Register a custom material drawn in an isolated group for `renderer.isolated_layer_target()` to match the chosen attachment format.
+   For **screen-space HUD glass over 4×MSAA + depth 3D targets**, finish and resolve the scene pass, then pass the 1× color texture to `BackdropSource::Copy`. Create it with `COPY_SRC` and use the same stored color encoding as the HUD attachment. The capture replays earlier HUD draws into a 1× depthless target, then the main pass composites the glass. A custom material in the replay needs a 1× depthless pipeline whose clipping and batching declarations match the main pipeline. Earlier HUD draws in the replay must have depth-independent coverage. Register a custom material drawn inside an isolated group for `renderer.isolated_layer_target()`. With blur and isolation disabled, `prepare_layers` encodes no work.
 4. Create one `UiRenderPass::new(&mut pass, attachment_size)` per caller pass and record one or
    more surfaces through it. Call `renderer.render_screen(&pass_state, &mut ui_pass)` for an
    overlay or offscreen surface. Use `render_with_projection` with the camera view-projection
-   for `WorldSpace3D`. Use `raster_scale: 1.0` at nominal density or increase it and re-extract
-   text for a close-up panel. Pass the actual physical attachment size and apply `with_scissor`
+   for `WorldSpace3D`. Use `UiSurface::world_raster_scale` to quantize projected physical pixels
+   per logical pixel. Re-extract text when the raster scale changes. Pass the actual physical
+   attachment size and apply `with_scissor`
    if the caller has set a smaller scissor. Drop the wrapper before resuming engine draws. Submit
    the layer and UI commands before preparing the same pass state again.
 
@@ -149,8 +166,10 @@ Record the scene and every texture producer before the consumer UI pass. Load an
 color attachment for an overlay. For world-space UI, use the scene depth attachment and a compatible
 target key so opaque scene geometry can occlude the panel. Set `UiPassState::set_hdr_white_scale`
 when the engine places SDR UI white above or below `1.0` in a linear `Rgba16Float`, `Rgb10a2Unorm`,
-or `Rgba32Float` pass. Float32 blending requires the device's `FLOAT32_BLENDABLE` feature. Use
-`Color::from_srgb8` for author colors and `Color::from_linear` for already linear values.
+or `Rgba32Float` pass. Float32 blending requires the device's `FLOAT32_BLENDABLE` feature.
+Call `UiPassState::set_glyph_display_transfer(ColorTransfer::Srgb)` when linear-light UI blending
+is presented through an sRGB display curve. The same edge compensation applies in the main pass
+and isolated layers. Use `Color::from_srgb8` for author colors and `Color::from_linear` for linear values.
 
 Use `tree.has_dirty_visuals()` to skip draw-list extraction when the tree is unchanged. Prepare
 the retained list for each rendered frame to pick up changes to referenced resource registrations.
@@ -189,7 +208,12 @@ renderer.register_external_texture(
 
 The `transfer` describes the samples returned by the view. A hardware-decoding sRGB view returns
 linear samples. An UNORM view of encoded pixels needs `ColorTransfer::Srgb`. Set `alpha` to the
-producer's convention; for static filtered sprites, upload via linear premultiplication (`sRGB decode -> linear premultiply -> sRGB encode`) and register as `AlphaMode::Premultiplied` so transparent texels never fringe under hardware bilinear or trilinear mip filtering. `owner` can hold an `Arc` to a native pool lease so prepared and submitted work keeps the backing allocation alive. A view already keeps its wgpu texture alive. Custom pool leases implement `Send + Sync` on every target.
+producer's convention. For static sprites, pass tightly packed straight-alpha sRGB RGBA8 to
+`fret_wgpu::upload_srgb_sprite` at load, reload, or `HostApp::on_gpu_recovered`. The helper returns
+a descriptor with hardware sRGB decoding and premultiplied alpha for bilinear and trilinear
+filtering. `owner` can hold an `Arc` to a native pool lease so prepared and submitted work keeps
+the backing allocation alive. A view already keeps its wgpu texture alive. Custom pool leases
+implement `Send + Sync` on every target.
 When a producer resizes, call `update_external_texture`. A view or sampler replacement with the
 same alpha and transfer modes takes effect on every prepared draw with zero instance uploads.
 For tiled draws, set the texture sampler's U or V address mode to `Repeat` and extend the UVs

@@ -4,6 +4,7 @@
 //! All commands use surface-local logical coordinates (`+x` right, `+y` down).
 
 mod batching;
+mod clip;
 pub mod draw_list;
 mod font;
 mod icon;
@@ -13,18 +14,19 @@ pub mod types;
 mod visual;
 
 pub use batching::{BatchBreakCounts, BatchBreakReason};
+pub use clip::{ClipContour, ClipShape, PixelSnap};
 pub use draw_list::{
-    ClipShape, DrawCmd, DrawList, DrawListCacheKey, FontScope, GlyphRunSource, MaterialPayload,
+    DrawCmd, DrawList, DrawListCacheKey, FontScope, GlyphRunSource, MaterialPayload,
     QuadDecorationId, QuadPaint, QuadPaintId, TexturePaint, TexturePaintId, TransformId,
     next_font_namespace,
 };
 pub use font::{FontResolver, FontSource, font_resolver};
-pub use icon::{Icon, IconId, IconPath, IconStyle};
+pub use icon::{Icon, IconId, IconPath, IconStyle, StrokeLineCap, StrokeLineJoin};
 pub use quad_shader::{FRAME_SHADER_PRELUDE, QUAD_SHADER_PRELUDE};
 pub use surface::UiSurface;
 pub use types::{
     Affine2d, AlphaMode, BorderWidths, Color, ColorTransfer, Corners, GlyphKey, MaterialId,
-    NineSliceInsets, PositionedGlyph, Rect, TextureId, UvRect,
+    NineSliceInsets, PositionedGlyph, Rect, TextureFit, TextureId, UvRect,
 };
 
 pub use visual::{BlendMode, BorderStyle, Isolation, LinearGradient, QuadDecoration};

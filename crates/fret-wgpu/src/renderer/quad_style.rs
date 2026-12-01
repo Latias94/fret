@@ -96,7 +96,7 @@ pub(super) fn pack_quad_style(
     corners: Corners,
     shadow_blur: f32,
     opacity: f32,
-    decoration: Option<(&QuadDecoration, bool)>,
+    decoration: Option<(&QuadDecoration, bool, Option<f32>)>,
     projected: bool,
 ) -> PackedQuadStyle {
     let mut blur = finite_length(shadow_blur);
@@ -112,16 +112,27 @@ pub(super) fn pack_quad_style(
     let mut pad = 3.0 * blur.max(0.0);
     let mut flags = if projected { PROJECTED_AA_FLAG } else { 0 };
     let mut extra = None;
-    if let Some((decoration, ring_visible)) = decoration {
+    if let Some((decoration, ring_visible, ring_scale)) = decoration {
         let rim = premultiplied(decoration.rim_color);
-        let ring_width = finite_length(decoration.ring_width).max(0.0);
-        let ring_offset = finite_length(decoration.ring_offset).max(0.0);
+        let mut ring_width = finite_length(decoration.ring_width).max(0.0);
+        let mut ring_offset = finite_length(decoration.ring_offset).max(0.0);
         let ring = if ring_visible {
             premultiplied(decoration.ring_color)
         } else {
             [0.0; 4]
         };
         let (ring, ring_width, ring_offset) = if ring_width > 0.0 && ring[3] > 0.0 {
+            if let Some(scale) = ring_scale {
+                let scale = f64::from(scale);
+                let inner = (f64::from(ring_offset) * scale).round();
+                let outer = ((f64::from(ring_offset) + f64::from(ring_width)) * scale).round();
+                let width = (outer - inner).max(1.0) / scale;
+                let offset = inner / scale;
+                if (12.0 * width as f32).is_finite() && (12.0 * offset as f32).is_finite() {
+                    ring_width = width as f32;
+                    ring_offset = offset as f32;
+                }
+            }
             flags |= RING_FLAG | DECORATED_OUTSET_FLAG;
             (ring, ring_width, ring_offset)
         } else {
@@ -215,4 +226,40 @@ fn premultiplied(color: Color) -> [f32; 4] {
         }
     };
     [channel(color.r), channel(color.g), channel(color.b), alpha]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_snaps_both_edges_and_keeps_positive_width_at_fractional_dpi() {
+        let pack = |ring_width, ring_offset, scale| {
+            let decoration = QuadDecoration {
+                ring_width,
+                ring_offset,
+                ring_color: Color::WHITE,
+                ..Default::default()
+            };
+            pack_quad_style(
+                Color::TRANSPARENT,
+                BorderWidths::default(),
+                Corners::default(),
+                0.0,
+                1.0,
+                Some((&decoration, true, scale)),
+                false,
+            )
+        };
+        let scale = 1.5;
+        for (width, offset, inner_px, outer_px) in [(1.6, 0.8, 1.0, 4.0), (0.1, 0.2, 0.0, 1.0)] {
+            let style = pack(width, offset, Some(scale));
+            let [_, _, width, offset] = style.decoration.unwrap().geometry;
+            assert!((offset * scale - inner_px).abs() < 1e-6);
+            assert!(((offset + width) * scale - outer_px).abs() < 1e-6);
+            assert!(style.has_ring());
+        }
+        let projected = pack(1.6, 0.8, None).decoration.unwrap();
+        assert_eq!(projected.geometry[2..], [1.6, 0.8]);
+    }
 }

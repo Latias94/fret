@@ -42,7 +42,7 @@ impl<'a> PropSchema<'a> {
         let name = canonical_property(tag, name);
         let edge = edges(name);
         let kind = match name {
-            "mirror-rtl" => Bool,
+            "mirror-rtl" | "isolate-layer" => Bool,
             "background" | "text-color" | "tint" | "border-color" | "rim-color" | "ring-color"
             | "shadow-color" | "gradient-start" | "gradient-end" => Color,
             "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
@@ -51,7 +51,7 @@ impl<'a> PropSchema<'a> {
             | "shadow-spread" | "gradient-angle" | "backdrop-blur" | "shadow-blur"
             | "font-weight" | "flex-grow" | "flex-shrink" | "opacity" | "duration" | "delay"
             | "z-index" | "tab-index" | "translate-x" | "translate-y" | "scale-x" | "scale-y"
-            | "rotation" | "stroke-width" => Scalar,
+            | "rotation" | "stroke-width" | "inset-scale" => Scalar,
             "material" | "texture" | "font" | "font-src" | "image" | "src" => Asset,
             "display" => Enum(&["none", "flex", "grid"]),
             "overflow" | "overflow-x" | "overflow-y" => {
@@ -59,15 +59,16 @@ impl<'a> PropSchema<'a> {
             }
             "direction" => Enum(&["inherit", "ltr", "rtl"]),
             "fill-rule" => Enum(&["evenodd", "nonzero"]),
+            "stroke-linecap" => Enum(&["butt", "round", "square"]),
+            "stroke-linejoin" => Enum(&["miter", "round", "bevel"]),
+            "fit" => Enum(&["fill", "contain", "cover"]),
             "flex-direction" => Enum(&["row", "row-reverse", "column", "column-reverse"]),
             "align-self" => Enum(&["auto", "start", "center", "end", "stretch", "baseline"]),
             "pointer-events" => Enum(&["auto", "none", "box-none", "box-only"]),
-            "grid-template-columns" | "grid-template-rows" => Text,
+            "grid-template-columns" | "grid-template-rows" | "view-box" => Text,
             "value" | "text" | "label" | "icon-path" | "font-family" | "locale" | "haptic"
             | "class" | "id" | "item" | "key" | "commit" | "fallback" | "labelled-by"
-            | "described-by" | "aria-label" | "role" | "cursor" | "isolation" | "blend-mode" => {
-                Text
-            }
+            | "described-by" | "aria-label" | "role" | "cursor" | "blend-mode" => Text,
             field if field.starts_with("on-") => Text,
             field if field.starts_with("cue-") => Asset,
             _ if edge.is_some() => Length,

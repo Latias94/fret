@@ -38,7 +38,7 @@ Heavy-UI games and professional 3D engine editors demand extensible VFX (UI part
   - **Verification bar**. The independent DragNumber and CurveEditor tests exercise capture, cancellation, numeric semantics, in-place reload, and custom material extraction through public APIs with `fret-widgets` disabled. A separate composition test runs the external controller alongside `fret-table` and built-in `Widgets` in one tree. [External widget tests](../../kits/fret-test/tests/external_widget.rs)
 
 ### 3. Fret vs Game-Engine Click & Input Responsibility Contract
-- Upgrade `ray_plane_to_ui_point` to return `Option<WorldUiHit { x, y, distance, front_facing }>` so `WorldSpace3D` panels compete accurately by depth `t` against 3D scene walls and meshes.
+- `WorldUiQuad::pick` returns `Option<WorldUiHit { x, y, distance, front_facing }>` so `WorldSpace3D` panels compete by ray parameter `t` against 3D scene walls and meshes.
 - **Canonical 4-Stage Engine Loop**: (1) `Route Input` (`LockOwner` → `EngineCapture` → `wants_keyboard()` / IME gate → Fret 2D HUD → 3D Gizmos → depth-sorted `min(t_world_ui, t_3d_mesh)`) → (2) `Drain` (`drain_actions()` into ECS events + `UndoCoalescer`; `drain_cues()` into audio/haptics) → (3) `Gameplay/ECS Step` → (4) `Sync & Render`.
 - **Conflict Guardrails**:
   - Single engine-owned `LockOwner` (`None | EngineFpsLook | EngineCameraOrbit | FretWidget`) arbitrates OS pointer lock.

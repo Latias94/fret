@@ -286,8 +286,8 @@ fn abutting_ring_and_contact_shadow_keep_the_quads_edge_coverage() {
         (TARGET, None),
     );
     assert_pixel_near(&pixels, 16, 24, [0, 128, 128, 255]);
-    assert_pixel_near(&pixels, 48, 24, [0, 128, 0, 255]);
-    assert_pixel_near(&pixels, 47, 24, [0, 0, 0, 128]);
+    assert_pixel_near(&pixels, 48, 24, [0, 128, 128, 255]);
+    assert_pixel_near(&pixels, 47, 24, [0, 0, 128, 128]);
     assert_pixel_near(&pixels, 80, 24, [0, 128, 128, 255]);
     assert_pixel_near(&pixels, 79, 24, [0, 0, 128, 128]);
 }
@@ -458,7 +458,7 @@ fn dual_shadow_draws_contact_and_offset_tint_and_preserves_the_last_clipped_pixe
         (TARGET, None),
     );
     assert_eq!(at(&pixels, 14, 39), [0; 4]);
-    assert_pixel_near(&pixels, 15, 39, [0, 0, 0, 128]);
+    assert_pixel_near(&pixels, 15, 39, [0, 0, 128, 128]);
     assert_eq!(at(&pixels, 23, 39), [255; 4]);
     let [red, green, blue, alpha] = at(&pixels, 40, 49);
     assert_eq!((red, green), (0, 0));
@@ -469,6 +469,49 @@ fn dual_shadow_draws_contact_and_offset_tint_and_preserves_the_last_clipped_pixe
     assert_eq!(at(&pixels, 63, 28), [0; 4]);
     assert_pixel_near(&pixels, 73, 96, [0, 0, 32, 32]);
     assert_eq!(at(&pixels, 74, 96), [0; 4]);
+}
+
+#[test]
+fn inset_shadow_only_tints_the_covered_interior_of_a_translucent_border() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let decoration = list.push_decoration(QuadDecoration {
+        shadow_offset: [16.0, 0.0],
+        shadow_color: BLUE.modulate_alpha(0.5),
+        ..Default::default()
+    });
+    list.push_quad(
+        Rect::new(16.25, 16.0, 40.0, 32.0),
+        GREEN,
+        fret_render::BorderWidths([4.25, 4.0, 4.0, 4.0]),
+        1.0,
+        fret_render::QuadPaint {
+            border_color: RED.modulate_alpha(0.5),
+            corners: Corners::all(6.0),
+            shadow_blur: -1.0,
+            decoration: Some(decoration),
+        },
+    );
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 15, 32), [0; 4]);
+    assert_pixel_near(&pixels, 16, 32, [96, 0, 0, 96]);
+    assert_pixel_near(&pixels, 19, 32, [128, 0, 0, 128]);
+    // The inner edge splits this pixel equally between border and shadowed fill.
+    assert_pixel_near(&pixels, 20, 32, [64, 64, 64, 191]);
+    assert_pixel_near(&pixels, 21, 32, [0, 128, 128, 255]);
+    assert_pixel_near(&pixels, 40, 32, [0, 255, 0, 255]);
 }
 
 fn assert_pixel_near(pixels: &[[u8; 4]], x: u32, y: u32, expected: [u8; 4]) {

@@ -10,14 +10,19 @@ mod hover;
 mod keyboard;
 mod keys;
 mod pointer;
+mod world;
 
 pub use capture::{CaptureIntercept, CaptureRule};
 pub use control::ControlKeys;
 pub use drag::{DragPreview, DragSession};
-pub use hit::{HitFilter, Ray3, WorldUiHit, WorldUiQuad, ray_plane_to_ui_point};
+pub use hit::HitFilter;
 pub use hover::CursorResolver;
 pub use keyboard::Keymap;
 pub use keys::PhysicalKey;
+pub use world::{
+    Ray3, WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel,
+    WorldUiQuad,
+};
 
 use std::{iter::successors, path::PathBuf, sync::Arc};
 

@@ -117,6 +117,7 @@ pub struct FretTester {
     root: NodeId,
     viewport: ViewportMetrics,
     scale_factor: f32,
+    screen_overlay: bool,
     elapsed: Duration,
     input_time_origin: f64,
     text: TextLayoutCache,
@@ -163,6 +164,7 @@ impl FretTester {
             root,
             viewport,
             scale_factor: 1.0,
+            screen_overlay: false,
             elapsed: Duration::ZERO,
             input_time_origin,
             text,
@@ -263,8 +265,11 @@ impl FretTester {
 
     /// Resolves geometry without advancing time or reporting a frame.
     pub fn layout(&mut self) {
-        self.tree
-            .layout(LayoutPass::new(self.viewport).with_text(&mut self.text, self.scale_factor));
+        self.tree.layout(
+            LayoutPass::new(self.viewport)
+                .for_surface(self.surface())
+                .with_text(&mut self.text, self.scale_factor),
+        );
     }
 
     pub fn text_cache(&mut self) -> &mut TextLayoutCache {
@@ -282,6 +287,33 @@ impl FretTester {
 
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+
+    /// Presents the next frame as a screen overlay, enabling pixel snapping and screen glass.
+    /// The default presents to an offscreen texture.
+    pub fn set_screen_overlay(&mut self, enabled: bool) {
+        self.force_extract |= self.screen_overlay != enabled;
+        self.screen_overlay = enabled;
+    }
+
+    fn surface(&self) -> fret_render::UiSurface {
+        use fret_render::UiSurface;
+
+        let [width, height] = self.viewport.size;
+        let scale_factor = self.scale_factor;
+        if self.screen_overlay {
+            UiSurface::ScreenOverlay {
+                width,
+                height,
+                scale_factor,
+            }
+        } else {
+            UiSurface::Offscreen {
+                width,
+                height,
+                scale_factor,
+            }
+        }
     }
 
     /// Updates raster scale and `$env.scale` without changing logical geometry or input coordinates.
@@ -502,7 +534,8 @@ impl FretTester {
             self.viewport,
             self.scale_factor,
             dt.as_secs_f32(),
-        );
+        )
+        .for_surface(self.surface());
         input.force_extract = self.force_extract;
         let frame = SurfaceFrame {
             tree: &mut self.tree,

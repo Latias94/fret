@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use fret_render::{MaterialId, UiSurface};
+use fret_render::MaterialId;
 use fret_wgpu::{
     FrameStats, MaterialDesc, PassTargetKey, WgpuUiRenderer, renderer::QUAD_SHADER_PRELUDE,
 };
@@ -267,7 +267,7 @@ impl GoldenRenderer {
         )
     }
 
-    /// Captures a pumped frame at its native physical size (`round(logical viewport × scale)`).
+    /// Captures the tester's presented surface at `round(logical viewport × scale)`.
     pub fn capture(&mut self, tester: &FretTester, size: [u32; 2]) -> Result<Capture, GoldenError> {
         let [width, height] = size;
         let limits = self.device.limits();
@@ -303,11 +303,6 @@ impl GoldenRenderer {
         if buffer_size > limits.max_buffer_size {
             return Err(GoldenError::Size(size));
         }
-        let surface = UiSurface::Offscreen {
-            width: logical[0],
-            height: logical[1],
-            scale_factor: scale,
-        };
         let extent = wgpu::Extent3d {
             width,
             height,
@@ -325,12 +320,13 @@ impl GoldenRenderer {
         });
         let view = target.create_view(&Default::default());
         let mut state = self.renderer.create_pass_state();
+        state.set_glyph_display_transfer(fret_render::ColorTransfer::Srgb);
         let stats = self.renderer.prepare_with_resolver(
             &mut state,
             &self.queue,
             tester.draw_list(),
             TARGET,
-            surface,
+            tester.surface(),
             &tester.text,
         )?;
         let mut encoder = self.device.create_command_encoder(&Default::default());

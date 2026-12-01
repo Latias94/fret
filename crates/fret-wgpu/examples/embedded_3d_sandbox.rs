@@ -5,12 +5,11 @@ use std::{error::Error, sync::Arc};
 
 use fret_core::{
     ActionId, ActiveInputDevice, ChangeSource, InputEvent, NavDirection, NodeId, NodeKind,
-    NodeStyle, PointerButton, PointerEvents, PointerId, Ray3, UiAction, UiTree, WorldUiHit,
-    WorldUiQuad,
+    NodeStyle, PointerButton, PointerEvents, PointerId, Ray3, UiAction, UiTree, WorldPointerRouter,
+    WorldPointerTarget, WorldUiFace, WorldUiPanel, WorldUiQuad,
     input::{CueTrigger, HapticKind, PointerPhase, UiCue},
     layout::{Direction, EdgeInsets, LayoutPass, Length, Position, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
-    ray_plane_to_ui_point,
     text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
 };
 use fret_data::{
@@ -21,15 +20,18 @@ use fret_data::{
 };
 use fret_render::{Color, Corners, DrawList, MaterialId, TextureId, UiSurface};
 use fret_wgpu::{
-    AlphaMode, ColorTransfer, ExternalTextureDesc, FrameStats, MaterialDesc, PassTargetKey,
-    UiPassState, WgpuUiRenderer, renderer::QUAD_SHADER_PRELUDE,
+    AlphaMode, BackdropSource, ColorTransfer, ExternalTextureDesc, FrameStats, MaterialDesc,
+    PassTargetKey, UiPassState, WgpuUiRenderer, renderer::QUAD_SHADER_PRELUDE,
 };
-use glam::{Mat4, Vec3, camera::rh::proj::directx::perspective, vec3};
+use glam::{Mat4, Vec3, camera::rh::proj::directx::perspective_infinite_reverse, vec3};
 use wgpu::util::DeviceExt;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const DEPTH_COMPARE: wgpu::CompareFunction = wgpu::CompareFunction::GreaterEqual;
+const VERTICAL_FOV: f32 = 48_f32.to_radians();
+const NEAR: f32 = 0.1;
 const SCENE_SIZE: [u32; 2] = [320, 200];
 const VIEWPORT: TextureId = TextureId(1);
 const HUD_ATLAS: TextureId = TextureId(2);
@@ -93,6 +95,7 @@ impl Layer {
         let scale = surface.scale_factor();
         self.tree.layout(
             LayoutPass::new(ViewportMetrics::new(surface.logical_size().into()))
+                .for_surface(surface)
                 .with_text(&mut self.text, scale),
         );
         extract_draw_list(
@@ -125,12 +128,10 @@ impl Layer {
             .expect("prepare UI layer")
     }
 
-    fn click(&mut self, pointer: PointerId, point: [f32; 2]) -> bool {
-        let down = PointerPhase::Down(PointerButton::Primary).at(pointer, point);
-        let up = PointerPhase::Up(PointerButton::Primary).at(pointer, point);
-        let press = self.tree.dispatch(self.root, down, Default::default());
-        let release = self.tree.dispatch(self.root, up, Default::default());
-        press.consumed || release.consumed
+    fn input(&mut self, event: InputEvent) -> bool {
+        self.tree
+            .dispatch_surface_pointer(self.root, event, Default::default())
+            .consumed
     }
 }
 
@@ -430,12 +431,15 @@ fn texture(
     })
 }
 
-fn depth_view(device: &wgpu::Device, size: [u32; 2]) -> wgpu::TextureView {
-    texture(device, size, DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT)
-        .create_view(&Default::default())
+fn depth_view(
+    device: &wgpu::Device,
+    size: [u32; 2],
+    usage: wgpu::TextureUsages,
+) -> wgpu::TextureView {
+    texture(device, size, DEPTH, usage).create_view(&Default::default())
 }
 
-fn hud_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+fn hud_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> ExternalTextureDesc {
     // Two 32-pixel tiles. The beveled frame fits inside each seven-pixel slice.
     let mut pixels = Vec::with_capacity(64 * 32 * 4);
     for y in 0_i32..32 {
@@ -457,23 +461,15 @@ fn hud_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
             pixels.extend_from_slice(&[shade, shade, shade, if edge < 0 { 0 } else { 255 }]);
         }
     }
-    let atlas = texture(
+    fret_wgpu::upload_srgb_sprite(
         device,
+        queue,
+        Some("Sandbox HUD atlas"),
         [64, 32],
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-    );
-    queue.write_texture(
-        atlas.as_image_copy(),
-        &pixels,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(64 * 4),
-            rows_per_image: None,
-        },
-        atlas.size(),
-    );
-    atlas.create_view(&Default::default())
+        &[&pixels],
+        fret_wgpu::TextureSamplerDesc::LINEAR,
+    )
+    .expect("valid sandbox sprite atlas")
 }
 
 fn sampled(view: wgpu::TextureView) -> ExternalTextureDesc {
@@ -629,7 +625,7 @@ fn hud_materials(
 }
 
 fn camera([width, height]: [u32; 2]) -> Mat4 {
-    perspective(48_f32.to_radians(), width as f32 / height as f32, 0.1, 50.0)
+    perspective_infinite_reverse(VERTICAL_FOV, width as f32 / height as f32, NEAR)
 }
 
 fn cube_model(position: Vec3, angle: f32) -> Mat4 {
@@ -695,7 +691,7 @@ impl Cube {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
+                depth_compare: Some(DEPTH_COMPARE),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -758,6 +754,59 @@ struct Sandbox {
     angle: f32,
     paused: bool,
     cover_panel: bool,
+    pointers: Vec<Option<WorldPointerRouter<()>>>,
+    pointer_probe: Option<PointerProbe>,
+    probe_glass: bool,
+}
+
+#[derive(Default)]
+struct PointerProbe {
+    scene: [u32; 3],
+    panel: [u32; 3],
+    clicks: u32,
+}
+
+fn pointer_dispatch<'a>(
+    hud: &'a mut Layer,
+    panel: &'a mut Layer,
+    mut scene_drag_angle: Option<&'a mut f32>,
+    mut probe: Option<&'a mut PointerProbe>,
+) -> impl FnMut(WorldPointerTarget<()>, InputEvent) -> bool + 'a {
+    move |target, event| {
+        if let Some(probe) = probe.as_deref_mut() {
+            let counts = match target {
+                WorldPointerTarget::Panel(()) => Some(&mut probe.panel),
+                WorldPointerTarget::Scene => Some(&mut probe.scene),
+                WorldPointerTarget::Hud => None,
+            };
+            if let Some(counts) = counts {
+                match event {
+                    InputEvent::PointerDown { .. } => counts[0] += 1,
+                    InputEvent::PointerUp { .. } => counts[1] += 1,
+                    InputEvent::PointerCancel { .. } => counts[2] += 1,
+                    _ => {}
+                }
+            }
+        }
+        match target {
+            WorldPointerTarget::Hud => hud.input(event),
+            WorldPointerTarget::Panel(()) => panel.input(event),
+            WorldPointerTarget::Scene => {
+                if let InputEvent::PointerMove { delta, .. } = event
+                    && let Some(angle) = scene_drag_angle.as_deref_mut()
+                {
+                    *angle += delta[0] * 0.01;
+                }
+                false
+            }
+        }
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        self.cancel_pointers();
+    }
 }
 
 fn surface_extent(device: &wgpu::Device, size: [u32; 2]) -> [u32; 2] {
@@ -784,18 +833,22 @@ impl Sandbox {
         .create_view(&Default::default());
         let mut renderer = WgpuUiRenderer::new(&device, adapter)?;
         renderer.register_external_texture(VIEWPORT, sampled(scene_view.clone()));
-        renderer.register_external_texture(HUD_ATLAS, sampled(hud_atlas(&device, &queue)));
+        renderer.register_external_texture(HUD_ATLAS, hud_atlas(&device, &queue));
         let target = PassTargetKey::new(format);
         let materials = hud_materials(&device, &mut renderer, target, &assets);
         let mut hud = Hud::new(&renderer, assets, materials)?;
         let (mut panel, button) = panel(&renderer);
+        hud.layer
+            .pass
+            .set_glyph_display_transfer(ColorTransfer::Srgb);
+        panel.pass.set_glyph_display_transfer(ColorTransfer::Srgb);
         if !format.is_srgb() {
             hud.layer.pass.set_target_encoding(ColorTransfer::Srgb);
             panel.pass.set_target_encoding(ColorTransfer::Srgb);
         }
         Ok(Self {
-            scene_depth: depth_view(&device, SCENE_SIZE),
-            depth: depth_view(&device, size),
+            scene_depth: depth_view(&device, SCENE_SIZE, wgpu::TextureUsages::RENDER_ATTACHMENT),
+            depth: depth_view(&device, size, wgpu::TextureUsages::RENDER_ATTACHMENT),
             cube: Cube::new(&device, format),
             device,
             queue,
@@ -812,12 +865,15 @@ impl Sandbox {
             angle: 0.0,
             paused: false,
             cover_panel: false,
+            pointers: Vec::new(),
+            pointer_probe: None,
+            probe_glass: false,
         })
     }
 
     fn resize(&mut self, size: [u32; 2], scale: f32) {
         if self.size != size {
-            self.depth = depth_view(&self.device, size);
+            self.depth = depth_view(&self.device, size, self.depth.texture().usage());
             self.size = size;
         }
         self.scale = scale;
@@ -840,47 +896,188 @@ impl Sandbox {
         }
     }
 
-    fn panel_hit(&self, ray: Ray3) -> Option<WorldUiHit> {
-        let quad = WorldUiQuad {
-            origin: self.model.transform_point3(Vec3::ZERO).to_array(),
-            right: self.model.transform_vector3(Vec3::X).to_array(),
-            down: self.model.transform_vector3(Vec3::NEG_Y).to_array(),
-            width_px: PANEL_SIZE[0],
-            height_px: PANEL_SIZE[1],
+    fn world_surface(&self) -> UiSurface {
+        // Choose a glyph density bucket from the projected physical pixels per logical pixel.
+        let mvp = camera(self.size) * self.model;
+        let density = projected_panel_density(mvp, self.size);
+        UiSurface::WorldSpace3D {
+            width: PANEL_SIZE[0],
+            height: PANEL_SIZE[1],
             pixels_per_unit: PIXELS_PER_UNIT,
-        };
-        let hit = ray_plane_to_ui_point(ray, quad)?;
-        (hit.front_facing && cube_hit(ray, self.cube_pose).is_none_or(|depth| hit.distance < depth))
-            .then_some(hit)
+            raster_scale: UiSurface::world_raster_scale(density),
+            model_matrix: self.model.to_cols_array_2d(),
+        }
     }
 
-    fn click(&mut self, x: f32, y: f32) -> bool {
-        if !(0.0..self.size[0] as f32).contains(&x) || !(0.0..self.size[1] as f32).contains(&y) {
-            return false;
+    fn world_target(&self) -> PassTargetKey {
+        PassTargetKey::new(self.format)
+            .with_depth_format(DEPTH)
+            .with_depth_compare(DEPTH_COMPARE)
+            .with_cull_mode(Some(wgpu::Face::Back))
+    }
+
+    fn world_panel(&self) -> WorldUiPanel<()> {
+        WorldUiPanel {
+            id: (),
+            quad: WorldUiQuad::from_surface(self.world_surface()).expect("affine world panel"),
+            cull: self.world_target().cull_mode().map(|face| match face {
+                wgpu::Face::Front => WorldUiFace::Front,
+                wgpu::Face::Back => WorldUiFace::Back,
+            }),
         }
-        if self
-            .hud
-            .layer
-            .click(PointerId::Mouse, [x / self.scale, y / self.scale])
-        {
-            self.drain_hud_input();
-            return true;
-        }
-        let Some(hit) = self.panel_hit(self.screen_ray(x, y)) else {
-            return false;
+    }
+
+    fn button_pixel(&self) -> [f32; 2] {
+        let button = self
+            .panel
+            .tree
+            .bounds(self.button)
+            .expect("laid out world button");
+        // A patch of solid button fill, away from the text, corners and border.
+        let local = vec3(
+            (button.x + button.width * 0.8 - PANEL_SIZE[0] * 0.5) / PIXELS_PER_UNIT,
+            (PANEL_SIZE[1] * 0.5 - button.y - button.height * 0.5) / PIXELS_PER_UNIT,
+            0.0,
+        );
+        let ndc = camera(self.size).project_point3(self.model.transform_point3(local));
+        [
+            (ndc.x + 1.0) * self.size[0] as f32 * 0.5,
+            (1.0 - ndc.y) * self.size[1] as f32 * 0.5,
+        ]
+    }
+
+    fn pointer_slot(&self, id: PointerId) -> Option<usize> {
+        self.pointers
+            .iter()
+            .position(|p| p.as_ref().is_some_and(|p| p.pointer() == id))
+    }
+
+    fn pointer(
+        &mut self,
+        id: PointerId,
+        phase: PointerPhase,
+        [x, y]: [f32; 2],
+    ) -> Option<WorldPointerTarget<()>> {
+        let panel = self.world_panel();
+        let ray = self.screen_ray(x, y);
+        let slot = if let Some(slot) = self.pointer_slot(id) {
+            slot
+        } else {
+            if matches!(phase, PointerPhase::Up(_)) {
+                return None;
+            }
+            let slot = self
+                .pointers
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or(self.pointers.len());
+            if slot == self.pointers.len() {
+                self.pointers.push(None);
+            }
+            self.pointers[slot] = Some(WorldPointerRouter::new(id, slot as u32));
+            slot
         };
-        let consumed = self.panel.click(PointerId::Ray(0), [hit.x, hit.y]);
-        let triggered = self.panel.tree.drain_actions().any(|action| {
-            matches!(
-                action,
-                UiAction::Trigger {
-                    action: TOGGLE,
-                    source_kind: ChangeSource::Ray3D,
-                    ..
-                }
-            )
-        });
-        if triggered {
+        let pointer = self.pointers[slot].as_mut().unwrap();
+        let occluder = if pointer.owner().is_none() {
+            cube_hit(ray, self.cube_pose)
+        } else {
+            None
+        };
+        let result = {
+            let scene_drag =
+                (pointer.owner() == Some(WorldPointerTarget::Scene)).then_some(&mut self.angle);
+            let mut dispatch = pointer_dispatch(
+                &mut self.hud.layer,
+                &mut self.panel,
+                scene_drag,
+                self.pointer_probe.as_mut(),
+            );
+            let result = pointer.route(
+                phase,
+                [x / self.scale, y / self.scale],
+                ray,
+                occluder,
+                &[panel],
+                &mut dispatch,
+            );
+            if matches!(id, PointerId::Touch(_))
+                && matches!(phase, PointerPhase::Up(_))
+                && pointer.owner().is_none()
+            {
+                pointer.leave(&mut dispatch);
+                self.pointers[slot] = None;
+            }
+            result
+        };
+        self.drain_hud_input();
+        self.drain_panel_input();
+        result
+    }
+
+    fn pointer_exit(&mut self, id: PointerId, cancelled: bool) {
+        let Some(slot) = self.pointer_slot(id) else {
+            return;
+        };
+        let pointer = self.pointers[slot].as_mut().unwrap();
+        let dispatch = pointer_dispatch(
+            &mut self.hud.layer,
+            &mut self.panel,
+            None,
+            self.pointer_probe.as_mut(),
+        );
+        if cancelled {
+            pointer.cancel(dispatch);
+        } else {
+            pointer.leave(dispatch);
+        }
+        if pointer.owner().is_none() {
+            self.pointers[slot] = None;
+        }
+        self.drain_hud_input();
+        self.drain_panel_input();
+    }
+
+    fn cancel_pointers(&mut self) {
+        for mut pointer in self.pointers.drain(..).flatten() {
+            pointer.cancel(pointer_dispatch(
+                &mut self.hud.layer,
+                &mut self.panel,
+                None,
+                self.pointer_probe.as_mut(),
+            ));
+        }
+    }
+
+    fn window_focus(&mut self, focused: bool) {
+        if !focused {
+            self.cancel_pointers();
+        }
+        self.hud.layer.input(InputEvent::WindowFocus(focused));
+        self.panel.input(InputEvent::WindowFocus(focused));
+        self.drain_hud_input();
+        self.drain_panel_input();
+    }
+
+    fn drain_panel_input(&mut self) {
+        let clicks = self
+            .panel
+            .tree
+            .drain_actions()
+            .filter(|action| {
+                matches!(
+                    action,
+                    UiAction::Trigger {
+                        action: TOGGLE,
+                        source_kind: ChangeSource::Ray3D,
+                        ..
+                    }
+                )
+            })
+            .count();
+        if let Some(probe) = &mut self.pointer_probe {
+            probe.clicks += clicks as u32;
+        }
+        if clicks % 2 != 0 {
             self.paused = !self.paused;
             let text = if self.paused {
                 "Resume rotation"
@@ -903,7 +1100,6 @@ impl Sandbox {
                 .and_then(|mut node| node.set_background(color))
                 .unwrap();
         }
-        consumed
     }
 
     fn pad(&mut self, input: Pad, device: ActiveInputDevice) -> bool {
@@ -975,26 +1171,30 @@ impl Sandbox {
             height,
             scale_factor: self.scale,
         };
-        let world = UiSurface::WorldSpace3D {
-            width: PANEL_SIZE[0],
-            height: PANEL_SIZE[1],
-            pixels_per_unit: PIXELS_PER_UNIT,
-            raster_scale: 1.0,
-            model_matrix: self.model.to_cols_array_2d(),
-        };
+        let world = self.world_surface();
+        let world_target = self.world_target();
         let target = PassTargetKey::new(self.format);
         self.hud.extract(screen, dt);
         self.panel.extract(world);
+        if self.probe_glass {
+            let [x, y] = self.button_pixel().map(|p| p / self.scale);
+            self.hud
+                .layer
+                .list
+                .push(fret_render::DrawCmd::BackdropBlur {
+                    bounds: fret_render::Rect::new(x - 18.0, y - 18.0, 36.0, 36.0),
+                    corners: Corners::all(5.0),
+                    radius: 64.0,
+                    opacity: 1.0,
+                });
+        }
         let overlay = self
             .hud
             .layer
             .prepare(&mut self.renderer, &self.queue, target, screen);
-        let panel = self.panel.prepare(
-            &mut self.renderer,
-            &self.queue,
-            PassTargetKey::new(self.format).with_depth_format(DEPTH),
-            world,
-        );
+        let panel = self
+            .panel
+            .prepare(&mut self.renderer, &self.queue, world_target, world);
         self.cube.update(
             &self.queue,
             0,
@@ -1019,6 +1219,14 @@ impl Sandbox {
             );
             self.cube.render(&mut pass, 0);
         }
+        self.renderer
+            .prepare_layers(
+                &mut self.panel.pass,
+                &mut encoder,
+                self.size,
+                BackdropSource::Clear(BACKGROUND),
+            )
+            .expect("prepare world panel layers");
         {
             let mut pass = render_pass(
                 &mut encoder,
@@ -1035,6 +1243,14 @@ impl Sandbox {
                 )
                 .expect("render world panel");
         }
+        self.renderer
+            .prepare_layers(
+                &mut self.hud.layer.pass,
+                &mut encoder,
+                self.size,
+                BackdropSource::Copy(output.texture()),
+            )
+            .expect("prepare isolated HUD layers");
         {
             let mut pass = render_pass(&mut encoder, output, None, wgpu::LoadOp::Load);
             self.renderer
@@ -1047,6 +1263,17 @@ impl Sandbox {
         self.queue.submit([encoder.finish()]);
         [overlay, panel]
     }
+}
+
+fn projected_panel_density(mvp: Mat4, size: [u32; 2]) -> f32 {
+    let viewport = glam::Vec2::from_array(size.map(|side| side as f32 * 0.5));
+    let center = mvp.project_point3(Vec3::ZERO).truncate();
+    [Vec3::X, Vec3::Y]
+        .map(|axis| {
+            ((mvp.project_point3(axis / PIXELS_PER_UNIT).truncate() - center) * viewport).length()
+        })
+        .into_iter()
+        .fold(0.0, f32::max)
 }
 
 fn render_pass<'a>(
@@ -1068,8 +1295,16 @@ fn render_pass<'a>(
         depth_stencil_attachment: depth.map(|view| wgpu::RenderPassDepthStencilAttachment {
             view,
             depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(1.0),
-                store: wgpu::StoreOp::Discard,
+                load: wgpu::LoadOp::Clear(0.0),
+                store: if view
+                    .texture()
+                    .usage()
+                    .contains(wgpu::TextureUsages::COPY_SRC)
+                {
+                    wgpu::StoreOp::Store
+                } else {
+                    wgpu::StoreOp::Discard
+                },
             }),
             stencil_ops: None,
         }),
@@ -1113,7 +1348,7 @@ mod native {
     use fret_render::{DrawCmd, Rect};
     use winit::application::ApplicationHandler;
     use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-    use winit::event::{ElementState, MouseButton, WindowEvent};
+    use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, EventLoop};
     use winit::keyboard::{Key, NamedKey};
     use winit::window::{Window, WindowId};
@@ -1123,7 +1358,11 @@ mod native {
         surface: wgpu::Surface<'static>,
         config: wgpu::SurfaceConfiguration,
         sandbox: Sandbox,
-        cursor: PhysicalPosition<f64>,
+        cursor: Option<PhysicalPosition<f64>>,
+        #[cfg(target_os = "windows")]
+        mouse_buttons: u8,
+        #[cfg(target_os = "windows")]
+        raw_releases: u8,
         clock: Instant,
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         gamepads: Option<gilrs::Gilrs>,
@@ -1169,6 +1408,13 @@ mod native {
             {
                 config.format = format;
             }
+            if surface
+                .get_capabilities(&adapter)
+                .usages
+                .contains(wgpu::TextureUsages::COPY_SRC)
+            {
+                config.usage |= wgpu::TextureUsages::COPY_SRC;
+            }
             surface.configure(&device, &config);
             let sandbox = Sandbox::new(
                 &adapter,
@@ -1186,7 +1432,11 @@ mod native {
                 surface,
                 config,
                 sandbox,
-                cursor: PhysicalPosition::default(),
+                cursor: None,
+                #[cfg(target_os = "windows")]
+                mouse_buttons: 0,
+                #[cfg(target_os = "windows")]
+                raw_releases: 0,
                 clock: Instant::now(),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 gamepads: gilrs::Gilrs::new()
@@ -1202,18 +1452,78 @@ mod native {
                 return;
             };
             match event {
-                WindowEvent::CloseRequested => event_loop.exit(),
+                WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+                    state.sandbox.cancel_pointers();
+                    event_loop.exit();
+                }
+                WindowEvent::Focused(focused) => {
+                    state.sandbox.window_focus(focused);
+                    #[cfg(target_os = "windows")]
+                    if !focused {
+                        state.mouse_buttons = 0;
+                        state.raw_releases = 0;
+                    }
+                }
                 WindowEvent::Resized(size) => state.resize(size),
                 WindowEvent::ScaleFactorChanged { .. } => state.resize(state.window.inner_size()),
-                WindowEvent::CursorMoved { position, .. } => state.cursor = position,
+                WindowEvent::CursorMoved { position, .. } => {
+                    state.cursor = Some(position);
+                    state.mouse(PointerPhase::Move([0.0; 2]));
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    state.sandbox.pointer_exit(PointerId::Mouse, false)
+                }
                 WindowEvent::MouseInput {
-                    state: ElementState::Released,
-                    button: MouseButton::Left,
+                    state: pressed,
+                    button,
                     ..
                 } => {
-                    state
-                        .sandbox
-                        .click(state.cursor.x as f32, state.cursor.y as f32);
+                    let button = match button {
+                        MouseButton::Left => PointerButton::Primary,
+                        MouseButton::Right => PointerButton::Secondary,
+                        MouseButton::Middle => PointerButton::Middle,
+                        MouseButton::Back => PointerButton::Other(3),
+                        MouseButton::Forward => PointerButton::Other(4),
+                        MouseButton::Other(id) => PointerButton::Other(id),
+                    };
+                    #[cfg(target_os = "windows")]
+                    {
+                        let mask = windows_mouse_mask(button);
+                        if pressed.is_pressed() {
+                            state.mouse_buttons |= mask;
+                        } else {
+                            state.mouse_buttons &= !mask;
+                            state.raw_releases &= !mask;
+                        }
+                    }
+                    state.mouse(match pressed {
+                        ElementState::Pressed => PointerPhase::Down(button),
+                        ElementState::Released => PointerPhase::Up(button),
+                    });
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let scale = state.sandbox.scale;
+                    let delta = match delta {
+                        MouseScrollDelta::PixelDelta(p) => {
+                            [-p.x as f32 / scale, -p.y as f32 / scale]
+                        }
+                        MouseScrollDelta::LineDelta(x, y) => [-x * 16.0, -y * 16.0],
+                    };
+                    state.mouse(PointerPhase::Wheel(delta, Default::default()));
+                }
+                WindowEvent::Touch(touch) => {
+                    let id = PointerId::Touch(touch.id);
+                    let phase = match touch.phase {
+                        TouchPhase::Started => PointerPhase::Down(PointerButton::Primary),
+                        TouchPhase::Moved => PointerPhase::Move([0.0; 2]),
+                        TouchPhase::Ended => PointerPhase::Up(PointerButton::Primary),
+                        TouchPhase::Cancelled => return state.sandbox.pointer_exit(id, true),
+                    };
+                    let _ = state.sandbox.pointer(
+                        id,
+                        phase,
+                        [touch.location.x as f32, touch.location.y as f32],
+                    );
                 }
                 WindowEvent::KeyboardInput { event, .. }
                     if event.state == ElementState::Pressed =>
@@ -1237,6 +1547,31 @@ mod native {
             }
         }
 
+        fn suspended(&mut self, _: &ActiveEventLoop) {
+            if let Some(state) = &mut self.state {
+                state.sandbox.cancel_pointers();
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        fn device_event(
+            &mut self,
+            _: &ActiveEventLoop,
+            _: winit::event::DeviceId,
+            event: winit::event::DeviceEvent,
+        ) {
+            use winit::event::DeviceEvent;
+            if let DeviceEvent::Button {
+                button,
+                state: ElementState::Released,
+            } = event
+                && button < 5
+                && let Some(state) = &mut self.state
+            {
+                state.raw_releases |= state.mouse_buttons & (1 << button);
+            }
+        }
+
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         fn about_to_wait(&mut self, _: &ActiveEventLoop) {
             use gilrs::{Button, EventType};
@@ -1244,6 +1579,13 @@ mod native {
             let Some(state) = self.state.as_mut() else {
                 return;
             };
+            #[cfg(target_os = "windows")]
+            if std::mem::take(&mut state.raw_releases) != 0 {
+                // Winit consumes WM_CAPTURECHANGED internally. If another window got the
+                // release, the raw event still ends our gesture after window events drain.
+                state.sandbox.pointer_exit(PointerId::Mouse, true);
+                state.mouse_buttons = 0;
+            }
             let Some(gamepads) = state.gamepads.as_mut() else {
                 return;
             };
@@ -1267,6 +1609,18 @@ mod native {
                     state.rumble = play_rumble(gamepads, event.id);
                 }
             }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn windows_mouse_mask(button: PointerButton) -> u8 {
+        match button {
+            PointerButton::Primary => 1 << 0,
+            PointerButton::Secondary => 1 << 1,
+            PointerButton::Middle => 1 << 2,
+            PointerButton::Other(3) => 1 << 3,
+            PointerButton::Other(4) => 1 << 4,
+            _ => 0,
         }
     }
 
@@ -1296,8 +1650,19 @@ mod native {
     }
 
     impl Windowed {
+        fn mouse(&mut self, phase: PointerPhase) {
+            // Desktop window systems continue delivering the press's drag and release outside
+            // the client bounds. CursorLeft only retires an idle hover.
+            if let Some(p) = self.cursor {
+                let _ = self
+                    .sandbox
+                    .pointer(PointerId::Mouse, phase, [p.x as f32, p.y as f32]);
+            }
+        }
+
         fn resize(&mut self, size: PhysicalSize<u32>) {
             if size.width == 0 || size.height == 0 {
+                self.sandbox.cancel_pointers();
                 return;
             }
             let size @ [width, height] =
@@ -1312,7 +1677,12 @@ mod native {
             let frame = match self.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(frame)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                wgpu::CurrentSurfaceTexture::Lost => {
+                    self.sandbox.cancel_pointers();
+                    self.resize(self.window.inner_size());
+                    return;
+                }
+                wgpu::CurrentSurfaceTexture::Outdated => {
                     self.resize(self.window.inner_size());
                     return;
                 }
@@ -1413,24 +1783,27 @@ mod native {
             "rotating cube changed the embedded viewport"
         );
 
-        let [width, height] = size.map(|n| n as f32);
-        let button = sandbox.panel.tree.bounds(sandbox.button).unwrap();
-        let local = vec3(
-            (button.x + button.width * 0.8 - PANEL_SIZE[0] * 0.5) / PIXELS_PER_UNIT,
-            (PANEL_SIZE[1] * 0.5 - button.y - button.height * 0.5) / PIXELS_PER_UNIT,
-            0.0,
-        );
-        let ndc = camera(size).project_point3(sandbox.model.transform_point3(local));
-        let (x, y) = ((ndc.x + 1.0) * width * 0.5, (1.0 - ndc.y) * height * 0.5);
+        let [x, y] = sandbox.button_pixel();
         let ray = sandbox.screen_ray(x, y);
-        let hit = sandbox.panel_hit(ray).expect("visible world button");
-        assert!(hit.front_facing && button.contains(hit.x, hit.y));
+        let panel = sandbox.world_panel();
+        let hit = panel
+            .quad
+            .pick(ray, panel.cull)
+            .expect("front of world button");
+        assert!(
+            sandbox
+                .panel
+                .tree
+                .bounds(sandbox.button)
+                .unwrap()
+                .contains(hit.x, hit.y)
+        );
         let ready_pixel = sample(&rotating, x as u32, y as u32);
         assert!(
             ready_pixel[1] > ready_pixel[0],
             "world button is green before the click"
         );
-        assert!(!sandbox.click(0.0, 0.0));
+        assert!(!click(&mut sandbox, 0.0, 0.0));
         click_hud(&mut sandbox, "cover");
         sandbox.draw(&view, 0.0);
         let covered = capture(&sandbox, &target);
@@ -1440,12 +1813,11 @@ mod native {
             "cube occludes the world button in the GPU pass"
         );
         assert!(cube_hit(ray, sandbox.cube_pose).unwrap() < hit.distance);
-        assert!(sandbox.panel_hit(ray).is_none());
-        assert!(!sandbox.click(x, y) && !sandbox.paused);
+        assert!(!click(&mut sandbox, x, y) && !sandbox.paused);
 
         click_hud(&mut sandbox, "cover");
         sandbox.draw(&view, BURST);
-        assert!(sandbox.click(x, y));
+        assert!(click(&mut sandbox, x, y));
         assert!(sandbox.paused);
         let angle = sandbox.angle;
         sandbox.draw(&view, 1.0);
@@ -1456,7 +1828,7 @@ mod native {
             paused_pixel[0] > paused_pixel[1],
             "world button changed color after the click"
         );
-        assert!(sandbox.click(x, y));
+        assert!(click(&mut sandbox, x, y));
         assert!(!sandbox.paused);
 
         verify_hud(&mut sandbox, &view, &target);
@@ -1480,6 +1852,17 @@ mod native {
             .unwrap()
     }
 
+    fn click(sandbox: &mut Sandbox, x: f32, y: f32) -> bool {
+        let id = PointerId::Mouse;
+        let down = sandbox.pointer(id, PointerPhase::Down(PointerButton::Primary), [x, y]);
+        let up = sandbox.pointer(id, PointerPhase::Up(PointerButton::Primary), [x, y]);
+        assert_eq!(down, up);
+        matches!(
+            up,
+            Some(WorldPointerTarget::Hud | WorldPointerTarget::Panel(()))
+        )
+    }
+
     fn click_hud(sandbox: &mut Sandbox, key: &str) {
         let Rect {
             x,
@@ -1487,7 +1870,7 @@ mod native {
             width,
             height,
         } = hud_bounds(sandbox, key);
-        assert!(sandbox.click(x + width * 0.5, y + height * 0.5));
+        assert!(click(sandbox, x + width * 0.5, y + height * 0.5));
     }
 
     fn changed_in(before: &[[u8; 4]], after: &[[u8; 4]], stride: u32, rect: Rect) -> bool {
@@ -1647,10 +2030,13 @@ mod native {
 
 #[cfg(target_arch = "wasm32")]
 mod browser {
-    use wasm_bindgen::prelude::{JsError, wasm_bindgen};
+    use wasm_bindgen::prelude::{JsError, JsValue, wasm_bindgen};
     use web_sys::HtmlCanvasElement;
 
-    use super::{ActiveInputDevice, Assets, NavDirection, Pad, Sandbox};
+    use super::{
+        ActiveInputDevice, Assets, NavDirection, Pad, PointerButton, PointerId, PointerPhase,
+        PointerProbe, Sandbox, WorldPointerTarget, depth_view, find_node,
+    };
 
     #[wasm_bindgen]
     pub struct BrowserSandbox {
@@ -1676,6 +2062,7 @@ mod browser {
             glow: String,
             particles: String,
             hebrew: Vec<u8>,
+            readback: bool,
         ) -> Result<BrowserSandbox, JsError> {
             let instance = wgpu::Instance::default();
             let surface = instance
@@ -1688,6 +2075,13 @@ mod browser {
                 })
                 .await
                 .map_err(js_error)?;
+            let info = adapter.get_info();
+            let webgpu = info.backend == wgpu::Backend::BrowserWebGpu;
+            if readback && (!webgpu || info.device_type == wgpu::DeviceType::Cpu) {
+                return Err(JsError::new(
+                    "The readback probe requires a hardware WebGPU adapter",
+                ));
+            }
             let mut limits =
                 fret_wgpu::WgpuUiRenderer::required_limits().using_resolution(adapter.limits());
             // The particle material needs one caller storage binding in the vertex stage.
@@ -1705,7 +2099,7 @@ mod browser {
                 .get_default_config(&adapter, size[0], size[1])
                 .ok_or_else(|| JsError::new("No compatible WebGPU canvas configuration"))?;
             let srgb = config.format.add_srgb_suffix();
-            let format = if adapter.get_info().backend != wgpu::Backend::Gl
+            let format = if webgpu
                 && srgb != config.format
                 && adapter
                     .get_texture_format_features(srgb)
@@ -1717,9 +2111,12 @@ mod browser {
             } else {
                 config.format
             };
-            surface.configure(&device, &config);
+            if webgpu {
+                config.usage |= wgpu::TextureUsages::COPY_SRC;
+            }
             let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let sandbox = Sandbox::new(
+            surface.configure(&device, &config);
+            let mut sandbox = Sandbox::new(
                 &adapter,
                 device,
                 queue,
@@ -1732,7 +2129,16 @@ mod browser {
                     particles,
                     hebrew,
                 },
-            );
+            )
+            .map_err(js_error)?;
+            if readback {
+                sandbox.pointer_probe = Some(PointerProbe::default());
+                sandbox.depth = depth_view(
+                    &sandbox.device,
+                    size,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                );
+            }
             if let Some(error) = validation.pop().await {
                 return Err(js_error(error));
             }
@@ -1740,7 +2146,7 @@ mod browser {
                 surface,
                 canvas,
                 config,
-                sandbox: sandbox.map_err(js_error)?,
+                sandbox,
             })
         }
 
@@ -1772,16 +2178,157 @@ mod browser {
             };
             match self.surface.get_current_texture() {
                 Success(frame) | Suboptimal(frame) => self.sandbox.present(frame, dt),
-                Outdated | Lost => self.surface.configure(&self.sandbox.device, &self.config),
+                Lost => {
+                    self.sandbox.cancel_pointers();
+                    self.surface.configure(&self.sandbox.device, &self.config);
+                }
+                Outdated => self.surface.configure(&self.sandbox.device, &self.config),
                 Validation => return Err(JsError::new("Invalid sandbox canvas surface")),
                 _ => {}
             }
             Ok(())
         }
 
-        /// Coordinates are relative to the canvas backing buffer, in physical pixels.
-        pub fn click(&mut self, x: f32, y: f32) -> bool {
-            self.sandbox.click(x, y)
+        /// Coordinates are backing-buffer pixels, including positions outside the captured canvas.
+        pub fn pointer(
+            &mut self,
+            kind: &str,
+            id: u32,
+            phase: &str,
+            button: i16,
+            x: f32,
+            y: f32,
+        ) -> bool {
+            let id = browser_pointer(kind, id);
+            let button = match button {
+                0 => PointerButton::Primary,
+                1 => PointerButton::Middle,
+                2 => PointerButton::Secondary,
+                other => PointerButton::Other(other as u16),
+            };
+            let phase = match phase {
+                "pointerdown" => PointerPhase::Down(button),
+                "pointermove" => PointerPhase::Move([0.0; 2]),
+                "pointerup" => PointerPhase::Up(button),
+                _ => return false,
+            };
+            matches!(
+                self.sandbox.pointer(id, phase, [x, y]),
+                Some(WorldPointerTarget::Hud | WorldPointerTarget::Panel(()))
+            )
+        }
+
+        pub fn pointer_exit(&mut self, kind: &str, id: u32, cancel: bool) {
+            self.sandbox.pointer_exit(browser_pointer(kind, id), cancel);
+        }
+
+        pub fn window_focus(&mut self, focused: bool) {
+            self.sandbox.window_focus(focused);
+        }
+
+        pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+            matches!(
+                self.sandbox.pointer(
+                    PointerId::Mouse,
+                    PointerPhase::Wheel([dx, dy], Default::default()),
+                    [x, y]
+                ),
+                Some(WorldPointerTarget::Hud | WorldPointerTarget::Panel(()))
+            )
+        }
+
+        /// Render the live example once and expose its WebGPU attachments for the browser probe.
+        pub fn probe_frame(
+            &mut self,
+            covered: bool,
+            opacity: f32,
+            glass: bool,
+        ) -> Result<web_sys::js_sys::Array, JsError> {
+            if self.sandbox.pointer_probe.is_none() {
+                return Err(JsError::new("Create the sandbox with readback enabled"));
+            }
+            let layer = &mut self.sandbox.hud.layer;
+            let preview = find_node(&layer.tree, layer.root, "preview")
+                .ok_or(JsError::new("Missing preview group"))?;
+            layer
+                .tree
+                .node_mut(preview)
+                .map_err(js_error)?
+                .set_opacity(opacity)
+                .map_err(js_error)?;
+            self.sandbox.cover_panel = covered;
+            self.sandbox.probe_glass = glass;
+            let frame = match self.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(frame)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+                _ => {
+                    return Err(JsError::new(
+                        "Could not acquire the WebGPU canvas for readback",
+                    ));
+                }
+            };
+            let attachments = web_sys::js_sys::Array::new();
+            attachments.push(
+                self.sandbox
+                    .device
+                    .as_webgpu()
+                    .ok_or(JsError::new("Missing GPUDevice"))?
+                    .as_ref(),
+            );
+            attachments.push(
+                frame
+                    .texture
+                    .as_webgpu()
+                    .ok_or(JsError::new("Missing canvas GPUTexture"))?
+                    .as_ref(),
+            );
+            attachments.push(
+                self.sandbox
+                    .depth
+                    .texture()
+                    .as_webgpu()
+                    .ok_or(JsError::new("Missing depth GPUTexture"))?
+                    .as_ref(),
+            );
+            self.sandbox.present(frame, 0.0);
+            if self.sandbox.hud.layer.pass.backdrop_count() != usize::from(glass) {
+                return Err(JsError::new(
+                    "Unexpected number of browser HUD glass captures",
+                ));
+            }
+            let layer = &self.sandbox.hud.layer;
+            let bounds = layer
+                .tree
+                .bounds(preview)
+                .ok_or(JsError::new("Missing preview bounds"))?;
+            if opacity > 0.0 && !layer.list.commands().iter().any(|c|
+                matches!(c, fret_render::DrawCmd::PushLayer { bounds: b, opacity: a, .. } if *b == bounds && *a == opacity)) {
+                return Err(JsError::new("The preview did not emit the expected isolated layer"));
+            }
+            let image = find_node(&layer.tree, preview, "preview-image")
+                .and_then(|n| layer.tree.bounds(n))
+                .ok_or(JsError::new("Missing preview image bounds"))?;
+            for coord in self.sandbox.button_pixel().into_iter().chain([
+                (image.x + image.width * 0.5) * self.sandbox.scale,
+                (image.y + image.height * 0.5) * self.sandbox.scale,
+            ]) {
+                attachments.push(&JsValue::from_f64(f64::from(coord.floor())));
+            }
+            Ok(attachments)
+        }
+
+        pub fn probe_pointer_counts(&self) -> Vec<u32> {
+            self.sandbox
+                .pointer_probe
+                .as_ref()
+                .map_or_else(Vec::new, |probe| {
+                    probe
+                        .scene
+                        .into_iter()
+                        .chain(probe.panel)
+                        .chain([probe.clicks])
+                        .collect()
+                })
         }
 
         /// Accepts up, down, left, right, or confirm from the keyboard or Gamepad API.
@@ -1805,6 +2352,14 @@ mod browser {
         /// Consumes the haptic cue for the most recent gamepad activation.
         pub fn take_rumble(&mut self) -> bool {
             self.sandbox.take_rumble()
+        }
+    }
+
+    fn browser_pointer(kind: &str, id: u32) -> PointerId {
+        match kind {
+            "touch" => PointerId::Touch(u64::from(id)),
+            "pen" => PointerId::Pen(u64::from(id)),
+            _ => PointerId::Mouse,
         }
     }
 

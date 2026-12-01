@@ -26,7 +26,7 @@ flowchart LR
 ### 2. Three First-Class `UiSurface` Modes ([ADR-0004](./adr/0004-drawlist-and-lean-wgpu-pipeline.md))
 1. **ScreenOverlay**: Orthographic pixel-aligned HUD/editor overlay (`0..width`, `0..height`).
 2. **Offscreen**: Renders into any caller-owned `wgpu::TextureView` (diegetic 3D surfaces or cached layers).
-3. **WorldSpace3D**: Renders directly inside a 3D transparent pass with `view_proj * model` and depth testing; `fret-core::ray_plane_to_ui_point` projects 3D rays into standard 2D UI coordinates.
+3. **WorldSpace3D** renders inside a depth-tested 3D pass with `view_proj * model`. `WorldUiQuad::pick` projects a ray onto the finite panel, and `WorldUiQuad::project_capture` maps an active pointer onto the panel's infinite plane.
 
 ### 3. Three-Tier State, Static-DAG Expressions, Theming & Compiler-Free Hot-Reload
 - **Host state (`PathOrigin::Host`)**, **UI-local state (`PathOrigin::Local`)**, and **composable theme/env tokens (`PathOrigin::Token`)** share one `DataStore` indexed by interned `PathId(u32)` with zero-cost typed `PathKey<T>` handles — zero separate signal runtime and zero closures.

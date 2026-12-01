@@ -52,7 +52,7 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
 ### Core Visual & Interactive Tags
 - **Containers** include `box`, `scroll_view` (or `scroll-view`, auto-sets `overflow="scroll"`), and `host_slot id="..."`.
 - **Text & Actions** include `text` and the focusable `button`. Use `button "Save"` for a label or `button { icon …; text "Save"; }` for a flex container.
-  - `icon` takes SVG `d` data as its positional argument or `path=` in a 24×24 view box. A positive `stroke-width` draws a round stroke using view-box units. A missing or nonpositive width fills the path with `fill-rule=nonzero` by default or `fill-rule=evenodd` for even-odd winding. Both properties work in styles and bindings.
+  - `icon` takes SVG `d` data through one or more positional strings or a `path=` value. `view-box="0 0 24 24"` sets the coordinate rectangle and is the default. A positive `stroke-width` draws a stroke in view-box units. Choose `stroke-linecap` (`round`, `butt`, `square`) and `stroke-linejoin` (`round`, `bevel`, `miter`) to control the stroke. With no stroke width, `fill-rule` selects `nonzero` or `evenodd` fill.
   - `mirror-rtl=#true` mirrors icon and sprite content for RTL layouts.
   - Use `text "Release notes" selectable=#true` for read-only prose that users can select by dragging or double-clicking and then copy. `selectable` takes a KDL boolean literal and defaults to `#false`.
 - `text_input` (or `text-input`) defaults to single-line editing. `text_area` (or `text-area`) defaults to multiline editing. Both are focusable.
@@ -61,7 +61,7 @@ releases the contract. `read-only=#true` blocks UI writes while allowing host up
   - Both options take KDL boolean literals on the element.
 - **Authored Controls**: Register `fret_widgets::WIDGET_TAGS` at compile time and mount with `MountOptions::track_changes`. `UiSurfaceRuntime` or `HostedSurface` attaches controllers before layout; the template owns the nodes and styles.
 - **Media & Engine Seams**:
-  - `sprite` / `nine_slice`: `texture="{...}"` (alias `atlas`), `uv="{...}"`, `nine-slice="{...}"` (left, right, top, bottom), `tint`
+  - `sprite` and `nine_slice` sample `texture` at the supplied `uv`. `fit` defaults to `fill`. `contain` centers the entire region, and `cover` crops the centered region to the destination. `nine-slice` supplies left, right, top, and bottom insets in source texels. `inset-scale` sets the number of source texels per logical pixel and defaults to `1`.
   - `viewport`: `texture="{...}"`, `uv="{...}"`, `interactive=#true` (zero-copy 3D/2D `ExternalTextureDesc`)
   - `custom`: `material="hud_glow.wgsl"` (or `"@pkg/mat"`), supports custom WGSL & vertex-pulled particles
 
@@ -166,7 +166,7 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
 - **Visual & Hit-Test** properties include `background` (`bg`), `border-color`, `radius`, `shadow-blur`, `text-color` (`color`), `tint`, `opacity` (`0.0..=1.0`), `cursor` (for example `auto`, `pointer`, `text`, `ew-resize`), `pointer-events` (`auto|box-none|none`), `stop-propagation` (`#true|#false`), `z-index`, `focusable` (`#true|#false`), `tab-index`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, and `rotation`.
 - Use `hit-slop` with a length to expand a pointer target on all four sides without changing layout or paint. For example, `width 1; hit-slop 2.5` makes a 6px-wide divider target. Ancestor clips and input eligibility still apply.
 - **Quad decoration** supports `border-style` (`solid|dashed`) and a one-physical-pixel `rim-color` highlight along the top inner edge. `ring-color`, `ring-width`, and `ring-offset` paint an outer ring around a visible quad. `shadow-color`, `shadow-offset-x`, `shadow-offset-y`, and `shadow-spread` shape the shadow. Positive `shadow-blur` casts an outer shadow and negative values cast an inset shadow. `gradient-start` and `gradient-end` set the fill colors, with `gradient-angle` measured clockwise from positive X in radians. `backdrop-blur` supplies a logical-pixel radius to a floating screen popover, menu, or modal.
-- **Isolated compositing** uses `isolation` (`auto|isolate`) and `blend-mode` (`src-over|multiply|screen|additive`). A faded node with overlapping paint, including its own background and content or children, also isolates under `auto`. The renderer applies group opacity once after drawing its contents.
+- **Isolated compositing** uses `isolate-layer=#true` or a `blend-mode` of `multiply`, `screen`, or `additive`. A faded node also isolates when its own paint and its contents overlap. The renderer applies group opacity once after drawing its contents.
 - **Initial dialog focus** uses `autofocus=#true` on a descendant. A modal picks the first available candidate in tree order when it opens. An available `Layer::initial_focus` supplied by the host takes precedence.
 - **Typography (`parley 0.13`)** includes `font-family`, `font-size`, `font-weight`, `font-style` (`normal|italic`), `line-height` (`normal` or logical pixels), `letter-spacing` (`normal` or logical pixels, including negative values), `tabular-nums` (`#true|#false`, OpenType `tnum`), `text-overflow` (`clip|ellipsis`), `max-lines` (positive integer or `none`), `text-align`, `text-direction` (`auto|inherit|ltr|rtl`), and `locale` (BCP-47, for example `"he-IL"` or `"zh-Hans"`).
 

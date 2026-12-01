@@ -382,8 +382,11 @@ impl Hud {
     fn layout(&mut self, surface: UiSurface) {
         let metrics = ViewportMetrics::new(surface.logical_size().into());
         let scale = surface.scale_factor();
-        self.tree
-            .layout(LayoutPass::new(metrics).with_text(&mut self.text, scale));
+        self.tree.layout(
+            LayoutPass::new(metrics)
+                .for_surface(surface)
+                .with_text(&mut self.text, scale),
+        );
     }
 }
 
@@ -405,10 +408,31 @@ fn write_sprite(store: &mut DataStore, sprite: PanelSprite) {
         "hud.panel_uv",
         UiValue::Vec4([uv.u0, uv.v0, uv.u1, uv.v1]),
     );
-    set(
-        store,
-        "hud.panel_insets",
-        UiValue::Vec4([insets.left, insets.top, insets.right, insets.bottom]),
+    set(store, "hud.panel_insets", UiValue::Vec4(insets.to_array()));
+}
+
+#[cfg(test)]
+#[test]
+fn panel_insets_keep_left_right_top_bottom_order() {
+    let mut store = DataStore::new();
+    write_sprite(
+        &mut store,
+        PanelSprite {
+            texture: PANEL_TEXTURE,
+            uv: UvRect::FULL,
+            nine_slice: Some(NineSliceInsets {
+                left: 1.0,
+                right: 2.0,
+                top: 3.0,
+                bottom: 4.0,
+                inset_scale: 1.0,
+            }),
+        },
+    );
+    let path = store.find_path("hud.panel_insets").unwrap();
+    assert_eq!(
+        store.get(path).and_then(UiValue::as_vec4),
+        Some([1.0, 2.0, 3.0, 4.0])
     );
 }
 

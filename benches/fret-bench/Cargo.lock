@@ -2430,6 +2430,7 @@ name = "fret-render"
 version = "0.2.0"
 dependencies = [
  "bytemuck",
+ "half",
  "serde",
 ]
 

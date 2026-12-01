@@ -2,16 +2,16 @@ use std::sync::mpsc;
 
 use fret_core::{NodeKind, NodeStyle, UiTree};
 use fret_data::DataStore;
-use fret_render::{AlphaMode, Color, ColorTransfer, DrawList, Rect, TextureId, UiSurface, UvRect};
-use fret_wgpu::{ExternalTextureDesc, PassTargetKey};
+use fret_render::{Color, DrawList, Rect, TextureId, UiSurface, UvRect};
+use fret_wgpu::{PassTargetKey, TextureSamplerDesc, upload_srgb_sprite};
 use fret_widgets::Widgets;
-use wgpu::util::{DeviceExt, TextureDataOrder};
 
 use super::*;
 use crate::session::{HostConfig, HostedSurface, driver::Driver};
 
 const TILE: TextureId = TextureId(19);
-const INK: [u8; 4] = [37, 148, 205, 255];
+const INK: [u8; 4] = [188, 0, 0, 255];
+const STRAIGHT_SPRITE: [u8; 8] = [255, 0, 0, 255, 0, 255, 0, 0];
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn shared_device() -> Option<SharedGpuConfig> {
@@ -200,38 +200,22 @@ impl HostApp for Engine {
     fn on_gpu_recovered(&mut self, gpu: &mut SharedGpuContext) {
         assert_eq!(gpu.renderer.external_texture_count(), 0);
         self.recovered += 1;
-        let source = gpu.device.create_texture_with_data(
+        let desc = upload_srgb_sprite(
+            &gpu.device,
             &gpu.queue,
-            &wgpu::TextureDescriptor {
-                label: Some("Replacement engine texture"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            TextureDataOrder::LayerMajor,
-            &INK,
-        );
-        let desc = ExternalTextureDesc::from_texture(
-            source,
-            ColorTransfer::Srgb,
-            AlphaMode::Straight,
-            fret_wgpu::TextureSamplerDesc::default(),
-        );
+            Some("Restored sprite"),
+            [2, 1],
+            &[&STRAIGHT_SPRITE],
+            TextureSamplerDesc::LINEAR,
+        )
+        .unwrap();
         gpu.renderer.register_external_texture(TILE, desc);
     }
 }
 
 fn present_pixel(gpu: &mut SharedGpuContext) -> [u8; 4] {
     let mut list = DrawList::new();
-    list.push_external_texture(
+    list.push_sprite(
         Rect::new(0.0, 0.0, 1.0, 1.0),
         TILE,
         UvRect::FULL,
@@ -323,7 +307,7 @@ fn present_pixel(gpu: &mut SharedGpuContext) -> [u8; 4] {
 }
 
 #[test]
-fn shared_device_recovery_rebuilds_engine_textures_and_renders_pixels() {
+fn shared_device_recovery_rebuilds_premultiplied_sprites_and_renders_pixels() {
     let (Some(config), Some(replacement)) = (shared_device(), shared_device()) else {
         return;
     };
@@ -386,6 +370,7 @@ fn shared_device_recovery_rebuilds_engine_textures_and_renders_pixels() {
     assert_eq!(replacement.queue, queue);
     assert!(Arc::ptr_eq(&replacement.errors, &replacement_errors));
     assert_eq!(present_pixel(replacement), INK);
+    println!("Recovery sprite readback {INK:?} on both devices");
     #[cfg(feature = "vello")]
     assert!(
         driver

@@ -104,6 +104,9 @@ pub(super) fn render_offscreen<'a>(
     let view = target.create_view(&Default::default());
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
+    if key.color_format().is_srgb() {
+        state.set_glyph_display_transfer(fret_render::ColorTransfer::Srgb);
+    }
     renderer
         .prepare_with_resolver(
             &mut state,

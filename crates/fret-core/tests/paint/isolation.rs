@@ -371,7 +371,10 @@ fn nested_explicit_and_blend_layers_restore_their_parent_opacity() {
             style.background = Color::WHITE;
         }),
     );
-    assert!(tree.node_mut(outer).is_ok_and(|mut node| node.apply_property("isolation", &UiValue::Str("isolate".into()))));
+    assert!(
+        tree.node_mut(outer)
+            .is_ok_and(|mut node| node.apply_property("isolate-layer", &UiValue::Bool(true)))
+    );
     let outer_bounds = Rect::new(10.0, 12.0, 64.0, 48.0);
     tree.node_mut(outer)
         .and_then(|mut node| node.set_bounds(outer_bounds))
@@ -458,7 +461,10 @@ fn pruning_a_layer_child_clip_preserves_the_scroll_scope_and_following_siblings(
             style.overflow_y = Overflow::Scroll;
         }),
     );
-    assert!(tree.node_mut(root).is_ok_and(|mut node| node.apply_property("isolation", &UiValue::Str("isolate".into()))));
+    assert!(
+        tree.node_mut(root)
+            .is_ok_and(|mut node| node.apply_property("isolate-layer", &UiValue::Bool(true)))
+    );
     let absolute = |left, top| {
         NodeStyle::default().with(|style| {
             style.position = Position::Absolute;
@@ -482,7 +488,10 @@ fn pruning_a_layer_child_clip_preserves_the_scroll_scope_and_following_siblings(
             }),
         )
         .unwrap();
-    assert!(tree.node_mut(panel).is_ok_and(|mut node| node.apply_property("isolation", &UiValue::Str("isolate".into()))));
+    assert!(
+        tree.node_mut(panel)
+            .is_ok_and(|mut node| node.apply_property("isolate-layer", &UiValue::Bool(true)))
+    );
     tree.spawn_child(
         panel,
         NodeKind::Box,

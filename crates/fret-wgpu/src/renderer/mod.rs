@@ -139,8 +139,14 @@ pub enum RenderError {
     UnsupportedLayerTarget,
     #[error("pass state belongs to a different renderer")]
     ForeignPassState,
-    #[error("backdrop blur requires a single-sampled screen color attachment with no depth")]
+    #[error(
+        "screen backdrop blur requires a filterable scene color format and a supported blur target"
+    )]
     UnsupportedBackdropTarget,
+    #[error("a backdrop prefix cannot replay depth- or stencil-masked HUD draws")]
+    UnsupportedBackdropDepthStencil,
+    #[error("backdrop material {0:?} must match the main pass clipping and batching modes")]
+    IncompatibleBackdropMaterial(MaterialId),
     #[error(
         "backdrop source must be a copyable single-sampled 2D texture matching the pass extent and format"
     )]
@@ -282,6 +288,7 @@ pub struct UiPassState {
     last_stats: FrameStats,
     hdr_white_scale: f32,
     target_encoding: ColorTransfer,
+    glyph_display_transfer: ColorTransfer,
 }
 
 impl Drop for UiPassState {
@@ -293,8 +300,9 @@ impl Drop for UiPassState {
 impl UiPassState {
     /// Number of backdrop captures required by the current screen pass.
     pub fn backdrop_count(&self) -> usize {
-        self.backdrop
+        self.prepared
             .as_ref()
+            .and(self.backdrop.as_ref())
             .map_or(0, |backdrop| backdrop.count())
     }
 
@@ -320,6 +328,14 @@ impl UiPassState {
     /// Defaults to linear. With `Srgb`, the shader encodes before blending in sRGB space.
     pub fn set_target_encoding(&mut self, encoding: ColorTransfer) {
         self.target_encoding = encoding;
+    }
+
+    /// Sets the display transfer used to compensate the optical weight of grayscale text edges.
+    /// `Linear` is the default. Use `Srgb` for linear blending presented through an sRGB display
+    /// transfer. Attachment encoding and HDR white scale are configured separately.
+    /// Set this before recording the pass, including [`WgpuUiRenderer::prepare_layers`].
+    pub fn set_glyph_display_transfer(&mut self, transfer: ColorTransfer) {
+        self.glyph_display_transfer = transfer;
     }
 }
 
@@ -406,6 +422,7 @@ impl WgpuUiRenderer {
             last_stats: FrameStats::default(),
             hdr_white_scale: 1.0,
             target_encoding: ColorTransfer::Linear,
+            glyph_display_transfer: ColorTransfer::Linear,
         }
     }
 

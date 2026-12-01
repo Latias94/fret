@@ -1099,6 +1099,7 @@ fn render_png(
     });
     let view = texture.create_view(&Default::default());
     let mut pass = renderer.create_pass_state();
+    pass.set_glyph_display_transfer(fret_render::ColorTransfer::Srgb);
     let stats = renderer.prepare_with_resolver(
         &mut pass,
         queue,

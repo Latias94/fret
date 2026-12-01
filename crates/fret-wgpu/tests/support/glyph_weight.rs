@@ -107,7 +107,8 @@ fn dim_text_uses_perceptual_weight_at_both_srgb_layer_opacities() {
     let fonts = font_resolver(|_| Some(regular_font(font)));
     let glyph = positioned_glyph(font, 'O', 12, 12.25, 24.0);
     let colors = [[0xa1, 0xa1, 0xaa], [0x60, 0xa5, 0xfa], [0xf8, 0x71, 0x71]];
-    let mut capture = |target, opacity| -> Vec<[u8; 4]> {
+    let mut capture = |target, display_transfer, opacity| -> Vec<[u8; 4]> {
+        state.set_glyph_display_transfer(display_transfer);
         let mut list = DrawList::new();
         for (row, [r, g, b]) in colors.into_iter().enumerate() {
             let foreground = Color::from_srgb8(r, g, b, 255);
@@ -145,10 +146,10 @@ fn dim_text_uses_perceptual_weight_at_both_srgb_layer_opacities() {
         });
         read_pixels(&device, queue.submit([encoder.finish()]), &readback)
     };
-    let linear = capture(TARGET, 1.0);
+    let linear = capture(TARGET, ColorTransfer::Linear, 1.0);
     let srgb = TARGET.with_color_format(wgpu::TextureFormat::Bgra8UnormSrgb);
-    let full = capture(srgb, 1.0);
-    let faded = capture(srgb, FADED_OPACITY);
+    let full = capture(srgb, ColorTransfer::Srgb, 1.0);
+    let faded = capture(srgb, ColorTransfer::Srgb, FADED_OPACITY);
 
     for (row, [r, g, b]) in colors.into_iter().enumerate() {
         let name = format!("#{r:02X}{g:02X}{b:02X}");
@@ -202,6 +203,108 @@ fn dim_text_uses_perceptual_weight_at_both_srgb_layer_opacities() {
     }
 }
 
+fn positive_half_to_f32(bits: u16) -> f32 {
+    assert!(
+        bits < 0x7c00,
+        "expected a nonnegative finite half, got {bits:#06x}"
+    );
+    let exponent = i32::from(bits >> 10);
+    let significand = (bits & 0x03ff) + if exponent == 0 { 0 } else { 0x0400 };
+    f32::from(significand) * 2.0_f32.powi(exponent.max(1) - 25)
+}
+
+#[test]
+fn hdr_glyph_display_transfer_preserves_white_and_matches_isolated_edges() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    state.set_hdr_white_scale(2.0);
+    let target = TARGET.with_color_format(wgpu::TextureFormat::Rgba16Float);
+    let font = ttf_noto_sans::REGULAR;
+    let glyphs = [
+        positioned_glyph(font, 'T', 24, 8.0, 36.0),
+        positioned_glyph(font, 'O', 24, 32.0, 36.0),
+    ];
+    let mut list = DrawList::new();
+    list.push_glyph_run(&glyphs, Color::WHITE);
+    list.push(DrawCmd::PushLayer {
+        opacity: 1.0,
+        blend_mode: BlendMode::SrcOver,
+        bounds: Rect::new(HALF as f32, 0.0, HALF as f32, 48.0),
+    });
+    list.push_glyph_run_at(&glyphs, Color::WHITE, (HALF as f32, 0.0));
+    list.push(DrawCmd::PopLayer);
+    let fonts = font_resolver(|_| Some(regular_font(font)));
+    let stats = renderer
+        .prepare_with_resolver(&mut state, &queue, &list, target, SURFACE, &fonts)
+        .unwrap();
+    assert_eq!(stats.glyph_instances, 4);
+    assert_eq!(state.layer_count(), 1);
+
+    let capture = |renderer: &WgpuUiRenderer, state: &mut UiPassState| -> Vec<[f32; 4]> {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer
+            .prepare_layers(
+                state,
+                &mut encoder,
+                [SIDE; 2],
+                BackdropSource::Clear(wgpu::Color::TRANSPARENT),
+            )
+            .unwrap();
+        let readback = record_pixels(&device, &mut encoder, target, None, |pass| {
+            renderer
+                .render_screen(state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+                .unwrap();
+        });
+        let pixels: Vec<[u16; 4]> =
+            read_pixels(&device, queue.submit([encoder.finish()]), &readback);
+        pixels
+            .into_iter()
+            .map(|pixel| pixel.map(positive_half_to_f32))
+            .collect()
+    };
+    let linear = capture(&renderer, &mut state);
+    state.set_glyph_display_transfer(ColorTransfer::Srgb);
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &list, target, SURFACE)
+            .unwrap(),
+    );
+    let perceptual = capture(&renderer, &mut state);
+
+    let mut has_solid = false;
+    let mut has_mid_edge = false;
+    for y in 0..48 {
+        for x in 0..HALF {
+            let i = (y * SIDE + x) as usize;
+            let mask = linear[i][3];
+            let direct = perceptual[i];
+            let isolated = perceptual[i + HALF as usize];
+            if mask == 1.0 {
+                has_solid = true;
+                assert_eq!(direct, [2.0, 2.0, 2.0, 1.0], "direct at ({x}, {y})");
+                assert_eq!(isolated, direct, "isolated at ({x}, {y})");
+            }
+            has_mid_edge |= (0.25..0.75).contains(&mask);
+            let expected = Color::from_srgb(mask, 0.0, 0.0, 1.0).r;
+            for (source, [r, g, b, a]) in [("direct", direct), ("isolated", isolated)] {
+                let normalized = [r * 0.5, g * 0.5, b * 0.5, a];
+                assert!(
+                    normalized
+                        .into_iter()
+                        .all(|value| (value - expected).abs() <= 0.002),
+                    "{source} at ({x}, {y}): expected {expected}, got {normalized:?}"
+                );
+            }
+        }
+    }
+    assert!(has_solid, "fixture must contain a solid glyph stroke");
+    assert!(
+        has_mid_edge,
+        "fixture must contain a partially covered glyph edge"
+    );
+}
+
 #[test]
 fn srgb_glyphs_preserve_optical_weight_and_crisp_twelve_pixel_stems() {
     let (adapter, device, queue) = headless_gpu();
@@ -209,6 +312,7 @@ fn srgb_glyphs_preserve_optical_weight_and_crisp_twelve_pixel_stems() {
     let mut hardware = renderer.create_pass_state();
     let mut software = renderer.create_pass_state();
     let srgb = TARGET.with_color_format(wgpu::TextureFormat::Rgba8UnormSrgb);
+    hardware.set_glyph_display_transfer(ColorTransfer::Srgb);
     software.set_target_encoding(ColorTransfer::Srgb);
 
     let font = ttf_noto_sans::REGULAR;

@@ -79,19 +79,12 @@ struct PaintBounds {
 }
 
 impl PaintNode {
-    fn bounds(self, tree: &UiTree, layout_origin: Option<[f32; 2]>) -> Option<PaintBounds> {
-        let rect = match layout_origin {
-            Some(origin) => tree.local_bounds(self.id)?.translated(origin),
-            None => tree.bounds(self.id)?,
-        };
-        let child_clip = self
-            .has_children
-            .then(|| tree.child_clip_shape(self.id, rect))
-            .flatten();
-        if child_clip.is_some_and(|shape| shape.bounds.width <= 0.0 || shape.bounds.height <= 0.0) {
-            return None;
+    #[inline]
+    fn rect(self, tree: &UiTree, layout_origin: Option<[f32; 2]>) -> Option<Rect> {
+        match layout_origin {
+            Some(origin) => Some(tree.local_bounds(self.id)?.translated(origin)),
+            None => tree.bounds(self.id),
         }
-        Some(PaintBounds { rect, child_clip })
     }
 }
 
@@ -261,6 +254,13 @@ fn extract(
     scopes.clear();
     footprints.clear();
     let has_transforms = tree.has_visual_transforms();
+    let plain_geometry = !has_transforms && overlay.is_none();
+    let styles = &tree.styles;
+    let has_quad_details = !(styles.border_widths.is_empty()
+        && styles.paint_borders.is_empty()
+        && styles.decorations.is_empty()
+        && styles.shadow_blurs.is_empty()
+        && styles.backdrop_blurs.is_empty());
     let mut ctx = PaintContext {
         opacity: 1.0,
         clip: None,
@@ -271,6 +271,9 @@ fn extract(
     loop {
         while let Some(scope) = scopes.pop_if(|scope| scope.end == index) {
             ctx = scope.parent;
+            if scope.pops == [false; 4] && scope.overlay.is_none() {
+                continue;
+            }
             let mut pops = [PopTransform, PopClip, PopLayer, PopTransform]
                 .into_iter()
                 .zip(scope.pops);
@@ -291,19 +294,89 @@ fn extract(
         };
         let PaintNode { id, end, .. } = node;
         index += 1;
-        let flags = tree.styles.flags[id];
+        let flags = styles.flags[id];
         let opacity = ctx.opacity * paint_opacity(flags.opacity);
-        let Some(PaintBounds {
-            rect: bounds,
-            mut child_clip,
-        }) = (opacity > 0.0)
-            .then(|| node.bounds(tree, ctx.layout_origin))
+        let Some(bounds) = (opacity > 0.0)
+            .then(|| node.rect(tree, ctx.layout_origin))
             .flatten()
         else {
             index = end;
             continue;
         };
+        let clips = node.has_children && flags.clip_axes() != [false; 2];
+        let layout_origin = Some([bounds.x, bounds.y]);
+        if plain_geometry
+            && !clips
+            && ctx.clip.is_none()
+            && opacity == 1.0
+            && flags.isolation == Isolation::Auto
+            && flags.blend_mode == BlendMode::SrcOver
+        {
+            if index < end && layout_origin != ctx.layout_origin {
+                scopes.push(PaintScope {
+                    end,
+                    pops: [false; 4],
+                    parent: ctx,
+                    overlay: None,
+                });
+                ctx.layout_origin = layout_origin;
+            }
+            if bounds.width > 0.0 && bounds.height > 0.0 {
+                let visual = &styles.visual[id];
+                let kind = &tree.kinds[id];
+                if matches!(kind, NodeKind::Box | NodeKind::Text(_))
+                    && visual.border_color.a == 0.0
+                    && visual.border_width == 0.0
+                    && visual.corners == Default::default()
+                    && (!has_quad_details
+                        || !(styles.border_widths.contains_key(id)
+                            || styles.paint_borders.contains_key(id)
+                            || styles.decorations.contains_key(id)
+                            || styles.shadow_blurs.contains_key(id)
+                            || styles.backdrop_blurs.contains_key(id)))
+                {
+                    if visual.background.a > 0.0 {
+                        out.push(DrawCmd::SdfQuad {
+                            bounds,
+                            fill: visual.background,
+                            border_width: BorderWidths::default(),
+                            paint: None,
+                            opacity,
+                        });
+                    }
+                    if let Some(content) = kind.text_content() {
+                        text_cache.paint(
+                            tree,
+                            root,
+                            (id, bounds),
+                            (content, scale_factor),
+                            opacity,
+                            out,
+                        );
+                    }
+                } else {
+                    let style = PaintStyle::new(tree, id);
+                    paint_node(
+                        tree,
+                        root,
+                        id,
+                        (&style, bounds, opacity, true),
+                        (&mut *text_cache, scale_factor),
+                        out,
+                    );
+                }
+            }
+            continue;
+        }
         let style = PaintStyle::new(tree, id);
+        let mut child_clip = clips.then(|| {
+            ClipShape::padding_box(
+                bounds,
+                style.visual.corners,
+                style.border,
+                flags.clip_axes(),
+            )
+        });
         let local = has_transforms
             .then(|| tree.affine_for_bounds(id, bounds))
             .flatten();
@@ -317,8 +390,13 @@ fn extract(
         let active_clip = translation.and(ctx.clip);
         let mut descendant_clip = active_clip;
         if let (Some(shape), Some(offset)) = (child_clip, translation) {
-            let scissor = shape.bounds.translated(offset);
-            descendant_clip = active_clip.map_or(Some(scissor), |clip| clip.intersection(scissor));
+            let world = Affine2d::translation(offset);
+            let contour = shape.resolve(tree.clip_snap(world));
+            descendant_clip = (!contour.is_empty())
+                .then(|| contour.coarse_bounds(world))
+                .and_then(|scissor| {
+                    active_clip.map_or(Some(scissor), |clip| clip.intersection(scissor))
+                });
             if descendant_clip.is_none() {
                 child_clip = None;
                 index = end;
@@ -363,14 +441,39 @@ fn extract(
         let drawable = bounds.width > 0.0 && bounds.height > 0.0;
         let visible = drawable
             && active_clip.is_none_or(|clip| {
-                let surface = bounds.translated(offset);
-                clip.intersection(surface).is_some()
-                    || clip
-                        .intersection(surface.outset(style.border.sanitized(), quad_outset(&style)))
-                        .is_some()
+                let visible = |rect: Rect| {
+                    let surface = rect.translated(offset);
+                    clip.intersection(surface).is_some()
+                        || clip
+                            .intersection(
+                                surface.outset(style.border.sanitized(), quad_outset(&style)),
+                            )
+                            .is_some()
+                };
+                visible(bounds)
+                    || tree
+                        .clip_snap(Affine2d::translation(offset))
+                        .is_some_and(|snap| visible(snap.rect(bounds)))
             });
         let hidden_text = !visible && drawable && tree.kinds[id].text_content().is_some();
+        let visible_stroke = if !visible
+            && drawable
+            && let NodeKind::Icon(icon) = &tree.kinds[id]
+            && icon.stroke_outset() > 0.0
+        {
+            tree.content_bounds(id).is_some_and(|content| {
+                let paint = icon.paint_bounds(content).translated(offset);
+                active_clip.is_none_or(|clip| {
+                    let fringe = 1.5 / scale_factor.max(f32::MIN_POSITIVE);
+                    clip.intersection(paint.outset(BorderWidths::default(), fringe))
+                        .is_some()
+                })
+            })
+        } else {
+            false
+        };
         if visible
+            || visible_stroke
             || hidden_text
                 && active_clip
                     .is_none_or(|clip| text_cache.may_paint(tree, id, offset, clip, scale_factor))
@@ -398,7 +501,6 @@ fn extract(
             isolated,
             local.is_some(),
         ];
-        let layout_origin = Some([bounds.x, bounds.y]);
         if paints_overlay
             || pops != [false; 4]
             || (branch && (layout_origin != ctx.layout_origin || opacity != ctx.opacity))
@@ -534,7 +636,7 @@ fn paint_node(
     let tint = || style.visual.tint.modulate_alpha(opacity);
     let kind = &tree.kinds[id];
     if let Some(content) = kind.text_content() {
-        text_cache.paint(tree, root, id, (content, scale), opacity, out);
+        text_cache.paint(tree, root, (id, bounds), (content, scale), opacity, out);
         return;
     }
     let mirror = || tree.styles.rtl_mirrors.contains_key(id) && tree.layout.direction(id).is_rtl();
@@ -574,15 +676,16 @@ fn paint_node(
                     std::mem::swap(&mut insets.left, &mut insets.right);
                 }
             }
-            out.push_sprite(
+            out.push_fitted_sprite(
                 bounds,
                 texture,
                 uv,
                 tint(),
                 TexturePaint {
                     corners: style.visual.corners,
-                    nine_slice,
+                    nine_slice: nine_slice.filter(|insets| insets.to_array() != [0.0; 4]),
                 },
+                tree.sprite_fit(id),
             );
         }
         NodeKind::Viewport { texture, uv, .. } if texture.0 != 0 => out.push_external_texture(
@@ -619,6 +722,52 @@ mod tests {
         };
         tree.set_bounds(id, Rect::new(0.0, 0.0, 20.0, 20.0));
         id
+    }
+
+    #[test]
+    fn icon_stroke_can_enter_the_clip_from_outside_its_content_box() {
+        use crate::layout::Overflow;
+        use fret_render::{GlyphRunSource, Icon, IconPath, IconStyle};
+
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            crate::NodeStyle::default().with(|style| {
+                style.overflow_x = Overflow::Clip;
+                style.overflow_y = Overflow::Clip;
+            }),
+        );
+        tree.set_bounds(root, Rect::new(0.0, 0.0, 20.0, 20.0));
+        let icon = Icon::new([IconPath::new("M0 0V24", IconStyle::Stroke { width: 4.0 })]);
+        let node = tree
+            .spawn_child(
+                root,
+                NodeKind::Icon(icon),
+                crate::NodeStyle::default().with(|style| {
+                    style.text_color = Color::WHITE;
+                }),
+            )
+            .unwrap();
+        tree.set_bounds(node, Rect::new(20.25, 0.0, 12.0, 12.0));
+        let mut text = TextLayoutCache::new();
+        let mut cache = PaintCache::new();
+        let mut list = DrawList::new();
+        extract_draw_list_unobserved(&tree, root, &mut text, &mut cache, 1.5, &mut list);
+        assert!(matches!(
+            list.commands(),
+            [
+                DrawCmd::PushClip(_),
+                DrawCmd::GlyphRun {
+                    source: GlyphRunSource::Icon { .. },
+                    ..
+                },
+                DrawCmd::PopClip,
+            ]
+        ));
+
+        tree.set_bounds(node, Rect::new(24.0, 0.0, 12.0, 12.0));
+        extract_draw_list_unobserved(&tree, root, &mut text, &mut cache, 1.5, &mut list);
+        assert!(list.icons().is_empty());
     }
 
     #[test]

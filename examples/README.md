@@ -38,6 +38,11 @@ Open the canvas and click it to give it keyboard focus. A standard-mapped browse
 the same navigation keys as the native demo. The page handles DPR, resize, and pointer coordinate
 conversion and loads the same `.fret`, WGSL, and font assets. [Open the demo](http://127.0.0.1:8000/examples/embedded_3d_sandbox.html) · [Canvas source](./embedded_3d_sandbox.html)
 
+With Python Playwright and Chromium installed, run `python3 examples/verify_embedded_3d_sandbox.py`
+against the local server. It reads back Reverse-Z depth, isolated HUD pixels, and glass over the
+resolved scene. It also verifies press, release, and capture loss at DPR 1 and 2. Use `--executable`
+if Chromium is installed outside Playwright.
+
 ## Live HUD and Visual UI Inspector
 
 ```bash

@@ -46,6 +46,7 @@ impl LayoutEntries {
 
     pub(super) fn finish(&mut self, key: LayoutKey) -> &CachedTextLayout {
         let resident = &self.items[&key];
+        // `estimated_bytes` saturates when the shaped layout cannot fit the budget.
         let bytes = resident
             .layout
             .estimated_bytes()
@@ -68,6 +69,27 @@ impl LayoutEntries {
         }
         let resident = self.items.get_mut(&key).expect("entry being finished");
         resident.bytes = bytes;
+        self.link_newest(key);
+        self.bytes += bytes;
+        &self.items[&key].layout
+    }
+
+    /// Touch a resident entry whose shape and glyph data were reused without mutation.
+    pub(super) fn finish_reused(&mut self, key: LayoutKey) -> &CachedTextLayout {
+        if self.items[&key].bytes == 0 {
+            return self.finish(key);
+        }
+        if self.newest != Some(key) {
+            let resident = &self.items[&key];
+            let (older, newer) = (resident.older, resident.newer);
+            self.unlink(older, newer);
+            self.link_newest(key);
+        }
+        &self.items[&key].layout
+    }
+
+    fn link_newest(&mut self, key: LayoutKey) {
+        let resident = self.items.get_mut(&key).expect("entry being linked");
         resident.older = self.newest;
         resident.newer = None;
         if let Some(newest) = self.newest {
@@ -76,8 +98,6 @@ impl LayoutEntries {
             self.oldest = Some(key);
         }
         self.newest = Some(key);
-        self.bytes += bytes;
-        &self.items[&key].layout
     }
 
     pub(super) fn discard_transient(&mut self) {

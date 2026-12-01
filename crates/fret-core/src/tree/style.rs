@@ -286,8 +286,12 @@ style_columns! {
         overscroll_behavior: OverscrollBehavior [Dirty::HIT] = OverscrollBehavior::Auto => "overscroll-behavior" =>
             parse_enum!(v, OverscrollBehavior, "auto" => Auto, "contain" => Contain),
         /// Controls whether this node and its inline descendants paint into a separate layer.
-        isolation: Isolation [Dirty::PAINT] = Isolation::Auto => "isolation" =>
-            parse_enum!(v, Isolation, "auto" => Auto, "isolate" => Isolate),
+        isolation: Isolation [Dirty::PAINT] = Isolation::Auto => "isolate-layer" =>
+            match v {
+                UiValue::Bool(true) => Isolation::Isolate,
+                UiValue::Bool(false) => Isolation::Auto,
+                _ => return None,
+            },
         /// How this node's layer composites with earlier draws.
         blend_mode: BlendMode [Dirty::PAINT] = BlendMode::SrcOver => "blend-mode" =>
             parse_enum!(v, BlendMode, "src-over" => SrcOver, "multiply" => Multiply, "screen" => Screen, "additive" => Additive),
@@ -353,7 +357,7 @@ style_columns! {
         tab_index in tab_indices: i32 [PAINT_A11Y] => "tab-index" =>
             if *v == UiValue::Null { None } else { Some(v.pixel_scalar()? as i32) },
         /// Paint-only border widths. Layout uses `border_width` and `border_width_overrides`.
-        paint_border in paint_borders: BorderWidths [Dirty::PAINT],
+        paint_border in paint_borders: BorderWidths [Dirty::PAINT | Dirty::HIT],
         decoration in decorations: QuadDecoration [Dirty::PAINT],
     }
 }

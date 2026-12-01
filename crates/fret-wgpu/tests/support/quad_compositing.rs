@@ -174,7 +174,7 @@ fn translucent_quad_decorations_composite_before_opacity() {
     assert_pixel_near(&pixels, 69, 44, [64; 4]);
     // Border over shadow, then contact over shadow just beyond the quad.
     assert_pixel_near(&pixels, 62, 44, [96, 32, 32, 96]);
-    assert_pixel_near(&pixels, 64, 44, [32, 32, 32, 96]);
+    assert_pixel_near(&pixels, 64, 44, [96; 4]);
     // The rim covers the fill, with the shifted shadow behind both.
     assert_pixel_near(&pixels, 46, 36, [16, 48, 80, 112]);
     assert_pixel_near(&pixels, 28, 44, [0, 0, 64, 64]);

@@ -1,4 +1,6 @@
-use fret_render::{Color, DrawCmd, DrawList, NineSliceInsets, Rect, TextureId, UiSurface, UvRect};
+use fret_render::{
+    Color, DrawCmd, DrawList, NineSliceInsets, Rect, TextureFit, TextureId, UiSurface, UvRect,
+};
 use fret_wgpu::{TextureSamplerDesc, UiPassState, WgpuUiRenderer, ortho_projection};
 
 use super::{
@@ -10,6 +12,189 @@ const RED: [u8; 4] = [255, 0, 0, 255];
 const GREEN: [u8; 4] = [0, 255, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
 const WHITE: [u8; 4] = [255; 4];
+
+#[test]
+fn straight_alpha_srgb_sprite_upload_filters_linear_premultiplied_texels() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let base = [200, 0, 0, 128, 0, 255, 0, 0];
+    let mip = [0, 0, 255, 128];
+    let texture = TextureId(1);
+    let sampler = TextureSamplerDesc {
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        ..TextureSamplerDesc::LINEAR
+    };
+    renderer.register_external_texture(
+        texture,
+        fret_wgpu::upload_srgb_sprite(
+            &device,
+            &queue,
+            Some("Straight-alpha fringe fixture"),
+            [2, 1],
+            &[&base, &mip],
+            sampler,
+        )
+        .unwrap(),
+    );
+    let mut list = DrawList::new();
+    list.push_sprite(
+        Rect::new(0.0, 0.0, 9.0, 3.0),
+        texture,
+        UvRect::FULL,
+        Color::WHITE,
+        Default::default(),
+    );
+    list.push_sprite(
+        Rect::new(0.0, 8.0, 1.0, 1.0),
+        texture,
+        UvRect::FULL,
+        Color::WHITE,
+        Default::default(),
+    );
+    list.push_sprite(
+        Rect::new(0.0, 16.0, 2.0, 1.0),
+        texture,
+        UvRect {
+            u1: 1.5,
+            ..UvRect::FULL
+        },
+        Color::WHITE,
+        Default::default(),
+    );
+    let mut state = renderer.create_pass_state();
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!((stats.sprite_instances, stats.draw_calls), (3, 1));
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    let [r, g, b, a] = at(&pixels, 4, 1);
+    assert_eq!(
+        (g, b, a),
+        (0, 0, 64),
+        "transparent green leaked: {r}/{g}/{b}/{a}"
+    );
+    let expected = (Color::from_srgb8(200, 0, 0, 128).r * 64.0).round() as u8;
+    assert!(
+        r.abs_diff(expected) <= 1,
+        "linear-premultiplied midpoint was {r}, expected {expected}"
+    );
+    assert_eq!(at(&pixels, 8, 1), [0; 4]);
+    let [r, g, b, a] = at(&pixels, 0, 8);
+    assert_eq!((r, g, a), (0, 0, 128));
+    assert!(b.abs_diff(128) <= 1, "linear premultiplied mip was {b}");
+    let [r, g, b, a] = at(&pixels, 0, 16);
+    assert_eq!(g, 0);
+    assert!(
+        (20..=26).contains(&r) && (71..=79).contains(&b) && (111..=118).contains(&a),
+        "hardware trilinear blend was {r}/{g}/{b}/{a}"
+    );
+}
+
+#[test]
+fn sprite_fit_uses_atlas_region_extent_and_crops_cover_at_the_destination() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let atlas = texture(
+        &device,
+        12,
+        8,
+        FORMAT,
+        wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    let texels: [[u8; 4]; 96] = std::array::from_fn(|index| match (index % 12, index / 12) {
+        (1, 2..=3) => RED,
+        (2 | 3 | 5, 2..=3) => GREEN,
+        (4, 2..=3) => BLUE,
+        (6, 2..=3) => WHITE,
+        _ => [255, 0, 255, 255],
+    });
+    put(&queue, &atlas, bytemuck::cast_slice(&texels));
+    let id = TextureId(12);
+    renderer.register_external_texture(
+        id,
+        texture_desc(&atlas).with(|desc| desc.sampler = TextureSamplerDesc::default()),
+    );
+    let uv = UvRect {
+        u0: 1.0 / 12.0,
+        v0: 0.25,
+        u1: 7.0 / 12.0,
+        v1: 0.5,
+    };
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    for (x, fit) in [
+        (10.0, TextureFit::Fill),
+        (46.0, TextureFit::Contain),
+        (82.0, TextureFit::Cover),
+    ] {
+        list.push_fitted_sprite(
+            Rect::new(x, 14.0, 24.0, 24.0),
+            id,
+            uv,
+            Color::WHITE,
+            Default::default(),
+            fit,
+        );
+    }
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!((stats.sprite_instances, stats.draw_calls), (3, 1));
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 11, 15), RED);
+    assert_eq!(at(&pixels, 32, 36), WHITE);
+    assert_eq!(at(&pixels, 47, 21), [0; 4]);
+    assert_eq!(at(&pixels, 47, 22), RED);
+    assert_eq!(at(&pixels, 68, 29), WHITE);
+    assert_eq!(at(&pixels, 68, 30), [0; 4]);
+    assert_eq!(at(&pixels, 81, 14), [0; 4]);
+    assert_eq!(at(&pixels, 82, 14), GREEN);
+    assert_eq!(at(&pixels, 105, 37), BLUE);
+    assert_eq!(at(&pixels, 106, 37), [0; 4]);
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap(),
+    );
+
+    let replacement = texture(
+        &device,
+        8,
+        8,
+        FORMAT,
+        wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    put(&queue, &replacement, bytemuck::cast_slice(&[WHITE; 64]));
+    assert!(renderer.update_external_texture(id, texture_desc(&replacement)));
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap(),
+    );
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 47, 21), WHITE);
+}
 
 #[test]
 fn hidpi_atlas_keeps_asymmetric_nine_slice_borders_the_same_logical_width() {

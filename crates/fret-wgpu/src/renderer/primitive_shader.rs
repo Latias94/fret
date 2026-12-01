@@ -2,6 +2,7 @@
 
 pub(super) const PRIMITIVE_SHADER_PRELUDE: &str = r"
 @group(0) @binding(1) var<storage, read> fret_instances: array<vec4<u32>>;
+const FRET_WORLD_RASTER_FILTER: u32 = 4u;
 
 fn fret_float_word(word: u32) -> vec4<f32> {
     return bitcast<vec4<f32>>(fret_instances[word]);
@@ -31,5 +32,23 @@ fn fret_sampled_color(texel: vec4<f32>, tint: vec4<f32>, flags: u32) -> vec4<f32
     }
     let weight = tint.a * select(texel.a, 1.0, associated);
     return fret_target_color(vec4<f32>(rgb * tint.rgb * weight, texel.a * tint.a));
+}
+
+fn fret_sample_raster_tile(tex: texture_2d<f32>, samp: sampler, texel: vec2<f32>,
+                           texel_min: vec2<f32>, texel_max: vec2<f32>,
+                           dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(tex));
+    let lo = texel_min + 0.5;
+    let hi = texel_max - 0.5;
+    // Bilinear filtering covers unit footprints. Supersample steeper projections.
+    if max(dot(dx, dx), dot(dy, dy)) > 1.25 * 1.25 {
+        let a = (3.0 * dx + dy) * 0.125;
+        let b = (3.0 * dy - dx) * 0.125;
+        return 0.25 * (textureSampleLevel(tex, samp, clamp(texel + a, lo, hi) / size, 0.0)
+            + textureSampleLevel(tex, samp, clamp(texel - a, lo, hi) / size, 0.0)
+            + textureSampleLevel(tex, samp, clamp(texel + b, lo, hi) / size, 0.0)
+            + textureSampleLevel(tex, samp, clamp(texel - b, lo, hi) / size, 0.0));
+    }
+    return textureSampleLevel(tex, samp, texel / size, 0.0);
 }
 ";

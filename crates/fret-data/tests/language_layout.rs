@@ -2,9 +2,14 @@ use fret_core::layout::{Direction, LayoutPass, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
 use fret_core::{NodeId, UiTree};
-use fret_data::{DataStore, blueprint::parse_blueprint, patch::mount_blueprint};
+use fret_data::{
+    DataStore, UiValue,
+    blueprint::parse_blueprint,
+    patch::{mount_blueprint, patch_blueprint},
+};
 use fret_render::{
-    BorderWidths, Corners, DrawCmd, DrawList, GlyphRunSource, Rect, TextureId, UvRect,
+    BorderWidths, Corners, DrawCmd, DrawList, GlyphRunSource, NineSliceInsets, Rect, TextureFit,
+    TextureId, UvRect,
 };
 use smol_str::SmolStr;
 
@@ -187,6 +192,104 @@ fn grid_tracks_and_align_self_reach_taffy_and_update_live() {
     assert!(store.set_typed(tracks, "repeat(1025, 1px)".into()));
     store.flush(&mut tree);
     check(&mut tree, 40.0, 0.0);
+}
+
+#[test]
+fn sprite_fit_and_inset_scale_cascade_and_update_independently() {
+    let source = |style| {
+        parse_blueprint(&format!(
+            r#"
+            style "sprite" {{ {style} }}
+            template Main {{ sprite id=panel width=24 height=24 texture="{{sheet}}" nine-slice="{{caps}}"; }}
+            "#,
+        ))
+        .unwrap()
+    };
+    let mut store = DataStore::new();
+    let mut tree = UiTree::new();
+    let fit = store.path("fit_mode");
+    let scale = store.path("scale");
+    let caps = store.path("caps");
+    let sheet = store.path("sheet");
+    assert!(store.set(fit, "contain".into()));
+    assert!(store.set(scale, 2.into()));
+    assert!(store.set(caps, [2.0, 5.0, 3.0, 4.0].into()));
+    assert!(store.set(sheet, TextureId(4).into()));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        source(r#"fit "{fit_mode}"; inset-scale "{scale}";"#),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mount.root();
+    let mut text = TextLayoutCache::new();
+    let mut cache = PaintCache::new();
+    let mut list = DrawList::new();
+    let mut check = |tree: &mut UiTree, fit, insets: Option<NineSliceInsets>| {
+        layout(tree);
+        extract_draw_list(tree, root, &mut text, &mut cache, 1.0, &mut list);
+        let [DrawCmd::Sprite { paint, .. }] = list.commands() else {
+            panic!("expected a single sprite");
+        };
+        assert_eq!(
+            paint
+                .and_then(|id| list.texture_fit(id))
+                .unwrap_or_default(),
+            fit
+        );
+        assert_eq!(
+            paint
+                .and_then(|id| list.texture_paint(id))
+                .and_then(|paint| paint.nine_slice),
+            insets
+        );
+    };
+    check(
+        &mut tree,
+        TextureFit::Contain,
+        Some(NineSliceInsets {
+            inset_scale: 2.0,
+            ..NineSliceInsets::from_array([2.0, 5.0, 3.0, 4.0])
+        }),
+    );
+    for invalid in ["inset-scale 0;", "fit 3;", "isolate-layer \"yes\";"] {
+        let result = patch_blueprint(&mut tree, &mut store, &mut mount, source(invalid));
+        assert!(result.is_err(), "accepted {invalid}");
+        assert_eq!(mount.root(), root);
+        check(
+            &mut tree,
+            TextureFit::Contain,
+            Some(NineSliceInsets {
+                inset_scale: 2.0,
+                ..NineSliceInsets::from_array([2.0, 5.0, 3.0, 4.0])
+            }),
+        );
+    }
+
+    assert!(store.set(caps, UiValue::Null));
+    assert!(store.set(fit, "cover".into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    check(&mut tree, TextureFit::Cover, None);
+    let widths = [7.0, 8.0, 9.0, 10.0];
+    assert!(store.set(caps, widths.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    check(
+        &mut tree,
+        TextureFit::Cover,
+        Some(NineSliceInsets {
+            inset_scale: 2.0,
+            ..NineSliceInsets::from_array(widths)
+        }),
+    );
+
+    patch_blueprint(&mut tree, &mut store, &mut mount, source("")).unwrap();
+    check(
+        &mut tree,
+        TextureFit::Fill,
+        Some(NineSliceInsets::from_array(widths)),
+    );
 }
 
 #[test]

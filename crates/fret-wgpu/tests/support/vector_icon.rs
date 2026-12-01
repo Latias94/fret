@@ -4,7 +4,10 @@ use fret_core::{
     paint::{PaintCache, extract_draw_list},
     text::{TextLayoutCache, TextStyle},
 };
-use fret_render::{Color, DrawCmd, DrawList, GlyphRunSource, Icon, IconPath, IconStyle, UiSurface};
+use fret_render::{
+    ClipShape, Color, DrawCmd, DrawList, GlyphRunSource, Icon, IconPath, IconStyle, Rect,
+    StrokeLineCap, StrokeLineJoin, UiSurface,
+};
 use fret_wgpu::{GammaParams, UiPassState, WgpuUiRenderer, ortho_projection};
 
 use super::{SIDE, SURFACE, TARGET, assert_no_upload, at, headless_gpu, projection, render_pixels};
@@ -107,6 +110,90 @@ fn icon_edges_keep_geometric_coverage_on_srgb_with_text_tuning() {
         contrast: 0.5,
     });
     assert_eq!(capture(&renderer, &state, srgb), baseline);
+}
+
+#[test]
+fn rectangular_icon_and_focus_ring_snap_at_fractional_dpi() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let icon = Icon::new([
+        IconPath::new("M10 20H30V28H10Z", IconStyle::Fill),
+        IconPath::new("M10 22V26", IconStyle::Stroke { width: 4.0 })
+            .with_stroke_style(StrokeLineCap::Square, StrokeLineJoin::Bevel),
+    ])
+    .with_view_box(Rect::new(10.0, 20.0, 20.0, 8.0));
+    let scale = 1.5;
+    let logical = SIDE as f32 / scale;
+    let surface = UiSurface::ScreenOverlay {
+        width: logical,
+        height: logical,
+        scale_factor: scale,
+    };
+    let bounds = Rect::new(7.2, 12.2, 13.0, 13.0);
+    list.push_icon(&icon, bounds, Color::WHITE);
+    list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+        69.0 / scale,
+        24.0 / scale,
+        2.0 / scale,
+        8.0 / scale,
+    ))));
+    list.push_icon(&icon, bounds.translated([40.0, 0.0]), Color::WHITE);
+    list.push(DrawCmd::PopClip);
+    let decoration = list.push_decoration(fret_render::QuadDecoration {
+        ring_width: 1.6,
+        ring_offset: 0.8,
+        ring_color: super::BLUE,
+        ..Default::default()
+    });
+    list.push_quad(
+        Rect::new(12.1, 40.1, 24.15, 20.0),
+        Color::TRANSPARENT,
+        Default::default(),
+        1.0,
+        fret_render::QuadPaint {
+            decoration: Some(decoration),
+            ..Default::default()
+        },
+    );
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, surface)
+        .unwrap();
+    assert_eq!(
+        (
+            stats.glyph_instances,
+            stats.quad_instances,
+            stats.draw_calls
+        ),
+        (2, 1, 2)
+    );
+    assert_eq!(renderer.glyph_atlas_page_count(), 1);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [ortho_projection(logical, logical)],
+        (TARGET, None),
+    );
+    for (x, y) in [(20, 24), (20, 31), (29, 27), (10, 27), (70, 27)] {
+        assert_eq!(at(&pixels, x, y), [255; 4], "pixel ({x}, {y})");
+    }
+    for (x, y) in [(20, 23), (20, 32), (30, 27), (8, 27), (68, 27), (71, 27)] {
+        assert_eq!(at(&pixels, x, y), [0; 4], "pixel ({x}, {y})");
+    }
+    for (x, y) in [(14, 75), (16, 75), (36, 56), (36, 58)] {
+        assert_eq!(at(&pixels, x, y), [0, 0, 255, 255], "ring pixel ({x}, {y})");
+    }
+    for (x, y) in [(13, 75), (17, 75), (36, 55), (36, 59)] {
+        assert_eq!(at(&pixels, x, y), [0; 4], "ring gap or exterior ({x}, {y})");
+    }
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &list, TARGET, surface)
+            .unwrap(),
+    );
 }
 
 #[test]

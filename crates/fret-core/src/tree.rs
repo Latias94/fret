@@ -10,7 +10,8 @@ use std::{
 
 use bitflags::bitflags;
 use fret_render::{
-    Affine2d, Color, Corners, Icon, MaterialId, NineSliceInsets, Rect, TextureId, UvRect,
+    Affine2d, Color, Corners, Icon, MaterialId, NineSliceInsets, Rect, StrokeLineCap,
+    StrokeLineJoin, TextureFit, TextureId, UvRect,
 };
 use rustc_hash::FxHashSet;
 use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap, new_key_type};
@@ -92,6 +93,8 @@ records! {
     }
 }
 
+const _: () = assert!(std::mem::size_of::<NodeKind>() <= 48);
+
 macro_rules! typed_value {
     ($value:expr, $kind:ident) => {
         match $value {
@@ -146,18 +149,33 @@ impl NodeKind {
                 update(uv, UvRect { u0, v0, u1, v1 })
             }
             ("nine-slice", Self::Sprite { nine_slice, .. }) => {
-                if *value == V::Null {
-                    return Some(update(nine_slice, None));
-                }
-                let [left, right, top, bottom] = typed_value!(value, Vec4)?;
-                let insets = NineSliceInsets {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                    inset_scale: 1.0,
+                let widths = if *value == V::Null {
+                    [0.0; 4]
+                } else {
+                    value.as_vec4()?
                 };
-                update(nine_slice, Some(insets))
+                let mut insets = NineSliceInsets::from_array(widths);
+                insets.inset_scale = nine_slice.unwrap_or_default().inset_scale;
+                update(
+                    nine_slice,
+                    (insets != NineSliceInsets::default()).then_some(insets),
+                )
+            }
+            ("inset-scale", Self::Sprite { nine_slice, .. }) => {
+                let mut insets = nine_slice.unwrap_or_default();
+                insets.inset_scale = if *value == V::Null {
+                    NineSliceInsets::default().inset_scale
+                } else {
+                    let scale = value.pixel_scalar()?;
+                    if scale <= 0.0 {
+                        return None;
+                    }
+                    scale
+                };
+                update(
+                    nine_slice,
+                    (insets != NineSliceInsets::default()).then_some(insets),
+                )
             }
             ("interactive", Self::Viewport { interactive, .. }) => update(
                 interactive,
@@ -167,21 +185,40 @@ impl NodeKind {
                     typed_value!(value, Bool)?
                 },
             ),
-            ("icon-path", Self::Icon(icon)) => {
-                let path = match value {
-                    V::Null => "",
-                    V::Str(path) => path.as_ref(),
-                    _ => return None,
-                };
-                icon.update_single_path(Some(path), None, None)
-            }
+            ("icon-path", Self::Icon(icon)) => match value {
+                V::Null => icon.set_path_data(std::iter::empty()),
+                V::Str(path) => icon.set_path_data(std::iter::once(path.as_ref())),
+                V::List(paths) if paths.iter().all(|path| matches!(path, V::Str(_))) => {
+                    icon.set_path_data(paths.iter().filter_map(V::as_str))
+                }
+                _ => return None,
+            },
+            ("view-box", Self::Icon(icon)) => icon.set_view_box(icon_view_box(value)?),
             ("stroke-width", Self::Icon(icon)) => {
                 let width = if *value == V::Null {
                     0.0
                 } else {
                     value.pixel_scalar()?
                 };
-                icon.update_single_path(None, Some(width), None)
+                icon.set_stroke_width(width)
+            }
+            ("stroke-linecap", Self::Icon(icon)) => {
+                let cap = match (value, value.as_str()) {
+                    (V::Null, _) | (_, Some("round")) => StrokeLineCap::Round,
+                    (_, Some("butt")) => StrokeLineCap::Butt,
+                    (_, Some("square")) => StrokeLineCap::Square,
+                    _ => return None,
+                };
+                icon.set_stroke_line_cap(cap)
+            }
+            ("stroke-linejoin", Self::Icon(icon)) => {
+                let join = match (value, value.as_str()) {
+                    (V::Null, _) | (_, Some("round")) => StrokeLineJoin::Round,
+                    (_, Some("bevel")) => StrokeLineJoin::Bevel,
+                    (_, Some("miter")) => StrokeLineJoin::Miter,
+                    _ => return None,
+                };
+                icon.set_stroke_line_join(join)
             }
             ("fill-rule", Self::Icon(icon)) => {
                 let even_odd = match (value, value.as_str()) {
@@ -189,7 +226,7 @@ impl NodeKind {
                     (_, Some("evenodd")) => true,
                     _ => return None,
                 };
-                icon.update_single_path(None, None, Some(even_odd))
+                icon.set_even_odd_fill(even_odd)
             }
             ("material", kind) => {
                 let material = MaterialId(if *value == V::Null {
@@ -218,6 +255,33 @@ impl NodeKind {
             _ => return None,
         })
     }
+}
+
+fn icon_view_box(value: &UiValue) -> Option<Rect> {
+    let [x, y, width, height] = match value {
+        UiValue::Null => return Some(Icon::DEFAULT_VIEW_BOX),
+        UiValue::Vec4(coords) => *coords,
+        UiValue::Str(text) => {
+            let mut coords = text
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|c| !c.is_empty());
+            let mut view_box = [0.0; 4];
+            for component in &mut view_box {
+                *component = coords.next()?.parse().ok()?;
+            }
+            if coords.next().is_some() {
+                return None;
+            }
+            view_box
+        }
+        _ => return None,
+    };
+    (width > 0.0
+        && height > 0.0
+        && [x, y, x + width, y + height]
+            .into_iter()
+            .all(f32::is_finite))
+    .then_some(Rect::new(x, y, width, height))
 }
 
 macro_rules! fields_with_defaults {
@@ -339,6 +403,7 @@ tree_columns! {
         nonzero_z_children: SparseSecondaryMap<NodeId, usize>,
         pub(crate) scroll_offsets: SparseSecondaryMap<NodeId, [f32; 2]> => scroll_offset -> [f32; 2] [copied, unwrap_or_default],
         viewport_contents: SparseSecondaryMap<NodeId, [f32; 2]>,
+        sprite_fits: SparseSecondaryMap<NodeId, TextureFit> => sprite_fit -> TextureFit [copied, unwrap_or_default],
         pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
     }
@@ -814,9 +879,13 @@ impl UiTree {
     ) -> Result<Option<bool>, TreeError> {
         let kind = self.kinds.get_mut(id).ok_or(TreeError::MissingNode)?;
         let was_text = kind.text_content().is_some();
+        let was_sprite = matches!(kind, NodeKind::Sprite { .. });
         let changed = edit(kind);
         if changed == Some(true) {
             let is_text = kind.text_content().is_some();
+            if was_sprite && !matches!(kind, NodeKind::Sprite { .. }) {
+                self.sprite_fits.remove(id);
+            }
             if let Some(state) = self.text_edits.get_mut(id) {
                 match kind {
                     NodeKind::Text(text) => state.sync(text.clone()),
@@ -907,6 +976,15 @@ impl UiTree {
     /// Applies a declarative property with exact invalidation and respects active text edits.
     #[must_use]
     pub(crate) fn apply_property(&mut self, id: NodeId, prop: &str, value: &UiValue) -> bool {
+        if prop == "fit" {
+            let fit = match (value, value.as_str()) {
+                (UiValue::Null, _) | (_, Some("fill")) => TextureFit::Fill,
+                (_, Some("contain")) => TextureFit::Contain,
+                (_, Some("cover")) => TextureFit::Cover,
+                _ => return false,
+            };
+            return self.set_sprite_fit(id, fit);
+        }
         if prop == "value" && self.is_text_editing(id)
             || prop == "material" && self.text_edit(id).is_some_and(TextEditState::composing)
         {
@@ -1059,12 +1137,9 @@ impl UiTree {
         pub fn viewport_content_rect(&self, id: NodeId) -> Option<Rect> = {
             let bounds = self.bounds(id)?;
             if !matches!(self.kind(id)?, NodeKind::Viewport { .. }) { return None; }
-            let Some(&[w, h]) = self.viewport_contents.get(id) else { return Some(bounds); };
-            let scale = (bounds.width / w).min(bounds.height / h);
-            let [width, height] = [w * scale, h * scale];
-            let x = bounds.x + (bounds.width - width) * 0.5;
-            let y = bounds.y + (bounds.height - height) * 0.5;
-            Some(Rect::new(x, y, width, height))
+            Some(self.viewport_contents.get(id).map_or(bounds, |&size| {
+                TextureFit::Contain.fit_rect(bounds, size)
+            }))
         };
         /// Uses this aspect ratio to fit both the viewport image and its interactive region.
         pub(crate) fn set_viewport_content_size(&mut self, id: NodeId, size: Option<[f32; 2]>) -> Result<(), TreeError> = {
@@ -1077,6 +1152,23 @@ impl UiTree {
             if update_sparse(&mut self.viewport_contents, id, size) { self.mark_dirty(id, PAINT_HIT); }
             Ok(())
         };
+    }
+
+    /// Changes a sprite's fit mode. Returns whether its paint changed.
+    #[must_use]
+    pub fn set_sprite_fit(&mut self, id: NodeId, fit: TextureFit) -> bool {
+        if !matches!(self.kind(id), Some(NodeKind::Sprite { .. })) {
+            return false;
+        }
+        let changed = update_sparse(
+            &mut self.sprite_fits,
+            id,
+            (fit != TextureFit::Fill).then_some(fit),
+        );
+        if changed {
+            self.mark_dirty(id, Dirty::PAINT);
+        }
+        changed
     }
 
     pub(crate) fn spatial_changed(&mut self, id: NodeId, changed: bool) -> bool {

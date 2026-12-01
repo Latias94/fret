@@ -18,4 +18,5 @@ workspace = true
 
 [dependencies]
 bytemuck = { workspace = true }
+half = { version = "2", default-features = false }
 serde = { workspace = true }

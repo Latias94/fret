@@ -351,6 +351,95 @@ fn screen(scale_factor: f32) -> UiSurface {
 }
 
 #[test]
+fn isolated_hairlines_retain_one_physical_pixel_at_four_x_dpi() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    for (rect, color) in [
+        (Rect::new(4.0, 6.0, 8.0, 0.25), RED),
+        (Rect::new(20.0, 8.0, 0.25, 10.0), GREEN),
+    ] {
+        group(&mut list, 1.0, BlendMode::SrcOver, rect);
+        list.push(quad(rect, color));
+        list.push(DrawCmd::PopLayer);
+    }
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, screen(4.0))
+        .unwrap();
+    assert_eq!(state.layer_count(), 2);
+    let pixels = read_layers(&device, &queue, &renderer, &mut state, TARGET);
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let expected = if y == 24 && (16..48).contains(&x) {
+                [255, 0, 0, 255]
+            } else if x == 80 && (32..72).contains(&y) {
+                [0, 255, 0, 255]
+            } else {
+                [0; 4]
+            };
+            assert_eq!(at(&pixels, x, y), expected, "({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn isolated_glass_filters_its_own_content_and_blends_once_over_linear_half_gray() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let gray = Color::from_linear(0.5, 0.5, 0.5, 1.0);
+    list.push(quad(Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32), gray));
+    // Exact binary16 results for a 0.5 foreground over a 0.5 opaque destination.
+    let cases = [
+        (BlendMode::Multiply, 4, 0x3400),
+        (BlendMode::Screen, 44, 0x3a00),
+        (BlendMode::Additive, 84, 0x3c00),
+    ];
+    for (mode, top, _) in cases {
+        let y = top as f32;
+        let glass = Rect::new(16.0, y, 72.0, 32.0);
+        group(&mut list, 1.0, mode, glass);
+        list.push(quad(Rect::new(16.0, y, 48.0, 32.0), gray));
+        list.push(blur(glass, 6.0, 1.0));
+        list.push(DrawCmd::PopLayer);
+
+        let empty = Rect::new(96.0, y, 24.0, 32.0);
+        group(&mut list, 1.0, mode, empty);
+        list.push(blur(empty, 6.0, 1.0));
+        list.push(DrawCmd::PopLayer);
+    }
+    let target = PassTargetKey::new(wgpu::TextureFormat::Rgba16Float);
+    renderer
+        .prepare(&mut state, &queue, &list, target, screen(1.0))
+        .unwrap();
+    assert_eq!((state.layer_count(), state.backdrop_count()), (6, 6));
+    let pixels: Vec<[u16; 4]> = read_layers(&device, &queue, &renderer, &mut state, target);
+    for (mode, top, foreground) in cases {
+        let sample = |x: u32| pixels[((top + 16) * SIDE + x) as usize];
+        assert_eq!(
+            sample(32),
+            [foreground, foreground, foreground, 0x3c00],
+            "{mode:?} foreground"
+        );
+        for x in [80, 108] {
+            assert_eq!(
+                sample(x),
+                [0x3800, 0x3800, 0x3800, 0x3c00],
+                "{mode:?} empty glass"
+            );
+        }
+        let [r, g, b, a] = sample(64);
+        assert_eq!([g, b, a], [r, r, 0x3c00]);
+        assert!(
+            foreground.min(0x3800) < r && r < foreground.max(0x3800),
+            "{mode:?} blur edge: {r:#x}"
+        );
+    }
+}
+
+#[test]
 fn backdrop_replaces_translucent_content_and_fades_with_its_isolated_group() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
@@ -385,6 +474,35 @@ fn backdrop_replaces_translucent_content_and_fades_with_its_isolated_group() {
         "{ramp:?}"
     );
     assert!(ramp[0] < 12 && ramp[47] > 115, "{ramp:?}");
+}
+
+#[test]
+fn independent_glass_in_a_multiply_child_keeps_its_parent_transparent() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let bounds = Rect::new(0.0, 0.0, 128.0, 128.0);
+    let gray = Color::from_linear(0.5, 0.5, 0.5, 1.0);
+    list.push(quad(bounds, gray));
+    group(&mut list, 1.0, BlendMode::SrcOver, bounds);
+    group(&mut list, 1.0, BlendMode::Multiply, bounds);
+    list.push(quad(Rect::new(0.0, 0.0, 32.0, 128.0), gray));
+    list.push(blur(Rect::new(80.0, 16.0, 32.0, 32.0), 6.0, 1.0));
+    list.push(DrawCmd::PopLayer);
+    list.push(DrawCmd::PopLayer);
+    let target = PassTargetKey::new(wgpu::TextureFormat::Rgba16Float);
+    renderer
+        .prepare(&mut state, &queue, &list, target, screen(1.0))
+        .unwrap();
+    assert_eq!((state.layer_count(), state.backdrop_count()), (2, 1));
+    let pixels: Vec<[u16; 4]> = read_layers(&device, &queue, &renderer, &mut state, target);
+    for x in [16, 56, 96] {
+        assert_eq!(
+            pixels[(32 * SIDE + x) as usize],
+            [0x3800, 0x3800, 0x3800, 0x3c00]
+        );
+    }
 }
 
 #[test]

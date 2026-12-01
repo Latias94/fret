@@ -11,6 +11,7 @@ use super::manifest::ManifestBody;
 use super::semantics::SemanticProperty;
 use super::style::{
     Rule, Theme, coerce_kind, parse_literal, prop_name, selector_state, text_input_multiline,
+    valid_render_property,
 };
 use super::{
     CompiledModule, CustomTagSpec, Desired, ExprMode, Identity, MountedNode, NodeStyleState,
@@ -1357,6 +1358,9 @@ impl Expansion<'_> {
                     else { value }
                 }
             };
+            if !valid_render_property(name, &value) {
+                return Err(invalid(entry.span, format!("invalid `{name}` value")).into());
+            }
             Ok(PropertyValue::Literal(value))
         };
     }

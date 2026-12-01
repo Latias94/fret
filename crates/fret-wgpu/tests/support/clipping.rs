@@ -1,6 +1,338 @@
 use super::*;
 
 #[test]
+fn snapped_padding_clips_match_material_and_cpu_hits_at_pixel_centers() {
+    use fret_core::{
+        PointerEvents, Transform2d,
+        layout::{LayoutPass, Overflow, ViewportMetrics},
+    };
+
+    const SCALE: f32 = 1.5;
+    let logical = SIDE as f32 / SCALE;
+    let screen = UiSurface::ScreenOverlay {
+        width: logical,
+        height: logical,
+        scale_factor: SCALE,
+    };
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let material = register_solid_material(
+        &device,
+        &mut renderer,
+        "@test/padding-box",
+        TARGET,
+        true,
+        true,
+    );
+    let mut tree = UiTree::new();
+    let pass_through =
+        NodeStyle::default().with(|style| style.pointer_events = PointerEvents::BoxNone);
+    let root = tree.spawn(NodeKind::Box, pass_through.clone());
+    let mut text = TextLayoutCache::new();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([logical; 2])).for_surface(screen));
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, logical, logical))
+        .unwrap();
+    let mut children = Vec::new();
+    for (bounds, rotation, single_axis) in [
+        (Rect::new(4.1, 10.2, 30.9, 30.4), 0.0, false),
+        (Rect::new(55.1, 26.2, 17.0, 12.0), 0.47, true),
+    ] {
+        let clipper = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                pass_through.clone().with(|style| {
+                    style.clip_children = !single_axis;
+                    style.overflow_x = Overflow::Hidden;
+                    style.corners = Corners {
+                        top_left: 12.0,
+                        top_right: 6.0,
+                        bottom_right: 8.0,
+                        bottom_left: 11.0,
+                    };
+                    style.border_width_overrides = [Some(1.05), Some(2.2), Some(4.1), Some(1.5)];
+                }),
+            )
+            .unwrap();
+        let mut clipper_node = tree.node_mut(clipper).unwrap();
+        clipper_node.set_bounds(bounds).unwrap();
+        clipper_node
+            .set_transform(Transform2d {
+                rotation,
+                ..Default::default()
+            })
+            .unwrap();
+        let child = tree
+            .spawn_child(
+                clipper,
+                NodeKind::Custom {
+                    material,
+                    vertex_count: 4,
+                },
+                NodeStyle::default(),
+            )
+            .unwrap();
+        let mut node = tree.node_mut(child).unwrap();
+        node.set_bounds(Rect::new(
+            bounds.x - 5.0,
+            bounds.y - 8.0,
+            bounds.width + 10.0,
+            bounds.height + 16.0,
+        ))
+        .unwrap();
+        node.set_material_parameters(Some(bytemuck::bytes_of(&Color::WHITE)))
+            .unwrap();
+        children.push(child);
+    }
+
+    let mut list = DrawList::new();
+    extract_draw_list(
+        &tree,
+        root,
+        &mut text,
+        &mut PaintCache::new(),
+        SCALE,
+        &mut list,
+    );
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, screen)
+        .unwrap();
+    assert_eq!(stats.custom_materials, 2);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [ortho_projection(logical, logical)],
+        (TARGET, None),
+    );
+    let mut coverage = [0; 2];
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let point = [(x as f32 + 0.5) / SCALE, (y as f32 + 0.5) / SCALE];
+            let hit = tree.hit_test(root, point);
+            let pixel = at(&pixels, x, y);
+            assert_eq!(
+                pixel[3] >= 128,
+                hit.is_some(),
+                "CPU {hit:?} vs GPU {pixel:?} at {x},{y}"
+            );
+            if let Some(hit) = hit {
+                coverage[usize::from(hit == children[1])] += 1;
+            }
+        }
+    }
+    assert!(
+        coverage[0] > 1000 && coverage[1] > 500,
+        "visible pixels {coverage:?}"
+    );
+    // The left hairline of the rounded panel consumes two physical pixels after snapping.
+    assert_eq!(at(&pixels, 7, 37), [0; 4]);
+    assert_eq!(at(&pixels, 8, 37), [255; 4]);
+    assert_eq!(at(&pixels, 49, 37), [255; 4]);
+    assert_eq!(at(&pixels, 50, 37), [0; 4]);
+    // A point beyond the layout box remains hittable on the rotated strip's open axis.
+    let below = tree.world_affine(children[1]).unwrap().point([12.75, 24.0]);
+    assert_eq!(tree.hit_test(root, below), Some(children[1]));
+    println!(
+        "{} pixel centers agree, visible clip pixels {coverage:?}",
+        SIDE * SIDE
+    );
+}
+
+#[test]
+fn translated_and_deeply_inset_padding_clips_share_the_painted_contour() {
+    use fret_core::{
+        PointerEvents, Transform2d,
+        layout::{LayoutPass, Overflow, ViewportMetrics},
+    };
+    use fret_render::{BorderWidths, QuadPaint};
+
+    const SCALE: f32 = 1.5;
+    let logical = SIDE as f32 / SCALE;
+    let surface = UiSurface::ScreenOverlay {
+        width: logical,
+        height: logical,
+        scale_factor: SCALE,
+    };
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let material = register_solid_material(
+        &device,
+        &mut renderer,
+        "@test/translated-padding",
+        TARGET,
+        true,
+        true,
+    );
+    let mut state = renderer.create_pass_state();
+    let mut text = TextLayoutCache::new();
+    let mut paint = PaintCache::new();
+    let mut list = DrawList::new();
+    for (rect, shift, single_axis, border, radius, outside, inside) in [
+        (
+            Rect::new(2.0, 8.0, 20.0, 20.0),
+            1.0_f32 / 3.0,
+            true,
+            [2.0, 4.0, 0.0, 0.0],
+            0.0,
+            [6, 20],
+            [27, 20],
+        ),
+        (
+            Rect::new(8.0, 8.0, 20.0, 20.0),
+            0.0,
+            false,
+            [16.0, 0.0, 0.0, 0.0],
+            10.0,
+            [36, 12],
+            [36, 24],
+        ),
+    ] {
+        let mut tree = UiTree::new();
+        let corners = Corners::all(radius);
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.pointer_events = PointerEvents::BoxNone;
+                style.clip_children = !single_axis;
+                style.overflow_x = Overflow::Hidden;
+                style.border_width_overrides = border.map(Some);
+                style.corners = corners;
+            }),
+        );
+        tree.layout(LayoutPass::new(ViewportMetrics::new([logical; 2])).for_surface(surface));
+        let mut node = tree.node_mut(root).unwrap();
+        node.set_bounds(rect).unwrap();
+        node.set_transform(Transform2d {
+            translate: [shift, 0.0],
+            ..Default::default()
+        })
+        .unwrap();
+        let child = tree
+            .spawn_child(
+                root,
+                NodeKind::Custom {
+                    material,
+                    vertex_count: 4,
+                },
+                NodeStyle::default(),
+            )
+            .unwrap();
+        let mut node = tree.node_mut(child).unwrap();
+        node.set_bounds(Rect::new(0.0, 0.0, logical, logical))
+            .unwrap();
+        node.set_material_parameters(Some(bytemuck::bytes_of(&Color::WHITE)))
+            .unwrap();
+        extract_draw_list(&tree, root, &mut text, &mut paint, SCALE, &mut list);
+        renderer
+            .prepare(&mut state, &queue, &list, TARGET, surface)
+            .unwrap();
+        let render = |renderer: &WgpuUiRenderer, state: &UiPassState| {
+            render_pixels(
+                &device,
+                &queue,
+                renderer,
+                state,
+                [ortho_projection(logical, logical)],
+                (TARGET, None),
+            )
+        };
+        let pixels = render(&renderer, &state);
+        for ([x, y], accepted) in [(outside, false), (inside, true)] {
+            let point = [x, y].map(|p| (p as f32 + 0.5) / SCALE);
+            assert_eq!(tree.hit_test(root, point), accepted.then_some(child));
+            assert_eq!(at(&pixels, x, y), if accepted { [255; 4] } else { [0; 4] });
+        }
+        if !single_axis {
+            let mut quad = DrawList::new();
+            quad.push_quad(
+                rect,
+                Color::WHITE,
+                BorderWidths(border),
+                1.0,
+                QuadPaint {
+                    corners,
+                    ..Default::default()
+                },
+            );
+            renderer
+                .prepare(&mut state, &queue, &quad, TARGET, surface)
+                .unwrap();
+            let painted = render(&renderer, &state);
+            assert_eq!(
+                painted, pixels,
+                "the asymmetric clip must match the painted padding box"
+            );
+        }
+    }
+}
+
+#[test]
+fn rounded_padding_clip_matches_the_painted_inner_edge_alpha() {
+    use fret_render::{BorderWidths, ClipShape, QuadPaint};
+
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let material = register_solid_material(
+        &device,
+        &mut renderer,
+        "@test/inner-edge",
+        TARGET,
+        true,
+        true,
+    );
+    let mut list = DrawList::new();
+    let bounds = Rect::new(8.0, 8.0, 24.0, 24.0);
+    let corners = Corners::all(2.0);
+    let border = BorderWidths::all(1.0);
+    list.push_quad(
+        bounds,
+        Color::WHITE,
+        border,
+        1.0,
+        QuadPaint {
+            corners,
+            ..QuadPaint::default()
+        },
+    );
+    let other = bounds.translated([40.0, 0.0]);
+    list.push(DrawCmd::PushClip(ClipShape::padding_box(
+        other, corners, border, [true; 2],
+    )));
+    solid_material(&mut list, material, other, Color::WHITE, 1.0);
+    list.push(DrawCmd::PopClip);
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    let edge = at(&pixels, 9, 9)[3];
+    assert!(
+        (201..=203).contains(&edge),
+        "expected fractional quarter-circle coverage: {edge}"
+    );
+    for y in 8..32 {
+        for x in 8..32 {
+            assert!(
+                at(&pixels, x, y)[3].abs_diff(at(&pixels, x + 40, y)[3]) <= 1,
+                "inner-edge coverage differed at {x},{y}"
+            );
+        }
+    }
+}
+
+#[test]
 fn shaped_clip_bounds_cull_quads_and_keep_disjoint_draws_batchable() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();

@@ -404,6 +404,21 @@ pub(super) fn run(repository: &Path) -> Result<()> {
     println!(
         "Visual Inspector offscreen input, box layers, frame statistics, live patch, and KDL export passed."
     );
+    let (_, rejected) = edit(&mut live, &wake, &shader_file, b"fn invalid_shader(")?;
+    reject(rejected, "invalid WGSL before GPU recovery")?;
+    output.draw(&mut live, now)?;
+    let before = output.pixels(&live.gpu)?;
+    let replacement_instance = wgpu::Instance::default();
+    let replacement_adapter = super::gpu::adapter(&replacement_instance, None)?;
+    live.gpu = live.gpu.rebuild(&replacement_adapter, FORMAT)?;
+    let restored = Offscreen::new(&live.gpu.device);
+    restored.draw(&mut live, now)?;
+    if restored.pixels(&live.gpu)? != before {
+        return Err("GPU recovery changed the frame from the last committed HUD assets".into());
+    }
+    println!(
+        "GPU recovery reproduced the committed shader, glyphs, and premultiplied atlas pixels."
+    );
     Ok(())
 }
 

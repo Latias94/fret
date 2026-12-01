@@ -1,15 +1,15 @@
 use std::collections::HashSet;
 
 use fret_render::{
-    Color, DrawList, FontScope, GlyphKey, Icon, IconPath, IconStyle, PositionedGlyph, Rect,
-    UiSurface, font_resolver, next_font_namespace,
+    Color, DrawCmd, DrawList, FontScope, GlyphKey, Icon, IconPath, IconStyle, PositionedGlyph,
+    Rect, UiSurface, font_resolver, next_font_namespace,
 };
 use fret_wgpu::{RenderError, UiPassState, WgpuUiRenderer, atlas::GlyphAtlasBudget};
 use swash::FontRef;
 
 use super::{
-    SIDE, TARGET, assert_no_upload, at, headless_gpu, read_pixels, record_pixels, regular_font,
-    texture,
+    IDENTITY, SIDE, TARGET, assert_no_upload, at, headless_gpu, positioned_glyph, projection,
+    read_pixels, record_pixels, regular_font, render_pixels, texture,
 };
 
 // Noto Sans CJK SC 2.004 subset U+4E00–U+53FB. See the adjacent OFL notice.
@@ -160,6 +160,203 @@ fn byte_budget_counts_color_pages_and_recycles_a_full_mask_page() {
             .into_iter()
             .any(|[r, g, b, a]| a > 128 && r.abs_diff(b).max(g.abs_diff(b)) >= 16)
     );
+}
+
+#[test]
+fn shared_atlas_hint_modes_match_cold_renders_in_both_orders() {
+    let (adapter, device, queue) = headless_gpu();
+    let font = ttf_noto_sans::REGULAR;
+    let fonts = font_resolver(|_| Some(regular_font(font)));
+    let scope = FontScope::new(next_font_namespace(), 0);
+    let cases = [(24, 1.0), (12, 2.0)].map(|(logical_size, scale)| {
+        let size = SIDE as f32 / scale;
+        let surface = UiSurface::Offscreen {
+            width: size,
+            height: size,
+            scale_factor: scale,
+        };
+        let mut list = DrawList::new();
+        list.set_font_scope(scope);
+        // Both cases use the same 24px glyph keys and the same physical pen positions.
+        let glyphs = [('T', 12.0), ('O', 36.0), ('m', 60.0)].map(|(ch, x)| {
+            positioned_glyph(
+                font,
+                ch,
+                logical_size * scale as u16,
+                x / scale,
+                40.0 / scale,
+            )
+        });
+        list.push_glyph_run(&glyphs, Color::WHITE);
+        (surface, list)
+    });
+    let prepare = |renderer: &mut WgpuUiRenderer, index: usize| {
+        let mut state = renderer.create_pass_state();
+        let (surface, list) = &cases[index];
+        let stats = renderer
+            .prepare_with_resolver(&mut state, &queue, list, TARGET, *surface, &fonts)
+            .unwrap();
+        assert_eq!(stats.glyph_instances, 3);
+        assert!(
+            stats.atlas_upload_bytes > 0,
+            "expected new hint variants for case {index}"
+        );
+        state
+    };
+    let capture = |renderer: &WgpuUiRenderer, state: &UiPassState, index: usize| {
+        let (width, height) = cases[index].0.logical_size();
+        render_pixels(
+            &device,
+            &queue,
+            renderer,
+            state,
+            [fret_wgpu::ortho_projection(width, height)],
+            (TARGET, None),
+        )
+    };
+    let cold = [0, 1].map(|index| {
+        let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+        let state = prepare(&mut renderer, index);
+        let pixels = capture(&renderer, &state, index);
+        assert!(pixels.iter().any(|pixel| pixel[3] > 128));
+        pixels
+    });
+    assert!(
+        cold[0] != cold[1],
+        "fixture must distinguish hinted and unhinted outlines"
+    );
+
+    for order in [[0, 1], [1, 0]] {
+        let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+        let states = order.map(|index| prepare(&mut renderer, index));
+        assert_eq!(renderer.glyph_atlas_page_count(), 1);
+        for (index, state) in order.into_iter().zip(&states) {
+            assert!(
+                capture(&renderer, state, index) == cold[index],
+                "case {index} differs from its cold render in order {order:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn world_glyph_rgss_averages_the_footprint_inside_the_padded_atlas_tile() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = filled_icon(24.0, super::BLUE);
+    let stripe = Icon::new([IconPath::new("M0 0H7V24H0Z M9 0H24V24H9Z", IconStyle::Fill)]);
+    list.push_icon(&stripe, Rect::new(32.0, 0.0, 24.0, 24.0), super::RED);
+    let world = UiSurface::WorldSpace3D {
+        width: SIDE as f32,
+        height: SIDE as f32,
+        pixels_per_unit: SIDE as f32 * 0.5,
+        raster_scale: 1.0,
+        model_matrix: IDENTITY,
+    };
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, world)
+        .unwrap();
+    assert_eq!(stats.glyph_instances, 2);
+    assert_eq!(stats.atlas_upload_bytes, 2 * 26 * 26);
+    assert_eq!(renderer.glyph_atlas_page_count(), 1);
+    assert_no_upload(
+        renderer
+            .prepare(&mut state, &queue, &list, TARGET, world)
+            .unwrap(),
+    );
+
+    // The stripe's left edge projects to x = 16.46875. At x = 16.5 the center is a
+    // quarter texel inside the tile. The four taps must stay clear of its padding.
+    let mut oblique = IDENTITY;
+    oblique[0][0] = 0.125;
+    oblique[1][1] = 0.5;
+    oblique[3][0] = 2.0 * (16.46875 - 4.0) / SIDE as f32 - 1.0 + oblique[0][0];
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [oblique],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 12, 38), [0, 0, 255, 255]);
+    assert_eq!(at(&pixels, 15, 38), [0; 4]);
+    assert_eq!(at(&pixels, 16, 38), [255, 0, 0, 255]);
+    // The taps at the second pixel cover the two-texel gap with 75% mean coverage.
+    let [r, g, b, a] = at(&pixels, 17, 38);
+    assert!(
+        r.abs_diff(191) <= 2 && a.abs_diff(191) <= 2,
+        "oblique gap {r},{a}"
+    );
+    assert_eq!([g, b], [0; 2]);
+    assert_eq!(at(&pixels, 18, 38), [255, 0, 0, 255]);
+
+    let stripe_bounds = Rect::new(32.0, 0.0, 24.0, 24.0);
+    let mut isolated = DrawList::new();
+    isolated.push(DrawCmd::PushLayer {
+        bounds: stripe_bounds,
+        opacity: 1.0,
+        blend_mode: fret_render::BlendMode::SrcOver,
+    });
+    isolated.push_icon(&stripe, stripe_bounds, super::RED);
+    isolated.push(DrawCmd::PopLayer);
+    renderer
+        .prepare(&mut state, &queue, &isolated, TARGET, world)
+        .unwrap();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    renderer
+        .prepare_layers(
+            &mut state,
+            &mut encoder,
+            [SIDE; 2],
+            fret_wgpu::BackdropSource::Clear(wgpu::Color::TRANSPARENT),
+        )
+        .unwrap();
+    let buffer = super::record_pixels(&device, &mut encoder, TARGET, None, |pass| {
+        renderer
+            .render_with_projection(
+                &state,
+                &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]),
+                oblique,
+            )
+            .unwrap();
+    });
+    let isolated = super::read_pixels(&device, queue.submit([encoder.finish()]), &buffer);
+    for x in 16..19 {
+        assert_eq!(at(&isolated, x, 38), at(&pixels, x, 38));
+    }
+
+    // A unit footprint uses bilinear sampling and still sees the transparent one-texel border.
+    renderer
+        .prepare(&mut state, &queue, &list, TARGET, world)
+        .unwrap();
+    let mut unit = IDENTITY;
+    unit[3][0] = 0.5 / SIDE as f32;
+    let pixels = render_pixels(&device, &queue, &renderer, &state, [unit], (TARGET, None));
+    let [r, g, b, a] = at(&pixels, 32, 12);
+    assert!(
+        r.abs_diff(191) <= 2 && a.abs_diff(191) <= 2,
+        "unit footprint {r},{a}"
+    );
+    assert_eq!([g, b], [0; 2]);
+
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, super::SURFACE)
+        .unwrap();
+    assert_eq!(stats.atlas_upload_bytes, 0);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert_eq!(at(&pixels, 38, 12), [255, 0, 0, 255]);
+    assert_eq!(at(&pixels, 39, 12), [0; 4]);
+    assert_eq!(at(&pixels, 40, 12), [0; 4]);
+    assert_eq!(at(&pixels, 41, 12), [255, 0, 0, 255]);
 }
 
 #[test]

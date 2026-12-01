@@ -55,6 +55,7 @@ struct Variant {
     font_scope: FontScope,
     glyph: GlyphKey,
     subpixel_x: u8,
+    hint_mode: bool,
 }
 
 /// Encoded in the final word of `GlyphInstance`. The values match `glyph.wgsl`.
@@ -322,6 +323,8 @@ impl GlyphAtlas {
             font_scope,
             glyph: key,
             subpixel_x,
+            // The physical size in `GlyphKey` can be shared across different surface scales.
+            hint_mode: raster.scale < 2.0,
         };
         let place = |r: Rect| {
             Rect::new(
@@ -411,7 +414,7 @@ impl GlyphAtlas {
             .scaler
             .builder_with_id(face, scaler_id)
             .size(size)
-            .hint(true)
+            .hint(variant.hint_mode)
             .normalized_coords(source.normalized_coords.iter())
             .build();
         let bold = if source.embolden { size / 32.0 } else { 0.0 };

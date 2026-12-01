@@ -7,7 +7,7 @@
 <style>
   body { margin: 0; display: grid; grid-template-rows: 1fr auto; min-height: 100dvh;
          background: #141821; color: #dee5f3; font: 15px system-ui, sans-serif; }
-  canvas { width: 100%; height: calc(100dvh - 3rem); display: block; }
+  canvas { width: 100%; height: calc(100dvh - 3rem); display: block; touch-action: none; }
   canvas:focus-visible { outline: 2px solid #8db9ff; outline-offset: -2px; }
   p { margin: 0; padding: .7rem 1rem; }
 </style>
@@ -22,6 +22,7 @@
   ]);
   const buttons = [[12, 'up'], [13, 'down'], [14, 'left'], [15, 'right'], [0, 'confirm']];
   const held = new Set();
+  const probe = new URLSearchParams(location.search).has('probe');
   const read = async (path, type) => {
     const response = await fetch(path);
     if (!response.ok) throw new Error(`Could not load ${path} (${response.status})`);
@@ -34,15 +35,76 @@
       init(), read('./sandbox_hud.fret', 'text'), read('./hud_glow.wgsl', 'text'),
       read('./hud_particles.wgsl', 'text'), read('./NotoSansHebrew.ttf', 'arrayBuffer'),
     ]);
-    const demo = await BrowserSandbox.create(canvas, hud, glow, particles, new Uint8Array(font));
-    status.textContent = 'Click the HUD or the 3D panel. Use arrows + Enter or a gamepad to activate HUD controls.';
+    const demo = await BrowserSandbox.create(canvas, hud, glow, particles, new Uint8Array(font), probe);
+    status.textContent = 'Drag the scene to rotate the cube. Click a panel or use arrows + Enter or a gamepad for the HUD.';
 
-    canvas.addEventListener('pointerup', (event) => {
-      if (event.button !== 0) return;
+    const captured = new Map();
+    const buttonMasks = [1, 4, 2, 8, 16, 32];
+    const point = (event) => {
       const rect = canvas.getBoundingClientRect();
-      demo.click((event.clientX - rect.left) * canvas.width / rect.width,
-                 (event.clientY - rect.top) * canvas.height / rect.height);
+      return [(event.clientX - rect.left) * canvas.width / rect.width,
+              (event.clientY - rect.top) * canvas.height / rect.height];
+    };
+    const release = (id) => {
+      captured.delete(id);
+      if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    };
+    for (const phase of ['pointerdown', 'pointermove', 'pointerup']) {
+      canvas.addEventListener(phase, (event) => {
+        if (phase === 'pointerdown') canvas.focus({preventScroll: true});
+        const route = type => demo.pointer(event.pointerType, event.pointerId, type, event.button, ...point(event));
+        let consumed = false;
+        // Pointer Events encode intermediate mouse button transitions as pointermove.
+        if (phase === 'pointermove' && captured.has(event.pointerId)) {
+          const mask = buttonMasks[event.button];
+          if ((captured.get(event.pointerId) ^ event.buttons) & mask) {
+            consumed = route((event.buttons & mask) ? 'pointerdown' : 'pointerup');
+          }
+          captured.set(event.pointerId, event.buttons);
+        }
+        consumed = route(phase) || consumed;
+        if (phase === 'pointerdown') {
+          // Scene gestures also need the physical release, even outside the canvas.
+          try {
+            canvas.setPointerCapture(event.pointerId);
+            captured.set(event.pointerId, event.buttons);
+          } catch {
+            demo.pointer_exit(event.pointerType, event.pointerId, true);
+          }
+        } else if (phase === 'pointerup') {
+          release(event.pointerId);
+        }
+        if (consumed) event.preventDefault();
+      });
+    }
+    canvas.addEventListener('pointercancel', (event) => {
+      demo.pointer_exit(event.pointerType, event.pointerId, true);
+      release(event.pointerId);
     });
+    // A removed capture element delivers lostpointercapture to its document.
+    document.addEventListener('lostpointercapture', (event) => {
+      if (captured.delete(event.pointerId)) demo.pointer_exit(event.pointerType, event.pointerId, true);
+    });
+    canvas.addEventListener('pointerleave', (event) => demo.pointer_exit(event.pointerType, event.pointerId, false));
+    canvas.addEventListener('wheel', (event) => {
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
+      if (demo.wheel(...point(event), event.deltaX * unit, event.deltaY * unit)) event.preventDefault();
+    }, {passive: false});
+    function blur() {
+      demo.window_focus(false);
+      for (const id of captured.keys()) release(id);
+    }
+    window.addEventListener('blur', blur);
+    window.addEventListener('focus', () => demo.window_focus(true));
+    window.addEventListener('pagehide', blur);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) blur();
+      else if (document.hasFocus()) demo.window_focus(true);
+    });
+    const removal = new MutationObserver(() => {
+      if (!canvas.isConnected) { blur(); removal.disconnect(); }
+    });
+    removal.observe(document.documentElement, {childList: true, subtree: true});
     canvas.addEventListener('keydown', (event) => {
       if (keys.has(event.key) && demo.input(keys.get(event.key), false)) event.preventDefault();
     });
@@ -51,18 +113,21 @@
     let requestedWidth = 0;
     let requestedHeight = 0;
     let requestedDpr = 0;
+    function resize() {
+      const dpr = devicePixelRatio;
+      const width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+      const height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+      if (width !== requestedWidth || height !== requestedHeight || dpr !== requestedDpr) {
+        demo.resize(width, height, dpr);
+        requestedWidth = width;
+        requestedHeight = height;
+        requestedDpr = dpr;
+      }
+    }
     function render(now) {
       try {
-        const dpr = devicePixelRatio;
-        const width = Math.max(1, Math.round(canvas.clientWidth * dpr));
-        const height = Math.max(1, Math.round(canvas.clientHeight * dpr));
-        // The backing size can be smaller than the requested size.
-        if (width !== requestedWidth || height !== requestedHeight || dpr !== requestedDpr) {
-          demo.resize(width, height, dpr);
-          requestedWidth = width;
-          requestedHeight = height;
-          requestedDpr = dpr;
-        }
+        if (!canvas.isConnected) return;
+        resize();
         const pad = Array.from(navigator.getGamepads?.() ?? []).find((pad) => pad?.mapping === 'standard');
         for (const [index, name] of buttons) {
           if (pad?.buttons[index]?.pressed) {
@@ -84,9 +149,22 @@
         status.textContent = error.message;
       }
     }
-    requestAnimationFrame(render);
+    if (probe) {
+      resize();
+      const {verifyFrame, sampleFrame} = await import('./embedded_3d_sandbox_probe.mjs');
+      const result = await verifyFrame(demo, canvas);
+      window.readSandboxPanel = async () => (await sampleFrame(demo, false, 1)).panel;
+      window.readSandboxPointerCounts = () => Array.from(demo.probe_pointer_counts());
+      status.textContent = `WebGPU readback passed at DPR ${result.dpr}.`;
+      status.dataset.report = JSON.stringify(result);
+      console.info('Sandbox WebGPU readback', result);
+      status.dataset.result = 'passed';
+    } else {
+      requestAnimationFrame(render);
+    }
   } catch (error) {
-    status.textContent = error.message;
+    status.textContent = error.stack ?? String(error);
+    status.dataset.result = 'failed';
   }
 </script>
 </html>

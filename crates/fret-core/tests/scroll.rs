@@ -176,7 +176,7 @@ fn horizontal_clip_keeps_vertical_overflow_in_the_draw_and_hit_paths() {
         &mut list,
     );
     assert!(list.commands().iter().any(|command| {
-        matches!(command, DrawCmd::PushClip(clip) if clip.bounds.contains(10.0, 60.0) && !clip.bounds.contains(105.0, 60.0))
+        matches!(command, DrawCmd::PushClip(clip) if clip.resolve(None).contains([10.0, 60.0]) && !clip.resolve(None).contains([105.0, 60.0]) && !clip.bounds.contains(10.0, 60.0))
     }));
 }
 

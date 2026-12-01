@@ -240,6 +240,44 @@ impl BorderWidths {
     }
 }
 
+/// Size the sampled image within its destination rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum TextureFit {
+    /// Stretch to the destination on both axes.
+    #[default]
+    Fill = 0,
+    /// Center the entire image while preserving its aspect ratio.
+    Contain = 1,
+    /// Center the image while preserving its aspect ratio and covering the destination.
+    Cover = 2,
+}
+
+impl TextureFit {
+    /// Computes the image rectangle. `Cover` can extend past `bounds` and needs a
+    /// clip to the destination. `source` is the size of the sampled region in texels.
+    #[must_use]
+    pub fn fit_rect(self, bounds: Rect, source: [f32; 2]) -> Rect {
+        if source.into_iter().any(|v| !v.is_finite() || v <= 0.0) {
+            return bounds;
+        }
+        let [w, h] = source.map(f64::from);
+        let [x, y] = [f64::from(bounds.width) / w, f64::from(bounds.height) / h];
+        let scale = match self {
+            Self::Contain => x.min(y),
+            Self::Cover => x.max(y),
+            Self::Fill => return bounds,
+        };
+        let [width, height] = [(w * scale) as f32, (h * scale) as f32];
+        Rect::new(
+            bounds.x + (bounds.width - width) * 0.5,
+            bounds.y + (bounds.height - height) * 0.5,
+            width,
+            height,
+        )
+    }
+}
+
 /// Four-sided source insets (`left`, `right`, `top`, `bottom`) for 9-slice sprites.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
@@ -267,13 +305,25 @@ impl NineSliceInsets {
     #[inline]
     #[must_use]
     pub const fn all(v: f32) -> Self {
+        Self::from_array([v; 4])
+    }
+
+    /// Constructs insets from left, right, top, and bottom source texel widths.
+    #[must_use]
+    pub const fn from_array([left, right, top, bottom]: [f32; 4]) -> Self {
         Self {
-            left: v,
-            right: v,
-            top: v,
-            bottom: v,
+            left,
+            right,
+            top,
+            bottom,
             inset_scale: Self::unit_scale(),
         }
+    }
+
+    /// Returns left, right, top, and bottom source texel widths.
+    #[must_use]
+    pub const fn to_array(self) -> [f32; 4] {
+        [self.left, self.right, self.top, self.bottom]
     }
 
     /// Replaces invalid widths with zero and an invalid scale with one texel per logical pixel.
@@ -327,6 +377,15 @@ impl UvRect {
         u1: 1.0,
         v1: 1.0,
     };
+
+    /// Size of this region in texels, including mirrored or repeated UVs.
+    #[must_use]
+    pub fn texel_extent(self, [width, height]: [u32; 2]) -> [f32; 2] {
+        [
+            (self.u1 - self.u0).abs() * width as f32,
+            (self.v1 - self.v0).abs() * height as f32,
+        ]
+    }
 }
 
 /// Opaque caller-managed texture or atlas handle (including zero-copy 3D viewport textures).

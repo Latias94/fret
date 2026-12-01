@@ -1,8 +1,4 @@
-use crate::{
-    NodeId, UiTree,
-    semantics::SemanticsFlags,
-    tree::{accessors, records},
-};
+use crate::{NodeId, UiTree, semantics::SemanticsFlags, tree::accessors};
 use fret_render::{Affine2d, Rect};
 use smallvec::SmallVec;
 
@@ -11,74 +7,6 @@ pub type HitFilter<'a> = dyn Fn(NodeId, [f32; 2]) -> bool + 'a;
 
 pub(super) fn hit_local_point(world: Affine2d, point: [f32; 2]) -> Option<[f32; 2]> {
     Some(world.inverse(1e-6)?.point(point))
-}
-
-records! {
-    #[derive(Clone, PartialEq, Copy)]
-    /// 3D picking ray in world space.
-    pub struct Ray3 { pub origin: [f32; 3], pub dir: [f32; 3] }
-
-    #[derive(Clone, PartialEq, Copy)]
-    /// Finite 3D world-space UI quad used for diegetic raycast hit-testing.
-    pub struct WorldUiQuad {
-        pub origin: [f32; 3], pub right: [f32; 3], pub down: [f32; 3],
-        pub width_px: f32, pub height_px: f32, pub pixels_per_unit: f32,
-    }
-    #[derive(Clone, PartialEq, Copy)]
-    pub struct WorldUiHit {
-        pub x: f32, pub y: f32,
-        /// Ray parameter `t`. With a unit ray direction this is a world-space distance.
-        pub distance: f32,
-        pub front_facing: bool,
-    }
-}
-
-/// Projects a ray onto the centered UI plane using the quad's right/down basis.
-pub fn ray_plane_to_ui_point(ray: Ray3, quad: WorldUiQuad) -> Option<WorldUiHit> {
-    let WorldUiQuad {
-        origin,
-        right,
-        down,
-        width_px,
-        height_px,
-        pixels_per_unit,
-    } = quad;
-    if ![width_px, height_px, pixels_per_unit]
-        .into_iter()
-        .all(|x| x.is_finite() && x > 0.0)
-    {
-        return None;
-    }
-    let normal = cross(right, down);
-    let normal_sq = dot(normal, normal);
-    let denom = dot(ray.dir, normal);
-    let epsilon = 1e-6 * normal_sq.sqrt() * dot(ray.dir, ray.dir).sqrt();
-    if !denom.is_finite() || denom.abs() <= epsilon {
-        return None;
-    }
-    let offset = std::array::from_fn(|i| ray.origin[i] - origin[i]);
-    let distance = -dot(offset, normal) / denom;
-    if !distance.is_finite() || distance < 0.0 {
-        return None;
-    }
-    let local = std::array::from_fn(|i| offset[i] + ray.dir[i] * distance);
-    let project = |axis, extent| dot(axis, normal) * (pixels_per_unit / normal_sq) + extent * 0.5;
-    let x = project(cross(local, down), width_px);
-    let y = project(cross(right, local), height_px);
-    ((0.0..=width_px).contains(&x) && (0.0..=height_px).contains(&y)).then_some(WorldUiHit {
-        x,
-        y,
-        distance,
-        front_facing: denom > 0.0,
-    })
-}
-
-accessors! {
-    fn dot(a: [f32; 3], b: [f32; 3]) -> f32 = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] = std::array::from_fn(|i| {
-        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
-        a[j] * b[k] - a[k] * b[j]
-    });
 }
 
 impl UiTree {
@@ -147,7 +75,7 @@ impl UiTree {
         {
             return (None, false);
         }
-        let hit = |id| self.hit_branch::<INSPECT>(id, point, self.world_affine(id)?, filter);
+        let hit = |id| self.hit_branch::<INSPECT>(id, point, filter);
         let mut shield = None;
         for layer in self.surface_layers(root).rev() {
             if !INSPECT
@@ -184,30 +112,40 @@ impl UiTree {
         &self,
         root: NodeId,
         point: [f32; 2],
-        world: Affine2d,
         filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
         enum Visit {
-            Branch(NodeId, Affine2d),
-            Sibling(NodeId, usize, Affine2d),
+            Branch(NodeId, Rect, Affine2d),
+            Sibling(NodeId, usize, [f32; 2], Affine2d),
             Target(NodeId, [f32; 2], Rect),
         }
         let mut pending = SmallVec::<[Visit; 32]>::new();
         let mut siblings = SmallVec::<[(NodeId, usize); 16]>::new();
-        pending.push(Visit::Branch(root, world));
+        let root_bounds = self.bounds(root)?;
+        let world = self
+            .affine_for_bounds(root, root_bounds)
+            .unwrap_or(Affine2d::IDENTITY);
+        pending.push(Visit::Branch(root, root_bounds, world));
+        let child_branch = |child, origin, space: Affine2d| {
+            let bounds = self.local_bounds(child)?.translated(origin);
+            let world = self
+                .affine_for_bounds(child, bounds)
+                .map_or(space, |local| space.compose(local));
+            Some(Visit::Branch(child, bounds, world))
+        };
         while let Some(visit) = pending.pop() {
-            let (id, world) = match visit {
-                Visit::Branch(id, world) => (id, world),
-                Visit::Sibling(parent, end, space) => {
+            let (id, bounds, world) = match visit {
+                Visit::Branch(id, bounds, world) => (id, bounds, world),
+                Visit::Sibling(parent, end, origin, space) => {
                     let Some(index) = end.checked_sub(1) else {
                         continue;
                     };
-                    pending.push(Visit::Sibling(parent, index, space));
+                    pending.push(Visit::Sibling(parent, index, origin, space));
                     let child = self.children(parent)[index];
                     if !self.layers().is_layer_root(child)
-                        && let Some(local) = self.parent_affine(child, Some(parent))
+                        && let Some(branch) = child_branch(child, origin, space)
                     {
-                        pending.push(Visit::Branch(child, space.compose(local)));
+                        pending.push(branch);
                     }
                     continue;
                 }
@@ -226,25 +164,19 @@ impl UiTree {
             } {
                 continue;
             }
-            let Some(local) = hit_local_point(world, point) else {
+            let Some(layout_point) = hit_local_point(world, point) else {
                 continue;
             };
-            let box_rect = self.local_bounds(id).unwrap_or_default();
-            let bounds = Rect::new(0.0, 0.0, box_rect.width, box_rect.height);
+            let origin = [bounds.x, bounds.y];
             if INSPECT || eligibility.is_pointer_hittable() {
-                pending.push(Visit::Target(id, local, bounds));
+                let local = [layout_point[0] - origin[0], layout_point[1] - origin[1]];
+                let local_bounds = Rect::new(0.0, 0.0, bounds.width, bounds.height);
+                pending.push(Visit::Target(id, local, local_bounds));
             }
-            if self.child_clip_shape(id, bounds).is_some_and(|shape| {
-                let bounds = shape.bounds;
-                bounds.width <= 0.0
-                    || bounds.height <= 0.0
-                    || !bounds.contains(local[0], local[1])
-                    || !rounded_hit(
-                        shape.corners,
-                        [bounds.width, bounds.height],
-                        [local[0] - bounds.x, local[1] - bounds.y],
-                    )
-            }) {
+            if self
+                .child_clip_shape(id, bounds)
+                .is_some_and(|shape| !shape.resolve(self.clip_snap(world)).contains(layout_point))
+            {
                 continue;
             }
             let space = self.child_space(id, world);
@@ -257,12 +189,13 @@ impl UiTree {
                 );
                 siblings
                     .sort_unstable_by_key(|&(id, index)| (self.styles.flags[id].z_index, index));
-                pending.extend(siblings.iter().filter_map(|&(child, _)| {
-                    let local = self.parent_affine(child, Some(id))?;
-                    Some(Visit::Branch(child, space.compose(local)))
-                }));
+                pending.extend(
+                    siblings
+                        .iter()
+                        .filter_map(|&(child, _)| child_branch(child, origin, space)),
+                );
             } else if !self.children(id).is_empty() {
-                pending.push(Visit::Sibling(id, self.children(id).len(), space));
+                pending.push(Visit::Sibling(id, self.children(id).len(), origin, space));
             }
         }
         None

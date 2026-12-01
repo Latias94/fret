@@ -3,6 +3,7 @@
 use std::{num::NonZeroU64, sync::Arc};
 
 use bytemuck::{Pod, Zeroable};
+use fret_render::ColorTransfer;
 
 use super::{FrameBuffers, Matrix, RenderError};
 
@@ -19,6 +20,20 @@ pub(super) struct Globals {
     pub primitive_aux_start: u32,
     pub glyph_tuning: [f32; 2],
     pub reserved: [u32; 2],
+}
+
+impl Globals {
+    pub fn encode_flags(
+        software_srgb: bool,
+        glyph_display_transfer: ColorTransfer,
+        world_glyphs: bool,
+    ) -> u32 {
+        // Bit 0 belongs to the frame prelude. Bit 1 compensates glyph edges when blending
+        // in linear light. Bit 2 enables footprint filtering of world glyphs and layers.
+        u32::from(software_srgb)
+            | (u32::from(!software_srgb && glyph_display_transfer == ColorTransfer::Srgb) << 1)
+            | (u32::from(world_glyphs) << 2)
+    }
 }
 
 #[derive(Debug, Default)]

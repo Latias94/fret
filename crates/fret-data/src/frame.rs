@@ -7,7 +7,7 @@ use fret_core::{
     paint::{PaintCache, PaintOverlay, extract_draw_list, extract_draw_list_with_overlay},
     text::{ResolvedTextStyle, TextLayoutCache},
 };
-use fret_render::DrawList;
+use fret_render::{DrawList, UiSurface};
 
 use crate::{BlueprintError, DataStore, patch::MountedBlueprint};
 
@@ -16,7 +16,7 @@ use crate::{BlueprintError, DataStore, patch::MountedBlueprint};
 pub struct SurfaceFrameInput {
     pub root: NodeId,
     pub viewport: ViewportMetrics,
-    pub scale: f32,
+    surface: UiSurface,
     pub delta_seconds: f32,
     pub popup: Option<Placement>,
     pub force_extract: bool,
@@ -24,14 +24,30 @@ pub struct SurfaceFrameInput {
 
 impl SurfaceFrameInput {
     pub fn new(root: NodeId, viewport: ViewportMetrics, scale: f32, delta_seconds: f32) -> Self {
+        let [width, height] = viewport.size;
         Self {
             root,
             viewport,
-            scale,
+            surface: UiSurface::ScreenOverlay {
+                width,
+                height,
+                scale_factor: scale,
+            },
             delta_seconds,
             popup: None,
             force_extract: false,
         }
+    }
+
+    /// Matches geometry and glyph density to the actual render surface.
+    #[must_use]
+    pub fn for_surface(mut self, surface: UiSurface) -> Self {
+        self.surface = surface;
+        self
+    }
+
+    pub fn scale_factor(self) -> f32 {
+        self.surface.scale_factor()
     }
 
     /// Resolves layout without advancing the frame clock or extracting paint.
@@ -53,7 +69,8 @@ impl SurfaceFrameInput {
         ) -> Size<f32>,
     ) {
         let mut pass = LayoutPass::new(self.viewport)
-            .with_text(text, self.scale)
+            .for_surface(self.surface)
+            .with_text(text, self.surface.scale_factor())
             .with_measure(&mut measure);
         if let Some(placement) = self.popup {
             pass = pass.for_popup(self.root, placement);
@@ -132,7 +149,7 @@ impl SurfaceFrame<'_> {
                 input.root,
                 self.text,
                 self.paint_cache,
-                input.scale,
+                input.surface.scale_factor(),
                 self.draw_list,
                 overlay,
             );
@@ -142,7 +159,7 @@ impl SurfaceFrame<'_> {
                 input.root,
                 self.text,
                 self.paint_cache,
-                input.scale,
+                input.surface.scale_factor(),
                 self.draw_list,
             );
         }

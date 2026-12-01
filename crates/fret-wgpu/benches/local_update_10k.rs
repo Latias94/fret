@@ -292,7 +292,7 @@ mod native {
                 LABELS + u32::from(edit_text && alternate)
             );
             if !edit_text {
-                assert!(stats.draw_calls < 10, "{} GPU draw calls", stats.draw_calls);
+                assert!(stats.draw_calls <= 2, "{} GPU draw calls", stats.draw_calls);
             }
         }
         samples.sort_unstable();

@@ -9,8 +9,7 @@ use std::{
 
 use entries::LayoutEntries;
 use fret_render::{
-    ClipShape, Corners, DrawCmd, DrawList, FontResolver, FontScope, FontSource, GlyphKey,
-    PositionedGlyph, Rect,
+    DrawCmd, DrawList, FontResolver, FontScope, FontSource, GlyphKey, PositionedGlyph, Rect,
 };
 use parley::fontique::{Collection, CollectionOptions, SourceCache, Synthesis};
 use parley::layout::GlyphRun;
@@ -352,7 +351,7 @@ impl TextShaper {
         mut style: ResolvedTextStyle<'_>,
         scale: f32,
         presentation: TextPresentation,
-    ) {
+    ) -> bool {
         if presentation.single_line {
             style.wrap = false;
         }
@@ -370,7 +369,7 @@ impl TextShaper {
             && entry.presentation == presentation
             && entry.matches(text, style, scale, self.font_db_rev)
         {
-            return;
+            return false;
         }
         let mask = presentation
             .mask
@@ -404,6 +403,7 @@ impl TextShaper {
         entry.line_width = None;
         entry.glyph_key = None;
         entry.probe = None;
+        true
     }
 
     fn build(
@@ -952,15 +952,19 @@ impl TextLayoutCache {
         preserve_text: bool,
     ) -> &CachedTextLayout {
         let entry = self.entries.begin(key);
-        self.shaper
+        let reshaped = self
+            .shaper
             .prepare(entry, content, style, scale, presentation);
         let scale = entry.layout.scale();
         let width = entry.width_key(max_width, scale);
-        self.shaper.reflow(entry, width);
         let preserve_text = preserve_text
             && (entry.style.max_lines.is_some()
                 || entry.style.text_overflow == TextOverflow::Ellipsis);
         let glyph_key = (width, preserve_text);
+        if !reshaped && entry.line_width == Some(width) && entry.glyph_key == Some(glyph_key) {
+            return self.entries.finish_reused(key);
+        }
+        self.shaper.reflow(entry, width);
         if entry.glyph_key == Some(glyph_key) {
             return self.entries.finish(key);
         }
@@ -1057,7 +1061,7 @@ impl TextLayoutCache {
         &mut self,
         tree: &UiTree,
         root: NodeId,
-        id: NodeId,
+        (id, outer): (NodeId, Rect),
         (content, scale): (TextContent<'_>, f32),
         opacity: f32,
         out: &mut DrawList,
@@ -1065,9 +1069,11 @@ impl TextLayoutCache {
         if !tree.text_is_painted(id) {
             return;
         }
-        let (bounds, style) = tree.text_layout_inputs(id);
+        let (bounds, style) = tree.text_layout_inputs_at(id, outer);
         let presentation = tree.text_presentation(id);
         let edit = tree.text_edit(id);
+        let axes = tree.styles.flags[id].clip_axes();
+        let color = tree.styles.visual[id].text_color.modulate_alpha(opacity);
         let entry = self.shape(
             (tree.id(), id),
             content,
@@ -1076,7 +1082,13 @@ impl TextLayoutCache {
             presentation,
             edit.is_some(),
         );
-        let color = tree.styles.visual[id].text_color.modulate_alpha(opacity);
+        if edit.is_none() && axes == [false; 2] && entry.runs.is_empty() {
+            if color.a > 0.0 && !entry.glyphs.is_empty() {
+                out.push_glyph_run_at(&entry.glyphs, color, (bounds.x, bounds.y));
+            }
+            self.entries.discard_transient();
+            return;
+        }
         let show_selection = tree.is_text_selection_visible(root, id);
         let selection_geometry = edit.filter(|_| show_selection).map(|edit| {
             let geometry = entry.edit_geometry(bounds);
@@ -1095,21 +1107,21 @@ impl TextLayoutCache {
                     || entry.layout.full_width() / entry.layout.scale() > bounds.width
                     || entry.layout.height() / entry.layout.scale() > bounds.height)
         });
-        let corners = tree.styles.visual[id].corners;
         let outer_clip = if editor_overflow {
-            (corners != Corners::default())
-                .then(|| ClipShape::new(tree.bounds(id).unwrap_or_default(), corners))
-        } else if tree.styles.flags[id].clip_axes() == [false; 2] {
-            None
+            Some(tree.padding_clip(id, outer, [true; 2]))
+        } else if axes != [false; 2] {
+            tree.child_clip_shape(id, outer)
         } else {
-            tree.child_clip_shape(id, tree.bounds(id).unwrap_or_default())
+            None
         };
         if let Some(shape) = outer_clip {
             out.push(DrawCmd::PushClip(shape));
         }
-        let clip_content = editor_overflow && outer_clip.is_none_or(|shape| shape.bounds != bounds);
-        if clip_content {
-            out.push(DrawCmd::PushClip(ClipShape::rect(bounds)));
+        let content_clip = editor_overflow
+            .then(|| tree.text_content_clip(id, outer))
+            .flatten();
+        if let Some(shape) = content_clip {
+            out.push(DrawCmd::PushClip(shape));
         }
         if let Some((edit, geometry, _)) = selection_geometry {
             let alpha = if tree.window_has_focus(root) {
@@ -1140,7 +1152,7 @@ impl TextLayoutCache {
                 paint_mark(out, line, color);
             }
         }
-        if clip_content {
+        if content_clip.is_some() {
             out.push(DrawCmd::PopClip);
         }
         if outer_clip.is_some() {

@@ -76,9 +76,10 @@ impl BuiltinShaders {
     pub(super) fn scene_layer(
         &self,
         device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
         target: PassTargetKey,
     ) -> LayerBlendPipelines {
-        let (module, layout) = &self.shaders[3];
+        let (module, _) = &self.shaders[3];
         let create = |key, entry, src_factor, dst_factor| {
             let weight = wgpu::BlendComponent {
                 src_factor,
@@ -110,7 +111,7 @@ impl BuiltinShaders {
             ),
             second: Some(create(
                 target,
-                "fs_main",
+                "fs_scene_source",
                 wgpu::BlendFactor::One,
                 wgpu::BlendFactor::One,
             )),

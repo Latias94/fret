@@ -499,6 +499,21 @@ fn empty_icon() -> fret_render::Icon {
     EMPTY.get_or_init(|| fret_render::Icon::new([])).clone()
 }
 
+pub(super) fn valid_render_property(name: &str, value: &UiValue) -> bool {
+    if *value == Null {
+        return true;
+    }
+    match name {
+        "isolate-layer" => matches!(value, UiValue::Bool(_)),
+        "fit" => matches!(value.as_str(), Some("fill" | "contain" | "cover")),
+        "inset-scale" => kind("sprite", false).apply_property(name, value),
+        "view-box" | "stroke-linecap" | "stroke-linejoin" => {
+            kind("icon", false).apply_property(name, value)
+        }
+        _ => true,
+    }
+}
+
 pub(super) fn refresh_node(
     tree: &mut UiTree,
     store: &mut DataStore,
@@ -637,13 +652,16 @@ pub(super) fn refresh_node(
     values.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     let is_text = matches!(kind, NodeKind::Text(_));
     let has_text = kind.text_content().is_some();
+    let is_sprite = matches!(kind, NodeKind::Sprite { .. });
     if editing && !is_text {
         let _ = tree.cancel_text_editing(id);
     }
     if !is_text || !editing {
-        tree.node_mut(id)
-            .and_then(|mut node| node.set_kind(kind))
-            .expect("mounted node");
+        let mut node = tree.node_mut(id).expect("mounted node");
+        node.set_kind(kind).expect("mounted node");
+        if is_sprite {
+            let _ = node.apply_property("fit", find_prop(&values, "fit").unwrap_or(&Null));
+        }
     }
     tree.node_mut(id)
         .and_then(|mut node| node.set_style(style))

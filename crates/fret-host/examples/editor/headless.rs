@@ -51,7 +51,8 @@ impl Gpu {
     fn new(adapter: &wgpu::Adapter) -> Result<Self> {
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
         let renderer = WgpuUiRenderer::new(&device, adapter)?;
-        let pass = renderer.create_pass_state();
+        let mut pass = renderer.create_pass_state();
+        pass.set_glyph_display_transfer(fret_render::ColorTransfer::Srgb);
         let output = texture(
             &device,
             "Editor smoke output",
@@ -113,7 +114,8 @@ impl Gpu {
                 ViewportMetrics::new(SURFACE.logical_size().into()),
                 1.0,
                 0.0,
-            ),
+            )
+            .for_surface(SURFACE),
             editor.frame_mounts(id),
         )?;
         let stats = renderer.prepare_with_resolver(

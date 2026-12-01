@@ -1,8 +1,9 @@
 //! Paint-order backdrop captures and a linear, separable blur using the external texture shader.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use bytemuck::{Pod, Zeroable};
+use fret_render::{BlendMode, MaterialId};
 use rustc_hash::FxHashMap;
 use wgpu::{LoadOp, TextureUsages as Usage};
 
@@ -10,8 +11,8 @@ use super::layers::{LayerPass, PixelRegion, RecordTarget, attachment_extent, att
 use super::pipeline::{LayerBlendPipelines, pipeline};
 use super::record::screen_projection;
 use super::{
-    Bounds, PassTargetKey, RenderError, TextureSamplerDesc, UiPassState, WgpuUiRenderer,
-    bucket_extent,
+    Bounds, Geometry, Material, PassTargetKey, Pipeline, RenderError, ResourceRevisions,
+    TextureSamplerDesc, UiPassState, WgpuUiRenderer, bucket_extent,
 };
 
 const FILTER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -21,9 +22,16 @@ const FILTER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 #[derive(Debug, Clone, Copy)]
 pub enum BackdropSource<'a> {
     Clear(wgpu::Color),
-    /// An already encoded scene in a single-sampled 2D texture with `COPY_SRC`.
-    /// Its extent and format must match the destination attachment.
+    /// Resolved scene color in a single-sampled 2D texture with `COPY_SRC`.
+    /// Its extent and stored color encoding must match the destination attachment. The
+    /// underlying texture format can differ by an sRGB suffix when rendering through a view.
     Copy(&'a wgpu::Texture),
+}
+
+impl PassTargetKey {
+    pub(super) fn backdrop_prefix(self) -> Self {
+        Self::new(self.color_format()).with_cull_mode(self.cull_mode())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -286,6 +294,8 @@ struct Seed {
 #[derive(Debug, Default)]
 pub(super) struct BackdropState {
     scratch: Option<wgpu::TextureView>,
+    prefix_pin: Option<Arc<()>>,
+    pub(super) prefix_materials: FxHashMap<usize, Arc<Material>>,
     seeds: FxHashMap<usize, Seed>,
     captures: Vec<Option<Capture>>,
     prepass_pins: Vec<Arc<()>>,
@@ -293,6 +303,108 @@ pub(super) struct BackdropState {
 }
 
 impl BackdropState {
+    pub(super) fn prepare_prefix(
+        &mut self,
+        renderer: &mut WgpuUiRenderer,
+        geometry: &Geometry,
+        revisions: &mut ResourceRevisions,
+        main: PassTargetKey,
+    ) -> Result<(), RenderError> {
+        self.prefix_materials.clear();
+        let key = main.backdrop_prefix();
+        if key == main {
+            self.prefix_pin = None;
+            return Ok(());
+        }
+        self.prefix_pin = Some(Arc::clone(renderer.pipeline_owners.entry(key).or_default()));
+        renderer
+            .pipelines
+            .entry(key)
+            .or_insert_with(|| renderer.shaders.pipelines(&renderer.device, key));
+
+        // Only root draws before a reader of the root scene replay into this attachment.
+        let batches = &geometry.batcher.batches;
+        let end = batches
+            .iter()
+            .rposition(|batch| {
+                batch.key.scope == 0
+                    && match batch.key.pipeline {
+                        Pipeline::Backdrop(_) => true,
+                        Pipeline::Layer(id) => {
+                            geometry.layers.draws[id as usize].uses_parent_scene()
+                        }
+                        _ => false,
+                    }
+            })
+            .unwrap_or(0);
+        if end > 0
+            && let Some(depth) = main.depth_stencil()
+            && (depth.stencil.is_enabled()
+                || depth.bias.is_enabled()
+                || !matches!(
+                    depth.depth_compare,
+                    None | Some(
+                        wgpu::CompareFunction::LessEqual
+                            | wgpu::CompareFunction::GreaterEqual
+                            | wgpu::CompareFunction::Always
+                    )
+                ))
+        {
+            return Err(RenderError::UnsupportedBackdropDepthStencil);
+        }
+        for (index, batch) in batches[..end]
+            .iter()
+            .enumerate()
+            .filter(|(_, batch)| batch.key.scope == 0)
+        {
+            match batch.key.pipeline {
+                Pipeline::Layer(id) => {
+                    let mode = geometry.layers.draws[id as usize].blend_mode;
+                    if mode != BlendMode::SrcOver {
+                        renderer
+                            .layer_pipelines
+                            .entry((key, mode))
+                            .or_insert_with(|| {
+                                renderer.shaders.layer_blend(&renderer.device, key, mode)
+                            });
+                    }
+                }
+                Pipeline::Custom(id) => {
+                    let id = MaterialId(id);
+                    let material = renderer
+                        .materials
+                        .get(&(id, key))
+                        .ok_or(RenderError::MissingMaterial(id))?;
+                    let original = &renderer.materials[&(id, main)];
+                    if original.shader_clipped != material.shader_clipped
+                        || original.batchable != material.batchable
+                    {
+                        return Err(RenderError::IncompatibleBackdropMaterial(id));
+                    }
+                    let groups = material
+                        .extra_groups
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(missing) = material
+                        .extra_layouts
+                        .iter()
+                        .zip(groups.iter())
+                        .position(|(layout, group)| layout.is_some() && group.is_none())
+                    {
+                        return Err(RenderError::MissingMaterialBindGroup(
+                            id,
+                            missing as u32 + 1,
+                        ));
+                    }
+                    revisions.materials.insert((id, key, material.revision));
+                    self.prefix_materials.insert(index, Arc::clone(material));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn resize(&mut self, count: usize) {
         self.captures.resize_with(count, || None);
         self.invalidate();
@@ -399,10 +511,12 @@ impl BackdropState {
 #[derive(Debug)]
 pub(super) struct BackdropPipelines {
     layout: wgpu::BindGroupLayout,
+    scene_textures: wgpu::BindGroupLayout,
     copy: wgpu::RenderPipeline,
     reduce: wgpu::RenderPipeline,
     gaussian: wgpu::RenderPipeline,
-    composite: FxHashMap<PassTargetKey, wgpu::RenderPipeline>,
+    composite: FxHashMap<PassTargetKey, LayerBlendPipelines>,
+    coverage: Option<wgpu::RenderPipeline>,
     scene_layer: FxHashMap<PassTargetKey, LayerBlendPipelines>,
 }
 
@@ -447,6 +561,10 @@ impl BackdropPipelines {
             bind_group_layouts: &[None, Some(&layout)],
             immediate_size: 0,
         });
+        let scene_textures = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Fret scene-backed layer textures"),
+            entries: &[texture(0), texture(2), texture(4)],
+        });
         let post = |entry| {
             pipeline(
                 device,
@@ -465,10 +583,12 @@ impl BackdropPipelines {
         );
         Self {
             layout,
+            scene_textures,
             copy,
             reduce,
             gaussian,
             composite: FxHashMap::default(),
+            coverage: None,
             scene_layer: FxHashMap::default(),
         }
     }
@@ -478,8 +598,12 @@ impl BackdropPipelines {
         self.scene_layer.retain(|key, _| retain(key));
     }
 
-    pub(super) fn composite(&self, target: PassTargetKey) -> &wgpu::RenderPipeline {
+    pub(super) fn composite(&self, target: PassTargetKey) -> &LayerBlendPipelines {
         &self.composite[&target]
+    }
+
+    pub(super) fn coverage(&self) -> &wgpu::RenderPipeline {
+        self.coverage.as_ref().expect("backdrop coverage pipeline")
     }
 
     pub(super) fn scene_layer(&self, target: PassTargetKey) -> &LayerBlendPipelines {
@@ -488,7 +612,12 @@ impl BackdropPipelines {
 }
 
 impl WgpuUiRenderer {
-    pub(super) fn ensure_backdrop_pipelines(&mut self, target: PassTargetKey, has_layers: bool) {
+    pub(super) fn ensure_backdrop_pipelines(
+        &mut self,
+        target: PassTargetKey,
+        captures_in_layer: bool,
+        has_scene_layers: bool,
+    ) {
         if self.backdrop_pipelines.is_none() {
             self.backdrop_pipelines = Some(Box::new(BackdropPipelines::new(self)));
         }
@@ -497,7 +626,31 @@ impl WgpuUiRenderer {
             .backdrop_pipelines
             .as_mut()
             .expect("allocated backdrop pipelines");
-        for key in std::iter::once(target).chain(layer_target.filter(|_| has_layers)) {
+        if has_scene_layers && pipelines.coverage.is_none() {
+            let layout = self
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("Fret backdrop coverage layout"),
+                    bind_group_layouts: &[Some(&self.frame_layout)],
+                    immediate_size: 0,
+                });
+            pipelines.coverage = Some(pipeline(
+                &self.device,
+                &layout,
+                self.shaders.external_shader(),
+                "Fret backdrop coverage",
+                layer_target.expect("isolated backdrop target"),
+                "vs_main",
+                (
+                    "fs_backdrop_coverage",
+                    Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                ),
+            ));
+        }
+        for key in [target, target.backdrop_prefix()]
+            .into_iter()
+            .chain(layer_target.filter(|_| captures_in_layer))
+        {
             pipelines.composite.entry(key).or_insert_with(|| {
                 let layout = self
                     .device
@@ -506,23 +659,81 @@ impl WgpuUiRenderer {
                         bind_group_layouts: &[Some(&self.frame_layout), Some(&pipelines.layout)],
                         immediate_size: 0,
                     });
-                pipeline(
-                    &self.device,
-                    &layout,
-                    self.shaders.external_shader(),
-                    "Fret backdrop replacement",
-                    key,
-                    "vs_main",
-                    ("fs_backdrop", None),
-                )
+                let make = |key, fragment, blend| {
+                    pipeline(
+                        &self.device,
+                        &layout,
+                        self.shaders.external_shader(),
+                        "Fret backdrop replacement",
+                        key,
+                        "vs_main",
+                        (fragment, blend),
+                    )
+                };
+                if key.sample_count() == 1 {
+                    LayerBlendPipelines {
+                        first: make(key, "fs_backdrop", None),
+                        second: None,
+                    }
+                } else {
+                    let blend = |src_factor, dst_factor| {
+                        let component = wgpu::BlendComponent {
+                            src_factor,
+                            dst_factor,
+                            operation: wgpu::BlendOperation::Add,
+                        };
+                        Some(wgpu::BlendState {
+                            color: component,
+                            alpha: component,
+                        })
+                    };
+                    // Attenuate the destination's live samples before adding filtered scene color.
+                    LayerBlendPipelines {
+                        first: make(
+                            key.with_read_only_depth_stencil(),
+                            "fs_backdrop_coverage",
+                            blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::OneMinusSrcAlpha),
+                        ),
+                        second: Some(make(
+                            key,
+                            "fs_backdrop_source",
+                            blend(wgpu::BlendFactor::One, wgpu::BlendFactor::One),
+                        )),
+                    }
+                }
             });
-            if has_layers {
-                pipelines
-                    .scene_layer
-                    .entry(key)
-                    .or_insert_with(|| self.shaders.scene_layer(&self.device, key));
+            if has_scene_layers {
+                pipelines.scene_layer.entry(key).or_insert_with(|| {
+                    let layout =
+                        self.device
+                            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                                label: Some("Fret scene-backed layer layout"),
+                                bind_group_layouts: &[
+                                    Some(&self.frame_layout),
+                                    Some(&pipelines.scene_textures),
+                                ],
+                                immediate_size: 0,
+                            });
+                    self.shaders.scene_layer(&self.device, &layout, key)
+                });
             }
         }
+    }
+
+    pub(super) fn scene_layer_binding(&self, views: [&wgpu::TextureView; 3]) -> wgpu::BindGroup {
+        let pipelines = self
+            .backdrop_pipelines
+            .as_ref()
+            .expect("backdrop pipelines");
+        let entries = std::array::from_fn::<_, 3, _>(|i| wgpu::BindGroupEntry {
+            binding: i as u32 * 2,
+            resource: wgpu::BindingResource::TextureView(views[i]),
+        });
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Fret scene-backed layer textures"),
+            layout: &pipelines.scene_textures,
+            entries: &entries,
+        })
     }
 
     fn filter_binding(
@@ -581,10 +792,8 @@ impl WgpuUiRenderer {
         source: BackdropSource<'_>,
     ) -> Result<(), RenderError> {
         let frame = state.prepared.as_ref().expect("prepared backdrop");
-        let key = frame.signature.target;
+        let key = frame.signature.target.backdrop_prefix();
         if !self.capabilities().backdrop
-            || key.sample_count() != 1
-            || key.depth_format().is_some()
             || !self
                 .format_features(key.color_format())
                 .flags
@@ -592,14 +801,17 @@ impl WgpuUiRenderer {
         {
             return Err(RenderError::UnsupportedBackdropTarget);
         }
-        let projection = screen_projection(frame.signature.logical_size, key);
-        let target = RecordTarget::root(state, frame, size, projection);
+        let projection = screen_projection(frame.signature.logical_size, frame.signature.target);
+        let target = RecordTarget {
+            key,
+            ..RecordTarget::root(state, frame, size, projection)
+        };
         let extent = attachment_extent(size);
         if let BackdropSource::Copy(texture) = source
             && (texture.dimension() != wgpu::TextureDimension::D2
                 || texture.sample_count() != 1
                 || texture.size() != extent
-                || texture.format() != key.color_format()
+                || texture.format().remove_srgb_suffix() != key.color_format().remove_srgb_suffix()
                 || !texture.usage().contains(Usage::COPY_SRC))
         {
             return Err(RenderError::InvalidBackdropSource);

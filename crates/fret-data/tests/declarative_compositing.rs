@@ -11,12 +11,12 @@ fn compositing_properties_cascade_and_bind_into_the_draw_list() {
     let source = parse_blueprint(
         r##"
         tokens { group-blend "multiply"; }
-        style ".mixed" { isolation "isolate"; blend-mode $group-blend; }
-        style ".mixed:hover" { isolation "auto"; blend-mode "src-over"; }
+        style ".mixed" { isolate-layer #true; blend-mode $group-blend; }
+        style ".mixed:hover" { isolate-layer #false; blend-mode "src-over"; }
         template Main {
             box width=20 height=20 bg="#ffffff"
             box class=mixed width=20 height=20 bg="#000000" opacity=0.5
-            box width=20 height=20 bg="#ffffff" blend-mode="{mode}" isolation="{isolation}"
+            box width=20 height=20 bg="#ffffff" blend-mode="{mode}" isolate-layer="{isolated}"
         }
     "##,
     )
@@ -24,9 +24,9 @@ fn compositing_properties_cascade_and_bind_into_the_draw_list() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mode = store.key::<SmolStr>("mode");
-    let isolation = store.key::<SmolStr>("isolation");
+    let isolated = store.key::<bool>("isolated");
     assert!(store.set_typed(mode, "screen".into()));
-    assert!(store.set_typed(isolation, "auto".into()));
+    assert!(store.set_typed(isolated, false));
     let mut mounted = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
     let root = mounted.root();
     let [plain, styled, bound]: [NodeId; 3] = tree.children(root).try_into().unwrap();
@@ -126,7 +126,7 @@ fn compositing_properties_cascade_and_bind_into_the_draw_list() {
     ));
 
     assert!(store.set_typed(mode, "src-over".into()));
-    assert!(store.set_typed(isolation, "isolate".into()));
+    assert!(store.set_typed(isolated, true));
     store.flush(&mut tree);
     extract_draw_list(
         &tree,

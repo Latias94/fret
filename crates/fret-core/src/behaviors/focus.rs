@@ -777,7 +777,7 @@ impl UiTree {
                 let bounds = self.bounds(parent).unwrap_or_default();
                 let view = rect_axes(
                     self.child_clip_shape(parent, bounds)
-                        .map_or(bounds, |shape| shape.bounds),
+                        .map_or(bounds, |shape| shape.resolve(None).bounds),
                 );
                 let scroll = self.scroll_offset(parent).map(|offset| -offset);
                 let item = rect_axes(transform.bounds(local_rect).translated(scroll));

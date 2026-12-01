@@ -1,13 +1,17 @@
 use std::io::Cursor;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Instant;
 
+use fret_data::asset::AssetBytes;
 use fret_data::atlas::AtlasPage;
 use fret_host::hot_reload::FsAssetProvider;
-use fret_render::{AlphaMode, ColorTransfer, MaterialId, TextureId, UiSurface};
+use fret_host::session::DeviceErrorState;
+use fret_render::{ColorTransfer, MaterialId, TextureId, UiSurface};
 use fret_wgpu::renderer::QUAD_SHADER_PRELUDE;
 use fret_wgpu::{
-    ExternalTextureDesc, FrameStats, MaterialDesc, PassTargetKey, UiPassState, WgpuUiRenderer,
+    ExternalTextureDesc, FrameStats, MaterialDesc, PassTargetKey, TextureSamplerDesc, UiPassState,
+    WgpuUiRenderer, upload_srgb_sprite,
 };
 use wgpu::naga;
 
@@ -32,6 +36,7 @@ pub(super) enum PreparedShader {
     Pipeline {
         pipeline: wgpu::RenderPipeline,
         glow: Option<InstanceGlow>,
+        source: String,
     },
 }
 
@@ -49,15 +54,24 @@ pub(super) struct InstanceGlow {
     rgb: [f32; 3],
 }
 
+pub(super) struct PreparedPage {
+    texture: ExternalTextureDesc,
+    page: AtlasPage,
+    bytes: AssetBytes,
+}
+
 pub(super) struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    pub errors: Arc<DeviceErrorState>,
     renderer: WgpuUiRenderer,
     pass: UiPassState,
     target: PassTargetKey,
     clear: wgpu::Color,
     material_layout: wgpu::PipelineLayout,
     reusable_shader: Option<(MaterialId, String)>,
+    shader_source: Option<String>,
+    sprite_source: Option<(NonZeroU32, AtlasPage, AssetBytes)>,
 }
 
 pub(super) fn adapter(
@@ -83,6 +97,7 @@ impl Gpu {
             ColorTransfer::Srgb
         };
         pass.set_target_encoding(encoding);
+        pass.set_glyph_display_transfer(ColorTransfer::Srgb);
         let material_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("HUD material layout"),
             bind_group_layouts: &[Some(renderer.material_layout())],
@@ -91,13 +106,42 @@ impl Gpu {
         Ok(Self {
             device,
             queue,
+            errors: Arc::default(),
             renderer,
             pass,
             target: PassTargetKey::new(color_format),
             clear: clear_color(encoding),
             material_layout,
             reusable_shader: None,
+            shader_source: None,
+            sprite_source: None,
         })
+    }
+
+    pub fn observe_loss(&self, wake: impl Fn() + Send + 'static) {
+        let errors = Arc::clone(&self.errors);
+        self.device
+            .set_device_lost_callback(move |reason, message| {
+                errors.report_loss(reason, &message);
+                if errors.is_lost() {
+                    wake();
+                }
+            });
+        self.device
+            .on_uncaptured_error(Arc::new(|error| eprintln!("HUD GPU error ({error})")));
+    }
+
+    pub fn rebuild(&self, adapter: &wgpu::Adapter, format: wgpu::TextureFormat) -> Result<Self> {
+        let mut gpu = Self::new(adapter, format)?;
+        if let Some(source) = &self.shader_source {
+            let shader = gpu.prepare_shader_source(source.clone())?;
+            gpu.install_shader(shader);
+        }
+        if let Some((id, page, bytes)) = &self.sprite_source {
+            let sprite = gpu.prepare_page(page.clone(), bytes.clone())?;
+            gpu.install_page(*id, sprite);
+        }
+        Ok(gpu)
     }
 
     pub fn prepare_shader(&self, assets: &mut FsAssetProvider) -> Result<PreparedShader> {
@@ -106,6 +150,10 @@ impl Gpu {
             "{QUAD_SHADER_PRELUDE}\n{}",
             std::str::from_utf8(bytes.as_ref())?
         );
+        self.prepare_shader_source(source)
+    }
+
+    fn prepare_shader_source(&self, source: String) -> Result<PreparedShader> {
         let glow = instance_glow(&source);
         if let (Some(glow), Some((material, code))) = (&glow, &self.reusable_shader)
             && *code == glow.code
@@ -116,7 +164,11 @@ impl Gpu {
             });
         }
         let pipeline = self.compile_shader(&source)?;
-        Ok(PreparedShader::Pipeline { pipeline, glow })
+        Ok(PreparedShader::Pipeline {
+            pipeline,
+            glow,
+            source,
+        })
     }
 
     fn compile_shader(&self, source: &str) -> Result<wgpu::RenderPipeline> {
@@ -173,7 +225,14 @@ impl Gpu {
             PreparedShader::Parameters { material, rgb } => {
                 return (material, Some(rgb));
             }
-            PreparedShader::Pipeline { pipeline, glow } => (pipeline, glow),
+            PreparedShader::Pipeline {
+                pipeline,
+                glow,
+                source,
+            } => {
+                self.shader_source = Some(source);
+                (pipeline, glow)
+            }
         };
         let material = self.renderer.register_material(
             MATERIAL_NAME,
@@ -197,12 +256,12 @@ impl Gpu {
         }
     }
 
-    pub fn load_page(
-        &self,
-        assets: &mut FsAssetProvider,
-        page: &AtlasPage,
-    ) -> Result<wgpu::TextureView> {
+    pub fn load_page(&self, assets: &mut FsAssetProvider, page: AtlasPage) -> Result<PreparedPage> {
         let bytes = read_asset(assets, page.image.as_str())?;
+        self.prepare_page(page, bytes)
+    }
+
+    fn prepare_page(&self, page: AtlasPage, bytes: AssetBytes) -> Result<PreparedPage> {
         let mut decoder = png::Decoder::new(Cursor::new(bytes.as_ref()));
         decoder.set_transformations(
             png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
@@ -229,43 +288,25 @@ impl Gpu {
             )
             .into());
         }
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("HUD atlas page"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        self.queue.write_texture(
-            texture.as_image_copy(),
-            &pixels[..info.buffer_size()],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: None,
-            },
-            texture.size(),
-        );
-        Ok(texture.create_view(&Default::default()))
+        let texture = upload_srgb_sprite(
+            &self.device,
+            &self.queue,
+            Some("HUD atlas page"),
+            [width, height],
+            &[&pixels[..info.buffer_size()]],
+            TextureSamplerDesc::LINEAR,
+        )?;
+        Ok(PreparedPage {
+            texture,
+            page,
+            bytes,
+        })
     }
 
-    pub fn install_page(&mut self, id: NonZeroU32, view: wgpu::TextureView) {
-        self.renderer.register_external_texture(
-            TextureId(id.get()),
-            ExternalTextureDesc::new(
-                view,
-                ColorTransfer::Linear,
-                AlphaMode::Straight,
-                fret_wgpu::TextureSamplerDesc::LINEAR,
-            ),
-        );
+    pub fn install_page(&mut self, id: NonZeroU32, page: PreparedPage) {
+        self.renderer
+            .register_external_texture(TextureId(id.get()), page.texture);
+        self.sprite_source = Some((id, page.page, page.bytes));
     }
 
     pub fn draw(
@@ -389,9 +430,12 @@ fn instance_glow(source: &str) -> Option<InstanceGlow> {
         return None;
     };
 
-    Validator::new(ValidationFlags::all(), Capabilities::default())
-        .validate(&module)
-        .ok()?;
+    Validator::new(
+        ValidationFlags::all(),
+        Capabilities::default() | Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+    )
+    .validate(&module)
+    .ok()?;
     let declaration = module.constants.get_span(handle).to_range()?;
     let mut code = source.to_owned();
     code.replace_range(declaration, "");

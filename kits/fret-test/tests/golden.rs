@@ -78,3 +78,39 @@ fn reads_srgb_pixels_and_keeps_gpu_counters() {
     assert_eq!(scaled.image.pixel(15, 12), Some([0xff, 0xba, 0x49, 255]));
     assert_eq!(scaled.image.pixel(54, 30), Some([0x23, 0x51, 0x80, 255]));
 }
+
+#[test]
+fn screen_capture_blurs_the_backdrop_of_an_authored_popover() {
+    let source = r##"
+        template "Glass" {
+            box width=64 height=48 bg="#000000" {
+                box width=32 height=48 bg="#ffffff"
+                box layer=popover position=absolute inset-left=16 inset-top=12 width=32 height=24 backdrop-blur=6
+            }
+        }
+    "##;
+    let mut tester =
+        FretTester::mount(parse_blueprint(source).unwrap(), "Glass", (64.0, 48.0), &[]).unwrap();
+    tester.pump(Duration::ZERO).unwrap();
+    assert!(
+        tester
+            .draw_list()
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd, fret_render::DrawCmd::BackdropBlur { radius: 6.0, .. }))
+    );
+    let mut renderer = GoldenRenderer::new().unwrap();
+    let offscreen = renderer.capture(&tester, [64, 48]).unwrap();
+    assert_eq!(offscreen.image.pixel(32, 24), Some([0, 0, 0, 255]));
+    tester.set_screen_overlay(true);
+    tester.pump(Duration::ZERO).unwrap();
+    let screen = renderer.capture(&tester, [64, 48]).unwrap();
+    assert_eq!(screen.image.pixel(31, 8), Some([255; 4]));
+    assert_eq!(screen.image.pixel(32, 8), Some([0, 0, 0, 255]));
+    // The first dark-side pixel receives about 43% linear white, encoded to sRGB.
+    let [r, g, b, a] = screen.image.pixel(32, 24).unwrap();
+    assert!(
+        (171..=181).contains(&r) && [g, b, a] == [r, r, 255],
+        "{r},{g},{b},{a}"
+    );
+}

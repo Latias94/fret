@@ -83,7 +83,7 @@ impl HostEnvironment {
                 "$env.high-contrast",
                 UiValue::Bool(preferences.high_contrast),
             ),
-            ("$env.scale", UiValue::F64(f64::from(input.scale))),
+            ("$env.scale", UiValue::F64(f64::from(input.scale_factor()))),
         ] {
             let path = ui.store.path_with_origin(name, PathOrigin::Token);
             let _ = ui.store.set(path, value);

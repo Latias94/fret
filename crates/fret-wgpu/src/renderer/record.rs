@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, PoisonError};
 
-use fret_render::{BlendMode, ColorTransfer};
+use fret_render::BlendMode;
 
 use super::layers::RecordTarget;
 use super::uniforms::Globals;
@@ -185,14 +185,6 @@ impl WgpuUiRenderer {
         let pass = &mut *recording.pass;
         let retained = &mut recording.retained;
         let frame = state.prepared.as_ref().expect("prepared draw batches");
-        let encoding = target.encoding();
-        let srgb_display = frame.signature.target.color_format().is_srgb()
-            || state.target_encoding == ColorTransfer::Srgb;
-        let glyph_srgb = if target.is_layer {
-            srgb_display
-        } else {
-            encoding == 1
-        };
         let globals = Globals {
             view_proj: target.view_proj,
             local_transform: IDENTITY,
@@ -200,7 +192,11 @@ impl WgpuUiRenderer {
             attachment_size: target.pixels.size.map(|size| size as f32),
             scale_factor: frame.signature.scale,
             hdr_white_scale: target.white_scale(),
-            flags: u32::from(encoding == 2) | (u32::from(glyph_srgb) << 1),
+            flags: Globals::encode_flags(
+                target.encoding() == 2,
+                state.glyph_display_transfer,
+                frame.signature.world_space && !target.is_layer,
+            ),
             primitive_aux_start: state.geometry.instances.extra_start(),
             glyph_tuning: [self.gamma.gamma, self.gamma.contrast],
             reserved: [0; 2],
@@ -222,14 +218,15 @@ impl WgpuUiRenderer {
                 if layer.pixels.is_none() {
                     continue;
                 }
-                if layer.scene {
+                // Every layer blend mode contributes the same source-over alpha to coverage.
+                if !target.coverage_only && layer.uses_parent_scene() {
                     layer_blend = Some(
                         self.backdrop_pipelines
                             .as_ref()
                             .expect("backdrop pipelines")
                             .scene_layer(target.key),
                     );
-                } else if layer.blend_mode != BlendMode::SrcOver {
+                } else if !target.coverage_only && layer.blend_mode != BlendMode::SrcOver {
                     layer_blend = Some(&self.layer_pipelines[&(target.key, layer.blend_mode)]);
                 }
             }
@@ -300,25 +297,44 @@ impl WgpuUiRenderer {
                         pass.set_bind_group(1, binding, &[]);
                     }
                     BatchResources::Backdrop(index) => {
-                        pass.set_pipeline(
-                            self.backdrop_pipelines
-                                .as_ref()
-                                .expect("backdrop pipelines")
-                                .composite(target.key),
-                        );
-                        let backdrop = state.backdrop.as_ref().expect("backdrop state");
-                        let binding = backdrop.binding(*index);
-                        retain(&mut retained.uniforms, Arc::clone(&binding.pin));
-                        pass.set_bind_group(1, &binding.group, &[]);
+                        let pipelines = self
+                            .backdrop_pipelines
+                            .as_ref()
+                            .expect("backdrop pipelines");
+                        if target.coverage_only {
+                            pass.set_pipeline(pipelines.coverage());
+                        } else {
+                            let blend = pipelines.composite(target.key);
+                            pass.set_pipeline(&blend.first);
+                            layer_blend = Some(blend);
+                            let backdrop = state.backdrop.as_ref().expect("backdrop state");
+                            let binding = backdrop.binding(*index);
+                            retain(&mut retained.uniforms, Arc::clone(&binding.pin));
+                            pass.set_bind_group(1, &binding.group, &[]);
+                        }
                     }
                     BatchResources::Layer(id) => {
                         let layer = state.layers.as_ref().expect("layer state").textures[*id]
                             .as_ref()
                             .expect("prepared layer texture");
                         pass.set_pipeline(layer_blend.map_or(&pipelines[3], |blend| &blend.first));
-                        pass.set_bind_group(1, &layer.binding, &[]);
+                        let binding = if target.coverage_only {
+                            layer
+                                .coverage
+                                .as_ref()
+                                .map_or(&layer.binding, |mask| &mask.binding)
+                        } else {
+                            &layer.binding
+                        };
+                        pass.set_bind_group(1, binding, &[]);
                     }
                     BatchResources::Custom(material) => {
+                        let material = if !target.is_layer && target.key != frame.signature.target {
+                            let backdrop = state.backdrop.as_ref().expect("backdrop prefix");
+                            &backdrop.prefix_materials[&batch_index]
+                        } else {
+                            material
+                        };
                         pass.set_pipeline(&material.pipeline);
                         let groups = material
                             .extra_groups
@@ -364,7 +380,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use fret_render::{
-        AlphaMode, Color, DrawList, Icon, IconPath, IconStyle, Rect, TextureId, UiSurface, UvRect,
+        AlphaMode, Color, ColorTransfer, DrawList, Icon, IconPath, IconStyle, Rect, TextureId,
+        UiSurface, UvRect,
     };
 
     use super::*;

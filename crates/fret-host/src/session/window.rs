@@ -126,6 +126,7 @@ fn config_from_capabilities(
 
 fn native_pass(renderer: &WgpuUiRenderer, format: wgpu::TextureFormat) -> UiPassState {
     let mut pass = renderer.create_pass_state();
+    pass.set_glyph_display_transfer(ColorTransfer::Srgb);
     if !format.is_srgb() {
         pass.set_target_encoding(ColorTransfer::Srgb);
     }

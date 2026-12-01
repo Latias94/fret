@@ -1,6 +1,6 @@
 //! Screen-space snapping, transform bounds, and glyph raster coordinates.
 
-use fret_render::{BorderWidths, Rect};
+use fret_render::{Affine2d, PixelSnap};
 
 use crate::atlas::{GlyphRaster, MAX_GLYPH_Q4};
 
@@ -8,8 +8,15 @@ use super::{Bounds, IDENTITY, Matrix};
 
 /// Computes a top-left orthographic matrix for `ScreenOverlay` and `Offscreen` surfaces.
 pub fn ortho_projection(width: f32, height: f32) -> Matrix {
-    let w = width.max(1.0);
-    let h = height.max(1.0);
+    // A cropped layer can span one physical pixel and a fraction of a logical pixel.
+    let extent = |value: f32| {
+        if value > 0.0 {
+            value.max(f32::MIN_POSITIVE)
+        } else {
+            1.0
+        }
+    };
+    let [w, h] = [width, height].map(extent);
     [
         [2.0 / w, 0.0, 0.0, 0.0],
         [0.0, -2.0 / h, 0.0, 0.0],
@@ -18,74 +25,14 @@ pub fn ortho_projection(width: f32, height: f32) -> Matrix {
     ]
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct ScreenSnapContext {
-    scale: [f64; 2],
-    offset: [f64; 2],
+pub(super) fn planar_affine(matrix: Matrix) -> Option<Affine2d> {
+    let [x, y, _, offset] = matrix;
+    affine_xy(matrix)
+        .then(|| Affine2d::from_cols([x[0], x[1]], [y[0], y[1]], [offset[0], offset[1]]))
 }
 
-impl ScreenSnapContext {
-    pub(super) fn for_transform(scale: f32, transform: Matrix) -> Option<Self> {
-        let [x, y, _, offset] = transform;
-        if !affine_xy(transform) {
-            return None;
-        }
-        let (factors, translations) = if x[1] == 0.0 && y[0] == 0.0 {
-            ([x[0], y[1]], [offset[0], offset[1]])
-        } else if x[0] == 0.0 && y[1] == 0.0 {
-            ([x[1], y[0]], [offset[1], offset[0]])
-        } else {
-            return None;
-        };
-        if factors.into_iter().any(|v| v == 0.0 || !v.is_finite())
-            || translations.into_iter().any(|v| !v.is_finite())
-        {
-            return None;
-        }
-        let scale = f64::from(scale);
-        Some(Self {
-            scale: factors.map(|v| f64::from(v) * scale),
-            offset: translations.map(|v| f64::from(v) * scale),
-        })
-    }
-
-    pub(super) fn rect(self, bounds: Rect) -> Rect {
-        let axis = |origin: f32, length: f32, i: usize| {
-            let end = origin + length;
-            if !origin.is_finite() || !end.is_finite() || length <= 0.0 {
-                return (origin, length);
-            }
-            let scale = self.scale[i];
-            let offset = self.offset[i];
-            let snap = |edge: f32| (f64::from(edge) * scale + offset + 0.5).floor();
-            // Form the far edge in layout precision so adjacent authored bounds share it.
-            let start = snap(origin);
-            let end = snap(end);
-            (
-                ((start - offset) / scale) as f32,
-                ((end - start).abs().max(1.0) / scale.abs()) as f32,
-            )
-        };
-        let (x, width) = axis(bounds.x, bounds.width, 0);
-        let (y, height) = axis(bounds.y, bounds.height, 1);
-        Rect::new(x, y, width, height)
-    }
-
-    pub(super) fn border(self, mut border: BorderWidths) -> BorderWidths {
-        let hairline = |width: f32, scale: f64| {
-            let scale = scale.abs();
-            if width.is_finite() && width > 0.0 {
-                ((f64::from(width) * scale + 0.5).floor().max(1.0) / scale) as f32
-            } else {
-                width
-            }
-        };
-        let [x, y] = self.scale;
-        for (width, scale) in border.0.iter_mut().zip([x, x, y, y]) {
-            *width = hairline(*width, scale);
-        }
-        border
-    }
+pub(super) fn screen_snap(scale: f32, matrix: Matrix) -> Option<PixelSnap> {
+    PixelSnap::new(scale, planar_affine(matrix)?)
 }
 
 fn translation_xy(matrix: Matrix) -> Option<[f32; 2]> {
@@ -156,10 +103,13 @@ pub(super) fn material_scissor(
         return None;
     }
     let [left, top, right, bottom] = clip.as_array();
-    let x = ((left * scale).floor() as u32).min(pixel_width);
-    let y = ((top * scale).floor() as u32).min(pixel_height);
-    let right = ((right * scale).ceil() as u32).min(pixel_width);
-    let bottom = ((bottom * scale).ceil() as u32).min(pixel_height);
+    // Match the shader's half-open bounds at physical pixel centers. This also avoids
+    // opening a neighboring column when a snapped edge round-trips through logical units.
+    let edge = |value| (f64::from(value) * f64::from(scale) - 0.5).ceil() as u32;
+    let x = edge(left).min(pixel_width);
+    let y = edge(top).min(pixel_height);
+    let right = edge(right).min(pixel_width);
+    let bottom = edge(bottom).min(pixel_height);
     (x < right && y < bottom).then(|| [x, y, right - x, bottom - y])
 }
 

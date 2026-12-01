@@ -39,10 +39,21 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     let uv = fret_float_word(word + 2u);
     let atlas_size = vec2<f32>(textureDimensions(atlas));
     let image_size = abs(uv.zw - uv.xy) * atlas_size;
+    let fit = (refs.y >> 3u) & 3u;
+    var size = fret_float_word(word).zw;
     var t = input.unit;
+    var outside = false;
+    if fit != 0u && all(image_size > vec2<f32>(0.0)) {
+        // Use the live view extent so a texture swap can reuse prepared instance data.
+        let ratio = size / image_size;
+        let scale = select(max(ratio.x, ratio.y), min(ratio.x, ratio.y), fit == 1u);
+        let fitted = image_size * scale;
+        t = 0.5 + (t - 0.5) * (size / fitted);
+        size = fitted;
+        outside = fit == 1u && (any(t < vec2<f32>(0.0)) || any(t >= vec2<f32>(1.0)));
+    }
     if refs.z != 0u {
         let insets = fret_float_word(fret_aux_record(refs.z));
-        let size = fret_float_word(word).zw;
         let inset_scale = bitcast<f32>(refs.w);
         t = vec2<f32>(slice_axis(t.x, size.x, image_size.x, insets.xy, inset_scale),
                       slice_axis(t.y, size.y, image_size.y, insets.zw, inset_scale)) / max(image_size, vec2<f32>(0.00001));
@@ -54,6 +65,6 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
                           atlas_coord(raw_coord.y, lo.y, hi.y, atlas_size.y));
     let texel = textureSampleGrad(atlas, atlas_sampler, coord, dpdx(raw_coord), dpdy(raw_coord));
     let coverage = fret_clip_coverage(input, refs.x);
-    if coverage == 0.0 { discard; }
+    if coverage == 0.0 || outside { discard; }
     return fret_sampled_color(texel, fret_float_word(word + 1u), refs.y) * coverage;
 }

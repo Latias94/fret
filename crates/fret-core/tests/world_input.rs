@@ -1,0 +1,473 @@
+use fret_core::{
+    ActionId, EventKind, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerEvents,
+    PointerId, Ray3, UiAction, UiTree, WorldPointerRouter, WorldPointerTarget, WorldUiFace,
+    WorldUiPanel, WorldUiQuad, input::PointerPhase,
+};
+use fret_render::{Rect, UiSurface};
+
+const DOWN: PointerPhase = PointerPhase::Down(PointerButton::Primary);
+const MOVE: PointerPhase = PointerPhase::Move([0.0; 2]);
+const UP: PointerPhase = PointerPhase::Up(PointerButton::Primary);
+const RAY: PointerId = PointerId::Ray(7);
+const CLICK: ActionId = ActionId(1);
+const RELEASE: ActionId = ActionId(2);
+
+type Target = WorldPointerTarget<usize>;
+
+fn surface(z: f32) -> UiSurface {
+    UiSurface::WorldSpace3D {
+        width: 100.0,
+        height: 80.0,
+        pixels_per_unit: 50.0,
+        raster_scale: 2.0,
+        model_matrix: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, z, 1.0],
+        ],
+    }
+}
+
+fn ray(x: f32) -> Ray3 {
+    Ray3 {
+        origin: [x, 0.0, 0.0],
+        dir: [0.0, 0.0, -1.0],
+    }
+}
+
+#[test]
+fn affine_columns_match_rendered_logical_pixels_and_mirrored_winding() {
+    let mut surface = surface(-4.0);
+    let UiSurface::WorldSpace3D { model_matrix, .. } = &mut surface else {
+        unreachable!()
+    };
+    // Model X is scaled, reflected and tilted; model Y is scaled and sheared.
+    *model_matrix = [
+        [-2.0, 0.0, 1.0, 0.0],
+        [1.0, 3.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [5.0, 2.0, -4.0, 1.0],
+    ];
+    let quad = WorldUiQuad::from_surface(surface).unwrap();
+    // Rendered pixel (75, 15) is model (0.5, 0.5, 0), then world (4.5, 3.5, -3.5).
+    let ray = Ray3 {
+        origin: [4.5, 3.5, 0.5],
+        dir: [0.0, 0.0, -2.0],
+    };
+    let hit = quad.pick(ray, Some(WorldUiFace::Front)).unwrap();
+    assert_eq!(
+        (hit.x, hit.y, hit.distance, hit.front_facing),
+        (75.0, 15.0, 2.0, false)
+    );
+    assert!(quad.pick(ray, Some(WorldUiFace::Back)).is_none());
+    let outside = Ray3 {
+        origin: [0.5, 3.5, 0.5],
+        ..ray
+    };
+    assert!(quad.pick(outside, None).is_none());
+    let projected = quad.project_capture(outside).unwrap();
+    assert_eq!((projected.x, projected.y), (175.0, 15.0));
+}
+
+#[test]
+fn invalid_panels_and_unprojectable_rays_do_not_acquire_points() {
+    assert!(
+        WorldUiQuad::from_surface(UiSurface::ScreenOverlay {
+            width: 10.0,
+            height: 10.0,
+            scale_factor: 1.0
+        })
+        .is_none()
+    );
+    for column in [[0.0; 4], [f32::NAN, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0]] {
+        let mut invalid = surface(-2.0);
+        if let UiSurface::WorldSpace3D { model_matrix, .. } = &mut invalid {
+            model_matrix[0] = column;
+        }
+        assert!(WorldUiQuad::from_surface(invalid).is_none());
+    }
+    let quad = WorldUiQuad::from_surface(surface(-2.0)).unwrap();
+    for dir in [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [f32::NAN; 3]] {
+        assert!(quad.project_capture(Ray3 { dir, ..ray(0.0) }).is_none());
+    }
+}
+
+struct Surface {
+    tree: UiTree,
+    root: NodeId,
+}
+
+impl Surface {
+    fn new(events: PointerEvents) -> Self {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|s| s.pointer_events = events),
+        );
+        tree.node_mut(root)
+            .unwrap()
+            .set_bounds(Rect::new(0.0, 0.0, 100.0, 80.0))
+            .unwrap();
+        tree.set_event_actions(
+            root,
+            &[(EventKind::Click, CLICK), (EventKind::PointerUp, RELEASE)],
+        );
+        Self { tree, root }
+    }
+
+    fn receives(&mut self, events: PointerEvents) {
+        self.tree
+            .node_mut(self.root)
+            .unwrap()
+            .edit_style(|s| s.pointer_events = events)
+            .unwrap();
+    }
+
+    fn actions(&mut self) -> Vec<ActionId> {
+        self.tree
+            .drain_actions()
+            .filter_map(|a| match a {
+                UiAction::Trigger { action, .. } => Some(action),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+struct Scene {
+    hud: Surface,
+    panels: [Surface; 2],
+    presented: [WorldUiPanel<usize>; 2],
+    events: Vec<(Target, InputEvent)>,
+}
+
+impl Scene {
+    fn new() -> Self {
+        Self {
+            hud: Surface::new(PointerEvents::BoxNone),
+            panels: std::array::from_fn(|_| Surface::new(PointerEvents::Auto)),
+            // Deliberately present the far panel first.
+            presented: [-4.0, -2.0].map(|z| WorldUiPanel {
+                id: usize::from(z == -2.0),
+                quad: WorldUiQuad::from_surface(surface(z)).unwrap(),
+                cull: Some(WorldUiFace::Back),
+            }),
+            events: Vec::new(),
+        }
+    }
+
+    fn dispatch(&mut self, target: Target, event: InputEvent) -> bool {
+        self.events.push((target, event.clone()));
+        let surface = match target {
+            Target::Hud => &mut self.hud,
+            Target::Panel(id) => &mut self.panels[id],
+            Target::Scene => return false,
+        };
+        surface
+            .tree
+            .dispatch_surface_pointer(surface.root, event, Default::default())
+            .consumed
+    }
+
+    fn route(
+        &mut self,
+        router: &mut WorldPointerRouter<usize>,
+        phase: PointerPhase,
+        ray: Ray3,
+        occluder: Option<f32>,
+    ) -> Option<Target> {
+        let panels = self.presented;
+        router.route(
+            phase,
+            [10.0 + ray.origin[0] * 6.0, 10.0],
+            ray,
+            occluder,
+            &panels,
+            |t, e| self.dispatch(t, e),
+        )
+    }
+}
+
+fn router() -> WorldPointerRouter<usize> {
+    WorldPointerRouter::new(PointerId::Mouse, 7)
+}
+
+#[test]
+fn fresh_press_uses_hud_then_nearest_eligible_panel_in_front_of_scene() {
+    let mut scene = Scene::new();
+    let mut router = router();
+    for (hud, near, occluder, expected) in [
+        (
+            PointerEvents::Auto,
+            PointerEvents::Auto,
+            Some(1.0),
+            Target::Hud,
+        ),
+        (
+            PointerEvents::BoxNone,
+            PointerEvents::Auto,
+            None,
+            Target::Panel(1),
+        ),
+        (
+            PointerEvents::BoxNone,
+            PointerEvents::None,
+            None,
+            Target::Panel(0),
+        ),
+        (
+            PointerEvents::BoxNone,
+            PointerEvents::None,
+            Some(3.0),
+            Target::Scene,
+        ),
+        (
+            PointerEvents::BoxNone,
+            PointerEvents::Auto,
+            Some(2.0),
+            Target::Scene,
+        ),
+    ] {
+        scene.hud.receives(hud);
+        scene.panels[1].receives(near);
+        assert_eq!(
+            scene.route(&mut router, DOWN, ray(0.0), occluder),
+            Some(expected)
+        );
+        assert_eq!(
+            scene.route(&mut router, UP, ray(0.0), occluder),
+            Some(expected)
+        );
+        assert_eq!(router.owner(), None);
+    }
+}
+
+#[test]
+fn scene_down_drag_into_either_panel_delivers_zero_ui_clicks() {
+    let mut scene = Scene::new();
+    let mut router = router();
+    assert_eq!(
+        scene.route(&mut router, DOWN, ray(-0.75), Some(1.0)),
+        Some(Target::Scene)
+    );
+    assert!(scene.events.iter().all(|(_, event)| !matches!(
+        event,
+        InputEvent::PointerCancel { .. } | InputEvent::PointerUp { .. }
+    )));
+    scene.events.clear();
+    for phase in [MOVE, UP] {
+        assert_eq!(
+            scene.route(&mut router, phase, ray(0.5), None),
+            Some(Target::Scene)
+        );
+    }
+    assert!(scene.events.iter().all(|(t, _)| *t == Target::Scene));
+    assert!(scene.panels.iter_mut().all(|p| p.actions().is_empty()));
+    assert!(scene.hud.actions().is_empty());
+}
+
+#[test]
+fn panel_drag_beyond_finite_quad_delivers_one_local_terminal_despite_occlusion() {
+    let mut scene = Scene::new();
+    let mut router = router();
+    let panel = Target::Panel(1);
+    assert_eq!(scene.route(&mut router, DOWN, ray(0.0), None), Some(panel));
+    assert!(scene.panels[1].tree.pointer_capture(RAY).is_some());
+    scene.hud.receives(PointerEvents::Auto);
+    scene.events.clear();
+    for phase in [MOVE, UP] {
+        assert_eq!(
+            scene.route(&mut router, phase, ray(2.0), Some(0.5)),
+            Some(panel)
+        );
+    }
+    assert_eq!(scene.route(&mut router, UP, ray(0.0), None), None);
+    assert_eq!(
+        scene.events,
+        vec![
+            (
+                panel,
+                PointerPhase::Move([100.0, 0.0]).at(RAY, [150.0, 40.0])
+            ),
+            (panel, UP.at(RAY, [150.0, 40.0])),
+        ]
+    );
+    assert_eq!(scene.panels[1].actions(), [RELEASE]);
+    assert!(scene.panels[1].tree.pointer_capture(RAY).is_none());
+}
+
+#[test]
+fn parallel_ray_capture_loss_blur_and_retired_surface_cancel_once() {
+    let panel = Target::Panel(1);
+    let mut scene = Scene::new();
+    let mut router = router();
+    for cause in [
+        "parallel",
+        "lostpointercapture",
+        "blur",
+        "surface removed",
+        "missing panel",
+    ] {
+        assert_eq!(scene.route(&mut router, DOWN, ray(0.0), None), Some(panel));
+        scene.events.clear();
+        router.remove_surface(Target::Panel(0), |t, e| scene.dispatch(t, e));
+        match cause {
+            "parallel" => {
+                assert_eq!(
+                    scene.route(
+                        &mut router,
+                        MOVE,
+                        Ray3 {
+                            dir: [1.0, 0.0, 0.0],
+                            ..ray(0.0)
+                        },
+                        None
+                    ),
+                    None
+                );
+            }
+            "surface removed" => {
+                router.remove_surface(panel, |t, e| scene.dispatch(t, e));
+                assert_eq!(
+                    scene.events,
+                    [(panel, InputEvent::PointerCancel { id: RAY })]
+                );
+                assert_eq!(router.owner(), None);
+                let retiring = &mut scene.panels[1];
+                assert!(retiring.tree.pointer_capture(RAY).is_none());
+                assert!(retiring.tree.remove_subtree(retiring.root));
+                scene.panels[1] = Surface::new(PointerEvents::Auto);
+            }
+            "missing panel" => {
+                assert_eq!(
+                    router.route(MOVE, [10.0; 2], ray(0.0), None, &[], |t, e| scene
+                        .dispatch(t, e)),
+                    None
+                );
+            }
+            "blur" => {
+                router.cancel(|t, e| scene.dispatch(t, e));
+                let surface = &mut scene.panels[1];
+                for focused in [false, true] {
+                    let _ = surface.tree.dispatch(
+                        surface.root,
+                        InputEvent::WindowFocus(focused),
+                        Default::default(),
+                    );
+                }
+            }
+            _ => router.cancel(|t, e| scene.dispatch(t, e)),
+        }
+        router.cancel(|t, e| scene.dispatch(t, e));
+        assert_eq!(scene.route(&mut router, UP, ray(0.0), None), None);
+        assert_eq!(
+            scene.events,
+            [(panel, InputEvent::PointerCancel { id: RAY })],
+            "{cause}"
+        );
+        assert_eq!(router.owner(), None);
+        assert!(scene.panels[1].tree.pointer_capture(RAY).is_none());
+        assert!(scene.panels[1].actions().is_empty());
+    }
+    assert_eq!(scene.route(&mut router, DOWN, ray(0.0), None), Some(panel));
+    assert_eq!(scene.route(&mut router, UP, ray(0.0), None), Some(panel));
+    assert_eq!(scene.panels[1].actions(), [RELEASE, CLICK]);
+}
+
+#[test]
+fn unclaimed_chord_button_releases_only_on_its_press_recipient() {
+    let panel = Target::Panel(1);
+    let secondary_down = PointerPhase::Down(PointerButton::Middle);
+    let secondary_up = PointerPhase::Up(PointerButton::Middle);
+    for [first, second] in [[UP, secondary_up], [secondary_up, UP]] {
+        let mut scene = Scene::new();
+        let mut router = router();
+        assert_eq!(scene.route(&mut router, DOWN, ray(0.0), None), Some(panel));
+        assert_eq!(
+            scene.route(&mut router, secondary_down, ray(0.0), None),
+            Some(Target::Scene)
+        );
+        assert_eq!(router.owner(), Some(panel));
+        scene.events.clear();
+        for phase in [first, second] {
+            let target = if matches!(phase, PointerPhase::Up(PointerButton::Primary)) {
+                panel
+            } else {
+                Target::Scene
+            };
+            assert_eq!(
+                scene.route(&mut router, phase, ray(0.0), None),
+                Some(target)
+            );
+        }
+        let releases = scene
+            .events
+            .iter()
+            .filter_map(|(target, event)| match event {
+                InputEvent::PointerUp { button, .. } => Some((*target, *button)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(releases.len(), 2);
+        assert!(releases.contains(&(panel, PointerButton::Primary)));
+        assert!(releases.contains(&(Target::Scene, PointerButton::Middle)));
+        assert_eq!(router.owner(), None);
+        assert_eq!(scene.panels[1].actions(), [RELEASE, CLICK]);
+    }
+
+    let mut scene = Scene::new();
+    let mut router = router();
+    scene.route(&mut router, DOWN, ray(0.0), None);
+    scene.route(&mut router, secondary_down, ray(0.0), None);
+    scene.events.clear();
+    router.cancel(|target, event| scene.dispatch(target, event));
+    assert_eq!(
+        scene.events,
+        [
+            (panel, InputEvent::PointerCancel { id: RAY }),
+            (
+                Target::Scene,
+                InputEvent::PointerCancel {
+                    id: PointerId::Mouse
+                }
+            ),
+        ]
+    );
+    assert_eq!(scene.route(&mut router, secondary_up, ray(0.0), None), None);
+    assert_eq!(scene.route(&mut router, UP, ray(0.0), None), None);
+}
+
+#[test]
+fn passive_hud_secondary_middle_and_wheel_pass_through() {
+    let mut scene = Scene::new();
+    scene.hud.receives(PointerEvents::Auto);
+    scene.hud.tree.set_event_actions(scene.hud.root, &[]);
+    let mut router = router();
+    for button in [PointerButton::Secondary, PointerButton::Middle] {
+        for phase in [PointerPhase::Down(button), PointerPhase::Up(button)] {
+            assert_eq!(
+                scene.route(&mut router, phase, ray(2.0), None),
+                Some(Target::Scene)
+            );
+        }
+    }
+    let wheel = PointerPhase::Wheel([0.0, 10.0], Default::default());
+    assert_eq!(
+        scene.route(&mut router, wheel, ray(2.0), None),
+        Some(Target::Scene)
+    );
+    assert_eq!(
+        scene.route(&mut router, DOWN, ray(2.0), None),
+        Some(Target::Hud)
+    );
+    assert_eq!(
+        scene.route(&mut router, wheel, ray(2.0), None),
+        Some(Target::Scene)
+    );
+    assert_eq!(
+        scene.route(&mut router, UP, ray(2.0), None),
+        Some(Target::Hud)
+    );
+    assert!(scene.hud.actions().is_empty());
+}

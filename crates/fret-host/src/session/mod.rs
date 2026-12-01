@@ -233,6 +233,7 @@ fn frame_input(root: NodeId, surface: UiSurface, dt: f32) -> SurfaceFrameInput {
         surface.scale_factor(),
         dt,
     )
+    .for_surface(surface)
 }
 
 fn app_measure(

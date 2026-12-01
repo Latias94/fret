@@ -2,7 +2,7 @@
 const MONOCHROME_TEXT: u32 = 0u;
 const COLOR_BITMAP: u32 = 1u;
 const LINEAR_ICON: u32 = 2u;
-const FRET_GLYPH_SRGB: u32 = 2u;
+const FRET_GLYPH_DISPLAY_SRGB: u32 = 2u;
 
 @group(1) @binding(0) var atlas: texture_2d<f32>;
 @group(1) @binding(1) var atlas_sampler: sampler;
@@ -28,9 +28,8 @@ fn glyph_coverage(mask: f32, color: vec3<f32>) -> f32 {
     if fret_globals.glyph_tuning.x != 1.0 {
         coverage = pow(coverage, 1.0 / max(fret_globals.glyph_tuning.x, 0.00001));
     }
-    if (fret_globals.flags & FRET_GLYPH_SRGB) != 0u {
-        // Hardware sRGB and its isolated layers blend in linear light. Interpolate
-        // the display-space edge weight between dark-on-white and light-on-black.
+    if (fret_globals.flags & FRET_GLYPH_DISPLAY_SRGB) != 0u {
+        // Interpolate the display-space edge weight between dark-on-white and light-on-black.
         let linear = fret_srgb_to_linear(vec3<f32>(coverage, 1.0 - coverage, 0.0));
         coverage = mix(1.0 - linear.y, linear.x, lightness);
     }
@@ -43,8 +42,13 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     let refs = fret_instances[word + 2u];
     let texel_min = vec2<f32>(vec2<u32>(refs.y & 0xffffu, refs.y >> 16u));
     let texel_max = vec2<f32>(vec2<u32>(refs.z & 0xffffu, refs.z >> 16u));
-    let uv = mix(texel_min, texel_max, input.unit) / vec2<f32>(textureDimensions(atlas));
-    let texel = textureSample(atlas, atlas_sampler, uv);
+    let pos = mix(texel_min, texel_max, input.unit);
+    var texel: vec4<f32>;
+    if (fret_globals.flags & FRET_WORLD_RASTER_FILTER) != 0u {
+        texel = fret_sample_raster_tile(atlas, atlas_sampler, pos, texel_min, texel_max, dpdx(pos), dpdy(pos));
+    } else {
+        texel = textureSampleLevel(atlas, atlas_sampler, pos / vec2<f32>(textureDimensions(atlas)), 0.0);
+    }
     let clip = fret_clip_coverage(input, refs.x);
     if clip == 0.0 { discard; }
     let color = fret_float_word(word + 1u);

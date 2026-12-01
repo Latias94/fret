@@ -42,6 +42,7 @@ struct App {
 
 struct Windowed {
     window: Arc<Window>,
+    proxy: EventLoopProxy<()>,
     instance: wgpu::Instance,
     surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
@@ -69,6 +70,10 @@ impl ApplicationHandler<()> for App {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, (): ()) {
         if let Some(state) = &mut self.state {
+            if state.live.gpu.errors.is_lost() {
+                state.window.request_redraw();
+                return;
+            }
             match state.live.reload() {
                 Ok(Some(reload)) => {
                     let shader = match reload.shader {
@@ -114,7 +119,12 @@ impl ApplicationHandler<()> for App {
             }
             WindowEvent::Occluded(false) => state.window.request_redraw(),
             WindowEvent::RedrawRequested => {
-                if let Err(error) = state.redraw() {
+                if state.live.gpu.errors.is_lost() {
+                    if let Err(error) = state.recover_gpu() {
+                        self.startup_error = Some(error);
+                        event_loop.exit();
+                    }
+                } else if let Err(error) = state.redraw() {
                     eprintln!("HUD frame failed ({error})");
                 }
             }
@@ -273,26 +283,15 @@ impl Windowed {
         let surface = instance.create_surface(window.clone())?;
         let adapter = adapter(&instance, Some(&surface))?;
         let size = window.inner_size();
-        let mut config = surface
-            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-            .ok_or("no compatible HUD surface configuration")?;
-        if let Some(format) = surface
-            .get_capabilities(&adapter)
-            .formats
-            .into_iter()
-            .find(wgpu::TextureFormat::is_srgb)
-        {
-            config.format = format;
-        }
+        let mut config = surface_config(&surface, &adapter, size)?;
         let gpu = Gpu::new(&adapter, config.format)?;
         let limit = gpu.device.limits().max_texture_dimension_2d;
         let [width, height] = renderable_size(size, limit);
         config.width = width.max(1);
         config.height = height.max(1);
         surface.configure(&gpu.device, &config);
-        let live = Live::new(gpu, root, move || {
-            let _ = proxy.send_event(());
-        })?;
+        watch_gpu(&gpu, proxy.clone());
+        let live = Live::new(gpu, root, wake_loop(proxy.clone()))?;
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let gamepads = match gilrs::Gilrs::new() {
             Ok(gamepads) => Some(gamepads),
@@ -307,6 +306,7 @@ impl Windowed {
         let coordinates = SurfaceCoordinates::new([width, height], window.scale_factor(), 1.0);
         Ok(Self {
             window,
+            proxy,
             instance,
             surface: Some(surface),
             config,
@@ -318,6 +318,31 @@ impl Windowed {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             gamepads,
         })
+    }
+
+    fn recover_gpu(&mut self) -> Result<()> {
+        self.surface = None;
+        let instance = wgpu::Instance::default();
+        let surface = instance.create_surface(self.window.clone())?;
+        let adapter = adapter(&instance, Some(&surface))?;
+        let size = self.window.inner_size();
+        let mut config = surface_config(&surface, &adapter, size)?;
+        let gpu = self.live.gpu.rebuild(&adapter, config.format)?;
+        watch_gpu(&gpu, self.proxy.clone());
+        let pixels @ [width, height] =
+            renderable_size(size, gpu.device.limits().max_texture_dimension_2d);
+        config.width = width.max(1);
+        config.height = height.max(1);
+        surface.configure(&gpu.device, &config);
+        self.instance = instance;
+        self.config = config;
+        self.surface = Some(surface);
+        self.live.gpu = gpu;
+        self.inner_size = size;
+        self.coordinates.pixels = pixels;
+        self.window.request_redraw();
+        let _ = self.proxy.send_event(());
+        Ok(())
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -419,6 +444,35 @@ impl Windowed {
         }
         Ok(())
     }
+}
+
+fn surface_config(
+    surface: &wgpu::Surface<'_>,
+    adapter: &wgpu::Adapter,
+    size: PhysicalSize<u32>,
+) -> Result<wgpu::SurfaceConfiguration> {
+    let mut config = surface
+        .get_default_config(adapter, size.width.max(1), size.height.max(1))
+        .ok_or("no compatible HUD surface configuration")?;
+    if let Some(format) = surface
+        .get_capabilities(adapter)
+        .formats
+        .into_iter()
+        .find(wgpu::TextureFormat::is_srgb)
+    {
+        config.format = format;
+    }
+    Ok(config)
+}
+
+fn wake_loop(proxy: EventLoopProxy<()>) -> impl Fn() + Send + 'static {
+    move || {
+        let _ = proxy.send_event(());
+    }
+}
+
+fn watch_gpu(gpu: &Gpu, proxy: EventLoopProxy<()>) {
+    gpu.observe_loss(wake_loop(proxy));
 }
 
 fn renderable_size(size: PhysicalSize<u32>, limit: u32) -> [u32; 2] {

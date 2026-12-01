@@ -6,6 +6,7 @@
 pub mod atlas;
 pub mod batch;
 pub mod renderer;
+mod sprite;
 #[cfg(feature = "vello")]
 pub mod vello_layer;
 
@@ -18,6 +19,7 @@ pub use renderer::{
     RenderError, RendererCapabilities, StagingUploadToken, TextureLease, TextureSamplerDesc,
     UiPassState, UiRenderPass, WgpuUiRenderer, ortho_projection,
 };
+pub use sprite::{SpriteUploadError, upload_srgb_sprite};
 #[cfg(feature = "vello")]
 pub use vello_layer::{
     VelloLayerError, VelloLayerFormat, VelloLayerId, VelloLayerOptions, VelloLayerRenderer,

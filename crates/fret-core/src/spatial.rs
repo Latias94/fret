@@ -1,10 +1,10 @@
 //! Parent-relative layout geometry and its forward surface projection.
 
-use fret_render::{Affine2d, ClipShape, Corners, Rect};
+use fret_render::{Affine2d, ClipContour, ClipShape, PixelSnap, Rect};
 use slotmap::{SecondaryMap, SparseSecondaryMap};
 use smallvec::SmallVec;
 
-use crate::{NodeId, UiTree, layout::scroll::clip_rect, value::update};
+use crate::{NodeId, UiTree, value::update};
 
 #[derive(Debug, Default)]
 pub(crate) struct SpatialCache {
@@ -207,14 +207,20 @@ impl UiTree {
 
     pub(crate) fn child_clip_shape(&self, id: NodeId, bounds: Rect) -> Option<ClipShape> {
         let axes = self.styles.flags[id].clip_axes();
-        (axes != [false; 2]).then(|| {
-            let corners = if axes == [true; 2] {
-                self.styles.visual[id].corners
-            } else {
-                Corners::default()
-            };
-            ClipShape::new(clip_rect(bounds, axes), corners)
-        })
+        (axes != [false; 2]).then(|| self.padding_clip(id, bounds, axes))
+    }
+
+    pub(crate) fn padding_clip(&self, id: NodeId, bounds: Rect, axes: [bool; 2]) -> ClipShape {
+        ClipShape::padding_box(
+            bounds,
+            self.styles.visual[id].corners,
+            self.styles.painted_border(id),
+            axes,
+        )
+    }
+
+    pub(crate) fn clip_snap(&self, world: Affine2d) -> Option<PixelSnap> {
+        PixelSnap::new(self.layout.clip_scale?, world)
     }
 
     pub(crate) fn clip_in_surface(&self, id: NodeId) -> Option<Rect> {
@@ -223,20 +229,28 @@ impl UiTree {
 
     fn clip_in_surface_except(&self, id: NodeId, except: impl Fn(NodeId) -> bool) -> Option<Rect> {
         let mut path: SmallVec<[NodeId; 16]> = self.ancestors(id).skip(1).collect();
-        let mut clip = clip_rect(Rect::default(), [false; 2]);
-        let mut parent = None;
+        let mut clip = ClipContour::UNBOUNDED;
+        let mut origin = None;
         let mut world = Affine2d::IDENTITY;
         while let Some(node) = path.pop() {
-            world = world.compose(self.parent_affine(node, parent)?);
-            let bounds = self.local_bounds(node)?;
-            let clip_box = Rect::new(0.0, 0.0, bounds.width, bounds.height);
+            let bounds = match origin {
+                Some(origin) => self.local_bounds(node)?.translated(origin),
+                None => self.bounds(node)?,
+            };
+            if let Some(local) = self.affine_for_bounds(node, bounds) {
+                world = world.compose(local);
+            }
             if !except(node)
-                && let Some(shape) = self.child_clip_shape(node, clip_box)
+                && let Some(shape) = self.child_clip_shape(node, bounds)
             {
-                clip = clip.intersection(world.bounds(shape.bounds))?;
+                let contour = shape.resolve(self.clip_snap(world));
+                if contour.is_empty() {
+                    return None;
+                }
+                clip = clip.intersection(contour.coarse_bounds(world))?;
             }
             world = self.child_space(node, world);
-            parent = Some(node);
+            origin = Some([bounds.x, bounds.y]);
         }
         Some(clip)
     }

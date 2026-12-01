@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeSet, ops::Range};
 
-use fret_render::Rect;
+use fret_render::{Affine2d, Rect};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -50,7 +50,7 @@ impl Footprints {
     ) -> bool {
         self.siblings.clear();
         // Self-paint precedes the child clip and scroll. Each command participates separately.
-        for rect in self_paint(tree, node, bounds)
+        for rect in self_paint(tree, node, bounds, spatial.0)
             .into_iter()
             .filter_map(|rect| visible_in(rect, node_space))
         {
@@ -106,8 +106,13 @@ impl Footprints {
             let mut footprint = if let Some(&cached) = self.subtrees.get(&index) {
                 cached
             } else if paint_opacity(tree.styles.flags[node.id].opacity) > 0.0
-                && let Some(bounds) = node.bounds(tree, Some(parent_origin))
+                && let Some(rect) = node.rect(tree, Some(parent_origin))
             {
+                let child_clip = node
+                    .has_children
+                    .then(|| tree.child_clip_shape(node.id, rect))
+                    .flatten();
+                let bounds = PaintBounds { rect, child_clip };
                 if index + 1 == node.end {
                     node_footprint(tree, node.id, bounds, None, spatial)
                 } else {
@@ -154,10 +159,14 @@ fn node_footprint(
     if has_transforms {
         children = children.map(|rect| rect.translated(tree.visual_scroll_offset(id).map(|v| -v)));
     }
-    if let Some(shape) = child_clip {
-        children = children.and_then(|rect| rect.intersection(shape.bounds));
+    if let Some(shape) = child_clip
+        && (!has_transforms || tree.layout.clip_scale.is_none())
+    {
+        let contour = shape.resolve(tree.clip_snap(Affine2d::IDENTITY));
+        children =
+            children.and_then(|rect| rect.intersection(contour.coarse_bounds(Affine2d::IDENTITY)));
     }
-    let mut footprint = self_paint(tree, id, bounds)
+    let mut footprint = self_paint(tree, id, bounds, has_transforms)
         .into_iter()
         .chain([overlay_bounds(overlay, id, bounds)])
         .fold(children, union);
@@ -167,13 +176,21 @@ fn node_footprint(
     footprint.filter(|&rect| has_area(rect))
 }
 
-fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect) -> [Option<Rect>; 3] {
+fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, has_transforms: bool) -> [Option<Rect>; 3] {
     if !has_area(bounds) {
         return [None; 3];
     }
     let style = super::PaintStyle::new(tree, id);
+    let snap = |rect: Rect| {
+        if has_transforms {
+            rect
+        } else {
+            tree.clip_snap(Affine2d::IDENTITY)
+                .map_or(rect, |snap| snap.rect(rect))
+        }
+    };
     let quad = paints_quad(&style, quad_shadow(&style))
-        .then(|| bounds.outset(Default::default(), quad_outset(&style)));
+        .then(|| snap(bounds).outset(Default::default(), quad_outset(&style)));
     // Text uses its layout box. The renderer accounts for rasterized glyph extents.
     let content = match &tree.kinds[id] {
         NodeKind::Text(text)
@@ -183,16 +200,18 @@ fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect) -> [Option<Rect>; 3] {
             Some(bounds)
         }
         NodeKind::RichText(text) if !text.text.is_empty() => Some(bounds),
-        NodeKind::Icon(_) if style.visual.text_color.a > 0.0 => tree.content_bounds(id),
-        NodeKind::Sprite { .. } if style.visual.tint.a > 0.0 => Some(bounds),
+        NodeKind::Icon(icon) if style.visual.text_color.a > 0.0 => tree
+            .content_bounds(id)
+            .map(|bounds| icon.paint_bounds(snap(bounds))),
+        NodeKind::Sprite { .. } if style.visual.tint.a > 0.0 => Some(snap(bounds)),
         NodeKind::Viewport { .. } if style.visual.tint.a > 0.0 => {
-            Some(tree.viewport_content_rect(id).unwrap_or(bounds))
+            Some(snap(tree.viewport_content_rect(id).unwrap_or(bounds)))
         }
         NodeKind::Custom { vertex_count, .. } if *vertex_count > 0 => Some(bounds),
         _ => None,
     };
     let backdrop = paints_backdrop(tree, id, style.backdrop_blur);
-    [quad, content, backdrop.then_some(bounds)].map(|rect| rect.filter(|&rect| has_area(rect)))
+    [quad, content, backdrop.then(|| snap(bounds))].map(|rect| rect.filter(|&rect| has_area(rect)))
 }
 
 fn visible_in(rect: Option<Rect>, (clip, offset): ClipSpace) -> Option<Rect> {
