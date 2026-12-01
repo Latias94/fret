@@ -542,6 +542,12 @@ records! {
     }
 }
 
+// AccessKit requires every window to start hidden until its adapter is attached. On macOS,
+// wgpu 30 checks NSWindow occlusionState and returns SurfaceError::Occluded while hidden, so
+// macOS must reveal the window immediately after attaching AccessKit instead of waiting for
+// the first presented frame.
+pub(super) const DEFER_WINDOW_REVEAL: bool = !cfg!(target_os = "macos");
+
 pub(super) fn window_attributes(config: &HostConfig) -> WindowAttributes {
     let attributes = Window::default_attributes()
         .with_title(&config.title)
@@ -569,6 +575,9 @@ impl HostSession {
                 if let Some(gpu) = &self.gpu && let Some(graphics) = WindowGpu::new(surface, gpu, size)? {
                     window.install_gpu(graphics, size);
                 }
+            }
+            if !DEFER_WINDOW_REVEAL {
+                window.window.set_visible(true);
             }
             self.native.insert(window.window.id(), id);
             self.windows.insert(id, window);

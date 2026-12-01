@@ -266,6 +266,9 @@ impl<A: HostApp> Driver<A> {
             Acquire::Occluded => {
                 if window.revealed {
                     self.cancel_presentation(event_loop, id);
+                } else if window.window.is_visible() != Some(true) {
+                    window.window.set_visible(true);
+                    window.window.request_redraw();
                 }
                 return Ok(());
             }
@@ -419,7 +422,9 @@ impl<A: HostApp> Driver<A> {
         }
         if !window.revealed {
             window.revealed = true;
-            window.window.set_visible(true);
+            if window.window.is_visible() != Some(true) {
+                window.window.set_visible(true);
+            }
         }
         let stats = ui.frame_stats;
         if suboptimal {

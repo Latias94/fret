@@ -243,3 +243,11 @@ fn read_pixel(
     let bytes = readback.get_mapped_range(..).unwrap();
     bytes[..4].try_into().unwrap()
 }
+
+#[test]
+fn initial_window_visibility_respects_accesskit_and_macos_reveal_policy() {
+    let config = super::HostConfig::new("Fret", 640, 480);
+    let attrs = super::window_attributes(&config);
+    assert!(!attrs.visible);
+    assert_eq!(super::DEFER_WINDOW_REVEAL, !cfg!(target_os = "macos"));
+}
