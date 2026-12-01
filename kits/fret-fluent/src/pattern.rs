@@ -1,16 +1,27 @@
-use std::{fmt::Write as _, io::Write as _};
-
-use fluent_bundle::{FluentValue, types::FluentNumber};
+use fluent_bundle::{
+    FluentArgs, FluentResource, FluentValue, concurrent::FluentBundle, resolver::Scope,
+    types::FluentNumberOptions,
+};
 use fluent_syntax::{ast, unicode::unescape_unicode_to_string};
 use fret_data::{UiValue, i18n::L10nRequest};
-use intl_pluralrules::{PluralCategory, PluralRules, operands::PluralOperands};
+use intl_pluralrules::PluralCategory;
 
-use crate::FormatError;
+use crate::{
+    FormatError,
+    number::{Number, NumberRules, NumericLiteral},
+};
+
+pub(crate) struct RenderOptions<'a> {
+    pub(crate) rules: &'a NumberRules,
+    pub(crate) formatter_bundle: Option<&'a FluentBundle<FluentResource>>,
+    pub(crate) use_isolating: bool,
+    pub(crate) number_enabled: bool,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Argument<'a> {
     Text(&'a str),
-    Number(f64),
+    Number(Number),
 }
 
 impl<'a> Argument<'a> {
@@ -19,8 +30,10 @@ impl<'a> Argument<'a> {
             UiValue::Str(text) => Some(Self::Text(text)),
             UiValue::Bool(true) => Some(Self::Text("true")),
             UiValue::Bool(false) => Some(Self::Text("false")),
-            UiValue::I64(number) => Some(Self::Number(*number as f64)),
-            UiValue::F64(number) if number.is_finite() => Some(Self::Number(*number)),
+            UiValue::I64(number) => Some(Self::Number(Number::Integer(*number))),
+            UiValue::F64(number) if number.is_finite() => {
+                Some(Self::Number(Number::Float(*number)))
+            }
             _ => None,
         }
     }
@@ -28,7 +41,7 @@ impl<'a> Argument<'a> {
     pub(crate) fn into_fluent(self) -> FluentValue<'a> {
         match self {
             Self::Text(text) => text.into(),
-            Self::Number(number) => number.into(),
+            Self::Number(number) => number.into_fluent(FluentNumberOptions::default()),
         }
     }
 
@@ -51,14 +64,34 @@ enum Element {
 }
 
 enum Expression {
-    Literal(Box<str>),
-    Variable(Box<str>),
+    Inline(Inline),
     Select {
-        name: Box<str>,
+        selector: Inline,
         variants: Box<[Variant]>,
         default: usize,
     },
 }
+
+enum Inline {
+    Text(Box<str>),
+    Number(Box<NumericLiteral>),
+    Variable(Box<str>),
+    NumberCall(Box<NumberCall>),
+}
+
+struct NumberCall {
+    input: Inline,
+    options: FluentNumberOptions,
+}
+
+enum Resolved<'a> {
+    Text(&'a str),
+    Number(Number, &'a FluentNumberOptions),
+    InvalidNumber,
+}
+
+static DEFAULT_NUMBER_OPTIONS: std::sync::LazyLock<FluentNumberOptions> =
+    std::sync::LazyLock::new(FluentNumberOptions::default);
 
 struct Variant {
     key: VariantKey,
@@ -66,7 +99,7 @@ struct Variant {
 }
 
 enum VariantKey {
-    Number(FluentNumber),
+    Number(NumericLiteral),
     Identifier(Box<str>, Option<PluralCategory>),
 }
 
@@ -105,7 +138,7 @@ impl Pattern {
         &'a self,
         req: &L10nRequest<'_>,
         out: &mut String,
-        rules: &PluralRules,
+        options: &RenderOptions<'_>,
     ) -> Result<(), FormatError<'a>> {
         for element in self.0.iter() {
             match element {
@@ -114,11 +147,12 @@ impl Pattern {
                     expression,
                     isolate,
                 } => {
-                    if *isolate {
+                    let isolate = *isolate && options.use_isolating;
+                    if isolate {
                         out.push('\u{2068}');
                     }
-                    expression.write(req, out, rules)?;
-                    if *isolate {
+                    expression.write(req, out, options)?;
+                    if isolate {
                         out.push('\u{2069}');
                     }
                 }
@@ -137,26 +171,9 @@ impl Expression {
             expression = inner;
         }
         match expression {
-            Expression::Inline(InlineExpression::StringLiteral { value }) => Some(Self::Literal(
-                unescape_unicode_to_string(value)
-                    .into_owned()
-                    .into_boxed_str(),
-            )),
-            Expression::Inline(InlineExpression::NumberLiteral { value }) => Some(Self::Literal(
-                value
-                    .parse::<FluentNumber>()
-                    .ok()?
-                    .as_string()
-                    .into_owned()
-                    .into_boxed_str(),
-            )),
-            Expression::Inline(InlineExpression::VariableReference { id }) => {
-                Some(Self::Variable(id.name.into()))
-            }
-            Expression::Select {
-                selector: InlineExpression::VariableReference { id },
-                variants,
-            } => {
+            Expression::Inline(inline) => Some(Self::Inline(Inline::compile(inline)?)),
+            Expression::Select { selector, variants } => {
+                let selector = Inline::compile(selector)?;
                 let default = variants.iter().position(|variant| variant.default)?;
                 let variants = variants
                     .iter()
@@ -166,7 +183,7 @@ impl Expression {
                                 VariantKey::Identifier(name.into(), plural_keyword(name))
                             }
                             ast::VariantKey::NumberLiteral { value } => {
-                                VariantKey::Number(value.parse().ok()?)
+                                VariantKey::Number(NumericLiteral::parse(value)?)
                             }
                         };
                         Some(Variant {
@@ -176,12 +193,11 @@ impl Expression {
                     })
                     .collect::<Option<Box<[_]>>>()?;
                 Some(Self::Select {
-                    name: id.name.into(),
+                    selector,
                     variants,
                     default,
                 })
             }
-            _ => None,
         }
     }
 
@@ -189,40 +205,141 @@ impl Expression {
         &'a self,
         req: &L10nRequest<'_>,
         out: &mut String,
-        rules: &PluralRules,
+        options: &RenderOptions<'_>,
     ) -> Result<(), FormatError<'a>> {
         match self {
-            Self::Literal(text) => out.push_str(text),
-            Self::Variable(name) => match Argument::get(req, name)? {
-                Argument::Text(text) => out.push_str(text),
-                Argument::Number(number) => write!(out, "{number}")?,
-            },
+            Self::Inline(inline) => {
+                if let Inline::Text(text) = inline {
+                    out.push_str(text);
+                } else {
+                    inline
+                        .resolve(req, options.number_enabled)?
+                        .write(out, options.formatter_bundle)?;
+                }
+            }
             Self::Select {
-                name,
+                selector,
                 variants,
                 default,
             } => {
-                let matched = match Argument::get(req, name)? {
-                    Argument::Text(text) => variants.iter().find(|variant| {
+                let matched = match selector.resolve(req, options.number_enabled)? {
+                    Resolved::Text(text) => variants.iter().find(|variant| {
                         matches!(&variant.key, VariantKey::Identifier(name, _) if name.as_ref() == text)
                     }),
-                    Argument::Number(number) => {
-                        let number = FluentNumber::from(number);
+                    Resolved::Number(number, number_options) => {
                         let mut category = None;
                         variants.iter().find(|variant| match &variant.key {
-                            VariantKey::Number(key) => key == &number,
+                            VariantKey::Number(key) => {
+                                &key.options == number_options && number.matches(key.number)
+                            }
                             VariantKey::Identifier(_, Some(key)) => category
-                                .get_or_insert_with(|| select_cardinal(rules, number.value))
+                                .get_or_insert_with(|| number.select(options.rules.for_type(number_options.r#type), number_options))
                                 .as_ref() == Some(key),
                             VariantKey::Identifier(_, None) => false,
                         })
                     }
+                    Resolved::InvalidNumber => None,
                 };
                 matched
                     .unwrap_or(&variants[*default])
                     .value
-                    .write(req, out, rules)?;
+                    .write(req, out, options)?;
             }
+        }
+        Ok(())
+    }
+}
+
+impl Inline {
+    fn compile(inline: &ast::InlineExpression<&str>) -> Option<Self> {
+        use ast::InlineExpression;
+        match inline {
+            InlineExpression::StringLiteral { value } => Some(Self::Text(
+                unescape_unicode_to_string(value)
+                    .into_owned()
+                    .into_boxed_str(),
+            )),
+            InlineExpression::NumberLiteral { value } => {
+                Some(Self::Number(Box::new(NumericLiteral::parse(value)?)))
+            }
+            InlineExpression::VariableReference { id } => Some(Self::Variable(id.name.into())),
+            InlineExpression::FunctionReference { id, arguments } if id.name == "NUMBER" => {
+                let [input] = arguments.positional.as_slice() else {
+                    return None;
+                };
+                let input = match input {
+                    InlineExpression::NumberLiteral { .. }
+                    | InlineExpression::VariableReference { .. } => Self::compile(input)?,
+                    _ => return None,
+                };
+                let mut options = match &input {
+                    Self::Number(literal) => literal.options.clone(),
+                    _ => FluentNumberOptions::default(),
+                };
+                let named = arguments
+                    .named
+                    .iter()
+                    .map(|arg| {
+                        let value = match &arg.value {
+                            InlineExpression::StringLiteral { value } => {
+                                unescape_unicode_to_string(value).into()
+                            }
+                            InlineExpression::NumberLiteral { value } => {
+                                FluentValue::try_number(value)
+                            }
+                            _ => return None,
+                        };
+                        Some((arg.name.name, value))
+                    })
+                    .collect::<Option<FluentArgs<'_>>>()?;
+                options.merge(&named);
+                Some(Self::NumberCall(Box::new(NumberCall { input, options })))
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve<'value, 'pattern: 'value>(
+        &'pattern self,
+        req: &L10nRequest<'value>,
+        number_enabled: bool,
+    ) -> Result<Resolved<'value>, FormatError<'pattern>> {
+        match self {
+            Self::Text(text) => Ok(Resolved::Text(text)),
+            Self::Number(literal) => Ok(Resolved::Number(literal.number, &literal.options)),
+            Self::Variable(name) => match Argument::get(req, name)? {
+                Argument::Text(text) => Ok(Resolved::Text(text)),
+                Argument::Number(number) => Ok(Resolved::Number(number, &DEFAULT_NUMBER_OPTIONS)),
+            },
+            Self::NumberCall(call) => {
+                if !number_enabled {
+                    return Err(FormatError::MissingNumberFunction);
+                }
+                match call.input.resolve(req, number_enabled)? {
+                    Resolved::Number(number, _) => Ok(Resolved::Number(number, &call.options)),
+                    _ => Ok(Resolved::InvalidNumber),
+                }
+            }
+        }
+    }
+}
+
+impl Resolved<'_> {
+    fn write(
+        self,
+        out: &mut String,
+        formatter_bundle: Option<&FluentBundle<FluentResource>>,
+    ) -> std::fmt::Result {
+        match (self, formatter_bundle) {
+            (Self::InvalidNumber, _) => out.push_str("NUMBER()"),
+            (Self::Text(text), None) => out.push_str(text),
+            (Self::Number(number, options), None) => number.write(out, options)?,
+            (Self::Text(text), Some(bundle)) => {
+                FluentValue::from(text).write(out, &Scope::new(bundle, None, None))?;
+            }
+            (Self::Number(number, options), Some(bundle)) => number
+                .into_fluent(options.clone())
+                .write(out, &Scope::new(bundle, None, None))?,
         }
         Ok(())
     }
@@ -239,29 +356,4 @@ fn plural_keyword(name: &str) -> Option<PluralCategory> {
         "other" => Some(OTHER),
         _ => None,
     }
-}
-
-fn select_cardinal(rules: &PluralRules, number: f64) -> Option<PluralCategory> {
-    let absolute = number.abs();
-    if absolute.fract() == 0.0 {
-        return rules
-            .select(PluralOperands {
-                n: absolute,
-                i: absolute as u64,
-                v: 0,
-                w: 0,
-                f: 0,
-                t: 0,
-            })
-            .ok();
-    }
-
-    // Rust's decimal f64 Display fits in this buffer, including leading zeros for subnormals.
-    // intl_pluralrules uses the same representation via to_string() for its f64 conversion.
-    const DISPLAY_CAPACITY: usize = 384;
-    let mut bytes = [0; DISPLAY_CAPACITY];
-    let mut remaining = bytes.as_mut_slice();
-    write!(&mut remaining, "{number}").ok()?;
-    let len = DISPLAY_CAPACITY - remaining.len();
-    rules.select(str::from_utf8(&bytes[..len]).ok()?).ok()
 }

@@ -3,7 +3,7 @@ resolver = "2"
 
 [package]
 name = "fret-bench"
-version = "0.2.0"
+version = "0.1.0"
 edition = "2024"
 publish = false
 autobins = false
@@ -30,11 +30,11 @@ memory-stats = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 font-test-data = { version = "0.10", optional = true }
-fret-core = { path = "../../crates/fret-core", optional = true }
-fret-data = { path = "../../crates/fret-data", optional = true }
-fret-render = { path = "../../crates/fret-render", optional = true }
-fret-wgpu = { path = "../../crates/fret-wgpu", optional = true }
-fret-widgets = { path = "../../crates/fret-widgets", optional = true }
+fret-core = { version = "0.1.0", path = "../../crates/fret-core", optional = true }
+fret-data = { version = "0.1.0", path = "../../crates/fret-data", optional = true }
+fret-render = { version = "0.1.0", path = "../../crates/fret-render", optional = true }
+fret-wgpu = { version = "0.1.0", path = "../../crates/fret-wgpu", optional = true }
+fret-widgets = { version = "0.1.0", path = "../../crates/fret-widgets", optional = true }
 pollster = { version = "1", optional = true }
 wgpu = { version = "=30.0.2", optional = true }
 egui = { version = "=0.37.0", features = ["default_fonts"], optional = true }

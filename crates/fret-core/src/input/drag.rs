@@ -55,6 +55,9 @@ impl DragSession {
 impl UiTree {
     accessors! {
         pub fn drag_session(&self) -> Option<&DragSession> = self.input.drag.as_ref();
+        /// Whether the source has a live drag, including one transferred to another tree.
+        pub fn drag_source_active(&self, source: NodeId) -> bool = self.kind(source).is_some()
+            && self.input.drag_lifetimes.get(&source).is_some_and(|life| Arc::weak_count(life) > 0);
         pub fn drag_over(&self) -> Option<(NodeId, DropZone)> = self.input.drag_over;
         pub(super) fn pointer_drag(&self, id: PointerId) -> Option<&DragSession> = self.drag_session().filter(|drag| drag.pointer == id);
         pub(crate) fn drag_surface(&self) -> Option<NodeId> = self.layers().surface(self.input.drag_preview?);
@@ -272,20 +275,26 @@ impl UiTree {
             if !target.accepts.contains(&kind) || self.eligibility(id).is_disabled() {
                 return None;
             }
-            let [x, y] = self.node_inverse(id)?.point(point);
+            let [left, top] = self.node_inverse(id)?.point(point);
             let rect = self.bounds(id)?;
-            let third = (y - rect.y) / rect.height * 3.0;
-            let zone = match target.vertical_zones {
-                true if third < 1.0 => DropZone::Before,
-                true if third >= 2.0 => DropZone::After,
+            if rect.width <= 0.0
+                || rect.height <= 0.0
+                || !rect.contains(left, top)
+                || !self.can_interact_in(root, id, Interaction::Pointer)
+            {
+                return None;
+            }
+            let third = match target.zones {
+                super::DropZones::Inside => 1.0,
+                super::DropZones::Horizontal => (left - rect.x) / rect.width * 3.0,
+                super::DropZones::Vertical => (top - rect.y) / rect.height * 3.0,
+            };
+            let zone = match third {
+                third if third < 1.0 => DropZone::Before,
+                third if third >= 2.0 => DropZone::After,
                 _ => DropZone::Inside,
             };
-            (rect.width > 0.0
-                && rect.height > 0.0
-                && rect.contains(x, y)
-                && self.can_interact_in(root, id, Interaction::Pointer)
-                && allowed(id, zone))
-            .then_some((id, zone))
+            allowed(id, zone).then_some((id, zone))
         };
         for id in self.routed_ancestors(root, hit) {
             if let Some(hit) = drop_hit(id) {
@@ -398,7 +407,9 @@ mod tests {
         };
 
         start(&mut origin, 5.0);
+        assert!(origin.drag_source_active(source));
         release(&mut origin, root);
+        assert!(!origin.drag_source_active(source));
         assert!(origin.input.drag_lifetimes.is_empty());
 
         start(&mut origin, 5.0);
@@ -409,7 +420,9 @@ mod tests {
             .resume_drag_session(receiver_root, session, [15.0, 5.0])
             .unwrap();
         assert!(origin.input.drag_lifetimes.contains_key(&source));
+        assert!(origin.drag_source_active(source));
         release(&mut receiver, receiver_root);
+        assert!(!origin.drag_source_active(source));
 
         start(&mut origin, 55.0);
         assert!(origin.input.drag_lifetimes.contains_key(&other));

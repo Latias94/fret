@@ -1,38 +1,45 @@
 tokens {
-    surface.base "#ecf0f5"
-    surface.raised "#ffffff"
-    surface.elevated "#f6f8fb"
+    surface.base "#ffffff"
+    surface.raised "#fafafa"
+    surface.elevated "#f4f4f5"
     surface.overlay "#ffffff"
     surface.input "#ffffff"
-    text.primary "#162338"
-    text.secondary "#3e5068"
-    text.muted "#54677e"
-    text.disabled "#6e7b8d"
-    text.on-accent "#ffffff"
-    accent.primary "#244d9c"
-    accent.hover "#1d4189"
-    accent.active "#183572"
-    accent.subtle "#dbe8ff"
-    border.subtle "#e1e7ef"
-    border.default "#b8c4d4"
-    border.strong "#72849d"
-    border.focus "#2165ce"
-    status.info "#245994"
-    status.success "#20654c"
-    status.warning "#854f15"
-    status.danger "#ae3046"
+    text.primary "#09090b"
+    text.secondary "#3f3f46"
+    text.muted "#71717a"
+    text.disabled "#a1a1aa"
+    text.on-accent "#fafafa"
+    accent.primary "#18181b"
+    accent.hover "#27272a"
+    accent.active "#09090b"
+    accent.subtle "#f4f4f5"
+    accent.brand "#2563eb"
+    border.subtle "#00000010"
+    border.default "#0000001a"
+    border.strong "#0000002e"
+    border.focus "#71717a66"
+    rim.highlight "#ffffffcc"
+    shadow.overlay "#09090b33"
+    status.info "#2563eb"
+    status.success "#15803d"
+    status.warning "#b45309"
+    status.danger "#dc2626"
+    status.success-tint "#15803d20"
+    status.warning-tint "#b4530920"
+    status.danger-tint "#dc262620"
+    control.height 36
     space.xs 4
     space.sm 8
     space.md 12
     space.lg 16
     space.xl 24
-    radius.sm 4
-    radius.md 6
-    radius.lg 10
+    radius.sm 6
+    radius.md 8
+    radius.lg 12
     radius.pill 999
     font.ui "sans-serif"
     font.mono "monospace"
-    font.size-sm 11
-    font.size-md 13
+    font.size-sm 13
+    font.size-md 14
     font.size-lg 16
 }

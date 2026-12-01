@@ -2,7 +2,8 @@
 
 use std::borrow::Cow;
 
-use smol_str::{SmolStr, format_smolstr};
+pub use smol_str::SmolStr;
+use smol_str::format_smolstr;
 
 use crate::{macros::data_records, value::UiValue};
 

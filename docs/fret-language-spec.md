@@ -1,6 +1,8 @@
 # `.fret` Language Reference (KDL v2)
 
-Fret UI files (`.fret`) are pure **KDL 2.0.0** documents parsed directly by `kdl = "6"` (`fret-data`).
+Fret `0.1.0` UI files (`.fret`) use **KDL v2**. `fret-data` has its own borrowing parser with a
+128-level nesting limit and source-located diagnostics. Typed colors and lengths come from Fret's
+property schema rather than the KDL parser.
 Fret reconciles layouts, styles, semantic tokens, motion, cues, localization, and bindings in place
 without recompiling Rust. Invalid reloads leave the live UI intact.
 
@@ -27,7 +29,7 @@ without recompiling Rust. Invalid reloads leave the live UI intact.
 | --- | --- | --- |
 | `import` | `import "theme.fret"` / `import "@fret-ui/app/button.fret" as="ui"` | Multi-file composition via hostless `AssetProvider`; tracked for transitive hot-reload |
 | `tokens` | `tokens { surface.base "#101419"; accent.primary "#77f5df"; }` | Base design tokens lowered into `PathOrigin::Token` |
-| `theme` | `theme "amber" { tokens { ... }; style ".panel" { ... }; }` | Runtime-switchable theme overlay (tokens + style overrides) |
+| `theme` | `theme "amber" { tokens { ... }; style ".panel" { ... }; }` | Runtime-switchable overlay; `color-scheme=light` or `color-scheme=dark` follows the host's shared token |
 | `style` | `style ".btn:hover" { bg $accent.hover; transition bg "160ms" ease-out; }` | Selector rules, pseudo-states, transitions, animations, and cues |
 | `state` | `state "draft_note" "Hello"` | UI-local state defaults (`PathOrigin::Local`), preserved across hot-reload |
 | `computed` | `computed "hp_pct" "{clamp(player.hp / player.max_hp, 0, 1)}"` | Glitch-free static-DAG derived paths evaluated in topological `rank` order |
@@ -104,10 +106,11 @@ template Field {
 
 `labelled-by` and `described-by` each refer to one explicit `id` with a `#` prefix. A link can point
 forward or across containers in the same template instance and keyed `for` row. Each mount, `use`
-instance, and row has its own scope. Projected slot content links within the scope where it is
-inserted and evaluates expressions in its caller's scope. Missing, ambiguous, and self references
-resolve to an empty link. Mount reconciliation updates the links when targets appear, disappear,
-or change on reload.
+instance, and row has its own scope. Ordinary slot content keeps the caller's link scope. A scoped
+slot with exported arguments can pass a reference to a node in the projecting template, for
+example `slot control label_ref="#field-label"`. Ordinary nested wrappers preserve that link scope.
+Missing, ambiguous, and self references resolve to an empty link. Mount reconciliation updates
+the links when targets appear, disappear, or change on reload.
 
 `aria-label` sets the accessible name and `aria-invalid` accepts a boolean. `#true` sets the invalid
 semantics flag and matches `:invalid`. Supported `role` values include `box`, `text`, `textbox`,
@@ -159,6 +162,7 @@ Use `host_slot id="viewport_tools"` for a plain host container in a trusted moun
 - **Layout (`taffy 0.16`)** includes `display` (`none|flex|grid`), `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, and `aspect-ratio` (a positive width-to-height ratio). Flex and positioning properties include `direction` (`ltr|rtl|inherit`), `flex-direction` (`row|column|row-reverse|column-reverse`), `flex-wrap` (`wrap|no-wrap|wrap-reverse`), `flex-grow`, `flex-shrink`, `align-items` (`start|center|end|stretch`), `justify-content` (`start|center|end|space-between|space-around|space-evenly`), `position` (`relative|absolute`), `gap`, `border-width`, and edge groups `padding`, `margin`, `inset` with `-start`, `-end`, `-top`, `-bottom`, `-left`, `-right`.
 - **Overflow** accepts `visible|clip|hidden|scroll`. `overflow` sets both axes. `overflow-x` and `overflow-y` set individual axes. Each axis uses its winning declaration in cascade order, including reactive values. `overscroll-behavior=contain` stops scroll chaining at the container boundary. The default is `auto`. Use `clip-children=#true` to clip children on both axes.
 - **Visual & Hit-Test** properties include `background` (`bg`), `border-color`, `radius`, `shadow-blur`, `text-color` (`color`), `tint`, `opacity` (`0.0..=1.0`), `cursor` (for example `auto`, `pointer`, `text`, `ew-resize`), `pointer-events` (`auto|box-none|none`), `stop-propagation` (`#true|#false`), `z-index`, `focusable` (`#true|#false`), `tab-index`, `translate-x`, `translate-y`, `scale-x`, `scale-y`, and `rotation`.
+- Use `hit-slop` with a length to expand a pointer target on all four sides without changing layout or paint. For example, `width 1; hit-slop 2.5` makes a 6px-wide divider target. Ancestor clips and input eligibility still apply.
 - **Quad decoration** supports `border-style` (`solid|dashed`) and a one-physical-pixel `rim-color` highlight along the top inner edge. `ring-color`, `ring-width`, and `ring-offset` paint an outer ring around a visible quad. `shadow-color`, `shadow-offset-x`, `shadow-offset-y`, and `shadow-spread` shape the shadow. Positive `shadow-blur` casts an outer shadow and negative values cast an inset shadow. `gradient-start` and `gradient-end` set the fill colors, with `gradient-angle` measured clockwise from positive X in radians. `backdrop-blur` supplies a logical-pixel radius to a floating screen popover, menu, or modal.
 - **Isolated compositing** uses `isolation` (`auto|isolate`) and `blend-mode` (`src-over|multiply|screen|additive`). A faded node with overlapping paint, including its own background and content or children, also isolates under `auto`. The renderer applies group opacity once after drawing its contents.
 - **Initial dialog focus** uses `autofocus=#true` on a descendant. A modal picks the first available candidate in tree order when it opens. An available `Layer::initial_focus` supplied by the host takes precedence.
@@ -189,7 +193,7 @@ boolean binding. Descendants match `:disabled` while an ancestor is disabled. A 
 
 ## 6. The 36 Canonical Semantic Tokens (`ADR-0009`)
 
-Official `.fret` registries (`fret-ui-app`, `fret-ui-studio`) and portable third-party themes bind strictly to these 36 semantic tokens:
+Official `.fret` registries (`fret-ui-app`, `fret-ui-studio`) share these 36 semantic tokens. A registry may add names for its own density, rim treatment, tinted statuses, and axes. Import its templates and themes under the same alias to isolate those names, for example `$app::control.height` and `$studio::control.height`.
 
 | Group | Canonical Token Names |
 | --- | --- |
@@ -201,6 +205,8 @@ Official `.fret` registries (`fret-ui-app`, `fret-ui-studio`) and portable third
 | **Space (5)** | `space.xs`, `space.sm`, `space.md`, `space.lg`, `space.xl` |
 | **Radius (4)** | `radius.sm`, `radius.md`, `radius.lg`, `radius.pill` |
 | **Font (5)** | `font.ui`, `font.mono`, `font.size-sm`, `font.size-md`, `font.size-lg` |
+
+Trusted documents may register one `theme` per system color scheme. On mount and flush, Fret selects the layer matching the host-owned `$env.color-scheme` token; explicitly supplied `set_themes` layers apply afterward. With no recognized host value, only the base and explicit layers apply. A single scheme layer can import both registries' corresponding palettes with different aliases. Sandboxed modules cannot register automatic system theme layers.
 
 ---
 

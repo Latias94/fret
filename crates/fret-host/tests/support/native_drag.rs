@@ -42,7 +42,7 @@ fn ordinary_drag_can_drop_on_the_same_tree_after_moving_windows() {
         target,
         Some(DropTarget {
             accepts: [kind].into_iter().collect(),
-            vertical_zones: false,
+            zones: Default::default(),
         }),
     );
     let button = PointerButton::Primary;

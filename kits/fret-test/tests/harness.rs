@@ -1,15 +1,16 @@
 use std::time::Duration;
 
 use fret_core::{
-    InputEvent, NodeKind, NodeStyle, PointerButton, PointerId, UiAction,
+    ActionId, EventKind, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerId,
+    PseudoState, UiAction,
     input::{
         CueTrigger, DragKindId, DragPayload, DropTarget, KeyCode, KeyStroke, PointerCapture,
         PointerPhase,
     },
     layout::{Length, Position, ViewportMetrics},
-    semantics::SemanticsRole,
+    semantics::{SemanticsFlags, SemanticsNumeric, SemanticsRole},
 };
-use fret_data::parse_blueprint;
+use fret_data::{DataStore, PathOrigin, UiValue, parse_blueprint};
 use fret_test::{Budget, Finder, FretTester, TestError, check_a11y_invariants, ddmin};
 
 const SOURCE: &str = r##"
@@ -100,6 +101,186 @@ fn navigation_only_nodes_can_be_unnamed_and_command_targets_still_need_labels() 
 }
 
 #[test]
+fn a11y_checks_the_targets_of_public_relationships() {
+    let mut ui = tester();
+    ui.pump(Duration::ZERO).unwrap();
+    let mut snapshot = ui.snapshot();
+    let target = Finder::Label("Save").find(&snapshot)[0];
+    let target_index = snapshot
+        .nodes
+        .iter()
+        .position(|node| node.id == target)
+        .unwrap();
+    let owner = snapshot.nodes[target_index].parent.unwrap();
+    let owner_index = snapshot
+        .nodes
+        .iter()
+        .position(|node| node.id == owner)
+        .unwrap();
+    let semantics = &mut snapshot.nodes[owner_index].semantics;
+    semantics.described_by = Some(target);
+    semantics.controls = vec![target];
+    semantics.active_descendant = Some(target);
+    check_a11y_invariants(&snapshot).unwrap();
+
+    let mut invalid = snapshot.clone();
+    let semantics = &mut invalid.nodes[owner_index].semantics;
+    semantics.described_by = Some(NodeId::default());
+    semantics.active_descendant = Some(owner);
+    semantics.controls.extend([target, NodeId::default()]);
+    let errors = check_a11y_invariants(&invalid).unwrap_err();
+    for expected in [
+        "invalid described_by",
+        "invalid active_descendant",
+        "invalid controls",
+        "duplicate controls",
+    ] {
+        assert!(
+            errors.iter().any(|error| error.contains(expected)),
+            "{expected}: {errors:?}"
+        );
+    }
+
+    snapshot.nodes[target_index]
+        .semantics
+        .flags
+        .insert(SemanticsFlags::DISABLED);
+    snapshot.nodes[target_index].semantics.actions = Default::default();
+    let errors = check_a11y_invariants(&snapshot).unwrap_err();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("invalid active_descendant"));
+}
+
+#[test]
+fn a11y_checks_unique_test_ids_and_finite_numeric_ranges() {
+    let mut ui = tester();
+    ui.pump(Duration::ZERO).unwrap();
+    let mut snapshot = ui.snapshot();
+    let valid = SemanticsNumeric {
+        min: 2.0,
+        max: 2.0,
+        value: 2.0,
+        step: 0.0,
+    };
+    snapshot.nodes[0].semantics.numeric = Some(valid);
+    snapshot.nodes[0].semantics.test_id = Some("first".into());
+    snapshot.nodes[1].semantics.test_id = Some("second".into());
+    check_a11y_invariants(&snapshot).unwrap();
+
+    for numeric in [
+        SemanticsNumeric {
+            value: f64::NAN,
+            ..valid
+        },
+        SemanticsNumeric {
+            max: f64::INFINITY,
+            ..valid
+        },
+        SemanticsNumeric { min: 3.0, ..valid },
+        SemanticsNumeric {
+            value: 3.0,
+            ..valid
+        },
+        SemanticsNumeric {
+            step: -1.0,
+            ..valid
+        },
+    ] {
+        snapshot.nodes[0].semantics.numeric = Some(numeric);
+        let errors = check_a11y_invariants(&snapshot).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("SemanticsNumeric")),
+            "{numeric:?}: {errors:?}"
+        );
+    }
+    snapshot.nodes[0].semantics.numeric = Some(valid);
+    snapshot.nodes[1].semantics.test_id = Some("first".into());
+    let errors = check_a11y_invariants(&snapshot).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("duplicates test_id \"first\""))
+    );
+}
+
+#[test]
+fn raw_dispatch_leaves_actions_and_cues_for_the_caller() {
+    let mut ui = tester();
+    ui.pump(Duration::ZERO).unwrap();
+    let save = Finder::Label("Save").find(&ui.snapshot())[0];
+    let mouse = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    for phase in [PointerPhase::Down(button), PointerPhase::Up(button)] {
+        ui.dispatch_raw(phase.at(mouse, [48.0, 12.0]));
+    }
+    assert!(matches!(
+        ui.tree.pending_actions(),
+        [UiAction::Trigger { source, .. }] if *source == save
+    ));
+    assert!(matches!(
+        ui.tree.drain_cues().collect::<Vec<_>>().as_slice(),
+        [cue] if cue.source == save && cue.trigger == CueTrigger::Click
+    ));
+    ui.pump(Duration::ZERO).unwrap();
+    let output = ui.take_output();
+    assert_eq!(output.actions.len(), 1);
+    assert!(output.cues.is_empty());
+    assert!(ui.take_output().actions.is_empty());
+}
+
+#[test]
+fn hover_and_drag_steps_enter_before_press_and_end_at_the_sum_of_deltas() {
+    let source = SOURCE.replace(
+        "on-click=\"test.save\"",
+        "\n        button label=\"Destination\" width=96 height=24",
+    );
+    let mut ui =
+        FretTester::mount(parse_blueprint(&source).unwrap(), "Test", (96.0, 64.0), &[]).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    let finder = Finder::Label("Save");
+    let save = finder.find(&ui.snapshot())[0];
+    let destination = Finder::Label("Destination").find(&ui.snapshot())[0];
+    let enter = ActionId(10);
+    let down = ActionId(11);
+    ui.tree.set_event_actions(
+        save,
+        &[
+            (EventKind::PointerEnter, enter),
+            (EventKind::PointerDown, down),
+        ],
+    );
+
+    ui.hover(&finder, true).unwrap();
+    assert!(ui.tree.pseudo_state(save).contains(PseudoState::HOVERED));
+    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+    assert!(
+        matches!(ui.take_output().actions.as_slice(), [UiAction::Trigger { action, .. }] if *action == enter)
+    );
+    ui.dispatch(InputEvent::PointerLeave {
+        id: PointerId::Mouse,
+    });
+    ui.pump(Duration::ZERO).unwrap();
+
+    ui.drag_steps(&finder, &[[8.0, 7.0], [0.0, 7.0]], true)
+        .unwrap();
+    assert!(matches!(
+        ui.take_output().actions.as_slice(),
+        [UiAction::Trigger { action: first, .. }, UiAction::Trigger { action: second, .. }]
+            if (*first, *second) == (enter, down)
+    ));
+    assert!(
+        ui.tree
+            .pseudo_state(destination)
+            .contains(PseudoState::HOVERED)
+    );
+    let frame = ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(frame.stats.input_events, 5);
+    assert_eq!(frame.elapsed, Duration::ZERO);
+}
+
+#[test]
 fn blocked_pointer_gestures_report_the_hit_without_firing() {
     let mut ui = tester();
     let container = ui.tree.children(ui.root())[0];
@@ -115,6 +296,9 @@ fn blocked_pointer_gestures_report_the_hit_without_firing() {
     ui.tree.append_child(container, blocker).unwrap();
     ui.pump(Duration::ZERO).unwrap();
     let finder = Finder::Label("Save");
+    assert!(
+        matches!(ui.hover(&finder, true), Err(TestError::Missed { hit: Some(id), .. }) if id == blocker)
+    );
     assert!(
         matches!(ui.click(&finder, true), Err(TestError::Missed { hit: Some(id), .. }) if id == blocker)
     );
@@ -176,7 +360,7 @@ fn checked_pointer_gestures_cannot_take_an_existing_mouse_drag() {
         container,
         Some(DropTarget {
             accepts: [kind].into_iter().collect(),
-            vertical_zones: false,
+            zones: Default::default(),
         }),
     );
     let mouse = PointerId::Mouse;
@@ -235,6 +419,99 @@ fn viewport_changes_refresh_retained_paint() {
     assert!(ui.pump(Duration::ZERO).unwrap().repainted);
     assert_eq!(ui.tree.bounds(label), bounds);
     assert_eq!(ui.draw_list().glyphs()[0].key.size_px_q4, 20 * 16);
+
+    for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert!(matches!(
+            ui.set_scale_factor(invalid),
+            Err(TestError::ScaleFactor(_))
+        ));
+    }
+    assert!(!ui.needs_paint());
+    ui.set_scale_factor(2.0).unwrap();
+    assert!(ui.needs_paint());
+    ui.layout();
+    assert_eq!(ui.tree.bounds(label), bounds);
+    assert!(ui.pump(Duration::ZERO).unwrap().repainted);
+    assert_eq!(ui.draw_list().glyphs()[0].key.size_px_q4, 40 * 16);
+    ui.check_retained_paint().unwrap();
+    ui.set_scale_factor(2.0).unwrap();
+    assert!(!ui.pump(Duration::ZERO).unwrap().repainted);
+}
+
+#[test]
+fn env_is_available_at_mount_and_tracks_logical_viewport_and_dpi() {
+    let source = r#"
+        template "Test" {
+            box {
+                text "Compact" when="{$env.bp == 'sm'}"
+                text "Wide" when="{$env.bp == 'md'}"
+            }
+        }
+    "#;
+    let mut store = DataStore::new();
+    let theme = store.path_with_origin("$env.color-scheme", PathOrigin::Token);
+    assert!(store.set(theme, "dark".into()));
+    let mut ui = FretTester::mount_with_store(
+        parse_blueprint(source).unwrap(),
+        "Test",
+        (639.0, 80.0),
+        &[],
+        store,
+    )
+    .unwrap();
+    assert_eq!(Finder::Label("Compact").find(&ui.snapshot()).len(), 1);
+    let mut viewport = ViewportMetrics::new([640.0, 100.0]);
+    viewport.safe_area.top = 4.0;
+    viewport.safe_area.left = 8.0;
+    ui.set_viewport(viewport);
+    ui.set_scale_factor(1.5).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(Finder::Label("Compact").find(&ui.snapshot()).is_empty());
+    assert_eq!(Finder::Label("Wide").find(&ui.snapshot()).len(), 1);
+    for (key, value) in [
+        ("$env.vw", UiValue::F64(640.0)),
+        ("$env.vh", UiValue::F64(100.0)),
+        ("$env.safe-top", UiValue::F64(4.0)),
+        ("$env.safe-left", UiValue::F64(8.0)),
+        ("$env.bp", "md".into()),
+        ("$env.scale", UiValue::F64(1.5)),
+        ("$env.color-scheme", "dark".into()),
+    ] {
+        let path = ui.store.find_path(key).unwrap();
+        assert_eq!(ui.store.origin(path), Some(PathOrigin::Token));
+        assert_eq!(ui.store.get(path), Some(&value), "{key}");
+    }
+    assert!(!ui.needs_paint());
+    assert!(ui.store.set(theme, "light".into()));
+    assert!(ui.needs_paint());
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(!ui.needs_paint());
+}
+
+#[test]
+fn pump_keeps_the_inclusive_double_click_window_exact() {
+    for (overrun, expect_double) in [(Duration::ZERO, true), (Duration::from_nanos(1), false)] {
+        let mut ui = tester();
+        ui.pump(Duration::ZERO).unwrap();
+        let finder = Finder::Label("Save");
+        let save = finder.find(&ui.snapshot())[0];
+        let double = ActionId(10);
+        ui.tree
+            .set_event_actions(save, &[(EventKind::DoubleClick, double)]);
+        ui.click(&finder, true).unwrap();
+        ui.take_output();
+        for _ in 0..10 {
+            ui.pump(Duration::from_millis(50)).unwrap();
+        }
+        ui.pump(overrun).unwrap();
+        assert_eq!(ui.tree.input_time(), ui.elapsed().as_secs_f64());
+        ui.click(&finder, true).unwrap();
+        let fired =
+            ui.take_output().actions.iter().any(
+                |action| matches!(action, UiAction::Trigger { action, .. } if *action == double),
+            );
+        assert_eq!(fired, expect_double);
+    }
 }
 
 #[test]
@@ -328,6 +605,16 @@ fn minimizes_a_repro_without_reordering_operations() {
     );
     assert_eq!(ddmin(&[10], |_| false), None);
     assert_eq!(ddmin(&[10], |_| true), Some(Vec::new()));
+}
+
+#[test]
+fn ddmin_can_keep_a_failing_partition_when_all_single_removals_pass() {
+    let input = [0, 1, 2, 3, 4, 5, 6, 7];
+    assert_eq!(
+        ddmin(&input, |candidate| candidate == input
+            || candidate == [2, 3]),
+        Some(vec![2, 3])
+    );
 }
 
 #[cfg(feature = "allocations")]

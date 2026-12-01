@@ -1,171 +1,117 @@
 use std::ops::Range;
 
-use fret_widgets::virtual_list::{ScrollAnchor, SegmentTree, SizeModel, StickyHeader, VirtualAxis};
-use virtualizer::{VirtualRange, VirtualizerOptions};
-use virtualizer_adapter::Controller;
+use fret_widgets::virtual_list::{
+    ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, StickyHeader, VirtualAxis,
+};
 
 use crate::GridError;
 
-// Upstream sizes are u32. Its prefixes must also round-trip through our f64 coordinates.
-const EXACT_INTEGER_LIMIT: f64 = (1u64 << 53) as f64;
-
 #[derive(Debug)]
-pub(crate) struct Axis {
-    fret: VirtualAxis,
-    upstream: Option<Controller<u64>>,
-    bands: usize,
-    lanes: usize,
+pub(crate) enum Axis {
+    Direct(VirtualAxis),
+    Sectioned(FlowRows),
 }
 
 #[derive(Debug)]
 pub(crate) struct Window {
     pub visible: Range<usize>,
     pub overscanned: Range<usize>,
-    pub extras: Vec<usize>,
     pub sticky: Option<StickyHeader>,
 }
 
 impl Axis {
-    pub fn uniform(count: usize, lanes: usize, size: f64) -> Result<Self, GridError> {
-        let fret = VirtualAxis::new(count, lanes, SizeModel::Uniform(size))
-            .ok_or(GridError::InvalidSize)?;
-        Ok(Self {
-            fret,
-            upstream: None,
-            bands: count.div_ceil(lanes),
-            lanes,
-        })
+    pub fn uniform(bands: usize, size: f64) -> Result<Self, GridError> {
+        uniform(bands, size).map(Self::Direct)
     }
 
-    pub fn variable(sizes: Vec<f64>, use_upstream: bool) -> Result<Self, GridError> {
+    pub fn variable(sizes: Vec<f64>) -> Result<Self, GridError> {
         let bands = sizes.len();
-        let integer_sizes = use_upstream
-            .then(|| {
-                sizes
-                    .iter()
-                    .copied()
-                    .map(integer_size)
-                    .collect::<Option<Vec<_>>>()
-            })
-            .flatten();
         let sizes = SegmentTree::new(sizes).ok_or(GridError::InvalidSize)?;
-        let fret =
-            VirtualAxis::new(bands, 1, SizeModel::Variable(sizes)).ok_or(GridError::InvalidSize)?;
-        let upstream = integer_sizes
-            .filter(|_| fret.total_size() < EXACT_INTEGER_LIMIT)
-            .map(|sizes| {
-                Controller::new(VirtualizerOptions::new(bands, move |index| sizes[index]))
-            });
-        Ok(Self {
-            fret,
-            upstream,
-            bands,
-            lanes: 1,
-        })
+        VirtualAxis::new(bands, 1, SizeModel::Variable(sizes))
+            .map(Self::Direct)
+            .ok_or(GridError::InvalidSize)
     }
 
     pub fn len(&self) -> usize {
-        self.bands
+        match self {
+            Self::Direct(axis) => axis.item_count(),
+            Self::Sectioned(rows) => rows.bands,
+        }
     }
 
     pub fn total(&self) -> f64 {
-        self.fret.total_size()
+        self.prefix(self.len())
     }
 
     pub fn prefix(&self, band: usize) -> f64 {
-        self.upstream.as_ref().map_or_else(
-            || self.fret.prefix(band),
-            |up| {
-                up.virtualizer()
-                    .item_start(band)
-                    .unwrap_or_else(|| up.virtualizer().total_size()) as f64
-            },
-        )
+        match self {
+            Self::Direct(axis) => axis.prefix(band),
+            Self::Sectioned(rows) => rows.prefix(band),
+        }
     }
 
     fn lookup(&self, offset: f64) -> usize {
-        if let Some(up) = &self.upstream {
-            // All band boundaries are integers. Upstream clamps out-of-range offsets to
-            // the last item, whereas the half-open grid interval ends at `bands`.
-            if offset >= self.total() {
-                self.bands
-            } else {
-                up.virtualizer()
-                    .index_at_offset(offset as u64)
-                    .unwrap_or(self.bands)
-            }
-        } else {
-            self.fret.lookup(offset)
+        match self {
+            Self::Direct(axis) => axis.lookup(offset),
+            Self::Sectioned(rows) => rows.lookup(offset),
         }
     }
 
     pub fn overlapping(&self, start: f64, end: f64) -> Range<usize> {
         let start = start.max(0.0);
         let end = end.min(self.total());
+        let first = self.lookup(start);
         if end <= start {
-            return 0..0;
+            return first..first;
         }
         let last = self.lookup(end);
-        self.lookup(start)..last + usize::from(self.prefix(last) < end)
+        first..last + usize::from(self.prefix(last) < end)
     }
 
-    pub fn plan(
-        &self,
-        scroll: f64,
-        viewport: f64,
-        anchor: ScrollAnchor,
-        overscan: usize,
-        headers: &[usize],
-        pins: &[usize],
-    ) -> Window {
-        if let Some(up) = &self.upstream
-            && let Some(viewport) = integer_size(viewport)
-            && scroll.fract() == 0.0
-            && anchor == ScrollAnchor::Start
-            && headers.is_empty()
-            && pins.is_empty()
-        {
-            let VirtualRange {
-                start_index,
-                end_index,
-            } = up.virtualizer().visible_range_for(scroll as u64, viewport);
-            let visible = start_index..end_index;
-            let overscanned = if visible.is_empty() {
-                visible.clone()
-            } else {
-                start_index.saturating_sub(overscan)
-                    ..end_index.saturating_add(overscan).min(self.bands)
-            };
+    pub fn plan(&self, scroll: f64, viewport: f64, overscan: usize, sticky: bool) -> Window {
+        if let Self::Direct(axis) = self {
+            let frame = axis.begin_frame(scroll, viewport, ScrollAnchor::Start);
+            let plan = axis.plan(&frame, overscan, &[], &[]);
             return Window {
-                visible,
-                overscanned,
-                extras: Vec::new(),
+                visible: plan.visible,
+                overscanned: plan.window,
                 sticky: None,
             };
         }
-
-        let frame = self.fret.begin_frame(scroll, viewport, anchor);
-        let pins: Vec<_> = pins
-            .iter()
-            .copied()
-            .filter(|&band| band < self.bands)
-            .map(|band| band * self.lanes)
-            .collect();
-        let plan = self.fret.plan(&frame, overscan, headers, &pins);
-        let bands =
-            |range: Range<usize>| range.start.div_ceil(self.lanes)..range.end.div_ceil(self.lanes);
-        let mut extras: Vec<_> = plan
-            .pinned_indices
-            .into_iter()
-            .map(|i| i / self.lanes)
-            .collect();
-        extras.sort_unstable();
+        let visible = self.overlapping(scroll, scroll + viewport);
+        let overscanned = if visible.is_empty() {
+            visible.clone()
+        } else {
+            visible.start.saturating_sub(overscan)
+                ..visible.end.saturating_add(overscan).min(self.len())
+        };
+        let sticky = match self {
+            Self::Sectioned(rows) if sticky && !visible.is_empty() => {
+                rows.sticky(visible.start, scroll)
+            }
+            _ => None,
+        };
         Window {
-            visible: bands(plan.visible),
-            overscanned: bands(plan.window),
-            extras,
-            sticky: plan.sticky,
+            visible,
+            overscanned,
+            sticky,
         }
+    }
+
+    pub fn reveal(&self, band: usize, scroll: f64, viewport: f64) -> Option<f64> {
+        if let Self::Direct(axis) = self {
+            return axis.scroll_to_index(band, ScrollAlign::Nearest, scroll, viewport);
+        }
+        if band >= self.len() {
+            return None;
+        }
+        let start = self.prefix(band);
+        let end = self.prefix(band + 1) - viewport;
+        Some(
+            scroll
+                .clamp(start.min(end), start.max(end))
+                .clamp(0.0, (self.total() - viewport).max(0.0)),
+        )
     }
 
     pub fn resize(
@@ -176,44 +122,186 @@ impl Axis {
         viewport: f64,
         anchor: ScrollAnchor,
     ) -> Result<f64, GridError> {
-        if band >= self.bands {
+        let Self::Direct(axis) = self else {
+            return Err(GridError::LayoutMismatch);
+        };
+        if band >= axis.item_count() {
             return Err(GridError::OutOfBounds);
         }
-        let frame = self.fret.begin_frame(scroll, viewport, anchor);
-        self.fret.resize(band, size).ok_or(GridError::InvalidSize)?;
-
-        if let Some(up) = &mut self.upstream {
-            if let Some(size) =
-                integer_size(size).filter(|_| self.fret.total_size() < EXACT_INTEGER_LIMIT)
-            {
-                let captured = if let Some(viewport) = integer_size(viewport)
-                    && anchor == ScrollAnchor::Start
-                    && scroll.fract() == 0.0
-                {
-                    up.virtualizer_mut()
-                        .set_viewport_and_scroll_clamped(viewport, scroll as u64);
-                    up.capture_first_visible_anchor()
-                } else {
-                    None
-                };
-                up.virtualizer_mut().measure_unadjusted(band, size);
-                if let Some(mut captured) = captured {
-                    if captured.key == band as u64 {
-                        captured.offset_in_viewport =
-                            captured.offset_in_viewport.min(u64::from(size));
-                    }
-                    up.apply_anchor(&captured, |key| Some(*key as usize));
-                    return Ok(up.virtualizer().scroll_offset() as f64);
-                }
-            } else {
-                self.upstream = None;
-            }
-        }
-
-        Ok(self.fret.plan(&frame, 0, &[], &[]).scroll_offset)
+        let frame = axis.begin_frame(scroll, viewport, anchor);
+        axis.resize(band, size).ok_or(GridError::InvalidSize)?;
+        Ok(axis.plan(&frame, 0, &[], &[]).scroll_offset)
     }
 }
 
-fn integer_size(size: f64) -> Option<u32> {
-    (size >= 1.0 && size <= f64::from(u32::MAX) && size.fract() == 0.0).then_some(size as u32)
+fn uniform(bands: usize, size: f64) -> Result<VirtualAxis, GridError> {
+    VirtualAxis::new(bands, 1, SizeModel::Uniform(size)).ok_or(GridError::InvalidSize)
+}
+
+#[derive(Debug)]
+pub(crate) struct FlowRows {
+    pub tile: [f64; 2],
+    pub header_height: f64,
+    pub starts: Vec<SectionStart>,
+    headers: Vec<usize>,
+    bands: usize,
+    extent: f64,
+}
+
+#[derive(Debug)]
+pub(crate) struct SectionStart {
+    pub row: usize,
+    pub item: usize,
+    offset: f64,
+    tile_offset: f64,
+    tiles: VirtualAxis,
+    header: bool,
+}
+
+impl SectionStart {
+    fn prefix(&self, band: usize) -> f64 {
+        let local = band - self.row;
+        if local == 0 {
+            self.offset
+        } else {
+            self.tile_offset + self.tiles.prefix(local - usize::from(self.header))
+        }
+    }
+
+    fn lookup(&self, offset: f64) -> usize {
+        if offset < self.tile_offset {
+            return self.row;
+        }
+        let count = self.tiles.item_count();
+        let tile_prefix = |index| self.tile_offset + self.tiles.prefix(index);
+        let guess = self.tiles.lookup(offset - self.tile_offset);
+        let tile = if tile_prefix(guess) <= offset
+            && (guess == count || tile_prefix(guess + 1) > offset)
+        {
+            guess
+        } else {
+            let (mut low, mut high) = (0, count);
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if tile_prefix(mid + 1) <= offset {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            low
+        };
+        self.row + usize::from(self.header) + tile
+    }
+}
+
+impl FlowRows {
+    pub fn new(
+        tile: [f64; 2],
+        header_height: f64,
+        lanes: usize,
+        sections: impl ExactSizeIterator<Item = (usize, bool)>,
+    ) -> Result<Self, GridError> {
+        let mut starts = Vec::with_capacity(sections.len());
+        let mut headers = Vec::new();
+        let mut bands = 0usize;
+        let mut item = 0usize;
+        let mut extent = 0.0;
+        for (count, header) in sections {
+            let rows = count.div_ceil(lanes);
+            let tiles = uniform(rows, tile[1])?;
+            let tile_offset = if header {
+                headers.push(bands);
+                extent + header_height
+            } else {
+                extent
+            };
+            let end = tile_offset + tiles.total_size();
+            if !end.is_finite() {
+                return Err(GridError::InvalidSize);
+            }
+            starts.push(SectionStart {
+                row: bands,
+                item,
+                offset: extent,
+                tile_offset,
+                tiles,
+                header,
+            });
+            bands = bands
+                .checked_add(usize::from(header))
+                .and_then(|bands| bands.checked_add(rows))
+                .ok_or(GridError::InvalidSize)?;
+            item = item.checked_add(count).ok_or(GridError::InvalidSize)?;
+            extent = end;
+        }
+        Ok(Self {
+            tile,
+            header_height,
+            starts,
+            headers,
+            bands,
+            extent,
+        })
+    }
+
+    pub fn section_at(&self, band: usize) -> Option<usize> {
+        (band < self.bands)
+            .then(|| self.starts.partition_point(|start| start.row <= band))?
+            .checked_sub(1)
+    }
+
+    fn prefix(&self, band: usize) -> f64 {
+        self.section_at(band)
+            .map_or(self.extent, |section| self.starts[section].prefix(band))
+    }
+
+    pub fn has_header_before(&self, band: usize) -> bool {
+        self.headers.first().is_some_and(|&header| header < band)
+    }
+
+    fn lookup(&self, offset: f64) -> usize {
+        if offset >= self.extent {
+            return self.bands;
+        }
+        let section = self.starts.partition_point(|start| start.offset <= offset);
+        self.starts[section - 1].lookup(offset)
+    }
+
+    fn sticky(&self, first: usize, scroll: f64) -> Option<StickyHeader> {
+        let next = self.headers.partition_point(|&header| header <= first);
+        let index = *self.headers.get(next.checked_sub(1)?)?;
+        let offset = self.headers.get(next).map_or(0.0, |&next| {
+            let height = self.prefix(index + 1) - self.prefix(index);
+            (self.prefix(next) - scroll - height).min(0.0)
+        });
+        Some(StickyHeader { index, offset })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unequal_headers_use_one_prefix_per_section_even_for_a_billion_tiles() {
+        let axis = Axis::Sectioned(
+            FlowRows::new(
+                [10.0, 2.5],
+                1.25,
+                2,
+                [(0, false), (1_000_000_000, true), (0, true), (3, false)].into_iter(),
+            )
+            .unwrap(),
+        );
+        let split = 500_000_001;
+        let at = 1_250_000_001.25;
+        assert_eq!(axis.len(), split + 3);
+        assert_eq!(axis.prefix(split), at);
+        assert_eq!(axis.overlapping(at - 0.25, at), split - 1..split);
+        assert_eq!(axis.overlapping(at, at + 1.25), split..split + 1);
+        assert_eq!(axis.overlapping(at + 1.25, at + 3.75), split + 1..split + 2);
+        let pinned = axis.plan(at - 0.25, 1.0, 0, true).sticky.unwrap();
+        assert_eq!((pinned.index, pinned.offset), (0, -1.0));
+    }
 }

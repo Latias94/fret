@@ -1,92 +1,95 @@
-style ".studio-console" {
-    width "100%"
-    flex-direction "column"
-    overflow "clip"
-    bg $surface.raised
-}
+import "inspector_section.fret"
 
-style ".studio-console-header" {
-    height 24
+style ".studio-console" { width "100%"; flex-direction column; bg $surface.raised; }
+style ".studio-console-well" { width "100%"; flex-direction column; bg $surface.input; }
+style ".studio-console-meta" {
     flex-shrink 0
-    align-items "center"
-    padding-start $space.md
-    padding-end $space.sm
-    gap $space.sm
-    overflow "clip"
-    bg $surface.elevated
-}
-
-style ".studio-console-title" {
-    width 0
-    flex-grow 1
-    font-family $font.ui
-    font-size $font.size-lg
-    font-weight 600
-    color $text.primary
+    font-family $font.mono
+    font-size $font.size-sm
+    tabular-nums #true
+    text-direction ltr
+    color $text.muted
     wrap #false
 }
-
 style ".studio-console-clear" {
-    height 22
+    height 24
+    flex-shrink 0
+    align-items center
+    gap $space.sm
+    padding-start $space.sm
+    padding-end $space.sm
+    radius $radius.sm
+    color $text.secondary
+}
+style ".studio-console-clear:hover" { bg $surface.hover; color $text.primary; }
+style ".studio-console-clear:active" { bg $surface.pressed; }
+style ".studio-console-clear:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".studio-console-entry" {
+    height 24
+    flex-shrink 0
+    gap $space.lg
+    align-items center
+    padding-start $space.lg
+    padding-end $space.lg
+    border-bottom-width 1
+    border-color $border.subtle
+}
+style ".studio-console-level" {
+    min-width 48
     flex-shrink 0
     padding-start $space.sm
     padding-end $space.sm
-    padding-top $space.sm
-    border-width 1
-    border-color $border.subtle
     radius $radius.sm
-    font-family $font.ui
+    font-family $font.mono
     font-size $font.size-sm
-    color $text.secondary
+    line-height 18
+    text-align center
     wrap #false
 }
-
-style ".studio-console-clear:hover" { bg $accent.subtle; color $text.primary; }
-style ".studio-console-clear:focus-visible" { border-color $border.focus; }
-
-style ".studio-console-entry" {
-    height 23
-    flex-shrink 0
-    gap $space.sm
-    align-items "center"
-    padding-start $space.md
-    padding-end $space.md
-}
-
 style ".studio-console-message" {
-    width "100%"
+    width 0
+    min-width 0
+    flex-grow 1
     font-family $font.ui
     font-size $font.size-md
     color $text.primary
     wrap #false
+    text-overflow ellipsis
 }
 
 template "LogConsole" {
-    box id="console" class="studio-console" {
-        box class="studio-console-header" {
-            text class="studio-console-title" value="{label}"
-            text value="{count}" font-family=$font.mono font-size=$font.size-sm \
-                text-direction="ltr" color=$text.muted wrap=#false
-            if "{clear_label != null}" id="clear-control" {
-                button id="clear" class="studio-console-clear" label="{clear_label}" on-click="fret-ui-studio.console.clear"
+    param label "Output"
+    param count #null
+    param rows #null
+    param clear_label "Clear"
+    param on_clear "fret-ui-studio.console.clear"
+    param view_height 120
+
+    box id=console part=console class=studio-console ...rest {
+        box id=header part=header class=studio-panel-header {
+            text id=title part=title class=studio-panel-title value="{label}"
+            if "{count != null}" id=has-count {
+                text id=count part=count class=studio-console-meta value="{count}"
             }
-            slot "tools" id="slot-tools"
+            if "{on_clear != null}" id=clear-control {
+                button id=clear part=clear class=studio-console-clear aria-label="{clear_label} {label}" on-click="{on_clear}" {
+                    icon "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7" \
+                        width=14 height=14 color=$text.secondary pointer-events=none
+                    text value="{clear_label}" font-family=$font.ui font-size=$font.size-sm color=$text.secondary pointer-events=none
+                }
+            }
+            slot tools id=slot-tools
         }
-        box height=1 flex-shrink=0 bg=$border.default pointer-events="none"
-        scroll_view id="entries" height="{view_height == null ? 120 : view_height}" flex-direction="column" bg=$surface.base {
-            slot "default" id="slot-default" {
-                for id="log-items" item="entry" in="{rows}" key="id" {
-                    box id="entry" class="studio-console-entry" {
-                        text width=54 flex-shrink=0 value="{entry.time}" font-family=$font.mono \
-                            font-size=$font.size-sm text-direction="ltr" color=$text.muted wrap=#false
-                        text width=44 flex-shrink=0 value="{entry.level_label}" font-family=$font.ui \
-                            font-size=$font.size-sm font-weight=600 wrap=#false \
-                            color="{entry.level == 'error' ? $status.danger : entry.level == 'warning' ? $status.warning : entry.level == 'info' ? $status.info : $text.muted}"
-                        box width=0 flex-grow=1 align-items="center" overflow="clip" {
-                            text class="studio-console-message" value="{entry.message}"
-                        }
+        scroll_view id=entries part=viewport class=studio-console-well height="{view_height}" labelled-by="#title" {
+            slot default id=slot-default {
+                for id=log-items item=entry in="{rows}" key=id {
+                    box id=entry part=entry class=studio-console-entry {
+                        text id=time part=time class=studio-console-meta value="{entry.time}"
+                        text id=level part=severity class=studio-console-level value="{entry.level_label}" \
+                            color="{entry.level == 'error' ? $status.danger : entry.level == 'warning' ? $status.warning : entry.level == 'success' ? $status.success : $status.info}" \
+                            bg="{entry.level == 'error' ? $status.danger-tint : entry.level == 'warning' ? $status.warning-tint : entry.level == 'success' ? $status.success-tint : $accent.subtle}"
+                        text id=message part=message class=studio-console-message value="{entry.message}" selectable=#true
                     }
-                    box height=1 flex-shrink=0 bg=$border.subtle pointer-events="none"
                 }
             }
         }

@@ -1,41 +1,44 @@
 style ".app-switch" {
-    padding-start $space.md
-    padding-end "{$space.md * 4.5}"
-    padding-top $space.sm
-    padding-bottom $space.sm
-    bg $surface.raised
-    color $text.primary
-    border-width 1
-    border-color $border.subtle
-    radius $radius.md
-    font-family $font.ui
-    font-size $font.size-md
-    cue-click "@fret-ui/app/cues/click" haptic="light"
+    min-height $control.height
+    align-items center
+    justify-content space-between
+    gap $space.md
+    padding-start $space.xs
+    padding-end $space.xs
+    radius $radius.sm
+    cursor pointer
+    cue-value-change "@fret-ui/app/cues/click" haptic=light
 }
-style ".app-switch:hover" { bg $surface.elevated; }
-style ".app-switch:active" { bg $accent.subtle; }
-style ".app-switch:focus-visible" { border-color $border.focus; }
+style ".app-switch:hover" { bg $accent.subtle; }
+style ".app-switch:active" { bg $surface.elevated; }
+style ".app-switch:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
+style ".app-switch:disabled" { opacity 0.5; cursor auto; }
+
+style ".app-switch-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
 style ".app-switch-track" {
-    position "absolute"
-    inset-end $space.md
-    inset-top "50%"
-    translate-y -10
     width 34
     height 20
+    flex-shrink 0
     padding "{$space.xs / 2}"
-    align-items "center"
+    align-items center
+    justify-content start
+    bg $surface.elevated
     border-width 1
+    border-color $border.strong
     radius $radius.pill
-    pointer-events "none"
+    pointer-events none
 }
+style ".app-switch-track.checked" { bg $accent.primary; border-color $accent.primary; justify-content end; }
+style ".app-switch-track.mixed" { justify-content center; }
+style ".app-switch-thumb" { width 14; height 14; radius $radius.pill; }
 
-template "Switch" {
-    box id="switch-row" flex-direction="column" align-items="stretch" pointer-events="box-none" {
-        button id="switch" class="app-switch" \
-            label="{label == null ? 'Auto-save' : label}: {checked == true ? 'On' : 'Off'}" on-click="fret-ui-app.switch.toggle"
-        box id="switch-track" class="app-switch-track" bg="{checked == true ? $accent.primary : $surface.input}" \
-            border-color="{checked == true ? $accent.primary : $border.strong}" justify-content="{checked == true ? 'end' : 'start'}" {
-            box id="switch-thumb" width=14 height=14 radius=$radius.pill bg="{checked == true ? $text.on-accent : $border.strong}"
+template Switch {
+    param checked
+    param label "Auto-save"
+    toggle id=switch part=control class=app-switch role=switch labelled-by="#switch-label" bind:checked="{checked}" ...rest {
+        text id=switch-label part=label class=app-switch-label value="{label}" pointer-events=none
+        box id=switch-track part=track class=app-switch-track class:checked="{checked == true}" class:mixed="{checked == null}" {
+            box id=switch-thumb part=thumb class=app-switch-thumb bg="{checked == true ? $text.on-accent : $text.muted}"
         }
     }
 }

@@ -1,101 +1,88 @@
-style ".studio-asset-grid" {
+import "inspector_section.fret"
+
+style ".studio-asset-grid" { width "100%"; flex-direction column; bg $surface.raised; }
+style ".studio-asset-viewport" {
     width "100%"
-    flex-direction "column"
-    overflow "clip"
-    bg $surface.raised
-}
-
-style ".studio-asset-grid-header" {
-    height 24
-    flex-shrink 0
-    align-items "center"
-    padding-start $space.md
-    padding-end $space.sm
+    flex-wrap wrap
+    align-content start
+    align-items start
     gap $space.sm
-    overflow "clip"
-    bg $surface.elevated
+    padding $space.sm
+    overflow clip
+    bg $surface.input
 }
-
-style ".studio-asset-grid-title" {
-    width 0
-    flex-grow 1
-    font-family $font.ui
-    font-size $font.size-lg
-    font-weight 600
-    color $text.primary
-    wrap #false
-}
-
-style ".studio-asset-tile" {
+style ".studio-asset-card" {
     width "100%"
     height "100%"
-    padding $space.xs
-    flex-direction "column"
-}
-
-style ".studio-asset-card" {
-    height 0
-    flex-grow 1
-    flex-direction "column"
+    flex-direction column
     border-width 1
+    border-color $border.subtle
     radius $radius.sm
-    overflow "clip"
     bg $surface.raised
 }
-
+style ".studio-asset-card:hover" { bg $surface.hover; border-color $border.strong; }
+style ".studio-asset-card:active" { bg $surface.pressed; }
+style ".studio-asset-card:selected" { bg $accent.subtle; border-color $accent.primary; }
+style ".studio-asset-card:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
 style ".studio-asset-preview" {
     height 0
     flex-grow 1
-    align-items "center"
-    justify-content "center"
-    overflow "clip"
+    align-items center
+    justify-content center
+    gap $space.sm
     bg $surface.input
 }
-
 style ".studio-asset-caption" {
     width "100%"
     height 22
     flex-shrink 0
-    padding-top $space.sm
+    padding-top $space.xs
     padding-start $space.sm
     padding-end $space.sm
-    border-width 1
     font-family $font.ui
-    font-size $font.size-md
+    font-size $font.size-sm
+    line-height 18
     color $text.primary
     wrap #false
+    text-overflow ellipsis
 }
 
-style ".studio-asset-caption:hover" { bg $accent.subtle; }
-style ".studio-asset-caption:focus-visible" { border-color $border.focus; }
-
 template "AssetGrid" {
-    box id="asset-browser" class="studio-asset-grid" {
-        box class="studio-asset-grid-header" {
-            text class="studio-asset-grid-title" value="{label}"
-            slot "tools" id="slot-tools"
+    param label "Assets"
+    param tile_width 96
+    param tile_height 64
+    param view_height 144
+    param sticky_headers #true
+
+    box id=asset-browser part=asset-browser class=studio-asset-grid ...rest {
+        box id=header part=header class=studio-panel-header {
+            text id=title part=title class=studio-panel-title value="{label}"
+            slot tools id=slot-tools
         }
-        box height=1 flex-shrink=0 bg=$border.default pointer-events="none"
-        data_grid id="grid" width="100%" height="{view_height == null ? 144 : view_height}" \
-            tile-width="{tile_width == null ? 96 : tile_width}" tile-height="{tile_height == null ? 72 : tile_height}" \
-            header-height=24 sticky-headers="{sticky_headers != false}" \
-            flex-wrap="wrap" align-items="start" overflow="clip" bg=$surface.base pointer-events="auto" {
-            slot "default" id="slot-default"
+        data_grid id=grid part=grid class=studio-asset-viewport height="{view_height}" \
+            tile-width="{tile_width}" tile-height="{tile_height}" header-height=24 \
+            sticky-headers="{sticky_headers}" labelled-by="#title" {
+            slot default id=slot-default
         }
     }
 }
 
 template "AssetTile" {
-    box id="tile" class="studio-asset-tile" {
-        box id="card" class="studio-asset-card" border-color="{selected == true ? $accent.primary : $border.default}" {
-            box id="preview" class="studio-asset-preview" {
-                slot "preview" id="slot-preview" {
-                    text value="{kind_label}" font-family=$font.ui font-size=$font.size-sm color=$text.muted wrap=#false
-                }
+    param asset_key ""
+    param label "Untitled"
+    param kind_label "Asset"
+    param selected #false
+    param on_select "fret-ui-studio.assets.select"
+
+    button id=tile part=tile class=studio-asset-card selected="{selected}" \
+        aria-label="{label}" on-click="{on_select}" arg="{asset_key}" ...rest {
+        box id=preview part=preview class=studio-asset-preview pointer-events=none {
+            slot preview id=slot-preview {
+                icon "M12 3 3 8.5v7L12 21l9-5.5v-7ZM3 8.5 12 14l9-5.5M12 14v7" \
+                    width=16 height=16 color=$text.secondary
+                text id=type part=type value="{kind_label}" font-family=$font.ui font-size=$font.size-sm color=$text.muted wrap=#false
             }
-            box height=1 flex-shrink=0 bg=$border.subtle pointer-events="none"
-            button id="select" class="studio-asset-caption" label="{label}" studio-key="{asset_key}" \
-                on-click="fret-ui-studio.assets.select"
         }
+        text id=caption part=caption class=studio-asset-caption value="{label}" pointer-events=none
     }
 }

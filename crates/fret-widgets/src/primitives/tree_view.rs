@@ -578,7 +578,7 @@ impl Widgets {
             row,
             drag_kind.map(|kind| DropTarget {
                 accepts: [kind].into_iter().collect(),
-                vertical_zones: true,
+                zones: fret_core::input::DropZones::Vertical,
             }),
         );
     }
@@ -675,7 +675,7 @@ impl Widgets {
             })
             .collect();
         if keys.len() != outline.selection.len()
-            || keys.iter().any(|key| !outline.selection.contains(key))
+            || keys.iter().any(|key| !outline.selection.contains(*key))
         {
             outline.update_selection(tree, |selection| {
                 selection.clear();

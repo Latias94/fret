@@ -94,6 +94,10 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo test --manifest-path kits/Cargo.toml --no-default-features --features golden -p fret-test --test external_widget curve_shader_renders
 
+      - name: Compare App and Studio registry goldens
+        if: runner.os == 'macOS'
+        run: cargo test --manifest-path kits/Cargo.toml -p fret-grid --features registry-goldens --test registries
+
   package:
     name: Package & License Archive Check
     runs-on: ubuntu-latest
@@ -102,16 +106,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Package all 7 core crates and verify LICENSE + README files
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo package --workspace --no-verify --target-dir target/ci-package
-          for crate in fret-render fret-core fret-data fret-wgpu fret-widgets fret-a11y fret-host; do
-            archive="target/ci-package/package/${crate}-0.2.0.crate"
-            test -f "$archive"
-            entries=$(tar -tzf "$archive")
-            grep -Fxq "${crate}-0.2.0/LICENSE-APACHE" <<< "$entries"
-            grep -Fxq "${crate}-0.2.0/LICENSE-MIT" <<< "$entries"
-            grep -Fxq "${crate}-0.2.0/README.md" <<< "$entries"
-          done
+      - name: Build workspace archives without compiling them
+        run: cargo package --workspace --locked --no-verify --target-dir target/ci-package
+
+      - name: Verify workspace archive contents
+        run: python3 tools/check_package.py target/ci-package/package

@@ -46,7 +46,7 @@ impl<'a> PropSchema<'a> {
             "background" | "text-color" | "tint" | "border-color" | "rim-color" | "ring-color"
             | "shadow-color" | "gradient-start" | "gradient-end" => Color,
             "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
-            | "gap" | "font-size" | "line-height" | "letter-spacing" => Length,
+            | "gap" | "hit-slop" | "font-size" | "line-height" | "letter-spacing" => Length,
             "ring-width" | "ring-offset" | "shadow-offset-x" | "shadow-offset-y"
             | "shadow-spread" | "gradient-angle" | "backdrop-blur" | "shadow-blur"
             | "font-weight" | "flex-grow" | "flex-shrink" | "opacity" | "duration" | "delay"

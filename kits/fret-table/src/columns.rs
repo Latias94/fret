@@ -1,16 +1,26 @@
 use std::{collections::HashMap, ops::Range};
 
 use fret_widgets::virtual_list::{ScrollAnchor, SegmentTree, SizeModel, VirtualAxis};
-use virtualizer::{Virtualizer, VirtualizerOptions};
+use serde::{Deserialize, Serialize};
 
 use crate::{ColumnKey, TableError, finite};
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ColumnPin {
     Left,
     #[default]
     None,
     Right,
+}
+
+/// Persisted presentation state; application definitions still own resize bounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColumnState {
+    pub key: String,
+    pub size: f32,
+    pub visible: bool,
+    pub pin: ColumnPin,
 }
 
 /// Sizes are logical pixels. A new definition is clamped to its inclusive bounds.
@@ -50,108 +60,10 @@ pub struct VisibleColumn {
     pub visible: bool,
 }
 
-// The integer route retains exact coordinates at the f64 viewport boundary.
-const MAX_EXACT_OFFSET: u64 = 1 << 53;
-
-#[derive(Debug)]
-enum CenterAxis {
-    Integer(Box<Virtualizer>),
-    Fractional(VirtualAxis),
-}
-
-impl CenterAxis {
-    fn new(widths: Vec<f64>) -> Self {
-        let integers: Option<Vec<u32>> = widths.iter().copied().map(integer_width).collect();
-        if let Some(integers) = integers
-            && integers
-                .iter()
-                .try_fold(0_u64, |sum, &width| sum.checked_add(u64::from(width)))
-                .is_some_and(|sum| sum <= MAX_EXACT_OFFSET)
-        {
-            let options = VirtualizerOptions::new(integers.len(), move |index| integers[index]);
-            return Self::Integer(Box::new(Virtualizer::new(options)));
-        }
-        let len = widths.len();
-        // Positive finite f32 sizes and an addressable column count always sum to a finite f64.
-        let sizes = SegmentTree::new(widths).expect("validated column widths");
-        Self::Fractional(
-            VirtualAxis::new(len, 1, SizeModel::Variable(sizes)).expect("one band per column"),
-        )
-    }
-
-    fn total(&self) -> f64 {
-        match self {
-            Self::Integer(axis) => axis.total_size() as f64,
-            Self::Fractional(axis) => axis.total_size(),
-        }
-    }
-
-    fn start(&self, index: usize) -> f64 {
-        match self {
-            Self::Integer(axis) => {
-                axis.item_start(index).unwrap_or_else(|| axis.total_size()) as f64
-            }
-            Self::Fractional(axis) => axis.prefix(index),
-        }
-    }
-
-    /// Returns false when this update needs a different geometry representation.
-    fn resize(&mut self, index: usize, old: f64, new: f64) -> bool {
-        match self {
-            Self::Integer(axis) => {
-                let Some(width) = integer_width(new) else {
-                    return false;
-                };
-                if axis.total_size() - old as u64 + u64::from(width) > MAX_EXACT_OFFSET {
-                    return false;
-                }
-                axis.measure_unadjusted(index, width);
-                true
-            }
-            Self::Fractional(axis) => {
-                if integer_width(old).is_none() && integer_width(new).is_some() {
-                    return false;
-                }
-                axis.resize(index, new).is_some()
-            }
-        }
-    }
-
-    fn window(
-        &self,
-        viewport: f64,
-        scroll: f64,
-        overscan: usize,
-    ) -> (Range<usize>, Range<usize>, f64) {
-        match self {
-            Self::Integer(axis) => {
-                let total = axis.total_size() as f64;
-                let scroll = scroll.clamp(0.0, (total - viewport).max(0.0));
-                let end = (scroll + viewport).min(total);
-                let start = axis.index_at_offset(scroll as u64).unwrap_or(axis.count());
-                if end <= scroll {
-                    return (start..start, start..start, scroll);
-                }
-                // Intersect integer bands with a fractional half-open viewport.
-                let last = axis.index_at_offset(end.ceil() as u64 - 1);
-                let past = last.map_or(axis.count(), |i| i + 1);
-                (
-                    start..past,
-                    start.saturating_sub(overscan)..past.saturating_add(overscan).min(axis.count()),
-                    scroll,
-                )
-            }
-            Self::Fractional(axis) => {
-                let frame = axis.begin_frame(scroll, viewport, ScrollAnchor::Start);
-                let plan = axis.plan(&frame, overscan, &[], &[]);
-                (plan.visible, plan.window, plan.scroll_offset)
-            }
-        }
-    }
-}
-
-fn integer_width(width: f64) -> Option<u32> {
-    (width <= f64::from(u32::MAX) && width.fract() == 0.0).then_some(width as u32)
+pub(crate) fn variable_axis(sizes: Vec<f64>) -> VirtualAxis {
+    let count = sizes.len();
+    let sizes = SegmentTree::new(sizes).expect("validated positive finite f32 sizes");
+    VirtualAxis::new(count, 1, SizeModel::Variable(sizes)).expect("one size per band")
 }
 
 #[derive(Debug)]
@@ -164,7 +76,9 @@ pub(crate) struct Columns {
     center_end: usize,
     left_width: f64,
     right_width: f64,
-    center: CenterAxis,
+    center: VirtualAxis,
+    pending_sizes: HashMap<usize, f64>,
+    scroll: Option<f64>,
 }
 
 impl Default for Columns {
@@ -178,7 +92,9 @@ impl Default for Columns {
             center_end: 0,
             left_width: 0.0,
             right_width: 0.0,
-            center: CenterAxis::new(Vec::new()),
+            center: variable_axis(Vec::new()),
+            pending_sizes: HashMap::new(),
+            scroll: None,
         }
     }
 }
@@ -258,17 +174,13 @@ impl Columns {
         if size == col.size {
             return false;
         }
-        let old = std::mem::replace(&mut col.size, size);
+        col.size = size;
         if let Some(rank) = self.ranks[i] {
             match col.pin {
                 ColumnPin::Left | ColumnPin::Right => self.update_pin_sizes(),
                 ColumnPin::None => {
-                    if !self
-                        .center
-                        .resize(rank - self.left_count, f64::from(old), f64::from(size))
-                    {
-                        self.rebuild_center();
-                    }
+                    self.pending_sizes
+                        .insert(rank - self.left_count, f64::from(size));
                 }
             }
         }
@@ -303,7 +215,9 @@ impl Columns {
     }
 
     fn rebuild_center(&mut self) {
-        self.center = CenterAxis::new(
+        self.pending_sizes.clear();
+        self.scroll = None;
+        self.center = variable_axis(
             self.order[self.left_count..self.center_end]
                 .iter()
                 .map(|&i| f64::from(self.defs[i].size))
@@ -311,26 +225,55 @@ impl Columns {
         );
     }
 
-    pub fn window(&self, width: f64, scroll: f64, overscan: usize) -> ColumnWindow {
+    pub fn move_column(&mut self, key: &str, index: usize) -> bool {
+        let Some(&previous) = self.indices.get(key) else {
+            return false;
+        };
+        if previous == index || index >= self.defs.len() {
+            return false;
+        }
+        let column = self.defs.remove(previous);
+        self.defs.insert(index, column);
+        for slot in previous.min(index)..=previous.max(index) {
+            self.indices.insert(self.defs[slot].key.clone(), slot);
+        }
+        self.rebuild_order();
+        true
+    }
+
+    pub fn window(&mut self, width: f64, scroll: f64, overscan: usize) -> ColumnWindow {
         let left_end = self.left_width.min(width);
         let right_start = (width - self.right_width).max(left_end);
         let clip = left_end..right_start;
         // Left columns take precedence if the pinned regions fill the viewport.
         let mut columns = Vec::new();
         self.pinned(&mut columns, 0..self.left_count, 0.0, 0.0..left_end);
-        let (visible, window, scroll) =
+        let scroll = finite(scroll);
+        let viewport = clip.end - clip.start;
+        let anchor = (self.scroll == Some(scroll)).then(|| {
             self.center
-                .window(clip.end - clip.start, finite(scroll), overscan);
-        for band in window {
+                .begin_frame(scroll, viewport, ScrollAnchor::Start)
+        });
+        for (index, size) in self.pending_sizes.drain() {
+            self.center.resize(index, size);
+        }
+        let frame = anchor.unwrap_or_else(|| {
+            self.center
+                .begin_frame(scroll, viewport, ScrollAnchor::Start)
+        });
+        let plan = self.center.plan(&frame, overscan, &[], &[]);
+        let scroll = plan.scroll_offset;
+        self.scroll = Some(scroll);
+        for band in plan.window {
             let index = self.left_count + band;
             let column = &self.defs[self.order[index]];
             columns.push(VisibleColumn {
                 key: column.key.clone(),
                 index,
                 pin: column.pin,
-                x: clip.start + self.center.start(band) - scroll,
+                x: clip.start + self.center.prefix(band) - scroll,
                 width: f64::from(column.size),
-                visible: visible.contains(&band),
+                visible: plan.visible.contains(&band),
             });
         }
         self.pinned(
@@ -343,7 +286,7 @@ impl Columns {
             columns,
             clip,
             scroll,
-            total: self.left_width + self.center.total() + self.right_width,
+            total: self.left_width + self.center.total_size() + self.right_width,
             count: self.order.len(),
         }
     }

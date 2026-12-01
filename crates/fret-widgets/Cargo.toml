@@ -6,11 +6,12 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-readme.workspace = true
+readme = "README.md"
 documentation = "https://docs.rs/fret-widgets"
 keywords = ["ui", "widgets", "virtualization", "inspector"]
 categories = ["gui", "game-development"]
 description = "12 orthogonal UI primitives, pooled VirtualList, and UiReflect Inspector builder for Fret."
+exclude = ["/tests/"]
 
 [lints]
 workspace = true

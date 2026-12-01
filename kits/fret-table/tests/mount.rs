@@ -3,9 +3,9 @@ use std::sync::Arc;
 use fret_core::{
     CommitPolicy, InputEvent, InputResponse, NodeId, NodeKind, PointerButton, PointerId, UiTree,
     UiValue, WriteBinding,
-    input::{DragKindId, DragPayload, KeyCode, KeyStroke, Modifiers, PointerPhase},
+    input::{DragKindId, DragPayload, KeyCode, KeyStroke, Modifiers, NavDirection, PointerPhase},
     layout::{LayoutPass, Size, ViewportMetrics},
-    semantics::SemanticsRole,
+    semantics::{SemanticActionRequest, SemanticsActions, SemanticsRole},
 };
 use fret_data::{
     DataStore,
@@ -260,6 +260,125 @@ fn cell(row: &str, column: &str) -> CellKey {
     }
 }
 
+fn through_clip(tree: &UiTree, node: NodeId) -> Option<NodeId> {
+    let clip = tree.parent(node)?;
+    assert!(tree.style(clip).unwrap().clip_children);
+    tree.parent(clip)
+}
+
+#[test]
+fn center_overscan_cannot_hit_pinned_columns_or_the_sticky_header() {
+    let mut ui = Fixture::new();
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    let mut left = ColumnDef::new("left", 20.0);
+    left.pin = ColumnPin::Left;
+    let mut right = ColumnDef::new("right", 20.0);
+    right.pin = ColumnPin::Right;
+    table
+        .table
+        .set_columns(vec![left, ColumnDef::new("center", 160.0), right])
+        .unwrap();
+    table
+        .table
+        .set_rows(["a", "b", "c", "d", "e", "f"].map(Row::new).into())
+        .unwrap();
+    table.table.set_group_by(Some("group".into()));
+    let window = table.table.window(WindowRequest {
+        viewport: [120.0, 31.5],
+        scroll: [30.0, 15.5],
+        sticky_groups: true,
+        overscan: [1, 1],
+        ..Default::default()
+    });
+    table
+        .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
+        .unwrap();
+    ui.tree
+        .layout(LayoutPass::new(ViewportMetrics::new([120.0, 120.0])));
+    let bounds = ui.tree.bounds(ui.id).unwrap();
+    let hit = |x, y| {
+        ui.tree
+            .hit_test(ui.mounted.root(), [bounds.x + x, bounds.y + y])
+    };
+    let sticky = window.rows.iter().find(|row| row.sticky).unwrap();
+    assert_eq!(hit(90.0, 1.0), table.row_node(&sticky.row.key));
+    let data = window
+        .rows
+        .iter()
+        .find(|row| row.y <= 13.0 && row.y + row.height > 13.0)
+        .unwrap();
+    let TableRowKey::Data(key) = &data.row.key else {
+        panic!("expected data below the sticky header");
+    };
+    assert_eq!(hit(10.0, 13.0), table.cell_node(&cell(key, "left")));
+    assert_eq!(hit(60.0, 13.0), table.cell_node(&cell(key, "center")));
+    assert_eq!(hit(110.0, 13.0), table.cell_node(&cell(key, "right")));
+}
+
+#[test]
+fn accessible_actions_expand_rows_and_keyboard_reveals_unrealized_rows() {
+    let mut ui = Fixture::new();
+    let surface = ui.mounted.root();
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    let mut child = Row::new("child");
+    child.parent = Some("parent".into());
+    table
+        .table
+        .set_rows(vec![Row::new("parent"), child, Row::new("last")])
+        .unwrap();
+    let request = WindowRequest {
+        viewport: [120.0, 10.5],
+        ..Default::default()
+    };
+    let window = table.table.window(request);
+    table
+        .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
+        .unwrap();
+    let parent = table.row_node(&row("parent")).unwrap();
+    assert!(!table.handle_row_action(
+        &ui.tree,
+        surface,
+        SemanticActionRequest {
+            target: parent,
+            action: SemanticsActions::COLLAPSE,
+            numeric: None
+        }
+    ));
+    assert!(table.handle_row_action(
+        &ui.tree,
+        surface,
+        SemanticActionRequest {
+            target: parent,
+            action: SemanticsActions::EXPAND,
+            numeric: None
+        }
+    ));
+    let window = table.table.window(request);
+    table
+        .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
+        .unwrap();
+    ui.tree
+        .layout(LayoutPass::new(ViewportMetrics::new([120.0, 120.0])));
+    ui.tree.set_focus(Some(parent));
+    assert!(table.row_node(&row("child")).is_none());
+    let down = InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Arrow(NavDirection::Down), Modifiers::default()),
+        repeat: false,
+    };
+    assert!(table.handle_row_key(&mut ui.tree, &window, &down));
+    let scroll = table.take_scroll_request().unwrap();
+    assert_eq!(scroll, 10.5);
+    let window = table.table.window(WindowRequest {
+        scroll: [0.0, scroll],
+        ..request
+    });
+    table
+        .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
+        .unwrap();
+    assert_eq!(ui.tree.focused(), table.row_node(&row("child")));
+    assert!(table.table.row_selection().contains("child"));
+}
+
 #[test]
 fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nodes() {
     let mut ui = Fixture::new();
@@ -288,8 +407,8 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
         .unwrap();
     let row = table.row_node(&row("one")).unwrap();
     let cell = table.cell_node(&cell("one", "name")).unwrap();
-    assert_eq!(ui.tree.parent(row), Some(ui.id));
-    assert_eq!(ui.tree.parent(cell), Some(row));
+    assert_eq!(through_clip(&ui.tree, row), Some(ui.id));
+    assert_eq!(through_clip(&ui.tree, cell), Some(row));
     assert_eq!(ui.tree.semantic_node(ui.id).unwrap().size_of_set, Some(2));
 
     let height = ui.store.key::<f64>("row_height");
@@ -319,7 +438,7 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
         }),
         Some(cell)
     );
-    assert_eq!(ui.tree.parent(cell), Some(row));
+    assert_eq!(through_clip(&ui.tree, cell), Some(row));
 
     let bad_source = SOURCE.replace("\"{row_height}\"", "#false");
     let err = patch_blueprint(
@@ -453,7 +572,7 @@ fn virtual_nodes_preserve_surviving_keys_and_rebind_reused_cells() {
     assert_eq!(ui.tree.len(), live_count);
     assert!(table.cell_node(&cell("two", "name")).is_none());
     let current = table.cell_node(&cell("two", "value")).unwrap();
-    assert_eq!(ui.tree.parent(current), Some(stable_row));
+    assert_eq!(through_clip(&ui.tree, current), Some(stable_row));
     assert_eq!(
         position(&ui.tree, current, SemanticsRole::Cell),
         (Some(2), None)
@@ -532,7 +651,7 @@ fn virtual_cells_survive_reshapes_and_are_removed_before_their_rows() {
                     old.iter()
                         .any(|&(cell, child)| cell == node && tree.parent(child) == Some(node))
                 );
-                assert_eq!(tree.parent(node), Some(remaining_row));
+                assert_eq!(through_clip(tree, node), Some(remaining_row));
                 rebound += 1;
             }
             TableNodeChange::Cell(
@@ -546,7 +665,7 @@ fn virtual_cells_survive_reshapes_and_are_removed_before_their_rows() {
     assert_eq!(rebound, 2);
     for column in ["name", "value", "unit"] {
         let node = table.cell_node(&cell("one", column)).unwrap();
-        assert_eq!(ui.tree.parent(node), Some(remaining_row));
+        assert_eq!(through_clip(&ui.tree, node), Some(remaining_row));
     }
     let empty = table.table.window(window([0.0, 0.0]));
     let mut removed = 0;
@@ -631,7 +750,10 @@ fn recycling_a_data_row_for_a_group_does_not_delete_a_recycled_cell() {
         .unwrap();
     assert_eq!(table.cell_node(&cell("two", "name")), Some(old_cell));
     assert_eq!(ui.tree.parent(child), Some(old_cell));
-    assert_eq!(ui.tree.parent(old_cell), table.row_node(&row("two")));
+    assert_eq!(
+        through_clip(&ui.tree, old_cell),
+        table.row_node(&row("two"))
+    );
     assert_eq!(ui.tree.kind(old_cell), Some(&NodeKind::Text("New".into())));
 }
 
@@ -704,7 +826,7 @@ fn recycling_a_focused_cell_ends_the_old_edit_before_rebinding() {
     });
     table.reconcile_nodes(&mut ui.tree, &second, bind).unwrap();
     assert_eq!(table.cell_node(&cell("one", "value")), Some(node));
-    assert_eq!(ui.tree.focused(), None);
+    assert_eq!(ui.tree.focused(), table.row_node(&row("one")));
     assert!(!ui.tree.is_text_editing(node));
     assert_eq!(ui.tree.kind(node), Some(&NodeKind::Text("Second".into())));
     let _ = ui.tree.dispatch(
@@ -835,4 +957,46 @@ fn divider_captures_outside_the_hit_area_clamps_and_cancels() {
     assert!(ui.tables.get(ui.id).is_none());
     assert!(ui.tree.pointer_capture(mouse).is_none());
     assert!(ui.tree.kind(ui.divider).is_some());
+}
+
+#[test]
+fn resizing_uses_layout_pixels_under_a_transformed_table() {
+    use fret_core::Transform2d;
+
+    let mut ui = Fixture::new();
+    ui.tables
+        .get_mut(ui.id)
+        .unwrap()
+        .table
+        .set_columns(vec![ColumnDef::new("name", 40.0)])
+        .unwrap();
+    ui.tree
+        .node_mut(ui.id)
+        .unwrap()
+        .set_transform(Transform2d {
+            scale: [2.0, 2.0],
+            ..Default::default()
+        })
+        .unwrap();
+    ui.tree
+        .layout(LayoutPass::new(ViewportMetrics::new([300.0, 300.0])));
+    let bounds = ui.tree.visual_bounds(ui.divider).unwrap();
+    let point = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ];
+    let down = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point);
+    assert!(ui.resize_input(down, true).consumed);
+    let release =
+        PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, [point[0] + 20.0, point[1]]);
+    assert!(ui.resize_input(release, false).consumed);
+    let size = ui
+        .tables
+        .get(ui.id)
+        .unwrap()
+        .table
+        .column("name")
+        .unwrap()
+        .size;
+    assert!((size - 50.0).abs() < 1e-4);
 }

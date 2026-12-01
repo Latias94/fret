@@ -1,7 +1,7 @@
 // `row_height` is a positive pixel Length. `viewport_height` sizes the clipped viewport.
 // Slots: header, row, cell. The bounded preview takes rows [{ id, cells [{ id, label }] }]
-// and optional `selected` row id. The cell slot is projected in caller scope in each
-// preview row. Project the row slot instead to customize the whole row collection.
+// and optional `selected` row id. The cell slot receives `row` in each preview row.
+// Project the row slot instead to customize the whole row collection.
 // For a virtual table, omit the preview rows and register DATA_TABLE_TAG. The kit
 // reconciles pooled nodes. The host positions them from TableWindow and supplies skin content.
 
@@ -12,11 +12,14 @@ style ".app-data-table" {
     bg $surface.raised
     border-width 1
     border-color $border.default
-    radius $radius.md
+    rim-color $rim.highlight
+    radius $radius.lg
 }
 
 style ".app-data-table-header" {
-    align-items "center"
+    align-items center
+    border-bottom-width 1
+    border-color $border.subtle
     bg $surface.elevated
 }
 
@@ -33,12 +36,13 @@ style ".app-data-table-row" {
     align-items "center"
     flex-shrink 0
     bg $surface.raised
-    border-width 1
+    border-bottom-width 1
     border-color $border.subtle
 }
 
-style ".app-data-table-row:hover" { border-color $border.default; }
-style ".app-data-table-row:selected" { bg $accent.subtle; border-color $border.focus; }
+style ".app-data-table-row:hover" { bg $surface.elevated; }
+style ".app-data-table-row:selected" { bg $accent.subtle; }
+style ".app-data-table-row.preview-selected" { bg $accent.subtle; }
 
 style ".app-data-table-cell" {
     width 0
@@ -50,31 +54,37 @@ style ".app-data-table-cell" {
     font-family $font.ui
     font-size $font.size-md
     text-align "start"
-    wrap #false
+    text-overflow ellipsis
+    max-lines 1
+    tabular-nums #true
 }
 
 style ".app-data-table-cell.app-data-table-column" {
     color $text.secondary
     font-size $font.size-sm
-    font-weight 700
+    font-weight 500
 }
 
-template "DataTable" {
-    box id="data-table" class="app-data-table" {
-        box id="data-table-header" class="app-data-table-header" {
-            slot "header" id="slot-header"
+template DataTable {
+    param label "Data table"
+    param row_height 30
+    param viewport_height 96
+    param rows #null
+    param selected #null
+    box id=data-table part=root class=app-data-table ...rest {
+        if "{has_slot('header')}" id=data-table-has-header {
+            box id=data-table-header part=header class=app-data-table-header {
+                slot header id=slot-header
+            }
         }
-        data_table id="data-table-viewport" class="app-data-table-viewport" \
-            row-height="{row_height == null ? 30 : row_height}" \
-            height="{viewport_height == null ? 96 : viewport_height}" {
-            slot "row" id="slot-row" {
-                for item="row" in="{rows}" key="id" {
-                    box id="data-table-row" class="app-data-table-row" \
-                        height="{row_height == null ? 30 : row_height}" \
-                        bg="{row.id == selected ? $accent.subtle : $surface.raised}" {
-                        slot "cell" id="slot-cell" {
-                            for item="cell" in="{row.cells}" key="id" {
-                                text id="data-table-cell" class="app-data-table-cell" value="{cell.label}"
+        data_table id=data-table-viewport part=viewport class=app-data-table-viewport role=table aria-label="{label}" \
+            row-height="{row_height}" height="{viewport_height}" {
+            slot row id=slot-row {
+                for item=row in="{rows}" key=id id=rows {
+                    box id=data-table-row part=row class=app-data-table-row class:preview-selected="{row.id == selected}" role=row height="{row_height}" {
+                        slot cell id=slot-cell row="{row}" {
+                            for item=cell in="{row.cells}" key=id id=cells {
+                                text id=data-table-cell part=cell class=app-data-table-cell role=cell value="{cell.label}"
                             }
                         }
                     }

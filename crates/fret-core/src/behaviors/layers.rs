@@ -114,6 +114,8 @@ impl LayerStack {
         pub(crate) fn roots_on(&self, surface: NodeId) -> &[NodeId] = self.by_surface.get(&surface).map_or(&[], |roots| roots.as_slice());
         pub fn is_layer_root(&self, root: NodeId) -> bool = self.roots.contains_key(&root);
         pub(crate) fn is_closed(&self, root: NodeId) -> bool = self.roots.get(&root) == Some(&None);
+        pub(crate) fn separates_layout(&self, root: NodeId) -> bool =
+            self.is_closed(root) || self.placement(root).is_some();
         pub fn top_overlay(&self, surface: NodeId) -> Option<Layer> = self.overlay(surface, |_| true);
         fn overlay(&self, surface: NodeId, matches: impl Fn(Layer) -> bool) -> Option<Layer> =
             self.paint_order_in(surface).rfind(|l| l.kind.paint_rank() == 0 && matches(*l));
@@ -210,6 +212,7 @@ impl UiTree {
             })
             .collect();
         let state_parent = self.state_parent(id);
+        let was_parked = self.layers.is_closed(id);
         self.layers.roots.insert(id, Some(surface));
         self.layers.by_surface.entry(surface).or_default().push(id);
         let entry = OpenLayer {
@@ -225,6 +228,8 @@ impl UiTree {
         self.state_parent_changed(id, state_parent);
         if layer.placement.is_some() {
             self.reparent_layer_layout(id, None);
+        } else if was_parked && let Some(parent) = self.parent(id) {
+            self.reparent_layer_layout(id, Some(parent));
         }
         self.layers_changed(id);
         let trapping = layer.kind.traps_focus();
@@ -269,6 +274,9 @@ impl UiTree {
             return Ok(());
         }
         self.layers.roots.insert(root, None);
+        if self.parent(root).is_some() {
+            self.reparent_layer_layout(root, None);
+        }
         self.layers_changed(root);
         self.on_lifecycle_transition(Transition::SubtreeSuspended(root));
         Ok(())
@@ -278,6 +286,9 @@ impl UiTree {
     pub fn unregister_layer(&mut self, root: NodeId) {
         let _ = self.close_layer(root);
         if self.layers.roots.remove(&root).is_some() {
+            if let Some(parent) = self.parent(root) {
+                self.reparent_layer_layout(root, Some(parent));
+            }
             self.layers_changed(root);
         }
     }
@@ -328,7 +339,8 @@ impl UiTree {
         self.state_parent_changed(root, Some(surface));
         if layer.placement.is_some() {
             self.set_layer_offset(root, [0.0; 2]);
-            self.reparent_layer_layout(root, self.parent(root));
+        } else if self.parent(root).is_some() {
+            self.reparent_layer_layout(root, None);
         }
         let return_to = |seat| {
             return_focus

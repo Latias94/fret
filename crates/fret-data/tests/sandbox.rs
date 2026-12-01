@@ -1244,6 +1244,26 @@ fn overridden_read_binding_keeps_the_sandbox_write_limit_after_removal() {
 }
 
 #[test]
+fn system_theme_registration_is_rejected_in_untrusted_mounts() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let source = r##"
+        theme night color-scheme=dark { accent "#ffffff"; }
+        template Main { box id=root; }
+    "##;
+    let errors = BlueprintDraft::new(parse_blueprint(source).unwrap())
+        .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy())
+        .unwrap_err();
+    assert_eq!(errors[0].kind, ValidationKind::Blueprint);
+    assert!(
+        errors[0]
+            .message
+            .contains("system theme selection is host-owned")
+    );
+    assert!(tree.is_empty());
+}
+
+#[test]
 fn an_unmounted_blueprint_cannot_reclaim_its_namespace_or_recreate_its_tree() {
     use fret_data::store::FlushStats;
 

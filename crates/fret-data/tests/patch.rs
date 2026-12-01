@@ -1433,6 +1433,58 @@ fn static_disabled_applies_cascade_on_initial_mount_and_patch() {
 }
 
 #[test]
+fn system_theme_changes_keep_explicit_overrides_and_live_nodes() {
+    let source = r##"
+        tokens { surface "#111111"; accent "#000000"; }
+        theme night color-scheme=dark { surface "#222222"; accent "#ff0000"; }
+        theme day color-scheme=light { surface "#eeeeee"; accent "#0000ff"; }
+        theme custom { accent "#00ff00"; }
+        template Main {
+            box id=surface bg=$surface
+            box id=accent bg=$accent
+        }
+    "##;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let scheme = store.path_with_origin("$env.color-scheme", PathOrigin::Token);
+    assert!(store.set(scheme, "dark".into()));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let [surface, accent] = tree.children(mount.root()).try_into().unwrap();
+    let background = |tree: &UiTree, node| tree.style(node).unwrap().background;
+    let gray = |channel| Color::from_srgb8(channel, channel, channel, 255);
+    assert_eq!(background(&tree, surface), gray(0x22));
+    assert_eq!(background(&tree, accent), Color::from_srgb8(255, 0, 0, 255));
+    mount
+        .set_themes(&mut tree, &mut store, ["custom".into()])
+        .unwrap();
+    assert!(store.set(scheme, "light".into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(mount.root()), &[surface, accent]);
+    assert_eq!(background(&tree, surface), gray(0xee));
+    assert_eq!(background(&tree, accent), Color::from_srgb8(0, 255, 0, 255));
+
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&source.replace("theme day color-scheme=light", "theme day")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree.children(mount.root()), &[surface, accent]);
+    assert_eq!(background(&tree, surface), gray(0x11));
+    assert_eq!(background(&tree, accent), Color::from_srgb8(0, 255, 0, 255));
+    mount.set_themes(&mut tree, &mut store, []).unwrap();
+    assert_eq!(background(&tree, accent), Color::BLACK);
+}
+
+#[test]
 fn themes_locale_and_transitions_update_only_their_cascade_targets() {
     let source = r##"
         tokens { accent "#ff0000"; }
@@ -2778,7 +2830,7 @@ fn reloading_the_source_of_a_transferred_drag_suppresses_the_foreign_drop() {
         drop,
         Some(DropTarget {
             accepts: [kind].into_iter().collect(),
-            vertical_zones: false,
+            zones: Default::default(),
         }),
     );
     target.resume_drag_session(drop, drag, [8.0, 8.0]).unwrap();

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <code>7 core crates</code> | <code>0 unsafe</code> | <code>0 core proc-macros</code> | <code>4 built-in WGSL</code> | <code>Desktop + WASM/WebGPU</code>
+  <code>v0.1.0</code> | <code>7 core crates</code> | <code>0 unsafe</code> | <code>0 core proc-macros</code> | <code>5 built-in WGSL</code> | <code>Desktop + WASM/WebGPU</code>
 </p>
 
 **Fret** brings the **Unity UI Toolkit / NoesisGUI / RmlUi** paradigm to pure Rust: a single persistent SoA scene graph (`UiTree`), declarative `.fret` (KDL v2) assets, static-DAG reactive bindings (`DataStore`), and a lean `wgpu` instanced renderer that plugs straight into your engine's existing `wgpu::RenderPass` — or runs standalone with multi-window `dockspace` via optional `fret-host`.
@@ -25,28 +25,35 @@ One core runtime powers both:
 > Deep dive on design philosophy, the 5-layer performance stack, and honest comparisons with `egui`, `gpui`, `slint`, `iced`, `bevy_ui`, Godot, Unreal, and Blender: **[Read `docs/why-fret.md`](https://github.com/Latias94/fret/blob/main/docs/why-fret.md)**.
 
 - **True Single-Model Retained SoA**: Permanent `NodeId`s in compact `slotmap` SoA columns + 1:1 retained layout caches (`taffy 0.16`) + 2-tier `parley 0.13` text cache + `O(1)` selector-bucket lookup (`O(k)` target fanout). Zero closures on the UI tree and zero cross-frame replay machinery.
-- **Measured Performance** *(Apple M4 / Metal, full tables in [`benches/fret-bench/RESULTS.md`](https://github.com/Latias94/fret/blob/main/benches/fret-bench/RESULTS.md))*:
-  - **`B1` 10k nodes + 2k text (local fill update)**: **0.48 ms** median / **0.54 ms** p95, **2 draw calls**, **0 Rust heap allocations** (and **0.32–0.47 ms** p95 in `local_update_10k`).
-  - **`B3` 10k-row clipped `ScrollView` selection move (full frame)**: **0.058 ms** median / **0.065 ms** p95, **0 allocations** (vs `egui` 0.33 ms, `slint` 4.30 ms, `gpui` 9.83 ms).
-  - **`B4` 100k variable list + 100k×100 grid (completed offscreen GPU frame)**: **0.67 ms** median / **0.76 ms** p95, **2 draw calls**.
-  - **Compiler-Free In-Place Hot-Reload**: Live HUD `.fret` / WGSL / theme / atlas saves reach GPU submit in **≤ 2.76 ms** (< 16 ms budget) with atomic rollback on errors; **`B7` 500-node `.fret` hot-reload**: **14.24 ms** p95.
+- **Measured Performance** *(Apple M4 / Metal, 128 samples; [full results and measured phases](benches/fret-bench/RESULTS.md))*:
+  - **B1 — 10k boxes + 2k labels, local fill update through GPU staging:** 0.651 ms median / 0.754 ms p95, 2 draws, 736,144 bytes uploaded, and 0 Rust allocations. Submission and GPU wait are outside the timed phase.
+  - **B3 — selection move in 10k clipped rows, through draw extraction:** 0.213 ms median / 0.230 ms p95, 0 Rust allocations.
+  - **B4 — 100k-row list and dual-axis grid, including the completed offscreen GPU frame:** 1.036 ms median / 1.429 ms p95, 2 draws.
+  - **B7 — parse and apply a one-line `.fret` edit to 500 keyed nodes:** 0.562 ms median / 0.609 ms p95. Invalid source edits leave the live UI intact.
 - **Three First-Class `UiSurface` Modes**: `ScreenOverlay`, `Offscreen` (bidirectional RenderTextures / curved 3D meshes), and `WorldSpace3D` (standard-Z `LessEqual` and Reverse-Z `GreaterEqual` depth occlusion, XR multi-eye stereo) — supporting 4× MSAA, HDR `Rgba16Float`, and zero-upload steady frames out of the box.
 - **Mechanically Enforced Core Discipline**: seven core crates with advisory LOC targets, ≤ 5 built-in WGSL shaders, `unsafe_code = "forbid"`, and zero direct `syn`/`quote`/`proc-macro2` in core. [Boundary check](https://github.com/Latias94/fret/blob/main/tools/check_boundaries.py)
 
 ### Official `.fret` Registries (Zero Rust Design-System Code)
 
+App and Studio share the same color-scheme preference in one window without sharing control
+density. These are offscreen captures of the [dual-registry fixture](registries/coexistence.fret).
+
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/Latias94/fret/main/kits/fret-test/tests/goldens/app-dark.png" alt="fret-ui-app dark theme gallery" />
-      <br /><sub><strong>fret-ui-app</strong> (18 components | Light / Dark / High-Contrast / RTL)</sub>
+      <img src="kits/fret-test/tests/goldens/dual-dark.png" alt="Dark App Project Settings dialog inside a dense Studio editor" />
+      <br /><sub>Dark scheme</sub>
     </td>
     <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/Latias94/fret/main/kits/fret-test/tests/goldens/studio-dark.png" alt="fret-ui-studio dark theme gallery" />
-      <br /><sub><strong>fret-ui-studio</strong> (10 dense editor components | Light / Dark / RTL)</sub>
+      <img src="kits/fret-test/tests/goldens/dual-light.png" alt="The same App dialog and Studio editor in the light scheme" />
+      <br /><sub>Light scheme</sub>
     </td>
   </tr>
 </table>
+
+[App gallery](kits/fret-test/tests/goldens/app-dark.png) ·
+[Studio gallery](kits/fret-test/tests/goldens/studio-dark.png) ·
+[Registry authoring and integration](registries/README.md)
 
 ---
 
@@ -103,7 +110,7 @@ Keep a `fret_core::paint::PaintCache` with the retained draw list and text cache
 | [`fret-render`](https://github.com/Latias94/fret/tree/main/crates/fret-render) | ~2,000 LOC | Backend-neutral `DrawList`, `UiSurface`, atlas/9-slice/material/viewport contracts |
 | [`fret-core`](https://github.com/Latias94/fret/tree/main/crates/fret-core) | ~6,000 LOC | SoA `UiTree`, incremental `taffy 0.16` layout + RTL, `parley 0.13` text/IME/RichText, 2D & 3D-ray hit-test, headless behaviors, semantics & `observe` |
 | [`fret-data`](https://github.com/Latias94/fret/tree/main/crates/fret-data) | ~5,000 LOC | `.fret` KDL v2 parser, mount-scoped `DataStore` declarations, static-DAG bindings, localization, assets, reflection, sandboxed patches and hot-reload |
-| [`fret-wgpu`](https://github.com/Latias94/fret/tree/main/crates/fret-wgpu) | ~6,000 LOC | Hostless `wgpu` backend with per-surface instance reuse, four built-in shaders, overlap-aware batching, shared glyph atlas, MSAA/HDR, and optional `vello` |
+| [`fret-wgpu`](https://github.com/Latias94/fret/tree/main/crates/fret-wgpu) | ~6,000 LOC | Hostless `wgpu` backend with per-surface instance reuse, five built-in shaders, overlap-aware batching, shared glyph atlas, MSAA/HDR, and optional `vello` |
 | [`fret-widgets`](https://github.com/Latias94/fret/tree/main/crates/fret-widgets) | ~5,000 LOC | ~12 orthogonal unstyled primitives, `SegmentTree` `VirtualAxis` + `NodePool`, reflection Inspector & self-hosted Visual UI Inspector |
 | [`fret-a11y`](https://github.com/Latias94/fret/tree/main/crates/fret-a11y) | ~2,000 LOC | Hostless incremental AccessKit projection, logical surface grafts, and semantic action routing |
 | [`fret-host`](https://github.com/Latias94/fret/tree/main/crates/fret-host) | ~3,500 LOC | Optional `winit` multi-window shell, atomic tear-out docking, native accessibility adapter, and hot-reload watcher |
@@ -121,7 +128,7 @@ The isolated benchmark workspace compares seven workloads across Fret, egui, Sli
 
 | Use Case | Recommendation | Why |
 | --- | --- | --- |
-| Custom `wgpu` game HUDs, inventories, 3D diegetic UI, gamepad menus | **Use Fret** | Hostless `RenderPass` guest, MSAA/HDR/3D, custom WGSL particles, 2 ms `.fret` artist hot-reload, sandboxed mods |
+| Custom `wgpu` game HUDs, inventories, 3D diegetic UI, gamepad menus | **Use Fret** | Hostless `RenderPass` guest, MSAA/HDR/3D, custom WGSL particles, compiler-free `.fret` hot-reload, sandboxed mods |
 | 3D scene editors, DCCs, engine tooling with live viewports & 100k lists | **Use Fret** | One stack for editor + runtime: `UiReflect` inspector, `dockspace` tear-out, O(changed) retained updates |
 | AI-assisted / plugin-extensible native UI with atomic rollback | **Use Fret** | Declarative `.fret` + `PatchOp` shadow drafts + `SandboxPolicy` with zero JS VM |
 | 10-line throwaway debug overlay or quick algorithm slider window | **Use `egui`** | Immediate mode has lower boilerplate for ad-hoc scratch panels |
@@ -145,7 +152,7 @@ See the [Examples Guide](https://github.com/Latias94/fret/blob/main/examples/REA
 # Run the 10k-node local update benchmark
 cargo bench -p fret-wgpu --bench local_update_10k
 
-# Full quality, WASM, kits & boundary gates
+# Workspace checks (see the development plan for the full release matrix)
 cargo fmt --all -- --check
 cargo fmt --manifest-path kits/Cargo.toml --all -- --check
 cargo test --workspace
@@ -164,7 +171,8 @@ cargo test --manifest-path kits/Cargo.toml --workspace
 cargo test --manifest-path kits/Cargo.toml --no-default-features -p fret-test
 cargo test --manifest-path kits/Cargo.toml --no-default-features --features golden -p fret-test
 cargo clippy --manifest-path kits/Cargo.toml --workspace --all-targets -- -D warnings
-cargo check --manifest-path benches/fret-bench/Cargo.toml --features fret --bin fret
+cargo test --manifest-path kits/Cargo.toml -p fret-grid --features registry-goldens
+cargo run --manifest-path benches/fret-bench/Cargo.toml --release --features fret --bin fret
 cargo publish --workspace --dry-run
 ```
 
@@ -176,6 +184,7 @@ cargo publish --workspace --dry-run
 - [Core Contracts (0.x — Pre-1.0)](https://github.com/Latias94/fret/blob/main/docs/contracts.md)
 - [Engine Integration Guide](https://github.com/Latias94/fret/blob/main/docs/engine-integration.md)
 - [Architecture Decision Records (ADRs)](https://github.com/Latias94/fret/blob/main/docs/adr/README.md)
+- [Changelog](CHANGELOG.md)
 - [Development Plan & Roadmap](https://github.com/Latias94/fret/blob/main/docs/development-plan.md)
 - [Examples & Validation Guide](https://github.com/Latias94/fret/blob/main/examples/README.md)
 

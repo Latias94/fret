@@ -295,7 +295,7 @@ fn drag_reports_a_clipped_start_and_dispatches_a_real_drop() {
         target,
         Some(DropTarget {
             accepts: [payload.kind].into_iter().collect(),
-            vertical_zones: false,
+            zones: Default::default(),
         }),
     );
     let finder = Finder::Key("source");
@@ -351,16 +351,26 @@ fn a11y_invariants_require_an_actionable_label_target_in_the_public_snapshot() {
         .and_then(|mut node| node.set_semantics(label_with_flags(SemanticsFlags::HIDDEN)))
         .unwrap();
     ui.pump(Duration::ZERO);
-    let errors = check_a11y_invariants(&ui.snapshot()).unwrap_err();
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.contains("invalid labelled_by target"))
-    );
+    let mut snapshot = ui.snapshot();
+    assert!(!snapshot.nodes.iter().any(|node| node.id == label));
+    let owner = snapshot
+        .nodes
+        .iter()
+        .position(|node| node.id == button)
+        .unwrap();
+    assert_eq!(snapshot.nodes[owner].semantics.labelled_by, None);
+    let errors = check_a11y_invariants(&snapshot).unwrap_err();
     assert!(
         errors
             .iter()
             .any(|error| error.contains("need an accessible label"))
+    );
+    snapshot.nodes[owner].semantics.labelled_by = Some(label);
+    assert!(
+        check_a11y_invariants(&snapshot)
+            .unwrap_err()
+            .iter()
+            .any(|error| { error.contains("invalid labelled_by target") })
     );
 
     ui.tree
@@ -368,7 +378,14 @@ fn a11y_invariants_require_an_actionable_label_target_in_the_public_snapshot() {
         .and_then(|mut node| node.set_semantics(label_with_flags(SemanticsFlags::empty())))
         .unwrap();
     ui.pump(Duration::ZERO);
-    check_a11y_invariants(&ui.snapshot()).unwrap();
+    let snapshot = ui.snapshot();
+    let exposed = snapshot
+        .nodes
+        .iter()
+        .find(|node| node.id == button)
+        .unwrap();
+    assert_eq!(exposed.semantics.labelled_by, Some(label));
+    check_a11y_invariants(&snapshot).unwrap();
 }
 
 #[test]

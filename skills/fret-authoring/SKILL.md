@@ -24,6 +24,8 @@ Follow these exact rules whenever creating or editing `.fret` UI assets. Full no
 - **Declare `transition` and `animation` inside `style` blocks only** (never inline on template elements). `cue-hover`/`cue-focus`/`cue-click`/`cue-disabled` work in both `style` blocks and inline.
 - **Keep sensory feedback in `cue-*`**, never in `on-click` actions, so audio/haptics never pollute Undo stacks.
 - **Use logical edges (`padding-start`/`padding-end`, `margin-start`/`margin-end`)** for RTL-ready layouts, reserving `-left`/`-right` only for directional HUD elements (e.g., minimap/compass).
+- Use real widget tags and explicit `part` names for behavior. Compose controls through named or scoped slots, forward caller properties with `...rest`, and wire labels and error descriptions with `labelled-by` / `described-by`.
+- Combine registries by importing each catalog and its theme with the same alias. Trusted root documents can select a layer with `theme dark color-scheme=dark`; use the shared `$env.color-scheme` rather than a separate theme state per registry.
 
 ## 3. Canonical Tokens & Valid Built-In Tags
 
@@ -36,7 +38,7 @@ Follow these exact rules whenever creating or editing `.fret` UI assets. Full no
   - `space.{xs, sm, md, lg, xl}`
   - `radius.{sm, md, lg, pill}`
   - `font.{ui, mono, size-sm, size-md, size-lg}`
-- **Valid built-in tags**: `box`, `host_slot`, `scroll_view` (`scroll-view`), `text`, `button`, `text_input` (`text-input`), `toggle`, `dropdown`, `drag_number`, `sprite`, `nine_slice`, `viewport`, `custom`.
+- **Valid built-in tags**: `box`, `host_slot`, `scroll_view` (`scroll-view`), `text`, `button`, `text_input` (`text-input`), `toggle`, `dropdown`, `drag_number`, `sprite`, `nine_slice`, `icon`, `viewport`, `custom`. Register `WIDGET_TAGS` for authored `slider`, `tabs`, `tree_view`, `menu`, `split_pane`, and `scroll_bar` controllers.
 - **Flow directives**: `if "{cond}"`, `for item="row" in="{list}" key="id"`, `use "<Template>"`, `slot "<name>"`.
 - **Do NOT invent non-existent props**:
   - `nine_slice` / `sprite` use `texture="{...}"` (alias `atlas`), `uv="{...}"`, `nine-slice="{...}"` (NOT `sprite="..."`).

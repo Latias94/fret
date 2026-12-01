@@ -341,7 +341,7 @@ style_columns! {
         /// Cascade precedence for the horizontal edges of padding, margin, and inset, respectively.
         inline_edge_precedence in edge_precedence: [InlineEdgePrecedence; 3] [STYLE_LAYOUT] = [InlineEdgePrecedence::default(); 3],
         /// Expands the node's pointer target in local coordinates without affecting layout or paint.
-        hit_slop in hit_slops: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO,
+        hit_slop in hit_slops: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO => "hit-slop" => EdgeInsets::all(v.length()?),
         backdrop_blur in backdrop_blurs: f32 [Dirty::PAINT] = 0.0 => "backdrop-blur" => v.pixel_scalar()?,
         /// Signed shadow sigma in logical pixels (positive for drop, negative for inset).
         shadow_blur in shadow_blurs: f32 [Dirty::PAINT] = 0.0 => "shadow-blur" => v.pixel_scalar()?,

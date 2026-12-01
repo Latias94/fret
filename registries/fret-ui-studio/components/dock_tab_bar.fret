@@ -1,69 +1,73 @@
-style ".studio-dock-tab-bar" {
-    width "100%"
-    height 26
-    flex-shrink 0
-    flex-direction "column"
-    bg $surface.raised
-}
-
+style ".studio-dock-tab-bar" { width "100%"; flex-shrink 0; flex-direction column; bg $surface.base; }
 style ".studio-dock-line" {
-    height 25
-    align-items "center"
-    padding-end $space.sm
-    gap $space.sm
-    overflow "clip"
+    height 34
+    flex-shrink 0
+    align-items stretch
+    gap $space.lg
+    padding-start $space.sm
+    padding-end $space.lg
+    border-bottom-width 1
+    border-color $border.subtle
 }
-
+style ".studio-dock-strip" { min-width 0; flex-grow 1; align-items stretch; gap "{$space.xs / 2}"; }
 style ".studio-dock-tab" {
-    height 25
     flex-shrink 0
-    align-items "stretch"
+    align-items center
+    justify-content start
+    gap $space.sm
+    padding-start $space.lg
+    padding-end $space.lg
+    border-bottom-width 2
+    color $text.secondary
 }
-
-style ".studio-dock-button" {
-    flex-shrink 0
-    padding-start $space.md
-    padding-end $space.md
-    padding-top $space.sm
-    border-width 1
+style ".studio-dock-tab:hover" { bg $surface.hover; }
+style ".studio-dock-tab:active" { bg $surface.pressed; }
+style ".studio-dock-tab:selected" { bg $surface.raised; border-color $accent.primary; color $text.primary; }
+style ".studio-dock-tab:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
+style ".studio-dock-label" {
     font-family $font.ui
     font-size $font.size-md
+    line-height 20
+    font-weight 500
     color $text.primary
     wrap #false
 }
-
 style ".studio-dock-close" {
-    width 22
-    padding-start 0
-    padding-end 0
-    font-size $font.size-lg
-    text-align "center"
-    color $text.secondary
+    width 24
+    height 24
+    flex-shrink 0
+    align-items center
+    justify-content center
+    radius $radius.sm
 }
-
-style ".studio-dock-button:hover" { bg $surface.elevated; }
-style ".studio-dock-button:focus-visible" { border-color $border.focus; }
+style ".studio-dock-close:hover" { bg $surface.hover; }
+style ".studio-dock-close:active" { bg $surface.pressed; }
+style ".studio-dock-close:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 
 template "DockTabBar" {
-    box id="dock-tab-bar" class="studio-dock-tab-bar" {
-        box id="dock-line" class="studio-dock-line" {
-            scroll_view id="tabs" width="0%" height=25 flex-grow=1 padding-start=$space.sm gap="{$space.xs / 2}" {
-                for id="tab-items" item="tab" in="{tabs}" key="id" {
-                    box id="tab" class="studio-dock-tab" \
-                        bg="{tab.id == active_key ? $accent.subtle : $surface.raised}" {
-                        button id="activate" class="studio-dock-button" label="{tab.label}" \
-                            studio-key="{tab.id}" on-click="fret-ui-studio.dock.activate"
-                        if "{tab.closable == true}" id="close-control" {
-                            button id="close" class="studio-dock-button studio-dock-close" label="×" \
-                                studio-key="{tab.id}" studio-label="{tab.close_label}" on-click="fret-ui-studio.dock.close"
+    param label "Workspace"
+    param tabs #null
+    param active
+    param on_close "fret-ui-studio.dock.close"
+
+    tabs id=tabs part=tabs class=studio-dock-tab-bar bind:value="{active}" on-close="{on_close}" ...rest {
+        box id=dock-line part=bar class=studio-dock-line {
+            box id=strip part=strip class=studio-dock-strip aria-label="{label}" {
+                for id=tab-items item=tab in="{tabs}" key=id {
+                    box id=tab part=tab class=studio-dock-tab item-key="{tab.id}" aria-label="{tab.label}" \
+                        closable="{tab.closable == true}" {
+                        text id=tab-label part=label class=studio-dock-label value="{tab.label}" pointer-events=none
+                        if "{tab.closable == true}" id=close-control {
+                            button id=close part=close class=studio-dock-close item-key="{tab.id}" \
+                                aria-label="Close {tab.label}" {
+                                icon "M18 6 6 18 M6 6l12 12" width=14 height=14 color=$text.secondary pointer-events=none
+                            }
                         }
-                        box position="absolute" inset-start=0 inset-end=0 inset-bottom=0 height=1 \
-                            bg=$accent.primary opacity="{tab.id == active_key ? 1 : 0}" pointer-events="none"
                     }
                 }
             }
-            slot "tools" id="slot-tools"
+            slot tools id=slot-tools
         }
-        box height=1 flex-shrink=0 bg=$border.default pointer-events="none"
+        slot panels id=slot-panels
     }
 }

@@ -162,8 +162,7 @@ impl RawRows {
         filters: &[Filter],
         sort: &[SortColumn],
         group_by: Option<&ColumnKey>,
-        toggled: &HashSet<TableRowKey>,
-    ) -> RowOrder {
+    ) -> RowProjection {
         let mut keep: Vec<_> = self
             .rows
             .iter()
@@ -192,8 +191,7 @@ impl RawRows {
             }
         }
 
-        let mut order = RowOrder::default();
-        let mut pending = Vec::new();
+        let mut projected = Vec::new();
         if let Some(column) = group_by {
             let mut groups = Vec::<(_, Vec<_>)>::new();
             let mut lookup = HashMap::new();
@@ -211,54 +209,69 @@ impl RawRows {
                     column: column.clone(),
                     value,
                 };
-                let expanded = !toggled.contains(&key);
+                projected.push((Some(key), roots));
+            }
+        } else {
+            projected.push((None, roots));
+        }
+        RowProjection {
+            roots: projected,
+            children,
+        }
+    }
+
+    pub fn flatten(&self, projection: &RowProjection, toggled: &HashSet<TableRowKey>) -> RowOrder {
+        let mut order = RowOrder::default();
+        let mut pending = Vec::new();
+        for (group, roots) in &projection.roots {
+            if let Some(key) = group {
+                let expanded = !toggled.contains(key);
                 order.groups.push(order.rows.len());
                 order.rows.push(TableRow {
-                    key,
+                    key: key.clone(),
                     depth: 0,
                     has_children: true,
                     expanded,
                 });
-                if expanded {
-                    pending.extend(roots.into_iter().rev().map(|index| (index, 1)));
-                    self.flatten(&children, toggled, &mut order, &mut pending);
+                if !expanded {
+                    continue;
                 }
             }
-        } else {
-            pending.extend(roots.into_iter().rev().map(|index| (index, 0)));
-            self.flatten(&children, toggled, &mut order, &mut pending);
+            pending.extend(
+                roots
+                    .iter()
+                    .rev()
+                    .map(|&index| (index, usize::from(group.is_some()))),
+            );
+            while let Some((index, depth)) = pending.pop() {
+                let key = self.rows[index].key.clone();
+                order
+                    .positions
+                    .insert(key.clone(), (order.rows.len(), order.selectable.len()));
+                order.selectable.push(key.clone());
+                let key = TableRowKey::Data(key);
+                let children = &projection.children[index];
+                let has_children = !children.is_empty();
+                let expanded = has_children && toggled.contains(&key);
+                order.rows.push(TableRow {
+                    key,
+                    depth,
+                    has_children,
+                    expanded,
+                });
+                if expanded {
+                    pending.extend(children.iter().rev().map(|&child| (child, depth + 1)));
+                }
+            }
         }
         order
     }
+}
 
-    fn flatten(
-        &self,
-        children: &[Vec<usize>],
-        toggled: &HashSet<TableRowKey>,
-        order: &mut RowOrder,
-        pending: &mut Vec<(usize, usize)>,
-    ) {
-        while let Some((index, depth)) = pending.pop() {
-            let key = self.rows[index].key.clone();
-            order
-                .positions
-                .insert(key.clone(), (order.rows.len(), order.selectable.len()));
-            order.selectable.push(key.clone());
-            let key = TableRowKey::Data(key);
-            let children = &children[index];
-            let has_children = !children.is_empty();
-            let expanded = has_children && toggled.contains(&key);
-            order.rows.push(TableRow {
-                key,
-                depth,
-                has_children,
-                expanded,
-            });
-            if expanded {
-                pending.extend(children.iter().rev().map(|&child| (child, depth + 1)));
-            }
-        }
-    }
+#[derive(Debug, Default)]
+pub(crate) struct RowProjection {
+    roots: Vec<(Option<TableRowKey>, Vec<usize>)>,
+    children: Vec<Vec<usize>>,
 }
 
 #[derive(Debug, Default)]

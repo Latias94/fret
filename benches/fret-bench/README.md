@@ -45,7 +45,9 @@ and a repeated-width probe count layout's text leaf measurements and check the p
 cache at the paint width before extraction. The probe uses Fret's public cache lookup and leaves
 internal Taffy cache traffic and Parley shaping time outside the counts.
 
-Build metrics use a fresh target directory per framework and warmed dependency downloads.
+Build metrics use a fresh target directory per framework under the system's temporary directory
+and warmed dependency downloads. Set `TMPDIR` to choose its location on Unix. Compiler wrappers
+are disabled in the measured builds so a shared cache cannot turn a cold build into a warm one.
 The cold build, runtime samples and stripped binary sizes use the standard release profile
 with incremental compilation disabled. A separate untimed build enables Cargo incremental
 compilation before timing an edit to the one-line revision constant in each executable's JSON output.

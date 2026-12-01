@@ -5,9 +5,9 @@ use fret_core::{
     text::{ResolvedTextStyle, TextLayoutCache},
 };
 use fret_data::{
-    BlueprintError,
+    BlueprintError, DataStore,
     frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult},
-    patch::MountedBlueprint,
+    patch::{MountDelta, MountedBlueprint},
 };
 
 use crate::Widgets;
@@ -53,22 +53,53 @@ impl UiSurfaceRuntime<'_> {
         &mut self,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
     ) -> Result<(), BlueprintError> {
+        self.flush_mounts(
+            mounts,
+            None::<fn(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta)>,
+        )
+    }
+
+    /// Broadcasts mount changes to an external controller as well as the built-in widgets.
+    pub fn flush_with_mount_deltas<'mount>(
+        &mut self,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
+    ) -> Result<(), BlueprintError> {
+        self.flush_mounts(mounts, Some(receive))
+    }
+
+    fn flush_mounts<'mount>(
+        &mut self,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        mut receive: Option<impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta)>,
+    ) -> Result<(), BlueprintError> {
         let SurfaceFrame {
             tree, store, text, ..
         } = &mut self.frame;
         text.prune_removed(tree);
         for mount in mounts {
             mount.flush(tree, store)?;
-            if Widgets::attaches_mount(mount) {
-                let delta = mount.take_delta(store);
+            let attaches = Widgets::attaches_mount(mount);
+            if !attaches && receive.is_none() {
+                continue;
+            }
+            let delta = mount.take_delta(store);
+            if attaches {
                 self.widgets.sync_mount(tree, store, mount, &delta);
-                if !delta.spawned.is_empty()
+            }
+            if let Some(receive) = &mut receive {
+                receive(tree, store, mount, &delta);
+            }
+            if attaches
+                && (!delta.spawned.is_empty()
                     || !delta.props_changed.is_empty()
-                    || !delta.sessions_reset.is_empty()
-                {
-                    mount.flush(tree, store)?;
-                    let revealed = mount.take_delta(store);
-                    self.widgets.sync_mount(tree, store, mount, &revealed);
+                    || !delta.sessions_reset.is_empty())
+            {
+                mount.flush(tree, store)?;
+                let revealed = mount.take_delta(store);
+                self.widgets.sync_mount(tree, store, mount, &revealed);
+                if let Some(receive) = &mut receive {
+                    receive(tree, store, mount, &revealed);
                 }
             }
         }

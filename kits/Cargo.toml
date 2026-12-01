@@ -3,7 +3,7 @@ members = ["fret-bindgen", "fret-derive", "fret-fluent", "fret-grid", "fret-tabl
 resolver = "2"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -16,11 +16,11 @@ missing_debug_implementations = "warn"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
-fret-core = { version = "0.2.0", path = "../crates/fret-core" }
-fret-data = { version = "0.2.0", path = "../crates/fret-data" }
-fret-render = { version = "0.2.0", path = "../crates/fret-render" }
-fret-wgpu = { version = "0.2.0", path = "../crates/fret-wgpu" }
-fret-widgets = { version = "0.2.0", path = "../crates/fret-widgets" }
+fret-core = { version = "0.1.0", path = "../crates/fret-core" }
+fret-data = { version = "0.1.0", path = "../crates/fret-data" }
+fret-render = { version = "0.1.0", path = "../crates/fret-render" }
+fret-wgpu = { version = "0.1.0", path = "../crates/fret-wgpu" }
+fret-widgets = { version = "0.1.0", path = "../crates/fret-widgets" }
 allocation-counter = "0.8"
 png = "0.18"
 pollster = "1"
@@ -30,6 +30,4 @@ smol_str = "0.3"
 syn = "2"
 thiserror = "2"
 ttf-noto-sans = "0.1"
-virtualizer = "=0.4.0"
-virtualizer-adapter = "=0.4.0"
 wgpu = "30.0.2"

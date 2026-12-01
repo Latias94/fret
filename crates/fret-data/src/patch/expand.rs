@@ -148,7 +148,30 @@ impl CompiledModule {
             match node.tag.as_str() {
                 "style" | "tokens" => program.base.add(&source, node, &keyframes)?,
                 "theme" => {
-                    let target = program.themes.entry(qualify()?).or_default();
+                    let name = qualify()?;
+                    if let Some(entry) = node.prop("color-scheme") {
+                        let slot = match entry.as_str() {
+                            Some("light") => 0,
+                            Some("dark") => 1,
+                            _ => {
+                                return Err(invalid(
+                                    entry.span,
+                                    "color-scheme must be light or dark",
+                                )
+                                .into());
+                            }
+                        };
+                        entry.span.ensure(
+                            program.sandbox.is_none(),
+                            "system theme selection is host-owned",
+                        )?;
+                        entry.span.ensure(
+                            program.color_schemes[slot].is_none(),
+                            "duplicate system theme selection",
+                        )?;
+                        program.color_schemes[slot] = Some(name.clone());
+                    }
+                    let target = program.themes.entry(name).or_default();
                     for child in node.children.iter().filter(|child| child.tag != "import") {
                         target.add(&source, child, &keyframes)?;
                     }
@@ -199,6 +222,23 @@ impl CompiledModule {
             program.compile_template(name, Span::default(), 1)?;
         }
         Ok(program)
+    }
+
+    pub(super) fn system_theme(&self, store: &DataStore) -> Option<&SmolStr> {
+        if self.color_schemes.iter().all(Option::is_none) {
+            return None;
+        }
+        let path = store.find_path("$env.color-scheme")?;
+        if store.origin(path) != Some(PathOrigin::Token)
+            || store.privacy(path) == Some(PathPrivacy::Secret)
+        {
+            return None;
+        }
+        match store.get(path)?.as_str()? {
+            "light" => self.color_schemes[0].as_ref(),
+            "dark" => self.color_schemes[1].as_ref(),
+            _ => None,
+        }
     }
 
     fn expression_key(entry: &Entry) -> Option<(ExprMode, &SmolStr)> {
@@ -297,7 +337,7 @@ impl CompiledModule {
 
     fn compile_node<'a>(
         &mut self,
-        source: &UiBlueprint,
+        source: &'a UiBlueprint,
         node: &'a Node,
         body: &mut ManifestBody,
         scope: &mut CompileScope<'a>,
@@ -328,6 +368,42 @@ impl CompiledModule {
                     self.compile_template(&callee, node.require_arg(0)?.span, depth + 1)?;
                 }
                 body.call(self, source, &callee, node, &scope.locals)?;
+                let mut slot_exports = FxHashMap::<&str, SmallVec<[&str; 4]>>::default();
+                if let Some(Template::Source(index) | Template::Compiled(index)) =
+                    self.templates.get(callee.as_ref())
+                {
+                    let mut pending: SmallVec<[_; 8]> =
+                        source.declarations[*index].children.iter().collect();
+                    while let Some(part) = pending.pop() {
+                        if part.tag == "slot" {
+                            slot_exports
+                                .entry(part.name()?)
+                                .or_default()
+                                .extend(part.entries.iter().filter_map(use_argument));
+                        } else if part.tag == "use" {
+                            continue;
+                        }
+                        pending.extend(&part.children);
+                    }
+                }
+                if scope.validate {
+                    self.validate_element(node)?;
+                    validate_flow_keys(&node.children)?;
+                }
+                for child in &node.children {
+                    let local_count = scope.locals.len();
+                    let slot = if child.tag == "slot" {
+                        child.name()?
+                    } else {
+                        "default"
+                    };
+                    if let Some(exports) = slot_exports.get(slot) {
+                        scope.locals.extend(exports.iter().copied());
+                    }
+                    self.compile_node(source, child, body, scope, depth + 1)?;
+                    scope.locals.truncate(local_count);
+                }
+                return Ok(());
             }
             if scope.validate {
                 self.validate_element(node)?;
@@ -863,7 +939,9 @@ impl Expansion<'_> {
                         .collect::<Checked<SmallVec<[_; 2]>>>()?;
                     child.outer = Some(caller);
                     child.slots = caller.slots;
-                    child.link_scope = caller.link_scope;
+                    if values.is_empty() {
+                        child.link_scope = caller.link_scope;
+                    }
                     child.skip_named_slots = skip_named_slots;
                     child.locals = &values;
                     children = projected;

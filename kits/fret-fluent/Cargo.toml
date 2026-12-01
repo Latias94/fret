@@ -16,6 +16,7 @@ fluent-langneg = "0.13"
 fluent-syntax = "0.12"
 fret-core = { workspace = true }
 fret-data = { workspace = true }
+intl-memoizer = "0.5"
 intl_pluralrules = "7"
 thiserror = { workspace = true }
 unic-langid = "0.9"

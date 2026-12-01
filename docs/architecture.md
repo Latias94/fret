@@ -41,7 +41,7 @@ flowchart LR
 
 ### 5. Architectural Positioning, Cache Discipline & Explicit Non-Goals ([ADR-0010](./adr/0010-performance-registries-and-non-goals.md))
 - **Retained SoA**. Fret keeps permanent `NodeId`s in compact SoA columns with keyed Taffy caches and static-DAG `DataStore` bindings. The same in-place reconciler serves native builds, WASM, game mods, and streamed patches. [ADR-0010](./adr/0010-performance-registries-and-non-goals.md)
-- **Official `.fret` component registries.** Styled UI packs (`fret-ui-app`, `fret-ui-studio`) and headless data engines (`fret-table`, `fret-grid`) compose the core's unstyled primitives and 36 semantic tokens. [Core Contracts (0.x — Pre-1.0)](contracts.md)
+- **Official `.fret` component registries.** App and Studio can share one surface and system color scheme while keeping their own typography and density. Their skins use authored widget parts and the canonical semantic tokens. Companion table and grid kits share core selection and the widget crate's native `VirtualAxis`. [ADR-0011](./adr/0011-design-system-ui-state-and-composability.md)
 - **Explicit Non-Goals**: Fret does not try to replace `egui` for 10-line ad-hoc debug windows, Tauri/WebView for Web-ecosystem SaaS apps, full Word/CSS document engines, or `Slint` MCU / LVGL for GPU-less microcontrollers.
 
 ## Navigate

@@ -10,7 +10,7 @@ description = "Deterministic headless testing and sRGB goldens for Fret UIs."
 workspace = true
 
 [features]
-default = ["golden"]
+default = []
 allocations = ["dep:allocation-counter"]
 golden = ["dep:fret-wgpu", "dep:png", "dep:pollster", "dep:wgpu"]
 widgets = ["dep:fret-widgets"]

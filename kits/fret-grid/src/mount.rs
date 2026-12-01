@@ -77,20 +77,21 @@ impl GridMounts {
             .apply_drop(tree, action, Some(&mut origin.grid))
     }
 
-    /// Apply a delta after a mount, patch, or binding flush. This can share the delta with
-    /// other tag consumers. Invalid runtime props leave the previous grid in effect.
-    /// `on_remove` receives each removed slot before deletion if it is still in the tree.
+    /// Applies a shared delta after a mount, patch, or binding flush. Pass `None` for the
+    /// final delta from `unmount`. Invalid runtime props leave the previous grid in effect.
+    /// `on_remove` receives each retired slot before deletion if it is still in the tree.
     pub fn apply_delta(
         &mut self,
         tree: &mut UiTree,
         store: &DataStore,
-        mounted: &MountedBlueprint,
+        mounted: Option<&MountedBlueprint>,
         delta: &MountDelta,
         mut on_remove: impl FnMut(&UiTree, NodeId),
     ) -> Vec<(NodeId, GridError)> {
         for &node in &delta.removed {
             self.remove(tree, node, &mut on_remove);
         }
+        self.prune(tree, &mut on_remove);
         tree.reset_interactive_subtrees(
             delta
                 .sessions_reset
@@ -99,7 +100,13 @@ impl GridMounts {
                 .flat_map(Grid::slot_nodes),
         );
         let mut errors = Vec::new();
+        let Some(mounted) = mounted else {
+            return errors;
+        };
         for &node in delta.spawned.iter().chain(&delta.props_changed) {
+            if tree.kind(node).is_none() {
+                continue;
+            }
             if mounted.tag(node) == Some(DATA_GRID_TAG.tag) {
                 if let Err(error) = self.update(tree, store, mounted, node) {
                     errors.push((node, error));
@@ -121,17 +128,15 @@ impl GridMounts {
         errors
     }
 
-    /// Drops grid state for the final delta returned by `MountedBlueprint::unmount`.
-    /// `on_remove` receives the retired slot IDs.
-    pub fn unmount(
-        &mut self,
-        tree: &mut UiTree,
-        delta: &MountDelta,
-        mut on_remove: impl FnMut(&UiTree, NodeId),
-    ) {
-        for &node in &delta.removed {
-            self.remove(tree, node, &mut on_remove);
-        }
+    /// Discards grids whose roots were removed directly from the tree.
+    pub fn prune(&mut self, tree: &mut UiTree, mut on_remove: impl FnMut(&UiTree, NodeId)) {
+        self.entries.retain(|&root, entry| {
+            if tree.kind(root).is_some() {
+                return true;
+            }
+            detach(tree, &mut entry.grid, &mut on_remove);
+            false
+        });
     }
 
     fn update(
@@ -188,13 +193,17 @@ impl GridMounts {
         on_remove: &mut impl FnMut(&UiTree, NodeId),
     ) {
         if let Some(mut entry) = self.entries.remove(&node) {
-            entry.grid.detach_nodes(tree, |tree, change| {
-                if let PoolChange::Remove { node, .. } = change {
-                    on_remove(tree, node);
-                }
-            });
+            detach(tree, &mut entry.grid, on_remove);
         }
     }
+}
+
+fn detach(tree: &mut UiTree, grid: &mut Grid, on_remove: &mut impl FnMut(&UiTree, NodeId)) {
+    grid.detach_nodes(tree, |tree, change| {
+        if let PoolChange::Remove { node, .. } = change {
+            on_remove(tree, node);
+        }
+    });
 }
 
 fn read_props(

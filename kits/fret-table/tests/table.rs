@@ -7,6 +7,66 @@ use fret_table::{
     SortDirection, Table, TableError, TableRowKey, TableWindow, WindowRequest,
 };
 
+#[test]
+fn a_resized_row_above_the_view_preserves_its_start_anchor() {
+    let mut table = Table::default();
+    table
+        .set_rows(["a", "b", "c", "d"].map(Row::new).into())
+        .unwrap();
+    assert!(table.set_row_height(20.0));
+    let request = WindowRequest {
+        viewport: [100.0, 20.0],
+        scroll: [0.0, 22.0],
+        ..Default::default()
+    };
+    assert_eq!(
+        table.window(request).rows[0].row.key,
+        TableRowKey::Data("b".into())
+    );
+    assert!(table.resize_row("a", Some(35.5)));
+    let window = table.window(request);
+    assert_eq!(window.scroll[1], 37.5);
+    assert_eq!(window.rows[0].row.key, TableRowKey::Data("b".into()));
+    assert_eq!(window.rows[0].y, -2.0);
+    assert_eq!(window.content_size[1], 95.5);
+}
+
+#[test]
+fn column_state_round_trips_without_replacing_application_bounds() {
+    let mut table =
+        Table::new(["a", "b", "c"].map(|key| ColumnDef::new(key, 40.0)).into()).unwrap();
+    assert!(table.move_column("c", 0));
+    assert!(table.set_column_pin("c", ColumnPin::Right));
+    assert!(table.set_column_size("b", 60.5));
+    assert!(table.set_column_visible("a", false));
+    let saved = serde_json::to_string(&table.column_state()).unwrap();
+    let mut bounded = ColumnDef::new("b", 20.0);
+    bounded.max_size = 50.0;
+    let mut restored = Table::new(vec![
+        ColumnDef::new("a", 40.0),
+        bounded,
+        ColumnDef::new("c", 40.0),
+        ColumnDef::new("added", 30.0),
+    ])
+    .unwrap();
+    restored
+        .restore_column_state(
+            &serde_json::from_str::<Vec<fret_table::ColumnState>>(&saved).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        restored
+            .columns()
+            .iter()
+            .map(|column| column.key.as_str())
+            .collect::<Vec<_>>(),
+        ["c", "a", "b", "added"]
+    );
+    assert_eq!(restored.column("c").unwrap().pin, ColumnPin::Right);
+    assert_eq!(restored.column("b").unwrap().size, 50.0);
+    assert!(!restored.column("a").unwrap().visible);
+}
+
 fn record(key: &str, cells: &[(&str, UiValue)]) -> Row {
     let mut row = Row::new(key);
     row.cells = cells

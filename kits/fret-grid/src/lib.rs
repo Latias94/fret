@@ -3,17 +3,22 @@
 mod axis;
 mod interaction;
 mod mount;
+mod selection;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
 };
 
-use fret_core::UiValue;
+use fret_core::{UiValue, behaviors::SelectionMode};
 use thiserror::Error;
 
-use crate::{axis::Axis, interaction::Slots};
+use crate::{
+    axis::{Axis, FlowRows},
+    interaction::Slots,
+};
 
+pub use fret_core::behaviors::{RowKey, SelectionModel};
 pub use fret_widgets::virtual_list::{PoolChange, ScrollAnchor};
 pub use interaction::GRID_ITEM_DRAG;
 pub use mount::{DATA_GRID_TAG, GridMounts};
@@ -31,9 +36,9 @@ pub enum GridError {
     #[error("the matrix cell is already occupied")]
     OccupiedCell,
     #[error("duplicate grid item key {0}")]
-    DuplicateItem(u32),
+    DuplicateItem(RowKey),
     #[error("duplicate category key {0}")]
-    DuplicateCategory(u32),
+    DuplicateCategory(RowKey),
     #[error("invalid or missing data_grid property `{0}`")]
     InvalidProp(&'static str),
     #[error(transparent)]
@@ -54,13 +59,13 @@ impl Cell {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridItem {
-    pub key: u32,
+    pub key: RowKey,
     pub value: UiValue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GridCategory {
-    pub key: u32,
+    pub key: RowKey,
     pub label: String,
 }
 
@@ -104,11 +109,11 @@ impl Default for GridOptions {
 }
 
 /// Retained slot identity, independent of the viewport and the item's current cell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GridSlot {
-    Item(u32),
+    Item(RowKey),
     Empty(Cell),
-    Header(u32),
+    Header(RowKey),
 }
 
 /// Viewport-relative logical pixels. Geometry stays in f64 until written to a `UiTree`.
@@ -120,7 +125,7 @@ pub struct GridRect {
     pub height: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GridTile {
     pub slot: GridSlot,
     pub cell: Cell,
@@ -135,8 +140,8 @@ pub struct GridPlan {
     pub columns: Range<usize>,
     pub content_size: [f64; 2],
     pub scroll_offset: [f64; 2],
-    /// The sticky header, if present, is the last tile so it paints over ordinary cells.
-    pub sticky: Option<u32>,
+    /// The sticky header is the last tile, above grid cells but below skin overlays.
+    pub sticky: Option<RowKey>,
     pub tiles: Vec<GridTile>,
 }
 
@@ -144,8 +149,9 @@ pub struct GridPlan {
 pub struct Grid {
     geometry: Geometry,
     data: Data,
-    locations: HashMap<u32, Place>,
-    selected: BTreeSet<u32>,
+    locations: HashMap<RowKey, Place>,
+    selected: SelectionModel,
+    selection_cursor: Option<RowKey>,
     options: GridOptions,
     viewport: [f64; 2],
     scroll: [f64; 2],
@@ -162,7 +168,7 @@ enum Place {
 enum Data {
     Flow {
         sections: Vec<GridSection>,
-        categories: HashMap<u32, usize>,
+        categories: HashMap<RowKey, usize>,
     },
     Matrix(BTreeMap<Cell, GridItem>),
 }
@@ -195,7 +201,8 @@ impl Grid {
             geometry,
             data,
             locations: HashMap::new(),
-            selected: BTreeSet::new(),
+            selected: SelectionModel::new(SelectionMode::Multiple),
+            selection_cursor: None,
             options: GridOptions::default(),
             viewport: [0.0; 2],
             scroll: [0.0; 2],
@@ -206,7 +213,7 @@ impl Grid {
     /// Reshapes a populated grid in place. Switching modes is available for empty grids.
     pub fn set_layout(&mut self, layout: GridLayout) -> Result<(), GridError> {
         let responsive = matches!(layout, GridLayout::Responsive { .. });
-        let switching = responsive != self.geometry.flow.is_some();
+        let switching = responsive != self.geometry.flow().is_some();
         if switching && !self.locations.is_empty() {
             return Err(GridError::LayoutMismatch);
         }
@@ -255,7 +262,7 @@ impl Grid {
         };
         let changed_axis = |before: &[f64], after: &[f64]| {
             (before != after)
-                .then(|| Axis::variable(after.to_vec(), true))
+                .then(|| Axis::variable(after.to_vec()))
                 .transpose()
         };
         let changed = [
@@ -302,7 +309,7 @@ impl Grid {
         self.data.sections()
     }
 
-    pub fn category(&self, key: u32) -> Option<&GridCategory> {
+    pub fn category(&self, key: &str) -> Option<&GridCategory> {
         let Data::Flow {
             sections,
             categories,
@@ -310,16 +317,12 @@ impl Grid {
         else {
             return None;
         };
-        sections[*categories.get(&key)?].category.as_ref()
+        sections[*categories.get(key)?].category.as_ref()
     }
 
     /// Replaces responsive sections while retaining selection for surviving item keys.
     pub fn set_sections(&mut self, mut sections: Vec<GridSection>) -> Result<(), GridError> {
-        let flow = self
-            .geometry
-            .flow
-            .as_ref()
-            .ok_or(GridError::LayoutMismatch)?;
+        let flow = self.geometry.flow().ok_or(GridError::LayoutMismatch)?;
         if sections.is_empty() {
             sections.push(GridSection::default());
         }
@@ -327,27 +330,27 @@ impl Grid {
         let mut categories = HashMap::new();
         for (section, contents) in sections.iter().enumerate() {
             if let Some(category) = &contents.category
-                && categories.insert(category.key, section).is_some()
+                && categories.insert(category.key.clone(), section).is_some()
             {
-                return Err(GridError::DuplicateCategory(category.key));
+                return Err(GridError::DuplicateCategory(category.key.clone()));
             }
             for (index, item) in contents.items.iter().enumerate() {
                 if locations
-                    .insert(item.key, Place::Flow { section, index })
+                    .insert(item.key.clone(), Place::Flow { section, index })
                     .is_some()
                 {
-                    return Err(GridError::DuplicateItem(item.key));
+                    return Err(GridError::DuplicateItem(item.key.clone()));
                 }
             }
         }
-        let geometry = Geometry::flow(
+        let geometry = Geometry::new_flow(
             flow.tile,
             flow.header_height,
             self.viewport[0],
             section_sizes(&sections),
         )?;
-        self.selected.retain(|key| locations.contains_key(key));
         self.locations = locations;
+        self.prune_selection();
         self.data = Data::Flow {
             sections,
             categories,
@@ -370,7 +373,7 @@ impl Grid {
         if self.locations.contains_key(&item.key) {
             return Err(GridError::DuplicateItem(item.key));
         }
-        self.locations.insert(item.key, Place::Matrix(cell));
+        self.locations.insert(item.key.clone(), Place::Matrix(cell));
         cells.insert(cell, item);
         Ok(())
     }
@@ -378,12 +381,12 @@ impl Grid {
     /// Removes a matrix item and its selection. Empty cells and responsive grids return `None`.
     pub fn remove_cell(&mut self, cell: Cell) -> Option<GridItem> {
         let item = self.take_item(Place::Matrix(cell))?;
-        self.selected.remove(&item.key);
+        self.prune_selection();
         Some(item)
     }
 
-    pub fn item(&self, key: u32) -> Option<&GridItem> {
-        match (&self.data, *self.locations.get(&key)?) {
+    pub fn item(&self, key: &str) -> Option<&GridItem> {
+        match (&self.data, *self.locations.get(key)?) {
             (Data::Flow { sections, .. }, Place::Flow { section, index }) => {
                 sections[section].items.get(index)
             }
@@ -402,11 +405,11 @@ impl Grid {
         }
     }
 
-    pub fn cell_of(&self, key: u32) -> Option<Cell> {
-        match *self.locations.get(&key)? {
+    pub fn cell_of(&self, key: &str) -> Option<Cell> {
+        match *self.locations.get(key)? {
             Place::Matrix(cell) => Some(cell),
             Place::Flow { section, index } => {
-                let flow = self.geometry.flow.as_ref()?;
+                let flow = self.geometry.flow()?;
                 let heading = usize::from(self.sections()?[section].category.is_some());
                 Some(Cell::new(
                     flow.starts[section].row + heading + index / self.lanes(),
@@ -425,10 +428,10 @@ impl Grid {
             return Err(GridError::InvalidViewport);
         }
         let previous = self.scroll_limits();
-        if let Some(flow) = &self.geometry.flow
+        if let Some(flow) = self.geometry.flow()
             && lanes(viewport[0], flow.tile[0]) != self.lanes()
         {
-            self.geometry = Geometry::flow(
+            self.geometry = Geometry::new_flow(
                 flow.tile,
                 flow.header_height,
                 viewport[0],
@@ -464,7 +467,7 @@ impl Grid {
     }
 
     fn resize_band(&mut self, axis: usize, band: usize, size: f64) -> Result<f64, GridError> {
-        if self.geometry.flow.is_some() {
+        if self.geometry.flow().is_some() {
             return Err(GridError::LayoutMismatch);
         }
         let before = self.scroll[axis];
@@ -502,67 +505,19 @@ impl Grid {
         self.restore_scroll(previous);
     }
 
-    pub fn selected(&self) -> &BTreeSet<u32> {
-        &self.selected
-    }
-
-    pub fn clear_selection(&mut self) {
-        self.selected.clear();
-    }
-
-    /// Selects items intersecting the rectangle between two content-space points.
-    /// Add `scroll_offset()` to viewport-local pointer coordinates to make the rectangle scrollable.
-    pub fn select_marquee(&mut self, start: [f64; 2], end: [f64; 2], additive: bool) {
-        if !start.into_iter().chain(end).all(f64::is_finite) {
-            return;
-        }
-        let [columns, rows] = std::array::from_fn(|i| {
-            self.geometry.axes[i].overlapping(start[i].min(end[i]), start[i].max(end[i]))
-        });
-        if !additive {
-            self.selected.clear();
-        }
-        match &self.data {
-            Data::Flow { sections, .. } => {
-                for row in rows {
-                    if let Some(Band::Items(items)) = self.geometry.band(sections, row) {
-                        let start = columns.start.min(items.len());
-                        let end = columns.end.min(items.len());
-                        self.selected
-                            .extend(items[start..end].iter().map(|item| item.key));
-                    }
-                }
-            }
-            Data::Matrix(cells) => {
-                self.selected.extend(
-                    cells
-                        .range(Cell::new(rows.start, 0)..Cell::new(rows.end, 0))
-                        .filter(|(cell, _)| columns.contains(&cell.column))
-                        .map(|(_, item)| item.key),
-                );
-            }
-        }
-    }
-
     /// Computes the product of the visible band windows plus explicit pinned cells.
     /// Pins retain individual cells at their natural position even outside both windows.
     pub fn plan(&self, pins: &[Cell]) -> GridPlan {
-        let headers = self
-            .geometry
-            .flow
-            .as_ref()
-            .filter(|_| self.options.sticky_headers)
-            .map_or(&[][..], |flow| flow.headers.as_slice());
-        let column_pins: Vec<_> = pins.iter().map(|cell| cell.column).collect();
-        let row_pins: Vec<_> = pins.iter().map(|cell| cell.row).collect();
+        self.plan_cells(pins.iter().copied())
+    }
+
+    fn plan_cells(&self, pins: impl IntoIterator<Item = Cell>) -> GridPlan {
         let [columns, rows] = std::array::from_fn(|i| {
             self.geometry.axes[i].plan(
                 self.scroll[i],
                 self.viewport[i],
-                self.options.anchors[i],
                 self.options.overscan,
-                if i == 1 { headers } else { &[] },
-                if i == 1 { &row_pins } else { &column_pins },
+                i == 1 && self.options.sticky_headers,
             )
         });
         let mut tiles = Vec::new();
@@ -576,7 +531,7 @@ impl Grid {
                     Some(Band::Header(category)) => {
                         tiles.push(self.tile(
                             Cell::new(row, 0),
-                            GridSlot::Header(category.key),
+                            GridSlot::Header(category.key.clone()),
                             None,
                         ));
                     }
@@ -589,7 +544,7 @@ impl Grid {
                                 .map(|(column, item)| {
                                     self.tile(
                                         Cell::new(row, column),
-                                        GridSlot::Item(item.key),
+                                        GridSlot::Item(item.key.clone()),
                                         None,
                                     )
                                 }),
@@ -606,9 +561,9 @@ impl Grid {
         }
 
         let mut retained = HashSet::new();
-        for &cell in pins {
-            if (rows.extras.binary_search(&cell.row).is_ok()
-                || columns.extras.binary_search(&cell.column).is_ok())
+        for cell in pins {
+            if (!rows.overscanned.contains(&cell.row)
+                || !columns.overscanned.contains(&cell.column))
                 && self.geometry.contains(cell)
                 && retained.insert(cell)
                 && let Some(slot) = self.pinned_slot(cell)
@@ -621,8 +576,12 @@ impl Grid {
                 return None;
             };
             let cell = Cell::new(header.index, 0);
-            tiles.push(self.tile(cell, GridSlot::Header(category.key), Some(header.offset)));
-            Some(category.key)
+            tiles.push(self.tile(
+                cell,
+                GridSlot::Header(category.key.clone()),
+                Some(header.offset),
+            ));
+            Some(category.key.clone())
         });
         GridPlan {
             visible_rows: rows.visible,
@@ -639,13 +598,14 @@ impl Grid {
     fn pinned_slot(&self, cell: Cell) -> Option<GridSlot> {
         match &self.data {
             Data::Matrix(_) => Some(self.cell_slot(cell)),
-            Data::Flow { .. } => Some(GridSlot::Item(self.item_at(cell)?.key)),
+            Data::Flow { .. } => Some(GridSlot::Item(self.item_at(cell)?.key.clone())),
         }
     }
 
     fn cell_slot(&self, cell: Cell) -> GridSlot {
-        self.item_at(cell)
-            .map_or(GridSlot::Empty(cell), |item| GridSlot::Item(item.key))
+        self.item_at(cell).map_or(GridSlot::Empty(cell), |item| {
+            GridSlot::Item(item.key.clone())
+        })
     }
 
     fn tile(&self, cell: Cell, slot: GridSlot, sticky_y: Option<f64>) -> GridTile {
@@ -676,7 +636,7 @@ impl Grid {
         &self,
         edits: &[(Place, isize)],
     ) -> Result<Option<Geometry>, GridError> {
-        let Some(flow) = &self.geometry.flow else {
+        let Some(flow) = self.geometry.flow() else {
             return Ok(None);
         };
         let sections = self.sections().ok_or(GridError::LayoutMismatch)?;
@@ -689,7 +649,7 @@ impl Grid {
                     .ok_or(GridError::InvalidSize)?;
             }
         }
-        Geometry::flow(
+        Geometry::new_flow(
             flow.tile,
             flow.header_height,
             self.viewport[0],
@@ -702,21 +662,6 @@ impl Grid {
 #[derive(Debug)]
 struct Geometry {
     axes: [Axis; 2],
-    flow: Option<FlowRows>,
-}
-
-#[derive(Debug)]
-struct FlowRows {
-    tile: [f64; 2],
-    header_height: f64,
-    starts: Vec<SectionStart>,
-    headers: Vec<usize>,
-}
-
-#[derive(Debug)]
-struct SectionStart {
-    row: usize,
-    item: usize,
 }
 
 #[derive(Debug)]
@@ -732,7 +677,7 @@ impl Geometry {
                 tile_width,
                 tile_height,
                 header_height,
-            } => Self::flow(
+            } => Self::new_flow(
                 [tile_width, tile_height],
                 header_height,
                 width,
@@ -742,20 +687,16 @@ impl Geometry {
                 row_heights,
                 column_widths,
             } => Ok(Self {
-                axes: [
-                    Axis::variable(column_widths, true)?,
-                    Axis::variable(row_heights, true)?,
-                ],
-                flow: None,
+                axes: [Axis::variable(column_widths)?, Axis::variable(row_heights)?],
             }),
         }
     }
 
-    fn flow(
+    fn new_flow(
         tile: [f64; 2],
         header_height: f64,
         width: f64,
-        mut sections: impl ExactSizeIterator<Item = (usize, bool)>,
+        sections: impl ExactSizeIterator<Item = (usize, bool)>,
     ) -> Result<Self, GridError> {
         if !tile
             .into_iter()
@@ -765,54 +706,19 @@ impl Geometry {
             return Err(GridError::InvalidSize);
         }
         let lanes = lanes(width, tile[0]);
-        let columns = Axis::uniform(lanes, 1, tile[0])?;
-        let mut starts = Vec::with_capacity(sections.len());
-        let mut headers = Vec::new();
-        let first = sections.next();
-        let rows = if let Some((items, false)) = first
-            && sections.len() == 0
-        {
-            starts.push(SectionStart { row: 0, item: 0 });
-            Axis::uniform(items, lanes, tile[1])?
-        } else {
-            let mut count = 0usize;
-            let mut item_count = 0usize;
-            for (items, header) in first.into_iter().chain(sections) {
-                starts.push(SectionStart {
-                    row: count,
-                    item: item_count,
-                });
-                item_count = item_count
-                    .checked_add(items)
-                    .ok_or(GridError::InvalidSize)?;
-                if header {
-                    headers.push(count);
-                    count = count.checked_add(1).ok_or(GridError::InvalidSize)?;
-                }
-                count = count
-                    .checked_add(items.div_ceil(lanes))
-                    .ok_or(GridError::InvalidSize)?;
-            }
-            // Each category starts a full band even when the preceding tile row is partial.
-            if headers.is_empty() || header_height == tile[1] {
-                Axis::uniform(count, 1, tile[1])?
-            } else {
-                let mut sizes = vec![tile[1]; count];
-                for &header in &headers {
-                    sizes[header] = header_height;
-                }
-                Axis::variable(sizes, false)?
-            }
-        };
         Ok(Self {
-            axes: [columns, rows],
-            flow: Some(FlowRows {
-                tile,
-                header_height,
-                starts,
-                headers,
-            }),
+            axes: [
+                Axis::uniform(lanes, tile[0])?,
+                Axis::Sectioned(FlowRows::new(tile, header_height, lanes, sections)?),
+            ],
         })
+    }
+
+    fn flow(&self) -> Option<&FlowRows> {
+        match &self.axes[1] {
+            Axis::Sectioned(rows) => Some(rows),
+            Axis::Direct(_) => None,
+        }
     }
 
     fn contains(&self, cell: Cell) -> bool {
@@ -820,14 +726,8 @@ impl Geometry {
     }
 
     fn band<'a>(&self, sections: &'a [GridSection], row: usize) -> Option<Band<'a>> {
-        let flow = self.flow.as_ref()?;
-        if row >= self.axes[1].len() {
-            return None;
-        }
-        let index = flow
-            .starts
-            .partition_point(|start| start.row <= row)
-            .checked_sub(1)?;
+        let flow = self.flow()?;
+        let index = flow.section_at(row)?;
         let row = row - flow.starts[index].row;
         let section = &sections[index];
         if row == 0

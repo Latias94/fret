@@ -7,7 +7,7 @@ license.workspace = true
 description = "Headless responsive and two-axis virtual grids for Fret"
 
 [features]
-registry-goldens = []
+registry-goldens = ["fret-test/golden"]
 
 [dependencies]
 fret-core.workspace = true
@@ -15,13 +15,11 @@ fret-data.workspace = true
 fret-render.workspace = true
 fret-widgets.workspace = true
 thiserror.workspace = true
-virtualizer.workspace = true
-virtualizer-adapter.workspace = true
 
 [dev-dependencies]
 fret-bindgen = { path = "../fret-bindgen" }
 fret-table = { path = "../fret-table" }
-fret-test = { path = "../fret-test", default-features = false, features = ["golden"] }
+fret-test = { path = "../fret-test", default-features = false, features = ["widgets"] }
 
 [lints]
 workspace = true

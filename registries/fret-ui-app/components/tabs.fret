@@ -1,75 +1,54 @@
-// Args: items [{ id, label, content }], selected (an item id).
-// Slots: tabs, panel. The default selection action's source is a child of `tabs-list`
-// in the supplied item order. Keep the selected id in the caller's state.
-
-style ".app-tabs" {
-    width "100%"
-    flex-direction "column"
-    gap $space.xs
-}
+style ".app-tabs" { width "100%"; flex-direction column; gap $space.sm; }
 
 style ".app-tabs-list" {
-    flex-wrap "wrap"
+    flex-wrap wrap
     gap $space.xs
     padding $space.xs
-    bg $surface.raised
-    border-width 1
-    border-color $border.subtle
-    radius $radius.lg
-}
-
-style ".app-tab" {
-    flex-grow 1
-    padding $space.xs
-    padding-start $space.sm
-    padding-end $space.sm
-    bg $surface.raised
-    border-width 1
-    radius $radius.pill
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-md
-    font-weight 600
-    text-align "center"
-}
-
-style ".app-tab:hover" { border-color $border.strong; }
-style ".app-tab:focus-visible" { border-color $border.focus; }
-
-style ".app-tabs-panel" {
-    flex-direction "column"
-    gap $space.xs
-    padding $space.md
-    bg $surface.base
+    bg $surface.input
     border-width 1
     border-color $border.subtle
     radius $radius.md
 }
 
-style ".app-tabs-copy" {
-    color $text.secondary
-    font-family $font.ui
-    font-size $font.size-md
+style ".app-tab" {
+    min-height 28
+    flex-grow 1
+    padding-start $space.md
+    padding-end $space.md
+    align-items center
+    justify-content center
+    radius $radius.sm
+    cursor pointer
 }
 
-template "Tabs" {
-    box id="tabs" class="app-tabs" {
-        box id="tabs-list" class="app-tabs-list" {
-            slot "tabs" id="slot-tabs" {
-                for item="tab" in="{items}" key="id" {
-                    button id="tab" class="app-tab" label="{tab.label}" app-key="{tab.id}" \
-                        bg="{tab.id == selected ? $accent.primary : $surface.raised}" \
-                        color="{tab.id == selected ? $text.on-accent : $text.primary}" \
-                        on-click="fret-ui-app.tabs.select"
+style ".app-tab:hover" { bg $surface.raised; }
+style ".app-tab:active" { bg $surface.elevated; }
+style ".app-tab:selected" { bg $accent.subtle; rim-color $rim.highlight; }
+style ".app-tab:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
+style ".app-tab:disabled" { opacity 0.5; cursor auto; }
+
+style ".app-tab-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
+style ".app-tabs-panel" { flex-direction column; gap $space.xs; padding $space.sm; }
+style ".app-tabs-copy" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
+
+template Tabs {
+    param items
+    param selected
+    param label "Tabs"
+    tabs id=tabs part=root class=app-tabs bind:value="{selected}" ...rest {
+        box id=tabs-list part=strip class=app-tabs-list aria-label="{label}" {
+            slot tabs id=slot-tabs {
+                for item=tab in="{items}" key=id id=tab-items {
+                    box id=tab part=tab class=app-tab item-key="{tab.id}" labelled-by="#tab-label" disabled="{tab.disabled == true}" {
+                        text id=tab-label part=label class=app-tab-label value="{tab.label}" pointer-events=none
+                    }
                 }
             }
         }
-        box id="tabs-panel" class="app-tabs-panel" {
-            slot "panel" id="slot-panel" {
-                for item="tab" in="{items}" key="id" {
-                    if "{tab.id == selected}" {
-                        text id="tabs-content" class="app-tabs-copy" value="{tab.content}"
-                    }
+        for item=tab in="{items}" key=id id=tab-panels {
+            box id=tabs-panel part=panel class=app-tabs-panel item-key="{tab.id}" aria-label="{tab.label}" {
+                slot panel id=slot-panel tab="{tab}" {
+                    text id=tabs-content class=app-tabs-copy value="{tab.content}"
                 }
             }
         }

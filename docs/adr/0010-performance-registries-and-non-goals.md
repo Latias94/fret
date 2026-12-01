@@ -6,9 +6,9 @@
 
 ## Context
 
-As Fret approaches `0.2.0` and enters post-`0.2.0` cross-framework benchmarking and ecosystem expansion, two long-term risks must be prevented by explicit architectural law:
+As Fret prepares its `0.1.0` runtime release and expands its ecosystem, two long-term risks must be prevented by explicit architectural law:
 1. **Speculative cache complexity**: Hybrid frameworks that reconstruct transient element trees and per-frame buffers on draw (e.g., GPUI's View-retained / Element-immediate model) require intricate cross-frame replay machinery (`reuse_prepaint`, `reuse_paint`, `PathHash` Taffy eviction, tombstone index preservation). Fret's persistent SoA scene graph avoids that entire class of complexity and must keep caching minimal, orthogonal, and profile-proven.
-2. **Scope creep & component-library bloat**: Without explicit non-goals and an official external `.fret` registry architecture, pressure to match unrelated UI niches (10-line immediate debug overlays, full Web/CSS document engines, MCU software rasterizers, or hardcoded Rust widget suites) would erode Fret's 27.5k LOC budget and hostless `wgpu` focus.
+2. **Scope creep & component-library bloat**: An external `.fret` registry keeps styled widgets, document-engine features, and unrelated renderer niches out of the hostless core.
 
 ## Decision
 
@@ -26,13 +26,13 @@ As Fret approaches `0.2.0` and enters post-`0.2.0` cross-framework benchmarking 
   - Require a reproducible benchmark showing storage-buffer upload bandwidth is the bottleneck before adding a GPU chunk allocator or persistent vertex-buffer cache.
 - **Cross-Framework Benchmark Contract (`B1`–`B7`)**:
   - Head-to-head comparisons against Rust peers (`egui`, `gpui`, `slint`, optionally `floem`/`iced`/`RmlUi`) run exclusively in an isolated sibling workspace (`fret-bench`) so peer crates never enter Fret's workspace graph.
-  - Every workload reports identical metrics: median/p95 CPU frame time, Rust heap allocations, GPU draw calls, uploaded bytes, resident RSS, plus cold/incremental compile time and binary size.
+  - Every workload reports its measured phase, median/p95 wall time, Rust heap allocations, and resident RSS. Report GPU draw calls and upload bytes when the backend exposes them. List cold/incremental build time and binary size separately. Do not equate CPU-only and submitted GPU phases.
 
 ### 2. Three-Layer Official `.fret` Component Registries
 Official styled UI packs live outside the core workspace and follow a three-layer structure.
 
 1. **Layer 1 — Unstyled Core.** `fret-core::behaviors`, `fret-core::semantics`, and up to 12 primitives in `fret-widgets` provide the building blocks. [Core Contracts (0.x — Pre-1.0)](../contracts.md)
-2. **Layer 2 — Official Pure-`.fret` Component Registries**. Declarative `.fret` particle templates and theme tokens follow the 36 Canonical Semantic Tokens. Both adoption paths support compiler-free in-place hot-reload. [ADR-0009](./0009-extension-boundaries-testing-macros-and-ecosystem.md)
+2. **Layer 2 — Official Pure-`.fret` Component Registries**. Declarative templates and themes share the 36 canonical semantic tokens and extend them with registry-specific metrics. Namespace tokens when combining registries in one surface. Both adoption paths support compiler-free in-place hot-reload. [ADR-0011](./0011-design-system-ui-state-and-composability.md)
    - **Package import** (`@fret-ui/...`) for fast upgrades; or
    - **Copy-into-project ownership** so design teams and AI tools can customize `.fret` templates directly without forking Rust crates.
 3. **Layer 3 — Headless Data Engines & Compound Patterns**: Pure-logic external crates (`fret-table`, `fret-grid` following the functional row/column pipeline model) that render into any Layer-2 `.fret` skin without owning visual styles.
@@ -48,5 +48,5 @@ Official styled UI packs live outside the core workspace and follow a three-laye
 
 ## Consequences
 
-- Fret protects its ~27.5k LOC, 0-`unsafe`, 0-core-proc-macro envelope against both speculative caching over-engineering and mismatched feature requests.
+- Fret protects its seven-crate, 0-`unsafe`, 0-core-proc-macro envelope against speculative cache complexity and mismatched feature requests. Per-crate LOC targets are advisory.
 - Official UI aesthetics (`fret-ui-app`, `fret-ui-studio`) evolve rapidly as hot-reloadable `.fret` registries without adding a single Rust line to the core engine.

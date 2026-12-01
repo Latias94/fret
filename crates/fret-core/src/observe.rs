@@ -7,7 +7,7 @@ use std::{
 };
 
 use fret_render::{DrawList, Rect};
-use rustc_hash::FxHasher;
+use rustc_hash::{FxHashSet, FxHasher};
 use smol_str::SmolStr;
 
 use crate::{
@@ -143,6 +143,30 @@ impl UiTree {
                     .rev()
                     .map(|child| (child, Some(id))),
             );
+        }
+        if snapshot.nodes.iter().any(|node| {
+            let sem = &node.semantics;
+            sem.labelled_by.is_some()
+                || sem.described_by.is_some()
+                || sem.active_descendant.is_some()
+                || !sem.controls.is_empty()
+                || !sem.owns.is_empty()
+        }) {
+            let exposed: FxHashSet<_> = snapshot
+                .nodes
+                .iter()
+                .filter(|node| !node.semantics.flags.contains(F::SECRET))
+                .map(|node| node.id)
+                .collect();
+            for node in &mut snapshot.nodes {
+                let valid = |target: &NodeId| *target != node.id && exposed.contains(target);
+                let sem = &mut node.semantics;
+                sem.labelled_by = sem.labelled_by.filter(valid);
+                sem.described_by = sem.described_by.filter(valid);
+                sem.active_descendant = sem.active_descendant.filter(valid);
+                sem.controls.retain(valid);
+                sem.owns.retain(valid);
+            }
         }
         snapshot
     }

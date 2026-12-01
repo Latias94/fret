@@ -2375,7 +2375,7 @@ dependencies = [
 
 [[package]]
 name = "fret-bench"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "allocation-counter",
  "egui",
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "fret-core"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
  "fret-render",
@@ -2414,7 +2414,7 @@ dependencies = [
 
 [[package]]
 name = "fret-data"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "fret-core",
  "fret-render",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "fret-render"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "serde",
@@ -2435,7 +2435,7 @@ dependencies = [
 
 [[package]]
 name = "fret-wgpu"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "etagere 0.3.0",
@@ -2448,7 +2448,7 @@ dependencies = [
 
 [[package]]
 name = "fret-widgets"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "fret-core",
  "fret-data",

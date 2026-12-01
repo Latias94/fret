@@ -1,7 +1,7 @@
 use fret_core::behaviors::{Layer, LayerKind};
 use fret_core::input::{
-    CueSpec, CursorIcon, DragKindId, DragPayload, DropTarget, DropZone, KeyCode, KeyStroke,
-    PointerPhase,
+    CueSpec, CursorIcon, DragKindId, DragPayload, DropTarget, DropZone, DropZones, KeyCode,
+    KeyStroke, PointerPhase,
 };
 use fret_core::{
     ActionId, ChangeSource, CueId, CueTrigger, InputEvent, InputResponse, NodeId, NodeKind,
@@ -49,7 +49,7 @@ fn fixture() -> (UiTree, NodeId, NodeId, NodeId) {
         target,
         Some(DropTarget {
             accepts: [KIND].into_iter().collect(),
-            vertical_zones: true,
+            zones: DropZones::Vertical,
         }),
     );
     (tree, root, source, target)
@@ -219,7 +219,7 @@ fn pointer_drag_routes_through_the_preview_and_emits_a_reparent_command() {
         label,
         Some(DropTarget {
             accepts: [DragKindId(99)].into_iter().collect(),
-            vertical_zones: false,
+            zones: DropZones::Inside,
         }),
     );
     down(&mut tree, root);
@@ -305,7 +305,7 @@ fn transferred_drag_accepts_a_target_with_the_same_node_id() {
     assert_eq!(source, target);
     let drop = DropTarget {
         accepts: [DragKindId(99), KIND].into_iter().collect(),
-        vertical_zones: false,
+        zones: DropZones::Inside,
     };
     origin.set_drop_target(source, Some(drop.clone()));
     receiver.set_drop_target(target, Some(drop));
@@ -544,7 +544,7 @@ fn drop_routing_skips_disabled_children_but_respects_the_bubble_boundary() {
                 label,
                 Some(DropTarget {
                     accepts: [KIND].into_iter().collect(),
-                    vertical_zones: true,
+                    zones: DropZones::Vertical,
                 }),
             );
         }

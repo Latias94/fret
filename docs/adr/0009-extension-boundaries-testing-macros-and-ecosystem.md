@@ -21,7 +21,7 @@ Heavy-UI games and professional 3D engine editors demand extensible VFX (UI part
   - **UI → Engine/Curved 3D Meshes**: `UiSurface::Offscreen` renders any `UiTree` onto a caller RenderTexture (mapped onto curved cockpit glass, CRT screens, or holographic materials); callers raycast their 3D mesh UV `(u, v) -> (u * width, v * height)` and feed standard `InputEvent` (`PointerId::Ray`) into Fret.
 - **All Spatial Modes Covered by 3 `UiSurface` Primitives** (zero enum bloat):
   - `ScreenOverlay` (HUD & screen-anchored world markers/nameplates);
-  - `WorldSpace3D` supports diegetic panels, tilted HUDs, caller-computed billboards, and stereo or split-screen draws. Prepare one state and call `render(&state, pass, projection)` with each camera's projection.
+  - `WorldSpace3D` supports diegetic panels, tilted HUDs, caller-computed billboards, and stereo or split-screen draws. Prepare one state and call `render_with_projection(&state, &mut ui_pass, projection)` for each camera.
   - `Offscreen` (arbitrary RenderTexture & curved 3D mesh projections).
 - **Explicit Prohibitions**: No `DrawCmd::CustomMesh` vertex-buffer cache and no closures inside `DrawList`.
 
@@ -31,6 +31,7 @@ Heavy-UI games and professional 3D engine editors demand extensible VFX (UI part
   - Unifies 100k `VirtualList`, 2D Virtual Grids (inventory/asset thumbnails), Multi-Column `TreeTable`s, Sticky Section Headers, and Reverse-Anchor Chat/Log Consoles without duplicating pooling logic.
 - **Third-Party Widget Extension Protocol (Zero `WidgetKind` Bloat)**:
   - `MountedBlueprint` exposes `take_delta(&mut store) -> MountDelta { spawned, props_changed, removed, sessions_reset }`, `tag(id)`, `active_prop(&store, id, prop)`, and `CustomTagSpec` validation. Attach Rust children inside registered tags or `host_slot` containers. [ADR-0003](./0003-fret-kdl-grammar-and-hot-reload.md)
+  - `UiSurfaceRuntime::flush_with_mount_deltas` shares each drained delta with built-in widgets and caller-owned controllers before layout. Table and grid controllers consume that same delta and reuse the tree's selection and virtualization primitives.
   - **State and lifecycle**. External kits store durable state in `DataStore` (`PathOrigin::Local` + `MountId`) or `RowKey`-keyed models, and keep transient interaction state in a controller indexed by `NodeId` within its tree. Drop removed entries and cancel `sessions_reset` entries before rebinding properties. Compatible keyed nodes preserve sessions through compiler-free in-place hot-reload.
   - **Input and accessibility**. Dispatch input once and route the event and `InputResponse` to controllers that own its target, focused node, or captured pointer. A controller can acquire capture on the same `PointerDown`. Apply the latest `take_pointer_lock_request` after controllers run. Forward cancel and window-focus loss to the controller that held the gesture. Controllers emit `UiAction` with edit phases, emit cues separately, and publish `SemanticsNode`. The host projects accessibility requests to `SemanticActionRequest { target, action, numeric }` and gives `HostApp::handle_semantic_action` first claim over widget requests.
   - **Paint and cursor**. `CustomTagSpec` may seed kind, focusability and semantics without retaining controllers. `SurfaceFrame` borrows a `PaintOverlay` after layout for ordered post-children paint. `cursor_icon_with` borrows an optional `CursorResolver` and queries it with node-local coordinates after input or synthetic hover reconciliation. The native `HostApp` provides both hooks. External controllers can call `request_anim_frame(node)` to coalesce paint-only redraws independently of retained animation tracks.
@@ -51,6 +52,7 @@ Heavy-UI games and professional 3D engine editors demand extensible VFX (UI part
   - `fret-wgpu` (~50 LOC): `FrameStats::batch_breaks: [u32; 6]` (`PipelineKind | TextureOrAtlasPage | OverlapOrder | TransformChange | Barrier | HardwareScissor`), atlas/upload byte counters, optional `prepare_with_trace`, and `external_texture_count()`.
 - **External `[dev-dependencies]` `fret-test` Crate**:
   - Deterministic virtual clock (`pump(dt)`, `pump_until_settled()`), composable semantic/key `Finder`, Flutter-style `warn_if_missed` hit-test verified clicks/drags, multi-device drivers (IME, gamepad, 3D ray, hot-reload), optional `ddmin` repro shrinker, and a **4-level assertion pyramid**: (L1) semantics/a11y/stale-paint invariants, (L2) actions/Undo/cue isolation, (L3) deterministic CI counter/allocation/batch-break budgets, (L4) headless `wgpu` offscreen golden PNG diffing.
+  - L1–L3 run without a renderer by default. Enable `golden` for L4 and run it with a native offscreen adapter.
 
 ### 5. Macro Strategy & Ecosystem Governance
 - **Macros**:

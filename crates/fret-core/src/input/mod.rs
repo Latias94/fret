@@ -101,11 +101,13 @@ records! {
     pub struct DragPayload { pub kind: DragKindId, pub handle: u64, pub text: Option<SmolStr>, }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
     pub enum DropZone { Inside, Before, After, }
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    pub enum DropZones { #[default] Inside, Horizontal, Vertical, }
     #[derive(Clone, PartialEq, Eq)]
     pub struct DropTarget {
         pub accepts: SmallVec<[DragKindId; 2]>,
-        /// Divide the local height into Before, Inside, and After thirds.
-        pub vertical_zones: bool,
+        /// Split the chosen local axis into Before, Inside, and After thirds.
+        pub zones: DropZones,
     }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize)]

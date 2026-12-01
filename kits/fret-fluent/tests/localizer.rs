@@ -1,13 +1,15 @@
 use std::sync::Mutex;
 
-use fluent_bundle::{FluentArgs, FluentResource, FluentValue, concurrent::FluentBundle};
+use fluent_bundle::{
+    FluentArgs, FluentResource, FluentValue, concurrent::FluentBundle, memoizer::MemoizerKind,
+};
 use fret_core::{UiTree, layout::Direction};
 use fret_data::{
     DataStore, PathId, UiValue,
     expr::{CompiledExpr, EvalScratch},
     i18n::{L10nRequest, Localizer},
 };
-use fret_fluent::{CatalogError, FluentCatalog, FluentLocalizer, FormatError};
+use fret_fluent::{CatalogError, FluentCatalog, FluentInteger, FluentLocalizer, FormatError};
 
 const COMMON: &str = r#"
 ready = Ready
@@ -167,11 +169,21 @@ fn changing_variables_and_plural_categories_allocate_zero_with_reserved_output()
     for index in 0..80 {
         let name = format!("user {index}");
         let enabled = index % 2 == 0;
-        let (number, display, plural) = match index % 5 {
+        let (number, display, plural) = match index % 7 {
             0 => (UiValue::I64(0), "0".into(), "None".into()),
             1 => (UiValue::I64(1), "1".into(), "One".into()),
             2 => (UiValue::I64(2), "2".into(), "\u{2068}2\u{2069} few".into()),
             3 => (UiValue::I64(-12), "-12".into(), "Many".into()),
+            4 => (
+                UiValue::I64(i64::MIN),
+                "-9223372036854775808".into(),
+                "Many".into(),
+            ),
+            5 => (
+                UiValue::I64(i64::MAX),
+                "9223372036854775807".into(),
+                "Many".into(),
+            ),
             _ => {
                 let number = f64::from(index) + 0.25;
                 (
@@ -198,9 +210,84 @@ fn changing_variables_and_plural_categories_allocate_zero_with_reserved_output()
 }
 
 #[test]
+fn integer_selects_keep_adjacent_keys_and_plural_operands_distinct() {
+    let localizer = FluentLocalizer::new(catalog(
+        "ru",
+        r#"
+choice = { $number ->
+    [9007199254740992] Even
+    [9007199254740993] Odd
+    [one] One
+   *[other] Other
+}
+"#,
+    ));
+    for (number, expected) in [
+        (UiValue::I64(9_007_199_254_740_992), "Even"),
+        (UiValue::I64(9_007_199_254_740_993), "Odd"),
+        (UiValue::F64(9_007_199_254_740_992.0), "Even"),
+        (UiValue::I64(9_007_199_254_741_001), "One"),
+    ] {
+        assert_eq!(
+            evaluate(
+                &localizer,
+                "t('choice', number=amount)",
+                &[UiValue::Null, UiValue::Null, number],
+            )
+            .as_str(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn huge_floats_preserve_cardinal_residues_without_allocating() {
+    let localizer = FluentLocalizer::new(catalog(
+        "br",
+        r#"
+count = { $number ->
+    [many] Multiple of a million
+   *[other] Other
+}
+"#,
+    ));
+    let expr = expression("t('count', number=amount)");
+    let mut scratch = EvalScratch::default();
+    let buffer = Mutex::new(String::with_capacity(64));
+    let probe = Observe(|request: &L10nRequest<'_>, out: &mut String| {
+        let mut buffer = buffer.lock().unwrap();
+        buffer.clear();
+        let allocations = allocation_counter::measure(|| {
+            assert!(localizer.format(request, &mut buffer));
+        });
+        assert_eq!(allocations.count_total, 0);
+        out.push_str(&buffer);
+        true
+    });
+    for (number, expected) in [
+        (1e20_f64, "Multiple of a million"),
+        (-1e20, "Multiple of a million"),
+        (f64::from_bits(1e20_f64.to_bits() + 1), "Other"),
+        (u64::MAX as f64, "Other"),
+        (f64::MAX, "Other"),
+    ] {
+        assert_eq!(
+            expr.evaluate(
+                &[UiValue::Null, UiValue::Null, UiValue::F64(number)],
+                Some(&probe),
+                &mut scratch,
+                None,
+            )
+            .as_str(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn bundle_formats_references_functions_and_ordinals() {
     assert!(matches!(
-        FluentCatalog::new("en", ["label = { NUMBER($number) }"]),
+        FluentCatalog::new("en", ["label = { ECHO($name) }"]),
         Err(CatalogError::UnsupportedPattern { key, index: 0 }) if key == "label"
     ));
     let mut catalog = FluentCatalog::with_full_resolver(
@@ -240,6 +327,209 @@ host = { ECHO($name) }
             Some(expected)
         );
     }
+    assert_eq!(
+        evaluate(
+            &localizer,
+            "t('label', number=amount)",
+            &[UiValue::Null, UiValue::Null, UiValue::I64(i64::MAX)],
+        )
+        .as_str(),
+        Some("Fret Widgets \u{2068}9223372036854775807.00\u{2069}")
+    );
+}
+
+#[test]
+fn compiled_number_formats_and_selects_wide_integers_without_allocating() {
+    let localizer = FluentLocalizer::new(catalog(
+        "en",
+        r#"
+rank = { NUMBER($number, type: "ordinal") ->
+    [few] { NUMBER($number, minimumFractionDigits: 2) }rd
+   *[other] other
+}
+"#,
+    ));
+    let buffer = Mutex::new(String::with_capacity(64));
+    let probe = Observe(|request: &L10nRequest<'_>, out: &mut String| {
+        let mut buffer = buffer.lock().unwrap();
+        let allocations = allocation_counter::measure(|| {
+            assert!(localizer.format(request, &mut buffer));
+        });
+        assert_eq!(allocations.count_total, 0);
+        out.push_str(&buffer);
+        true
+    });
+    assert_eq!(
+        evaluate(
+            &probe,
+            "t('rank', number=amount)",
+            &[
+                UiValue::Null,
+                UiValue::Null,
+                UiValue::I64(9_007_199_254_741_023),
+            ],
+        )
+        .as_str(),
+        Some("\u{2068}9007199254741023.00\u{2069}rd")
+    );
+}
+
+#[test]
+fn formatter_and_isolating_apply_to_both_paths() {
+    fn formatter<M: MemoizerKind>(value: &FluentValue<'_>, _: &M) -> Option<String> {
+        match value {
+            FluentValue::Number(number) => Some(format!("[{}]", number.as_string())),
+            FluentValue::Custom(value) => {
+                let integer = value.as_ref().as_any().downcast_ref::<FluentInteger>()?;
+                Some(format!("[{}]", integer.value))
+            }
+            _ => None,
+        }
+    }
+
+    for (isolate, custom) in [(true, true), (false, true), (false, false)] {
+        let mut catalog = FluentCatalog::with_full_resolver(
+            "en",
+            ["-brand = Fret\nfast = Fret: { $number }!\nfull = { -brand }: { $number }!"],
+        )
+        .unwrap();
+        catalog.set_use_isolating(isolate);
+        catalog.set_formatter(Some(formatter));
+        if !custom {
+            catalog.set_formatter(None);
+        }
+        let localizer = FluentLocalizer::new(catalog);
+        for source in ["t('fast', number=amount)", "t('full', number=amount)"] {
+            for (number, display) in [(42, "42"), (i64::MAX, "9223372036854775807")] {
+                let formatted = if custom {
+                    format!("[{display}]")
+                } else {
+                    display.into()
+                };
+                let value = if isolate {
+                    format!("\u{2068}{formatted}\u{2069}")
+                } else {
+                    formatted
+                };
+                let expected = format!("Fret: {value}!");
+                assert_eq!(
+                    evaluate(
+                        &localizer,
+                        source,
+                        &[UiValue::Null, UiValue::Null, UiValue::I64(number)]
+                    )
+                    .as_str(),
+                    Some(expected.as_str()),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn overrides_replace_fast_and_full_entries_in_order_including_attributes() {
+    let mut localizer = FluentLocalizer::new(
+        FluentCatalog::with_full_resolver(
+            "en",
+            ["title = Old\n    .label = Cached\n    .gone = Old attribute\nkept = Unrelated\n-brand = Original"],
+        )
+        .unwrap(),
+    );
+    localizer.set_fallbacks([catalog(
+        "en",
+        "title = Fallback\n    .label = Fallback attribute\n    .gone = Fallback gone",
+    )]);
+    let check = |localizer: &FluentLocalizer, source: &str, expected: &str| {
+        assert_eq!(evaluate(localizer, source, &[]).as_str(), Some(expected));
+    };
+    check(&localizer, "t('title')", "Old");
+    check(&localizer, "t('title', attr='label')", "Cached");
+    localizer
+        .add_resource_overriding(
+            "-brand = Replacement\ntitle = { -brand }\n    .label = { -brand }",
+        )
+        .unwrap();
+    check(&localizer, "t('title')", "Replacement");
+    check(&localizer, "t('title', attr='label')", "Replacement");
+    check(&localizer, "t('title', attr='gone')", "Fallback gone");
+    check(&localizer, "t('kept')", "Unrelated");
+
+    localizer
+        .add_resource_overriding("title = Compiled again\n    .label = Fast label")
+        .unwrap();
+    check(&localizer, "t('title')", "Compiled again");
+    check(&localizer, "t('title', attr='label')", "Fast label");
+    assert!(matches!(
+        localizer.add_resource_overriding("title = Broken {"),
+        Err(CatalogError::Parse { index: 3, .. })
+    ));
+    assert_eq!(localizer.revision(), 3);
+    check(&localizer, "t('title')", "Compiled again");
+
+    localizer
+        .add_resource_overriding("title = Shadowed\n-title = Now a term")
+        .unwrap();
+    check(&localizer, "t('title')", "Fallback");
+    check(&localizer, "t('title', attr='label')", "Fallback attribute");
+    localizer.add_resource_overriding("title = Final").unwrap();
+    check(&localizer, "t('title')", "Final");
+}
+
+#[test]
+fn an_unsupported_override_leaves_a_compiled_catalog_unchanged() {
+    let mut localizer = FluentLocalizer::new(catalog("en", "title = Original"));
+    assert!(matches!(
+        localizer.add_resource_overriding("title = New\nother = { ECHO() }"),
+        Err(CatalogError::UnsupportedPattern { index: 1, .. })
+    ));
+    assert_eq!(localizer.revision(), 0);
+    assert_eq!(
+        evaluate(&localizer, "t('title')", &[]).as_str(),
+        Some("Original")
+    );
+}
+
+#[test]
+fn missing_key_hook_observes_only_missing_patterns_after_fallbacks() {
+    use std::sync::Arc;
+
+    let misses = Arc::new(Mutex::new(Vec::new()));
+    let mut localizer = FluentLocalizer::new(catalog(
+        "en",
+        "present = Primary\nbroken = Partial { $unbound }",
+    ));
+    localizer.set_fallbacks([catalog("fr", "present = Fallback\n    .label = Label")]);
+    localizer.on_missing_key({
+        let misses = Arc::clone(&misses);
+        move |key, attr| {
+            misses
+                .lock()
+                .unwrap()
+                .push((key.to_owned(), attr.map(str::to_owned)))
+        }
+    });
+
+    assert_eq!(
+        evaluate(&localizer, "t('present', attr='label')", &[]).as_str(),
+        Some("Label")
+    );
+    assert!(misses.lock().unwrap().is_empty());
+    for source in ["t('broken')", "t('unknown')", "t('present', attr='gone')"] {
+        let mut expr = expression(source);
+        expr.set_fallback(Some("Default"));
+        assert_eq!(
+            expr.evaluate(&[], Some(&localizer), &mut EvalScratch::default(), None)
+                .as_str(),
+            Some("Default")
+        );
+    }
+    assert_eq!(
+        *misses.lock().unwrap(),
+        [
+            ("unknown".into(), None),
+            ("present".into(), Some("gone".into()))
+        ]
+    );
 }
 
 #[test]

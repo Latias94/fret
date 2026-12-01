@@ -1,4 +1,6 @@
 //! Deterministic input, semantics, output, and frame budgets for testing retained Fret UIs.
+//!
+//! GPU captures are opt-in through the `golden` feature.
 
 use std::{
     iter::successors,
@@ -15,9 +17,11 @@ use fret_core::{
     text::{Blob, GenericFamily, TextLayoutCache},
 };
 use fret_data::{
-    BlueprintError, DataStore, UiBlueprint,
+    BlueprintError, DataStore, PathOrigin, UiBlueprint, UiValue,
     frame::{SurfaceFrame, SurfaceFrameInput},
-    patch::{CustomTagSpec, MountDelta, MountOptions, MountedBlueprint, patch_blueprint},
+    patch::{
+        CustomTagSpec, MountDelta, MountOptions, MountedBlueprint, patch_blueprint, set_environment,
+    },
 };
 use fret_render::DrawList;
 #[cfg(feature = "widgets")]
@@ -29,6 +33,8 @@ pub mod golden;
 mod semantics;
 
 pub use semantics::{Finder, check_a11y_invariants};
+
+type MountReceiver<'a> = dyn FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta) + 'a;
 
 #[derive(Debug, Error)]
 pub enum TestError {
@@ -46,6 +52,8 @@ pub enum TestError {
     Unmounted,
     #[error("the test clock needs a positive step and frame limit")]
     Clock,
+    #[error("expected a finite positive scale factor, got {0}")]
+    ScaleFactor(f32),
     #[error("UI motion did not settle within {0} frames")]
     Unsettled(usize),
     #[error("retained and freshly extracted draw lists differ")]
@@ -85,6 +93,20 @@ impl UiObserver for Observer {
     }
 }
 
+fn sync_viewport_environment(store: &mut DataStore, viewport: ViewportMetrics) {
+    let breakpoint = match viewport.size[0] {
+        width if width < 640.0 => "sm",
+        width if width < 1024.0 => "md",
+        _ => "lg",
+    };
+    set_environment(store, viewport, breakpoint);
+}
+
+fn sync_scale_environment(store: &mut DataStore, scale_factor: f32) {
+    let path = store.path_with_origin("$env.scale", PathOrigin::Token);
+    let _ = store.set(path, UiValue::F64(f64::from(scale_factor)));
+}
+
 /// Owns a retained tree and drives host-neutral input, layout, and paint.
 #[derive(Debug)]
 pub struct FretTester {
@@ -94,18 +116,33 @@ pub struct FretTester {
     pub widgets: Widgets,
     root: NodeId,
     viewport: ViewportMetrics,
+    scale_factor: f32,
     elapsed: Duration,
+    input_time_origin: f64,
     text: TextLayoutCache,
     paint_cache: PaintCache,
     list: DrawList,
     observed: Arc<Mutex<CoreFrameStats>>,
     mounted: Option<MountedBlueprint>,
     output: Output,
-    needs_paint: bool,
+    force_extract: bool,
+    framed_store_revision: u64,
 }
 
 impl FretTester {
-    pub fn new(mut tree: UiTree, store: DataStore, root: NodeId, size: (f32, f32)) -> Self {
+    pub fn new(tree: UiTree, mut store: DataStore, root: NodeId, size: (f32, f32)) -> Self {
+        let viewport = ViewportMetrics::new(size.into());
+        sync_viewport_environment(&mut store, viewport);
+        sync_scale_environment(&mut store, 1.0);
+        Self::from_parts(tree, store, root, viewport)
+    }
+
+    fn from_parts(
+        mut tree: UiTree,
+        store: DataStore,
+        root: NodeId,
+        viewport: ViewportMetrics,
+    ) -> Self {
         let observed = Arc::new(Mutex::new(CoreFrameStats::default()));
         tree.set_observer(Some(Arc::new(Observer(Arc::clone(&observed)))));
         tree.set_cue_capacity(256);
@@ -116,21 +153,26 @@ impl FretTester {
             GenericFamily::SansSerif,
             registered.into_iter().map(|(id, _)| id),
         );
+        let input_time_origin = tree.input_time();
+        let framed_store_revision = store.value_revision();
         Self {
             tree,
             store,
             #[cfg(feature = "widgets")]
             widgets: Widgets::default(),
             root,
-            viewport: ViewportMetrics::new(size.into()),
+            viewport,
+            scale_factor: 1.0,
             elapsed: Duration::ZERO,
+            input_time_origin,
             text,
             paint_cache: PaintCache::new(),
             list: DrawList::new(),
             observed,
             mounted: None,
             output: Output::default(),
-            needs_paint: true,
+            force_extract: true,
+            framed_store_revision,
         }
     }
 
@@ -170,11 +212,14 @@ impl FretTester {
         mut store: DataStore,
         options: MountOptions,
     ) -> Result<Self, TestError> {
+        let viewport = ViewportMetrics::new(size.into());
+        sync_viewport_environment(&mut store, viewport);
+        sync_scale_environment(&mut store, 1.0);
         let mut tree = UiTree::new();
         let mounted = blueprint
             .compile(tags)?
             .mount(&mut tree, &mut store, template, options)?;
-        let mut tester = Self::new(tree, store, mounted.root(), size);
+        let mut tester = Self::from_parts(tree, store, mounted.root(), viewport);
         tester.mounted = Some(mounted);
         Ok(tester)
     }
@@ -219,24 +264,51 @@ impl FretTester {
     /// Resolves geometry without advancing time or reporting a frame.
     pub fn layout(&mut self) {
         self.tree
-            .layout(LayoutPass::new(self.viewport).with_text(&mut self.text, 1.0));
+            .layout(LayoutPass::new(self.viewport).with_text(&mut self.text, self.scale_factor));
     }
 
     pub fn text_cache(&mut self) -> &mut TextLayoutCache {
-        self.needs_paint = true;
+        self.force_extract = true;
         &mut self.text
     }
+    /// Updates the logical viewport and its `$env` dimensions, insets, and breakpoint.
     pub fn set_viewport(&mut self, viewport: ViewportMetrics) {
         if self.viewport != viewport {
             self.viewport = viewport;
-            self.needs_paint = true;
+            sync_viewport_environment(&mut self.store, viewport);
+            self.force_extract = true;
         }
     }
+
+    pub fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
+    /// Updates raster scale and `$env.scale` without changing logical geometry or input coordinates.
+    pub fn set_scale_factor(&mut self, scale_factor: f32) -> Result<(), TestError> {
+        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+            return Err(TestError::ScaleFactor(scale_factor));
+        }
+        if self.scale_factor != scale_factor {
+            self.scale_factor = scale_factor;
+            sync_scale_environment(&mut self.store, scale_factor);
+            self.force_extract = true;
+        }
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> UiSnapshot {
         self.tree.snapshot(SnapshotMode::Public)
     }
     pub fn draw_list(&self) -> &DrawList {
         &self.list
+    }
+
+    /// Reports whether the retained frame needs a pump before it can be presented.
+    pub fn needs_paint(&self) -> bool {
+        self.force_extract
+            || self.tree.has_dirty_visuals()
+            || self.framed_store_revision != self.store.value_revision()
     }
 
     pub fn take_output(&mut self) -> Output {
@@ -255,7 +327,7 @@ impl FretTester {
 
     /// Feeds any core input including mouse, touch, gamepad, IME, or projected 3D ray coordinates.
     pub fn dispatch(&mut self, event: InputEvent) -> InputResponse {
-        let response = self.dispatch_tree(event);
+        let response = self.dispatch_raw(event);
         self.collect_output();
         response
     }
@@ -267,7 +339,7 @@ impl FretTester {
         event: InputEvent,
         route: impl FnOnce(&mut UiTree, &InputEvent, &mut InputResponse),
     ) -> InputResponse {
-        let mut response = self.dispatch_tree(event.clone());
+        let mut response = self.dispatch_raw(event.clone());
         route(&mut self.tree, &event, &mut response);
         response.pointer_lock = self
             .tree
@@ -277,7 +349,9 @@ impl FretTester {
         response
     }
 
-    fn dispatch_tree(&mut self, event: InputEvent) -> InputResponse {
+    /// Dispatches through the normal input pipeline without routing or draining actions or cues.
+    /// A later [`Self::take_output`] or [`Self::pump`] collects anything not drained by the caller.
+    pub fn dispatch_raw(&mut self, event: InputEvent) -> InputResponse {
         #[cfg(feature = "widgets")]
         let response = self
             .widgets
@@ -287,8 +361,15 @@ impl FretTester {
         response
     }
 
+    /// Moves the mouse to the center of a matched node, without pressing a button.
+    pub fn hover(&mut self, finder: &Finder<'_>, warn_if_missed: bool) -> Result<(), TestError> {
+        let point = self.gesture_point(finder, warn_if_missed)?;
+        self.dispatch(PointerPhase::Move([0.0, 0.0]).at(PointerId::Mouse, point));
+        Ok(())
+    }
+
     pub fn click(&mut self, finder: &Finder<'_>, warn_if_missed: bool) -> Result<(), TestError> {
-        self.gesture(finder, None, warn_if_missed)
+        self.drag_steps(finder, &[], warn_if_missed)
     }
 
     pub fn drag(
@@ -297,15 +378,31 @@ impl FretTester {
         delta: [f32; 2],
         warn_if_missed: bool,
     ) -> Result<(), TestError> {
-        self.gesture(finder, Some(delta), warn_if_missed)
+        self.drag_steps(finder, &[delta], warn_if_missed)
     }
 
-    fn gesture(
+    /// Hovers over the target, presses once, follows relative logical deltas, then releases.
+    /// Steps do not advance time; use dispatch and pump directly for timed gestures.
+    pub fn drag_steps(
         &mut self,
         finder: &Finder<'_>,
-        delta: Option<[f32; 2]>,
-        check: bool,
+        steps: &[[f32; 2]],
+        warn_if_missed: bool,
     ) -> Result<(), TestError> {
+        let mut point = self.gesture_point(finder, warn_if_missed)?;
+        let mouse = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        self.dispatch(PointerPhase::Move([0.0, 0.0]).at(mouse, point));
+        self.dispatch(PointerPhase::Down(button).at(mouse, point));
+        for &[dx, dy] in steps {
+            point = [point[0] + dx, point[1] + dy];
+            self.dispatch(PointerPhase::Move([dx, dy]).at(mouse, point));
+        }
+        self.dispatch(PointerPhase::Up(button).at(mouse, point));
+        Ok(())
+    }
+
+    fn gesture_point(&self, finder: &Finder<'_>, check: bool) -> Result<[f32; 2], TestError> {
         let matches = finder.find(&self.snapshot());
         let [target] = matches.as_slice() else {
             return Err(TestError::Ambiguous {
@@ -358,24 +455,55 @@ impl FretTester {
                 });
             }
         }
-        let button = PointerButton::Primary;
-        self.dispatch(PointerPhase::Down(button).at(PointerId::Mouse, start));
-        let end = delta.map_or(start, |delta| {
-            let end = [x + delta[0], y + delta[1]];
-            self.dispatch(PointerPhase::Move(delta).at(PointerId::Mouse, end));
-            end
-        });
-        self.dispatch(PointerPhase::Up(button).at(PointerId::Mouse, end));
-        Ok(())
+        Ok(start)
+    }
+
+    /// Rounds each `f32` caret tick toward the absolute `f64` target, avoiding clock drift.
+    fn sync_input_clock(&mut self) {
+        let target = self.input_time_origin + self.elapsed.as_secs_f64();
+        let mut now = self.tree.input_time();
+        while now < target {
+            let mut step = (target - now) as f32;
+            if now + f64::from(step) > target {
+                step = step.next_down();
+            }
+            if now + f64::from(step) <= now {
+                break;
+            }
+            let _ = self.tree.tick_caret(step);
+            now = self.tree.input_time();
+        }
     }
 
     /// Applies pending updates, advances virtual time, and presents the retained draw list.
     pub fn pump(&mut self, dt: Duration) -> Result<Frame, TestError> {
+        self.pump_frame(dt, None)
+    }
+
+    /// Fans out mount deltas while stepping a frame, before layout or paint.
+    pub fn pump_with_mount_deltas(
+        &mut self,
+        dt: Duration,
+        mut receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
+    ) -> Result<Frame, TestError> {
+        self.pump_frame(dt, Some(&mut receive))
+    }
+
+    fn pump_frame(
+        &mut self,
+        dt: Duration,
+        receive: Option<&mut MountReceiver<'_>>,
+    ) -> Result<Frame, TestError> {
         self.collect_output();
         self.elapsed = self.elapsed.saturating_add(dt);
-        let _ = self.tree.tick_caret(dt.as_secs_f32());
-        let mut input = SurfaceFrameInput::new(self.root, self.viewport, 1.0, dt.as_secs_f32());
-        input.force_extract = self.needs_paint;
+        self.sync_input_clock();
+        let mut input = SurfaceFrameInput::new(
+            self.root,
+            self.viewport,
+            self.scale_factor,
+            dt.as_secs_f32(),
+        );
+        input.force_extract = self.force_extract;
         let frame = SurfaceFrame {
             tree: &mut self.tree,
             store: &mut self.store,
@@ -384,14 +512,38 @@ impl FretTester {
             draw_list: &mut self.list,
         };
         #[cfg(feature = "widgets")]
-        let result = fret_widgets::UiSurfaceRuntime {
-            frame,
-            widgets: &mut self.widgets,
-        }
-        .step(input, self.mounted.iter_mut())?;
+        let result = {
+            let mut runtime = fret_widgets::UiSurfaceRuntime {
+                frame,
+                widgets: &mut self.widgets,
+            };
+            if let Some(receive) = receive {
+                runtime.flush_with_mount_deltas(self.mounted.iter_mut(), receive)?;
+            } else {
+                runtime.flush(self.mounted.iter_mut())?;
+            }
+            runtime.finish(input, |input, tree, text| {
+                input.layout(tree, text);
+                None
+            })
+        };
         #[cfg(not(feature = "widgets"))]
-        let result = frame.step(input, self.mounted.iter_mut(), |_| {})?;
-        self.needs_paint = false;
+        let result = {
+            let mut frame = frame;
+            frame.flush(self.mounted.iter_mut())?;
+            if let Some(receive) = receive
+                && let Some(mount) = &self.mounted
+            {
+                let delta = mount.take_delta(frame.store);
+                receive(frame.tree, frame.store, mount, &delta);
+            }
+            frame.finish(input, |input, tree, text| {
+                input.layout(tree, text);
+                None
+            })
+        };
+        self.force_extract = false;
+        self.framed_store_revision = self.store.value_revision();
         let stats = *self.observed.lock().expect("test observer");
         Ok(Frame {
             elapsed: self.elapsed,
@@ -427,7 +579,7 @@ impl FretTester {
             self.root,
             &mut self.text,
             &mut self.paint_cache,
-            1.0,
+            self.scale_factor,
             &mut fresh,
         );
         (fresh.fingerprint() == self.list.fingerprint())
@@ -496,7 +648,7 @@ pub fn measure_allocations<T>(operation: impl FnOnce() -> T) -> (T, u64) {
     )
 }
 
-/// Minimizes a failing operation sequence using deterministic contiguous removals.
+/// Minimizes a failing sequence without reordering it, trying partitions and their complements.
 pub fn ddmin<T: Clone>(input: &[T], mut fails: impl FnMut(&[T]) -> bool) -> Option<Vec<T>> {
     if !fails(input) {
         return None;
@@ -507,19 +659,33 @@ pub fn ddmin<T: Clone>(input: &[T], mut fails: impl FnMut(&[T]) -> bool) -> Opti
     let mut current = input.to_vec();
     let mut granularity = 2;
     while current.len() > 1 {
-        let chunk = current.len().div_ceil(granularity);
-        let reduced = (0..current.len()).step_by(chunk).find_map(|start| {
-            let end = (start + chunk).min(current.len());
-            let candidate: Vec<_> = current[..start]
-                .iter()
-                .chain(&current[end..])
-                .cloned()
-                .collect();
-            fails(&candidate).then_some(candidate)
+        let chunk = current.len() / granularity;
+        let remainder = current.len() % granularity;
+        let partitions = (0..granularity).map(|index| {
+            let start = index * chunk + index.min(remainder);
+            start..start + chunk + usize::from(index < remainder)
         });
-        if let Some(candidate) = reduced {
+        if let Some(range) = partitions
+            .clone()
+            .find(|range| fails(&current[range.start..range.end]))
+        {
+            current = current[range].to_vec();
+            granularity = 2;
+            continue;
+        }
+        if granularity > 2
+            && let Some(candidate) = partitions
+                .map(|range| {
+                    current[..range.start]
+                        .iter()
+                        .chain(&current[range.end..])
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .find(|candidate| fails(candidate))
+        {
             current = candidate;
-            granularity = granularity.saturating_sub(1).max(2);
+            granularity -= 1;
         } else if granularity >= current.len() {
             break;
         } else {

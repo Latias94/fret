@@ -6,11 +6,12 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-readme.workspace = true
+readme = "README.md"
 documentation = "https://docs.rs/fret-render"
 keywords = ["ui", "draw-list", "retained-mode", "gpu"]
 categories = ["gui", "rendering"]
 description = "Backend-neutral DrawList, UiSurface, and GPU resource contracts for Fret."
+exclude = ["/tests/"]
 
 [lints]
 workspace = true

@@ -1,0 +1,12 @@
+import "../shared.fret"
+import "@kit/hud.fret" as="hud"
+
+template Main {
+    use "hud::Hud"
+}
+
+template Other {
+    text "{unrelated.path}"
+    host_slot id="unrelated_slot"
+    custom material="unrelated.wgsl"
+}

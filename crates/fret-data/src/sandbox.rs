@@ -122,9 +122,9 @@ impl SandboxTags {
         fn contains(self, tag: Self) -> bool = self.0 & tag.0 != 0;
         fn allows(self, tag: &str) -> bool = self.contains(match tag {
             "box" | "scroll_view" | "scroll-view" | "toggle" | "drag_number" | "dropdown"
-                | "tree_view" | "tabs" => Self::BOX,
+                | "tree_view" | "tabs" | "slider" => Self::BOX,
             tag if is_text_tag(tag) => Self::TEXT,
-            "sprite" | "nine_slice" => Self::SPRITE,
+            "sprite" | "nine_slice" | "icon" => Self::SPRITE,
             "viewport" => Self::VIEWPORT,
             "custom" => Self::CUSTOM,
             _ => return false,
@@ -303,7 +303,9 @@ impl Scan {
             let span = node.span;
             self.visit(1 + node.entries.len(), depth, span)?;
             self.string(&node.tag, span)?;
-            let element = elements && !is_flow(&node.tag);
+            let element = elements
+                && !is_flow(&node.tag)
+                && !(node.tag == "param" && node.children.is_empty());
             let material = if element {
                 node.entries
                     .iter()

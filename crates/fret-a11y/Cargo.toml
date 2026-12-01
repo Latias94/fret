@@ -11,6 +11,7 @@ documentation = "https://docs.rs/fret-a11y"
 keywords = ["ui", "accessibility", "accesskit", "retained-mode"]
 categories = ["accessibility", "gui"]
 description = "Hostless AccessKit projection and semantic action routing for Fret."
+exclude = ["/tests/"]
 
 [lints]
 workspace = true

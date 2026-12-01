@@ -1,5 +1,6 @@
 //! Host-provided Fluent catalogs for Fret's declarative localization bindings.
 
+mod number;
 mod pattern;
 
 use std::{collections::HashMap, fmt, iter, slice};
@@ -11,11 +12,21 @@ use fluent_langneg::{NegotiationStrategy, negotiate_languages};
 use fluent_syntax::{ast, parser::ParserError};
 use fret_core::layout::Direction;
 use fret_data::i18n::{L10nRequest, Localizer};
+use intl_memoizer::concurrent::IntlLangMemoizer;
 use intl_pluralrules::{PluralRuleType, PluralRules};
 use thiserror::Error;
 use unic_langid::{CharacterDirection, LanguageIdentifier, LanguageIdentifierError};
 
-use pattern::{Argument, Pattern};
+pub use number::FluentInteger;
+
+use number::{NumberRules, number_function};
+use pattern::{Argument, Pattern, RenderOptions};
+
+/// Formats a Fluent placeable, or returns `None` to use the default formatting.
+pub type Formatter = fn(&FluentValue<'_>, &IntlLangMemoizer) -> Option<String>;
+
+type MissingKeyHandler = dyn Fn(&str, Option<&str>) + Send + Sync;
+type PatternUpdates = Vec<(Box<str>, Option<CompiledMessage>)>;
 
 /// A failure while loading a catalog. Resource indices are zero-based.
 #[derive(Debug, Error)]
@@ -60,6 +71,8 @@ pub enum FormatError<'a> {
     MissingPattern,
     #[error("missing Fluent argument `${0}`")]
     MissingArgument(&'a str),
+    #[error("Fluent function `NUMBER` is not available")]
+    MissingNumberFunction,
     #[error("Fluent resolution failed in `{locale}` ({errors:?})")]
     Resolve {
         locale: &'a str,
@@ -73,8 +86,13 @@ pub enum FormatError<'a> {
 pub struct FluentCatalog {
     locale: String,
     direction: Direction,
-    bundle: Option<FluentBundle<FluentResource>>,
-    rules: PluralRules,
+    bundle: FluentBundle<FluentResource>,
+    full_resolver: bool,
+    use_isolating: bool,
+    number_enabled: bool,
+    formatter_enabled: bool,
+    rules: NumberRules,
+    resource_count: usize,
     patterns: HashMap<Box<str>, CompiledMessage>,
 }
 
@@ -89,7 +107,7 @@ impl fmt::Debug for FluentCatalog {
 
 impl FluentCatalog {
     /// Compiles FTL messages for allocation-free formatting into caller-reserved output.
-    /// Text, literals, variables and variable-based selects are supported.
+    /// Text, literals, variables, `NUMBER` and simple selects are supported.
     pub fn new(
         locale: &str,
         sources: impl IntoIterator<Item = impl Into<String>>,
@@ -120,51 +138,110 @@ impl FluentCatalog {
             CharacterDirection::RTL => Direction::Rtl,
             _ => Direction::Ltr,
         };
-        let rules = cardinal_rules(&language).map_err(|reason| CatalogError::PluralRules {
-            locale: locale.clone(),
-            reason,
-        })?;
+        let rules_for = |kind| {
+            plural_rules(&language, kind).map_err(|reason| CatalogError::PluralRules {
+                locale: locale.clone(),
+                reason,
+            })
+        };
+        let rules = NumberRules {
+            cardinal: rules_for(PluralRuleType::CARDINAL)?,
+            ordinal: rules_for(PluralRuleType::ORDINAL)?,
+        };
         let mut bundle = FluentBundle::new_concurrent(vec![language]);
-        bundle.add_builtins()?;
-
-        let mut patterns = HashMap::new();
-        for (index, source) in sources.into_iter().enumerate() {
-            let resource = FluentResource::try_new(source.into()).map_err(|(_, errors)| {
-                CatalogError::Parse {
-                    locale: locale.clone(),
-                    index,
-                    errors,
-                }
-            })?;
-            for message in resource.entries().filter_map(|entry| match entry {
-                ast::Entry::Message(message) => Some(message),
-                _ => None,
-            }) {
-                let compiled = CompiledMessage::compile(message);
-                if !full_resolver && !compiled.covers(message) {
-                    return Err(CatalogError::UnsupportedPattern {
-                        key: message.id.name.into(),
-                        index,
-                    });
-                }
-                patterns.insert(message.id.name.into(), compiled);
-            }
-            bundle
-                .add_resource(resource)
-                .map_err(|errors| CatalogError::Resource {
-                    locale: locale.clone(),
-                    index,
-                    errors,
-                })?;
-        }
-
-        Ok(Self {
+        bundle.add_function("NUMBER", number_function)?;
+        let mut catalog = Self {
             locale,
             direction,
-            bundle: full_resolver.then_some(bundle),
+            bundle,
+            full_resolver,
+            use_isolating: true,
+            number_enabled: true,
+            formatter_enabled: false,
             rules,
-            patterns,
-        })
+            resource_count: 0,
+            patterns: HashMap::new(),
+        };
+        for source in sources {
+            let (resource, updates) = catalog.prepare_resource(source.into())?;
+            catalog
+                .bundle
+                .add_resource(resource)
+                .map_err(|errors| CatalogError::Resource {
+                    locale: catalog.locale.clone(),
+                    index: catalog.resource_count,
+                    errors,
+                })?;
+            catalog.update_patterns(updates);
+        }
+        Ok(catalog)
+    }
+
+    /// Adds FTL, replacing the full value and attribute set of each matching entry.
+    /// The catalog is unchanged if parsing or pattern compilation fails.
+    pub fn add_resource_overriding(
+        &mut self,
+        source: impl Into<String>,
+    ) -> Result<(), CatalogError> {
+        let (resource, updates) = self.prepare_resource(source.into())?;
+        self.bundle.add_resource_overriding(resource);
+        self.update_patterns(updates);
+        Ok(())
+    }
+
+    fn prepare_resource(
+        &self,
+        source: String,
+    ) -> Result<(FluentResource, PatternUpdates), CatalogError> {
+        let index = self.resource_count;
+        let resource =
+            FluentResource::try_new(source).map_err(|(_, errors)| CatalogError::Parse {
+                locale: self.locale.clone(),
+                index,
+                errors,
+            })?;
+        let mut updates = Vec::new();
+        for entry in resource.entries() {
+            match entry {
+                ast::Entry::Message(message) => {
+                    let compiled = CompiledMessage::compile(message);
+                    if !self.full_resolver && !compiled.covers(message) {
+                        return Err(CatalogError::UnsupportedPattern {
+                            key: message.id.name.into(),
+                            index,
+                        });
+                    }
+                    updates.push((message.id.name.into(), Some(compiled)));
+                }
+                ast::Entry::Term(term) => updates.push((term.id.name.into(), None)),
+                _ => {}
+            }
+        }
+        Ok((resource, updates))
+    }
+
+    fn update_patterns(&mut self, updates: PatternUpdates) {
+        for (key, message) in updates {
+            self.number_enabled &= key.as_ref() != "NUMBER";
+            if let Some(message) = message {
+                self.patterns.insert(key, message);
+            } else {
+                self.patterns.remove(key.as_ref());
+            }
+        }
+        self.resource_count += 1;
+    }
+
+    /// Controls Unicode bidi isolation for both compiled and resolved patterns (on by default).
+    pub fn set_use_isolating(&mut self, value: bool) {
+        self.use_isolating = value;
+        self.bundle.set_use_isolating(value);
+    }
+
+    /// Sets a Fluent placeable formatter. A custom formatter may allocate.
+    pub fn set_formatter(&mut self, formatter: Option<Formatter>) {
+        self.formatter_enabled = formatter.is_some();
+        self.bundle.set_formatter(formatter);
     }
 
     /// Registers a host function for this catalog's Fluent patterns.
@@ -172,10 +249,10 @@ impl FluentCatalog {
     where
         F: for<'a> Fn(&[FluentValue<'a>], &FluentArgs) -> FluentValue<'a> + Send + Sync + 'static,
     {
-        self.bundle
-            .as_mut()
-            .ok_or(CatalogError::ResolverDisabled)?
-            .add_function(name, function)?;
+        if !self.full_resolver {
+            return Err(CatalogError::ResolverDisabled);
+        }
+        self.bundle.add_function(name, function)?;
         Ok(())
     }
 
@@ -185,10 +262,22 @@ impl FluentCatalog {
             .get(req.key)
             .and_then(|msg| msg.pattern(req.attr))
         {
-            return pattern.write(req, out, &self.rules);
+            return pattern.write(
+                req,
+                out,
+                &RenderOptions {
+                    rules: &self.rules,
+                    use_isolating: self.use_isolating,
+                    number_enabled: self.number_enabled,
+                    formatter_bundle: self.formatter_enabled.then_some(&self.bundle),
+                },
+            );
         }
 
-        let bundle = self.bundle.as_ref().ok_or(FormatError::MissingPattern)?;
+        if !self.full_resolver {
+            return Err(FormatError::MissingPattern);
+        }
+        let bundle = &self.bundle;
         let message = bundle
             .get_message(req.key)
             .ok_or(FormatError::MissingPattern)?;
@@ -251,9 +340,10 @@ impl CompiledMessage {
     }
 }
 
-fn cardinal_rules(locale: &LanguageIdentifier) -> Result<PluralRules, &'static str> {
-    // Use the same negotiation and default locale as fluent-bundle.
-    let kind = PluralRuleType::CARDINAL;
+fn plural_rules(
+    locale: &LanguageIdentifier,
+    kind: PluralRuleType,
+) -> Result<PluralRules, &'static str> {
     let default = "en".parse().map_err(|_| "invalid default locale")?;
     let available = PluralRules::get_locales(kind);
     let matched = negotiate_languages(
@@ -266,11 +356,22 @@ fn cardinal_rules(locale: &LanguageIdentifier) -> Result<PluralRules, &'static s
 }
 
 /// A Fret localizer with one active catalog and ordered fallback catalogs.
-#[derive(Debug)]
 pub struct FluentLocalizer {
     primary: FluentCatalog,
     fallbacks: Vec<FluentCatalog>,
     revision: u64,
+    missing_key: Option<Box<MissingKeyHandler>>,
+}
+
+impl fmt::Debug for FluentLocalizer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FluentLocalizer")
+            .field("primary", &self.primary)
+            .field("fallbacks", &self.fallbacks)
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FluentLocalizer {
@@ -280,6 +381,7 @@ impl FluentLocalizer {
             primary,
             fallbacks: Vec::new(),
             revision: 0,
+            missing_key: None,
         }
     }
 
@@ -293,6 +395,22 @@ impl FluentLocalizer {
     pub fn set_fallbacks(&mut self, fallbacks: impl IntoIterator<Item = FluentCatalog>) {
         self.fallbacks = fallbacks.into_iter().collect();
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Overrides FTL in the active catalog and advances the revision on success.
+    pub fn add_resource_overriding(
+        &mut self,
+        source: impl Into<String>,
+    ) -> Result<(), CatalogError> {
+        self.primary.add_resource_overriding(source)?;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Calls `handler(key, attr)` once per request if no catalog has the requested pattern.
+    /// Successful fallback lookups and resolution errors do not call the handler.
+    pub fn on_missing_key(&mut self, handler: impl Fn(&str, Option<&str>) + Send + Sync + 'static) {
+        self.missing_key = Some(Box::new(handler));
     }
 
     /// Appends the first successful translation. A failed attempt rolls back its output.
@@ -314,6 +432,11 @@ impl FluentLocalizer {
                     }
                 }
             }
+        }
+        if matches!(failure, FormatError::MissingPattern)
+            && let Some(handler) = &self.missing_key
+        {
+            handler(req.key, req.attr);
         }
         Err(failure)
     }

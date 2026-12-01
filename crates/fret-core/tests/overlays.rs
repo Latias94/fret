@@ -55,6 +55,51 @@ fn actions(tree: &mut UiTree) -> Vec<ActionId> {
 }
 
 #[test]
+fn parked_popup_does_not_reserve_inline_space_before_or_after_opening() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.flex_direction = FlexDirection::Column;
+        }),
+    );
+    let mut spawn = |height| {
+        tree.spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(100.0);
+                style.height = Length::Px(height);
+            }),
+        )
+        .unwrap()
+    };
+    let anchor = spawn(20.0);
+    let popup = spawn(90.0);
+    let after = spawn(10.0);
+    let layout = |tree: &mut UiTree| tree.layout(LayoutPass::new(ViewportMetrics::new([200.0; 2])));
+    tree.park_layer(popup).unwrap();
+    layout(&mut tree);
+    assert_eq!(tree.bounds(after).unwrap().y, 20.0);
+    tree.open_layer(
+        root,
+        Layer::new(popup, LayerKind::Popover).with(|layer| {
+            layer.anchor = Some(anchor);
+            layer.placement = Some(Placement::default());
+        }),
+    )
+    .unwrap();
+    layout(&mut tree);
+    assert_eq!(tree.bounds(after).unwrap().y, 20.0);
+    assert!(tree.close_layer(popup));
+    layout(&mut tree);
+    assert_eq!(tree.bounds(after).unwrap().y, 20.0);
+    tree.unregister_layer(popup);
+    layout(&mut tree);
+    assert_eq!(tree.bounds(after).unwrap().y, 110.0);
+}
+
+#[test]
 fn unavailable_surface_layers_neither_paint_nor_handle_input() {
     use fret_core::{
         layout::Display,

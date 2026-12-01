@@ -1,13 +1,18 @@
 use fret_core::semantics::SemanticsRole;
-use fret_core::{NodeKind, NodeStyle, PseudoState, UiTree, UiValue};
+use fret_core::{
+    InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeKind, NodeStyle, PointerButton,
+    PointerId, PseudoState, UiTree, UiValue,
+    input::PointerPhase,
+    layout::{LayoutPass, Length, Overflow, ViewportMetrics},
+};
 use fret_grid::{
-    Cell, Grid, GridCategory, GridItem, GridLayout, GridOptions, GridSection, GridSlot,
+    Cell, Grid, GridCategory, GridItem, GridLayout, GridOptions, GridSection, GridSlot, RowKey,
     ScrollAnchor,
 };
 
 fn item(key: u32) -> GridItem {
     GridItem {
-        key,
+        key: key.to_string().into(),
         value: UiValue::I64(i64::from(key)),
     }
 }
@@ -29,7 +34,7 @@ fn responsive() -> Grid {
 fn section(key: u32, items: impl IntoIterator<Item = u32>) -> GridSection {
     GridSection {
         category: Some(GridCategory {
-            key,
+            key: key.to_string().into(),
             label: format!("Category {key}"),
         }),
         items: items.into_iter().map(item).collect(),
@@ -51,23 +56,28 @@ fn responsive_lanes_reflow_without_changing_item_keys() {
     assert_eq!((plan.visible_rows, plan.visible_columns), (1..3, 0..3));
     assert_eq!(plan.scroll_offset, [0.0, 20.0]);
     assert_eq!(
-        plan.tiles.iter().map(|tile| tile.slot).collect::<Vec<_>>(),
-        (3..9).map(GridSlot::Item).collect::<Vec<_>>()
+        plan.tiles
+            .iter()
+            .map(|tile| tile.slot.clone())
+            .collect::<Vec<_>>(),
+        (3..9)
+            .map(|key| GridSlot::Item(key.to_string().into()))
+            .collect::<Vec<_>>()
     );
 
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
-    let key = GridSlot::Item(3);
-    let stable = grid.node(key).unwrap();
+    let key = GridSlot::Item("3".into());
+    let stable = grid.node(&key).unwrap();
     tree.set_focus(Some(stable));
 
     grid.set_viewport([79.0, 40.0]).unwrap();
     assert_eq!((grid.lanes(), grid.row_count()), (1, 13));
-    assert_eq!(grid.cell_of(3), Some(Cell::new(3, 0)));
+    assert_eq!(grid.cell_of("3"), Some(Cell::new(3, 0)));
     grid.sync_nodes(&mut tree, root, &[Cell::new(3, 0)], |_, _| {})
         .unwrap();
-    assert_eq!(grid.node(key), Some(stable));
+    assert_eq!(grid.node(&key), Some(stable));
     assert_eq!(tree.focused(), Some(stable));
     assert_eq!(tree.children(root).len(), 3);
 
@@ -86,7 +96,7 @@ fn extreme_responsive_viewport_keeps_finite_column_geometry() {
     .unwrap();
     grid.set_viewport([f64::MAX, 20.0]).unwrap();
     assert!(grid.lanes() < usize::MAX);
-    assert_eq!(grid.cell_of(7), Some(Cell::new(0, 0)));
+    assert_eq!(grid.cell_of("7"), Some(Cell::new(0, 0)));
     let plan = grid.plan(&[]);
     assert_eq!(plan.tiles.len(), 1);
     assert!(plan.content_size[0].is_finite());
@@ -106,9 +116,9 @@ fn removing_a_matrix_cell_drops_its_key_and_selection() {
     grid.select_marquee([0.0, 0.0], [20.0, 10.0], false);
     assert_eq!(grid.remove_cell(left), Some(item(1)));
     assert_eq!(grid.remove_cell(left), None);
-    assert_eq!(grid.item(1), None);
-    assert_eq!(grid.cell_of(1), None);
-    assert_eq!(grid.selected().iter().copied().collect::<Vec<_>>(), [2]);
+    assert_eq!(grid.item("1"), None);
+    assert_eq!(grid.cell_of("1"), None);
+    assert_selected(&grid, &["2"]);
     grid.insert_cell(left, item(1)).unwrap();
     grid.clear_selection();
     assert!(grid.selected().is_empty());
@@ -152,8 +162,8 @@ fn sparse_matrix_virtualizes_both_axes_and_keeps_only_the_pinned_cell() {
     );
     assert_eq!(plan.tiles.len(), 5);
     assert_eq!(
-        (plan.tiles[4].cell, plan.tiles[4].slot),
-        (pin, GridSlot::Item(1))
+        (plan.tiles[4].cell, &plan.tiles[4].slot),
+        (pin, &GridSlot::Item("1".into()))
     );
     assert_eq!((plan.tiles[0].rect.x, plan.tiles[0].rect.y), (0.0, 0.0));
 
@@ -163,13 +173,13 @@ fn sparse_matrix_virtualizes_both_axes_and_keeps_only_the_pinned_cell() {
         grid.scroll_to(scroll);
         let plan = grid.sync_nodes(&mut tree, root, &[pin], |_, _| {}).unwrap();
         assert!(tree.children(root).len() <= 7);
-        let pinned = grid.node(GridSlot::Item(1)).unwrap();
+        let pinned = grid.node(&GridSlot::Item("1".into())).unwrap();
         let sem = tree.semantic_node(pinned).unwrap();
         assert_eq!(
             (sem.role, sem.position_in_set, sem.size_of_set),
             (SemanticsRole::Option, Some(20_000_000), None)
         );
-        let first = grid.node(plan.tiles[0].slot).unwrap();
+        let first = grid.node(&plan.tiles[0].slot).unwrap();
         let sem = tree.semantic_node(first).unwrap();
         assert_eq!(sem.role, SemanticsRole::Option);
         if scroll == [804.0, 500_015.0] {
@@ -213,7 +223,7 @@ fn fractional_bands_and_tail_anchor_survive_repeated_large_resizes() {
 }
 
 #[test]
-fn sticky_header_pushes_off_and_retains_its_keyed_node() {
+fn sticky_header_pushes_off_above_slots_but_below_skin_overlays() {
     let mut grid = responsive();
     grid.set_sections(vec![section(100, 1..=3), section(200, 5..=6)])
         .unwrap();
@@ -221,32 +231,36 @@ fn sticky_header_pushes_off_and_retains_its_keyed_node() {
     grid.scroll_to([0.0, 44.0]);
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let marquee = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let scrollbar = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
     let plan = grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
-    assert_eq!(plan.sticky, Some(100));
+    assert_eq!(plan.sticky.as_deref(), Some("100"));
     assert_eq!(plan.visible_rows, 2..5);
     let tile = plan.tiles.last().unwrap();
     assert_eq!(
-        (tile.slot, tile.rect.y, tile.rect.width),
-        (GridSlot::Header(100), -4.0, 80.0)
+        (&tile.slot, tile.rect.y, tile.rect.width),
+        (&GridSlot::Header("100".into()), -4.0, 80.0)
     );
-    assert_eq!(
-        tree.children(root).last().copied(),
-        grid.node(GridSlot::Header(100))
-    );
-    let next = grid.node(GridSlot::Header(200)).unwrap();
+    let sticky = grid.node(&GridSlot::Header("100".into())).unwrap();
+    assert!(tree.children(root).ends_with(&[sticky, marquee, scrollbar]));
+    let next = grid.node(&GridSlot::Header("200".into())).unwrap();
 
     grid.scroll_to([0.0, 48.0]);
     let plan = grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
-    assert_eq!(plan.sticky, Some(200));
+    assert_eq!(plan.sticky.as_deref(), Some("200"));
     assert_eq!(plan.tiles.last().unwrap().rect.y, 0.0);
-    assert_eq!(grid.node(GridSlot::Header(200)), Some(next));
-    assert_eq!(tree.children(root).last().copied(), Some(next));
+    assert_eq!(grid.node(&GridSlot::Header("200".into())), Some(next));
+    assert!(tree.children(root).ends_with(&[next, marquee, scrollbar]));
     let sem = tree.semantic_node(next).unwrap();
     assert_eq!(
         (sem.role, sem.position_in_set, sem.size_of_set),
         (SemanticsRole::Text, None, None)
     );
-    let item = grid.node(GridSlot::Item(5)).unwrap();
+    let item = grid.node(&GridSlot::Item("5".into())).unwrap();
     let sem = tree.semantic_node(item).unwrap();
     assert_eq!(
         (sem.role, sem.position_in_set, sem.size_of_set),
@@ -257,7 +271,7 @@ fn sticky_header_pushes_off_and_retains_its_keyed_node() {
     grid.set_sections(vec![section(100, 1..=4), section(200, 5..=6)])
         .unwrap();
     grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
-    assert_eq!(grid.node(GridSlot::Item(5)), Some(item));
+    assert_eq!(grid.node(&GridSlot::Item("5".into())), Some(item));
     let sem = tree.semantic_node(item).unwrap();
     assert_eq!((sem.position_in_set, sem.size_of_set), (Some(5), None));
     assert_eq!(tree.semantic_node(root).unwrap().size_of_set, Some(6));
@@ -285,23 +299,186 @@ fn marquee_uses_half_open_intersection_and_keeps_keys_offscreen() {
         grid.insert_cell(Cell::new(row, column), item(key)).unwrap();
     }
     grid.select_marquee([30.0, 50.0], [10.0, 0.0], false);
-    assert_eq!(grid.selected().iter().copied().collect::<Vec<_>>(), [2, 3]);
+    assert_selected(&grid, &["2", "3"]);
     grid.select_marquee([30.0, 50.0], [31.0, 60.0], true);
-    assert_eq!(
-        grid.selected().iter().copied().collect::<Vec<_>>(),
-        [2, 3, 4]
-    );
+    assert_selected(&grid, &["2", "3", "4"]);
 
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
-    let focused = grid.node(GridSlot::Item(1)).unwrap();
+    let focused = grid.node(&GridSlot::Item("1".into())).unwrap();
     assert!(!tree.pseudo_state(focused).contains(PseudoState::SELECTED));
     tree.set_focus(Some(focused));
     grid.scroll_to([10.0, 0.0]);
     grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
-    let node = grid.node(GridSlot::Item(2)).unwrap();
+    let node = grid.node(&GridSlot::Item("2".into())).unwrap();
     assert_eq!(node, focused);
     assert_eq!(tree.focused(), None);
     assert!(tree.pseudo_state(node).contains(PseudoState::SELECTED));
+}
+
+fn assert_selected(grid: &Grid, keys: &[&str]) {
+    assert_eq!(grid.selected().len(), keys.len());
+    for key in keys {
+        assert!(grid.selected().contains(*key), "missing selected key {key}");
+    }
+}
+
+#[test]
+fn modifier_selection_survives_reflow_and_extends_through_offscreen_sections() {
+    let mut grid = responsive();
+    grid.set_sections(vec![
+        section(10, [1, 2, 3]),
+        section(20, []),
+        section(30, [4, 5]),
+    ])
+    .unwrap();
+    grid.set_viewport([80.0, 28.0]).unwrap();
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+
+    assert!(grid.select_item("2", Default::default()));
+    assert!(grid.select_item("4", ctrl));
+    assert!(grid.select_item("4", ctrl));
+    assert_eq!(grid.selected().anchor().map(RowKey::as_str), Some("4"));
+    assert_selected(&grid, &["2"]);
+    assert!(!grid.select_item("30", shift));
+    assert!(grid.select_item("2", shift));
+    assert_selected(&grid, &["2", "3", "4"]);
+
+    grid.set_viewport([40.0, 28.0]).unwrap();
+    grid.set_sections(vec![section(10, [1, 2, 3]), section(30, [4, 5, 6])])
+        .unwrap();
+    assert_selected(&grid, &["2", "3", "4"]);
+    assert_eq!(
+        grid.move_selection(NavDirection::Down, shift)
+            .map(RowKey::as_str),
+        Some("3")
+    );
+    assert_selected(&grid, &["3", "4"]);
+    let plan = grid.plan(&[]);
+    let tile = plan
+        .tiles
+        .iter()
+        .find(|tile| tile.slot == GridSlot::Item("3".into()))
+        .unwrap();
+    assert_eq!(tile.rect.y, 8.0);
+
+    grid.set_sections(vec![section(10, [1, 2]), section(30, [5, 6])])
+        .unwrap();
+    assert!(grid.selected().is_empty());
+    assert!(grid.selected().anchor().is_none());
+    assert!(grid.selection_cursor().is_none());
+}
+
+#[test]
+fn arrows_skip_sparse_matrix_gaps_and_reveal_on_both_axes() {
+    let mut grid = Grid::new(GridLayout::Matrix {
+        row_heights: vec![10.0; 10],
+        column_widths: vec![10.0; 8],
+    })
+    .unwrap();
+    for (row, column, key) in [(0, 0, 1), (0, 5, 2), (4, 2, 3), (4, 6, 4), (9, 3, 5)] {
+        grid.insert_cell(Cell::new(row, column), item(key)).unwrap();
+    }
+    grid.set_viewport([10.0, 10.0]).unwrap();
+    assert!(grid.select_item("1", Default::default()));
+    assert_eq!(
+        grid.move_selection(NavDirection::Right, Default::default())
+            .map(RowKey::as_str),
+        Some("2")
+    );
+    assert_eq!(grid.scroll_offset(), [50.0, 0.0]);
+    assert_selected(&grid, &["2"]);
+
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        grid.move_selection(NavDirection::Down, ctrl)
+            .map(RowKey::as_str),
+        Some("4")
+    );
+    assert_selected(&grid, &["2"]);
+    assert_eq!(grid.scroll_offset(), [60.0, 40.0]);
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        grid.move_selection(NavDirection::Down, shift)
+            .map(RowKey::as_str),
+        Some("5")
+    );
+    assert_eq!(grid.scroll_offset(), [30.0, 90.0]);
+    assert_selected(&grid, &["2", "3", "4", "5"]);
+    assert!(grid.move_selection(NavDirection::Down, shift).is_none());
+    assert_selected(&grid, &["2", "3", "4", "5"]);
+}
+
+#[test]
+fn selection_uses_dispatched_clicks_and_arrows_without_realizing_the_range() {
+    let mut grid = responsive();
+    grid.set_sections(vec![GridSection {
+        items: (1..=8).map(item).collect(),
+        ..Default::default()
+    }])
+    .unwrap();
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(80.0);
+            style.height = Length::Px(20.0);
+            style.focusable = true;
+            style.overflow_x = Overflow::Clip;
+            style.overflow_y = Overflow::Clip;
+        }),
+    );
+    grid.set_viewport([80.0, 20.0]).unwrap();
+    grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([80.0, 20.0])));
+
+    let mut click = |grid: &mut Grid, point, modifiers| {
+        tree.set_input_modifiers(modifiers);
+        let down = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point);
+        let up = PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point);
+        let mut response = tree.dispatch(root, down.clone(), Default::default());
+        assert!(!grid.handle_selection_input(&tree, &down, &mut response));
+        let mut response = tree.dispatch(root, up.clone(), Default::default());
+        assert!(grid.handle_selection_input(&tree, &up, &mut response));
+    };
+    click(&mut grid, [5.0, 5.0], Modifiers::default());
+    click(&mut grid, [45.0, 5.0], Modifiers::PRIMARY);
+    assert_selected(&grid, &["1", "2"]);
+    assert_eq!(tree.focused(), Some(root));
+
+    let arrow = InputEvent::KeyDown {
+        stroke: KeyStroke::logical(
+            KeyCode::Arrow(NavDirection::Down),
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        ),
+        repeat: false,
+    };
+    let mut response = tree.dispatch(root, arrow.clone(), Default::default());
+    assert_eq!(tree.input_control_key(), Some(root));
+    assert!(grid.handle_selection_input(&tree, &arrow, &mut response));
+    assert_selected(&grid, &["2", "3", "4"]);
+    assert_eq!(grid.scroll_offset(), [0.0, 20.0]);
+    assert!(grid.node(&GridSlot::Item("4".into())).is_none());
+    grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
+    let selected = grid.node(&GridSlot::Item("4".into())).unwrap();
+    assert!(tree.pseudo_state(selected).contains(PseudoState::SELECTED));
+    assert_eq!(tree.children(root).len(), 2);
+    assert_eq!(tree.focused(), Some(root));
 }

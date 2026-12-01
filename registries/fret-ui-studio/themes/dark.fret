@@ -1,38 +1,48 @@
 tokens {
-    surface.base "#161b19"
-    surface.raised "#202623"
-    surface.elevated "#2b342f"
-    surface.overlay "#303b35"
-    surface.input "#171e1a"
-    text.primary "#edf3ee"
-    text.secondary "#c4d1c7"
-    text.muted "#a7b9ad"
-    text.disabled "#8c9d92"
-    text.on-accent "#10261b"
-    accent.primary "#a3d5b6"
-    accent.hover "#b9ebcc"
-    accent.active "#8ec5a4"
-    accent.subtle "#334b3f"
-    border.subtle "#39443d"
-    border.default "#4d6053"
-    border.strong "#82998a"
-    border.focus "#9be2b9"
-    status.info "#97c9eb"
-    status.success "#97d3ad"
-    status.warning "#eec181"
-    status.danger "#f7a2a8"
+    surface.base "#171a1f"
+    surface.raised "#1d2128"
+    surface.elevated "#252b34"
+    surface.overlay "#252b34"
+    surface.input "#14171b"
+    surface.hover "#2a323c"
+    surface.pressed "#34404b"
+    text.primary "#e6eaf0"
+    text.secondary "#a4adb9"
+    text.muted "#8c96a5"
+    text.disabled "#697381"
+    text.on-accent "#101822"
+    accent.primary "#4c9aff"
+    accent.hover "#78b8ff"
+    accent.active "#3e87e1"
+    accent.subtle "#253b59"
+    border.subtle "#ffffff14"
+    border.default "#ffffff24"
+    border.strong "#ffffff3d"
+    border.focus "#78b8ff"
+    rim.highlight "#ffffff12"
+    status.info "#87b5ec"
+    status.success "#91c99a"
+    status.warning "#e4bf7b"
+    status.danger "#f08f95"
+    status.success-tint "#91c99a24"
+    status.warning-tint "#e4bf7b24"
+    status.danger-tint "#f08f9524"
+    axis.x "#e89797"
+    axis.y "#a2d09c"
+    axis.z "#96baed"
+    control.height 28
     space.xs 2
     space.sm 4
     space.md 6
     space.lg 8
     space.xl 12
-    radius.sm 2
-    radius.md 3
-    radius.lg 5
+    radius.sm 4
+    radius.md 4
+    radius.lg 6
     radius.pill 999
     font.ui "sans-serif"
     font.mono "monospace"
-    font.size-sm 10
-    font.size-md 11
-    font.size-lg 12
+    font.size-sm 12
+    font.size-md 13
+    font.size-lg 16
 }

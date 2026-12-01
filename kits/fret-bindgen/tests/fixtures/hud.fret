@@ -1,8 +1,9 @@
 extern "player.health" f64 read-only=#true
 extern "player.level" int
 extern "player.score" i32
-extern "player.name" string
+extern "player.name" string read-only=#true
 extern "player.items" list
+extern "player.metadata" object read-only=#true
 extern "camera.offset" vec2
 extern "camera.position" vec3
 extern "camera.rotation" vec4
@@ -15,9 +16,17 @@ action "type"
 action "hud.cast"
 action "gen"
 state "draft" "Draft"
+computed "caption" "{host.message}"
+tokens { draft "Theme draft"; }
+theme "night" { tokens { draft "Night draft"; }; }
 
 template Hud {
     text "{host.message}"
     text_input bind:value="{host.message}"
     button "Cast" on-click="hud.cast"
+    text $draft
+    text "{host.hint}"
+    host_slot id="hud_tools"
+    slot "footer"
+    custom material="fx/glow.wgsl"
 }

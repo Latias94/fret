@@ -21,6 +21,8 @@ def build(source, target, framework, jobs, incremental):
     env = os.environ | {
         "CARGO_TARGET_DIR": str(target),
         "CARGO_INCREMENTAL": "1" if incremental else "0",
+        "RUSTC_WRAPPER": "",
+        "RUSTC_WORKSPACE_WRAPPER": "",
     }
     start = time.perf_counter()
     subprocess.run(
@@ -51,12 +53,11 @@ def workloads(binary, framework, args):
 
 
 def run(framework, args):
-    target = ROOT / "target"
-    target.mkdir(exist_ok=True)
     if args.reuse:
+        target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
         binary, _ = build(ROOT, target, framework, args.jobs, incremental=False)
         return {"build": None, "workloads": workloads(binary, framework, args)}
-    with tempfile.TemporaryDirectory(prefix=f"{framework}-", dir=target) as directory:
+    with tempfile.TemporaryDirectory(prefix=f"fret-bench-{framework}-") as directory:
         scratch = Path(directory)
         source = shutil.copytree(ROOT, scratch / "source", ignore=shutil.ignore_patterns(
             "target", "RESULTS.md", "RESULTS.json", "__pycache__",

@@ -176,6 +176,7 @@ data_records! {
     [] pub struct MountedBlueprint {
         tree: TreeId, store: StoreId, root: NodeId, template: SmolStr, namespace: MountId, program: Arc<CompiledModule>,
         nodes: SparseSecondaryMap<NodeId, MountedNode>, token: MountToken, themes: ThemeStack,
+        theme_overrides: Box<[SmolStr]>,
         links: Option<Box<LinkIndex>>, dropped_mounts: Weak<DroppedMounts>,
         layers: FxHashMap<NodeId, Option<LayerRequest>>, layer_surface: Option<NodeId>, rtl: bool,
         exiting: FxHashSet<NodeId>,
@@ -316,15 +317,30 @@ impl MountedBlueprint {
         self.ensure_root(tree)?;
         self.reap_exits(tree, store);
         let derived = store.evaluate_derived(tree);
-        if store
-            .mount_changes(self.token)
-            .is_some_and(|changes| changes.structural_dirty)
+        let themes = self.next_theme_stack(&self.program, store, &self.theme_overrides);
+        if themes.is_some()
+            || store
+                .mount_changes(self.token)
+                .is_some_and(|changes| changes.structural_dirty)
         {
-            let mut stats = self.apply(tree, store, None, None)?;
+            let mut stats = self.apply(tree, store, None, themes)?;
             stats.derived_evaluated += derived;
             return Ok(stats);
         }
         Ok(self.flush_changes(tree, store, derived))
+    }
+
+    fn next_theme_stack(
+        &self,
+        program: &CompiledModule,
+        store: &DataStore,
+        overrides: &[SmolStr],
+    ) -> Option<ThemeStack> {
+        let next = program.system_theme(store).into_iter().chain(overrides);
+        self.themes
+            .iter()
+            .ne(next.clone())
+            .then(|| next.cloned().collect())
     }
 
     fn ensure_root(&self, tree: &UiTree) -> Checked<()> {
@@ -587,10 +603,11 @@ impl MountedBlueprint {
             names: impl IntoIterator<Item = SmolStr>) -> Result<()> = {
             self.check_owner(tree, store)?;
             self.ensure_mounted(store)?;
-            let themes: ThemeStack = names.into_iter().collect();
-            if self.themes != themes {
+            let overrides: Box<[_]> = names.into_iter().collect();
+            if let Some(themes) = self.next_theme_stack(&self.program, store, &overrides) {
                 self.apply(tree, store, None, Some(themes))?;
             }
+            self.theme_overrides = overrides;
             Ok(())
         };
         /// Updates the top cascade tier. Clearing a property reveals its underlying value.
@@ -1077,10 +1094,11 @@ accessors! {
         let mut mounted = MountedBlueprint {
             tree: tree.id(), store: store.id(), root: NodeId::default(), template: template.into(), namespace,
             program: Arc::clone(&program),
-            nodes: SparseSecondaryMap::new(), token, themes: ThemeStack::new(), links: None, dropped_mounts,
+            nodes: SparseSecondaryMap::new(), token, themes: ThemeStack::new(), theme_overrides: Box::default(), links: None, dropped_mounts,
             layers: FxHashMap::default(), layer_surface: None, rtl: tree.root_direction().is_rtl(), exiting: FxHashSet::default(),
         };
-        if let Err(error) = mounted.apply(tree, store, Some((program, &FxHashSet::default())), None) {
+        let themes = mounted.next_theme_stack(&program, store, &[]);
+        if let Err(error) = mounted.apply(tree, store, Some((program, &FxHashSet::default())), themes) {
             mounted.unmount(tree, store);
             return Err(error);
         }
@@ -1094,7 +1112,8 @@ accessors! {
         if let Some(sandbox) = &sandbox { sandbox.validate_source(&source)?; }
         let program = Arc::new(CompiledModule::lower(source, &mounted.program.custom_tags, sandbox)?);
         if let Some(sandbox) = &program.sandbox { sandbox.validate_module(&program, store, &mounted.template)?; }
-        mounted.apply(tree, store, Some((program, writes)), None).map(|_| ())
+        let themes = mounted.next_theme_stack(&program, store, &mounted.theme_overrides);
+        mounted.apply(tree, store, Some((program, writes)), themes).map(|_| ())
     };
 }
 

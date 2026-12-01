@@ -1,67 +1,109 @@
-style ".app-field" {
-    flex-direction "column"
-    align-items "stretch"
-    gap $space.xs
-    pointer-events "box-none"
-}
-style ".app-field-label" {
-    color $text.secondary
-    font-family $font.ui
-    font-size $font.size-sm
-    font-weight 650
-    pointer-events "none"
-}
-style ".app-field-control" {
+style ".app-field" { width "100%"; flex-direction column; gap $space.xs; pointer-events box-none; }
+style ".app-field-label" { color $text.primary; font-family $font.ui; font-size $font.size-sm; font-weight 500; }
+style ".app-field-hint" { color $text.muted; font-family $font.ui; font-size $font.size-sm; }
+style ".app-field-hint.invalid" { color $status.danger; }
+style ".app-input-group" {
+    width "100%"
+    height $control.height
+    align-items center
     padding-start $space.sm
     padding-end $space.sm
-    padding-top $space.sm
-    padding-bottom $space.sm
+    gap $space.xs
     bg $surface.input
-    color $text.primary
     border-width 1
     border-color $border.default
+    rim-color $rim.highlight
     radius $radius.md
+}
+style ".app-input-group:focus-within" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+style ".app-input-group.invalid" { border-color $status.danger; }
+style ".app-field-control" {
+    width 0
+    height "100%"
+    flex-grow 1
+    padding-top $space.sm
+    color $text.primary
     font-family $font.ui
     font-size $font.size-md
+    wrap #false
 }
-style ".app-field-control:hover" { border-color $border.strong; }
-style ".app-field-control:focus" { border-color $border.focus; }
+style ".app-field-control.numeric" { tabular-nums #true; }
 style ".app-number-step" {
-    width 0
-    flex-grow 1
-    font-size $font.size-sm
-    font-weight 650
-    text-align "center"
-    cue-click "@fret-ui/app/cues/click" haptic="light"
+    width 24
+    height 24
+    flex-shrink 0
+    align-items center
+    justify-content center
+    color $text.secondary
+    radius $radius.sm
 }
 style ".app-number-step:hover" { bg $surface.elevated; }
 style ".app-number-step:active" { bg $accent.subtle; }
-style ".app-number-value" {
-    color $text.primary
-    font-family $font.mono
-    font-size $font.size-md
-    flex-shrink 0
-    pointer-events "none"
-}
+style ".app-number-step:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 
-template "Input" {
-    box id="input-field" class="app-field" {
-        text id="input-label" class="app-field-label" value="{label == null ? 'Text' : label}"
-        text_input id="input" class="app-field-control" height=36 wrap=#false overflow="clip" bind:value="{value}" commit="change"
+template Field {
+    param label "Text"
+    param description ""
+    param error ""
+    box id=field part=field class=app-field ...rest {
+        text id=field-label part=label class=app-field-label value="{label}"
+        slot default id=field-control label_ref="#field-label" description_ref="#field-hint" invalid="{error != ''}"
+        if "{description != '' || error != '' || has_slot('error')}" id=field-feedback {
+            text id=field-hint part=description class=app-field-hint class:invalid="{error != ''}" value="{error == '' ? description : error}"
+            slot error id=field-error
+        }
     }
 }
 
-template "NumberField" {
-    box id="number-field" class="app-field" {
-        box id="number-heading" align-items="center" justify-content="space-between" gap=$space.sm pointer-events="none" {
-            text id="number-label" class="app-field-label" value="{label == null ? 'Amount' : label}"
-            text id="number-value" class="app-number-value" value="{value == null ? 0 : value}"
+template InputGroup {
+    param invalid #false
+    box id=input-group part=frame class=app-input-group class:invalid="{invalid}" ...rest {
+        slot prefix id=prefix
+        slot default id=control
+        slot suffix id=suffix
+    }
+}
+
+template Input {
+    param label "Text"
+    param description ""
+    param error ""
+    param value
+    use Field id=input-field label="{label}" description="{description}" error="{error}" {
+        use InputGroup id=input-frame invalid="{invalid}" {
+            slot prefix { slot prefix id=input-prefix; }
+            text_input id=input part=input class=app-field-control labelled-by="{label_ref}" described-by="{description_ref}" aria-invalid="{invalid}" bind:value="{value}" commit=change
+            slot suffix { slot suffix id=input-suffix; }
         }
-        box id="number-controls" align-items="stretch" gap=$space.xs pointer-events="box-none" {
-            button id="number-decrease" class="app-field-control app-number-step" \
-                label="Decrease {label == null ? 'Amount' : label}" on-click="fret-ui-app.number.decrease"
-            button id="number-increase" class="app-field-control app-number-step" \
-                label="Increase {label == null ? 'Amount' : label}" on-click="fret-ui-app.number.increase"
+    }
+}
+
+template NumberField {
+    param label "Amount"
+    param description ""
+    param value
+    param min 0
+    param max 100
+    param step 1
+    param unit #null
+    use Field id=number-field label="{label}" description="{description}" {
+        drag_number id=number part=number bind:value="{value}" min="{min}" max="{max}" step="{step}" unit="{unit}" focusable=#false flex-direction=column gap=$space.xs {
+            use InputGroup id=number-frame {
+                slot prefix {
+                    slot prefix id=number-prefix
+                    button id=number-decrease part=decrease class=app-number-step aria-label="Decrease {label}" {
+                        icon "M5 11 H19 V13 H5 Z" width=14 height=14 color=$text.secondary
+                    }
+                }
+                text id=number-input part=input class="app-field-control numeric" labelled-by="{label_ref}" described-by="{description_ref}"
+                slot suffix {
+                    button id=number-increase part=increase class=app-number-step aria-label="Increase {label}" {
+                        icon "M5 11 H11 V5 H13 V11 H19 V13 H13 V19 H11 V13 H5 Z" width=14 height=14 color=$text.secondary
+                    }
+                    slot suffix id=number-suffix
+                }
+            }
+            text id=number-feedback part=feedback class="app-field-hint invalid" value=""
         }
     }
 }

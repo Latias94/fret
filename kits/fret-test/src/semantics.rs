@@ -1,4 +1,7 @@
-use std::{collections::HashMap, iter::successors};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    iter::successors,
+};
 
 use fret_core::{
     NodeId, PseudoState,
@@ -58,7 +61,7 @@ impl Finder<'_> {
     }
 }
 
-/// Checks structure, focus, action targets and secret redaction in a public semantic snapshot.
+/// Checks structure, focus, relationships, test IDs, numeric ranges, and redaction in a public snapshot.
 pub fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<String>> {
     use {SemanticsActions as A, SemanticsFlags as F};
     let mut errors = Vec::new();
@@ -84,9 +87,12 @@ pub fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<String>> {
             .as_deref()
             .is_some_and(|label| !label.trim().is_empty())
     };
+    let excluded = F::HIDDEN | F::DEBUG_OVERLAY | F::AGENT_HIDDEN;
+    let mut test_ids = HashMap::new();
     for node in &snapshot.nodes {
-        let mut issue = |message| errors.push(format!("{:?} {message}", node.id));
+        let mut issue = |message: &str| errors.push(format!("{:?} {message}", node.id));
         let sem = &node.semantics;
+        let secret = sem.flags.contains(F::SECRET);
         let Rect {
             x,
             y,
@@ -96,16 +102,13 @@ pub fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<String>> {
         if ![x, y, width, height].into_iter().all(f32::is_finite) || width < 0.0 || height < 0.0 {
             issue("has invalid bounds");
         }
-        if sem
-            .flags
-            .intersects(F::HIDDEN | F::DEBUG_OVERLAY | F::AGENT_HIDDEN)
-        {
+        if sem.flags.intersects(excluded) {
             issue("is excluded from public semantics");
         }
         if sem.flags.contains(F::DISABLED) && !sem.actions.is_empty() {
             issue("is disabled and exposes actions");
         }
-        if sem.flags.contains(F::SECRET)
+        if secret
             && (node.key.is_some()
                 || sem.label.is_some()
                 || sem.value.is_some()
@@ -113,11 +116,38 @@ pub fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<String>> {
                 || sem.test_id.is_some()
                 || sem.numeric.is_some()
                 || sem.labelled_by.is_some()
+                || sem.described_by.is_some()
+                || sem.active_descendant.is_some()
+                || !sem.controls.is_empty()
+                || !sem.owns.is_empty()
+                || sem.placeholder.is_some()
                 || sem
                     .actions
                     .intersects(A::EDIT_TEXT | A::SET_VALUE | A::INCREMENT | A::DECREMENT))
         {
             issue("exposes unredacted SECRET semantics");
+        }
+        if let Some(test_id) = sem.test_id.as_deref().filter(|_| !secret) {
+            match test_ids.entry(test_id) {
+                Entry::Vacant(entry) => {
+                    entry.insert(node.id);
+                }
+                Entry::Occupied(first) => issue(&format!(
+                    "duplicates test_id {test_id:?} from {:?}",
+                    first.get()
+                )),
+            }
+        }
+        if let Some(numeric) = sem.numeric
+            && (![numeric.min, numeric.max, numeric.value, numeric.step]
+                .into_iter()
+                .all(f64::is_finite)
+                || !(numeric.min..=numeric.max).contains(&numeric.value)
+                || numeric.step < 0.0)
+        {
+            issue(
+                "has invalid SemanticsNumeric (expected finite values, min <= value <= max, and step >= 0)",
+            );
         }
         let focused = snapshot.focused == Some(node.id);
         if focused != node.state.contains(PseudoState::FOCUSED)
@@ -125,14 +155,34 @@ pub fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<String>> {
         {
             issue("has inconsistent focus semantics");
         }
-        let label = sem.labelled_by.and_then(|id| {
-            nodes
-                .get(&id)
-                .copied()
-                .filter(|target| id != node.id && !target.semantics.flags.contains(F::SECRET))
-        });
+        let target = |id| {
+            nodes.get(&id).copied().filter(|target| {
+                id != node.id && !target.semantics.flags.intersects(excluded | F::SECRET)
+            })
+        };
+        let label = sem.labelled_by.and_then(target);
         if sem.labelled_by.is_some() && label.is_none() {
             issue("has an invalid labelled_by target");
+        }
+        if let Some(id) = sem.described_by
+            && target(id).is_none()
+        {
+            issue(&format!("has an invalid described_by target {id:?}"));
+        }
+        if let Some(id) = sem.active_descendant
+            && !target(id).is_some_and(|target| !target.semantics.flags.contains(F::DISABLED))
+        {
+            issue(&format!("has an invalid active_descendant target {id:?}"));
+        }
+        for (name, links) in [("controls", &sem.controls), ("owns", &sem.owns)] {
+            let mut seen = HashSet::new();
+            for &id in links {
+                if target(id).is_none() {
+                    issue(&format!("has an invalid {name} target {id:?}"));
+                } else if !seen.insert(id) {
+                    issue(&format!("has a duplicate {name} target {id:?}"));
+                }
+            }
         }
         let named_action = A::ACTIVATE
             | A::EDIT_TEXT
@@ -142,7 +192,7 @@ pub fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<String>> {
             | A::EXPAND
             | A::COLLAPSE;
         if sem.actions.intersects(named_action)
-            && !sem.flags.contains(F::SECRET)
+            && !secret
             && !labelled(node)
             && !label.is_some_and(labelled)
         {

@@ -19,8 +19,12 @@ fn reads_srgb_pixels_and_keeps_gpu_counters() {
     "##;
     let mut tester =
         FretTester::mount(parse_blueprint(source).unwrap(), "Tile", (48.0, 32.0), &[]).unwrap();
-    let frame = tester.pump(Duration::ZERO).unwrap();
     let mut renderer = GoldenRenderer::new().unwrap();
+    assert!(matches!(
+        renderer.capture(&tester, [48, 32]),
+        Err(GoldenError::StalePaint)
+    ));
+    let frame = tester.pump(Duration::ZERO).unwrap();
     assert!(matches!(
         renderer.capture(&tester, [0, 32]),
         Err(GoldenError::Size([0, 32]))
@@ -48,4 +52,29 @@ fn reads_srgb_pixels_and_keeps_gpu_counters() {
         },
     )
     .unwrap();
+
+    tester
+        .tree
+        .mark_dirty(tester.root(), fret_core::DirtyFlags::PAINT);
+    assert!(matches!(
+        renderer.capture(&tester, [48, 32]),
+        Err(GoldenError::StalePaint)
+    ));
+    assert!(tester.pump(Duration::ZERO).unwrap().repainted);
+    tester.set_scale_factor(1.5).unwrap();
+    assert!(matches!(
+        renderer.capture(&tester, [72, 48]),
+        Err(GoldenError::StalePaint)
+    ));
+    tester.pump(Duration::ZERO).unwrap();
+    assert!(matches!(
+        renderer.capture(&tester, [48, 32]),
+        Err(GoldenError::SizeMismatch {
+            expected: [72, 48],
+            actual: [48, 32]
+        })
+    ));
+    let scaled = renderer.capture(&tester, [72, 48]).unwrap();
+    assert_eq!(scaled.image.pixel(15, 12), Some([0xff, 0xba, 0x49, 255]));
+    assert_eq!(scaled.image.pixel(54, 30), Some([0x23, 0x51, 0x80, 255]));
 }

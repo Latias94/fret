@@ -1,30 +1,25 @@
-// `query` must be a writable path. Slots: trigger, results, footer.
-// Connect `command-palette-search` to `command-palette-search-label` via
-// SemanticsNode.labelled_by. The host owns filtering, shortcut and focus policy.
-// In modal use, place the panel with floating=#true and logical offset_start / offset_top,
-// open it as LayerKind::Modal with block_shortcuts=true, then focus the search input.
-
 style ".app-command-palette" {
     width "100%"
-    flex-direction "column"
-    align-items "start"
+    flex-direction column
+    align-items stretch
     gap $space.sm
 }
 
 style ".app-command-panel" {
-    width "100%"
-    flex-direction "column"
-    gap $space.xs
-    padding $space.md
-    bg $surface.elevated
+    flex-direction column
+    gap $space.sm
+    padding $space.lg
+    bg $surface.overlay
     border-width 1
     border-color $border.default
+    rim-color $rim.highlight
     radius $radius.lg
 }
+style ".app-command-panel[presentation='modal']" { shadow-color $border.strong; shadow-blur 24; shadow-offset-y 8; }
 
 style ".app-command-header" {
-    align-items "center"
-    justify-content "space-between"
+    align-items center
+    justify-content space-between
     gap $space.sm
 }
 
@@ -32,99 +27,123 @@ style ".app-command-title" {
     color $text.primary
     font-family $font.ui
     font-size $font.size-lg
-    font-weight 700
+    font-weight 500
 }
 
 style ".app-command-label" {
     color $text.secondary
     font-family $font.ui
     font-size $font.size-sm
-    font-weight 600
+    font-weight 500
 }
 
 style ".app-command-button" {
-    padding $space.xs
+    min-height 28
     padding-start $space.sm
     padding-end $space.sm
+    align-items center
+    gap $space.sm
     bg $surface.raised
     border-width 1
     border-color $border.default
+    rim-color $rim.highlight
     radius $radius.sm
     color $text.primary
     font-family $font.ui
     font-size $font.size-sm
-    font-weight 600
+    font-weight 500
 }
 
 style ".app-command-button:hover" { bg $accent.subtle; }
-style ".app-command-button:focus-visible" { border-color $border.focus; }
+style ".app-command-button:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
 
 style ".app-command-search" {
     width "100%"
-    padding $space.sm
+    min-height $control.height
+    padding-start $space.sm
+    padding-end $space.sm
+    padding-top $space.xs
+    padding-bottom $space.xs
     bg $surface.input
     border-width 1
-    border-color $border.strong
+    border-color $border.default
     radius $radius.md
     color $text.primary
     font-family $font.ui
     font-size $font.size-md
 }
 
-style ".app-command-search:focus" { border-color $border.focus; }
+style ".app-command-search:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
 
 style ".app-command-results" {
-    flex-direction "column"
-    gap $space.xs
-    margin-top $space.xs
+    flex-direction column
+    gap "{$space.xs / 2}"
+    overscroll-behavior contain
 }
 
 style ".app-command-result" {
+    min-height 28
     flex-shrink 0
     padding $space.xs
     padding-start $space.sm
     padding-end $space.sm
-    bg $surface.raised
-    border-width 1
-    border-color $border.subtle
+    gap $space.sm
     radius $radius.sm
     color $text.primary
     font-family $font.ui
     font-size $font.size-md
-    text-align "start"
+    text-align start
 }
 
 style ".app-command-result:hover" { bg $accent.subtle; }
-style ".app-command-result:focus-visible" { border-color $border.focus; }
+style ".app-command-result:active" { bg $surface.raised; }
+style ".app-command-result:focus-visible" { bg $accent.subtle; ring-color $border.focus; ring-width 2; }
+style ".app-command-icon" { width 16; height 16; color $text.muted; pointer-events none; }
 
-template "CommandPalette" {
-    box id="command-palette" class="app-command-palette" {
-        slot "trigger" id="slot-trigger" {
-            button id="command-palette-trigger" class="app-command-button" \
-                label="{trigger_label == null ? 'Open command palette' : trigger_label}" on-click="fret-ui-app.command.open"
-        }
-        if "{open}" id="command-palette-open" {
-            box id="command-palette-panel" class="app-command-panel" \
-                position="{floating == true ? 'absolute' : 'relative'}" \
-                inset-start="{floating == true && offset_start != null ? offset_start : 0}" \
-                inset-top="{floating == true && offset_top != null ? offset_top : 0}" \
-                on-dismiss="fret-ui-app.command.dismiss" on-cancel="fret-ui-app.command.dismiss" {
-                box id="command-palette-header" class="app-command-header" {
-                    text id="command-palette-title" class="app-command-title" \
-                        value="{title == null ? 'Command palette' : title}"
-                    button id="command-palette-close" class="app-command-button" \
-                        label="{close_label == null ? 'Close' : close_label}" on-click="fret-ui-app.command.dismiss"
-                }
-                text id="command-palette-search-label" class="app-command-label" \
-                    value="{search_label == null ? 'Search commands' : search_label}"
-                text_input id="command-palette-search" class="app-command-search" bind:value="{query}" commit="change"
-                scroll_view id="command-palette-results" class="app-command-results" \
-                    height="{results_height == null ? 96 : results_height}" {
-                    slot "results" id="slot-results" {
-                        text id="command-palette-empty" class="app-command-label" value="No matching commands"
+template CommandPalette {
+    param query
+    param open #false
+    param presentation "modal"
+    param title "Command palette"
+    param trigger_label "Open command palette"
+    param close_label "Close"
+    param search_label "Search commands"
+    param empty_label "No matching commands"
+    param results_height 96
+    param on_open #null
+    param on_dismiss #null
+    box id=command-palette part=root class=app-command-palette ...rest {
+        if "{presentation != 'embedded' || has_slot('trigger')}" id=command-palette-show-trigger {
+            box id=command-palette-anchor part=anchor {
+                slot trigger id=slot-trigger {
+                    button id=command-palette-trigger part=trigger class=app-command-button aria-label="{trigger_label}" on-click="{on_open}" {
+                        icon "M4 7h16M4 12h16M4 17h10" class=app-command-icon
+                        text value="{trigger_label}" class=app-command-label pointer-events=none
                     }
                 }
-                slot "footer" id="slot-footer"
+            }
+        }
+        if "{presentation != 'embedded' || open}" id=command-palette-present {
+            box id=command-palette-panel part=panel class=app-command-panel presentation="{presentation}" \
+                width="{presentation == 'embedded' ? '100%' : 360}" role="{presentation == 'embedded' ? 'box' : 'dialog'}" \
+                layer="{presentation == 'embedded' ? null : 'modal'}" open="{open}" \
+                anchor="{presentation == 'embedded' ? null : '#command-palette-anchor'}" placement=below-center \
+                labelled-by="#command-palette-title" on-dismiss="{on_dismiss}" {
+                box id=command-palette-header part=header class=app-command-header {
+                    text id=command-palette-title part=title class=app-command-title value="{title}"
+                    if "{on_dismiss != null}" id=command-palette-can-close {
+                        button id=command-palette-close part=close class=app-command-button label="{close_label}" on-click="{on_dismiss}"
+                    }
+                }
+                text id=command-palette-search-label part=search-label class=app-command-label value="{search_label}"
+                text_input id=command-palette-search part=search class=app-command-search labelled-by="#command-palette-search-label" \
+                    bind:value="{query}" commit=change autofocus=#true
+                scroll_view id=command-palette-results part=results class=app-command-results height="{results_height}" {
+                    slot results id=slot-results {
+                        text id=command-palette-empty part=empty class=app-command-label value="{empty_label}"
+                    }
+                }
+                slot footer id=slot-footer
             }
         }
     }

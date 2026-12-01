@@ -1,28 +1,38 @@
 # fret-bindgen
 
-Generate Rust paths and action handles for a `.fret` blueprint. The output contains the `Paths` and `Actions` structs, associated constants for the manifest names, and an `intern(&mut DataStore)` method on each struct. Use the same `DataStore` for generated handles and blueprint mounting.
+Generate Rust handles and name constants from a `.fret` manifest without compiling a UI tree into Rust.
 
 ```sh
-fret-bindgen assets/hud.fret -o src/hud_bindings.rs \
-  --path-type 'player.score=crate::Score' \
+fret-bindgen ui/hud.fret --root assets --package '@kit=vendor/kit' \
+  --entry Hud --module hud_bindings -o src/hud_bindings.rs \
+  --path-type 'player.level=crate::Level' \
   --action-name hud.cast=cast_spell
 ```
 
-The command writes to stdout by default. It resolves imports relative to their source files and resolves `@package/path` from the entry file's directory. Use `generate_with_provider` for package sources supplied by the host.
+The command writes Rust source to stdout unless given `-o`. Relative input paths are resolved under `--root`; when omitted, the input file's directory is the logical root. Imports resolve relative to their declaring files. A repeatable `--package @pkg=<dir>` maps `@pkg/...` to a separate directory, relative to the working directory if not absolute. A package URI can also be the input file. `--entry` selects a canonical template name (such as `hud::Hud`) and its reachable bindings; omit it to describe the whole document. `--module` wraps the output in a public Rust module; omit it to emit the items directly.
 
 ```rust
 use fret_bindgen::{Options, generate};
 use fret_data::parse_blueprint;
 
-let blueprint = parse_blueprint("extern \"player.hp\" f64\naction \"hud.cast\"\n")?;
-let source = generate(&blueprint, &Options::default())?;
-assert!(source.contains("pub const PLAYER_HP"));
-assert!(source.contains("pub const HUD_CAST"));
+let blueprint = parse_blueprint("extern \"player.hp\" f32\naction \"hud.cast\"\n")?;
+let generated = generate(&blueprint, &Options::default())?;
+assert!(generated.code.contains("pub const PLAYER_HP"));
+assert!(generated.code.contains("pub const HUD_CAST"));
+assert!(generated.dependencies.is_empty());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`generate` accepts a parsed document without imports or a blueprint returned by `fret_data::asset::load_blueprint`. `generate_with_provider` combines loading with generation and returns `Ok(None)` while any asset is pending. A build script can write the returned source to `OUT_DIR` for use with `include!`. Use it in a dedicated module so each blueprint has its own `Paths` and `Actions` types.
+`generate` accepts an inline document or a blueprint from `fret_data::asset::load_blueprint`. `generate_with_provider` also loads imports and returns `Ok(None)` while a source is pending. For a build script, write `Generated::code` to `OUT_DIR` for `include!`, and map the sorted, unique `Generated::dependencies` back to files for `cargo:rerun-if-changed`. Dependencies include the root and all transitive source documents, not referenced images, shaders, or sounds; their logical URIs are independent of the CLI's on-disk roots.
 
-An `extern` declaration supplies a `PathKey<T>` for its canonical `UiValue` kind when that kind has a `UiValueCodec`. The `int`, `i32`, and `i64` aliases generate `PathKey<i64>`, and `float`, `f32`, and `f64` generate `PathKey<f64>`. A host can override or supply the Rust type with `Options::path_types` or `--path-type`. If the host chooses `i32` or `f32` explicitly, `get_typed` can return `None` for a value outside that type's range even when mounting accepts the value. The generated code uses `fret-data`, and generated color, texture, and length keys also use `fret-render` or `fret-core` as applicable. Unknown paths and `list`, `object`, and `null` paths use `PathId`, which works with `DataStore::get` and `DataStore::set` for `UiValue`. Action handles use the store's `ActionInterner`. Names are the canonical names in the manifest before any mount-specific scoping.
+## Generated API
 
-Generated fields use snake case and their associated constants use uppercase. Keywords receive a trailing underscore. Use `Options::path_names` and `Options::action_names` or the matching CLI flags to resolve collisions or pick different names. Overrides keep the original strings used for interning. For example, `hud.cast` can be exposed as `actions.cast_spell` and `Actions::CAST_SPELL`.
+- `Paths::intern(&mut store, mount.namespace())` always takes the store and mount namespace, even for an empty or host-only manifest. Local state and authored tokens use the mount namespace; shared host paths, system tokens, and assets do not. For example, `state "draft"` produces `paths.draft`, and `$draft` produces `paths.token_draft`.
+- Writable fields (writable `extern`s, local `state`, and otherwise undeclared two-way targets) are `PathKey<T>` or `PathId`. Read-only fields (`extern ... read-only=#true`, computed paths, tokens, or otherwise undeclared read paths) are `ReadKey<T>` or `ReadPath`, with `get(&store)` and `id()`, but no typed write key. The trusted `DataStore` API can still update a read-only `extern` explicitly; the `extern` flag controls writes from the UI.
+- `extern` types preserve `i32` and `f32`; `int` aliases `i64`, `float` aliases `f64`, and `str` aliases `string`. Repeated declarations must agree on the exact type and write policy. `list`, `object`, `null`, and undeclared paths use dynamic handles unless a type is supplied through `Options::path_types` or `--path-type`. The runtime storage kind may have a wider range than a narrow Rust codec; reading an out-of-range value yields `None`.
+- `Actions::intern(&mut store)` interns action IDs. Pass the ID from `UiAction::Trigger` to `actions.decode(id)` for a variant such as `Action::CastSpell`; unrelated IDs return `None`. Always use the store that mounted the blueprint.
+- `Templates`, `Themes`, `Slots`, and `Assets` expose manifest names as string constants. `Slots` lists template projection slots and literal `host_slot` IDs. `Assets` includes import URIs and other named asset references, resolved against their source documents.
+
+The generated code only needs `fret-data` at runtime, plus `fret-render` for `color` or `texture` and `fret-core` for `length`. A type override must be valid in the generated module and implement `UiValueCodec`; use a qualified path such as `crate::Level` to refer to a host alias.
+
+Generated fields use snake case, constants use uppercase, and action variants use PascalCase. Field keywords receive a trailing underscore. Use `Options::path_names` and `Options::action_names` or the matching CLI flags to resolve collisions or pick different names. Overrides never change the strings used for interning. For example, `hud.cast` can be exposed as `actions.cast_spell`, `Actions::CAST_SPELL`, and `Action::CastSpell`.

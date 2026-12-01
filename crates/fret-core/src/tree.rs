@@ -631,7 +631,7 @@ impl UiTree {
         if let Some(parent) = parent {
             self.push_child(parent, child);
         }
-        if self.layers.placement(child).is_none() {
+        if !self.layers.separates_layout(child) {
             self.layout.reparent(child, parent);
         }
         self.spatial
@@ -718,7 +718,7 @@ impl UiTree {
                     .into_iter()
                     .flatten()
                     .copied()
-                    .filter(|&id| self.layers.placement(id).is_none()),
+                    .filter(|&id| !self.layers.separates_layout(id)),
             );
             self.children_changed([owner]);
         }
@@ -790,7 +790,7 @@ impl UiTree {
             order
                 .iter()
                 .copied()
-                .filter(|&id| self.layers.placement(id).is_none()),
+                .filter(|&id| !self.layers.separates_layout(id)),
         );
         self.children_changed([parent]);
         Ok(())

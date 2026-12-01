@@ -1,83 +1,48 @@
-style ".app-select" {
-    flex-direction "column"
-    align-items "stretch"
-    gap $space.xs
-    pointer-events "box-none"
-}
-style ".app-select-control" {
-    padding-start $space.md
-    padding-end $space.md
-    padding-top $space.sm
-    padding-bottom $space.sm
-    bg $surface.input
-    color $text.primary
-    border-width 1
-    border-color $border.default
-    radius $radius.md
-    font-family $font.ui
-    font-size $font.size-md
-    cue-click "@fret-ui/app/cues/click" haptic="light"
-}
-style ".app-select-trigger" { padding-end "{$space.md * 3}"; }
-style ".app-select-option" { bg #null; }
-style ".app-select-option-fill" {
-    position "absolute"
-    inset 0
-    radius $radius.md
-    pointer-events "none"
-}
-style ".app-select-control:hover" {
-    bg $surface.elevated
-    border-color $border.strong
-}
-style ".app-select-control:active" { bg $accent.subtle; }
-style ".app-select-control:focus-visible" { border-color $border.focus; }
+import "field.fret"
+
+style ".app-select" { width "100%"; }
+style ".app-select-trigger" { justify-content space-between; color $text.primary; font-family $font.ui; font-size $font.size-md; }
+style ".app-select-trigger:hover" { border-color $border.strong; }
 style ".app-select-options" {
-    flex-direction "column"
-    align-items "stretch"
-    gap $space.xs
+    width 212
+    flex-direction column
     padding $space.xs
     bg $surface.overlay
     border-width 1
     border-color $border.default
     radius $radius.md
-    pointer-events "box-none"
+    shadow-color $shadow.overlay
+    shadow-blur 14
+    shadow-offset-y 6
+    clip-children #true
 }
-style ".app-select-chevron" {
-    position "absolute"
-    inset-top "50%"
-    inset-end $space.md
-    translate-y -4
-    width 12
-    height 8
-    pointer-events "none"
+style ".app-select-option" {
+    width "100%"
+    height 30
+    align-items center
+    padding-start $space.sm
+    padding-end $space.sm
+    radius $radius.sm
+    color $text.primary
 }
-style ".app-select-chevron-stroke" {
-    position "absolute"
-    direction "ltr"
-    inset-top 3
-    width 7
-    height 1.5
-    bg $text.secondary
-}
+style ".app-select-option:hover" { bg $surface.elevated; }
+style ".app-select-option:selected" { bg $accent.subtle; }
+style ".app-select-option:focus-visible" { ring-color $border.focus; ring-width 2; }
 
-template "Select" {
-    box id="select" class="app-select" {
-        box id="select-header" flex-direction="column" align-items="stretch" pointer-events="box-none" {
-            button id="select-trigger" class="app-select-control app-select-trigger" \
-                label="{label == null ? 'Option' : label}: {value == null ? 'Choose...' : value}" on-click="fret-ui-app.select.toggle"
-            box id="select-chevron" class="app-select-chevron" rotation="{open == true ? 3.14159 : 0}" {
-                box id="select-chevron-start" class="app-select-chevron-stroke" inset-start=0 rotation=0.7854
-                box id="select-chevron-end" class="app-select-chevron-stroke" inset-end=0 rotation=-0.7854
+template Select {
+    param label "Option"
+    param value
+    param options
+    use Field id=select-field label="{label}" {
+        dropdown id=select class=app-select bind:value="{value}" focusable=#false {
+            button id=select-trigger part=trigger class="app-input-group app-select-trigger" labelled-by="{label_ref}" aria-label="{label}: {value ?? 'Choose an option'}" {
+                text id=select-value part=label value="{value ?? 'Choose an option'}" font-family=$font.ui font-size=$font.size-md color=$text.primary pointer-events=none
+                icon "M5 9 L12 16 L19 9 L17 9 L12 14 L7 9 Z" width=16 height=16 color=$text.secondary
             }
-        }
-        if "{open == true}" id="select-expanded" {
-            box id="select-options" class="app-select-options" {
-                for id="select-option-list" item="option" in="{options}" key="self" {
-                    box id="select-row" width="100%" flex-direction="column" pointer-events="box-none" {
-                        box class="app-select-option-fill" bg="{option == value ? $accent.subtle : $surface.overlay}"
-                        button id="select-option" class="app-select-control app-select-option" \
-                            label="{option}" app-key="{option}" on-click="fret-ui-app.select.choose"
+            box id=select-options part=popup class=app-select-options {
+                for id=select-option-list item=option in="{options}" key=self {
+                    box id=select-option part=option class=app-select-option value="{option}" aria-label="{option}" {
+                        text "{option}" font-family=$font.ui font-size=$font.size-md color=$text.primary pointer-events=none
                     }
                 }
             }

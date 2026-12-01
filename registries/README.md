@@ -2,8 +2,9 @@
 
 These registries ship declarative templates and styles. The app pack uses clear focus rings,
 roomy spacing, and raised surfaces. The studio pack uses compact rows, hairline rules, and mono
-readouts. Use one token theme at the root of the document. Every theme defines the same 36
-[semantic tokens](../docs/fret-language-spec.md#6-the-36-canonical-semantic-tokens-adr-0009).
+readouts. Every theme defines the 36 canonical
+[semantic tokens](../docs/fret-language-spec.md#6-the-36-canonical-semantic-tokens-adr-0009), plus
+its registry's density and decoration tokens.
 
 For package imports, map the `@fret-ui/app/` and `@fret-ui/studio/` URI prefixes in your
 `AssetProvider` to `fret-ui-app/` and `fret-ui-studio/` respectively. Keep the theme import
@@ -21,19 +22,24 @@ import "ui/themes/dark.fret"
 import "ui/components/button.fret"
 ```
 
-The registries do not run application actions. Route named actions through `DataStore`, handle
-presentation with the existing layer and widget behaviors, and drain `UiCue` separately. For an
-editor with a visible label, associate the label and editor node with `SemanticsNode::labelled_by`
-when wiring the host. This keeps the accessible name stable as the draft changes. For compact
-icon buttons in Studio, `studio-label` carries the optional accessible name. App items with a
-shared action carry `app-key` and Studio items carry `studio-key`. Read these properties with
-`MountedBlueprint::active_prop` using the `source` in the action. The app slider selects a
-discrete stop and the number field increments or decrements through named actions. Feedback
+For both packs in one document, import the catalogs under separate aliases and import their
+palettes under the same aliases in each `theme` block. The trusted root selects a palette pair
+from `$env.color-scheme`; the two control heights remain independent. See [the same-window
+fixture](coexistence.fret).
+
+Compile with `fret_widgets::WIDGET_TAGS` and mount with `MountOptions::track_changes` so the hosted
+surface or `UiSurfaceRuntime` attaches the authored `part` nodes to controllers. App's `Field`
+wires semantic links through scoped slots. `Input` and `NumberField` project their editors and
+affixes into an `InputGroup` frame, while sliders and numeric steppers write to their value
+bindings. Studio's `PropertyRow` takes a shared `label_width` and a scoped `control` slot.
+
+Route value edits through `DataStore`, handle application actions with the payload carried by
+`UiAction::Trigger`, and drain `UiCue` separately. Registry actions are namespaced. Feedback
 identifiers under `@fret-ui/*/cues/` are host-resolved; the packs do not include audio files.
 
 Table and grid skins declare `data_table` and `data_grid` roots. Register the matching kits' tag
-specs, route the mount delta after mount, flush, or reload, and populate the visible rows and
-tiles from your model. Leave the preview row or tile slots empty when a kit supplies the nodes.
+specs, share the mount delta with them before layout, and populate the visible rows and tiles
+from your model. Leave the preview row or tile slots empty when a kit supplies the nodes.
 The [app](fret-ui-app/gallery.fret) and [studio](fret-ui-studio/gallery.fret) galleries demonstrate
 arguments and slots. Their sample host paths are initialized in the
 [registry harness](../kits/fret-grid/tests/registries.rs).
@@ -47,5 +53,5 @@ CPU checks. Enable `registry-goldens` for the comparisons on a native `wgpu` ada
 ```bash
 cargo test --manifest-path kits/Cargo.toml -p fret-grid --test registries
 cargo test --manifest-path kits/Cargo.toml -p fret-grid --features registry-goldens --test registries
-FRET_UPDATE_GOLDENS=1 cargo test --manifest-path kits/Cargo.toml -p fret-grid --features registry-goldens --test registries app_goldens
+FRET_UPDATE_GOLDENS=1 cargo test --manifest-path kits/Cargo.toml -p fret-grid --features registry-goldens --test registries goldens
 ```

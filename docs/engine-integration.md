@@ -1,6 +1,6 @@
 # Embedding Fret in a wgpu engine
 
-This guide targets Fret `0.2.0` and `wgpu 30`. An engine can use `fret-render`, `fret-core`,
+This guide targets Fret `0.1.0` and `wgpu 30`. An engine can use `fret-render`, `fret-core`,
 `fret-data`, `fret-widgets`, and `fret-wgpu` directly. `fret-host` supplies an optional native
 `winit` shell with docking and AccessKit. [Examples](../examples/README.md) · [Contracts](contracts.md)
 
@@ -295,11 +295,15 @@ Release resources for `removed` nodes, which include host slots retagged as ordi
 durable state in `DataStore` or a row or graph model keyed by stable identity. Keep controller sessions
 keyed by live `NodeId`.
 
+When driving `UiSurfaceRuntime` yourself, use `flush_with_mount_deltas` to pass each delta to
+table and grid `apply_delta` calls without draining the mount separately from `Widgets`.
+
 The official external registry namespaces are `fret-ui-app` for general applications and
 `fret-ui-studio` for dense editor surfaces. Resolve `@<pkg>/<path>` through your `AssetProvider`.
 Use `<pkg>.<action>` for actions and `@<pkg>/<name>` for material registrations. Apps can import
 a registry asset or own a copied `.fret` template. Both use the same 36 semantic slots in
-`PathOrigin::Token`.
+`PathOrigin::Token`. Use separate aliases and one shared `$env.color-scheme` when mounting both
+registries in one window. See the [registry guide](../registries/README.md).
 
 | Family | Slots |
 | --- | --- |

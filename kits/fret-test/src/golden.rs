@@ -1,10 +1,11 @@
 //! Offscreen `Rgba8UnormSrgb` rendering, PNG fixtures, and pixel comparison.
 
 use std::{
+    borrow::Cow,
     env,
     ffi::OsStr,
     fs::{self, File},
-    io::{BufReader, BufWriter},
+    io::{BufRead, BufReader, BufWriter, Seek, Write},
     path::{Path, PathBuf},
     process,
     sync::{
@@ -24,6 +25,40 @@ use crate::FretTester;
 
 static ARTIFACT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const TARGET: PassTargetKey = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb);
+
+/// The CC0 `sRGB-v4.icc` from <https://github.com/saucecontrol/Compact-ICC-Profiles>.
+const SRGB_ICC_PROFILE: &[u8] = &[
+    0x00, 0x00, 0x01, 0xe0, 0x6c, 0x63, 0x6d, 0x73, 0x04, 0x20, 0x00, 0x00, 0x6d, 0x6e, 0x74, 0x72,
+    0x52, 0x47, 0x42, 0x20, 0x58, 0x59, 0x5a, 0x20, 0x07, 0xe2, 0x00, 0x03, 0x00, 0x14, 0x00, 0x09,
+    0x00, 0x0e, 0x00, 0x1d, 0x61, 0x63, 0x73, 0x70, 0x4d, 0x53, 0x46, 0x54, 0x00, 0x00, 0x00, 0x00,
+    0x73, 0x61, 0x77, 0x73, 0x63, 0x74, 0x72, 0x6c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf6, 0xd6, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xd3, 0x2d,
+    0x68, 0x61, 0x6e, 0x64, 0x79, 0xe9, 0xbf, 0x56, 0x5a, 0x3e, 0x01, 0xb6, 0x83, 0x23, 0x85, 0x55,
+    0x46, 0xf7, 0x4f, 0xaa, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x0a, 0x64, 0x65, 0x73, 0x63, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x00, 0x00, 0x24,
+    0x63, 0x70, 0x72, 0x74, 0x00, 0x00, 0x01, 0x20, 0x00, 0x00, 0x00, 0x22, 0x77, 0x74, 0x70, 0x74,
+    0x00, 0x00, 0x01, 0x44, 0x00, 0x00, 0x00, 0x14, 0x63, 0x68, 0x61, 0x64, 0x00, 0x00, 0x01, 0x58,
+    0x00, 0x00, 0x00, 0x2c, 0x72, 0x58, 0x59, 0x5a, 0x00, 0x00, 0x01, 0x84, 0x00, 0x00, 0x00, 0x14,
+    0x67, 0x58, 0x59, 0x5a, 0x00, 0x00, 0x01, 0x98, 0x00, 0x00, 0x00, 0x14, 0x62, 0x58, 0x59, 0x5a,
+    0x00, 0x00, 0x01, 0xac, 0x00, 0x00, 0x00, 0x14, 0x72, 0x54, 0x52, 0x43, 0x00, 0x00, 0x01, 0xc0,
+    0x00, 0x00, 0x00, 0x20, 0x67, 0x54, 0x52, 0x43, 0x00, 0x00, 0x01, 0xc0, 0x00, 0x00, 0x00, 0x20,
+    0x62, 0x54, 0x52, 0x43, 0x00, 0x00, 0x01, 0xc0, 0x00, 0x00, 0x00, 0x20, 0x6d, 0x6c, 0x75, 0x63,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x65, 0x6e, 0x55, 0x53,
+    0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x1c, 0x00, 0x73, 0x00, 0x52, 0x00, 0x47, 0x00, 0x42,
+    0x6d, 0x6c, 0x75, 0x63, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0c,
+    0x65, 0x6e, 0x55, 0x53, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x1c, 0x00, 0x43, 0x00, 0x43,
+    0x00, 0x30, 0x00, 0x00, 0x58, 0x59, 0x5a, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf6, 0xd6,
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xd3, 0x2d, 0x73, 0x66, 0x33, 0x32, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x0c, 0x3f, 0x00, 0x00, 0x05, 0xdd, 0xff, 0xff, 0xf3, 0x26, 0x00, 0x00, 0x07, 0x90,
+    0x00, 0x00, 0xfd, 0x92, 0xff, 0xff, 0xfb, 0xa1, 0xff, 0xff, 0xfd, 0xa2, 0x00, 0x00, 0x03, 0xdc,
+    0x00, 0x00, 0xc0, 0x71, 0x58, 0x59, 0x5a, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6f, 0xa0,
+    0x00, 0x00, 0x38, 0xf2, 0x00, 0x00, 0x03, 0x8f, 0x58, 0x59, 0x5a, 0x20, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x62, 0x96, 0x00, 0x00, 0xb7, 0x89, 0x00, 0x00, 0x18, 0xda, 0x58, 0x59, 0x5a, 0x20,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0xa0, 0x00, 0x00, 0x0f, 0x85, 0x00, 0x00, 0xb6, 0xc4,
+    0x70, 0x61, 0x72, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x66, 0x69,
+    0x00, 0x00, 0xf2, 0xa7, 0x00, 0x00, 0x0d, 0x59, 0x00, 0x00, 0x13, 0xd0, 0x00, 0x00, 0x0a, 0x5b,
+];
 
 fn artifact_id() -> String {
     let sequence = ARTIFACT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -54,6 +89,15 @@ pub enum GoldenError {
     Encode(#[from] png::EncodingError),
     #[error("invalid offscreen size {0:?}")]
     Size([u32; 2]),
+    #[error("viewport {logical:?} at scale {scale} has no valid pixel extent")]
+    ViewportSize { logical: [f32; 2], scale: f32 },
+    #[error("offscreen size {actual:?} must match the viewport pixel extent {expected:?}")]
+    SizeMismatch {
+        expected: [u32; 2],
+        actual: [u32; 2],
+    },
+    #[error("the retained frame is stale; pump the tester before capturing it")]
+    StalePaint,
     #[error("expected an 8-bit sRGB RGBA PNG fixture")]
     Format,
     #[error(
@@ -98,16 +142,25 @@ impl RgbaImage {
         self.bytes.get(start..start + 4)?.try_into().ok()
     }
 
+    /// Reads an RGBA8 PNG tagged with Fret's sRGB profile or an explicit sRGB chunk.
     pub fn read_png(path: &Path) -> Result<Self, GoldenError> {
-        let mut reader = png::Decoder::new(BufReader::new(File::open(path)?)).read_info()?;
-        if reader.info().srgb.is_none() {
+        Self::decode_png(BufReader::new(File::open(path)?))
+    }
+
+    fn decode_png(source: impl BufRead + Seek) -> Result<Self, GoldenError> {
+        let mut reader = png::Decoder::new(source).read_info()?;
+        let info = reader.info();
+        let is_srgb = match info.icc_profile.as_deref() {
+            Some(profile) => profile == SRGB_ICC_PROFILE,
+            None => info.srgb.is_some(),
+        };
+        if !is_srgb
+            || (info.color_type, info.bit_depth) != (png::ColorType::Rgba, png::BitDepth::Eight)
+        {
             return Err(GoldenError::Format);
         }
         let mut bytes = vec![0; reader.output_buffer_size().ok_or(GoldenError::Format)?];
         let info = reader.next_frame(&mut bytes)?;
-        if (info.color_type, info.bit_depth) != (png::ColorType::Rgba, png::BitDepth::Eight) {
-            return Err(GoldenError::Format);
-        }
         bytes.truncate(info.buffer_size());
         Ok(Self {
             size: [info.width, info.height],
@@ -115,13 +168,13 @@ impl RgbaImage {
         })
     }
 
-    fn write_png(&self, output: File) -> Result<(), GoldenError> {
+    fn write_png(&self, output: impl Write) -> Result<(), GoldenError> {
         let [width, height] = self.size;
-        let mut encoder = png::Encoder::new(BufWriter::new(output), width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
-        let mut writer = encoder.write_header()?;
+        let mut info = png::Info::with_size(width, height);
+        info.color_type = png::ColorType::Rgba;
+        info.bit_depth = png::BitDepth::Eight;
+        info.icc_profile = Some(Cow::Borrowed(SRGB_ICC_PROFILE));
+        let mut writer = png::Encoder::with_info(BufWriter::new(output), info)?.write_header()?;
         writer.write_image_data(&self.bytes)?;
         writer.finish()?;
         Ok(())
@@ -214,6 +267,7 @@ impl GoldenRenderer {
         )
     }
 
+    /// Captures a pumped frame at its native physical size (`round(logical viewport × scale)`).
     pub fn capture(&mut self, tester: &FretTester, size: [u32; 2]) -> Result<Capture, GoldenError> {
         let [width, height] = size;
         let limits = self.device.limits();
@@ -223,6 +277,25 @@ impl GoldenRenderer {
         {
             return Err(GoldenError::Size(size));
         }
+        if tester.needs_paint() {
+            return Err(GoldenError::StalePaint);
+        }
+        let logical = tester.viewport.size;
+        let scale = tester.scale_factor();
+        let pixels = logical.map(|extent| (f64::from(extent) * f64::from(scale)).round());
+        if !pixels
+            .into_iter()
+            .all(|extent| (1.0..=f64::from(u32::MAX)).contains(&extent))
+        {
+            return Err(GoldenError::ViewportSize { logical, scale });
+        }
+        let expected = pixels.map(|extent| extent as u32);
+        if size != expected {
+            return Err(GoldenError::SizeMismatch {
+                expected,
+                actual: size,
+            });
+        }
         let row_bytes = width * 4;
         let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let stride = row_bytes.div_ceil(alignment) * alignment;
@@ -230,11 +303,10 @@ impl GoldenRenderer {
         if buffer_size > limits.max_buffer_size {
             return Err(GoldenError::Size(size));
         }
-        let (width_px, height_px) = (width as f32, height as f32);
         let surface = UiSurface::Offscreen {
-            width: width_px,
-            height: height_px,
-            scale_factor: 1.0,
+            width: logical[0],
+            height: logical[1],
+            scale_factor: scale,
         };
         let extent = wgpu::Extent3d {
             width,
@@ -432,7 +504,34 @@ fn compare_golden(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
+
+    #[test]
+    fn encodes_an_icc_profile_and_accepts_legacy_srgb_fixtures() {
+        let image = RgbaImage {
+            size: [1, 1],
+            bytes: vec![10, 20, 30, 127],
+        };
+        let mut encoded = Vec::new();
+        image.write_png(&mut encoded).unwrap();
+        let reader = png::Decoder::new(Cursor::new(&encoded))
+            .read_info()
+            .unwrap();
+        assert_eq!(reader.info().icc_profile.as_deref(), Some(SRGB_ICC_PROFILE));
+        assert!(reader.info().srgb.is_none());
+        assert_eq!(RgbaImage::decode_png(Cursor::new(&encoded)).unwrap(), image);
+
+        let mut legacy = Vec::new();
+        let mut encoder = png::Encoder::new(&mut legacy, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&image.bytes).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(RgbaImage::decode_png(Cursor::new(&legacy)).unwrap(), image);
+    }
 
     #[test]
     fn diagnostics_include_alpha_and_count_missing_coordinates() {

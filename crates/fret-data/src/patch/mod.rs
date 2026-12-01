@@ -47,6 +47,7 @@ data_records! {
     [Default] pub struct CompiledModule {
         source: Arc<UiBlueprint>, sandbox: Option<Sandbox>, symbols: PathInterner,
         templates: FxHashMap<SmolStr, Template>, base: Theme, themes: FxHashMap<SmolStr, Theme>,
+        color_schemes: [Option<SmolStr>; 2],
         local: FxHashSet<SmolStr>, definitions: Vec<(SmolStr, Entry, bool)>,
         externs: FxHashMap<SmolStr, (Extern, Span)>, actions: FxHashSet<SmolStr>, custom_tags: Vec<CustomTagSpec>,
         expressions: FxHashMap<(ExprMode, SmolStr), Expr>, selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool,

@@ -1,6 +1,6 @@
 use std::{path::Path, process::Command, sync::Arc};
 
-use fret_bindgen::{Error, Options, generate, generate_with_provider};
+use fret_bindgen::{Error, Generated, Options, generate, generate_with_provider};
 use fret_core::{ChangeSource, UiAction, UiTree, layout::Length};
 use fret_data::{
     DataStore, MountId, PathKey, PathOrigin, UiValue, UiValueCodec,
@@ -13,30 +13,40 @@ use fret_render::{Color, TextureId};
 type Level = i64;
 
 mod generated {
-    use super::Level;
     include!("fixtures/hud.rs");
 }
 
 const SOURCE: &str = include_str!("fixtures/hud.fret");
 const GENERATED: &str = include_str!("fixtures/hud.rs");
 
-#[test]
-fn output_matches_compiled_fixture_and_cli() {
-    let mut options = Options::default();
+fn fixture_options() -> Options {
+    let mut options = Options {
+        module: Some("bindings".into()),
+        ..Options::default()
+    };
     options
         .path_types
-        .insert("player.level".into(), "Level".into());
+        .insert("player.level".into(), "crate::Level".into());
     options
         .action_names
         .insert("hud.cast".into(), "cast_spell".into());
+    options
+}
+
+#[test]
+fn output_matches_compiled_fixture_and_cli() {
     let blueprint = parse_blueprint(SOURCE).unwrap();
-    assert_eq!(generate(&blueprint, &options).unwrap(), GENERATED);
+    let result = generate(&blueprint, &fixture_options()).unwrap();
+    assert_eq!(result.code, GENERATED);
+    assert!(result.dependencies.is_empty());
 
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hud.fret");
     let output = Command::new(env!("CARGO_BIN_EXE_fret-bindgen"))
         .args([
+            "--module",
+            "bindings",
             "--path-type",
-            "player.level=Level",
+            "player.level=crate::Level",
             "--action-name",
             "hud.cast=cast_spell",
         ])
@@ -52,16 +62,93 @@ fn output_matches_compiled_fixture_and_cli() {
 }
 
 #[test]
+fn cli_maps_root_and_packages_and_generates_only_the_selected_entry() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let root = fixtures.join("project");
+    let mut package = std::ffi::OsString::from("@kit=");
+    package.push(&fixtures);
+    let run = |entry: &str, map_package: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fret-bindgen"));
+        command.arg("--root").arg(&root);
+        if map_package {
+            command.arg("--package").arg(&package);
+        }
+        command
+            .args(["ui/main.fret", "--entry", entry, "--module", "project_ui"])
+            .output()
+            .unwrap()
+    };
+
+    let output = run("Main", true);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let code = String::from_utf8(output.stdout).unwrap();
+    assert!(code.contains("pub mod project_ui {"));
+    for source_name in [
+        "Main",
+        "hud::Hud",
+        "hud::night",
+        "project",
+        "hud_tools",
+        "footer",
+        "host.message",
+        "shared.fret",
+        "@kit/hud.fret",
+        "@kit/fx/glow.wgsl",
+    ] {
+        assert!(
+            code.contains(&format!("{source_name:?}")),
+            "missing {source_name}"
+        );
+    }
+    for source_name in [
+        "Other",
+        "unrelated.path",
+        "unrelated_slot",
+        "ui/unrelated.wgsl",
+    ] {
+        assert!(
+            !code.contains(&format!("{source_name:?}")),
+            "unexpected {source_name}"
+        );
+    }
+
+    let missing = run("Main", false);
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr)
+            .contains("no directory mapped for package \"@kit\"")
+    );
+    let unknown = run("Missing", true);
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown template `Missing`"));
+}
+
+#[test]
 fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
-    use generated::{Actions, Paths};
+    use generated::bindings::{
+        Action, Actions, Assets, Paths, ReadKey, ReadPath, Slots, Templates, Themes,
+    };
     let mut store = DataStore::new();
     let health = store.key::<f64>("player.health");
     let cast = store.action_interner_mut().intern("hud.cast");
+    let unknown = store.action_interner_mut().intern("hud.unknown");
     let namespace = MountId("hud".into());
     let paths = Paths::intern(&mut store, &namespace);
     let actions = Actions::intern(&mut store);
     assert_eq!(paths.player_health.id(), health.id());
+    let _: ReadKey<f64> = paths.player_health;
+    let _: ReadKey<Arc<str>> = paths.player_name;
+    let _: ReadPath = paths.host_hint;
+    let _: ReadPath = paths.player_metadata;
+    let _: ReadPath = paths.caption;
     assert_eq!(actions.cast_spell, cast);
+    assert_eq!(actions.decode(cast), Some(Action::CastSpell));
+    assert_eq!(actions.decode(actions.type_), Some(Action::Type));
+    assert_eq!(actions.decode(unknown), None);
     assert_eq!(store.action_interner().resolve(actions.gen_), Some("gen"));
     assert_eq!(store.action_interner().resolve(actions.type_), Some("type"));
 
@@ -79,18 +166,23 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
     round_trip(&mut store, paths.card_icon, TextureId(7));
     round_trip(&mut store, paths.card_tint, Color::WHITE);
     round_trip(&mut store, paths.card_width, Length::Px(40.0));
-    let wide_zoom = f64::from(f32::MAX) * 2.0;
-    let wide_score = i64::from(i32::MAX) + 1;
-    round_trip(&mut store, paths.hud_zoom, wide_zoom);
-    round_trip(&mut store, paths.player_health, 5.0_f64);
+    round_trip(&mut store, paths.hud_zoom, 0.75_f32);
+    round_trip(&mut store, health, 5.0_f64);
+    assert_eq!(paths.player_health.get(&store), Some(5.0_f64));
     round_trip(&mut store, paths.player_level, 123_i64);
-    round_trip(&mut store, paths.player_score, wide_score);
+    round_trip(&mut store, paths.player_score, i32::MAX);
     round_trip(&mut store, paths.ready, true);
-    assert!(store.set_typed(paths.player_name, Arc::<str>::from("Player")));
-    assert_eq!(
-        store.get_typed(paths.player_name).as_deref(),
-        Some("Player")
-    );
+    let name = store.key("player.name");
+    assert!(store.set_typed(name, Arc::<str>::from("Player")));
+    assert_eq!(paths.player_name.get(&store).as_deref(), Some("Player"));
+
+    assert!(store.set(
+        paths.player_score.id(),
+        UiValue::I64(i64::from(i32::MAX) + 1)
+    ));
+    assert!(store.set(paths.hud_zoom.id(), UiValue::F64(f64::from(f32::MAX) * 2.0)));
+    assert_eq!(store.get_typed(paths.player_score), None);
+    assert_eq!(store.get_typed(paths.hud_zoom), None);
 
     let list = UiValue::List([UiValue::I64(1)].into());
     assert!(store.set(paths.player_items, list.clone()));
@@ -102,12 +194,12 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
         &mut tree,
         &mut store,
         parse_blueprint(SOURCE).unwrap(),
-        "Hud",
+        Templates::HUD,
         Some(namespace.clone()),
     )
     .unwrap();
-    assert_eq!(store.get_typed(paths.hud_zoom), Some(wide_zoom));
-    assert_eq!(store.get_typed(paths.player_score), Some(wide_score));
+    assert_eq!(store.get_typed(paths.hud_zoom), None);
+    assert_eq!(store.get_typed(paths.player_score), None);
     let button = tree.children(mount.root())[2];
     assert_eq!(store.origin(paths.draft), Some(PathOrigin::Local));
     assert_eq!(
@@ -115,6 +207,23 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
         Some("Draft")
     );
     assert_eq!(store.resolve_path(paths.host_message), Some("host.message"));
+    assert_eq!(
+        store.origin(paths.token_draft.id()),
+        Some(PathOrigin::Token)
+    );
+    assert_ne!(paths.draft, paths.token_draft.id());
+    assert_eq!(
+        paths.token_draft.get(&store).and_then(UiValue::as_str),
+        Some("Theme draft")
+    );
+    assert_eq!(
+        paths.caption.get(&store).and_then(UiValue::as_str),
+        Some("Live")
+    );
+    assert!(mount.host_slot(Slots::HUD_TOOLS).is_some());
+    assert_eq!(Slots::FOOTER, "footer");
+    assert_eq!(Themes::NIGHT, "night");
+    assert_eq!(Assets::FX_GLOW_WGSL, "fx/glow.wgsl");
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -132,8 +241,10 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
         &fret_core::EventKind::Click,
         ChangeSource::Programmatic
     ));
+    let drained = store.drain_actions(&mut tree);
     assert!(
-        matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { action, .. }] if *action == cast)
+        matches!(drained.as_slice(), [UiAction::Trigger { action, .. }]
+        if actions.decode(*action) == Some(Action::CastSpell))
     );
 }
 
@@ -165,11 +276,19 @@ action "9\"steps"
     options
         .action_names
         .insert("panel-open".into(), "panel_open_alt".into());
-    let output = generate(&blueprint, &options).unwrap();
+    let Generated { code: output, .. } = generate(&blueprint, &options).unwrap();
     assert!(output.contains("pub const PANEL_COUNT: &str = \"panel-value\";"));
     assert!(output.contains("pub const PANEL_OPEN_ALT: &str = \"panel-open\";"));
     assert!(output.contains("pub const BINDING_9_STEPS: &str = \"9\\\"steps\";"));
     assert_eq!(output.matches("pub const PANEL_VALUE:").count(), 2);
+
+    options
+        .action_names
+        .insert("panel-open".into(), "panel__open".into());
+    assert!(matches!(
+        generate(&blueprint, &options),
+        Err(Error::NameCollision { kind: "action variant", identifier, .. }) if identifier == "PanelOpen"
+    ));
 }
 
 #[test]
@@ -179,7 +298,8 @@ fn host_types_are_explicit_and_invalid_overrides_have_context() {
     assert!(
         generate(&blueprint, &options)
             .unwrap()
-            .contains("host_value: ::fret_data::PathId,")
+            .code
+            .contains("host_value: ReadPath,")
     );
 
     options
@@ -188,7 +308,8 @@ fn host_types_are_explicit_and_invalid_overrides_have_context() {
     assert!(
         generate(&blueprint, &options)
             .unwrap()
-            .contains("PathKey<crate :: HostValue>")
+            .code
+            .contains("ReadKey<crate :: HostValue>")
     );
     options.path_types.insert("host.value".into(), "[".into());
     assert!(
@@ -224,8 +345,81 @@ fn invalid_contracts_keep_source_spans() {
 }
 
 #[test]
+fn extern_contract_conflicts_keep_both_spans_and_normalize_aliases() {
+    for (first, second) in [
+        ("i32", "i64"),
+        ("f32", "f64"),
+        ("list", "object"),
+        ("bool", "bool read-only=#true"),
+    ] {
+        let source = format!("extern \"host.x\" {first}\nextern \"host.x\" {second}\n");
+        let blueprint = parse_blueprint(&source).unwrap();
+        assert!(matches!(
+            generate(&blueprint, &Options::default()),
+            Err(Error::ConflictingExtern { name, first, second })
+                if name == "host.x" && first == blueprint.declarations[0].span
+                    && second == blueprint.declarations[1].span
+        ));
+    }
+    let source = "extern \"host.x\" int\nextern \"host.x\" i64 read-only=#false\n";
+    let result = generate(&parse_blueprint(source).unwrap(), &Options::default()).unwrap();
+    assert_eq!(result.code.matches("pub host_x:").count(), 1);
+}
+
+#[test]
+fn paths_intern_keeps_its_arity_for_empty_global_and_scoped_manifests() {
+    for (source, namespace) in [
+        ("", "_namespace"),
+        ("extern \"host.x\" i32", "_namespace"),
+        ("state \"local.x\" 0", "namespace"),
+    ] {
+        let result = generate(&parse_blueprint(source).unwrap(), &Options::default()).unwrap();
+        assert!(
+            result
+                .code
+                .contains(&format!("{namespace}: &::fret_data::MountId,"))
+        );
+    }
+}
+
+#[test]
+fn entry_and_module_options_do_not_change_host_path_access() {
+    let blueprint = parse_blueprint(
+        r#"
+template Editor {
+    param value
+    text_input bind:value="{value}"
+}
+template Main {
+    use "Editor" value="{model.draft}"
+    text "{model.label}"
+}
+template Other {
+    text_input bind:value="{model.label}"
+}
+"#,
+    )
+    .unwrap();
+    let mut options = Options {
+        entry: Some("Main".into()),
+        ..Options::default()
+    };
+    let code = generate(&blueprint, &options).unwrap().code;
+    assert!(code.contains("model_draft: ::fret_data::PathId,"));
+    assert!(code.contains("model_label: ReadPath,"));
+    assert!(!code.contains("pub value:"));
+
+    options.module = Some("some::module".into());
+    assert!(matches!(
+        generate(&blueprint, &options),
+        Err(Error::InvalidIdentifier { kind: "module", .. })
+    ));
+}
+
+#[test]
 fn provider_resolves_package_imports_and_waits_for_pending_assets() {
-    const ROOT: &str = "import \"@kit/widget.fret\" as=\"widgets\"\n";
+    const ROOT: &str =
+        "import \"@kit/widget.fret\" as=\"widgets\"\nimport \"@kit/widget.fret\" as=\"other\"\n";
     struct Provider {
         pending: bool,
     }
@@ -235,8 +429,9 @@ fn provider_resolves_package_imports_and_waits_for_pending_assets() {
                 "root.fret" => ROOT,
                 "@kit/widget.fret" if self.pending => return AssetStatus::Pending,
                 "@kit/widget.fret" => {
-                    "extern \"host.ready\" bool\nstate \"open\" #false\naction \"kit.open\"\n"
+                    "import \"parts/common.fret\"\nextern \"host.ready\" bool\nstate \"open\" #false\naction \"kit.open\"\n"
                 }
+                "@kit/parts/common.fret" => "theme \"dark\" {}\n",
                 _ => return AssetStatus::NotFound,
             };
             AssetStatus::Ready {
@@ -262,10 +457,21 @@ fn provider_resolves_package_imports_and_waits_for_pending_assets() {
         None
     );
     provider.pending = false;
-    let output = generate_with_provider(&mut provider, &root, &options)
+    let Generated {
+        code: output,
+        dependencies,
+    } = generate_with_provider(&mut provider, &root, &options)
         .unwrap()
         .unwrap();
     assert!(output.contains("pub const HOST_READY: &str = \"host.ready\";"));
     assert!(output.contains("pub const WIDGETS_OPEN: &str = \"widgets::open\";"));
     assert!(output.contains("pub const KIT_OPEN: &str = \"kit.open\";"));
+    assert!(output.contains("pub const WIDGETS_DARK: &str = \"widgets::dark\";"));
+    assert_eq!(
+        dependencies
+            .iter()
+            .map(AssetUri::as_str)
+            .collect::<Vec<_>>(),
+        ["@kit/parts/common.fret", "@kit/widget.fret", "root.fret"]
+    );
 }
