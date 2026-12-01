@@ -17,12 +17,14 @@ exclude = ["/tests/"]
 workspace = true
 
 [features]
+bundled-fonts = ["dep:ttf-noto-sans"]
 complex-scripts = ["parley/complex-scripts"]
 system-fonts = ["parley/system"]
 
 [dependencies]
 bitflags = { workspace = true }
 fret-render = { workspace = true }
+icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
 parley = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
@@ -31,6 +33,7 @@ smallvec = { workspace = true, features = ["serde"] }
 smol_str = { workspace = true, features = ["serde"] }
 taffy = { workspace = true, features = ["content_size"] }
 thiserror = { workspace = true }
+ttf-noto-sans = { workspace = true, optional = true }
 unicode-segmentation = "1"
 
 [dev-dependencies]

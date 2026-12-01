@@ -495,6 +495,7 @@ fn refresh_snapshot(
 /// Package URIs default to `@package` directories under the root. An explicit package mount
 /// has its own root. Polling publishes a revision only when a cached asset's bytes or status
 /// change. Retriable reads preserve the last good snapshot until they succeed or exhaust retries.
+/// Fetching an evicted URI starts a newer revision so pinned source snapshots remain distinct.
 /// Each file is limited to 64 MiB. Linux uses `/proc/self/fd` to verify the opened file path.
 #[derive(Debug)]
 pub struct FsAssetProvider {
@@ -506,6 +507,8 @@ pub struct FsAssetProvider {
     timer: RetryTimer,
     retries: HashMap<AssetUri, Retry>,
     assets: HashMap<AssetUri, Snapshot>,
+    // Seed new cache entries above every published revision, including evicted entries.
+    revision_watermark: u64,
     changed: BTreeSet<AssetUri>,
     watch_errors: Vec<notify::Error>,
 }
@@ -547,6 +550,7 @@ impl FsAssetProvider {
             timer,
             retries: HashMap::new(),
             assets: HashMap::new(),
+            revision_watermark: 0,
             changed: BTreeSet::new(),
             watch_errors: Vec::new(),
         })
@@ -590,6 +594,7 @@ impl FsAssetProvider {
                     self.retries.insert(uri.clone(), retry);
                 }
                 if changed || (retry.is_some() && asset.update(AssetStatus::Pending)) {
+                    self.revision_watermark = self.revision_watermark.max(asset.rev);
                     self.changed.insert(uri.clone());
                 }
             }
@@ -675,6 +680,7 @@ impl FsAssetProvider {
                     self.retries.remove(uri);
                 }
                 if changed {
+                    self.revision_watermark = self.revision_watermark.max(asset.rev);
                     self.changed.insert(uri.clone());
                 }
             }
@@ -708,7 +714,7 @@ impl AssetProvider for FsAssetProvider {
             path: asset_path(root, &uri, mounted.is_some()),
             root: root.clone(),
             watch_paths: Vec::new(),
-            rev: 0,
+            rev: self.revision_watermark,
             status: AssetStatus::Pending,
         };
         let result = asset.read();
@@ -718,6 +724,7 @@ impl AssetProvider for FsAssetProvider {
             self.arm_timer();
         }
         let status = asset.status.clone();
+        self.revision_watermark = self.revision_watermark.max(asset.rev);
         self.assets.insert(uri, asset);
         status
     }

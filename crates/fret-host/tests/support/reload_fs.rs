@@ -92,14 +92,19 @@ fn native_watch_reloads_atomic_saves_with_more_than_300_cached_files() {
     #[cfg(target_os = "macos")]
     assert_eq!(assets.watcher.watched_paths().unwrap().len(), 1);
 
-    for (bytes, revision) in [(b"new".as_slice(), 2), (b"last".as_slice(), 3)] {
+    let untouched = ready(&mut assets, "asset-0.fret", b"old");
+    let baseline = ready(&mut assets, "asset-320.fret", b"old");
+    for (bytes, increment) in [(b"new".as_slice(), 1), (b"last".as_slice(), 2)] {
         let mut staged = tempfile::NamedTempFile::new_in(&root).unwrap();
         staged.write_all(bytes).unwrap();
         staged.persist(root.join("asset-320.fret")).unwrap();
         wait_for_change(&mut assets, &wake, "asset-320.fret");
-        assert_eq!(ready(&mut assets, "asset-320.fret", bytes), revision);
+        assert_eq!(
+            ready(&mut assets, "asset-320.fret", bytes),
+            baseline + increment
+        );
     }
-    assert_eq!(ready(&mut assets, "asset-0.fret", b"old"), 1);
+    assert_eq!(ready(&mut assets, "asset-0.fret", b"old"), untouched);
 }
 
 fn wait_for_change(assets: &mut FsAssetProvider, wake: &Receiver<()>, uri: &str) {
@@ -520,10 +525,10 @@ fn eviction_and_retention_cancel_queued_reads() {
     let stale = AssetUri::new("stale.fret").unwrap();
     let evicted = AssetUri::new("evicted.fret").unwrap();
     let active = AssetUri::new("active.fret").unwrap();
-    for uri in [&stale, &evicted, &active] {
+    let [stale_revision, _, active_revision] = [&stale, &evicted, &active].map(|uri| {
         fs::write(root.join(uri.as_str()), b"old").unwrap();
-        ready(&mut assets, uri.as_str(), b"old");
-    }
+        ready(&mut assets, uri.as_str(), b"old")
+    });
     send.send(Ok(Event::new(EventKind::Any)
         .add_path(root.join(stale.as_str()))
         .add_path(root.join(evicted.as_str()))))
@@ -551,6 +556,6 @@ fn eviction_and_retention_cancel_queued_reads() {
             .changed
             .is_empty()
     );
-    assert_eq!(ready(&mut assets, active.as_str(), b"old"), 1);
-    assert_eq!(ready(&mut assets, stale.as_str(), b"old"), 1);
+    assert_eq!(ready(&mut assets, active.as_str(), b"old"), active_revision);
+    assert!(ready(&mut assets, stale.as_str(), b"old") > stale_revision);
 }

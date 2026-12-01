@@ -5,7 +5,7 @@ use std::time::Instant;
 use fret_core::input::{DragKindId, PointerPhase as Mouse};
 use fret_core::{InputEvent, InputResponse, PointerId, UiTree};
 use winit::event::{
-    DeviceEvent, ElementState, Modifiers as NativeModifiers, MouseScrollDelta, WindowEvent,
+    DeviceEvent, ElementState, Ime, Modifiers as NativeModifiers, MouseScrollDelta, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 #[cfg(target_os = "linux")]
@@ -32,12 +32,12 @@ fn locked_motion(
     (owner != LockOwner::None).then(|| {
         let point = cursor.map_or_else(
             || {
-                let (width, height) = coordinates.surface().logical_size();
+                let [width, height] = coordinates.mapping().viewport().size;
                 [width * 0.5, height * 0.5]
             },
             |cursor| coordinates.logical([cursor.x, cursor.y]),
         );
-        Mouse::Move(coordinates.logical(delta)).at(PointerId::Mouse, point)
+        Mouse::Move(coordinates.logical_delta(delta)).at(PointerId::Mouse, point)
     })
 }
 
@@ -79,6 +79,9 @@ impl<A: HostApp> Driver<A> {
             return InputResponse::default();
         };
         let revision = ui.store.value_revision();
+        if let Err(error) = ui.inspector_actions(surface, &mut self.app) {
+            self.app.on_error(id, &error.to_string());
+        }
         let mut commands = drain_actions(
             &mut self.app,
             &mut host.clipboard,
@@ -136,8 +139,7 @@ impl<A: HostApp> Driver<A> {
         let caret_changed = !window.occluded
             && window.window.is_minimized() != Some(true)
             && window.caret_clock.tick(ui, Instant::now());
-        let mut input = window.frame_input(ui, 0.0);
-        input.viewport.safe_area = window.safe_area;
+        let input = window.frame_input(ui, 0.0);
         if let Err(error) = refresh_input_layout(ui, &event, surface, input, &mut self.app) {
             if caret_changed {
                 window.window.request_redraw();
@@ -145,7 +147,19 @@ impl<A: HostApp> Driver<A> {
             self.app.on_error(id, &error.to_string());
             return InputResponse::default();
         }
-        if self.app.intercept_input(surface, ui, &event) {
+        if self.app.intercept_input(surface, ui, &event)
+            || ui
+                .inspector_input(
+                    surface,
+                    &mut self.app,
+                    window.options.visual_inspector,
+                    &event,
+                )
+                .unwrap_or_else(|error| {
+                    self.app.on_error(id, &error.to_string());
+                    true
+                })
+        {
             let cursor_changed = window.set_ui_cursor(ui.cursor_with_app(surface, &self.app));
             if redraw_after_input(&ui.tree, caret_changed || cursor_changed) {
                 window.window.request_redraw();
@@ -199,10 +213,17 @@ impl<A: HostApp> Driver<A> {
         ui.tree.set_input_modifiers(modifiers);
         if focused != ui.tree.window_has_focus(ui.root) {
             self.focus_changed(event_loop, id, focused);
+        } else {
+            window.update_ime(ui);
         }
     }
 
-    fn focus_changed(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId, focused: bool) {
+    pub(super) fn focus_changed(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: HostWindowId,
+        focused: bool,
+    ) {
         self.check_popup_lifetimes = true;
         let Some(window) = live_window(&mut self.session.windows, id) else {
             return;
@@ -216,11 +237,23 @@ impl<A: HostApp> Driver<A> {
             window.touches.clear();
             window.files.leave();
             window.set_lock(LockOwner::None);
+            window.disable_ime();
+            if let Some((surface, ui)) = window.active_surface(&mut self.session.surfaces)
+                && self.session.dock.transferring_from(id, surface)
+            {
+                // Showing a staged destination can take focus away before its frame is accepted.
+                window.transfer_blur = true;
+                ui.pause_for_window_transfer();
+                self.actions(event_loop, id, None, InputResponse::default());
+                return;
+            }
             self.leave_drag_window(event_loop, id);
+        } else {
+            window.transfer_blur = false;
         }
         self.dispatch(event_loop, id, InputEvent::WindowFocus(focused));
-        if !focused && let Some(window) = live_window(&mut self.session.windows, id) {
-            window.disable_ime();
+        if focused && let Some((window, _, ui)) = self.session.active_mut(id) {
+            window.update_ime(ui);
         }
     }
 
@@ -339,7 +372,7 @@ impl<A: HostApp> Driver<A> {
                 let prior = window.cursor.replace(position).unwrap_or(position);
                 let delta = window
                     .coordinates
-                    .logical([position.x - prior.x, position.y - prior.y]);
+                    .logical_delta([position.x - prior.x, position.y - prior.y]);
                 if window.lock == LockOwner::None {
                     self.mouse(event_loop, id, Mouse::Move(delta));
                 }
@@ -395,7 +428,7 @@ impl<A: HostApp> Driver<A> {
                 let delta = match delta {
                     MouseScrollDelta::LineDelta(x, y) => [-x * 24.0, -y * 24.0],
                     MouseScrollDelta::PixelDelta(pos) => {
-                        window.coordinates.logical([-pos.x, -pos.y])
+                        window.coordinates.logical_delta([-pos.x, -pos.y])
                     }
                 };
                 let cursor = window.cursor;
@@ -404,7 +437,7 @@ impl<A: HostApp> Driver<A> {
                 let point = match cursor {
                     Some(cursor) => window.point(cursor),
                     None => self.session.file_pointer(id).or_else(|| {
-                        let (width, height) = coordinates.surface().logical_size();
+                        let [width, height] = coordinates.mapping().viewport().size;
                         Some([width * 0.5, height * 0.5])
                     }),
                 };
@@ -448,11 +481,20 @@ impl<A: HostApp> Driver<A> {
                 key.dispatch(|event| self.dispatch(event_loop, id, event));
             }
             WindowEvent::Ime(ime) => {
-                if let Some(event) = ime_input(ime) {
-                    self.dispatch(event_loop, id, event);
-                } else if window.invalidate_ime_area() {
+                let accepts = window.accepts_ime_event(&ime);
+                let transferring = window
+                    .active
+                    .is_some_and(|surface| self.session.dock.transferring_from(id, surface));
+                if transferring {
+                    return;
+                }
+                if matches!(ime, Ime::Enabled) {
                     // Wayland can activate text input after the first cursor area was sent.
-                    window.window.request_redraw();
+                    if let Some((_, ui)) = window.active_surface(&mut self.session.surfaces) {
+                        window.update_ime(ui);
+                    }
+                } else if accepts && let Some(event) = ime_input(ime) {
+                    self.dispatch(event_loop, id, event);
                 }
             }
             _ => {}
@@ -499,20 +541,19 @@ impl<A: HostApp> Driver<A> {
             return;
         };
         let environment = HostEnvironment::native(&window.window);
-        if window.environment.refresh(environment, theme) {
+        if window
+            .environment
+            .refresh(environment, window.options.theme.or(theme))
+        {
             window.extracted = None;
             window.window.request_redraw();
         }
         if let Some((surface, ui)) = window.active_surface(&mut self.session.surfaces) {
             let mut input = window.frame_input(ui, 0.0);
-            window.environment.sync(
-                surface,
-                ui,
-                &mut self.app,
-                &mut input,
-                window.coordinates.zoom(),
-            );
-            window.safe_area = input.viewport.safe_area;
+            window.safe_area =
+                window
+                    .environment
+                    .sync(surface, ui, &mut self.app, &mut input, window.coordinates);
         }
     }
 }

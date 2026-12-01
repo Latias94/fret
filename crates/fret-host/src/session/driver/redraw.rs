@@ -9,13 +9,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 #[cfg(feature = "vello")]
 use super::super::gpu::VectorFrame;
 use super::super::gpu::gpu_error;
-use super::super::window::{WindowGpu, live_window, native_drop_target};
+use super::super::window::{NativeWindow, WindowGpu, live_window, native_drop_target};
 use super::super::{
-    DeviceErrorState, FrameRequests, HostApp, HostError, RedrawPolicy, restore_surface,
+    DeviceErrorState, FrameRequests, HostApp, HostError, RedrawPolicy, Surfaces, restore_surface,
 };
 use super::Driver;
 use super::drag::Drag;
-use crate::a11y::GraftTarget;
+use super::input::redraw_after_input;
 use crate::dock::{
     HostWindowId, PresentationOutcome, PresentationReceipt, RetirementTicket, SurfaceId,
 };
@@ -36,6 +36,26 @@ fn validate_submission(
 fn redraw_after_frame(tree: &mut UiTree, policy: RedrawPolicy) -> bool {
     let requested = tree.take_anim_frame_request();
     requested || policy == RedrawPolicy::Continuous || tree.has_active_animations()
+}
+
+fn flush_window_semantics(
+    id: HostWindowId,
+    window: &mut NativeWindow,
+    surfaces: &mut Surfaces,
+    app: &mut impl HostApp,
+) {
+    let ui = window.active_surface(surfaces).map(|(surface, ui)| {
+        if std::mem::take(&mut window.semantic_flush) {
+            if let Err(error) = ui.flush_mounts(app.frame_mounts(surface)) {
+                app.on_error(id, &error.to_string());
+            }
+            if redraw_after_input(&ui.tree, false) {
+                window.window.request_redraw();
+            }
+        }
+        ui
+    });
+    window.publish_accessibility(ui);
 }
 
 pub(super) fn finish_presentation<H>(
@@ -195,6 +215,11 @@ impl<A: HostApp> Driver<A> {
             host.dock
                 .acknowledge(ticket, PresentationReceipt::Dropped(id));
         }
+        let blurred_source = host.dock.window(surface).filter(|&source| {
+            live_window(&mut host.windows, source).is_some_and(|window| {
+                window.active == Some(surface) && std::mem::take(&mut window.transfer_blur)
+            })
+        });
         for (&key, window) in &mut host.windows {
             if !window.retiring && (key == id || window.active == Some(surface)) {
                 window.extracted = None;
@@ -205,6 +230,9 @@ impl<A: HostApp> Driver<A> {
         }
         if !host.dock.is_admitted(id) {
             host.retire(event_loop, id);
+        }
+        if let Some(source) = blurred_source {
+            self.focus_changed(event_loop, source, false);
         }
     }
 
@@ -222,6 +250,10 @@ impl<A: HostApp> Driver<A> {
         event_loop: &ActiveEventLoop,
         id: HostWindowId,
     ) -> Result<(), HostError> {
+        let host = &mut self.session;
+        if let Some(window) = live_window(&mut host.windows, id) {
+            flush_window_semantics(id, window, &mut host.surfaces, &mut self.app);
+        }
         if self
             .session
             .gpu
@@ -251,7 +283,7 @@ impl<A: HostApp> Driver<A> {
                 .create_surface(window.window.clone())
                 .map_err(gpu_error)?;
             let size = window.window.inner_size();
-            if let Some(graphics) = WindowGpu::new(surface, gpu, size)? {
+            if let Some(graphics) = WindowGpu::new(surface, gpu, size, window.options)? {
                 window.install_gpu(graphics, size);
             }
             return Ok(());
@@ -288,7 +320,7 @@ impl<A: HostApp> Driver<A> {
             Acquire::Validation => return Err(gpu_error("invalid surface configuration")),
         };
         let Some(surface) = surface else {
-            present_clear(window, gpu, frame);
+            present_clear(window, gpu, frame, graphics.clear_color);
             return Ok(());
         };
         let (ui, _) = host.surfaces.get_mut(&surface).ok_or(HostError::Dock)?;
@@ -307,16 +339,12 @@ impl<A: HostApp> Driver<A> {
             window.caret_clock.tick(ui, now);
         }
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        let screen = window.coordinates.surface();
         let mut input = window.frame_input(ui, dt);
-        window.environment.sync(
-            surface,
-            ui,
-            &mut self.app,
-            &mut input,
-            window.coordinates.zoom(),
-        );
-        window.safe_area = input.viewport.safe_area;
+        window.safe_area =
+            window
+                .environment
+                .sync(surface, ui, &mut self.app, &mut input, window.coordinates);
+        let screen = input.render_surface();
         input.force_extract = window.extracted != Some(surface);
         if input.force_extract && window.popup.is_none() {
             ui.flush_mounts(self.app.frame_mounts(surface))?;
@@ -354,7 +382,9 @@ impl<A: HostApp> Driver<A> {
         window.set_ui_cursor(ui.cursor_with_app(surface, &self.app));
         let graphics = window.gpu.as_mut().expect("acquired window surface");
         let target = PassTargetKey::new(graphics.config.format);
-        ui.frame_stats = if self.app.wants_batch_trace(surface) {
+        let inspector_trace = ui.inspector_wants_batch_trace();
+        let app_trace = self.app.wants_batch_trace(surface);
+        ui.frame_stats = if inspector_trace || app_trace {
             let (stats, mut trace) = renderer.prepare_with_trace(
                 &mut graphics.pass,
                 &gpu.queue,
@@ -363,7 +393,15 @@ impl<A: HostApp> Driver<A> {
                 screen,
                 &ui.text,
             )?;
-            self.app.batch_trace(surface, &mut trace);
+            if inspector_trace && app_trace {
+                let batches: Vec<_> = trace.collect();
+                ui.inspector_batch_trace(batches.iter().copied());
+                self.app.batch_trace(surface, &mut batches.into_iter());
+            } else if inspector_trace {
+                ui.inspector_batch_trace(trace);
+            } else {
+                self.app.batch_trace(surface, &mut trace);
+            }
             stats
         } else {
             renderer.prepare_with_resolver(
@@ -376,11 +414,12 @@ impl<A: HostApp> Driver<A> {
             )?
         };
         let extent = [frame.texture.width(), frame.texture.height()];
+        let clear_color = graphics.clear_color;
         renderer.prepare_layers(
             &mut graphics.pass,
             &mut encoder,
             extent,
-            fret_wgpu::BackdropSource::Clear(wgpu::Color::BLACK),
+            fret_wgpu::BackdropSource::Clear(clear_color),
         )?;
         let view = frame.texture.create_view(&Default::default());
         {
@@ -390,7 +429,7 @@ impl<A: HostApp> Driver<A> {
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -401,7 +440,7 @@ impl<A: HostApp> Driver<A> {
                 &mut fret_wgpu::UiRenderPass::new(&mut pass, extent),
             )?;
         }
-        let _submission = gpu.queue.submit([encoder.finish()]);
+        let _submission = gpu.submissions.submit(&gpu.queue, encoder.finish());
         // A rejected command buffer can still return a submission index.
         if !validate_submission(&gpu.errors, || {
             validation
@@ -454,7 +493,9 @@ impl<A: HostApp> Driver<A> {
             self.actions(event_loop, id, None, InputResponse::default());
         }
         self.sync_popups(event_loop, id);
-        self.refresh_native(id);
+        if let Some((window, _, ui)) = self.session.active_mut(id) {
+            window.update_ime(ui);
+        }
         let mut commands = self.app.presented(surface, id, stats);
         commands.extend(
             siblings
@@ -464,21 +505,6 @@ impl<A: HostApp> Driver<A> {
         );
         self.commands(event_loop, commands);
         Ok(())
-    }
-
-    fn refresh_native(&mut self, id: HostWindowId) {
-        if let Some((window, _, ui)) = self.session.active_mut(id) {
-            window.update_ime(ui);
-            let target = GraftTarget {
-                tree_id: ui.tree_id,
-                scale: window.coordinates.scale(),
-            };
-            window
-                .a11y
-                .update_if_active(&ui.tree, ui.root, &mut ui.text, target, |update| {
-                    window.accesskit.update_if_active(update)
-                });
-        }
     }
 
     pub(super) fn finish_retirement(&mut self, ticket: RetirementTicket) {
@@ -579,6 +605,14 @@ impl<A: HostApp> Driver<A> {
         {
             self.cancel_drag(event_loop);
         }
+        let host = &mut self.session;
+        for (&id, window) in host
+            .windows
+            .iter_mut()
+            .filter(|(_, window)| !window.retiring)
+        {
+            flush_window_semantics(id, window, &mut host.surfaces, &mut self.app);
+        }
         if let Some(gpu) = self
             .session
             .gpu
@@ -643,8 +677,9 @@ impl<A: HostApp> Driver<A> {
 
 fn present_clear(
     window: &super::super::window::NativeWindow,
-    gpu: &super::super::SharedGpuContext,
+    gpu: &mut super::super::SharedGpuContext,
     frame: wgpu::SurfaceTexture,
+    clear_color: wgpu::Color,
 ) {
     let view = frame.texture.create_view(&Default::default());
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -654,13 +689,13 @@ fn present_clear(
             resolve_target: None,
             depth_slice: None,
             ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                load: wgpu::LoadOp::Clear(clear_color),
                 store: wgpu::StoreOp::Store,
             },
         })],
         ..Default::default()
     }));
-    gpu.queue.submit([encoder.finish()]);
+    gpu.submissions.submit(&gpu.queue, encoder.finish());
     window.window.pre_present_notify();
     gpu.queue.present(frame);
 }

@@ -424,21 +424,23 @@ fn dual_registry() -> (FretTester, fret_data::PathId, NodeId) {
             LoadOutcome::Ready(blueprint) => blueprint,
             LoadOutcome::Pending { uris, .. } => panic!("missing registry files: {uris:?}"),
         };
-    let mut store = gallery_data();
-    let scheme = store.path_with_origin("$env.color-scheme", PathOrigin::Token);
-    assert!(store.set(scheme, text("dark")));
     let mut tester = FretTester::mount_with_options(
         source,
         "Fixture",
         (DUAL_SIZE[0] as f32, DUAL_SIZE[1] as f32),
         &tags(),
-        store,
+        gallery_data(),
         MountOptions {
             track_changes: true,
             ..Default::default()
         },
     )
     .unwrap();
+    let scheme = tester
+        .store
+        .surface_environment_path(tester.tree.id(), tester.root(), "$env.color-scheme")
+        .unwrap();
+    assert!(tester.store.set(scheme, text("dark")));
     register_mono(&mut tester);
     tester.pump(Duration::ZERO).unwrap();
     let trigger = keyed(&tester, "dialog-trigger");

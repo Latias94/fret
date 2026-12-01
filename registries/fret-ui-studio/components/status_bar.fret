@@ -25,7 +25,7 @@ style ".studio-status-metric" {
     font-family $font.mono
     font-size $font.size-sm
     color $text.muted
-    tabular-nums #true
+    font-variant-numeric tabular
     text-direction ltr
     wrap #false
 }
@@ -36,7 +36,7 @@ template "StatusBar" {
     param tone "neutral"
 
     box id=status-bar part=status class=studio-status-bar role=status aria-label="{label}" ...rest {
-        box id=indicator part=indicator width=6 height=6 flex-shrink=0 radius=$radius.pill pointer-events=none \
+        box id=indicator part=indicator width=6 height=6 flex-shrink=0 radius=$radius.pill pointer-filter=ignore-tree \
             bg="{tone == 'success' ? $status.success : tone == 'warning' ? $status.warning : tone == 'danger' ? $status.danger : tone == 'info' ? $status.info : $text.muted}"
         text id=label part=label class=studio-status-label value="{label}"
         text id=metric part=metric class=studio-status-metric value="{metric}"

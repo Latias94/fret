@@ -231,6 +231,9 @@ impl UiTree {
         } else if was_parked && let Some(parent) = self.parent(id) {
             self.reparent_layer_layout(id, Some(parent));
         }
+        if self.layout.retire_surface(id) {
+            self.mark_dirty(id, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
+        }
         self.layers_changed(id);
         let trapping = layer.kind.traps_focus();
         if trapping && self.is_available(id) {

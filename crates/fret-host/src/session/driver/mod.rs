@@ -18,7 +18,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{WindowAttributes, WindowId};
 
 use super::gpu::GpuRecovery;
-use super::window::{live_window, window_attributes};
+use super::window::{WindowOptions, live_window, window_attributes};
 use super::{
     ClipboardService, CloseReason, HostApp, HostCommand, HostError, HostEvent, HostSession,
     HostedSurface, Surfaces, restore_surface,
@@ -118,7 +118,11 @@ impl<A: HostApp> Driver<A> {
                         surface,
                         id,
                         DockPlacement::Tab,
-                        Some((window_attributes(&config), zoom)),
+                        Some((
+                            window_attributes(&config),
+                            zoom,
+                            WindowOptions::from(&config),
+                        )),
                     )
                 }
                 Dock {
@@ -159,6 +163,17 @@ impl<A: HostApp> Driver<A> {
                     }
                     Ok(())
                 }
+                FlushSemantics(surface) => {
+                    if let Some(window) = host
+                        .dock
+                        .window(surface)
+                        .and_then(|id| live_window(&mut host.windows, id))
+                        .filter(|window| window.active == Some(surface))
+                    {
+                        window.semantic_flush = true;
+                    }
+                    Ok(())
+                }
                 #[cfg(feature = "vello")]
                 RemoveVelloLayer(texture) => {
                     let _ = host.remove_vello_layer(texture);
@@ -182,7 +197,7 @@ impl<A: HostApp> Driver<A> {
     records! {
         pub(super) fn present_at(
             &mut self, event_loop: &ActiveEventLoop, surface: SurfaceId, id: HostWindowId,
-            placement: DockPlacement, create: Option<(WindowAttributes, f64)>,
+            placement: DockPlacement, create: Option<(WindowAttributes, f64, WindowOptions)>,
         ) -> Result<(), HostError> {
             let host = &mut self.session;
             let source = host.dock.window(surface);
@@ -202,8 +217,8 @@ impl<A: HostApp> Driver<A> {
                         .begin_presentation_at(surface, id, placement).ok_or(HostError::Dock)
                 })
                 .transpose()?;
-            if let Some((attributes, zoom)) = create {
-                if let Err(error) = host.open(event_loop, id, attributes) {
+            if let Some((attributes, zoom, options)) = create {
+                if let Err(error) = host.open(event_loop, id, attributes, options) {
                     if let Some(ticket) = transfer {
                         host.dock.acknowledge(ticket, PresentationReceipt::Dropped(id));
                     }
@@ -423,7 +438,8 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 return;
             }
             let config = self.session.config.clone();
-            let result = self.session.open(event_loop, HostWindowId::PRIMARY, window_attributes(&config));
+            let result = self.session.open(event_loop, HostWindowId::PRIMARY,
+                window_attributes(&config), WindowOptions::from(&config));
             if let Err(error) = result {
                 self.session.fatal = Some(error);
                 event_loop.exit();
@@ -434,6 +450,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
             window.show(Some(SurfaceId::ROOT), &mut self.session.surfaces, Instant::now());
             window.window.request_redraw();
             self.sync_environment(HostWindowId::PRIMARY, event_loop.system_theme());
+            self.sync_window_input(event_loop, HostWindowId::PRIMARY);
             self.report_layout(HostWindowId::PRIMARY);
         }
     }
@@ -450,7 +467,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 match event.window_event {
                     AccessEventKind::InitialTreeRequested => {
                         window.a11y.set_active(true);
-                        window.window.request_redraw();
+                        window.semantic_flush = true;
                     }
                     AccessEventKind::AccessibilityDeactivated => window.a11y.set_active(false),
                     AccessEventKind::ActionRequested(request) => {

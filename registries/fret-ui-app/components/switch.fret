@@ -26,7 +26,7 @@ style ".app-switch-track" {
     border-width 1
     border-color $border.strong
     radius $radius.pill
-    pointer-events none
+    pointer-filter ignore-tree
 }
 style ".app-switch-track.checked" { bg $accent.primary; border-color $accent.primary; justify-content end; }
 style ".app-switch-track.mixed" { justify-content center; }
@@ -36,7 +36,7 @@ template Switch {
     param checked
     param label "Auto-save"
     toggle id=switch part=control class=app-switch role=switch labelled-by="#switch-label" bind:checked="{checked}" ...rest {
-        text id=switch-label part=label class=app-switch-label value="{label}" pointer-events=none
+        text id=switch-label part=label class=app-switch-label value="{label}" pointer-filter=ignore-tree
         box id=switch-track part=track class=app-switch-track class:checked="{checked == true}" class:mixed="{checked == null}" {
             box id=switch-thumb part=thumb class=app-switch-thumb bg="{checked == true ? $text.on-accent : $text.muted}"
         }

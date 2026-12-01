@@ -8,7 +8,7 @@
 style ".app-data-table" {
     width "100%"
     flex-direction "column"
-    overflow "clip"
+    clip-children #true
     bg $surface.raised
     border-width 1
     border-color $border.default
@@ -27,7 +27,7 @@ style ".app-data-table-viewport" {
     width "100%"
     flex-direction "column"
     flex-shrink 0
-    overflow "clip"
+    clip-children #true
     bg $surface.base
 }
 
@@ -56,7 +56,7 @@ style ".app-data-table-cell" {
     text-align "start"
     text-overflow ellipsis
     max-lines 1
-    tabular-nums #true
+    font-variant-numeric tabular
 }
 
 style ".app-data-table-cell.app-data-table-column" {

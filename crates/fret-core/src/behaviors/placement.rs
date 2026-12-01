@@ -64,7 +64,8 @@ impl Placement {
         })
     }
 
-    pub(crate) fn max_size(self, viewport: Rect) -> [Option<f32>; 2] {
+    /// Returns the maximum width and height for an intrinsic popup in this viewport.
+    pub fn max_size(self, viewport: Rect) -> [Option<f32>; 2] {
         let view = self.inner_view(viewport);
         let resize = [
             PlacementAdjustments::RESIZE_X,
@@ -149,8 +150,7 @@ impl UiTree {
             };
             let (Some(anchor), Some(viewport), Some(bounds)) = (
                 self.visual_bounds(anchor),
-                self.layout
-                    .view()
+                self.layout_view(surface)
                     .map(|metrics| Rect::new(0.0, 0.0, metrics.size[0], metrics.size[1]))
                     .or_else(|| self.bounds(surface)),
                 self.bounds(layer.root),

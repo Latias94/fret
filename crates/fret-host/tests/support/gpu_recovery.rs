@@ -568,7 +568,7 @@ fn live_windows_recreate_surfaces_and_can_open_during_device_loss() {
     use winit::platform::x11::EventLoopBuilderExtX11;
 
     use crate::dock::HostWindowId;
-    use crate::session::window::window_attributes;
+    use crate::session::window::{WindowOptions, window_attributes};
 
     struct Smoke(Option<EventLoopProxy<HostEvent>>);
     impl ApplicationHandler<HostEvent> for Smoke {
@@ -576,9 +576,12 @@ fn live_windows_recreate_surfaces_and_can_open_during_device_loss() {
             let mut session = HostSession::new(HostConfig::default(), primary_surface());
             session.proxy = self.0.take();
             let attributes = window_attributes(&session.config);
+            let options = WindowOptions::from(&session.config);
             let ids = [HostWindowId::PRIMARY, HostWindowId(2)];
             let before = ids.map(|id| {
-                session.open(event_loop, id, attributes.clone()).unwrap();
+                session
+                    .open(event_loop, id, attributes.clone(), options)
+                    .unwrap();
                 session.windows[&id].window.id()
             });
             let old_instance = session.instance.clone();
@@ -589,7 +592,9 @@ fn live_windows_recreate_surfaces_and_can_open_during_device_loss() {
             );
 
             let waiting = HostWindowId(3);
-            session.open(event_loop, waiting, attributes).unwrap();
+            session
+                .open(event_loop, waiting, attributes, options)
+                .unwrap();
             let original = session.windows[&waiting].window.id();
             assert!(session.windows[&waiting].gpu.is_none());
 

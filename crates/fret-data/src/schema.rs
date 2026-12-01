@@ -42,21 +42,24 @@ impl<'a> PropSchema<'a> {
         let name = canonical_property(tag, name);
         let edge = edges(name);
         let kind = match name {
-            "mirror-rtl" | "isolate-layer" => Bool,
+            "mirror-rtl" | "isolate-layer" | "clip-children" | "secret" | "aria-expanded" => Bool,
             "background" | "text-color" | "tint" | "border-color" | "rim-color" | "ring-color"
             | "shadow-color" | "gradient-start" | "gradient-end" => Color,
             "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
-            | "gap" | "hit-slop" | "font-size" | "line-height" | "letter-spacing" => Length,
+            | "gap" | "row-gap" | "column-gap" | "hit-slop" | "font-size" | "line-height"
+            | "letter-spacing" => Length,
             "ring-width" | "ring-offset" | "shadow-offset-x" | "shadow-offset-y"
             | "shadow-spread" | "gradient-angle" | "backdrop-blur" | "shadow-blur"
             | "font-weight" | "flex-grow" | "flex-shrink" | "opacity" | "duration" | "delay"
             | "z-index" | "tab-index" | "translate-x" | "translate-y" | "scale-x" | "scale-y"
-            | "rotation" | "stroke-width" | "inset-scale" => Scalar,
+            | "rotation" | "stroke-width" | "inset-scale" | "aspect-ratio" => Scalar,
             "material" | "texture" | "font" | "font-src" | "image" | "src" => Asset,
             "display" => Enum(&["none", "flex", "grid"]),
-            "overflow" | "overflow-x" | "overflow-y" => {
-                Enum(&["visible", "clip", "hidden", "scroll"])
-            }
+            "scroll-axis" => Enum(&["vertical", "horizontal", "both"]),
+            "pointer-filter" => Enum(&["pass", "stop", "ignore-self", "ignore-tree"]),
+            "font-variant-numeric" => Enum(&["normal", "tabular"]),
+            "vertical-align" => Enum(&["top", "center", "bottom"]),
+            "aria-live" => Enum(&["off", "polite", "assertive"]),
             "direction" => Enum(&["inherit", "ltr", "rtl"]),
             "fill-rule" => Enum(&["evenodd", "nonzero"]),
             "stroke-linecap" => Enum(&["butt", "round", "square"]),
@@ -64,11 +67,11 @@ impl<'a> PropSchema<'a> {
             "fit" => Enum(&["fill", "contain", "cover"]),
             "flex-direction" => Enum(&["row", "row-reverse", "column", "column-reverse"]),
             "align-self" => Enum(&["auto", "start", "center", "end", "stretch", "baseline"]),
-            "pointer-events" => Enum(&["auto", "none", "box-none", "box-only"]),
             "grid-template-columns" | "grid-template-rows" | "view-box" => Text,
             "value" | "text" | "label" | "icon-path" | "font-family" | "locale" | "haptic"
             | "class" | "id" | "item" | "key" | "commit" | "fallback" | "labelled-by"
-            | "described-by" | "aria-label" | "role" | "cursor" | "blend-mode" => Text,
+            | "described-by" | "aria-label" | "role" | "cursor" | "blend-mode" | "placeholder"
+            | "test-id" => Text,
             field if field.starts_with("on-") => Text,
             field if field.starts_with("cue-") => Asset,
             _ if edge.is_some() => Length,
@@ -85,14 +88,25 @@ pub fn canonical_property<'a>(tag: &str, name: &'a str) -> &'a str {
         "bg" => "background",
         "color" => "text-color",
         "align" => "align-items",
-        "border-top-left-radius" => "radius-top-left",
-        "border-top-right-radius" => "radius-top-right",
-        "border-bottom-right-radius" => "radius-bottom-right",
-        "border-bottom-left-radius" => "radius-bottom-left",
         "text" | "label" if is_text_tag(tag) => "value",
         "value" | "path" if tag == "icon" => "icon-path",
         "atlas" => "texture",
         name => name,
+    }
+}
+
+pub(crate) fn replacement_for(name: &str) -> Option<&'static str> {
+    match name {
+        "pointer-events" | "input-shield" => Some("pointer-filter"),
+        "overflow" | "overflow-x" | "overflow-y" => Some("clip-children or scroll-axis"),
+        "object-fit" => Some("fit"),
+        "isolation" => Some("isolate-layer"),
+        "tabular-nums" => Some("font-variant-numeric"),
+        "border-top-left-radius" => Some("radius-top-left"),
+        "border-top-right-radius" => Some("radius-top-right"),
+        "border-bottom-right-radius" => Some("radius-bottom-right"),
+        "border-bottom-left-radius" => Some("radius-bottom-left"),
+        _ => None,
     }
 }
 
@@ -141,10 +155,12 @@ fn scalar_edges(name: &str) -> Option<(&'static str, &'static [&'static str])> {
         "border" => (
             "border-width",
             &[
-                "border-left-width",
-                "border-right-width",
+                "border-start-width",
+                "border-end-width",
                 "border-top-width",
                 "border-bottom-width",
+                "border-left-width",
+                "border-right-width",
             ],
         ),
         "radius" => (

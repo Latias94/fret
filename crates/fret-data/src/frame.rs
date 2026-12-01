@@ -1,15 +1,14 @@
 //! Hostless frame processing shared by embedded surfaces and headless harnesses.
 
 use fret_core::{
-    NodeId, NodeKind, UiTree,
-    behaviors::Placement,
-    layout::{AvailableSpace, LayoutPass, Size, ViewportMetrics},
+    NodeId, NodeKind, SurfaceMapping, UiTree,
+    layout::{AvailableSpace, LayoutPass, RootSizing, Size, ViewportMetrics},
     paint::{PaintCache, PaintOverlay, extract_draw_list, extract_draw_list_with_overlay},
     text::{ResolvedTextStyle, TextLayoutCache},
 };
 use fret_render::{DrawList, UiSurface};
 
-use crate::{BlueprintError, DataStore, patch::MountedBlueprint};
+use crate::{BlueprintError, DataStore, SurfaceEnvironment, patch::MountedBlueprint};
 
 /// Layout and time inputs for one surface frame.
 #[derive(Debug, Clone, Copy)]
@@ -17,8 +16,9 @@ pub struct SurfaceFrameInput {
     pub root: NodeId,
     pub viewport: ViewportMetrics,
     surface: UiSurface,
+    mapping: Option<SurfaceMapping>,
     pub delta_seconds: f32,
-    pub popup: Option<Placement>,
+    pub root_sizing: RootSizing,
     pub force_extract: bool,
 }
 
@@ -33,8 +33,9 @@ impl SurfaceFrameInput {
                 height,
                 scale_factor: scale,
             },
+            mapping: None,
             delta_seconds,
-            popup: None,
+            root_sizing: RootSizing::Surface,
             force_extract: false,
         }
     }
@@ -43,11 +44,47 @@ impl SurfaceFrameInput {
     #[must_use]
     pub fn for_surface(mut self, surface: UiSurface) -> Self {
         self.surface = surface;
+        self.mapping = None;
         self
+    }
+
+    /// Uses one mapping for the input extent, draw stream and target.
+    #[must_use]
+    pub fn with_mapping(mut self, mapping: SurfaceMapping) -> Self {
+        let root_font_size = self.viewport.root_font_size;
+        self.viewport = mapping.viewport();
+        self.viewport.root_font_size = root_font_size;
+        self.surface = mapping.render_surface();
+        self.mapping = Some(mapping);
+        self
+    }
+
+    pub fn mapping(self) -> Option<SurfaceMapping> {
+        self.mapping
+    }
+
+    pub fn render_surface(self) -> UiSurface {
+        self.surface
     }
 
     pub fn scale_factor(self) -> f32 {
         self.surface.scale_factor()
+    }
+
+    /// Publishes layout dimensions before flushing surface bindings.
+    pub fn publish_metrics(self, tree: &UiTree, store: &mut DataStore) {
+        let (dpi, scale) = if let Some(mapping) = self.mapping {
+            (mapping.dpi(), mapping.scale())
+        } else if matches!(self.surface, UiSurface::WorldSpace3D { .. }) {
+            (1.0, 1.0)
+        } else {
+            (self.scale_factor(), self.scale_factor())
+        };
+        store.set_surface_metrics(
+            tree,
+            self.root,
+            SurfaceEnvironment::new(self.viewport, dpi, scale),
+        );
     }
 
     /// Resolves layout without advancing the frame clock or extracting paint.
@@ -70,10 +107,11 @@ impl SurfaceFrameInput {
     ) {
         let mut pass = LayoutPass::new(self.viewport)
             .for_surface(self.surface)
+            .for_root(self.root, self.root_sizing)
             .with_text(text, self.surface.scale_factor())
             .with_measure(&mut measure);
-        if let Some(placement) = self.popup {
-            pass = pass.for_popup(self.root, placement);
+        if let Some(mapping) = self.mapping {
+            pass = pass.with_mapping(mapping);
         }
         tree.layout(pass);
     }
@@ -116,6 +154,7 @@ impl SurfaceFrame<'_> {
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         prune_controllers: impl FnOnce(&mut UiTree),
     ) -> Result<SurfaceFrameResult, BlueprintError> {
+        input.publish_metrics(self.tree, self.store);
         self.flush(mounts)?;
         prune_controllers(self.tree);
         Ok(self.finish(input, |input, tree, text| {
@@ -139,7 +178,7 @@ impl SurfaceFrame<'_> {
         let overlay = layout(input, self.tree, self.text);
         self.tree.reconcile_active_pointer_hover();
         let repainted = input.force_extract
-            || self.tree.has_dirty_visuals()
+            || self.tree.has_dirty_surface_visuals(input.root)
             || self.draw_list.font_scope() != self.text.font_scope();
         if !repainted {
             self.tree.observe_frame(self.draw_list);
@@ -163,6 +202,7 @@ impl SurfaceFrame<'_> {
                 self.draw_list,
             );
         }
+        self.tree.clear_surface_visuals(input.root);
         self.tree.clear_dirty();
         SurfaceFrameResult {
             repainted,

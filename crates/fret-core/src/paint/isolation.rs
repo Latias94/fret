@@ -170,9 +170,9 @@ fn node_footprint(
 ) -> Option<Rect> {
     if let Some(rect) = children
         && let Some(shape) = tree.child_clip_shape(id, bounds)
-        && (!has_transforms || tree.layout.clip_scale.is_none())
+        && (!has_transforms || tree.screen_snap(id).is_none())
     {
-        let contour = shape.resolve(tree.clip_snap(world));
+        let contour = shape.resolve(tree.clip_snap(id, world));
         children = (!contour.is_empty())
             .then(|| contour.coarse_bounds(world))
             .and_then(|clip| rect.intersection(clip));
@@ -189,7 +189,7 @@ fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, world: Affine2d) -> [Opti
         return [None; 3];
     }
     let style = super::PaintStyle::new(tree, id);
-    let pixel_snap = tree.clip_snap(world);
+    let pixel_snap = tree.clip_snap(id, world);
     let snap = |rect: Rect| pixel_snap.map_or(rect, |snap| snap.rect(rect));
     let project = |rect| world.bounds(rect);
     let quad = paints_quad(&style, quad_shadow(&style))

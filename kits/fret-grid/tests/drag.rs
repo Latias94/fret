@@ -342,8 +342,8 @@ fn sibling_mounted_grids_transfer_items_in_one_tree() {
     let source = r#"
         template Transfer {
             box width=160 height=60 flex-direction=row {
-                data_grid id=origin tile-width=40 tile-height=20 width=80 height=60 overflow=clip
-                data_grid id=destination tile-width=40 tile-height=20 width=80 height=60 overflow=clip
+                data_grid id=origin tile-width=40 tile-height=20 width=80 height=60 clip-children=#true
+                data_grid id=destination tile-width=40 tile-height=20 width=80 height=60 clip-children=#true
             }
         }
     "#;

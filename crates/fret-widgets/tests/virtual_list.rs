@@ -49,6 +49,10 @@ fn recycling_suspends_input_before_binding_the_next_key() {
     let mut pool = NodePool::default();
     pool.reconcile(&mut tree, [1], |_, _| {});
     let node = pool.get(&1).unwrap();
+    let child = tree
+        .spawn_child(node, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let old_ids = [node, child].map(|node| node.semantics_id());
     tree.node_mut(node)
         .and_then(|mut node| node.set_text("row 0"))
         .unwrap();
@@ -79,6 +83,9 @@ fn recycling_suspends_input_before_binding_the_next_key() {
                 ..
             }
         ));
+        for old_id in old_ids {
+            assert_eq!(tree.node_for_semantics_id(old_id), None);
+        }
         assert_eq!(tree.focused(), None);
         assert!(!tree.is_text_editing(node));
         assert_eq!(
@@ -405,6 +412,8 @@ fn pinned_focus_and_keyed_selection_survive_recycling() {
     );
     tree.append_child(focus_row, focused).unwrap();
     tree.set_focus(Some(focused));
+    let retained_ids = [focus_row, focused].map(|id| tree.semantics_id(id));
+    let old_id = tree.semantics_id(recycled);
 
     let axis = VirtualAxis::new(rows.len(), 1, SizeModel::Uniform(10.0)).unwrap();
     let frame = axis.begin_frame(20.0, 10.0, ScrollAnchor::Start);
@@ -414,7 +423,24 @@ fn pinned_focus_and_keyed_selection_survive_recycling() {
     assert_eq!(pool.get(&rows[0]), Some(focus_row));
     assert_eq!(pool.get(&rows[2]), Some(recycled));
     assert_eq!(tree.focused(), Some(focused));
+    assert_eq!(
+        retained_ids.map(|id| tree.node_for_semantics_id(id)),
+        [Some(focus_row), Some(focused)]
+    );
     assert_eq!(pool.get(&rows[1]), None);
     assert!(selection.contains("selected"));
     assert!(!selection.contains("incoming"));
+
+    let incoming_id = tree.semantics_id(recycled);
+    assert_ne!(incoming_id, old_id);
+    pool.reconcile(&mut tree, rows[..2].iter().cloned(), |tree, _| {
+        assert_eq!(tree.node_for_semantics_id(incoming_id), None);
+    });
+    assert_eq!(pool.get(&rows[1]), Some(recycled));
+    let returned_id = tree.semantics_id(recycled);
+    assert_ne!(returned_id, old_id);
+    assert_ne!(returned_id, incoming_id);
+    assert_eq!(tree.node_for_semantics_id(returned_id), Some(recycled));
+    pool.reconcile(&mut tree, [rows[0].clone()], |_, _| {});
+    assert_eq!(tree.node_for_semantics_id(returned_id), None);
 }

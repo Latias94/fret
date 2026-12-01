@@ -48,6 +48,7 @@ fn mount_tracking_changes(
             MountOptions {
                 namespace: Some(namespace()),
                 track_changes: true,
+                ..Default::default()
             },
             policy,
         )

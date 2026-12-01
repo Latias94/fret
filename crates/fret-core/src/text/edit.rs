@@ -67,13 +67,7 @@ impl TextEditState {
         )
     }
 
-    pub(super) fn caret_at(
-        &self,
-        geometry: &EditGeometry,
-        scroll: [f32; 2],
-        point: [f32; 2],
-    ) -> Caret {
-        let [x, y] = geometry.visual_point(point, scroll);
+    pub(super) fn caret_at(&self, geometry: &EditGeometry, [x, y]: [f32; 2]) -> Caret {
         let mut caret = geometry.logical(Cursor::from_point(&geometry.layout, x, y));
         caret.byte = grapheme_floor(&self.draft, caret.byte);
         caret
@@ -140,10 +134,9 @@ impl TextEditState {
 
     pub(super) fn caret_to_reveal(&mut self, origin: [f32; 2]) -> Option<Rect> {
         let geometry = self.viewport.geometry.as_ref()?;
-        let offset = std::array::from_fn(|axis| origin[axis] - self.viewport.edit_scroll[axis]);
         let caret = geometry
             .caret_rect(self.selection_in(geometry).focus())
-            .translated(offset);
+            .translated(origin);
         let stamp = (caret, self.selection, self.affinity);
         (self.viewport.last_reveal.replace(stamp) != Some(stamp)).then_some(caret)
     }
@@ -189,6 +182,25 @@ impl TextEditState {
 }
 
 impl UiTree {
+    /// Sets the hint painted when an input's draft is empty. Assistive technology reads the same hint.
+    pub fn set_text_placeholder(&mut self, id: NodeId, hint: Option<SmolStr>) -> bool {
+        let hint = hint.filter(|s| !s.is_empty());
+        let current = self.authored_semantics(id);
+        if !matches!(self.kind(id), Some(NodeKind::Text(_)))
+            || current.and_then(|s| s.placeholder.as_ref()) == hint.as_ref()
+        {
+            return false;
+        }
+        let mut semantics = current.cloned().unwrap_or_default();
+        semantics.placeholder = hint;
+        self.set_semantics(id, (semantics != Default::default()).then_some(semantics));
+        true
+    }
+
+    pub(super) fn visible_placeholder(&self, id: NodeId) -> Option<&str> {
+        super::TextPresentation::placeholder(self.text_edit(id), self.authored_semantics(id))
+    }
+
     accessors! {
         /// Enables editing on focus for a plain-text node.
         pub fn set_text_input(&mut self, id: NodeId, config: Option<TextEditConfig>) -> () = {
@@ -432,10 +444,31 @@ impl UiTree {
         };
     }
 
-    pub(super) fn text_content_point(&self, id: NodeId, point: [f32; 2]) -> Option<[f32; 2]> {
-        let content = self.content_bounds(id)?;
+    pub(super) fn parley_point(
+        &self,
+        id: NodeId,
+        point: [f32; 2],
+        origin: [f32; 2],
+        scale: f32,
+    ) -> Option<[f32; 2]> {
         let [x, y] = self.node_inverse(id)?.point(point);
-        Some([x - content.x, y - content.y])
+        Some([(x - origin[0]) * scale, (y - origin[1]) * scale])
+    }
+
+    pub(super) fn installed_text_point(
+        &self,
+        id: NodeId,
+        point: [f32; 2],
+        geometry: &EditGeometry,
+        scroll: [f32; 2],
+    ) -> Option<[f32; 2]> {
+        let origin = self.text_vertical_align(id).origin(
+            self.content_bounds(id)?,
+            scroll,
+            self.text_snap(id),
+            || geometry.height(),
+        );
+        self.parley_point(id, point, origin, geometry.layout.scale())
     }
 
     pub(super) fn text_caret_at(
@@ -444,8 +477,10 @@ impl UiTree {
         edit: &TextEditState,
         point: [f32; 2],
     ) -> Option<Caret> {
-        let point = self.text_content_point(id, point)?;
-        edit.geometry(|geometry, scroll| edit.caret_at(geometry, scroll, point))
+        edit.geometry(|geometry, scroll| {
+            let point = self.installed_text_point(id, point, geometry, scroll)?;
+            Some(edit.caret_at(geometry, point))
+        })?
     }
     pub(super) fn set_visual_selection(
         &mut self,
@@ -664,12 +699,10 @@ impl TextEditState {
                 return (g.logical(cursor), Some(x));
             }
             let moved = match key {
-                Arrow(Left) if word && g.mask.is_none() => {
+                Arrow(Left) if word && !g.masked() => {
                     selection.previous_visual_word(layout, extend)
                 }
-                Arrow(Right) if word && g.mask.is_none() => {
-                    selection.next_visual_word(layout, extend)
-                }
+                Arrow(Right) if word && !g.masked() => selection.next_visual_word(layout, extend),
                 Arrow(Left) => selection.previous_visual(layout, extend),
                 Arrow(Right) => selection.next_visual(layout, extend),
                 Home => selection.line_start(layout, extend),
@@ -683,9 +716,13 @@ impl TextEditState {
                 } else {
                     Cursor::next_visual
                 };
-                while !GraphemeCursor::new(g.logical(cursor).byte, self.draft.len(), true)
-                    .is_boundary(&self.draft, 0)
-                    .unwrap_or(true)
+                while g.map.is_some()
+                    && (selection.is_collapsed() || extend)
+                    && cursor != selection.focus()
+                    && g.logical(cursor).byte == self.caret()
+                    || !GraphemeCursor::new(g.logical(cursor).byte, self.draft.len(), true)
+                        .is_boundary(&self.draft, 0)
+                        .unwrap_or(true)
                 {
                     let next = step(&cursor, layout);
                     if next == cursor {

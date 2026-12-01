@@ -20,7 +20,7 @@ style ".app-toast-indicator" {
     justify-content center
     radius $radius.pill
     bg "{alpha($status.info, 0.14)}"
-    pointer-events none
+    pointer-filter ignore-tree
 }
 style ".app-toast-indicator[tone='success']" { bg $status.success-tint; }
 style ".app-toast-indicator[tone='warning']" { bg $status.warning-tint; }
@@ -58,7 +58,7 @@ style ".app-toast-dismiss" {
 
 style ".app-toast-dismiss:hover" { bg $accent.subtle; }
 style ".app-toast-dismiss:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-style ".app-toast-close-icon" { width 14; height 14; color $text.muted; pointer-events none; }
+style ".app-toast-close-icon" { width 14; height 14; color $text.muted; pointer-filter ignore-tree; }
 
 template Toast {
     param open #false

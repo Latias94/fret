@@ -41,6 +41,7 @@ impl UiSurfaceRuntime<'_> {
             Size<AvailableSpace>,
         ) -> Size<f32>,
     ) -> Result<SurfaceFrameResult, BlueprintError> {
+        input.publish_metrics(self.frame.tree, self.frame.store);
         self.flush(mounts)?;
         Ok(self.finish(input, |input, tree, text| {
             input.layout_with_measure(tree, text, measure);

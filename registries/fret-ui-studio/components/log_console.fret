@@ -6,7 +6,7 @@ style ".studio-console-meta" {
     flex-shrink 0
     font-family $font.mono
     font-size $font.size-sm
-    tabular-nums #true
+    font-variant-numeric tabular
     text-direction ltr
     color $text.muted
     wrap #false
@@ -74,8 +74,8 @@ template "LogConsole" {
             if "{on_clear != null}" id=clear-control {
                 button id=clear part=clear class=studio-console-clear aria-label="{clear_label} {label}" on-click="{on_clear}" {
                     icon "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7" stroke-width=2 \
-                        width=14 height=14 color=$text.secondary pointer-events=none
-                    text value="{clear_label}" font-family=$font.ui font-size=$font.size-sm color=$text.secondary pointer-events=none
+                        width=14 height=14 color=$text.secondary pointer-filter=ignore-tree
+                    text value="{clear_label}" font-family=$font.ui font-size=$font.size-sm color=$text.secondary pointer-filter=ignore-tree
                 }
             }
             slot tools id=slot-tools

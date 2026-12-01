@@ -1,4 +1,4 @@
-style ".app-field" { width "100%"; flex-direction column; gap $space.xs; pointer-events box-none; }
+style ".app-field" { width "100%"; flex-direction column; gap $space.xs; pointer-filter ignore-self; }
 style ".app-field-label" { color $text.primary; font-family $font.ui; font-size $font.size-sm; font-weight 500; }
 style ".app-field-hint" { color $text.muted; font-family $font.ui; font-size $font.size-sm; }
 style ".app-field-hint.invalid" { color $status.danger; }
@@ -27,7 +27,7 @@ style ".app-field-control" {
     font-size $font.size-md
     wrap #false
 }
-style ".app-field-control.numeric" { tabular-nums #true; }
+style ".app-field-control.numeric" { font-variant-numeric tabular; }
 style ".app-number-step" {
     width 24
     height 24

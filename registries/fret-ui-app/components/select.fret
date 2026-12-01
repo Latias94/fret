@@ -36,13 +36,13 @@ template Select {
     use Field id=select-field label="{label}" {
         dropdown id=select class=app-select bind:value="{value}" focusable=#false {
             button id=select-trigger part=trigger class="app-input-group app-select-trigger" labelled-by="{label_ref}" aria-label="{label}: {value ?? 'Choose an option'}" {
-                text id=select-value part=label value="{value ?? 'Choose an option'}" font-family=$font.ui font-size=$font.size-md color=$text.primary pointer-events=none
+                text id=select-value part=label value="{value ?? 'Choose an option'}" font-family=$font.ui font-size=$font.size-md color=$text.primary pointer-filter=ignore-tree
                 icon "m6 9 6 6 6-6" stroke-width=2 width=16 height=16 color=$text.secondary
             }
             box id=select-options part=popup class=app-select-options {
                 for id=select-option-list item=option in="{options}" key=self {
                     box id=select-option part=option class=app-select-option value="{option}" aria-label="{option}" {
-                        text "{option}" font-family=$font.ui font-size=$font.size-md color=$text.primary pointer-events=none
+                        text "{option}" font-family=$font.ui font-size=$font.size-md color=$text.primary pointer-filter=ignore-tree
                     }
                 }
             }

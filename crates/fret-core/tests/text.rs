@@ -581,14 +581,14 @@ fn empty_editor_caret_and_ime_bounds_use_the_resolved_font_size() {
     assert_eq!(query.node, id);
     assert_eq!(query.purpose, ImePurpose::Normal);
     assert_eq!(query.marked_range_utf16, None);
-    assert_eq!(query.cursor_area, Rect::new(13.0, 19.0, 1.0, 22.0));
+    assert_eq!(query.cursor_area, Rect::new(13.0, 38.0, 1.0, 22.0));
 
     let mut out = DrawList::new();
     extract_draw_list(&tree, id, &mut cache, &mut PaintCache::new(), 2.0, &mut out);
     let rect = tree
         .bounds_for_range_utf16(id, fret_core::Utf16Range::new(0, 0), &mut cache)
         .unwrap();
-    assert_eq!((rect.x, rect.y, rect.height), (13.0, 19.0, 22.0));
+    assert_eq!((rect.x, rect.y, rect.height), (13.0, 38.0, 22.0));
     assert!(rect.width > 0.0);
     assert_eq!(tree.ime_query(id, &mut cache).unwrap().cursor_area, rect);
     assert!(
@@ -614,7 +614,7 @@ fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
         .node_mut(id)
         .is_ok_and(|mut node| node.apply_property("wrap", &UiValue::Bool(false)));
     tree.node_mut(root)
-        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 12.0, 80.0, 6.0)))
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 34.0, 80.0, 6.0)))
         .unwrap();
     tree.node_mut(id)
         .and_then(|mut node| node.set_bounds(Rect::new(10.0, 4.0, 32.0, 60.0)))
@@ -640,7 +640,7 @@ fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
     );
     assert_eq!(
         tree.ime_query(root, &mut cache).unwrap().cursor_area,
-        Rect::new(31.0, 12.0, 1.0, 6.0)
+        Rect::new(31.0, 34.0, 1.0, 6.0)
     );
 
     let _ = tree.dispatch(
@@ -664,7 +664,7 @@ fn ime_query_clips_caret_and_marked_text_in_surface_logical_pixels() {
         query.marked_range_utf16,
         Some(fret_core::Utf16Range::new(1, 3))
     );
-    assert_eq!(query.cursor_area, Rect::new(31.0, 12.0, 16.0, 6.0));
+    assert_eq!(query.cursor_area, Rect::new(31.0, 34.0, 16.0, 6.0));
 }
 
 #[test]

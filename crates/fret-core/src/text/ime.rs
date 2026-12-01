@@ -191,13 +191,14 @@ impl UiTree {
             let node = self.focused()?;
             if !self.can_interact_in(root, node, Interaction::Edit) { return None; }
             let edit = self.active_text_edit(node)?;
-            let (geometry, content, [sx, sy]) = text.editor_view(self, root, node)?;
+            let view = text.editor_view(self, root, node)?;
             let marked = edit.marked_range();
             let caret = edit.caret();
             let world = self.node_to_surface(node)?;
-            let candidate = edit.range_bounds(&geometry, marked.clone().unwrap_or(caret..caret))
-                .translated([content.x - sx, content.y - sy]);
-            let area = clip_cursor_area(world.bounds(candidate), world.bounds(content));
+            let candidate = edit.range_bounds(&view.geometry, marked.clone().unwrap_or(caret..caret))
+                .translated(view.origin);
+            let content_clip = self.text_snap(node).map_or(view.content, |snap| snap.rect(view.content));
+            let area = clip_cursor_area(world.bounds(candidate), world.bounds(content_clip));
             let cursor_area = self.clip_in_surface(node).map_or_else(
                 || Rect::new(area.x, area.y, 0.0, 0.0),
                 |clip| clip_cursor_area(area, clip),
@@ -221,9 +222,9 @@ impl UiTree {
         /// Returns a UTF-16 caret index at a surface-space point using the current layout.
         pub fn char_index_for_point_utf16(&self, id: NodeId, point: [f32; 2], text: &mut TextLayoutCache) -> Option<usize> = {
             let edit = self.text_edit(id)?;
-            let (geometry, content, scroll) = text.editor_view(self, self.interaction_root(id), id)?;
-            let [x, y] = self.node_inverse(id)?.point(point);
-            let caret = edit.caret_at(&geometry, scroll, [x - content.x, y - content.y]);
+            let view = text.editor_view(self, self.interaction_root(id), id)?;
+            let point = self.parley_point(id, point, view.origin, view.geometry.layout.scale())?;
+            let caret = edit.caret_at(&view.geometry, point);
             Some(edit.utf16_offset(caret.byte))
         };
         /// Sets the anchor and focus in UTF-16 order, including backwards selections.
@@ -254,8 +255,8 @@ impl UiTree {
         pub fn bounds_for_range_utf16(&self, id: NodeId, range: Utf16Range, text: &mut TextLayoutCache) -> Option<Rect> = {
             let edit = self.text_edit(id)?;
             let bytes = edit.utf16_byte_range(range)?;
-            let (geometry, content, [sx, sy]) = text.editor_view(self, self.interaction_root(id), id)?;
-            let area = edit.range_bounds(&geometry, bytes).translated([content.x - sx, content.y - sy]);
+            let view = text.editor_view(self, self.interaction_root(id), id)?;
+            let area = edit.range_bounds(&view.geometry, bytes).translated(view.origin);
             Some(self.node_to_surface(id)?.bounds(area))
         };
     }
@@ -313,6 +314,7 @@ pub(super) fn byte_range(text: &str, range: Utf16Range) -> Option<Range<usize>> 
 accessors! {
     fn clip_cursor_area(rect: Rect, clip: Rect) -> Rect = {
         let axis = |start: f32, length: f32, lower: f32, upper: f32| {
+            if start >= lower && start + length <= upper { return (start, length); }
             let clipped_start = start.max(lower).min(upper);
             (clipped_start, ((start + length).min(upper) - clipped_start).max(0.0))
         };

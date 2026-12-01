@@ -25,9 +25,9 @@ style ".app-tooltip-label" {
     font-family $font.ui
     font-size $font.size-sm
     font-weight 500
-    pointer-events none
+    pointer-filter ignore-tree
 }
-style ".app-tooltip-icon" { width 14; height 14; color $text.muted; pointer-events none; }
+style ".app-tooltip-icon" { width 14; height 14; color $text.muted; pointer-filter ignore-tree; }
 
 style ".app-tooltip-panel" {
     flex-direction column
@@ -40,7 +40,7 @@ style ".app-tooltip-panel" {
     border-color $border.default
     rim-color $rim.highlight
     radius $radius.sm
-    pointer-events none
+    pointer-filter ignore-tree
 }
 
 style ".app-tooltip-message" {

@@ -124,7 +124,7 @@ impl UiTree {
         }
         let start = match capture.touch_scroll {
             Some(TouchScroll::Active(sample)) => {
-                let delta = delta.map(|value| -value);
+                let delta = self.scroll_drag_delta(capture.spec.target, delta.map(|v| -v))?;
                 self.touch_scroll(capture.spec.target, delta);
                 let sampled = sample.sample(self.input_time(), delta);
                 if let Some(capture) = self.input.captures.iter_mut().find(|c| c.spec.id == id) {
@@ -153,8 +153,8 @@ impl UiTree {
                 press.point
             }
         };
-        let offset = [start[0] - point[0], start[1] - point[1]];
-        let distance = offset[0].hypot(offset[1]);
+        let displacement = [start[0] - point[0], start[1] - point[1]];
+        let distance = displacement[0].hypot(displacement[1]);
         if !distance.is_finite() || distance <= self.gesture_slop(id) {
             return None;
         }
@@ -164,6 +164,7 @@ impl UiTree {
         while let Some(target) = scroll {
             if self.styles.flags[target].scrolls()
                 && self.can_interact_in(root, target, Interaction::Pointer)
+                && let Some(offset) = self.scroll_drag_delta(target, displacement)
             {
                 let moves_axis = self.styles.flags[target]
                     .scroll_axes()
@@ -172,14 +173,14 @@ impl UiTree {
                     .zip(self.scroll_limit(target))
                     .any(|((enabled, delta), limit)| enabled && delta != 0.0 && limit != 0.0);
                 if moves_axis {
-                    fallback = fallback.or(Some(target));
+                    fallback = fallback.or(Some((target, offset, false)));
                 }
                 if self.scroll_by(target, offset, false) {
-                    claimed = Some((target, true));
+                    claimed = Some((target, offset, true));
                     break;
                 }
                 if self.scroll_contains(target, offset) {
-                    claimed = Some((target, false));
+                    claimed = Some((target, offset, false));
                     break;
                 }
             }
@@ -188,7 +189,7 @@ impl UiTree {
             }
             scroll = self.route_parent(target);
         }
-        if let Some((target, moved)) = claimed.or_else(|| fallback.map(|id| (id, false))) {
+        if let Some((target, offset, moved)) = claimed.or(fallback) {
             self.stop_scroll_motion(target);
             if !moved {
                 self.touch_scroll(target, offset);
@@ -215,5 +216,12 @@ impl UiTree {
             return Some(InputResponse::routed(Some(target), true));
         }
         None
+    }
+
+    fn scroll_drag_delta(&self, target: NodeId, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
+        let [a, b, c, d, _, _] = self.node_inverse(target)?.to_cols_array();
+        let delta = [a * x + c * y, b * x + d * y];
+        let roundoff = f32::EPSILON * delta[0].abs().max(delta[1].abs());
+        Some(delta.map(|step| if step.abs() <= roundoff { 0.0 } else { step }))
     }
 }

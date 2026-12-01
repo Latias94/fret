@@ -2,6 +2,7 @@
 
 use crate::{
     SourceSpan,
+    environment::{METRIC_COUNT, NAMES as SURFACE_ENV_NAMES, SurfaceEnvironment},
     expr::{CompiledExpr as Expr, EvalScratch},
     i18n::Localizer,
     macros::{accessors, data_records},
@@ -433,6 +434,8 @@ pub struct DataStore {
     state: StoreState,
     trees: FxHashMap<TreeId, TreeSubscriptions>,
     input_stamps: FxHashMap<TreeId, TreeInput>,
+    surface_env: FxHashMap<(TreeId, NodeId), [PathId; SURFACE_ENV_NAMES.len()]>,
+    surface_removals: FxHashMap<TreeId, RemovalCursor>,
     local_edits: FxHashMap<PathId, LocalEdit>,
     scratch: EvalScratch,
     journal: Option<Journal>,
@@ -444,7 +447,7 @@ pub struct DataStore {
 impl Default for DataStore {
     accessors! {
         fn default() -> Self = Self {
-            id: StoreId(next_id()), value_revision: 0, trees: FxHashMap::default(), input_stamps: FxHashMap::default(), scratch: EvalScratch::default(),
+            id: StoreId(next_id()), value_revision: 0, trees: FxHashMap::default(), input_stamps: FxHashMap::default(), surface_env: FxHashMap::default(), surface_removals: FxHashMap::default(), scratch: EvalScratch::default(),
             journal: None, mounts: FxHashMap::default(), watches: FxHashMap::default(),
             row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(),
             state: StoreState {
@@ -465,6 +468,124 @@ impl fmt::Debug for DataStore {
 }
 impl DataStore {
     pub const INSPECT_COLLECTION_LIMIT: usize = 50;
+
+    /// Publishes changed values to this surface's pre-interned reactive paths.
+    pub fn set_surface_environment(
+        &mut self,
+        tree: &UiTree,
+        surface: NodeId,
+        environment: SurfaceEnvironment,
+    ) {
+        let paths = self.register_surface_environment(tree, surface);
+        self.set_environment_paths(
+            paths.into_iter().zip(
+                environment
+                    .metrics()
+                    .into_iter()
+                    .chain(environment.preferences()),
+            ),
+        );
+    }
+
+    /// Publishes geometry while preserving the surface's existing preferences.
+    pub fn set_surface_metrics(
+        &mut self,
+        tree: &UiTree,
+        surface: NodeId,
+        environment: SurfaceEnvironment,
+    ) {
+        let paths = self.register_surface_environment(tree, surface);
+        self.set_environment_paths(
+            paths[..METRIC_COUNT]
+                .iter()
+                .copied()
+                .zip(environment.metrics()),
+        );
+    }
+
+    fn set_environment_paths(&mut self, values: impl IntoIterator<Item = (PathId, UiValue)>) {
+        for (path, value) in values {
+            if self.public_value(path) != Some(&value) {
+                let _ = self.set(path, value);
+            }
+        }
+    }
+
+    pub fn surface_environment_path(
+        &self,
+        tree: TreeId,
+        surface: NodeId,
+        name: &str,
+    ) -> Option<PathId> {
+        let paths = self.surface_env.get(&(tree, surface))?;
+        let index = SURFACE_ENV_NAMES.iter().position(|&field| field == name)?;
+        Some(paths[index])
+    }
+
+    pub(crate) fn register_surface_environment(
+        &mut self,
+        tree: &UiTree,
+        surface: NodeId,
+    ) -> [PathId; SURFACE_ENV_NAMES.len()] {
+        let owner = tree.id();
+        if let Some(&paths) = self.surface_env.get(&(owner, surface)) {
+            return paths;
+        }
+        self.surface_removals
+            .entry(owner)
+            .or_insert_with(|| tree.removal_cursor());
+        // The surface and authored field name identify the token in `surface_env`.
+        // Anonymous slots keep it outside the global path-name table.
+        let paths = SURFACE_ENV_NAMES.map(|_| {
+            let (id, index) = self.state.interner.insert_anonymous();
+            self.init_path_slot(
+                id,
+                index,
+                PathState {
+                    origin: Token,
+                    ..PathState::default()
+                },
+                Null,
+            );
+            id
+        });
+        self.surface_env.insert((owner, surface), paths);
+        paths
+    }
+
+    pub(crate) fn remove_surface_environment(&mut self, tree: TreeId, surface: NodeId) {
+        if let Some(paths) = self.surface_env.remove(&(tree, surface)) {
+            for path in paths {
+                self.reset_source(path);
+                self.state.topology.1.remove(&path);
+                let index = self.state.interner.remove(path, true);
+                self.state.paths[index] = PathState::default();
+                self.state.values[index] = Null;
+            }
+        }
+    }
+
+    fn prune_surface_environments(&mut self, tree: &UiTree) {
+        let owner = tree.id();
+        let Some(cursor) = self.surface_removals.get_mut(&owner) else {
+            return;
+        };
+        let gone: SmallVec<[_; 4]> = match tree.drain_removals(cursor) {
+            Ok(removed) => removed
+                .filter(|&surface| self.surface_env.contains_key(&(owner, surface)))
+                .collect(),
+            Err(_) => self
+                .surface_env
+                .keys()
+                .filter_map(|&(id, surface)| {
+                    (id == owner && tree.kind(surface).is_none()).then_some(surface)
+                })
+                .collect(),
+        };
+        for surface in gone {
+            self.remove_surface_environment(owner, surface);
+        }
+    }
 
     /// A change detector for hosts that schedule binding flushes on demand.
     pub fn value_revision(&self) -> u64 {
@@ -805,8 +926,10 @@ impl DataStore {
                     changes.remove(&path);
                     continue;
                 }
-                if slot.origin == Asset || self.state.projections.contains_key(&path)
-                    || self.resolve_path(path).is_some_and(is_system_token) { return Err(StoreError::InvalidPath(path)); }
+                let system = self.resolve_path(path).map_or(slot.origin == Token, is_system_token);
+                if slot.origin == Asset || self.state.projections.contains_key(&path) || system {
+                    return Err(StoreError::InvalidPath(path));
+                }
                 if slot.extern_refs.is_some() { return Err(StoreError::Extern(path)); }
                 changes.insert(path, replacement);
             }
@@ -1003,6 +1126,7 @@ impl DataStore {
         };
         pub(crate) fn evaluate_derived(&mut self, tree: &mut UiTree) -> usize = {
             self.reap_dropped_mounts();
+            self.prune_surface_environments(tree);
             self.sync_tree_tokens(tree);
             self.sync_localizer();
             self.sync_tree_language(tree);
@@ -1350,6 +1474,7 @@ impl DataStore {
     pub fn remove_tree(&mut self, tree: TreeId) {
         self.trees.remove(&tree);
         self.input_stamps.remove(&tree);
+        self.surface_removals.remove(&tree);
         self.local_edits.retain(|_, edit| edit.owner.0 != tree);
         let mounts: Vec<_> = self
             .mounts
@@ -1358,6 +1483,14 @@ impl DataStore {
             .collect();
         for token in mounts {
             self.remove_mount(token);
+        }
+        let surfaces: SmallVec<[_; 4]> = self
+            .surface_env
+            .keys()
+            .filter_map(|&(owner, surface)| (owner == tree).then_some(surface))
+            .collect();
+        for surface in surfaces {
+            self.remove_surface_environment(tree, surface);
         }
         self.reap_dropped_mounts();
     }

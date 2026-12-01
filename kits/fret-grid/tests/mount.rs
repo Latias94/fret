@@ -15,12 +15,13 @@ use fret_grid::{
 
 const SOURCE: &str = r#"
     template AssetGrid {
-        data_grid id=assets tile-width="{tile}" tile-height=20 header-height=8 width=90 height=60 overflow=clip
+        data_grid id=assets tile-width="{tile}" tile-height=20 header-height=8 width=90 height=60 clip-children=#true
     }
 "#;
 const TRACK_CHANGES: MountOptions = MountOptions {
     namespace: None,
     track_changes: true,
+    environment: fret_data::patch::EnvironmentScope::Surface,
 };
 
 #[test]
@@ -309,8 +310,8 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
     let source = SOURCE
         .replace("id=assets tile-width=\"{tile}\"", "tile-width=30")
         .replace(
-            "overflow=clip",
-            "overflow=clip\n        box id=landing focusable=#true",
+            "clip-children=#true",
+            "clip-children=#true\n        box id=landing focusable=#true",
         );
     let document = || parse_blueprint(&source).unwrap();
     let mut mount = document()

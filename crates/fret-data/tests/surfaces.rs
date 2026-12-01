@@ -1,0 +1,396 @@
+use fret_core::layout::{LayoutPass, RootSizing, ViewportMetrics};
+use fret_core::text::TextLayoutCache;
+use fret_core::{UiScalePolicy, UiScaleSnap, UiTree};
+use fret_data::frame::SurfaceFrameInput;
+use fret_data::{
+    ColorScheme, DataStore, SurfaceEnvironment, UiValue, parse_blueprint,
+    patch::{EnvironmentScope, MountOptions},
+};
+use fret_render::Color;
+
+#[test]
+fn reverse_flush_of_surfaces_sharing_a_tree_and_store_keeps_each_environment() {
+    let source = parse_blueprint(
+        r##"
+        theme light color-scheme=light { marker "#ffffff"; }
+        theme dark color-scheme=dark { marker "#101010"; }
+        template Surface {
+            box width="100vw" height=24 bg=$marker
+            box width=$env.vw height=$env.safe-top
+            box id=compact width=2 height=2 when="{$env.bp == 'sm'}"
+            box id=contrast width=3 height=3 when="{$env.high-contrast}"
+        }
+    "##,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut one = source
+        .mount(&mut tree, &mut store, "Surface", Default::default())
+        .unwrap();
+    let mut two = source
+        .mount(&mut tree, &mut store, "Surface", Default::default())
+        .unwrap();
+    for root in [one.root(), two.root()] {
+        tree.node_mut(root)
+            .unwrap()
+            .edit_style(|style| {
+                style.flex_direction = fret_core::layout::FlexDirection::Column;
+            })
+            .unwrap();
+    }
+    let configs = [
+        (
+            one.root(),
+            [400.0, 210.0],
+            1.0,
+            4.0,
+            ColorScheme::Light,
+            false,
+            "sm",
+            Color::WHITE,
+        ),
+        (
+            two.root(),
+            [1600.0, 900.0],
+            2.0,
+            16.0,
+            ColorScheme::Dark,
+            true,
+            "md",
+            Color::from_srgb8(16, 16, 16, 255),
+        ),
+    ];
+    let mut text = TextLayoutCache::new();
+    for &(root, extent, dpi, inset, scheme, contrast, _, _) in &configs {
+        let safe = fret_core::layout::Edges {
+            top: inset,
+            ..Default::default()
+        };
+        let mapping =
+            UiScalePolicy::NativeDpi.resolve(extent, dpi, 1.0, UiScaleSnap::Continuous, safe);
+        let mut environment = SurfaceEnvironment::for_mapping(mapping);
+        environment.color_scheme = Some(scheme);
+        environment.high_contrast = contrast;
+        store.set_surface_environment(&tree, root, environment);
+        let revision = store.value_revision();
+        store.set_surface_environment(&tree, root, environment);
+        assert_eq!(store.value_revision(), revision);
+        let input =
+            SurfaceFrameInput::new(root, mapping.viewport(), dpi, 0.0).with_mapping(mapping);
+        input.layout(&mut tree, &mut text);
+    }
+    two.flush(&mut tree, &mut store).unwrap();
+    one.flush(&mut tree, &mut store).unwrap();
+    for &(root, extent, dpi, inset, scheme, contrast, breakpoint, color) in &configs {
+        let mapping = tree.surface_mapping(root).unwrap();
+        let width = extent[0] / dpi;
+        let top = inset / dpi;
+        assert_eq!(mapping.viewport().size[0], width);
+        SurfaceFrameInput::new(root, mapping.viewport(), dpi, 0.0)
+            .with_mapping(mapping)
+            .layout(&mut tree, &mut text);
+        let children = tree.children(root);
+        assert_eq!(children.len(), 3);
+        assert_eq!(
+            tree.key(children[2]),
+            Some(if contrast { "contrast" } else { "compact" })
+        );
+        assert_eq!(tree.bounds(children[0]).unwrap().width, width);
+        assert_eq!(tree.bounds(children[1]).unwrap().width, width);
+        assert_eq!(tree.bounds(children[1]).unwrap().height, top);
+        assert_eq!(tree.style(children[0]).unwrap().background, color);
+        for (key, value) in [
+            ("$env.vw", UiValue::F64(width.into())),
+            ("$env.bp", breakpoint.into()),
+            ("$env.safe-area", UiValue::Vec4([top, 0.0, 0.0, 0.0])),
+            (
+                "$env.color-scheme",
+                if scheme == ColorScheme::Light {
+                    "light"
+                } else {
+                    "dark"
+                }
+                .into(),
+            ),
+            ("$env.high-contrast", UiValue::Bool(contrast)),
+            ("$env.dpi", UiValue::F64(dpi.into())),
+            ("$env.scale", UiValue::F64(dpi.into())),
+        ] {
+            let path = store
+                .surface_environment_path(tree.id(), root, key)
+                .unwrap();
+            assert_eq!(store.get(path), Some(&value), "{key}");
+        }
+    }
+    assert_ne!(
+        store.surface_environment_path(tree.id(), one.root(), "$env.vw"),
+        store.surface_environment_path(tree.id(), two.root(), "$env.vw")
+    );
+}
+
+#[test]
+fn environment_is_available_to_initial_state_and_retires_with_the_surface() {
+    let program = parse_blueprint(
+        r#"
+        state initial "{$env.vw}"
+        template Content {
+            box id=present width="{initial}" when="{$env.vw > 0}"
+        }
+    "#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let environment = SurfaceEnvironment::new(ViewportMetrics::new([400.0, 250.0]), 1.0, 1.0);
+    let mut owner = program
+        .mount(
+            &mut tree,
+            &mut store,
+            "Content",
+            MountOptions {
+                environment: EnvironmentScope::Initial(environment),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let root = owner.root();
+    let path = store
+        .surface_environment_path(tree.id(), root, "$env.vw")
+        .unwrap();
+    let mut sibling = program
+        .mount(
+            &mut tree,
+            &mut store,
+            "Content",
+            MountOptions {
+                environment: EnvironmentScope::Shared(root),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(sibling.presenting_surface(), root);
+    let node = tree.children(sibling.root())[0];
+    assert_eq!(
+        sibling.active_prop(&store, node, "width"),
+        Some(UiValue::Length(fret_core::layout::Length::Px(400.0)))
+    );
+    owner.unmount(&mut tree, &mut store);
+    assert!(sibling.flush(&mut tree, &mut store).is_err());
+    assert_eq!(store.get(path), None);
+
+    let independent = program
+        .mount(
+            &mut tree,
+            &mut store,
+            "Content",
+            MountOptions {
+                environment: EnvironmentScope::Initial(environment),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let other = independent.root();
+    let path = store
+        .surface_environment_path(tree.id(), other, "$env.vw")
+        .unwrap();
+    assert!(tree.remove_subtree(other));
+    drop(independent);
+    store.flush(&mut tree);
+    assert_eq!(store.get(path), None);
+    assert_eq!(
+        store.surface_environment_path(tree.id(), other, "$env.vw"),
+        None
+    );
+}
+
+#[test]
+fn world_glyph_density_leaves_the_environment_unchanged() {
+    use fret_core::{NodeKind, NodeStyle};
+    use fret_render::UiSurface;
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut store = DataStore::new();
+    let viewport = ViewportMetrics::new([480.0, 240.0]);
+    let input = |raster_scale| {
+        SurfaceFrameInput::new(root, viewport, raster_scale, 0.0).for_surface(
+            UiSurface::WorldSpace3D {
+                width: 480.0,
+                height: 240.0,
+                pixels_per_unit: 100.0,
+                raster_scale,
+                model_matrix: [[0.0; 4]; 4],
+            },
+        )
+    };
+    input(1.0).publish_metrics(&tree, &mut store);
+    let revision = store.value_revision();
+    input(2.0).publish_metrics(&tree, &mut store);
+    assert_eq!(store.value_revision(), revision);
+    for name in ["$env.dpi", "$env.scale"] {
+        let path = store
+            .surface_environment_path(tree.id(), root, name)
+            .unwrap();
+        assert_eq!(store.get(path), Some(&UiValue::F64(1.0)));
+    }
+}
+
+#[test]
+fn one_template_sizes_as_surface_pane_intrinsic_row_and_popup() {
+    let program = parse_blueprint(
+        r#"
+        template Content { box id=content width=44 height=28; }
+    "#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let view = ViewportMetrics::new([200.0, 100.0]);
+    for (sizing, expected) in [
+        (RootSizing::Surface, [200.0, 100.0]),
+        (RootSizing::Pane, [1.0, 100.0]),
+        (RootSizing::IntrinsicCrossFill, [200.0, 28.0]),
+        (RootSizing::Intrinsic { max: None }, [44.0, 28.0]),
+        (
+            RootSizing::Intrinsic {
+                max: Some([36.0, 24.0]),
+            },
+            [36.0, 24.0],
+        ),
+    ] {
+        let root = program
+            .mount(&mut tree, &mut store, "Content", Default::default())
+            .unwrap()
+            .root();
+        if matches!(sizing, RootSizing::Surface | RootSizing::Pane) {
+            use fret_core::layout::Length;
+            tree.node_mut(root)
+                .unwrap()
+                .edit_style(|style| {
+                    style.width = Length::Percent(100.0);
+                    style.height = Length::Percent(100.0);
+                    style.flex_shrink = 0.0;
+                })
+                .unwrap();
+            if sizing == RootSizing::Pane {
+                use fret_core::{NodeKind, NodeStyle};
+                let pane = tree.spawn(
+                    NodeKind::Box,
+                    NodeStyle::default().with(|style| {
+                        style.width = Length::Px(3.0);
+                        style.height = Length::Px(100.0);
+                        style.padding.start = Length::Px(1.0);
+                        style.padding.end = Length::Px(1.0);
+                    }),
+                );
+                tree.append_child(pane, root).unwrap();
+            }
+        }
+        tree.layout(LayoutPass::new(view).for_root(root, sizing));
+        let bounds = tree.bounds(root).unwrap();
+        assert_eq!([bounds.width, bounds.height], expected, "{sizing:?}");
+    }
+}
+
+#[test]
+fn setting_geometry_reextracts_the_current_surface() {
+    use fret_core::{NodeKind, NodeStyle, layout::Length, paint::PaintCache};
+    use fret_data::frame::SurfaceFrame;
+    use fret_render::{DrawCmd, DrawList, Rect};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(10.0);
+            style.height = Length::Px(10.0);
+            style.background = Color::WHITE;
+        }),
+    );
+    let mut store = DataStore::new();
+    let mut text = TextLayoutCache::new();
+    let mut cache = PaintCache::new();
+    let mut draw = DrawList::new();
+    let input = SurfaceFrameInput::new(root, ViewportMetrics::new([80.0; 2]), 1.0, 0.0);
+    let mut frame = |tree: &mut UiTree| {
+        SurfaceFrame {
+            tree,
+            store: &mut store,
+            text: &mut text,
+            paint_cache: &mut cache,
+            draw_list: &mut draw,
+        }
+        .step(input, [], |_| {})
+        .unwrap()
+        .repainted
+    };
+    assert!(frame(&mut tree));
+    assert!(!frame(&mut tree));
+    let moved = Rect::new(20.0, 16.0, 10.0, 10.0);
+    tree.node_mut(root).unwrap().set_bounds(moved).unwrap();
+    assert!(frame(&mut tree));
+    assert!(matches!(draw.commands(), [DrawCmd::SdfQuad { bounds, .. }] if *bounds == moved));
+}
+
+#[test]
+fn laid_out_surfaces_snap_their_clip_edges_independently() {
+    use fret_core::behaviors::{Layer, LayerKind};
+    use fret_core::{ActionId, EventKind, NodeKind, NodeStyle, PointerEvents, layout::Length};
+
+    let mut tree = UiTree::new();
+    let mut text = TextLayoutCache::new();
+    let add_surface = |tree: &mut UiTree, text: &mut TextLayoutCache, scale| {
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(10.3);
+                style.height = Length::Px(4.0);
+                style.clip_children = true;
+                style.pointer_events = PointerEvents::BoxNone;
+            }),
+        );
+        let child = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(14.0);
+                    style.height = Length::Px(4.0);
+                    style.flex_shrink = 0.0;
+                }),
+            )
+            .unwrap();
+        tree.set_event_actions(child, &[(EventKind::Click, ActionId(1))]);
+        let mapping = UiScalePolicy::NativeDpi.resolve(
+            [40.0; 2],
+            scale,
+            1.0,
+            UiScaleSnap::Continuous,
+            Default::default(),
+        );
+        SurfaceFrameInput::new(root, mapping.viewport(), scale, 0.0)
+            .with_mapping(mapping)
+            .layout(tree, text);
+        (root, child)
+    };
+    let (one, _) = add_surface(&mut tree, &mut text, 1.0);
+    let (two, child) = add_surface(&mut tree, &mut text, 2.0);
+    assert_eq!(tree.hit_test(one, [10.25, 2.0]), None);
+    assert_eq!(tree.hit_test(two, [10.25, 2.0]), Some(child));
+    let two_mapping = tree.surface_mapping(two);
+    tree.append_child(two, one).unwrap();
+    assert_eq!(tree.surface_mapping(one), two_mapping);
+
+    let (overlay, item) = add_surface(&mut tree, &mut text, 1.0);
+    assert_ne!(tree.surface_mapping(overlay), two_mapping);
+    tree.open_layer(two, Layer::new(overlay, LayerKind::Popover))
+        .unwrap();
+    assert_eq!(tree.surface_mapping(overlay), two_mapping);
+    assert_eq!(tree.surface_mapping(item), two_mapping);
+}

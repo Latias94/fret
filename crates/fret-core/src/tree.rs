@@ -29,7 +29,7 @@ use crate::semantics::{A11yChange, A11yChanges, SemanticsNode};
 pub use crate::state::PseudoState;
 use crate::{
     spatial::SpatialCache,
-    text::{RichText, TextContent, TextEditState, TextStyle},
+    text::{RichText, TextContent, TextEditState, TextStyle, TextVerticalAlign},
     value::{UiValue, update, update_str},
 };
 
@@ -78,7 +78,13 @@ const TEXT_LAYOUT: Dirty = Dirty::LAYOUT.union(Dirty::PAINT);
 
 records! {
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
-    pub enum PointerEvents { #[default] Auto, BoxNone, None }
+    pub enum PointerEvents {
+        #[default] Auto,
+        BoxNone,
+        None,
+        /// Handles pointer input and prevents it from bubbling to outer nodes.
+        Stop,
+    }
     #[derive(Clone, PartialEq)]
     /// Compact node kind distinguishing rendering and interaction semantics.
     pub enum NodeKind {
@@ -394,6 +400,7 @@ tree_columns! {
         keys: SparseSecondaryMap<NodeId, SmolStr>,
         child_lists: SparseSecondaryMap<NodeId, SmallVec<[NodeId; 4]>>,
         pub(crate) text_styles: SparseSecondaryMap<NodeId, TextStyle> => text_style -> Option<&TextStyle>,
+        pub(crate) text_alignments: SparseSecondaryMap<NodeId, TextVerticalAlign>,
         pub(crate) material_parameters: SparseSecondaryMap<NodeId, MaterialParameters>,
         pub(crate) pseudo: NodeMap<PseudoState> => pseudo_state -> PseudoState [copied, unwrap_or_default],
         pub(crate) local_pseudo: SparseSecondaryMap<NodeId, PseudoState>,
@@ -446,6 +453,28 @@ pub(crate) fn update_sparse<T: PartialEq>(
 }
 
 impl UiTree {
+    pub(crate) fn text_semantics_dirty(
+        &self,
+        id: NodeId,
+        old: Option<&SemanticsNode>,
+        new: Option<&SemanticsNode>,
+    ) -> DirtyFlags {
+        if self.kind(id).and_then(NodeKind::text_content).is_none() {
+            return DirtyFlags::empty();
+        }
+        let edit = self.text_edit(id);
+        let align =
+            |semantics| TextVerticalAlign::resolve(self.text_alignments.get(id), edit, semantics);
+        let changed = self.children(id).is_empty() && align(old) != align(new)
+            || crate::text::TextPresentation::placeholder(edit, old)
+                != crate::text::TextPresentation::placeholder(edit, new);
+        if changed {
+            TEXT_LAYOUT
+        } else {
+            DirtyFlags::empty()
+        }
+    }
+
     /// Schedules a paint-only redraw for a live node on the next frame.
     /// Requests coalesce across nodes and survive layout, motion ticks, and `clear_dirty`.
     /// This does not dirty the current frame; use `mark_dirty(id, DirtyFlags::PAINT)` for that.
@@ -530,6 +559,7 @@ impl UiTree {
         pub(crate) fn paint_order_revision(&self) -> u64 = self.paint_order_revision;
         pub(crate) fn invalidate_paint_order(&mut self) -> () = {
             self.dirty_visuals = true;
+            self.layout.dirty_all_surfaces();
             self.paint_order_revision = self.paint_order_revision.wrapping_add(1);
         };
         /// Overrides the default shaping properties for a text node.
@@ -589,6 +619,7 @@ impl UiTree {
             let local = self.relative_bounds(id, rect);
             if self.write_local_bounds(id, local) {
                 self.dirty_visuals = true;
+                self.layout.dirty_surface(id, &self.layers);
                 self.invalidate_pointer_geometry();
                 self.invalidate_affines();
             }
@@ -747,7 +778,7 @@ impl UiTree {
     fn remove_detached_subtrees(&mut self, mut stack: SmallVec<[NodeId; 16]>) {
         let record_removals = self.removals.begin();
         while let Some(curr) = stack.pop() {
-            self.a11y_changes.record(curr, A11yChange::Removed);
+            self.a11y_changes.remove_node(curr);
             self.remove_input_node(curr);
             self.remove_focus_node(curr);
             self.motion.remove(curr);
@@ -929,7 +960,7 @@ impl UiTree {
     pub(crate) fn set_style(&mut self, id: NodeId, mut style: NodeStyle) -> Result<(), TreeError> {
         self.kind(id).ok_or(TreeError::MissingNode)?;
         self.motion.retarget_style(id, &mut self.styles, &mut style);
-        let old = self.styles.keys(id);
+        let old = self.styles.keys(id, self.layout.direction(id));
         let flags = self.styles.replace(id, style);
         self.finish_style_change(id, old, flags);
         Ok(())
@@ -961,7 +992,7 @@ impl UiTree {
         if flags.is_empty() {
             return false;
         }
-        let new = self.styles.keys(id);
+        let new = self.styles.keys(id, self.layout.direction(id));
         if (old.order.1 == 0) != (new.order.1 == 0)
             && let Some(parent) = self.parent(id)
         {
@@ -1015,12 +1046,33 @@ impl UiTree {
                 return changed;
             }
         }
-        let old = self.styles.keys(id);
+        let old = self.styles.keys(id, self.layout.direction(id));
         if let Some(flags) = self.styles.apply_property(id, prop, value) {
             return self.finish_style_change(id, old, flags);
         }
         if self.kinds[id].text_content().is_none() {
             return false;
+        }
+        match prop {
+            "vertical-align" => {
+                let align = match (value, value.as_str()) {
+                    (UiValue::Null, _) => None,
+                    (_, Some("top")) => Some(TextVerticalAlign::Top),
+                    (_, Some("center")) => Some(TextVerticalAlign::Center),
+                    (_, Some("bottom")) => Some(TextVerticalAlign::Bottom),
+                    _ => return false,
+                };
+                return self.set_text_vertical_align(id, align);
+            }
+            "placeholder" => {
+                let hint = match value {
+                    UiValue::Str(s) if !s.is_empty() => Some(SmolStr::from(s.clone())),
+                    UiValue::Null | UiValue::Str(_) => None,
+                    _ => return false,
+                };
+                return self.set_text_placeholder(id, hint);
+            }
+            _ => {}
         }
         let mut default = None;
         let stored = self.text_styles.get_mut(id);
@@ -1060,7 +1112,10 @@ impl UiTree {
                 self.dirty_queue.push(id);
             }
             entry.insert(flags);
-            self.dirty_visuals |= flags.intersects(TEXT_LAYOUT);
+            if flags.intersects(TEXT_LAYOUT) {
+                self.dirty_visuals = true;
+                self.layout.dirty_surface(id, &self.layers);
+            }
             if flags.contains(DirtyFlags::A11Y)
                 || flags.contains(TEXT_LAYOUT) && self.kinds[id].text_content().is_some()
             {

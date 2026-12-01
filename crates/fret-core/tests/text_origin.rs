@@ -1,0 +1,410 @@
+use fret_core::{
+    ChangeSource, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, UiTree,
+    UiValue, Utf16Range,
+    layout::{
+        AlignItems, AlignSelf, EdgeInsets, FlexDirection, LayoutPass, Length, ViewportMetrics,
+    },
+    paint::{PaintCache, extract_draw_list},
+    semantics::{SemanticsNode, SemanticsRole},
+    text::{TextLayoutCache, TextVerticalAlign},
+};
+use fret_render::{DrawCmd, DrawList, Rect, UiSurface};
+
+#[track_caller]
+fn near(actual: f32, expected: f32) {
+    assert!((actual - expected).abs() < 0.001, "{actual} vs {expected}");
+}
+
+fn paint(tree: &UiTree, root: NodeId, cache: &mut TextLayoutCache, scale: f32) -> DrawList {
+    let mut draw = DrawList::new();
+    extract_draw_list(tree, root, cache, &mut PaintCache::new(), scale, &mut draw);
+    draw
+}
+
+#[test]
+fn glyph_selection_pointer_and_ime_use_the_same_physical_origin() {
+    // The final case separates presentation density from glyph raster density.
+    for (density, raster) in [(1.0, 1.0), (1.5, 1.5), (2.0, 2.0), (1.5, 2.0)] {
+        let mut tree = UiTree::new();
+        let field = tree.spawn(
+            NodeKind::Text("ABC".into()),
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(90.0);
+                style.height = Length::Px(53.4);
+                style.inset.start = Length::Px(2.4);
+                style.inset.top = Length::Px(3.3);
+                style.padding = EdgeInsets::all(Length::Px(1.2));
+                style.focusable = true;
+            }),
+        );
+        tree.set_text_input(field, Some(Default::default()));
+        assert!(tree.set_focus_in(field, field));
+        let mut cache = TextLayoutCache::new();
+        cache.register_font_bytes(font_test_data::AHEM);
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([160.0, 90.0]))
+                .with_text(&mut cache, raster)
+                .for_surface(UiSurface::ScreenOverlay {
+                    width: 160.0,
+                    height: 90.0,
+                    scale_factor: density,
+                }),
+        );
+        let content = tree.content_bounds(field).unwrap();
+        let snap = |v: f32| (v * density).round() / density;
+        let x = snap(content.x);
+        let y = snap(content.y + (content.height - 16.0) / 2.0);
+        let relative_baseline = cache.shape_glyph_runs(
+            (tree.id(), field),
+            "ABC",
+            fret_core::text::TextStyle::default().resolve(
+                fret_core::layout::Direction::Ltr,
+                None,
+                16.0,
+            ),
+            None,
+            raster,
+        )[0]
+        .y;
+        assert!(tree.set_text_selection_utf16(field, [0, 0]));
+        let draw = paint(&tree, field, &mut cache, raster);
+        near(draw.glyphs()[0].x, x);
+        near(draw.glyphs()[0].y, y + relative_baseline);
+        let caret = tree.ime_query(field, &mut cache).unwrap().cursor_area;
+        near(caret.x, x);
+        near(caret.y, y);
+        assert!(
+            draw.commands()
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCmd::SdfQuad { bounds, .. } if *bounds == caret))
+        );
+
+        let point = [x + 17.0, y + 8.0];
+        assert_eq!(
+            tree.char_index_for_point_utf16(field, point, &mut cache),
+            Some(1)
+        );
+        for pressed in [true, false] {
+            let event = if pressed {
+                InputEvent::PointerDown {
+                    id: PointerId::Mouse,
+                    button: PointerButton::Primary,
+                    point,
+                }
+            } else {
+                InputEvent::PointerUp {
+                    id: PointerId::Mouse,
+                    button: PointerButton::Primary,
+                    point,
+                }
+            };
+            let _ = tree.dispatch(field, event, Default::default());
+        }
+        assert_eq!(
+            tree.selected_range_utf16(field),
+            Some(Utf16Range::new(1, 1))
+        );
+        assert!(tree.set_text_selection_utf16(field, [1, 2]));
+        let range = tree
+            .bounds_for_range_utf16(field, Utf16Range::new(1, 2), &mut cache)
+            .unwrap();
+        near(range.x, x + 16.0);
+        near(range.y, y);
+        let draw = paint(&tree, field, &mut cache, raster);
+        assert!(draw.commands().iter().any(|cmd| matches!(cmd, DrawCmd::SdfQuad { bounds, fill, .. } if *bounds == range && fill.a == 0.25)));
+        let _ = tree.dispatch(
+            field,
+            InputEvent::ImePreedit {
+                text: "Z".into(),
+                selection_utf16: None,
+            },
+            Default::default(),
+        );
+        let query = tree.ime_query(field, &mut cache).unwrap();
+        assert_eq!(query.marked_range_utf16, Some(Utf16Range::new(1, 2)));
+        assert_eq!(query.cursor_area, range);
+    }
+}
+
+#[test]
+fn mixed_font_row_aligns_the_first_painted_baseline_including_padding_and_centering() {
+    let mut tree = UiTree::new();
+    let row = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|s| {
+            s.flex_direction = FlexDirection::Row;
+            s.align_items = AlignItems::START;
+        }),
+    );
+    let child = |tree: &mut UiTree, value: &str, height, top| {
+        tree.spawn_child(
+            row,
+            NodeKind::Text(value.into()),
+            NodeStyle::default().with(|s| {
+                s.align_self = Some(AlignSelf::BASELINE);
+                s.width = Length::Px(100.0);
+                s.height = Length::Px(height);
+                s.padding.top = Length::Px(top);
+            }),
+        )
+        .unwrap()
+    };
+    let label = child(&mut tree, "A\nA", 60.0, 4.0);
+    let field = child(&mut tree, "1", 48.0, 2.0);
+    let button = child(&mut tree, "B", 76.0, 7.0);
+    tree.set_text_input(field, Some(Default::default()));
+    tree.node_mut(button)
+        .unwrap()
+        .set_semantics(Some(SemanticsNode::new(SemanticsRole::Button)))
+        .unwrap();
+    for (id, font, size) in [
+        (label, "Noto Sans", 25),
+        (field, "Ahem", 16),
+        (button, "Ahem", 21),
+    ] {
+        let mut node = tree.node_mut(id).unwrap();
+        assert!(node.apply_property("font-family", &UiValue::Str(font.into())));
+        let _ = node.apply_property("font-size", &UiValue::I64(size));
+    }
+    assert_eq!(tree.text_vertical_align(label), TextVerticalAlign::Top);
+    assert_eq!(tree.text_vertical_align(field), TextVerticalAlign::Center);
+    assert_eq!(tree.text_vertical_align(button), TextVerticalAlign::Center);
+    let mut cache = TextLayoutCache::new();
+    cache.register_font_bytes(font_test_data::AHEM);
+    cache.register_font_bytes(ttf_noto_sans::REGULAR);
+    for scale in [1.0, 1.5, 2.0] {
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([400.0, 140.0])).with_text(&mut cache, scale),
+        );
+        let label = paint(&tree, label, &mut cache, scale);
+        let numeric = paint(&tree, field, &mut cache, scale);
+        let action = paint(&tree, button, &mut cache, scale);
+        assert_ne!(
+            label.glyphs()[0].key.font_id,
+            numeric.glyphs()[0].key.font_id
+        );
+        assert!(label.glyphs().last().unwrap().y > label.glyphs()[0].y);
+        near(numeric.glyphs()[0].y, label.glyphs()[0].y);
+        near(action.glyphs()[0].y, label.glyphs()[0].y);
+    }
+}
+
+#[test]
+fn semantic_role_and_explicit_alignment_refresh_a_warm_baseline() {
+    use fret_core::DirtyFlags;
+    let mut tree = UiTree::new();
+    let id = tree.spawn(
+        NodeKind::Text("A".into()),
+        NodeStyle::default().with(|style| {
+            style.height = Length::Px(48.0);
+            style.width = Length::Px(100.0);
+        }),
+    );
+    let mut cache = TextLayoutCache::new();
+    cache.register_font_bytes(font_test_data::AHEM);
+    let frame = |tree: &mut UiTree, cache: &mut TextLayoutCache| {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 80.0])).with_text(cache, 1.0));
+        let baseline = paint(tree, id, cache, 1.0).glyphs()[0].y;
+        tree.clear_dirty();
+        baseline
+    };
+    let top = frame(&mut tree, &mut cache);
+    tree.node_mut(id)
+        .unwrap()
+        .set_semantics(Some(SemanticsNode::new(SemanticsRole::Button)))
+        .unwrap();
+    assert!(
+        tree.dirty_flags(id)
+            .contains(DirtyFlags::PAINT | DirtyFlags::LAYOUT)
+    );
+    near(frame(&mut tree, &mut cache), top + 16.0);
+    assert!(
+        tree.node_mut(id)
+            .unwrap()
+            .apply_property("vertical-align", &UiValue::Str("top".into()))
+    );
+    near(frame(&mut tree, &mut cache), top);
+    tree.node_mut(id)
+        .unwrap()
+        .set_semantics(Some(
+            SemanticsNode::new(SemanticsRole::Button).with(|s| s.label = Some("Label".into())),
+        ))
+        .unwrap();
+    assert_eq!(tree.dirty_flags(id), DirtyFlags::A11Y);
+    assert!(
+        tree.node_mut(id)
+            .unwrap()
+            .apply_property("vertical-align", &UiValue::Null)
+    );
+    near(frame(&mut tree, &mut cache), top + 16.0);
+}
+
+#[test]
+fn querying_two_roots_in_reverse_uses_each_roots_raster_metrics_and_origin() {
+    use fret_core::layout::RootSizing;
+    let mut tree = UiTree::new();
+    let mut cache = TextLayoutCache::new();
+    cache.register_font_bytes(font_test_data::AHEM);
+    let mut fields = Vec::new();
+    for scale in [2.0, 1.0] {
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let field = tree
+            .spawn_child(
+                root,
+                NodeKind::Text("A".into()),
+                NodeStyle::default().with(|s| {
+                    s.width = Length::Px(72.0);
+                    s.height = Length::Px(50.7);
+                    s.padding.top = Length::Px(1.7);
+                }),
+            )
+            .unwrap();
+        tree.set_text_input(field, Some(Default::default()));
+        assert!(
+            tree.node_mut(field)
+                .unwrap()
+                .apply_property("font-size", &UiValue::F64(15.25))
+        );
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([140.0, 80.0]))
+                .for_root(root, RootSizing::Surface)
+                .with_text(&mut cache, scale),
+        );
+        let rect = tree
+            .bounds_for_range_utf16(field, Utf16Range::new(0, 1), &mut cache)
+            .unwrap();
+        fields.push((field, rect));
+    }
+    assert_ne!(fields[0].1, fields[1].1);
+    for (field, expected) in fields.into_iter().rev() {
+        assert_eq!(
+            tree.bounds_for_range_utf16(field, Utf16Range::new(0, 1), &mut cache),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn active_preedit_tracks_ancestor_scroll_without_repainting_or_layout() {
+    use fret_core::layout::Overflow;
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|s| {
+            s.flex_direction = FlexDirection::Column;
+            s.overflow_y = Overflow::Scroll;
+            s.width = Length::Px(120.0);
+            s.height = Length::Px(50.0);
+        }),
+    );
+    let child = |tree: &mut UiTree, kind, height| {
+        tree.spawn_child(
+            root,
+            kind,
+            NodeStyle::default().with(|s| {
+                s.focusable = true;
+                s.flex_shrink = 0.0;
+                s.height = Length::Px(height);
+            }),
+        )
+        .unwrap()
+    };
+    child(&mut tree, NodeKind::Box, 8.0);
+    let field = child(&mut tree, NodeKind::Text("A".into()), 32.0);
+    child(&mut tree, NodeKind::Box, 64.0);
+    tree.set_text_input(field, Some(Default::default()));
+    assert!(tree.set_focus_in(root, field));
+    let mut cache = TextLayoutCache::new();
+    cache.register_font_bytes(font_test_data::AHEM);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 80.0])).with_text(&mut cache, 1.5));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::ImePreedit {
+            text: "Z".into(),
+            selection_utf16: None,
+        },
+        Default::default(),
+    );
+    let before = tree.ime_query(root, &mut cache).unwrap();
+    assert_eq!(before.marked_range_utf16, Some(Utf16Range::new(1, 2)));
+    assert!(tree.set_scroll_offset(root, [0.0, 6.5]));
+    let after = tree.ime_query(root, &mut cache).unwrap();
+    near(
+        after.cursor_area.y,
+        ((before.cursor_area.y - 6.5) * 1.5).round() / 1.5,
+    );
+    assert_eq!(before.marked_range_utf16, after.marked_range_utf16);
+    assert_eq!(
+        tree.bounds_for_range_utf16(field, Utf16Range::new(1, 2), &mut cache),
+        Some(after.cursor_area)
+    );
+}
+
+#[test]
+fn placeholder_is_muted_paint_and_never_becomes_draft_or_ime_text() {
+    let mut tree = UiTree::new();
+    let id = tree.spawn(
+        NodeKind::Text("".into()),
+        NodeStyle::default().with(|s| {
+            s.height = Length::Px(44.0);
+            s.focusable = true;
+        }),
+    );
+    tree.set_text_input(id, Some(Default::default()));
+    assert!(
+        tree.node_mut(id)
+            .unwrap()
+            .apply_property("placeholder", &UiValue::Str("Search".into()))
+    );
+    assert!(tree.set_focus_in(id, id));
+    let mut cache = TextLayoutCache::new();
+    cache.register_font_bytes(font_test_data::AHEM);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])).with_text(&mut cache, 1.0));
+    assert_eq!(tree.bounds(id).unwrap().width, 6.0 * 16.0);
+    let draw = paint(&tree, id, &mut cache, 1.0);
+    assert_eq!(draw.glyphs().len(), 6);
+    assert!(draw.commands().iter().any(
+        |cmd| matches!(cmd, DrawCmd::GlyphRun { color, .. } if color.a > 0.0 && color.a < 1.0)
+    ));
+    assert_eq!(
+        tree.semantic_node(id).unwrap().placeholder.as_deref(),
+        Some("Search")
+    );
+    assert!(
+        cache
+            .semantic_runs(&tree, id)
+            .unwrap()
+            .iter()
+            .all(|run| run.bytes.is_empty())
+    );
+    assert_eq!(
+        tree.char_index_for_point_utf16(id, [90.0, 22.0], &mut cache),
+        Some(0)
+    );
+    assert_eq!(tree.text_for_range_utf16(id, Utf16Range::new(0, 1)), None);
+    let empty_ime = tree.ime_query(id, &mut cache).unwrap().cursor_area;
+    assert_eq!(empty_ime, Rect::new(0.0, 14.0, 1.0, 16.0));
+
+    let _ = tree.dispatch(
+        id,
+        InputEvent::ImePreedit {
+            text: "A".into(),
+            selection_utf16: None,
+        },
+        Default::default(),
+    );
+    assert_eq!(paint(&tree, id, &mut cache, 1.0).glyphs().len(), 1);
+    assert_eq!(tree.marked_range_utf16(id), Some(Utf16Range::new(0, 1)));
+    let _ = tree.dispatch(
+        id,
+        InputEvent::ImePreedit {
+            text: "".into(),
+            selection_utf16: None,
+        },
+        Default::default(),
+    );
+    assert_eq!(paint(&tree, id, &mut cache, 1.0).glyphs().len(), 6);
+    assert!(tree.paste_text(id, "Go", ChangeSource::Keyboard));
+    assert_eq!(paint(&tree, id, &mut cache, 1.0).glyphs().len(), 2);
+    assert_eq!(tree.text_edit(id).unwrap().draft(), "Go");
+}

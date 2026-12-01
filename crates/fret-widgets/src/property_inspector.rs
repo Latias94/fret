@@ -33,7 +33,7 @@ const DEFAULT_LABEL_WIDTH: f64 = 112.0;
 const ROWS: &str = "FretInspectorRows";
 const PROPERTY_SKIN: &str = r#"
 template PropertyRow {
-    box part=property-row align-items=center gap=6 {
+    box part=property-row align-items=baseline gap=6 {
         slot label
         slot control
     }

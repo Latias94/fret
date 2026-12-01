@@ -191,6 +191,22 @@ pub struct SharedGpuContext {
     pub renderer: WgpuUiRenderer,
     pub errors: Arc<DeviceErrorState>,
     pub(super) adapter: wgpu::Adapter,
+    pub(super) submissions: WindowSubmissions,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct WindowSubmissions(u64);
+
+impl WindowSubmissions {
+    pub(super) fn submit(
+        &mut self,
+        queue: &wgpu::Queue,
+        frame: wgpu::CommandBuffer,
+    ) -> wgpu::SubmissionIndex {
+        let index = queue.submit([frame]);
+        self.0 += 1;
+        index
+    }
 }
 
 impl Drop for SharedGpuContext {
@@ -247,11 +263,17 @@ impl SharedGpuContext {
             queue,
             adapter,
             errors,
+            submissions: WindowSubmissions::default(),
         }))
     }
 
     pub fn adapter(&self) -> &wgpu::Adapter {
         &self.adapter
+    }
+
+    /// Number of native window submissions made by the host on this device.
+    pub fn window_submissions(&self) -> u64 {
+        self.submissions.0
     }
 }
 
@@ -422,14 +444,14 @@ impl HostSession {
             .map(|(&id, window)| {
                 instance
                     .create_surface(Arc::clone(&window.window))
-                    .map(|surface| (id, window.window.inner_size(), surface))
+                    .map(|surface| (id, window.window.inner_size(), surface, window.options))
                     .map_err(gpu_error)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut gpu = match (&self.gpu_ownership, &shared) {
             (GpuOwnership::Owned(requirements), _) => SharedGpuContext::request(
                 &instance,
-                surfaces.first().map(|(_, _, surface)| surface),
+                surfaces.first().map(|(_, _, surface, _)| surface),
                 requirements,
             )?,
             (GpuOwnership::External { .. }, config) => config
@@ -441,8 +463,8 @@ impl HostSession {
         };
         let windows = surfaces
             .into_iter()
-            .map(|(id, size, surface)| {
-                let graphics = WindowGpu::new(surface, &gpu, size)?
+            .map(|(id, size, surface, options)| {
+                let graphics = WindowGpu::new(surface, &gpu, size, options)?
                     .ok_or_else(|| gpu_error("replacement GPU lost while configuring windows"))?;
                 Ok((id, size, graphics))
             })

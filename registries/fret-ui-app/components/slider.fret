@@ -2,7 +2,7 @@ import "field.fret"
 
 style ".app-slider" { width "100%"; height $control.height; align-items center; }
 style ".app-slider-track" { width "100%"; height 6; radius $radius.pill; bg $accent.subtle; hit-slop 6; }
-style ".app-slider-fill" { height "100%"; radius $radius.pill; bg $accent.primary; pointer-events none; }
+style ".app-slider-fill" { height "100%"; radius $radius.pill; bg $accent.primary; pointer-filter ignore-tree; }
 style ".app-slider-thumb" { width 16; height 16; radius $radius.pill; bg $surface.overlay; border-width 1; border-color $border.strong; }
 style ".app-slider:focus-visible::part(thumb)" { ring-width 2; ring-offset 1; ring-color $border.focus; }
 

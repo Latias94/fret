@@ -74,8 +74,8 @@ impl Widgets {
                     ..
                 }
         );
-        if matches!(primitive, ScrollView) {
-            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
+        if matches!(primitive, ScrollView) && !style.scrolls() {
+            style.overflow_y = Overflow::Scroll;
         }
         if matches!(primitive, TreeView(_) | Tabs(_)) {
             style.flex_direction = FlexDirection::Column;
@@ -306,6 +306,16 @@ impl Widgets {
         tree.suspend_input(root);
         self.cancel_interrupted_ranges(tree);
         self.sync_dropdown_semantics(tree);
+    }
+
+    /// Ends native gestures while keeping typed edits on the logical surface.
+    pub fn suspend_for_window_transfer(&mut self, tree: &mut UiTree, root: NodeId) {
+        tree.suspend_input_for_window_transfer(root);
+        if self.owns_tree(tree) {
+            self.cancel_interrupted_number(tree);
+            self.cancel_interrupted_ranges(tree);
+            self.sync_dropdown_semantics(tree);
+        }
     }
 
     pub fn kind(&self, id: NodeId) -> Option<WidgetKind> {

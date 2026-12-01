@@ -5,7 +5,7 @@ use super::{
     DispatchOptions, HoverTracking, InputEvent, InputResponse, PointerButton, PointerId,
     PointerPhase,
 };
-use crate::{NodeId, UiTree};
+use crate::{NodeId, SurfaceMapping, UiTree};
 
 /// A world ray. The direction need not be normalized, provided scene hits use the same ray.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -151,6 +151,45 @@ pub enum WorldPointerTarget<S> {
 }
 
 impl UiTree {
+    /// Offers a physical overlay event to the HUD. Letterbox bars pass fresh gestures through;
+    /// an owned move or release retains its logical coordinates even outside the content.
+    #[must_use]
+    pub fn dispatch_mapped_surface_pointer(
+        &mut self,
+        root: NodeId,
+        mapping: SurfaceMapping,
+        event: InputEvent,
+        options: DispatchOptions<'_>,
+    ) -> InputResponse {
+        let Some(pointer) = event.pointer() else {
+            return self.dispatch_surface_pointer(root, event, options);
+        };
+        let owned = matches!(pointer.phase, PointerPhase::Move(_) | PointerPhase::Up(_))
+            && self
+                .input
+                .buttons
+                .iter()
+                .any(|press| press.key.0 == pointer.id && press.surface == Some(root));
+        let point = if owned {
+            mapping.logical_point(pointer.point)
+        } else if let Some(point) = mapping.hit_point(pointer.point) {
+            point
+        } else {
+            if matches!(pointer.phase, PointerPhase::Move(_)) {
+                self.forget_pointer_in(root, pointer.id);
+            }
+            return InputResponse::default();
+        };
+        let phase = match pointer.phase {
+            PointerPhase::Move(delta) => PointerPhase::Move(delta.map(|px| px / mapping.scale())),
+            PointerPhase::Wheel(delta, modifiers) => {
+                PointerPhase::Wheel(delta.map(|px| px / mapping.scale()), modifiers)
+            }
+            other => other,
+        };
+        self.dispatch_surface_pointer(root, phase.at(pointer.id, point), options)
+    }
+
     /// Dispatch on one candidate surface during HUD/world/scene arbitration. A surface that
     /// passes a press through relinquishes its button bookkeeping immediately. Only the owner
     /// will receive a matching release or cancellation from [`WorldPointerRouter`]. Wheels and

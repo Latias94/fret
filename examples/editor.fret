@@ -27,7 +27,7 @@ style ".screen" {
     bg $surface.base
     padding 10
     gap 8
-    overflow "clip"
+    clip-children #true
 }
 style ".toolbar" {
     height 40
@@ -81,7 +81,7 @@ style ".panel" {
     radius 6
     padding 9
     gap 6
-    overflow "clip"
+    clip-children #true
 }
 style ".panel-title" {
     color $text.secondary
@@ -96,7 +96,7 @@ style ".fill" {
 }
 style ".list" {
     bg $surface.input
-    overflow "clip"
+    clip-children #true
 }
 style ".scene-view" {
     bg "#0c1116"
@@ -108,7 +108,7 @@ style ".curve-layer" {
     inset-bottom 48
     width 208
     height 76
-    pointer-events "none"
+    pointer-filter "ignore-tree"
     z-index 1
 }
 style ".inspector" {

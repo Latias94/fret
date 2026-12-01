@@ -582,6 +582,20 @@ impl Dockspace {
         Some(ticket)
     }
 
+    pub(crate) fn transferring_from(&self, window: HostWindowId, surface: SurfaceId) -> bool {
+        self.windows
+            .get(&window)
+            .and_then(|state| state.presentation)
+            .filter(|ticket| ticket.target != window)
+            .and_then(|ticket| self.presentations.get(&ticket))
+            .is_some_and(|presentation| {
+                presentation
+                    .bindings
+                    .iter()
+                    .any(|binding| binding.surface == surface && binding.source == Some(window))
+            })
+    }
+
     accessors! {
         /// Resolves a visible destination after the host proves clearance for the current event.
         pub fn destination(&self, surface: SurfaceId, clearance: PointerClearance) -> Option<HostWindowId> =

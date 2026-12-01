@@ -24,7 +24,7 @@ style "#target:focus" { bg "#a06020"; }
 style "#target:focus-visible" { border-color "#80c0a0"; }
 template "Scene" {
     box width=640 height=600 align-items="end" {
-        box id="target" width=100 height=80 margin=6 border-width=2 padding=4 pointer-events="none"
+        box id="target" width=100 height=80 margin=6 border-width=2 padding=4 pointer-filter="ignore-tree"
     }
 }
 "##;
@@ -418,7 +418,7 @@ fn visual_inspector_exports_escaped_kdl_strings() {
         r#"
 template "Scene" {
     box width=640 height=600 align-items="end" {
-        "quoted node" id="a'\"\\\t\n\r\u{0}\b\u{b}\f\u{7f}\u{85}\u{200e}\u{2028}\u{2029}\u{202e}\u{2066}\u{feff} é" width=100 height=80 pointer-events="none"
+        "quoted node" id="a'\"\\\t\n\r\u{0}\b\u{b}\f\u{7f}\u{85}\u{200e}\u{2028}\u{2029}\u{202e}\u{2066}\u{feff} é" width=100 height=80 pointer-filter="ignore-tree"
     }
 }
 "#,
@@ -712,9 +712,9 @@ fn the_hierarchy_selects_hidden_descendants_without_changing_input_or_display() 
         template Scene {
             box id=parent width=640 height=600 {
                 box id=hidden display=none {
-                    box id=child width=70 pointer-events=none
+                    box id=child width=70 pointer-filter=ignore-tree
                 }
-                box id=passive width=40 height=40 pointer-events=none
+                box id=passive width=40 height=40 pointer-filter=ignore-tree
             }
         }
     "#,
@@ -733,7 +733,7 @@ fn the_hierarchy_selects_hidden_descendants_without_changing_input_or_display() 
     assert_eq!(scene.click("Tree"), VisualAction::Handled);
     assert_eq!(scene.click("Expand parent"), VisualAction::Handled);
     assert_eq!(
-        scene.click("passive · pointer-events:none"),
+        scene.click("passive · pointer-filter:ignore-tree"),
         VisualAction::Handled
     );
     assert_eq!(scene.inspector.selected(), Some(passive));
@@ -742,7 +742,7 @@ fn the_hierarchy_selects_hidden_descendants_without_changing_input_or_display() 
         VisualAction::Handled
     );
     assert_eq!(
-        scene.click("child · pointer-events:none"),
+        scene.click("child · pointer-filter:ignore-tree"),
         VisualAction::Handled
     );
     assert_eq!(scene.inspector.selected(), Some(child));
@@ -773,7 +773,7 @@ fn the_hierarchy_selects_hidden_descendants_without_changing_input_or_display() 
             .nodes
             .iter()
             .any(|node| {
-                node.semantics.label.as_deref() == Some("child · pointer-events:none")
+                node.semantics.label.as_deref() == Some("child · pointer-filter:ignore-tree")
             })
     );
 }
@@ -784,7 +784,7 @@ fn diagnostic_switches_render_noninteractive_layout_clip_heat_and_batch_marks() 
         r#"
         template Scene {
             box width=640 height=600 align-items=end {
-                box id=clip width=100 height=80 margin=6 overflow=hidden {
+                box id=clip width=100 height=80 margin=6 clip-children=#true {
                     box width=180 height=30
                 }
             }

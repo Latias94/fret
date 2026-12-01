@@ -91,6 +91,194 @@ fn box_node(tree: &mut UiTree, parent: Option<NodeId>) -> NodeId {
 }
 
 #[test]
+fn recycled_row_revokes_consumer_actions_and_replaces_incremental_references() {
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let row = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| style.overflow_y = Overflow::Scroll),
+        )
+        .unwrap();
+    let label = tree
+        .spawn_child(row, NodeKind::Text("Name".into()), NodeStyle::default())
+        .unwrap();
+    let editor = tree
+        .spawn_child(
+            row,
+            NodeKind::Text("same value".into()),
+            NodeStyle::default(),
+        )
+        .unwrap();
+    let watcher = box_node(&mut tree, Some(root));
+    let unrelated = box_node(&mut tree, Some(root));
+    tree.set_text_input(editor, Some(Default::default()));
+    assert!(tree.set_focus_in(root, editor));
+    for (id, semantics) in [
+        (row, SemanticsNode::new(R::Row)),
+        (
+            editor,
+            SemanticsNode::new(R::TextInput).with(|sem| sem.labelled_by = Some(label)),
+        ),
+        (
+            watcher,
+            SemanticsNode::new(R::ComboBox).with(|sem| {
+                sem.active_descendant = Some(editor);
+                sem.described_by = Some(label);
+                sem.controls = vec![row];
+            }),
+        ),
+    ] {
+        tree.node_mut(id)
+            .unwrap()
+            .set_semantics(Some(semantics))
+            .unwrap();
+    }
+    let bind_actions = |tree: &mut UiTree, row_action, editor_action| {
+        for (node, action) in [(row, row_action), (editor, editor_action)] {
+            tree.set_event_actions(node, &[(EventKind::Click, ActionId(action))]);
+        }
+    };
+    bind_actions(&mut tree, 1, 2);
+    let mut projection = Projection::new(TreeId::ROOT);
+    assert_eq!(
+        projection.text.register_font_bytes(ttf_noto_sans::REGULAR),
+        1
+    );
+    tree.layout(
+        LayoutPass::new(ViewportMetrics::new([300.0, 100.0])).with_text(&mut projection.text, 1.0),
+    );
+    let publish = |projection: &mut Projection, tree: &UiTree| {
+        let mut updates = Vec::new();
+        projection.bridge.update_if_active(
+            tree,
+            root,
+            &mut projection.text,
+            projection.target,
+            |produce| updates.push(produce()),
+        );
+        let [update]: [_; 1] = updates.try_into().unwrap();
+        update
+    };
+    let initial = publish(&mut projection, &tree);
+    let [old_row, old_label, old_editor] = [row, label, editor].map(access_id);
+    let old_scroll = node(&initial, old_row).children()[0];
+    let old_content = node(&initial, old_scroll).children()[0];
+    let old_selection = *node(&initial, old_editor).text_selection().unwrap();
+    let mut consumer = Tree::new(initial, true);
+    fn request(consumer: &Tree, id: AccessId, action: Action) -> ActionRequest {
+        let node = consumer
+            .state()
+            .node_by_tree_local_id(id, TreeId::ROOT)
+            .unwrap();
+        assert!(node.data().supports_action(action));
+        let (target_node, target_tree) = node.locate();
+        ActionRequest {
+            action,
+            target_node,
+            target_tree,
+            data: None,
+        }
+    }
+    let stale = [old_row, old_editor].map(|id| request(&consumer, id, Action::Click));
+    let reject_stale = |projection: &Projection, tree: &mut UiTree| {
+        for action in &stale {
+            assert_eq!(
+                projection.bridge.action(tree, action.clone()),
+                ActionResult::Ignored
+            );
+        }
+        assert!(tree.pending_actions().is_empty());
+    };
+
+    tree.rotate_semantic_ids(row);
+    reject_stale(&projection, &mut tree);
+    bind_actions(&mut tree, 3, 4);
+    reject_stale(&projection, &mut tree);
+    let [new_row, new_label, new_editor] =
+        [row, label, editor].map(|id| AccessId(tree.semantics_id(id)));
+    assert_eq!(
+        projection.bridge.action(
+            &mut tree,
+            ActionRequest {
+                target_node: new_editor,
+                ..stale[1].clone()
+            }
+        ),
+        ActionResult::Ignored
+    );
+
+    let delta = publish(&mut projection, &tree);
+    assert!(delta.tree.is_none());
+    assert_eq!(delta.focus, new_editor);
+    assert!(
+        !delta
+            .nodes
+            .iter()
+            .any(|(id, _)| *id == access_id(unrelated) || *id == ROOT)
+    );
+    consumer.update_and_process_changes(delta, &mut IgnoreChanges);
+    let get = |id| consumer.state().node_by_tree_local_id(id, TreeId::ROOT);
+    for old in [
+        old_row,
+        old_label,
+        old_editor,
+        old_scroll,
+        old_content,
+        old_selection.focus.node,
+    ] {
+        assert!(get(old).is_none());
+    }
+    assert_eq!(
+        get(new_row).unwrap().parent().unwrap().locate().0,
+        access_id(root)
+    );
+    let editor_projection = get(new_editor).unwrap();
+    assert_eq!(editor_projection.data().labelled_by(), [new_label]);
+    assert_eq!(editor_projection.label().as_deref(), Some("Name"));
+    let selection = editor_projection.data().text_selection().unwrap();
+    assert_eq!(
+        get(selection.focus.node).unwrap().data().value(),
+        Some("same value")
+    );
+    assert_eq!(
+        get(selection.focus.node)
+            .unwrap()
+            .parent()
+            .unwrap()
+            .locate()
+            .0,
+        new_editor
+    );
+    let watcher = get(access_id(watcher)).unwrap();
+    assert_eq!(watcher.data().active_descendant(), Some(new_editor));
+    assert_eq!(watcher.data().described_by(), [new_label]);
+    assert_eq!(watcher.data().controls(), [new_row]);
+    assert_eq!(consumer.state().focus().unwrap().locate().0, new_editor);
+
+    reject_stale(&projection, &mut tree);
+    let fresh = request(&consumer, new_editor, Action::Click);
+    let ActionResult::Widget(action) = projection.bridge.action(&mut tree, fresh) else {
+        panic!("expected the replacement editor's activation");
+    };
+    assert!(tree.activate_semantic(root, action.target));
+    assert!(
+        matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(),
+            [UiAction::Trigger { source, action: ActionId(4), .. }] if *source == editor
+        )
+    );
+    let stale_selection = ActionRequest {
+        data: Some(ActionData::SetTextSelection(old_selection)),
+        ..request(&consumer, new_editor, Action::SetTextSelection)
+    };
+    assert_eq!(
+        projection.bridge.action(&mut tree, stale_selection),
+        ActionResult::Ignored
+    );
+}
+
+#[test]
 fn lifecycle_transitions_keep_input_paint_and_accessibility_in_sync() {
     use fret_core::{
         PointerButton, PointerId, PseudoState,
@@ -894,6 +1082,19 @@ fn native_and_grafted_focus_follow_window_activation() {
             );
             assert!(projection.updates(&mut tree, root).is_empty());
         }
+
+        tree.rotate_semantic_ids(root);
+        let delta = projection.update(&mut tree, root);
+        let new_root = AccessId(tree.semantics_id(root));
+        let new_focus = AccessId(tree.semantics_id(target));
+        assert_eq!(delta.tree_id, tree_id);
+        assert_eq!(node(&delta, ROOT).children(), [new_root]);
+        assert_eq!(delta.focus, new_focus);
+        consumer.update_and_process_changes(delta, &mut IgnoreChanges);
+        assert_eq!(
+            consumer.state().focus().unwrap().locate(),
+            (new_focus, tree_id)
+        );
     }
 }
 

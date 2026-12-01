@@ -14,6 +14,84 @@ const RELEASE: ActionId = ActionId(2);
 
 type Target = WorldPointerTarget<usize>;
 
+#[test]
+fn aspect_contained_hud_maps_points_and_routes_letterbox_to_the_scene() {
+    use fret_core::layout::{LayoutPass, Length, RootSizing, ViewportMetrics};
+    use fret_core::{UiScalePolicy, UiScaleSnap};
+
+    let mapping = UiScalePolicy::ContainAspect {
+        reference: [320.0, 180.0],
+    }
+    .resolve(
+        [800.0, 600.0],
+        1.0,
+        1.0,
+        UiScaleSnap::Continuous,
+        Default::default(),
+    );
+    assert_eq!(mapping.viewport().size, [320.0, 180.0]);
+    assert_eq!(
+        mapping.physical_content_rect(),
+        Rect::new(0.0, 75.0, 800.0, 450.0)
+    );
+    assert_eq!(mapping.hit_point([400.0, 300.0]), Some([160.0, 90.0]));
+    assert_eq!(mapping.physical_point([160.0, 90.0]), [400.0, 300.0]);
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Percent(100.0);
+            style.height = Length::Percent(100.0);
+        }),
+    );
+    tree.set_event_actions(root, &[(EventKind::Click, CLICK)]);
+    tree.layout(
+        LayoutPass::new(ViewportMetrics::new([0.0; 2]))
+            .for_root(root, RootSizing::Surface)
+            .with_mapping(mapping),
+    );
+    assert_eq!(tree.bounds(root), Some(Rect::new(0.0, 0.0, 320.0, 180.0)));
+    let mut router = WorldPointerRouter::<usize>::new(PointerId::Mouse, 0);
+    let mut game = Vec::new();
+    let mut dispatch = |target, event| match target {
+        Target::Hud => {
+            tree.dispatch_mapped_surface_pointer(root, mapping, event, Default::default())
+                .consumed
+        }
+        Target::Scene => {
+            game.push(event);
+            true
+        }
+        Target::Panel(_) => unreachable!(),
+    };
+    for (point, expected) in [
+        ([400.0, 50.0], Target::Scene),
+        ([400.0, 300.0], Target::Hud),
+    ] {
+        for phase in [DOWN, UP] {
+            assert_eq!(
+                router.route(phase, point, ray(0.0), None, &[], &mut dispatch),
+                Some(expected)
+            );
+        }
+    }
+    assert_eq!(
+        game,
+        [
+            DOWN.at(PointerId::Mouse, [400.0, 50.0]),
+            UP.at(PointerId::Mouse, [400.0, 50.0]),
+            InputEvent::PointerLeave {
+                id: PointerId::Mouse
+            }
+        ]
+    );
+    assert!(matches!(
+        tree.drain_actions().collect::<Vec<_>>().as_slice(),
+        [UiAction::Trigger { action: CLICK, .. }]
+    ));
+}
+
 fn surface(z: f32) -> UiSurface {
     UiSurface::WorldSpace3D {
         width: 100.0,

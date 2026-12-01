@@ -2,7 +2,7 @@ use std::cell::LazyCell;
 
 use fret_core::{
     NodeId, RemovalCursor, UiTree,
-    semantics::{SemanticsFlags, SemanticsNode, SemanticsRole},
+    semantics::{LiveRegion, SemanticsFlags, SemanticsNode, SemanticsRole},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::SparseSecondaryMap;
@@ -17,16 +17,26 @@ pub(super) enum SemanticProperty {
     Role,
     Label,
     Invalid,
+    Expanded,
+    Live,
+    TestId,
+    Placeholder,
+    Secret,
     LabelledBy,
     DescribedBy,
 }
 
 impl SemanticProperty {
     pub(super) const RELATIONS: [Self; 2] = [Self::LabelledBy, Self::DescribedBy];
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::Role,
         Self::Label,
         Self::Invalid,
+        Self::Expanded,
+        Self::Live,
+        Self::TestId,
+        Self::Placeholder,
+        Self::Secret,
         Self::LabelledBy,
         Self::DescribedBy,
     ];
@@ -40,6 +50,11 @@ impl SemanticProperty {
             Self::Role => "role",
             Self::Label => "aria-label",
             Self::Invalid => "aria-invalid",
+            Self::Expanded => "aria-expanded",
+            Self::Live => "aria-live",
+            Self::TestId => "test-id",
+            Self::Placeholder => "placeholder",
+            Self::Secret => "secret",
             Self::LabelledBy => "labelled-by",
             Self::DescribedBy => "described-by",
         }
@@ -150,9 +165,18 @@ pub(super) fn apply(
     if tree.kind(id).is_none() {
         return 0;
     }
-    let mut node = tree.authored_semantics(id).cloned().unwrap_or_default();
     let defaults = LazyCell::new(|| defaults.map_or_else(SemanticsNode::default, |make| make()));
     let mut patched = 0;
+    if fields.contains(&SemanticProperty::Placeholder) {
+        let hint = changes
+            .prop(id, SemanticProperty::Placeholder.name())
+            .and_then(UiValue::as_str)
+            .map(SmolStr::new)
+            .or_else(|| defaults.placeholder.clone());
+        patched += usize::from(tree.set_text_placeholder(id, hint));
+    }
+    let mut node = tree.authored_semantics(id).cloned().unwrap_or_default();
+    let mut semantics_changed = 0;
     for &field in fields {
         let value = changes.prop(id, field.name());
         let changed = match field {
@@ -170,16 +194,47 @@ pub(super) fn apply(
                     .map(SmolStr::new)
                     .or_else(|| defaults.label.clone()),
             ),
-            SemanticProperty::Invalid => {
-                let flag = SemanticsFlags::INVALID;
-                let enabled = match value {
-                    Some(UiValue::Bool(enabled)) => *enabled,
-                    _ => defaults.flags.contains(flag),
+            SemanticProperty::Invalid | SemanticProperty::Secret => {
+                let flag = match field {
+                    SemanticProperty::Invalid => SemanticsFlags::INVALID,
+                    _ => SemanticsFlags::SECRET,
                 };
+                let enabled = value
+                    .and_then(UiValue::as_bool)
+                    .unwrap_or_else(|| defaults.flags.contains(flag));
                 let changed = node.flags.contains(flag) != enabled;
                 node.flags.set(flag, enabled);
                 changed
             }
+            SemanticProperty::Expanded => {
+                let expansion = SemanticsFlags::EXPANDED | SemanticsFlags::COLLAPSED;
+                let flags = match value.and_then(UiValue::as_bool) {
+                    Some(true) => SemanticsFlags::EXPANDED,
+                    Some(false) => SemanticsFlags::COLLAPSED,
+                    None => defaults.flags & expansion,
+                };
+                let changed = node.flags & expansion != flags;
+                node.flags.remove(expansion);
+                node.flags.insert(flags);
+                changed
+            }
+            SemanticProperty::Live => update(
+                &mut node.live,
+                match value.and_then(UiValue::as_str) {
+                    Some("polite") => Some(LiveRegion::Polite),
+                    Some("assertive") => Some(LiveRegion::Assertive),
+                    Some("off") => None,
+                    _ => defaults.live,
+                },
+            ),
+            SemanticProperty::TestId => update(
+                &mut node.test_id,
+                value
+                    .and_then(UiValue::as_str)
+                    .map(SmolStr::new)
+                    .or_else(|| defaults.test_id.clone()),
+            ),
+            SemanticProperty::Placeholder => continue,
             SemanticProperty::LabelledBy | SemanticProperty::DescribedBy => {
                 let labelled = field == SemanticProperty::LabelledBy;
                 let relation = if matches!(value, None | Some(UiValue::Null)) {
@@ -199,14 +254,14 @@ pub(super) fn apply(
                 update(slot, relation)
             }
         };
-        patched += usize::from(changed);
+        semantics_changed += usize::from(changed);
     }
-    if patched != 0 {
+    if semantics_changed != 0 {
         let _ = tree
             .node_mut(id)
             .and_then(|mut target| target.set_semantics(Some(node)));
     }
-    patched
+    patched + semantics_changed
 }
 
 fn update<T: PartialEq>(slot: &mut T, value: T) -> bool {

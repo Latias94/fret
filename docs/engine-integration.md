@@ -55,7 +55,7 @@ Send `InputEvent::PointerLeave { id }` when a cursor leaves a window or a 3D ray
 rumble through `UiCue::seat`. Standalone desktop, WebGPU, and mobile hosts can check
 `UiTree::has_dirty_visuals()` and `UiTree::has_active_animations()` to sleep at 0% GPU when idle.
 
-Hit-test the 2D HUD with surface-local logical coordinates derived from the surface's `UiScalePolicy` mapping first (presses inside letterbox bars outside the physical content rectangle bypass the UI and reach the 3D game). Honor `InputResponse::consumed` through button-up, including when capture has just ended. A viewport can report
+Resolve a `UiScalePolicy` from the attachment size, native DPI, UI zoom and physical safe insets. Pass the resulting mapping to `SurfaceFrameInput::with_mapping` and use `mapping.render_surface()` for GPU preparation. Offer physical HUD events to `dispatch_mapped_surface_pointer`. Presses in the letterbox bars reach the scene. Honor `InputResponse::consumed` through button-up, including when capture has just ended. A viewport can report
 `viewport_hit = Some((node, local_xy))` in fitted content-rect-local logical pixels (divide by
 `tree.viewport_content_rect(node).{width, height}` for normalized `[0..1]` UV) so the engine can
 pick the scene displayed inside it. Test engine gizmos after the HUD, then compare intersections
@@ -73,9 +73,11 @@ let panels = [WorldUiPanel {
     quad: WorldUiQuad::from_surface(presented_surface)?,
     cull: Some(WorldUiFace::Back), // render target uses with_cull_mode(Some(wgpu::Face::Back))
 }];
-pointer.route(phase, hud_logical_xy, ray, nearest_mesh_t, &panels, |target, event| {
+pointer.route(phase, physical_xy, ray, nearest_mesh_t, &panels, |target, event| {
     match target {
-        WorldPointerTarget::Hud => hud.dispatch_surface_pointer(hud_root, event, Default::default()).consumed,
+        WorldPointerTarget::Hud => hud.dispatch_mapped_surface_pointer(
+            hud_root, hud_mapping, event, Default::default(),
+        ).consumed,
         WorldPointerTarget::Panel(id) => {
             let (tree, root) = &mut panel_trees[id];
             tree.dispatch_surface_pointer(*root, event, Default::default()).consumed
@@ -137,11 +139,17 @@ multiple windows share a model.
 1. Run `UiSurfaceRuntime::step` with the logical `ViewportMetrics`, physical scale, elapsed time,
    and mounted blueprints. It flushes the mounts and Rust bindings, advances motion, lays out
    with `LayoutPass::with_text`, and extracts a draw list when the frame changes. When driving
-   `UiTree::layout` directly, call `LayoutPass::for_surface(surface)` so hit tests and paint use
-   the same padding-box snap rule. Add `LayoutPass::with_measure` for custom non-text leaves.
+   `UiTree::layout` directly, select the presented root with `LayoutPass::for_root(root, sizing)`.
+   Use `LayoutPass::with_mapping(mapping)` for a mapped screen or `LayoutPass::for_surface(surface)`
+   for an offscreen or world surface. Add `LayoutPass::with_measure` for custom non-text leaves.
+   `RootSizing::Surface` resolves against the full logical viewport. Use `Pane` for a pane extent,
+   `IntrinsicCrossFill` for virtual rows, and `Intrinsic { max }` to measure a popup before presentation.
+   Use `EnvironmentScope::Shared(root)` in `MountOptions` when attaching an independent mount to
+   an existing presenting root. `DataStore::set_surface_environment` publishes that surface's
+   metrics and preferences before the mount flush.
 2. Call `WgpuUiRenderer::prepare_with_resolver` with the target key, logical `UiSurface`, and
-   the `TextLayoutCache` as the `FontResolver`. The list carries a `FontScope` containing the
-   cache namespace and revision. To share a manual font database across lists, allocate a
+   the `TextLayoutCache` as the `FontResolver`. The list carries a `FontScope` containing the cache
+   namespace and revision. To share a manual font database across lists, allocate a
    namespace once with `fret_render::next_font_namespace()` and stamp each list with
    `set_font_scope`. Advance the revision after changing the faces or synthesis for those IDs.
 3. In the UI encoder call `prepare_layers(&mut pass_state, &mut encoder, attachment_size, source)`
@@ -155,6 +163,13 @@ multiple windows share a model.
    attachment size and apply `with_scissor`
    if the caller has set a smaller scissor. Drop the wrapper before resuming engine draws. Submit
    the layer and UI commands before preparing the same pass state again.
+
+Use `TextLayoutCache::with_bundled_fonts()` with the `bundled-fonts` feature for a deterministic
+Noto Sans base. Register the regional faces your game or WASM host ships with
+`register_font_bytes`. `set_fallback_families` orders those families for each `CjkLocale`.
+Set the paragraph `locale` to `zh-Hans`, `zh-Hant`, `ja`, or `ko` to select the matching Han forms.
+The native `fret-host` defaults to system font discovery and uses the bundled cache when its
+`bundled-fonts` feature is enabled. Set `HostConfig::visual_inspector = true` to enable F12.
 
 Use `WgpuUiRenderer::required_limits()` and `required_features()` as the device request baseline.
 Create the renderer with `WgpuUiRenderer::new(&device, &adapter)` using the device's originating

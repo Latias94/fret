@@ -1,8 +1,142 @@
 //! Host-side asset watching and filesystem package mounts.
 
+mod banner;
 #[cfg(not(target_arch = "wasm32"))]
 mod fs;
 
+use std::collections::BTreeSet;
+
+use fret_core::{NodeId, TreeError, UiTree};
 pub use fret_data::atlas::{AtlasError, AtlasPage, AtlasSprite, ResourceMap};
+use fret_data::{
+    BlueprintError, DataStore, Diagnostic, SourceStore, UiBlueprint,
+    asset::{AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint_with_sources},
+    patch::{MountedBlueprint, patch_blueprint},
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use fs::{AssetChanges, FsAssetError, FsAssetProvider};
+use thiserror::Error;
+
+use banner::ErrorBanner;
+
+/// File-watched reload state for an existing mounted blueprint.
+///
+/// When a provider reports a changed URI, check [`Self::watches`] and call [`Self::reload`]
+/// before the surface's next layout and paint. The banner is drawn through the surface's regular
+/// layer stack, including when the application uses its own window or frame loop.
+#[derive(Debug)]
+pub struct LiveBlueprint {
+    root: AssetUri,
+    mounted: BTreeSet<AssetUri>,
+    candidate: BTreeSet<AssetUri>,
+    sources: SourceStore,
+    banner: ErrorBanner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadOutcome {
+    Applied,
+    Pending,
+}
+
+#[derive(Debug, Error)]
+pub enum ReloadError {
+    #[error(transparent)]
+    Blueprint(#[from] BlueprintError),
+    #[error(transparent)]
+    Tree(#[from] TreeError),
+}
+
+impl LiveBlueprint {
+    pub fn new(root: AssetUri, blueprint: &UiBlueprint) -> Self {
+        Self {
+            root,
+            mounted: blueprint
+                .dependencies
+                .iter()
+                .map(|dep| dep.uri.clone())
+                .collect(),
+            candidate: BTreeSet::new(),
+            sources: SourceStore::default(),
+            banner: ErrorBanner::default(),
+        }
+    }
+
+    pub fn watches(&self, uri: &AssetUri) -> bool {
+        &self.root == uri || self.mounted.contains(uri) || self.candidate.contains(uri)
+    }
+
+    /// Includes attempted imports from failed or pending loads so a save there can trigger a retry.
+    /// With a shared provider, retain the union of all consumers' watched URIs.
+    pub fn watched_uris(&self) -> impl Iterator<Item = &AssetUri> {
+        std::iter::once(&self.root).chain(
+            self.mounted
+                .union(&self.candidate)
+                .filter(|uri| *uri != &self.root),
+        )
+    }
+
+    /// The first source diagnostic currently presented by the banner.
+    pub fn banner_diagnostic(&self) -> Option<&Diagnostic> {
+        self.banner.diagnostic()
+    }
+
+    /// Reloads the existing mount in place. `surface` is the root passed to frame extraction.
+    /// Source errors publish a passive banner and leave the mount and its editing state intact.
+    /// An applied save clears the banner. Pending assets and patch errors keep it visible.
+    pub fn reload(
+        &mut self,
+        provider: &mut dyn AssetProvider,
+        tree: &mut UiTree,
+        surface: NodeId,
+        store: &mut DataStore,
+        mounted: &mut MountedBlueprint,
+    ) -> Result<ReloadOutcome, ReloadError> {
+        if mounted.tree_id() != tree.id() || tree.kind(surface).is_none() {
+            return Err(TreeError::MissingNode.into());
+        }
+        self.candidate.clear();
+        let mut attempt = WatchAttempt {
+            provider,
+            uris: &mut self.candidate,
+        };
+        let blueprint =
+            match load_blueprint_with_sources(&mut attempt, &self.root, &mut self.sources) {
+                Ok(LoadOutcome::Ready(blueprint)) => blueprint,
+                Ok(LoadOutcome::Pending { .. }) => return Ok(ReloadOutcome::Pending),
+                Err(error) => {
+                    if let Some(diagnostic) = error.diagnostics.first() {
+                        self.banner.publish(tree, surface, diagnostic)?;
+                    }
+                    return Err(error.into());
+                }
+            };
+        patch_blueprint(tree, store, mounted, blueprint)?;
+        self.mounted = std::mem::take(&mut self.candidate);
+        self.clear_banner(tree);
+        Ok(ReloadOutcome::Applied)
+    }
+
+    /// Removes the banner when the caller stops live reloading or retires the mount.
+    pub fn clear_banner(&mut self, tree: &mut UiTree) {
+        self.banner.clear(tree);
+    }
+}
+
+struct WatchAttempt<'a> {
+    provider: &'a mut dyn AssetProvider,
+    uris: &'a mut BTreeSet<AssetUri>,
+}
+
+impl AssetProvider for WatchAttempt<'_> {
+    fn fetch(&mut self, uri: &str) -> AssetStatus {
+        if let Ok(uri) = AssetUri::new(uri) {
+            self.uris.insert(uri);
+        }
+        self.provider.fetch(uri)
+    }
+
+    fn revision(&self, uri: &str) -> Option<u64> {
+        self.provider.revision(uri)
+    }
+}

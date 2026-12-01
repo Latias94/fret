@@ -1,4 +1,6 @@
 mod entries;
+mod fallback;
+pub use fallback::CjkLocale;
 
 use std::{
     fmt,
@@ -9,7 +11,8 @@ use std::{
 
 use entries::LayoutEntries;
 use fret_render::{
-    DrawCmd, DrawList, FontResolver, FontScope, FontSource, GlyphKey, PositionedGlyph, Rect,
+    DrawCmd, DrawList, FontResolver, FontScope, FontSource, GlyphKey, PixelSnap, PositionedGlyph,
+    Rect,
 };
 use parley::fontique::{Collection, CollectionOptions, SourceCache, Synthesis};
 use parley::layout::GlyphRun;
@@ -24,10 +27,11 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use super::{
-    Alignment, Blob, Brush, FontData, FontStyle, GenericFamily, GlyphRunPaint, InlineBoxKind,
-    LineHeight, ResolvedTextStyle, RichText, SemanticTextRun, TextContent, TextDirection,
-    TextLayout, TextOverflow, TextPresentation, TextStyle,
-    geometry::{EditGeometry, MaskMap},
+    Alignment, Blob, Brush, FirstLine, FontData, FontStyle, GenericFamily, GlyphRunPaint,
+    InlineBoxKind, LineHeight, ResolvedTextStyle, RichText, SemanticTextRun, TextContent,
+    TextDirection, TextLayout, TextOverflow, TextPresentation, TextStyle,
+    bidi::BidiMap,
+    geometry::{DisplayMap, EditGeometry, EditorView, MaskMap},
     logical_rect, paint_mark, positive_or,
     semantics::shape_runs,
     typography::{display_lines, line_advance, line_count, needs_ellipsis},
@@ -40,7 +44,34 @@ use crate::{
 
 // A missing width is unbounded. A missing cache key means no lines or glyphs were built.
 type WidthKey = Option<u32>;
-type LayoutKey = (TreeId, NodeId);
+type NodeKey = (TreeId, NodeId);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum LayoutKey {
+    Text(NodeKey),
+    Placeholder(NodeKey),
+}
+
+impl LayoutKey {
+    fn node(self) -> NodeKey {
+        match self {
+            Self::Text(key) | Self::Placeholder(key) => key,
+        }
+    }
+
+    fn isolates(self, trees: &FxHashMap<TreeId, TreeTextInput>) -> Option<&IsolateSpans> {
+        let Self::Text((tree, node)) = self else {
+            return None;
+        };
+        trees.get(&tree)?.isolates.get(&node)
+    }
+}
+
+impl From<NodeKey> for LayoutKey {
+    fn from(key: NodeKey) -> Self {
+        Self::Text(key)
+    }
+}
 const DEFAULT_LAYOUT_BUDGET: usize = 8 * 1024 * 1024;
 const ELLIPSIS: &str = "…";
 const TABULAR_NUMS: [FontFeature; 1] = [FontFeature::new(Tag::new(b"tnum"), 1)];
@@ -57,10 +88,10 @@ records! {
     #[derive(Default)]
     struct CachedTextLayout {
         font_rev: Option<u64>, text: String, style: TextStyle, layout: Arc<TextLayout>,
-        presentation: TextPresentation, mask: Option<Arc<MaskMap>>, text_x: [f32; 2],
+        presentation: TextPresentation, map: Option<Arc<DisplayMap>>, text_x: [f32; 2],
         rich: Option<Arc<RichText>>, runs: Vec<GlyphRunPaint>, ellipsis: Option<Arc<TextLayout>>,
         content_widths: Option<ContentWidths>,
-        intrinsic_sizes: [Option<(f32, f32)>; 2], line_width: Option<WidthKey>,
+        intrinsic_sizes: [Option<MeasuredText>; 2], line_width: Option<WidthKey>,
         glyph_key: Option<(WidthKey, bool)>, glyphs: Vec<PositionedGlyph>,
         probe: Option<ProbeLayout>, layout_bytes: usize,
     }
@@ -111,9 +142,43 @@ impl CachedTextLayout {
             layout: Arc::clone(&self.layout),
             size: [content.width, content.height],
             font_size: self.style().font_size,
-            mask: self.mask.clone(),
+            map: self.map.clone(),
             text_x: self.text_x,
         }
+    }
+
+    fn origin(
+        &self,
+        tree: &UiTree,
+        id: NodeId,
+        content: Rect,
+        scroll: [f32; 2],
+        snap: Option<PixelSnap>,
+    ) -> [f32; 2] {
+        tree.text_vertical_align(id)
+            .origin(content, scroll, snap, || {
+                let limit = self
+                    .style
+                    .max_lines
+                    .filter(|_| tree.text_edit(id).is_none());
+                measured_height(&self.layout, line_count(&self.layout, limit)) / self.layout.scale()
+            })
+    }
+
+    fn projected_origin(&self, tree: &UiTree, id: NodeId, content: Rect) -> [f32; 2] {
+        let scroll = tree
+            .text_edit(id)
+            .filter(|_| tree.focused() == Some(id))
+            .map_or([0.0; 2], |edit| {
+                let root = tree
+                    .focus_surface(SeatId::PRIMARY)
+                    .unwrap_or_else(|| tree.interaction_root(id));
+                edit.project_scroll(
+                    &self.edit_geometry(content),
+                    tree.is_text_selection_visible(root, id),
+                )
+            });
+        self.origin(tree, id, content, scroll, tree.text_snap(id))
     }
 
     fn estimated_bytes(&self) -> usize {
@@ -132,7 +197,7 @@ impl CachedTextLayout {
                     + self.style.font_family.len()
                     + self.style.locale.as_ref().map_or(0, SmolStr::len)
                     + rich
-                    + self.mask.as_ref().map_or(0, |mask| mask.estimated_bytes()),
+                    + self.map.as_ref().map_or(0, |map| map.estimated_bytes()),
             )
             .saturating_add(self.ellipsis.as_deref().map_or(0, layout_bytes))
     }
@@ -153,6 +218,25 @@ fn measured_height(layout: &TextLayout, count: usize) -> f32 {
         layout
             .get(count - 1)
             .map_or(0.0, |line| line.metrics().block_max_coord)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MeasuredText {
+    size: (f32, f32),
+    first_line: Option<FirstLine>,
+}
+
+impl MeasuredText {
+    fn new(layout: &TextLayout, width: f32, count: usize) -> Self {
+        let scale = layout.scale();
+        Self {
+            size: (width / scale, measured_height(layout, count) / scale),
+            first_line: layout.get(0).map(|line| FirstLine {
+                baseline: line.metrics().baseline / scale,
+                block_height: layout.height() / scale,
+            }),
+        }
     }
 }
 
@@ -196,7 +280,10 @@ impl EllipsisKey {
 }
 
 struct TextShaper {
+    #[cfg(test)]
+    shapes: usize,
     fonts: FontContext,
+    fallbacks: fallback::RegionalFallbacks,
     scratch: LayoutContext<Brush>,
     font_db_rev: u64,
     by_face: FxHashMap<u64, SmallVec<[u32; 1]>>,
@@ -216,7 +303,10 @@ impl TextShaper {
                 source_cache: SourceCache::new_shared(),
             },
             scratch: LayoutContext::new(),
+            fallbacks: Default::default(),
             font_db_rev: 0,
+            #[cfg(test)]
+            shapes: 0,
             by_face: FxHashMap::default(),
             instances: Vec::new(),
             ellipses: FxHashMap::default(),
@@ -284,17 +374,18 @@ impl TextShaper {
         style: ResolvedTextStyle<'_>,
         scale: f32,
     ) -> RangedBuilder<'a, Brush> {
-        let mut builder = self
-            .scratch
-            .ranged_builder(&mut self.fonts, text, scale, true);
+        #[cfg(test)]
+        {
+            self.shapes += 1;
+        }
+        // Parley quantizes vertical metrics. Glyph advances and pen x remain fractional
+        // for the renderer's quarter-pixel x masks, including at fractional surface scales.
+        let mut builder = self.font_builder(text, style, scale, true);
         builder.set_base_direction(match style.direction {
             TextDirection::Auto | TextDirection::Inherit => BaseDirection::Auto,
             TextDirection::Ltr => BaseDirection::Ltr,
             TextDirection::Rtl => BaseDirection::Rtl,
         });
-        let locale = style.locale.and_then(|locale| locale.parse().ok());
-        builder.push_default(StyleProperty::Locale(locale));
-        builder.push_default(StyleProperty::FontFamily(style.font_family.as_str().into()));
         builder.push_default(StyleProperty::FontSize(style.font_size));
         builder.push_default(style.font_weight);
         builder.push_default(style.font_style);
@@ -344,13 +435,14 @@ impl TextShaper {
         entry.ellipsis = Some(ellipsis);
     }
 
-    fn prepare(
+    fn prepare<'a>(
         &mut self,
         entry: &mut CachedTextLayout,
         content: TextContent<'_>,
         mut style: ResolvedTextStyle<'_>,
         scale: f32,
         presentation: TextPresentation,
+        isolates: impl FnOnce() -> Option<&'a IsolateSpans>,
     ) -> bool {
         if presentation.single_line {
             style.wrap = false;
@@ -371,12 +463,23 @@ impl TextShaper {
         {
             return false;
         }
-        let mask = presentation
-            .mask
-            .map(|mask| Arc::new(MaskMap::build(text, mask, presentation.single_line)));
+        let map = match presentation.mask {
+            Some(mask) => Some(DisplayMap::Mask(MaskMap::build(
+                text,
+                mask,
+                presentation.single_line,
+            ))),
+            None => {
+                let ranges = isolates()
+                    .filter(|s| s.source == text)
+                    .map_or(&[][..], |s| &s.ranges);
+                BidiMap::for_text(text, style.direction, ranges).map(DisplayMap::Isolates)
+            }
+        }
+        .map(Arc::new);
         let source = text;
-        let text = mask.as_ref().map_or(text, |mask| mask.text());
-        let rich = rich.filter(|_| mask.is_none());
+        let text = map.as_ref().map_or(text, |map| map.text());
+        let rich = rich.filter(|_| !presentation.is_masked());
         if entry.font_rev != Some(self.font_db_rev)
             || entry.layout.scale() != scale
             || entry.style() != style
@@ -384,17 +487,31 @@ impl TextShaper {
             entry.ellipsis = None;
         }
         if let Some(layout) = Arc::get_mut(&mut entry.layout) {
-            self.build(layout, text, rich.map(Arc::as_ref), style, scale);
+            self.build(
+                layout,
+                text,
+                rich.map(Arc::as_ref),
+                map.as_deref(),
+                style,
+                scale,
+            );
             entry.layout_bytes = entry.layout_bytes.max(layout_bytes(layout));
         } else {
             let mut layout = TextLayout::new();
-            self.build(&mut layout, text, rich.map(Arc::as_ref), style, scale);
+            self.build(
+                &mut layout,
+                text,
+                rich.map(Arc::as_ref),
+                map.as_deref(),
+                style,
+                scale,
+            );
             entry.layout_bytes = layout_bytes(&layout);
             entry.layout = Arc::new(layout);
         }
         entry.font_rev = Some(self.font_db_rev);
         entry.presentation = presentation;
-        entry.mask = mask;
+        entry.map = map;
         entry.rich = rich.cloned();
         source.clone_into(&mut entry.text);
         entry.style = style.to_cached();
@@ -411,31 +528,43 @@ impl TextShaper {
         layout: &mut TextLayout,
         text: &str,
         rich: Option<&RichText>,
+        map: Option<&DisplayMap>,
         style: ResolvedTextStyle<'_>,
         scale: f32,
     ) {
         let mut builder = self.builder(text, style, scale);
+        if let Some(DisplayMap::Isolates(isolates)) = map {
+            builder.set_base_direction(isolates.base_direction());
+        }
         if let Some(rich) = rich {
             for span in &rich.spans {
-                if text.get(span.range.clone()).is_none_or(str::is_empty) {
+                if rich.text.get(span.range.clone()).is_none_or(str::is_empty) {
                     continue;
                 }
+                let range = map.map_or_else(
+                    || span.range.clone(),
+                    |map| {
+                        map.display_byte(span.range.start, parley::Affinity::Downstream)
+                            ..map.display_byte(span.range.end, parley::Affinity::Upstream)
+                    },
+                );
                 if let Some(color) = span.color {
-                    builder.push(StyleProperty::Brush(Some(color)), span.range.clone());
+                    builder.push(StyleProperty::Brush(Some(color)), range.clone());
                 }
                 if let Some(size) = span.size.filter(|v| v.is_finite() && *v > 0.0) {
-                    builder.push(StyleProperty::FontSize(size), span.range.clone());
+                    builder.push(StyleProperty::FontSize(size), range.clone());
                 }
                 if let Some(weight) = span.weight {
-                    builder.push(weight, span.range.clone());
+                    builder.push(weight, range.clone());
                 }
                 if span.underline {
-                    builder.push(StyleProperty::Underline(true), span.range.clone());
+                    builder.push(StyleProperty::Underline(true), range);
                 }
             }
             let mut inserted = SmallVec::<[usize; 4]>::new();
             for slot in &rich.inline_boxes {
-                let valid = text
+                let valid = rich
+                    .text
                     .get(slot.index..)
                     .is_some_and(|s| s.starts_with('\u{fffc}'))
                     && [slot.width, slot.height]
@@ -445,6 +574,9 @@ impl TextShaper {
                 if valid && !inserted.contains(&slot.index) {
                     inserted.push(slot.index);
                     let mut slot = slot.clone();
+                    if let Some(map) = map {
+                        slot.index = map.display_byte(slot.index, parley::Affinity::Downstream);
+                    }
                     slot.kind = InlineBoxKind::InFlow;
                     slot.width *= scale;
                     slot.height *= scale;
@@ -458,22 +590,6 @@ impl TextShaper {
         }
         builder.build_into(layout, text);
         layout.set_alignment(style.alignment, Default::default());
-    }
-
-    fn rebuild(&mut self, entry: &CachedTextLayout) -> Box<TextLayout> {
-        let mut layout = Box::new(TextLayout::new());
-        let text = entry
-            .mask
-            .as_ref()
-            .map_or(entry.text.as_str(), |mask| mask.text());
-        self.build(
-            &mut layout,
-            text,
-            entry.rich.as_deref(),
-            entry.style(),
-            entry.layout.scale(),
-        );
-        layout
     }
 
     fn reflow(&mut self, entry: &mut CachedTextLayout, width: WidthKey) {
@@ -493,6 +609,10 @@ impl TextShaper {
 
     fn probe<'a>(&mut self, entry: &'a mut CachedTextLayout, width: WidthKey) -> &'a TextLayout {
         if entry.line_width != Some(width) {
+            if entry.glyph_key.is_some() {
+                // Keep the last displayed line breaks during Taffy's intrinsic width probes.
+                return self.reflow_probe(entry, width);
+            }
             let Some(layout) = Arc::get_mut(&mut entry.layout) else {
                 return self.reflow_probe(entry, width);
             };
@@ -508,7 +628,7 @@ impl TextShaper {
         width: WidthKey,
     ) -> &'a TextLayout {
         if entry.probe.is_none() {
-            let mut layout = self.rebuild(entry);
+            let mut layout = Box::new((*entry.layout).clone());
             layout.break_all_lines(width.map(f32::from_bits));
             entry.probe = Some(ProbeLayout { layout, width });
         }
@@ -520,7 +640,7 @@ impl TextShaper {
         &probe.layout
     }
 
-    fn measure(&mut self, entry: &mut CachedTextLayout, available: AvailableSpace) -> (f32, f32) {
+    fn measure(&mut self, entry: &mut CachedTextLayout, available: AvailableSpace) -> MeasuredText {
         let scale = entry.layout.scale();
         let limit = entry.style.max_lines;
         if let AvailableSpace::Definite(width) = available {
@@ -540,7 +660,7 @@ impl TextShaper {
             if let Some(width) = width.filter(|_| ellipsis) {
                 advance = advance.min(f32::from_bits(width));
             }
-            return (advance / scale, measured_height(layout, count) / scale);
+            return MeasuredText::new(layout, advance, count);
         }
         let min_content = available == AvailableSpace::MinContent;
         let index = usize::from(!min_content);
@@ -553,10 +673,7 @@ impl TextShaper {
         let width = if min_content { widths.min } else { widths.max };
         let key = entry.width_key(min_content.then_some(width), 1.0);
         let layout = self.probe(entry, key);
-        let size = (
-            width / scale,
-            measured_height(layout, line_count(layout, limit)) / scale,
-        );
+        let size = MeasuredText::new(layout, width, line_count(layout, limit));
         entry.intrinsic_sizes[index] = Some(size);
         size
     }
@@ -565,6 +682,12 @@ impl TextShaper {
 struct TreeTextInput {
     scale: f32,
     removals: RemovalCursor,
+    isolates: FxHashMap<NodeId, IsolateSpans>,
+}
+
+struct IsolateSpans {
+    source: SmolStr,
+    ranges: Box<[Range<usize>]>,
 }
 
 /// Shared text cache. Register application fonts before measuring or drawing text.
@@ -598,9 +721,17 @@ impl fmt::Debug for TextLayoutCache {
 
 impl TextLayoutCache {
     /// Loads native fonts when the `system-fonts` Cargo feature is enabled.
-    #[cfg(feature = "system-fonts")]
+    #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
     pub fn with_system_fonts() -> Self {
         Self::with_fonts(true, DEFAULT_LAYOUT_BUDGET)
+    }
+
+    /// Starts with the bundled Noto Sans regular face and no OS font discovery.
+    #[cfg(feature = "bundled-fonts")]
+    pub fn with_bundled_fonts() -> Self {
+        let mut cache = Self::new();
+        cache.register_font_bytes(ttf_noto_sans::REGULAR);
+        cache
     }
 
     /// Sets the estimated resident layout and glyph budget, in bytes.
@@ -635,6 +766,7 @@ impl TextLayoutCache {
                 TreeTextInput {
                     scale,
                     removals: tree.removal_cursor(),
+                    isolates: FxHashMap::default(),
                 },
             );
         }
@@ -647,17 +779,78 @@ impl TextLayoutCache {
             && let Ok(removed) = tree.drain_removals(&mut input.removals)
         {
             for node in removed {
-                self.entries.remove((owner, node));
+                input.isolates.remove(&node);
+                self.entries.remove_node((owner, node));
             }
         } else {
-            self.entries
-                .retain(|(tree_id, id)| owner != tree_id || tree.kind(id).is_some());
+            if let Some(input) = self.trees.get_mut(&owner) {
+                input.isolates.retain(|&id, _| tree.kind(id).is_some());
+            }
+            self.entries.retain(|key| {
+                let (tree_id, id) = key.node();
+                owner != tree_id || tree.kind(id).is_some()
+            });
         }
     }
 
     /// Reports whether the current collection has a font family, including caller-loaded fonts.
     pub fn has_fonts(&mut self) -> bool {
         self.shaper.fonts.collection.family_names().next().is_some()
+    }
+
+    /// Isolates explicit left-to-right paths or numbers in an RTL paragraph. Ranges are
+    /// ordered, disjoint UTF-8 byte ranges in the current source. Edits use automatic
+    /// isolation while the source differs. Passing an empty slice restores automatic detection.
+    pub fn set_bidi_isolates(
+        &mut self,
+        tree: &mut UiTree,
+        id: NodeId,
+        ranges: &[Range<usize>],
+    ) -> bool {
+        let source = match tree.kind(id) {
+            Some(NodeKind::Text(s)) => s,
+            Some(NodeKind::RichText(rich)) => &rich.text,
+            _ => return false,
+        };
+        if ranges
+            .iter()
+            .any(|r| r.is_empty() || source.get(r.clone()).is_none())
+            || ranges.windows(2).any(|pair| pair[0].end > pair[1].start)
+        {
+            return false;
+        }
+        let key = (tree.id(), id);
+        let previous = LayoutKey::Text(key).isolates(&self.trees);
+        if previous.map_or(ranges.is_empty(), |s| {
+            s.source == *source && s.ranges.as_ref() == ranges
+        }) {
+            return false;
+        }
+        let source = source.clone();
+        if !self.trees.contains_key(&key.0) {
+            self.bind_tree(tree, 1.0);
+        }
+        let input = self.trees.get_mut(&key.0).expect("registered text tree");
+        if ranges.is_empty() {
+            input.isolates.remove(&id);
+        } else {
+            input.isolates.insert(
+                id,
+                IsolateSpans {
+                    source,
+                    ranges: ranges.into(),
+                },
+            );
+        }
+        self.entries.remove_node(key);
+        if let Some(edit) = tree.text_edits.get_mut(id) {
+            edit.invalidate_geometry();
+        }
+        tree.mark_dirty(
+            id,
+            crate::DirtyFlags::LAYOUT | crate::DirtyFlags::PAINT | crate::DirtyFlags::A11Y,
+        );
+        true
     }
 
     /// Registers bundled fonts as sans-serif fallbacks and returns the number of accepted faces.
@@ -690,11 +883,20 @@ impl TextLayoutCache {
     ) -> Option<(&CachedTextLayout, Rect)> {
         let content = tree.kind(id)?.text_content()?;
         let key = (tree.id(), id);
-        let scale = self.trees.get(&key.0).map_or(1.0, |input| input.scale);
+        let scale = tree
+            .text_raster_scale(id)
+            .unwrap_or_else(|| self.trees.get(&key.0).map_or(1.0, |input| input.scale));
+        let key = LayoutKey::Text(key);
         let (bounds, style) = tree.text_layout_inputs(id);
         let entry = self.entries.begin(key);
-        self.shaper
-            .prepare(entry, content, style, scale, tree.text_presentation(id));
+        self.shaper.prepare(
+            entry,
+            content,
+            style,
+            scale,
+            tree.text_presentation(id),
+            || key.isolates(&self.trees),
+        );
         let width = entry.width_key(Some(bounds.width), entry.layout.scale());
         self.shaper.reflow(entry, width);
         if for_inline_boxes && entry.rich.is_some() && tree.text_edit(id).is_none() {
@@ -708,13 +910,19 @@ impl TextLayoutCache {
         tree: &UiTree,
         root: NodeId,
         id: NodeId,
-    ) -> Option<(EditGeometry, Rect, [f32; 2])> {
+    ) -> Option<EditorView> {
         let edit = tree.text_edit(id)?;
         let (entry, content) = self.geometry(tree, id, false)?;
         let geometry = entry.edit_geometry(content);
         let scroll = edit.project_scroll(&geometry, tree.is_text_selection_visible(root, id));
+        let origin = entry.origin(tree, id, content, scroll, tree.text_snap(id));
         self.entries.discard_transient();
-        Some((geometry, content, scroll))
+        Some(EditorView {
+            geometry,
+            content,
+            origin,
+            scroll,
+        })
     }
 
     /// Installs current editor geometry for input after a caller-managed layout.
@@ -722,7 +930,9 @@ impl TextLayoutCache {
     /// Native text layout already does this. Drawing, IME queries, and semantic reads
     /// project current geometry without installing it.
     pub fn refresh_editor(&mut self, tree: &mut UiTree, root: NodeId, id: NodeId) -> Option<()> {
-        let (geometry, _, scroll) = self.editor_view(tree, root, id)?;
+        let EditorView {
+            geometry, scroll, ..
+        } = self.editor_view(tree, root, id)?;
         let edit = tree.text_edits.get_mut(id)?;
         edit.set_geometry(geometry, scroll);
         Some(())
@@ -732,14 +942,20 @@ impl TextLayoutCache {
         if !tree.is_text_selection_visible(root, id) {
             return;
         }
-        let Some((geometry, content, scroll)) = self.editor_view(tree, root, id) else {
+        let Some(EditorView {
+            geometry,
+            origin,
+            scroll,
+            ..
+        }) = self.editor_view(tree, root, id)
+        else {
             return;
         };
         let Some(edit) = tree.text_edits.get_mut(id) else {
             return;
         };
         edit.set_geometry(geometry, scroll);
-        if let Some(caret) = edit.caret_to_reveal([content.x, content.y]) {
+        if let Some(caret) = edit.caret_to_reveal(origin) {
             tree.reveal_in_scroll_ancestors(root, id, caret);
             tree.reconcile_active_pointer_hover();
         }
@@ -754,10 +970,14 @@ impl TextLayoutCache {
     ) -> impl Iterator<Item = (Range<usize>, Rect)> + '_ {
         let outer = tree.bounds(id).unwrap_or_default();
         self.geometry(tree, id, false)
+            .filter(|(entry, _)| !entry.presentation.is_masked())
+            .map(|(entry, content)| {
+                let [x, y] = entry.projected_origin(tree, id, content);
+                let origin = Rect::new(x - outer.x, y - outer.y, content.width, content.height);
+                (entry, origin)
+            })
             .into_iter()
-            .filter(|(entry, _)| entry.mask.is_none())
-            .flat_map(move |(entry, content)| {
-                let origin = content.translated([-outer.x, -outer.y]);
+            .flat_map(|(entry, origin)| {
                 entry.layout.lines().map(move |line| {
                     let m = line.metrics();
                     let [x0, y0, x1, y1] = [
@@ -769,7 +989,14 @@ impl TextLayoutCache {
                     .map(f64::from);
                     let bounds =
                         logical_rect(&entry.layout, origin, BoundingBox::new(x0, y0, x1, y1));
-                    (line.text_range(), bounds)
+                    let range = line.text_range();
+                    (
+                        entry
+                            .map
+                            .as_ref()
+                            .map_or_else(|| range.clone(), |map| map.source_range(range.clone())),
+                        bounds,
+                    )
                 })
             })
     }
@@ -785,21 +1012,10 @@ impl TextLayoutCache {
         }
         let outer = tree.bounds(id).unwrap_or_default();
         let (entry, content) = self.geometry(tree, id, false)?;
-        let runs = entry.mask.is_none().then(|| {
-            let [sx, sy] = tree
-                .text_edit(id)
-                .filter(|_| tree.focused() == Some(id))
-                .map_or([0.0; 2], |edit| {
-                    let root = tree
-                        .focus_surface(SeatId::PRIMARY)
-                        .unwrap_or_else(|| tree.interaction_root(id));
-                    edit.project_scroll(
-                        &entry.edit_geometry(content),
-                        tree.is_text_selection_visible(root, id),
-                    )
-                });
-            let origin = content.translated([-outer.x - sx, -outer.y - sy]);
-            shape_runs(&entry.text, &entry.layout, origin)
+        let runs = (!entry.presentation.is_masked()).then(|| {
+            let [x, y] = entry.projected_origin(tree, id, content);
+            let origin = Rect::new(x - outer.x, y - outer.y, content.width, content.height);
+            shape_runs(&entry.text, &entry.layout, origin, entry.map.as_deref())
         });
         self.entries.discard_transient();
         runs
@@ -859,7 +1075,7 @@ impl TextLayoutCache {
         pub fn font(&self, font_id: u32) -> Option<&GlyphFont> = self.shaper.instances.get(font_id as usize);
         /// Releases the retained layout for this exact tree and node.
         pub fn remove(&mut self, key: (TreeId, NodeId)) -> () = {
-            self.entries.remove(key);
+            self.entries.remove_node(key);
         };
         /// Accesses the font database for registration and fallback configuration.
         /// Existing layouts are invalidated on their next use.
@@ -901,7 +1117,10 @@ impl TextLayoutCache {
             self.entries.get((tree.id(), id)).filter(|entry| {
                 entry.presentation == presentation && entry.matches(value, style, scale, self.font_db_rev())
                     && entry.line_width == Some(entry.width_key(Some(bounds.width), scale))
-            }).is_none_or(|entry| y + entry.layout.height() / scale + margin > clip.y)
+            }).is_none_or(|entry| {
+                let origin = entry.origin(tree, id, bounds, [0.0; 2], tree.text_snap(id));
+                origin[1] + offset[1] + entry.layout.height() / scale + margin > clip.y
+            })
         };
     }
 
@@ -915,46 +1134,86 @@ impl TextLayoutCache {
         scale: f32,
     ) -> (f32, f32) {
         self.measure_presented(
-            key,
+            LayoutKey::Text(key),
             content.into(),
             style,
             available_width,
             scale,
             TextPresentation::default(),
         )
+        .size
     }
 
-    pub(crate) fn measure_presented(
+    fn measure_presented(
         &mut self,
-        key: (TreeId, NodeId),
+        key: LayoutKey,
         content: TextContent<'_>,
         style: ResolvedTextStyle<'_>,
         available_width: AvailableSpace,
         scale: f32,
         presentation: TextPresentation,
-    ) -> (f32, f32) {
+    ) -> MeasuredText {
         let entry = self.entries.begin(key);
         self.shaper
-            .prepare(entry, content, style, scale, presentation);
+            .prepare(entry, content, style, scale, presentation, || {
+                key.isolates(&self.trees)
+            });
         let size = self.shaper.measure(entry, available_width);
         self.entries.finish(key);
         self.entries.discard_transient();
         size
     }
 
+    pub(crate) fn measure_leaf(
+        &mut self,
+        key: NodeKey,
+        content: TextContent<'_>,
+        style: ResolvedTextStyle<'_>,
+        (width, scale): (AvailableSpace, f32),
+        presentation: TextPresentation,
+        placeholder: Option<&str>,
+    ) -> ((f32, f32), Option<FirstLine>) {
+        let draft = self.measure_presented(
+            LayoutKey::Text(key),
+            content,
+            style,
+            width,
+            scale,
+            presentation,
+        );
+        let size = placeholder.map_or(draft.size, |hint| {
+            let hint = self.measure_presented(
+                LayoutKey::Placeholder(key),
+                hint.into(),
+                style,
+                width,
+                scale,
+                TextPresentation {
+                    mask: None,
+                    ..presentation
+                },
+            );
+            (hint.size.0.max(draft.size.0), hint.size.1.max(draft.size.1))
+        });
+        (size, draft.first_line)
+    }
+
     fn shape(
         &mut self,
-        key: LayoutKey,
+        key: impl Into<LayoutKey>,
         content: TextContent<'_>,
         style: ResolvedTextStyle<'_>,
         (max_width, scale): (Option<f32>, f32),
         presentation: TextPresentation,
         preserve_text: bool,
     ) -> &CachedTextLayout {
+        let key = key.into();
         let entry = self.entries.begin(key);
         let reshaped = self
             .shaper
-            .prepare(entry, content, style, scale, presentation);
+            .prepare(entry, content, style, scale, presentation, || {
+                key.isolates(&self.trees)
+            });
         let scale = entry.layout.scale();
         let width = entry.width_key(max_width, scale);
         let preserve_text = preserve_text
@@ -1062,7 +1321,7 @@ impl TextLayoutCache {
         tree: &UiTree,
         root: NodeId,
         (id, outer): (NodeId, Rect),
-        (content, scale): (TextContent<'_>, f32),
+        (content, scale, snap): (TextContent<'_>, f32, Option<PixelSnap>),
         opacity: f32,
         out: &mut DrawList,
     ) {
@@ -1084,7 +1343,11 @@ impl TextLayoutCache {
         );
         if edit.is_none() && axes == [false; 2] && entry.runs.is_empty() {
             if color.a > 0.0 && !entry.glyphs.is_empty() {
-                out.push_glyph_run_at(&entry.glyphs, color, (bounds.x, bounds.y));
+                out.push_glyph_run_at(
+                    &entry.glyphs,
+                    color,
+                    entry.origin(tree, id, bounds, [0.0; 2], snap).into(),
+                );
             }
             self.entries.discard_transient();
             return;
@@ -1098,15 +1361,17 @@ impl TextLayoutCache {
         let [sx, sy] = selection_geometry
             .as_ref()
             .map_or([0.0; 2], |(_, _, scroll)| *scroll);
-        let origin = (bounds.x - sx, bounds.y - sy);
+        let origin = entry.origin(tree, id, bounds, [sx, sy], snap);
+        let placeholder = tree.visible_placeholder(id);
         let overflow_styled =
             style.max_lines.is_some() || style.text_overflow == TextOverflow::Ellipsis;
-        let editor_overflow = edit.is_some_and(|edit| {
-            (edit.config().is_some() || show_selection || overflow_styled)
-                && ([sx, sy] != [0.0; 2]
-                    || entry.layout.full_width() / entry.layout.scale() > bounds.width
-                    || entry.layout.height() / entry.layout.scale() > bounds.height)
-        });
+        let editor_overflow = placeholder.is_some()
+            || edit.is_some_and(|edit| {
+                (edit.config().is_some() || show_selection || overflow_styled)
+                    && ([sx, sy] != [0.0; 2]
+                        || entry.layout.full_width() / entry.layout.scale() > bounds.width
+                        || entry.layout.height() / entry.layout.scale() > bounds.height)
+            });
         let outer_clip = if editor_overflow {
             Some(tree.padding_clip(id, outer, [true; 2]))
         } else if axes != [false; 2] {
@@ -1123,34 +1388,57 @@ impl TextLayoutCache {
         if let Some(shape) = content_clip {
             out.push(DrawCmd::PushClip(shape));
         }
-        if let Some((edit, geometry, _)) = selection_geometry {
+        let paint_selection = |out: &mut DrawList| {
+            let Some((edit, geometry, _)) = &selection_geometry else {
+                return;
+            };
             let alpha = if tree.window_has_focus(root) {
                 0.25
             } else {
                 0.12
             };
             edit.paint(
-                (&geometry, [origin.0, origin.1]),
+                (geometry, origin),
                 color,
                 alpha,
                 tree.caret_is_visible(root, id),
                 out,
             );
+        };
+        if placeholder.is_none() {
+            paint_selection(out);
         }
         if entry.runs.is_empty() && !entry.glyphs.is_empty() && color.a > 0.0 {
-            out.push_glyph_run_at(&entry.glyphs, color, origin);
+            out.push_glyph_run_at(&entry.glyphs, color, origin.into());
         }
         for (range, brush, underline) in &entry.runs {
             let color = brush.map_or(color, |brush| brush.modulate_alpha(opacity));
             if color.a <= 0.0 {
                 continue;
             }
-            out.push_glyph_run_at(&entry.glyphs[range.clone()], color, origin);
+            out.push_glyph_run_at(&entry.glyphs[range.clone()], color, origin.into());
             if let Some(mut line) = *underline {
-                line.x += origin.0;
-                line.y += origin.1;
+                line.x += origin[0];
+                line.y += origin[1];
                 paint_mark(out, line, color);
             }
+        }
+        if let Some(hint) = placeholder {
+            let hint = self.shape(
+                LayoutKey::Placeholder((tree.id(), id)),
+                hint.into(),
+                style,
+                (Some(bounds.width), scale),
+                TextPresentation {
+                    mask: None,
+                    ..presentation
+                },
+                false,
+            );
+            if !hint.glyphs.is_empty() && color.a > 0.0 {
+                out.push_glyph_run_at(&hint.glyphs, color.modulate_alpha(0.55), origin.into());
+            }
+            paint_selection(out);
         }
         if content_clip.is_some() {
             out.push(DrawCmd::PopClip);
@@ -1182,6 +1470,57 @@ mod tests {
         NodeKind, NodeStyle,
         paint::{PaintCache, extract_draw_list},
     };
+
+    #[test]
+    fn resizing_height_and_changing_vertical_align_reuse_draft_and_placeholder_shapes() {
+        use crate::layout::{LayoutPass, ViewportMetrics};
+        use crate::text::TextVerticalAlign;
+        let mut tree = UiTree::new();
+        let field = tree.spawn(
+            NodeKind::Text("".into()),
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(110.0);
+                style.height = Length::Px(42.0);
+                style.focusable = true;
+            }),
+        );
+        tree.set_text_input(field, Some(Default::default()));
+        tree.set_text_placeholder(field, Some("hint".into()));
+        assert!(tree.set_focus_in(field, field));
+        let mut cache = TextLayoutCache::new();
+        cache.register_font_bytes(font_test_data::AHEM);
+        let mut list = DrawList::new();
+        let mut paint = PaintCache::new();
+        let mut frame = |tree: &mut UiTree, cache: &mut TextLayoutCache| {
+            tree.layout(
+                LayoutPass::new(ViewportMetrics::new([180.0, 180.0])).with_text(cache, 1.5),
+            );
+            extract_draw_list(tree, field, cache, &mut paint, 1.5, &mut list);
+            (
+                list.glyphs()[0].y,
+                tree.ime_query(field, cache).unwrap().cursor_area.y,
+            )
+        };
+        let (glyph, caret) = frame(&mut tree, &mut cache);
+        let shapes = cache.shaper.shapes;
+        assert_eq!(shapes, 2);
+        tree.style_mut(field, |style| style.height = Length::Px(74.0))
+            .unwrap();
+        let (next_glyph, next_caret) = frame(&mut tree, &mut cache);
+        assert_eq!((next_glyph - glyph, next_caret - caret), (16.0, 16.0));
+        assert!(tree.set_text_vertical_align(field, Some(TextVerticalAlign::Bottom)));
+        let (bottom, _) = frame(&mut tree, &mut cache);
+        assert!(bottom > next_glyph);
+        assert_eq!(cache.shaper.shapes, shapes);
+        assert!(tree.paste_text(field, "AA AA", crate::ChangeSource::Keyboard));
+        frame(&mut tree, &mut cache);
+        let shapes = cache.shaper.shapes;
+        tree.style_mut(field, |style| style.height = Length::Px(8.0))
+            .unwrap();
+        let (_, overflow_y) = frame(&mut tree, &mut cache);
+        assert_eq!(overflow_y, 0.0);
+        assert_eq!(cache.shaper.shapes, shapes);
+    }
 
     #[test]
     fn a_shared_cache_reads_two_trees_with_colliding_node_ids() {

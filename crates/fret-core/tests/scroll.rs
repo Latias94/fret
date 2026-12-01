@@ -34,6 +34,98 @@ fn viewport(tree: &mut UiTree, width: f32, height: f32) -> NodeId {
 }
 
 #[test]
+fn rotated_inner_scroller_claims_a_mapped_touch_before_its_horizontal_parent() {
+    use fret_core::layout::RootSizing;
+    use fret_core::{UiScalePolicy, UiScaleSnap};
+
+    let mut tree = UiTree::new();
+    let root = viewport(&mut tree, 160.0, 100.0);
+    let inner = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            box_size(80.0, 80.0).with(|s| {
+                s.overflow_y = Overflow::Scroll;
+                s.flex_direction = fret_core::layout::FlexDirection::Column;
+            }),
+        )
+        .unwrap();
+    tree.spawn_child(inner, NodeKind::Box, box_size(80.0, 300.0))
+        .unwrap();
+    tree.spawn_child(root, NodeKind::Box, box_size(240.0, 300.0))
+        .unwrap();
+    tree.node_mut(inner)
+        .unwrap()
+        .set_transform(Transform2d {
+            rotation: -std::f32::consts::FRAC_PI_2,
+            ..Default::default()
+        })
+        .unwrap();
+    let mapping = UiScalePolicy::NativeDpi.resolve(
+        [320.0, 200.0],
+        2.0,
+        1.0,
+        UiScaleSnap::Continuous,
+        Default::default(),
+    );
+    tree.layout(
+        LayoutPass::new(mapping.viewport())
+            .for_root(root, RootSizing::Surface)
+            .with_mapping(mapping),
+    );
+    assert!(tree.scroll_limit(root)[0] >= 100.0);
+    assert_eq!(tree.scroll_limit(inner), [0.0, 220.0]);
+    // A leftward drag could advance the parent or the rotated child's local Y axis.
+    let press = PointerPhase::Down(PointerButton::Primary);
+    let touch = PointerId::Touch(7);
+    let dispatch = |tree: &mut UiTree, phase: PointerPhase, point| {
+        tree.dispatch_mapped_surface_pointer(
+            root,
+            mapping,
+            phase.at(touch, point),
+            Default::default(),
+        )
+    };
+    assert!(dispatch(&mut tree, press, [120.0, 80.0]).consumed);
+    let response = dispatch(&mut tree, PointerPhase::Move([-40.0, 0.0]), [80.0, 80.0]);
+    assert_eq!(response.target, Some(inner));
+    assert_eq!(tree.scroll_offset(inner), [0.0, 20.0]);
+    assert_eq!(tree.scroll_offset(root), [0.0, 0.0]);
+    let _ = dispatch(&mut tree, PointerPhase::Move([-20.0, 0.0]), [60.0, 80.0]);
+    assert_eq!(tree.scroll_offset(inner), [0.0, 30.0]);
+    let release = PointerPhase::Up(PointerButton::Primary);
+    assert!(dispatch(&mut tree, release, [60.0, 80.0]).consumed);
+    assert!(tree.tick_animations(0.03));
+    assert!(tree.scroll_offset(inner)[1] > 30.0);
+    assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+
+    assert!(tree.set_scroll_offset(inner, [0.0, 1.0]));
+    assert!(dispatch(&mut tree, press, [120.0, 80.0]).consumed);
+    let response = dispatch(&mut tree, PointerPhase::Move([0.0, -40.0]), [120.0, 40.0]);
+    assert_eq!(response.target, Some(root));
+    assert_eq!(tree.scroll_offset(root), [0.0, 20.0]);
+    assert_eq!(tree.scroll_offset(inner), [0.0, 1.0]);
+}
+
+#[test]
+fn column_reverse_uses_taffys_negative_scroll_origin() {
+    let mut tree = UiTree::new();
+    let root = viewport(&mut tree, 60.0, 80.0);
+    tree.node_mut(root)
+        .unwrap()
+        .edit_style(|s| s.flex_direction = fret_core::layout::FlexDirection::ColumnReverse)
+        .unwrap();
+    let child = tree
+        .spawn_child(root, NodeKind::Box, box_size(60.0, 160.0))
+        .unwrap();
+    layout(&mut tree);
+    assert_eq!(tree.scroll_limit(root), [0.0, -80.0]);
+    assert!(tree.set_scroll_offset(root, [0.0, -120.0]));
+    assert_eq!(tree.scroll_offset(root), [0.0, -80.0]);
+    assert_eq!(tree.visual_bounds(child).unwrap().y, 0.0);
+}
+
+#[test]
 fn shrinking_content_and_growing_viewport_reclamp_existing_scroll() {
     let mut tree = UiTree::new();
     let root = viewport(&mut tree, 100.0, 50.0);

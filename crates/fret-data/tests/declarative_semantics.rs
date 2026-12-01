@@ -1,9 +1,9 @@
 use fret_core::{
     InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PseudoState, UiTree,
-    semantics::{SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsRole},
+    semantics::{LiveRegion, SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsRole},
 };
 use fret_data::{
-    DataStore, UiValue,
+    DataStore, PathPrivacy, UiValue,
     blueprint::{parse_blueprint, parse_blueprint_with_file_id},
     patch::{CustomTagSpec, MountOptions, MountedBlueprint, mount_blueprint, patch_blueprint},
 };
@@ -16,6 +16,100 @@ fn mount(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBluep
 
 fn children<const N: usize>(tree: &UiTree, parent: NodeId) -> [NodeId; N] {
     tree.children(parent).try_into().unwrap()
+}
+
+#[test]
+fn authored_editor_hints_disclosure_and_live_regions_update_and_reset() {
+    let source = r#"
+        style "text_input" { placeholder "{hint}"; }
+        template Main {
+            text_input id=editor bind:value="{value}" commit=change secret="{secret}" test-id="{test_id}"
+            button id=disclosure aria-expanded="{expanded}" test-id=details
+            text id=status aria-live="{live}" value="Saved"
+        }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let hint = store.key::<SmolStr>("hint");
+    let secret = store.key::<bool>("secret");
+    let test_id = store.key::<SmolStr>("test_id");
+    let expanded = store.key::<bool>("expanded");
+    let live = store.key::<SmolStr>("live");
+    let value = store.key::<SmolStr>("value");
+    assert!(store.set_typed(hint, "Type a value".into()));
+    assert!(store.set_typed(secret, false));
+    assert!(store.set_typed(test_id, "field".into()));
+    assert!(store.set_typed(expanded, false));
+    assert!(store.set_typed(live, "polite".into()));
+    assert!(store.set_typed(value, "initial".into()));
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let [editor, disclosure, status] = children(&tree, mounted.root());
+    let entry = tree.semantic_node(editor).unwrap();
+    assert_eq!(entry.placeholder.as_deref(), Some("Type a value"));
+    assert_eq!(entry.test_id.as_deref(), Some("field"));
+    assert!(
+        tree.semantic_flags(disclosure)
+            .contains(SemanticsFlags::COLLAPSED)
+    );
+    assert_eq!(
+        tree.semantic_node(status).unwrap().live,
+        Some(LiveRegion::Polite)
+    );
+
+    assert!(store.set_typed(hint, "Type again".into()));
+    assert!(store.set_typed(secret, true));
+    assert!(store.set_typed(test_id, "new-field".into()));
+    assert!(store.set_typed(expanded, true));
+    assert!(store.set_typed(live, "assertive".into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let masked = tree.semantic_node(editor).unwrap();
+    assert!(masked.flags.contains(SemanticsFlags::SECRET));
+    assert_eq!(
+        (masked.placeholder, masked.value, masked.test_id),
+        (None, None, None)
+    );
+    let root = mounted.root();
+    tree.set_focus(Some(editor));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::TextCommit("private".into()),
+        Default::default(),
+    );
+    assert!(tree.text_edit(editor).unwrap().draft().contains("private"));
+    assert!(tree.pending_actions().is_empty());
+    assert_eq!(store.privacy(value.id()), Some(PathPrivacy::Public));
+    assert_eq!(store.get(value.id()), Some(&UiValue::Str("initial".into())));
+    assert!(
+        tree.semantic_flags(disclosure)
+            .contains(SemanticsFlags::EXPANDED)
+    );
+    assert_eq!(
+        tree.semantic_node(status).unwrap().live,
+        Some(LiveRegion::Assertive)
+    );
+    assert!(store.set_typed(live, "off".into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.semantic_node(status).unwrap().live, None);
+
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mounted,
+        parse_blueprint("template Main { text_input id=editor value=initial; button id=disclosure; text id=status value=Saved; }").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        children::<3>(&tree, mounted.root()),
+        [editor, disclosure, status]
+    );
+    let entry = tree.semantic_node(editor).unwrap();
+    assert!(!entry.flags.contains(SemanticsFlags::SECRET));
+    assert_eq!((entry.placeholder, entry.test_id), (None, None));
+    assert!(
+        !tree
+            .semantic_flags(disclosure)
+            .intersects(SemanticsFlags::EXPANDED | SemanticsFlags::COLLAPSED)
+    );
 }
 
 fn meter_kind() -> NodeKind {

@@ -71,11 +71,11 @@ style ".control:focus-visible" {
 }
 
 template "SandboxHud" {
-    box width="100vw" height="100vh" pointer-events="box-none" {
+    box width="100vw" height="100vh" pointer-filter="ignore-self" {
         nine_slice id="card" class="card" texture="{hud.atlas}" uv="{hud.card_uv}" nine-slice="{hud.insets}" {
             text id="title" value=(t)"hud.title" height=32 font-size=24
             box height=76 gap=12 align-items="center" {
-                box width=96 height=76 pointer-events="none" {
+                box width=96 height=76 pointer-filter="ignore-tree" {
                     custom id="cooldown" material="hud_glow.wgsl" position="absolute" inset-left=8 inset-top=0 width=80 height=76
                     custom id="particles" material="hud_particles.wgsl" position="absolute" inset-left=0 inset-top=0 width=96 height=76
                 }

@@ -29,7 +29,11 @@ impl NodeEligibility {
     /// Whether the node's own shape participates in geometric picking.
     /// Disabled nodes remain obstacles but cannot activate or capture.
     pub fn is_pointer_hittable(self) -> bool {
-        self.is_pointer_branch() && self.pointer_events == PointerEvents::Auto
+        self.is_pointer_branch()
+            && matches!(
+                self.pointer_events,
+                PointerEvents::Auto | PointerEvents::Stop
+            )
     }
 
     pub fn is_cursor_visible(self) -> bool {

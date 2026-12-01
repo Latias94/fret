@@ -49,7 +49,7 @@ impl ScrollMotion {
 }
 
 impl UiTree {
-    /// Returns the scroll offset at the far edge of each axis. In RTL, horizontal offsets are negative.
+    /// Returns the scroll offset at the far edge of each axis, signed from its layout origin.
     pub fn scroll_limit(&self, id: NodeId) -> [f32; 2] {
         self.measured_scroll_limit(id).unwrap_or_default()
     }

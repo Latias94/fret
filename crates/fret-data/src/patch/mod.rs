@@ -22,7 +22,6 @@ pub(crate) use style::coerce_kind;
 
 use std::sync::Arc;
 
-use fret_core::layout::ViewportMetrics;
 use fret_core::semantics::SemanticsNode;
 use fret_core::text::TextEditConfig;
 use fret_core::{ActionId, EventKind, NodeId, NodeKind, PseudoState, WriteBinding};
@@ -31,14 +30,14 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use self::{configuration::EventConfig, style::Theme};
+use crate::SurfaceEnvironment;
 use crate::blueprint::{BlueprintEntry as Entry, SourceSpan as Span, UiBlueprint};
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
 use crate::motion::{Effect, Effects};
 use crate::sandbox::Sandbox;
-use crate::store::{BindingExpr, DataStore, Extern};
-use crate::value::{PathInterner, PathOrigin, UiValue, ValueKind};
-use UiValue::{F64, Str};
+use crate::store::{BindingExpr, Extern};
+use crate::value::{PathInterner, UiValue, ValueKind};
 
 type ThemeStack = SmallVec<[SmolStr; 4]>;
 
@@ -98,7 +97,19 @@ data_records! {
         /// Records deltas for controllers that regularly call [`MountedBlueprint::take_delta`].
         /// Defaults to `false`. Effective properties and tree updates are available with either setting.
         pub track_changes: bool,
+        pub environment: EnvironmentScope,
     }
+}
+
+/// Chooses the presenting root whose environment the mount reads.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub enum EnvironmentScope {
+    #[default]
+    Surface,
+    /// Publishes this environment before initializing the mount's state and bindings.
+    Initial(SurfaceEnvironment),
+    /// Reads the already published environment of an existing presenting root in this tree.
+    Shared(NodeId),
 }
 
 impl CustomTagSpec {
@@ -151,23 +162,6 @@ impl PartialEq for PropertyValue {
 }
 type EventActions = SmallVec<[(EventKind, ActionId); 2]>;
 type WriteBindings = SmallVec<[(SmolStr, WriteBinding); 1]>;
-
-/// Publishes the host's viewport and breakpoint. Reduced motion is mirrored from the tree.
-pub fn set_environment(store: &mut DataStore, view: ViewportMetrics, breakpoint: &str) {
-    let number = |value: f32| F64(value.into());
-    for (name, value) in [
-        ("$env.vw", number(view.size[0])),
-        ("$env.vh", number(view.size[1])),
-        ("$env.safe-top", number(view.safe_area.top)),
-        ("$env.safe-right", number(view.safe_area.right)),
-        ("$env.safe-bottom", number(view.safe_area.bottom)),
-        ("$env.safe-left", number(view.safe_area.left)),
-        ("$env.bp", Str(breakpoint.into())),
-    ] {
-        let path = store.path_with_origin(name, PathOrigin::Token);
-        let _ = store.set(path, value);
-    }
-}
 
 accessors! {
     pub(crate) fn is_flow(tag: &str) -> bool = matches!(tag, "if" | "else-if" | "else" | "for" | "slot" | "use");

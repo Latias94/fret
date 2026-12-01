@@ -17,10 +17,11 @@ use fret_core::{
     text::{Blob, GenericFamily, TextLayoutCache},
 };
 use fret_data::{
-    BlueprintError, DataStore, PathOrigin, UiBlueprint, UiValue,
+    BlueprintError, DataStore, SurfaceEnvironment, UiBlueprint,
     frame::{SurfaceFrame, SurfaceFrameInput},
     patch::{
-        CustomTagSpec, MountDelta, MountOptions, MountedBlueprint, patch_blueprint, set_environment,
+        CustomTagSpec, EnvironmentScope, MountDelta, MountOptions, MountedBlueprint,
+        patch_blueprint,
     },
 };
 use fret_render::DrawList;
@@ -93,20 +94,6 @@ impl UiObserver for Observer {
     }
 }
 
-fn sync_viewport_environment(store: &mut DataStore, viewport: ViewportMetrics) {
-    let breakpoint = match viewport.size[0] {
-        width if width < 640.0 => "sm",
-        width if width < 1024.0 => "md",
-        _ => "lg",
-    };
-    set_environment(store, viewport, breakpoint);
-}
-
-fn sync_scale_environment(store: &mut DataStore, scale_factor: f32) {
-    let path = store.path_with_origin("$env.scale", PathOrigin::Token);
-    let _ = store.set(path, UiValue::F64(f64::from(scale_factor)));
-}
-
 /// Owns a retained tree and drives host-neutral input, layout, and paint.
 #[derive(Debug)]
 pub struct FretTester {
@@ -133,8 +120,7 @@ pub struct FretTester {
 impl FretTester {
     pub fn new(tree: UiTree, mut store: DataStore, root: NodeId, size: (f32, f32)) -> Self {
         let viewport = ViewportMetrics::new(size.into());
-        sync_viewport_environment(&mut store, viewport);
-        sync_scale_environment(&mut store, 1.0);
+        store.set_surface_metrics(&tree, root, SurfaceEnvironment::new(viewport, 1.0, 1.0));
         Self::from_parts(tree, store, root, viewport)
     }
 
@@ -212,12 +198,14 @@ impl FretTester {
         size: (f32, f32),
         tags: &[CustomTagSpec],
         mut store: DataStore,
-        options: MountOptions,
+        mut options: MountOptions,
     ) -> Result<Self, TestError> {
         let viewport = ViewportMetrics::new(size.into());
-        sync_viewport_environment(&mut store, viewport);
-        sync_scale_environment(&mut store, 1.0);
         let mut tree = UiTree::new();
+        if options.environment == EnvironmentScope::Surface {
+            options.environment =
+                EnvironmentScope::Initial(SurfaceEnvironment::new(viewport, 1.0, 1.0));
+        }
         let mounted = blueprint
             .compile(tags)?
             .mount(&mut tree, &mut store, template, options)?;
@@ -280,7 +268,7 @@ impl FretTester {
     pub fn set_viewport(&mut self, viewport: ViewportMetrics) {
         if self.viewport != viewport {
             self.viewport = viewport;
-            sync_viewport_environment(&mut self.store, viewport);
+            self.sync_surface_metrics();
             self.force_extract = true;
         }
     }
@@ -323,10 +311,18 @@ impl FretTester {
         }
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
-            sync_scale_environment(&mut self.store, scale_factor);
+            self.sync_surface_metrics();
             self.force_extract = true;
         }
         Ok(())
+    }
+
+    fn sync_surface_metrics(&mut self) {
+        self.store.set_surface_metrics(
+            &self.tree,
+            self.root,
+            SurfaceEnvironment::new(self.viewport, self.scale_factor, self.scale_factor),
+        );
     }
 
     pub fn snapshot(&self) -> UiSnapshot {

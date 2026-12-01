@@ -31,6 +31,7 @@ use smol_str::SmolStr;
 const TRACK_CHANGES: MountOptions = MountOptions {
     namespace: None,
     track_changes: true,
+    environment: fret_data::patch::EnvironmentScope::Surface,
 };
 
 #[test]
@@ -872,7 +873,7 @@ fn cascade_applies_after_dirty_clear_and_respects_edge_and_pseudo_specificity() 
     let style = tree.style(id).unwrap();
     assert_eq!(
         (style.overflow_x, style.overflow_y),
-        (Overflow::Scroll, Overflow::Scroll)
+        (Overflow::Visible, Overflow::Scroll)
     );
     assert_eq!(
         style.margin.start,
@@ -1479,8 +1480,6 @@ fn system_theme_changes_keep_explicit_overrides_and_live_nodes() {
     "##;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let scheme = store.path_with_origin("$env.color-scheme", PathOrigin::Token);
-    assert!(store.set(scheme, "dark".into()));
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
@@ -1489,6 +1488,11 @@ fn system_theme_changes_keep_explicit_overrides_and_live_nodes() {
         None,
     )
     .unwrap();
+    let scheme = store
+        .surface_environment_path(tree.id(), mount.root(), "$env.color-scheme")
+        .unwrap();
+    assert!(store.set(scheme, "dark".into()));
+    mount.flush(&mut tree, &mut store).unwrap();
     let [surface, accent] = tree.children(mount.root()).try_into().unwrap();
     let background = |tree: &UiTree, node| tree.style(node).unwrap().background;
     let gray = |channel| Color::from_srgb8(channel, channel, channel, 255);
@@ -2152,7 +2156,7 @@ fn reload_only_migrates_compatible_keyed_editor_sessions() {
 
     let field = |identity: &str, path: &str, policy: &str, options: &str| {
         format!(
-            r#"text_input {identity} bind:value="{{{path}}}" commit={policy} {options} width=100 height=30 overflow=scroll {{
+            r#"text_input {identity} bind:value="{{{path}}}" commit={policy} {options} width=100 height=30 scroll-axis=vertical {{
             box width=10 height=120 flex-shrink=0;
         }}"#
         )
@@ -2981,7 +2985,7 @@ fn runtime_flow_and_theme_refreshes_keep_unkeyed_sessions() {
         theme dark { style "text_input" { background "#000000"; }; }
         template Main {
             text_input value="original";
-            box width=100 height=20 overflow=scroll { box width=10 height=120 flex-shrink=0; }
+            scroll_view width=100 height=20 { box width=10 height=120 flex-shrink=0; }
             if "{show}" { box; }
         }
     "##,
@@ -3459,7 +3463,7 @@ fn authored_hud_can_pass_through_and_style_a_composite_press() {
         parse_blueprint(&format!(r##"
         style ".trigger:active" {{ background "#336699"; }}
         template Main {{
-            box id=hud width=100 height=60 pointer-events="box-none" on-wheel="hud.wheel" {{
+            box id=hud width=100 height=60 pointer-filter="ignore-self" on-wheel="hud.wheel" {{
                 box id=trigger class="trigger" width=45 height=20 stop-propagation=#{stop} on-click="hud.activate" {{
                     box id=icon width=15 height=20
                     text id=label width=30 height=20 value="Run"

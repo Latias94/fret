@@ -4,7 +4,7 @@ use fret_render::Rect;
 use parley::layout::BreakReason;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{TextDirection, TextLayout};
+use super::{TextDirection, TextLayout, geometry::DisplayMap};
 
 /// A directional span of a laid-out line in logical text order.
 #[derive(Debug)]
@@ -157,7 +157,12 @@ fn direction(rtl: bool) -> TextDirection {
     }
 }
 
-pub(super) fn shape_runs(value: &str, layout: &TextLayout, origin: Rect) -> Vec<SemanticTextRun> {
+pub(super) fn shape_runs(
+    value: &str,
+    layout: &TextLayout,
+    origin: Rect,
+    map: Option<&DisplayMap>,
+) -> Vec<SemanticTextRun> {
     let scale = layout.scale();
     let mut words = value
         .unicode_word_indices()
@@ -197,6 +202,9 @@ pub(super) fn shape_runs(value: &str, layout: &TextLayout, origin: Rect) -> Vec<
             let mut pen = if rtl { right } else { left };
             for cluster in run.clusters() {
                 let mut range = cluster.text_range();
+                if let Some(map) = map {
+                    range = map.source_range(range);
+                }
                 let advance = cluster.advance();
                 let next = if rtl { pen - advance } else { pen + advance };
                 let edges = [pen, next].map(|x| origin.x + x / scale);
@@ -215,7 +223,8 @@ pub(super) fn shape_runs(value: &str, layout: &TextLayout, origin: Rect) -> Vec<
         let end = if index + 1 == layout.len() {
             value.len()
         } else {
-            line.text_range().end
+            let end = line.text_range().end;
+            map.map_or(end, |map| map.source_byte(end))
         };
         spans.fill_gap(&mut output, value, end, &mut words);
         byte = spans.run.bytes.end;

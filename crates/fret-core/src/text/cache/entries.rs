@@ -35,8 +35,8 @@ impl LayoutEntries {
         self.items.len()
     }
 
-    pub(super) fn get(&self, key: LayoutKey) -> Option<&CachedTextLayout> {
-        self.items.get(&key).map(|resident| &resident.layout)
+    pub(super) fn get(&self, key: impl Into<LayoutKey>) -> Option<&CachedTextLayout> {
+        self.items.get(&key.into()).map(|resident| &resident.layout)
     }
 
     pub(super) fn begin(&mut self, key: LayoutKey) -> &mut CachedTextLayout {
@@ -76,11 +76,11 @@ impl LayoutEntries {
 
     /// Touch a resident entry whose shape and glyph data were reused without mutation.
     pub(super) fn finish_reused(&mut self, key: LayoutKey) -> &CachedTextLayout {
-        if self.items[&key].bytes == 0 {
+        let resident = &self.items[&key];
+        if resident.bytes == 0 {
             return self.finish(key);
         }
         if self.newest != Some(key) {
-            let resident = &self.items[&key];
             let (older, newer) = (resident.older, resident.newer);
             self.unlink(older, newer);
             self.link_newest(key);
@@ -123,6 +123,11 @@ impl LayoutEntries {
             self.bytes -= resident.bytes;
         }
         Some(resident.layout)
+    }
+
+    pub(super) fn remove_node(&mut self, key: super::NodeKey) {
+        self.remove(LayoutKey::Text(key));
+        self.remove(LayoutKey::Placeholder(key));
     }
 
     fn unlink(&mut self, older: Option<LayoutKey>, newer: Option<LayoutKey>) {

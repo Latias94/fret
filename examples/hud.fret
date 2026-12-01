@@ -60,7 +60,6 @@ style ".log" {
     width 220
     height 48
     padding 6
-    overflow "scroll"
     flex-direction "column"
     bg "#132332"
     radius 6
@@ -122,7 +121,7 @@ template "PlayerHud" {
                 button id="scan" class="skill" label="Scan" on-click="hud.scan"
             }
             box id="log-and-note" class="row" {
-                box id="log" class="log" {
+                scroll_view id="log" class="log" focusable=#false {
                     text class="log-line" value="08:41  Dock link established"
                     text class="log-line" value="08:43  Shield array online"
                     text class="log-line" value="08:46  Pulse reactor charged"

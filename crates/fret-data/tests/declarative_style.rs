@@ -1,10 +1,11 @@
 use fret_core::{
-    CursorIcon, NodeId, PseudoState, UiTree,
+    CursorIcon, NodeId, PointerButton, PseudoState, UiTree,
     input::{PointerId, PointerPhase},
     layout::{LayoutPass, Length, Overflow, OverscrollBehavior, ViewportMetrics},
-    text::{FontStyle, LineHeight, TextLayoutCache, TextOverflow},
+    text::{FontStyle, LineHeight, TextLayoutCache, TextOverflow, TextVerticalAlign},
 };
 use fret_data::{DataStore, UiValue, blueprint::parse_blueprint, patch::mount_blueprint};
+use fret_render::{BorderWidths, DrawCmd, DrawList};
 use smol_str::SmolStr;
 
 fn overflow(tree: &UiTree, id: NodeId) -> [Overflow; 2] {
@@ -13,68 +14,310 @@ fn overflow(tree: &UiTree, id: NodeId) -> [Overflow; 2] {
 }
 
 #[test]
-fn overflow_shorthand_and_longhands_keep_cascade_order_across_binding_updates() {
+fn scroll_axis_and_child_clipping_keep_independent_cascade_winners() {
     let source = parse_blueprint(
         r#"
-        style ".panel" { overflow "{mode}"; overflow-y clip; }
-        style ".panel:hover" { overflow-x visible; }
+        style ".panel" { scroll-axis "{axes}"; clip-children "{clips}"; }
+        style ".panel:hover" { scroll-axis horizontal; }
         template Main {
-            scroll_view overflow-x=hidden
-            box class=panel overflow-x="{horizontal}"
-            box class=panel overflow-y=hidden overflow="{mode}"
-            box class=panel overflow="{mode}" overflow-y=visible
-            box class=panel
+            scroll_view
+            scroll_view class=panel
+            scroll_view class=panel scroll-axis=both
         }
         "#,
     )
     .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mode = store.key::<SmolStr>("mode");
-    let horizontal = store.key::<SmolStr>("horizontal");
-    assert!(store.set_typed(mode, "scroll".into()));
-    assert!(store.set_typed(horizontal, "hidden".into()));
+    let axes = store.key::<SmolStr>("axes");
+    let clips = store.key::<bool>("clips");
+    assert!(store.set_typed(axes, "horizontal".into()));
+    assert!(store.set_typed(clips, false));
     let mut mounted = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
-    let [
-        scroller,
-        axis_override,
-        shorthand_wins,
-        later_axis,
-        hover_axis,
-    ]: [NodeId; 5] = tree.children(mounted.root()).try_into().unwrap();
-    use Overflow::{Clip, Hidden, Scroll, Visible};
-    assert_eq!(overflow(&tree, scroller), [Hidden, Scroll]);
-    assert_eq!(overflow(&tree, axis_override), [Hidden, Clip]);
-    assert_eq!(overflow(&tree, shorthand_wins), [Scroll, Scroll]);
-    assert_eq!(overflow(&tree, later_axis), [Scroll, Visible]);
-    assert_eq!(overflow(&tree, hover_axis), [Scroll, Clip]);
+    let [default, themed, inline]: [NodeId; 3] = tree.children(mounted.root()).try_into().unwrap();
+    use Overflow::{Scroll, Visible};
+    assert_eq!(overflow(&tree, default), [Visible, Scroll]);
+    assert_eq!(overflow(&tree, themed), [Scroll, Visible]);
+    assert_eq!(overflow(&tree, inline), [Scroll, Scroll]);
+    assert!(!tree.style(themed).unwrap().clip_children);
+
+    tree.set_pseudo_state(inline, PseudoState::HOVERED, true);
+    assert!(store.set_typed(axes, "vertical".into()));
+    assert!(store.set_typed(clips, true));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(overflow(&tree, themed), [Visible, Scroll]);
+    assert_eq!(overflow(&tree, inline), [Scroll, Visible]);
+    assert!(tree.style(inline).unwrap().clip_children);
     assert_eq!(
-        mounted.active_prop(&store, shorthand_wins, "overflow"),
-        Some(UiValue::Str("scroll".into()))
-    );
-    assert_eq!(
-        mounted.property_source(shorthand_wins, "overflow-x"),
-        mounted.property_source(shorthand_wins, "overflow")
+        mounted.active_prop(&store, inline, "scroll-axis"),
+        Some(UiValue::Str("horizontal".into()))
     );
 
-    tree.set_pseudo_state(hover_axis, PseudoState::HOVERED, true);
-    assert!(store.set_typed(mode, "hidden".into()));
+    tree.set_pseudo_state(inline, PseudoState::HOVERED, false);
     mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(overflow(&tree, axis_override), [Hidden, Clip]);
-    assert_eq!(overflow(&tree, shorthand_wins), [Hidden, Hidden]);
-    assert_eq!(overflow(&tree, later_axis), [Hidden, Visible]);
-    assert_eq!(overflow(&tree, hover_axis), [Visible, Clip]);
+    assert_eq!(overflow(&tree, inline), [Scroll, Scroll]);
 
-    tree.set_pseudo_state(hover_axis, PseudoState::HOVERED, false);
-    mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(overflow(&tree, hover_axis), [Hidden, Clip]);
-
-    assert!(store.set_typed(horizontal, "visible".into()));
-    assert!(store.set_typed(mode, "scroll".into()));
+    assert!(store.set_typed(axes, "both".into()));
+    assert!(store.set_typed(clips, false));
     store.flush(&mut tree);
-    assert_eq!(overflow(&tree, axis_override), [Visible, Clip]);
-    assert_eq!(overflow(&tree, shorthand_wins), [Scroll, Scroll]);
-    assert_eq!(overflow(&tree, later_axis), [Scroll, Visible]);
+    assert_eq!(overflow(&tree, themed), [Scroll, Scroll]);
+    assert!(!tree.style(themed).unwrap().clip_children);
+}
+
+#[test]
+fn authored_horizontal_scroll_keeps_vertical_overflow_open_until_clipped() {
+    let source = parse_blueprint(
+        r#"
+        template Main {
+            scroll_view scroll-axis=horizontal clip-children="{clip}" width=100 height=35 pointer-filter=ignore-self {
+                box width=200 height=90 flex-shrink=0
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let clip = store.key::<bool>("clip");
+    assert!(store.set_typed(clip, false));
+    let mut mounted = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let view = tree.children(mounted.root())[0];
+    let child = tree.children(view)[0];
+    let layout = |tree: &mut UiTree| {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([220.0, 100.0])));
+    };
+    layout(&mut tree);
+    assert_eq!(tree.scroll_limit(view), [100.0, 0.0]);
+    assert_eq!(tree.hit_test(view, [10.0, 60.0]), Some(child));
+    assert_eq!(tree.hit_test(view, [105.0, 50.0]), None);
+
+    assert!(store.set_typed(clip, true));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    layout(&mut tree);
+    assert_eq!(tree.scroll_limit(view), [100.0, 0.0]);
+    assert_eq!(tree.hit_test(view, [10.0, 60.0]), None);
+}
+
+#[test]
+fn authored_pointer_filters_preserve_passive_hud_passthrough() {
+    let source = parse_blueprint(
+        r#"
+        template Main {
+            box width=100 height=80 flex-direction=column pointer-filter=ignore-self {
+                box height=20 pointer-filter=pass
+                box height=20 pointer-filter="{filter}"
+                box height=20 pointer-filter=ignore-tree { box width=60 height=20; }
+                box height=20 pointer-filter=ignore-self { box width=30 height=20; }
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let filter = store.key::<SmolStr>("filter");
+    assert!(store.set_typed(filter, "stop".into()));
+    let mut mounted = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let hud = tree.children(mounted.root())[0];
+    let [pass, stop, _, ignore_self]: [NodeId; 4] = tree.children(hud).try_into().unwrap();
+    let child = tree.children(ignore_self)[0];
+    tree.layout(LayoutPass::new(ViewportMetrics::new([100.0, 80.0])));
+    assert_eq!(tree.hit_test(hud, [5.0, 5.0]), Some(pass));
+    assert_eq!(tree.hit_test(hud, [5.0, 25.0]), Some(stop));
+    assert_eq!(tree.hit_test(hud, [5.0, 45.0]), None);
+    assert_eq!(tree.hit_test(hud, [5.0, 65.0]), Some(child));
+    assert_eq!(tree.hit_test(hud, [35.0, 65.0]), None);
+
+    for phase in [
+        PointerPhase::Wheel([0.0, 12.0], Default::default()),
+        PointerPhase::Down(PointerButton::Secondary),
+        PointerPhase::Up(PointerButton::Secondary),
+        PointerPhase::Down(PointerButton::Middle),
+        PointerPhase::Up(PointerButton::Middle),
+    ] {
+        for (y, consumed) in [(5.0, false), (25.0, true), (45.0, false), (65.0, false)] {
+            let event = phase.at(PointerId::Mouse, [5.0, y]);
+            assert_eq!(
+                tree.dispatch(hud, event, Default::default()).consumed,
+                consumed
+            );
+        }
+    }
+    assert!(store.set_typed(filter, "pass".into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let wheel = PointerPhase::Wheel([0.0, 12.0], Default::default());
+    assert!(
+        !tree
+            .dispatch(
+                hud,
+                wheel.at(PointerId::Mouse, [5.0, 25.0]),
+                Default::default()
+            )
+            .consumed
+    );
+}
+
+#[test]
+fn authored_logical_borders_and_grid_gaps_follow_direction_and_cascade() {
+    let source = parse_blueprint(
+        r##"
+        style ".tiles" {
+            display grid
+            grid-template-columns "20px 20px"
+            grid-template-rows "10px 10px"
+            gap 7
+            row-gap "{row}"
+            column-gap "5px"
+        }
+        style ".tiles:hover" { gap 3; }
+        template Main {
+            box direction="{direction}" {
+                box class=tiles width=100 height=80 border-color="#ffffff" border-width=2 \
+                    border-left-width=11 border-end-width="{end}" border-start-width=4 border-right-width=8 {
+                    box; box; box;
+                }
+            }
+        }
+        "##,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let direction = store.key::<SmolStr>("direction");
+    let row = store.key::<f32>("row");
+    let end = store.key::<f32>("end");
+    assert!(store.set_typed(direction, "rtl".into()));
+    assert!(store.set_typed(row, 9.0));
+    assert!(store.set_typed(end, 7.0));
+    let mut mounted = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let grid = tree.children(tree.children(mounted.root())[0])[0];
+    let [a, b, c]: [NodeId; 3] = tree.children(grid).try_into().unwrap();
+    let layout = |tree: &mut UiTree| {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([180.0, 100.0])));
+    };
+    let steps = |tree: &UiTree| {
+        let [a, b, c] = [a, b, c].map(|id| tree.bounds(id).unwrap());
+        [(b.x - a.x).abs(), c.y - a.y]
+    };
+    let left = |tree: &UiTree| {
+        let boxes = tree.box_model(grid).unwrap();
+        boxes.padding.x - boxes.border.x
+    };
+    layout(&mut tree);
+    assert_eq!(steps(&tree), [25.0, 19.0]);
+    assert_eq!(left(&tree), 7.0);
+    let mut list = DrawList::new();
+    fret_core::paint::extract_draw_list(
+        &tree,
+        mounted.root(),
+        &mut TextLayoutCache::new(),
+        &mut fret_core::paint::PaintCache::new(),
+        1.0,
+        &mut list,
+    );
+    assert!(list.commands().iter().any(|command| {
+        matches!(command, DrawCmd::SdfQuad { border_width, .. } if *border_width == BorderWidths([7.0, 8.0, 2.0, 2.0]))
+    }));
+
+    tree.set_pseudo_state(grid, PseudoState::HOVERED, true);
+    assert!(store.set_typed(end, 6.0));
+    assert!(store.set_typed(row, 12.0));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    layout(&mut tree);
+    assert_eq!(steps(&tree), [23.0, 13.0]);
+    assert_eq!(left(&tree), 6.0);
+    assert_eq!(
+        mounted.property_source(grid, "row-gap"),
+        mounted.property_source(grid, "gap")
+    );
+
+    tree.set_pseudo_state(grid, PseudoState::HOVERED, false);
+    assert!(store.set_typed(direction, "ltr".into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    layout(&mut tree);
+    assert_eq!(steps(&tree), [25.0, 22.0]);
+    assert_eq!(left(&tree), 4.0);
+}
+
+#[test]
+fn line_height_multipliers_work_as_literals_tokens_and_bindings() {
+    let source = parse_blueprint(
+        r#"
+        tokens { leading (x)1.6; }
+        template Main {
+            text "Absolute" line-height=20
+            text "Annotation" line-height=(x)1.4
+            text "Quoted" line-height="1.5x"
+            text "Token" line-height=$leading
+            text "Binding" line-height="{leading}" font-variant-numeric="{numeric}" vertical-align="{align}"
+        }
+        "#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let leading = store.key::<SmolStr>("leading");
+    let numeric = store.key::<SmolStr>("numeric");
+    let align = store.key::<SmolStr>("align");
+    assert!(store.set_typed(leading, "1.7x".into()));
+    assert!(store.set_typed(numeric, "tabular".into()));
+    assert!(store.set_typed(align, "bottom".into()));
+    let mut mounted = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let nodes: [NodeId; 5] = tree.children(mounted.root()).try_into().unwrap();
+    assert_eq!(
+        nodes.map(|id| tree.text_style(id).unwrap().line_height),
+        [
+            LineHeight::Absolute(20.0),
+            LineHeight::FontSizeRelative(1.4),
+            LineHeight::FontSizeRelative(1.5),
+            LineHeight::FontSizeRelative(1.6),
+            LineHeight::FontSizeRelative(1.7),
+        ]
+    );
+    let bound = nodes[4];
+    assert!(tree.text_style(bound).unwrap().tabular_nums);
+    assert_eq!(tree.text_vertical_align(bound), TextVerticalAlign::Bottom);
+    assert!(store.set_typed(leading, "2x".into()));
+    assert!(store.set_typed(numeric, "normal".into()));
+    assert!(store.set_typed(align, "center".into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let updated = tree.text_style(bound).unwrap();
+    assert_eq!(updated.line_height, LineHeight::FontSizeRelative(2.0));
+    assert!(!updated.tabular_nums);
+    assert_eq!(tree.text_vertical_align(bound), TextVerticalAlign::Center);
+}
+
+#[test]
+fn retired_authored_names_report_their_canonical_replacement() {
+    for (property, replacement) in [
+        ("overflow-y", "clip-children or scroll-axis"),
+        ("input-shield", "pointer-filter"),
+        ("pointer-events", "pointer-filter"),
+        ("object-fit", "fit"),
+        ("isolation", "isolate-layer"),
+        ("tabular-nums", "font-variant-numeric"),
+        ("border-top-left-radius", "radius-top-left"),
+    ] {
+        for source in [
+            format!("template Main {{ box {property}=#null; }}"),
+            format!("style \".unused\" {{ {property} #null; }}\ntemplate Main {{ box; }}"),
+        ] {
+            let source = parse_blueprint(&source).unwrap();
+            let error = mount_blueprint(
+                &mut UiTree::new(),
+                &mut DataStore::new(),
+                source,
+                "Main",
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("`{property}` was removed. Use {replacement}"))
+            );
+        }
+    }
 }
 
 #[test]
@@ -89,7 +332,7 @@ fn layout_cursor_and_typography_properties_reach_the_core_style_paths() {
             text-overflow ellipsis
         }
         template Main {
-            text "0123456789" id=content width=80 height=30 max-height="6rem" aspect-ratio="{ratio}" cursor="{cursor}" overscroll-behavior="{overscroll}" line-height="18px" letter-spacing="-0.25px" tabular-nums=#true max-lines="{lines}"
+            text "0123456789" id=content width=80 height=30 max-height="6rem" aspect-ratio="{ratio}" cursor="{cursor}" overscroll-behavior="{overscroll}" line-height="18px" letter-spacing="-0.25px" font-variant-numeric=tabular max-lines="{lines}"
         }
         "##,
     )

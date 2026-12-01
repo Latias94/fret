@@ -12,7 +12,7 @@ use smol_str::{SmolStr, format_smolstr};
 use super::configuration::{EventConfig, LayerRequest, event_property, layer_property};
 use super::expand::{Expansion, Scope};
 use super::semantics::{self, LinkIndex, SemanticProperty};
-use super::style::{OVERFLOW_AXES, find_prop, kind, refresh_node, selector_state};
+use super::style::{find_prop, kind, refresh_node, selector_state};
 use super::{
     CompiledModule, CustomTagSpec, Desired, MountDelta, MountOptions, MountOwnership, MountedNode,
     Property, PropertyValue, ThemeStack, canonical_property,
@@ -23,7 +23,7 @@ use crate::blueprint::{
 };
 use crate::macros::{accessors, data_records};
 use crate::sandbox::{Checked, Sandbox, ValidationIssue, ValidationKind};
-use crate::schema::edges;
+use crate::schema::edge_targets;
 
 #[derive(Debug, thiserror::Error)]
 enum PatchError {
@@ -174,7 +174,7 @@ data_records! {
     /// Dropping the handle schedules store cleanup for the next flush, mount, or path update.
     /// Call [`Self::unmount`] to also remove the subtree from its owning tree.
     [] pub struct MountedBlueprint {
-        tree: TreeId, store: StoreId, root: NodeId, template: SmolStr, namespace: MountId, program: Arc<CompiledModule>,
+        tree: TreeId, store: StoreId, root: NodeId, surface: NodeId, template: SmolStr, namespace: MountId, program: Arc<CompiledModule>,
         nodes: SparseSecondaryMap<NodeId, MountedNode>, token: MountToken, themes: ThemeStack,
         theme_overrides: Box<[SmolStr]>,
         links: Option<Box<LinkIndex>>, dropped_mounts: Weak<DroppedMounts>,
@@ -196,6 +196,7 @@ impl Drop for MountedBlueprint {
 impl MountedBlueprint {
     accessors! {
         pub fn root(&self) -> NodeId = self.root;
+        pub fn presenting_surface(&self) -> NodeId = self.surface;
         pub fn tree_id(&self) -> TreeId = self.tree;
         pub(crate) fn source(&self) -> &Arc<UiBlueprint> = &self.program.source;
         pub fn module(&self) -> &Arc<CompiledModule> = &self.program;
@@ -231,18 +232,15 @@ impl MountedBlueprint {
             Span::default().ensure(self.tree == tree.id(), "mount belongs to a different UI tree")?;
             self.check_store(store)
         };
-        /// Returns the authored value after the latest binding flush. Shorthands expose their longhands.
-        /// `overflow` returns a value when both authored axes agree.
+        /// Returns the authored value after the latest binding flush.
         pub fn active_prop(&self, store: &DataStore, id: NodeId, prop: &str) -> Option<UiValue> = {
             self.check_store(store).ok()?;
             let prop = canonical_property(self.tag(id)?, prop);
             let changes = store.mount_changes(self.token)?;
-            if prop == "overflow" {
-                let [x, y] = OVERFLOW_AXES;
-                let value = changes.prop(id, x)?;
-                return (changes.prop(id, y) == Some(value)).then(|| value.clone());
-            }
-            changes.prop(id, prop).cloned()
+            changes.prop(id, prop).or_else(|| match prop {
+                "row-gap" | "column-gap" => changes.prop(id, "gap"),
+                _ => None,
+            }).cloned()
         };
         /// Returns applicable motion or cue declarations in ascending cascade order.
         pub fn style_declarations(&self, id: NodeId, name: &str) -> impl Iterator<Item = &[Entry]> =
@@ -256,8 +254,8 @@ impl MountedBlueprint {
             let property = canonical_property(&node.tag, property);
             node.cascade().rev().find_map(|Property(name, _, states, span)| {
                 let applies = name == property
-                    || name == "overflow" && OVERFLOW_AXES.contains(&property)
-                    || edges(name).is_some_and(|(group, sides)| name == group && sides.contains(&property));
+                    || name == "gap" && matches!(property, "row-gap" | "column-gap")
+                    || edge_targets(name).is_some_and(|(_, mut sides)| sides.any(|(_, side, _)| side == property));
                 (applies && node.style.pseudo.contains(*states)).then_some(*span).flatten()
             })
         };
@@ -336,7 +334,10 @@ impl MountedBlueprint {
         store: &DataStore,
         overrides: &[SmolStr],
     ) -> Option<ThemeStack> {
-        let next = program.system_theme(store).into_iter().chain(overrides);
+        let next = program
+            .system_theme(store, (self.tree, self.surface))
+            .into_iter()
+            .chain(overrides);
         self.themes
             .iter()
             .ne(next.clone())
@@ -344,8 +345,10 @@ impl MountedBlueprint {
     }
 
     fn ensure_root(&self, tree: &UiTree) -> Checked<()> {
-        if self.root != NodeId::default() && tree.kind(self.root).is_none() {
-            return Err(PatchError::MissingNode(self.root).into());
+        for id in [self.root, self.surface] {
+            if id != NodeId::default() && tree.kind(id).is_none() {
+                return Err(PatchError::MissingNode(id).into());
+            }
         }
         Ok(())
     }
@@ -415,8 +418,13 @@ impl MountedBlueprint {
             );
             if node.style != state {
                 let rules = store.transaction(self.token, |store| {
-                    let mut expansion =
-                        Expansion::new(&self.program, store, &self.namespace, &self.themes);
+                    let mut expansion = Expansion::new(
+                        &self.program,
+                        store,
+                        &self.namespace,
+                        &self.themes,
+                        (self.tree, self.surface),
+                    );
                     let rules = expansion.style_properties(&node.tag, node.span.file_id, &state)?;
                     expansion
                         .store
@@ -640,13 +648,18 @@ impl MountedBlueprint {
                 store.mount_changes_mut(self.token).remove(id, node.host_container);
                 store.unsubscribe_node(tree.id(), id);
             }
-            store.remove_mount(self.token).map_or_else(MountDelta::default, |mut changes| changes.take_delta())
+            let delta = store.remove_mount(self.token).map_or_else(MountDelta::default, |mut changes| changes.take_delta());
+            if root == self.surface { store.remove_surface_environment(self.tree, root); }
+            delta
         };
         fn apply(&mut self, tree: &mut UiTree, store: &mut DataStore,
             replacement: Option<(Arc<CompiledModule>, &FxHashSet<SmolStr>)>, themes: Option<ThemeStack>) -> Checked<FlushStats> = {
             self.ensure_root(tree)?;
             let program = replacement.as_ref().map_or(&self.program, |(program, _)| program);
-            if self.root != NodeId::default() && program.sandbox.is_none()
+            if replacement.is_some() && program.uses_surface_environment() {
+                store.register_surface_environment(tree, self.surface);
+            }
+            if !self.nodes.is_empty() && program.sandbox.is_none()
                 && self.program.sandbox.is_none() && self.links.is_none()
                 && !program.style_links() && !store.mount_changes(self.token).is_some_and(|changes| changes.structural_dirty)
             {
@@ -672,7 +685,7 @@ impl MountedBlueprint {
                 store.sync_localizer();
                 let tokens = (themes.is_some() || replacement.is_some())
                     .then(|| program.install_tokens(next_themes, store, namespace, &sources.tokens)).transpose()?;
-                let mut expansion = Expansion::new(program, store, namespace, next_themes);
+                let mut expansion = Expansion::new(program, store, namespace, next_themes, (self.tree, self.surface));
                 expansion.rtl = expansion.store.locale_direction().unwrap_or_else(|| tree.root_direction()).is_rtl();
                 let definitions = replacement.as_ref().map(|(_, writes)| expansion.install(&sources.definitions, writes)).transpose()?;
                 let derived = expansion.store.settle(definitions.as_ref().map(|defs| &defs.computed))?;
@@ -707,11 +720,6 @@ impl MountedBlueprint {
                 store.unsubscribe_node(tree.id(), id);
                 false
             });
-            if self.root == NodeId::default() {
-                self.root = tree.spawn(NodeKind::Box, NodeStyle::default().with(|style| {
-                    style.pointer_events = fret_core::PointerEvents::BoxNone;
-                }));
-            }
             let mut resets = SessionResets { reload: replacement.is_some(), ..Default::default() };
             self.links = has_links.then(Box::default);
             self.reconcile(tree, store, self.root, desired, false, &mut resets)?;
@@ -752,7 +760,13 @@ impl MountedBlueprint {
             let tokens =
                 program.install_tokens(next_themes, store, &self.namespace, &sources.tokens)?;
             let derived = store.settle(None)?;
-            let mut expansion = Expansion::new(program, store, &self.namespace, next_themes);
+            let mut expansion = Expansion::new(
+                program,
+                store,
+                &self.namespace,
+                next_themes,
+                (self.tree, self.surface),
+            );
             let mut changed = Vec::new();
             for (id, node) in &self.nodes {
                 let mut next = node.style.clone();
@@ -1085,14 +1099,28 @@ accessors! {
     };
     fn mount_compiled(tree: &mut UiTree, store: &mut DataStore, program: Arc<CompiledModule>,
         template: &str, options: MountOptions) -> Checked<MountedBlueprint> = {
+        if let super::EnvironmentScope::Shared(surface) = options.environment {
+            tree.kind(surface).ok_or(PatchError::MissingNode(surface))?;
+        }
         let owner = next_id();
         let token = MountToken(owner);
         let namespace = options.namespace.unwrap_or_else(|| MountId(format_smolstr!("fret.mount.{owner}")));
         let dropped_mounts = store.register_mount(tree.id(), token, &namespace)
             .ok_or_else(|| invalid(Span::default(), "mount namespace is already in use"))?;
         store.mount_changes_mut(token).track_changes = options.track_changes;
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default().with(|style| {
+            style.pointer_events = fret_core::PointerEvents::BoxNone;
+        }));
+        let surface = match options.environment {
+            super::EnvironmentScope::Surface => root,
+            super::EnvironmentScope::Shared(surface) => surface,
+            super::EnvironmentScope::Initial(environment) => {
+                store.set_surface_environment(tree, root, environment);
+                root
+            }
+        };
         let mut mounted = MountedBlueprint {
-            tree: tree.id(), store: store.id(), root: NodeId::default(), template: template.into(), namespace,
+            tree: tree.id(), store: store.id(), root, surface, template: template.into(), namespace,
             program: Arc::clone(&program),
             nodes: SparseSecondaryMap::new(), token, themes: ThemeStack::new(), theme_overrides: Box::default(), links: None, dropped_mounts,
             layers: FxHashMap::default(), layer_surface: None, rtl: tree.root_direction().is_rtl(), exiting: FxHashSet::default(),

@@ -740,9 +740,12 @@ impl UiTree {
     }
 
     fn spatial_bounds(&self, node: NodeId, from: NodeId) -> Option<Rect> {
-        let bounds = self
-            .bounds(node)?
-            .outset(self.styles.painted_border(node).sanitized(), 0.0);
+        let bounds = self.bounds(node)?.outset(
+            self.styles
+                .painted_border(node, self.layout.direction(node))
+                .sanitized(),
+            0.0,
+        );
         self.visible_rect_except(node, bounds, |parent| {
             self.styles.flags[parent].scrolls() && self.is_within(from, parent)
         })

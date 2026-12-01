@@ -1,11 +1,12 @@
 use fret_core::{NodeKind, UiTree, layout::Length};
 use fret_data::asset::{
     AssetBytes, AssetProvider, AssetRef, AssetStatus, AssetUri, LoadOutcome, load_blueprint,
+    load_blueprint_with_sources,
 };
 use fret_data::patch::mount_blueprint;
 use fret_data::{
-    BlueprintDraft, DataStore, MountId, PatchOp, PathOrigin, PropExpr, SandboxPolicy, UiBlueprint,
-    UiValue,
+    BlueprintDraft, DataStore, MountId, PatchOp, PathOrigin, PropExpr, SandboxPolicy, SourceStore,
+    UiBlueprint, UiValue,
 };
 use fret_render::Color;
 use std::{fmt::Write, sync::Arc};
@@ -106,8 +107,10 @@ fn lexical_tokens_isolate_registry_density_but_share_fallback_and_environment() 
     let source = ready(&mut provider, &root);
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let scheme = store.path("$env.color-scheme");
     let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let scheme = store
+        .surface_environment_path(tree.id(), mount.root(), "$env.color-scheme")
+        .unwrap();
     let [app, studio]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
     let check = |tree: &UiTree, background| {
         for (node, height) in [(app, 36.0), (studio, 27.0)] {
@@ -294,6 +297,14 @@ import "./right.fret" as=right"#,
     assert_eq!(blueprint.dependencies.len(), 5);
     let templates = blueprint.declarations("template").collect::<Vec<_>>();
     assert_eq!(templates.len(), 2);
+    assert!(std::ptr::eq(
+        blueprint
+            .source_snapshot(templates[0].span.file_id)
+            .unwrap(),
+        blueprint
+            .source_snapshot(templates[1].span.file_id)
+            .unwrap(),
+    ));
     let mut original_value = None;
     for (template, name) in templates.into_iter().zip(["left::common", "right::common"]) {
         let file_id = template.span.file_id;
@@ -435,6 +446,71 @@ fn malformed_imported_document_keeps_canonical_uri_diagnostics() {
     assert_eq!(diagnostic.span.file_id, 1);
     assert_eq!(diagnostic.line, 2);
     assert_eq!(diagnostic.snippet.as_str(), "templat Card {}");
+}
+
+#[test]
+fn asset_loads_reuse_a_pinned_source_and_its_unicode_line_index() {
+    let source = "// 中文\r\n// next\u{b}state \"配置\" 1\u{2028}";
+    let mut provider = Provider::new([("app.fret", Some(source))]);
+    let uri = AssetUri::new("./app.fret").unwrap();
+    let mut sources = SourceStore::default();
+    let LoadOutcome::Ready(first) =
+        load_blueprint_with_sources(&mut provider, &uri, &mut sources).unwrap()
+    else {
+        panic!("expected ready source");
+    };
+    let snapshot = first.source_snapshot(0).unwrap();
+    assert_eq!(snapshot.uri(), Some(&uri));
+    assert_eq!(snapshot.revision(), Some(1));
+    assert_eq!(snapshot.bytes(), source.as_bytes());
+    assert_eq!(
+        snapshot.line_offsets(),
+        [
+            0,
+            "// 中文\r\n".len(),
+            source.find("state").unwrap(),
+            source.len()
+        ]
+    );
+    let LoadOutcome::Ready(second) =
+        load_blueprint_with_sources(&mut provider, &uri, &mut sources).unwrap()
+    else {
+        panic!("expected ready source");
+    };
+    let reused = second.source_snapshot(0).unwrap();
+    assert!(std::ptr::eq(snapshot, reused));
+    assert!(std::ptr::eq(snapshot.line_offsets(), reused.line_offsets()));
+    drop((first, second));
+    assert!(sources.get(&uri, 1).is_none());
+}
+
+#[test]
+fn invalid_utf8_diagnostic_pins_the_original_bytes() {
+    struct InvalidUtf8;
+    const BYTES: &[u8] = "// 首行\r\nstate \"中文\" ".as_bytes();
+    impl AssetProvider for InvalidUtf8 {
+        fn fetch(&mut self, _: &str) -> AssetStatus {
+            let mut bytes = BYTES.to_vec();
+            bytes.extend([0xff, b'\n']);
+            AssetStatus::Ready {
+                bytes: AssetBytes::Shared(bytes.into()),
+                rev: 5,
+            }
+        }
+
+        fn revision(&self, _: &str) -> Option<u64> {
+            Some(5)
+        }
+    }
+
+    let uri = AssetUri::new("app.fret").unwrap();
+    let error = load_blueprint(&mut InvalidUtf8, &uri).unwrap_err();
+    let diagnostic = &error.diagnostics[0];
+    assert_eq!(diagnostic.location().to_string(), "app.fret:2:12");
+    assert_eq!(diagnostic.snippet, "state \"中文\" �");
+    assert_eq!(diagnostic.source().revision(), Some(5));
+    assert_eq!(&diagnostic.source().bytes()[..BYTES.len()], BYTES);
+    assert_eq!(&diagnostic.source().bytes()[BYTES.len()..], &[0xff, b'\n']);
 }
 
 #[test]

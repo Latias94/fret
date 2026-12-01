@@ -5,7 +5,7 @@ use fret_render::{BlendMode, BorderWidths, Color, Corners, Isolation, QuadDecora
 use slotmap::SparseSecondaryMap;
 
 use crate::layout::{
-    AlignItems, AlignSelf, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack,
+    AlignItems, AlignSelf, Direction, Display, EdgeInsets, FlexDirection, FlexWrap, GridTrack,
     InlineEdgePrecedence, JustifyContent, LayoutDirection, Length, Overflow, OverscrollBehavior,
     Position, parse_grid_tracks,
 };
@@ -19,7 +19,7 @@ use super::{
 // value. The runtime updates the corresponding retained column directly.
 macro_rules! style_columns {
     ($value:ident;
-     flags { $($(#[$bdoc:meta])* $bfield:ident: $bit:ident [$bdirty:expr] => $bname:literal,)+ }
+     flags { $($(#[$bdoc:meta])* $bfield:ident: $bit:ident [$bdirty:expr] => $bname:literal $(|| $bderived:ident)?,)+ }
      dense { $($column:ident: $row:ident $([ $bits:ident ])? {
         $($(#[$doc:meta])* $field:ident: $ty:ty [$dirty:expr] = $default:expr
             $(=> $name:pat => $read:expr)?,)+
@@ -61,7 +61,9 @@ macro_rules! style_columns {
         )+
 
         impl NodeFlags {
-            $(pub(crate) fn $bfield(self) -> bool { self.bits.contains(NodeBits::$bit) })+
+            $(pub(crate) fn $bfield(self) -> bool {
+                self.bits.contains(NodeBits::$bit) $(|| self.$bderived())?
+            })+
         }
 
         #[derive(Debug, Default)]
@@ -89,12 +91,13 @@ macro_rules! style_columns {
                     "cursor" => self.cursor = read_cursor($value)?,
                     "grid-template-rows" => self.grid_template_rows = parse_grid_tracks($value)?,
                     "grid-template-columns" => self.grid_template_columns = parse_grid_tracks($value)?,
-                    "overflow" => {
-                        let overflow = parse_overflow($value)?;
-                        (self.overflow_x, self.overflow_y) = (overflow, overflow);
+                    "scroll-axis" => {
+                        (self.overflow_x, self.overflow_y) = scroll_overflow($value)?;
                     }
                     _ => if let Some(side) = border_width_side(name) {
                         self.border_width_overrides[side] = optional_pixels($value)?;
+                    } else if let Some(side) = border_inline_side(name) {
+                        self.border_inline_widths[side] = optional_pixels($value)?;
                     } else if let Some(corner) = corner_field(name) {
                         *corner(&mut self.corners) = optional_pixels($value)?.unwrap_or_default();
                     } else if let Some(next) = decoration_property(self.decoration, name, $value) {
@@ -132,7 +135,7 @@ macro_rules! style_columns {
                 $(let $column = self.$column.get(id)?;)+
                 let grid = self.grid.get(id);
                 Some(NodeStyle {
-                    $($bfield: self.flags[id].$bfield(),)+
+                    $($bfield: self.flags[id].bits.contains(NodeBits::$bit),)+
                     $($($field: $column.$field,)+)+
                     $($sfield: self.$scolumn.get(id).copied().unwrap_or_else(|| $sdefault),)+
                     $($ofield: self.$ocolumn.get(id).copied(),)+
@@ -153,7 +156,7 @@ macro_rules! style_columns {
             fn write_bits(&mut self, id: NodeId, style: &NodeStyle) -> Dirty {
                 let mut flags = Dirty::empty();
                 let row = &mut self.flags[id];
-                $(if row.$bfield() != style.$bfield {
+                $(if row.bits.contains(NodeBits::$bit) != style.$bfield {
                     row.bits.set(NodeBits::$bit, style.$bfield);
                     flags |= $bdirty;
                 })+
@@ -180,7 +183,7 @@ macro_rules! style_columns {
                     $($bname => {
                         let value = if *$value == UiValue::Null { false } else { typed_value!($value, Bool)? };
                         let flags = &mut self.flags[id];
-                        let changed = flags.$bfield() != value;
+                        let changed = flags.bits.contains(NodeBits::$bit) != value;
                         flags.bits.set(NodeBits::$bit, value);
                         (changed, $bdirty)
                     },)+
@@ -192,15 +195,19 @@ macro_rules! style_columns {
                         self.set_grid_tracks(id, name == "grid-template-rows", parse_grid_tracks($value)?),
                         STYLE_LAYOUT,
                     ),
-                    "overflow" => {
-                        let overflow = parse_overflow($value)?;
+                    "scroll-axis" => {
+                        let (x, y) = scroll_overflow($value)?;
                         let row = &mut self.flags[id];
-                        (update(&mut row.overflow_x, overflow) | update(&mut row.overflow_y, overflow), Dirty::ALL)
+                        (update(&mut row.overflow_x, x) | update(&mut row.overflow_y, y), Dirty::ALL)
                     }
                     _ => if let Some(side) = border_width_side(name) {
                         let mut next = self.border_widths.get(id).copied().unwrap_or_default();
                         next[side] = optional_pixels($value)?;
                         (set_nondefault(&mut self.border_widths, id, next, [None; 4]), STYLE_LAYOUT)
+                    } else if let Some(side) = border_inline_side(name) {
+                        let mut next = self.border_inline_widths.get(id).copied().unwrap_or_default();
+                        next[side] = optional_pixels($value)?;
+                        (set_nondefault(&mut self.border_inline_widths, id, next, [None; 2]), STYLE_LAYOUT)
                     } else if let Some(corner) = corner_field(name) {
                         (update(corner(&mut self.visual[id].corners), optional_pixels($value)?.unwrap_or_default()), PAINT_HIT)
                     } else if let Some(next) = decoration_property(self.decorations.get(id).copied(), name, $value) {
@@ -271,16 +278,16 @@ style_columns! {
         focusable: FOCUSABLE [PAINT_A11Y] => "focusable",
         /// Nominates a default focus target when an enclosing modal opens.
         autofocus: AUTOFOCUS [PAINT_A11Y] => "autofocus",
-        stop_propagation: STOP_PROPAGATION [Dirty::HIT.union(Dirty::A11Y)] => "stop-propagation",
+        stop_propagation: STOP_PROPAGATION [Dirty::HIT.union(Dirty::A11Y)] => "stop-propagation" || stops_passive_pointer,
     }
     dense {
       flags: NodeFlags [bits] {
         display: Display [Dirty::ALL] = Display::default() => "display" =>
             parse_enum!(v, Display, "none" => None, "flex" => Flex, "grid" => Grid),
-        overflow_x: Overflow [Dirty::ALL] = Overflow::Visible => "overflow-x" => parse_overflow(v)?,
-        overflow_y: Overflow [Dirty::ALL] = Overflow::Visible => "overflow-y" => parse_overflow(v)?,
-        pointer_events: PointerEvents [PAINT_HIT] = PointerEvents::Auto => "pointer-events" =>
-            parse_enum!(v, PointerEvents, "auto" => Auto, "box-none" => BoxNone, "none" => None),
+        overflow_x: Overflow [Dirty::ALL] = Overflow::Visible,
+        overflow_y: Overflow [Dirty::ALL] = Overflow::Visible,
+        pointer_events: PointerEvents [PAINT_HIT.union(Dirty::A11Y)] = PointerEvents::Auto => "pointer-filter" =>
+            parse_enum!(v, PointerEvents, "pass" => Auto, "stop" => Stop, "ignore-self" => BoxNone, "ignore-tree" => None),
         z_index: i32 [PAINT_HIT] = 0 => "z-index" => v.pixel_scalar()? as i32,
         opacity: f32 [Dirty::PAINT] = 1.0 => "opacity" => v.pixel_scalar()?.clamp(0.0, 1.0),
         overscroll_behavior: OverscrollBehavior [Dirty::HIT] = OverscrollBehavior::Auto => "overscroll-behavior" =>
@@ -339,11 +346,13 @@ style_columns! {
             if *v == UiValue::Null { false } else { typed_value!(v, Bool)? },
         /// Overrides the uniform layout border, in left, right, top, bottom order.
         border_width_overrides in border_widths: [Option<f32>; 4] [STYLE_LAYOUT] = [None; 4],
+        /// Logical border widths, in start and end order.
+        border_inline_widths in border_inline_widths: [Option<f32>; 2] [STYLE_LAYOUT] = [None; 2],
         inset in inset: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::default(),
         padding in padding: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
         margin in margin: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
-        /// Cascade precedence for the horizontal edges of padding, margin, and inset, respectively.
-        inline_edge_precedence in edge_precedence: [InlineEdgePrecedence; 3] [STYLE_LAYOUT] = [InlineEdgePrecedence::default(); 3],
+        /// Cascade precedence for the horizontal edges of padding, margin, inset, and border, respectively.
+        inline_edge_precedence in edge_precedence: [InlineEdgePrecedence; 4] [STYLE_LAYOUT] = [InlineEdgePrecedence::default(); 4],
         /// Expands the node's pointer target in local coordinates without affecting layout or paint.
         hit_slop in hit_slops: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO => "hit-slop" => EdgeInsets::all(v.length()?),
         backdrop_blur in backdrop_blurs: f32 [Dirty::PAINT] = 0.0 => "backdrop-blur" => v.pixel_scalar()?,
@@ -351,6 +360,10 @@ style_columns! {
         shadow_blur in shadow_blurs: f32 [Dirty::PAINT] = 0.0 => "shadow-blur" => v.pixel_scalar()?,
     }
     optional {
+        /// Vertical spacing between rows. Falls back to `gap`.
+        row_gap in row_gaps: Length [STYLE_LAYOUT] => "row-gap" => Some(v.length()?),
+        /// Horizontal spacing between columns. Falls back to `gap`.
+        column_gap in column_gaps: Length [STYLE_LAYOUT] => "column-gap" => Some(v.length()?),
         aspect_ratio in aspect_ratio: f32 [STYLE_LAYOUT] => "aspect-ratio" => if *v == UiValue::Null || v.as_str() == Some("auto") { None } else {
             Some(v.pixel_scalar().filter(|ratio| ratio.is_finite() && *ratio > 0.0)?)
         },
@@ -379,6 +392,10 @@ impl NodeStyle {
 }
 
 impl NodeFlags {
+    pub(crate) fn stops_passive_pointer(self) -> bool {
+        self.pointer_events == PointerEvents::Stop
+    }
+
     pub(crate) fn clip_axes(self) -> [bool; 2] {
         clip_axes(self.clip_children(), [self.overflow_x, self.overflow_y])
     }
@@ -409,14 +426,14 @@ pub(super) struct StyleKeys {
 }
 
 impl StyleColumns {
-    pub(super) fn keys(&self, id: NodeId) -> StyleKeys {
+    pub(super) fn keys(&self, id: NodeId, direction: Direction) -> StyleKeys {
         let flags = self.flags[id];
         StyleKeys {
             order: (flags.display, flags.z_index, flags.clip_axes()),
             hit: (
                 flags.pointer_events,
                 self.visual[id].corners,
-                self.painted_border(id),
+                self.painted_border(id, direction),
                 self.hit_slops.get(id).copied().unwrap_or(EdgeInsets::ZERO),
                 self.authored_cursor(id),
             ),
@@ -448,19 +465,11 @@ impl StyleColumns {
         set_nondefault(&mut self.cursors, id, row, NodeCursor::default())
     }
 
-    pub(crate) fn painted_border(&self, id: NodeId) -> BorderWidths {
+    pub(crate) fn painted_border(&self, id: NodeId, direction: Direction) -> BorderWidths {
         self.paint_borders
             .get(id)
             .copied()
-            .unwrap_or_else(|| self.layout_border(id))
-    }
-
-    pub(crate) fn layout_border(&self, id: NodeId) -> BorderWidths {
-        let width = self.visual[id].border_width;
-        self.border_widths.get(id).map_or_else(
-            || BorderWidths::all(width),
-            |overrides| BorderWidths(overrides.map(|side| side.unwrap_or(width))),
-        )
+            .unwrap_or_else(|| self.layout_border(id, direction))
     }
 
     fn set_grid_tracks(&mut self, id: NodeId, rows: bool, tracks: Vec<GridTrack>) -> bool {
@@ -509,28 +518,34 @@ fn border_width_side(name: &str) -> Option<usize> {
     })
 }
 
+fn border_inline_side(name: &str) -> Option<usize> {
+    match name {
+        "border-start-width" => Some(0),
+        "border-end-width" => Some(1),
+        _ => None,
+    }
+}
+
 type CornerField = fn(&mut Corners) -> &mut f32;
 
 fn corner_field(name: &str) -> Option<CornerField> {
     Some(match name {
-        "radius-top-left" | "border-top-left-radius" => |corners| &mut corners.top_left,
-        "radius-top-right" | "border-top-right-radius" => |corners| &mut corners.top_right,
-        "radius-bottom-right" | "border-bottom-right-radius" => |corners| &mut corners.bottom_right,
-        "radius-bottom-left" | "border-bottom-left-radius" => |corners| &mut corners.bottom_left,
+        "radius-top-left" => |corners| &mut corners.top_left,
+        "radius-top-right" => |corners| &mut corners.top_right,
+        "radius-bottom-right" => |corners| &mut corners.bottom_right,
+        "radius-bottom-left" => |corners| &mut corners.bottom_left,
         _ => return None,
     })
 }
 
-fn parse_overflow(value: &UiValue) -> Option<Overflow> {
-    if *value == UiValue::Null {
-        return Some(Overflow::Visible);
+fn scroll_overflow(value: &UiValue) -> Option<(Overflow, Overflow)> {
+    use Overflow::{Scroll, Visible};
+    match (value, value.as_str()) {
+        (UiValue::Null, _) | (_, Some("vertical")) => Some((Visible, Scroll)),
+        (_, Some("horizontal")) => Some((Scroll, Visible)),
+        (_, Some("both")) => Some((Scroll, Scroll)),
+        _ => None,
     }
-    if *value == UiValue::Null {
-        return Some(Overflow::Visible);
-    }
-    Some(
-        parse_enum!(value, Overflow, "visible" => Visible, "clip" => Clip, "hidden" => Hidden, "scroll" => Scroll),
-    )
 }
 
 fn read_cursor(value: &UiValue) -> Option<Option<CursorIcon>> {

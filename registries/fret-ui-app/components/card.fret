@@ -7,7 +7,7 @@ style ".app-card" {
     border-color $border.default
     rim-color $rim.highlight
     radius $radius.lg
-    pointer-events box-none
+    pointer-filter ignore-self
 }
 
 style ".app-card-header" { flex-direction column; gap $space.xs; }

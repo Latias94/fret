@@ -2,6 +2,7 @@ use std::iter::successors;
 
 use fret_core::NodeId;
 use fret_core::behaviors::{Placement, compute_placement};
+use fret_core::layout::RootSizing;
 use fret_core::semantics::SemanticsFlags;
 use fret_data::frame::SurfaceFrameInput;
 use fret_render::{Rect, UiSurface};
@@ -12,7 +13,9 @@ use winit::window::{Window, WindowAttributes, WindowLevel};
 
 use super::driver::Driver;
 use super::window::NativeWindow;
-use super::{HostApp, HostError, HostedSurface, restore_surface};
+use super::{
+    HostApp, HostEnvironment, HostError, HostedSurface, SurfaceCoordinates, restore_surface,
+};
 use crate::dock::{DockPlacement, HostWindowId, SurfaceId};
 
 /// Presents an application-supplied popup surface in a borderless native window.
@@ -35,7 +38,12 @@ impl NativePopup {
             scale_factor: scale,
         };
         let mut input = super::frame_input(root, screen, dt);
-        input.popup = Some(self.placement);
+        let max =
+            self.placement
+                .max_size(Rect::new(0.0, 0.0, area.width / scale, area.height / scale));
+        input.root_sizing = RootSizing::Intrinsic {
+            max: Some(max.map(|cap| cap.unwrap_or(f32::INFINITY))),
+        };
         input
     }
 
@@ -45,14 +53,13 @@ impl NativePopup {
         app: &mut impl HostApp,
         anchor: Rect,
         area: Rect,
-        scale: f32,
+        (preferences, coordinates): (&HostEnvironment, SurfaceCoordinates),
     ) -> Result<Frame, HostError> {
+        let scale = coordinates.scale() as f32;
+        let mut input = self.frame_input(ui.root, area, scale, 0.0);
+        preferences.sync(self.surface, ui, app, &mut input, coordinates);
         ui.flush_mounts(app.frame_mounts(self.surface))?;
-        ui.layout_with_app(
-            self.surface,
-            self.frame_input(ui.root, area, scale, 0.0),
-            app,
-        );
+        ui.layout_with_app(self.surface, input, app);
         let size = ui.tree.bounds(ui.root).ok_or(HostError::PopupUnavailable)?;
         popup_frame(
             anchor,
@@ -96,13 +103,6 @@ pub(super) struct PopupWindow {
     pub(super) dpi_resize_pending: bool,
 }
 
-impl PopupWindow {
-    pub(super) fn frame_input(&self, root: NodeId, dt: f32) -> SurfaceFrameInput {
-        self.request
-            .frame_input(root, self.target.area, self.target.scale, dt)
-    }
-}
-
 impl<A: HostApp> Driver<A> {
     pub(super) fn open_popup(
         &mut self,
@@ -141,6 +141,11 @@ impl<A: HostApp> Driver<A> {
         )
         .ok_or(HostError::PopupUnavailable)?;
         let zoom = owner.coordinates.zoom();
+        let environment = owner.environment.clone();
+        let mut options = owner.options;
+        options.visual_inspector = false;
+        options.scale_policy = fret_core::UiScalePolicy::NativeDpi;
+        options.scale_snap = fret_core::UiScaleSnap::Continuous;
         #[cfg(target_os = "windows")]
         let owner_window = owner.window.clone();
         let registered = host.surfaces.contains_key(&request.surface);
@@ -156,7 +161,10 @@ impl<A: HostApp> Driver<A> {
             &mut self.app,
             target.anchor,
             target.area,
-            target.scale,
+            (
+                &environment,
+                measurement_coordinates(target.area, target.monitor.scale_factor(), zoom),
+            ),
         );
         let id = HostWindowId(host.next_window);
         host.next_window += 1;
@@ -174,6 +182,7 @@ impl<A: HostApp> Driver<A> {
                         &owner_window,
                     ),
                     zoom,
+                    options,
                 )),
             )?;
             Ok(frame)
@@ -312,6 +321,7 @@ impl<A: HostApp> Driver<A> {
             host.x11.get().as_deref(),
         )?;
         let zoom = owner.coordinates.zoom();
+        let environment = owner.environment.clone();
         let window = host.windows.get_mut(&id)?;
         let popup = window.popup.as_ref()?;
         let ui = &mut host.surfaces.get_mut(&popup.request.surface)?.0;
@@ -336,7 +346,16 @@ impl<A: HostApp> Driver<A> {
         } else {
             popup
                 .request
-                .measure(ui, &mut self.app, target.anchor, target.area, target.scale)
+                .measure(
+                    ui,
+                    &mut self.app,
+                    target.anchor,
+                    target.area,
+                    (
+                        &environment,
+                        measurement_coordinates(target.area, target.monitor.scale_factor(), zoom),
+                    ),
+                )
                 .ok()?
         };
         if window.coordinates.zoom() != zoom {
@@ -361,6 +380,10 @@ impl<A: HostApp> Driver<A> {
         popup.dpi_resize_pending = false;
         Some(())
     }
+}
+
+fn measurement_coordinates(area: Rect, dpi: f64, zoom: f64) -> SurfaceCoordinates {
+    SurfaceCoordinates::new([area.width as u32, area.height as u32], dpi, zoom)
 }
 
 fn popup_dismissals(
@@ -419,11 +442,12 @@ fn popup_target(
         .window
         .current_monitor()
         .or_else(|| owner.window.available_monitors().next())?;
-    let anchor = physical_anchor(
-        anchor,
-        origin.unwrap_or_else(|| monitor.position()),
-        owner.coordinates.scale() as f32,
-    );
+    let origin = origin.unwrap_or_else(|| monitor.position());
+    let anchor = owner
+        .coordinates
+        .mapping()
+        .physical_rect(anchor)
+        .translated([origin.x as f32, origin.y as f32]);
     let center = [
         anchor.x + anchor.width * 0.5,
         anchor.y + anchor.height * 0.5,
@@ -458,15 +482,6 @@ fn popup_target(
         monitor_bounds,
         positioned,
     })
-}
-
-fn physical_anchor(anchor: Rect, origin: PhysicalPosition<i32>, scale: f32) -> Rect {
-    Rect::new(
-        origin.x as f32 + anchor.x * scale,
-        origin.y as f32 + anchor.y * scale,
-        anchor.width * scale,
-        anchor.height * scale,
-    )
 }
 
 fn anchor_bounds(ui: &HostedSurface, anchor: NodeId) -> Option<Rect> {

@@ -247,17 +247,32 @@ fn extract(
     let order = &order.nodes;
     scopes.clear();
     footprints.clear();
+    let plain_snap = tree.clip_snap(root, Affine2d::IDENTITY);
+    let mapped_clip = tree
+        .surface_mapping(root)
+        .filter(|map| map.has_letterbox())
+        .map(|map| {
+            let physical = map.physical_content_rect();
+            out.push_transform(
+                Affine2d::translation([physical.x / map.scale(), physical.y / map.scale()])
+                    .matrix(),
+            );
+            let shape = ClipShape::rect(map.letterbox_clip());
+            out.push(PushClip(shape));
+            shape.resolve(plain_snap).coarse_bounds(Affine2d::IDENTITY)
+        });
     let has_transforms = tree.has_visual_transforms();
     let plain_geometry = !has_transforms && overlay.is_none();
     let styles = &tree.styles;
     let has_quad_details = !(styles.border_widths.is_empty()
+        && styles.border_inline_widths.is_empty()
         && styles.paint_borders.is_empty()
         && styles.decorations.is_empty()
         && styles.shadow_blurs.is_empty()
         && styles.backdrop_blurs.is_empty());
     let mut ctx = PaintContext {
         opacity: 1.0,
-        clip: None,
+        clip: mapped_clip,
         world: Affine2d::IDENTITY,
         layout_origin: None,
     };
@@ -324,6 +339,7 @@ fn extract(
                     && visual.corners == Default::default()
                     && (!has_quad_details
                         || !(styles.border_widths.contains_key(id)
+                            || styles.border_inline_widths.contains_key(id)
                             || styles.paint_borders.contains_key(id)
                             || styles.decorations.contains_key(id)
                             || styles.shadow_blurs.contains_key(id)
@@ -343,7 +359,7 @@ fn extract(
                             tree,
                             root,
                             (id, bounds),
-                            (content, scale_factor),
+                            (content, scale_factor, plain_snap),
                             opacity,
                             out,
                         );
@@ -382,7 +398,7 @@ fn extract(
         let active_clip = translation.and(ctx.clip);
         let mut descendant_clip = active_clip;
         if let Some(shape) = child_clip.filter(|_| translation.is_some()) {
-            let contour = shape.resolve(tree.clip_snap(world));
+            let contour = shape.resolve(tree.clip_snap(root, world));
             descendant_clip = (!contour.is_empty())
                 .then(|| contour.coarse_bounds(world))
                 .and_then(|scissor| {
@@ -443,7 +459,7 @@ fn extract(
                 };
                 visible(bounds)
                     || tree
-                        .clip_snap(Affine2d::translation(offset))
+                        .clip_snap(root, Affine2d::translation(offset))
                         .is_some_and(|snap| visible(snap.rect(bounds)))
             });
         let hidden_text = !visible && drawable && tree.kinds[id].text_content().is_some();
@@ -512,6 +528,9 @@ fn extract(
             };
         }
     }
+    if mapped_clip.is_some() {
+        out.extend_commands([PopClip, PopTransform]);
+    }
 }
 
 fn overlay_bounds(overlay: Option<&dyn PaintOverlay>, node: NodeId, bounds: Rect) -> Option<Rect> {
@@ -537,7 +556,7 @@ impl<'a> PaintStyle<'a> {
         let styles = &tree.styles;
         Self {
             visual: &styles.visual[id],
-            border: styles.painted_border(id),
+            border: styles.painted_border(id, tree.layout.direction(id)),
             decoration: styles.decorations.get(id),
             shadow_blur: styles.shadow_blurs.get(id).copied().unwrap_or_default(),
             backdrop_blur: styles.backdrop_blurs.get(id).copied().unwrap_or_default(),
@@ -609,7 +628,7 @@ fn icon_paint_bounds(tree: &UiTree, id: NodeId, icon: &Icon, world: Affine2d) ->
         .content_bounds(id)
         .filter(|&rect| isolation::has_area(rect))?;
     let world = icon_reflection(tree, id, content).map_or(world, |mirror| world.compose(mirror));
-    Some(world.bounds(icon.paint_bounds(content, tree.clip_snap(world))))
+    Some(world.bounds(icon.paint_bounds(content, tree.clip_snap(id, world))))
 }
 
 #[inline]
@@ -648,7 +667,14 @@ fn paint_node(
     let tint = || style.visual.tint.modulate_alpha(opacity);
     let kind = &tree.kinds[id];
     if let Some(content) = kind.text_content() {
-        text_cache.paint(tree, root, (id, bounds), (content, scale), opacity, out);
+        text_cache.paint(
+            tree,
+            root,
+            (id, bounds),
+            (content, scale, tree.text_snap(id)),
+            opacity,
+            out,
+        );
         return;
     }
     match *kind {

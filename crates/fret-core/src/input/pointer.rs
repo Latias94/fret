@@ -469,6 +469,13 @@ impl UiTree {
             return response;
         };
         self.route(root, target, path);
+        if let Some(stop) = path
+            .iter()
+            .position(|&id| self.styles.flags[id].stops_passive_pointer())
+        {
+            path.truncate(stop + 1);
+            response.consumed = true;
+        }
         if let Some(disabled) = self.disabled_in(path) {
             let scroll_passthrough = self.eligibility(target).is_scroll_passthrough();
             if let Some(delta) = wheel.filter(|_| scroll_passthrough) {

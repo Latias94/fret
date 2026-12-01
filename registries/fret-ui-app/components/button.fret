@@ -45,7 +45,7 @@ template "Button" {
     param payload #null
     button id=button part=control class=app-button variant="{variant}" aria-label="{label}" on-click="{action}" arg="{payload}" ...rest {
         slot prefix id=prefix
-        text id=caption part=label value="{label}" font-family=$font.ui font-size=$font.size-md font-weight=500 color="{variant == 'outline' ? $text.primary : $text.on-accent}" pointer-events=none
+        text id=caption part=label value="{label}" font-family=$font.ui font-size=$font.size-md font-weight=500 color="{variant == 'outline' ? $text.primary : $text.on-accent}" pointer-filter=ignore-tree
         slot suffix id=suffix
     }
 }

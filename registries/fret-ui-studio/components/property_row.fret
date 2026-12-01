@@ -51,7 +51,7 @@ template "PropertyRow" {
     box id=property part=property class=studio-property-row disabled="{disabled}" ...rest {
         box id=label-column part=label-column class=studio-property-label-column width="{label_width}" {
             box id=override part=override width=2 height=14 flex-shrink=0 \
-                bg="{overridden ? $accent.primary : null}" pointer-events=none
+                bg="{overridden ? $accent.primary : null}" pointer-filter=ignore-tree
             text id=property-label part=label class=studio-property-label value="{label}"
         }
         box id=control part=control class=studio-property-control read-only="{read_only}" {
@@ -64,7 +64,7 @@ template "PropertyRow" {
             if "{on_copy != null}" id=copy-action {
                 button id=copy part=copy class=studio-property-action aria-label="Copy {label}" \
                     on-click="{on_copy}" arg="{action_arg}" {
-                    icon "M8 8h12v12H8z M4 16V4h12" stroke-width=2 width=14 height=14 color=$text.secondary pointer-events=none
+                    icon "M8 8h12v12H8z M4 16V4h12" stroke-width=2 width=14 height=14 color=$text.secondary pointer-filter=ignore-tree
                 }
             }
         }
@@ -74,7 +74,7 @@ template "PropertyRow" {
         if "{overridden && on_reset != null}" id=reset-action {
             button id=reset part=reset class=studio-property-action disabled="{read_only}" \
                 aria-label="Reset {label} to inherited value" on-click="{on_reset}" arg="{action_arg}" {
-                icon "M3 12a9 9 0 1 1 3 6.7 M3 5v7h7" stroke-width=2 width=16 height=16 color=$accent.primary pointer-events=none
+                icon "M3 12a9 9 0 1 1 3 6.7 M3 5v7h7" stroke-width=2 width=16 height=16 color=$accent.primary pointer-filter=ignore-tree
             }
         }
         if "{on_keyframe != null}" id=keyframe-action {
@@ -82,7 +82,7 @@ template "PropertyRow" {
                 aria-label="{keyframed ? 'Remove keyframe for' : 'Add keyframe for'} {label}" \
                 on-click="{on_keyframe}" arg="{action_arg}" {
                 icon "M12 3 21 12 12 21 3 12Z" width=14 height=14 \
-                    color="{keyframed ? $status.warning : $text.muted}" pointer-events=none
+                    color="{keyframed ? $status.warning : $text.muted}" pointer-filter=ignore-tree
             }
         }
     }
@@ -129,8 +129,8 @@ template "ColorField" {
     button id=color-field part=picker class=studio-property-picker aria-label="{label}: {caption}" \
         labelled-by="{label_ref}" described-by="{reason_ref}" on-click="{on_click}" arg="{action_arg}" ...rest {
         box id=swatch part=swatch width=24 height=14 flex-shrink=0 bg="{swatch}" radius=$radius.sm \
-            border-width=1 border-color=$border.default pointer-events=none
-        text id=caption part=caption class=studio-property-choice value="{caption}" pointer-events=none
+            border-width=1 border-color=$border.default pointer-filter=ignore-tree
+        text id=caption part=caption class=studio-property-choice value="{caption}" pointer-filter=ignore-tree
     }
 }
 
@@ -147,8 +147,8 @@ template "AssetReferenceField" {
         aria-label="{label}: {reference == '' ? placeholder : reference}" \
         labelled-by="{label_ref}" described-by="{reason_ref}" on-click="{on_click}" arg="{action_arg}" ...rest {
         icon "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" \
-            id=folder part=icon stroke-width=2 width=14 height=14 flex-shrink=0 color=$text.secondary pointer-events=none
+            id=folder part=icon stroke-width=2 width=14 height=14 flex-shrink=0 color=$text.secondary pointer-filter=ignore-tree
         text id=reference part=caption class=studio-property-choice \
-            value="{reference == '' ? placeholder : reference}" pointer-events=none
+            value="{reference == '' ? placeholder : reference}" pointer-filter=ignore-tree
     }
 }

@@ -59,8 +59,8 @@ style ".app-menu-option:focus-visible" { ring-color $border.focus; ring-width 2;
 style ".app-menu-option:disabled" { opacity 0.5; cursor auto; }
 
 style ".app-menu-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; }
-style ".app-menu-chevron" { width 14; height 14; color $text.muted; flex-shrink 0; pointer-events none; }
-style ".app-menu-accessory" { align-items center; gap $space.xs; pointer-events none; }
+style ".app-menu-chevron" { width 14; height 14; color $text.muted; flex-shrink 0; pointer-filter ignore-tree; }
+style ".app-menu-accessory" { align-items center; gap $space.xs; pointer-filter ignore-tree; }
 style ".app-menu-shortcut" { color $text.muted; font-family $font.mono; font-size $font.size-sm; wrap #false; }
 style ".app-menu-check" { width 14; height 14; color $text.primary; flex-shrink 0; }
 
@@ -74,7 +74,7 @@ template Menu {
     menu id=menu part=root class=app-menu bind:value="{selected}" ...rest {
         button id=menu-trigger part=trigger class=app-menu-trigger aria-label="{trigger_label}" {
             slot trigger id=slot-trigger {
-                text id=menu-trigger-label class=app-menu-label value="{trigger_label}" pointer-events=none
+                text id=menu-trigger-label class=app-menu-label value="{trigger_label}" pointer-filter=ignore-tree
                 icon "m6 9 6 6 6-6" id=menu-chevron stroke-width=2 class=app-menu-chevron
             }
         }
@@ -86,7 +86,7 @@ template Menu {
                 for item=option in="{items}" key=id id=menu-items {
                     box id=menu-option part=option class=app-menu-option item-key="{option.id}" aria-label="{option.label}" \
                         disabled="{option.disabled == true}" on-select="{on_select}" arg="{option.id}" {
-                        text id=menu-option-label class=app-menu-label value="{option.label}" pointer-events=none
+                        text id=menu-option-label class=app-menu-label value="{option.label}" pointer-filter=ignore-tree
                         box id=menu-accessory part=accessory class=app-menu-accessory {
                             if "{option.shortcut != null}" id=menu-has-shortcut {
                                 text id=menu-shortcut part=shortcut class=app-menu-shortcut value="{option.shortcut}"

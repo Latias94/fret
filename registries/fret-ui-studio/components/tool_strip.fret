@@ -42,14 +42,14 @@ template "ToolStrip" {
     param on_activate "fret-ui-studio.tools.activate"
 
     box id=tool-strip part=toolbar class=studio-tool-strip aria-label="{label}" ...rest {
-        scroll_view id=tools part=tools class=studio-tool-list focusable=#false overflow-x=scroll overflow-y=visible {
+        scroll_view id=tools part=tools class=studio-tool-list focusable=#false scroll-axis=horizontal {
             for id=tool-items item=tool in="{tools}" key=id {
                 button id=activate part=tool class=studio-tool-button aria-label="{tool.label}" \
                     selected="{tool.id == active_key}" disabled="{tool.disabled == true}" on-click="{on_activate}" arg="{tool.id}" {
                     if "{tool.icon != null}" id=has-icon {
-                        icon id=tool-icon path="{tool.icon}" width=16 height=16 color=$text.secondary pointer-events=none
+                        icon id=tool-icon path="{tool.icon}" width=16 height=16 color=$text.secondary pointer-filter=ignore-tree
                     }
-                    text id=label part=label class=studio-tool-label value="{tool.label}" pointer-events=none
+                    text id=label part=label class=studio-tool-label value="{tool.label}" pointer-filter=ignore-tree
                 }
             }
         }

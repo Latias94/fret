@@ -109,6 +109,158 @@ fn native_ime_restores_the_same_candidate_area_after_refocus() {
 }
 
 #[test]
+fn native_transfer_releases_ime_and_restores_preedit_selection_and_candidate_area() {
+    use crate::dock::{Dockspace, HostWindowId, PresentationReceipt, SurfaceId};
+    use crate::session::input::ime_input;
+    use fret_core::{CommitPolicy, PathId, UiScalePolicy, UiScaleSnap, WriteBinding};
+    use fret_data::frame::SurfaceFrameInput;
+    use winit::event::Ime;
+
+    struct App;
+    impl crate::session::HostApp for App {}
+
+    let surface = SurfaceId::ROOT;
+    let [docked, floating] = [HostWindowId::PRIMARY, HostWindowId(2)];
+    let mut dock = Dockspace::default();
+    assert!(dock.register(surface, docked));
+    let mut ui = editor();
+    let node = ui.root;
+    assert!(
+        ui.text.register_font_bytes(include_bytes!(
+            "../../../fret-wgpu/tests/fixtures/atlas_cjk.otf"
+        )) > 0
+    );
+    ui.tree.set_write_bindings(
+        node,
+        &[(
+            "value".into(),
+            WriteBinding {
+                path: PathId(1),
+                commit: CommitPolicy::Enter,
+            },
+        )],
+    );
+    let dispatch = |ui: &mut HostedSurface, event| surface_input(ui, &event, |_| None);
+    assert!(dispatch(&mut ui, InputEvent::TextCommit(" draft".into())).consumed);
+    assert!(ui.tree.set_text_selection_utf16(node, [5, 0]));
+    let preedit = Ime::Preedit("中午".into(), Some((3, 6)));
+    assert!(dispatch(&mut ui, ime_input(preedit.clone()).unwrap()).consumed);
+    let verify_edit = |ui: &HostedSurface| {
+        assert_eq!(ui.tree.focused(), Some(node));
+        assert!(ui.tree.is_text_editing(node));
+        assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "中午 beta draft");
+        assert_eq!(
+            ui.tree.selected_range_utf16(node),
+            Some(Utf16Range::new(1, 2))
+        );
+        assert_eq!(
+            ui.tree.marked_range_utf16(node),
+            Some(Utf16Range::new(0, 2))
+        );
+        assert!(ui.tree.pending_actions().is_empty());
+    };
+    verify_edit(&ui);
+
+    let coordinates = [
+        SurfaceCoordinates::new([240, 60], 1.0, 1.0),
+        SurfaceCoordinates::new([520, 340], 2.0, 0.75).with_policy(
+            UiScalePolicy::ContainAspect {
+                reference: [260.0, 120.0],
+            },
+            UiScaleSnap::Continuous,
+        ),
+    ];
+    let sync = |ui: &mut HostedSurface, cache: &mut ImeCache, coords| {
+        let mut calls = Vec::new();
+        cache.sync_for_window(ui.tree.ime_query(node, &mut ui.text), coords, |event| {
+            calls.push(event)
+        });
+        calls
+    };
+    let mut caches = [ImeCache::default(), ImeCache::default()];
+    assert!(matches!(
+        sync(&mut ui, &mut caches[0], coordinates[0]).as_slice(),
+        [ImeUpdate::Allowed(true), ImeUpdate::CursorArea(_)]
+    ));
+    assert!(!caches[0].accepts_event(&Ime::Enabled));
+    assert!(caches[0].accepts_event(&preedit));
+
+    let mut initial_tree_id = ui.tree_id;
+    for (from, to, destination, scale, [x, y]) in [
+        (0, 1, floating, 0.75, [32.5, 40.0]),
+        (1, 0, docked, 1.0, [0.0, 0.0]),
+    ] {
+        let source = dock.window(surface).unwrap();
+        let ticket = dock.begin_presentation(surface, destination).unwrap();
+        assert!(dock.transferring_from(source, surface));
+        ui.pause_for_window_transfer();
+        assert_eq!(
+            sync(&mut ui, &mut caches[from], coordinates[from]),
+            [ImeUpdate::Allowed(false)]
+        );
+        assert!(!caches[from].accepts_event(&Ime::Disabled));
+        assert!(!caches[from].accepts_event(&Ime::Commit("late".into())));
+        verify_edit(&ui);
+
+        assert!(
+            dock.acknowledge(ticket, PresentationReceipt::Presented(destination))
+                .is_some()
+        );
+        ui.suspend_for_transfer();
+        assert_ne!(ui.tree_id, initial_tree_id);
+        initial_tree_id = ui.tree_id;
+        assert_eq!(dock.window(surface), Some(destination));
+        assert!(ui.tree.ime_query(node, &mut ui.text).is_none());
+        let mapping = coordinates[to].mapping();
+        let input = SurfaceFrameInput::new(node, mapping.viewport(), mapping.scale(), 0.0)
+            .with_mapping(mapping);
+        ui.layout_with_app(surface, input, &mut App);
+        dispatch(&mut ui, InputEvent::WindowFocus(true));
+        verify_edit(&ui);
+
+        let rect = ui.tree.ime_query(node, &mut ui.text).unwrap().cursor_area;
+        assert!(rect.width > 0.0 && rect.height > 0.0);
+        let area = ImeUpdate::CursorArea([
+            f64::from(rect.x) * scale + x,
+            f64::from(rect.y) * scale + y,
+            f64::from(rect.width) * scale,
+            f64::from(rect.height) * scale,
+        ]);
+        let calls = sync(&mut ui, &mut caches[to], coordinates[to]);
+        let [ImeUpdate::Allowed(true), ImeUpdate::CursorArea(actual)] = calls.as_slice() else {
+            panic!("destination must enable IME and send a fresh candidate area: {calls:?}");
+        };
+        let ImeUpdate::CursorArea(expected) = area else {
+            unreachable!()
+        };
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, e)| (a - e).abs() < 0.0001)
+        );
+        assert!(!caches[to].accepts_event(&Ime::Disabled));
+        assert!(!caches[to].accepts_event(&Ime::Enabled));
+        assert_eq!(
+            sync(&mut ui, &mut caches[to], coordinates[to]),
+            [ImeUpdate::CursorArea(*actual)]
+        );
+        verify_edit(&ui);
+    }
+
+    let clear = Ime::Preedit(String::new(), None);
+    assert!(caches[0].accepts_event(&clear));
+    dispatch(&mut ui, ime_input(clear).unwrap());
+    assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "alpha beta draft");
+    assert_eq!(ui.tree.text_edit(node).unwrap().caret_utf16(), 0);
+    let commit = Ime::Commit("中午".into());
+    assert!(caches[0].accepts_event(&commit));
+    assert!(dispatch(&mut ui, ime_input(commit).unwrap()).consumed);
+    assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "中午 beta draft");
+    assert!(ui.tree.marked_range_utf16(node).is_none());
+}
+
+#[test]
 fn native_clock_schedules_only_the_next_caret_change() {
     let mut ui = editor();
     let start = Instant::now();

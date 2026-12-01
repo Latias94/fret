@@ -4,6 +4,7 @@ pub mod asset;
 #[cfg(feature = "atlas")]
 pub mod atlas;
 pub mod blueprint;
+mod environment;
 pub mod expr;
 pub mod frame;
 pub mod i18n;
@@ -16,9 +17,10 @@ pub mod schema;
 pub mod store;
 pub mod value;
 pub use blueprint::{
-    BlueprintEntry, BlueprintError, BlueprintNode, Diagnostic, PropExpr, SourceSpan, UiBlueprint,
-    parse_blueprint,
+    BlueprintEntry, BlueprintError, BlueprintNode, Diagnostic, PropExpr, SourceSnapshot,
+    SourceSpan, SourceStore, UiBlueprint, parse_blueprint,
 };
+pub use environment::{ColorScheme, SurfaceEnvironment};
 pub use fret_core::{ActionId, ActionInterner};
 pub use reflect::{FieldKind, FieldMeta, UiReflect, UiSchema};
 pub use sandbox::{

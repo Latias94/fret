@@ -64,7 +64,7 @@ template Fields {
         slot caption { text "Level" id=level-label height=16; }
         slider id=level labelled-by="#level-label" bind:value="{level}" min=0 max=100 step=5 width=120 height=24 {
             box id=level-track part=track width=120 height=24 {
-                box id=level-fill part=fill height=4 pointer-events=none
+                box id=level-fill part=fill height=4 pointer-filter=ignore-tree
                 box id=level-thumb part=thumb width=16 height=20
             }
         }

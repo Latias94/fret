@@ -6,8 +6,15 @@ mod native {
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
 
+    use fret_core::{InputEvent, NodeKind, NodeStyle, UiTree, layout::ViewportMetrics};
+    use fret_data::DataStore;
     use fret_data::asset::{AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint};
-    use fret_host::hot_reload::FsAssetProvider;
+    use fret_data::{frame::SurfaceFrameInput, patch::mount_blueprint};
+    use fret_host::{
+        hot_reload::{FsAssetProvider, LiveBlueprint, ReloadError, ReloadOutcome},
+        session::HostedSurface,
+    };
+    use fret_render::DrawCmd;
 
     fn watched(root: &Path) -> (FsAssetProvider, Receiver<()>) {
         let (send, wake) = mpsc::channel();
@@ -100,7 +107,11 @@ mod native {
         let retained = "retained.fret";
         fs::write(dir.path().join(removed.as_str()), b"previous").unwrap();
         fs::write(dir.path().join(retained), b"previous").unwrap();
-        let AssetStatus::Ready { bytes, .. } = assets.fetch(removed.as_str()) else {
+        let AssetStatus::Ready {
+            bytes,
+            rev: released_rev,
+        } = assets.fetch(removed.as_str())
+        else {
             panic!("expected cached bytes");
         };
         let rev = ready_bytes(&mut assets, retained, b"previous");
@@ -114,7 +125,182 @@ mod native {
         wait_for(&mut assets, &wake, &[retained]);
         assert_eq!(assets.revision(removed.as_str()), None);
         assert_eq!(ready_bytes(&mut assets, retained, b"updated"), rev + 1);
-        ready_bytes(&mut assets, removed.as_str(), b"updated");
+        assert!(ready_bytes(&mut assets, removed.as_str(), b"updated") > released_rev);
+    }
+
+    #[test]
+    fn imported_chinese_errors_repaint_and_clear_the_banner_without_resetting_the_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path();
+        let root_uri = AssetUri::new("app.fret").unwrap();
+        let original = AssetUri::new("panels/original.fret").unwrap();
+        let imported = "panels/labels.fret";
+        let uri = AssetUri::new(imported).unwrap();
+        fs::create_dir(root_path.join("panels")).unwrap();
+        let root_source = r#"import "panels/./original.fret" as=labels
+template Main {
+    text_input id=entry value="original" width=120 height=30
+    use "labels::Status"
+}"#;
+        fs::write(root_path.join(root_uri.as_str()), root_source).unwrap();
+        fs::write(
+            root_path.join(original.as_str()),
+            r#"template Status { text "Before" id=status; }"#,
+        )
+        .unwrap();
+        let (mut assets, wake) = watched(root_path);
+        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &root_uri).unwrap() else {
+            panic!("expected ready blueprint");
+        };
+        let mut live = LiveBlueprint::new(root_uri.clone(), &blueprint);
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+        let main = mount.root();
+        let [editor, status]: [_; 2] = tree.children(main).try_into().unwrap();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.append_child(surface, main).unwrap();
+        let mut ui = HostedSurface::new(tree, store, Default::default(), surface);
+        assert!(ui.text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+        let input = SurfaceFrameInput::new(surface, ViewportMetrics::new([500.0, 240.0]), 1.0, 0.0);
+        ui.step(input, [&mut mount]).unwrap();
+        assert!(ui.tree.set_focus_in(surface, editor));
+        let _ = ui.tree.dispatch(
+            surface,
+            InputEvent::ImePreedit {
+                text: "未保存".into(),
+                selection_utf16: None,
+            },
+            Default::default(),
+        );
+        ui.step(input, [&mut mount]).unwrap();
+        let draft = ui.tree.text_edit(editor).unwrap().draft().to_owned();
+        assert!(draft.contains("未保存"));
+        let marked = ui.tree.marked_range_utf16(editor).unwrap();
+        let original_glyph_count = ui.draw_list().glyphs().len();
+        let original_node_count = ui.tree.len();
+        let editor_bounds = ui.tree.bounds(editor).unwrap();
+        let point = [editor_bounds.x + 2.0, editor_bounds.y + 2.0];
+        let initial_hit = ui.tree.hit_test(surface, point);
+        assert_eq!(initial_hit, Some(editor));
+
+        let saves = [
+            ("// 首次\r\nstate \"第一版\" 180ms", 2, 13),
+            (
+                "// 另一次\u{2028}// 插入一行\nstate \"第二次修订\" 90ms",
+                3,
+                15,
+            ),
+        ];
+        assert!(!live.watches(&uri));
+        let mut diagnostics = Vec::new();
+        let mut banner = None;
+        for (index, (source, line, column)) in saves.into_iter().enumerate() {
+            fs::write(root_path.join(imported), source).unwrap();
+            let changed = if index == 0 {
+                fs::write(
+                    root_path.join(root_uri.as_str()),
+                    root_source.replace("original.fret", "labels.fret"),
+                )
+                .unwrap();
+                &root_uri
+            } else {
+                &uri
+            };
+            wait_for(&mut assets, &wake, &[changed.as_str()]);
+            assert!(live.watches(changed));
+            let ReloadError::Blueprint(error) = live
+                .reload(
+                    &mut assets,
+                    &mut ui.tree,
+                    surface,
+                    &mut ui.store,
+                    &mut mount,
+                )
+                .unwrap_err()
+            else {
+                panic!("expected an imported-source error");
+            };
+            let diagnostic = &error.diagnostics[0];
+            let snippet = source.lines().last().unwrap();
+            assert_eq!(
+                diagnostic.location().to_string(),
+                format!("{imported}:{line}:{column}")
+            );
+            assert_eq!(diagnostic.snippet, snippet);
+            assert_eq!(diagnostic.source().uri(), Some(&uri));
+            assert_eq!(diagnostic.source().revision(), assets.revision(imported));
+            assert_eq!(diagnostic.source().bytes(), source.as_bytes());
+            assert!(std::ptr::eq(
+                diagnostic.source(),
+                live.banner_diagnostic().unwrap().source(),
+            ));
+            assert!(live.watched_uris().any(|watched| watched == &uri));
+            assert!(live.watches(&original));
+            diagnostics.push(diagnostic.clone());
+
+            assert!(ui.step(input, [&mut mount]).unwrap().repainted);
+            let layer = ui.tree.surface_layers(surface).next().unwrap();
+            assert_eq!(*banner.get_or_insert(layer.root), layer.root);
+            let NodeKind::Text(text) = ui.tree.kind(layer.root).unwrap() else {
+                panic!("expected a visible text banner");
+            };
+            assert!(text.contains(&format!("{imported}:{line}:{column}:")));
+            assert!(text.contains(snippet));
+            let fill = ui.tree.style(layer.root).unwrap().background;
+            assert!(ui.draw_list().commands().iter().any(|cmd| {
+                matches!(cmd, DrawCmd::SdfQuad { bounds, fill: color, .. } if *color == fill && bounds.width > 0.0 && bounds.height > 0.0)
+            }));
+            assert!(ui.draw_list().glyphs().len() > original_glyph_count);
+            assert_eq!(ui.tree.hit_test(surface, point), initial_hit);
+            assert_eq!(ui.tree.children(surface), [main]);
+            assert_eq!(ui.tree.children(main), [editor, status]);
+            assert_eq!(ui.tree.kind(status), Some(&NodeKind::Text("Before".into())));
+            assert_eq!(ui.tree.focused(), Some(editor));
+            assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), draft);
+            assert_eq!(ui.tree.marked_range_utf16(editor), Some(marked));
+        }
+
+        fs::write(
+            root_path.join(imported),
+            r#"template Status { text "After" id=status; }"#,
+        )
+        .unwrap();
+        wait_for(&mut assets, &wake, &[imported]);
+        assert_eq!(
+            live.reload(
+                &mut assets,
+                &mut ui.tree,
+                surface,
+                &mut ui.store,
+                &mut mount
+            )
+            .unwrap(),
+            ReloadOutcome::Applied,
+        );
+        assert!(ui.step(input, [&mut mount]).unwrap().repainted);
+        assert!(ui.tree.surface_layers(surface).next().is_none());
+        assert!(live.banner_diagnostic().is_none());
+        assert!(!live.watches(&original));
+        assert!(ui.tree.kind(banner.unwrap()).is_none());
+        assert!(ui.draw_list().glyphs().len() <= original_glyph_count);
+        assert_eq!(ui.tree.len(), original_node_count);
+        assert_eq!(mount.root(), main);
+        assert_eq!(ui.tree.children(main), [editor, status]);
+        assert_eq!(ui.tree.kind(status), Some(&NodeKind::Text("After".into())));
+        assert_eq!(ui.tree.focused(), Some(editor));
+        assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), draft);
+        assert_eq!(ui.tree.marked_range_utf16(editor), Some(marked));
+        assert_ne!(
+            diagnostics[0].source().revision(),
+            diagnostics[1].source().revision()
+        );
+        for (diagnostic, (source, line, column)) in diagnostics.iter().zip(saves) {
+            assert_eq!(diagnostic.source().bytes(), source.as_bytes());
+            let summary = diagnostic.to_string();
+            assert!(summary.contains(&format!("{imported}:{line}:{column}:")));
+            assert!(summary.contains(source.lines().last().unwrap()));
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ style ".studio-asset-viewport" {
     align-items start
     gap $space.sm
     padding $space.sm
-    overflow clip
+    clip-children #true
     bg $surface.input
 }
 style ".studio-asset-card" {
@@ -76,13 +76,13 @@ template "AssetTile" {
 
     button id=tile part=tile class=studio-asset-card selected="{selected}" \
         aria-label="{label}" on-click="{on_select}" arg="{asset_key}" ...rest {
-        box id=preview part=preview class=studio-asset-preview pointer-events=none {
+        box id=preview part=preview class=studio-asset-preview pointer-filter=ignore-tree {
             slot preview id=slot-preview {
                 icon "M12 3 3 8.5v7L12 21l9-5.5v-7ZM3 8.5 12 14l9-5.5M12 14v7" \
                     stroke-width=2 width=16 height=16 color=$text.secondary
                 text id=type part=type value="{kind_label}" font-family=$font.ui font-size=$font.size-sm color=$text.muted wrap=#false
             }
         }
-        text id=caption part=caption class=studio-asset-caption value="{label}" pointer-events=none
+        text id=caption part=caption class=studio-asset-caption value="{label}" pointer-filter=ignore-tree
     }
 }

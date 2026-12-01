@@ -1,6 +1,7 @@
 use fret_core::layout::{
     AlignItems, AvailableSpace, Direction, Display, EdgeInsets, FlexDirection, GridTrack,
-    JustifyContent, LayoutPass, Length, Overflow, Position, SafeEdge, Size, ViewportMetrics,
+    JustifyContent, LayoutPass, Length, Overflow, Position, RootSizing, SafeEdge, Size,
+    ViewportMetrics,
 };
 use fret_core::text::{ResolvedTextStyle, TextStyle};
 use fret_core::{DirtyFlags, NodeId, NodeKind, NodeStyle, UiTree, UiValue};
@@ -8,8 +9,7 @@ use fret_render::Rect;
 
 #[test]
 fn popup_maximum_width_reflows_text_and_flex_without_freezing_height() {
-    use fret_core::behaviors::Placement;
-    use fret_core::layout::{FlexWrap, LayoutPass};
+    use fret_core::layout::FlexWrap;
     use fret_core::text::TextLayoutCache;
 
     let mut tree = UiTree::new();
@@ -38,7 +38,12 @@ fn popup_maximum_width_reflows_text_and_flex_without_freezing_height() {
     let solve = |tree: &mut UiTree, text: &mut TextLayoutCache, id, width| {
         tree.layout(
             LayoutPass::new(ViewportMetrics::new([width, 220.0]))
-                .for_popup(id, Placement::default())
+                .for_root(
+                    id,
+                    RootSizing::Intrinsic {
+                        max: Some([width, 220.0]),
+                    },
+                )
                 .with_text(text, 1.0),
         );
         tree.bounds(id).unwrap()
@@ -55,8 +60,6 @@ fn popup_maximum_width_reflows_text_and_flex_without_freezing_height() {
 
 #[test]
 fn popup_caps_do_not_modify_a_shared_base_style() {
-    use fret_core::behaviors::Placement;
-    use fret_core::layout::LayoutPass;
     use fret_core::text::TextLayoutCache;
 
     let mut tree = UiTree::new();
@@ -69,22 +72,26 @@ fn popup_caps_do_not_modify_a_shared_base_style() {
     let sibling = tree.spawn(NodeKind::Box, style);
     let metrics = ViewportMetrics::new([200.0, 130.0]);
     let mut text = TextLayoutCache::new();
+    tree.layout(
+        LayoutPass::new(metrics)
+            .for_root(sibling, RootSizing::Surface)
+            .with_text(&mut text, 1.0),
+    );
     for (margin, expected) in [(20.0, 120.0), (40.0, 90.0)] {
+        let max = Some(metrics.size.map(|extent| extent - 2.0 * margin));
         tree.layout(
             LayoutPass::new(metrics)
-                .for_popup(
-                    popup,
-                    Placement {
-                        margin,
-                        ..Placement::default()
-                    },
-                )
+                .for_root(popup, RootSizing::Intrinsic { max })
                 .with_text(&mut text, 1.0),
         );
         assert_eq!(tree.bounds(popup).unwrap().width, expected);
         assert_eq!(tree.bounds(sibling).unwrap().width, 150.0);
     }
-    tree.layout(LayoutPass::new(metrics).with_text(&mut text, 1.0));
+    tree.layout(
+        LayoutPass::new(metrics)
+            .for_root(popup, RootSizing::Surface)
+            .with_text(&mut text, 1.0),
+    );
     assert_eq!(tree.bounds(popup).unwrap().width, 150.0);
 }
 

@@ -52,6 +52,12 @@ impl UiTree {
         self.on_lifecycle_transition(Transition::SubtreeSuspended(root));
     }
 
+    /// Releases window-bound gestures while retaining logical focus and the active editor's draft.
+    /// Dispatch window focus for the destination before routing its keyboard or IME input.
+    pub fn suspend_input_for_window_transfer(&mut self, root: NodeId) {
+        self.blur_window(root, ChangeSource::Programmatic, true);
+    }
+
     pub(crate) fn on_lifecycle_transition(&mut self, transition: Transition<'_>) -> bool {
         match transition {
             Transition::NodeHidden(root) if self.layers.is_closed(root) => {}
@@ -86,7 +92,9 @@ impl UiTree {
                 old_parent,
                 new_parent,
             } => self.reparent_with_lifecycle(root, old_parent, new_parent),
-            Transition::WindowBlurred { root, source } => return self.blur_window(root, source),
+            Transition::WindowBlurred { root, source } => {
+                return self.blur_window(root, source, false);
+            }
             Transition::ModalOpened { root } | Transition::LayerOpened(root) => {
                 self.cancel_presses_in(root);
                 if !self.is_available(root) {
@@ -218,16 +226,18 @@ impl UiTree {
         }
     }
 
-    fn blur_window(&mut self, root: NodeId, source: ChangeSource) -> bool {
+    fn blur_window(&mut self, root: NodeId, source: ChangeSource, transferring: bool) -> bool {
         let target = self
             .focused()
             .filter(|&id| self.can_interact_in(root, id, Interaction::Focus));
         let editor = target.filter(|&id| self.selection_edit(id).is_some());
         let editing = editor.filter(|&id| self.is_text_editing(id));
-        if let Some(id) = editing {
-            self.blur_editor_ime(root, id);
-        } else if let Some(id) = editor {
-            self.blur_text(id, source);
+        if !transferring {
+            if let Some(id) = editing {
+                self.blur_editor_ime(root, id);
+            } else if let Some(id) = editor {
+                self.blur_text(id, source);
+            }
         }
         if target.is_some() || self.focus_surface(SeatId::PRIMARY) == Some(root) {
             self.reset_key_chord();
@@ -238,7 +248,7 @@ impl UiTree {
             | self.clear_pointers(root, false)
             | self.cancel_surface_scroll(root)
             | self.leave_external_files(root).consumed
-            | self.dismiss_blurred_layers(root, source);
+            | (!transferring && self.dismiss_blurred_layers(root, source));
         self.retire_tooltip_surface(root);
         consumed
     }

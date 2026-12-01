@@ -97,6 +97,8 @@ impl UiTree {
         pub fn set_observer(&mut self, observer: Option<Arc<dyn UiObserver>>) -> () = {
             self.observation = observer.map(|observer| Observation { observer, pending: Mutex::default() });
         };
+        pub fn observer(&self) -> Option<&Arc<dyn UiObserver>> =
+            self.observation.as_ref().map(|observation| &observation.observer);
     }
 
     pub fn snapshot(&self, mode: SnapshotMode) -> UiSnapshot {

@@ -1,8 +1,8 @@
 //! Logical asset names and synchronous provider polling for `.fret` imports.
 
 use crate::blueprint::{
-    BlueprintError, BlueprintNode, SourceSpan, UiBlueprint, invalid, parse_blueprint_document,
-    source_span,
+    BlueprintError, BlueprintNode, SourceSnapshot, SourceSpan, SourceStore, UiBlueprint, invalid,
+    parse_blueprint_document, source_span,
 };
 use crate::macros::{accessors, data_records};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -184,6 +184,8 @@ impl AsRef<[u8]> for AssetBytes {
     }
 }
 pub trait AssetProvider {
+    /// A canonical URI and ready revision identify immutable bytes for this provider's lifetime,
+    /// including across [`Self::release`] and reuse of the URI.
     fn fetch(&mut self, uri: &str) -> AssetStatus;
     fn revision(&self, uri: &str) -> Option<u64>;
 
@@ -197,14 +199,33 @@ pub fn load_blueprint(
     provider: &mut dyn AssetProvider,
     uri: &AssetUri,
 ) -> Result<LoadOutcome, BlueprintError> {
+    load_blueprint_with_sources(provider, uri, &mut SourceStore::default())
+}
+
+/// Loads from a provider and reuses live source snapshots for unchanged revisions.
+pub fn load_blueprint_with_sources(
+    provider: &mut dyn AssetProvider,
+    uri: &AssetUri,
+    sources: &mut SourceStore,
+) -> Result<LoadOutcome, BlueprintError> {
+    sources.prune();
     let mut load = Load::default();
     load.visit(
         provider,
+        sources,
         uri,
         SmolStr::default(),
         None,
         SourceSpan::default(),
-    )?;
+    )
+    .map_err(|error| {
+        if error.diagnostics.is_empty()
+            && let Some(source) = load.source_snapshots.get(error.span.file_id as usize)
+        {
+            return error.with_source(Arc::clone(source));
+        }
+        error
+    })?;
     if load.pending.is_empty() {
         Ok(LoadOutcome::Ready(load.finish()))
     } else {
@@ -220,6 +241,7 @@ struct Load {
     visiting: Vec<AssetUri>,
     snapshots: FxHashMap<AssetUri, Snapshot>,
     dependencies: Vec<AssetDependency>,
+    source_snapshots: Vec<Arc<SourceSnapshot>>,
     postorder: Vec<(u32, Option<ThemeImport>)>,
     projections: usize,
     pending: Vec<AssetUri>,
@@ -234,6 +256,7 @@ struct Snapshot {
 struct Document {
     declarations: Vec<BlueprintNode>,
     imports: Rc<[Import]>,
+    source: Arc<SourceSnapshot>,
     rev: u64,
     file_id: u32,
 }
@@ -254,6 +277,7 @@ struct ThemeImport {
 impl Document {
     fn fetch(
         provider: &mut dyn AssetProvider,
+        sources: &mut SourceStore,
         uri: &AssetUri,
         file_id: u32,
         span: SourceSpan,
@@ -264,12 +288,14 @@ impl Document {
             AssetStatus::NotFound => return Err(invalid(span, format!("asset `{uri}` not found"))),
             AssetStatus::Error(message) => return Err(invalid(span, format!("{uri}: {message}"))),
         };
-        let source = std::str::from_utf8(bytes.as_ref()).map_err(|error| {
+        let source = sources.retain_revision(uri, rev, bytes);
+        let text = std::str::from_utf8(source.bytes()).map_err(|error| {
             let start = error.valid_up_to();
-            let len = error.error_len().unwrap_or(bytes.as_ref().len() - start);
-            invalid(source_span(file_id, start, len), format!("{uri}: {error}"))
+            let len = error.error_len().unwrap_or(source.bytes().len() - start);
+            invalid(source_span(file_id, start, len), error.to_string())
+                .with_source(Arc::clone(&source))
         })?;
-        let parsed = parse_blueprint_document(source, file_id, Some(uri.as_str()))?;
+        let parsed = parse_blueprint_document(text, file_id, Some(&source))?;
         let imports = parsed
             .declarations
             .iter()
@@ -294,10 +320,12 @@ impl Document {
                     theme,
                 })
             })
-            .collect::<Result<Rc<[_]>, BlueprintError>>()?;
+            .collect::<Result<Rc<[_]>, BlueprintError>>()
+            .map_err(|error| error.with_source(Arc::clone(&source)))?;
         Ok(Some(Self {
             declarations: parsed.declarations,
             imports,
+            source,
             rev,
             file_id,
         }))
@@ -308,6 +336,7 @@ impl Load {
     fn visit(
         &mut self,
         provider: &mut dyn AssetProvider,
+        sources: &mut SourceStore,
         uri: &AssetUri,
         namespace: SmolStr,
         theme: Option<ThemeImport>,
@@ -349,7 +378,7 @@ impl Load {
                         format!("import file limit of {MAX_IMPORT_FILES} exceeded"),
                     ));
                 }
-                let document = Document::fetch(provider, uri, file_id, span)?;
+                let document = Document::fetch(provider, sources, uri, file_id, span)?;
                 if document.is_none() {
                     self.pending.push(uri.clone());
                 }
@@ -366,6 +395,7 @@ impl Load {
             return Ok(1);
         };
         let imports = Rc::clone(&document.imports);
+        self.source_snapshots.push(Arc::clone(&document.source));
         self.dependencies.push(AssetDependency {
             uri: uri.clone(),
             rev: document.rev,
@@ -397,7 +427,7 @@ impl Load {
                     directive: span,
                 })
             });
-            height = height.max(1 + self.visit(provider, target, scope, theme, span)?);
+            height = height.max(1 + self.visit(provider, sources, target, scope, theme, span)?);
         }
         self.visiting.pop();
         self.snapshots
@@ -449,6 +479,7 @@ impl Load {
         UiBlueprint {
             declarations,
             dependencies: self.dependencies,
+            source_snapshots: self.source_snapshots,
         }
     }
 }

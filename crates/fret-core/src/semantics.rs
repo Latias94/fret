@@ -3,7 +3,7 @@
 use std::hash::{Hash, Hasher};
 
 use bitflags::bitflags;
-use slotmap::{Key, KeyData};
+use slotmap::Key;
 use smol_str::SmolStr;
 
 use crate::{
@@ -18,6 +18,7 @@ use crate::{
 
 use self::{SemanticsActions as A, SemanticsFlags as F, SemanticsRole as R};
 
+mod access_ids;
 mod cursor;
 mod projection;
 
@@ -95,6 +96,8 @@ bitflags! {
         const CONFIRM_REQUIRED = 1 << 11;
         const DEBUG_OVERLAY = 1 << 12;
         const INVALID = 1 << 13;
+        /// An explicitly collapsed disclosure, even when it has no expand action.
+        const COLLAPSED = 1 << 14;
     }
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct SemanticsActions: u32 {
@@ -211,20 +214,13 @@ impl SemanticsNode {
 
 impl NodeId {
     accessors! {
-        /// Accessibility's low 63 bits hold real node IDs. The top bit is for synthetic text runs.
+        /// The default semantic ID before this node is rebound. Use [`UiTree::semantics_id`]
+        /// for the current ID of a live node.
         pub fn semantics_id(self) -> u64 = self.data().as_ffi() & (u64::MAX >> 1);
     }
 }
 
 impl UiTree {
-    pub fn node_for_semantics_id(&self, raw: u64) -> Option<NodeId> {
-        (raw >> 63 == 0).then_some(())?;
-        [raw, raw | (1 << 63)]
-            .into_iter()
-            .map(|id| NodeId::from(KeyData::from_ffi(id)))
-            .find(|&id| id.semantics_id() == raw && self.kind(id).is_some())
-    }
-
     accessors! {
         pub fn authored_semantics(&self, id: NodeId) -> Option<&SemanticsNode> = self.semantics.get(id);
         pub fn semantic_action_allowed(&self, root: NodeId, id: NodeId, action: SemanticsActions) -> bool = {
@@ -245,11 +241,11 @@ impl UiTree {
             let flags = |node: Option<&SemanticsNode>| node.map_or(F::empty(), |n| n.flags);
             let next = flags(semantics.as_ref());
             let changed = flags(current) ^ next;
+            let mut dirty = DirtyFlags::A11Y | self.text_semantics_dirty(id, current, semantics.as_ref());
             match semantics {
                 Some(node) => self.semantics.insert(id, node),
                 None => self.semantics.remove(id),
             };
-            let mut dirty = DirtyFlags::A11Y;
             let hidden_changed = changed.contains(F::HIDDEN);
             if hidden_changed {
                 self.invalidate_paint_order();
@@ -286,6 +282,7 @@ impl UiTree {
             for (pseudo, flag) in SEMANTIC_STATES {
                 if state.contains(pseudo) { flags.insert(flag); }
             }
+            if flags.contains(F::COLLAPSED) { flags.remove(F::EXPANDED); }
             let modal = self.layers().surface(id).and_then(|root| self.top_interactive_overlay(root))
                 .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
             for (enabled, flag) in [

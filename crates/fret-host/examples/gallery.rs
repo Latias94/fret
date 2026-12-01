@@ -89,7 +89,7 @@ style ".showcase-root" {
     width "100vw"
     height "100vh"
     flex-direction column
-    overflow clip
+    clip-children #true
     bg $surface.base
 }
 style ".showcase-bar" {
@@ -182,7 +182,7 @@ style ".showcase-root" {
     width "100vw"
     height "100vh"
     flex-direction column
-    overflow clip
+    clip-children #true
     bg $surface.base
 }
 style ".showcase-bar" {
@@ -281,7 +281,7 @@ style ".showcase-root" {
     width "100vw"
     height "100vh"
     flex-direction column
-    overflow clip
+    clip-children #true
     bg $studio::surface.base
 }
 style ".showcase-bar" {
@@ -1247,13 +1247,15 @@ fn step_headless(
     screen: UiSurface,
 ) -> Result<()> {
     let scheme = match app.theme.system_theme() {
-        Theme::Dark => "dark",
-        Theme::Light => "light",
+        Theme::Dark => fret_data::ColorScheme::Dark,
+        Theme::Light => fret_data::ColorScheme::Light,
     };
-    let p = ui
-        .store
-        .path_with_origin("$env.color-scheme", fret_data::PathOrigin::Token);
-    let _ = ui.store.set(p, text(scheme));
+    let viewport = fret_core::layout::ViewportMetrics::new(screen.logical_size().into());
+    let scale = screen.scale_factor();
+    let mut environment = fret_data::SurfaceEnvironment::new(viewport, scale, scale);
+    environment.color_scheme = Some(scheme);
+    ui.store
+        .set_surface_environment(&ui.tree, ui.root, environment);
     ui.store.set_system_locale(
         Some(if app.rtl { "ar" } else { "en-US" }),
         if app.rtl {
@@ -1263,12 +1265,7 @@ fn step_headless(
         },
     );
     app.sync_shared_paths(id, ui);
-    let input = fret_data::frame::SurfaceFrameInput::new(
-        ui.root,
-        fret_core::layout::ViewportMetrics::new(screen.logical_size().into()),
-        screen.scale_factor(),
-        0.0,
-    );
+    let input = fret_data::frame::SurfaceFrameInput::new(ui.root, viewport, scale, 0.0);
     ui.step_with_app(id, input, app)?;
     Ok(())
 }

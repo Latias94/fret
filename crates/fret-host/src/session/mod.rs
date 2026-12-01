@@ -6,6 +6,7 @@ mod environment;
 mod files;
 mod gpu;
 mod input;
+mod inspector;
 mod key;
 mod popup;
 mod window;
@@ -37,7 +38,7 @@ use fret_core::{
 use fret_data::DataStore;
 use fret_data::frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult};
 use fret_data::patch::MountedBlueprint;
-use fret_render::{DrawList, UiSurface};
+use fret_render::{Color, DrawList, UiSurface};
 use fret_wgpu::FrameStats;
 use fret_widgets::{UiSurfaceRuntime, Widgets};
 use thiserror::Error;
@@ -46,6 +47,7 @@ use winit::window::WindowId;
 
 use self::driver::{Driver, MouseDrag};
 use self::gpu::GpuOwnership;
+use self::inspector::HostInspector;
 use self::window::{NativeWindow, Windows, live_window};
 use crate::a11y::{Accessibility, ActionResult};
 use crate::dock::{
@@ -59,6 +61,23 @@ records! {
     pub struct HostConfig {
         pub title: String, pub width: u32, pub height: u32,
         pub position: Option<[i32; 2]>,
+        /// Window clear in linear RGBA. Use `Color::TRANSPARENT` to clear to transparent.
+        pub clear_color: Color,
+        /// Minimum client size in native logical pixels.
+        pub min_size: Option<[u32; 2]>,
+        /// Maximum client size in native logical pixels.
+        pub max_size: Option<[u32; 2]>,
+        pub resizable: bool,
+        pub decorations: bool,
+        pub transparent: bool,
+        /// Unsupported explicit modes fall back to automatic vsync.
+        pub present_mode: wgpu::PresentMode,
+        /// `None` follows the system theme.
+        pub theme: Option<winit::window::Theme>,
+        /// Enables the F12 inspector shortcut in this window.
+        pub visual_inspector: bool,
+        pub ui_scale_policy: fret_core::UiScalePolicy,
+        pub ui_scale_snap: fret_core::UiScaleSnap,
     }
 }
 
@@ -69,6 +88,17 @@ impl HostConfig {
             width: width.max(1),
             height: height.max(1),
             position: None,
+            clear_color: Color::BLACK,
+            min_size: None,
+            max_size: None,
+            resizable: true,
+            decorations: true,
+            transparent: false,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            theme: None,
+            visual_inspector: false,
+            ui_scale_policy: Default::default(),
+            ui_scale_snap: Default::default(),
         }
     }
 }
@@ -93,6 +123,8 @@ records! {
         Render(#[from] fret_wgpu::RenderError),
         #[error(transparent)]
         Blueprint(#[from] fret_data::BlueprintError),
+        #[error(transparent)]
+        Inspector(#[from] fret_widgets::devtools::VisualInspectorError),
         #[cfg(feature = "vello")]
         #[error(transparent)]
         Vello(#[from] fret_wgpu::VelloLayerError),
@@ -109,7 +141,7 @@ records! {
     pub struct HostedSurface {
         pub tree: UiTree, pub store: DataStore, pub widgets: Widgets, pub root: NodeId,
         pub text: TextLayoutCache, pub frame_stats: FrameStats, paint_cache: PaintCache, list: DrawList,
-        focused: Option<NodeId>, tree_id: TreeId,
+        focused: Option<NodeId>, tree_id: TreeId, inspector: Option<HostInspector>,
     }
 }
 
@@ -117,10 +149,10 @@ impl HostedSurface {
     accessors! {
         pub fn new(tree: UiTree, store: DataStore, widgets: Widgets, root: NodeId) -> Self = Self {
             tree, store, widgets, root,
-            text: TextLayoutCache::new(), frame_stats: FrameStats::default(),
+            text: native_fonts(), frame_stats: FrameStats::default(),
             paint_cache: PaintCache::new(),
             list: DrawList::with_capacity(256, 1024),
-            focused: None, tree_id: TreeId(uuid::Uuid::new_v4()),
+            focused: None, tree_id: TreeId(uuid::Uuid::new_v4()), inspector: None,
         };
         /// Routes a native request through the published tree, host, and built-in controls.
         #[must_use]
@@ -174,8 +206,10 @@ impl HostedSurface {
         app: &mut impl HostApp,
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
+        input.publish_metrics(&self.tree, &mut self.store);
         let mounts = app.frame_mounts(surface);
         self.flush_mounts(mounts)?;
+        self.sync_inspector(surface, input, app)?;
         Ok(self.widget_frame().finish(input, |input, tree, text| {
             input.layout_with_measure(tree, text, app_measure(app, surface));
             app.paint_overlay(surface)
@@ -215,14 +249,41 @@ impl HostedSurface {
     }
 
     fn suspend_for_transfer(&mut self) {
-        self.suspend();
+        self.pause_for_window_transfer();
         self.tree_id = TreeId(uuid::Uuid::new_v4());
+    }
+
+    fn pause_for_window_transfer(&mut self) {
+        self.widgets
+            .suspend_for_window_transfer(&mut self.tree, self.root);
     }
 
     accessors! {
         /// Makes a node a grip for docking this surface when it is in a floating window.
         pub fn set_dock_drag_handle(&mut self, node: NodeId, surface: SurfaceId) -> () =
             self.tree.set_drag_source(node, Some(DragPayload { kind: DragKindId::DOCK, handle: surface.0, text: None }));
+    }
+}
+
+fn native_fonts() -> TextLayoutCache {
+    #[cfg(feature = "bundled-fonts")]
+    {
+        TextLayoutCache::with_bundled_fonts()
+    }
+    #[cfg(all(
+        not(feature = "bundled-fonts"),
+        feature = "system-fonts",
+        not(target_arch = "wasm32")
+    ))]
+    {
+        TextLayoutCache::with_system_fonts()
+    }
+    #[cfg(not(any(
+        feature = "bundled-fonts",
+        all(feature = "system-fonts", not(target_arch = "wasm32"))
+    )))]
+    {
+        TextLayoutCache::new()
     }
 }
 
@@ -263,6 +324,8 @@ records! {
         ClosePopup(SurfaceId),
         Zoom { window: HostWindowId, factor: f64 },
         Redraw(SurfaceId),
+        /// Flushes mounted bindings and native semantics for the presenting window.
+        FlushSemantics(SurfaceId),
         #[cfg(feature = "vello")]
         RemoveVelloLayer(fret_render::TextureId),
         SetPointerLock { window: HostWindowId, owner: LockOwner },

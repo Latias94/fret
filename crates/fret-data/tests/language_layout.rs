@@ -30,7 +30,7 @@ fn border_sides_and_corners_override_bound_shorthands() {
             radius-bottom-right 10
         }
         template Main {
-            box class=card width=80 height=40 border-right-width=9 border-bottom-left-radius=12 border-color="#ffffff"
+            box class=card width=80 height=40 border-right-width=9 radius-bottom-left=12 border-color="#ffffff"
         }
         "##,
     )

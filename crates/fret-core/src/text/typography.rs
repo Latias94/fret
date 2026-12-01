@@ -19,6 +19,11 @@ pub(super) fn line_height(value: &UiValue) -> Option<LineHeight> {
     if *value == UiValue::Null || value.as_str() == Some("normal") {
         return Some(LineHeight::NORMAL);
     }
+    if let Some(multiplier) = value.as_str().and_then(|s| s.strip_suffix('x')) {
+        let multiplier: f32 = multiplier.parse().ok()?;
+        return (multiplier.is_finite() && multiplier >= 0.0)
+            .then_some(LineHeight::FontSizeRelative(multiplier));
+    }
     let px = value.pixel_scalar()?;
     (px >= 0.0).then_some(LineHeight::Absolute(px))
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use fret_core::text::TextEditConfig;
-use fret_core::{PseudoState, WriteBinding};
+use fret_core::{NodeId, PseudoState, TreeId, WriteBinding};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
@@ -11,7 +11,7 @@ use super::manifest::ManifestBody;
 use super::semantics::SemanticProperty;
 use super::style::{
     Rule, Theme, coerce_kind, parse_literal, prop_name, selector_state, text_input_multiline,
-    valid_render_property,
+    valid_authored_value, validate_authored_name,
 };
 use super::{
     CompiledModule, CustomTagSpec, Desired, ExprMode, Identity, MountedNode, NodeStyleState,
@@ -27,7 +27,7 @@ use crate::macros::accessors;
 use crate::motion;
 use crate::motion::Effect;
 use crate::sandbox::{Checked, Sandbox, SandboxLimit};
-use crate::schema::{PropSchema, PropType, edges};
+use crate::schema::{PropSchema, PropType, edge_targets};
 use crate::store::{BindingExpr, Computed, DataStore, Definitions, Extern};
 use crate::value::{
     MountId, PathId, PathOrigin, PathPrivacy, UiValue, ValueKey, ValueKind, is_system_token,
@@ -225,11 +225,15 @@ impl CompiledModule {
         Ok(program)
     }
 
-    pub(super) fn system_theme(&self, store: &DataStore) -> Option<&SmolStr> {
+    pub(super) fn system_theme(
+        &self,
+        store: &DataStore,
+        (tree, surface): (TreeId, NodeId),
+    ) -> Option<&SmolStr> {
         if self.color_schemes.iter().all(Option::is_none) {
             return None;
         }
-        let path = store.find_path("$env.color-scheme")?;
+        let path = store.surface_environment_path(tree, surface, "$env.color-scheme")?;
         if store.origin(path) != Some(PathOrigin::Token)
             || store.privacy(path) == Some(PathPrivacy::Secret)
         {
@@ -240,6 +244,13 @@ impl CompiledModule {
             "dark" => self.color_schemes[1].as_ref(),
             _ => None,
         }
+    }
+
+    pub(super) fn uses_surface_environment(&self) -> bool {
+        self.color_schemes.iter().any(Option::is_some)
+            || crate::environment::NAMES
+                .iter()
+                .any(|name| self.symbols.id(name).is_some())
     }
 
     fn expression_key(entry: &Entry) -> Option<(ExprMode, &SmolStr)> {
@@ -493,6 +504,11 @@ impl CompiledModule {
         }
         for entry in node.entries.iter() {
             let span = entry.span;
+            if !is_flow(&node.tag)
+                && let Some(name) = &entry.name
+            {
+                validate_authored_name(canonical_property(&node.tag, name), span)?;
+            }
             match entry.field() {
                 "theme" => {
                     let name = self
@@ -619,6 +635,7 @@ pub(super) struct Expansion<'a> {
     pub(super) program: &'a CompiledModule,
     pub(super) store: &'a mut DataStore,
     pub(super) namespace: &'a MountId,
+    surface: (TreeId, NodeId),
     pub(super) themes: &'a [SmolStr],
     pub(super) watched: FxHashSet<PathId>,
     pub(super) watched_rows: FxHashSet<PathId>,
@@ -723,6 +740,11 @@ impl Expansion<'_> {
     }
     accessors! {
         fn intern(&mut self, theme: Option<&str>, scoped: bool, path: &str, origin: PathOrigin, span: Span) -> Checked<PathId> = {
+            if crate::environment::NAMES.contains(&path) {
+                if let Some(sandbox) = &self.program.sandbox { sandbox.access(self.store, path, origin, false, span)?; }
+                let (tree, surface) = self.surface;
+                return Ok(self.store.surface_environment_path(tree, surface, path).expect("registered surface environment"));
+            }
             let name = theme.map(|theme| format_smolstr!("$theme::{theme}::{path}"));
             let id = self.program.intern(self.store, scoped.then_some(self.namespace), name.as_deref().unwrap_or(path), origin, span)?;
             if let Some(theme) = theme && self.scoped_tokens.insert(id) {
@@ -1305,11 +1327,11 @@ impl Expansion<'_> {
             for Property(name, value, _, span) in props {
                 let PropertyValue::Bound(expr) = value else { continue; };
                 let span = span.unwrap_or_default();
-                if name == "overflow" { self.count_binding(span)?; }
-                let Some((group, sides)) = edges(name) else { continue; };
+                if name == "border-width" { continue; }
+                let Some((_, targets)) = edge_targets(name) else { continue; };
                 let ops = match expr { BindingExpr::Direct(_) => 1, BindingExpr::Expr(expr) => expr.op_count(&mut |_| 1) } + 1;
-                for (i, &side) in sides.iter().enumerate().filter(|(_, side)| name == group || name == **side) {
-                    if i != 0 && name == group { self.count_binding(span)?; }
+                for (i, (_, side, _)) in targets.enumerate() {
+                    if i != 0 { self.count_binding(span)?; }
                     let (total, depth) = cost.entry(side).or_insert((1, 0));
                     *total += ops;
                     *depth += 1;
@@ -1320,6 +1342,7 @@ impl Expansion<'_> {
             Ok(())
         };
         fn property(&mut self, scope: &Scope<'_>, name: &str, entry: &Entry, spec: TagSpec, fallback: Option<&str>) -> Checked<PropertyValue> = {
+            validate_authored_name(name, entry.span)?;
             if let Asset(reference) = &entry.value {
                 let uri = self.program.source.asset_uri(entry.span, reference)?;
                 if matches!(name, "texture" | "material") {
@@ -1356,7 +1379,7 @@ impl Expansion<'_> {
                     let value = if let Some(kind) = kind.value_kind().filter(|_| value.as_str().is_some()) { coerce_kind(value, kind) }
                     else if !matches!(entry.value, Literal(_)) && typed_property(name) { parse_literal(&value).unwrap_or(value) }
                     else { value };
-                    if !valid_render_property(name, &value) {
+                    if !valid_authored_value(name, &value) {
                         return Err(invalid(entry.span, format!("invalid `{name}` value")).into());
                     }
                     value
@@ -1373,12 +1396,14 @@ impl<'a> Expansion<'a> {
         store: &'a mut DataStore,
         namespace: &'a MountId,
         themes: &'a [SmolStr],
+        surface: (TreeId, NodeId),
     ) -> Self {
         Self {
             program,
             store,
             namespace,
             themes,
+            surface,
             watched: FxHashSet::default(),
             watched_rows: FxHashSet::default(),
             rtl: false,

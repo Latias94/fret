@@ -44,7 +44,7 @@ style ".studio-scrub-input" {
     font-family $font.mono
     font-size $font.size-sm
     line-height 18
-    tabular-nums #true
+    font-variant-numeric tabular
     text-direction ltr
     text-align end
     color $text.primary

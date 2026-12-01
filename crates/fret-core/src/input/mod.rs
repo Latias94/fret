@@ -523,6 +523,7 @@ impl UiTree {
         pub fn emit_action(&mut self, action: UiAction) -> () = {
             // Check on admission so a queued write stays bounded after its source is removed.
             if let UiAction::SetPath { source, mode, .. } = &action {
+                if self.is_text_input(*source) && self.text_presentation(*source).is_masked() { return; }
                 match mode {
                     EditMode::Absolute(value) if self.input.nodes.get(*source).and_then(|node| node.action_string_limit)
                         .is_some_and(|max| !value.strings_fit(max)) => return,

@@ -3,16 +3,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use accesskit_winit::Adapter;
-use fret_core::{CursorIcon, ImePurpose, ImeQuery};
+use fret_core::{
+    CursorIcon, ImePurpose, ImeQuery, SurfaceMapping, UiScalePolicy, UiScaleSnap, layout::Edges,
+};
 use fret_data::frame::SurfaceFrameInput;
-use fret_render::{ColorTransfer, UiSurface};
+use fret_render::{Color, ColorTransfer, UiSurface};
 use fret_wgpu::{UiPassState, WgpuUiRenderer};
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{InnerSizeWriter, Modifiers as NativeModifiers};
+use winit::event::{Ime, InnerSizeWriter, Modifiers as NativeModifiers};
 use winit::event_loop::ActiveEventLoop;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorGrabMode, ImePurpose as WinitIme, Window, WindowAttributes};
+use winit::window::{CursorGrabMode, ImePurpose as WinitIme, Theme, Window, WindowAttributes};
 
 use super::files::FileDrag;
 use super::gpu::gpu_error;
@@ -23,7 +25,7 @@ use super::{
     HostConfig, HostEnvironment, HostError, HostEvent, HostSession, HostedSurface,
     SharedGpuContext, Surfaces, frame_input,
 };
-use crate::a11y::Accessibility;
+use crate::a11y::{Accessibility, GraftTarget};
 use crate::dock::{
     HostWindowId, PresentationReceipt, PresentationTicket, SurfaceId, accessors, records,
 };
@@ -31,23 +33,29 @@ use crate::dock::{
 records! {
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct SurfaceCoordinates {
-        pub pixels: [u32; 2], dpi: f64, zoom: f64,
+        pub pixels: [u32; 2], dpi: f64, zoom: f64, policy: UiScalePolicy, snap: UiScaleSnap,
     }
     impl SurfaceCoordinates {
         /// Normalizes unusable scale components to 1.0.
         pub fn new(pixels: [u32; 2], dpi: f64, zoom: f64) -> Self {
             let fallback = |value| if valid_scale(value) { value } else { 1.0 };
             let (dpi, zoom) = (fallback(dpi), fallback(zoom));
-            if valid_scale(dpi * zoom) { Self { pixels, dpi, zoom } }
-            else { Self { pixels, dpi: 1.0, zoom: 1.0 } }
+            let (dpi, zoom) = if valid_scale(dpi * zoom) { (dpi, zoom) } else { (1.0, 1.0) };
+            Self { pixels, dpi, zoom, policy: UiScalePolicy::NativeDpi, snap: UiScaleSnap::Continuous }
         }
-        pub fn scale(self) -> f64 { self.dpi * self.zoom }
+        pub fn scale(self) -> f64 { f64::from(self.mapping().scale()) }
+        pub fn dpi(self) -> f64 { self.dpi }
         pub fn zoom(self) -> f64 { self.zoom }
-        pub(super) fn set_zoom(&mut self, zoom: f64) { *self = Self::new(self.pixels, self.dpi, zoom); }
-        pub fn logical(self, xy: [f64; 2]) -> [f32; 2] { xy.map(|p| (p / self.scale()) as f32) }
-        pub fn surface(self) -> UiSurface {
-            let [width, height] = self.logical(self.pixels.map(f64::from));
-            UiSurface::ScreenOverlay { width, height, scale_factor: self.scale() as f32 }
+        pub(super) fn set_zoom(&mut self, zoom: f64) { *self = Self::new(self.pixels, self.dpi, zoom).with_policy(self.policy, self.snap); }
+        #[must_use]
+        pub fn with_policy(mut self, policy: UiScalePolicy, snap: UiScaleSnap) -> Self { self.policy = policy; self.snap = snap; self }
+        pub fn logical(self, xy: [f64; 2]) -> [f32; 2] { self.mapping().logical_point(xy.map(|p| p as f32)) }
+        pub fn logical_delta(self, xy: [f64; 2]) -> [f32; 2] { xy.map(|p| (p / self.scale()) as f32) }
+        pub fn surface(self) -> UiSurface { self.mapping().render_surface() }
+        pub fn mapping(self) -> SurfaceMapping { self.mapping_with_safe_area(Edges::default()) }
+        pub(super) fn mapping_with_safe_area(self, safe_area: Edges<f32>) -> SurfaceMapping {
+            self.policy.resolve(self.pixels.map(|px| px as f32), self.dpi as f32, self.zoom as f32, self.snap,
+                safe_area.map(|edge| edge * self.dpi as f32))
         }
     }
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -67,7 +75,7 @@ impl SurfaceCoordinates {
         limit: Option<u32>,
     ) -> Option<PhysicalSize<u32>> {
         let previous_dpi = self.dpi;
-        *self = Self::new(self.pixels, dpi, self.zoom);
+        *self = Self::new(self.pixels, dpi, self.zoom).with_policy(self.policy, self.snap);
         let limit = limit?;
         if self.dpi == previous_dpi || size.width == 0 || size.height == 0 {
             return None;
@@ -89,21 +97,55 @@ fn clamped_pixels(size: PhysicalSize<u32>, limit: u32) -> [u32; 2] {
     [size.width.min(limit), size.height.min(limit)]
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct WindowOptions {
+    clear_color: Color,
+    present_mode: wgpu::PresentMode,
+    transparent: bool,
+    pub(super) theme: Option<Theme>,
+    pub(super) visual_inspector: bool,
+    pub(super) scale_policy: UiScalePolicy,
+    pub(super) scale_snap: UiScaleSnap,
+}
+
+impl From<&HostConfig> for WindowOptions {
+    fn from(config: &HostConfig) -> Self {
+        Self {
+            clear_color: config.clear_color,
+            present_mode: config.present_mode,
+            transparent: config.transparent,
+            theme: config.theme,
+            visual_inspector: config.visual_inspector,
+            scale_policy: config.ui_scale_policy,
+            scale_snap: config.ui_scale_snap,
+        }
+    }
+}
+
 fn surface_config(
     surface: &wgpu::Surface<'_>,
     gpu: &SharedGpuContext,
     size: PhysicalSize<u32>,
+    options: WindowOptions,
 ) -> Result<wgpu::SurfaceConfiguration, HostError> {
     let caps = surface.get_capabilities(&gpu.adapter);
-    config_from_capabilities(&caps, size, gpu.device.limits().max_texture_dimension_2d)
-        .ok_or_else(|| gpu_error("window surface unsupported by shared adapter"))
+    config_from_capabilities(
+        &caps,
+        size,
+        gpu.device.limits().max_texture_dimension_2d,
+        options,
+    )
+    .ok_or_else(|| gpu_error("window surface unsupported by shared adapter"))
 }
 
 fn config_from_capabilities(
     caps: &wgpu::SurfaceCapabilities,
     size: PhysicalSize<u32>,
     limit: u32,
+    options: WindowOptions,
 ) -> Option<wgpu::SurfaceConfiguration> {
+    use wgpu::{CompositeAlphaMode as Alpha, PresentMode};
+
     let [width, height] = clamped_pixels(size, limit);
     let format = caps
         .formats
@@ -111,17 +153,56 @@ fn config_from_capabilities(
         .copied()
         .find(|format| format.is_srgb())
         .or_else(|| caps.formats.first().copied())?;
+    if caps.present_modes.is_empty() {
+        return None;
+    }
+    let present_mode = match options.present_mode {
+        mode @ (PresentMode::AutoVsync | PresentMode::AutoNoVsync) => mode,
+        mode if caps.present_modes.contains(&mode) => mode,
+        _ => PresentMode::AutoVsync,
+    };
+    let alpha_mode = if options.transparent {
+        [Alpha::PreMultiplied, Alpha::Inherit, Alpha::PostMultiplied]
+            .into_iter()
+            .find(|mode| caps.alpha_modes.contains(mode))
+            .unwrap_or(Alpha::Auto)
+    } else {
+        Alpha::Auto
+    };
     Some(wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
         color_space: wgpu::SurfaceColorSpace::Auto,
         width: width.max(1),
         height: height.max(1),
-        present_mode: *caps.present_modes.first()?,
+        present_mode,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Auto,
+        alpha_mode,
         view_formats: Vec::new(),
     })
+}
+
+fn window_clear(color: Color, format: wgpu::TextureFormat) -> wgpu::Color {
+    let encode = |channel: f32| {
+        let channel = f64::from(channel);
+        let encoded = if format.is_srgb() {
+            channel
+        } else {
+            let channel = channel.clamp(0.0, 1.0);
+            if channel <= 0.0031308 {
+                12.92 * channel
+            } else {
+                1.055 * channel.powf(1.0 / 2.4) - 0.055
+            }
+        };
+        encoded * f64::from(color.a)
+    };
+    wgpu::Color {
+        r: encode(color.r),
+        g: encode(color.g),
+        b: encode(color.b),
+        a: f64::from(color.a),
+    }
 }
 
 fn native_pass(renderer: &WgpuUiRenderer, format: wgpu::TextureFormat) -> UiPassState {
@@ -141,6 +222,7 @@ pub(super) struct WindowGpu {
     pub(super) pass: UiPassState,
     pub(super) surface: wgpu::Surface<'static>,
     pub(super) config: wgpu::SurfaceConfiguration,
+    pub(super) clear_color: wgpu::Color,
 }
 
 impl WindowGpu {
@@ -148,18 +230,21 @@ impl WindowGpu {
         surface: wgpu::Surface<'static>,
         gpu: &SharedGpuContext,
         size: PhysicalSize<u32>,
+        options: WindowOptions,
     ) -> Result<Option<Self>, HostError> {
         if gpu.errors.is_lost() {
             return Ok(None);
         }
-        let config = surface_config(&surface, gpu, size)?;
+        let config = surface_config(&surface, gpu, size, options)?;
         Ok(gpu.errors.if_live(|| {
             surface.configure(&gpu.device, &config);
             let pass = native_pass(&gpu.renderer, config.format);
+            let clear_color = window_clear(options.clear_color, config.format);
             Self {
                 pass,
                 surface,
                 config,
+                clear_color,
             }
         }))
     }
@@ -202,13 +287,28 @@ enum ImeUpdate {
 #[derive(Default)]
 struct ImeCache {
     last_ime_allowed: bool,
+    enabled: bool,
     last_ime_purpose: WinitIme,
     last_sent_ime_area: Option<[f64; 4]>,
 }
 
 impl ImeCache {
+    fn sync_for_window(
+        &mut self,
+        query: Option<ImeQuery>,
+        coordinates: SurfaceCoordinates,
+        send: impl FnMut(ImeUpdate),
+    ) {
+        let query = query.map(|mut query| {
+            query.cursor_area = coordinates.mapping().physical_rect(query.cursor_area);
+            query
+        });
+        self.sync(query, coordinates.dpi().recip(), send);
+    }
+
     fn sync(&mut self, query: Option<ImeQuery>, zoom: f64, mut send: impl FnMut(ImeUpdate)) {
         let Some(query) = query else {
+            self.enabled = false;
             if std::mem::take(&mut self.last_ime_allowed) {
                 send(ImeUpdate::Allowed(false));
             }
@@ -238,19 +338,34 @@ impl ImeCache {
     fn invalidate_cursor_area(&mut self) -> bool {
         self.last_sent_ime_area.take().is_some()
     }
+
+    fn accepts_event(&mut self, event: &Ime) -> bool {
+        match event {
+            Ime::Enabled => {
+                self.enabled = self.last_ime_allowed;
+                self.invalidate_cursor_area();
+                false
+            }
+            Ime::Disabled => std::mem::take(&mut self.enabled),
+            Ime::Preedit(..) | Ime::Commit(_) => self.enabled,
+        }
+    }
 }
 
 records! {
     pub(super) struct NativeWindow {
         pub(super) window: Arc<Window>, pub(super) gpu: Option<WindowGpu>, inner_size: PhysicalSize<u32>,
+        pub(super) options: WindowOptions,
         pub(super) coordinates: SurfaceCoordinates, pub(super) accesskit: Adapter,
         pub(super) environment: HostEnvironment,
         pub(super) safe_area: fret_core::layout::Edges<f32>,
         pub(super) revealed: bool, pub(super) occluded: bool,
         pub(super) a11y: Accessibility, pub(super) modifiers: NativeModifiers,
+        pub(super) semantic_flush: bool,
         pub(super) cursor: Option<PhysicalPosition<f64>>, pub(super) lock: LockOwner, pub(super) frame: Option<Instant>,
         pub(super) caret_clock: CaretClock,
         ime: ImeCache,
+        pub(super) transfer_blur: bool,
         ui_cursor: CursorIcon,
         pub(super) touches: TouchPositions,
         pub(super) files: FileDrag,
@@ -266,17 +381,22 @@ records! {
 
 impl NativeWindow {
     accessors! {
-        fn new(window: Arc<Window>, accesskit: Adapter) -> Self = {
+        fn new(window: Arc<Window>, accesskit: Adapter, options: WindowOptions) -> Self = {
             let inner_size = window.inner_size();
-            let coordinates = SurfaceCoordinates::new([inner_size.width, inner_size.height], window.scale_factor(), 1.0);
+            let coordinates = SurfaceCoordinates::new([inner_size.width, inner_size.height], window.scale_factor(), 1.0)
+                .with_policy(options.scale_policy, options.scale_snap);
+            let mut environment = HostEnvironment::native(&window);
+            environment.theme = options.theme.or(environment.theme);
             Self {
-                environment: HostEnvironment::native(&window),
+                environment, options,
                 safe_area: Default::default(),
                 revealed: false, occluded: false,
                 window, gpu: None, inner_size, coordinates, accesskit,
                 a11y: Accessibility::default(),
+                semantic_flush: false,
                 modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
                 caret_clock: CaretClock::new(Instant::now()), ime: ImeCache::default(),
+                transfer_blur: false,
                 ui_cursor: CursorIcon::Default,
                 touches: TouchPositions::default(),
                 files: FileDrag::default(),
@@ -296,6 +416,12 @@ impl NativeWindow {
         surfaces: &mut Surfaces,
         now: Instant,
     ) -> Option<SurfaceId> {
+        if self.active == surface {
+            if surface.is_none() {
+                self.publish_accessibility(None);
+            }
+            return self.active;
+        }
         if let Some((_, ui)) = self.active_surface(surfaces) {
             self.caret_clock.tick(ui, now);
         } else {
@@ -304,9 +430,21 @@ impl NativeWindow {
         self.a11y.reset();
         self.touches.clear();
         self.files = FileDrag::default();
+        self.transfer_blur = false;
         self.disable_ime();
         self.set_lock(LockOwner::None);
-        std::mem::replace(&mut self.active, surface)
+        let previous = std::mem::replace(&mut self.active, surface);
+        self.semantic_flush = false;
+        if surface.is_none() {
+            self.publish_accessibility(None);
+        }
+        previous
+    }
+
+    pub(super) fn publish_accessibility(&mut self, ui: Option<&mut HostedSurface>) {
+        publish_accessibility(&mut self.a11y, ui, self.coordinates, |update| {
+            self.accesskit.update_if_active(update);
+        });
     }
 
     pub(super) fn active_surface<'a>(
@@ -379,16 +517,18 @@ impl NativeWindow {
     }
 
     pub(super) fn frame_input(&self, ui: &HostedSurface, dt: f32) -> SurfaceFrameInput {
-        if let Some(popup) = &self.popup {
-            popup.frame_input(ui.root, dt)
-        } else {
-            frame_input(ui.root, self.coordinates.surface(), dt)
+        let mapping = self.coordinates.mapping_with_safe_area(self.safe_area);
+        let mut input = frame_input(ui.root, mapping.render_surface(), dt).with_mapping(mapping);
+        if self.popup.is_some() {
+            input.root_sizing = fret_core::layout::RootSizing::Pane;
         }
+        input
     }
 
     pub(super) fn point(&self, cursor: PhysicalPosition<f64>) -> Option<[f32; 2]> {
-        in_client(cursor, self.coordinates.pixels)
-            .then(|| self.coordinates.logical([cursor.x, cursor.y]))
+        self.coordinates
+            .mapping()
+            .hit_point([cursor.x as f32, cursor.y as f32])
     }
 
     pub(super) fn set_ui_cursor(&mut self, icon: CursorIcon) -> bool {
@@ -442,6 +582,10 @@ impl NativeWindow {
         self.sync_ime(None);
     }
 
+    pub(super) fn accepts_ime_event(&mut self, event: &Ime) -> bool {
+        self.ime.accepts_event(event)
+    }
+
     pub(super) fn invalidate_ime_area(&mut self) -> bool {
         self.ime.invalidate_cursor_area()
     }
@@ -449,7 +593,7 @@ impl NativeWindow {
     fn sync_ime(&mut self, query: Option<ImeQuery>) {
         let window = &self.window;
         self.ime
-            .sync(query, self.coordinates.zoom(), |update| match update {
+            .sync_for_window(query, self.coordinates, |update| match update {
                 ImeUpdate::Allowed(allowed) => window.set_ime_allowed(allowed),
                 ImeUpdate::Purpose(purpose) => window.set_ime_purpose(purpose),
                 ImeUpdate::CursorArea([x, y, width, height]) => window.set_ime_cursor_area(
@@ -458,6 +602,23 @@ impl NativeWindow {
                 ),
             });
     }
+}
+
+pub(super) fn publish_accessibility(
+    bridge: &mut Accessibility,
+    ui: Option<&mut HostedSurface>,
+    coordinates: SurfaceCoordinates,
+    deliver: impl FnMut(&mut dyn FnMut() -> accesskit::TreeUpdate),
+) {
+    let Some(ui) = ui else {
+        bridge.clear_window_if_active(deliver);
+        return;
+    };
+    let target = GraftTarget {
+        tree_id: ui.tree_id,
+        scale: coordinates.scale(),
+    };
+    bridge.update_if_active(&ui.tree, ui.root, &mut ui.text, target, deliver);
 }
 
 pub(super) type Windows = HashMap<HostWindowId, NativeWindow>;
@@ -538,6 +699,7 @@ records! {
                 .then_some((id, point, window.focused_at))
         }).max_by_key(|(id, _, focused_at)| (*focused_at, id.0)).map(|(id, point, _)| (id, point))
     }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     fn in_client(cursor: PhysicalPosition<f64>, [width, height]: [u32; 2]) -> bool {
         (0.0..f64::from(width)).contains(&cursor.x) && (0.0..f64::from(height)).contains(&cursor.y)
     }
@@ -550,10 +712,20 @@ records! {
 pub(super) const DEFER_WINDOW_REVEAL: bool = !cfg!(target_os = "macos");
 
 pub(super) fn window_attributes(config: &HostConfig) -> WindowAttributes {
-    let attributes = Window::default_attributes()
+    let mut attributes = Window::default_attributes()
         .with_title(&config.title)
         .with_visible(false)
+        .with_resizable(config.resizable)
+        .with_decorations(config.decorations)
+        .with_transparent(config.transparent)
+        .with_theme(config.theme)
         .with_inner_size(LogicalSize::new(config.width, config.height));
+    if let Some([width, height]) = config.min_size {
+        attributes = attributes.with_min_inner_size(LogicalSize::new(width, height));
+    }
+    if let Some([width, height]) = config.max_size {
+        attributes = attributes.with_max_inner_size(LogicalSize::new(width, height));
+    }
     if let Some([x, y]) = config.position {
         return attributes.with_position(PhysicalPosition::new(x, y));
     }
@@ -564,16 +736,21 @@ impl HostSession {
     records! {
         pub(super) fn open(
             &mut self, event_loop: &ActiveEventLoop, id: HostWindowId, attributes: WindowAttributes,
+            mut options: WindowOptions,
         ) -> Result<(), HostError> {
-            let window = Arc::new(event_loop.create_window(attributes)?);
+            options.transparent = attributes.transparent;
+            let window = Arc::new(event_loop.create_window(attributes.with_theme(options.theme))?);
+            if options.theme.is_some() {
+                window.set_theme(options.theme);
+            }
             let proxy = self.proxy.as_ref().expect("running host").clone();
             let accesskit = Adapter::with_event_loop_proxy(event_loop, &window, proxy);
-            let mut window = NativeWindow::new(window, accesskit);
+            let mut window = NativeWindow::new(window, accesskit, options);
             if let Some(instance) = &self.instance && self.lost_gpu().is_none() {
                 let surface = instance.create_surface(Arc::clone(&window.window)).map_err(gpu_error)?;
                 self.ensure_gpu(Some(&surface))?;
                 let size = window.inner_size;
-                if let Some(gpu) = &self.gpu && let Some(graphics) = WindowGpu::new(surface, gpu, size)? {
+                if let Some(gpu) = &self.gpu && let Some(graphics) = WindowGpu::new(surface, gpu, size, options)? {
                     window.install_gpu(graphics, size);
                 }
             }
@@ -589,6 +766,7 @@ impl HostSession {
             self.clear_drag(event_loop, Some(id));
             let Some(window) = live_window(&mut self.windows, id) else { return; };
             let Some(ticket) = self.dock.begin_retirement(id) else { return; };
+            window.show(None, &mut self.surfaces, Instant::now());
             window.retiring = true;
             window.disable_ime();
             window.window.set_visible(false);

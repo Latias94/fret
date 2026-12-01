@@ -23,7 +23,7 @@ style ".app-checkbox-mark" {
     border-color $border.strong
     bg $surface.input
     radius $radius.sm
-    pointer-events none
+    pointer-filter ignore-tree
 }
 style ".app-checkbox-mark.filled" { bg $accent.primary; border-color $accent.primary; }
 style ".app-checkbox-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
@@ -38,6 +38,6 @@ template Checkbox {
                 icon id=checkbox-glyph class=app-checkbox-glyph stroke-width=2 path="{checked == true ? 'm5 12 4 4L19 6' : 'M5 12h14'}"
             }
         }
-        text id=checkbox-label part=label class=app-checkbox-label value="{label}" pointer-events=none
+        text id=checkbox-label part=label class=app-checkbox-label value="{label}" pointer-filter=ignore-tree
     }
 }

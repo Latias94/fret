@@ -20,13 +20,12 @@ use crate::blueprint::{
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
 use crate::motion::{Effect, Effects, Keyframes, TRANSFORM_PROPERTIES};
-use crate::schema::edge_targets;
+use crate::schema::{edge_targets, replacement_for};
 use crate::store::{BindingExpr, DataStore, MountToken};
 use crate::value::{PathId, UiValue, ValueKind, is_system_token};
 use UiValue::{I64, Null};
 
 type Specificity = (u8, usize, u32, bool);
-pub(super) const OVERFLOW_AXES: [&str; 2] = ["overflow-x", "overflow-y"];
 
 data_records! { [] pub(super) struct Selector {
     tag: SmolStr, parts: Vec<(bool, SmolStr)>, part: Option<SmolStr>,
@@ -337,7 +336,11 @@ impl Theme {
         let name = node.name()?;
         let selector = Selector::from_text(name)
             .ok_or_else(|| invalid(node.span, format!("invalid style selector `{name}`")))?;
+        for (name, _) in &selector.attrs {
+            validate_authored_name(name, node.span)?;
+        }
         let properties = node.children.iter().map(|node| {
+            validate_authored_name(&node.tag, node.span)?;
             let effect = Effect::style(node, source, keyframes)?;
             if effect.is_none() {
                 node.require_arg(0)?;
@@ -499,12 +502,25 @@ fn empty_icon() -> fret_render::Icon {
     EMPTY.get_or_init(|| fret_render::Icon::new([])).clone()
 }
 
-pub(super) fn valid_render_property(name: &str, value: &UiValue) -> bool {
+pub(super) fn validate_authored_name(
+    name: &str,
+    span: fret_core::semantics::SourceSpan,
+) -> Result<()> {
+    if let Some(replacement) = replacement_for(name) {
+        return fail(span, format!("`{name}` was removed. Use {replacement}"));
+    }
+    Ok(())
+}
+
+pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
     if *value == Null {
         return true;
     }
     match name {
-        "isolate-layer" => matches!(value, UiValue::Bool(_)),
+        "isolate-layer" | "clip-children" | "secret" | "aria-expanded" => value.as_bool().is_some(),
+        "placeholder" | "test-id" | "aria-live" | "vertical-align" => value.as_str().is_some(),
+        "pointer-filter" | "scroll-axis" => NodeStyle::default().apply_property(name, value),
+        "line-height" | "font-variant-numeric" => TextStyle::default().apply_property(name, value),
         "fit" => matches!(value.as_str(), Some("fill" | "contain" | "cover")),
         "inset-scale" => kind("sprite", false).apply_property(name, value),
         "view-box" | "stroke-linecap" | "stroke-linejoin" => {
@@ -537,7 +553,7 @@ pub(super) fn refresh_node(
     let mut style = NodeStyle::default().with(|style| {
         style.focusable = focusable;
         if matches!(tag, "scroll_view" | "scroll-view") {
-            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
+            style.overflow_y = Overflow::Scroll;
         }
     });
     let mut text = TextStyle::default().with(|style| {
@@ -546,19 +562,14 @@ pub(super) fn refresh_node(
     let editing = tree.is_text_editing(id);
     let mut effects = Effects::default();
     let mut edges_resolved = FxHashMap::default();
-    let mut edge_order = [[0; 4]; 3];
+    let mut edge_order = [[0; 4]; 4];
     let max_bytes = node.max_string_bytes.unwrap_or(usize::MAX);
-    let mut overflow = [None, None];
     let mut ordinary = SmallVec::<[_; 8]>::new();
     for (index, Property(name, prop, _, _)) in node.properties() {
         let name = name.as_str();
         let seed = seeds.get_mut(index).and_then(Option::take);
         if let PropertyValue::Declaration(_, effect) = prop {
             effects.apply(effect);
-        } else if name == "overflow" {
-            overflow = [Some((index, prop, seed.clone())), Some((index, prop, seed))];
-        } else if let Some(axis) = OVERFLOW_AXES.iter().position(|&axis| axis == name) {
-            overflow[axis] = Some((index, prop, seed));
         } else if name == "border-width" {
             for (_, side, _) in edge_targets(name).expect("known border group").1 {
                 edges_resolved.remove(side);
@@ -571,6 +582,7 @@ pub(super) fn refresh_node(
                 "padding" => Some(&mut edge_order[0]),
                 "margin" => Some(&mut edge_order[1]),
                 "inset" => Some(&mut edge_order[2]),
+                "border-width" => Some(&mut edge_order[3]),
                 _ => None,
             };
             let mut order = order;
@@ -593,7 +605,9 @@ pub(super) fn refresh_node(
                 }
             }
         } else {
-            ordinary.retain(|(key, _, _)| *key != name);
+            ordinary.retain(|(key, _, _)| {
+                *key != name && (name != "gap" || !matches!(*key, "row-gap" | "column-gap"))
+            });
             ordinary.push((name, prop, seed));
         }
     }
@@ -612,16 +626,6 @@ pub(super) fn refresh_node(
     }
     let mut bindings = SmallVec::<[_; 2]>::new();
     let mut values = ActiveProps::new();
-    let [x, y] = overflow;
-    let x = x.map(|(index, prop, seed)| (index, prop.resolve(store, false, seed, max_bytes)));
-    let y = y.map(|(index, prop, seed)| match &x {
-        Some((other, value)) if *other == index => value.clone(),
-        _ => prop.resolve(store, false, seed, max_bytes),
-    });
-    let overflow = OVERFLOW_AXES
-        .into_iter()
-        .zip([x.map(|(_, value)| value), y])
-        .filter_map(|(name, value)| Some((name, value?)));
     let material = ordinary
         .iter()
         .position(|(name, _, _)| *name == "material")
@@ -636,7 +640,7 @@ pub(super) fn refresh_node(
                     prop.resolve(store, name == "value" && editing, seed, max_bytes),
                 )
             });
-    for (name, (value, expr)) in resolved.chain(edges_resolved).chain(overflow) {
+    for (name, (value, expr)) in resolved.chain(edges_resolved) {
         let _ = kind.apply_property(name, &value);
         let _ = style.apply_property(name, &value);
         let _ = text.apply_property(name, &value);
@@ -676,7 +680,13 @@ pub(super) fn refresh_node(
         tree.set_text_selectable(id, node.text_selectable);
     }
     let active = store.mount_changes(mount).expect("active mount");
-    for name in ["disabled", "selected", "checked", "read-only"] {
+    for name in [
+        "disabled",
+        "selected",
+        "checked",
+        "read-only",
+        "vertical-align",
+    ] {
         let value = find_prop(&values, name);
         if value.is_some() || find_prop(active.props(id), name).is_some() {
             let _ = tree

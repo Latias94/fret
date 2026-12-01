@@ -120,10 +120,78 @@ fn tabular_nums_reaches_opentype_shaping() {
             .len()
     };
     assert_eq!(glyph_count(&mut cache, &style), 3);
-    assert!(style.apply_property("tabular-nums", &UiValue::Bool(true)));
+    assert!(style.apply_property("font-variant-numeric", &UiValue::Str("tabular".into())));
     assert_eq!(glyph_count(&mut cache, &style), 1);
-    assert!(style.apply_property("tabular-nums", &UiValue::Bool(false)));
+    assert!(style.apply_property("font-variant-numeric", &UiValue::Str("normal".into())));
     assert_eq!(glyph_count(&mut cache, &style), 3);
+}
+
+#[test]
+fn variant_numeric_and_line_height_multipliers_use_native_property_dispatch() {
+    use fret_core::text::LineHeight;
+    let mut tree = UiTree::new();
+    let id = text_node(&mut tree, "00", 96.0);
+    for (value, expected) in [
+        (UiValue::I64(20), LineHeight::Absolute(20.0)),
+        (
+            UiValue::Str("1.4x".into()),
+            LineHeight::FontSizeRelative(1.4),
+        ),
+    ] {
+        assert!(
+            tree.node_mut(id)
+                .unwrap()
+                .apply_property("line-height", &value)
+        );
+        assert_eq!(tree.text_style(id).unwrap().line_height, expected);
+    }
+    for invalid in ["NaNx", "-2x", "infx", "1.4"] {
+        assert!(
+            !tree
+                .node_mut(id)
+                .unwrap()
+                .apply_property("line-height", &UiValue::Str(invalid.into()))
+        );
+        assert_eq!(
+            tree.text_style(id).unwrap().line_height,
+            LineHeight::FontSizeRelative(1.4)
+        );
+    }
+    for (value, tabular) in [("tabular", true), ("normal", false)] {
+        assert!(
+            tree.node_mut(id)
+                .unwrap()
+                .apply_property("font-variant-numeric", &UiValue::Str(value.into()))
+        );
+        assert_eq!(tree.text_style(id).unwrap().tabular_nums, tabular);
+    }
+    assert!(
+        tree.node_mut(id)
+            .unwrap()
+            .apply_property("line-height", &UiValue::Null)
+    );
+    assert_eq!(tree.text_style(id).unwrap().line_height, LineHeight::NORMAL);
+}
+
+#[test]
+fn fractional_glyph_advances_survive_vertical_metric_quantization() {
+    let mut cache = font_cache(AHEM);
+    let mut tree = UiTree::new();
+    let id = text_node(&mut tree, "AAA", 120.0);
+    let size = 16.25;
+    let scale = 1.5;
+    let style = TextStyle::default().with(|s| s.font_size = Length::Px(size));
+    let glyphs = cache.shape_glyph_runs(
+        (tree.id(), id),
+        "AAA",
+        style.resolve(Direction::Ltr, None, 16.0),
+        None,
+        scale,
+    );
+    let advance = (glyphs[1].x - glyphs[0].x) * scale;
+    assert_eq!(advance, size * scale);
+    assert_ne!(advance.fract(), 0.0);
+    assert_eq!((glyphs[0].y * scale).fract(), 0.0);
 }
 
 #[test]

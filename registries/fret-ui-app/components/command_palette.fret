@@ -98,7 +98,7 @@ style ".app-command-result" {
 style ".app-command-result:hover" { bg $accent.subtle; }
 style ".app-command-result:active" { bg $surface.raised; }
 style ".app-command-result:focus-visible" { bg $accent.subtle; ring-color $border.focus; ring-width 2; }
-style ".app-command-icon" { width 16; height 16; color $text.muted; pointer-events none; }
+style ".app-command-icon" { width 16; height 16; color $text.muted; pointer-filter ignore-tree; }
 
 template CommandPalette {
     param query
@@ -118,7 +118,7 @@ template CommandPalette {
                 slot trigger id=slot-trigger {
                     button id=command-palette-trigger part=trigger class=app-command-button aria-label="{trigger_label}" on-click="{on_open}" {
                         icon "M4 7h16M4 12h16M4 17h10" stroke-width=2 class=app-command-icon
-                        text value="{trigger_label}" class=app-command-label pointer-events=none
+                        text value="{trigger_label}" class=app-command-label pointer-filter=ignore-tree
                     }
                 }
             }

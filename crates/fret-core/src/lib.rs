@@ -14,6 +14,7 @@ mod removals;
 pub mod semantics;
 mod spatial;
 mod state;
+pub mod surface;
 pub mod text;
 pub mod tree;
 pub mod value;
@@ -28,6 +29,7 @@ pub use input::{
     WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel, WorldUiQuad, WriteBinding,
 };
 pub use removals::{RemovalCursor, RemovalLagged};
+pub use surface::{SurfaceMapping, UiScalePolicy, UiScaleSnap};
 pub use text::{ImePurpose, ImeQuery, Utf16Range};
 pub use tree::{
     DirtyFlags, NodeId, NodeKind, NodeMut, NodeStyle, PointerEvents, PseudoState, Transform2d,

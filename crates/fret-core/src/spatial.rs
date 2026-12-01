@@ -214,13 +214,19 @@ impl UiTree {
         ClipShape::padding_box(
             bounds,
             self.styles.visual[id].corners,
-            self.styles.painted_border(id),
+            self.styles.painted_border(id, self.layout.direction(id)),
             axes,
         )
     }
 
-    pub(crate) fn clip_snap(&self, world: Affine2d) -> Option<PixelSnap> {
-        PixelSnap::new(self.layout.clip_scale?, world)
+    pub(crate) fn clip_snap(&self, id: NodeId, world: Affine2d) -> Option<PixelSnap> {
+        let (scale, origin) = self.screen_snap(id)?;
+        let world = if origin == [0.0; 2] {
+            world
+        } else {
+            Affine2d::translation(origin.map(|pixel| pixel / scale)).compose(world)
+        };
+        PixelSnap::new(scale, world)
     }
 
     pub(crate) fn clip_in_surface(&self, id: NodeId) -> Option<Rect> {
@@ -229,7 +235,13 @@ impl UiTree {
 
     fn clip_in_surface_except(&self, id: NodeId, except: impl Fn(NodeId) -> bool) -> Option<Rect> {
         let mut path: SmallVec<[NodeId; 16]> = self.ancestors(id).skip(1).collect();
-        let mut clip = ClipContour::UNBOUNDED;
+        let mut clip = self
+            .surface_mapping(id)
+            .filter(|map| map.has_letterbox())
+            .map_or(ClipContour::UNBOUNDED, |map| {
+                let [width, height] = map.viewport().size;
+                Rect::new(0.0, 0.0, width, height)
+            });
         let mut origin = None;
         let mut world = Affine2d::IDENTITY;
         while let Some(node) = path.pop() {
@@ -243,7 +255,7 @@ impl UiTree {
             if !except(node)
                 && let Some(shape) = self.child_clip_shape(node, bounds)
             {
-                let contour = shape.resolve(self.clip_snap(world));
+                let contour = shape.resolve(self.clip_snap(id, world));
                 if contour.is_empty() {
                     return None;
                 }

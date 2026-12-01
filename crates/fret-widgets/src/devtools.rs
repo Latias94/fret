@@ -221,6 +221,7 @@ impl VisualInspector {
             MountOptions {
                 namespace: Some(namespace),
                 track_changes: true,
+                environment: fret_data::patch::EnvironmentScope::Shared(surface),
             },
         )?;
         let root = panel.root();
@@ -713,9 +714,9 @@ impl VisualInspector {
                     style.display == Display::None,
                     style.pointer_events == PointerEvents::None,
                 ) {
-                    (true, true) => " · display:none · pointer-events:none",
+                    (true, true) => " · display:none · pointer-filter:ignore-tree",
                     (true, false) => " · display:none",
-                    (false, true) => " · pointer-events:none",
+                    (false, true) => " · pointer-filter:ignore-tree",
                     _ if flags.contains(SemanticsFlags::HIDDEN) => " · hidden",
                     _ => "",
                 };

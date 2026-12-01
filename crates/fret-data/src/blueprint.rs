@@ -1,6 +1,11 @@
 //! Strict KDL v2 parsing and source provenance for declarative `.fret` assets.
 
+mod diagnostics;
+mod source;
 mod syntax;
+
+pub use diagnostics::{BlueprintError, Diagnostic};
+pub use source::{SourceSnapshot, SourceStore};
 
 use crate::{
     asset::{AssetDependency, AssetRef, AssetUri},
@@ -22,7 +27,6 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{borrow::Cow, sync::Arc};
 use syntax::{RawEntry, RawKind, RawNode};
-use thiserror::Error;
 
 data_records! {
     [Clone, PartialEq] pub struct BlueprintEntry {
@@ -31,7 +35,11 @@ data_records! {
     [Clone, PartialEq] pub struct BlueprintNode {
         pub tag: SmolStr, pub entries: Arc<[BlueprintEntry]>, pub children: Vec<BlueprintNode>, pub span: SourceSpan,
     }
-    [Clone, PartialEq, Default] pub struct UiBlueprint { pub declarations: Vec<BlueprintNode>, pub dependencies: Vec<AssetDependency> }
+    [Clone, PartialEq, Default] pub struct UiBlueprint {
+        pub declarations: Vec<BlueprintNode>, pub dependencies: Vec<AssetDependency>,
+        /// Exact asset snapshots indexed by the file IDs of this load's source projections.
+        pub source_snapshots: Vec<Arc<SourceSnapshot>>,
+    }
     [Clone, PartialEq, Eq] pub struct ManifestEntry { pub name: SmolStr, pub span: SourceSpan }
     [Clone, PartialEq, Eq, Default] pub struct BlueprintManifest {
         pub read_paths: Vec<ManifestEntry>, pub write_paths: Vec<ManifestEntry>, pub actions: Vec<ManifestEntry>,
@@ -118,6 +126,9 @@ impl UiBlueprint {
             self.declarations.iter().filter(move |node| node.tag == tag);
         fn source(&self, file: u32) -> Option<&AssetDependency> =
             self.dependencies.get(file as usize).filter(|dep| dep.file_id == file);
+        /// Returns the exact revision for a span from this loaded blueprint.
+        pub fn source_snapshot(&self, file_id: u32) -> Option<&SourceSnapshot> =
+            self.source_snapshots.get(file_id as usize).map(Arc::as_ref);
         pub fn namespace(&self, file: u32) -> &str = self.source(file).map_or("", |dep| dep.namespace.as_str());
         pub(crate) fn asset_uri(&self, span: SourceSpan, reference: &AssetRef) -> Parsed<AssetUri> = self.source(span.file_id)
             .map_or_else(|| AssetUri::new(reference.as_str()), |source| source.uri.resolve(reference))
@@ -143,73 +154,6 @@ impl UiBlueprint {
         };
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Diagnostic {
-    pub span: SourceSpan,
-    pub uri: Option<SmolStr>,
-    pub line: usize,
-    pub column: usize,
-    pub snippet: SmolStr,
-    pub message: String,
-    pub suggestion: Option<SmolStr>,
-}
-
-impl std::fmt::Display for Diagnostic {
-    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            output,
-            "{}:{}:{}: {}",
-            self.uri.as_deref().unwrap_or("<source>"),
-            self.line,
-            self.column,
-            self.message
-        )?;
-        if let Some(suggestion) = &self.suggestion {
-            write!(output, "; did you mean `{suggestion}`?")?;
-        }
-        let column = self.column.min(self.snippet.chars().count().max(1));
-        write!(output, "\n{}\n{caret:>column$}", self.snippet, caret = '^')
-    }
-}
-
-#[derive(Debug, Error)]
-#[error("{}", self.summary())]
-pub struct BlueprintError {
-    pub span: SourceSpan,
-    pub message: String,
-    pub diagnostics: Vec<Diagnostic>,
-}
-
-impl BlueprintError {
-    pub fn new(span: SourceSpan, message: impl Into<String>) -> Self {
-        Self {
-            span,
-            message: message.into(),
-            diagnostics: Vec::new(),
-        }
-    }
-
-    fn summary(&self) -> impl std::fmt::Display + '_ {
-        struct Summary<'a>(&'a BlueprintError);
-        impl std::fmt::Display for Summary<'_> {
-            fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                let error = self.0;
-                if error.diagnostics.is_empty() {
-                    return write!(output, "{} ({:?})", error.message, error.span);
-                }
-                for (index, diagnostic) in error.diagnostics.iter().enumerate() {
-                    if index != 0 {
-                        writeln!(output)?;
-                    }
-                    write!(output, "{diagnostic}")?;
-                }
-                Ok(())
-            }
-        }
-        Summary(self)
-    }
-}
-
 pub(crate) type Parsed<T> = Result<T, BlueprintError>;
 accessors! {
     fn qualify<'a>(namespace: &str, prefix: &str, name: &str, original: &'a str) -> Cow<'a, str> = match namespace {
@@ -229,13 +173,13 @@ accessors! {
 pub(crate) fn parse_blueprint_document(
     source: &str,
     file_id: u32,
-    uri: Option<&str>,
+    snapshot: Option<&Arc<SourceSnapshot>>,
 ) -> Parsed<UiBlueprint> {
     let (nodes, errors) = syntax::parse(source);
     let mut context = ParseContext {
         file_id,
         source,
-        uri,
+        snapshot: snapshot.cloned(),
         diagnostics: Vec::new(),
     };
     for error in errors {
@@ -276,7 +220,7 @@ const DECLARATIONS: &[&str] = &[
 struct ParseContext<'a> {
     file_id: u32,
     source: &'a str,
-    uri: Option<&'a str>,
+    snapshot: Option<Arc<SourceSnapshot>>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -305,36 +249,15 @@ impl ParseContext<'_> {
         if self.diagnostics.len() == 32 {
             return;
         }
-        let before = &self.source[..self
-            .source
-            .floor_char_boundary(error.span.start.min(self.source.len()))];
-        let prefix = before
-            .rsplit(['\n', '\r', '\u{0085}', '\u{000c}', '\u{2028}', '\u{2029}'])
-            .next()
-            .unwrap_or_default();
-        let line_start = before.len() - prefix.len();
-        let snippet = self.source[line_start..]
-            .split(['\n', '\r', '\u{0085}', '\u{000c}', '\u{2028}', '\u{2029}'])
-            .next()
-            .unwrap_or_default();
-        let snippet = &snippet[..snippet.floor_char_boundary(snippet.len().min(256))];
-        let line = before
-            .match_indices(['\n', '\r', '\u{0085}', '\u{000c}', '\u{2028}', '\u{2029}'])
-            .filter(|(index, newline)| {
-                *newline != "\r" || before.as_bytes().get(index + 1) != Some(&b'\n')
-            })
-            .count()
-            + 1;
-        let column = prefix.chars().count() + 1;
-        self.diagnostics.push(Diagnostic {
-            span: error.span,
-            uri: self.uri.map(Into::into),
-            line,
-            column,
-            snippet: snippet.into(),
-            message: error.message,
+        let snapshot = self
+            .snapshot
+            .get_or_insert_with(|| Arc::new(SourceSnapshot::anonymous(self.source)));
+        self.diagnostics.push(Diagnostic::new(
+            Arc::clone(snapshot),
+            error.span,
+            error.message,
             suggestion,
-        });
+        ));
     }
 }
 
@@ -573,6 +496,10 @@ accessors! {
             unit => unit,
         };
         let number = || match raw { RawKind::Integer(value) => Some(*value as f64), RawKind::Float(value) => Some(*value), _ => None };
+        if unit == "x" {
+            let multiplier = number().filter(|v| role == Value && *v >= 0.0 && (*v as f32).is_finite());
+            return need(multiplier, span, "invalid multiplier").map(|v| Literal(V::Str(format!("{v}x").into())));
+        }
         if let Some(value) = unit_value(unit, number) {
             return need(value.filter(|_| role == Value), span, "invalid unit number").map(Literal);
         }

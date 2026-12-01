@@ -28,14 +28,14 @@ The host provides content, viewport dimensions, scroll offsets, and the visual s
 
 ```kdl
 template AssetGrid {
-    data_grid id=assets class=asset-grid tile-width=96 tile-height=80 header-height=24 overflow=clip focusable=#true {
+    data_grid id=assets class=asset-grid tile-width=96 tile-height=80 header-height=24 clip-children=#true focusable=#true {
         slot "default"
     }
 }
 ```
 
 Configure the viewport size on the skin's box and give an empty drop target
-`pointer-events=auto`. Use `GridMounts::get_mut` with its `NodeId`, then call
+`pointer-filter=pass`. Use `GridMounts::get_mut` with its `NodeId`, then call
 `Grid::set_sections` with `GridSection` values for the asset list. Each section
 can carry a `GridCategory { key, label }`. Use `Grid::insert_cell` for matrix items.
 Items and categories use the shared `RowKey`; for example, use `"oak".into()`
@@ -75,3 +75,7 @@ For grids registered in one `GridMounts`, call `GridMounts::apply_drop` with the
 origin and destination root nodes.
 
 Registry image comparisons are opt-in with the `registry-goldens` feature.
+A `.pixels.json` file next to a golden PNG lists changed pixels as pairs of
+zero-based row-major indices and RGBA bytes. The comparator applies those
+overrides to the fixture before comparing the entire image. Running with
+`FRET_UPDATE_GOLDENS=1` refreshes an existing override file against its base PNG.

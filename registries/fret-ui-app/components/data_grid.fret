@@ -7,7 +7,7 @@
 style ".app-data-grid" {
     width "100%"
     flex-direction "column"
-    overflow "clip"
+    clip-children #true
     bg $surface.base
     border-width 1
     border-color $border.default
@@ -54,7 +54,7 @@ style ".app-data-grid-tile" {
     gap $space.xs
     padding $space.sm
     padding-top $space.md
-    overflow "clip"
+    clip-children #true
     bg $surface.raised
     border-width 1
     border-color $border.subtle

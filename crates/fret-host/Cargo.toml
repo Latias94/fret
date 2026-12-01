@@ -17,8 +17,11 @@ exclude = ["/tests/"]
 workspace = true
 
 [features]
-vello = ["fret-wgpu/vello"]
+default = ["system-fonts"]
+bundled-fonts = ["fret-core/bundled-fonts"]
 complex-scripts = ["fret-widgets/complex-scripts"]
+system-fonts = ["fret-core/system-fonts"]
+vello = ["fret-wgpu/vello"]
 
 [dependencies]
 accesskit = { workspace = true }
@@ -59,6 +62,7 @@ winsafe = { version = "0.0.29", default-features = false, features = ["user"] }
 serde_json = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+accesskit_consumer = "0.39.2"
 png = { workspace = true }
 tempfile = "3"
 ttf-noto-sans = { workspace = true }

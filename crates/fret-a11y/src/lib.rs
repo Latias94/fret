@@ -31,7 +31,7 @@ const INHERITED_FLAGS: F = F::SECRET
     .union(F::AGENT_HIDDEN);
 const INLINE_CHILD_LIMIT: usize = 32;
 const TEXT_BIT: u64 = 1 << 63;
-// Live slotmap IDs have a nonzero generation. Each AccessKit tree has its own ID namespace.
+// Each AccessKit tree has its own ID namespace. Fret reserves the envelope IDs.
 const ROOT: AccessId = AccessId(0);
 const GRAFT: AccessId = AccessId(1);
 const ACTIONS: [(Action, A); 19] = [
@@ -228,6 +228,7 @@ pub enum ActionResult {
 }
 #[derive(Debug)]
 struct PublishedNode {
+    id: AccessId,
     parent: Option<NodeId>,
     children: Vec<NodeId>,
     flags: F,
@@ -235,6 +236,7 @@ struct PublishedNode {
     links: Vec<NodeId>,
     text: Option<PublishedText>,
     shell: Node,
+    contents: Option<AccessId>,
     scroll: Option<(AccessId, Node)>,
 }
 /// Selects the AccessKit tree and logical-to-device scale of the presented surface.
@@ -257,9 +259,10 @@ pub struct Accessibility {
     focus: Option<AccessId>,
     window_active: bool,
     scale: f64,
+    origin: [f64; 2],
     nodes: HashMap<NodeId, PublishedNode>,
     link_users: HashMap<NodeId, HashSet<NodeId>>,
-    next_run: u64,
+    next_synthetic: u64,
 }
 
 impl Accessibility {
@@ -267,7 +270,7 @@ impl Accessibility {
     pub fn reset(&mut self) {
         *self = Self {
             active: self.active,
-            next_run: self.next_run,
+            next_synthetic: self.next_synthetic,
             ..Self::default()
         };
     }
@@ -276,6 +279,30 @@ impl Accessibility {
     pub fn set_active(&mut self, active: bool) {
         self.reset();
         self.active = active;
+    }
+
+    /// Revokes the current graft and publishes an empty native window root when active.
+    pub fn clear_window_if_active(
+        &mut self,
+        mut deliver: impl FnMut(&mut dyn FnMut() -> TreeUpdate),
+    ) {
+        if !self.active || (self.scope.is_none() && self.focus == Some(ROOT)) {
+            return;
+        }
+        self.reset();
+        let mut sent = false;
+        deliver(&mut || {
+            let first = !std::mem::replace(&mut sent, true);
+            let nodes = if first {
+                vec![(ROOT, envelope(Role::Window, Vec::new(), 1.0, [0.0; 2]))]
+            } else {
+                Vec::new()
+            };
+            update(TreeId::ROOT, first, ROOT, nodes)
+        });
+        if sent {
+            self.focus = Some(ROOT);
+        }
     }
 
     /// Projects changes only when the native adapter calls the supplied update factory.
@@ -324,6 +351,7 @@ impl Accessibility {
             && (self.source_tree != Some(tree.id())
                 || self.scope != Some((root, target.tree_id))
                 || self.scale != native_scale(target.scale)
+                || self.origin != surface_origin(tree, root)
                 || self.focus != Some(self.focus(tree, root))
                 || self.window_active != tree.window_has_focus(root)
                 || self
@@ -347,6 +375,7 @@ impl Accessibility {
         }
         let GraftTarget { tree_id, scale } = target;
         let scale = native_scale(scale);
+        let origin = surface_origin(tree, root);
         let initial = self.source_tree != Some(tree.id()) || self.scope != Some((root, tree_id));
         if initial {
             self.reset();
@@ -358,7 +387,12 @@ impl Accessibility {
         let snapshot = initial || changes.is_err();
         let mut semantics = tree.semantics_projection();
         let scope = ProjectionScope::new(tree, root, &mut semantics);
-        let roots_changed = scope.roots != self.roots;
+        let roots_changed = scope.roots != self.roots
+            || scope.roots.iter().any(|&id| {
+                self.nodes
+                    .get(&id)
+                    .is_some_and(|old| old.id != access_id(tree, id))
+            });
         let pass = ProjectionPass {
             tree,
             scope: &scope,
@@ -370,14 +404,14 @@ impl Accessibility {
 
         let focus = self.focus(tree, root);
         let window_active = tree.window_has_focus(root);
-        let scale_changed = initial || self.scale != scale;
+        let mapping_changed = initial || self.scale != scale || self.origin != origin;
         let native = tree_id == TreeId::ROOT;
         let mut updates = Vec::new();
         let mut graft_after = None;
-        if !native && (scale_changed || self.window_active != window_active) {
+        if !native && (mapping_changed || self.window_active != window_active) {
             let mut parent_nodes = Vec::new();
-            if scale_changed {
-                parent_nodes.push((ROOT, envelope(Role::Window, vec![GRAFT], scale)));
+            if mapping_changed {
+                parent_nodes.push((ROOT, envelope(Role::Window, vec![GRAFT], scale, origin)));
             }
             if initial {
                 let mut graft = Node::new(Role::GenericContainer);
@@ -396,15 +430,19 @@ impl Accessibility {
                 graft_after = Some(parent);
             }
         }
-        if snapshot || roots_changed || native && scale_changed {
+        if snapshot || roots_changed || native && mapping_changed {
             let role = if native {
                 Role::Window
             } else {
                 Role::GenericContainer
             };
-            let children = scope.roots.iter().copied().map(access_id).collect();
-            let scale = if native { scale } else { 1.0 };
-            nodes.push((ROOT, envelope(role, children, scale)));
+            let children = scope.roots.iter().map(|&id| access_id(tree, id)).collect();
+            let (scale, origin) = if native {
+                (scale, origin)
+            } else {
+                (1.0, [0.0; 2])
+            };
+            nodes.push((ROOT, envelope(role, children, scale, origin)));
         }
         if !nodes.is_empty() || self.focus != Some(focus) {
             updates.push(update(tree_id, initial, focus, nodes));
@@ -420,6 +458,7 @@ impl Accessibility {
         self.window_active = window_active;
         self.roots = scope.roots;
         self.scale = scale;
+        self.origin = origin;
         updates
     }
 
@@ -428,12 +467,9 @@ impl Accessibility {
             return ROOT;
         }
         tree.focused()
-            .filter(|id| {
-                self.nodes
-                    .get(id)
-                    .is_some_and(|node| NodeEligibility::semantics_allow_interaction(node.flags))
-            })
-            .map_or(ROOT, access_id)
+            .and_then(|id| self.nodes.get(&id))
+            .filter(|node| NodeEligibility::semantics_allow_interaction(node.flags))
+            .map_or(ROOT, |node| node.id)
     }
 
     fn project(
@@ -478,7 +514,9 @@ impl Accessibility {
         }
         let mut output = Vec::new();
         while let Some(id) = work.pending.pop() {
+            let external = access_id(tree, id);
             let old = self.nodes.remove(&id);
+            let rotated = old.as_ref().is_some_and(|old| old.id != external);
             let semantic = pass.node(id);
             let links = semantic
                 .as_ref()
@@ -490,12 +528,15 @@ impl Accessibility {
             );
             let flags = semantic.as_ref().map_or(F::empty(), |sem| sem.flags);
             let changed = old.as_ref().map_or(F::empty(), |old| old.flags) ^ flags;
-            if old.is_some() != semantic.is_some() || changed.intersects(F::SECRET | F::DISABLED) {
+            if rotated
+                || old.is_some() != semantic.is_some()
+                || changed.intersects(F::SECRET | F::DISABLED)
+            {
                 work.rebuild(self.link_users.get(&id).into_iter().flatten().copied());
             }
             let parent = semantic.as_ref().and_then(|_| scope.parent(tree, id));
             let old_parent = old.as_ref().and_then(|old| old.parent);
-            if old_parent != parent {
+            if rotated || old_parent != parent {
                 work.rebuild(old_parent.into_iter().chain(parent));
             }
             let children: Vec<_> = if semantic.is_some() {
@@ -548,13 +589,15 @@ impl Accessibility {
             if scrollable || node.role() == Role::ScrollView {
                 project_scroll(tree, id, &mut node);
             }
-            let mut child_ids: Vec<_> = children.iter().copied().map(access_id).collect();
-            let old_scroll = old
+            let mut child_ids: Vec<_> = children.iter().map(|&id| access_id(tree, id)).collect();
+            let previous = old.filter(|_| !rotated);
+            let old_scroll = previous
                 .as_ref()
                 .and_then(|old| old.scroll.as_ref())
                 .map(|(id, _)| *id);
+            let mut contents = previous.as_ref().and_then(|old| old.contents);
             let published_text =
-                self.project_text(tree, id, text, &semantic, old.and_then(|old| old.text));
+                self.project_text(tree, id, text, &semantic, previous.and_then(|old| old.text));
             let text = published_text.map(|(text, runs)| {
                 if let Some(edit) = tree
                     .text_edit(id)
@@ -575,12 +618,14 @@ impl Accessibility {
             let scroll = if !child_ids.is_empty()
                 && (scrollable || old_scroll.is_some() || children.len() > INLINE_CHILD_LIMIT)
             {
-                let contents = content_id(id);
+                let contents =
+                    *contents.get_or_insert_with(|| synthetic_id(&mut self.next_synthetic));
                 let mut children = Node::new(Role::GenericContainer);
                 children.set_children(child_ids);
                 output.push((contents, children));
                 if scrollable || old_scroll.is_some() {
-                    let scroll = old_scroll.unwrap_or_else(|| synthetic_id(&mut self.next_run));
+                    let scroll =
+                        old_scroll.unwrap_or_else(|| synthetic_id(&mut self.next_synthetic));
                     let mut container = Node::new(Role::GenericContainer);
                     container.set_children([contents]);
                     container.set_transform(content_transform(tree, id));
@@ -592,13 +637,15 @@ impl Accessibility {
                     None
                 }
             } else {
+                contents = None;
                 node.set_children(child_ids);
                 None
             };
-            output.push((access_id(id), node.clone()));
+            output.push((external, node.clone()));
             self.nodes.insert(
                 id,
                 PublishedNode {
+                    id: external,
                     parent,
                     children,
                     flags,
@@ -606,6 +653,7 @@ impl Accessibility {
                     links,
                     text,
                     shell: node,
+                    contents,
                     scroll,
                 },
             );
@@ -625,7 +673,7 @@ impl Accessibility {
                 || old.shell.bounds() != Some(bounds(rect))
             {
                 place(&mut old.shell, (rect, transform));
-                output.push((access_id(id), old.shell.clone()));
+                output.push((old.id, old.shell.clone()));
             }
             if let Some((scroll, projection)) = &mut old.scroll {
                 let content = content_transform(tree, id);
@@ -676,7 +724,12 @@ impl Accessibility {
             TextContent::Rich(rich) => rich.text.as_str(),
         };
         let runs = cache.semantic_runs(tree, id)?;
-        Some(PublishedText::build(value, runs, old, &mut self.next_run))
+        Some(PublishedText::build(
+            value,
+            runs,
+            old,
+            &mut self.next_synthetic,
+        ))
     }
 
     /// Applies a native request or returns a validated action for the caller's controller.
@@ -692,7 +745,10 @@ impl Accessibility {
             .scope
             .filter(|&(_, tree_id)| tree_id == request.target_tree)?;
         let id = tree.node_for_semantics_id(request.target_node.0)?;
-        let published = self.nodes.get(&id)?;
+        let published = self
+            .nodes
+            .get(&id)
+            .filter(|node| node.id == request.target_node)?;
         // The layer stack can change before the platform has consumed its next update.
         let semantic = ProjectionScope::new(tree, root, &mut tree.semantics_projection())
             .semantic(tree, id)?;
@@ -797,18 +853,14 @@ fn numeric(semantic: &SemanticsNode) -> Option<SemanticsNumeric> {
     })
 }
 
-fn access_id(id: NodeId) -> AccessId {
-    AccessId(id.semantics_id())
-}
-
-// Live slotmap generations are odd, leaving bit 32 free in synthetic IDs.
-fn content_id(id: NodeId) -> AccessId {
-    AccessId(id.semantics_id() | TEXT_BIT)
+fn access_id(tree: &UiTree, id: NodeId) -> AccessId {
+    AccessId(tree.semantics_id(id))
 }
 
 fn synthetic_id(next: &mut u64) -> AccessId {
     *next += 1;
-    AccessId(TEXT_BIT | (*next & u64::from(u32::MAX)) | ((*next >> 32) << 33))
+    assert!(*next < TEXT_BIT, "synthetic ID space exhausted");
+    AccessId(TEXT_BIT | *next)
 }
 
 fn local_rect(tree: &UiTree, id: NodeId) -> Rect {
@@ -898,6 +950,7 @@ fn project_links(
     semantic: &SemanticsNode,
     node: &mut Node,
 ) {
+    let access_id = |id| access_id(pass.tree, id);
     let mut flags = |target| {
         (target != id)
             .then(|| pass.flags(target))
@@ -938,10 +991,16 @@ fn project_links(
     }
 }
 
-fn envelope(role: Role, children: Vec<AccessId>, scale: f64) -> Node {
+fn surface_origin(tree: &UiTree, root: NodeId) -> [f64; 2] {
+    tree.surface_mapping(root).map_or([0.0; 2], |mapping| {
+        mapping.physical_point([0.0; 2]).map(f64::from)
+    })
+}
+
+fn envelope(role: Role, children: Vec<AccessId>, scale: f64, [x, y]: [f64; 2]) -> Node {
     let mut node = Node::new(role);
     node.set_children(children);
-    node.set_transform(Affine::scale(scale));
+    node.set_transform(Affine::new([scale, 0.0, 0.0, scale, x, y]));
     node
 }
 
@@ -1096,7 +1155,7 @@ fn project_node(semantic: &SemanticsNode, clips: bool) -> Node {
         node.set_toggled(toggled);
     }
     let caps = semantic.actions;
-    if flags.contains(F::EXPANDED) || caps.intersects(A::EXPAND | A::COLLAPSE) {
+    if flags.intersects(F::EXPANDED | F::COLLAPSED) || caps.intersects(A::EXPAND | A::COLLAPSE) {
         node.set_expanded(flags.contains(F::EXPANDED));
     }
     if flags.contains(F::SELECTED)

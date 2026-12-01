@@ -56,11 +56,11 @@ template "DockTabBar" {
                 for id=tab-items item=tab in="{tabs}" key=id {
                     box id=tab part=tab class=studio-dock-tab item-key="{tab.id}" aria-label="{tab.label}" \
                         closable="{tab.closable == true}" {
-                        text id=tab-label part=label class=studio-dock-label value="{tab.label}" pointer-events=none
+                        text id=tab-label part=label class=studio-dock-label value="{tab.label}" pointer-filter=ignore-tree
                         if "{tab.closable == true}" id=close-control {
                             button id=close part=close class=studio-dock-close item-key="{tab.id}" \
                                 aria-label="Close {tab.label}" {
-                                icon "M18 6 6 18 M6 6l12 12" stroke-width=2 width=14 height=14 color=$text.secondary pointer-events=none
+                                icon "M18 6 6 18 M6 6l12 12" stroke-width=2 width=14 height=14 color=$text.secondary pointer-filter=ignore-tree
                             }
                         }
                     }

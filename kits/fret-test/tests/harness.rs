@@ -448,17 +448,19 @@ fn env_is_available_at_mount_and_tracks_logical_viewport_and_dpi() {
             }
         }
     "#;
-    let mut store = DataStore::new();
-    let theme = store.path_with_origin("$env.color-scheme", PathOrigin::Token);
-    assert!(store.set(theme, "dark".into()));
     let mut ui = FretTester::mount_with_store(
         parse_blueprint(source).unwrap(),
         "Test",
         (639.0, 80.0),
         &[],
-        store,
+        DataStore::new(),
     )
     .unwrap();
+    let theme = ui
+        .store
+        .surface_environment_path(ui.tree.id(), ui.root(), "$env.color-scheme")
+        .unwrap();
+    assert!(ui.store.set(theme, "dark".into()));
     assert_eq!(Finder::Label("Compact").find(&ui.snapshot()).len(), 1);
     let mut viewport = ViewportMetrics::new([640.0, 100.0]);
     viewport.safe_area.top = 4.0;
@@ -477,7 +479,10 @@ fn env_is_available_at_mount_and_tracks_logical_viewport_and_dpi() {
         ("$env.scale", UiValue::F64(1.5)),
         ("$env.color-scheme", "dark".into()),
     ] {
-        let path = ui.store.find_path(key).unwrap();
+        let path = ui
+            .store
+            .surface_environment_path(ui.tree.id(), ui.root(), key)
+            .unwrap();
         assert_eq!(ui.store.origin(path), Some(PathOrigin::Token));
         assert_eq!(ui.store.get(path), Some(&value), "{key}");
     }

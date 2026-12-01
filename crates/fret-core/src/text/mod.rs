@@ -1,5 +1,6 @@
 //! Native Parley text layout and per-node caches for measurement and drawing.
 
+mod bidi;
 mod cache;
 mod edit;
 mod geometry;
@@ -9,7 +10,7 @@ mod ime;
 mod semantics;
 mod typography;
 
-pub use cache::{GlyphFont, TextLayoutCache};
+pub use cache::{CjkLocale, GlyphFont, TextLayoutCache};
 pub use geometry::Caret;
 pub use ime::{ImePurpose, ImeQuery, Utf16Range};
 pub use semantics::SemanticTextRun;
@@ -30,6 +31,12 @@ pub use parley::{
 };
 pub use typography::TextOverflow;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FirstLine {
+    pub(crate) baseline: f32,
+    pub(crate) block_height: f32,
+}
+
 use crate::{
     layout::{DEFAULT_ROOT_FONT_SIZE, Direction, Length},
     tree::{accessors, parse_enum, records},
@@ -48,6 +55,9 @@ records! {
     #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     /// Paragraph direction used for shaping and logical alignment.
     pub enum TextDirection { #[default] Auto, Inherit, Ltr, Rtl, }
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    /// Placement of the shaped lines inside the node's content box.
+    pub enum TextVerticalAlign { #[default] Top, Center, Bottom }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -141,7 +151,9 @@ text_styles! {
         _ => value.pixel_scalar()?,
     },
     /// Requests the OpenType `tnum` feature from the selected font.
-    tabular_nums: bool = false; "tabular-nums" => value.as_bool()?,
+    tabular_nums: bool = false; "font-variant-numeric" => match value.as_str()? {
+        "normal" => false, "tabular" => true, _ => return None,
+    },
     text_overflow: TextOverflow = TextOverflow::Clip; "text-overflow" =>
         parse_enum!(value, TextOverflow, "clip" => Clip, "ellipsis" => Ellipsis),
     /// Limits measured height and display lines. Editable and selectable text can scroll through

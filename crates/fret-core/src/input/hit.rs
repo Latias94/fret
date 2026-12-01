@@ -70,6 +70,15 @@ impl UiTree {
         filter: Option<&HitFilter<'_>>,
     ) -> (Option<NodeId>, bool) {
         if !point.into_iter().all(f32::is_finite)
+            || self.surface_mapping(root).is_some_and(|mapping| {
+                mapping.has_letterbox()
+                    && !mapping
+                        .viewport()
+                        .size
+                        .into_iter()
+                        .zip(point)
+                        .all(|(extent, coord)| (0.0..extent).contains(&coord))
+            })
             || (!INSPECT && !self.is_available(root))
             || (INSPECT && self.has_presentation_flag(root, SemanticsFlags::HIDDEN))
         {
@@ -173,10 +182,11 @@ impl UiTree {
                 let local_bounds = Rect::new(0.0, 0.0, bounds.width, bounds.height);
                 pending.push(Visit::Target(id, local, local_bounds));
             }
-            if self
-                .child_clip_shape(id, bounds)
-                .is_some_and(|shape| !shape.resolve(self.clip_snap(world)).contains(layout_point))
-            {
+            if self.child_clip_shape(id, bounds).is_some_and(|shape| {
+                !shape
+                    .resolve(self.clip_snap(root, world))
+                    .contains(layout_point)
+            }) {
                 continue;
             }
             let space = self.child_space(id, world);

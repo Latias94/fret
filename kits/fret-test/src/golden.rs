@@ -1,4 +1,4 @@
-//! Offscreen `Rgba8UnormSrgb` rendering, PNG fixtures, and pixel comparison.
+//! Offscreen `Rgba8UnormSrgb` rendering, golden fixtures, and pixel comparison.
 
 use std::{
     borrow::Cow,
@@ -87,6 +87,18 @@ pub enum GoldenError {
     Decode(#[from] png::DecodingError),
     #[error(transparent)]
     Encode(#[from] png::EncodingError),
+    #[error("invalid golden pixel overrides in {path:?}")]
+    PixelOverrides {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("pixel index {index} lies outside the {size:?} fixture for {path:?}")]
+    PixelIndex {
+        path: PathBuf,
+        size: [u32; 2],
+        index: usize,
+    },
     #[error("invalid offscreen size {0:?}")]
     Size([u32; 2]),
     #[error("viewport {logical:?} at scale {scale} has no valid pixel extent")]
@@ -398,43 +410,121 @@ impl GoldenRenderer {
     }
 }
 
-/// Checks a fixture. `FRET_UPDATE_GOLDENS=1` explicitly replaces it using an atomic rename.
+/// Checks a PNG fixture with optional sibling `.pixels.json` overrides.
+/// `FRET_UPDATE_GOLDENS=1` atomically replaces the overrides if present, or the PNG otherwise.
 pub fn match_golden(
     path: &Path,
     actual: &RgbaImage,
     tolerance: GoldenTolerance,
 ) -> Result<(), GoldenError> {
-    if env::var_os("FRET_UPDATE_GOLDENS").as_deref() == Some(OsStr::new("1")) {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent)?;
+    let update = env::var_os("FRET_UPDATE_GOLDENS").as_deref() == Some(OsStr::new("1"));
+    let overrides_path = path.with_extension("pixels.json");
+    let overrides = match fs::read(&overrides_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return if update {
+                replace_fixture(path, |output| actual.write_png(output))
+            } else {
+                compare_golden(path, &RgbaImage::read_png(path)?, actual, tolerance)
+            };
         }
-        let (draft, output) = loop {
-            let draft = path.with_extension(format!("png.{}.tmp", artifact_id()));
-            match File::create_new(&draft) {
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                result => break (draft, result?),
-            }
-        };
-        let result = actual
-            .write_png(output)
-            .and_then(|()| Ok(fs::rename(&draft, path)?));
-        if result.is_err() {
-            let _ = fs::remove_file(draft);
-        }
-        return result;
+        Err(error) => return Err(error.into()),
+    };
+    let mut expected = RgbaImage::read_png(path)?;
+    if update {
+        return replace_fixture(&overrides_path, |output| {
+            write_pixel_overrides(&overrides_path, &expected, actual, output)
+        });
     }
-    compare_golden(path, actual, tolerance)
+    let changes: Vec<(usize, [u8; 4])> =
+        serde_json::from_slice(&overrides).map_err(|source| GoldenError::PixelOverrides {
+            path: overrides_path.clone(),
+            source,
+        })?;
+    let (pixels, _) = expected.bytes.as_chunks_mut::<4>();
+    for (index, rgba) in changes {
+        let pixel = pixels
+            .get_mut(index)
+            .ok_or_else(|| GoldenError::PixelIndex {
+                path: overrides_path.clone(),
+                size: expected.size,
+                index,
+            })?;
+        *pixel = rgba;
+    }
+    compare_golden(path, &expected, actual, tolerance)
+}
+
+fn write_pixel_overrides(
+    path: &Path,
+    baseline: &RgbaImage,
+    actual: &RgbaImage,
+    output: File,
+) -> Result<(), GoldenError> {
+    if baseline.size != actual.size {
+        return Err(GoldenError::SizeMismatch {
+            expected: baseline.size,
+            actual: actual.size,
+        });
+    }
+    let mut changes = actual
+        .bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(baseline.bytes.as_chunks::<4>().0)
+        .enumerate()
+        .filter(|(_, (actual, original))| actual != original)
+        .map(|(index, (pixel, _))| (index, pixel))
+        .peekable();
+    let mut output = BufWriter::new(output);
+    writeln!(output, "[")?;
+    while let Some(change) = changes.next() {
+        write!(output, "  ")?;
+        serde_json::to_writer(&mut output, &change).map_err(|source| {
+            GoldenError::PixelOverrides {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+        let separator = if changes.peek().is_some() { "," } else { "" };
+        writeln!(output, "{separator}")?;
+    }
+    writeln!(output, "]")?;
+    output.flush()?;
+    Ok(())
+}
+
+fn replace_fixture(
+    path: &Path,
+    write: impl FnOnce(File) -> Result<(), GoldenError>,
+) -> Result<(), GoldenError> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let (draft, output) = loop {
+        let draft = path.with_extension(format!("{}.tmp", artifact_id()));
+        match File::create_new(&draft) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            result => break (draft, result?),
+        }
+    };
+    let result = write(output).and_then(|()| Ok(fs::rename(&draft, path)?));
+    if result.is_err() {
+        let _ = fs::remove_file(draft);
+    }
+    result
 }
 
 fn compare_golden(
     path: &Path,
+    expected: &RgbaImage,
     actual: &RgbaImage,
     tolerance: GoldenTolerance,
 ) -> Result<(), GoldenError> {
-    let expected = RgbaImage::read_png(path)?;
     let overlap = [
         expected.size[0].min(actual.size[0]),
         expected.size[1].min(actual.size[1]),
@@ -541,13 +631,14 @@ mod tests {
         image
             .write_png(File::create_new(&fixture).unwrap())
             .unwrap();
+        let expected = RgbaImage::read_png(&fixture).unwrap();
 
         image.bytes[3] = 0;
         let GoldenError::Difference {
             pixels,
             diagnostics: alpha_dir,
             ..
-        } = compare_golden(&fixture, &image, Default::default()).unwrap_err()
+        } = compare_golden(&fixture, &expected, &image, Default::default()).unwrap_err()
         else {
             panic!("expected alpha difference")
         };
@@ -564,7 +655,7 @@ mod tests {
             actual,
             diagnostics: size_dir,
             ..
-        } = compare_golden(&fixture, &image, Default::default()).unwrap_err()
+        } = compare_golden(&fixture, &expected, &image, Default::default()).unwrap_err()
         else {
             panic!("expected size difference")
         };

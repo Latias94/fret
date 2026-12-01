@@ -363,7 +363,7 @@ fn unrendered_nodes_do_not_hit_and_only_clipping_stops_their_children() {
     assert_eq!(tree.hit_test(root, [0.0, 5.0]), Some(child));
     assert!(
         tree.node_mut(root)
-            .is_ok_and(|mut node| node.apply_property("overflow", &UiValue::Str("scroll".into())))
+            .is_ok_and(|mut node| node.apply_property("clip-children", &UiValue::Bool(true)))
     );
     assert_eq!(tree.hit_test(root, [0.0, 5.0]), None);
 }
@@ -375,8 +375,8 @@ fn clipping_style_changes_remain_dirty_until_a11y_acknowledges() {
     tree.spawn(NodeKind::Box, NodeStyle::default());
     for (name, value, role) in [
         (
-            "overflow",
-            UiValue::Str("scroll".into()),
+            "scroll-axis",
+            UiValue::Str("vertical".into()),
             SemanticsRole::ScrollView,
         ),
         ("clip-children", UiValue::Bool(true), SemanticsRole::Box),
@@ -547,9 +547,9 @@ fn grid_property_updates_reuse_tracks_and_mark_exact_dirty_flags() {
         ("opacity", UiValue::F64(0.5), DirtyFlags::PAINT),
         ("width", UiValue::I64(45), layout),
         (
-            "pointer-events",
-            UiValue::Str("none".into()),
-            DirtyFlags::PAINT | DirtyFlags::HIT,
+            "pointer-filter",
+            UiValue::Str("ignore-tree".into()),
+            DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y,
         ),
         (
             "tab-index",

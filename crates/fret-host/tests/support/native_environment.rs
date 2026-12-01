@@ -1,7 +1,7 @@
 use super::*;
 use fret_core::UiTree;
 use fret_core::layout::ViewportMetrics;
-use fret_data::{DataStore, parse_blueprint, patch::MountedBlueprint};
+use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 use fret_render::Color;
 
 struct App(MountedBlueprint);
@@ -52,6 +52,7 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
     let mut app = App(mount);
     let mut input = SurfaceFrameInput::new(root, ViewportMetrics::new([840.0, 400.0]), 2.0, 0.0);
+    let coordinates = SurfaceCoordinates::new([1680, 800], 2.0 / 1.5, 1.5);
     let mut environment = HostEnvironment::default();
     let observed = HostEnvironment {
         high_contrast: true,
@@ -65,7 +66,7 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
     };
 
     assert!(environment.refresh(observed.clone(), Some(Theme::Dark)));
-    environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, 1.5);
+    environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, coordinates);
     ui.step_with_app(SurfaceId::ROOT, input, &mut app).unwrap();
     assert_eq!(
         ui.tree.style(content).unwrap().background,
@@ -74,14 +75,22 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
     assert_eq!(ui.tree.root_direction(), Direction::Rtl);
     assert!(ui.tree.reduced_motion());
     assert_eq!(input.viewport.safe_area.top, 8.0);
-    let token = |ui: &HostedSurface, name| ui.store.get(ui.store.find_path(name).unwrap()).cloned();
+    let token = |ui: &HostedSurface, name| {
+        ui.store
+            .get(
+                ui.store
+                    .surface_environment_path(ui.tree.id(), ui.root, name)
+                    .unwrap(),
+            )
+            .cloned()
+    };
     assert_eq!(token(&ui, "$env.bp"), Some("md".into()));
     assert_eq!(token(&ui, "$env.vw"), Some(UiValue::F64(840.0)));
     assert_eq!(token(&ui, "$env.scale"), Some(UiValue::F64(2.0)));
     assert_eq!(token(&ui, "$env.high-contrast"), Some(UiValue::Bool(true)));
 
     assert!(!environment.refresh(observed.clone(), None));
-    environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, 1.5);
+    environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, coordinates);
     assert!(
         !ui.step_with_app(SurfaceId::ROOT, input, &mut app)
             .unwrap()
@@ -96,8 +105,9 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
         },
         Some(Theme::Light)
     ));
-    input.viewport.size[0] = 610.0;
-    environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, 1.5);
+    let mut coordinates = coordinates;
+    coordinates.pixels = [1220, 800];
+    environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, coordinates);
     assert!(
         ui.step_with_app(SurfaceId::ROOT, input, &mut app)
             .unwrap()

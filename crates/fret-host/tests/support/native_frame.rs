@@ -199,12 +199,68 @@ fn hosted_cursor_uses_application_coordinates_after_synthetic_hover() {
 }
 
 #[test]
+fn reflected_inspector_aligns_a_mixed_font_label_and_numeric_editor() {
+    use fret_core::{layout::LayoutPass, paint::PaintCache, text::TextLayoutCache};
+    use fret_data::{DataStore, FieldKind, UiValue, fret_schema};
+    use fret_widgets::{Widgets, build_inspector};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let path = store.path("samples");
+    assert!(store.set(path, UiValue::I64(16)));
+    let schema = fret_schema!("Settings";
+        "samples" => "Samples", FieldKind::Int { min: Some(0), max: None };
+    );
+    let inspector =
+        build_inspector(&mut tree, &mut store, &mut Widgets::default(), &schema).unwrap();
+    let row = inspector.field_nodes[0].1;
+    let label = tree.children(row)[0];
+    let [field] = inspector.editor_nodes(path) else {
+        panic!("expected a single numeric editor");
+    };
+    let mut text = TextLayoutCache::new();
+    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+    assert!(
+        text.register_font_bytes(include_bytes!(
+            "../../../../kits/fret-test/tests/fixtures/FiraMono-subset.ttf"
+        )) > 0
+    );
+    for (id, family, size) in [(label, "Noto Sans", 15), (*field, "Fira Mono", 20)] {
+        let mut node = tree.node_mut(id).unwrap();
+        assert!(node.apply_property("align-self", &UiValue::Str("baseline".into())));
+        assert!(node.apply_property("font-family", &UiValue::Str(family.into())));
+        assert!(node.apply_property("font-size", &UiValue::I64(size)));
+    }
+    let mut draw = DrawList::new();
+    let mut paint = PaintCache::new();
+    for scale in [1.0, 1.5, 2.0] {
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([320.0, 240.0])).with_text(&mut text, scale),
+        );
+        let [label, number] = [label, *field].map(|id| {
+            fret_core::paint::extract_draw_list(&tree, id, &mut text, &mut paint, scale, &mut draw);
+            draw.glyphs()[0]
+        });
+        assert_ne!(label.key.font_id, number.key.font_id);
+        assert!(
+            (label.y - number.y).abs() < 0.001,
+            "{label:?} vs {number:?}"
+        );
+    }
+}
+
+#[test]
 fn a_transferred_surface_retires_input_and_grafts_a_fresh_accessibility_tree() {
-    use crate::a11y::{Accessibility, GraftTarget};
+    use crate::a11y::Accessibility;
+    use crate::dock::{Dockspace, HostWindowId, PresentationReceipt};
+    use crate::session::window::SurfaceCoordinates;
+    use accesskit::{Action, ActionRequest, NodeId as AccessId, Role};
     use fret_core::{PointerButton, input::PointerCapture};
 
     let (mut ui, mut app, input) = fixture();
     let _ = ui.step_with_app(SURFACE, input, &mut app).unwrap();
+    ui.tree
+        .set_click_action(ui.root, Some(fret_core::ActionId(7)));
     assert!(ui.tree.set_focus_in(ui.root, ui.root));
     assert!(ui.tree.capture_pointer(PointerCapture {
         id: PointerId::Mouse,
@@ -213,35 +269,222 @@ fn a_transferred_surface_retires_input_and_grafts_a_fresh_accessibility_tree() {
         pointer_lock: true,
         cancel_on_escape: true,
     }));
-    let project = |ui: &mut HostedSurface| {
-        let mut a11y = Accessibility::default();
-        a11y.set_active(true);
-        let mut tree_id = None;
-        a11y.update_if_active(
-            &ui.tree,
-            ui.root,
-            &mut ui.text,
-            GraftTarget {
-                tree_id: ui.tree_id,
-                scale: 1.0,
-            },
-            |update| {
-                let update = update();
-                if update.tree_id != accesskit::TreeId::ROOT {
-                    assert!(tree_id.replace(update.tree_id).is_none());
-                    assert!(update.tree.is_some());
-                }
-            },
-        );
-        tree_id.unwrap()
-    };
-    let prior = project(&mut ui);
+    let mut dock = Dockspace::default();
+    let [source, destination] = [HostWindowId::PRIMARY, HostWindowId(2)];
+    assert!(dock.register(SURFACE, source));
+    let ticket = dock.begin_presentation(SURFACE, destination).unwrap();
+    let mut bridges = [Accessibility::default(), Accessibility::default()];
+    for bridge in &mut bridges {
+        bridge.set_active(true);
+    }
+    let mut consumers = [Consumer::default(), Consumer::default()];
+    let coordinates = SurfaceCoordinates::new([100, 30], 1.0, 1.0);
+    consumers[0].publish(&mut bridges[0], Some(&mut ui), coordinates);
+    consumers[1].publish(&mut bridges[1], None, coordinates);
+    let old_tree = ui.tree_id;
+    let root_id = AccessId(ui.tree.semantics_id(ui.root));
+    assert_eq!(
+        consumers[0].tree().state().focus().unwrap().locate(),
+        (root_id, old_tree)
+    );
+    assert_eq!(consumers[1].tree().state().root().child_ids().len(), 0);
+
+    assert!(
+        dock.acknowledge(ticket, PresentationReceipt::Presented(destination))
+            .is_some()
+    );
+    consumers[0].publish(&mut bridges[0], None, coordinates);
     ui.suspend_for_transfer();
-    assert_eq!(ui.focused, Some(ui.root));
-    assert!(ui.tree.focused().is_none());
+    assert_eq!(ui.tree.focused(), Some(ui.root));
+    assert!(!ui.tree.window_has_focus(ui.root));
     assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
     assert_eq!(ui.tree.take_pointer_lock_request(), Some(false));
-    let grafted = project(&mut ui);
-    assert_ne!(prior, grafted);
-    assert_eq!(grafted, ui.tree_id);
+    let source_root = consumers[0].tree().state().root();
+    assert_eq!(source_root.role(), Role::Window);
+    assert_eq!(source_root.child_ids().len(), 0);
+    assert!(
+        consumers[0]
+            .tree()
+            .state()
+            .node_by_tree_local_id(root_id, old_tree)
+            .is_none()
+    );
+    let click = |target_tree| ActionRequest {
+        action: Action::Click,
+        target_tree,
+        target_node: root_id,
+        data: None,
+    };
+    assert!(!ui.accessibility_action(SURFACE, &mut app, &bridges[0], click(old_tree)));
+    assert!(!ui.accessibility_action(SURFACE, &mut app, &bridges[1], click(old_tree)));
+    let _ = ui
+        .tree
+        .dispatch(ui.root, InputEvent::WindowFocus(true), Default::default());
+    consumers[1].publish(&mut bridges[1], Some(&mut ui), coordinates);
+    let new_tree = ui.tree_id;
+    assert_ne!(old_tree, new_tree);
+    assert_eq!(
+        consumers[1].tree().state().focus().unwrap().locate(),
+        (root_id, new_tree)
+    );
+    assert!(!ui.accessibility_action(SURFACE, &mut app, &bridges[1], click(old_tree)));
+    assert!(ui.accessibility_action(SURFACE, &mut app, &bridges[1], click(new_tree)));
+    assert_eq!(ui.tree.drain_actions().count(), 1);
+}
+
+#[derive(Default)]
+struct Consumer {
+    tree: Option<accesskit_consumer::Tree>,
+    updates: usize,
+}
+
+impl Consumer {
+    fn publish(
+        &mut self,
+        bridge: &mut crate::a11y::Accessibility,
+        ui: Option<&mut HostedSurface>,
+        coordinates: crate::session::SurfaceCoordinates,
+    ) {
+        use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+        struct IgnoreChanges;
+        impl TreeChangeHandler for IgnoreChanges {
+            fn node_added(&mut self, _: &NodeRef<'_>) {}
+            fn node_updated(&mut self, _: &NodeRef<'_>, _: &NodeRef<'_>) {}
+            fn focus_moved(&mut self, _: Option<&NodeRef<'_>>, _: Option<&NodeRef<'_>>) {}
+            fn node_removed(&mut self, _: &NodeRef<'_>) {}
+        }
+        crate::session::window::publish_accessibility(bridge, ui, coordinates, |produce| {
+            let update = produce();
+            self.updates += 1;
+            if let Some(tree) = &mut self.tree {
+                tree.update_and_process_changes(update, &mut IgnoreChanges);
+            } else {
+                self.tree = Some(Tree::new(update, true));
+            }
+        });
+    }
+
+    fn tree(&self) -> &accesskit_consumer::Tree {
+        self.tree.as_ref().unwrap()
+    }
+}
+
+#[test]
+fn idle_status_is_coalesced_per_window_without_a_gpu_submission() {
+    use crate::a11y::Accessibility;
+    use crate::session::{HostConfig, HostSession, SurfaceCoordinates};
+    use accesskit::{Live, NodeId as AccessId, Role};
+    use fret_core::semantics::{LiveRegion, SemanticsNode, SemanticsRole};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let status = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let set_label = |ui: &mut HostedSurface, label: &str| {
+        ui.tree
+            .node_mut(status)
+            .unwrap()
+            .set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.role = SemanticsRole::Status;
+                node.live = Some(LiveRegion::Polite);
+                node.label = Some(label.into());
+            })))
+            .unwrap();
+    };
+    set_label(&mut ui, "Idle");
+    let coordinates = SurfaceCoordinates::new([100, 30], 1.0, 1.0);
+    ui.layout(coordinates.surface());
+    ui.tree.clear_dirty();
+
+    let mut host = HostSession::new(HostConfig::default(), ui);
+    host.ensure_gpu(None)
+        .expect("GPU for native submission counter");
+    let gpu = host.gpu.as_mut().unwrap();
+    let encoder = gpu.device.create_command_encoder(&Default::default());
+    let submission = gpu.submissions.submit(&gpu.queue, encoder.finish());
+    gpu.device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(std::time::Duration::from_secs(5)),
+        })
+        .unwrap();
+    assert_eq!(gpu.window_submissions(), 1);
+
+    let ui = &mut host.surfaces.get_mut(&SURFACE).unwrap().0;
+    let [mut front, mut sibling] = [Accessibility::default(), Accessibility::default()];
+    front.set_active(true);
+    sibling.set_active(true);
+    let [mut first, mut second] = [Consumer::default(), Consumer::default()];
+    first.publish(&mut front, Some(ui), coordinates);
+    second.publish(&mut sibling, None, coordinates);
+    let updates = first.updates;
+    set_label(ui, "Saving");
+    set_label(ui, "Saved");
+    assert!(!redraw_after_input(&ui.tree, false));
+    first.publish(&mut front, Some(ui), coordinates);
+    first.publish(&mut front, Some(ui), coordinates);
+    second.publish(&mut sibling, None, coordinates);
+
+    assert_eq!(first.updates, updates + 1);
+    assert_eq!(second.updates, 1);
+    let status = first
+        .tree()
+        .state()
+        .node_by_tree_local_id(AccessId(ui.tree.semantics_id(status)), ui.tree_id)
+        .unwrap();
+    assert_eq!(status.role(), Role::Status);
+    assert_eq!(status.label().as_deref(), Some("Saved"));
+    assert_eq!(status.live(), Live::Polite);
+    assert_eq!(gpu.window_submissions(), 1);
+}
+
+#[test]
+fn f12_is_opt_in_and_closing_the_inspector_restores_the_application_observer() {
+    use fret_core::input::{KeyCode, KeyStroke};
+    use fret_core::observe::{CoreFrameStats, UiObserver};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Observer(Arc<AtomicUsize>);
+    impl UiObserver for Observer {
+        fn on_frame(&self, _: CoreFrameStats) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (mut ui, mut app, input) = fixture();
+    let frames = Arc::new(AtomicUsize::new(0));
+    let observer: Arc<dyn UiObserver> = Arc::new(Observer(frames.clone()));
+    ui.tree.set_observer(Some(observer.clone()));
+    let key = |repeat| InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Function(12), Default::default()),
+        repeat,
+    };
+    assert!(
+        !ui.inspector_input(SURFACE, &mut app, false, &key(false))
+            .unwrap()
+    );
+    assert_eq!(ui.tree.surface_layers(ui.root).count(), 0);
+    assert!(
+        ui.inspector_input(SURFACE, &mut app, true, &key(false))
+            .unwrap()
+    );
+    assert_eq!(ui.tree.surface_layers(ui.root).count(), 2);
+    assert!(
+        ui.inspector_input(SURFACE, &mut app, true, &key(true))
+            .unwrap()
+    );
+    assert_eq!(ui.tree.surface_layers(ui.root).count(), 2);
+    let _ = ui.step_with_app(SURFACE, input, &mut app).unwrap();
+    assert_eq!(frames.load(Ordering::Relaxed), 1);
+    assert!(
+        ui.inspector_input(SURFACE, &mut app, true, &key(false))
+            .unwrap()
+    );
+    assert_eq!(ui.tree.surface_layers(ui.root).count(), 0);
+    assert!(Arc::ptr_eq(ui.tree.observer().unwrap(), &observer));
 }

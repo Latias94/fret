@@ -1,8 +1,8 @@
 use fret_core::layout::{Direction, Edges};
-use fret_data::{PathOrigin, UiValue, frame::SurfaceFrameInput, patch::set_environment};
+use fret_data::{ColorScheme, SurfaceEnvironment, frame::SurfaceFrameInput};
 use winit::window::{Theme, Window};
 
-use super::{HostApp, HostedSurface};
+use super::{HostApp, HostedSurface, SurfaceCoordinates};
 use crate::dock::SurfaceId;
 
 /// Preferences for one native window. Insets use platform logical pixels before UI zoom.
@@ -41,57 +41,25 @@ impl HostEnvironment {
         ui: &mut HostedSurface,
         app: &mut impl HostApp,
         input: &mut SurfaceFrameInput,
-        zoom: f64,
-    ) {
+        coordinates: SurfaceCoordinates,
+    ) -> Edges<f32> {
         let mut preferences = self.clone();
         app.environment(surface, &mut preferences);
-        let Edges {
-            left,
-            right,
-            top,
-            bottom,
-        } = preferences.safe_area;
-        let unzoom = |edge: f32| {
-            if edge.is_finite() {
-                edge.max(0.0) / zoom as f32
-            } else {
-                0.0
-            }
-        };
-        input.viewport.safe_area = Edges {
-            left: unzoom(left),
-            right: unzoom(right),
-            top: unzoom(top),
-            bottom: unzoom(bottom),
-        };
-        let breakpoint = match input.viewport.size[0] {
-            width if width < 640.0 => "sm",
-            width if width < 1024.0 => "md",
-            _ => "lg",
-        };
-        set_environment(&mut ui.store, input.viewport, breakpoint);
-        for (name, value) in [
-            (
-                "$env.color-scheme",
-                match preferences.theme {
-                    Some(Theme::Dark) => "dark",
-                    _ => "light",
-                }
-                .into(),
-            ),
-            (
-                "$env.high-contrast",
-                UiValue::Bool(preferences.high_contrast),
-            ),
-            ("$env.scale", UiValue::F64(f64::from(input.scale_factor()))),
-        ] {
-            let path = ui.store.path_with_origin(name, PathOrigin::Token);
-            let _ = ui.store.set(path, value);
-        }
+        let mapping = coordinates.mapping_with_safe_area(preferences.safe_area);
+        *input = input.with_mapping(mapping);
+        let mut environment = SurfaceEnvironment::for_mapping(mapping);
+        environment.color_scheme = Some(match preferences.theme {
+            Some(Theme::Dark) => ColorScheme::Dark,
+            _ => ColorScheme::Light,
+        });
+        environment.high_contrast = preferences.high_contrast;
+        ui.store
+            .set_surface_environment(&ui.tree, ui.root, environment);
         ui.tree.set_reduced_motion(preferences.reduced_motion);
         let locale = preferences.locale.as_deref();
         ui.store
             .set_system_locale(locale, document_direction(locale));
+        preferences.safe_area
     }
 
     #[cfg(target_os = "macos")]

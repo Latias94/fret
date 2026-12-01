@@ -56,19 +56,19 @@ template "TreeOutliner" {
                             box id=row part=row class=studio-outliner-row item-key="{item.id}" aria-label="{item.label}" {
                                 if "{item.children != null && len(item.children) > 0}" id=has-children {
                                     box id=fold part=fold class=studio-outliner-fold {
-                                        icon "m9 10 3-3 3 3m-6 4 3 3 3-3" stroke-width=2 width=16 height=16 color=$text.secondary pointer-events=none
+                                        icon "m9 10 3-3 3 3m-6 4 3 3 3-3" stroke-width=2 width=16 height=16 color=$text.secondary pointer-filter=ignore-tree
                                     }
                                 }
                                 else {
-                                    box width=24 flex-shrink=0 pointer-events=none
+                                    box width=24 flex-shrink=0 pointer-filter=ignore-tree
                                 }
-                                text id=label part=label class=studio-outliner-label value="{item.label}" pointer-events=none
+                                text id=label part=label class=studio-outliner-label value="{item.label}" pointer-filter=ignore-tree
                             }
                             box id=children part=children class=studio-outline-children {
                                 for id=child-items item=child in="{item.children}" key=id {
                                     box id=row part=row class=studio-outliner-row item-key="{child.id}" aria-label="{child.label}" {
-                                        box width=24 flex-shrink=0 pointer-events=none
-                                        text id=label part=label class=studio-outliner-label value="{child.label}" pointer-events=none
+                                        box width=24 flex-shrink=0 pointer-filter=ignore-tree
+                                        text id=label part=label class=studio-outliner-label value="{child.label}" pointer-filter=ignore-tree
                                     }
                                 }
                             }

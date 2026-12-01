@@ -715,7 +715,13 @@ impl<K: Eq + Hash> NodePool<K> {
                     if mount.tree_id() != tree.id() {
                         return Err(row_tree_error(TreeError::ForeignTree));
                     }
-                    if let Err(error) = tree.append_child(node, mount.root()) {
+                    let attached = tree
+                        .set_root_sizing(
+                            mount.root(),
+                            fret_core::layout::RootSizing::IntrinsicCrossFill,
+                        )
+                        .and_then(|()| tree.append_child(node, mount.root()));
+                    if let Err(error) = attached {
                         mount.unmount(tree, store);
                         return Err(row_tree_error(error));
                     }
@@ -773,7 +779,10 @@ impl<K: Eq + Hash> NodePool<K> {
         }
         for key in self.ordered.drain(..).flatten() {
             let (previous, node) = match self.spare.pop() {
-                Some((old, node)) => (Some(old), node),
+                Some((old, node)) => {
+                    tree.rotate_semantic_ids(node);
+                    (Some(old), node)
+                }
                 None => (None, tree.spawn(NodeKind::Box, NodeStyle::default())),
             };
             change(

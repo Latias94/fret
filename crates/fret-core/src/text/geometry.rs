@@ -1,12 +1,13 @@
-use std::{iter::successors, sync::Arc};
+use std::{iter::successors, ops::Range, sync::Arc};
 
-use fret_render::Rect;
+use fret_render::{Affine2d, PixelSnap, Rect};
 use parley::{Affinity, BoundingBox, Cursor, Selection};
 use slotmap::{SlotMap, SparseSecondaryMap};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
-    TextEditConfig, TextEditState, TextLayout, first_line_caret, logical_rect, positive_or,
+    TextEditConfig, TextEditState, TextLayout, TextVerticalAlign, first_line_caret, logical_rect,
+    positive_or,
 };
 use crate::{
     NodeId, UiTree,
@@ -50,11 +51,139 @@ impl TextPresentation {
     pub(crate) fn is_masked(self) -> bool {
         self.mask.is_some()
     }
+
+    pub(crate) fn placeholder<'a>(
+        edit: Option<&TextEditState>,
+        semantics: Option<&'a SemanticsNode>,
+    ) -> Option<&'a str> {
+        edit.filter(|edit| edit.config.is_some() && edit.draft.is_empty() && !edit.composing())?;
+        semantics?.placeholder.as_deref().filter(|s| !s.is_empty())
+    }
 }
 
 impl UiTree {
     pub(crate) fn text_presentation(&self, id: NodeId) -> TextPresentation {
         TextPresentation::resolve(id, &self.links, &self.semantics, &self.text_edits)
+    }
+
+    /// Overrides placement inside the content box. Clearing the override restores the control default.
+    pub fn set_text_vertical_align(
+        &mut self,
+        id: NodeId,
+        align: Option<TextVerticalAlign>,
+    ) -> bool {
+        if self
+            .kind(id)
+            .and_then(crate::NodeKind::text_content)
+            .is_none()
+            || !crate::tree::update_sparse(&mut self.text_alignments, id, align)
+        {
+            return false;
+        }
+        self.mark_dirty(
+            id,
+            crate::DirtyFlags::LAYOUT | crate::DirtyFlags::PAINT | crate::DirtyFlags::A11Y,
+        );
+        true
+    }
+
+    pub fn text_vertical_align(&self, id: NodeId) -> TextVerticalAlign {
+        let button = self
+            .authored_semantics(id)
+            .filter(|_| self.children(id).is_empty());
+        TextVerticalAlign::resolve(self.text_alignments.get(id), self.text_edit(id), button)
+    }
+
+    pub(crate) fn text_snap(&self, id: NodeId) -> Option<PixelSnap> {
+        let world = if self.has_visual_transforms() {
+            self.node_to_surface(id)?
+        } else {
+            Affine2d::IDENTITY
+        };
+        self.clip_snap(id, world)
+    }
+}
+
+impl TextVerticalAlign {
+    pub(crate) fn resolve(
+        authored: Option<&Self>,
+        edit: Option<&TextEditState>,
+        semantics: Option<&SemanticsNode>,
+    ) -> Self {
+        authored.copied().unwrap_or_else(|| {
+            if edit
+                .and_then(TextEditState::config)
+                .is_some_and(|config| !config.multiline)
+                || semantics
+                    .is_some_and(|node| node.role == crate::semantics::SemanticsRole::Button)
+            {
+                Self::Center
+            } else {
+                Self::Top
+            }
+        })
+    }
+
+    pub(crate) fn origin(
+        self,
+        content: Rect,
+        scroll: [f32; 2],
+        snap: Option<PixelSnap>,
+        height: impl FnOnce() -> f32,
+    ) -> [f32; 2] {
+        let free = || (content.height - height()).max(0.0);
+        let offset = match self {
+            Self::Top => 0.0,
+            Self::Center => free() * 0.5,
+            Self::Bottom => free(),
+        };
+        let x = content.x - scroll[0];
+        let y = content.y + offset - scroll[1];
+        snap.map_or([x, y], |snap| {
+            // PixelSnap projects the leading edge even for a caret in an empty content box.
+            let point = snap.rect(Rect::new(x, y, 1.0, 1.0));
+            [point.x, point.y]
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum DisplayMap {
+    Mask(MaskMap),
+    Isolates(super::bidi::BidiMap),
+}
+
+impl DisplayMap {
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Self::Mask(m) => m.text(),
+            Self::Isolates(m) => m.text(),
+        }
+    }
+
+    pub(super) fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::Mask(m) => m.estimated_bytes(),
+            Self::Isolates(m) => m.estimated_bytes(),
+        }
+    }
+
+    pub(super) fn display_byte(&self, source: usize, affinity: Affinity) -> usize {
+        match self {
+            Self::Mask(m) => m.map(source, 0),
+            Self::Isolates(m) => m.display_byte(source, affinity),
+        }
+    }
+
+    pub(super) fn source_byte(&self, display: usize) -> usize {
+        match self {
+            Self::Mask(m) => m.map(display, 1),
+            Self::Isolates(m) => m.source_byte(display),
+        }
+    }
+
+    pub(super) fn source_range(&self, display: Range<usize>) -> Range<usize> {
+        self.source_byte(display.start)..self.source_byte(display.end)
     }
 }
 
@@ -119,17 +248,28 @@ pub(super) struct EditGeometry {
     pub(super) layout: Arc<TextLayout>,
     pub(super) size: [f32; 2],
     pub(super) font_size: f32,
-    pub(super) mask: Option<Arc<MaskMap>>,
+    pub(super) map: Option<Arc<DisplayMap>>,
     pub(super) text_x: [f32; 2],
 }
 
+pub(super) struct EditorView {
+    pub(super) geometry: EditGeometry,
+    pub(super) content: Rect,
+    pub(super) origin: [f32; 2],
+    pub(super) scroll: [f32; 2],
+}
+
 impl EditGeometry {
+    pub(super) fn masked(&self) -> bool {
+        matches!(self.map.as_deref(), Some(DisplayMap::Mask(_)))
+    }
+
     pub(super) fn selection(&self, bytes: [usize; 2], affinities: [Affinity; 2]) -> Selection {
         let [anchor, focus] = std::array::from_fn(|i| {
             let byte = self
-                .mask
+                .map
                 .as_ref()
-                .map_or(bytes[i], |map| map.map(bytes[i], 0));
+                .map_or(bytes[i], |map| map.display_byte(bytes[i], affinities[i]));
             Cursor::from_byte_index(&self.layout, byte, affinities[i])
         });
         Selection::new(anchor, focus)
@@ -137,9 +277,9 @@ impl EditGeometry {
 
     pub(super) fn logical(&self, cursor: Cursor) -> Caret {
         let byte = self
-            .mask
+            .map
             .as_ref()
-            .map_or(cursor.index(), |map| map.map(cursor.index(), 1));
+            .map_or(cursor.index(), |map| map.source_byte(cursor.index()));
         Caret {
             byte,
             affinity: cursor.affinity(),
@@ -162,9 +302,8 @@ impl EditGeometry {
         logical_rect(&self.layout, Rect::default(), bounds)
     }
 
-    pub(super) fn visual_point(&self, point: [f32; 2], scroll: [f32; 2]) -> [f32; 2] {
-        let scale = self.layout.scale();
-        std::array::from_fn(|axis| (point[axis] + scroll[axis]) * scale)
+    pub(super) fn height(&self) -> f32 {
+        self.layout.height() / self.layout.scale()
     }
 
     pub(super) fn reveal(&self, cursor: Cursor, scroll: [f32; 2]) -> [f32; 2] {

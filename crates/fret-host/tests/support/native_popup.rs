@@ -1,8 +1,9 @@
 use super::{
-    HostedSurface, NativePopup, anchor_bounds, physical_anchor, popup_dismissals, popup_frame,
+    HostEnvironment, HostedSurface, NativePopup, anchor_bounds, measurement_coordinates,
+    popup_dismissals, popup_frame,
 };
 use crate::dock::{Dockspace, HostWindowId, PresentationOutcome, PresentationReceipt, SurfaceId};
-use crate::session::{HostApp, driver::suspend_surface, frame_input};
+use crate::session::{HostApp, SurfaceCoordinates, driver::suspend_surface, frame_input};
 use fret_core::behaviors::{KeepLifecycle, Layer, LayerKind, Placement, PlacementSide};
 use fret_core::layout::{AvailableSpace, Display, Length, Size};
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
@@ -19,8 +20,12 @@ fn owner_dpi_repositions_the_popup_and_its_measured_size_wins_over_the_platform(
     let anchor = Rect::new(40.0, 20.0, 40.0, 16.0);
     let area = Rect::new(0.0, 0.0, 1920.0, 1080.0);
     let [before, after] = [1.0, 1.5].map(|scale| {
+        let coordinates = SurfaceCoordinates::new([800, 600], scale.into(), 1.0);
         popup_frame(
-            physical_anchor(anchor, origin, scale),
+            coordinates
+                .mapping()
+                .physical_rect(anchor)
+                .translated([origin.x as f32, origin.y as f32]),
             [100.0, 50.0],
             area,
             scale,
@@ -87,7 +92,16 @@ fn a_measured_popup_can_outgrow_its_owner_and_fit_a_negative_coordinate_monitor(
         working_area: None,
     };
     let frame = request
-        .measure(&mut ui, &mut App, anchor, working_area, scale)
+        .measure(
+            &mut ui,
+            &mut App,
+            anchor,
+            working_area,
+            (
+                &HostEnvironment::default(),
+                measurement_coordinates(working_area, scale.into(), 1.0),
+            ),
+        )
         .unwrap();
     assert_eq!(frame.position, PhysicalPosition::new(-480, 655));
     assert_eq!(frame.size, PhysicalSize::new(425, 112));
@@ -98,7 +112,16 @@ fn a_measured_popup_can_outgrow_its_owner_and_fit_a_negative_coordinate_monitor(
 
     let narrow_area = Rect::new(-780.0, 40.0, 400.0, 850.0);
     let frame = request
-        .measure(&mut ui, &mut App, anchor, narrow_area, scale)
+        .measure(
+            &mut ui,
+            &mut App,
+            anchor,
+            narrow_area,
+            (
+                &HostEnvironment::default(),
+                measurement_coordinates(narrow_area, scale.into(), 1.0),
+            ),
+        )
         .unwrap();
     assert_eq!(frame.size, PhysicalSize::new(380, 101));
     let input = request.frame_input(root, narrow_area, scale, 0.0);
@@ -128,7 +151,7 @@ fn popup_measurement_flushes_conditional_content_before_sizing() {
         r#"template Popup {
             box flex-direction="column" {
                 box width=32 height=20
-                if "{expanded}" {
+                if "{expanded && $env.dpi == 1.25}" {
                     box width=96 height=40
                 }
             }
@@ -148,16 +171,30 @@ fn popup_measurement_flushes_conditional_content_before_sizing() {
     };
     let area = Rect::new(0.0, 0.0, 500.0, 300.0);
     let anchor = Rect::new(40.0, 30.0, 20.0, 10.0);
+    let preferences = HostEnvironment::default();
     assert_eq!(ui.tree.children(root).len(), 1);
     for (value, size) in [
         (true, PhysicalSize::new(120, 75)),
         (false, PhysicalSize::new(40, 25)),
     ] {
         assert!(ui.store.set_typed(expanded, value));
+        let coords = measurement_coordinates(area, 1.25, 1.0);
         let frame = request
-            .measure(&mut ui, &mut app, anchor, area, 1.25)
+            .measure(&mut ui, &mut app, anchor, area, (&preferences, coords))
             .unwrap();
         assert_eq!(frame.size, size);
+        let client = SurfaceCoordinates::new([size.width, size.height], 1.25, 1.0);
+        let mut input = frame_input(root, client.surface(), 0.0);
+        preferences.sync(POPUP, &mut ui, &mut app, &mut input, client);
+        ui.step_with_app(POPUP, input, &mut app).unwrap();
+        let path = ui
+            .store
+            .surface_environment_path(ui.tree.id(), root, "$env.vw")
+            .unwrap();
+        assert_eq!(
+            ui.store.get(path),
+            Some(&fret_data::UiValue::F64(f64::from(size.width) / 1.25))
+        );
     }
 }
 

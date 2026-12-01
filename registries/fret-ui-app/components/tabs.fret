@@ -40,7 +40,7 @@ template Tabs {
             slot tabs id=slot-tabs {
                 for item=tab in="{items}" key=id id=tab-items {
                     box id=tab part=tab class=app-tab item-key="{tab.id}" labelled-by="#tab-label" disabled="{tab.disabled == true}" {
-                        text id=tab-label part=label class=app-tab-label value="{tab.label}" pointer-events=none
+                        text id=tab-label part=label class=app-tab-label value="{tab.label}" pointer-filter=ignore-tree
                     }
                 }
             }

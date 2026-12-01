@@ -64,7 +64,7 @@ impl TouchPositions {
             TouchPhase::Moved => {
                 let previous = self.0.get_mut(&touch.id)?;
                 let delta = coordinates
-                    .logical([touch.location.x - previous.x, touch.location.y - previous.y]);
+                    .logical_delta([touch.location.x - previous.x, touch.location.y - previous.y]);
                 *previous = touch.location;
                 Mouse::Move(delta).at(pointer, point)
             }

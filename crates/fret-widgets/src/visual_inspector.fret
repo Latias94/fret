@@ -16,7 +16,6 @@ style ".panel" {
     border-width 1
     border-color "#4a687a"
     radius 6
-    overflow "scroll"
 }
 style ".row" { gap 6; }
 style ".caption" { font-size 12; color "#a8c4d8"; }
@@ -36,7 +35,7 @@ style ".control:hover" { bg "#36556b"; }
 style ".field" { width "100%"; wrap #true; }
 
 template "VisualInspector" {
-    box class="panel" {
+    scroll_view class="panel" focusable=#false {
         text class="title" value="Visual Inspector"
         box class="row" {
             button class="control" label="Pick" on-click="fret.visual.pick"
