@@ -1,39 +1,41 @@
 # Fret Development Plan (Index & Execution Protocol)
 
-This document is the single index for **Fret**'s path to its production-grade **`v0.2.0`** public release.
-All previous fragmented milestone plans (`M2`–`W9`) are completed in git history and replaced by **one unified fearless-refactor master plan**: [`docs/plan/v0.2.0-fearless-refactor.md`](./plan/v0.2.0-fearless-refactor.md).
+This document is the single execution index for **Fret**'s final pre-release foundation and craft refactor before tagging **`v0.2.0`**.
+All previous milestones (`M2`–`W9` and `P1`–`P6`) are completed in git history and superseded by the audited final pre-`v0.2.0` master plan: [`docs/plan/v0.2.0-pre-release-ux-refactor.md`](./plan/v0.2.0-pre-release-ux-refactor.md), anchored by [ADR-0012](./adr/0012-foundation-contracts-overlays-and-local-actions.md).
 
-Because Fret is pre-`v0.2.0`, **full breaking changes are encouraged** wherever they yield a cleaner, faster, safer canonical architecture with zero backwards-compatibility shims.
+Because **`v0.2.0` has NOT been released yet**, **full fearless breaking changes are authorized** across all 7 core crates, `.fret` syntax/semantics, `fret-host`, `kits/`, and `registries/` so permanent foundations are locked down once with zero `v0.3.0` rewrite debt.
 
 ---
 
 ## Execution Protocol
 
 - **Trunk-based workflow**: Implement directly on `main` (no feature branches or worktrees unless requested).
-- **One Phase per session**: Read the active Phase (`P1`–`P6`) in [`docs/plan/v0.2.0-fearless-refactor.md`](./plan/v0.2.0-fearless-refactor.md), its cited ADRs in `docs/adr/`, [`docs/design-system.md`](./design-system.md), and [`AGENTS.md`](../AGENTS.md).
-- **Non-negotiable invariants**: Strictly 7 core crates, hostless core, `unsafe_code = "forbid"`, zero core proc-macros, `<= 12` orthogonal headless primitives in `fret-widgets`, and **`<= 5` built-in `.wgsl` files** in `crates/fret-wgpu/src/shaders/`.
-- Before committing, run the formatting, test, lint, documentation, WASM, showcase, and boundary checks listed in the [master plan](./plan/v0.2.0-fearless-refactor.md#mandatory-verification-gates-run-at-the-end-of-every-phase). Verify the release archives from a clean checkout.
+- **One Phase per session (`F1`–`F6`)**: Read the active Phase in [`docs/plan/v0.2.0-pre-release-ux-refactor.md`](./plan/v0.2.0-pre-release-ux-refactor.md), [ADR-0012](./adr/0012-foundation-contracts-overlays-and-local-actions.md) + owning ADRs in `docs/adr/`, [`docs/contracts.md`](./contracts.md), [`docs/design-system.md`](./design-system.md), and [`AGENTS.md`](../AGENTS.md).
+- **Non-negotiable invariants**: Strictly 7 core crates, hostless core, `unsafe_code = "forbid"`, zero core proc-macros, `<= 12` orthogonal headless primitives in `fret-widgets`, **`<= 5` built-in `.wgsl` files** in `crates/fret-wgpu/src/shaders/`, `DrawCmd <= 64 B`, `GpuClip == 112 B`, `QuadInstance <= 64 B`, `GlyphInstance <= 48 B`, `authored_tree_heap.rs <= 8.35 MB`, and Anti-HTML/CSS firewall (single-node selectors only, zero ancestor/descendant/sibling combinators, zero CSS cascade).
+- Before committing each phase locally on `main` (do NOT push), run all mandatory gates in [`docs/plan/v0.2.0-pre-release-ux-refactor.md`](./plan/v0.2.0-pre-release-ux-refactor.md#3-mandatory-per-phase-verification-gates) plus every phase-specific Hard Gate.
 
 Prompt template:
 
-> Implement **`<PHASE-ID>`** directly on `main` strictly according to `docs/plan/v0.2.0-fearless-refactor.md`,
-> `docs/design-system.md`, the ADRs in `docs/adr/`, and all rules in `AGENTS.md`. Refactor fearlessly with
-> full breaking changes and zero backwards-compatibility shims, stay within the 7-crate hostless topology
-> and `<= 5` `.wgsl` shader cap, never weaken lints, and verify all mandatory gates pass before committing
-> locally on `main` (do not push).
+> Implement **`<F1..F6>`** directly on `main` strictly according to `docs/plan/v0.2.0-pre-release-ux-refactor.md`,
+> `docs/adr/0012-foundation-contracts-overlays-and-local-actions.md`, `docs/contracts.md`, `docs/design-system.md`,
+> and all rules in `AGENTS.md`. Refactor fearlessly with full breaking changes and zero backwards-compatibility
+> shims, stay strictly within the 7-crate hostless topology, `<= 5` `.wgsl` shader cap, `<= 12` primitives cap,
+> and Anti-HTML/CSS firewall, satisfy every Hard Gate of this phase without weakening any benchmark or lint,
+> and verify all mandatory gates pass before committing locally on `main` (do not push).
 
 ---
 
-## Active `v0.2.0` Master Plan (`docs/plan/v0.2.0-fearless-refactor.md`)
+## Active Final Pre-`v0.2.0` Master Plan (`docs/plan/v0.2.0-pre-release-ux-refactor.md`)
 
-| Phase | Status | Owner Crates | Scope Summary |
+| Phase | Status | Owner Crates / Paths | Scope Summary |
 | --- | --- | --- | --- |
-| **`P1`** | `[DONE]` | `fret-render`, `fret-wgpu`, `fret-core/src/paint*` | Finish paused render polish (`P1.0`), lock WESL-ready `v0.2.0` Shader ABI (`@group(0)` dynamic uniform ring + dedicated `clips` + shrunk instances + slim `DrawCmd`), coalesce per-pass GPU fences (fix WebGPU Promise storm), bucket `BackdropBlur`, unify single-backend `Vello`, and add Reverse-Z 3D & WebGPU capability contracts |
-| **`P2`** | `[DONE]` | `fret-core`, `fret-a11y`, `fret-widgets` | Cut per-node RAM 60–70% (split `NodeStyle` hot/cold columns + fix 5 dense `SecondaryMap`s), cache `taffy::Style`, canonical `SpatialCache` (`local_bounds` + forward affine), pull-based `A11yCursor` (`&UiTree` read-only multi-root), bounded multi-tree `TextLayoutCache`, `NodeEligibility` + `on_lifecycle_transition` hubs, clean breaking `UiTree` API & residual W8 fixes |
-| **`P3`** | `[DONE]` | `fret-data`, `fret-core/src/behaviors/motion.rs` | Hand-written zero-copy KDL v2 parser (drop `kdl 6.5.0`, ~144× fewer `B7` allocs, depth/diamond DoS guards), `UiBlueprint -> CompiledModule + PropSchema + Indexed StyleSheet + NodeStyleState + Exiting`, span-free diffing, full `.fret` language/composition/expressions/declarative `layer`/`part`, velocity `Spring` + `exit` animations, pending assets, RTL & offline `atlas` cooking |
-| **`P4`** | `[DONE]` | `fret-widgets`, `fret-data/src/reflect.rs` | Unify `.fret` ↔ `Widgets` via `WIDGET_TAGS` + `Widgets::sync_mount` (`part="..."`) + `Widgets::sync_store` (`DataStore` single source of truth), split `inspector.rs` into `property_inspector.rs` + `devtools.rs`, recursive multi-selection `UiReflect` + `BuiltInspector`, complete `VirtualAxis` + virtual `ScrollBar` + `EditHistory` |
-| **`P5`** | `[DONE]` | `fret-host` | macOS `macos_fsevents` (eliminate 256-FD `EMFILE` & full-tree disk reads), host-owned `Clipboard`/X11, fix FPS pointer lock/1000Hz redraw/macOS minimize/Vello sync stall/flash/Wayland popups, split `driver.rs`, production multi-window `Dockspace` + `serde` `WorkspaceLayout`, live OS `$env` sync & rich clipboard |
-| **`P6`** | `[DONE]` | `kits/`, `registries/`, `examples/`, `docs/` | Six hardened kits, native `VirtualAxis` for table and grid, 28 authored App and Studio components with same-window theme goldens, refreshed [B1–B7 results](../benches/fret-bench/RESULTS.md), and verified `0.2.0` package archives |
+| **`F0`** | `[DONE]` | `docs/adr/0012-*.md`, `docs/contracts.md`, `docs/engine-integration.md`, `docs/design-system.md`, `docs/development-plan.md` | Freeze 6 permanent pre-`v0.2.0` foundation contracts, Anti-HTML schema cleanup, large-scale `.fret` governance, primitive enablers, and `F0`–`F6` execution index |
+| **`F1`** | `[READY]` | `fret-render`, `fret-core`, `fret-wgpu`, `fret-host` (recovery/examples), `kits/fret-test` | Unified surface-snapped padding-box clipping (`112 B` `GpuClip`), linear-premul static sprites, contact/inset shadows, `Multiply`+4×MSAA 1×-resolved HUD glass, derivative-gated RGSS 3D glyphs + `hint_mode` atlas key, `ScreenOverlay` golden mode, infinite-plane 3D capture, true Reverse-Z WebGPU `embedded_3d_sandbox` |
+| **`F2`** | `[PLANNED]` | `fret-core`, `fret-a11y`, `fret-data`, `fret-widgets`, `fret-host` | Hostless `UiScalePolicy` + 4-mode root sizing, per-surface `$env`, single logical text origin + Parley first-line baseline + `tnum` + hostless CJK fallback, candidate-ancestor inverse-affine scroll arbitration, AccessKit recycled-row external ID rotation + zero-GPU idle semantic flush, revisioned `(URI, rev)` diagnostics + Error Banner, tab tear-out preserving draft & CJK IME preedit |
+| **`F3`** | `[PLANNED]` | `fret-core`, `fret-widgets`, `fret-data`, `fret-host`, `registries/fret-ui-app` | `PlacementTarget`/`PlacementSize`, entity-bound `hide_when_detached`, atomic `DismissAttempt` + modal gesture consumption, `pointer-filter`, multi-seat gamepad `nav-*`/cues/timeline markers, viewport-pinned overlay `ScrollBar` (`ScrollArea`), `Slider` thumb focus mirror, Tooltip warm-group, `Viewport(Option<TextureId>)` 2D canvas, `MenuBar` hover-switching, read-only `TextInput` copy |
+| **`F4`** | `[PLANNED]` | `fret-core`, `fret-data`, `fret-host`, `kits/fret-bindgen`, `kits/fret-table`, `kits/fret-grid`, `kits/fret-ui-assets`, `tools/check_package.py` | Shared `@org/pkg` package-root table + zero-I/O `kits/fret-ui-assets` (`BuiltinAssetProvider` + `@fret-ui/icons`), file-scoped private styles (`export style`/`template`) + optional typed `param`/`state` + `fret check` CLI + shared tag table, single-winner `...rest` + `(base_path, Option<channel>)` Vec channels, hierarchical instance local `state` + atomic staged `set`/`emit` with `(SeatId, SurfaceId, TransactionId)`, mount-scoped `.fret` keymaps + pre-open-context Command Registry, `L10nRequest` |
+| **`F5`** | `[PLANNED]` | `fret-core`, `fret-data`, `fret-widgets`, `fret-a11y`, `fret-host`, `registries/fret-ui-studio`, `crates/fret-host/examples/editor/` | Official `@fret-ui/studio` `PropertyRow` + document-owned ID-tracked `EditHistory` (`BuiltInspector`), unified 10k flat-virtualized `TreeOutliner` (model-driven hierarchy/AccessKit/drop-cycle guard + bounded pins), `ScrubNumber` polish, `ContextMenu`, `SplitPanel`, true sRGB 2D SV `ColorPickerPopover`, typed cross-window `AssetPickerPopover`, `MenuBar`, `Breadcrumb`, `IconButton`/`ToggleButton`, cold-start versioned `WorkspaceLayout`, Studio HC theme |
+| **`F6`** | `[PLANNED]` | `registries/fret-ui-app`, `registries/fret-ui-studio`, `kits/fret-test`, `benches/fret-bench`, `crates/fret-wgpu/benches/`, `crates/fret-host/examples/{gallery.rs,live_hud/}`, `docs/` | Linear-light WCAG 3:1 light borders (`#888888`), 4-tier elevation & 8-state micro-interaction polish across full catalog + 10 pure-`.fret` staples (`SegmentedControl`, `RadioGroup`, `Combobox`, `SearchInput`, `ProgressBar`/`Spinner`, `Alert`/`EmptyState`, `Kbd`/`Tag`, `ConfirmDialog`, `PasswordInput`), real Settings draft/validation/conflict, restrained motion clock, non-bypassable `B1` (`<= 2` draws)/`B3`/`local_update_10k` (`< 0.5 ms`)/10k 120 Hz (`<= 8.33 ms`) release sign-off, real WebGPU + dual-window mixed-DPI/IME + packaged `.crate` smoke |
 
 ---
 
@@ -41,6 +43,6 @@ Prompt template:
 
 | Era | Status | Summary |
 | --- | --- | --- |
-| **`P1-U1` – `M3`** | `[DONE]` | Taffy layout bridge, Parley shaping, `fret-wgpu` + `BoundsTree`, reactive `DataStore` + KDL v2 + themes/i18n/hot-reload, unified input/Keymap/UiCue/behaviors |
-| **`W1` – `W6-Fix`** | `[DONE]` | 12 headless primitives, `VirtualAxis`/`UiReflect`, multi-window `winit`/`Dockspace`/`vello`/Visual Inspector, 3 showcases, `B1`–`B7` benchmarks, 6 companion kits, App/Studio registries, hostless `fret-a11y` extraction (`7` core crates) |
+| **`P1` – `P6`** | `[DONE]` | `v0.2.0` first fearless refactor wave (`docs/plan/v0.2.0-fearless-refactor.md`): WESL-ready shader ABI, compact SoA + `SpatialCache` + `A11yCursor`, hand-written zero-copy KDL v2 parser, `WIDGET_TAGS` + `UiReflect` + `VirtualAxis`, `macos_fsevents` + multi-window `Dockspace`, 6 kits & initial 28 App/Studio registry components |
 | **`W7-Prep` – `W9` + `a2df1bd`** | `[DONE]` | `Send + Sync` runtime, `RemovalCursor`/lock-free `UiObserver`/`TextureLease`, unified `Length::Percent`, stationary hover/capture/hit_slop/overlays/multi-seat/OS file drops, password masking/BiDi/multiline `TextArea`/Undo/IME/scroll physics/`u16` `PseudoState`/`EditMode`/stable AccessKit `TextRun`s/roving tabindex, sRGB/dynamic `GlyphAtlas`/rounded clips/quad polish/`SaveLayer`/`Vello` transactions, hostless `fret_data::atlas` & `fret_render::QUAD_SHADER_PRELUDE` (Nara merge `72de416`), and explicit `fret-host` `GpuOwnership::{Owned, External}` & safe `Surface`/`Instance` recovery (`a2df1bd`) |
+| **`P1-U1` – `W6-Fix`** | `[DONE]` | Taffy layout bridge, Parley shaping, `fret-wgpu` + `BoundsTree`, reactive `DataStore` + KDL v2 + themes/i18n/hot-reload, unified input/Keymap/UiCue/behaviors, 12 headless primitives, hostless `fret-a11y` extraction (`7` core crates), `B1`–`B7` benchmarks |

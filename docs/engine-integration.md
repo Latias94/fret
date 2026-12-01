@@ -55,8 +55,7 @@ Send `InputEvent::PointerLeave { id }` when a cursor leaves a window or a 3D ray
 rumble through `UiCue::seat`. Standalone desktop, WebGPU, and mobile hosts can check
 `UiTree::has_dirty_visuals()` and `UiTree::has_active_animations()` to sleep at 0% GPU when idle.
 
-Hit-test the 2D HUD with surface-local logical coordinates first. Honor `InputResponse::consumed`
-through button-up, including when capture has just ended. A viewport can report
+Hit-test the 2D HUD with surface-local logical coordinates derived from the surface's `UiScalePolicy` mapping first (presses inside letterbox bars outside the physical content rectangle bypass the UI and reach the 3D game). Honor `InputResponse::consumed` through button-up, including when capture has just ended. A viewport can report
 `viewport_hit = Some((node, local_xy))` in fitted content-rect-local logical pixels (divide by
 `tree.viewport_content_rect(node).{width, height}` for normalized `[0..1]` UV) so the engine can
 pick the scene displayed inside it. Test engine gizmos after the HUD, then compare intersections
@@ -73,10 +72,8 @@ fn panel_point(ray: Ray3, panel: WorldUiQuad, scene_depth: Option<f32>) -> Optio
 }
 ```
 
-Pick the nearest eligible `WorldUiHit` across panels. Check Fret's interactive region at the hit
-before claiming a fresh press. Use `PointerId::Ray` and retain the captured panel across pointer
-motion and release. For two-sided panels, use the same facing policy in input and rendering.
-[Input ADR](adr/0007-unified-input-focus-keymaps-and-dnd.md)
+Resolve a fresh press once against the HUD, eligible `WorldUiHit` panels, and the nearest scene occluder, sharing the exact same model matrix, facing policy, and ray `t` as rendering. Use `PointerId::Ray` and retain the captured owner through pointer motion, release, or cancellation: while captured, project rays onto the captured panel's **infinite plane** (allowing drag-out without losing capture) and send `PointerCancel` deterministically on parallel rays, window blur, browser `lostpointercapture`, or surface destruction.
+[Input ADR](adr/0007-unified-input-focus-keymaps-and-dnd.md) | [Foundation Contracts ADR](adr/0012-foundation-contracts-overlays-and-local-actions.md)
 
 ### 2. Drain actions and cues
 
@@ -92,11 +89,7 @@ for activation, numeric editing, expansion, or collapse. Return `true` after han
 Returning `false` lets the built-in controller try the request. Native string edits go to the
 core text editor. [External widget tests](../kits/fret-test/tests/external_widget.rs)
 
-For engine Undo, start a transaction on `EditPhase::Begin`, apply `Live` updates without growing
-the undo stack, and commit one original/final value pair on `Commit`. On `Cancel`, restore the
-original value and discard that transaction. A standalone commit can record one operation
-immediately. Use the reflected path and object identity as the transaction key. The editor's
-`UiReflect` inspector shows this flow. [Editor](../crates/fret-host/examples/editor/mod.rs)
+For engine Undo, group edits by their originating `(SeatId, SurfaceId, TransactionId)`. Start a transaction on `EditPhase::Begin`, apply cumulative `Live` updates without growing the undo stack, and commit one original/final value pair on `Commit`. On `Cancel`, restore the original value and discard that transaction. Multi-field host edits inside one bounded `.fret` handler share one `TransactionId` so the host records a single Undo entry. Store Undo history on the document and replay by captured target entity ID independently of the current selection. For `PasswordInput`, read secret drafts directly from the trusted host submit path — never expect plaintext in `UiAction::SetPath`, Inspector, AccessKit, or clipboard. [Editor](../crates/fret-host/examples/editor/mod.rs)
 
 `SetPath.mode` is `EditMode::Absolute(value)` for a replacement or `EditMode::RelativeDelta(delta)`
 for a cumulative numeric change. Snapshot each selected object's value on `Begin` and apply
@@ -136,10 +129,8 @@ multiple windows share a model.
    namespace once with `fret_render::next_font_namespace()` and stamp each list with
    `set_font_scope`. Advance the revision after changing the faces or synthesis for those IDs.
 3. In the UI encoder call `prepare_layers(&mut pass_state, &mut encoder, attachment_size, source)`
-   before opening the main pass. It records isolated groups and any authored backdrop captures.
-   Provide a copyable scene texture or the main pass clear color as `BackdropSource`. With neither
-   effect the call returns without encoding work. Register a custom material drawn in an isolated
-   group for `renderer.isolated_layer_target()` to match the chosen attachment format.
+   before opening the main pass. It records isolated groups and any authored screen-space backdrop captures.
+   For **screen-space HUD glass over 4×MSAA + depth 3D targets**, provide the host's resolved 1× scene color texture as `BackdropSource::Copy` (or a clear color); the host owns the pass boundary, `prepare_root_backdrop` records against a 1× depthless `PassTargetKey`, and `BackdropPipelines::composite` targets the main 4×MSAA+depth pass. Perspective world-space panel glass is out of `v0.2.0` scope. With neither effect the call returns without encoding work. Register a custom material drawn in an isolated group for `renderer.isolated_layer_target()` to match the chosen attachment format.
 4. Create one `UiRenderPass::new(&mut pass, attachment_size)` per caller pass and record one or
    more surfaces through it. Call `renderer.render_screen(&pass_state, &mut ui_pass)` for an
    overlay or offscreen surface. Use `render_with_projection` with the camera view-projection
@@ -198,8 +189,7 @@ renderer.register_external_texture(
 
 The `transfer` describes the samples returned by the view. A hardware-decoding sRGB view returns
 linear samples. An UNORM view of encoded pixels needs `ColorTransfer::Srgb`. Set `alpha` to the
-producer's convention. `owner` can hold an `Arc` to a native pool lease so prepared and submitted
-work keeps the backing allocation alive. A view already keeps its wgpu texture alive. Custom pool leases implement `Send + Sync` on every target.
+producer's convention; for static filtered sprites, upload via linear premultiplication (`sRGB decode -> linear premultiply -> sRGB encode`) and register as `AlphaMode::Premultiplied` so transparent texels never fringe under hardware bilinear or trilinear mip filtering. `owner` can hold an `Arc` to a native pool lease so prepared and submitted work keeps the backing allocation alive. A view already keeps its wgpu texture alive. Custom pool leases implement `Send + Sync` on every target.
 When a producer resizes, call `update_external_texture`. A view or sampler replacement with the
 same alpha and transfer modes takes effect on every prepared draw with zero instance uploads.
 For tiled draws, set the texture sampler's U or V address mode to `Repeat` and extend the UVs
@@ -298,11 +288,11 @@ keyed by live `NodeId`.
 When driving `UiSurfaceRuntime` yourself, use `flush_with_mount_deltas` to pass each delta to
 table and grid `apply_delta` calls without draining the mount separately from `Widgets`.
 
-The official external registry namespaces are `fret-ui-app` for general applications and
-`fret-ui-studio` for dense editor surfaces. Resolve `@<pkg>/<path>` through your `AssetProvider`.
+The official external registry namespaces are `@fret-ui/app` for general applications,
+`@fret-ui/studio` for dense editor surfaces, and `@fret-ui/icons` for unified `1.5px` vector icons — packaged for zero-I/O consumption in `kits/fret-ui-assets` (`BuiltinAssetProvider`) or mountable from disk via `FsAssetProvider::mount_package`. Package-root resolution uses one shared non-overlapping package table across `@org/pkg` and legacy `@kit/path` URIs.
 Use `<pkg>.<action>` for actions and `@<pkg>/<name>` for material registrations. Apps can import
 a registry asset or own a copied `.fret` template. Both use the same 36 semantic slots in
-`PathOrigin::Token`. Use separate aliases and one shared `$env.color-scheme` when mounting both
+`PathOrigin::Token`. Use separate aliases and per-surface `$env` when mounting both
 registries in one window. See the [registry guide](../registries/README.md).
 
 | Family | Slots |
