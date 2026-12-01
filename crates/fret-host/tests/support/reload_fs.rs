@@ -373,19 +373,43 @@ fn an_open_handle_cannot_publish_bytes_after_its_path_is_replaced() {
             .kind(),
         io::ErrorKind::Interrupted
     );
-    assert_eq!(read_checked(&path, &path).unwrap().as_ref(), b"new");
+    assert_eq!(read_checked(&path, &path, &root).unwrap().as_ref(), b"new");
 }
 
 #[cfg(windows)]
 #[test]
 fn the_opened_windows_asset_pins_its_directory_and_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let ancestor = dir.path().canonicalize().unwrap();
+    let root = ancestor.join("assets");
     let folder = root.join("folder");
     let path = folder.join("asset.fret");
-    fs::create_dir(&folder).unwrap();
+    fs::create_dir_all(&folder).unwrap();
     fs::write(&path, b"inside").unwrap();
-    let opened = OpenedAsset::open_pinned_path(&path).unwrap();
+
+    const FILE_ADD_FILE: u32 = 0x2;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let _ancestor_writer = File::options()
+        .access_mode(FILE_ADD_FILE)
+        .share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&ancestor)
+        .unwrap();
+    let folder_writer = File::options()
+        .access_mode(FILE_ADD_FILE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&folder)
+        .unwrap();
+
+    let opened = OpenedAsset::open_pinned_path(&root, &path).unwrap();
+    assert_eq!(opened._parents.len(), 2);
+    drop(folder_writer);
     assert!(fs::rename(&path, folder.join("other.fret")).is_err());
     assert!(fs::rename(&folder, root.join("moved")).is_err());
     drop(opened);
@@ -409,7 +433,7 @@ fn replacing_a_resolved_ancestor_with_a_link_cannot_redirect_the_read() {
     let resolved = logical.canonicalize().unwrap();
     fs::rename(&inside, root.join("original")).unwrap();
     symlink(outside, inside).unwrap();
-    assert!(read_checked(&logical, &resolved).is_err());
+    assert!(read_checked(&logical, &resolved, &root).is_err());
 }
 
 #[cfg(unix)]

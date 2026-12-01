@@ -13,6 +13,24 @@ impl HostApp for App {
 }
 
 #[test]
+fn a_native_theme_observation_updates_the_cached_theme_without_an_event() {
+    let mut environment = HostEnvironment {
+        theme: Some(Theme::Dark),
+        ..Default::default()
+    };
+    let observed = HostEnvironment {
+        theme: Some(Theme::Light),
+        ..Default::default()
+    };
+    assert!(environment.refresh(observed.clone(), None));
+    assert_eq!(environment.theme, Some(Theme::Light));
+    assert!(!environment.refresh(observed.clone(), None));
+    assert!(environment.refresh(observed, Some(Theme::Dark)));
+    assert!(!environment.refresh(HostEnvironment::default(), None));
+    assert_eq!(environment.theme, Some(Theme::Dark));
+}
+
+#[test]
 fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_event() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();

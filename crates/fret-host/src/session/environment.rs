@@ -27,7 +27,7 @@ impl HostEnvironment {
     }
 
     pub(super) fn refresh(&mut self, mut observed: Self, theme: Option<Theme>) -> bool {
-        observed.theme = theme.or(self.theme);
+        observed.theme = theme.or(observed.theme).or(self.theme);
         if *self == observed {
             return false;
         }

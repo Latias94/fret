@@ -321,7 +321,7 @@ mod native_mime {
     use clipboard_win::{Clipboard, is_format_avail, raw, register_format};
     use winsafe::HWND;
 
-    use super::{ClipboardError, MIME_LABEL_MAX, native_error, windows_mime};
+    use super::{ClipboardError, native_error, windows_mime};
 
     const LENGTH_FORMAT: &str = "Fret Clipboard MIME Length v1";
 
@@ -341,9 +341,9 @@ mod native_mime {
         raw::get_vec(format, &mut bytes).map_err(native_error)?;
         if let Some(length) = register_format(LENGTH_FORMAT).filter(|id| is_format_avail(id.get()))
         {
-            let mut record = [0; 8 + 2 * MIME_LABEL_MAX + 1];
-            let count = raw::get(length.get(), &mut record).map_err(native_error)?;
-            windows_mime::trim_padding(mime, &record[..count], &mut bytes);
+            let mut record = Vec::new();
+            raw::get_vec(length.get(), &mut record).map_err(native_error)?;
+            windows_mime::trim_padding(mime, &record, &mut bytes);
         }
         Ok(bytes)
     }
@@ -980,6 +980,21 @@ mod tests {
             windows_mime::registration_name("application/octet-stream"),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn windows_length_record_accepts_padding_after_the_maximum_mime_name() {
+        let name = format!(
+            "{}/{}",
+            "a".repeat(MIME_LABEL_MAX),
+            "b".repeat(MIME_LABEL_MAX)
+        );
+        assert!(mime_name(&name).is_ok());
+        let mut record = windows_mime::length_record(&name, 2);
+        record.resize(record.len().next_multiple_of(16), 0);
+        let mut payload = vec![0x0f, 0, 0, 0];
+        windows_mime::trim_padding(&name, &record, &mut payload);
+        assert_eq!(payload, [0x0f, 0]);
     }
 
     #[test]

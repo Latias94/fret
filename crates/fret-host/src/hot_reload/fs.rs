@@ -166,7 +166,7 @@ impl Snapshot {
             }
             _ => {}
         }
-        read_checked(&self.path, &resolved?)
+        read_checked(&self.path, &resolved?, &self.root)
     }
 
     fn update(&mut self, next: AssetStatus) -> bool {
@@ -283,25 +283,29 @@ struct OpenedAsset {
 
 impl OpenedAsset {
     #[cfg(windows)]
-    fn open_pinned_path(path: &Path) -> io::Result<Self> {
+    fn open_pinned_path(root: &Path, path: &Path) -> io::Result<Self> {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
         const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
         const FILE_ATTRIBUTE_DEVICE: u32 = 0x40;
 
-        let ancestors = path.ancestors().skip(1).collect::<Vec<_>>();
+        let parent = path
+            .parent()
+            .filter(|parent| parent.starts_with(root))
+            .ok_or_else(changed_during_read)?;
+        let ancestors: Vec<_> = parent
+            .ancestors()
+            .take_while(|parent| parent.starts_with(root))
+            .collect();
         let mut parents = Vec::with_capacity(ancestors.len());
-        for parent in ancestors
-            .into_iter()
-            .rev()
-            .filter(|parent| parent.has_root())
-        {
+        for parent in ancestors.into_iter().rev() {
             let directory = File::options()
                 .read(true)
-                .share_mode(FILE_SHARE_READ)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(parent)?;
             let metadata = directory.metadata()?;
@@ -355,9 +359,9 @@ impl OpenedAsset {
     }
 }
 
-fn read_checked(logical: &Path, path: &Path) -> io::Result<AssetBytes> {
+fn read_checked(logical: &Path, path: &Path, _root: &Path) -> io::Result<AssetBytes> {
     #[cfg(windows)]
-    let opened = OpenedAsset::open_pinned_path(path)?;
+    let opened = OpenedAsset::open_pinned_path(_root, path)?;
     let expected = fs::symlink_metadata(path)?;
     if !expected.is_file() {
         return Err(not_regular());
