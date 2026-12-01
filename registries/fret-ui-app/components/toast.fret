@@ -10,7 +10,7 @@ style ".app-toast-panel" {
     rim-color $rim.highlight
     radius $radius.lg
 }
-style ".app-toast-panel[presentation='floating']" { shadow-color $border.strong; shadow-blur 16; shadow-offset-y 4; }
+style ".app-toast-panel[presentation='floating']" { shadow-color $shadow.overlay; shadow-blur 16; shadow-offset-y 4; }
 
 style ".app-toast-indicator" {
     width 24

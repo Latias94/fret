@@ -6,6 +6,7 @@ state "studio_z" -4.50
 state "studio_exposure" 0.80
 state "studio_roughness" #null
 state "studio_tab" "scene"
+state "studio_selected_asset" "frame"
 state "inspector.section_open" #true
 state "inspector.label_fraction" 0.29
 state "inspector.label_scale" (pct)100 read-only=#true
@@ -95,13 +96,13 @@ template "Gallery" {
                 use "AssetGrid" id=assets label="Asset library" tile_width=96 tile_height=60 view_height=132 {
                     slot default {
                         box id=optics-tile width=96 height=60 flex-shrink=0 {
-                            use "AssetTile" id=frame-asset asset_key=frame label="Optics" kind_label="Material" selected=#true
+                            use "AssetTile" id=frame-asset asset_key=frame label="Optics" kind_label="Material" selected="{studio_selected_asset == 'frame'}"
                         }
                         box id=light-tile width=96 height=60 flex-shrink=0 {
-                            use "AssetTile" id=light-asset asset_key=light label="Key light" kind_label="Prefab"
+                            use "AssetTile" id=light-asset asset_key=light label="Key light" kind_label="Prefab" selected="{studio_selected_asset == 'light'}"
                         }
                         box id=stage-tile width=96 height=60 flex-shrink=0 {
-                            use "AssetTile" id=stage-asset asset_key=stage label="Stage" kind_label="Mesh"
+                            use "AssetTile" id=stage-asset asset_key=stage label="Stage" kind_label="Mesh" selected="{studio_selected_asset == 'stage'}"
                         }
                     }
                 }
@@ -165,7 +166,7 @@ template "Gallery" {
                 }
             }
         }
-        use "LogConsole" id=scene-log label="Diagnostics" count="003" rows="{gallery.log}" view_height=72
+        use "LogConsole" id=scene-log label="Diagnostics" count="{gallery.log_count ?? '003'}" rows="{gallery.log}" view_height=72
         use "StatusBar" id=scene-status label="Scene ready" metric="120 FPS  /  4.2 ms" tone="success"
     }
 }

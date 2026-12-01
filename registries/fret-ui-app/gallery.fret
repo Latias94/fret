@@ -11,6 +11,7 @@ state "export_open" #false
 state "draft_open" #false
 state "menu_selection" "export"
 state "workspace_tab" "overview"
+state "accordion_expanded" "preview"
 
 style ".app-gallery" { width "100%"; flex-direction "column"; gap $space.lg; }
 style ".app-gallery-columns" { width "100%"; gap $space.lg; align-items "start"; }
@@ -60,7 +61,7 @@ template "Gallery" {
                 }
                 use "Menu" id="workspace-menu" title="Workspace actions" trigger_label="Actions" \
                     items="{gallery.menu_items}" selected="{menu_selection}" on_select="gallery.menu.select"
-                use "Accordion" id="export-options" items="{gallery.accordion}" expanded="preview"
+                use "Accordion" id="export-options" items="{gallery.accordion}" expanded="{accordion_expanded}" on_toggle="gallery.accordion.toggle"
                 use "Tooltip" id="preview-help" open=#true presentation=embedded trigger_label="Preview help" \
                     message="Changes appear in the next preview."
             }

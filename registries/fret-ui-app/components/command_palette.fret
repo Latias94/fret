@@ -15,7 +15,7 @@ style ".app-command-panel" {
     rim-color $rim.highlight
     radius $radius.lg
 }
-style ".app-command-panel[presentation='modal']" { shadow-color $border.strong; shadow-blur 24; shadow-offset-y 8; }
+style ".app-command-panel[presentation='modal']" { shadow-color $shadow.overlay; shadow-blur 24; shadow-offset-y 8; }
 
 style ".app-command-header" {
     align-items center

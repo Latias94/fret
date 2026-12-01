@@ -28,7 +28,7 @@ style ".app-menu-panel" {
     border-color $border.default
     rim-color $rim.highlight
     radius $radius.md
-    shadow-color $border.strong
+    shadow-color $shadow.overlay
     shadow-blur 16
     shadow-offset-y 4
 }

@@ -86,9 +86,10 @@ theme high-contrast {
 }
 
 style ".showcase-root" {
-    width "100%"
-    height "100%"
+    width "100vw"
+    height "100vh"
     flex-direction column
+    overflow clip
     bg $surface.base
 }
 style ".showcase-bar" {
@@ -96,19 +97,19 @@ style ".showcase-bar" {
     height 46
     flex-shrink 0
     align-items center
-    gap $space.sm
-    padding-start $space.lg
-    padding-end $space.lg
+    gap 10
+    padding-start 16
+    padding-end 16
     bg $surface.raised
     border-bottom-width 1
     border-color $border.subtle
 }
-style ".showcase-group" { align-items center; gap $space.xs; }
-style ".showcase-sep" { width 1; height 20; bg $border.subtle; margin-start $space.xs; margin-end $space.xs; }
+style ".showcase-group" { align-items center; gap 6; }
+style ".showcase-sep" { width 1; height 18; bg $border.subtle; margin-start 2; margin-end 2; }
 style ".showcase-pill" {
     height 28
-    padding-start $space.sm
-    padding-end $space.sm
+    padding-start 10
+    padding-end 10
     align-items center
     justify-content center
     radius $radius.sm
@@ -117,7 +118,7 @@ style ".showcase-pill" {
     border-color $border.default
     color $text.primary
     font-family $font.ui
-    font-size $font.size-sm
+    font-size 12
     font-weight 500
     cursor pointer
 }
@@ -129,7 +130,7 @@ style ".showcase-status" {
     flex-grow 1
     color $text.muted
     font-family $font.mono
-    font-size $font.size-sm
+    font-size 12
     wrap #false
     text-overflow ellipsis
     text-align end
@@ -138,6 +139,7 @@ style ".showcase-scroll" {
     width "100%"
     height 0
     flex-grow 1
+    flex-direction column
     padding $space.xl
 }
 
@@ -150,13 +152,13 @@ template Showcase {
                 button id=nav-dual class=showcase-pill label="Dual Coexistence" on-click="showcase.view" arg="dual"
             }
             box class=showcase-sep
+            button id=dir-toggle class=showcase-pill label="{$locale.dir == 'rtl' ? 'RTL' : 'LTR'}" on-click="showcase.dir"
+            box class=showcase-sep
             box class=showcase-group {
                 button id=theme-dark class=showcase-pill class:active="{showcase.theme == 'dark'}" label="Dark" on-click="showcase.theme" arg="dark"
                 button id=theme-light class=showcase-pill class:active="{showcase.theme == 'light'}" label="Light" on-click="showcase.theme" arg="light"
                 button id=theme-hc class=showcase-pill class:active="{showcase.theme == 'high-contrast'}" label="High Contrast" on-click="showcase.theme" arg="high-contrast"
             }
-            box class=showcase-sep
-            button id=dir-toggle class=showcase-pill label="{$locale.dir == 'rtl' ? 'RTL' : 'LTR'}" on-click="showcase.dir"
             text id=showcase-status class=showcase-status value="{showcase.status}"
         }
         scroll_view id=showcase-scroll class=showcase-scroll {
@@ -177,29 +179,30 @@ theme light color-scheme=light {
 }
 
 style ".showcase-root" {
-    width "100%"
-    height "100%"
+    width "100vw"
+    height "100vh"
     flex-direction column
+    overflow clip
     bg $surface.base
 }
 style ".showcase-bar" {
     width "100%"
-    height 42
+    height 46
     flex-shrink 0
     align-items center
-    gap $space.sm
-    padding-start $space.lg
-    padding-end $space.lg
+    gap 10
+    padding-start 16
+    padding-end 16
     bg $surface.raised
     border-bottom-width 1
     border-color $border.subtle
 }
-style ".showcase-group" { align-items center; gap $space.xs; }
-style ".showcase-sep" { width 1; height 18; bg $border.subtle; margin-start $space.xs; margin-end $space.xs; }
+style ".showcase-group" { align-items center; gap 6; }
+style ".showcase-sep" { width 1; height 18; bg $border.subtle; margin-start 2; margin-end 2; }
 style ".showcase-pill" {
-    height 26
-    padding-start $space.sm
-    padding-end $space.sm
+    height 28
+    padding-start 10
+    padding-end 10
     align-items center
     justify-content center
     radius $radius.sm
@@ -208,7 +211,7 @@ style ".showcase-pill" {
     border-color $border.default
     color $text.primary
     font-family $font.ui
-    font-size $font.size-sm
+    font-size 12
     font-weight 500
     cursor pointer
 }
@@ -220,7 +223,7 @@ style ".showcase-status" {
     flex-grow 1
     color $text.muted
     font-family $font.mono
-    font-size $font.size-sm
+    font-size 12
     wrap #false
     text-overflow ellipsis
     text-align end
@@ -229,7 +232,7 @@ style ".showcase-stage" {
     width "100%"
     height 0
     flex-grow 1
-    padding $space.sm
+    padding 8
 }
 
 template Showcase {
@@ -241,12 +244,12 @@ template Showcase {
                 button id=nav-dual class=showcase-pill label="Dual Coexistence" on-click="showcase.view" arg="dual"
             }
             box class=showcase-sep
+            button id=dir-toggle class=showcase-pill label="{$locale.dir == 'rtl' ? 'RTL' : 'LTR'}" on-click="showcase.dir"
+            box class=showcase-sep
             box class=showcase-group {
                 button id=theme-dark class=showcase-pill class:active="{showcase.theme != 'light'}" label="Dark" on-click="showcase.theme" arg="dark"
                 button id=theme-light class=showcase-pill class:active="{showcase.theme == 'light'}" label="Light" on-click="showcase.theme" arg="light"
             }
-            box class=showcase-sep
-            button id=dir-toggle class=showcase-pill label="{$locale.dir == 'rtl' ? 'RTL' : 'LTR'}" on-click="showcase.dir"
             text id=showcase-status class=showcase-status value="{showcase.status}"
         }
         box id=showcase-stage class=showcase-stage {
@@ -269,34 +272,36 @@ theme light color-scheme=light {
     import "@fret-ui/studio/themes/light.fret" as=studio
 }
 
-state settings_open #true
+state settings_open #false
 state project_name "Atlas"
 state sample_count 8
+state live_sync #true
 
 style ".showcase-root" {
-    width "100%"
-    height "100%"
+    width "100vw"
+    height "100vh"
     flex-direction column
+    overflow clip
     bg $studio::surface.base
 }
 style ".showcase-bar" {
     width "100%"
-    height 42
+    height 46
     flex-shrink 0
     align-items center
-    gap $studio::space.sm
-    padding-start $studio::space.lg
-    padding-end $studio::space.lg
+    gap 10
+    padding-start 16
+    padding-end 16
     bg $studio::surface.raised
     border-bottom-width 1
     border-color $studio::border.subtle
 }
-style ".showcase-group" { align-items center; gap $studio::space.xs; }
-style ".showcase-sep" { width 1; height 18; bg $studio::border.subtle; margin-start $studio::space.xs; margin-end $studio::space.xs; }
+style ".showcase-group" { align-items center; gap 6; }
+style ".showcase-sep" { width 1; height 18; bg $studio::border.subtle; margin-start 2; margin-end 2; }
 style ".showcase-pill" {
-    height 26
-    padding-start $studio::space.sm
-    padding-end $studio::space.sm
+    height 28
+    padding-start 10
+    padding-end 10
     align-items center
     justify-content center
     radius $studio::radius.sm
@@ -305,7 +310,7 @@ style ".showcase-pill" {
     border-color $studio::border.default
     color $studio::text.primary
     font-family $studio::font.ui
-    font-size $studio::font.size-sm
+    font-size 12
     font-weight 500
     cursor pointer
 }
@@ -317,7 +322,7 @@ style ".showcase-status" {
     flex-grow 1
     color $studio::text.muted
     font-family $studio::font.mono
-    font-size $studio::font.size-sm
+    font-size 12
     wrap #false
     text-overflow ellipsis
     text-align end
@@ -325,10 +330,38 @@ style ".showcase-status" {
 style ".showcase-dual-stage" {
     width "100%"
     height 0
+    min-height 0
     flex-grow 1
-    padding $studio::space.md
-    gap $studio::space.sm
+    padding 12
+    gap 12
+    align-items stretch
+}
+style ".showcase-dual-app-pane" {
+    width 336
+    flex-shrink 0
     flex-direction column
+    gap $app::space.md
+    padding $app::space.md
+    bg $app::surface.base
+    border-width 1
+    border-color $app::border.subtle
+    radius $app::radius.lg
+}
+style ".showcase-dual-kicker" {
+    color $app::text.muted
+    font-family $app::font.mono
+    font-size $app::font.size-sm
+}
+style ".showcase-dual-studio-pane" {
+    width 0
+    min-width 0
+    height "100%"
+    flex-grow 1
+    border-width 1
+    border-color $studio::border.subtle
+    radius $studio::radius.sm
+    padding 6
+    bg $studio::surface.base
 }
 
 template Showcase {
@@ -340,22 +373,33 @@ template Showcase {
                 button id=nav-dual class=showcase-pill class:active=#true label="Dual Coexistence" on-click="showcase.view" arg="dual"
             }
             box class=showcase-sep
+            button id=dir-toggle class=showcase-pill label="{$locale.dir == 'rtl' ? 'RTL' : 'LTR'}" on-click="showcase.dir"
+            box class=showcase-sep
             box class=showcase-group {
                 button id=theme-dark class=showcase-pill class:active="{showcase.theme != 'light'}" label="Dark" on-click="showcase.theme" arg="dark"
                 button id=theme-light class=showcase-pill class:active="{showcase.theme == 'light'}" label="Light" on-click="showcase.theme" arg="light"
             }
-            box class=showcase-sep
-            button id=dir-toggle class=showcase-pill label="{$locale.dir == 'rtl' ? 'RTL' : 'LTR'}" on-click="showcase.dir"
             text id=showcase-status class=showcase-status value="{showcase.status}"
         }
         box id=dual-stage class=showcase-dual-stage {
-            use "app::Dialog" id=settings open="{settings_open}" title="Project settings" description="App (36px) modal inside Studio (28px). Press Esc or Cancel to explore Studio." trigger_label="Open App Settings Dialog…" on_open="preview.settings.open" on_close="preview.settings.close" on_confirm="preview.settings.save" {
-                slot body id=settings-form {
-                    use "app::Input" id=settings-name label="Project name" description="Used for the project and export folder." value="{project_name}"
-                    use "app::NumberField" id=settings-samples label="Samples" value="{sample_count}" min=1 max=64
+            box id=dual-app-pane class=showcase-dual-app-pane {
+                text class=showcase-dual-kicker value="@fret-ui/app (36px density)"
+                use "app::Card" id=dual-app-card title="Project settings" description="App tokens and 36px controls live beside Studio (28px) in the same window." {
+                    slot default {
+                        use "app::Badge" id=dual-badge label="Zero token bleed" tone=$app::status.success
+                        use "app::Input" id=dual-name label="Project name" description="Shared live state with the modal below." value="{project_name}"
+                        use "app::NumberField" id=dual-samples label="Samples" value="{sample_count}" min=1 max=64
+                        use "app::Switch" id=dual-sync label="Live preview sync" checked="{live_sync}"
+                        use "app::Dialog" id=settings open="{settings_open}" title="Project settings" description="App (36px) modal layered over Studio (28px). Press Esc or Cancel to close." trigger_label="Open App Modal Dialog..." on_open="preview.settings.open" on_close="preview.settings.close" on_confirm="preview.settings.save" {
+                            slot body id=settings-form {
+                                use "app::Input" id=settings-name label="Project name" description="Used for the project and export folder." value="{project_name}"
+                                use "app::NumberField" id=settings-samples label="Samples" value="{sample_count}" min=1 max=64
+                            }
+                        }
+                    }
                 }
             }
-            box id=dual-studio-wrap width="100%" height=0 min-height=0 flex-grow=1 {
+            box id=dual-studio-wrap class=showcase-dual-studio-pane {
                 use "studio::Gallery" id=studio-content
             }
         }
@@ -487,7 +531,7 @@ fn seed_gallery_store() -> DataStore {
     set_str(
         &mut store,
         "showcase.status",
-        "Interactive showcase — click any control or switch view/theme/RTL",
+        "Interactive showcase - click any control or switch view/theme/RTL",
     );
     set_list(
         &mut store,
@@ -653,14 +697,23 @@ fn mount_showcase(
     )?;
     let mut ui = HostedSurface::new(tree, store, Widgets::default(), mount.root());
     let fonts = ui.text.font_collection_mut();
-    let sans = fonts.register_fonts(Blob::new(Arc::new(ttf_noto_sans::REGULAR)), None);
-    fonts.set_generic_families(GenericFamily::SansSerif, sans.into_iter().map(|(id, _)| id));
+    let sans_ids: Vec<_> = fonts
+        .register_fonts(Blob::new(Arc::new(ttf_noto_sans::REGULAR)), None)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    fonts.set_generic_families(GenericFamily::SansSerif, sans_ids.iter().copied());
     if let Some(mono) = mono {
         let mono_ids = fonts.register_fonts(mono.clone(), None);
         fonts.set_generic_families(
             GenericFamily::Monospace,
-            mono_ids.into_iter().map(|(id, _)| id),
+            mono_ids
+                .into_iter()
+                .map(|(id, _)| id)
+                .chain(sans_ids.iter().copied()),
         );
+    } else {
+        fonts.set_generic_families(GenericFamily::Monospace, sans_ids.iter().copied());
     }
     Ok((ui, mount))
 }
@@ -733,6 +786,13 @@ impl GalleryApp {
                 let _ = store.set(path, value);
             }
         }
+    }
+
+    fn get_local_str(&self, id: SurfaceId, store: &DataStore, name: &str) -> Option<String> {
+        let mount = self.mounts.get(&id)?;
+        let qualified = mount.namespace().qualify(name);
+        let path = store.find_path(&qualified)?;
+        store.get(path)?.as_str().map(str::to_owned)
     }
 
     fn toggle_local_bool(&self, id: SurfaceId, store: &mut DataStore, name: &str) -> bool {
@@ -840,6 +900,20 @@ impl HostApp for GalleryApp {
                     self.set_local(id, &mut ui.store, "menu_selection", text(arg));
                     self.status = format!("Menu action: {arg}");
                 }
+                "gallery.accordion.toggle" => {
+                    let current = self.get_local_str(id, &ui.store, "accordion_expanded");
+                    let next = if current.as_deref() == Some(arg) {
+                        ""
+                    } else {
+                        arg
+                    };
+                    self.set_local(id, &mut ui.store, "accordion_expanded", text(next));
+                    self.status = if next.is_empty() {
+                        format!("Collapsed accordion section: {arg}")
+                    } else {
+                        format!("Expanded accordion section: {next}")
+                    };
+                }
                 "gallery.apply" => {
                     self.status = "Applied workspace settings".into();
                 }
@@ -896,15 +970,26 @@ impl HostApp for GalleryApp {
                     self.status = format!("Active tool -> {arg}");
                 }
                 "fret-ui-studio.assets.select" => {
+                    let key = if id == DUAL_SURFACE {
+                        "studio::studio_selected_asset"
+                    } else {
+                        "studio_selected_asset"
+                    };
+                    self.set_local(id, &mut ui.store, key, text(arg));
                     self.status = format!("Selected asset: {arg}");
+                }
+                "fret-ui-studio.dock.close" => {
+                    self.status = format!("Close requested for tab: {arg} (kept open in showcase)");
                 }
                 "fret-ui-studio.console.clear" => {
                     self.log_cleared = !self.log_cleared;
                     if self.log_cleared {
                         set_list(&mut ui.store, "gallery.log", []);
+                        set_str(&mut ui.store, "gallery.log_count", "000");
                         self.status = "Cleared Diagnostics log (click again to restore)".into();
                     } else {
                         set_list(&mut ui.store, "gallery.log", initial_log_rows());
+                        set_str(&mut ui.store, "gallery.log_count", "003");
                         self.status = "Restored Diagnostics log".into();
                     }
                 }
@@ -965,7 +1050,7 @@ fn build_all() -> Result<(GalleryApp, [(SurfaceId, HostedSurface); 3])> {
         theme: GalleryTheme::Dark,
         applied_app_hc: false,
         rtl: false,
-        status: "Interactive showcase — click any control or switch view/theme/RTL".into(),
+        status: "Interactive showcase - click any control or switch view/theme/RTL".into(),
         swatch_index: 0,
         log_cleared: false,
     };
@@ -979,7 +1064,219 @@ fn build_all() -> Result<(GalleryApp, [(SurfaceId, HostedSurface); 3])> {
     ))
 }
 
-fn run_headless(mut app: GalleryApp, mut surfaces: [(SurfaceId, HostedSurface); 3]) -> Result<()> {
+fn render_png(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut fret_wgpu::WgpuUiRenderer,
+    ui: &HostedSurface,
+    target: fret_wgpu::PassTargetKey,
+    screen: UiSurface,
+    out_path: &Path,
+) -> Result<(fret_wgpu::FrameStats, usize)> {
+    let missing_glyphs = ui
+        .draw_list()
+        .glyphs()
+        .iter()
+        .filter(|glyph| glyph.key.glyph_id == 0)
+        .count();
+    let (logical_w, logical_h) = screen.logical_size();
+    let scale = screen.scale_factor();
+    let width = (logical_w * scale).round() as u32;
+    let height = (logical_h * scale).round() as u32;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Gallery headless output"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let mut pass = renderer.create_pass_state();
+    let stats = renderer.prepare_with_resolver(
+        &mut pass,
+        queue,
+        ui.draw_list(),
+        target,
+        screen,
+        &ui.text,
+    )?;
+    if stats.draw_calls == 0 {
+        return Err(format!("rendered zero draw calls for {}", out_path.display()).into());
+    }
+    let mut encoder = device.create_command_encoder(&Default::default());
+    renderer.prepare_layers(
+        &mut pass,
+        &mut encoder,
+        [width, height],
+        fret_wgpu::BackdropSource::Clear(wgpu::Color::BLACK),
+    )?;
+    {
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        renderer.render_screen(
+            &pass,
+            &mut fret_wgpu::UiRenderPass::new(&mut rpass, [width, height]),
+        )?;
+    }
+    let stride = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Gallery readback"),
+        size: u64::from(stride) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            },
+        },
+        texture.size(),
+    );
+    let submission = queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    buffer.map_async(wgpu::MapMode::Read, .., move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::PollType::Wait {
+        submission_index: Some(submission),
+        timeout: Some(std::time::Duration::from_secs(10)),
+    })?;
+    rx.recv_timeout(std::time::Duration::from_secs(10))??;
+    let mapping = buffer.get_mapped_range(..)?;
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for row in mapping.chunks_exact(stride as usize) {
+        pixels.extend_from_slice(&row[..(width * 4) as usize]);
+    }
+    drop(mapping);
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = fs::File::create(out_path)?;
+    let mut png_encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    png_encoder.set_color(png::ColorType::Rgba);
+    png_encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = png_encoder.write_header()?;
+    writer.write_image_data(&pixels)?;
+    Ok((stats, missing_glyphs))
+}
+
+fn find_nodes_by_key(tree: &UiTree, root: fret_core::NodeId, key: &str) -> Vec<fret_core::NodeId> {
+    let mut found = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if tree.key(node) == Some(key) {
+            found.push(node);
+        }
+        let children = tree.children(node);
+        for &child in children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    found
+}
+
+fn find_node_by_key(
+    tree: &UiTree,
+    root: fret_core::NodeId,
+    key: &str,
+) -> Option<fret_core::NodeId> {
+    find_nodes_by_key(tree, root, key).into_iter().next()
+}
+
+fn click_node(
+    app: &mut GalleryApp,
+    id: SurfaceId,
+    ui: &mut HostedSurface,
+    node: fret_core::NodeId,
+) -> Result<(Vec<HostCommand>, String)> {
+    let rect = ui
+        .tree
+        .visual_bounds(node)
+        .ok_or_else(|| format!("node {node:?} has no bounds"))?;
+    let point = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+    let mut all_cmds = Vec::new();
+    let mut clipboard = ClipboardService::default();
+    for event in [
+        InputEvent::PointerDown {
+            id: fret_core::PointerId::Mouse,
+            button: fret_core::PointerButton::Primary,
+            point,
+        },
+        InputEvent::PointerUp {
+            id: fret_core::PointerId::Mouse,
+            button: fret_core::PointerButton::Primary,
+            point,
+        },
+    ] {
+        let mut resp =
+            ui.widgets
+                .dispatch(&mut ui.tree, ui.root, event.clone(), Default::default());
+        all_cmds.extend(app.on_actions(id, ui, Some(&event), &mut resp, &mut clipboard));
+    }
+    Ok((all_cmds, app.status.clone()))
+}
+
+fn step_headless(
+    app: &mut GalleryApp,
+    id: SurfaceId,
+    ui: &mut HostedSurface,
+    screen: UiSurface,
+) -> Result<()> {
+    let scheme = match app.theme.system_theme() {
+        Theme::Dark => "dark",
+        Theme::Light => "light",
+    };
+    let p = ui
+        .store
+        .path_with_origin("$env.color-scheme", fret_data::PathOrigin::Token);
+    let _ = ui.store.set(p, text(scheme));
+    ui.store.set_system_locale(
+        Some(if app.rtl { "ar" } else { "en-US" }),
+        if app.rtl {
+            fret_core::layout::Direction::Rtl
+        } else {
+            fret_core::layout::Direction::Ltr
+        },
+    );
+    app.sync_shared_paths(id, ui);
+    let input = fret_data::frame::SurfaceFrameInput::new(
+        ui.root,
+        fret_core::layout::ViewportMetrics::new(screen.logical_size().into()),
+        screen.scale_factor(),
+        0.0,
+    );
+    ui.step_with_app(id, input, app)?;
+    Ok(())
+}
+
+fn run_headless(
+    mut app: GalleryApp,
+    mut surfaces: [(SurfaceId, HostedSurface); 3],
+    dump_dir: Option<PathBuf>,
+) -> Result<()> {
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
@@ -991,60 +1288,281 @@ fn run_headless(mut app: GalleryApp, mut surfaces: [(SurfaceId, HostedSurface); 
         scale_factor: 1.0,
     };
     for (id, ui) in &mut surfaces {
-        for (theme, rtl) in [
-            (GalleryTheme::Dark, false),
-            (GalleryTheme::Light, false),
-            (GalleryTheme::Dark, true),
-        ] {
+        let surface_name = match *id {
+            APP_SURFACE => "app",
+            STUDIO_SURFACE => "studio",
+            DUAL_SURFACE => "dual",
+            _ => "other",
+        };
+        let cases: &[(&str, GalleryTheme, bool)] = if *id == APP_SURFACE {
+            &[
+                ("dark", GalleryTheme::Dark, false),
+                ("light", GalleryTheme::Light, false),
+                ("hc", GalleryTheme::HighContrast, false),
+                ("rtl", GalleryTheme::Dark, true),
+            ]
+        } else {
+            &[
+                ("dark", GalleryTheme::Dark, false),
+                ("light", GalleryTheme::Light, false),
+                ("rtl", GalleryTheme::Dark, true),
+            ]
+        };
+        for &(variant, theme, rtl) in cases {
             app.theme = theme;
             app.rtl = rtl;
-            let scheme = match theme.system_theme() {
-                Theme::Dark => "dark",
-                Theme::Light => "light",
-            };
-            let p = ui
-                .store
-                .path_with_origin("$env.color-scheme", fret_data::PathOrigin::Token);
-            let _ = ui.store.set(p, text(scheme));
-            ui.store.set_system_locale(
-                Some(if rtl { "ar" } else { "en-US" }),
-                if rtl {
-                    fret_core::layout::Direction::Rtl
-                } else {
-                    fret_core::layout::Direction::Ltr
-                },
-            );
-            app.sync_shared_paths(*id, ui);
-            let input = fret_data::frame::SurfaceFrameInput::new(
-                ui.root,
-                fret_core::layout::ViewportMetrics::new(screen.logical_size().into()),
-                1.0,
-                0.0,
-            );
-            ui.step_with_app(*id, input, &mut app)?;
-            let mut pass = renderer.create_pass_state();
-            let stats = renderer.prepare_with_resolver(
-                &mut pass,
-                &queue,
-                ui.draw_list(),
-                target,
-                screen,
-                &ui.text,
-            )?;
-            if stats.draw_calls == 0 {
-                return Err(format!("surface {id:?} rendered zero draw calls").into());
+            step_headless(&mut app, *id, ui, screen)?;
+            let root_box = find_node_by_key(&ui.tree, ui.root, "showcase-root")
+                .ok_or("missing showcase-root node")?;
+            let bounds = ui
+                .tree
+                .bounds(root_box)
+                .ok_or("showcase-root has no laid-out bounds")?;
+            if (bounds.width - WINDOW_SIZE[0] as f32).abs() > 1.0
+                || (bounds.height - WINDOW_SIZE[1] as f32).abs() > 1.0
+            {
+                return Err(format!(
+                    "{surface_name}-{variant} collapsed showcase-root bounds: {bounds:?}"
+                )
+                .into());
+            }
+            let missing_glyphs = ui
+                .draw_list()
+                .glyphs()
+                .iter()
+                .filter(|glyph| glyph.key.glyph_id == 0)
+                .count();
+            if missing_glyphs != 0 {
+                return Err(format!(
+                    "{surface_name}-{variant} rendered {missing_glyphs} missing glyphs"
+                )
+                .into());
+            }
+            if let Some(dir) = &dump_dir {
+                let path = dir.join(format!("{surface_name}-{variant}.png"));
+                let (stats, _) =
+                    render_png(&device, &queue, &mut renderer, ui, target, screen, &path)?;
+                eprintln!(
+                    "dumped {} (draws={}, missing_glyphs={missing_glyphs})",
+                    path.display(),
+                    stats.draw_calls
+                );
+            } else {
+                let mut pass = renderer.create_pass_state();
+                let stats = renderer.prepare_with_resolver(
+                    &mut pass,
+                    &queue,
+                    ui.draw_list(),
+                    target,
+                    screen,
+                    &ui.text,
+                )?;
+                if stats.draw_calls == 0 {
+                    return Err(format!("surface {id:?} rendered zero draw calls").into());
+                }
             }
         }
     }
-    println!("GALLERY_HEADLESS_OK (App 18, Studio 10, Dual Coexistence x Dark/Light/RTL)");
+    // Verify HiDPI 2x rendering on App Dark (matches macOS Retina displays).
+    app.theme = GalleryTheme::Dark;
+    app.rtl = false;
+    {
+        let (id, ui) = &mut surfaces[0];
+        let screen_2x = UiSurface::Offscreen {
+            width: WINDOW_SIZE[0] as f32,
+            height: WINDOW_SIZE[1] as f32,
+            scale_factor: 2.0,
+        };
+        step_headless(&mut app, *id, ui, screen_2x)?;
+        if let Some(dir) = &dump_dir {
+            let path = dir.join("app-dark-2x.png");
+            let (stats, missing) =
+                render_png(&device, &queue, &mut renderer, ui, target, screen_2x, &path)?;
+            if missing != 0 {
+                return Err(format!("app-dark-2x rendered {missing} missing glyphs").into());
+            }
+            eprintln!("dumped {} (draws={})", path.display(), stats.draw_calls);
+        }
+        // Reset back to 1x for interactive checks.
+        step_headless(&mut app, *id, ui, screen)?;
+        // 1. Open & close Export Dialog
+        let trigger = find_node_by_key(&ui.tree, ui.root, "dialog-trigger")
+            .ok_or("missing dialog-trigger")?;
+        click_node(&mut app, *id, ui, trigger)?;
+        step_headless(&mut app, *id, ui, screen)?;
+        if ui.tree.layers().paint_order().count() != 1 {
+            return Err("App dialog-trigger did not open modal layer".into());
+        }
+        if let Some(dir) = &dump_dir {
+            render_png(
+                &device,
+                &queue,
+                &mut renderer,
+                ui,
+                target,
+                screen,
+                &dir.join("app-dialog-open.png"),
+            )?;
+        }
+        let cancel =
+            find_node_by_key(&ui.tree, ui.root, "dialog-cancel").ok_or("missing dialog-cancel")?;
+        click_node(&mut app, *id, ui, cancel)?;
+        step_headless(&mut app, *id, ui, screen)?;
+        if ui.tree.layers().paint_order().count() != 0 {
+            return Err("App dialog-cancel did not close modal layer".into());
+        }
+        // 2. Open & dismiss Popover
+        let trigger = find_node_by_key(&ui.tree, ui.root, "popover-trigger")
+            .ok_or("missing popover-trigger")?;
+        click_node(&mut app, *id, ui, trigger)?;
+        step_headless(&mut app, *id, ui, screen)?;
+        if ui.tree.layers().paint_order().count() != 1 {
+            return Err("App popover-trigger did not open popover layer".into());
+        }
+        if let Some(dir) = &dump_dir {
+            render_png(
+                &device,
+                &queue,
+                &mut renderer,
+                ui,
+                target,
+                screen,
+                &dir.join("app-popover-open.png"),
+            )?;
+        }
+        click_node(&mut app, *id, ui, trigger)?;
+        step_headless(&mut app, *id, ui, screen)?;
+        // 3. Open & dismiss Menu (verify dark shadow fix!)
+        let trigger =
+            find_node_by_key(&ui.tree, ui.root, "menu-trigger").ok_or("missing menu-trigger")?;
+        click_node(&mut app, *id, ui, trigger)?;
+        step_headless(&mut app, *id, ui, screen)?;
+        if ui.tree.layers().paint_order().count() != 1 {
+            return Err("App menu-trigger did not open menu layer".into());
+        }
+        if let Some(dir) = &dump_dir {
+            render_png(
+                &device,
+                &queue,
+                &mut renderer,
+                ui,
+                target,
+                screen,
+                &dir.join("app-menu-open.png"),
+            )?;
+        }
+        click_node(&mut app, *id, ui, trigger)?;
+        step_headless(&mut app, *id, ui, screen)?;
+        // 4. Open Select dropdown
+        let trigger = find_node_by_key(&ui.tree, ui.root, "select-trigger")
+            .ok_or("missing select-trigger")?;
+        click_node(&mut app, *id, ui, trigger)?;
+        step_headless(&mut app, *id, ui, screen)?;
+        if ui.tree.layers().paint_order().count() != 1 {
+            return Err("App select-trigger did not open select layer".into());
+        }
+        if let Some(dir) = &dump_dir {
+            render_png(
+                &device,
+                &queue,
+                &mut renderer,
+                ui,
+                target,
+                screen,
+                &dir.join("app-select-open.png"),
+            )?;
+        }
+        click_node(&mut app, *id, ui, trigger)?;
+        step_headless(&mut app, *id, ui, screen)?;
+        // 5. Toggle Accordion second section ("Metadata")
+        let toggles = find_nodes_by_key(&ui.tree, ui.root, "accordion-toggle");
+        if toggles.len() < 2 {
+            return Err("expected at least 2 accordion toggles".into());
+        }
+        click_node(&mut app, *id, ui, toggles[1])?;
+        step_headless(&mut app, *id, ui, screen)?;
+        if app
+            .get_local_str(*id, &ui.store, "accordion_expanded")
+            .as_deref()
+            != Some("metadata")
+        {
+            return Err("App accordion click did not expand 'metadata'".into());
+        }
+    }
+    // Verify Studio interactive controls (AssetTile selection, ColorField swatch, LogConsole clear)
+    {
+        let (id, ui) = &mut surfaces[1];
+        step_headless(&mut app, *id, ui, screen)?;
+        let tiles = find_nodes_by_key(&ui.tree, ui.root, "tile");
+        if tiles.len() < 2 {
+            return Err("expected at least 2 Studio asset tiles".into());
+        }
+        click_node(&mut app, *id, ui, tiles[1])?;
+        step_headless(&mut app, *id, ui, screen)?;
+        if app
+            .get_local_str(*id, &ui.store, "studio_selected_asset")
+            .as_deref()
+            != Some("light")
+        {
+            return Err("Studio AssetTile click did not select 'light'".into());
+        }
+    }
+    // Verify Dual Coexistence: topbar is immediately clickable (no modal trap) AND modal opens cleanly
+    {
+        let (id, ui) = &mut surfaces[2];
+        step_headless(&mut app, *id, ui, screen)?;
+        let light_btn =
+            find_node_by_key(&ui.tree, ui.root, "theme-light").ok_or("missing theme-light")?;
+        click_node(&mut app, *id, ui, light_btn)?;
+        if app.theme != GalleryTheme::Light {
+            return Err("Dual Coexistence topbar theme-light was blocked".into());
+        }
+        app.theme = GalleryTheme::Dark;
+        step_headless(&mut app, *id, ui, screen)?;
+        let dialog_trigger = find_node_by_key(&ui.tree, ui.root, "dialog-trigger")
+            .ok_or("missing dual dialog-trigger")?;
+        click_node(&mut app, *id, ui, dialog_trigger)?;
+        step_headless(&mut app, *id, ui, screen)?;
+        if ui.tree.layers().paint_order().count() != 1 {
+            return Err("Dual Coexistence dialog-trigger did not open modal".into());
+        }
+        if let Some(dir) = &dump_dir {
+            render_png(
+                &device,
+                &queue,
+                &mut renderer,
+                ui,
+                target,
+                screen,
+                &dir.join("dual-dialog-open.png"),
+            )?;
+        }
+    }
+    println!(
+        "GALLERY_HEADLESS_OK (App 18, Studio 10, Dual Coexistence x Dark/Light/RTL + overlays + interactions)"
+    );
     Ok(())
 }
 
 fn main() -> Result<()> {
-    let headless = std::env::args().skip(1).any(|arg| arg == "--headless");
+    let mut headless = false;
+    let mut dump_dir = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--headless" => headless = true,
+            "--dump-dir" => {
+                dump_dir = Some(PathBuf::from(
+                    args.next().ok_or("--dump-dir requires a path")?,
+                ));
+                headless = true;
+            }
+            _ => {}
+        }
+    }
     let (app, surfaces) = build_all()?;
     if headless {
-        return run_headless(app, surfaces);
+        return run_headless(app, surfaces, dump_dir);
     }
     let [(_, app_ui), (studio_id, studio_ui), (dual_id, dual_ui)] = surfaces;
     let mut host = HostSession::new(
